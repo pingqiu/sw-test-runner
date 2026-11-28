@@ -2516,7 +2516,7 @@ class StoreFault(unittest.TestCase):
     snapshot's unknown is placed by the placement row (C6 and C0, one
     resolution)."""
 
-    def case(self, followups):
+    def case(self, followups, named=None):
         """v1: an observation, a store pause around snapshot s1 (unknown), a
         healthy point and the observation that places it (the name absent:
         did not), the store_pause record, then the follow-ups:
@@ -2532,7 +2532,7 @@ class StoreFault(unittest.TestCase):
         recs.insert(at, {'seq': 0, 'kind': 'observe', 'verb': 'healthy', 'mono_ns': recs[at - 1]['mono_ns'], 'result': {'healthy': True, 'down': [], 'not_serving': []}})
         recs.append({'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'store_pause', 'volume': 'v1', 'mono_ns': recs[-1]['mono_ns'],
                      'result': {'after_op': 3, 'opno': 4, 'action': 'v3_op_snapshot', 'volume': 'v1', 'process': 'weed-filer', 'bound_seconds': 75,
-                                'outcome': 'unknown', 'hit': True, 'followups': self.FOLLOWUPS}})
+                                'outcome': 'unknown', 'hit': True, 'followups': self.FOLLOWUPS if named is None else named}})
         for step in followups:
             verb, out = step[:2]
             vol, args = (step[2:] + (None, None))[:2]
@@ -2582,6 +2582,47 @@ class StoreFault(unittest.TestCase):
         v = self.case(self.RIGHT[:3])   # the record names a snapshot, reads and a detach
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
         self.assertTrue(any('the follow-up v3_op_stop v1' in x and 'never ran' in x for x in v['C6']['findings']), v['C6'])
+
+    WRONG = [('delete', 'ok')] + RIGHT[1:]   # as many requests as named, each ok, the first not the named one
+
+    def unresolved(self, v):
+        return [x for x in v['C6']['findings'] if 'cannot be resolved' in x]
+
+    def test_red_a_missing_description_is_an_error_and_never_passes_by_count(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                hc.PRODUCT.bind_product_dir(d)
+        hc.PRODUCT.bind_product_dir(str(Path(hc.__file__).resolve().parent.parent / 'packs' / 'v3block' / 'product'))
+        # A description lost at check time: every follow-up is unresolved,
+        # and the evidence FAILS, with the right set as with the wrong one.
+        with mock.patch.object(hc.PRODUCT, '_actions', {}):
+            for steps in (self.WRONG, self.RIGHT):
+                v = self.case(steps)
+                self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+                self.assertTrue(self.unresolved(v), v['C6'])
+
+    def test_red_mixed_known_and_unknown_follow_ups_fail_c6(self):
+        named = self.FOLLOWUPS[:2] + [{'action': 'v3_op_unknown', 'volume': 'v1', 'params': {'volume': 'v1'}}] + self.FOLLOWUPS[2:]
+        for steps in (self.RIGHT[:3] + [('unknown_verb', 'ok')] + self.RIGHT[3:], [('delete', 'ok')] + self.RIGHT[1:3] + [('unknown_verb', 'ok')] + self.RIGHT[3:]):
+            v = self.case(steps, named)
+            self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+            self.assertTrue(any('follow-up v3_op_unknown cannot be resolved' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_an_older_reader_matches_by_count_only_and_says_so(self):
+        # A reader without followup_calls keeps the count rule, stated: an
+        # equal count of wrong invocations is not caught there, and the
+        # finding says the follow-ups were matched by count only.
+        saved = hc.PRODUCT.followup_calls
+        del hc.PRODUCT.followup_calls
+        try:
+            v = self.case(self.WRONG)
+        finally:
+            hc.PRODUCT.followup_calls = saved
+        self.assertTrue(any('matched by count only' in x for x in v['C6']['findings']), v['C6'])
+        self.assertFalse(any('is not the follow-up it names next' in x or 'cannot be resolved' in x for x in v['C6']['findings']), v['C6'])
+        v = self.case(self.WRONG)   # the block reader again: caught
+        self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), v['C6'])
 
     def test_red_equal_count_but_not_the_named_follow_ups_fails_c6(self):
         # As many requests as named, each ok, but one is not what the record names.

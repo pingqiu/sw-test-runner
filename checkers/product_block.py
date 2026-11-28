@@ -162,12 +162,14 @@ ITEM = object()
 
 
 def bind_product_dir(product_dir):
-    """Read the actions of the description next to checks.json."""
+    """Read the actions of the description next to checks.json. The block
+    reader needs them (followup_calls): a missing actions.json is an error,
+    never an empty set."""
     global _actions
     _actions = {}
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
-        return
+        raise ValueError('%s: no actions.json: the block reader cannot resolve the follow-ups of a store fault' % product_dir)
     with open(p, encoding='utf-8') as fh:
         doc = json.load(fh)
     for a in doc.get('actions', []):
@@ -185,7 +187,8 @@ def followup_calls(fu):
     makes, as the description records them: one per item of its "each"
     param (a read or a write: one per lba), else one; each (verb, volume,
     {record arg: the value the follow-up's param gives it}). None when the
-    action is not in the description (the follow-up cannot be matched)."""
+    action is not in the description (or no description was read): the
+    follow-up cannot be resolved, and the checker FAILS that evidence."""
     a = _actions.get(fu.get('action'))
     if a is None or not a[0]:
         return None

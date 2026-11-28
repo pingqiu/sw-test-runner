@@ -1534,15 +1534,17 @@ def _call_matches(x, call):
 
 
 def after_store_fault(recs):
-    """C6's rule after a store fault: the requests between a store_pause
-    record and the run's next step (gen_step, gen_sweep or the end) must
-    each answer ok, and there must be at least one. Each follow-up the
-    record names (action, volume, parameters) must be one of them, in
-    order: the product reader's followup_calls gives the invocations it
-    makes (verb, volume, record args); a later attempt of the same call
-    is that call again. An invocation that is no named follow-up, or a
-    named one that never ran, FAILS."""
-    f = []
+    """C6's rule after a store fault: (failures, notes). The requests
+    between a store_pause record and the run's next step (gen_step,
+    gen_sweep or the end) must each answer ok, and there must be at least
+    one. Each follow-up the record names (action, volume, parameters) must
+    be one of them, in order: the product reader's followup_calls gives the
+    invocations it makes (verb, volume, record args); a later attempt of the
+    same call is that call again. An invocation that is no named follow-up,
+    a named one that never ran, or a named one the reader cannot resolve
+    FAILS. Only a reader with no followup_calls at all (an older reader)
+    keeps the count rule, and says so in a note: "matched by count only"."""
+    f, notes = [], []
     comp = {x['of']: x for x in recs if x['kind'] == 'complete'}
     for i, r in enumerate(recs):
         if r['kind'] != 'observe' or r.get('verb') != 'store_pause':
@@ -1562,16 +1564,22 @@ def after_store_fault(recs):
         if not ran:
             f.append('after the store fault (record seq %d): no request followed it: a store fault must be followed by a request that succeeds' % r['seq'])
             continue
-        calls = []
-        for fu in followups:
-            cs = PRODUCT.followup_calls(fu) if hasattr(PRODUCT, 'followup_calls') else None
-            if cs is None:
-                calls = None   # the reader cannot say what this follow-up invokes: the count rule only
-                break
-            calls += [(fu, c) for c in cs]
-        if calls is None:
+        if not hasattr(PRODUCT, 'followup_calls'):
+            # An older reader: the count rule, stated as such.
+            notes.append('after the store fault (record seq %d): its follow-ups matched by count only (the product reader resolves no follow-up)' % r['seq'])
             if len(ran) < len(followups):
                 f.append('after the store fault (record seq %d): %d of the %d requests it names ran: each must run and succeed' % (r['seq'], len(ran), len(followups)))
+            continue
+        calls, unresolved = [], []
+        for fu in followups:
+            cs = PRODUCT.followup_calls(fu)
+            if cs is None:
+                unresolved.append(fu.get('action'))
+                continue
+            calls += [(fu, c) for c in cs]
+        if unresolved:
+            f.append('after the store fault (record seq %d): follow-up %s cannot be resolved (not in the product description): its evidence is not judged by count'
+                     % (r['seq'], ', '.join(str(u) for u in unresolved)))
             continue
         j = 0
         for x in ran:
@@ -1589,7 +1597,7 @@ def after_store_fault(recs):
                 fu = calls[j][0]
                 f.append('after the store fault (record seq %d): the follow-up %s %s %s never ran: each must run and succeed'
                          % (r['seq'], fu.get('action'), fu.get('volume'), fu.get('params')))
-    return f
+    return f, notes
 
 
 def resolve_unknown(recs, ops_, inv, comp, points, earlier):
@@ -1699,7 +1707,9 @@ def c6(recs):
     if healthy and (healthy[-1].get('result') or {}).get('healthy') is not True:
         res = healthy[-1].get('result') or {}
         f.append('the run ended unhealthy: last healthy record seq %d: down %s, not serving %s' % (healthy[-1]['seq'], res.get('down'), res.get('not_serving')))
-    f += after_store_fault(recs)
+    sf, sn = after_store_fault(recs)
+    f += sf
+    notes += sn
     f_rec, n_rec, timed = recovery_findings(recs, ops_, healthy)
     f += f_rec
     notes += n_rec
