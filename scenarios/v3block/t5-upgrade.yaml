@@ -1,31 +1,25 @@
 # T5: the v1.0.0 -> v1.0.1 upgrade row (T5-UPGRADE-ROW r1), its skeleton.
 #
-# Two product builds, old and new (build-pair.sh: bin/old and bin/new, each
-# from its own checkout, each with its product.sha and SHA256SUMS). The run
-# starts every process from bin/old, writes the row's setup, then upgrades
-# in the row's order, every swap checked by the running binary's hash:
-#   1. the master first: a graceful stop (v3_op_stop_master: SIGTERM, its
-#      exit status the answer), then the same command line from bin/new
-#      (v3_op_swap);
-#   2. then each volume host, one at a time: the documented stop with its
-#      final cut and the planned return to the same host
-#      (v3_op_move_same: seal, revoke, the ACK, move --clean to its own
-#      host), then the holder from bin/new (v3_op_attach swap_bin_dir); it
-#      serves again (observed) before the next;
-#   3. the sw-block CLI last: every later typed operation runs bin/new's
-#      (the bin_dir var switched by one step).
-# After the upgrade, procedures 1, 2 and 5 of the row: a planned handoff,
-# a layout move to the other host, a restore to a new volume read back.
-# No crash cells yet (K1-K4 come later). The steps' commands follow
-# docs/upgrade-v1.0.1.md once it lands; until then they are the documented
-# hand-over (docs/volume-lifecycle.md) and the upgrade order
-# (docs/standalone-deployment.md:16-22).
+# The procedure under test is docs/upgrade-v1.0.1.md (product Draft PR #717
+# at 2c1d704d; "page:N" below is its line N), with the holder upgraded IN
+# PLACE (r2.489): the documented stop, the binary replaced by an atomic
+# rename where the holder runs it from, the SAME holder started with the
+# same flags. Every process runs its binaries from bin/host (a copy of
+# bin/old at the start); a swap renames the new build's binary over the
+# file there (v3_op_install), and every launch names the build it runs by
+# its executable's hash (config builds: bin/old and bin/new, each with its
+# product.sha and SHA256SUMS, from build-pair.sh).
+#
+# Phases are the row's steps and cells: setup, the master (page:18-23), M1
+# the mixed window (page:31-32), the holders (page:34-53) with R1 an
+# unplanned restart after the swap, the CLI (page:55-58), C1 the first
+# cleaning after the upgrade (page:60-69), procedures 1, 2 and 5, and the
+# cells still to build (K1-K4, S1, D1) as named TODO phases. Nothing here
+# decides a result: the checkers judge the history.
 #
 # One host, run as root (kernel NVMe/TCP). Inputs: product_src_old and
-# product_src_new (checkouts of the two releases; or prebuilt_bin_old and
-# prebuilt_bin_new, each checked against its own checkout), runner_src
-# (this checkout), weed (the pinned SeaweedFS binary). Nothing here decides
-# a result: the checkers judge the history.
+# product_src_new (or prebuilt_bin_old and prebuilt_bin_new, each checked
+# against its own checkout), runner_src, weed.
 #
 #   swblock run -env product_src_old=/src/v1.0.0 -env product_src_new=/src/v1.0.1 \
 #     -env runner_src=$PWD -env weed=/path/weed -env port_base=21000 \
@@ -45,23 +39,24 @@ env:
   run_tag: ""
   work_prefix: "/root/t5-run-"
   # The volumes' size: the row's is 1 GiB (size_bytes 1073741824,
-  # durable_blocks 262144); the default is small, for the fake and for a
-  # single Linux host.
+  # durable_blocks 262144); the default is small, for the fake and one host.
   size_bytes: "16777216"
   durable_blocks: "4096"
-  # The blocks the setup writes on v1 (a known pattern: each write's round
-  # names its content), and the ones read back after every step.
+  # The blocks written on v1 (a known pattern: each write's round names its
+  # content) and on v2. The row's full fill (R8: every 4 MiB chunk written
+  # once, N = 64 blocks) comes later.
   v1_lbas: "0 1 2 3 1024 2048 4095"
   v2_lbas: "0 7 4095"
-  # The product loop: OFF ("", the v1.0.0 standalone default) or an
-  # interval (for example 30s) to run once with it ON.
+  # The product loop: OFF ("", the v1.0.0 standalone default) or an interval
+  # (for example 30s) for the run with it ON.
   product_loop_interval: ""
   checkers: "C0,C1,C2,C3"
   chunk_path: "/t5"
   lock_dirs_test_only: "true"
-  # Every typed operation reads these as vars. bin_dir is bin/old until
-  # upgrade step 3 switches it to bin/new.
-  bin_dir: "{{ work }}/bin/old"
+  # Every process and every CLI call runs from bin/host; the swaps rename
+  # the new build's binaries over its files.
+  bin_dir: "{{ work }}/bin/host"
+  builds: "{{ work }}/bin/old {{ work }}/bin/new"
   master: "127.0.0.1:{{ master_port }}"
   filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
   root: "{{ work }}/vol"
@@ -79,7 +74,7 @@ phases:
       - action: v3_run_plan
         node: host
         port_base: "{{ port_base }}"
-        volumes: "v1 v2 v3 v4"
+        volumes: "v1 v2 v3 v4 v5 v6"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
       - action: exec
@@ -89,7 +84,8 @@ phases:
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.WORK: "{{ work }}"
         cmd: bash "$OWN" claim "$WORK"
-      # The two product builds, each from its own commit (T5 R1).
+      # The two builds, each from its own commit (T5 R1); bin/host starts as
+      # a copy of bin/old.
       - action: exec
         node: host
         timeout: 40m
@@ -102,8 +98,9 @@ phases:
         env.NEWPRE: "{{ prebuilt_bin_new }}"
         cmd: |
           set -eu
-          mkdir -p "$WORK/log"
+          mkdir -p "$WORK/log" "$WORK/bin/host"
           bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE"
+          for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/old/$b" "$WORK/bin/host/$b"; done
           cp "$WORK/bin/old/product.sha" "$WORK/product.sha"
 
   - name: store
@@ -136,11 +133,12 @@ phases:
     actions:
       - action: v3_op_spec
         node: host
-        volumes: "v1 v2 v3 v4"
+        volumes: "v1 v2 v3 v4 v5 v6"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
-      # The OLD blockmaster: loop OFF unless product_loop_interval is set.
+      # The blockmaster from bin/host (the old build): loop OFF unless
+      # product_loop_interval is set.
       - action: exec
         node: host
         timeout: 3m
@@ -155,14 +153,14 @@ phases:
         cmd: |
           set -eu
           mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
-          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/old/blockmaster" --listen 127.0.0.1:$MP \
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/host/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
             ${LOOP:+--lifecycle-product-loop-interval "$LOOP"}
 
-  # The row's setup, on v1.0.0: v1 written; v2 with two snapshots; v3 a
-  # restore of v2's first snapshot. Every ACKed block is in the history.
+  # The row's setup, on the old build: v1 written; v2 with two snapshots;
+  # v3 a restore of v2's first. Every ACKed block is in the history.
   - name: setup
     actions:
       - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
@@ -180,38 +178,106 @@ phases:
       - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}"}
       - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_observe, node: host, volume: v3}
+      # page:15-16: before the upgrade, a snapshot of each volume.
+      - {action: v3_op_snapshot, node: host, volume: v1, name: pre}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: pre}
+      - {action: v3_op_snapshot, node: host, volume: v3, name: pre}
 
-  # The upgrade, in the row's order.
-  - name: upgrade
+  # page:18-23, the blockmaster first.
+  - name: master-upgrade
     actions:
-      # 1. The master first: a graceful stop, then the same command line from bin/new.
+      # page:20 stop it.
       - {action: v3_op_stop_master, node: host}
-      - {action: v3_op_swap, node: host, process: blockmaster, swap_bin_dir: "{{ work }}/bin/new"}
+      # page:21 replace the binary (renamed over bin/host/blockmaster).
+      - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/new"}
+      # page:22-23 start it with the same flags and stores: the same command
+      # line, its running executable the new build's (by its hash).
+      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new"}
+      # page:25-29 volumes keep serving through a short restart.
       - {action: v3_op_healthy, node: host}
-      # 2. Each volume host, one at a time: the documented stop (its final
-      #    cut) and the return to its own host, the holder from bin/new; it
-      #    serves (observed, read back) before the next.
-      - {action: v3_op_move_same, node: host, volume: v1}
-      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new"}
+
+  # M1, the mixed window (page:31-32): the master is the new build, every
+  # holder still the old one. Real writes, a snapshot and a restore, before
+  # any holder is swapped.
+  - name: M1
+    actions:
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: m1}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: m1}
+      - {action: v3_op_restore, node: host, volume: v2, snapshot: m1, target_volume: v5}
+      - {action: v3_op_attach, node: host, volume: v5, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
+      # TODO M1: an observed lease renewal of an old holder under the new
+      # master (two observations whose granted expiry moved later). Needs a
+      # wait until the expiry moves; no typed step waits on an observation yet.
+      - {action: v3_op_observe, node: host, volume: v1}
+
+  # page:34-53, each volume host, one at a time, IN PLACE (r2.489): the
+  # documented stop (its final cut), the binary replaced by a rename, the
+  # same holder started with the same flags. A stop answering retryable or
+  # unknown does not stop the run: the new binary starts anyway (WAL replay).
+  - name: holders
+    actions:
+      # v1: the documented stop (page:39-41: seal, revoke, the ACK; the holder exits).
+      - {action: v3_op_stop, node: host, volume: v1}
+      # page:42 replace the blockvolume binary (once for the host).
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new"}
+      # page:45-46 start the same holder with the unchanged settings; its
+      # running executable must be the new build's.
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      # page:47-48 verify: ops workspace show prints the epoch (observed).
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
-      - {action: v3_op_move_same, node: host, volume: v2}
-      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new"}
+
+  # R1 (r2.489): after the host's swap, a second holder there restarts
+  # unplanned (killed, then started again with its command line) and comes
+  # up as the new build, by its hash; it reads back exact.
+  - name: R1
+    actions:
+      - {action: v3_op_kill, node: host, process: "blockvolume:1"}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:1", check_bin_dir: "{{ work }}/bin/new"}
       - {action: v3_op_observe, node: host, volume: v2}
       - {action: v3_op_read, node: host, volume: v2, lbas: written}
-      - {action: v3_op_move_same, node: host, volume: v3}
-      - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new"}
+
+  # page:53 the host's other holders, one at a time, the same way.
+  - name: holders-rest
+    actions:
+      - {action: v3_op_stop, node: host, volume: v3}
+      - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
       - {action: v3_op_observe, node: host, volume: v3}
       - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
-      # 3. The sw-block CLI last: every later typed operation takes bin/new.
-      - action: exec
-        node: host
-        timeout: 10s
-        save_as: bin_dir
-        env.NEW: "{{ work }}/bin/new"
-        cmd: '[ -x "$NEW/sw-block" ] && echo "$NEW"'
+      - {action: v3_op_stop, node: host, volume: v5}
+      - {action: v3_op_attach, node: host, volume: v5, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_observe, node: host, volume: v5}
 
-  # The row's procedures 1, 2 and 5, on v1.0.1.
+  # page:55-58, the sw-block CLI last: renamed over bin/host/sw-block; the
+  # record names the new build's directory and product.sha.
+  - name: cli
+    actions:
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new"}
+      - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new"}
+
+  # C1, the first cleaning after the upgrade (page:60-69).
+  - name: C1
+    actions:
+      # Right after the upgrade: verify WITHOUT --orphans.
+      - {action: v3_op_verify, node: host, volume: v1}
+      - {action: v3_op_verify, node: host, volume: v2}
+      - {action: v3_op_verify, node: host, volume: v3}
+      # TODO C1: wait for each volume's first cleaning pass of the new build
+      # (page:62) by a product answer. None tells it today: the pass reports
+      # no completion (the holder logs only its errors), so this step waits
+      # for a product change or a ruling. Never a log read.
+      # Then verify WITH --orphans and --all-snapshots (page:63-69).
+      - {action: v3_op_verify_orphans, node: host, volume: v1}
+      - {action: v3_op_verify_orphans, node: host, volume: v2}
+      - {action: v3_op_verify_orphans, node: host, volume: v3}
+      # page:69 a snapshot taken BEFORE the upgrade restores, read back exact.
+      - {action: v3_op_restore, node: host, volume: v2, snapshot: s1, target_volume: v6}
+      - {action: v3_op_attach, node: host, volume: v6, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
+
+  # The row's procedures 1, 2 and 5, on the new build.
   - name: procedures
     actions:
       # 1. A planned handoff to the other host.
@@ -224,11 +290,26 @@ phases:
       - {action: v3_op_attach, node: host, volume: v2, host: "1", durable_blocks: "{{ durable_blocks }}"}
       - {action: v3_op_observe, node: host, volume: v2}
       - {action: v3_op_read, node: host, volume: v2, lbas: written}
-      # 5. A restore of v2's second snapshot to a new volume, read back exact.
-      - {action: v3_op_restore, node: host, volume: v2, snapshot: s2, target_volume: v4}
-      - {action: v3_op_attach, node: host, volume: v4, durable_blocks: "{{ durable_blocks }}"}
-      - {action: v3_op_observe, node: host, volume: v4}
-      - {action: v3_op_read, node: host, volume: v4, lbas: "{{ v2_lbas }}"}
+      # 5. A restore to a new volume, read back exact: C1's v6 above (v2's
+      # first snapshot, taken before the upgrade) and M1's v5.
+
+  # The cells still to build, by their names (T5 row r1).
+  - name: TODO-cells
+    actions:
+      # TODO K1: kill -9 blockmaster during its restart, before it answers (page:75).
+      # TODO K2: kill -9 a holder during its final cut on stop, triggered by the
+      #          stop's observed admission-closed status, never timed (page:76-78).
+      # TODO K3: kill -9 the NEW holder during its start, after the swap (page:79-81).
+      # TODO K4: SIGKILL every process on one host mid-procedure, then resume (page:82).
+      # TODO S1: a stop with a cut in flight: an old holder killed mid-cut, the
+      #          new build starting dirty.
+      # TODO D1: a mistaken downgrade of a volume of at most 256 GiB loses
+      #          nothing: the old build started on an upgraded store, then C1/DUR
+      #          on a small volume (page:84-91 names the hazard above 256 GiB).
+      - action: exec
+        node: host
+        timeout: 10s
+        cmd: 'echo "T5 cells not yet built: K1 K2 K3 K4 S1 D1"'
 
   - name: teardown
     always: true
