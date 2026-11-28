@@ -33,6 +33,13 @@ package randomrun
 //
 // A replay re-executes both from their records: the same operation number,
 // process, offset and follow-ups.
+//
+// The handlers of an operation a kill is timed into are called with a
+// context that says so (KillTimedInto): a product ignores it; an emulation
+// of the product (a test's fake) can hold that operation's answer until the
+// kill has landed, so a hit there follows from the operation's behaviour,
+// not from the machine's timing. Nothing else changes: the offset, its
+// timing and the records are the same with or without a reader of it.
 
 import (
 	"bufio"
@@ -43,7 +50,6 @@ import (
 	"os"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -106,7 +112,11 @@ type StoreFollower interface {
 // AttemptHooks are run around the attempts of one call (AttemptsWith):
 // BeforeFirst right before the first attempt is issued (after the driver's
 // observation before it), AfterLast after the call's attempts ended. Took is
-// set to the time from the first attempt's issue to the last one's answer.
+// set to the first attempt's own window in the history: from its invocation
+// record to its completion record (recordWindow). A kill timed into an
+// operation runs from that invocation record (killDuring), so its offset is
+// a fraction of the same window: the handler's work before it records the
+// invocation, and the pauses and later attempts of a rerun, are not in it.
 type AttemptHooks struct {
 	BeforeFirst, AfterLast func() error
 	Took                   time.Duration
@@ -117,29 +127,35 @@ func AttemptsWith(ctx context.Context, actx *tr.ActionContext, h tr.ActionHandle
 	if hk == nil {
 		return Attempts(ctx, actx, h, act, rr, subject, observe)
 	}
-	var first, last time.Time
 	var hookErr error
+	issued := false
+	var took time.Duration
 	wrapped := func(ctx context.Context, actx *tr.ActionContext, a tr.Action) (map[string]string, error) {
-		if first.IsZero() {
-			if hk.BeforeFirst != nil {
-				if err := hk.BeforeFirst(); err != nil {
-					hookErr = err
-					return nil, err
-				}
-			}
-			first = time.Now()
+		if issued {
+			return h(ctx, actx, a)
 		}
+		issued = true
+		if hk.BeforeFirst != nil {
+			if err := hk.BeforeFirst(); err != nil {
+				hookErr = err
+				return nil, err
+			}
+		}
+		if actx.History == nil {
+			return h(ctx, actx, a) // no history: no window (Took 0, nothing measured)
+		}
+		from := historySize(actx.History)
 		out, err := h(ctx, actx, a)
-		last = time.Now()
+		if recs, rerr := historySince(actx.History, from); rerr == nil {
+			took = recordWindow(recs)
+		}
 		return out, err
 	}
 	out, n, err := Attempts(ctx, actx, wrapped, act, rr, subject, observe)
 	if hookErr != nil {
 		return nil, n, hookErr
 	}
-	if !first.IsZero() {
-		hk.Took = last.Sub(first)
-	}
+	hk.Took = took
 	if hk.AfterLast != nil {
 		if aerr := hk.AfterLast(); aerr != nil && err == nil {
 			return nil, n, aerr
@@ -149,12 +165,15 @@ func AttemptsWith(ctx context.Context, actx *tr.ActionContext, h tr.ActionHandle
 }
 
 // The concurrency guard: at most one operation at a time on a history, and
-// at most one fault beside it.
-var opGuard, faultGuard sync.Map // *tr.History -> *atomic.Int32
+// at most one fault beside it. Each is the History's own flag (Guard), so it
+// ends with the History: no package-level registry keeps a closed one.
+const (
+	opGuard    = "randomrun.operation"
+	faultGuard = "randomrun.fault"
+)
 
-func enter(m *sync.Map, h *tr.History) (func(), bool) {
-	v, _ := m.LoadOrStore(h, new(atomic.Int32))
-	c := v.(*atomic.Int32)
+func enter(name string, h *tr.History) (func(), bool) {
+	c := h.Guard(name)
 	if !c.CompareAndSwap(0, 1) {
 		return nil, false
 	}
@@ -172,6 +191,7 @@ type inOpRecord struct {
 	Process   string
 	OffsetMs  int
 	Followups []Op
+	Hit       bool // the record's hit: the fault landed inside the operation
 }
 
 // arm takes an in-operation event after its after_op: it waits for its
@@ -223,6 +243,24 @@ func (f *faultRun) expire(actx *tr.ActionContext, opno int) error {
 		}
 	}
 	return nil
+}
+
+type killTimedKey struct{}
+
+// KillTimedInto reports whether ctx is that of an operation a kill_during
+// is timed into (killDuring): for an emulation of the product only.
+func KillTimedInto(ctx context.Context) bool {
+	v, _ := ctx.Value(killTimedKey{}).(bool)
+	return v
+}
+
+// seen keeps what an in-operation fault that fired did, by operation
+// number: a replay compares it with the night's record (Replay).
+func (f *faultRun) seen(rec inOpRecord) {
+	if f.inOpSeen == nil {
+		f.inOpSeen = map[int]inOpRecord{}
+	}
+	f.inOpSeen[rec.OpNo] = rec
 }
 
 // disarm drops an armed event once it fired.
@@ -326,7 +364,7 @@ func (f *faultRun) killDuring(ctx context.Context, actx *tr.ActionContext, o Op,
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		leave, ok := enter(&faultGuard, actx.History)
+		leave, ok := enter(faultGuard, actx.History)
 		if !ok {
 			killErr = fmt.Errorf("two faults at once beside operation %d", o.No)
 			return
@@ -351,7 +389,7 @@ func (f *faultRun) killDuring(ctx context.Context, actx *tr.ActionContext, o Op,
 		killOut, killErr = kh(ctx, &kactx, tr.Action{Action: kill.Action, Node: f.r.Node, Params: kill.Params})
 	}()
 	hk := &AttemptHooks{}
-	outcome, n, took, err := f.r.stepWith(ctx, actx, o, hk)
+	outcome, n, took, err := f.r.stepWith(context.WithValue(ctx, killTimedKey{}, true), actx, o, hk)
 	actx.History.OnInvoke(nil)
 	close(opDone)
 	wg.Wait()
@@ -373,6 +411,7 @@ func (f *faultRun) killDuring(ctx context.Context, actx *tr.ActionContext, o Op,
 		"process": target, "offset_ms": offset.Milliseconds(), "kill_outcome": got}
 	hit, why := duringTimes(recs, res)
 	res["hit"], res["why"] = hit, why
+	f.seen(inOpRecord{Action: FaultKillDuring, AfterOp: e.AfterOp, OpNo: o.No, Process: target, OffsetMs: int(offset.Milliseconds()), Hit: hit})
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "fault_during", Volume: o.Volume, Result: res}); err != nil {
 		return "", n, true, err
 	}
@@ -426,6 +465,11 @@ func duringTimes(recs []tr.HistoryRecord, res map[string]any) (bool, string) {
 	return true, ""
 }
 
+// storeRestoreBound bounds the store restore after a paused operation (its
+// cleanup context): a continue answers in seconds; the pause's own bound
+// continues the store regardless.
+const storeRestoreBound = 60 * time.Second
+
 // storePause: see the file's doc.
 func (f *faultRun) storePause(ctx context.Context, actx *tr.ActionContext, o Op, e FaultEvent) (string, int, bool, error) {
 	sf, ok := f.r.Driver.(StoreFaulter)
@@ -436,12 +480,12 @@ func (f *faultRun) storePause(ctx context.Context, actx *tr.ActionContext, o Op,
 		return "", 0, false, nil // one fault at a time
 	}
 	pause, cont := sf.StorePause(e, f.storeBound)
-	run := func(op Op) error {
+	run := func(ctx context.Context, op Op) error {
 		h, ok := f.r.Handlers[op.Action]
 		if !ok {
 			return fmt.Errorf("no handler for %s", op.Action)
 		}
-		leave, ok := enter(&faultGuard, actx.History)
+		leave, ok := enter(faultGuard, actx.History)
 		if !ok {
 			return fmt.Errorf("two faults at once around operation %d", o.No)
 		}
@@ -455,7 +499,14 @@ func (f *faultRun) storePause(ctx context.Context, actx *tr.ActionContext, o Op,
 		}
 		return nil
 	}
-	hk := &AttemptHooks{BeforeFirst: func() error { return run(pause) }, AfterLast: func() error { return run(cont) }}
+	// The restore runs in its own bounded cleanup context: it still runs
+	// when the run's context ends (an error, a cancel), and cannot hang.
+	restore := func() error {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeRestoreBound)
+		defer cancel()
+		return run(cctx, cont)
+	}
+	hk := &AttemptHooks{BeforeFirst: func() error { return run(ctx, pause) }, AfterLast: restore}
 	outcome, n, took, err := f.r.stepWith(ctx, actx, o, hk)
 	if err != nil {
 		return "", n, true, fmt.Errorf("store pause around operation %d: %w", o.No, err)
@@ -488,6 +539,7 @@ func (f *faultRun) storePause(ctx context.Context, actx *tr.ActionContext, o Op,
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "store_pause", Volume: o.Volume, Result: res}); err != nil {
 			return err
 		}
+		f.seen(inOpRecord{Action: FaultStorePause, AfterOp: e.AfterOp, OpNo: o.No, Process: e.Process, Followups: follow, Hit: hit})
 		if f.gen != nil {
 			f.gen.Fault(FaultStorePause, e.Process)
 			f.gen.inOp(FaultStorePause, o.Action, hit)
@@ -558,6 +610,23 @@ func historySize(h *tr.History) int64 {
 		return 0
 	}
 	return st.Size()
+}
+
+// recordWindow is the window of the first operation recorded in recs (a
+// kill's records aside): from its invocation record to its completion
+// record, on the history's clock; 0 when it has no completion there.
+func recordWindow(recs []tr.HistoryRecord) time.Duration {
+	var inv *tr.HistoryRecord
+	for i := range recs {
+		r := &recs[i]
+		switch {
+		case inv == nil && r.Kind == tr.HistoryInvoke && r.Verb != VerbKill:
+			inv = r
+		case inv != nil && r.Kind == tr.HistoryComplete && r.Of == inv.Seq:
+			return time.Duration(r.MonoNs - inv.MonoNs)
+		}
+	}
+	return 0
 }
 
 // historySince reads the history's records from byte offset from.

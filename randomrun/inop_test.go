@@ -5,7 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -74,7 +81,18 @@ func (x *inOpRunner) runner(d Driver) Runner {
 	ok := func() string { return tr.OutcomeOK }
 	return Runner{Name: "t", Node: "n", Driver: d, Handlers: map[string]tr.ActionHandlerFunc{
 		"write": op("write"), "snapshot": op("snapshot"),
-		"kill": rec(VerbKill, func() string { x.mu.Lock(); x.killed = true; x.mu.Unlock(); return tr.OutcomeOK }),
+		// The kill lands when its handler is called, before its own record:
+		// an operation that checks after that answers unknown, and its
+		// completion record waits for the kill's invocation record (one
+		// history), so the records say hit. Set inside out() instead, a slow
+		// write of the kill's record (a slow disk's fsync) could let the
+		// operation answer ok after the kill's invocation: a flaky fake.
+		"kill": func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			x.mu.Lock()
+			x.killed = true
+			x.mu.Unlock()
+			return rec(VerbKill, ok)(ctx, actx, act)
+		},
 		"restart": rec(VerbRestart, ok),
 		"pause":   rec(VerbFaultApply, func() string { x.paused = true; return tr.OutcomeOK }),
 		"cont":    rec(VerbFaultRestore, func() string { x.paused = false; return tr.OutcomeOK }),
@@ -350,5 +368,201 @@ func TestKillDuringIsTimedFromTheInvocation(t *testing.T) {
 		if r.Verb == "fault_during" && r.Result["hit"] != true {
 			t.Fatalf("%v", r.Result)
 		}
+	}
+}
+
+// The test seam: the handlers of the operation a kill is timed into see
+// KillTimedInto(ctx) true; an ordinary step's do not. It changes nothing
+// else: the kill, its offset and the records are those of
+// TestKillDuringLandsInsideTheOperation.
+func TestKillTimedIntoMarksOnlyTheInOpOperation(t *testing.T) {
+	x := &inOpRunner{opTime: 100 * time.Millisecond}
+	r := x.runner(toyDriver{})
+	var seen []bool
+	inner := r.Handlers["write"]
+	r.Handlers["write"] = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		seen = append(seen, KillTimedInto(ctx))
+		return inner(ctx, actx, act)
+	}
+	actx, _ := rerunHistory(t)
+	defer actx.History.Close()
+	e := FaultEvent{AfterOp: 0, Action: FaultKillDuring, Process: "p0", Target: "write", Permille: 500}
+	fr := newFaultRun(r, []FaultEvent{e}, nil, map[string]any{}, nil)
+	fr.inOpRecs = map[int]inOpRecord{1: {Action: FaultKillDuring, AfterOp: 0, OpNo: 1, Process: "p0", OffsetMs: 20}}
+	fr.arm(e)
+	if got, err := fr.stepOp(context.Background(), actx, r, Op{No: 1, Action: "write", Volume: "v1", Params: map[string]string{"volume": "v1"}}); err != nil || got != tr.OutcomeUnknown {
+		t.Fatalf("in-op write: %q %v", got, err)
+	}
+	if _, err := r.Exec(context.Background(), actx, Op{No: 2, Action: "write", Volume: "v1", Params: map[string]string{"volume": "v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || !seen[0] || seen[1] {
+		t.Fatalf("KillTimedInto per write call: %v, want [true false]", seen)
+	}
+	if KillTimedInto(context.Background()) {
+		t.Fatal("a plain context is marked")
+	}
+}
+
+// Red controls of the replay rule's first condition: every driver decision
+// of an in-op fault must match (inOpDecision): fired at all, the same
+// fault and process, the same offset (a kill), the same follow-ups (a
+// store pause). A differing hit alone is not a decision.
+func TestInOpDecisionMustMatch(t *testing.T) {
+	kill := inOpRecord{Action: FaultKillDuring, OpNo: 5, Process: "p0", OffsetMs: 12, Hit: true}
+	if why := inOpDecision(kill, inOpRecord{Action: FaultKillDuring, OpNo: 5, Process: "p0", OffsetMs: 12}, true); why != "" {
+		t.Fatalf("a differing hit alone is not a decision: %s", why)
+	}
+	for name, c := range map[string]struct {
+		got   inOpRecord
+		fired bool
+	}{
+		"not fired":       {inOpRecord{}, false},
+		"another process": {inOpRecord{Action: FaultKillDuring, Process: "p1", OffsetMs: 12}, true},
+		"another offset":  {inOpRecord{Action: FaultKillDuring, Process: "p0", OffsetMs: 13}, true},
+		"another fault":   {inOpRecord{Action: FaultStorePause, Process: "p0"}, true},
+	} {
+		if inOpDecision(kill, c.got, c.fired) == "" {
+			t.Errorf("%s: not a difference", name)
+		}
+	}
+	store := inOpRecord{Action: FaultStorePause, Process: "filer", Followups: []Op{{Action: "snapshot", Volume: "v1"}}}
+	if inOpDecision(store, inOpRecord{Action: FaultStorePause, Process: "filer", Followups: []Op{{Action: "stop", Volume: "v1"}}}, true) == "" {
+		t.Error("other follow-ups: not a difference")
+	}
+	if why := inOpDecision(store, store, true); why != "" {
+		t.Errorf("the same store pause: %s", why)
+	}
+}
+
+// The replay_checks_fail message calls only a violation a product finding:
+// a checker of another kind (unknown, coverage) "did not pass".
+func TestChecksFailNamesOnlyAViolationAProductFinding(t *testing.T) {
+	_, err := checksFailAnswer("r", 3, []checkFail{{Checker: "C6", Verdict: "FAIL", Kind: CheckKindUnknown}, {Checker: "C5", Verdict: "UNKNOWN", Kind: CheckKindUnknown}})
+	if err == nil || !strings.Contains(err.Error(), "C6 FAIL, C5 UNKNOWN did not pass") || strings.Contains(err.Error(), "product finding") {
+		t.Fatalf("%v", err)
+	}
+	_, err = checksFailAnswer("r", 3, []checkFail{{Checker: "C1", Verdict: "FAIL", Kind: CheckKindViolation}, {Checker: "C6", Verdict: "FAIL", Kind: "coverage"}})
+	if err == nil || !strings.Contains(err.Error(), "the violation(s) of C1 are a product finding") || strings.Contains(err.Error(), "C6 are") {
+		t.Fatalf("%v", err)
+	}
+}
+
+// The guards end with their History, by construction: each is a field of
+// the History it guards, and randomrun keeps no package-level registry
+// that could hold one. Shown without the garbage collector:
+//   - a source check: no package-level var of randomrun (non-test files)
+//     is a sync.Map or names a History (a constant table such as
+//     outcomeRank, keyed by outcome, holds no history);
+//   - two Histories' guards are independent (each refuses its own second
+//     holder, neither blocks the other).
+//
+// Red control, seeded: a package-level sync.Map of the Histories that
+// entered fails the source check.
+func TestAClosedHistoryLeavesNoGuardBehind(t *testing.T) {
+	if bad := registries(t, "."); len(bad) > 0 {
+		t.Fatalf("package-level registries in randomrun: %v", bad)
+	}
+	open := func() *tr.History {
+		h, err := tr.OpenHistory(filepath.Join(t.TempDir(), "h.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		return h
+	}
+	h1, h2 := open(), open()
+	for _, g := range []string{opGuard, faultGuard} {
+		leave1, ok1 := enter(g, h1)
+		_, again := enter(g, h1)
+		leave2, ok2 := enter(g, h2)
+		if !ok1 || again || !ok2 {
+			t.Fatalf("%s: first %v, second on the same history %v, the other history %v", g, ok1, again, ok2)
+		}
+		leave1()
+		leave2()
+	}
+}
+
+// registries are randomrun's package-level vars (non-test files in dir)
+// that are a sync.Map or whose type or value names a History.
+func registries(t *testing.T, dir string) []string {
+	t.Helper()
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, dir, func(fi fs.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bad []string
+	for _, pkg := range pkgs {
+		for name, f := range pkg.Files {
+			for _, d := range f.Decls {
+				gd, ok := d.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, sp := range gd.Specs {
+					vs := sp.(*ast.ValueSpec)
+					var typ string
+					if vs.Type != nil {
+						typ = types.ExprString(vs.Type)
+					}
+					for _, v := range vs.Values {
+						typ += " " + types.ExprString(v)
+					}
+					if strings.Contains(typ, "sync.Map") || strings.Contains(typ, "History") {
+						for _, n := range vs.Names {
+							bad = append(bad, filepath.Base(name)+": "+n.Name+" "+strings.TrimSpace(typ))
+						}
+					}
+				}
+			}
+		}
+	}
+	return bad
+}
+
+// twoPartDriver splits every operation into two calls (parts), as a write
+// over two lbas is.
+type twoPartDriver struct{ storeDriver }
+
+func (twoPartDriver) Calls(o Op) []map[string]string { return []map[string]string{o.Params, o.Params} }
+
+// The store restore covers the whole paused operation, not only its final
+// part: when the FIRST part fails (a runner error), the restore still runs,
+// once, in its own cleanup context (here the run's context is already
+// cancelled when the restore runs). Red control: the restore attached to
+// the last part only never runs.
+func TestStoreRestoreRunsWhenAnEarlierPartFails(t *testing.T) {
+	x := &inOpRunner{}
+	r := x.runner(twoPartDriver{})
+	ctx, cancel := context.WithCancel(context.Background())
+	part := 0
+	r.Handlers["snapshot"] = func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		part++
+		cancel() // the run's context ends with the failure
+		return nil, fmt.Errorf("part %d: the runner failed", part)
+	}
+	var restoreCtxErr error
+	restores := 0
+	cont := r.Handlers["cont"]
+	r.Handlers["cont"] = func(c context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		restores++
+		restoreCtxErr = c.Err()
+		return cont(c, actx, act)
+	}
+	actx, p := rerunHistory(t)
+	e := FaultEvent{AfterOp: 0, Action: FaultStorePause, Process: "store", Target: "snapshot"}
+	fr := newFaultRun(r, []FaultEvent{e}, nil, map[string]any{"fault_store_bound": 75}, nil)
+	fr.inOpRecs = map[int]inOpRecord{1: {Action: FaultStorePause, AfterOp: 0, OpNo: 1}}
+	fr.arm(e)
+	_, err := fr.stepOp(ctx, actx, r, Op{No: 1, Action: "snapshot", Volume: "v1", Params: map[string]string{"volume": "v1"}})
+	actx.History.Close()
+	shape, _ := inOpShape(t, p)
+	if err == nil || part != 1 || restores != 1 || restoreCtxErr != nil || x.paused {
+		t.Fatalf("err %v, parts %d, restores %d (context %v), still paused %v\n%s", err, part, restores, restoreCtxErr, x.paused, strings.Join(shape, "\n"))
+	}
+	if strings.Join(shape, "|") != "observe gen_step|invoke fault_apply|complete fault_apply ok|invoke fault_restore|complete fault_restore ok" {
+		t.Fatalf("records:\n%s", strings.Join(shape, "\n"))
 	}
 }

@@ -2562,7 +2562,7 @@ class StoreFault(unittest.TestCase):
     snapshot's unknown is placed by the placement row (C6 and C0, one
     resolution)."""
 
-    def case(self, followups):
+    def case(self, followups, named=None):
         """v1: an observation, a store pause around snapshot s1 (unknown), a
         healthy point and the observation that places it (the name absent:
         did not), the store_pause record, then the follow-ups:
@@ -2578,11 +2578,14 @@ class StoreFault(unittest.TestCase):
         recs.insert(at, {'seq': 0, 'kind': 'observe', 'verb': 'healthy', 'mono_ns': recs[at - 1]['mono_ns'], 'result': {'healthy': True, 'down': [], 'not_serving': []}})
         recs.append({'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'store_pause', 'volume': 'v1', 'mono_ns': recs[-1]['mono_ns'],
                      'result': {'after_op': 3, 'opno': 4, 'action': 'v3_op_snapshot', 'volume': 'v1', 'process': 'weed-filer', 'bound_seconds': 75,
-                                'outcome': 'unknown', 'hit': True, 'followups': [{'action': 'v3_op_snapshot'}, {'action': 'v3_op_stop'}]}})
-        for verb, out in followups:
+                                'outcome': 'unknown', 'hit': True, 'followups': self.FOLLOWUPS if named is None else named}})
+        for step in followups:
+            verb, out = step[:2]
+            vol, args = (step[2:] + (None, None))[:2]
+            args = dict(self.ARGS.get(verb, {}), **(args or {}))
             n = len(recs)
-            recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': 'v1', 'args': {}, 'mono_ns': n + 1})
-            recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': 'v1', 'mono_ns': n + 2, 'outcome': out, 'result': {}})
+            recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol or 'v1', 'args': args, 'mono_ns': n + 1})
+            recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': vol or 'v1', 'mono_ns': n + 2, 'outcome': out, 'result': {}})
         recs.append(end)
         for i, r in enumerate(recs):
             if r['kind'] == 'complete' and r['outcome'] == 'unknown':
@@ -2594,26 +2597,88 @@ class StoreFault(unittest.TestCase):
                 r.pop('volume', None)
         return hc.check(dump(renumber(recs)))
 
+    # The record's follow-ups, as the driver writes them (action, volume,
+    # params), and the record args of the invocations they make.
+    FOLLOWUPS = [{'action': 'v3_op_snapshot', 'volume': 'v1', 'params': {'name': 'v1-after4', 'volume': 'v1'}},
+                 {'action': 'v3_op_read', 'volume': 'v1', 'params': {'lbas': '3 5', 'volume': 'v1'}},
+                 {'action': 'v3_op_stop', 'volume': 'v1', 'params': {'volume': 'v1'}}]
+    ARGS = {'snapshot': {'name': 'v1-after4', 'request': 'v1-v1-after4', 'attempt': 1}, 'stop': {'server': 'a-v1', 'epoch': 1}}
+    RIGHT = [('snapshot', 'ok'), ('read', 'ok', None, {'lba': 3}), ('read', 'ok', None, {'lba': 5}), ('stop', 'ok')]
+
     def test_the_requests_after_a_store_pause_succeed(self):
-        v = self.case([('snapshot', 'ok'), ('stop', 'ok')])
+        v = self.case(self.RIGHT)
+        self.assertFalse(any('after the store fault' in x for x in v['C6']['findings']), v['C6'])
+        # a later attempt of a named call is that call again
+        v = self.case([self.RIGHT[0], ('snapshot', 'ok', None, {'attempt': 2})] + self.RIGHT[1:])
         self.assertFalse(any('after the store fault' in x for x in v['C6']['findings']), v['C6'])
         self.assertTrue(any('placed did not: by snapshot names' in x for x in v['C6']['findings']), v['C6'])
         self.assertFalse(any('outcome unknown' in x for x in v['C0']['findings']), v['C0'])   # C0: resolved by the same placement
 
     def test_red_a_refused_detach_after_a_store_pause_fails_c6(self):
-        v = self.case([('snapshot', 'ok'), ('stop', 'refused')])
+        v = self.case(self.RIGHT[:3] + [('stop', 'refused')])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
         self.assertTrue(any('stop v1 answered refused: a request after a store fault must succeed' in x for x in v['C6']['findings']), v['C6'])
 
     def test_red_an_unknown_snapshot_after_a_store_pause_fails_c6(self):
-        v = self.case([('snapshot', 'unknown'), ('stop', 'ok')])
+        v = self.case([('snapshot', 'unknown')] + self.RIGHT[1:])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
         self.assertTrue(any('snapshot v1 answered unknown: a request after a store fault must succeed' in x for x in v['C6']['findings']), v['C6'])
 
     def test_red_a_follow_up_that_never_ran_fails_c6(self):
-        v = self.case([('snapshot', 'ok')])   # the record names a snapshot and a detach
+        v = self.case(self.RIGHT[:3])   # the record names a snapshot, reads and a detach
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
-        self.assertTrue(any('1 of the 2 requests it names ran' in x for x in v['C6']['findings']), v['C6'])
+        self.assertTrue(any('the follow-up v3_op_stop v1' in x and 'never ran' in x for x in v['C6']['findings']), v['C6'])
+
+    WRONG = [('delete', 'ok')] + RIGHT[1:]   # as many requests as named, each ok, the first not the named one
+
+    def unresolved(self, v):
+        return [x for x in v['C6']['findings'] if 'cannot be resolved' in x]
+
+    def test_red_a_missing_description_is_an_error_and_never_passes_by_count(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                hc.PRODUCT.bind_product_dir(d)
+        hc.PRODUCT.bind_product_dir(str(Path(hc.__file__).resolve().parent.parent / 'packs' / 'v3block' / 'product'))
+        # A description lost at check time: every follow-up is unresolved,
+        # and the evidence FAILS, with the right set as with the wrong one.
+        with mock.patch.object(hc.PRODUCT, '_actions', {}):
+            for steps in (self.WRONG, self.RIGHT):
+                v = self.case(steps)
+                self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+                self.assertTrue(self.unresolved(v), v['C6'])
+
+    def test_red_mixed_known_and_unknown_follow_ups_fail_c6(self):
+        named = self.FOLLOWUPS[:2] + [{'action': 'v3_op_unknown', 'volume': 'v1', 'params': {'volume': 'v1'}}] + self.FOLLOWUPS[2:]
+        for steps in (self.RIGHT[:3] + [('unknown_verb', 'ok')] + self.RIGHT[3:], [('delete', 'ok')] + self.RIGHT[1:3] + [('unknown_verb', 'ok')] + self.RIGHT[3:]):
+            v = self.case(steps, named)
+            self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+            self.assertTrue(any('follow-up v3_op_unknown cannot be resolved' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_an_older_reader_matches_by_count_only_and_says_so(self):
+        # A reader without followup_calls keeps the count rule, stated: an
+        # equal count of wrong invocations is not caught there, and the
+        # finding says the follow-ups were matched by count only.
+        saved = hc.PRODUCT.followup_calls
+        del hc.PRODUCT.followup_calls
+        try:
+            v = self.case(self.WRONG)
+        finally:
+            hc.PRODUCT.followup_calls = saved
+        self.assertTrue(any('matched by count only' in x for x in v['C6']['findings']), v['C6'])
+        self.assertFalse(any('is not the follow-up it names next' in x or 'cannot be resolved' in x for x in v['C6']['findings']), v['C6'])
+        v = self.case(self.WRONG)   # the block reader again: caught
+        self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), v['C6'])
+
+    def test_red_equal_count_but_not_the_named_follow_ups_fails_c6(self):
+        # As many requests as named, each ok, but one is not what the record names.
+        for name, steps in (('a wrong action', [('delete', 'ok')] + self.RIGHT[1:]),
+                            ('a wrong volume', [('snapshot', 'ok', 'v2')] + self.RIGHT[1:]),
+                            ('wrong parameters', [('snapshot', 'ok', None, {'name': 'v1-other'})] + self.RIGHT[1:]),
+                            ('a wrong lba', self.RIGHT[:1] + [('read', 'ok', None, {'lba': 4})] + self.RIGHT[2:])):
+            v = self.case(steps)
+            self.assertEqual(v['C6']['verdict'], 'FAIL', (name, v['C6']))
+            self.assertTrue(any('is not the follow-up it names next' in x for x in v['C6']['findings']), (name, v['C6']))
 
     def test_red_nothing_after_a_store_pause_fails_c6(self):
         v = self.case([])
