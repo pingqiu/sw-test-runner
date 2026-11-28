@@ -2,9 +2,10 @@
 #
 # The procedure under test is docs/upgrade-v1.0.1.md (product Draft PR #717
 # at 2c1d704d; "page:N" below is its line N), with the holder upgraded IN
-# PLACE by default (holder_path in_place, r2.489): a SIGTERM stop, the
-# binary replaced by an atomic rename where the holder runs it from, the
-# SAME holder started with the same flags; holder_path seal_return is the
+# PLACE by default (holder_path in_place, r2.489 and r2.496): a cut, a
+# SIGTERM stop, the binary replaced by an atomic rename where the holder
+# runs it from, the SAME holder started with the same flags within its
+# lease; holder_path seal_return is the
 # page's seal-and-return. Every process runs its binaries from bin/host (a copy of
 # bin/old at the start); a swap renames the new build's binary over the
 # file there (v3_op_install), and every launch names the build it runs by
@@ -219,12 +220,16 @@ phases:
       # holder renews every 10 s or less).
       - {action: v3_op_await, node: host, volume: v1, field: "workspace.lease expiry_ns", within_seconds: "60"}
 
-  # page:34-53, each volume host, one at a time, by holder_path. A stop
-  # answering retryable or unknown does not stop the run: the new binary
-  # starts anyway (WAL replay keeps every ACKed write; K2 proves it).
+  # page:34-53, each volume host, one at a time, by holder_path. A cut or a
+  # stop answering refused or unknown does not stop the run: a typed step's
+  # outcome is a history record, not the step's failure (only a runner
+  # error fails a step), so the new binary starts anyway (WAL replay keeps
+  # every ACKed write; K2 proves it).
   - name: holders
     actions:
-      # in_place: the SIGTERM stop (its exit status the answer).
+      # in_place (r2.496): a cut first (ops chunk cut), then the SIGTERM stop
+      # (its exit status the answer).
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: holder_path, equals: in_place}}
       - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: holder_path, equals: in_place}}
       # seal_return (page:39-44): seal, revoke, the ACK, the move back to its own host.
       - {action: v3_op_move_same, node: host, volume: v1, when: {var: holder_path, equals: seal_return}}
@@ -251,12 +256,14 @@ phases:
   # page:53 the host's other holders, one at a time, the same way.
   - name: holders-rest
     actions:
+      - {action: v3_op_cut, node: host, volume: v3, when: {var: holder_path, equals: in_place}}
       - {action: v3_op_kill_term, node: host, process: "blockvolume:2", when: {var: holder_path, equals: in_place}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:2", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: in_place}}
       - {action: v3_op_move_same, node: host, volume: v3, when: {var: holder_path, equals: seal_return}}
       - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: seal_return}}
       - {action: v3_op_observe, node: host, volume: v3}
       - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_cut, node: host, volume: v5, when: {var: holder_path, equals: in_place}}
       - {action: v3_op_kill_term, node: host, process: "blockvolume:4", when: {var: holder_path, equals: in_place}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:4", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: in_place}}
       - {action: v3_op_move_same, node: host, volume: v5, when: {var: holder_path, equals: seal_return}}

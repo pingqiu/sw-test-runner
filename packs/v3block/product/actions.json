@@ -864,6 +864,22 @@
         }
       ],
       "note": "an observation, not an operation: one observe record of the fields below, no outcome; checkers/product_block.py reads this shape"
+    },
+    {
+      "action": "v3_op_cut", "verb": "cut", "op": "HolderInterface.Commit", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {}},
+      "variants": [
+        {
+          "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
+          "runner_deadline_seconds": 90,
+          "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout 60s: POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON)",
+          "decode": {"kind": "error_body", "path": "ops chunk cut"}
+        }
+      ],
+      "note": "one cut of the volume's local image to the store (T5 in_place, r2.496: the cut before the holder's SIGTERM stop, so the stop leaves a recent recovery point); exit 0 is ok; a failed answer is decided by the outcome table, and every answer without a row is unknown (the cut may have committed). An upgrade step does not stop on a retryable or unknown cut: the stop and the restart follow anyway"
     }
   ],
   "runner_setup": [

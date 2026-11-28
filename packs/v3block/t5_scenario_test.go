@@ -105,7 +105,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await"} {
+				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -149,18 +149,23 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			// The holders' path: each holder stopped, then the rename, then
 			// started from bin/host checked against bin/new, by holder_path;
 			// the other path's steps do not run.
-			stop, start, other := "v3_op_kill_term blockvolume:0", "v3_op_restart_holder blockvolume:0 /w/bin/new", "v3_op_move_same"
+			first, stop, start, others := "v3_op_cut v1", "v3_op_kill_term blockvolume:0", "v3_op_restart_holder blockvolume:0 /w/bin/new", []string{"v3_op_move_same"}
 			if path == "seal_return" {
-				stop, start, other = "v3_op_move_same v1", "v3_op_attach v1 /w/bin/new", "v3_op_kill_term"
+				first, stop, start, others = "v3_op_move_same v1", "v3_op_move_same v1", "v3_op_attach v1 /w/bin/new", []string{"v3_op_kill_term", "v3_op_cut"}
 			}
-			for _, o := range [][2]string{{"v3_op_restore v2 v5", stop}, {stop, "v3_op_install blockvolume"}, {"v3_op_install blockvolume", start}, {start, "v3_op_kill blockvolume:1"}} {
+			for _, o := range [][2]string{{"v3_op_restore v2 v5", first}, {first, stop}, {stop, "v3_op_install blockvolume"}, {"v3_op_install blockvolume", start}, {start, "v3_op_kill blockvolume:1"}} {
+				if o[0] == o[1] {
+					continue
+				}
 				if a, b := idx(o[0]), idx(o[1]); a >= b {
 					t.Errorf("%s: %q (step %d) is not before %q (step %d)", path, o[0], a, o[1], b)
 				}
 			}
 			for _, st := range steps {
-				if strings.HasPrefix(st, other) {
-					t.Errorf("%s: the other path's step ran: %q", path, st)
+				for _, other := range others {
+					if strings.HasPrefix(st, other) {
+						t.Errorf("%s: the other path's step ran: %q", path, st)
+					}
 				}
 			}
 			if !strings.Contains(masterCmd, `"$WORK/bin/host/blockmaster"`) {

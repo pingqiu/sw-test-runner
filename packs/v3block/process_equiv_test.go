@@ -682,3 +682,42 @@ func TestInstallRenamesTheNewBinaryOverAndRecordsItsBuild(t *testing.T) {
 		}
 	}
 }
+
+// v3_op_cut (T5 in_place, r2.496): `ops chunk cut` of the volume at its
+// holder's status address, recorded as a cut (HolderInterface.Commit).
+// Exit 0 is ok. Red controls: a non-ok answer is recorded as such, decided
+// by the outcome table (volume_not_served: refused, answered before the
+// cut; any other code: unknown, the cut may have committed), and never
+// fails the step: the handler answers without an error, so the upgrade
+// goes on.
+func TestCutIsRecordedAndNeverStopsTheRun(t *testing.T) {
+	run := func(a eqAnswer) (eqRun, string) {
+		r := runEq(t, blockActions.Handler("v3_op_cut"), eqCase{name: "cut", params: map[string]string{"volume": "v1"},
+			rules: []eqRule{{"ops chunk cut", []eqAnswer{a}}}}, true)
+		for _, rec := range r.records {
+			if rec.Kind == tr.HistoryComplete {
+				return r, rec.Outcome
+			}
+		}
+		return r, ""
+	}
+	r, out := run(eqAnswer{out: `{"headGen":5,"cutLSN":9}`})
+	if r.err != nil || out != tr.OutcomeOK || r.ret["value"] != tr.OutcomeOK || len(r.calls) == 0 || !strings.Contains(r.calls[0], "ops chunk cut --volume v1 --status-addr ") {
+		t.Fatalf("ok: %v %q %v %q", r.err, out, r.ret, r.calls)
+	}
+	var inv tr.HistoryRecord
+	for _, rec := range r.records {
+		if rec.Kind == tr.HistoryInvoke {
+			inv = rec
+		}
+	}
+	if inv.Op != "HolderInterface.Commit" || inv.Verb != "cut" {
+		t.Fatalf("recorded as %+v", inv)
+	}
+	for code, want := range map[string]string{"volume_not_served": tr.OutcomeRefused, "remote_unavailable": tr.OutcomeUnknown} {
+		r, out := run(eqAnswer{out: `{"code":"` + code + `","message":"x","retryable":true}`, code: 1})
+		if r.err != nil || out != want || r.ret["value"] != want {
+			t.Errorf("%s: %v %q %v", code, r.err, out, r.ret)
+		}
+	}
+}
