@@ -404,8 +404,9 @@ func (g *Generator) Coverage() map[string]any {
 			fcells[k] = v
 		}
 		// A model's own fault cells (FaultCeller), in a run with holder
-		// kills: possible in principle, reached when counted above zero.
-		if fc, ok := g.m.(FaultCeller); ok && g.cfg.Faults != 0 {
+		// kills (ordinary or in-operation): possible in principle, reached
+		// when counted above zero.
+		if fc, ok := g.m.(FaultCeller); ok && (g.cfg.Faults != 0 || len(g.cfg.InOp.During) != 0) {
 			for c, n := range fc.FaultCells() {
 				if n > 0 {
 					fcells[c] = n

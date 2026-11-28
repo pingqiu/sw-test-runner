@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -151,19 +153,13 @@ func judgeC3(t *testing.T, history string) c3Verdict {
 		}
 	}
 	out := filepath.Join(filepath.Dir(history), "checks.json")
-	// Bounded: the test's deadline (or 5 minutes), so a stuck checker is
-	// killed and waited for, never left running past the test.
-	end := time.Now().Add(5 * time.Minute)
-	if d, ok := t.Deadline(); ok && d.Before(end) {
-		end = d
+	end, err := checkerEnd(t)
+	if err != nil {
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), end)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, py, "-I", filepath.Join("..", "..", "checkers", "history_check.py"), history, "--json", out, "--checkers", "C3")
-	cmd.WaitDelay = 10 * time.Second
-	b, err := cmd.CombinedOutput() // waits for the process, which the context kills at the deadline
-	if ctx.Err() != nil {
-		t.Fatalf("checker: %v past its deadline\n%s", ctx.Err(), b)
+	b, err := runBounded(end, py, "-I", filepath.Join("..", "..", "checkers", "history_check.py"), history, "--json", out, "--checkers", "C3")
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("checker: killed at its bound\n%s", b)
 	}
 	if err != nil {
 		if _, ok := err.(*exec.ExitError); !ok {
@@ -281,7 +277,7 @@ func TestEveryRestorePairIsExercisedByConstruction(t *testing.T) {
 			t.Errorf("seed %d: by construction: judged %d, %v", seed, forced.Judged, bad)
 		}
 		cov := runCoverage(t, p)
-		if bad := modelAgreesWithC3(cov, full); len(bad) != 0 {
+		if bad := modelAgreesWithC3(cov, full, restoresC3(t, p)); len(bad) != 0 {
 			t.Errorf("seed %d: the generator's C3 is not the checker's: %v", seed, bad)
 		}
 		t.Logf("seed %d: pair_hold %v", seed, cov["pair_hold"])
@@ -513,44 +509,259 @@ func runCoverage(t *testing.T, history string) map[string]any {
 	return cov
 }
 
-// modelAgreesWithC3: C3 is the definition. Every direction the generator
-// calls exercised (coverage pairs_c3) must be one the checker does not
-// report "not exercised"; each disagreement is returned.
-func modelAgreesWithC3(cov map[string]any, v c3Verdict) []string {
+// c3Restore is one ok restore of a history: the pair C3 judges.
+type c3Restore struct {
+	src, tgt string
+	seq      uint64 // the restore's completion
+}
+
+// restoresC3 are a history's ok restores, as C3 reads them
+// (checkers/history_check.py restores: the invoke's volume is the target,
+// args.source the source).
+func restoresC3(t *testing.T, history string) []c3Restore {
+	t.Helper()
+	var out []c3Restore
+	inv := map[uint64]tr.HistoryRecord{}
+	for _, r := range records(t, history) {
+		switch {
+		case r.Kind == tr.HistoryInvoke:
+			inv[r.Seq] = r
+		case r.Kind == tr.HistoryComplete && r.Outcome == tr.OutcomeOK && inv[r.Of].Verb == "restore":
+			src, _ := inv[r.Of].Args["source"].(string)
+			out = append(out, c3Restore{src, inv[r.Of].Volume, r.Seq})
+		}
+	}
+	return out
+}
+
+// modelAgreesWithC3: C3 is the definition. The generator's claims
+// (coverage pairs_c3) must be exactly the history's ok restores, each bound
+// to one restore (names are never reused, so a source|target pair names
+// one restore, and its seq is reported), and each direction's claim must
+// be C3's verdict on it: C3 judges every restore pair in both directions
+// and reports each direction it did not see exercised ("<x> -> <y> not
+// exercised"), so a claimed direction is exercised exactly when C3 has no
+// such finding for it (a direction the generator does not claim is not
+// checked: the sweep's reads, which the model does not learn, may exercise
+// it). C3 must have judged (not UNKNOWN). Each disagreement is returned.
+func modelAgreesWithC3(cov map[string]any, v c3Verdict, restores []c3Restore) []string {
 	var bad []string
+	if v.Verdict == "UNKNOWN" {
+		return []string{"C3 did not judge: " + strings.Join(v.Findings, "; ")}
+	}
+	real := map[string]c3Restore{}
+	for _, r := range restores {
+		if _, twice := real[r.src+"|"+r.tgt]; twice {
+			bad = append(bad, "two restores of "+r.src+"|"+r.tgt)
+		}
+		real[r.src+"|"+r.tgt] = r
+	}
+	claimed := map[string]bool{}
 	pairs, _ := cov["pairs_c3"].([]any)
 	for _, x := range pairs {
 		p, _ := x.(map[string]any)
-		src, tgt, _ := strings.Cut(p["pair"].(string), "|")
+		key, _ := p["pair"].(string)
+		r, ok := real[key]
+		switch {
+		case !ok:
+			bad = append(bad, "a claim with no restore in the history: "+key)
+			continue
+		case claimed[key]:
+			bad = append(bad, "claimed twice: "+key)
+		}
+		claimed[key] = true
 		for _, d := range []struct {
 			key, finding string
 		}{
-			{"source_to_target", src + " -> " + tgt + " not exercised: no write to the source"},
-			{"target_to_source", tgt + " -> " + src + " not exercised: no write to the target"},
+			{"source_to_target", r.src + " -> " + r.tgt + " not exercised: no write to the source"},
+			{"target_to_source", r.tgt + " -> " + r.src + " not exercised: no write to the target"},
 		} {
-			if p[d.key] != true {
-				continue
+			denied := slices.ContainsFunc(v.Findings, func(f string) bool { return strings.HasPrefix(f, d.finding) })
+			// A direction the generator does not claim may still be one C3
+			// saw exercised (the end-of-run sweep's reads are not learnt).
+			if claim, _ := p[d.key].(bool); claim && denied {
+				bad = append(bad, fmt.Sprintf("generator exercised, C3 not: %s (restore seq %d)", d.finding, r.seq))
 			}
-			for _, f := range v.Findings {
-				if strings.HasPrefix(f, d.finding) {
-					bad = append(bad, "generator exercised, C3 not: "+f)
-				}
-			}
+		}
+	}
+	for _, r := range restores {
+		if !claimed[r.src+"|"+r.tgt] {
+			bad = append(bad, fmt.Sprintf("a restore the generator does not claim: %s|%s (seq %d)", r.src, r.tgt, r.seq))
 		}
 	}
 	return bad
 }
 
-// The definition check itself: a generator that claims a direction the
-// checker reports not exercised is caught.
-func TestModelAgreesWithC3CatchesAClaimC3Denies(t *testing.T) {
-	cov := map[string]any{"pairs_c3": []any{map[string]any{"pair": "g1|g2", "source_to_target": true, "target_to_source": false}}}
-	denied := c3Verdict{Verdict: "FAIL", Findings: []string{"g1 -> g2 not exercised: no write to the source read back on the target at the same block"}}
-	if bad := modelAgreesWithC3(cov, denied); len(bad) != 1 {
-		t.Fatalf("a claim C3 denies passed: %v", bad)
+// The definition check itself: a claim C3 denies, an invented pair, a missing claim,
+// an empty claim list with restores in the history, and a C3 that did not
+// judge are each caught; the exact claims pass.
+func TestModelAgreesWithC3CatchesEveryMismatch(t *testing.T) {
+	restores := []c3Restore{{"g1", "g2", 9}}
+	claim := func(pairs ...map[string]any) map[string]any {
+		out := []any{}
+		for _, p := range pairs {
+			out = append(out, p)
+		}
+		return map[string]any{"pairs_c3": out}
 	}
+	both := map[string]any{"pair": "g1|g2", "source_to_target": true, "target_to_source": true}
+	pass := c3Verdict{Verdict: "PASS", Judged: 4}
+	if bad := modelAgreesWithC3(claim(both), pass, restores); len(bad) != 0 {
+		t.Fatalf("the exact claims: %v", bad)
+	}
+	denyST := c3Verdict{Verdict: "FAIL", Judged: 2, Findings: []string{"g1 -> g2 not exercised: no write to the source read back on the target at the same block"}}
+	for name, c := range map[string]struct {
+		cov      map[string]any
+		v        c3Verdict
+		restores []c3Restore
+	}{
+		"a claim C3 denies":                        {claim(both), denyST, restores},
+		"an invented pair":                         {claim(both, map[string]any{"pair": "g7|g8", "source_to_target": true, "target_to_source": true}), pass, restores},
+		"an invented pair, no restore at all":      {claim(map[string]any{"pair": "g7|g8", "source_to_target": true, "target_to_source": true}), pass, nil},
+		"a missing claim":                          {claim(both), pass, append(slices.Clone(restores), c3Restore{"g3", "g4", 20})},
+		"no pairs_c3, a restore in the history":    {map[string]any{}, pass, restores},
+		"empty pairs_c3, a restore in the history": {claim(), pass, restores},
+		"C3 did not judge":                         {claim(both), c3Verdict{Verdict: "UNKNOWN", Findings: []string{"operations overlap"}}, restores},
+	} {
+		if bad := modelAgreesWithC3(c.cov, c.v, c.restores); len(bad) == 0 {
+			t.Errorf("%s: passed", name)
+		}
+	}
+	// C3 UNKNOWN on shared content returns before the later pairs: their
+	// "not exercised" findings are absent without being judged, so it can
+	// never pass the agreement.
+	shared := c3Verdict{Verdict: "UNKNOWN", Judged: 1, Findings: []string{"g1 and g2 were written the same content at lba 3: the directions cannot be told apart"}}
+	if bad := modelAgreesWithC3(claim(both), shared, restores); len(bad) == 0 {
+		t.Fatal("a C3 UNKNOWN on shared content passed the agreement")
+	}
+	// The denial is matched to its direction only.
 	other := c3Verdict{Verdict: "FAIL", Findings: []string{"g2 -> g1 not exercised: no write to the target read back on the source at the same block"}}
-	if bad := modelAgreesWithC3(cov, other); len(bad) != 0 {
-		t.Fatalf("a direction the generator did not claim: %v", bad)
+	if bad := modelAgreesWithC3(claim(map[string]any{"pair": "g1|g2", "source_to_target": true, "target_to_source": false}), other, restores); len(bad) != 0 {
+		t.Fatalf("a matching claim: %v", bad)
+	}
+}
+
+// checkerMargin is the time kept before the test's deadline to cancel,
+// kill and join a checker (and its WaitDelay), so the checker never
+// outlives the test and Go's timeout panic never comes first.
+const checkerMargin = 30 * time.Second
+
+// checkerWaitDelay is how long a killed checker's output pipes are waited
+// for after the kill.
+const checkerWaitDelay = 5 * time.Second
+
+// checkerEnd is when a checker started now must be done: 5 minutes, or the
+// test's deadline less checkerMargin when that is sooner. With less than
+// the margin left it refuses: the checker is not started.
+func checkerEnd(t *testing.T) (time.Time, error) {
+	d, ok := t.Deadline()
+	return checkerEndAt(time.Now(), d, ok)
+}
+
+// checkerEndAt is checkerEnd at now, for a test deadline d (ok: it has one).
+func checkerEndAt(now, d time.Time, ok bool) (time.Time, error) {
+	end := now.Add(5 * time.Minute)
+	if ok {
+		if d.Add(-checkerMargin).Before(end) {
+			end = d.Add(-checkerMargin)
+		}
+		if !end.After(now) {
+			return end, fmt.Errorf("checker not started: less than %v left before the test's deadline", checkerMargin)
+		}
+	}
+	return end, nil
+}
+
+// runBounded runs a command until end: at end its context kills it, and
+// the call returns only after the process was waited for (WaitDelay bounds
+// its pipes). A command killed at end answers context.DeadlineExceeded.
+func runBounded(end time.Time, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), end)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = checkerWaitDelay
+	b, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		return b, ctx.Err()
+	}
+	return b, err
+}
+
+// The bound holds against a checker that hangs: a child that sleeps far
+// past a short bound is killed and joined, and the call returns well
+// before the time a harness would wait.
+func TestABoundedCheckerThatHangsEndsCleanly(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if py, err = exec.LookPath("python"); err != nil {
+			t.Skip("no python")
+		}
+	}
+	start := time.Now()
+	_, err = runBounded(start.Add(time.Second), py, "-I", "-c", "import time; time.sleep(120)")
+	took := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a hanging child: %v", err)
+	}
+	if took > time.Second+checkerWaitDelay+5*time.Second {
+		t.Fatalf("the hanging child was joined after %v", took)
+	}
+	// Too little time left: the checker is refused before it starts; with
+	// time, it ends checkerMargin before the deadline.
+	now := time.Now()
+	if _, err := checkerEndAt(now, now.Add(checkerMargin-time.Second), true); err == nil {
+		t.Fatal("a checker started with less than the margin left")
+	}
+	if end, err := checkerEndAt(now, now.Add(time.Minute), true); err != nil || !end.Equal(now.Add(time.Minute-checkerMargin)) {
+		t.Fatalf("end %v, %v", end, err)
+	}
+}
+
+// One enumeration of the negatives counts one withheld draw, whatever the
+// number of candidates the hold withheld in it: two held volumes at the
+// snapshot cap are 2 candidates in 1 draw.
+func TestTheHoldCountsOneDrawPerEnumeration(t *testing.T) {
+	g := pairReady(t, false) // g1|g2 pending, both serving
+	for _, n := range []string{"g1", "g2"} {
+		v := g.m.vols[n]
+		for len(v.snaps) < MaxSnapshots {
+			v.snaps = append(v.snaps, fmt.Sprintf("%s-x%d", n, len(v.snaps)))
+		}
+	}
+	before := g.m.hold
+	g.m.Negatives()
+	if d, w := g.m.hold.draws-before.draws, g.m.hold.withheld-before.withheld; d != 1 || w != 2 {
+		t.Fatalf("one enumeration counted %d draws and %d candidates, want 1 and 2", d, w)
+	}
+}
+
+// The dependency-kill cell is a cell of every run that can kill a holder,
+// by an ordinary kill or an in-operation one: with ordinary kills off and
+// in-operation kills on it is reached when counted, and never reached when
+// not; a run with no holder kill at all has no such cell.
+func TestTheDependencyKillCellFollowsHolderKills(t *testing.T) {
+	cell := func(cfg GenConfig, kills int) (reached, missed bool) {
+		g, err := NewGenerator(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.m.hold.depKillsOut = kills
+		cov := g.Coverage()
+		fc, _ := cov["fault_cells"].(map[string]int)
+		never, _ := cov["cells_never_reached"].([]string)
+		return fc[CellDepKill] > 0, slices.Contains(never, CellDepKill)
+	}
+	inOp := GenConfig{Seed: 1, Ops: 50, Pool: pool(4), Blocks: 8, MasterOutage: 0.05, FaultProcesses: []string{"blockvolume:0"},
+		InOp: randomrun.InOpFaults{During: []string{"v3_op_write"}}}
+	if r, m := cell(inOp, 1); !r || m {
+		t.Fatalf("in-operation kills only, one dependency kill: reached %v, missed %v", r, m)
+	}
+	if r, m := cell(inOp, 0); r || !m {
+		t.Fatalf("in-operation kills only, none: reached %v, missed %v", r, m)
+	}
+	none := inOp
+	none.InOp = randomrun.InOpFaults{}
+	if r, m := cell(none, 0); r || m {
+		t.Fatalf("no holder kill at all: reached %v, missed %v", r, m)
 	}
 }

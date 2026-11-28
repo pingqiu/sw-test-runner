@@ -2819,3 +2819,23 @@ class FindingKindRuling(unittest.TestCase):
             self.assertIn('no end record', v['findings'][0])
         for name, v in hc.check([]).items():
             self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), (name, v))
+
+
+class RestartFailed(unittest.TestCase):
+    """A kill with no healthy point after it whose restart was answered
+    other than ok holds the evidence: the product was asked to come back
+    and did not. A violation (kill_restart_failed), with or without a
+    healthy record after the restart."""
+
+    def test_a_restart_answered_not_ok_is_a_violation(self):
+        for outcome in ('refused', 'unknown'):
+            for tail in ((), (('healthy', False),)):
+                steps = (('healthy', True), KILL, ('restart', '', {'process': 'blockvolume:0'}, outcome, {})) + tail
+                v = hc.check(dump(m2(*steps)))['C6']
+                got = [k for x, k in zip(v['findings'], v['kinds']) if 'no healthy point after it' in x]
+                self.assertEqual(got, ['violation'], (outcome, tail, v))
+                self.assertEqual(v['fail_kind'], 'violation', (outcome, tail, v))
+
+    def test_red_a_restart_answered_ok_with_no_healthy_record_after_it_stays_coverage(self):
+        v = hc.check(dump(m2(('healthy', True), KILL, RESTART)))['C6']
+        self.assertEqual([k for x, k in zip(v['findings'], v['kinds']) if 'no healthy point after it' in x], ['coverage'], v)

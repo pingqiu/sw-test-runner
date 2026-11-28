@@ -81,6 +81,12 @@ type NightRun struct {
 	// (a FAIL of kind coverage, or a count of zero); Violations the others
 	// that failed (a FAIL of kind violation, any other verdict, not run).
 	CoverageFails []string `json:"coverage_fails,omitempty"`
+	// CutShort says what ended a run whose history has no end record (its
+	// checkers answer FAIL (coverage), incomplete_history), so a runner
+	// stop and a product that never answered are told apart without the
+	// log: the history's last record and the run's exit; "" for a whole
+	// history.
+	CutShort string `json:"cut_short,omitempty"`
 	// PairHold is the run's coverage "pair_hold" (a model's restore-pair
 	// holds and what they took from the run), when it has one; HoldLine is
 	// it as the night prints it.
@@ -358,6 +364,9 @@ func Judge(nightly uint64, runs []NightRun) NightReport {
 				r.Error += "; " + why
 			}
 		}
+		if r.CutShort = cutShort(r); r.CutShort != "" {
+			rep.Findings = append(rep.Findings, fmt.Sprintf("run %d (seed %d) cut short: %s", r.Index, r.Seed, r.CutShort))
+		}
 		if r.Verdict != "PASS" {
 			rep.Verdict = "FAIL"
 			rep.Findings = append(rep.Findings, fmt.Sprintf("run %d (seed %d) FAILs: %s", r.Index, r.Seed, r.Error))
@@ -432,4 +441,46 @@ func kindSummary(runs []NightRun) string {
 		s += " (" + strings.Join(cov, ", ") + ")"
 	}
 	return s
+}
+
+// cutShort is what ended a run whose history has no end record, from the
+// history's last record (an operation invoked and never answered, a
+// completion the runner's deadline ended, or another record) and the
+// run's exit (a signal, an exit status); "" when the history ends with its
+// end record or cannot be read.
+func cutShort(r NightRun) string {
+	if r.History == "" {
+		return ""
+	}
+	b, err := os.ReadFile(r.History)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	var last tr.HistoryRecord
+	if len(lines) == 0 || json.Unmarshal([]byte(lines[len(lines)-1]), &last) != nil {
+		return "the history's last line is not a whole record (cut mid-write)" + exitWhy(r)
+	}
+	if last.Kind == tr.HistoryEnd {
+		return ""
+	}
+	what := fmt.Sprintf("the history ends at seq %d, %s %s", last.Seq, last.Kind, last.Verb)
+	switch detail, _ := last.Result["detail"].(string); {
+	case last.Kind == tr.HistoryInvoke:
+		what = fmt.Sprintf("an operation never answered: %s %s seq %d is the history's last record", last.Verb, last.Volume, last.Seq)
+	case last.Kind == tr.HistoryComplete && strings.HasPrefix(detail, "timeout after"):
+		what = fmt.Sprintf("a runner deadline: the last record, seq %d, completes seq %d %s (%s)", last.Seq, last.Of, last.Outcome, detail)
+	}
+	return what + exitWhy(r)
+}
+
+// exitWhy is how the run's process ended, as the driver saw it.
+func exitWhy(r NightRun) string {
+	switch {
+	case strings.Contains(r.Error, "signal"):
+		return "; the run was ended by a " + r.Error
+	case r.Exit != 0:
+		return fmt.Sprintf("; the run exited %d", r.Exit)
+	}
+	return "; the run exited 0"
 }

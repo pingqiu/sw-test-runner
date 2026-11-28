@@ -448,7 +448,7 @@ def unknown_environment(recs):
 KIND_NAMES = ('violation', 'coverage', 'note')
 # The cases this module names; checks.json must give each its kind.
 CASES = ('not_exercised', 'context', 'unread_write', 'deleted_unobserved', 'unknown_unobserved', 'unknown_unplaced',
-         'kill_restart_unhealthy', 'kill_unrecovered_in_history', 'incomplete_history')
+         'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history')
 FINDING_KINDS = {}   # case -> kind (checks.json finding_kinds), set by load_product
 
 
@@ -1782,10 +1782,13 @@ def c6(recs):
             # coming back; a history that ends before the restart or before
             # a healthy record after it lacks the evidence.
             proc = next((i.get('args') or {}).get('process') for i, _ in ops_ if i['seq'] == k)
-            rs = next((i['seq'] for i, _ in ops_ if i['verb'] == 'restart' and i['seq'] > k and (i.get('args') or {}).get('process') == proc), None)
+            # A restart answered other than ok is the product asked to come
+            # back and not coming back, healthy record or not.
+            rs, rc = next(((i['seq'], c) for i, c in ops_ if i['verb'] == 'restart' and i['seq'] > k and (i.get('args') or {}).get('process') == proc), (None, None))
             waited = rs is not None and any(r['seq'] > rs for r in healthy)
+            failed = rs is not None and (rc is None or rc['outcome'] != 'ok')
             f.append(Finding('kill seq %d: no healthy point after it (never shown healthy again)' % k,
-                             'kill_restart_unhealthy' if waited else 'kill_unrecovered_in_history'))
+                             'kill_restart_failed' if failed else 'kill_restart_unhealthy' if waited else 'kill_unrecovered_in_history'))
     if healthy and (healthy[-1].get('result') or {}).get('healthy') is not True:
         res = healthy[-1].get('result') or {}
         f.append('the run ended unhealthy: last healthy record seq %d: down %s, not serving %s' % (healthy[-1]['seq'], res.get('down'), res.get('not_serving')))

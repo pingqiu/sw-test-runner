@@ -384,7 +384,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	add := func(o GenOp) {
 		// A side of a pending restore pair is not stopped, moved or deleted
 		// before its pair window (C3).
-		if (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && m.pending(m.vols[o.Volume]) {
+		if (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && m.held(m.vols[o.Volume]) {
 			withheld++
 			return
 		}
@@ -463,6 +463,8 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 // other documented refusal would answer first, so the limit names the cause.
 func (m *blockModel) Negatives() []GenOp {
 	var cs []GenOp
+	withheld := 0 // held candidates, counted once per enumeration
+	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp, limit string) {
 		o.Params["expect"] = "refused"
 		o.Negative = limit
@@ -482,8 +484,8 @@ func (m *blockModel) Negatives() []GenOp {
 			// Answered unknown (the actions cannot prove it changed
 			// nothing), it takes its volume out of the run: not on a side of
 			// a pending restore pair, whose C3 directions it would end.
-			if len(v.snaps) >= MaxSnapshots && !oldPairs && m.pending(v) {
-				m.hold.withhold(1)
+			if len(v.snaps) >= MaxSnapshots && !oldPairs && m.held(v) {
+				withheld++
 			} else if len(v.snaps) >= MaxSnapshots {
 				add(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)), limEleventhSnap)
 			}

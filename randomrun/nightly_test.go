@@ -340,3 +340,41 @@ func TestNightPrintsThePairHoldAndUnionsTheDependencyKillCell(t *testing.T) {
 		t.Fatalf("one run reached it: %v %v", rep.UnionNeverReached, rep.UnionFaultCells)
 	}
 }
+
+// A run whose history has no end record says what ended it: the history's
+// last record (an operation never answered, a completion the runner's
+// deadline ended) and the run's exit (a signal, an exit status), so a
+// product that hung and a runner stop are told apart without the log.
+func TestNightSaysWhatCutARunShort(t *testing.T) {
+	hist := func(lines ...string) string {
+		p := filepath.Join(t.TempDir(), "history.jsonl")
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	head := `{"seq":1,"kind":"observe","verb":"gen_header","result":{"checkers":"C0"}}`
+	hung := hist(head, `{"seq":2,"kind":"invoke","verb":"write","volume":"v1"}`)
+	timedOut := hist(head, `{"seq":2,"kind":"invoke","verb":"write","volume":"v1"}`, `{"seq":3,"kind":"complete","of":2,"verb":"write","outcome":"unknown","result":{"detail":"timeout after 150s"}}`)
+	whole := hist(head, `{"seq":2,"kind":"end"}`)
+	for name, c := range map[string]struct {
+		r    NightRun
+		want string
+	}{
+		"the product never answered, the run killed": {NightRun{History: hung, Exit: -1, Error: "signal: killed"},
+			"an operation never answered: write v1 seq 2 is the history's last record; the run was ended by a signal: killed"},
+		"a runner deadline, the run exited 1": {NightRun{History: timedOut, Exit: 1, Error: "exit status 1"},
+			"a runner deadline: the last record, seq 3, completes seq 2 unknown (timeout after 150s); the run exited 1"},
+		"a whole history": {NightRun{History: whole}, ""},
+	} {
+		if got := cutShort(c.r); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+	rep := Judge(7, []NightRun{{Index: 0, Seed: 9, Exit: -1, Error: "signal: killed", History: hung, Coverage: coverageFile(t, map[string]int{"c": 1}, nil)}})
+	if !slices.ContainsFunc(rep.Findings, func(f string) bool {
+		return strings.HasPrefix(f, "run 0 (seed 9) cut short: an operation never answered")
+	}) {
+		t.Fatalf("the night does not say what cut the run short: %v", rep.Findings)
+	}
+}

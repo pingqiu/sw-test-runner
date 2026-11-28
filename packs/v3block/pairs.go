@@ -420,3 +420,11 @@ func (m *blockModel) winLearnt(o GenOp) {
 		}
 	}
 }
+
+// noHold, set only by tests, disables the pair hold (the windows are still
+// forced): the comparison that a hold loses no coverage cell runs the same
+// seeds with and without it.
+var noHold = false
+
+// held says v is held: a side of a pending pair, unless the hold is off.
+func (m *blockModel) held(v *genVol) bool { return !noHold && m.pending(v) }

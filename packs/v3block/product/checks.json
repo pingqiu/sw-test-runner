@@ -16,7 +16,8 @@
    {"case": "unknown_unobserved", "kind": "coverage", "checkers": "C6, C0 (the same resolution)", "why": "an unknown with no observation (or read) after it where it is due: the history lacks what places it"},
    {"case": "unknown_unplaced", "kind": "violation", "checkers": "C6, C0 (the same resolution)", "why": "an unknown that an observation after it exists for and cannot place: the product's state answers neither outcome"},
    {"case": "kill_restart_unhealthy", "kind": "violation", "checkers": "C6", "why": "a kill whose restart was issued and whose healthy wait then ran out inside the history: the product did not come back in its bound"},
-   {"case": "kill_unrecovered_in_history", "kind": "coverage", "checkers": "C6", "why": "a kill with no healthy point after it where the history ends before the restart or before a healthy record after it: no evidence of the recovery either way"},
+   {"case": "kill_restart_failed", "kind": "violation", "checkers": "C6", "why": "a kill with no healthy point after it whose restart was issued and answered other than ok (refused, unknown, or never answered): the product was asked to come back and did not, whether or not a healthy record followed"},
+   {"case": "kill_unrecovered_in_history", "kind": "coverage", "checkers": "C6", "why": "a kill with no healthy point after it where the history ends before the restart, or after a restart answered ok but before a healthy record after it: no evidence of the recovery either way"},
    {"case": "incomplete_history", "kind": "coverage", "checkers": "every checker", "why": "an empty history, or one without its end record: an unfinished history judges nothing, so every checker answers FAIL (coverage) with that one reason; never a product violation"}
   ]
  },
