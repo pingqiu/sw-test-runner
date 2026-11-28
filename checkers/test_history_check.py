@@ -1,7 +1,10 @@
 """Controls of history_check: the green history of a real M0 run, and one seeded
 defect per checker that it must catch (and that no other checker reports)."""
+import contextlib
 import copy
+import io
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -2627,3 +2630,127 @@ class StoreFault(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FindingKinds(unittest.TestCase):
+    """The kind of a finding (history_check: Coverage, Note, a plain string a
+    violation), and the FAIL's kind it gives: one rule for every checker."""
+
+    def c3(self, *steps):
+        return hc.check(dump(history(*steps)))['C3']
+
+    def test_only_coverage_is_a_coverage_fail_never_pass(self):
+        # A restore whose pair nothing crossed: C3's findings are all "not exercised".
+        v = self.c3(('obs', 'v1', 4, FILES), ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'ok'))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'] and all('not exercised' in x for x in v['findings']), v)
+        self.assertEqual(v['kinds'], ['coverage'] * len(v['findings']))
+        self.assertEqual(v['fail_kind'], 'coverage')
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'history.jsonl'
+            p.write_text('\n'.join(dump(history(('obs', 'v1', 4, FILES), ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'ok')))) + '\n', encoding='utf-8')
+            with contextlib.redirect_stdout(out):
+                code = hc.main([str(p), '--checkers', 'C3'])
+        self.assertEqual(code, 1)
+        self.assertIn('C3 FAIL (coverage): ', out.getvalue())
+        self.assertNotIn('C3 PASS', out.getvalue())
+
+    def test_a_violation_beside_coverage_is_a_violation_fail(self):
+        v = hc.mark({'verdict': 'FAIL', 'judged': 3, 'findings': [
+            'v2 lba 1 seq 9 holds a write to v1 made after the snapshot',
+            hc.Coverage('v2 -> v1 not exercised: no write to the target read back on the source at the same block')]})
+        self.assertEqual(v['kinds'], ['violation', 'coverage'])
+        self.assertEqual(v['fail_kind'], 'violation')
+
+    def test_judged_zero_stays_fail(self):
+        # No restore at all: C3 judges nothing, a coverage FAIL, not a PASS.
+        v = self.c3(('obs', 'v1', 4, FILES))
+        self.assertEqual((v['verdict'], v['judged'], v['fail_kind']), ('FAIL', 0, 'coverage'), v)
+        # A checker that would PASS on nothing is a coverage FAIL too.
+        with mock.patch.dict(hc.CHECKERS, {'C3': lambda recs: {'verdict': 'PASS', 'judged': 0, 'findings': ['context']}}):
+            v = hc.check(dump(history(('obs', 'v1', 4, FILES))))['C3']
+        self.assertEqual((v['verdict'], v['fail_kind'], v['kinds']), ('FAIL', 'coverage', ['coverage', 'note']), v)
+
+    def test_notes_decide_nothing(self):
+        v = hc.mark({'verdict': 'FAIL', 'judged': 0, 'findings': [hc.Coverage('C6 not exercised'), hc.Note('unknowns resolved: 0')]})
+        self.assertEqual(v['fail_kind'], 'coverage')
+        self.assertEqual(hc.mark({'verdict': 'PASS', 'judged': 2, 'findings': ['limit x: 2 of 2 refusal(s) judged']})['kinds'], ['note'])
+
+    def test_every_not_exercised_form_is_coverage(self):
+        # The forms a checker writes when the run did not exercise its rule,
+        # in every checker's FAIL on histories that exercise nothing.
+        for name, v in hc.check(dump(history(('obs', 'v1', 4, FILES)))).items():
+            for text, kind in zip(v['findings'], v['kinds']):
+                if 'not exercised' in text or 'judges nothing' in text or 'judged nothing' in text or 'nothing was exercised' in text:
+                    self.assertEqual(kind, 'coverage', (name, text))
+
+
+class FindingKindRuling(unittest.TestCase):
+    """The kind of each border case (checks.json finding_kinds): violation
+    when the history holds the evidence and the product broke a rule on
+    it, coverage when the history lacks what is needed to judge."""
+
+    def kind(self, v, contains):
+        got = [k for x, k in zip(v['findings'], v['kinds']) if contains in x]
+        self.assertTrue(got, v)
+        return got[0]
+
+    def test_the_rule_is_data(self):
+        rows = json.loads((Path(hc.DEFAULT_PRODUCT) / 'checks.json').read_text(encoding='utf-8'))['finding_kinds']['rows']
+        self.assertEqual({r['case'] for r in rows}, set(hc.CASES))
+        self.assertTrue(all(r['kind'] in hc.KIND_NAMES and r['why'] for r in rows))
+        bad = copy.deepcopy(hc.CHECKS)
+        bad['finding_kinds']['rows'] = [r for r in bad['finding_kinds']['rows'] if r['case'] != 'unread_write']
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hc, 'FINDING_KINDS', dict(hc.FINDING_KINDS)):
+            for f in Path(hc.DEFAULT_PRODUCT).iterdir():
+                (Path(d) / f.name).write_bytes(f.read_bytes())
+            (Path(d) / 'checks.json').write_text(json.dumps(bad), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                hc.load_product(d)
+        hc.load_product(hc.DEFAULT_PRODUCT)
+
+    def test_1_written_never_read_is_coverage(self):
+        v = hc.check(dump(m2(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}))))['C1']
+        self.assertEqual((v['verdict'], self.kind(v, 'written, never read'), v['fail_kind']), ('FAIL', 'coverage', 'coverage'))
+
+    def test_2_deleted_never_observed_is_coverage(self):
+        v = hc.check(dump(m2(('delete', 'v1', {}, 'ok', {}))))['C7']
+        self.assertEqual(self.kind(v, 'deleted but never observed'), 'coverage')
+
+    def test_3_and_4_an_unknown_with_no_observation_is_coverage_in_c6_and_c0(self):
+        recs = m2(('write', 'v1', {'lba': 0, 'sha256': A}, 'unknown', {}))
+        v = hc.check(dump(recs))
+        self.assertEqual(self.kind(v['C6'], 'unknown not resolved'), 'coverage')
+        self.assertEqual(self.kind(v['C0'], 'outcome unknown'), 'coverage')
+
+    def test_3_and_4_red_an_unknown_an_observation_cannot_place_is_a_violation_in_c6_and_c0(self):
+        # The block was overwritten before its read: the read exists and cannot place it.
+        recs = m2(('write', 'v1', {'lba': 0, 'sha256': A}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                  ('write', 'v1', {'lba': 0, 'sha256': T}, 'ok', {}), ('read', 'v1', {'lba': 0}, 'ok', {'sha256': T}))
+        v = hc.check(dump(recs))
+        self.assertEqual(self.kind(v['C6'], 'unknown not resolved'), 'violation')
+        self.assertEqual(self.kind(v['C0'], 'outcome unknown'), 'violation')
+        self.assertEqual(v['C6']['fail_kind'], 'violation')
+        # A snapshot with an observation after it but no clean one before it: an existing observation cannot place it.
+        v = hc.check(dump(m2(('snapshot', 'v1', {'name': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                             ('obs', 'v1', live(['HEAD', 'VOLUME', ROOT1])))))
+        self.assertEqual(self.kind(v['C6'], 'unknown not resolved'), 'violation')
+        self.assertEqual(self.kind(v['C0'], 'outcome unknown'), 'violation')
+
+    def test_5_a_kill_whose_restart_never_came_back_in_the_history_is_a_violation(self):
+        v = hc.check(dump(m2(('healthy', True), KILL, RESTART, ('healthy', False))))['C6']
+        self.assertEqual(self.kind(v, 'no healthy point after it'), 'violation')
+
+    def test_5_a_history_that_ends_before_the_restart_or_its_wait_is_coverage(self):
+        for steps in ((('healthy', True), KILL), (('healthy', True), KILL, RESTART)):
+            v = hc.check(dump(m2(*steps)))['C6']
+            self.assertEqual(self.kind(v, 'no healthy point after it'), 'coverage', steps)
+
+    def test_6_an_unfinished_history_is_a_coverage_fail_of_every_checker(self):
+        recs = m2(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}))[:-1]
+        for name, v in hc.check(dump(recs)).items():
+            self.assertEqual((v['verdict'], v['fail_kind'], len(v['findings'])), ('FAIL', 'coverage', 1), (name, v))
+            self.assertIn('no end record', v['findings'][0])
+        for name, v in hc.check([]).items():
+            self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), (name, v))

@@ -198,6 +198,7 @@ func main() {
 		os.Exit(2)
 	}
 	fmt.Printf("m1-nightly: nightly seed %d, %d runs, verdict %s\n", nightly, len(runs), rep.Verdict)
+	fmt.Printf("m1-nightly: %s\n", rep.Summary)
 	for _, f := range rep.Findings {
 		fmt.Printf("m1-nightly: %s\n", f)
 	}

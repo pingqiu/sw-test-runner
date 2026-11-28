@@ -275,3 +275,38 @@ func TestUnionHoldsAFaultCellAnyRunReached(t *testing.T) {
 		t.Fatalf("the night's reason: %s %v", rep.Verdict, rep.Findings)
 	}
 }
+
+// The night separates its failing checkers by kind (checks.json
+// "fail_kind"): a coverage FAIL, or a count of zero, is coverage; a FAIL of
+// kind violation, a FAIL from before the kinds, another verdict or a
+// checker not run is a violation. Either fails the night.
+func TestNightSeparatesViolationsFromCoverage(t *testing.T) {
+	cov := coverageFile(t, map[string]int{"c": 1}, nil)
+	pass := map[string]any{"verdict": "PASS", "judged": 3}
+	checks := func(c3 map[string]any) string {
+		return writeJSON(t, "checks.json", map[string]any{"C0": pass, "C3": c3})
+	}
+	h := historyFile(t, "C0,C3")
+	rep := Judge(7, []NightRun{
+		{Index: 0, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 0, "fail_kind": "coverage"})},
+		{Index: 1, Exit: 0, Coverage: cov, History: h, Checks: checks(pass)},
+		{Index: 2, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 4, "fail_kind": "violation"})},
+		{Index: 3, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 89, "fail_kind": "coverage"})},
+		{Index: 4, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 1})},
+	})
+	if want := "violations: 2 checkers (run-2 C3, run-4 C3); coverage: 2 checkers (run-0 C3, run-3 C3)"; rep.Summary != want {
+		t.Fatalf("summary %q, want %q", rep.Summary, want)
+	}
+	if rep.Verdict != "FAIL" {
+		t.Fatalf("a night with coverage fails counted: %s", rep.Verdict)
+	}
+	// Coverage alone still fails the night: a counted night needs both at zero.
+	only := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 5, "fail_kind": "coverage"})}})
+	if only.Verdict != "FAIL" || only.Summary != "violations: 0 checkers; coverage: 1 checkers (run-0 C3)" {
+		t.Fatalf("coverage only: %s %q", only.Verdict, only.Summary)
+	}
+	clean := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov, History: h, Checks: checks(pass)}})
+	if clean.Summary != "violations: 0 checkers; coverage: 0 checkers" {
+		t.Fatalf("a clean night: %q", clean.Summary)
+	}
+}

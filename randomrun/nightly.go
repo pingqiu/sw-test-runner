@@ -77,12 +77,21 @@ type NightRun struct {
 	// checkers that did not PASS with judged > 0, and why.
 	Judged map[string]int `json:"judged"`
 	Failed []string       `json:"failed,omitempty"`
+	// CoverageFails lists the required checkers whose failure is coverage only
+	// (a FAIL of kind coverage, or a count of zero); Violations the others
+	// that failed (a FAIL of kind violation, any other verdict, not run).
+	CoverageFails []string `json:"coverage_fails,omitempty"`
+	Violations    []string `json:"violations,omitempty"`
 }
 
 // verdict is one checker's entry in checks.json.
 type verdict struct {
 	Verdict string `json:"verdict"`
 	Judged  *int   `json:"judged"`
+	// FailKind is a FAIL's kind (checkers/history_check.py: "coverage" when
+	// its findings hold coverage and no violation, else "violation"); a
+	// checks.json from before the kinds has none: a violation.
+	FailKind string `json:"fail_kind"`
 }
 
 // requiredCheckers reads the checker set from a history's gen_header.
@@ -132,9 +141,9 @@ func checkersRun(path string) (map[string]verdict, error) {
 
 // NightReport is the night's verdict and the union coverage.
 type NightReport struct {
-	NightlySeed       uint64         `json:"nightly_seed"`
-	Runs              []NightRun     `json:"runs"`
-	UnionCells        map[string]int `json:"union_cells"`
+	NightlySeed uint64         `json:"nightly_seed"`
+	Runs        []NightRun     `json:"runs"`
+	UnionCells  map[string]int `json:"union_cells"`
 	// UnionFaultCells sums the runs' fault cells (kill|p, while_down|a, the
 	// in-operation hit cells): a run's cells_never_reached lists fault cells
 	// too, and a cell is reached in the union when any run reached it, an
@@ -146,6 +155,10 @@ type NightReport struct {
 	// index, seed and error) and the night-level rules'; and its notes
 	// ("note: ..."), which decide nothing.
 	Findings []string `json:"findings,omitempty"`
+	// Summary separates the runs' failing checkers by kind:
+	// "violations: <n> checkers; coverage: <m> checkers (<run-i C>, ...)".
+	// A counted night needs both at zero.
+	Summary string `json:"summary"`
 	// InOp are the night's in-operation fault hits, one line per cell, beside
 	// the unknowns rule: they neither satisfy nor replace it.
 	InOp []string `json:"in_op,omitempty"`
@@ -265,6 +278,7 @@ func Judge(nightly uint64, runs []NightRun) NightReport {
 				switch {
 				case !present:
 					r.NotRun = append(r.NotRun, c)
+					r.Violations = append(r.Violations, c)
 					continue
 				case v.Judged == nil:
 					r.Judged[c] = -1
@@ -275,8 +289,14 @@ func Judge(nightly uint64, runs []NightRun) NightReport {
 				switch {
 				case v.Verdict != "PASS":
 					r.Failed = append(r.Failed, fmt.Sprintf("%s verdict %s", c, v.Verdict))
+					if v.Verdict == "FAIL" && v.FailKind == "coverage" {
+						r.CoverageFails = append(r.CoverageFails, c)
+					} else {
+						r.Violations = append(r.Violations, c)
+					}
 				case v.Judged == nil || *v.Judged <= 0:
 					r.Failed = append(r.Failed, c+" judged nothing")
+					r.CoverageFails = append(r.CoverageFails, c)
 				}
 			}
 			why := ""
@@ -347,5 +367,29 @@ func Judge(nightly uint64, runs []NightRun) NightReport {
 	if len(runs) == 0 {
 		rep.Verdict = "FAIL"
 	}
+	rep.Summary = kindSummary(rep.Runs)
 	return rep
+}
+
+// kindSummary is the night's failing checkers by kind, each counted per
+// run: "violations: n checkers; coverage: m checkers (run-i C, ...)".
+func kindSummary(runs []NightRun) string {
+	var viol, cov []string
+	for _, r := range runs {
+		for _, c := range r.Violations {
+			viol = append(viol, fmt.Sprintf("run-%d %s", r.Index, c))
+		}
+		for _, c := range r.CoverageFails {
+			cov = append(cov, fmt.Sprintf("run-%d %s", r.Index, c))
+		}
+	}
+	s := fmt.Sprintf("violations: %d checkers", len(viol))
+	if len(viol) > 0 {
+		s += " (" + strings.Join(viol, ", ") + ")"
+	}
+	s += fmt.Sprintf("; coverage: %d checkers", len(cov))
+	if len(cov) > 0 {
+		s += " (" + strings.Join(cov, ", ") + ")"
+	}
+	return s
 }

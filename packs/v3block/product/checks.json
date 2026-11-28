@@ -6,6 +6,20 @@
   "module": "product_block",
   "about": "The product's code for reading an observation and placing an operation from it: checkers/product_block.py, loaded by file (the checkers run under python -I)."
  },
+ "finding_kinds": {
+  "about": "The kind of each case a checker names on a finding (checkers/history_check.py Finding): violation when the history holds the evidence and the product broke a rule on it; coverage when the history lacks what is needed to judge; note for context, which decides nothing. A finding that names no case is a violation. A FAIL whose findings hold coverage and no violation is a coverage FAIL, printed FAIL (coverage); it is never PASS, and judged 0 stays FAIL. A night counts only with no violation and no coverage FAIL.",
+  "rows": [
+   {"case": "not_exercised", "kind": "coverage", "checkers": "every checker", "why": "the run exercised nothing the rule judges there: not exercised, judges nothing"},
+   {"case": "context", "kind": "note", "checkers": "every checker", "why": "a count, a scope or a reason something was not judged: it decides nothing"},
+   {"case": "unread_write", "kind": "coverage", "checkers": "C1, DUR", "why": "written, never read afterwards: the history holds no read that could show the block wrong"},
+   {"case": "deleted_unobserved", "kind": "coverage", "checkers": "C7", "why": "deleted but never observed afterwards: the history holds no observation of the tombstone"},
+   {"case": "unknown_unobserved", "kind": "coverage", "checkers": "C6, C0 (the same resolution)", "why": "an unknown with no observation (or read) after it where it is due: the history lacks what places it"},
+   {"case": "unknown_unplaced", "kind": "violation", "checkers": "C6, C0 (the same resolution)", "why": "an unknown that an observation after it exists for and cannot place: the product's state answers neither outcome"},
+   {"case": "kill_restart_unhealthy", "kind": "violation", "checkers": "C6", "why": "a kill whose restart was issued and whose healthy wait then ran out inside the history: the product did not come back in its bound"},
+   {"case": "kill_unrecovered_in_history", "kind": "coverage", "checkers": "C6", "why": "a kill with no healthy point after it where the history ends before the restart or before a healthy record after it: no evidence of the recovery either way"},
+   {"case": "incomplete_history", "kind": "coverage", "checkers": "every checker", "why": "an empty history, or one without its end record: an unfinished history judges nothing, so every checker answers FAIL (coverage) with that one reason; never a product violation"}
+  ]
+ },
  "bounds": [],
  "bounds_note": "C6 latency bounds, rows of {verb, seconds, cite}. The operator pages state no bound on the duration of any operation, so there is no row and every verb is listed as not judged. Only a bound a page states goes here, never an invented number.",
  "recovery": [
