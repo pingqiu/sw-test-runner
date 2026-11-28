@@ -602,3 +602,49 @@ func TestMoveSameTargetsTheVolumesOwnHost(t *testing.T) {
 		t.Errorf("v3_op_move_same names the next host or changes volume.cur: %s", text)
 	}
 }
+
+// R2 addition, the master: a restart records the build the relaunched
+// blockmaster runs, and a swap by rename (check_bin_dir, argv unchanged) is
+// checked against the new build. Red controls: the swapped master's record
+// carries the NEW product.sha; old bytes at the path are unknown.
+func TestMasterRecordsTheBuildItRuns(t *testing.T) {
+	newSha := strings.Repeat("1", 40)
+	hash := strings.Repeat("ab", 32)
+	run := func(check string) (eqRun, tr.HistoryRecord) {
+		mk, _ := json.Marshal(faultProc{Name: "blockmaster", PID: "77", Start: "700", KilledPID: "77", Argv: masterArgv})
+		c := eqCase{name: "build", params: map[string]string{"process": "blockmaster", "ready_seconds": "2", "check_bin_dir": "/w/bin/new"},
+			vars: faultVars(t, map[string]string{masterVar: string(mk), "own_script": "/own.sh", "owner": "tok", "builds": "/w/bin/old /w/bin/new"}), vols: faultVols(false),
+			rules: []eqRule{
+				{"for d in", []eqAnswer{{out: hash + " " + newSha + " /w/bin/new\n"}}},
+				{"sha256sum < /proc/88/exe", []eqAnswer{{out: check}}},
+				{"/proc/77", []eqAnswer{{out: "absent\n"}}},
+				{"cat /w/owned", []eqAnswer{{out: masterLedger}, {out: masterLedger + "88 800 blockmaster-restart1\n"}}},
+				{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
+				{"/proc/88", []eqAnswer{{out: "start 800\n"}}},
+				{"v3ctl", []eqAnswer{{out: `{"outcome":"refused","volume":"v1","error":"not created"}`, code: 1}}},
+			}}
+		r := runEq(t, v3OpSwap, c, false)
+		for _, rec := range r.records {
+			if rec.Kind == tr.HistoryComplete && rec.Verb == "restart" {
+				return r, rec
+			}
+		}
+		t.Fatalf("no restart completion: %v", r.err)
+		return r, tr.HistoryRecord{}
+	}
+	r, rec := run(hash + " " + hash + "\n")
+	var p faultProc
+	_ = json.Unmarshal([]byte(r.vars[masterVar]), &p)
+	spawn := ""
+	for _, c := range r.calls {
+		if strings.Contains(c, "/own.sh spawn") {
+			spawn = c
+		}
+	}
+	if rec.Outcome != tr.OutcomeOK || rec.Result["build"] != newSha || p.Build != newSha || !strings.Contains(spawn, "-- /w/bin/blockmaster --listen") {
+		t.Fatalf("renamed in place: %+v build %q spawn %q", rec, p.Build, spawn)
+	}
+	if _, rec := run(hash + " " + strings.Repeat("cd", 32) + "\n"); rec.Outcome != tr.OutcomeUnknown {
+		t.Fatalf("old bytes at the path: %+v", rec)
+	}
+}

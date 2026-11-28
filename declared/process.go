@@ -62,8 +62,24 @@ import (
 // process runs, its binary is not the one asked for). A step without the
 // param launches as before, unchecked.
 type SwapStep struct {
-	Param string `json:"param"`
-	Cite  string `json:"cite"`
+	Param string `json:"param,omitempty"`
+	// CheckParam names a param (a directory) the running executable must
+	// match by its hash, argv unchanged: a swap done by renaming the new
+	// binary over the path the process runs from (an in-place upgrade).
+	CheckParam string `json:"check_param,omitempty"`
+	Cite       string `json:"cite"`
+}
+
+// BuildStep names the build a launched process runs: Dirs (a template, the
+// run's build directories, space separated) each hold a SHA256SUMS and a
+// product.sha; the running executable's sha256 is looked up in them, and
+// the matching directory's product.sha is the process's build, recorded in
+// the launch's result ("build", "build_dir", "exe_sha256") and set on the
+// subject ("build"), so every later record can name the build that
+// answered. No match is recorded as build "unknown".
+type BuildStep struct {
+	Dirs string `json:"dirs"`
+	Cite string `json:"cite"`
 }
 
 // ProcessStep is a process action's step.
@@ -86,6 +102,8 @@ type ProcessStep struct {
 	// Swap, when set, lets a step name the directory of the binary a start
 	// or restart launches (a binary swap, an upgrade's): see SwapStep.
 	Swap *SwapStep `json:"swap,omitempty"`
+	// Build, when set, names the build the launched process runs (BuildStep).
+	Build *BuildStep `json:"build,omitempty"`
 	// kill
 	WithinParam string `json:"within_param,omitempty"`
 }
@@ -348,12 +366,26 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 		return fmt.Errorf("process op %q", p.Op)
 	}
 	if p.Swap != nil {
-		declaredStr := false
-		for _, q := range a.Params {
-			declaredStr = declaredStr || (q.Name == p.Swap.Param && q.Kind == "")
+		isStr := func(n string) bool {
+			for _, q := range a.Params {
+				if q.Name == n && q.Kind == "" {
+					return true
+				}
+			}
+			return false
 		}
-		if p.Swap.Param == "" || strings.TrimSpace(p.Swap.Cite) == "" || !declaredStr {
-			return errors.New("swap: a declared string param and a cite")
+		ok := strings.TrimSpace(p.Swap.Cite) != "" && (p.Swap.Param != "" || p.Swap.CheckParam != "")
+		ok = ok && (p.Swap.Param == "" || isStr(p.Swap.Param)) && (p.Swap.CheckParam == "" || isStr(p.Swap.CheckParam))
+		if !ok {
+			return errors.New("swap: a declared string param (param, check_param or both) and a cite")
+		}
+	}
+	if p.Build != nil {
+		if strings.TrimSpace(p.Build.Cite) == "" || p.Build.Dirs == "" {
+			return errors.New("build: dirs and a cite")
+		}
+		if err := defined(names)(p.Build.Dirs); err != nil {
+			return fmt.Errorf("build: %w", err)
 		}
 	}
 	r := p.Ready
@@ -680,6 +712,36 @@ func swapDir(s *scope, p *ProcessStep) string {
 	return strings.TrimRight(s.params[p.Swap.Param], "/")
 }
 
+// checkDir is the directory a step's check_param names, or "".
+func checkDir(s *scope, p *ProcessStep) string {
+	if p.Swap == nil || p.Swap.CheckParam == "" {
+		return ""
+	}
+	return strings.TrimRight(s.params[p.Swap.CheckParam], "/")
+}
+
+// ExeBuild names the build a running process runs: the sha256 of
+// /proc/PID/exe looked up in each dir's SHA256SUMS line for exe's file name,
+// and the first matching dir's product.sha. build is "unknown" when no dir
+// matches or the hash cannot be read.
+func ExeBuild(ctx context.Context, node Runner, pid string, dirs []string, exe string) (got, build, dir string) {
+	q := make([]string, len(dirs))
+	for i, d := range dirs {
+		q[i] = ShellQuote(strings.TrimRight(d, "/"))
+	}
+	cmd := fmt.Sprintf(`g=$(sha256sum < /proc/%[1]s/exe | cut -c1-64) || exit 3; for d in %[2]s; do w=$(awk -v n=%[3]s '$2 == n || $2 == "*" n { print $1 }' "$d/SHA256SUMS" 2>/dev/null); if [ -n "$w" ] && [ "$w" = "$g" ]; then echo "$g $(cat "$d/product.sha") $d"; exit 0; fi; done; echo "$g"`,
+		pid, strings.Join(q, " "), ShellQuote(path.Base(exe)))
+	stdout, _, code, err := Call(ctx, node.Run, cmd)
+	f := strings.Fields(stdout)
+	switch {
+	case err != nil || code != 0 || len(f) == 0:
+		return "", "unknown", ""
+	case len(f) < 3:
+		return f[0], "unknown", ""
+	}
+	return f[0], f[1], f[2]
+}
+
 // swapped is argv with argv[0] taken from the step's swap directory (its
 // file name kept), or argv as it is.
 func swapped(s *scope, p *ProcessStep, argv []string) ([]string, error) {
@@ -783,12 +845,27 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		res["detail"] = p.Name + " exited at once, or its identity could not be read"
 		return tr.OutcomeUnknown, res, false
 	}
-	if dir := swapDir(s, p); dir != "" {
+	for _, dir := range []string{swapDir(s, p), checkDir(s, p)} {
+		if dir == "" {
+			continue
+		}
 		got, want, why := ExeHash(ctx, s.node, pid, dir, argv[0])
 		res["exe"], res["exe_sha256"], res["exe_want"] = argv[0], got, want
 		if why != "" {
 			res["detail"] = "binary swap: " + why
 			return tr.OutcomeUnknown, res, false
+		}
+	}
+	if p.Build != nil {
+		dirs, err := s.expand(p.Build.Dirs)
+		if err == nil && strings.TrimSpace(dirs) != "" {
+			got, build, dir := ExeBuild(ctx, s.node, pid, strings.Fields(dirs), argv[0])
+			res["exe_sha256"], res["build"], res["build_dir"] = got, build, dir
+			if build != "unknown" {
+				_ = setp("build", build)
+			} else {
+				_ = setp("build", "")
+			}
 		}
 	}
 	b, _ := json.Marshal(argv)

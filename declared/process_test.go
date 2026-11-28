@@ -3,6 +3,7 @@ package declared
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -284,5 +285,63 @@ func TestAConfigKeyAsAStepParamOverridesItForThatStep(t *testing.T) {
 	}
 	if sub.f["launch_argv"] != `["/new/svcd","--addr","127.0.0.1:9001"]` || actx.Vars["bin"] != "/b" {
 		t.Fatalf("argv %s, var bin %q", sub.f["launch_argv"], actx.Vars["bin"])
+	}
+}
+
+// buildDesc: the restart with a swap (relaunch from swap_bin_dir, or a
+// rename checked against check_bin_dir) and the build lookup over the
+// param builds.
+var buildDesc = strings.Replace(strings.Replace(processDesc,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}],`,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}, {"name": "swap_bin_dir"}, {"name": "check_bin_dir"}, {"name": "builds"}],`, 1),
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6",`,
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "x.go:7"}, "build": {"dirs": "{{builds}}", "cite": "x.go:8"},`, 1)
+
+// R2 addition: a launched process's records carry the BUILD it runs, the
+// product.sha of the build directory its executable's hash matched, so a
+// checker can tell which build answered in a mixed window. Red controls: a
+// process swapped onto the new build carries the NEW sha (by its hash); a
+// binary renamed in place is checked against the new build's SHA256SUMS
+// with its argv unchanged, and a mismatch is unknown; an executable that
+// matches no build is recorded as build "unknown".
+func TestProcessRecordsCarryTheBuildItRuns(t *testing.T) {
+	oldSha, newSha := strings.Repeat("0", 40), strings.Repeat("1", 40)
+	hash := strings.Repeat("ab", 32)
+	run := func(build, check string, params map[string]string) (*ruleNode, map[string]any, *subject, string) {
+		n := (&ruleNode{}).on("for d in", answer{out: build}).on("sha256sum < /proc/6666/exe | cut -c1-64) || exit 3; w=", answer{out: check}).
+			on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+			on("/proc/6666", answer{out: "start 88\n"}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/host/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+		x, actx, p := processSetupDesc(t, buildDesc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx.History.Close()
+		var res map[string]any
+		for _, r := range readRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				res = r.Result
+			}
+		}
+		return n, res, sub, out["value"]
+	}
+	// The binary renamed in place: argv unchanged, its hash the new build's.
+	n, res, sub, v := run(hash+" "+newSha+" /new\n", hash+" "+hash+"\n", map[string]string{"proc": "s1", "check_bin_dir": "/new", "builds": "/old /new"})
+	if v != tr.OutcomeOK || res["build"] != newSha || res["build_dir"] != "/new" || sub.f["build"] != newSha || n.issued("' sh /host/svcd --x 'a b' >/dev/null") != 1 {
+		t.Fatalf("renamed in place: %v %v subject %+v calls %q", v, res, sub.f, n.calls)
+	}
+	// Red: the renamed binary is not the new build's bytes.
+	if _, res, _, v := run(hash+" "+oldSha+" /old\n", hash+" "+strings.Repeat("cd", 32)+"\n", map[string]string{"proc": "s1", "check_bin_dir": "/new", "builds": "/old /new"}); v != tr.OutcomeUnknown ||
+		!strings.Contains(fmt.Sprint(res["detail"]), "not /new/svcd") {
+		t.Fatalf("old bytes at the new path: %v %v", v, res)
+	}
+	// Without a swap: the build it runs is recorded (here the old one).
+	if _, res, sub, v := run(hash+" "+oldSha+" /old\n", "", map[string]string{"proc": "s1", "builds": "/old /new"}); v != tr.OutcomeOK || res["build"] != oldSha || sub.f["build"] != oldSha {
+		t.Fatalf("old build: %v %v %+v", v, res, sub.f)
+	}
+	// An executable no build names: recorded unknown, the subject's build cleared.
+	if _, res, sub, v := run(hash+"\n", "", map[string]string{"proc": "s1", "builds": "/old /new"}); v != tr.OutcomeOK || res["build"] != "unknown" || sub.f["build"] != "" {
+		t.Fatalf("no build: %v %v %+v", v, res, sub.f)
 	}
 }
