@@ -1195,3 +1195,50 @@ func TestUnsettledIsPendingUntilTheRecoveryDeadline(t *testing.T) {
 		t.Errorf("completion not recorded: %+v", v.Extra)
 	}
 }
+
+// In a run of two builds the unit is read from the build whose holder
+// binary bin_dir holds now: the one a relaunch starts. The old build
+// before its swap, the new one after, each policy once; never from the
+// unset product_src (the first T5 run's defect).
+func TestUnitPolicyIsReadFromTheBuildItStarts(t *testing.T) {
+	const newSHA = "4bcf29c28f093a0aeebe94f4e4ee32d9b86fbd8b"
+	for _, tc := range []struct{ build, src, sha string }{{"/w/bin/old", "/src/old", productSHA}, {"/w/bin/new", "/src/new", newSHA}} {
+		actx, _, e := faultSetup(t)
+		delete(actx.Vars, unitPolicyVar)
+		delete(actx.Vars, "product_src")
+		actx.Vars["builds"], actx.Vars["build_srcs"], actx.Vars["bin_dir"] = "/w/bin/old /w/bin/new", "/src/old /src/new", "/w/bin/host"
+		f := (&fakeNode{}).
+			on("/w/bin/host/blockvolume | cut -c1-64", ok(tc.build+"\n")).
+			on("cat "+tc.build+"/product.sha", ok(tc.sha+"\n")).
+			on("git -C "+tc.src+" show "+tc.sha+":deploy/systemd/sw-blockvolume.service", ok(testUnit))
+		p, err := loadUnitPolicy(context.Background(), actx, f, e)
+		if err != nil || p.Commit != tc.sha || actx.Vars[unitPolicyVar+"@"+tc.build] == "" {
+			t.Fatalf("%s: %+v %v", tc.build, p, err)
+		}
+		if f.issued("cat /w/product.sha") {
+			t.Errorf("%s: read the run's single commit file", tc.build)
+		}
+	}
+	// Red: a run of two builds whose checkouts are not named, or whose
+	// holder binary is no build's, is refused, never read from product_src.
+	for name, vars := range map[string]map[string]string{
+		"no build_srcs":      {"builds": "/w/bin/old /w/bin/new", "build_srcs": "", "bin_dir": "/w/bin/host", "product_src": "/src"},
+		"one checkout short": {"builds": "/w/bin/old /w/bin/new", "build_srcs": "/src/old", "bin_dir": "/w/bin/host"},
+	} {
+		actx, _, e := faultSetup(t)
+		delete(actx.Vars, unitPolicyVar)
+		for k, v := range vars {
+			actx.Vars[k] = v
+		}
+		if _, err := loadUnitPolicy(context.Background(), actx, &fakeNode{}, e); err == nil || !strings.Contains(err.Error(), "build_srcs") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	actx, _, e := faultSetup(t)
+	delete(actx.Vars, unitPolicyVar)
+	actx.Vars["builds"], actx.Vars["build_srcs"], actx.Vars["bin_dir"] = "/w/bin/old /w/bin/new", "/src/old /src/new", "/w/bin/host"
+	f := (&fakeNode{}).on("/w/bin/host/blockvolume | cut -c1-64", fakeAnswer{errOut: "no build lists sha256 ab", code: 4})
+	if _, err := loadUnitPolicy(context.Background(), actx, f, e); err == nil || !strings.Contains(err.Error(), "is not known") {
+		t.Errorf("a binary of no build: %v", err)
+	}
+}

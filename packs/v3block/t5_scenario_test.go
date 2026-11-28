@@ -197,3 +197,38 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 		})
 	}
 }
+
+// A run var a step reads must be set at load: the T5 run with its two
+// checkouts loads; without them, or without build_srcs (the first real
+// run: the master swap's unit read from an unset product_src), it is
+// refused at load, naming the step, before any step runs.
+func TestT5ScenarioRefusesAnUnsetVarAtLoad(t *testing.T) {
+	r := tr.NewRegistry()
+	RegisterPack(r)
+	load := func(edit func(env map[string]string)) []error {
+		s, err := tr.ParseFile(t5Scenario)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Env["product_src_old"], s.Env["product_src_new"] = "/src/old", "/src/new"
+		edit(s.Env)
+		return tr.ValidateVars(s, r)
+	}
+	if errs := load(func(map[string]string) {}); len(errs) != 0 {
+		t.Fatalf("the run with both checkouts is refused: %v", errs)
+	}
+	for name, edit := range map[string]func(map[string]string){
+		"no build_srcs (the first run's YAML)": func(env map[string]string) { delete(env, "build_srcs") },
+		"the new checkout empty":               func(env map[string]string) { env["product_src_new"] = "" },
+		"neither checkout":                     func(env map[string]string) { env["product_src_old"], env["product_src_new"] = "", "" },
+	} {
+		errs := load(edit)
+		if len(errs) == 0 {
+			t.Errorf("%s: loaded", name)
+			continue
+		}
+		if !strings.Contains(fmt.Sprint(errs), `phase "master-upgrade", action 2 (v3_op_swap): a run var it reads is unset or empty`) {
+			t.Errorf("%s: %v", name, errs)
+		}
+	}
+}

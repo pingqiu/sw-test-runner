@@ -65,6 +65,9 @@ env:
   # the new build's binaries over its files.
   bin_dir: "{{ work }}/bin/host"
   builds: "{{ work }}/bin/old {{ work }}/bin/new"
+  # The checkout of each build, in the same order: the holder's unit file is
+  # read from the build a relaunch would start (bin/host's blockvolume).
+  build_srcs: "{{ product_src_old }} {{ product_src_new }}"
   master: "127.0.0.1:{{ master_port }}"
   filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
   root: "{{ work }}/vol"

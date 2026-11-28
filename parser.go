@@ -293,7 +293,82 @@ func ValidateAgainstRegistry(s *Scenario, r *Registry) []error {
 			}
 		}
 	}
+	return append(problems, ValidateVars(s, r)...)
+}
+
+// ValidateVars refuses, at load, a step whose action reads run vars
+// (Registry.SetRequiredVars) none of whose alternatives is set: a var is
+// set when the step's param of that name, or else the scenario's env
+// value, is not blank and every env var it references ({{ name }}) is set
+// in turn. A reference to a name the env does not declare is a var a
+// step sets while the run goes (a plan's work directory): not judged here.
+// Call it after the -env overrides are applied.
+func ValidateVars(s *Scenario, r *Registry) []error {
+	if s == nil || r == nil {
+		return nil
+	}
+	var problems []error
+	for _, phase := range s.Phases {
+		for i, act := range phase.Actions {
+			anyOf := r.RequiredVars(act.Action)
+			if len(anyOf) == 0 || (act.When != nil && s.Env[act.When.Var] != act.When.Equals) {
+				continue
+			}
+			ok := false
+			var unset []string
+			for _, set := range anyOf {
+				missing := []string{}
+				for _, v := range set {
+					val, given := act.Params[v]
+					if !given {
+						val = s.Env[v]
+					}
+					if !varSet(s.Env, val, 0) {
+						missing = append(missing, v)
+					}
+				}
+				if len(missing) == 0 {
+					ok = true
+					break
+				}
+				unset = append(unset, strings.Join(missing, " and "))
+			}
+			if !ok {
+				problems = append(problems, fmt.Errorf("phase %q, action %d (%s): a run var it reads is unset or empty: %s",
+					phase.Name, i, act.Action, strings.Join(unset, ", or ")))
+			}
+		}
+	}
 	return problems
+}
+
+// varSet: a value is set when it is not blank and every env var it
+// references is set (depth-bounded, so a cycle is unset).
+func varSet(env map[string]string, val string, depth int) bool {
+	if strings.TrimSpace(varRefsRemoved(val)) == "" && len(extractVarsFromString(val)) == 0 || depth > 8 {
+		return false
+	}
+	for _, ref := range extractVarsFromString(val) {
+		if inner, declared := env[ref]; declared && !varSet(env, inner, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+// varRefsRemoved is s without its {{ name }} references.
+func varRefsRemoved(s string) string {
+	for {
+		start := strings.Index(s, "{{")
+		if start < 0 {
+			return s
+		}
+		end := strings.Index(s[start:], "}}")
+		if end < 0 {
+			return s
+		}
+		s = s[:start] + s[start+end+2:]
+	}
 }
 
 // extractVarRefs finds all {{ var }} references in action fields.

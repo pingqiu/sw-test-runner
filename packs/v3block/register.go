@@ -75,4 +75,11 @@ func RegisterPack(r *tr.Registry) {
 	} {
 		r.RegisterFunc(name, tr.TierBlock, f)
 	}
+	// The holder's unit (unit.go) is read by these on every call: from the
+	// one product checkout (product_src), or, in a run of two builds, from
+	// the checkout of the build the unit would start (builds, build_srcs).
+	// A run that sets neither is refused at load.
+	for _, name := range []string{"v3_op_restart", "v3_op_swap", "v3_op_healthy"} {
+		r.SetRequiredVars(name, unitVars)
+	}
 }
