@@ -34,6 +34,7 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   PLACED_BY_STATUS              verbs of an unknown placed by an observation
   NEEDS_BASELINE                of those, the verbs placed against the one before too
   NOTED                         of those, the verbs whose placement C6 names in a note
+  PLACED_RIGHT_AFTER            of those, the verbs placed by the observations right around them
   effect_state(part, to, after)   whether a part shows a refused_effect's state: (mismatches, cannot)
   place_by_status(inv, obs, base)   C6's per-verb placement rules
   after_delete_findings(vol, obs)   C7: the tombstone shape after an ok delete
@@ -59,9 +60,13 @@ LIVE = {'HEAD', 'VOLUME'}        # a live volume's directory holds at least thes
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
 
-PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore')
-NEEDS_BASELINE = ('snapshot',)
-NOTED = ('snapshot',)   # the note names which rule (names or roots) judged it
+PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore', 'cut')
+NEEDS_BASELINE = ('snapshot', 'cut')
+NOTED = ('snapshot', 'cut')   # the note names which rule judged it
+# Placed by the observation right after it, against the one right before it,
+# with nothing between but a read (and, before it, a write): a cut. A later
+# cut or a holder's restart moves HEAD too, so a later point cannot tell.
+PLACED_RIGHT_AFTER = ('cut',)
 
 _master = None
 # checks.json placement: {verb: row}, how an unknown of the verb is placed by
@@ -704,6 +709,54 @@ def place_by_names(row, name, bnames, names, base):
     return PLACEMENT_OUTCOMES[row['outcomes'][case]], why
 
 
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def place_cut(base, obs):
+    """An unknown cut (ops chunk cut), placed by HEAD's Position and Current
+    in head_diag, the observation right after it against the one right
+    before it. A cut that commits writes HEAD in one conditional update
+    whose Current is the new root and whose Position the cut's LSN
+    (core/frontend/chunkstore/layout/commit.go:146-150; a Position never
+    moves back, :119-121), so either moving is a cut that took effect.
+    Neither moving, with no session open, is one that did not: a cut with
+    nothing new commits nothing either (core/storage/chunk_layer.go:1033-1052:
+    "nothing new: no CAS", an answer with Noop), the same HEAD, so the two
+    are one state. Not placed while a snap session is open (HEAD's Activity:
+    the commit may still land, chunk_layer.go:1090-1092, and
+    layout/commit.go:111-113 commits only in it), when the holder or epoch
+    moved (not the cut's change: a fence or a move), or when a field is not
+    recorded. Periodic capture is off (cmd/blockvolume/main.go:229, the
+    default 0 at cmd/blockvolume/chunk_remote.go:28; the pack's attach default 0),
+    so nothing else commits between the two observations. A third state:
+    Position back, Current lost, or HEAD's state changed (a cut keeps it)."""
+    bres, res = base.get('result') or {}, obs.get('result') or {}
+    bh, h, bd, d = bres.get('head'), res.get('head'), bres.get('head_diag'), res.get('head_diag')
+    if not isinstance(bh, dict) or not isinstance(h, dict):
+        return None, 'no HEAD before and after (observations seq %d, %d)' % (base['seq'], obs['seq'])
+    if not isinstance(bd, dict) or not isinstance(d, dict) or any(k not in x for x in (bd, d) for k in ('position', 'current', 'activity')):
+        return None, 'head_diag position, current and activity not recorded before and after (observations seq %d, %d)' % (base['seq'], obs['seq'])
+    if (h.get('epoch'), h.get('holder')) != (bh.get('epoch'), bh.get('holder')):
+        return None, 'the holder moved: %r at epoch %r, then %r at epoch %r (not a cut\'s change)' % (
+            bh.get('holder'), bh.get('epoch'), h.get('holder'), h.get('epoch'))
+    act = d.get('activity')
+    if not isinstance(act, dict) or act.get('kind') != 'idle':
+        return None, 'HEAD activity %r after it: an open session, the commit may still land' % (act,)
+    bp, p, bc, c = bd.get('position'), d.get('position'), bd.get('current'), d.get('current')
+    if not _is_int(bp) or not _is_int(p):
+        return None, 'head_diag position %r, %r: not integers' % (bp, p)
+    if p < bp:
+        return 'third', 'HEAD Position moved back: %d -> %d' % (bp, p)
+    if bc is not None and c is None:
+        return 'third', 'HEAD Current lost (a root, then null)'
+    if h.get('state') != bh.get('state'):
+        return 'third', 'HEAD state %r -> %r: a cut keeps it' % (bh.get('state'), h.get('state'))
+    if p > bp or c != bc:
+        return 'took effect', 'by HEAD: Position %d -> %d, Current %s' % (bp, p, 'moved' if c != bc else 'unchanged')
+    return 'did not', 'by HEAD: Position %d and Current unchanged, no session open (no commit; a cut with nothing new is the same HEAD)' % p
+
+
 def place_by_status(inv, obs, base):
     """Placement of a snapshot, delete, move or restore from the observation
     after it (and, for a snapshot, the one before it): (outcome, why), the
@@ -732,6 +785,8 @@ def place_by_status(inv, obs, base):
         if before - now:
             return 'third', 'by root objects: root objects lost: %s' % ', '.join(sorted(before - now)[:4])
         return ('took effect' if now - before else 'did not'), 'by root objects (no snapshot names recorded): roots %d -> %d' % (len(before), len(now))
+    if verb == 'cut':
+        return place_cut(base, obs)
     if verb == 'restore':
         if isinstance(head, dict):
             if not isinstance(files, list):

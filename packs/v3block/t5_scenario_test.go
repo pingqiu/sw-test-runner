@@ -161,6 +161,22 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					t.Errorf("%s: %q (step %d) is not before %q (step %d)", path, o[0], a, o[1], b)
 				}
 			}
+			// An unknown cut is placed by the observations right around it
+			// (the product reader's place_cut): each cut has an observation
+			// of its volume as the step right before and right after it.
+			cuts := 0
+			for i, st := range steps {
+				if f := strings.Fields(st); len(f) == 2 && f[0] == "v3_op_cut" {
+					cuts++
+					want := "v3_op_observe " + f[1]
+					if i == 0 || i == len(steps)-1 || !strings.HasPrefix(steps[i-1], want) || !strings.HasPrefix(steps[i+1], want) {
+						t.Errorf("%s: %q (step %d) is not between two observations of its volume", path, st, i)
+					}
+				}
+			}
+			if want := map[string]int{"in_place": 3, "seal_return": 0}[path]; cuts != want {
+				t.Errorf("%s: %d cuts, want %d", path, cuts, want)
+			}
 			for _, st := range steps {
 				for _, other := range others {
 					if strings.HasPrefix(st, other) {
