@@ -105,7 +105,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut"} {
+				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",

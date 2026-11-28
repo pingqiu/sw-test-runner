@@ -76,8 +76,8 @@ _placement = {}
 # same vocabulary for the driver).
 PLACEMENT_CASES_BY = {
     'list_member': ('present_before', 'others_lost', 'present', 'absent'),
-    'head_commit': ('holder_moved', 'moved_back', 'current_lost', 'state_changed', 'superseded', 'capture_on', 'committed',
-                    'session_open', 'unchanged_idle'),
+    'head_commit': ('holder_moved', 'holder_changed_unasked', 'moved_back', 'current_lost', 'state_changed', 'superseded',
+                    'self_commit', 'committed', 'session_open', 'unchanged_idle'),
 }
 PLACEMENT_BY = tuple(PLACEMENT_CASES_BY)
 PLACEMENT_CASES = PLACEMENT_CASES_BY['list_member']
@@ -735,7 +735,7 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-def head_case(base, obs):
+def head_case(base, obs, loop=None):
     """The head_commit case HEAD shows for an unknown cut: the observation
     `obs` after it against `base`, the one right before its invoke:
     (case, why), case None when a field is not recorded (the row waits for
@@ -764,7 +764,16 @@ def head_case(base, obs):
         return 'session_open', 'by HEAD: activity %s(%s) open at Position %d: the cut may still be in flight' % (
             act.get('kind'), act.get('session', ''), p)
     if h.get('holder') != bh.get('holder'):
-        return 'holder_moved', 'another holder: %r, then %r' % (bh.get('holder'), h.get('holder'))
+        # No operation of the history between moved it (a move, a forced
+        # move or a restore supersedes first). With the product loop on the
+        # product may move it itself: not placed; with it off, the product
+        # changed the holder unasked: a third state.
+        moved = 'another holder: %r, then %r' % (bh.get('holder'), h.get('holder'))
+        if loop is False:
+            return 'holder_changed_unasked', moved + ', with the product loop off and no operation of the history moving it'
+        if loop is True:
+            return 'holder_moved', moved + ', with the product loop on (it may move the volume itself)'
+        return 'holder_moved', moved + ', and the history does not record whether the product loop is on'
     if p < bp:
         return 'moved_back', 'HEAD Position moved back: %d -> %d' % (bp, p)
     if bc is not None and c is None:
@@ -774,6 +783,49 @@ def head_case(base, obs):
     if p > bp or c != bc:
         return 'committed', 'by HEAD: Position %d -> %d, Current %s' % (bp, p, 'moved' if c != bc else 'unchanged')
     return 'unchanged_idle', 'by HEAD: Position %d and Current unchanged, activity idle (no commit)' % p
+
+
+def loop_on(recs):
+    """Whether the run's product loop is on (its master runs
+    --lifecycle-product-loop-interval), from the latest run header
+    (run_header, or a generated run's gen_header) that records
+    product_loop_interval: True when set, False when empty; None when no
+    header records it."""
+    for r in reversed(list(recs)):
+        if r.get('kind') == 'observe' and r.get('verb') in ('run_header', 'gen_header'):
+            res = r.get('result') or {}
+            if 'product_loop_interval' in res:
+                return bool(str(res['product_loop_interval']).strip())
+    return None
+
+
+def self_commit(recs, vol, before):
+    """Why the product itself may commit `vol`'s HEAD with no operation in
+    the history (a periodic cut or a scheduled snapshot), or None. The
+    latest attach of `vol` before seq `before` records its holder's
+    chunk_capture_interval (--chunk-capture-interval, off by default at
+    v1.0.0: cmd/blockvolume/main.go:229, cmd/blockvolume/chunk_remote.go:28)
+    and chunk_snapshot_schedule (--chunk-snapshot-schedule, daily:7 by
+    default: main.go:230-231, chunk_remote.go:121-129); a restart keeps its
+    command line. Both must be off ("0", "off"); no attach, or one that
+    does not record them, may let the product commit."""
+    last = None
+    for r in recs:
+        if r['seq'] >= before:
+            break
+        if r.get('kind') == 'invoke' and r.get('verb') == 'attach' and r.get('volume') == vol:
+            last = r
+    if last is None:
+        return 'no attach of %s in the history records its periodic cut and snapshot schedule' % vol
+    a = last.get('args') or {}
+    cap, sched = a.get('chunk_capture_interval'), a.get('chunk_snapshot_schedule')
+    if cap is None or sched is None:
+        return 'the attach seq %d records no %s' % (last['seq'], 'chunk_capture_interval' if cap is None else 'chunk_snapshot_schedule')
+    if str(cap) != '0':
+        return 'a periodic cut (chunk_capture_interval %s, the attach seq %d)' % (cap, last['seq'])
+    if str(sched) != 'off':
+        return 'a scheduled snapshot (chunk_snapshot_schedule %s, the attach seq %d)' % (sched, last['seq'])
+    return None
 
 
 # The head_commit cases on which the checker reads the next observation.
@@ -791,11 +843,11 @@ def place_case(verb, case):
     return PLACEMENT_OUTCOMES[_placement[verb]['outcomes'][case]]
 
 
-def place_by_next(verb, base, obs):
+def place_by_next(verb, base, obs, recs=()):
     """(case, outcome, why) of one observation after an unknown `verb` of
     a head_commit row, against `base`; case and outcome None when a field
-    is not recorded."""
-    case, why = head_case(base, obs)
+    is not recorded. `recs`, the history, says whether the loop is on."""
+    case, why = head_case(base, obs, loop_on(recs))
     return case, (None if case is None else place_case(verb, case)), why
 
 

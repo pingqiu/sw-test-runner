@@ -199,14 +199,14 @@ func TestAttachRecordsItsCaptureInterval(t *testing.T) {
 			p["chunk_capture_interval"] = tc.param
 		}
 		r := runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "capture", params: p, vars: map[string]string{"guest_connect_variant": "csi_plain"}, rules: attachRules(nil)}, false)
-		var got any = "(no invoke)"
+		var got, sched any = "(no invoke)", "(no invoke)"
 		for _, rec := range r.records {
 			if rec.Kind == tr.HistoryInvoke && rec.Verb == "attach" {
-				got = rec.Args["chunk_capture_interval"]
+				got, sched = rec.Args["chunk_capture_interval"], rec.Args["chunk_snapshot_schedule"]
 			}
 		}
-		if got != tc.want {
-			t.Errorf("param %q: the attach invoke records chunk_capture_interval %v, want %q", tc.param, got, tc.want)
+		if got != tc.want || sched != "off" {
+			t.Errorf("param %q: the attach invoke records chunk_capture_interval %v (want %q), chunk_snapshot_schedule %v (want off: the holder runs --chunk-snapshot-schedule off)", tc.param, got, tc.want, sched)
 		}
 	}
 }
@@ -426,11 +426,12 @@ func withoutReadback(r eqRun) eqRun {
 		}
 		if rec.Kind == tr.HistoryInvoke && rec.Verb == "attach" && rec.Args != nil {
 			// The second deliberate addition: the attach names its periodic
-			// capture interval (an unknown cut's placement reads it),
-			// tested on its own (TestAttachRecordsItsCaptureInterval).
+			// capture interval and its snapshot schedule (an unknown cut's
+			// placement reads them), tested on their own
+			// (TestAttachRecordsItsCaptureInterval).
 			args := map[string]any{}
 			for k, v := range rec.Args {
-				if k != "chunk_capture_interval" {
+				if k != "chunk_capture_interval" && k != "chunk_snapshot_schedule" {
 					args[k] = v
 				}
 			}
@@ -754,5 +755,36 @@ func TestCutIsRecordedAndNeverStopsTheRun(t *testing.T) {
 		if r.err != nil || out != want || r.ret["value"] != want {
 			t.Errorf("%s: %v %q %v", code, r.err, out, r.ret)
 		}
+	}
+}
+
+// The run header records whether the product loop is on, empty (off)
+// included; a step that leaves the field out is refused, not defaulted.
+func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
+	run := func(params map[string]string) ([]tr.HistoryRecord, error) {
+		p := filepath.Join(t.TempDir(), "h.jsonl")
+		h, err := tr.OpenHistory(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+		_, rerr := v3RunHeader(context.Background(), actx, tr.Action{Params: params})
+		h.Close()
+		var obs []tr.HistoryRecord
+		for _, r := range records(t, p) {
+			if r.Kind == tr.HistoryObserve {
+				obs = append(obs, r)
+			}
+		}
+		return obs, rerr
+	}
+	for _, v := range []string{"", "30s"} {
+		recs, err := run(map[string]string{"product_loop_interval": v})
+		if err != nil || len(recs) != 1 || recs[0].Verb != "run_header" || recs[0].Result["product_loop_interval"] != v {
+			t.Errorf("%q: %+v %v", v, recs, err)
+		}
+	}
+	if recs, err := run(map[string]string{}); err == nil || len(recs) != 0 {
+		t.Errorf("a header without product_loop_interval: %+v %v", recs, err)
 	}
 }

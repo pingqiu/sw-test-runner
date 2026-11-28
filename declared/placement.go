@@ -42,7 +42,7 @@ const PlaceByListMember = "list_member"
 // Activity), against the observation right before it, read from the next
 // observations after it; never by HEAD's generation. The product's
 // checker reader places it (its cases: holder_moved, moved_back,
-// current_lost, state_changed, superseded, capture_on, committed,
+// holder_changed_unasked, current_lost, state_changed, superseded, self_commit, committed,
 // session_open, unchanged_idle); the driver re-issues no such verb and does
 // not place it. Its row names no Arg; it names the verbs that supersede it
 // (SupersededBy) and the verbs that may lie between (AllowedBetween).
@@ -51,7 +51,7 @@ const PlaceByHeadCommit = "head_commit"
 // placeCases are each way's cases, in the order they are decided.
 var placeCases = map[string][]string{
 	PlaceByListMember: {"present_before", "others_lost", "present", "absent"},
-	PlaceByHeadCommit: {"holder_moved", "moved_back", "current_lost", "state_changed", "superseded", "capture_on", "committed", "session_open", "unchanged_idle"},
+	PlaceByHeadCommit: {"holder_moved", "holder_changed_unasked", "moved_back", "current_lost", "state_changed", "superseded", "self_commit", "committed", "session_open", "unchanged_idle"},
 }
 
 // Placement is one row of the placement table.

@@ -2152,9 +2152,23 @@ def cut_obs(position=9, current=0, kind='idle', holder='a-v1/r1', epoch=1, state
 
 CUT_UNKNOWN = ('cut', 'v1', {}, 'unknown', {'detail': 'ops chunk cut: no answer'})
 CUT_OK = ('cut', 'v1', {}, 'ok', {})
-ATTACH_OFF = ('attach', 'v1', {'chunk_capture_interval': '0'}, 'ok', {})
+ATTACH_OFF = ('attach', 'v1', {'chunk_capture_interval': '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {})
 STOP_TERM = ('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'pid': 42, 'signal': 'TERM'}, 'ok', {})
 RESTART_V1 = ('restart', '', {'process': 'blockvolume:0', 'volume': 'v1'}, 'ok', {})
+
+
+def with_header(recs, loop):
+    """recs with a run header recording product_loop_interval `loop` before
+    the end record (None: no header)."""
+    if loop is None:
+        return recs
+    end = recs.pop()
+    recs.append({'seq': end['seq'], 'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'volume': '', 'mono_ns': end['mono_ns'],
+                 'result': {'product_loop_interval': loop}})
+    end['seq'] += 1
+    end['mono_ns'] += 1
+    recs.append(end)
+    return recs
 
 
 class CutPlacement(unittest.TestCase):
@@ -2165,13 +2179,14 @@ class CutPlacement(unittest.TestCase):
     (took effect, did not, superseded) pass C0; not placed (coverage) or a
     third state (violation) fails it."""
 
-    def check(self, before, afters, pre=(ATTACH_OFF,), mid=(), post=()):
+    def check(self, before, afters, pre=(ATTACH_OFF,), mid=(), post=(), loop=''):
         """afters: the observations after the cut, in order; post: steps
         between the cut and the first of them; mid: between the observation
-        before it and it."""
+        before it and it; loop: the run header's product_loop_interval
+        (None: no header)."""
         steps = [('healthy', True)] + list(pre) + [('obs', 'v1', before)] + list(mid) + [CUT_UNKNOWN] + list(post)
         steps += [('obs', 'v1', a) for a in afters]
-        return hc.check(dump(m2(*steps)))
+        return hc.check(dump(with_header(m2(*steps), loop)))
 
     def assert_c0(self, v, want, contains=None):
         self.assertEqual(v['C0']['verdict'], want, v['C0'])
@@ -2254,8 +2269,38 @@ class CutPlacement(unittest.TestCase):
         self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[CUT_UNKNOWN]), 'FAIL', 'answered unknown: it explains nothing')
 
     def test_red_capture_on_or_not_named_is_not_placed(self):
-        for pre in ([('attach', 'v1', {'chunk_capture_interval': '5m'}, 'ok', {})], [('attach', 'v1', {}, 'ok', {})], []):
+        for pre in ([('attach', 'v1', {'chunk_capture_interval': '5m', 'chunk_snapshot_schedule': 'off'}, 'ok', {})],
+                    [('attach', 'v1', {}, 'ok', {})], []):
             self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], pre=pre), 'FAIL', 'may commit beside it')
+
+    def test_control_a_snapshot_schedule_not_off_is_not_placed(self):
+        # The product's own scheduled snapshot (daily:7 by default) commits
+        # HEAD with no operation in the history: the attach records the
+        # schedule, and a schedule other than off (or none recorded) is not
+        # placed.
+        for sched in ({'chunk_snapshot_schedule': 'daily:7'}, {}):
+            pre = [('attach', 'v1', dict({'chunk_capture_interval': '0'}, **sched), 'ok', {})]
+            self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], pre=pre), 'FAIL',
+                           'a scheduled snapshot (chunk_snapshot_schedule daily:7' if sched else 'records no chunk_snapshot_schedule')
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)]), 'PASS', 'placed took effect')
+
+    def test_control_another_holder_with_the_loop_on_is_not_placed(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], loop='30s')
+        self.assert_c0(v, 'FAIL', 'with the product loop on (it may move the volume itself)')
+        self.assertNotIn('(third)', ' '.join(v['C0']['findings']))
+
+    def test_control_another_holder_with_the_loop_off_is_a_violation(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], loop='')
+        self.assert_c0(v, 'FAIL', '(third)')
+        self.assert_c0(v, 'FAIL', 'with the product loop off and no operation of the history moving it')
+
+    def test_another_holder_after_a_move_is_superseded(self):
+        move = ('move', 'v1', {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1, 'request': 'v1-move-1'}, 'ok', {})
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], post=[move], loop=''), 'PASS', 'placed superseded')
+
+    def test_another_holder_without_a_loop_header_is_not_placed(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], loop=None)
+        self.assert_c0(v, 'FAIL', 'the history does not record whether the product loop is on')
 
     def test_red_without_the_row_the_cut_has_no_rule(self):
         with mock.patch.object(hc, 'PLACED_BY_OBSERVATION', tuple(x for x in hc.PLACED_BY_OBSERVATION if x != 'cut')):
@@ -2270,7 +2315,7 @@ class CutPlacement(unittest.TestCase):
         self.assert_c0(hc.check(dump(m2(*steps))), 'FAIL', 'no observation of v1 before it')
 
     def test_red_an_operation_outside_the_row_between(self):
-        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[('attach', 'v1', {'chunk_capture_interval': '0'}, 'ok', {})]),
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[ATTACH_OFF]),
                        'FAIL', 'seq 7 attach ran between it and observation seq 9')
         self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], mid=[CUT_OK]), 'FAIL', 'no observation right before it')
 
@@ -2278,8 +2323,6 @@ class CutPlacement(unittest.TestCase):
         for after in (cut_obs(5, 0), cut_obs(9, None), cut_obs(12, 7, state='detached')):
             self.assert_c0(self.check(cut_obs(9, 0), [after]), 'FAIL', '(third)')
 
-    def test_red_another_holder_is_not_placed(self):
-        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)]), 'FAIL', 'another holder')
 
     def test_red_head_diag_not_recorded_waits_for_the_field(self):
         # No position recorded: the row waits; it never falls back to the

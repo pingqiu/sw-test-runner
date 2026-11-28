@@ -269,13 +269,14 @@
         {"name": "host"},
         {"name": "durable_blocks", "kind": "int", "default": "4096", "vars": true},
         {"name": "chunk_capture_interval", "kind": "enum", "values": ["0", "5m", "15m", "30m", "1h"], "default": "0", "vars": true},
+        {"name": "chunk_snapshot_schedule", "kind": "enum", "values": ["off"], "default": "off", "vars": true},
         {"name": "ready_seconds", "kind": "int", "default": "60"},
         {"name": "swap_bin_dir"},
         {"name": "check_bin_dir"}
       ],
       "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60},
       "on_invoke_set": {"volume.cur": "{{host}}"},
-      "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "min_epoch": {"template": "{{volume.epoch}}", "type": "int"}, "guest_connect": "{{run.guest_connect}}", "chunk_capture_interval": "{{chunk_capture_interval}}", "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
+      "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "min_epoch": {"template": "{{volume.epoch}}", "type": "int"}, "guest_connect": "{{run.guest_connect}}", "chunk_capture_interval": "{{chunk_capture_interval}}", "chunk_snapshot_schedule": "{{chunk_snapshot_schedule}}", "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
       "process": {
         "op": "start", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "declared/process.go:55-71 (SwapStep: a binary swap, an upgrade's: argv[0] from swap_bin_dir, or the binary renamed in place and checked against check_bin_dir), :715-777 (the running executable's sha256 against that directory's SHA256SUMS); scenarios/v3block/build-bins.sh:46-47 (the SHA256SUMS each build writes)"}, "build": {"dirs": "{{config.builds}}", "cite": "declared/process.go:73-83 (BuildStep: the build a launched process runs, by its executable's sha256 in each build directory's SHA256SUMS, named by that directory's commit file), :723-743 (ExeBuild); scenarios/v3block/build-bins.sh:45-46 (each build's commit file and SHA256SUMS)"}, "subject": "volume", "name": "blockvolume",
         "cite": "cmd/blockvolume/main.go:186-198, :201, :214-215, :223-224, :229-231, :237 (the holder's flags as the command line uses them); launched by declared/process.go:235-246 (the wrapper that keeps its pid and writes its exit status)",
@@ -298,7 +299,7 @@
           "--durable-root", "{{config.root}}/{{volume.server}}", "--durable-impl", "walstore-chunk",
           "--durable-blocks", "{{durable_blocks}}", "--durable-blocksize", "4096",
           "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
-          "--nvme-listen", "{{volume.nvme_addr}}", "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "off"],
+          "--nvme-listen", "{{volume.nvme_addr}}", "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}"],
         "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
         "result_launched": {"layout_id": "{{volume.layout_id}}", "guest_connect": "{{run.guest_connect}}"},
         "owned": [
@@ -885,6 +886,7 @@
   "runner_setup": [
     {"action": "v3_op_spec", "why": "writes the cluster spec file the blockmaster reads and the runner's own record of each volume (hosts, ports, NQN); it calls no product command or API and records nothing in the history"},
     {"action": "v3_run_plan", "why": "computes one run's ports, work directory and NQN prefix from port_base and the run's tag and sets them as vars; no command runs and nothing is recorded"},
+    {"action": "v3_run_header", "why": "one observe record run_header with the run's settings a checker reads and no step records: product_loop_interval, the master's --lifecycle-product-loop-interval (empty: the loop off, the v1.0.0 standalone default); it calls no product command"},
     {"action": "v3_history_end", "why": "closes the run's history file (its end record) so a later phase judges a whole history; a runner bookkeeping step with no product call"}
   ],
   "exceptions": [

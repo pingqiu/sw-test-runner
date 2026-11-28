@@ -285,7 +285,7 @@ func mustJSON(t *testing.T, s string) any {
 var placementVocabulary = map[string][]string{
 	".placement[]":          {"verb", "by", "field", "arg", "outcomes", "cite", "what", "superseded_by", "allowed_between"},
 	".placement[].by":       {declared.PlaceByListMember, declared.PlaceByHeadCommit},
-	".placement[].outcomes": {"present_before", "others_lost", "present", "absent", "holder_moved", "moved_back", "current_lost", "state_changed", "superseded", "capture_on", "committed", "session_open", "unchanged_idle"},
+	".placement[].outcomes": {"present_before", "others_lost", "present", "absent", "holder_moved", "holder_changed_unasked", "moved_back", "current_lost", "state_changed", "superseded", "self_commit", "committed", "session_open", "unchanged_idle"},
 	".placement[].outcome":  declared.PlacementOutcomes,
 }
 

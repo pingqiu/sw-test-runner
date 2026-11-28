@@ -88,6 +88,12 @@ phases:
         volumes: "v1 v2 v3 v4 v5 v6"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
+      # The run's settings a checker reads: whether the product loop is on
+      # (an unknown cut's placement tells a product move from a holder
+      # changed unasked by it).
+      - action: v3_run_header
+        node: host
+        product_loop_interval: "{{ product_loop_interval }}"
       - action: exec
         node: host
         timeout: 30s

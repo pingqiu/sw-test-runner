@@ -39,8 +39,8 @@ func TestPlaceByHeadCommitRow(t *testing.T) {
 	row := func(arg, extra string) []byte {
 		return []byte(`{"placement": [{"verb": "cut", "by": "head_commit", "field": "head_diag"` + arg + `,
 			"superseded_by": ["cut"], "allowed_between": ["read"],
-			"outcomes": {"holder_moved": "not_placed", "moved_back": "third", "current_lost": "third", "state_changed": "third",
-			"superseded": "superseded", "capture_on": "not_placed", "committed": "took_effect", "session_open": "not_placed"` + extra + `}, "cite": "docs/x.md:1"}]}`)
+			"outcomes": {"holder_moved": "not_placed", "holder_changed_unasked": "third", "moved_back": "third", "current_lost": "third", "state_changed": "third",
+			"superseded": "superseded", "self_commit": "not_placed", "committed": "took_effect", "session_open": "not_placed"` + extra + `}, "cite": "docs/x.md:1"}]}`)
 	}
 	rows, err := ParsePlacements(row("", `, "unchanged_idle": "did_not"`))
 	if err != nil {

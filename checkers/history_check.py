@@ -1454,25 +1454,6 @@ def _observation_before(recs, vol, before):
     return best
 
 
-def _capture_on(recs, vol, before):
-    """Why a scheduled cut may commit `vol`'s HEAD, or None: the latest
-    attach of `vol` before seq `before` names its holder's periodic capture
-    interval (chunk_capture_interval, "0": off; a restart keeps the command
-    line). No attach, or one that does not name it, may run a scheduled cut."""
-    last = None
-    for inv, _ in operations(recs):
-        if inv['seq'] < before and inv['verb'] == 'attach' and inv.get('volume') == vol:
-            last = inv
-    if last is None:
-        return 'a scheduled cut (no attach of %s in the history names its capture interval)' % vol
-    got = (last.get('args') or {}).get('chunk_capture_interval')
-    if got is None:
-        return 'a scheduled cut (the attach seq %d names no capture interval)' % last['seq']
-    if str(got) != '0':
-        return 'a scheduled cut (capture every %s, the attach seq %d)' % (got, last['seq'])
-    return None
-
-
 def _of_volume(inv, vol):
     """Whether an operation may touch `vol`: one of `vol`, or one naming no
     volume (a process's kill or restart) that does not name another."""
@@ -1494,8 +1475,9 @@ def _place_by_next(recs, inv, done):
     outcome resolves it as superseded (that operation explains the state;
     a refused one changed nothing; an unknown one, or one never answered,
     explains nothing: not placed); any other verb outside allowed_between
-    leaves it not placed. A holder that may run its own scheduled commit
-    (_capture_on) is not placed. Returns (how, why, at); how None: not
+    leaves it not placed. A holder the product may commit beside the
+    history (product self_commit: a periodic cut, a scheduled snapshot) is
+    not placed. Returns (how, why, at); how None: not
     placed, a coverage case (the history lacks what places it)."""
     vol, verb = inv['volume'], inv['verb']
     superseded_by, allowed = PRODUCT.next_rule(verb)
@@ -1508,9 +1490,9 @@ def _place_by_next(recs, inv, done):
     pre = next((i for i in ops_ if base['seq'] < i['seq'] < inv['seq'] and i['verb'] not in allowed), None)
     if pre is not None:
         return None, 'seq %d %s ran between the observation seq %d and it: no observation right before it' % (pre['seq'], pre['verb'], base['seq']), 'the next observation'
-    sched = _capture_on(recs, vol, inv['seq'])
+    sched = PRODUCT.self_commit(recs, vol, inv['seq'])
     if sched is not None:
-        return PRODUCT.place_case(verb, 'capture_on'), 'not placed: %s may commit beside it' % sched, 'the next observation'
+        return PRODUCT.place_case(verb, 'self_commit'), 'not placed: %s may commit beside it' % sched, 'the next observation'
     last = None
     for r in recs:
         if r['seq'] <= done or r['kind'] != 'observe' or r.get('verb') != 'observe' or r.get('volume') != vol:
@@ -1527,7 +1509,7 @@ def _place_by_next(recs, inv, done):
         other = next((i for i in between if i['verb'] not in allowed), None)
         if other is not None:
             return None, 'seq %d %s ran between it and %s' % (other['seq'], other['verb'], at), at
-        case, how, why = PRODUCT.place_by_next(verb, base, r)
+        case, how, why = PRODUCT.place_by_next(verb, base, r, recs)
         if how is not None:
             return how, why + ' (at %s, against the observation seq %d)' % (at, base['seq']), at
         if case not in PRODUCT.READ_ON:
