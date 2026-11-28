@@ -304,7 +304,8 @@ func TestGenReplayOfARunWithForcedC3StepsMatches(t *testing.T) {
 	}
 	f.content = newBlockStore()
 	out, b, err := replayInto(t, a)
-	if err != nil || out["value"] != "match" {
+	// A direct replay judges nothing (no runner_src): its match is _unjudged.
+	if err != nil || out["value"] != "match_unjudged" {
 		t.Fatalf("replay: %v %v %v", out, err, lastVerb(t, b, "gen_replay").Result)
 	}
 	sa, sb := stepsOf(t, a), stepsOf(t, b)
