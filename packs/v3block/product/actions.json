@@ -385,6 +385,18 @@
       "note": "the fault_restore of v3_op_fault_apply_store: the time it continued is in the record"
     },
     {
+      "action": "v3_op_kill_term", "verb": "kill", "op": "Env.Kill", "kind": "process", "runs_on": "step_node",
+      "params": [
+        {"name": "process", "kind": "process"},
+        {"name": "stop_seconds", "kind": "int", "default": "30"}
+      ],
+      "runner_deadline_seconds": 60, "plus_param": {"name": "stop_seconds", "default": 30},
+      "record": {"volume": "", "args": {"process": "{{process}}", "volume": {"template": "{{process.volume}}", "optional": true}, "signal": "TERM", "pid": {"template": "{{process.pid}}", "type": "int", "optional": true}}},
+      "process": {"op": "stop", "subject": "process", "name": "blockvolume", "within_param": "stop_seconds", "signal": "TERM",
+        "cite": "declared/process.go:789-864 (stop: SIGTERM by pid and start time, its command line kept for the restart, its exit status from the launch wrapper's exit file the answer: ok on 0); cmd/blockvolume/process_exit.go:84 (SIGINT and SIGTERM end the holder's context), :103-110 (a signal is an exit with code 0 once the work has finished), docs/volume-lifecycle.md:325-328 (a restart within the lease keeps the holder and epoch and serves from the local WAL)"},
+      "note": "the holder's graceful stop of the in-place upgrade (T5 variant in_place): SIGTERM, wait, the exit status; no final cut (a stop publishes nothing: docs/operator-guide.md:179-180); recorded as the kill it is (verb kill, Env.Kill, args signal TERM), so the holder's restart (v3_op_restart_holder) relaunches it"
+    },
+    {
       "action": "v3_op_restart_holder", "verb": "restart", "op": "Env.Restart", "kind": "process", "runs_on": "step_node",
       "params": [
         {"name": "process", "kind": "process"},

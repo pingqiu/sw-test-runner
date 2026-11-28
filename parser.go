@@ -207,6 +207,11 @@ func validate(s *Scenario) error {
 			if act.Action == "" {
 				return fmt.Errorf("phase %q, action %d: action type is required", phase.Name, i)
 			}
+			if w := act.When; w != nil {
+				if _, ok := s.Env[w.Var]; !ok || w.Var == "" {
+					return fmt.Errorf("phase %q, action %d (%s): when names the run var %q, which env does not declare", phase.Name, i, act.Action, w.Var)
+				}
+			}
 			// Validate target references.
 			if act.Target != "" {
 				if _, ok := s.Targets[act.Target]; !ok {

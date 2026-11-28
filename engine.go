@@ -381,6 +381,23 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 		return ActionResult{Action: act.Action, Status: StatusFail, Error: err.Error()}
 	}
 
+	// A step whose condition does not hold is skipped, and recorded so.
+	if w := act.When; w != nil {
+		got := resolveAction(Action{Params: map[string]string{"v": "{{ " + w.Var + " }}"}}, actx.Vars).Params["v"]
+		if got != w.Equals {
+			if actx.History != nil {
+				if err := actx.History.Observe(HistoryObserve, HistoryRecord{Client: "runner", Verb: "step_skipped",
+					Result: map[string]any{"action": act.Action, "when_var": w.Var, "when_equals": w.Equals, "value": got}}); err != nil {
+					return ActionResult{Action: act.Action, Status: StatusFail, Error: err.Error()}
+				}
+			}
+			if actx.Log != nil {
+				actx.Log("  %s: skipped (%s is %q, not %q)", act.Action, w.Var, got, w.Equals)
+			}
+			return ActionResult{Action: act.Action, Status: StatusSkip, Output: "skipped: " + w.Var + " is " + got}
+		}
+	}
+
 	// Resolve variables in the action.
 	resolved := resolveAction(act, actx.Vars)
 

@@ -345,3 +345,60 @@ func TestProcessRecordsCarryTheBuildItRuns(t *testing.T) {
 		t.Fatalf("no build: %v %v %+v", v, res, sub.f)
 	}
 }
+
+// stopDesc adds a graceful stop (op stop, SIGTERM) to processDesc.
+var stopDesc = strings.Replace(processDesc, `  {"action": "p_restart",`, `  {"action": "p_stop", "verb": "kill", "op": "Env.Kill", "kind": "process", "runs_on": "step_node",
+   "params": [{"name": "proc", "kind": "process"}, {"name": "stop_seconds", "kind": "int", "default": "1"}],
+   "runner_deadline_seconds": 30,
+   "record": {"volume": "", "args": {"proc": "{{proc}}", "signal": "TERM"}},
+   "process": {"op": "stop", "subject": "proc", "name": "svcd", "within_param": "stop_seconds", "signal": "TERM", "cite": "x.go:9"}},
+  {"action": "p_restart",`, 1)
+
+// The graceful stop: SIGTERM by the recorded identity, its command line kept
+// (killed_pid and killed_argv, so a restart relaunches it), a wait until it
+// is gone, and the exit status from its exit file as the answer: ok on 0.
+// Red controls: status 1 is unknown; no status recorded is unknown; a
+// process already gone (nothing sent) is refused; one with no exit file is
+// refused before any signal; a stop with no signal, or with KILL, does
+// not load.
+func TestProcessStopAnswersByTheExitStatus(t *testing.T) {
+	argv := base64.StdEncoding.EncodeToString([]byte("/b/svcd\x00--x\x00"))
+	run := func(term, exit answer, exitFile string) (*ruleNode, string, *subject) {
+		n := (&ruleNode{}).on("kill -TERM 5555", term).on("/proc/5555", answer{out: "absent\n"}).on("cat /logs/s.exit", exit)
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "exit_file": exitFile, "addr": "127.0.0.1:9001"}}
+		x, actx, _ := processSetupDesc(t, stopDesc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_stop")(context.Background(), actx, tr.Action{Params: map[string]string{"proc": "s1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n, out["value"], sub
+	}
+	n, v, sub := run(answer{out: "sent " + argv + "\n"}, answer{out: "0 1800000000000000000\n"}, "/logs/s.exit")
+	if v != tr.OutcomeOK || sub.f["killed_pid"] != "5555" || sub.f["killed_argv"] != `["/b/svcd","--x"]` || n.issued("kill -TERM 5555") != 1 || n.issued("kill -KILL") != 0 {
+		t.Fatalf("green: %v %+v %q", v, sub.f, n.calls)
+	}
+	if _, v, _ := run(answer{out: "sent " + argv + "\n"}, answer{out: "1 1\n"}, "/logs/s.exit"); v != tr.OutcomeUnknown {
+		t.Errorf("status 1: %v", v)
+	}
+	if _, v, _ := run(answer{out: "sent " + argv + "\n"}, answer{code: 1}, "/logs/s.exit"); v != tr.OutcomeUnknown {
+		t.Errorf("no status: %v", v)
+	}
+	if _, v, _ := run(answer{out: "gone\n"}, answer{out: "0 1\n"}, "/logs/s.exit"); v != tr.OutcomeRefused {
+		t.Errorf("already gone: %v", v)
+	}
+	if n, v, _ := run(answer{out: "sent " + argv + "\n"}, answer{out: "0 1\n"}, ""); v != tr.OutcomeRefused || n.issued("kill") != 0 {
+		t.Errorf("no exit file: %v %q", v, n.calls)
+	}
+	for _, sig := range []string{`"signal": "TERM", `, `"signal": "KILL", `} {
+		bad := strings.Replace(stopDesc, `"within_param": "stop_seconds", "signal": "TERM", `, `"within_param": "stop_seconds", `+strings.Replace(sig, "TERM", "", 1), 1)
+		if sig == `"signal": "KILL", ` {
+			bad = strings.Replace(stopDesc, `"signal": "TERM", "cite": "x.go:9"`, `"signal": "KILL", "cite": "x.go:9"`, 1)
+		}
+		if bad == stopDesc {
+			t.Fatalf("the seed %s did not apply", sig)
+		}
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("a stop with %s loaded", sig)
+		}
+	}
+}

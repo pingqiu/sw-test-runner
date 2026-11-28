@@ -106,6 +106,9 @@ type ProcessStep struct {
 	Build *BuildStep `json:"build,omitempty"`
 	// kill
 	WithinParam string `json:"within_param,omitempty"`
+	// Signal is a "stop" op's signal (TERM): a graceful stop answered by the
+	// process's exit status.
+	Signal string `json:"signal,omitempty"`
 }
 
 // Ready is the readiness of a started process.
@@ -347,8 +350,13 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 	names := map[string]bool{"now_ns": true}
 	switch p.Op {
 	case "kill":
-		if !ints[p.WithinParam] || len(p.Argv) != 0 || p.Ready != nil || len(p.Before)+len(p.Owned)+len(p.After) != 0 {
+		if !ints[p.WithinParam] || len(p.Argv) != 0 || p.Ready != nil || len(p.Before)+len(p.Owned)+len(p.After) != 0 || p.Signal != "" {
 			return errors.New("kill: an int within_param, and nothing a start has")
+		}
+		return nil
+	case "stop":
+		if !ints[p.WithinParam] || len(p.Argv) != 0 || p.Ready != nil || len(p.Before)+len(p.Owned)+len(p.After) != 0 || (p.Signal != "TERM" && p.Signal != "INT") {
+			return errors.New("stop: an int within_param, a signal TERM or INT, and nothing a start has")
 		}
 		return nil
 	case "start":
@@ -606,6 +614,8 @@ func (x *Executor) processStep(s *scope, actx *tr.ActionContext, act tr.Action, 
 		switch p.Op {
 		case "kill":
 			return x.kill(s, ctx, p, setp)
+		case "stop":
+			return x.stop(s, ctx, p, setp)
 		case "restart":
 			return x.restart(s, ctx, p, setp, set)
 		}
@@ -774,6 +784,83 @@ func ExeHash(ctx context.Context, node Runner, pid, dir, exe string) (got, want,
 		return f[0], f[1], fmt.Sprintf("pid %s runs a binary of sha256 %s, not %s/%s (%s)", pid, f[0], dir, name, f[1])
 	}
 	return f[0], f[1], ""
+}
+
+// stop is the graceful stop: the step's signal to the recorded process by
+// its identity (SignalCmd, its command line read first, so a restart
+// relaunches it), a wait until it is gone within WithinParam, and the
+// process's exit status from its exit file (the subject's exit_file, which
+// the launch wrapper writes: "<wait status> <ns>") as the answer: ok on 0;
+// unknown on any other status, on an exit not seen within the bound, or
+// with no status recorded; refused when nothing was sent.
+func (x *Executor) stop(s *scope, ctx context.Context, p *ProcessStep, set func(f, val string) error) (string, map[string]any) {
+	name := s.vals[p.Subject]
+	if why := s.unresolved[p.Subject]; why != "" {
+		return tr.OutcomeRefused, map[string]any{"detail": why}
+	}
+	pid, start, exitf := s.field(p, "pid"), s.field(p, "pid_start"), s.field(p, "exit_file")
+	switch {
+	case pid == "":
+		return tr.OutcomeRefused, map[string]any{"detail": name + " is not running (no process recorded)"}
+	case !digitsRe.MatchString(pid) || !digitsRe.MatchString(start):
+		return tr.OutcomeRefused, map[string]any{"detail": "no identity recorded for " + name + ": nothing sent"}
+	case exitf == "":
+		return tr.OutcomeRefused, map[string]any{"detail": "no exit file recorded for " + name + ": its exit status could not be read: nothing sent"}
+	}
+	stdout, stderr, code, err := Call(ctx, s.node.Run, SignalCmd("/proc", pid, start, p.Signal))
+	out := strings.TrimSpace(stdout)
+	res := map[string]any{"pid": pid, "pid_start": start, "signal": p.Signal}
+	switch {
+	case err != nil:
+		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
+	case code == 0 && out == "gone":
+		res["detail"] = name + " is not running: nothing sent"
+		return tr.OutcomeRefused, res
+	case code == 3:
+		res["detail"] = "identity unreadable: nothing sent"
+		return tr.OutcomeRefused, res
+	case code != 0 || !strings.HasPrefix(out, "sent "):
+		res["detail"] = fmt.Sprintf("SIG%s exit %d: %s %s", p.Signal, code, FirstLine(out), FirstLine(stderr))
+		return tr.OutcomeUnknown, res
+	}
+	argv := ""
+	if a, aerr := DecodeArgv(strings.TrimSpace(strings.TrimPrefix(out, "sent"))); aerr != nil {
+		res["argv_error"] = aerr.Error()
+	} else {
+		b, _ := json.Marshal(a)
+		argv = string(b)
+	}
+	if err := set("killed_pid", pid); err != nil {
+		res["detail"] = "recording the stop: " + err.Error()
+		return tr.OutcomeUnknown, res
+	}
+	if err := set("killed_argv", argv); err != nil {
+		res["detail"] = "recording the stop: " + err.Error()
+		return tr.OutcomeUnknown, res
+	}
+	bound := time.Duration(atoi(s.vals[p.WithinParam])) * time.Second
+	if why := WaitGone(ctx, s.node, pid, start, bound); why != "" {
+		res["detail"] = why
+		return tr.OutcomeUnknown, res
+	}
+	var status string
+	for end := time.Now().Add(5 * time.Second); ; {
+		o, _, c, err := Call(ctx, s.node.Run, "cat "+ShellQuote(exitf))
+		if f := strings.Fields(o); err == nil && c == 0 && len(f) == 2 {
+			status = f[0]
+			break
+		}
+		if time.Now().After(end) || !Pause(ctx, 100*time.Millisecond) {
+			res["detail"] = name + " is gone but no exit status was recorded in " + exitf
+			return tr.OutcomeUnknown, res
+		}
+	}
+	res["exit_status"] = atoi(status)
+	if status != "0" {
+		res["detail"] = fmt.Sprintf("%s exited with status %s on SIG%s", name, status, p.Signal)
+		return tr.OutcomeUnknown, res
+	}
+	return tr.OutcomeOK, res
 }
 
 func atoi(s string) int {

@@ -93,8 +93,8 @@ func (s *volumeSubject) Field(ctx context.Context, node declared.Runner, f strin
 		return map[string]string{"next_cur": strconv.Itoa(to), "next_server": h.Server, "next_data_addr": h.Data, "next_ctrl_addr": h.Ctrl}[f], nil
 	case "epoch":
 		return strconv.FormatUint(v.Epoch, 10), nil
-	case "build":
-		return v.Extra["build"], nil
+	case "build", "exit_file":
+		return v.Extra[f], nil
 	case "pid":
 		return v.PID, nil
 	case "pid_start":

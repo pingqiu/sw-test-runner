@@ -64,14 +64,15 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 // Red controls: the loop interval reaches the master's command line ON
 // and is absent OFF; no swap step names bin/old.
 func TestT5ScenarioOrderAndBinaries(t *testing.T) {
-	for _, loop := range []string{"", "30s"} {
-		t.Run("loop="+loop, func(t *testing.T) {
+	for _, c := range []struct{ loop, path string }{{"", "in_place"}, {"30s", "in_place"}, {"", "seal_return"}} {
+		loop, path := c.loop, c.path
+		t.Run("loop="+loop+",path="+path, func(t *testing.T) {
 			s, err := tr.ParseFile(t5Scenario)
 			if err != nil {
 				t.Fatal(err)
 			}
 			s.Env["product_src_old"], s.Env["product_src_new"], s.Env["runner_src"], s.Env["weed"] = "/old", "/new", "/runner", "/bin/weed"
-			s.Env["product_loop_interval"] = loop
+			s.Env["product_loop_interval"], s.Env["holder_path"] = loop, path
 			s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
 			var mu sync.Mutex
 			var steps, bad []string
@@ -104,7 +105,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans"} {
+				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -132,13 +133,8 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				{"v3_op_install blockmaster", "v3_op_swap blockmaster /w/bin/new"},
 				{"v3_op_swap blockmaster /w/bin/new", "v3_op_write v1 m1"},
 				{"v3_op_snapshot v2 m1", "v3_op_install blockvolume"},
-				{"v3_op_restore v2 v5", "v3_op_stop v1"},
-				{"v3_op_stop v1", "v3_op_install blockvolume"},
-				{"v3_op_install blockvolume", "v3_op_attach v1 /w/bin/new"},
-				{"v3_op_attach v1 /w/bin/new", "v3_op_kill blockvolume:1"},
 				{"v3_op_kill blockvolume:1", "v3_op_restart_holder blockvolume:1 /w/bin/new"},
-				{"v3_op_restart_holder blockvolume:1 /w/bin/new", "v3_op_stop v3"},
-				{"v3_op_attach v5 /w/bin/new", "v3_op_install sw-block"},
+				{"v3_op_restart_holder blockvolume:1 /w/bin/new", "v3_op_install sw-block"},
 				{"v3_op_install sw-block", "v3_op_verify v1"},
 				{"v3_op_verify v3", "v3_op_verify_orphans v1"},
 				{"v3_op_verify_orphans v3", "v3_op_restore v2 v6"},
@@ -146,6 +142,23 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			} {
 				if a, b := idx(o[0]), idx(o[1]); a >= b {
 					t.Errorf("%q (step %d) is not before %q (step %d)", o[0], a, o[1], b)
+				}
+			}
+			// The holders' path: each holder stopped, then the rename, then
+			// started from bin/host checked against bin/new, by holder_path;
+			// the other path's steps do not run.
+			stop, start, other := "v3_op_kill_term blockvolume:0", "v3_op_restart_holder blockvolume:0 /w/bin/new", "v3_op_move_same"
+			if path == "seal_return" {
+				stop, start, other = "v3_op_move_same v1", "v3_op_attach v1 /w/bin/new", "v3_op_kill_term"
+			}
+			for _, o := range [][2]string{{"v3_op_restore v2 v5", stop}, {stop, "v3_op_install blockvolume"}, {"v3_op_install blockvolume", start}, {start, "v3_op_kill blockvolume:1"}} {
+				if a, b := idx(o[0]), idx(o[1]); a >= b {
+					t.Errorf("%s: %q (step %d) is not before %q (step %d)", path, o[0], a, o[1], b)
+				}
+			}
+			for _, st := range steps {
+				if strings.HasPrefix(st, other) {
+					t.Errorf("%s: the other path's step ran: %q", path, st)
 				}
 			}
 			if !strings.Contains(masterCmd, `"$WORK/bin/host/blockmaster"`) {

@@ -103,7 +103,7 @@ var vocabulary = map[string][]string{
 		"result_unanswered"},
 	".actions[].io.command[]": word,
 	".actions[].process": {"op", "subject", "name", "cite", "argv", "log", "before", "owned", "ready", "after",
-		"result_launched", "result_ready", "on_ready_set", "within_param", "swap", "build"},
+		"result_launched", "result_ready", "on_ready_set", "within_param", "swap", "build", "signal"},
 	".actions[].process.swap":                     {"param", "check_param", "cite"},
 	".actions[].process.build":                    {"dirs", "cite"},
 	".actions[].process.argv[]":                   word,
