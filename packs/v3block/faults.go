@@ -831,6 +831,51 @@ func v3OpStopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	})
 }
 
+// installNames are the binaries v3_op_install replaces.
+var installNames = map[string]bool{"blockmaster": true, "blockvolume": true, "sw-block": true, "v3ctl": true}
+
+// v3OpInstall replaces one binary where the processes run it from (T5 R2,
+// the in-place upgrade's swap, r2.489): from/NAME must match its line in
+// from/SHA256SUMS; it is copied beside to/NAME and renamed over it (one
+// atomic rename, so a process starting meanwhile runs the old bytes or the
+// new, never a mix); then to/NAME must hash to that line. Params: name,
+// from (the new build's directory), to (default the run's bin_dir). It
+// writes one observe record "binary_install" {name, from, to, product_sha
+// (from's product.sha), sha256}: the record a mixed window is read by. A
+// process already running keeps its old bytes until it is started again
+// (and then its launch names its build). Anything that fails is the
+// runner's error: the environment is not the one asked for.
+func v3OpInstall(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, err := opConfig(actx, act, "v3_op_install")
+	if err != nil {
+		return nil, err
+	}
+	_ = e
+	name, from := optionalParam(act, "name"), strings.TrimRight(opParam(act, actx, "from"), "/")
+	to := strings.TrimRight(optionalParam(act, "to"), "/")
+	if to == "" {
+		to = strings.TrimRight(opParam(tr.Action{Params: map[string]string{}}, actx, "bin_dir"), "/")
+	}
+	if !installNames[name] || from == "" || to == "" || from == to {
+		return nil, fmt.Errorf("v3_op_install: name (blockmaster, blockvolume, sw-block or v3ctl), from and to (two directories) are required; got %q %q %q", name, from, to)
+	}
+	src, dst := from+"/"+name, to+"/"+name
+	tmp := fmt.Sprintf("%s/.%s.install.%d", to, name, nowFn().UnixNano())
+	cmd := fmt.Sprintf(`set -e; w=$(awk -v n=%[1]s '$2 == n || $2 == "*" n { print $1 }' %[2]s); [ -n "$w" ] || { echo "no SHA256SUMS line for %[1]s" >&2; exit 3; }; g=$(sha256sum < %[3]s | cut -c1-64); [ "$g" = "$w" ] || { echo "%[3]s is $g, its SHA256SUMS says $w" >&2; exit 3; }; cp %[3]s %[4]s; chmod 0755 %[4]s; mv -f %[4]s %[5]s; h=$(sha256sum < %[5]s | cut -c1-64); [ "$h" = "$w" ] || { echo "%[5]s is $h after the rename, not $w" >&2; exit 4; }; echo "$h $(cat %[6]s)"`,
+		shellQuote(name), shellQuote(from+"/SHA256SUMS"), shellQuote(src), shellQuote(tmp), shellQuote(dst), shellQuote(from+"/product.sha"))
+	stdout, stderr, code, rerr := node.Run(ctx, cmd)
+	f := strings.Fields(stdout)
+	if rerr != nil || code != 0 || len(f) != 2 {
+		return nil, fmt.Errorf("v3_op_install %s from %s to %s: exit %d: %s", name, from, to, code, firstLine(stderr))
+	}
+	res := map[string]any{"name": name, "from": from, "to": to, "sha256": f[0], "product_sha": f[1]}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "binary_install", Result: res}); err != nil {
+		return nil, err
+	}
+	actx.Log("  v3_op_install %s: %s -> %s (build %s)", name, from, dst, f[1])
+	return map[string]string{"value": "installed", "build": f[1]}, nil
+}
+
 // opParamVars is a run var, its {{var}} references expanded.
 func opParamVars(actx *tr.ActionContext, k string) string {
 	return opParam(tr.Action{Params: map[string]string{}}, actx, k)

@@ -530,6 +530,38 @@
       "note": "the planned move: the stop's hand-over, then move --clean; a move that answered ok leaves the volume held by no one until the attach on its target (v3_op_attach host=1)"
     },
     {
+      "action": "v3_op_verify", "verb": "verify", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {"name": "verify",
+         "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--timeout", "30m"],
+         "runner_deadline_seconds": 1900,
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :39 (--depth data: every chunk's bytes hash to its name)",
+         "read": {"kind": "lines", "into": "verify", "lines": 40, "stderr_lines": 8,
+           "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
+      ],
+      "note": "the read-only verify of the volume's store, without --orphans, right after the upgrade, before the new build's first cleaning pass (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709 (branch fix/verify-production-layout): until it merges the cites are the pin's; the store directory <name>-<layout8> is the form both take. An observation: a checker judges the recorded exit and text"
+    },
+    {
+      "action": "v3_op_verify_orphans", "verb": "verify_orphans", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {"name": "verify",
+         "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--orphans", "--timeout", "30m"],
+         "runner_deadline_seconds": 1900,
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :39 (--depth data: every chunk's bytes hash to its name)",
+         "read": {"kind": "lines", "into": "verify", "lines": 40, "stderr_lines": 8,
+           "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
+      ],
+      "note": "the read-only verify of the volume's store, and the names no reachable root names (--orphans, report only), only after the first cleaning pass of the new build has finished (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709 (branch fix/verify-production-layout): until it merges the cites are the pin's; the store directory <name>-<layout8> is the form both take. An observation: a checker judges the recorded exit and text"
+    },
+    {
       "action": "v3_op_move_same", "verb": "move", "op": "MoveAdmission.IssueClean", "kind": "sequence", "runs_on": "step_node",
       "params": [
         {"name": "volume", "kind": "subject", "vars": true}
@@ -830,6 +862,7 @@
   "exceptions": [
     {"action": "v3_op_restart", "why": "a fault's repair whose blockmaster case is not declared: the blockmaster relaunches through the ownership script's spawn, which records the new identity in the ledger, the identity is read back from the ledger whatever spawn's exit, it is ready when a master call (a resolve of the first volume) answers ok or refused, and after it the unit's supervision relaunches holders that fenced while the master was down. A holder's restart is declared (v3_op_restart_holder): this handler hands every other process to it, unchanged", "declarable_with": "a process restart whose launcher is a declared command that records the identity itself (read back from a ledger subject), a readiness probe that is a self-reported answer of ok or refused, and a step after the operation that runs the unit's supervision", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
     {"action": "v3_op_stop_master", "why": "a graceful blockmaster stop (T5 upgrade step 1): SIGTERM to the ledger's blockmaster by its pid and start time (its command line read first, so v3_op_restart or v3_op_swap relaunches it), a wait until it is gone, and its exit status from the spawn's waiter (scenarios/v3block/m0-own.sh spawn: WORK/log/NAME.exit) as the answer: ok on status 0 (cmd/blockmaster/main.go:366-376: on SIGTERM it closes and returns 0, 1 on a failed close; :222 os.Exit), unknown on another status, on no exit within stop_seconds or with no status recorded, refused when nothing was sent; recorded as the kill it is (verb kill, Env.Kill, args signal TERM)", "declarable_with": "a process op that sends a declared signal and answers by the exit status the launcher's waiter recorded", "runner_deadline_seconds": 60, "plus_param": {"name": "stop_seconds", "default": 20}},
+    {"action": "v3_op_install", "why": "an environment step of the in-place upgrade (T5, r2.489): one binary of the new build copied beside the path the processes run it from and renamed over it (an atomic rename), each side checked by its sha256 against the new build's SHA256SUMS (scenarios/v3block/build-bins.sh), and one observe record binary_install naming the binary, the directories and the new build's product.sha; no product call, so no operation record", "declarable_with": "an observation whose step is a declared command that writes a file, with the step's answer as its record", "runner_deadline_seconds": 60},
     {"action": "v3_op_swap", "why": "a binary swap (T5 upgrade): v3_op_restart with swap_bin_dir required, recorded as the restart it is (verb restart, Env.Restart); the blockmaster relaunched by v3_op_restart's spawn with argv[0] from the new directory, a holder by the declared v3_op_restart_holder's swap; the running executable is checked by its sha256 against the new directory's SHA256SUMS (declared.ExeHash)", "declarable_with": "v3_op_restart declared, with its swap", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
     {"action": "v3_op_healthy", "why": "an observation of health after faults: polls the master and every live holder within a bound", "declarable_with": "an observation over every subject of a kind (the master and each live holder) polled until a declared health condition holds within a bound", "runner_deadline_seconds": 60, "plus_param": {"name": "wait_seconds", "default": 0}}
   ],

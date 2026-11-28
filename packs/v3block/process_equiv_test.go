@@ -648,3 +648,37 @@ func TestMasterRecordsTheBuildItRuns(t *testing.T) {
 		t.Fatalf("old bytes at the path: %+v", rec)
 	}
 }
+
+// v3_op_install: the in-place swap. One shell checks from/NAME against
+// from/SHA256SUMS, copies it beside to/NAME, renames it over (mv -f, one
+// rename), checks to/NAME's hash again and prints it with the new build's
+// product.sha; the step records binary_install with both. Red controls: a
+// failed check is the runner's error and records nothing; a name outside
+// the four binaries, or from equal to to, is refused before any call.
+func TestInstallRenamesTheNewBinaryOverAndRecordsItsBuild(t *testing.T) {
+	newSha, hash := strings.Repeat("1", 40), strings.Repeat("ab", 32)
+	run := func(params map[string]string, out eqAnswer) eqRun {
+		c := eqCase{name: "install", params: params, vars: faultVars(t, map[string]string{"bin_dir": "/w/bin/host"}), vols: faultVols(false),
+			rules: []eqRule{{"mv -f", []eqAnswer{out}}}}
+		return runEq(t, v3OpInstall, c, false)
+	}
+	r := run(map[string]string{"name": "blockvolume", "from": "/w/bin/new"}, eqAnswer{out: hash + " " + newSha + "\n"})
+	var rec tr.HistoryRecord
+	for _, x := range r.records {
+		if x.Verb == "binary_install" {
+			rec = x
+		}
+	}
+	if r.err != nil || rec.Result["product_sha"] != newSha || rec.Result["sha256"] != hash || rec.Result["to"] != "/w/bin/host" || len(r.calls) != 1 ||
+		!strings.Contains(r.calls[0], "mv -f /w/bin/host/.blockvolume.install.") || !strings.Contains(r.calls[0], " /w/bin/host/blockvolume;") {
+		t.Fatalf("%v %+v %q", r.err, rec, r.calls)
+	}
+	if r := run(map[string]string{"name": "blockvolume", "from": "/w/bin/new"}, eqAnswer{code: 3, errOut: "blockvolume is x, its SHA256SUMS says y"}); r.err == nil || len(r.records) != 1 {
+		t.Fatalf("a failed check: %v %+v", r.err, r.records)
+	}
+	for _, p := range []map[string]string{{"name": "weed", "from": "/w/bin/new"}, {"name": "blockvolume", "from": "/w/bin/host"}} {
+		if r := run(p, eqAnswer{}); r.err == nil || len(r.calls) != 0 {
+			t.Errorf("%v: %v %q", p, r.err, r.calls)
+		}
+	}
+}
