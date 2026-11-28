@@ -12,6 +12,7 @@ package v3block
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -437,5 +438,58 @@ func TestMasterRestartRecordsItsWallTime(t *testing.T) {
 	}
 	if r.err != nil || got != float64(at.UnixNano()) {
 		t.Fatalf("%v: started_wall_ns %v, want %d", r.err, got, at.UnixNano())
+	}
+}
+
+// R2: the typed swap step. v3_op_swap restarts the killed blockmaster with
+// argv[0] from swap_bin_dir (the rest of its command line unchanged), and
+// the running executable must hash to the new directory's SHA256SUMS line:
+// checked by its hash, not its path. Red controls: a running binary whose
+// hash is not the new one is unknown, never ok; a swap with no directory is
+// the runner's error (nothing recorded).
+func TestMasterSwapIsCheckedByTheBinarysHash(t *testing.T) {
+	newHash := strings.Repeat("ab", 32)
+	run := func(hashes string, params map[string]string) eqRun {
+		mk, _ := json.Marshal(faultProc{Name: "blockmaster", PID: "77", Start: "700", KilledPID: "77", Argv: masterArgv})
+		c := eqCase{name: "swap", params: params,
+			vars: faultVars(t, map[string]string{masterVar: string(mk), "own_script": "/own.sh", "owner": "tok"}), vols: faultVols(false),
+			rules: []eqRule{
+				{"sha256sum < /proc/88/exe", []eqAnswer{{out: hashes}}},
+				{"/proc/77", []eqAnswer{{out: "absent\n"}}},
+				{"cat /w/owned", []eqAnswer{{out: masterLedger}, {out: masterLedger + "88 800 blockmaster-restart1\n"}}},
+				{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
+				{"/proc/88", []eqAnswer{{out: "start 800\n"}}},
+				{"v3ctl", []eqAnswer{{out: `{"outcome":"refused","volume":"v1","error":"not created"}`, code: 1}}},
+			}}
+		return runEq(t, v3OpSwap, c, false)
+	}
+	complete := func(r eqRun) tr.HistoryRecord {
+		for _, rec := range r.records {
+			if rec.Kind == tr.HistoryComplete && rec.Verb == "restart" {
+				return rec
+			}
+		}
+		t.Fatalf("no restart completion: %+v", r.records)
+		return tr.HistoryRecord{}
+	}
+	spawned := func(r eqRun) string {
+		for _, c := range r.calls {
+			if strings.Contains(c, "/own.sh spawn") {
+				return c
+			}
+		}
+		return ""
+	}
+	r := run(newHash+" "+newHash+"\n", map[string]string{"process": "blockmaster", "ready_seconds": "2", "swap_bin_dir": "/w/bin/new"})
+	rec := complete(r)
+	if r.err != nil || rec.Outcome != tr.OutcomeOK || rec.Result["exe_sha256"] != newHash || !strings.Contains(spawned(r), "-- /w/bin/new/blockmaster --listen 127.0.0.1:21003") {
+		t.Fatalf("swap: %v %+v spawn %q", r.err, rec, spawned(r))
+	}
+	r = run(strings.Repeat("cd", 32)+" "+newHash+"\n", map[string]string{"process": "blockmaster", "ready_seconds": "2", "swap_bin_dir": "/w/bin/new"})
+	if rec := complete(r); rec.Outcome != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(rec.Result["detail"]), "binary swap: pid 88 runs a binary of sha256 "+strings.Repeat("cd", 32)) {
+		t.Fatalf("wrong binary: %+v", rec)
+	}
+	if r := run("", map[string]string{"process": "blockmaster"}); r.err == nil || !strings.Contains(r.err.Error(), "swap_bin_dir") || len(r.records) != 1 || r.records[0].Kind != tr.HistoryEnd {
+		t.Fatalf("no directory: %v %+v", r.err, r.records)
 	}
 }

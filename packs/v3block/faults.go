@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -188,9 +189,13 @@ func decodeArgv(b64 string) ([]string, error) { return declared.DecodeArgv(b64) 
 // holds its port) and then a master call that answers; then the unit:
 // holders that fenced while it was down. A holder's restart is the declared
 // v3_op_restart_holder (v3OpRestart hands it there).
-func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node runner, process string, bound time.Duration) (map[string]string, error) {
+func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node runner, process string, bound time.Duration, swapDir string) (map[string]string, error) {
 	p, why := resolveProc(ctx, actx, node, e, process)
-	out, err := recordBounded(ctx, actx, e, "restart", "", p.args(process), func(ctx context.Context) (string, map[string]any) {
+	args := p.args(process)
+	if swapDir != "" {
+		args["swap_bin_dir"] = swapDir
+	}
+	out, err := recordBounded(ctx, actx, e, "restart", "", args, func(ctx context.Context) (string, map[string]any) {
 		switch {
 		case why != "":
 			return tr.OutcomeRefused, map[string]any{"detail": why}
@@ -207,7 +212,7 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		case procUnreadable:
 			return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 		}
-		return e.restartMaster(ctx, actx, node, p, bound)
+		return e.restartMaster(ctx, actx, node, p, bound, swapDir)
 	})
 	if err == nil && p != nil && p.vol == nil {
 		err = e.supervise(ctx, actx, node)
@@ -215,7 +220,12 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 	return out, err
 }
 
-func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration) (string, map[string]any) {
+// restartMaster relaunches p's recorded command line. With swapDir (a
+// binary swap, an upgrade's) argv[0]'s file name comes from that directory,
+// and the running executable must hash to that file's SHA256SUMS line
+// (declared.ExeHash), else the restart is unknown: the swap is checked by
+// the binary's hash, not its path.
+func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, swapDir string) (string, map[string]any) {
 	if e.ownScript == "" || e.work == "" || e.owner == "" {
 		return tr.OutcomeRefused, map[string]any{"detail": "no ownership script, work directory or owner configured: nothing started"}
 	}
@@ -230,8 +240,12 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 		}
 	}
 	name := fmt.Sprintf("blockmaster-restart%d", n) // its own log: the killed one's stays
+	argv := p.Argv
+	if swapDir != "" {
+		argv = append([]string{strings.TrimRight(swapDir, "/") + "/" + path.Base(p.Argv[0])}, p.Argv[1:]...)
+	}
 	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s spawn %s %s %s %s -- %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner),
-		name, portOf(e.master), strings.Join(quoteAll(p.Argv), " ")))
+		name, portOf(e.master), strings.Join(quoteAll(argv), " ")))
 	// The wall clock just after the spawn: the restarted master holds its
 	// port, so its start (when it re-arms every lease: core/authority/
 	// authority.go:316-322) is at or before this; the checkers bound a
@@ -260,6 +274,14 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	if !found {
 		res["detail"] = "spawn succeeded but the ledger names no " + name + " " + lwhy
 		return tr.OutcomeUnknown, res
+	}
+	if swapDir != "" {
+		got, want, why := declared.ExeHash(ctx, node, p.PID, strings.TrimRight(swapDir, "/"), argv[0])
+		res["exe"], res["exe_sha256"], res["exe_want"] = argv[0], got, want
+		if why != "" {
+			res["detail"] = "binary swap: " + why
+			return tr.OutcomeUnknown, res
+		}
 	}
 	vol := firstOf(strings.Fields(actx.Vars[specOrderVar]))
 	end := time.Now().Add(bound)
@@ -699,7 +721,22 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if err != nil {
 		return nil, err
 	}
-	return e.restartMasterOp(ctx, actx, node, optionalParam(act, "process"), time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 60))*time.Second)
+	return e.restartMasterOp(ctx, actx, node, optionalParam(act, "process"), time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 60))*time.Second, optionalParam(act, "swap_bin_dir"))
+}
+
+// v3OpSwap switches a process from its old binary to a new one (T5 R2):
+// the restart of a process the runner stopped or killed, with argv[0]'s file
+// name from swap_bin_dir (required), the running executable checked by its
+// hash against that directory's SHA256SUMS. It records the restart's verb
+// and op (Env.Restart): to every checker a swap is the restart it is. The
+// blockmaster goes through restartMasterOp, a holder through the declared
+// v3_op_restart_holder, both with the same swap.
+func v3OpSwap(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	if optionalParam(act, "swap_bin_dir") == "" {
+		return nil, fmt.Errorf("v3_op_swap: swap_bin_dir (the new binaries' directory) is required")
+	}
+	act.Action = "v3_op_swap"
+	return v3OpRestart(ctx, actx, act)
 }
 
 // singleLook writes one healthy observation of exactly one look, with no

@@ -43,6 +43,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -50,6 +51,20 @@ import (
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
+
+// SwapStep is a process step's binary swap. A step that gives the param
+// named Param (a directory) launches argv[0]'s file name from that directory:
+// a restart relaunches the recorded command line with that argv[0], a start
+// its own argv with it. Then, right after the launch, the running process's
+// executable (/proc/PID/exe) must hash to that file's line in the
+// directory's SHA256SUMS: the swap is checked by the binary's hash, not by
+// its path. A mismatch, or a hash that cannot be read, is unknown (the
+// process runs, its binary is not the one asked for). A step without the
+// param launches as before, unchecked.
+type SwapStep struct {
+	Param string `json:"param"`
+	Cite  string `json:"cite"`
+}
 
 // ProcessStep is a process action's step.
 type ProcessStep struct {
@@ -68,6 +83,9 @@ type ProcessStep struct {
 	ResultLaunched map[string]Value  `json:"result_launched,omitempty"`
 	ResultReady    map[string]Value  `json:"result_ready,omitempty"`
 	OnReadySet     map[string]string `json:"on_ready_set,omitempty"`
+	// Swap, when set, lets a step name the directory of the binary a start
+	// or restart launches (a binary swap, an upgrade's): see SwapStep.
+	Swap *SwapStep `json:"swap,omitempty"`
 	// kill
 	WithinParam string `json:"within_param,omitempty"`
 }
@@ -326,6 +344,15 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 	default:
 		return fmt.Errorf("process op %q", p.Op)
 	}
+	if p.Swap != nil {
+		declaredStr := false
+		for _, q := range a.Params {
+			declaredStr = declaredStr || (q.Name == p.Swap.Param && q.Kind == "")
+		}
+		if p.Swap.Param == "" || strings.TrimSpace(p.Swap.Cite) == "" || !declaredStr {
+			return errors.New("swap: a declared string param and a cite")
+		}
+	}
 	r := p.Ready
 	if p.Log == "" || r == nil || !ints[r.WithinParam] || r.EveryMs <= 0 || len(r.Probes) == 0 || r.NotReady == "" || r.NotReadyByDeadline == "" {
 		return errors.New("start/restart: log, and ready with an int within_param, every_ms, probes, not_ready and not_ready_by_deadline")
@@ -549,7 +576,13 @@ func (x *Executor) processStep(s *scope, actx *tr.ActionContext, act tr.Action, 
 		}
 		// The argv is expanded after the Before probes: one of them may set a
 		// field it names (the layout id a lookup resolved).
-		out, res, _ := x.start(s, ctx, p, func() ([]string, error) { return s.argv(p.Argv) }, setp, set)
+		out, res, _ := x.start(s, ctx, p, func() ([]string, error) {
+			argv, err := s.argv(p.Argv)
+			if err != nil {
+				return nil, err
+			}
+			return swapped(s, p, argv)
+		}, setp, set)
 		return out, res
 	})
 	if err != nil {
@@ -636,6 +669,48 @@ func (x *Executor) kill(s *scope, ctx context.Context, p *ProcessStep, set func(
 	return tr.OutcomeOK, res
 }
 
+// swapDir is the directory a step's swap names, or "" (no swap asked).
+func swapDir(s *scope, p *ProcessStep) string {
+	if p.Swap == nil {
+		return ""
+	}
+	return strings.TrimRight(s.params[p.Swap.Param], "/")
+}
+
+// swapped is argv with argv[0] taken from the step's swap directory (its
+// file name kept), or argv as it is.
+func swapped(s *scope, p *ProcessStep, argv []string) ([]string, error) {
+	dir := swapDir(s, p)
+	if dir == "" {
+		return argv, nil
+	}
+	if len(argv) == 0 {
+		return nil, errors.New("binary swap: no command line")
+	}
+	out := append([]string{dir + "/" + path.Base(argv[0])}, argv[1:]...)
+	return out, nil
+}
+
+// ExeHash reads the sha256 of the running process's executable
+// (/proc/PID/exe) and the line for exe's file name in dir/SHA256SUMS, in one
+// shell: why is "" only when both were read and are equal.
+func ExeHash(ctx context.Context, node Runner, pid, dir, exe string) (got, want, why string) {
+	name := path.Base(exe)
+	cmd := fmt.Sprintf(`g=$(sha256sum < /proc/%[1]s/exe | cut -c1-64) || exit 3; w=$(awk -v n=%[3]s '$2 == n || $2 == "*" n { print $1 }' %[2]s) || exit 4; echo "$g $w"`,
+		pid, ShellQuote(dir+"/SHA256SUMS"), ShellQuote(name))
+	stdout, stderr, code, err := Call(ctx, node.Run, cmd)
+	f := strings.Fields(stdout)
+	switch {
+	case err != nil || code != 0 || len(f) == 0:
+		return "", "", fmt.Sprintf("the executable of pid %s or %s/SHA256SUMS could not be read (exit %d): %s", pid, dir, code, FirstLine(stderr))
+	case len(f) < 2:
+		return f[0], "", fmt.Sprintf("%s/SHA256SUMS has no line for %s", dir, name)
+	case f[0] != f[1]:
+		return f[0], f[1], fmt.Sprintf("pid %s runs a binary of sha256 %s, not %s/%s (%s)", pid, f[0], dir, name, f[1])
+	}
+	return f[0], f[1], ""
+}
+
 func atoi(s string) int {
 	n, _ := strconv.Atoi(s)
 	return n
@@ -663,7 +738,7 @@ func (x *Executor) restart(s *scope, ctx context.Context, p *ProcessStep, set fu
 	case ProcUnreadable:
 		return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 	}
-	out, res, launched := x.start(s, ctx, p, func() ([]string, error) { return argv, nil }, set, setAny)
+	out, res, launched := x.start(s, ctx, p, func() ([]string, error) { return swapped(s, p, argv) }, set, setAny)
 	if launched {
 		// A new identity is recorded: the killed one is history.
 		if err := set("killed_pid", ""); err == nil {
@@ -704,6 +779,14 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	if state != ProcRunning {
 		res["detail"] = p.Name + " exited at once, or its identity could not be read"
 		return tr.OutcomeUnknown, res, false
+	}
+	if dir := swapDir(s, p); dir != "" {
+		got, want, why := ExeHash(ctx, s.node, pid, dir, argv[0])
+		res["exe"], res["exe_sha256"], res["exe_want"] = argv[0], got, want
+		if why != "" {
+			res["detail"] = "binary swap: " + why
+			return tr.OutcomeUnknown, res, false
+		}
 	}
 	b, _ := json.Marshal(argv)
 	for _, kv := range [][2]string{{"pid", pid}, {"pid_start", start}, {"launch_argv", string(b)}, {"exit_file", logPath + ".exit"}} {

@@ -45,7 +45,12 @@ const processDesc = head + `
 
 func processSetup(t *testing.T, n Runner, subs map[string]*subject) (*Executor, *tr.ActionContext, string) {
 	t.Helper()
-	x, actx, p := deviceSetupDesc(t, processDesc, n, nil)
+	return processSetupDesc(t, processDesc, n, subs)
+}
+
+func processSetupDesc(t *testing.T, desc string, n Runner, subs map[string]*subject) (*Executor, *tr.ActionContext, string) {
+	t.Helper()
+	x, actx, p := deviceSetupDesc(t, desc, n, nil)
 	x.Subject = func(_ *tr.ActionContext, name string) (Subject, error) {
 		s := subs[name]
 		s.f["name"] = name
@@ -202,5 +207,82 @@ func TestProcessParseRefusals(t *testing.T) {
 		if _, err := Parse([]byte(bad)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// swapDesc is processDesc with a binary swap on the restart (param
+// swap_bin_dir).
+var swapDesc = strings.Replace(strings.Replace(processDesc,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}],`,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}, {"name": "swap_bin_dir"}],`, 1),
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6",`,
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6", "swap": {"param": "swap_bin_dir", "cite": "x.go:7"},`, 1)
+
+// R2: a binary swap. A restart given swap_bin_dir relaunches the recorded
+// command line with argv[0]'s file name from that directory, and the
+// running process's executable must hash to that file's line in the
+// directory's SHA256SUMS: checked by its hash, not its path. Red controls:
+// a running binary whose hash is not the new one is unknown (not ok); a
+// directory with no line for it is unknown; a restart without the param
+// relaunches the old argv[0] and reads no hash.
+func TestProcessRestartSwapsTheBinaryCheckedByItsHash(t *testing.T) {
+	newHash := strings.Repeat("ab", 32)
+	run := func(hashes string, params map[string]string) (*ruleNode, map[string]string, *subject) {
+		n := (&ruleNode{}).on("sha256sum < /proc/6666/exe", answer{out: hashes}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+			on("/proc/6666", answer{out: "start 88\n"}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+		x, actx, p := processSetupDesc(t, swapDesc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx.History.Close()
+		for _, r := range readRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				out["detail"], _ = r.Result["detail"].(string)
+				out["exe_sha256"], _ = r.Result["exe_sha256"].(string)
+			}
+		}
+		return n, out, sub
+	}
+	// Green: relaunched from /new, the running executable is the new binary.
+	n, out, sub := run(newHash+" "+newHash+"\n", map[string]string{"proc": "s1", "swap_bin_dir": "/new/"})
+	if out["value"] != tr.OutcomeOK || out["exe_sha256"] != newHash || n.issued("' sh /new/svcd --x 'a b' >/dev/null") != 1 || n.issued(" /new/SHA256SUMS)") != 1 || sub.f["launch_argv"] != `["/new/svcd","--x","a b"]` {
+		t.Fatalf("swap: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
+	// Red: the running binary is not the new one (an old binary at the new path).
+	if _, out, _ := run(strings.Repeat("cd", 32)+" "+newHash+"\n", map[string]string{"proc": "s1", "swap_bin_dir": "/new"}); out["value"] != tr.OutcomeUnknown ||
+		!strings.Contains(out["detail"], "runs a binary of sha256 "+strings.Repeat("cd", 32)+", not /new/svcd") {
+		t.Fatalf("wrong binary: %v", out)
+	}
+	// Red: no line for it in the directory's SHA256SUMS.
+	if _, out, _ := run(newHash+"\n", map[string]string{"proc": "s1", "swap_bin_dir": "/new"}); out["value"] != tr.OutcomeUnknown || !strings.Contains(out["detail"], "has no line for svcd") {
+		t.Fatalf("no line: %v", out)
+	}
+	// Without the param: the old argv[0], no hash read.
+	n, out, _ = run("", map[string]string{"proc": "s1"})
+	if out["value"] != tr.OutcomeOK || n.issued("' sh /old/svcd --x 'a b' >/dev/null") != 1 || n.issued("sha256sum") != 0 {
+		t.Fatalf("no swap: %v %q", out, n.calls)
+	}
+	// A swap naming no declared string param does not load.
+	if _, err := Parse([]byte(strings.Replace(swapDesc, `"swap": {"param": "swap_bin_dir"`, `"swap": {"param": "nope"`, 1))); err == nil {
+		t.Fatal("a swap on an undeclared param loaded")
+	}
+}
+
+// A configuration key given as a step param overrides the run's var for
+// that step only: how a step names another binaries' directory (the CLI
+// after an upgrade's swap, a start from the new build) without a second
+// definition of the command.
+func TestAConfigKeyAsAStepParamOverridesItForThatStep(t *testing.T) {
+	n := (&ruleNode{}).on("ss -Hltnp", answer{}, answer{out: held}).on("setsid sh -c", answer{out: "5555\n"}).
+		on("/proc/5555", answer{out: "start 77\n"}).on("curl ", answer{out: `{"Name":"s1","Epoch":3}`})
+	sub := &subject{f: map[string]string{"addr": "127.0.0.1:9001", "epoch": "2"}}
+	x, actx, _ := processSetup(t, n, map[string]*subject{"s1": sub})
+	if out, err := x.Handler("p_start")(context.Background(), actx, tr.Action{Params: map[string]string{"svc": "s1", "bin": "/new"}}); err != nil || out["value"] != tr.OutcomeOK {
+		t.Fatalf("%v %v", out, err)
+	}
+	if sub.f["launch_argv"] != `["/new/svcd","--addr","127.0.0.1:9001"]` || actx.Vars["bin"] != "/b" {
+		t.Fatalf("argv %s, var bin %q", sub.f["launch_argv"], actx.Vars["bin"])
 	}
 }
