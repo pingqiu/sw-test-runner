@@ -13,6 +13,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -491,5 +493,112 @@ func TestMasterSwapIsCheckedByTheBinarysHash(t *testing.T) {
 	}
 	if r := run("", map[string]string{"process": "blockmaster"}); r.err == nil || !strings.Contains(r.err.Error(), "swap_bin_dir") || len(r.records) != 1 || r.records[0].Kind != tr.HistoryEnd {
 		t.Fatalf("no directory: %v %+v", r.err, r.records)
+	}
+}
+
+// R3: the graceful master stop. SIGTERM by the recorded identity (its
+// command line read first), a wait until gone, and the exit status the
+// spawn's waiter recorded as the answer: ok on 0. Then the stopped master
+// may be restarted onto the new binaries (v3_op_swap). Red controls: a
+// non-zero exit status is unknown, never ok; no status recorded is
+// unknown; a master already gone (nothing sent) is refused; a master the
+// runner already stopped is refused.
+func TestGracefulMasterStopAnswersByTheExitStatus(t *testing.T) {
+	run := func(exit string, gone bool, killed string) (eqRun, tr.HistoryRecord) {
+		mk, _ := json.Marshal(faultProc{Name: "blockmaster", PID: "77", Start: "700", KilledPID: killed})
+		term := eqAnswer{out: "sent " + cmdline(masterArgv) + "\n"}
+		if gone {
+			term = eqAnswer{out: "gone\n"}
+		}
+		exitAns := []eqAnswer{{out: exit}}
+		if exit == "" {
+			exitAns = []eqAnswer{{code: 1}}
+		}
+		c := eqCase{name: "stop", params: map[string]string{"stop_seconds": "2"},
+			vars: faultVars(t, map[string]string{masterVar: string(mk), "own_script": "/own.sh", "owner": "tok"}), vols: faultVols(false),
+			rules: []eqRule{
+				{"kill -TERM 77", []eqAnswer{term}},
+				{"/proc/77", []eqAnswer{{out: "absent\n"}}},
+				{"cat /w/owned", []eqAnswer{{out: masterLedger}}},
+				{"cat /w/log/blockmaster.exit", exitAns},
+			}}
+		r := runEq(t, v3OpStopMaster, c, false)
+		for _, rec := range r.records {
+			if rec.Kind == tr.HistoryComplete {
+				return r, rec
+			}
+		}
+		t.Fatalf("no completion: %v %+v", r.err, r.records)
+		return r, tr.HistoryRecord{}
+	}
+	r, rec := run("0 1800000000000000000\n", false, "")
+	var p faultProc
+	_ = json.Unmarshal([]byte(r.vars[masterVar]), &p)
+	if r.err != nil || rec.Outcome != tr.OutcomeOK || rec.Verb != "kill" || rec.Result["exit_status"] != float64(0) || p.KilledPID != "77" || strings.Join(p.Argv, " ") != strings.Join(masterArgv, " ") {
+		t.Fatalf("green: %v %+v %+v", r.err, rec, p)
+	}
+	var inv tr.HistoryRecord
+	for _, x := range r.records {
+		if x.Kind == tr.HistoryInvoke {
+			inv = x
+		}
+	}
+	if inv.Op != "Env.Kill" || inv.Args["signal"] != "TERM" || inv.Args["process"] != "blockmaster" {
+		t.Fatalf("recorded as %+v", inv)
+	}
+	if _, rec := run("1 1800000000000000000\n", false, ""); rec.Outcome != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(rec.Result["detail"]), "exited with status 1 on SIGTERM") {
+		t.Fatalf("status 1: %+v", rec)
+	}
+	if _, rec := run("", false, ""); rec.Outcome != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(rec.Result["detail"]), "no exit status was recorded") {
+		t.Fatalf("no status: %+v", rec)
+	}
+	if _, rec := run("0 1\n", true, ""); rec.Outcome != tr.OutcomeRefused || !strings.Contains(fmt.Sprint(rec.Result["detail"]), "nothing sent") {
+		t.Fatalf("already gone: %+v", rec)
+	}
+	if _, rec := run("0 1\n", false, "77"); rec.Outcome != tr.OutcomeRefused || !strings.Contains(fmt.Sprint(rec.Result["detail"]), "already stopped by the runner") {
+		t.Fatalf("already stopped: %+v", rec)
+	}
+}
+
+// R3: the planned return to the same host. v3_op_move_same is v3_op_move
+// with the volume's OWN host as the target (server, data and control
+// addresses), its own request id, the same op and verb, and it leaves the
+// current host unchanged. Red controls, on the description: no word of it
+// names the next host, and it sets no volume.cur.
+func TestMoveSameTargetsTheVolumesOwnHost(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("product", "actions.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Actions []map[string]any `json:"actions"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var same, move map[string]any
+	for _, a := range doc.Actions {
+		switch a["action"] {
+		case "v3_op_move_same":
+			same = a
+		case "v3_op_move":
+			move = a
+		}
+	}
+	if same == nil || move == nil {
+		t.Fatal("v3_op_move_same or v3_op_move missing")
+	}
+	if same["op"] != move["op"] || same["verb"] != move["verb"] {
+		t.Fatalf("op %v verb %v, the move's %v %v", same["op"], same["verb"], move["op"], move["verb"])
+	}
+	raw, _ := json.Marshal(same)
+	text := string(raw)
+	for _, w := range []string{`"--target-host","{{volume.server}}","--target-data","{{volume.data_addr}}","--target-ctrl","{{volume.ctrl_addr}}"`, `"5":"{{volume.server}}"`, `-return-{{volume.epoch}}`} {
+		if !strings.Contains(text, w) {
+			t.Errorf("v3_op_move_same lacks %s", w)
+		}
+	}
+	if strings.Contains(text, "next_") || strings.Contains(text, `"volume.cur"`) {
+		t.Errorf("v3_op_move_same names the next host or changes volume.cur: %s", text)
 	}
 }

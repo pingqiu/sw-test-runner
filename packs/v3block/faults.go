@@ -724,6 +724,90 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	return e.restartMasterOp(ctx, actx, node, optionalParam(act, "process"), time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 60))*time.Second, optionalParam(act, "swap_bin_dir"))
 }
 
+// v3OpStopMaster stops the blockmaster gracefully (T5 R3): SIGTERM to the
+// recorded process by its pid and start time (declared.SignalCmd, its
+// command line read first, so a later restart or swap relaunches it), a
+// wait until it is gone, and its exit status (the spawn's waiter writes
+// WORK/log/<ledger name>.exit) as the answer: ok on status 0 (blockmaster
+// closes and returns 0 on SIGTERM: cmd/blockmaster/main.go:366-376, :222),
+// unknown on any other status, on an exit not seen within stop_seconds, or
+// with no status recorded; refused when nothing was sent (not running, or
+// another process holds the pid). It is recorded as the kill it is (verb
+// kill, Env.Kill, args signal TERM): to every checker the master is down.
+func v3OpStopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, err := opConfig(actx, act, "v3_op_stop_master")
+	if err != nil {
+		return nil, err
+	}
+	bound := time.Duration(actions.ParseInt(optionalParam(act, "stop_seconds"), 20)) * time.Second
+	p, why := resolveProc(ctx, actx, node, e, "blockmaster")
+	args := map[string]any{"process": "blockmaster", "signal": "TERM"}
+	return recordBounded(ctx, actx, e, "kill", "", args, func(ctx context.Context) (string, map[string]any) {
+		switch {
+		case why != "":
+			return tr.OutcomeRefused, map[string]any{"detail": why}
+		case p.PID == "" || !digits.MatchString(p.PID) || !digits.MatchString(p.Start):
+			return tr.OutcomeRefused, map[string]any{"detail": "no blockmaster identity recorded: nothing sent"}
+		case p.KilledPID == p.PID:
+			return tr.OutcomeRefused, map[string]any{"detail": "the blockmaster was already stopped by the runner: nothing sent"}
+		}
+		entries, lwhy := ledger(ctx, node, e.work)
+		var name string
+		for _, x := range entries {
+			if x.pid == p.PID && x.start == p.Start && isMasterEntry(x.name) {
+				name = x.name
+			}
+		}
+		if lwhy != "" || name == "" {
+			return tr.OutcomeRefused, map[string]any{"detail": "the blockmaster (pid " + p.PID + ") is not in the ledger: nothing sent " + lwhy}
+		}
+		res := map[string]any{"pid": p.PID, "pid_start": p.Start}
+		stdout, stderr, code, err := node.Run(ctx, declared.SignalCmd("/proc", p.PID, p.Start, "TERM"))
+		out := strings.TrimSpace(stdout)
+		switch {
+		case err == nil && code == 0 && out == "gone":
+			res["detail"] = "the blockmaster (pid " + p.PID + ") is not running: nothing sent"
+			return tr.OutcomeRefused, res
+		case err != nil || code != 0 || !strings.HasPrefix(out, "sent "):
+			res["detail"] = fmt.Sprintf("SIGTERM not known sent (exit %d): %s", code, firstLine(stderr))
+			if code == 3 {
+				return tr.OutcomeRefused, res // its identity could not be read: nothing sent
+			}
+			return tr.OutcomeUnknown, res
+		}
+		argv, aerr := declared.DecodeArgv(strings.TrimPrefix(out, "sent "))
+		if aerr != nil {
+			res["detail"] = "SIGTERM sent, but its command line is unreadable: " + aerr.Error()
+			return tr.OutcomeUnknown, res
+		}
+		p.KilledPID, p.Argv = p.PID, argv
+		p.save(actx)
+		if why := waitGone(ctx, node, p.PID, p.Start, bound); why != "" {
+			res["detail"] = why
+			return tr.OutcomeUnknown, res
+		}
+		exitf := e.work + "/log/" + name + ".exit"
+		var status string
+		for end := time.Now().Add(5 * time.Second); ; {
+			o, _, c, err := node.Run(ctx, "cat "+shellQuote(exitf))
+			if f := strings.Fields(o); err == nil && c == 0 && len(f) == 2 {
+				status = f[0]
+				break
+			}
+			if time.Now().After(end) || !declared.Pause(ctx, 100*time.Millisecond) {
+				res["detail"] = "the blockmaster is gone but no exit status was recorded in " + exitf
+				return tr.OutcomeUnknown, res
+			}
+		}
+		res["exit_status"] = actions.ParseInt(status, -1)
+		if status != "0" {
+			res["detail"] = "the blockmaster exited with status " + status + " on SIGTERM"
+			return tr.OutcomeUnknown, res
+		}
+		return tr.OutcomeOK, res
+	})
+}
+
 // v3OpSwap switches a process from its old binary to a new one (T5 R2):
 // the restart of a process the runner stopped or killed, with argv[0]'s file
 // name from swap_bin_dir (required), the running executable checked by its

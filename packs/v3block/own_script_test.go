@@ -251,3 +251,58 @@ func TestOwnTeardownRefusesAPrefixThatIsNotRunScoped(t *testing.T) {
 		t.Fatalf("a prefix without the run's trailing separator was accepted: %q", out)
 	}
 }
+
+// spawn keeps the process's exit status: the recorded pid is the process
+// itself (the waiter's child), and once it exits WORK/log/NAME.exit holds
+// "<wait status> <ns>": 0 for a clean exit, 128+n for a signal. Red
+// controls: a SIGTERM'd process that exits 0 on it records 0; a SIGKILL'd
+// one records 137, never 0.
+func TestOwnSpawnRecordsTheExitStatus(t *testing.T) {
+	needLinux(t)
+	if _, err := exec.LookPath("ss"); err != nil {
+		t.Skip("ss not installed")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	// A listener that exits 0 on SIGTERM, as blockmaster does.
+	srv := `import signal, socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+signal.pause()`
+	for name, sig := range map[string]syscall.Signal{"term": syscall.SIGTERM, "kill": syscall.SIGKILL} {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		out, code := own(t, nil, "spawn", work, tok, name, port, "--", "python3", "-c", srv, port)
+		if code != 0 {
+			t.Fatalf("%s: spawn %d %q", name, code, out)
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace(out))
+		if b, _ := os.ReadFile(filepath.Join(work, "log", name+".pid")); strings.TrimSpace(string(b)) != strconv.Itoa(pid) {
+			t.Fatalf("%s: pid file %q, spawn answered %d", name, b, pid)
+		}
+		if err := syscall.Kill(pid, sig); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{"term": "0", "kill": "137"}[name]
+		var got string
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if b, err := os.ReadFile(filepath.Join(work, "log", name+".exit")); err == nil {
+				got = strings.Fields(string(b))[0]
+				break
+			}
+		}
+		if got != want {
+			t.Fatalf("%s: exit status %q, want %s", name, got, want)
+		}
+	}
+}

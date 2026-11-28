@@ -303,7 +303,7 @@
           {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
            "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "{{launched.pid}}"],
            "failure": "recording ownership: {{stderr_first_line}}",
-           "cite": "scenarios/v3block/m0-own.sh:175-180 (record): the run's ledger, so the teardown stops the process by its identity"}
+           "cite": "scenarios/v3block/m0-own.sh:189-194 (record): the run's ledger, so the teardown stops the process by its identity"}
         ],
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,
@@ -346,7 +346,7 @@
       "runner_deadline_seconds": 60, "plus_param": {"name": "kill_seconds", "default": 20},
       "record": {"volume": "", "args": {"process": "{{process}}", "volume": {"template": "{{process.volume}}", "optional": true}, "signal": "KILL", "pid": {"template": "{{process.pid}}", "type": "int", "optional": true}}},
       "process": {"op": "kill", "subject": "process", "name": "process", "within_param": "kill_seconds",
-        "cite": "the process from the run's records (blockmaster: the ownership ledger, scenarios/v3block/m0-own.sh:72 spawn; blockvolume:<i>: the holder v3_op_attach started for volume i of v3_op_spec), killed by its pid and start time"},
+        "cite": "the process from the run's records (blockmaster: the ownership ledger, scenarios/v3block/m0-own.sh:154-188 spawn; blockvolume:<i>: the holder v3_op_attach started for volume i of v3_op_spec), killed by its pid and start time"},
       "note": "a fault touches every volume: the record's volume is empty and its args name the process and, for a holder, its volume"
     },
     {
@@ -359,7 +359,7 @@
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "pause", "{{config.work}}", "{{config.owner}}", "{{store}}", "{{bound_seconds}}"],
         "runner_deadline_seconds": 30,
-        "cite": "scenarios/v3block/m0-own.sh:99-135 (pause: the store process by its pid and start time from the run's ownership ledger only; ONE detached helper re-checks the start time, sends SIGSTOP, acknowledges, sleeps bound_seconds, re-checks and sends SIGCONT; ok only with its acknowledgement, refused when nothing was stopped, unknown when none came), randomrun/inop.go:467-496 (the driver pauses it right before the operation's first attempt)",
+        "cite": "scenarios/v3block/m0-own.sh:100-136 (pause: the store process by its pid and start time from the run's ownership ledger only; ONE detached helper re-checks the start time, sends SIGSTOP, acknowledges, sleeps bound_seconds, re-checks and sends SIGCONT; ok only with its acknowledgement, refused when nothing was stopped, unknown when none came), randomrun/inop.go:467-496 (the driver pauses it right before the operation's first attempt)",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "process": "string", "pid": "int", "paused_ns": "int", "bound_seconds": "int", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"process": "{{store}}"},
           "result": {"pid": "pid", "paused_ns": "paused_ns", "bound_seconds": "bound_seconds"}, "detail": "store pause: {{answer.error}}"}
@@ -375,7 +375,7 @@
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "continue", "{{config.work}}", "{{config.owner}}", "{{store}}"],
         "runner_deadline_seconds": 30,
-        "cite": "scenarios/v3block/m0-own.sh:136-144 (continue: the same ledger process, SIGCONT; one the helper already resumed is continued again, harmlessly, and a later SIGCONT from the helper checks the start time first), randomrun/inop.go:467-496 (the driver continues it right after the operation's last attempt)",
+        "cite": "scenarios/v3block/m0-own.sh:137-145 (continue: the same ledger process, SIGCONT; one the helper already resumed is continued again, harmlessly, and a later SIGCONT from the helper checks the start time first), randomrun/inop.go:467-496 (the driver continues it right after the operation's last attempt)",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "process": "string", "pid": "int", "continued_ns": "int", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1}, "match": {"process": "{{store}}"},
           "result": {"pid": "pid", "continued_ns": "continued_ns"}, "detail": "store continue: {{answer.error}}"}
@@ -406,7 +406,7 @@
           {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
            "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{process.server}}", "{{launched.pid}}"],
            "failure": "recording ownership: {{stderr_first_line}}",
-           "cite": "scenarios/v3block/m0-own.sh:175-180 (record): a restarted process is in the same ledger, so the teardown stops it like any other"}
+           "cite": "scenarios/v3block/m0-own.sh:189-194 (record): a restarted process is in the same ledger, so the teardown stops it like any other"}
         ],
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,
@@ -525,6 +525,40 @@
       },
       "on_outcome_set": {"ok": {"volume.intent": "not_held"}, "unknown": {"volume.intent": "unsettled"}},
       "note": "the planned move: the stop's hand-over, then move --clean; a move that answered ok leaves the volume held by no one until the attach on its target (v3_op_attach host=1)"
+    },
+    {
+      "action": "v3_op_move_same", "verb": "move", "op": "MoveAdmission.IssueClean", "kind": "sequence", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "runner_deadline_seconds": 360,
+      "record": {"volume": "{{volume.name}}", "args": {"from": "{{volume.server}}", "to": "{{volume.server}}", "epoch": {"template": "{{volume.epoch}}", "type": "int"}, "request": "{{volume.name}}-return-{{volume.epoch}}"}},
+      "sequence": {
+        "steps_of": {"action": "v3_op_stop", "detail_prefix": "stop: "},
+        "changes_from": "disconnect",
+        "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
+        "steps": [
+          {"name": "move", "kind": "command",
+           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
+             "--target-host", "{{volume.server}}", "--target-data", "{{volume.data_addr}}", "--target-ctrl", "{{volume.ctrl_addr}}",
+             "--request-id", "{{volume.name}}-return-{{volume.epoch}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "judge": {"kind": "exit_code", "path": "ops workspace move --clean"},
+           "not_run": "{{error}}", "not_run_drops_result": true,
+           "result_answered": {"exit": {"template": "{{exit}}", "type": "int"}},
+           "failure": "{{output_first_line}}",
+           "answer": {
+             "kind": "first_line",
+             "pattern": "^clean move issued: volume (\\S+) request (\\S+): r1@(\\d+) -> r1@(\\d+) on (\\S+) \\(sealed HEAD gen (\\d+), remote LSN (\\d+)\\)\\r?$",
+             "match": {"1": "{{volume.name}}", "2": "{{volume.name}}-return-{{volume.epoch}}", "3": "{{volume.epoch}}", "5": "{{volume.server}}"},
+             "failure": "the move answer does not name this move: {{stdout_first_line}}",
+             "capture": {"new_epoch": "4", "head_gen": "6", "remote_lsn": "7"}
+           },
+           "result": {"new_epoch": "{{step.move.new_epoch}}", "head_gen": "{{step.move.head_gen}}", "remote_lsn": "{{step.move.remote_lsn}}"},
+           "cite": "cmd/sw-block/workspace.go:89 (move), cmd/sw-block/workspace_clean.go:31, :40 (--clean), :57 (the answer line); packs/v3block/product/outcomes.json:87-93 (the move's rows)"}
+        ]
+      },
+      "on_outcome_set": {"ok": {"volume.intent": "not_held"}, "unknown": {"volume.intent": "unsettled"}},
+      "note": "the planned return to the SAME host (an upgrade's volume host, docs/volume-lifecycle.md:330-338): the stop's hand-over, then move --clean with the volume's own host as target; the holder then starts there again at the new epoch (v3_op_attach on the same host, with the new binaries for an upgrade); the current host is unchanged"
     },
     {
       "action": "v3_op_write", "verb": "write", "op": "HolderInterface.Write", "kind": "device", "runs_on": "step_node",
@@ -792,6 +826,7 @@
   ],
   "exceptions": [
     {"action": "v3_op_restart", "why": "a fault's repair whose blockmaster case is not declared: the blockmaster relaunches through the ownership script's spawn, which records the new identity in the ledger, the identity is read back from the ledger whatever spawn's exit, it is ready when a master call (a resolve of the first volume) answers ok or refused, and after it the unit's supervision relaunches holders that fenced while the master was down. A holder's restart is declared (v3_op_restart_holder): this handler hands every other process to it, unchanged", "declarable_with": "a process restart whose launcher is a declared command that records the identity itself (read back from a ledger subject), a readiness probe that is a self-reported answer of ok or refused, and a step after the operation that runs the unit's supervision", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
+    {"action": "v3_op_stop_master", "why": "a graceful blockmaster stop (T5 upgrade step 1): SIGTERM to the ledger's blockmaster by its pid and start time (its command line read first, so v3_op_restart or v3_op_swap relaunches it), a wait until it is gone, and its exit status from the spawn's waiter (scenarios/v3block/m0-own.sh spawn: WORK/log/NAME.exit) as the answer: ok on status 0 (cmd/blockmaster/main.go:366-376: on SIGTERM it closes and returns 0, 1 on a failed close; :222 os.Exit), unknown on another status, on no exit within stop_seconds or with no status recorded, refused when nothing was sent; recorded as the kill it is (verb kill, Env.Kill, args signal TERM)", "declarable_with": "a process op that sends a declared signal and answers by the exit status the launcher's waiter recorded", "runner_deadline_seconds": 60, "plus_param": {"name": "stop_seconds", "default": 20}},
     {"action": "v3_op_swap", "why": "a binary swap (T5 upgrade): v3_op_restart with swap_bin_dir required, recorded as the restart it is (verb restart, Env.Restart); the blockmaster relaunched by v3_op_restart's spawn with argv[0] from the new directory, a holder by the declared v3_op_restart_holder's swap; the running executable is checked by its sha256 against the new directory's SHA256SUMS (declared.ExeHash)", "declarable_with": "v3_op_restart declared, with its swap", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
     {"action": "v3_op_healthy", "why": "an observation of health after faults: polls the master and every live holder within a bound", "declarable_with": "an observation over every subject of a kind (the master and each live holder) polled until a declared health condition holds within a bound", "runner_deadline_seconds": 60, "plus_param": {"name": "wait_seconds", "default": 0}}
   ],

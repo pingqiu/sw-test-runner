@@ -237,8 +237,11 @@ func WaitGone(ctx context.Context, node Runner, pid, start string, bound time.Du
 // such pid, or another process now holds it: nothing sent), "sent <base64
 // of /proc/PID/cmdline>", or exits 3 (its identity could not be read:
 // nothing sent) or 4 (the kill call failed).
-func KillCmd(proc, pid, start string) string {
-	return fmt.Sprintf(`if [ -e %[1]s/%[2]s ]; then s=$(cat %[1]s/%[2]s/stat) || exit 3; s=${s##*) }; set -- $s; [ -n "${20}" ] || exit 3; [ "${20}" = %[3]s ] || { echo gone; exit 0; }; a=$(base64 -w0 < %[1]s/%[2]s/cmdline) || exit 3; kill -KILL %[2]s || exit 4; echo "sent $a"; else echo gone; fi`, proc, pid, start)
+func KillCmd(proc, pid, start string) string { return SignalCmd(proc, pid, start, "KILL") }
+
+// SignalCmd is KillCmd with another signal (TERM: a graceful stop).
+func SignalCmd(proc, pid, start, sig string) string {
+	return fmt.Sprintf(`if [ -e %[1]s/%[2]s ]; then s=$(cat %[1]s/%[2]s/stat) || exit 3; s=${s##*) }; set -- $s; [ -n "${20}" ] || exit 3; [ "${20}" = %[3]s ] || { echo gone; exit 0; }; a=$(base64 -w0 < %[1]s/%[2]s/cmdline) || exit 3; kill -%[4]s %[2]s || exit 4; echo "sent $a"; else echo gone; fi`, proc, pid, start, sig)
 }
 
 // DecodeArgv reads a base64 /proc/PID/cmdline into its argv.

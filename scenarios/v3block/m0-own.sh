@@ -5,7 +5,8 @@
 #   m0-own.sh spawn WORK TOKEN NAME PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
-#                                             and is held by that process (or it exits: fail)
+#                                             and is held by that process (or it exits: fail); its
+#                                             exit status, once it exits, in WORK/log/NAME.exit
 #   m0-own.sh record WORK TOKEN NAME PID      record a process started elsewhere, with its start time
 #   m0-own.sh pause WORK TOKEN NAME BOUND     pause the recorded process NAME, found by its pid and
 #                                             start time in WORK/owned only, through ONE detached
@@ -160,8 +161,21 @@ spawn)
     held=$(listening "$p") || die "cannot read the listeners of port $p: $name not started"
     [ -z "$held" ] || die "port $p already listens (pids $(echo $held)): $name not started"
   done
-  setsid "$@" > "$w/log/$name.log" 2>&1 < /dev/null &
-  pid=$!
+  # A waiter keeps the process's exit status: WORK/log/NAME.exit holds
+  # "<wait status> <unix ns>" once it exits (written whole, by a rename),
+  # so a graceful stop answers by that status. The process keeps its own
+  # pid (the waiter's child), written whole to WORK/log/NAME.pid.
+  pidf="$w/log/$name.pid" exitf="$w/log/$name.exit"
+  (
+    setsid "$@" > "$w/log/$name.log" 2>&1 < /dev/null &
+    c=$!
+    echo "$c" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
+    wait "$c"
+    s=$?
+    echo "$s $(date +%s%N)" > "$exitf.tmp" && mv "$exitf.tmp" "$exitf"
+  ) > /dev/null 2>&1 < /dev/null &
+  for i in $(seq 1 100); do [ -s "$pidf" ] && break; sleep 0.05; done
+  pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid recorded (see $w/log/$name.log)"
   st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
   echo "$pid $st $name" >> "$w/owned"
   for i in $(seq 1 240); do
