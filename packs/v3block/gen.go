@@ -260,6 +260,7 @@ type blockModel struct {
 	lastW map[string]map[int]wrote
 	c3    map[string]*c3Pair
 	wins  []*pairWin
+	hold  holdCost
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -378,10 +379,13 @@ func (m *blockModel) firstName(ok func(v *genVol) bool) string {
 // that the operator pages do not say is refused.
 func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	var cs []GenOp
+	withheld := 0
+	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
 		// A side of a pending restore pair is not stopped, moved or deleted
 		// before its pair window (C3).
 		if (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && m.pending(m.vols[o.Volume]) {
+			withheld++
 			return
 		}
 		cs = append(cs, o)
@@ -478,7 +482,9 @@ func (m *blockModel) Negatives() []GenOp {
 			// Answered unknown (the actions cannot prove it changed
 			// nothing), it takes its volume out of the run: not on a side of
 			// a pending restore pair, whose C3 directions it would end.
-			if len(v.snaps) >= MaxSnapshots && (oldPairs || !m.pending(v)) {
+			if len(v.snaps) >= MaxSnapshots && !oldPairs && m.pending(v) {
+				m.hold.withhold(1)
+			} else if len(v.snaps) >= MaxSnapshots {
 				add(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)), limEleventhSnap)
 			}
 			if len(v.snaps) > 0 {
@@ -1194,6 +1200,13 @@ func (m *blockModel) FaultRan(action, process, outcome string) {
 	switch {
 	case action == FaultKill && (outcome == tr.OutcomeOK || outcome == tr.OutcomeUnknown):
 		v.killed, v.restarted = true, false
+		if m.inDependency(v) {
+			if m.pending(v) {
+				m.hold.depKillsIn++
+			} else {
+				m.hold.depKillsOut++
+			}
+		}
 	case action == FaultRestart && v.killed && outcome == tr.OutcomeOK:
 		v.restarted = true
 	case action == FaultRestart && v.killed:

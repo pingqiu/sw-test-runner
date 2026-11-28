@@ -310,3 +310,33 @@ func TestNightSeparatesViolationsFromCoverage(t *testing.T) {
 		t.Fatalf("a clean night: %q", clean.Summary)
 	}
 }
+
+// The night prints each run's pair hold (its coverage "pair_hold"), the
+// longest hold also as a share of the run, so a hold that covers most of a
+// short run shows; the dependency-kill cell is a fault cell of the union.
+func TestNightPrintsThePairHoldAndUnionsTheDependencyKillCell(t *testing.T) {
+	ck, h := checksFile(t, "unknowns resolved: 1"), historyFile(t, "C0")
+	hold := map[string]any{"pairs": 2, "withheld_ops": 30, "withheld_draws": 12, "deflected_fault_targets": 1, "deflected_store_pause_detaches": 0,
+		"longest_hold_ops": 240, "held_ops": 300, "learnt_ops": 300, "dependency_kills_in_hold": 2, "dependency_kills_outside_hold": 0}
+	cov := func(n int) string {
+		c := map[string]any{"cells": map[string]int{"c": 1}, "fault_cells": map[string]int{}, "cells_never_reached": []string{}, "pair_hold": hold}
+		if n > 0 {
+			c["fault_cells"] = map[string]int{"kill|restore_dependency_outside_pair_window": n}
+		} else {
+			c["cells_never_reached"] = []string{"kill|restore_dependency_outside_pair_window"}
+		}
+		return writeJSON(t, "gen-coverage.json", c)
+	}
+	rep := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov(0), Checks: ck, History: h}})
+	want := "run 0 pair hold: 2 pairs; withheld 30 operations in 12 draws; deflected 1 fault targets and 0 store-pause detaches; longest hold 240 ops (80% of 300); dependency kills 2 in a hold, 0 outside"
+	if rep.Runs[0].HoldLine != want {
+		t.Fatalf("hold line %q, want %q", rep.Runs[0].HoldLine, want)
+	}
+	if !slices.Contains(rep.UnionNeverReached, "kill|restore_dependency_outside_pair_window") {
+		t.Fatalf("the cell missed by every run is not in the union's never reached: %v", rep.UnionNeverReached)
+	}
+	rep = Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov(0), Checks: ck, History: h}, {Index: 1, Exit: 0, Coverage: cov(1), Checks: ck, History: h}})
+	if slices.Contains(rep.UnionNeverReached, "kill|restore_dependency_outside_pair_window") || rep.UnionFaultCells["kill|restore_dependency_outside_pair_window"] != 1 {
+		t.Fatalf("one run reached it: %v %v", rep.UnionNeverReached, rep.UnionFaultCells)
+	}
+}

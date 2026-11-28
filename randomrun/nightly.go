@@ -81,7 +81,43 @@ type NightRun struct {
 	// (a FAIL of kind coverage, or a count of zero); Violations the others
 	// that failed (a FAIL of kind violation, any other verdict, not run).
 	CoverageFails []string `json:"coverage_fails,omitempty"`
-	Violations    []string `json:"violations,omitempty"`
+	// PairHold is the run's coverage "pair_hold" (a model's restore-pair
+	// holds and what they took from the run), when it has one; HoldLine is
+	// it as the night prints it.
+	PairHold   *PairHold `json:"pair_hold,omitempty"`
+	HoldLine   string    `json:"hold_line,omitempty"`
+	Violations []string  `json:"violations,omitempty"`
+}
+
+// PairHold is a run's coverage "pair_hold": the restore pairs, the
+// candidates the holds withheld and in how many draws, the in-operation
+// fault targets and store-pause detaches they deflected, the longest hold
+// and all held operations, against the run's learnt operations.
+type PairHold struct {
+	Pairs          int `json:"pairs"`
+	WithheldOps    int `json:"withheld_ops"`
+	WithheldDraws  int `json:"withheld_draws"`
+	FaultTargets   int `json:"deflected_fault_targets"`
+	StoreDetaches  int `json:"deflected_store_pause_detaches"`
+	LongestHoldOps int `json:"longest_hold_ops"`
+	HeldOps        int `json:"held_ops"`
+	LearntOps      int `json:"learnt_ops"`
+	// Holder kills of a volume in a live restore dependency, during a hold
+	// and outside one (the latter is the fault cell
+	// kill|restore_dependency_outside_pair_window).
+	DepKillsIn  int `json:"dependency_kills_in_hold"`
+	DepKillsOut int `json:"dependency_kills_outside_hold"`
+}
+
+// Line is the hold as the night prints it, the longest hold also as a
+// share of the run.
+func (h *PairHold) Line(index int) string {
+	share := 0
+	if h.LearntOps > 0 {
+		share = h.LongestHoldOps * 100 / h.LearntOps
+	}
+	return fmt.Sprintf("run %d pair hold: %d pairs; withheld %d operations in %d draws; deflected %d fault targets and %d store-pause detaches; longest hold %d ops (%d%% of %d); dependency kills %d in a hold, %d outside",
+		index, h.Pairs, h.WithheldOps, h.WithheldDraws, h.FaultTargets, h.StoreDetaches, h.LongestHoldOps, share, h.LearntOps, h.DepKillsIn, h.DepKillsOut)
 }
 
 // verdict is one checker's entry in checks.json.
@@ -227,6 +263,7 @@ func Judge(nightly uint64, runs []NightRun) NightReport {
 			Cells  map[string]int `json:"cells"`
 			Never  []string       `json:"cells_never_reached"`
 			Faults map[string]int `json:"fault_cells"`
+			Hold   *PairHold      `json:"pair_hold"`
 		}
 		r.UnknownsResolved, r.ChecksNote = unknownsResolved(r.Checks)
 		b, err := os.ReadFile(r.Coverage)
@@ -251,6 +288,9 @@ func Judge(nightly uint64, runs []NightRun) NightReport {
 				never[c]++
 			}
 			r.Faults = cov.Faults != nil
+			if cov.Hold != nil {
+				r.PairHold, r.HoldLine = cov.Hold, cov.Hold.Line(r.Index)
+			}
 			for c, n := range cov.Faults {
 				if strings.HasSuffix(c, "|hit") && n > 0 {
 					if r.InOpHits == nil {

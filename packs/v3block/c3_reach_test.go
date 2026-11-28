@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/randomrun"
@@ -150,13 +151,26 @@ func judgeC3(t *testing.T, history string) c3Verdict {
 		}
 	}
 	out := filepath.Join(filepath.Dir(history), "checks.json")
-	cmd := exec.Command(py, "-I", filepath.Join("..", "..", "checkers", "history_check.py"), history, "--json", out, "--checkers", "C3")
-	if b, err := cmd.CombinedOutput(); err != nil {
+	// Bounded: the test's deadline (or 5 minutes), so a stuck checker is
+	// killed and waited for, never left running past the test.
+	end := time.Now().Add(5 * time.Minute)
+	if d, ok := t.Deadline(); ok && d.Before(end) {
+		end = d
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), end)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, py, "-I", filepath.Join("..", "..", "checkers", "history_check.py"), history, "--json", out, "--checkers", "C3")
+	cmd.WaitDelay = 10 * time.Second
+	b, err := cmd.CombinedOutput() // waits for the process, which the context kills at the deadline
+	if ctx.Err() != nil {
+		t.Fatalf("checker: %v past its deadline\n%s", ctx.Err(), b)
+	}
+	if err != nil {
 		if _, ok := err.(*exec.ExitError); !ok {
 			t.Fatalf("checker: %v\n%s", err, b)
 		}
 	}
-	b, err := os.ReadFile(out)
+	b, err = os.ReadFile(out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,6 +280,11 @@ func TestEveryRestorePairIsExercisedByConstruction(t *testing.T) {
 		if bad := unexercised(forced); len(bad) != 0 || forced.Judged == 0 {
 			t.Errorf("seed %d: by construction: judged %d, %v", seed, forced.Judged, bad)
 		}
+		cov := runCoverage(t, p)
+		if bad := modelAgreesWithC3(cov, full); len(bad) != 0 {
+			t.Errorf("seed %d: the generator's C3 is not the checker's: %v", seed, bad)
+		}
+		t.Logf("seed %d: pair_hold %v", seed, cov["pair_hold"])
 	}
 	oldPairs = true
 	defer func() { oldPairs = false }()
@@ -478,4 +497,60 @@ func TestAPairSideMidWindowIsNoFaultTarget(t *testing.T) {
 		}
 	}
 	oldPairs = false
+}
+
+// runCoverage is a fake run's gen-coverage.json (beside its history).
+func runCoverage(t *testing.T, history string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(history), "gen-coverage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cov map[string]any
+	if err := json.Unmarshal(b, &cov); err != nil {
+		t.Fatal(err)
+	}
+	return cov
+}
+
+// modelAgreesWithC3: C3 is the definition. Every direction the generator
+// calls exercised (coverage pairs_c3) must be one the checker does not
+// report "not exercised"; each disagreement is returned.
+func modelAgreesWithC3(cov map[string]any, v c3Verdict) []string {
+	var bad []string
+	pairs, _ := cov["pairs_c3"].([]any)
+	for _, x := range pairs {
+		p, _ := x.(map[string]any)
+		src, tgt, _ := strings.Cut(p["pair"].(string), "|")
+		for _, d := range []struct {
+			key, finding string
+		}{
+			{"source_to_target", src + " -> " + tgt + " not exercised: no write to the source"},
+			{"target_to_source", tgt + " -> " + src + " not exercised: no write to the target"},
+		} {
+			if p[d.key] != true {
+				continue
+			}
+			for _, f := range v.Findings {
+				if strings.HasPrefix(f, d.finding) {
+					bad = append(bad, "generator exercised, C3 not: "+f)
+				}
+			}
+		}
+	}
+	return bad
+}
+
+// The definition check itself: a generator that claims a direction the
+// checker reports not exercised is caught.
+func TestModelAgreesWithC3CatchesAClaimC3Denies(t *testing.T) {
+	cov := map[string]any{"pairs_c3": []any{map[string]any{"pair": "g1|g2", "source_to_target": true, "target_to_source": false}}}
+	denied := c3Verdict{Verdict: "FAIL", Findings: []string{"g1 -> g2 not exercised: no write to the source read back on the target at the same block"}}
+	if bad := modelAgreesWithC3(cov, denied); len(bad) != 1 {
+		t.Fatalf("a claim C3 denies passed: %v", bad)
+	}
+	other := c3Verdict{Verdict: "FAIL", Findings: []string{"g2 -> g1 not exercised: no write to the target read back on the source at the same block"}}
+	if bad := modelAgreesWithC3(cov, other); len(bad) != 0 {
+		t.Fatalf("a direction the generator did not claim: %v", bad)
+	}
 }

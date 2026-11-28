@@ -35,6 +35,7 @@ package v3block
 // after pairTries windows.
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,6 +68,79 @@ type c3Pair struct {
 	tries    [2]int  // windows queued
 	open     [2]bool // a window of the direction still has steps
 	gaveUp   [2]bool // pairTries windows ran without exercising it
+}
+
+// holdCost is what the pair holds took from the run (coverage
+// "pair_hold"): the ordinary and negative candidates they withheld (a stop,
+// move or delete of a held side, the eleventh-snapshot negative), the
+// draws in which they withheld any, the in-operation fault targets they
+// moved off a held side, the store-pause detaches they dropped, and each
+// settled pair's hold length in learnt operations (from its restore to its
+// settling).
+type holdCost struct {
+	withheld, draws int
+	targets, faults int
+	lengths         []int
+	// depKillsIn, depKillsOut: holder kills of a volume in a live restore
+	// dependency while its pair is held, and outside any hold (the fault
+	// cell CellDepKill).
+	depKillsIn, depKillsOut int
+}
+
+// CellDepKill is the fault cell of a holder kill of a volume in a live
+// restore dependency (a source with a live restore target, or a live
+// target of a source) outside a pair hold: reached when such a kill ran.
+const CellDepKill = "kill|restore_dependency_outside_pair_window"
+
+// inDependency says v is in a live restore dependency: a source with a
+// live restore target, or a target its source still names.
+func (m *blockModel) inDependency(v *genVol) bool {
+	if len(v.targets) > 0 {
+		return true
+	}
+	src := m.vols[v.source]
+	return v.source != "" && src != nil && src.targets[v.fromSnap] == v.name
+}
+
+// FaultCells is the model's own fault cells (randomrun FaultCeller): the
+// dependency kill outside a pair hold.
+func (m *blockModel) FaultCells() map[string]int {
+	return map[string]int{CellDepKill: m.hold.depKillsOut}
+}
+
+func (h *holdCost) withhold(n int) {
+	if n > 0 {
+		h.withheld += n
+		h.draws++
+	}
+}
+
+// CoverageExtra is the model's part of the coverage file: the pair holds'
+// cost and each pair's C3 directions as the model judged them.
+func (m *blockModel) CoverageExtra() map[string]any {
+	longest, held := 0, 0
+	lengths := slices.Clone(m.hold.lengths)
+	for key, c := range m.c3 {
+		if src := m.vols[c.src]; src != nil && !src.pairDone[key] {
+			lengths = append(lengths, m.clock-c.at) // still held at the end
+		}
+	}
+	for _, n := range lengths {
+		longest = max(longest, n)
+		held += n
+	}
+	pairs := []any{}
+	for _, key := range slices.Sorted(maps.Keys(m.c3)) {
+		c := m.c3[key]
+		pairs = append(pairs, map[string]any{"pair": key, "source_to_target": c.ex[0], "target_to_source": c.ex[1]})
+	}
+	return map[string]any{
+		"pair_hold": map[string]any{"pairs": len(m.c3), "withheld_ops": m.hold.withheld, "withheld_draws": m.hold.draws,
+			"deflected_fault_targets": m.hold.targets, "deflected_store_pause_detaches": m.hold.faults,
+			"longest_hold_ops": longest, "held_ops": held, "learnt_ops": m.clock,
+			"dependency_kills_in_hold": m.hold.depKillsIn, "dependency_kills_outside_hold": m.hold.depKillsOut},
+		"pairs_c3": pairs,
+	}
 }
 
 // pairWin is the forced steps of one direction of a pair, run in order.
@@ -284,11 +358,13 @@ func (m *blockModel) settlePairs(now bool) {
 			}
 			if oldPairs && c.tries[0] > 0 && c.tries[1] > 0 {
 				src.pairDone[key] = true
+				m.hold.lengths = append(m.hold.lengths, m.clock-c.at)
 				continue
 			}
 		}
 		if (c.ex[0] || c.gaveUp[0]) && (c.ex[1] || c.gaveUp[1]) && !c.open[0] && !c.open[1] {
 			src.pairDone[key] = true
+			m.hold.lengths = append(m.hold.lengths, m.clock-c.at)
 		}
 	}
 }
@@ -297,6 +373,9 @@ func (m *blockModel) settlePairs(now bool) {
 func (m *blockModel) pairDrop(key, why string) {
 	src := m.vols[strings.SplitN(key, "|", 2)[0]]
 	src.pairDone[key] = true
+	if c := m.c3[key]; c != nil {
+		m.hold.lengths = append(m.hold.lengths, m.clock-c.at)
+	}
 	m.notes = append(m.notes, "pair not exercised: "+key+": "+why)
 	m.wins = slices.DeleteFunc(m.wins, func(w *pairWin) bool { return w.key == key })
 	if c := m.c3[key]; c != nil {
