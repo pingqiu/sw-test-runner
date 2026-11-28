@@ -358,7 +358,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'VF': 'FAIL'})
+        self.assertEqual(v, {'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -1821,6 +1821,7 @@ class Judged(unittest.TestCase):
             'DUR no kill': synth(w(0, A, flush=False), rd(0, A)),
             'MO outage': mo_history(MO.GOOD),
             'VF clean': vf_history(('verify', 0, VF_CLEAN)),
+            'TM start': tm_history(10),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2567,6 +2568,46 @@ def vf_history(*verifies):
                      'result': {'verify': {'exit': code, 'text': text.split(chr(10)), 'stderr': ['x']}}})
     recs.append({'seq': len(recs) + 1, 'kind': 'end', 'mono_ns': len(recs) + 1})
     return recs
+
+
+def tm_history(gap_s, then='attach'):
+    """A move of v1 completed ok, then its attach invoked gap_s seconds later."""
+    s = 10**9
+    recs = [{'seq': 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': 'move', 'volume': 'v1', 'args': {}, 'mono_ns': 1},
+            {'seq': 2, 'kind': 'complete', 'of': 1, 'op': 'X.Y', 'verb': 'move', 'volume': 'v1', 'mono_ns': 2, 'outcome': 'ok', 'result': {}},
+            {'seq': 3, 'kind': 'invoke', 'op': 'X.Y', 'verb': then, 'volume': 'v1', 'args': {}, 'mono_ns': 2 + int(gap_s * s)},
+            {'seq': 4, 'kind': 'complete', 'of': 3, 'op': 'X.Y', 'verb': then, 'volume': 'v1', 'mono_ns': 3 + int(gap_s * s), 'outcome': 'ok', 'result': {}},
+            {'seq': 5, 'kind': 'end', 'mono_ns': 4 + int(gap_s * s)}]
+    return recs
+
+
+class TM(unittest.TestCase):
+    """The pages' timing rule for a start after a clean move (checks.json
+    start_after): within 30 s, or at least 65 s, after the move."""
+
+    def tm(self, gap, then='attach'):
+        return hc.tm(hc.read_history(dump(tm_history(gap, then))))
+
+    def test_within_30_or_after_65_passes(self):
+        for gap in (1, 29.9, 65, 120):
+            v = self.tm(gap)
+            self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), (gap, v))
+
+    def test_red_a_start_between_30_and_65_fails(self):
+        for gap in (30.5, 40, 64.9):
+            v = self.tm(gap)
+            self.assertEqual(v['verdict'], 'FAIL', (gap, v))
+            self.assertIn('within 30 s or after 65 s', v['findings'][0])
+
+    def test_no_start_after_a_move_is_not_exercised(self):
+        v = self.tm(40, then='write')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('not exercised', v['findings'][0])
+
+    def test_the_rule_is_data(self):
+        row = hc.CHECKS['start_after'][0]
+        self.assertEqual((row['after'], row['then'], row['within_seconds'], row['else_not_before_seconds']), ('move', 'attach', 30, 65))
+        self.assertIn('docs/volume-lifecycle.md:307-313', row['cite'])
 
 
 class VF(unittest.TestCase):

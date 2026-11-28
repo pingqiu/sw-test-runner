@@ -15,6 +15,11 @@
    "what": "the holder's start wait ends this long after the re-grant or after its start, whichever is later"}
  ],
  "recovery_note": "A holder is healthy again by max(kill completion + regrant, restart completion) + start_wait. The pages state no restart bound for the master: its restart is not judged.",
+ "start_after": [
+   {"name": "start after a clean move", "after": "move", "then": "attach", "within_seconds": 30, "else_not_before_seconds": 65,
+    "cite": "docs/volume-lifecycle.md:307-313 (start the new holder within 30 seconds of the move; started later, its first renewal waits until 65 seconds after the move: start it after that); docs/volume-lifecycle.md:20 (the lease: 30 seconds)",
+    "why": "the page's timing rule for the start after a clean move (product page #717 lines 45 and 79-81 repeat it for the upgrade): the gap from the move's completion (ok) to the next attach invocation of the same volume, on the history's clock, is within 30 s, or at least 65 s; a gap between the two FAILS. A move with no later attach is not judged"}
+  ],
  "master_outage": {"max_seconds": 10, "cite": "docs/standalone-deployment.md:726",
    "what": "volumes already serving keep serving through a master restart this short: each holder renews every 10 s or less and may serve until 20 s after its last renewal, so a master that answers again within 10 s interrupts nothing. A longer outage is not judged by MO (it is fail-closed, with its own recovery bound)."},
  "holder_unit": {"file": "deploy/systemd/sw-blockvolume.service",

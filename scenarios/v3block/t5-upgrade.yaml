@@ -57,7 +57,7 @@ env:
   # revoke and the ACK, the binary renamed, the move back to its own host,
   # the holder started at the new epoch).
   holder_path: "in_place"
-  checkers: "C0,C1,C2,C3,VF"
+  checkers: "C0,C1,C2,C3,TM,VF"
   chunk_path: "/t5"
   lock_dirs_test_only: "true"
   # Every process and every CLI call runs from bin/host; the swaps rename

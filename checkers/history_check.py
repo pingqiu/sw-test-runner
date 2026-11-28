@@ -210,6 +210,12 @@ code is 0 only when every checker passes.
       root names) FAILS too. An incomplete pass (exit 1), an answer that
       does not decode, or one whose exit and result disagree is UNKNOWN:
       not evidence. FAIL (not exercised) when the history holds none.
+  TM  the pages' timing rules for a start (checks.json start_after): after
+      a completion (ok) of the row's verb on a volume, the next invocation
+      of its then verb on that volume comes within within_seconds, or at
+      least else_not_before_seconds later, on the history's clock (the
+      records' mono_ns); a gap between the two FAILS, naming both records.
+      FAIL (not exercised) when no such pair is in the history.
   MO  a short master outage interrupts nothing (checks.json master_outage):
       the window runs from an ok kill of the master's completion to its next
       ok restart's completion on the history's clock; one at most
@@ -1844,6 +1850,32 @@ def mo(recs):
     return {'verdict': 'PASS', 'judged': judged, 'findings': notes + [count]}   # judged: outages judged
 
 
+def tm(recs):
+    """The start_after rows (see TM above)."""
+    rows = CHECKS.get('start_after') or []
+    inv = {r['seq']: r for r in recs if r['kind'] == 'invoke'}
+    f, judged, report = [], 0, []
+    for row in rows:
+        n = 0
+        for i, r in enumerate(recs):
+            if r['kind'] != 'complete' or r.get('outcome') != 'ok' or inv.get(r['of'], {}).get('verb') != row['after']:
+                continue
+            vol = r.get('volume')
+            nxt = next((x for x in recs[i + 1:] if x['kind'] == 'invoke' and x.get('verb') == row['then'] and x.get('volume') == vol), None)
+            if nxt is None:
+                continue
+            gap = (nxt['mono_ns'] - r['mono_ns']) / 1e9
+            n += 1
+            if row['within_seconds'] < gap < row['else_not_before_seconds']:
+                f.append('%s: %s %s completed at seq %d, then %s invoked at seq %d, %.1f s later: within %d s or after %d s (%s)'
+                         % (row['name'], row['after'], vol, r['seq'], row['then'], nxt['seq'], gap, row['within_seconds'], row['else_not_before_seconds'], row['cite']))
+        judged += n
+        report.append('%s: %d judged' % (row['name'], n))
+    if not judged:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': ['no start after a timed step in the history: TM not exercised'] + report}
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
+
+
 def vf(recs):
     """Every recorded store verify is clean (see VF above)."""
     verbs = getattr(PRODUCT, 'VERIFY_VERBS', ())
@@ -1869,7 +1901,7 @@ def vf(recs):
     return {'verdict': 'PASS', 'judged': judged, 'findings': report}
 
 
-CHECKERS = {'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'VF': vf}
+CHECKERS = {'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 
