@@ -26,6 +26,8 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   compared_note(counts)         C5's note of the pairs each rule compared
   bind_product_dir(dir)         reads the description's actions.json (the verbs and record args)
   followup_calls(followup)      the invocations a store pause's follow-up makes: [(verb, volume, {arg: value})]
+  VERIFY_VERBS                  the observations that hold a store verify's answer
+  verify_result(obs)            (clean | findings | unknown, why) of one, decoded as its typed result
   observation_findings(obs)     what one observation contradicts in itself
                                 (a lease printed expired while still valid)
   show_part(state, part)        one part, short, for a finding
@@ -205,6 +207,52 @@ def followup_calls(fu):
                 want[k] = str(params[src])
         out.append((verb, fu.get('volume') or '', want))
     return out
+
+
+# The store verify (`sw-block ops chunk verify`, actions.json v3_op_verify
+# and v3_op_verify_orphans): its answer is one JSON object on stdout
+# (cmd/sw-block/chunk_verify.go verifyJSON; core/frontend/chunkstore/layout/
+# verify.go VerifyResult: Complete, Incomplete, Roots, Segments, Chunks,
+# ChunksZero, OrphansChecked, MasterIdentityChecked, Findings [{Class, Path,
+# Detail}]); exit 0 clean, 3 findings, 1 incomplete, 2 usage.
+VERIFY_VERBS = ('verify', 'verify_orphans')
+VERIFY_FIELDS = {'Complete': bool, 'Incomplete': str, 'Roots': int, 'Segments': int, 'Chunks': int, 'ChunksZero': int,
+                 'OrphansChecked': bool, 'Findings': list}
+VERIFY_FINDING = ('Class', 'Path', 'Detail')
+
+
+def verify_result(obs):
+    """(state, why) of a recorded verify: 'clean', 'findings' (each named) or
+    'unknown' (not evidence: incomplete, undecodable, or exit and result
+    disagreeing). The text is decoded as the command's typed result."""
+    v = (obs.get('result') or {}).get('verify')
+    if not isinstance(v, dict) or not isinstance(v.get('exit'), int) or isinstance(v.get('exit'), bool):
+        return 'unknown', 'no verify answer recorded'
+    text = v.get('text')
+    if isinstance(text, list):
+        text = '\n'.join(str(x) for x in text)
+    try:
+        res = json.loads(text or '')
+    except ValueError as e:
+        return 'unknown', 'the answer does not decode (exit %d): %s' % (v['exit'], e)
+    if not isinstance(res, dict):
+        return 'unknown', 'the answer is not an object'
+    for k, t in VERIFY_FIELDS.items():
+        if k not in res or not isinstance(res[k], t) or (t is int and isinstance(res[k], bool)):
+            return 'unknown', 'the answer has no %s of its type' % k
+    for f in res['Findings']:
+        if not isinstance(f, dict) or not all(isinstance(f.get(k), str) for k in VERIFY_FINDING):
+            return 'unknown', 'a finding is not {Class, Path, Detail}'
+    code, findings = v['exit'], res['Findings']
+    if code == 1 or not res['Complete']:
+        return 'unknown', 'the pass did not complete (exit %d): %s' % (code, res['Incomplete'] or v.get('stderr'))
+    if obs.get('verb') == 'verify_orphans' and not res['OrphansChecked']:
+        return 'unknown', 'orphans were asked but not checked'
+    if code == 0 and not findings:
+        return 'clean', ''
+    if code == 3 and findings:
+        return 'findings', '%d finding(s): %s' % (len(findings), '; '.join('%s %s %s' % (f['Class'], f['Path'], f['Detail']) for f in findings[:10]))
+    return 'unknown', 'exit %d disagrees with %d finding(s)' % (code, len(findings))
 
 
 # --- observation -----------------------------------------------------------

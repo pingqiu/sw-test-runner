@@ -200,6 +200,16 @@ code is 0 only when every checker passes.
       record's followups: a later snapshot and a detach); every one it names
       must run and answer ok, and at least one must run, or C6 FAILS: the
       store fault must leave the volume usable.
+  VF  every read-only store verify the run recorded is clean: an observation
+      the product reader names (VERIFY_VERBS; v3block: v3_op_verify and
+      v3_op_verify_orphans) holds the verify's own answer, decoded as its
+      typed result (the product reader's verify_result, never a text
+      search): exit 0, the pass complete and no finding is clean; a
+      finding, or exit 3, FAILS, naming each; with orphans asked, the pass
+      must say it checked them and an ORPHAN finding (a name no reachable
+      root names) FAILS too. An incomplete pass (exit 1), an answer that
+      does not decode, or one whose exit and result disagree is UNKNOWN:
+      not evidence. FAIL (not exercised) when the history holds none.
   MO  a short master outage interrupts nothing (checks.json master_outage):
       the window runs from an ok kill of the master's completion to its next
       ok restart's completion on the history's clock; one at most
@@ -1834,7 +1844,32 @@ def mo(recs):
     return {'verdict': 'PASS', 'judged': judged, 'findings': notes + [count]}   # judged: outages judged
 
 
-CHECKERS = {'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo}
+def vf(recs):
+    """Every recorded store verify is clean (see VF above)."""
+    verbs = getattr(PRODUCT, 'VERIFY_VERBS', ())
+    f, unknown, judged = [], [], 0
+    for r in recs:
+        if r['kind'] != 'observe' or r.get('verb') not in verbs:
+            continue
+        state, why = PRODUCT.verify_result(r)
+        name = 'seq %d %s %s' % (r['seq'], r['verb'], r.get('volume', ''))
+        if state == 'unknown':
+            unknown.append('%s: not judged: %s' % (name, why))
+            continue
+        judged += 1
+        if state == 'findings':
+            f.append('%s: %s' % (name, why))
+    if not judged and not unknown:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': ['no store verify in the history: VF not exercised']}
+    report = ['store verifies judged: %d' % judged]
+    if f:
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + unknown + report}
+    if unknown:
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unknown + report}
+    return {'verdict': 'PASS', 'judged': judged, 'findings': report}
+
+
+CHECKERS = {'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'VF': vf}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

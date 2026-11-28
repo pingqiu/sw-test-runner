@@ -552,7 +552,7 @@
          "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :39 (--depth data: every chunk's bytes hash to its name)",
-         "read": {"kind": "lines", "into": "verify", "lines": 40, "stderr_lines": 8,
+         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
       "note": "the read-only verify of the volume's store, without --orphans, right after the upgrade, before the new build's first cleaning pass (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709 (branch fix/verify-production-layout): until it merges the cites are the pin's; the store directory <name>-<layout8> is the form both take. An observation: a checker judges the recorded exit and text"
@@ -568,7 +568,7 @@
          "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--orphans", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :39 (--depth data: every chunk's bytes hash to its name)",
-         "read": {"kind": "lines", "into": "verify", "lines": 40, "stderr_lines": 8,
+         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
       "note": "the read-only verify of the volume's store, and the names no reachable root names (--orphans, report only), only after the first cleaning pass of the new build has finished (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709 (branch fix/verify-production-layout): until it merges the cites are the pin's; the store directory <name>-<layout8> is the form both take. An observation: a checker judges the recorded exit and text"

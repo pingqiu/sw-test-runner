@@ -358,7 +358,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL'})
+        self.assertEqual(v, {'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'VF': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -1820,6 +1820,7 @@ class Judged(unittest.TestCase):
             'DUR kill': synth(w(0, A), w(0, B, flush=False), HKILL, rd(0, A)),
             'DUR no kill': synth(w(0, A, flush=False), rd(0, A)),
             'MO outage': mo_history(MO.GOOD),
+            'VF clean': vf_history(('verify', 0, VF_CLEAN)),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2551,6 +2552,60 @@ class ExpiredLeaseObservation(unittest.TestCase):
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(v['findings'][0].startswith('observation seq '), v)
         self.assertIn('lease state expired, but its printed expiry', v['findings'][0])
+
+
+VF_CLEAN = {'Complete': True, 'Incomplete': '', 'Roots': 3, 'Segments': 2, 'Chunks': 40, 'ChunksZero': 1, 'OrphansChecked': False,
+            'MasterIdentityChecked': False, 'Findings': []}
+
+
+def vf_history(*verifies):
+    """A history of verify observations: (verb, exit, result or raw text)."""
+    recs = []
+    for verb, code, res in verifies:
+        text = res if isinstance(res, str) else json.dumps(res)
+        recs.append({'seq': len(recs) + 1, 'kind': 'observe', 'verb': verb, 'volume': 'v1', 'mono_ns': len(recs) + 1,
+                     'result': {'verify': {'exit': code, 'text': text.split(chr(10)), 'stderr': ['x']}}})
+    recs.append({'seq': len(recs) + 1, 'kind': 'end', 'mono_ns': len(recs) + 1})
+    return recs
+
+
+class VF(unittest.TestCase):
+    """Every recorded store verify is clean, judged on its typed answer."""
+
+    def vf(self, *verifies):
+        return hc.check(dump(vf_history(*verifies)))['VF']
+
+    def test_a_clean_pass_passes(self):
+        orphans = dict(VF_CLEAN, OrphansChecked=True)
+        v = self.vf(('verify', 0, VF_CLEAN), ('verify_orphans', 0, orphans))
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
+
+    def test_red_findings_fail_naming_each(self):
+        bad = dict(VF_CLEAN, Findings=[{'Class': 'CORRUPT', 'Path': 'v1-abc/pool/x', 'Detail': 'bytes do not hash to the name'}])
+        v = self.vf(('verify', 3, bad))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('CORRUPT v1-abc/pool/x', v['findings'][0])
+
+    def test_red_an_orphan_fails(self):
+        bad = dict(VF_CLEAN, OrphansChecked=True, Findings=[{'Class': 'ORPHAN', 'Path': 'v1-abc/seg/9', 'Detail': 'no reachable root names it'}])
+        v = self.vf(('verify_orphans', 3, bad))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('ORPHAN', v['findings'][0])
+
+    def test_red_what_is_not_evidence_is_unknown(self):
+        for name, ver in (('incomplete', ('verify', 1, dict(VF_CLEAN, Complete=False, Incomplete='filer down'))),
+                          ('orphans asked, not checked', ('verify_orphans', 0, VF_CLEAN)),
+                          ('not json', ('verify', 0, 'garbled')),
+                          ('a field of the wrong type', ('verify', 0, dict(VF_CLEAN, Chunks='40'))),
+                          ('exit 0 with a finding', ('verify', 0, dict(VF_CLEAN, Findings=[{'Class': 'MISSING', 'Path': 'p', 'Detail': 'd'}]))),
+                          ('exit 3 with none', ('verify', 3, VF_CLEAN))):
+            v = self.vf(ver)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (name, v))
+
+    def test_no_verify_is_not_exercised(self):
+        v = hc.check(dump(vf_history()))['VF']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('not exercised', v['findings'][0])
 
 
 class StoreFault(unittest.TestCase):
