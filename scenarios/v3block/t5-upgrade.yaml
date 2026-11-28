@@ -214,10 +214,10 @@ phases:
       - {action: v3_op_restore, node: host, volume: v2, snapshot: m1, target_volume: v5}
       - {action: v3_op_attach, node: host, volume: v5, durable_blocks: "{{ durable_blocks }}"}
       - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
-      # TODO M1: an observed lease renewal of an old holder under the new
-      # master (two observations whose granted expiry moved later). Needs a
-      # wait until the expiry moves; no typed step waits on an observation yet.
-      - {action: v3_op_observe, node: host, volume: v1}
+      # An observed lease renewal of an old holder under the new master: the
+      # observation repeated until v1's lease expiry moves (page:25: each
+      # holder renews every 10 s or less).
+      - {action: v3_op_await, node: host, volume: v1, field: "workspace.lease expiry_ns", within_seconds: "60"}
 
   # page:34-53, each volume host, one at a time, by holder_path. A stop
   # answering retryable or unknown does not stop the run: the new binary
