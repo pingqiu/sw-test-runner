@@ -188,6 +188,29 @@ func TestDeclaredAttachEquivalent(t *testing.T) {
 	checkProcEquivalent(t, "v3_op_attach", v3OpAttachFrozen, cases)
 }
 
+// The attach's invocation names its holder's periodic capture interval
+// (--chunk-capture-interval), the default 0 when the step names none: an
+// unknown cut's placement (the product reader's head_commit row) counts a
+// holder with capture on as one whose HEAD a scheduled cut may move.
+func TestAttachRecordsItsCaptureInterval(t *testing.T) {
+	for _, tc := range []struct{ param, want string }{{"", "0"}, {"5m", "5m"}} {
+		p := map[string]string{"volume": "v1", "guest_connect_variant": "csi_plain"}
+		if tc.param != "" {
+			p["chunk_capture_interval"] = tc.param
+		}
+		r := runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "capture", params: p, vars: map[string]string{"guest_connect_variant": "csi_plain"}, rules: attachRules(nil)}, false)
+		var got any = "(no invoke)"
+		for _, rec := range r.records {
+			if rec.Kind == tr.HistoryInvoke && rec.Verb == "attach" {
+				got = rec.Args["chunk_capture_interval"]
+			}
+		}
+		if got != tc.want {
+			t.Errorf("param %q: the attach invoke records chunk_capture_interval %v, want %q", tc.param, got, tc.want)
+		}
+	}
+}
+
 // faultVols: v1's holder runs as pid 4242 (start 100) at epoch 3; with
 // killed, the runner killed it (its command line recorded).
 func faultVols(killed bool) []*opVolume {
@@ -400,6 +423,18 @@ func withoutReadback(r eqRun) eqRun {
 		}
 		if rec.Kind == tr.HistoryComplete {
 			delete(rec.Result, "guest_connect_effective")
+		}
+		if rec.Kind == tr.HistoryInvoke && rec.Verb == "attach" && rec.Args != nil {
+			// The second deliberate addition: the attach names its periodic
+			// capture interval (an unknown cut's placement reads it),
+			// tested on its own (TestAttachRecordsItsCaptureInterval).
+			args := map[string]any{}
+			for k, v := range rec.Args {
+				if k != "chunk_capture_interval" {
+					args[k] = v
+				}
+			}
+			rec.Args = args
 		}
 		renum[rec.Seq] = uint64(len(recs) + 1)
 		rec.Seq = renum[rec.Seq]

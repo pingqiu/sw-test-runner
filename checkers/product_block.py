@@ -60,22 +60,30 @@ LIVE = {'HEAD', 'VOLUME'}        # a live volume's directory holds at least thes
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
 
-PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore', 'cut')
-NEEDS_BASELINE = ('snapshot', 'cut')
-NOTED = ('snapshot', 'cut')   # the note names which rule judged it
-# Placed by the observation right after it, against the one right before it,
-# with nothing between but a read (and, before it, a write): a cut. A later
-# cut or a holder's restart moves HEAD too, so a later point cannot tell.
-PLACED_RIGHT_AFTER = ('cut',)
+_PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore')
+_NEEDS_BASELINE = ('snapshot',)
+_NOTED = ('snapshot',)   # the note names which rule (names or roots) judged it
+# bind() adds each verb of a head_commit placement row (a cut) to the three,
+# and sets PLACED_RIGHT_AFTER to them: placed against the observation right
+# before it, from the next observations after it (history_check).
+PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER = _PLACED_BY_STATUS, _NEEDS_BASELINE, _NOTED, ()
 
 _master = None
 # checks.json placement: {verb: row}, how an unknown of the verb is placed by
 # a list of names (the one definition the driver's rerun reads too).
 _placement = {}
-PLACEMENT_BY = ('list_member',)
-PLACEMENT_CASES = ('present_before', 'others_lost', 'present', 'absent')
-PLACEMENT_OUTCOMES = {'took_effect': 'took effect', 'did_not': 'did not', 'third': 'third', 'not_placed': None}
-PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what'}
+# The ways to place and each way's cases (declared/placement.go holds the
+# same vocabulary for the driver).
+PLACEMENT_CASES_BY = {
+    'list_member': ('present_before', 'others_lost', 'present', 'absent'),
+    'head_commit': ('holder_moved', 'moved_back', 'current_lost', 'state_changed', 'superseded', 'capture_on', 'committed',
+                    'session_open', 'unchanged_idle'),
+}
+PLACEMENT_BY = tuple(PLACEMENT_CASES_BY)
+PLACEMENT_CASES = PLACEMENT_CASES_BY['list_member']
+PLACEMENT_OUTCOMES = {'took_effect': 'took effect', 'did_not': 'did not', 'third': 'third', 'not_placed': None,
+                      'superseded': 'superseded'}
+PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what', 'superseded_by', 'allowed_between'}
 # checks.json observation.across_master_restart: {fact: row}, a lease fact
 # compared while the lease does not renew: it may move later, never earlier,
 # within a ceiling (the row's ttl, slack, factor and skew, in ns).
@@ -104,25 +112,39 @@ def placement_rows(checks):
         if extra:
             raise ValueError('placement row %r: keys %s outside the vocabulary' % (row.get('verb'), ', '.join(sorted(extra))))
         if row.get('by') not in PLACEMENT_BY:
-            raise ValueError('placement row %r: by %r; the one way to place is %s' % (row.get('verb'), row.get('by'), PLACEMENT_BY[0]))
+            raise ValueError('placement row %r: by %r; the ways to place are %s' % (row.get('verb'), row.get('by'), ', '.join(PLACEMENT_BY)))
+        cases = PLACEMENT_CASES_BY[row['by']]
         outcomes = row.get('outcomes') or {}
-        if set(outcomes) != set(PLACEMENT_CASES):
-            raise ValueError('placement row %r: cases %s, want %s' % (row.get('verb'), sorted(outcomes), list(PLACEMENT_CASES)))
+        if set(outcomes) != set(cases):
+            raise ValueError('placement row %r: cases %s, want %s' % (row.get('verb'), sorted(outcomes), list(cases)))
         bad = [o for o in outcomes.values() if o not in PLACEMENT_OUTCOMES]
         if bad:
             raise ValueError('placement row %r: outcomes %s outside %s' % (row.get('verb'), bad, sorted(PLACEMENT_OUTCOMES)))
-        if not row.get('field') or not row.get('arg') or row.get('verb') in out:
-            raise ValueError('placement row %r: its field and arg, one row per verb' % row.get('verb'))
+        if not row.get('field') or (row['by'] == 'list_member') != bool(row.get('arg')) or row.get('verb') in out:
+            raise ValueError('placement row %r: its field, an arg for list_member (none for head_commit), one row per verb' % row.get('verb'))
+        lists = [row.get(k) for k in ('superseded_by', 'allowed_between')]
+        if row['by'] == 'head_commit':
+            if not all(isinstance(x, list) and x and all(isinstance(v, str) for v in x) for x in lists):
+                raise ValueError('placement row %r: a head_commit row names superseded_by and allowed_between, lists of verbs' % row.get('verb'))
+        elif any(x is not None for x in lists):
+            raise ValueError('placement row %r: superseded_by and allowed_between belong to a head_commit row' % row.get('verb'))
         out[row['verb']] = row
     return out
 
 
 def bind(checks):
     """Take the product facts this module reads from checks.json."""
-    global _master, _time_derived, _placement, _restart_allow, _release
+    global _master, _time_derived, _placement, _restart_allow, _release, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
     masters = [t['name'] for t in checks.get('fault_targets', []) if t.get('role') == 'master']
     _master = masters[0] if masters else None
     _placement = placement_rows(checks)
+    # A verb with a head_commit row is placed by status, against the
+    # observation right before it, from the next observations after it.
+    heads = tuple(v for v, r in _placement.items() if r['by'] == 'head_commit')
+    PLACED_RIGHT_AFTER = heads
+    PLACED_BY_STATUS = _PLACED_BY_STATUS + heads
+    NEEDS_BASELINE = _NEEDS_BASELINE + heads
+    NOTED = _NOTED + heads
     rows = (checks.get('observation') or {}).get('time_derived') or []
     _time_derived = {r['field']: (r['fact'], r['validity'], frozenset(tuple(x) for x in r['steps'])) for r in rows}
     _release = None
@@ -713,48 +735,68 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-def place_cut(base, obs):
-    """An unknown cut (ops chunk cut), placed by HEAD's Position and Current
-    in head_diag, the observation right after it against the one right
-    before it. A cut that commits writes HEAD in one conditional update
-    whose Current is the new root and whose Position the cut's LSN
-    (core/frontend/chunkstore/layout/commit.go:146-150; a Position never
-    moves back, :119-121), so either moving is a cut that took effect.
-    Neither moving, with no session open, is one that did not: a cut with
-    nothing new commits nothing either (core/storage/chunk_layer.go:1033-1052:
-    "nothing new: no CAS", an answer with Noop), the same HEAD, so the two
-    are one state. Not placed while a snap session is open (HEAD's Activity:
-    the commit may still land, chunk_layer.go:1090-1092, and
-    layout/commit.go:111-113 commits only in it), when the holder or epoch
-    moved (not the cut's change: a fence or a move), or when a field is not
-    recorded. Periodic capture is off (cmd/blockvolume/main.go:229, the
-    default 0 at cmd/blockvolume/chunk_remote.go:28; the pack's attach default 0),
-    so nothing else commits between the two observations. A third state:
-    Position back, Current lost, or HEAD's state changed (a cut keeps it)."""
+def head_case(base, obs):
+    """The head_commit case HEAD shows for an unknown cut: the observation
+    `obs` after it against `base`, the one right before its invoke:
+    (case, why), case None when a field is not recorded (the row waits for
+    it). Reads head_diag's Position, Current and Activity, and head's
+    holder and state; NEVER HEAD's generation (a session's begin and its
+    rollback each raise it without a commit, layout/head.go:537), nor its
+    epoch (a restart's claim raises it, the image unchanged:
+    layout/claim.go:20-50). At v1.0.0 (bef007fd): a committing cut writes
+    Current (the new root) and Position (its LSN) in one update
+    (layout/commit.go:148-152), a Position never moves back (:121-123),
+    the commit lands only in the cut's snap session (:113-115), which an
+    unresolved CAS keeps open (core/storage/chunk_layer.go:1090-1092); a
+    start of the same holder rolls that session back (layout/start.go:95-106)
+    by Abort, which sets only Activity (layout/head.go:485-511); a cut
+    with nothing new commits nothing (chunk_layer.go:1033-1052)."""
     bres, res = base.get('result') or {}, obs.get('result') or {}
     bh, h, bd, d = bres.get('head'), res.get('head'), bres.get('head_diag'), res.get('head_diag')
     if not isinstance(bh, dict) or not isinstance(h, dict):
         return None, 'no HEAD before and after (observations seq %d, %d)' % (base['seq'], obs['seq'])
     if not isinstance(bd, dict) or not isinstance(d, dict) or any(k not in x for x in (bd, d) for k in ('position', 'current', 'activity')):
-        return None, 'head_diag position, current and activity not recorded before and after (observations seq %d, %d)' % (base['seq'], obs['seq'])
-    if (h.get('epoch'), h.get('holder')) != (bh.get('epoch'), bh.get('holder')):
-        return None, 'the holder moved: %r at epoch %r, then %r at epoch %r (not a cut\'s change)' % (
-            bh.get('holder'), bh.get('epoch'), h.get('holder'), h.get('epoch'))
-    act = d.get('activity')
-    if not isinstance(act, dict) or act.get('kind') != 'idle':
-        return None, 'HEAD activity %r after it: an open session, the commit may still land' % (act,)
-    bp, p, bc, c = bd.get('position'), d.get('position'), bd.get('current'), d.get('current')
-    if not _is_int(bp) or not _is_int(p):
-        return None, 'head_diag position %r, %r: not integers' % (bp, p)
+        return None, 'head_diag position, current and activity not recorded before and after (observations seq %d, %d): the row waits for them' % (base['seq'], obs['seq'])
+    bp, p, bc, c, act = bd['position'], d['position'], bd['current'], d['current'], d['activity']
+    if not _is_int(bp) or not _is_int(p) or not isinstance(act, dict):
+        return None, 'head_diag position %r, %r or activity %r not as the product records them' % (bp, p, act)
+    if act.get('kind') != 'idle':
+        return 'session_open', 'by HEAD: activity %s(%s) open at Position %d: the cut may still be in flight' % (
+            act.get('kind'), act.get('session', ''), p)
+    if h.get('holder') != bh.get('holder'):
+        return 'holder_moved', 'another holder: %r, then %r' % (bh.get('holder'), h.get('holder'))
     if p < bp:
-        return 'third', 'HEAD Position moved back: %d -> %d' % (bp, p)
+        return 'moved_back', 'HEAD Position moved back: %d -> %d' % (bp, p)
     if bc is not None and c is None:
-        return 'third', 'HEAD Current lost (a root, then null)'
+        return 'current_lost', 'HEAD Current lost (a root, then null)'
     if h.get('state') != bh.get('state'):
-        return 'third', 'HEAD state %r -> %r: a cut keeps it' % (bh.get('state'), h.get('state'))
+        return 'state_changed', 'HEAD state %r -> %r: a cut keeps it' % (bh.get('state'), h.get('state'))
     if p > bp or c != bc:
-        return 'took effect', 'by HEAD: Position %d -> %d, Current %s' % (bp, p, 'moved' if c != bc else 'unchanged')
-    return 'did not', 'by HEAD: Position %d and Current unchanged, no session open (no commit; a cut with nothing new is the same HEAD)' % p
+        return 'committed', 'by HEAD: Position %d -> %d, Current %s' % (bp, p, 'moved' if c != bc else 'unchanged')
+    return 'unchanged_idle', 'by HEAD: Position %d and Current unchanged, activity idle (no commit)' % p
+
+
+# The head_commit cases on which the checker reads the next observation.
+READ_ON = ('session_open',)
+
+
+def next_rule(verb):
+    """(superseded_by, allowed_between) of `verb`'s head_commit row."""
+    row = _placement[verb]
+    return tuple(row['superseded_by']), tuple(row['allowed_between'])
+
+
+def place_case(verb, case):
+    """The outcome `verb`'s row maps `case` to (None: not placed)."""
+    return PLACEMENT_OUTCOMES[_placement[verb]['outcomes'][case]]
+
+
+def place_by_next(verb, base, obs):
+    """(case, outcome, why) of one observation after an unknown `verb` of
+    a head_commit row, against `base`; case and outcome None when a field
+    is not recorded."""
+    case, why = head_case(base, obs)
+    return case, (None if case is None else place_case(verb, case)), why
 
 
 def place_by_status(inv, obs, base):
@@ -785,8 +827,6 @@ def place_by_status(inv, obs, base):
         if before - now:
             return 'third', 'by root objects: root objects lost: %s' % ', '.join(sorted(before - now)[:4])
         return ('took effect' if now - before else 'did not'), 'by root objects (no snapshot names recorded): roots %d -> %d' % (len(before), len(now))
-    if verb == 'cut':
-        return place_cut(base, obs)
     if verb == 'restore':
         if isinstance(head, dict):
             if not isinstance(files, list):

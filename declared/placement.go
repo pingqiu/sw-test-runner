@@ -4,8 +4,8 @@ package declared
 // of its subject after it, against the one before it. One definition, as
 // data: a row of the product's placement table (the "placement" rows of its
 // checks description), read by the driver here and by the product's checker
-// reader. The vocabulary is closed: one way to place ("by") and four
-// outcomes, each a fixed name.
+// reader. The vocabulary is closed: two ways to place ("by"), each with
+// its fixed cases, and five outcomes, each a fixed name.
 
 import (
 	"bytes"
@@ -21,12 +21,15 @@ const (
 	PlacedDidNot     = "did_not"     // it did not take effect
 	PlacedThird      = "third"       // neither: a third state
 	PlacedNotPlaced  = "not_placed"  // the observations cannot place it
+	// PlacedSuperseded: a later committing operation with a known outcome
+	// lies between, and explains the state; resolved.
+	PlacedSuperseded = "superseded"
 )
 
 // PlacementOutcomes is the enumeration, in order.
-var PlacementOutcomes = []string{PlacedTookEffect, PlacedDidNot, PlacedThird, PlacedNotPlaced}
+var PlacementOutcomes = []string{PlacedTookEffect, PlacedDidNot, PlacedThird, PlacedNotPlaced, PlacedSuperseded}
 
-// PlaceByListMember is the one way to place now: the observation's list
+// PlaceByListMember: the observation's list
 // Field holds the names a request of the verb creates, and the request's Arg
 // is the name it creates (membership of that name in that list). The cases, each mapped to an outcome by the row:
 // present_before (the name is already in the list before the request),
@@ -34,8 +37,22 @@ var PlacementOutcomes = []string{PlacedTookEffect, PlacedDidNot, PlacedThird, Pl
 // is in the list after), absent (it is not).
 const PlaceByListMember = "list_member"
 
-// placeCases are PlaceByListMember's cases, in the order they are decided.
-var placeCases = []string{"present_before", "others_lost", "present", "absent"}
+// PlaceByHeadCommit: an unknown commit of HEAD (a cut) by the HEAD fields
+// the observation records in Field (head_diag: Position, Current,
+// Activity), against the observation right before it, read from the next
+// observations after it; never by HEAD's generation. The product's
+// checker reader places it (its cases: holder_moved, moved_back,
+// current_lost, state_changed, superseded, capture_on, committed,
+// session_open, unchanged_idle); the driver re-issues no such verb and does
+// not place it. Its row names no Arg; it names the verbs that supersede it
+// (SupersededBy) and the verbs that may lie between (AllowedBetween).
+const PlaceByHeadCommit = "head_commit"
+
+// placeCases are each way's cases, in the order they are decided.
+var placeCases = map[string][]string{
+	PlaceByListMember: {"present_before", "others_lost", "present", "absent"},
+	PlaceByHeadCommit: {"holder_moved", "moved_back", "current_lost", "state_changed", "superseded", "capture_on", "committed", "session_open", "unchanged_idle"},
+}
 
 // Placement is one row of the placement table.
 type Placement struct {
@@ -46,6 +63,11 @@ type Placement struct {
 	Outcomes map[string]string `json:"outcomes"`
 	Cite     string            `json:"cite"`
 	What     string            `json:"what,omitempty"`
+	// head_commit only: the committing verbs whose known outcome between
+	// supersedes it, and the verbs that may lie between it and the
+	// observation that places it.
+	SupersededBy   []string `json:"superseded_by,omitempty"`
+	AllowedBetween []string `json:"allowed_between,omitempty"`
 }
 
 // ParsePlacements reads the "placement" rows of a checks description (its
@@ -79,16 +101,23 @@ func ParsePlacements(b []byte) (map[string]*Placement, error) {
 }
 
 func (p *Placement) check() error {
-	if p.Verb == "" || p.Field == "" || p.Arg == "" || !pageCite.MatchString(p.Cite) {
-		return fmt.Errorf("a row needs its verb, field, arg and the page line it rests on (cite docs/<page>.md:<line>)")
+	cases, ok := placeCases[p.By]
+	if !ok {
+		return fmt.Errorf("by %q; the ways to place are %q and %q", p.By, PlaceByListMember, PlaceByHeadCommit)
 	}
-	if p.By != PlaceByListMember {
-		return fmt.Errorf("by %q; the one way to place is %q", p.By, PlaceByListMember)
+	if p.Verb == "" || p.Field == "" || !pageCite.MatchString(p.Cite) {
+		return fmt.Errorf("a row needs its verb, field and the page line it rests on (cite docs/<page>.md:<line>)")
 	}
-	if len(p.Outcomes) != len(placeCases) {
-		return fmt.Errorf("outcomes %v; want exactly the cases %s", p.Outcomes, strings.Join(placeCases, ", "))
+	if (p.By == PlaceByListMember) != (p.Arg != "") {
+		return fmt.Errorf("by %q: arg %q (a list_member row names the request's arg, a head_commit row none)", p.By, p.Arg)
 	}
-	for _, c := range placeCases {
+	if (p.By == PlaceByHeadCommit) != (len(p.SupersededBy) > 0 && len(p.AllowedBetween) > 0) || (p.By == PlaceByListMember && (p.SupersededBy != nil || p.AllowedBetween != nil)) {
+		return fmt.Errorf("by %q: superseded_by %v, allowed_between %v (a head_commit row names both, a list_member row neither)", p.By, p.SupersededBy, p.AllowedBetween)
+	}
+	if len(p.Outcomes) != len(cases) {
+		return fmt.Errorf("outcomes %v; want exactly the cases %s", p.Outcomes, strings.Join(cases, ", "))
+	}
+	for _, c := range cases {
 		o, ok := p.Outcomes[c]
 		if !ok {
 			return fmt.Errorf("outcomes: no case %q", c)
@@ -106,6 +135,9 @@ func (p *Placement) check() error {
 // list of names) cannot place it: PlacedNotPlaced, and ok is false (the
 // list was not recorded, so nothing is decided from it).
 func (p *Placement) Place(name string, before, after map[string]any) (outcome, why string, ok bool) {
+	if p.By != PlaceByListMember {
+		return PlacedNotPlaced, fmt.Sprintf("by %s: placed by the checker, not the driver", p.By), false
+	}
 	bn, okb := nameList(before[p.Field])
 	an, oka := nameList(after[p.Field])
 	if !okb || !oka {

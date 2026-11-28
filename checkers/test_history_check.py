@@ -2139,100 +2139,156 @@ class C0Resolved(unittest.TestCase):
 
 
 
-def cut_obs(position=9, current=0, kind='idle', holder='a-v1/r1', epoch=1, state=''):
+def cut_obs(position=9, current=0, kind='idle', holder='a-v1/r1', epoch=1, state='', gen=3, session='s-1'):
     """A volume observation recording HEAD and head_diag (current None: no
-    image committed)."""
-    d = head_diag(kind=kind, position=position, current=current)
+    image committed; kind the HEAD Activity, its session named when open)."""
+    d = head_diag(kind=kind, session='' if kind == 'idle' else session, position=position, current=current)
     if current is None:
         d['current'] = None
-    return dict(live(holder=holder, epoch=epoch, state=state), head_diag=d)
+    res = live(holder=holder, epoch=epoch, state=state)
+    res['head']['gen'] = gen
+    return dict(res, head_diag=d)
 
 
 CUT_UNKNOWN = ('cut', 'v1', {}, 'unknown', {'detail': 'ops chunk cut: no answer'})
+CUT_OK = ('cut', 'v1', {}, 'ok', {})
+ATTACH_OFF = ('attach', 'v1', {'chunk_capture_interval': '0'}, 'ok', {})
+STOP_TERM = ('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'pid': 42, 'signal': 'TERM'}, 'ok', {})
+RESTART_V1 = ('restart', '', {'process': 'blockvolume:0', 'volume': 'v1'}, 'ok', {})
 
 
 class CutPlacement(unittest.TestCase):
-    """An unknown cut is placed by HEAD's Position and Current in the
-    observation right after it against the one right before it (product
-    PLACED_RIGHT_AFTER, place_cut): moved, took effect; unchanged with no
-    session open, did not (a cut with nothing new is the same HEAD). C0
-    then passes; every other case leaves it unknown and C0 fails."""
+    """An unknown cut is placed by its checks.json head_commit row: HEAD's
+    Position, Current and Activity (head_diag) against the observation right
+    before its invoke, read at the observations of its volume after it until
+    the first idle one; never HEAD's generation. Three resolved answers
+    (took effect, did not, superseded) pass C0; not placed (coverage) or a
+    third state (violation) fails it."""
 
-    def check(self, before, after, pre=(), post=(), mid=()):
+    def check(self, before, afters, pre=(ATTACH_OFF,), mid=(), post=()):
+        """afters: the observations after the cut, in order; post: steps
+        between the cut and the first of them; mid: between the observation
+        before it and it."""
         steps = [('healthy', True)] + list(pre) + [('obs', 'v1', before)] + list(mid) + [CUT_UNKNOWN] + list(post)
-        if after is not None:
-            steps.append(('obs', 'v1', after))
+        steps += [('obs', 'v1', a) for a in afters]
         return hc.check(dump(m2(*steps)))
 
     def assert_c0(self, v, want, contains=None):
         self.assertEqual(v['C0']['verdict'], want, v['C0'])
         if contains:
             self.assertTrue(any(contains in x for x in v['C0']['findings'] + v['C6']['findings']), (v['C0'], v['C6']))
+        return v
 
-    def test_position_moved_took_effect(self):
-        v = self.check(cut_obs(9, 0), cut_obs(12, 7))
-        self.assert_c0(v, 'PASS')
-        self.assertEqual(v['C0']['judged'], 1)
-        self.assertTrue(any('cut v1 placed took effect: by HEAD: Position 9 -> 12, Current moved' in x for x in v['C6']['findings']), v['C6'])
+    # The controls of the ruling.
+    def test_control_committed_with_its_answer_dropped_took_effect(self):
+        v = self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7, gen=4)]), 'PASS',
+                           'cut v1 placed took effect: by HEAD: Position 9 -> 12, Current moved')
+        self.assertEqual(v['C0']['judged'], 2)   # the attach and the cut
+
+    def test_control_cancelled_before_its_commit_did_not_once_rolled_back(self):
+        # Its session began (generation up, snap open), then was rolled back
+        # (generation up again, idle), Position and Current as before.
+        v = self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, kind='snap', gen=4), cut_obs(9, 0, gen=5)])
+        self.assert_c0(v, 'PASS', 'cut v1 placed did not: by HEAD: Position 9 and Current unchanged, activity idle (no commit) (at observation seq 8')
+
+    def test_control_an_observation_while_the_session_is_open_leaves_it_unresolved(self):
+        v = self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, kind='snap', gen=4)])
+        self.assert_c0(v, 'FAIL', 'the history ends still in flight: by HEAD: activity snap(s-1) open at Position 9')
+        self.assertEqual(v['C0']['findings'], ['outcome unknown: cut v1 seq 5: ops chunk cut: no answer'], v['C0'])
+
+    def test_control_restart_then_an_idle_advanced_position_took_effect(self):
+        # The step after the unknown cut is its holder's stop and restart
+        # (T5); the late CAS landed: the first idle observation after the
+        # restart (a new epoch: the start's claim) shows Position advanced.
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0, gen=3)), CUT_UNKNOWN,
+                 ('obs', 'v1', cut_obs(9, 0, kind='snap', gen=4)), STOP_TERM, RESTART_V1, ('healthy', True),
+                 ('obs', 'v1', cut_obs(12, 7, gen=6, epoch=2))]
+        v = hc.check(dump(m2(*steps)))
+        self.assert_c0(v, 'PASS', 'cut v1 placed took effect: by HEAD: Position 9 -> 12, Current moved')
+
+    def test_control_restart_then_rolled_back_did_not(self):
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0, gen=3)), CUT_UNKNOWN,
+                 ('obs', 'v1', cut_obs(9, 0, kind='snap', gen=4)), STOP_TERM, RESTART_V1, ('healthy', True),
+                 ('obs', 'v1', cut_obs(9, 0, gen=5))]
+        self.assert_c0(hc.check(dump(m2(*steps))), 'PASS', 'cut v1 placed did not')
+
+    def test_control_a_later_ok_cut_supersedes_it(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[CUT_OK])
+        self.assert_c0(v, 'PASS', 'cut v1 placed superseded: superseded by seq 7 cut (ok) before observation seq 9')
+
+    def test_control_the_history_ends_with_the_session_open_is_coverage(self):
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0)), CUT_UNKNOWN,
+                 ('obs', 'v1', cut_obs(9, 0, kind='snap')), STOP_TERM]
+        self.assert_c0(hc.check(dump(m2(*steps))), 'FAIL', 'the history ends still in flight')
+
+    # Never the generation.
+    def test_red_a_generation_rise_alone_is_not_a_commit(self):
+        self.assert_c0(self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, gen=5)]), 'PASS', 'placed did not')
+        self.assert_c0(self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, kind='snap', gen=9)]), 'FAIL', 'still in flight')
 
     def test_a_first_image_took_effect(self):
-        v = self.check(cut_obs(0, None), cut_obs(4, 7))
+        self.assert_c0(self.check(cut_obs(0, None), [cut_obs(4, 7)]), 'PASS', 'placed took effect')
+
+    def test_the_root_alone_moving_took_effect(self):
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(9, 7)]), 'PASS', 'Position 9 -> 9, Current moved')
+
+    def test_a_moved_position_under_an_open_session_reads_on(self):
+        # Decided at the first idle observation, not before.
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, kind='snap'), cut_obs(12, 7)])
+        self.assert_c0(v, 'PASS', 'placed took effect: by HEAD: Position 9 -> 12, Current moved (at observation seq 8')
+
+    def test_writes_before_and_after_it_and_another_volume_do_not_unplace_it(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7)], mid=[w(0, A)], post=[w(1, A), ('snapshot', 'v2', {'name': 's'}, 'ok', {})])
         self.assert_c0(v, 'PASS', 'placed took effect')
 
-    def test_unchanged_with_no_session_did_not(self):
-        v = self.check(cut_obs(9, 0), cut_obs(9, 0))
-        self.assert_c0(v, 'PASS', 'placed did not: by HEAD: Position 9 and Current unchanged')
+    def test_a_refused_later_cut_is_no_cut(self):
+        refused = ('cut', 'v1', {'expect': 'refused'}, 'refused', {'detail': 'volume_not_served'})
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[refused]), 'PASS', 'placed took effect: by HEAD')
 
-    def test_a_write_before_it_does_not_unplace_it(self):
-        v = self.check(cut_obs(9, 0), cut_obs(12, 7), mid=[w(0, A)])
-        self.assert_c0(v, 'PASS', 'placed took effect')
+    def test_a_later_snapshot_supersedes_it(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[('snapshot', 'v1', {'name': 's2'}, 'ok', {})])
+        self.assert_c0(v, 'PASS', 'placed superseded: superseded by seq 7 snapshot (ok)')
 
-    def test_red_without_the_rule_the_cut_has_no_rule(self):
-        # The seeded defect: the reader does not place a cut (before this
-        # rule): C0 fails on the verb with no rule.
+    # Not placed (coverage), or a third state (violation).
+    def test_red_an_unknown_later_cut_explains_nothing(self):
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[CUT_UNKNOWN]), 'FAIL', 'answered unknown: it explains nothing')
+
+    def test_red_capture_on_or_not_named_is_not_placed(self):
+        for pre in ([('attach', 'v1', {'chunk_capture_interval': '5m'}, 'ok', {})], [('attach', 'v1', {}, 'ok', {})], []):
+            self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], pre=pre), 'FAIL', 'may commit beside it')
+
+    def test_red_without_the_row_the_cut_has_no_rule(self):
         with mock.patch.object(hc, 'PLACED_BY_OBSERVATION', tuple(x for x in hc.PLACED_BY_OBSERVATION if x != 'cut')):
-            v = self.check(cut_obs(9, 0), cut_obs(12, 7))
+            v = self.check(cut_obs(9, 0), [cut_obs(12, 7)])
         self.assert_c0(v, 'FAIL', '(unruled)')
 
     def test_red_no_observation_after_it(self):
-        self.assert_c0(self.check(cut_obs(9, 0), None), 'FAIL', 'outcome unknown: cut v1')
-
-    def test_red_an_open_session_after_it_is_not_placed(self):
-        v = self.check(cut_obs(9, 0), cut_obs(9, 0, kind='snap'))
-        self.assert_c0(v, 'FAIL', 'an open session, the commit may still land')
-
-    def test_red_a_restart_between_it_and_the_observation(self):
-        v = self.check(cut_obs(9, 0), cut_obs(12, 7), post=[RESTART])
-        self.assert_c0(v, 'FAIL', 'restart ran between it and the observation')
-
-    def test_red_a_write_after_it_unplaces_it(self):
-        v = self.check(cut_obs(9, 0), cut_obs(12, 7), post=[w(0, A)])
-        self.assert_c0(v, 'FAIL', 'write ran between it and the observation')
-
-    def test_red_a_kill_between_the_baseline_and_it(self):
-        v = self.check(cut_obs(9, 0), cut_obs(12, 7), mid=[KILL, RESTART, ('healthy', True)])
-        self.assert_c0(v, 'FAIL', 'ran between the observation')
+        self.assert_c0(self.check(cut_obs(9, 0), []), 'FAIL', 'no observation of v1 after it')
 
     def test_red_no_observation_before_it(self):
-        steps = [('healthy', True), CUT_UNKNOWN, ('obs', 'v1', cut_obs(12, 7))]
-        self.assert_c0(hc.check(dump(m2(*steps))), 'FAIL', 'no clean observation of v1 before it')
+        steps = [('healthy', True), ATTACH_OFF, CUT_UNKNOWN, ('obs', 'v1', cut_obs(12, 7))]
+        self.assert_c0(hc.check(dump(m2(*steps))), 'FAIL', 'no observation of v1 before it')
 
-    def test_red_position_back_is_a_third_state(self):
-        self.assert_c0(self.check(cut_obs(9, 0), cut_obs(5, 0)), 'FAIL', '(third)')
+    def test_red_an_operation_outside_the_row_between(self):
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[('attach', 'v1', {'chunk_capture_interval': '0'}, 'ok', {})]),
+                       'FAIL', 'seq 7 attach ran between it and observation seq 9')
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], mid=[CUT_OK]), 'FAIL', 'no observation right before it')
 
-    def test_red_current_lost_is_a_third_state(self):
-        self.assert_c0(self.check(cut_obs(9, 0), cut_obs(9, None)), 'FAIL', '(third)')
+    def test_red_position_back_current_lost_state_changed_are_third_states(self):
+        for after in (cut_obs(5, 0), cut_obs(9, None), cut_obs(12, 7, state='detached')):
+            self.assert_c0(self.check(cut_obs(9, 0), [after]), 'FAIL', '(third)')
 
-    def test_red_state_changed_is_a_third_state(self):
-        self.assert_c0(self.check(cut_obs(9, 0), cut_obs(12, 7, state='detached')), 'FAIL', '(third)')
+    def test_red_another_holder_is_not_placed(self):
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)]), 'FAIL', 'another holder')
 
-    def test_red_the_holder_moved_is_not_placed(self):
-        v = self.check(cut_obs(9, 0), cut_obs(12, 7, holder='b-v1/r1', epoch=2))
-        self.assert_c0(v, 'FAIL', 'the holder moved')
-
-    def test_red_head_diag_not_recorded_is_not_placed(self):
-        v = self.check(live(), live())
-        self.assert_c0(v, 'FAIL', 'head_diag position, current and activity not recorded')
+    def test_red_head_diag_not_recorded_waits_for_the_field(self):
+        # No position recorded: the row waits; it never falls back to the
+        # generation, however far that moved.
+        before, after = cut_obs(9, 0), cut_obs(9, 0, gen=30)
+        for d in (before['head_diag'], after['head_diag']):
+            del d['position']
+        self.assert_c0(self.check(before, [after]), 'FAIL', 'the row waits for them')
+        self.assert_c0(self.check(live(), [live()]), 'FAIL', 'not recorded')
 
 
 class KillTouches(unittest.TestCase):

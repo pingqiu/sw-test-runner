@@ -173,10 +173,13 @@ code is 0 only when every checker passes.
       by the volume's root/ objects (a new root: took effect; the same
       roots: did not), the note saying which rule judged it; a delete, move
       or restore by the status (HEAD) and the listing; a verb the product
-      places right after it (product PLACED_RIGHT_AFTER: a cut) by the
-      observation right after it against the one right before it, with no
-      operation between either and it but a read (and before it a write),
-      not by a later point. FAIL on a third state,
+      places so (product PLACED_RIGHT_AFTER, a head_commit placement
+      row: a cut) by the next observation of its volume after it, against
+      the one right before its invoke, reading on while the product says it
+      may still be in flight, not by a healthy point: took effect, did not,
+      or superseded by a later committing operation (the row's
+      superseded_by) answered ok; another operation between outside the
+      row's allowed_between leaves it unplaced. FAIL on a third state,
       on an unknown no clean observation places (none after the point, or the
       volume or block changed in between), on a run whose last healthy
       record is not healthy, and on a kill with no healthy point after it.
@@ -1451,14 +1454,88 @@ def _observation_before(recs, vol, before):
     return best
 
 
-def _operation_between(recs, lo, hi, allowed):
-    """The first operation of ANY subject (a process's kill or restart
-    included) invoked in (lo, hi) whose verb is not in `allowed`; a refused
-    one changed nothing."""
-    for inv, comp in operations(recs):
-        if lo < inv['seq'] < hi and inv['verb'] not in allowed and not (comp is not None and comp['outcome'] == 'refused'):
-            return inv
+def _capture_on(recs, vol, before):
+    """Why a scheduled cut may commit `vol`'s HEAD, or None: the latest
+    attach of `vol` before seq `before` names its holder's periodic capture
+    interval (chunk_capture_interval, "0": off; a restart keeps the command
+    line). No attach, or one that does not name it, may run a scheduled cut."""
+    last = None
+    for inv, _ in operations(recs):
+        if inv['seq'] < before and inv['verb'] == 'attach' and inv.get('volume') == vol:
+            last = inv
+    if last is None:
+        return 'a scheduled cut (no attach of %s in the history names its capture interval)' % vol
+    got = (last.get('args') or {}).get('chunk_capture_interval')
+    if got is None:
+        return 'a scheduled cut (the attach seq %d names no capture interval)' % last['seq']
+    if str(got) != '0':
+        return 'a scheduled cut (capture every %s, the attach seq %d)' % (got, last['seq'])
     return None
+
+
+def _of_volume(inv, vol):
+    """Whether an operation may touch `vol`: one of `vol`, or one naming no
+    volume (a process's kill or restart) that does not name another."""
+    if inv.get('volume'):
+        return inv['volume'] == vol
+    named = (inv.get('args') or {}).get('volume')
+    return not named or named == vol
+
+
+def _place_by_next(recs, inv, done):
+    """An unknown verb of a next-observation row (product next_rule: a
+    cut), placed by the product's place_by_next against the observation
+    right before its invoke: the latest observation of its volume with a
+    lower seq, with nothing of the volume between but the row's
+    allowed_between verbs. Then the observations of the volume after its
+    completion, in order, until the first the product places (an open
+    session: the operation may still be in flight, read on). Between it
+    and that observation, a verb of the row's superseded_by with an ok
+    outcome resolves it as superseded (that operation explains the state;
+    a refused one changed nothing; an unknown one, or one never answered,
+    explains nothing: not placed); any other verb outside allowed_between
+    leaves it not placed. A holder that may run its own scheduled commit
+    (_capture_on) is not placed. Returns (how, why, at); how None: not
+    placed, a coverage case (the history lacks what places it)."""
+    vol, verb = inv['volume'], inv['verb']
+    superseded_by, allowed = PRODUCT.next_rule(verb)
+    comps = {i['seq']: c for i, c in operations(recs)}
+    ops_ = [i for i, c in operations(recs) if i['seq'] != inv['seq'] and _of_volume(i, vol)
+            and not (c is not None and c['outcome'] == 'refused')]
+    base = _observation_before(recs, vol, inv['seq'])
+    if base is None:
+        return None, 'no observation of %s before it' % vol, 'the next observation'
+    pre = next((i for i in ops_ if base['seq'] < i['seq'] < inv['seq'] and i['verb'] not in allowed), None)
+    if pre is not None:
+        return None, 'seq %d %s ran between the observation seq %d and it: no observation right before it' % (pre['seq'], pre['verb'], base['seq']), 'the next observation'
+    sched = _capture_on(recs, vol, inv['seq'])
+    if sched is not None:
+        return PRODUCT.place_case(verb, 'capture_on'), 'not placed: %s may commit beside it' % sched, 'the next observation'
+    last = None
+    for r in recs:
+        if r['seq'] <= done or r['kind'] != 'observe' or r.get('verb') != 'observe' or r.get('volume') != vol:
+            continue
+        at = 'observation seq %d' % r['seq']
+        between = [i for i in ops_ if done < i['seq'] < r['seq']]
+        later = [i for i in between if i['verb'] in superseded_by]
+        if later:
+            open_ = [i for i in later if comps.get(i['seq']) is None or comps[i['seq']]['outcome'] != 'ok']
+            if open_:
+                return None, 'seq %d %s between it and %s answered %s: it explains nothing' % (
+                    open_[0]['seq'], open_[0]['verb'], at, 'nothing' if comps.get(open_[0]['seq']) is None else comps[open_[0]['seq']]['outcome']), at
+            return PRODUCT.place_case(verb, 'superseded'), 'superseded by seq %d %s (ok) before %s' % (later[0]['seq'], later[0]['verb'], at), at
+        other = next((i for i in between if i['verb'] not in allowed), None)
+        if other is not None:
+            return None, 'seq %d %s ran between it and %s' % (other['seq'], other['verb'], at), at
+        case, how, why = PRODUCT.place_by_next(verb, base, r)
+        if how is not None:
+            return how, why + ' (at %s, against the observation seq %d)' % (at, base['seq']), at
+        if case not in PRODUCT.READ_ON:
+            return None, why, at
+        last = (why, at)
+    if last is not None:
+        return None, 'the history ends still in flight: %s (the last, %s)' % last, last[1]
+    return None, 'no observation of %s after it' % vol, 'the next observation'
 
 
 def _baseline(recs, vol, before):
@@ -1676,39 +1753,26 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     if inv['verb'] not in PLACED_BY_OBSERVATION:
         return name, 'unruled', [], notes, 0
     done = inv['seq'] if comp is None else comp['seq']
-    # A verb placed right after it (a cut): a later step can move what it
-    # reads (a later cut, a holder's restart), so only the observation right
-    # after it, against the one right before it, places it.
-    right_after = inv['verb'] in getattr(PRODUCT, 'PLACED_RIGHT_AFTER', ())
-    due = None if replaced or right_after else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
-    after = done if due is None else due
-    at = ('right after it' if right_after else 'its re-issue' if replaced else 'the end') if due is None else 'healthy point seq %d' % due
-    if inv['verb'] == 'write':
-        how, why = _place_write(recs, inv, done, after)
+    if inv['verb'] in getattr(PRODUCT, 'PLACED_RIGHT_AFTER', ()):
+        how, why, at = _place_by_next(recs, inv, done)
     else:
-        obs = _observation(recs, inv['volume'], after)
-        base = None
-        if right_after:
-            base = _observation_before(recs, inv['volume'], inv['seq'])
-        elif inv['verb'] in PRODUCT.NEEDS_BASELINE:
-            base = _baseline(recs, inv['volume'], inv['seq'])
-        between_before = None if base is None or not right_after else _operation_between(recs, base['seq'], inv['seq'], ('read', 'write'))
-        between_after = None if obs is None or not right_after else _operation_between(recs, done, obs['seq'], ('read',))
-        if obs is None:
-            how, why = None, 'no observation of %s after %s' % (inv['volume'], at)
-        elif inv['verb'] in PRODUCT.NEEDS_BASELINE and base is None:
-            how, why = None, 'no clean observation of %s before it' % inv['volume']
-        elif between_before is not None:
-            how, why = None, 'seq %d %s ran between the observation seq %d and it: it is placed against the observation right before it' % (
-                between_before['seq'], between_before['verb'], base['seq'])
-        elif between_after is not None:
-            how, why = None, 'seq %d %s ran between it and the observation seq %d: it is placed by the observation right after it' % (
-                between_after['seq'], between_after['verb'], obs['seq'])
-        elif _volume_changed(recs, inv['volume'], done, obs['seq']) is not None:
-            ch = _volume_changed(recs, inv['volume'], done, obs['seq'])
-            how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
+        due = None if replaced else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
+        after = done if due is None else due
+        at = ('its re-issue' if replaced else 'the end') if due is None else 'healthy point seq %d' % due
+        if inv['verb'] == 'write':
+            how, why = _place_write(recs, inv, done, after)
         else:
-            how, why = PRODUCT.place_by_status(inv, obs, base)
+            obs = _observation(recs, inv['volume'], after)
+            base = _baseline(recs, inv['volume'], inv['seq']) if inv['verb'] in PRODUCT.NEEDS_BASELINE else None
+            if obs is None:
+                how, why = None, 'no observation of %s after %s' % (inv['volume'], at)
+            elif inv['verb'] in PRODUCT.NEEDS_BASELINE and base is None:
+                how, why = None, 'no clean observation of %s before it' % inv['volume']
+            elif _volume_changed(recs, inv['volume'], done, obs['seq']) is not None:
+                ch = _volume_changed(recs, inv['volume'], done, obs['seq'])
+                how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
+            else:
+                how, why = PRODUCT.place_by_status(inv, obs, base)
     if how is None:
         if settled_ok:   # the settled record already resolved it
             return name, 'resolved', [], notes, 1
