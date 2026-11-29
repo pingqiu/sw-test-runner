@@ -198,6 +198,7 @@ class CustodyControls(unittest.TestCase):
                 r['workloads']=[dict(name=n,repeat=i,operation_seconds=1,final_flush_seconds=1,total_seconds=2,receipt=dict(name=n,verified=True,items=1)) for n in self.m.WORKLOADS for i in (1,2,3)]
             if kind in ('nvme-tcp','iscsi'):
                 r['postfill_wait']={'status':'IDLE'}
+                r['status_capability']=dict(typed_current_cut=True,product_revision='a',holder_version='a modified=false')
                 r['cut_windows']=[dict(name=c['name'],repeat=c['repeat'],cut_overlap=c['name']=='mixed-70r30w') for c in r['fio']]
             if kind=='raw-readonly':r.update(status='NOT RUN',fio=[],workloads=[])
             rs.append(r)
@@ -338,5 +339,24 @@ class PostFillControls(unittest.TestCase):
             with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),patch.object(sampler,'capture'):
                 self.assertEqual(sampler.finish(90,120),0)
             self.assertTrue(sampler.overlap)
+
+class BuildCapabilityControls(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    def test_capability_requires_reported_clean_revision_and_typed_source(self):
+        import io
+        m=dict(product_revision='a'*40,product_source='/fixture/source',status_url='http://127.0.0.1:9181/status/durable?volume=v')
+        source={'core/storage/chunk_seam.go':'CurrentCut *CurrentCutStatus',
+                'core/frontend/durable/provider.go':'CurrentCut *storage.CurrentCutStatus\ncs.CurrentCut = cs.Stats.CurrentCut'}
+        def execute(argv,*args):
+            if argv[3]=='rev-parse':return 'a'*40+'\n'
+            return source[argv[-1].split(':',1)[1]]
+        for version,old_source,passes in [('a'*40+' modified=false',False,True),('b'*40+' modified=false',False,False),('a'*40+' modified=true',False,False),('unknown modified=unknown',False,False),('a'*40+' modified=false',True,False)]:
+            with self.subTest(version=version,old_source=old_source),tempfile.TemporaryDirectory() as d:
+                def response(*args,**kwargs):return io.StringIO(json.dumps(dict(Version=version)))
+                def command(argv,*args):return '' if old_source and argv[3]=='show' else execute(argv,*args)
+                with patch.object(self.m,'execute',side_effect=command),patch.object(self.m.urllib.request,'urlopen',side_effect=response):
+                    if passes:self.m.prove_current_cut(m,pathlib.Path(d))
+                    else:
+                        with self.assertRaises(ValueError):self.m.prove_current_cut(m,pathlib.Path(d))
 
 if __name__=='__main__':unittest.main()

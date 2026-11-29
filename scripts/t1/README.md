@@ -192,3 +192,14 @@ Thus an attempt finishing between polls is not silently called idle. Product
 completion timestamps describe successful cuts; status/attempt evidence also
 exposes failed attempts. Do not present a median of mixed populations without
 its per-repeat overlap flags.
+
+Before any counted release fill, product_source names a Git checkout containing
+the exact tested product_revision. The harness reads committed chunk stats and
+durable-provider source at that revision and requires the typed CurrentCut
+field and its status wiring. It then reads the same holder's loopback /status
+and requires Version to be exactly REVISION modified=false. Unknown, different
+or modified builds and source without typed cut status refuse qualification.
+The source hashes, holder status and capability receipt are retained. A private
+guest needs that read-only source checkout as well as its host backing receipt.
+Only after this proof may an omitted CurrentCut mean idle, as the wire contract
+intends; omission on its own is never a capability signal.

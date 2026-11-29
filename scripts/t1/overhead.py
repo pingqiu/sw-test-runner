@@ -218,6 +218,32 @@ class CutSampler:
         return len(cuts)
 
 
+def prove_current_cut(m,output):
+    # Omitted CurrentCut is normal idle only on a build containing its typed source/wiring.
+    revision=m['product_revision'];source=m.get('product_source','')
+    require(source.startswith('/'),'product_source checkout required for capability proof')
+    commit=execute(['git','-C',source,'rev-parse',revision+'^{commit}'],10).strip()
+    require(commit==revision,'product source revision mismatch')
+    paths={'core/storage/chunk_seam.go':r'CurrentCut\s+\*CurrentCutStatus',
+           'core/frontend/durable/provider.go':r'CurrentCut\s+\*storage\.CurrentCutStatus'}
+    proof=dict(product_revision=revision,typed_current_cut=False,source_blobs={})
+    for path,pattern in paths.items():
+        content=execute(['git','-C',source,'show',revision+':'+path],10)
+        require(re.search(pattern,content),'candidate source lacks typed CurrentCut: '+path)
+        if path.endswith('provider.go'):require('cs.CurrentCut = cs.Stats.CurrentCut' in content,'typed CurrentCut is not wired to status')
+        proof['source_blobs'][path]=hashlib.sha256(content.encode()).hexdigest()
+    parsed=urllib.parse.urlparse(m['status_url'])
+    require(parsed.scheme=='http' and parsed.hostname and ipaddress.ip_address(parsed.hostname).is_loopback,'holder status must be loopback')
+    status_url=urllib.parse.urlunparse(parsed._replace(path='/status',query='',fragment=''))
+    with urllib.request.urlopen(status_url,timeout=2) as response:status=json.load(response)
+    (output/'holder-status.json').write_text(json.dumps(status,indent=2)+'\n')
+    proof['holder_version']=status.get('Version')
+    require(proof['holder_version']==revision+' modified=false','holder must report the exact clean typed-status build revision')
+    proof['typed_current_cut']=True
+    (output/'status-capability.json').write_text(json.dumps(proof,indent=2)+'\n')
+    return proof
+
+
 def status_idle(row):
     stats=row.get('stats',{})
     return 'error' not in row and stats.get('DirtyChunks')==0 and stats.get('Reconciling') is False and stats.get('PendingUnresolved') is False and not row.get('current_cut')
@@ -361,7 +387,9 @@ def run(m,output,allow_mutating):
         result['kind']=m['kind'];result['repetitions']=m.get('repetitions',3)
         result['workload_inputs']={w['name']:bind_workload(m,w,1) for w in m.get('workloads',[])}
         result['execution_scope']=m.get('execution_scope','host')
-        if m['mode']=='counted':result['physical']=physical_identity(m)
+        if m['mode']=='counted':
+            result['physical']=physical_identity(m)
+            if m['kind'] in ('nvme-tcp','iscsi'):result['status_capability']=prove_current_cut(m,output)
         progress('FILL')
         fill=execute(fill_plan(m),m.get('fill_timeout_seconds',1800))
         rawfill=json.loads(fill);require(len(rawfill.get('jobs',[]))==1 and rawfill['jobs'][0].get('error')==0 and rawfill['jobs'][0].get('write',{}).get('io_bytes')==m['size_bytes'],'incomplete range fill')

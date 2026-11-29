@@ -40,6 +40,8 @@ def validate(r):
     if kind in ('nvme-tcp','iscsi'):
         h.require(r.get('cuts_observed',0)>0,'mixed run observed no product cut')
         h.require(r.get('postfill_wait',{}).get('status')=='IDLE','post-fill idle proof missing')
+        capability=r.get('status_capability',{})
+        h.require(capability.get('typed_current_cut') is True and capability.get('product_revision')==r['product_revision'] and capability.get('holder_version')==r['product_revision']+' modified=false','typed status build proof missing/mismatch')
         windows=r.get('cut_windows',[])
         identities=[(w['name'],w['repeat']) for w in windows]
         h.require(len(identities)==len(set(identities)) and set(identities)=={(c['name'],c['repeat']) for c in r['fio']},'cut overlap evidence missing/duplicate')
