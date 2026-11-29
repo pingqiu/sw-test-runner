@@ -34,6 +34,8 @@
    "what": "a holder that crashed is re-granted at most this long after it stopped"},
   {"term": "start_wait", "seconds": 30, "cite": "docs/volume-lifecycle.md:368-370",
    "what": "the holder's start wait ends this long after the re-grant or after its start, whichever is later"},
+  {"term": "holder_retry", "seconds": 12, "cite": "core/host/volume/workspace_lease.go:133-168 at 584398c5 (renewDelay: while the master gives no reply the next renewal waits a jittered delay, clamped at 10 s, :163-165), :371 (renewalRPCTimeout: each renewal call bounded at 2 s)",
+   "what": "after the link to the master is back, a holder's first renewal call can come this long later (a 10 s delay plus a 2 s call), so a holder re-grants by max(the stop + regrant, the link back + holder_retry), then the start wait"},
   {"term": "master_barrier", "seconds": 50, "cite": "core/authority/authority.go:321 (at the master's start every workspace lease's deadline = start + workspaceTTL, :257 30 s), core/authority/workspace.go:477-490 (forcedMoveBarrierLocked: the barrier is that deadline plus the skew, :484 and :487; the skew 20 s by default, cmd/blockmaster/main.go:138); docs/volume-lifecycle.md:355-356 states it as a floor (page to be corrected)",
    "what": "an UPPER bound only: if blockmaster restarted after the holder stopped, the re-grant comes at most this long after that restart (the restart deadline start + 30 s plus the skew 20 s), so the re-grant is at most max(the stop + regrant, the restart + master_barrier). A holder whose lease the master still holds is renewed at once, and a lapsed one may come back sooner (about 20 s after the restart in the K1 run): returning earlier is never judged"}
  ],

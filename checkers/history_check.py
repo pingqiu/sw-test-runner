@@ -274,7 +274,7 @@ code is 0 only when every checker passes.
   NH  T8's partition heal (checks.json net_cut): V1, no write to a host-0
       volume invoked after the cut + the serving bound is acknowledged until
       host 0 serves again; V2, after the uncut host 0's holder serves again
-      by max(the cut + regrant, the uncut) + the start wait, every read
+      by max(the cut + regrant, the uncut + holder_retry) + the start wait, every read
       there returns what was acknowledged (overlaps allowed), and host 1
       keeps serving through the cut.
   MO  a short master outage interrupts nothing (checks.json master_outage):
@@ -3002,7 +3002,9 @@ def nh(recs):
     V2 (the heal kind: a volume of host 0 with no forced move after the
     cut): after the uncut, host 0's holder of the volume is shown serving
     again (an identity-checked serving observation) by max(the cut + the
-    recovery regrant, the uncut) + the start wait; later FAILS (no such
+    recovery regrant, the uncut + holder_retry) + the start wait (the
+    holder's renewals retry at most every 10 s plus a 2 s call while the
+    master gives no reply: checks.json recovery holder_retry); later FAILS (no such
     observation while one lies past that deadline: FAIL; the history ending
     first: coverage). Nothing acknowledged on host 0 is lost: each read on
     host 0 after it serves again returns the last write acknowledged before
@@ -3020,6 +3022,7 @@ def nh(recs):
     bound, bwhere = nc['serving_bound_seconds'], nc['serving_bound_cite']
     regrant, rwhere = RECOVERY['regrant']
     wait, wwhere = RECOVERY['start_wait']
+    retry, ywhere = RECOVERY.get('holder_retry', (0, 'no holder_retry row'))
     cuts = [(i, c) for i, c in ops_ if i['verb'] == 'fault_apply' and (i.get('args') or {}).get('fault_key') == nc['fault_key']
             and c is not None and c['outcome'] == 'ok']
     if not cuts:
@@ -3059,9 +3062,9 @@ def nh(recs):
                 f.append(Coverage('%s: no uncut after the cut: the heal not exercised' % name))
                 continue
             # V2: re-granted and serving again within the bound.
-            deadline = max(t_cut + regrant * S, uncut[1]['mono_ns']) + wait * S
+            deadline = max(t_cut + regrant * S, uncut[1]['mono_ns'] + retry * S) + wait * S
             late = lambda ns: (ns - t_cut) / 1e9
-            terms = 'max(the cut + regrant %g s, the uncut) + start wait %g s (%s; %s)' % (regrant, wait, rwhere, wwhere)
+            terms = 'max(the cut + regrant %g s, the uncut + holder_retry %g s) + start wait %g s (%s; %s; %s)' % (regrant, retry, wait, rwhere, ywhere, wwhere)
             if back is None:
                 past = next((r for r in recs if r['kind'] == 'observe' and r['seq'] > uncut[1]['seq'] and r['mono_ns'] > deadline), None)
                 if past is not None:

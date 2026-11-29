@@ -4548,7 +4548,8 @@ class FM(unittest.TestCase):
 
 
 
-def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_down=False, overlap=None, no_back=False, write_unknown=False, down_obs_at=None):
+def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_down=False, overlap=None, no_back=False, write_unknown=False, down_obs_at=None,
+               uncut_at=60):
     """A T8 partition-heal history (1 s steps): v1 on host 0, v2 on host 1;
     lba 0 (A) and lba 1 (B) written on host 0 before the cut (proven at 20
     s: the fence at 40 s); lba 2 (C) written at 35 s, before the fence; host
@@ -4582,7 +4583,7 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
     if write_unknown:
         op('write', 'v1', {'lba': 0, 'sha256': D, 'host': 'host0'}, 'unknown', {}, 46, 47)
     obs('v2', 50, {'host': 'host1', 'serving': not host1_down, 'pid': 4343, 'start': '300'})
-    op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 60)
+    op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, uncut_at)
     if not no_back:
         obs('v1', back_at, {'host': 'host0', 'serving': True, 'pid': 4545, 'start': '500'})
     t = (back_at if not no_back else 62) + 2
@@ -4629,6 +4630,18 @@ class NH(unittest.TestCase):
         v = self.nh(back_at=130, end_at=140)
         self.assertTrue(self.has(v, 'V2: host 0 serving again only at 110.000 s after the cut'), v)
         self.assertTrue(self.has(v, 'past 95.000 s'), v)
+
+    # The architect's term on NH: the holder's renewal retry after the
+    # uncut (at most 10 s plus a 2 s call: checks.json holder_retry 12 s).
+    def test_v2_the_holder_retry_after_a_late_uncut(self):
+        # the cut at 20 s: cut + 65 + 30 = 115 s. The uncut at 80 s: the
+        # deadline is max(85, 80 + 12) + 30 = 122 s.
+        v = self.nh(uncut_at=80, back_at=91, end_at=140)   # uncut + 11 s
+        self.assertEqual(v['verdict'], 'PASS', v)
+        v = self.nh(uncut_at=80, back_at=120, end_at=140)  # past 115 s only because the uncut came late
+        self.assertEqual(v['verdict'], 'PASS', v)
+        v = self.nh(uncut_at=80, back_at=123, end_at=140)  # past the new deadline
+        self.assertTrue(self.has(v, 'past 102.000 s = max(the cut + regrant 65 s, the uncut + holder_retry 12 s)'), v)
 
     def test_v2_red_never_serving_again_past_the_deadline(self):
         v = self.nh(no_back=True, end_at=140, down_obs_at=130)
