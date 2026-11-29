@@ -102,6 +102,15 @@ func TestOwnNetnsUpAndTeardown(t *testing.T) {
 	}
 	_ = sleeper.Process.Kill()
 	_ = sleeper.Wait()
+	// Red (error origin): a namespace directory that cannot be listed is not
+	// the namespace's absence: the teardown is not certified, nothing removed.
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir(), "OWN_NETNS_DIR="+filepath.Join(notDir, "netns")), "teardown", w, tok, "nqn.x:t-"); code == 0 || !strings.Contains(out, "cannot be read") || !nsExists(ns) {
+		t.Fatalf("teardown with an unlistable namespace directory: exit %d %s", code, out)
+	}
 	// Green: removed, with its veth and the /24's routes.
 	if out, code := teardown(); code != 0 || !strings.Contains(out, "removed network namespace "+ns) || nsExists(ns) {
 		t.Fatalf("teardown: exit %d %s", code, out)

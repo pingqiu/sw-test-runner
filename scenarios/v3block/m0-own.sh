@@ -208,14 +208,15 @@ cut_json() {
     "$1" "$table" "$(date +%s%N)" "${fpid:-0}" "${fsec:-0}" "${pstate:-}" "$(printf '%s' "$2" | tr -d '"\\')"
 }
 
-# table_state NETNS TABLE: yes (table inet TABLE is listed inside NETNS), no
-# (nft answers that it does not exist), or unreadable (any other failure:
-# never taken for absence).
+# table_state NETNS TABLE: yes or no from a listing of the namespace's inet
+# tables that SUCCEEDED (TABLE is in it or not); unreadable when the listing
+# itself fails (the namespace, ip or nft missing, or any other error): an
+# error text is never taken for the table's absence. OWN_NFT (a control)
+# replaces the nft command of this read.
 table_state() {
   local out
-  if out=$(ip netns exec "$1" nft list table inet "$2" 2>&1); then echo yes
-  elif printf '%s' "$out" | grep -q 'No such file or directory'; then echo no
-  else echo unreadable; fi
+  out=$(ip netns exec "$1" "${OWN_NFT:-nft}" list tables inet 2> /dev/null) || { echo unreadable; return 0; }
+  printf '%s\n' "$out" | grep -qxF -- "table inet $2" && echo yes || echo no
 }
 
 # armed_failsafes WORK: the pids of the run's cut fail-safes (ledger name
@@ -228,20 +229,33 @@ armed_failsafes() {
   return 0
 }
 
-# ns_id NETNS: the identity of network namespace NETNS (the device and
-# inode of the namespace its name is bound to), "absent" when no such name
-# exists, "unreadable" when it cannot be read.
-ns_id() {
-  local f=${OWN_NETNS_DIR:-/var/run/netns}/$1
-  [ -e "$f" ] || { echo absent; return 0; }
-  stat -L -c '%d:%i' "$f" 2> /dev/null || echo unreadable
+# in_listing DIR NAME: exit 0 when a listing of directory DIR succeeds and
+# holds NAME, 1 when it succeeds without it, 2 when DIR cannot be listed.
+in_listing() {
+  local names
+  [ -d "$1" ] || return 2
+  names=$(ls -A "$1" 2> /dev/null) || return 2
+  printf '%s\n' "$names" | grep -qxF -- "$2"
 }
 
-# link_id LINK: the ifindex of LINK in the root namespace, "absent" when no
-# such link exists, "unreadable" when it cannot be read.
+# ns_id NETNS: the identity of network namespace NETNS (the device and
+# inode of the namespace its name is bound to); "absent" only when a
+# listing that succeeded shows no such name (the namespace directory, or,
+# when that directory does not exist, its parent's); "unreadable" otherwise.
+ns_id() {
+  local d=${OWN_NETNS_DIR:-/var/run/netns}
+  if [ -e "$d/$1" ]; then stat -L -c '%d:%i' "$d/$1" 2> /dev/null || echo unreadable; return 0; fi
+  if [ -d "$d" ]; then in_listing "$d" "$1"; else in_listing "$(dirname "$d")" "$(basename "$d")"; fi
+  case $? in 1) echo absent ;; *) echo unreadable ;; esac
+}
+
+# link_id LINK: the ifindex of LINK in the root namespace; "absent" only
+# when a listing of /sys/class/net that succeeded shows no such link;
+# "unreadable" otherwise.
 link_id() {
-  [ -e "/sys/class/net/$1" ] || { echo absent; return 0; }
-  cat "/sys/class/net/$1/ifindex" 2> /dev/null || echo unreadable
+  if [ -e "/sys/class/net/$1" ]; then cat "/sys/class/net/$1/ifindex" 2> /dev/null || echo unreadable; return 0; fi
+  in_listing /sys/class/net "$1"
+  case $? in 1) echo absent ;; *) echo unreadable ;; esac
 }
 
 # ns_recorded WORK NETNS: the identity recorded for NETNS (its "netns"
@@ -837,7 +851,12 @@ teardown)
   # claim is kept). A namespace a process still runs in is not removed (it
   # is not this run's to kill by name). Unreadable evidence (the pids, the
   # identities, the routes) is never taken for absence.
-  if [ -s "$w/netns" ]; then
+  # The record's absence counts only from a WORK listing that succeeded.
+  in_listing "$w" netns
+  if [ $? = 2 ]; then
+    echo "m0-own: $w cannot be listed: its network records not certified" >&2; rc=1
+  fi
+  if [ -e "$w/netns" ]; then
     recs=$(cat "$w/netns") || { echo "m0-own: cannot read $w/netns: not certified" >&2; rc=1; recs=""; }
     # Links first, by their recorded ifindex.
     while read -r kind name id rest; do

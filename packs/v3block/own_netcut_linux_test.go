@@ -134,6 +134,11 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 	if b, code := cut("300", "120", "65", port); code != 2 || b.Outcome != "refused" {
 		t.Fatalf("a second cut: exit %d %+v", code, b)
 	}
+	// Red (error origin): a table read that fails (nft missing) is not the
+	// table's absence: the uncut is refused as unreadable, nothing deleted.
+	if out, code := own(t, append(append([]string{}, env...), "OWN_NFT=/nonexistent/nft"), "uncut", w, tok, ns, table, nt+".1", port); code != 2 || !strings.Contains(lastJSON(t, out).Error, "cannot be read") || !listed() {
+		t.Fatalf("an uncut whose table read fails: exit %d %s", code, out)
+	}
 	// Green: uncut, proven; the fail-safe stopped.
 	if b, code := uncut(); code != 0 || b.Outcome != "ok" || b.Probe != "open" || listed() {
 		t.Fatalf("uncut: exit %d %+v", code, b)
