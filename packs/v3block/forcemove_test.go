@@ -184,7 +184,9 @@ func TestForceMoveCapturesExactValues(t *testing.T) {
 // never select the real move); each missing parameter alone is refused the
 // same way.
 func TestForceMoveRefusesBadParamsWithNoCommand(t *testing.T) {
-	full := map[string]string{"volume": "v1", "epoch": "3", "target_host": "b-v1", "target_data": "10.88.1.1:21010", "target_ctrl": "10.88.1.1:21011", "dry_run": "true"}
+	// A volume outside the run's spec: nothing is taken from its state, so
+	// each missing parameter stays missing.
+	full := map[string]string{"volume": "vx", "epoch": "3", "target_host": "b-v1", "target_data": "10.88.1.1:21010", "target_ctrl": "10.88.1.1:21011", "dry_run": "true"}
 	cases := map[string]map[string]string{}
 	for _, bad := range []string{"tru", "TRUE", "True", "1", "{{dry}}", ""} {
 		p := map[string]string{}
@@ -238,5 +240,45 @@ func TestForceMoveRefusesBadParamsWithNoCommand(t *testing.T) {
 		if !node.issued("force-move") || (dry == "true") != node.issued("--dry-run") {
 			t.Errorf("dry_run %s: commands %v", dry, node.calls)
 		}
+	}
+}
+
+// In a run with the T8 topology the move takes its target (the volume's
+// other host) and epoch from the volume's state, records the target as
+// FM's host label with the server id beside it, and an admitted move makes
+// the volume host 1's (cur and epoch), keeping host 0's holder for its exit
+// record; a dry run and a refusal change nothing.
+func TestForceMoveUsesAndUpdatesTheVolumeState(t *testing.T) {
+	node := (&fakeNode{}).on("force-move", ok(fmPreviewNo), fakeAnswer{errOut: fmRefusedErr, code: 1}, ok(fmIssued))
+	actx, p := deadlineCtx(t, node)
+	actx.Vars[cutSpecVar] = "v1"
+	v := &opVolume{Name: "v1", Epoch: 3, Cur: 0, PID: "4242", PIDStart: "999", Hosts: []vsHost{
+		{Server: "a-v1", Data: "10.88.1.2:21010", Ctrl: "10.88.1.2:21011", Status: "127.0.0.1:21012", NVMe: "10.88.1.2:21013", Netns: "cut-t8a"},
+		{Server: "b-v1", Data: "127.0.0.1:21014", Ctrl: "127.0.0.1:21015", Status: "127.0.0.1:21016", NVMe: "127.0.0.1:21017"}}}
+	saveVolume(actx, v)
+	for _, dry := range []string{"true", "false", "false"} {
+		if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "dry_run": dry}}); err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := loadVolume(actx, "v1"); dry == "true" && after.Cur != 0 {
+			t.Fatal("a dry run moved the volume")
+		}
+	}
+	_ = actx.History.Close()
+	var inv []tr.HistoryRecord
+	for _, r := range historyRecords(t, p) {
+		if r.Kind == tr.HistoryInvoke && r.Verb == "force_move" {
+			inv = append(inv, r)
+		}
+	}
+	if len(inv) != 3 || inv[0].Args["target_host"] != "host1" || inv[0].Args["target_server"] != "b-v1" || inv[0].Args["confirm"] != "v1@3" {
+		t.Fatalf("invokes %+v", inv)
+	}
+	if !node.issued("--target-host b-v1 --target-data 127.0.0.1:21014 --target-ctrl 127.0.0.1:21015") {
+		t.Fatalf("the command did not name host 1's endpoints: %v", node.calls)
+	}
+	after, _ := loadVolume(actx, "v1")
+	if after.Cur != 1 || after.Epoch != 4 || after.PID != "" || after.Extra["moved_from_pid"] != "4242" || after.Extra["moved_from_start"] != "999" || after.Extra["moved_from_host"] != "0" {
+		t.Fatalf("volume after the admitted move: %+v", after)
 	}
 }

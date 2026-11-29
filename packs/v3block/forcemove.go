@@ -131,6 +131,14 @@ func forceExitOutcome(exit int, res map[string]any, both, detail string, barrier
 	return tr.OutcomeUnknown, res
 }
 
+// orDefault is v, or def when v is empty.
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
 // forceMoveArgs are the command's arguments; "" means refused before any
 // command (a missing parameter).
 func forceMoveArgs(master, volume, epoch, host, data, ctrl, request string, dryRun bool) ([]string, string) {
@@ -157,6 +165,27 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	}
 	volume, epoch := optionalParam(act, "volume"), optionalParam(act, "epoch")
 	host, data, ctrl := optionalParam(act, "target_host"), optionalParam(act, "target_data"), optionalParam(act, "target_ctrl")
+	// From the volume's own state when it is one of the run's: the move's
+	// target is its other host, the epoch its current one; FM reads the
+	// target as its host label (host1), the server id is recorded beside it.
+	label := host
+	v, _ := loadVolume(actx, volume)
+	to := -1
+	if v != nil && len(v.Hosts) == 2 && v.Cur >= 0 && v.Cur < 2 {
+		to = 1 - v.Cur
+		t := v.Hosts[to]
+		host, data, ctrl = orDefault(host, t.Server), orDefault(data, t.Data), orDefault(ctrl, t.Ctrl)
+		if epoch == "" && v.Epoch > 0 {
+			epoch = strconv.FormatUint(v.Epoch, 10)
+		}
+		moved := *v
+		moved.Cur = to
+		if l := hostLabel(actx, &moved); l != "" {
+			label = l
+		} else {
+			label = host
+		}
+	}
 	// dry_run is required and exactly true or false: a misspelt or
 	// unresolved value must never select the authority-moving command.
 	rawDry := optionalParam(act, "dry_run")
@@ -165,7 +194,7 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	if request == "" && volume != "" && epoch != "" {
 		request = volume + "-force-" + epoch
 	}
-	args := map[string]any{"target_host": host, "request": request, "confirm": volume + "@" + epoch}
+	args := map[string]any{"target_host": label, "target_server": host, "request": request, "confirm": volume + "@" + epoch}
 	if dryOK {
 		args["dry_run"] = dryRun
 	} else {
@@ -183,6 +212,20 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 		if err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": "the command did not run to an answer: " + err.Error()}
 		}
-		return forceMoveOutcome(dryRun, volume, request, code, stdout, stderr)
+		out, res := forceMoveOutcome(dryRun, volume, request, code, stdout, stderr)
+		if out == tr.OutcomeOK && !dryRun && v != nil && to >= 0 {
+			// Authority moved: the volume is host 1's now (attach starts its
+			// holder there); host 0's holder is kept for its exit record.
+			if v.Extra == nil {
+				v.Extra = map[string]string{}
+			}
+			v.Extra["moved_from_pid"], v.Extra["moved_from_start"], v.Extra["moved_from_host"] = v.PID, v.PIDStart, strconv.Itoa(v.Cur)
+			v.Cur, v.PID, v.PIDStart = to, "", ""
+			if ep, ok := res["new_epoch"].(uint64); ok {
+				v.Epoch = ep
+			}
+			saveVolume(actx, v)
+		}
+		return out, res
 	})
 }
