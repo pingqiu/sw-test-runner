@@ -278,9 +278,13 @@ phases:
       # page "1. blockmaster" 2: replace the binary (renamed over bin/host/blockmaster).
       - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/new"}
       # K1 (page "If a step is interrupted": blockmaster killed while it
-      # starts): the new blockmaster started and SIGKILLed while its listen
-      # port is not yet held, so before it answers (observed); the start
-      # below is then "start it again".
+      # starts): the new blockmaster started and SIGKILLed with its binary
+      # running, its start begun (a store file open or changed) and its
+      # listen port not yet held, so before it answers: stopped at the first
+      # observation of its binary, all observed. An attempt that touched
+      # nothing is a miss; with every attempt a miss the cell is NOT
+      # EXERCISED on this machine (coverage). The start below is then
+      # "start it again".
       - {action: v3_op_kill_starting, node: host, process: blockmaster, when: {var: cell, equals: K1}}
       # page "1. blockmaster" 3: start it with the same flags and stores: the same command
       # line, its running executable the new build's (by its hash).
@@ -329,9 +333,10 @@ phases:
       # running executable must be the new build's.
       # K3 (page "If a step is interrupted": the new blockvolume killed while
       # it starts; its unit starts it again): the new holder started and
-      # SIGKILLed while its NVMe/TCP port is not yet held, so before it
-      # serves (observed); the restart below starts it again. With the
-      # default holder_path, in_place.
+      # stopped when its status answers FrontendPrimaryReady false (still
+      # starting) while its NVMe/TCP port is not held, observed again
+      # unchanged, then SIGKILLed, so before it serves; the restart below
+      # starts it again. With the default holder_path, in_place.
       - {action: v3_op_kill_starting, node: host, process: "blockvolume:0", when: {var: cell, equals: K3}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: in_place}}
       - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: seal_return}}
@@ -355,7 +360,9 @@ phases:
       # "2. Each volume host" step 2), one healthy point for the host, and the
       # procedure resumes. Not a healthy step after each restart: the healthy
       # step is host-wide, so the holders not yet started would hold it to its
-      # bound and C6 would time each restart to the last one.
+      # bound and C6 would time each restart to the last one. The row's "the
+      # volume serves again before the next host" belongs to the planned
+      # upgrade steps, not to this whole-host kill.
       - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: K4}}
       - {action: v3_op_kill, node: host, process: "blockvolume:1", when: {var: cell, equals: K4}}
       - {action: v3_op_kill, node: host, process: "blockvolume:2", when: {var: cell, equals: K4}}

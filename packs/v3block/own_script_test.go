@@ -437,16 +437,19 @@ func TestOwnSpawnNeverLeavesAnUnownedChild(t *testing.T) {
 	}
 }
 
-// K1/K3 by construction, real processes: the launch v3_op_kill_starting
-// makes (the spawn of a shell that stops itself before it execs the command
-// line) is owned and stopped, its command never run: /proc shows it
-// stopped (T) with the ledger's start time, still the shell (the command
-// line not exec'd), and a SIGKILL ends it; the teardown then has nothing
-// left. Red control: the same launch without the stop runs the command
-// (state not T, the command exec'd).
-func TestKillStartingLaunchIsStoppedBeforeItsExec(t *testing.T) {
+// K1/K3, real processes: the launch v3_op_kill_starting makes (the spawn of
+// a shell that stops itself before it execs the command line) is owned and
+// stopped before its exec; the catch script lets it go and stops it at the
+// first observation at which /proc/PID/exe is the binary, and reports what
+// it sees. Here the binary is sleep: the catch reports trigger exe, exe the
+// binary, state T with the ledger's start time, the port free, and no store
+// file open or changed, which v3_op_kill_starting rules a miss ("it touched
+// nothing"): a binary that did nothing of a start is never the cell. A
+// SIGKILL then ends it. Red control: the same launch without the stop runs
+// the command on its own (never stopped).
+func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	needLinux(t)
-	launch := func(stop bool) (string, string, string) {
+	launch := func(stop bool) (string, string, string, string) {
 		dir := t.TempDir()
 		work := filepath.Join(dir, "work")
 		tok, _ := own(t, nil, "claim", work)
@@ -468,7 +471,7 @@ func TestKillStartingLaunchIsStoppedBeforeItsExec(t *testing.T) {
 			}
 		})
 		ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
-		return pid, tag, string(ledger)
+		return pid, tag, string(ledger), work
 	}
 	stat := func(pid string) (string, string, string) {
 		b, err := os.ReadFile("/proc/" + pid + "/stat")
@@ -479,7 +482,15 @@ func TestKillStartingLaunchIsStoppedBeforeItsExec(t *testing.T) {
 		cmd, _ := os.ReadFile("/proc/" + pid + "/cmdline")
 		return f[0], f[19], strings.ReplaceAll(string(cmd), "\x00", " ")
 	}
-	pid, tag, ledger := launch(true)
+	sleepBin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("no sleep")
+	}
+	resolved, err := filepath.EvalSymlinks(sleepBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, tag, ledger, work := launch(true)
 	var state, start, cmdline string
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if state, start, cmdline = stat(pid); state == "T" {
@@ -488,6 +499,20 @@ func TestKillStartingLaunchIsStoppedBeforeItsExec(t *testing.T) {
 	}
 	if state != "T" || !strings.Contains(ledger, pid+" "+start+" ks") || !strings.HasPrefix(cmdline, "sh -c ") {
 		t.Fatalf("not stopped before its exec: state %q start %q cmdline %q ledger %q", state, start, cmdline, ledger)
+	}
+	store := filepath.Join(filepath.Dir(work), "store")
+	_ = os.MkdirAll(store, 0o755)
+	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", 10)).Output()
+	if err != nil {
+		t.Fatalf("catch: %v %s", err, out)
+	}
+	f := killStartFacts(string(out))
+	if f["trigger"] != "exe" || f["binary"] != resolved || f["exe"] != resolved || f["state"] != "T" || f["start"] != start ||
+		f["port_held"] != "false" || f["store_fds"] != "0" || f["store_changed"] != "0" {
+		t.Fatalf("the catch saw %v (binary %s, start %s)", f, resolved, start)
+	}
+	if _, _, c := stat(pid); !strings.HasPrefix(c, "sleep "+tag) {
+		t.Fatalf("stopped after its exec, the command line is %q", c)
 	}
 	n, _ := strconv.Atoi(pid)
 	if err := syscall.Kill(n, syscall.SIGKILL); err != nil {
@@ -499,13 +524,10 @@ func TestKillStartingLaunchIsStoppedBeforeItsExec(t *testing.T) {
 		}
 	}
 	if s, st, _ := stat(pid); s != "" && s != "Z" && st == start {
-		t.Fatalf("the stopped launch survived SIGKILL: state %q", s)
+		t.Fatalf("the stopped process survived SIGKILL: state %q", s)
 	}
-	if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
-		t.Fatal("the command ran: it was exec'd")
-	}
-	// Red control: without the stop, the command runs.
-	pid, tag, _ = launch(false)
+	// Red control: without the stop, the command runs on its own.
+	pid, tag, _, _ = launch(false)
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
 			break

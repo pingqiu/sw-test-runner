@@ -1,30 +1,49 @@
 package v3block
 
 // v3_op_kill_starting (T5 K1, K3): a process the runner stopped is started
-// again with its recorded command line and SIGKILLed while it starts,
-// before it can answer. It lands by construction, not by a race: the
-// process is launched (through the ownership script's spawn, its pid owned)
-// as a shell that stops itself (SIGSTOP) before it execs the recorded
-// command line, so the kill falls inside the start: the unit has started the
-// process and it has not run the binary, so it cannot have bound its port
-// or answered a call. Before the kill both are observed, never timed: the
-// pid is stopped (state T) with the start time the spawn owns, and the port
-// it serves on (the blockmaster's listen port, a holder's NVMe/TCP port) is
-// not held. A start that fails either check is a miss: it is killed too and
-// started again, up to attempts times. Recorded as the kill it is (verb
-// kill, Env.Kill, args signal KILL, during start): ok when one attempt hit,
-// with the pid, its start time, the port, the attempt and
-// stopped_before_exec; unknown with not_exercised when every attempt missed
-// (the cell not exercised: C0 reads it as coverage, not as an unresolved
-// outcome), refused when nothing was started. Afterwards the process is the runner's killed one, so
-// v3_op_swap / v3_op_restart_holder start it again (the page's "If a step
-// is interrupted": start it again).
+// again with its recorded command line and SIGKILLed while it starts: its
+// BINARY running, its start work begun, before it answers. The kill counts
+// as the cell only when, at the kill, /proc/PID/exe is the product's binary
+// (not a shell), the process had begun its start work, and the port it
+// serves on (the blockmaster's listen port, a holder's NVMe/TCP port) was
+// not held.
 //
-// Params: process (blockmaster or blockvolume:<i>), attempts (5).
+// How, with no race on the launch and no hook in the binary: the process is
+// launched through the ownership script's spawn (its pid owned) as a shell
+// that stops itself before it execs the command line; that only gives the
+// runner the exec moment, never the cell's success. Seen stopped (state T,
+// the owned start time), it is let go (SIGCONT) and then stopped (SIGSTOP)
+// at an observed point, by one host-side script:
+//   - blockmaster (mode exe): its start is too short to catch by any
+//     product state, so at the first observation at which /proc/PID/exe is
+//     the product's binary;
+//   - a holder (mode status): its start is long and observable (open and
+//     recover the store, wait for the lease, attach, serve), so when its
+//     status endpoint answers FrontendPrimaryReady false (still starting:
+//     core/host/volume/status_server.go NotReadyReason) while the NVMe/TCP
+//     port is not held, the form ruled for the long restart step.
+// Stopped, it is observed again: state, exe, the port, its open store files
+// (fds under the store: --authority-store, --durable-root) and the store
+// files changed since the launch (newer than a marker written before the
+// SIGCONT). Then SIGKILL. An attempt is a miss, said so in misses, when the
+// binary never ran (killed before its exec: stopped_before_exec, coverage),
+// it held the port, it was not stopped at the observation, a holder's status
+// did not show it starting, or a blockmaster touched nothing (no store file
+// open, none changed). Every attempt a miss: unknown with not_exercised (the
+// cell NOT EXERCISED on this machine; C0 reads it as coverage). Recorded as
+// the kill it is (verb kill, Env.Kill, args signal KILL, during start): ok
+// with what the process had done at the kill; refused when nothing was
+// started. Afterwards the process is the runner's killed one, so v3_op_swap
+// / v3_op_restart_holder start it again (the page's "If a step is
+// interrupted": start it again).
+//
+// Params: process (blockmaster or blockvolume:<i>), attempts (5),
+// catch_seconds (30: the bound of one attempt's observation).
 
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,8 +73,8 @@ func portHeld(ctx context.Context, node runner, port string) (bool, string) {
 	return strings.TrimSpace(out) != "", ""
 }
 
-// killStartStop is the launched shell: it stops itself, and only a SIGCONT
-// (never sent) would let it exec the command line ($0 is the launch name).
+// killStartStop is the launched shell: it stops itself, and only the
+// runner's SIGCONT lets it exec the command line ($0 is the launch name).
 const killStartStop = `kill -STOP $$; exec "$@"`
 
 // killStartStopBound bounds the wait to see the launched shell stopped (a
@@ -92,6 +111,65 @@ func waitStopped(ctx context.Context, node runner, pid, start string, bound time
 	}
 }
 
+// argvFlag is the value after flag in argv, or "".
+func argvFlag(argv []string, flag string) string {
+	for i, a := range argv {
+		if a == flag && i+1 < len(argv) {
+			return argv[i+1]
+		}
+		if v, ok := strings.CutPrefix(a, flag+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// killStartCatchCmd is the host-side script of one attempt: it writes the
+// marker, lets the stopped shell go, stops the process at the mode's
+// observation (or at the bound), then prints what it observes of it,
+// key=value per line: trigger, binary, state, start, exe, port_held,
+// store_fds, store_changed. It never kills.
+func killStartCatchCmd(pid, argv0, port, store, mark, mode, url string, bound int) string {
+	return fmt.Sprintf(`pid=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; bound=%d
+bin=$(readlink -f %s) || { echo "why=the binary path does not resolve"; exit 0; }
+held() { ss -Hltn "sport = :$port" | grep -q . ; }
+: > "$mark" || { echo "why=the launch marker was not written"; exit 0; }
+kill -CONT "$pid" || { echo "why=SIGCONT failed"; exit 0; }
+end=$(( $(date +%%s) + bound )); trig=none
+while :; do
+  e=$(readlink "/proc/$pid/exe" 2>/dev/null) || { trig=gone; break; }
+  if [ "$e" = "$bin" ]; then
+    if [ "$mode" = exe ]; then kill -STOP "$pid"; trig=exe; break; fi
+    if held; then kill -STOP "$pid"; trig=port_held_first; break; fi
+    r=$(curl -s -m 1 "$url" 2>/dev/null | grep -o '"FrontendPrimaryReady": *[a-z]*' | grep -o '[a-z]*$')
+    case "$r" in
+      false) kill -STOP "$pid"; trig=status; break ;;
+      true) kill -STOP "$pid"; trig=ready_first; break ;;
+    esac
+  fi
+  if [ "$(date +%%s)" -ge "$end" ]; then kill -STOP "$pid" 2>/dev/null; trig=bound; break; fi
+done
+echo "trigger=$trig"
+echo "binary=$bin"
+if s=$(cat "/proc/$pid/stat" 2>/dev/null); then s=${s##*) }; set -- $s; echo "state=$1"; echo "start=${20}"; fi
+echo "exe=$(readlink "/proc/$pid/exe" 2>/dev/null)"
+if held; then echo port_held=true; else echo port_held=false; fi
+echo "store_fds=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -cF -- "-> $store/")"
+echo "store_changed=$(find "$store" -newer "$mark" 2>/dev/null | wc -l)"
+`, shellQuote(pid), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), bound, shellQuote(argv0))
+}
+
+// killStartFacts parses the catch script's key=value lines.
+func killStartFacts(out string) map[string]string {
+	m := map[string]string{}
+	for _, l := range strings.Split(out, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(l), "="); ok {
+			m[k] = strings.TrimSpace(v)
+		}
+	}
+	return m
+}
+
 func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, e, err := opConfig(actx, act, "v3_op_kill_starting")
 	if err != nil {
@@ -99,11 +177,11 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	}
 	process := optionalParam(act, "process")
 	attempts := actions.ParseInt(optionalParam(act, "attempts"), 5)
+	catch := actions.ParseInt(optionalParam(act, "catch_seconds"), 30)
 	p, why := resolveProc(ctx, actx, node, e, process)
 	args := p.args(process)
 	args["signal"], args["during"] = "KILL", "start"
 	return recordBounded(ctx, actx, e, "kill", "", args, func(ctx context.Context) (string, map[string]any) {
-		port := ""
 		switch {
 		case why != "":
 			return tr.OutcomeRefused, map[string]any{"detail": why}
@@ -113,17 +191,24 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return tr.OutcomeRefused, map[string]any{"detail": "the stopped process's command line is unknown: nothing started"}
 		case e.ownScript == "" || e.work == "" || e.owner == "":
 			return tr.OutcomeRefused, map[string]any{"detail": "no ownership script, work directory or owner configured: nothing started"}
-		case attempts < 1:
-			return tr.OutcomeRefused, map[string]any{"detail": "attempts must be at least 1: nothing started"}
+		case attempts < 1 || catch < 1:
+			return tr.OutcomeRefused, map[string]any{"detail": "attempts and catch_seconds must be at least 1: nothing started"}
 		}
-		if port = killStartPort(p, e); port == "" {
+		port := killStartPort(p, e)
+		if port == "" {
 			return tr.OutcomeRefused, map[string]any{"detail": "no port known for " + process + ": nothing started"}
 		}
-		base := "blockmaster"
+		base, mode, url, store := "blockmaster", "exe", "", argvFlag(p.Argv, "--authority-store")
 		if p.vol != nil {
-			base = "blockvolume-" + p.vol.Name
+			base, mode, store = "blockvolume-"+p.vol.Name, "status", argvFlag(p.Argv, "--durable-root")
+			if p.vol.Cur >= 0 && p.vol.Cur < len(p.vol.Hosts) && p.vol.Hosts[p.vol.Cur].Status != "" {
+				url = "http://" + p.vol.Hosts[p.vol.Cur].Status + "/status?volume=" + p.vol.Name
+			}
 		}
-		res := map[string]any{"port": port}
+		if store == "" || (mode == "status" && url == "") {
+			return tr.OutcomeRefused, map[string]any{"detail": "no store path in " + process + "'s command line, or no status address: nothing started"}
+		}
+		res := map[string]any{"port": port, "mode": mode}
 		var misses []string
 		for n := 1; n <= attempts; n++ {
 			if held, why := portHeld(ctx, node, port); why != "" || held {
@@ -136,7 +221,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			}
 			name := fmt.Sprintf("%s-killstart%d", base, n)
 			// No port after --: the spawn returns as soon as the process runs.
-			// The process stops itself before it execs the command line.
+			// It runs as a shell stopped before its exec.
 			stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s spawn %s %s %s -- sh -c %s %s %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner),
 				name, shellQuote(killStartStop), name, strings.Join(quoteAll(p.Argv), " ")))
 			pid := strings.TrimSpace(stdout)
@@ -149,37 +234,60 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				return tr.OutcomeUnknown, res
 			}
 			start, st := procStart(ctx, node, pid)
-			stopped, swhy := "", ""
-			if st == procRunning {
-				stopped, swhy = waitStopped(ctx, node, pid, start, killStartStopBound)
+			facts := map[string]string{}
+			miss := ""
+			switch stopped, swhy := waitStopped(ctx, node, pid, start, killStartStopBound); {
+			case st != procRunning:
+				miss = fmt.Sprintf("pid %s: identity %s at the launch", pid, st)
+			case stopped != "T":
+				miss = fmt.Sprintf("pid %s was not seen stopped before its exec (state %q) %s", pid, stopped, swhy)
+			default:
+				mark := e.work + "/log/" + name + ".mark"
+				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, p.Argv[0], port, store, mark, mode, url, catch))
+				facts = killStartFacts(out)
+				if err != nil || ccode != 0 || facts["why"] != "" {
+					miss = fmt.Sprintf("pid %s: the observation failed (exit %d): %s %s", pid, ccode, facts["why"], firstLine(cerr))
+				}
 			}
-			held, hwhy := portHeld(ctx, node, port)
-			running := st == procRunning && alive(ctx, node, pid, start)
 			out, _, kcode, kerr := node.Run(ctx, killCmd("/proc", pid, start))
 			sent := kerr == nil && kcode == 0 && strings.HasPrefix(strings.TrimSpace(out), "sent ")
 			gone := waitGone(ctx, node, pid, start, 10*time.Second)
 			p.PID, p.Start, p.KilledPID = pid, start, pid
 			p.save(actx)
 			res["pid"], res["pid_start"], res["attempt"] = pid, start, n
-			switch {
-			case !sent || gone != "":
+			if !sent || gone != "" {
 				res["detail"] = fmt.Sprintf("attempt %d: SIGKILL of pid %s not certain (sent %v, %s)", n, pid, sent, gone)
 				res["misses"] = misses
 				return tr.OutcomeUnknown, res
-			case hwhy != "" || st == procUnreadable:
-				misses = append(misses, fmt.Sprintf("attempt %d: state unreadable: %s (pid %s: %s)", n, hwhy, pid, st))
-			case !running:
-				misses = append(misses, fmt.Sprintf("attempt %d: pid %s had exited before the kill", n, pid))
-			case stopped != "T":
-				misses = append(misses, fmt.Sprintf("attempt %d: pid %s was not seen stopped before its exec (state %q) %s", n, pid, stopped, swhy))
-			case held:
-				misses = append(misses, fmt.Sprintf("attempt %d: pid %s already held port %s", n, pid, port))
-			default:
-				res["port_held"], res["stopped_before_exec"], res["misses"] = false, true, misses
-				return tr.OutcomeOK, res
 			}
+			fds, _ := strconv.Atoi(facts["store_fds"])
+			changed, _ := strconv.Atoi(facts["store_changed"])
+			seen := fmt.Sprintf("trigger %s, state %s, exe %s, port held %s, store fds %d, store files changed %d", facts["trigger"], facts["state"], facts["exe"], facts["port_held"], fds, changed)
+			if miss == "" {
+				switch {
+				case facts["trigger"] == "gone" || facts["start"] != start:
+					miss = "it exited, or the pid is another process"
+				case facts["state"] != "T":
+					miss = "not stopped at the observation"
+				case facts["exe"] != facts["binary"] || facts["binary"] == "":
+					miss = "killed before its exec (stopped_before_exec): the binary never ran"
+				case facts["port_held"] != "false":
+					miss = "it held port " + port + ": it may have answered"
+				case mode == "status" && facts["trigger"] != "status":
+					miss = "its status did not show it starting"
+				case mode == "exe" && fds == 0 && changed == 0:
+					miss = "it touched nothing: no store file open, none changed"
+				}
+			}
+			if miss != "" {
+				misses = append(misses, fmt.Sprintf("attempt %d: %s (%s)", n, miss, seen))
+				continue
+			}
+			res["port_held"], res["stopped_after_exec"], res["exe"], res["trigger"] = false, true, facts["exe"], facts["trigger"]
+			res["store_fds"], res["store_changed"], res["misses"] = fds, changed, misses
+			return tr.OutcomeOK, res
 		}
-		res["detail"] = fmt.Sprintf("no attempt of %d caught %s stopped before its exec with port %s free: the cell not exercised", attempts, process, port)
+		res["detail"] = fmt.Sprintf("no attempt of %d caught %s with its binary running, its start begun and port %s free: the cell NOT EXERCISED on this machine", attempts, process, port)
 		res["misses"], res["not_exercised"] = misses, true
 		return tr.OutcomeUnknown, res
 	})
