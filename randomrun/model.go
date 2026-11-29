@@ -96,6 +96,16 @@ type NetCutter interface {
 	NetCutSpan() (seconds int, ok bool)
 }
 
+// Withholder is an optional part of a Model: a queued operation (one the
+// model asked for before a drawn one, Model.Before, or that drawn one) it
+// withholds when its turn comes is dropped, not run: a fault that came
+// between (a network cut of its subject's host) makes it one the model
+// would not propose now. The model owes a dropped read-back again with the
+// next operation that needs it.
+type Withholder interface {
+	Withhold(o Op) bool
+}
+
 // SubjectNamer is an optional part of a Driver: the subjects an operation
 // names, observed around a negative or a refusal (default: its Volume).
 // An operation on a pair (a restore into a target) names both, so the

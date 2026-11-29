@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -101,6 +102,8 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	if cfg.Blocks, err = strconv.Atoi(opParam(act, actx, "blocks")); err != nil {
 		return cfg, fmt.Errorf("v3_gen_run: blocks: %w", err)
 	}
+	// The cut host's volumes: the run plan's cut_volumes (the topology's).
+	cfg.NetCutVolumes = strings.Fields(opParam(act, actx, "cut_volumes"))
 	return cfg, nil
 }
 

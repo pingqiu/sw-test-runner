@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"slices"
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -50,7 +51,7 @@ func TestBlockScheduleWithNetCuts(t *testing.T) {
 		t.Fatalf("config %+v %v", c, err)
 	}
 	g, err := NewGenerator(GenConfig{Seed: 4, Ops: 80, Pool: pool(3), Blocks: 8, Faults: 0.1, FaultProcesses: []string{"blockvolume:0", "blockvolume:1"},
-		RestartWithin: 3, NetCut: 0.2, NetCutHost: "host0"})
+		RestartWithin: 3, NetCut: 0.2, NetCutHost: "host0", NetCutVolumes: []string{"g1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,5 +71,84 @@ func TestBlockScheduleWithNetCuts(t *testing.T) {
 	h := g.Header()
 	if h["fault_net_cut"] != 0.2 || h["fault_net_cut_host"] != "host0" {
 		t.Fatalf("header %v", h)
+	}
+}
+
+// runWithCuts drives a generator with net cuts the way the run does: each
+// scheduled cut and uncut is told to the model (FaultRan) after its
+// operation, and returns, per proposal, whether a cut was open at it.
+func runWithCuts(t *testing.T, cfg GenConfig) ([]GenOp, []bool) {
+	t.Helper()
+	g, err := NewGenerator(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := g.Schedule().Events
+	var ops []GenOp
+	var during []bool
+	open, next := false, 0
+	for {
+		o, ok := g.Next()
+		if !ok {
+			break
+		}
+		ops, during = append(ops, o), append(during, open)
+		g.Learn(o, answer(o))
+		if o.Action == "v3_op_observe" {
+			g.m.Observed(leaseRec(o.Volume, "expired"))
+		}
+		for next < len(events) && events[next].AfterOp <= o.No {
+			e := events[next]
+			switch e.Action {
+			case randomrun.FaultNetCut:
+				open = true
+				g.m.FaultRan(e.Action, e.Target, tr.OutcomeOK)
+			case randomrun.FaultNetUncut:
+				open = false
+				g.m.FaultRan(e.Action, e.Target, tr.OutcomeOK)
+			}
+			next++
+		}
+	}
+	return ops, during
+}
+
+// While a cut is open the cut host's volumes (cut_volumes) are fenced to
+// the generator: no read and no other non-write operation is proposed on
+// them (a read past the fence has nothing to resolve it, and not_ok is
+// never generated); writes are still proposed as fence probes; the other
+// host's volumes are unaffected; reads of the cut volumes resume after.
+func TestCutVolumesTakeOnlyWritesDuringACut(t *testing.T) {
+	cutVol := map[string]bool{"g1": true}
+	writes, otherReads, cutReadsAfter, cuts := 0, 0, 0, 0
+	for seed := uint64(1); seed <= 25; seed++ {
+		ops, during := runWithCuts(t, GenConfig{Seed: seed, Ops: 150, Pool: pool(4), Blocks: 8, Negative: 0.1,
+			RestartWithin: 6, NetCut: 0.08, NetCutHost: "host0", NetCutVolumes: []string{"g1"}})
+		for i, o := range ops {
+			involves := cutVol[o.Volume] || cutVol[o.Params["target_volume"]]
+			switch {
+			case during[i] && involves && (o.Action != "v3_op_write" || o.Negative != ""):
+				t.Fatalf("seed %d op %d: %s %v (forced %q) proposed on a cut volume during the cut", seed, o.No, o.Action, o.Params, o.Forced)
+			case during[i] && involves:
+				writes++
+			case during[i] && o.Action == "v3_op_read":
+				otherReads++
+			case !during[i] && involves && o.Action == "v3_op_read" && i > 0 && slices.Contains(during[:i], true):
+				cutReadsAfter++
+			}
+			if i > 0 && during[i] && !during[i-1] {
+				cuts++
+			}
+		}
+	}
+	if cuts == 0 || writes == 0 || otherReads == 0 || cutReadsAfter == 0 {
+		t.Fatalf("cuts %d, writes on cut volumes during cuts %d, reads of other volumes during cuts %d, reads of cut volumes after a cut %d",
+			cuts, writes, otherReads, cutReadsAfter)
+	}
+	// Net cuts need the cut volumes, each in the pool.
+	for _, vs := range [][]string{nil, {"g9"}} {
+		if _, err := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(2), Blocks: 8, NetCut: 0.1, NetCutHost: "host0", NetCutVolumes: vs}); err == nil {
+			t.Errorf("net cuts with cut volumes %v accepted", vs)
+		}
 	}
 }

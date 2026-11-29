@@ -244,12 +244,18 @@ const leaseObserveEvery = 10
 type blockModel struct {
 	blocks int // lbas 0..blocks-1 are used for writes and reads
 	faulty bool
-	vols   map[string]*genVol
-	order  []string // pool order
-	drawn  int      // drawn (not forced) operations learnt
-	tail   tailState
-	due    []GenOp  // forced operations owed, in order (Due)
-	notes  []string // coverage notes (Notes)
+	// cutVols are the volumes on the cut host (the run plan's cut_volumes);
+	// cutOpen: a network cut of that host is open now (FaultRan). While it
+	// is, those volumes take only writes (fence probes): no read, no other
+	// operation, no negative (cutBlocks).
+	cutVols map[string]bool
+	cutOpen bool
+	vols    map[string]*genVol
+	order   []string // pool order
+	drawn   int      // drawn (not forced) operations learnt
+	tail    tailState
+	due     []GenOp  // forced operations owed, in order (Due)
+	notes   []string // coverage notes (Notes)
 	// pairReady: the drawn count when both sides of a pending pair first
 	// served.
 	pairReady map[string]int
@@ -384,6 +390,10 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	withheld := 0
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
+		if m.cutBlocks(o) {
+			withheld++
+			return
+		}
 		// A side of a pending restore pair is not stopped, moved or deleted
 		// before its pair window (C3).
 		if (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && m.held(m.vols[o.Volume]) {
@@ -482,6 +492,10 @@ func (m *blockModel) Negatives() []GenOp {
 	add := func(o GenOp, limit string) {
 		o.Params["expect"] = "refused"
 		o.Negative = limit
+		if m.cutBlocks(o) {
+			withheld++
+			return
+		}
 		cs = append(cs, o)
 	}
 	unborn := m.firstName(func(v *genVol) bool { return v.state == stUnborn })
@@ -784,6 +798,9 @@ func sameOp(a, b GenOp) bool {
 // Before an ordinary stop or move (not on a fenced or killed volume: it
 // cannot be read), C1: the volume's dirty lbas are read back.
 func (m *blockModel) Before(o GenOp) []GenOp {
+	if m.cutBlocks(o) {
+		return nil
+	}
 	v := m.vols[o.Volume]
 	if o.Negative != "" || v == nil || v.fenced || v.killed || (o.Action != "v3_op_stop" && o.Action != "v3_op_move") {
 		return nil
@@ -818,6 +835,9 @@ func (m *blockModel) pairs() [][2]*genVol {
 // ("drop": its volume left for good, or a forced attach whose pair no
 // longer allows it).
 func (m *blockModel) dueState(o GenOp) string {
+	if m.cutBlocks(o) {
+		return "wait" // its volume is on the cut host: after the uncut's heal
+	}
 	v := m.vols[o.Volume]
 	if o.Action == "v3_op_attach" {
 		src := m.vols[v.source]
@@ -865,7 +885,7 @@ func (m *blockModel) Due() []GenOp {
 	// leaseObserveEvery drawn operations.
 	for _, n := range m.order {
 		v := m.vols[n]
-		if v.state == stStopped && !v.leaseLapsed && m.drawn-v.leaseObsAt >= leaseObserveEvery {
+		if v.state == stStopped && !v.leaseLapsed && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
 			o := m.Observe(n)
 			o.Forced = "lease"
 			return []GenOp{o}
@@ -1229,6 +1249,14 @@ func (m *blockModel) OutageRestart() GenOp {
 // its restart answered ok waits for a healthy record showing it serving,
 // any other answer takes the volume out (a third state is C6's).
 func (m *blockModel) FaultRan(action, process, outcome string) {
+	switch action {
+	case randomrun.FaultNetCut:
+		m.cutOpen = outcome != tr.OutcomeRefused // a refused cut cut nothing
+		return
+	case randomrun.FaultNetUncut:
+		m.cutOpen = false // the uncut's healthy point says what serves again
+		return
+	}
 	rest, ok := strings.CutPrefix(process, "blockvolume:")
 	k, err := strconv.Atoi(rest)
 	if !ok || err != nil || k < 0 || k >= len(m.order) {
@@ -1303,6 +1331,7 @@ type GenConfig struct {
 	MasterOutage   float64  // chance of a short master outage after each operation outside a kill's interval
 	NetCut         float64  // chance of a heal cut of NetCutHost after each operation where nothing else is scheduled
 	NetCutHost     string   // the host a net cut cuts (T8's "host0")
+	NetCutVolumes  []string // the volumes on that host (the run plan's cut_volumes)
 	// In-operation faults (randomrun inop.go): kills timed into an operation
 	// of each InOp.During action, a store pause around one of InOp.StoreAction.
 	InOp       randomrun.InOpFaults
@@ -1323,6 +1352,18 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
 	m := &blockModel{blocks: cfg.Blocks}
+	if cfg.NetCut != 0 {
+		if len(cfg.NetCutVolumes) == 0 {
+			return nil, fmt.Errorf("generator: net cuts need the cut host's volumes (cut_volumes)")
+		}
+		m.cutVols = map[string]bool{}
+		for _, v := range cfg.NetCutVolumes {
+			if !slices.Contains(cfg.Pool, v) {
+				return nil, fmt.Errorf("generator: cut volume %q is not in the pool", v)
+			}
+			m.cutVols[v] = true
+		}
+	}
 	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights,
 		Faults: cfg.Faults, FaultProcesses: cfg.FaultProcesses, RestartWithin: cfg.RestartWithin, MasterOutage: cfg.MasterOutage,
 		NetCut: cfg.NetCut, NetCutHost: cfg.NetCutHost,
@@ -1332,6 +1373,23 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	}
 	return &Generator{Generator: g, m: m, vols: m.vols}, nil
 }
+
+// cutBlocks says whether o may not be proposed now because it touches a
+// volume on the cut host (its volume, or a restore's target) while the cut
+// is open: everything but an ordinary write. A read past the fence answers
+// unknown with nothing to resolve it, and expect not_ok is never generated
+// (randomrun refuses it), so the generator does not propose it at all.
+func (m *blockModel) cutBlocks(o GenOp) bool {
+	if !m.cutOpen || !(m.cutVols[o.Volume] || m.cutVols[o.Params["target_volume"]]) {
+		return false
+	}
+	return o.Action != "v3_op_write" || o.Negative != ""
+}
+
+// Withhold drops a queued operation the cut now blocks (randomrun.Withholder):
+// a stop or move drawn before the cut, with its read-backs. Its dirty lbas
+// stay dirty, so the next stop or move reads them back first.
+func (m *blockModel) Withhold(o GenOp) bool { return m.cutBlocks(o) }
 
 // candidate is one possible next operation with its weight.
 type candidate struct {

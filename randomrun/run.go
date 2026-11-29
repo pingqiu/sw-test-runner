@@ -904,6 +904,7 @@ func (f *faultRun) netCut(ctx context.Context, actx *tr.ActionContext, e FaultEv
 	}
 	if f.gen != nil {
 		f.gen.Fault(e.Action, e.Target)
+		f.gen.m.FaultRan(e.Action, e.Target, got)
 	}
 	if got == tr.OutcomeRefused {
 		f.cutDone = true
@@ -920,11 +921,13 @@ func (f *faultRun) netUncut(ctx context.Context, actx *tr.ActionContext, e Fault
 		return fmt.Errorf("%s of %s after operation %d: nothing is cut", e.Action, e.Target, e.AfterOp)
 	}
 	e.Target = f.cut
-	if _, err := f.r.Exec(ctx, actx, f.r.Driver.Fault(e)); err != nil {
+	got, err := f.r.Exec(ctx, actx, f.r.Driver.Fault(e))
+	if err != nil {
 		return fmt.Errorf("%s %s after operation %d: %w", e.Action, e.Target, e.AfterOp, err)
 	}
 	if f.gen != nil {
 		f.gen.Fault(e.Action, e.Target)
+		f.gen.m.FaultRan(e.Action, e.Target, got)
 	}
 	f.cut = ""
 	return f.healthy(ctx, actx)

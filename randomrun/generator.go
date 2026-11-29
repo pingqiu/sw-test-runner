@@ -334,6 +334,9 @@ func (g *Generator) Next() (Op, bool) {
 		if q.op.Forced == "" && g.m.State(q.op.Volume) != q.state {
 			continue // the drawn operation's precondition no longer holds
 		}
+		if w, ok := g.m.(Withholder); ok && w.Withhold(q.op) {
+			continue // the model withholds it now (a fault came between): dropped
+		}
 		return g.propose(q.op), true
 	}
 	if g.drawn >= g.cfg.Ops {
