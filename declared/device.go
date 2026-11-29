@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -68,9 +69,14 @@ type IO struct {
 	Command               []Word `json:"command"`
 	AsRoot                bool   `json:"as_root,omitempty"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
-	Cite                  string `json:"cite"`
-	OKStdout              string `json:"ok_stdout,omitempty"`
-	Failure               string `json:"failure"`
+	// WithinParam, when set, names an int param of the action that SHORTENS
+	// the I/O's runner deadline for one step (1..RunnerDeadlineSeconds
+	// seconds; its default is the declared deadline): an I/O a scenario
+	// expects not to answer ends sooner. Never longer than declared.
+	WithinParam string `json:"within_param,omitempty"`
+	Cite        string `json:"cite"`
+	OKStdout    string `json:"ok_stdout,omitempty"`
+	Failure     string `json:"failure"`
 	// Result is recorded on ok; ResultUnanswered is added to the result of
 	// an I/O that gave no answer (its deadline ended it, or it could not run).
 	Result           map[string]string `json:"result,omitempty"`
@@ -158,6 +164,18 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 	if io.RunnerDeadlineSeconds >= a.RunnerDeadlineSeconds {
 		return errors.New("io: its runner deadline must lie inside the action's")
 	}
+	if io.WithinParam != "" {
+		ok := false
+		for _, p := range a.Params {
+			if p.Name == io.WithinParam && p.Kind == "int" {
+				d, err := strconv.Atoi(p.Default)
+				ok = err == nil && d == io.RunnerDeadlineSeconds
+			}
+		}
+		if !ok {
+			return fmt.Errorf("io: within_param %q must be an int param whose default is the I/O's runner deadline (%d)", io.WithinParam, io.RunnerDeadlineSeconds)
+		}
+	}
 	if io.OKStdout != "" {
 		if _, err := regexp.Compile(io.OKStdout); err != nil {
 			return fmt.Errorf("io: ok_stdout: %w", err)
@@ -207,6 +225,11 @@ func (x *Executor) device(s *scope, actx *tr.ActionContext, act tr.Action, a *Ac
 		}
 	}
 	defer save()
+	if io := a.IO; io != nil && io.WithinParam != "" {
+		if n, err := strconv.Atoi(s.vals[io.WithinParam]); err != nil || n < 1 || n > io.RunnerDeadlineSeconds {
+			return nil, fmt.Errorf("%s %q: whole seconds in 1..%d (it only shortens the I/O's runner deadline)", io.WithinParam, s.vals[io.WithinParam], io.RunnerDeadlineSeconds)
+		}
+	}
 	var last map[string]string
 	for _, item := range items {
 		if a.Each != "" {
@@ -292,6 +315,11 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 	}
 	deadline := time.Duration(io.RunnerDeadlineSeconds) * time.Second
+	if io.WithinParam != "" {
+		if n, err := strconv.Atoi(s.vals[io.WithinParam]); err == nil && n >= 1 && n < io.RunnerDeadlineSeconds {
+			deadline = time.Duration(n) * time.Second
+		}
+	}
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}

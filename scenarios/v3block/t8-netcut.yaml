@@ -80,6 +80,13 @@ env:
   # the re-grant bound (regrant 65 + start_wait 30, checks.json recovery).
   past_fence_seconds: "30"
   heal_wait_seconds: "95"
+  # The read and the write past the fence are expected not to answer: a
+  # short I/O bound each (io_seconds), so the cut stays well inside the
+  # guest's ctrl_loss_tmo (the documented connect: 180 s; raising it would
+  # change that connect). The span check at the end fails the run, naming
+  # it, when the cut-to-uncut span exceeds ctrl_loss_tmo minus the time the
+  # heal may take after the uncut (heal_wait_seconds).
+  past_fence_io_seconds: "15"
   chunk_path: "/t8"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
@@ -306,8 +313,8 @@ phases:
       # Past the fence: a read of host 0's volume, expected never to answer
       # ok (unknown or failed): whether a fenced holder still serves reads
       # (NH judges it). Then the write past the fence.
-      - {action: v3_op_read, node: host, volume: v1, lbas: written}
-      - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: c2}
+      - {action: v3_op_read, node: host, volume: v1, lbas: "0", io_seconds: "{{ past_fence_io_seconds }}"}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: c2, io_seconds: "{{ past_fence_io_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v1}
       # host 1 (v2, the root namespace) observed serving during the cut
       - {action: v3_op_observe, node: host, volume: v2}
@@ -319,6 +326,17 @@ phases:
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_stop, node: host, volume: v2}
       - {action: v3_op_observe, node: host, volume: v1}
+      # The cut stayed inside the guest's ctrl_loss_tmo minus the heal's
+      # time, or the run fails naming it (read from the history: the
+      # connect the kernel showed at v1's attach, the cut's and the uncut's
+      # at_ns).
+      - action: exec
+        node: host
+        timeout: 30s
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.CHECK: "{{ runner_src }}/scenarios/v3block/cut-span-check.py"
+        env.MARGIN: "{{ heal_wait_seconds }}"
+        cmd: python3 -I "$CHECK" "$HIST" v1 "$MARGIN"
       # The read during the cut answered ok, or the run fails.
       - action: exec
         node: host

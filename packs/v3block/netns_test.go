@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -533,8 +534,83 @@ func TestT8ScenarioGatesAndHealthyAfterTheReconnect(t *testing.T) {
 	if !strings.Contains(got, "v3_op_restart_holder v3_op_read v3_op_healthy v3_op_fault_apply_net") {
 		t.Fatalf("no healthy look between the reconnect control and the cut: %s", got)
 	}
-	// Past the fence: the sleep, a read of host 0's volume, then the write.
+	// Past the fence: the sleep, a read of host 0's volume, then the write,
+	// each with the short I/O bound; the span check before the end.
 	if !strings.Contains(got, "exec v3_op_read v3_op_write v3_op_observe v3_op_observe v3_op_fault_restore_net") {
 		t.Fatalf("no read past the fence before the write: %s", got)
+	}
+	if !strings.Contains(got, "v3_op_observe exec exec") {
+		t.Fatalf("no span check and read gate at the end: %s", got)
+	}
+	fence := 0
+	for _, p := range s.Phases {
+		for i, a := range p.Actions {
+			if a.Action == "exec" && strings.HasPrefix(a.Params["cmd"], "sleep ") {
+				for _, b := range p.Actions[i+1 : i+3] {
+					if b.Params["io_seconds"] != "{{ past_fence_io_seconds }}" || b.Params["lbas"] == "written" {
+						t.Errorf("past the fence without the short bound on one lba: %v", b.Params)
+					}
+					fence++
+				}
+			}
+			if strings.Contains(a.Params["cmd"], "cut-span-check.py") && a.Params["env.MARGIN"] != "{{ heal_wait_seconds }}" {
+				t.Errorf("the span check's margin: %v", a.Params)
+			}
+		}
+	}
+	if fence != 2 {
+		t.Fatalf("%d steps past the fence", fence)
+	}
+	// The cut's longest stay inside it, with the short bounds: the proven
+	// cut (3 s probe), the sleep, the two short I/Os, plus 20 s of the quick
+	// steps, under ctrl_loss_tmo 180 minus the heal's time.
+	atoi := func(k string) int { n, _ := strconv.Atoi(s.Env[k]); return n }
+	if est := 3 + atoi("past_fence_seconds") + 2*atoi("past_fence_io_seconds") + 20; est > 180-atoi("heal_wait_seconds") {
+		t.Fatalf("the cut's estimated span %d s exceeds 180 - %d s", est, atoi("heal_wait_seconds"))
+	}
+}
+
+// The span check (scenarios/v3block/cut-span-check.py) passes a cut inside
+// ctrl_loss_tmo minus the margin, and fails, naming it, a longer one or one
+// it cannot measure (no connect read back, no ok uncut).
+func TestCutSpanCheck(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if py, err = exec.LookPath("python"); err != nil {
+			t.Skip("no python")
+		}
+	}
+	hist := func(tmo string, cut, uncut int64) string {
+		var b strings.Builder
+		b.WriteString(`{"seq":1,"kind":"complete","verb":"attach","volume":"v1","outcome":"ok","result":{"guest_connect_effective":{"values":{"ctrl_loss_tmo":"` + tmo + `"}}}}` + "\n")
+		b.WriteString(fmt.Sprintf(`{"seq":2,"kind":"complete","verb":"fault_apply","op":"Env.NetCut","outcome":"ok","result":{"at_ns":%d}}`+"\n", cut))
+		if uncut > 0 {
+			b.WriteString(fmt.Sprintf(`{"seq":3,"kind":"complete","verb":"fault_restore","op":"Env.NetUncut","outcome":"ok","result":{"at_ns":%d}}`+"\n", uncut))
+		}
+		p := filepath.Join(t.TempDir(), "h.jsonl")
+		if err := os.WriteFile(p, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	run := func(p string) (string, int) {
+		out, err := exec.Command(py, "-I", "../../scenarios/v3block/cut-span-check.py", p, "v1", "95").CombinedOutput()
+		if e, ok := err.(*exec.ExitError); ok {
+			return string(out), e.ExitCode()
+		}
+		return string(out), 0
+	}
+	const s = int64(1e9)
+	if out, code := run(hist("180", 100*s, 170*s)); code != 0 {
+		t.Errorf("a 70 s cut under 180 - 95: %d %s", code, out)
+	}
+	if out, code := run(hist("180", 100*s, 309*s)); code != 1 || !strings.Contains(out, "cut span check FAILED") || !strings.Contains(out, "209.0 s") {
+		t.Errorf("run 2's 209 s cut: %d %s", code, out)
+	}
+	if out, code := run(hist("", 100*s, 170*s)); code != 1 || !strings.Contains(out, "cannot be made") {
+		t.Errorf("no connect read back: %d %s", code, out)
+	}
+	if out, code := run(hist("180", 100*s, 0)); code != 1 || !strings.Contains(out, "cannot be made") {
+		t.Errorf("no ok uncut: %d %s", code, out)
 	}
 }

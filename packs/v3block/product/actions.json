@@ -667,7 +667,8 @@
         {"name": "volume", "kind": "subject", "vars": true},
         {"name": "round", "vars": true, "pattern": "^[A-Za-z0-9_-]{1,16}$"},
         {"name": "flush", "kind": "enum", "values": ["true", "false"], "default": "true"},
-        {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}}
+        {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}},
+        {"name": "io_seconds", "kind": "int", "default": "120"}
       ],
       "derived": {
         "conv": {"kind": "map", "from": "{{flush}}", "map": {"true": "fsync,notrunc", "false": "notrunc"}, "error": "flush is true or false"},
@@ -685,7 +686,7 @@
       "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
       "io": {
         "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
-        "runner_deadline_seconds": 120,
+        "runner_deadline_seconds": 120, "within_param": "io_seconds",
         "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); oflag=direct and conv=fsync,notrunc are dd(1)'s",
         "failure": "dd exit {{exit}}: {{stderr_first_line}}"
       },
@@ -695,7 +696,8 @@
       "action": "v3_op_read", "verb": "read", "op": "Guest.Read", "kind": "device", "runs_on": "step_node",
       "params": [
         {"name": "volume", "kind": "subject", "vars": true},
-        {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}, "non_empty": true}
+        {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}, "non_empty": true},
+        {"name": "io_seconds", "kind": "int", "default": "120"}
       ],
       "runner_deadline_seconds": 150,
       "each": "lbas",
@@ -703,7 +705,7 @@
       "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
       "io": {
         "command": ["bash", "-c", "set -o pipefail; dd if={{device}} bs=4096 skip={{item}} count=1 iflag=direct status=none | sha256sum | cut -c1-64"], "as_root": true,
-        "runner_deadline_seconds": 120,
+        "runner_deadline_seconds": 120, "within_param": "io_seconds",
         "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); iflag=direct is dd(1)'s",
         "ok_stdout": "^[0-9a-f]{64}$",
         "failure": "read exit {{exit}}: {{stderr_first_line}}",
