@@ -220,6 +220,7 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 				v.Extra = map[string]string{}
 			}
 			v.Extra["moved_from_pid"], v.Extra["moved_from_start"], v.Extra["moved_from_host"] = v.PID, v.PIDStart, strconv.Itoa(v.Cur)
+			v.Extra["moved_from_argv"], v.Extra["moved_from_exit_file"] = v.Extra["launch_argv"], v.Extra["exit_file"]
 			v.Cur, v.PID, v.PIDStart = to, "", ""
 			if ep, ok := res["new_epoch"].(uint64); ok {
 				v.Epoch = ep
