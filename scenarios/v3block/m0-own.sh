@@ -184,18 +184,31 @@ claim)
     ack="$w/.claim.ack"
     setsid bash -c 'ld=$1 w=$2 excl=$3 ack=$4; shift 4
       say() { printf "%s\n" "$1" > "$ack.tmp" && mv "$ack.tmp" "$ack"; }
+      fix="(a run killed hard keeps its claim until its teardown: m0-own.sh teardown WORK TOKEN PREFIX of that work dir releases it)"
+      # held_whos: who holds each slot lock that is HELD now (a who file of
+      # a run that ended, whose lock is free, is not named).
+      held_whos() {
+        local f out=""
+        for f in "$ld"/slot-*.lock; do
+          [ -e "$f" ] || continue
+          exec 8> "$f" || continue
+          if flock -n 8; then flock -u 8; else out="$out $(cat "${f%.lock}.who" 2> /dev/null);"; fi
+          exec 8>&-
+        done
+        echo "$out"
+      }
       mkdir -p "$ld" || { say "refused the lock directory $ld cannot be made"; exit 0; }
       exec 9> "$ld/host.lock" || { say "refused the host lock cannot be opened"; exit 0; }
       if [ "$excl" = true ]; then
-        flock -n -x 9 || { say "refused an exclusive run needs the host alone, and other runs hold claims: $(cat "$ld"/slot-*.who 2> /dev/null | tr "\n" ";")"; exit 0; }
+        flock -n -x 9 || { say "refused an exclusive run needs the host alone, and other runs hold claims:$(held_whos) $fix"; exit 0; }
         echo "$w (exclusive)" > "$ld/host.who"
       else
-        flock -n -s 9 || { say "refused an exclusive run holds the host: $(cat "$ld/host.who" 2> /dev/null)"; exit 0; }
+        flock -n -s 9 || { say "refused an exclusive run holds the host: $(cat "$ld/host.who" 2> /dev/null) $fix"; exit 0; }
       fi
       fd=10
       for sl; do
         eval "exec $fd> \"\$ld/slot-\$sl.lock\"" || { say "refused the lock of slot $sl cannot be opened"; exit 0; }
-        flock -n "$fd" || { say "refused slot $sl is held by $(cat "$ld/slot-$sl.who" 2> /dev/null)"; exit 0; }
+        flock -n "$fd" || { say "refused slot $sl is held by $(cat "$ld/slot-$sl.who" 2> /dev/null) $fix"; exit 0; }
         echo "$w (pid $$)" > "$ld/slot-$sl.who"
         fd=$((fd + 1))
       done

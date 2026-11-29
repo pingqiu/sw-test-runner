@@ -309,3 +309,28 @@ func mustAtoi(t *testing.T, s string) int {
 	}
 	return n
 }
+
+// An exclusive refusal names only the runs whose slot locks are held now:
+// a run that ended leaves its who file behind, and it is not named. Every
+// refusal says that the teardown of the holder's work dir releases it.
+func TestOwnRefusalNamesOnlyHeldClaims(t *testing.T) {
+	needLinux(t)
+	env, dir := claimEnv(t), t.TempDir()
+	ended := filepath.Join(dir, "ended")
+	tok := claimed(t, env, ended, "21", "false")
+	if out, code := own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", ended, tok, "nqn.x:t-"); code != 0 {
+		t.Fatalf("teardown of the ended run: exit %d %q", code, out)
+	}
+	live := filepath.Join(dir, "live")
+	liveTok := claimed(t, env, live, "22", "false")
+	out, code := own(t, env, "claim", filepath.Join(dir, "excl"), "40", "true")
+	if code == 0 || !strings.Contains(out, live+" (pid") || strings.Contains(out, ended+" (pid") ||
+		!strings.Contains(out, "m0-own.sh teardown WORK TOKEN PREFIX of that work dir releases it") {
+		t.Fatalf("exclusive refusal: exit %d %q", code, out)
+	}
+	out, code = own(t, env, "claim", filepath.Join(dir, "same"), "22", "false")
+	if code == 0 || !strings.Contains(out, "slot 22 is held by "+live) || !strings.Contains(out, "of that work dir releases it") {
+		t.Fatalf("slot refusal: exit %d %q", code, out)
+	}
+	own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", live, liveTok, "nqn.x:t-")
+}
