@@ -3265,6 +3265,15 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
         f, _, _ = self.unit(125 * self.S)
         self.assertTrue(f, 'a holder serving at 125 s passed: the bound is looser than the page')
 
+    def test_an_early_return_is_never_judged(self):
+        # The 50 s is an upper bound only: a holder serving 20 s after the
+        # master's restart (as in the K1 run), or right at it, passes.
+        for at in (61 * self.S, 41 * self.S + 1):
+            f, notes, timed = self.unit(at)
+            self.assertEqual((f, timed), ([], 1), (at, notes))
+            v = hc.check(dump(self.recs(at)))['C6']
+            self.assertFalse(any('unit restart' in x for x in v['findings']), (at, v))
+
     def test_a_unit_restart_with_no_master_outage_is_judged_as_before(self):
         f, notes, timed = self.unit(500 * self.S, outage=False)
         self.assertEqual((f, notes, timed), ([], [], 0))

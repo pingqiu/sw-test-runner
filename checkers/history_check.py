@@ -164,7 +164,9 @@ code is 0 only when every checker passes.
       outage (a unit_restart record whose exit lies before the master's ok
       restart completed) is shown serving by max(its exit + regrant, that
       restart's completion + master_barrier 50 s) + start wait, or it is a
-      violation (unit_restart_findings). Unknowns: a resolution point is a `healthy`
+      violation (unit_restart_findings). An UPPER bound only: returning
+      earlier is never judged (a lease the master still holds is renewed at
+      once). Unknowns: a resolution point is a `healthy`
       observation with healthy true and no operation in flight, or the end
       record. Every operation whose outcome is unknown (or that never
       completed) is due at the first point after it, and must be RESOLVED by
@@ -1870,8 +1872,11 @@ def unit_restart_findings(recs, healthy):
     """A holder the unit started again after a master outage, on the
     history's one clock, in the page's own terms: a re-grant comes at most
     regrant after the holder's process stopped and, if blockmaster
-    restarted meanwhile, at least master_barrier after that restart,
-    whichever is later; then the start wait. For each unit_restart record
+    restarted meanwhile, at most master_barrier after that restart (its
+    start deadline start + TTL plus the skew: core/authority/authority.go
+    :321, core/authority/workspace.go:477-490), whichever is later; then the
+    start wait. An UPPER bound only: a holder serving earlier is never
+    judged, and this rule has no lower-bound check. For each unit_restart record
     after a recorded master outage (an ok kill of the master invoked before
     the record, and its next ok restart completed after the holder's exit),
     the bound is max(the exit + regrant, that restart's completion +
