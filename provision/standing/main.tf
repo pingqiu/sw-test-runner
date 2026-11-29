@@ -6,7 +6,10 @@ provider "azurerm" {
 }
 locals {
   rg   = var.create_resource_group ? azurerm_resource_group.box[0].name : var.resource_group_name
-  tags = { standing_box = var.name, managed_by = "sw-test-runner", purpose = "standing-test-box" }
+  tags = merge({ purpose = "standing-test-box" }, var.extra_tags, { standing_box = var.name, managed_by = "sw-test-runner" })
+  # A second box joins the first box's subnet (and its subnet NSG) instead of making a network of its own.
+  own_network = var.existing_subnet_id == ""
+  subnet_id   = local.own_network ? azurerm_subnet.box[0].id : var.existing_subnet_id
 }
 resource "azurerm_resource_group" "box" {
   count    = var.create_resource_group ? 1 : 0
@@ -15,6 +18,7 @@ resource "azurerm_resource_group" "box" {
   tags     = local.tags
 }
 resource "azurerm_virtual_network" "box" {
+  count               = local.own_network ? 1 : 0
   name                = "${var.name}-vnet"
   resource_group_name = local.rg
   location            = var.location
@@ -22,9 +26,10 @@ resource "azurerm_virtual_network" "box" {
   tags                = local.tags
 }
 resource "azurerm_subnet" "box" {
+  count                = local.own_network ? 1 : 0
   name                 = "box"
   resource_group_name  = local.rg
-  virtual_network_name = azurerm_virtual_network.box.name
+  virtual_network_name = azurerm_virtual_network.box[0].name
   address_prefixes     = [var.subnet_cidr]
 }
 resource "azurerm_network_security_group" "box" {
@@ -43,6 +48,20 @@ resource "azurerm_network_security_group" "box" {
     source_address_prefix      = var.operator_cidr
     destination_address_prefix = var.subnet_cidr
   }
+  dynamic "security_rule" {
+    for_each = var.allow_subnet_traffic ? [1] : []
+    content {
+      name                       = "subnet-to-subnet"
+      priority                   = 150
+      direction                  = "Inbound"
+      access                     = "Allow"
+      protocol                   = "*"
+      source_port_range          = "*"
+      destination_port_range     = "*"
+      source_address_prefix      = var.subnet_cidr
+      destination_address_prefix = var.subnet_cidr
+    }
+  }
   security_rule {
     name                       = "deny-other-inbound"
     priority                   = 200
@@ -56,7 +75,8 @@ resource "azurerm_network_security_group" "box" {
   }
 }
 resource "azurerm_subnet_network_security_group_association" "box" {
-  subnet_id                 = azurerm_subnet.box.id
+  count                     = local.own_network ? 1 : 0
+  subnet_id                 = azurerm_subnet.box[0].id
   network_security_group_id = azurerm_network_security_group.box.id
 }
 resource "azurerm_public_ip" "box" {
@@ -74,10 +94,13 @@ resource "azurerm_network_interface" "box" {
   tags                = local.tags
   ip_configuration {
     name                          = "primary"
-    subnet_id                     = azurerm_subnet.box.id
+    subnet_id                     = local.subnet_id
     private_ip_address_allocation = "Dynamic"
     public_ip_address_id          = azurerm_public_ip.box.id
   }
+  # The NIC and the subnet NSG association both update the subnet; Azure refuses one of two concurrent updates
+  # ("another operation in progress"). Serialize them.
+  depends_on = [azurerm_subnet_network_security_group_association.box]
 }
 # Spot (default): evicted to Deallocated (disk kept), max price -1: evicted for capacity only, never for price.
 # Regular (on-demand): no eviction settings. Either way an OS power-off still bills compute; the controller deallocates.

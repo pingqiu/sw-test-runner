@@ -69,6 +69,46 @@ run "rejects_shared_rg" {
   variables { resource_group_name = "rg-codex02-azure-test-20261029" }
   expect_failures = [var.resource_group_name]
 }
+run "existing_shared_rg_with_tags" {
+  command = plan
+  variables {
+    create_resource_group = false
+    resource_group_name   = "seaweedfs-lab"
+    extra_tags            = { owner = "claude04", purpose = "az1-standing", managed_by = "someone-else" }
+  }
+  assert {
+    condition     = length(azurerm_resource_group.box) == 0 && azurerm_linux_virtual_machine.box.resource_group_name == "seaweedfs-lab"
+    error_message = "an existing RG is used, not created"
+  }
+  assert {
+    condition     = azurerm_linux_virtual_machine.box.tags["owner"] == "claude04" && azurerm_linux_virtual_machine.box.tags["purpose"] == "az1-standing" && azurerm_linux_virtual_machine.box.tags["managed_by"] == "sw-test-runner"
+    error_message = "extra tags are applied, and managed_by stays the module's"
+  }
+}
+run "subnet_traffic_is_opt_in" {
+  command = plan
+  variables { allow_subnet_traffic = true }
+  assert {
+    condition = length(azurerm_network_security_group.box.security_rule) == 3 && length([for r in azurerm_network_security_group.box.security_rule : r if
+      r.access == "Allow" && r.name == "subnet-to-subnet" && r.priority == 150 && r.source_address_prefix == "10.85.1.0/24" && r.destination_address_prefix == "10.85.1.0/24"]) == 1
+    error_message = "with allow_subnet_traffic the one extra rule allows only the subnet to the subnet, ahead of the deny-all"
+  }
+}
+run "joins_an_existing_subnet" {
+  command = plan
+  variables {
+    existing_subnet_id   = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/seaweedfs-lab/providers/Microsoft.Network/virtualNetworks/az1-blk-vnet/subnets/box"
+    allow_subnet_traffic = true
+  }
+  assert {
+    condition     = length(azurerm_virtual_network.box) == 0 && length(azurerm_subnet.box) == 0 && length(azurerm_subnet_network_security_group_association.box) == 0
+    error_message = "a box joining an existing subnet makes no VNet, subnet or subnet NSG association of its own"
+  }
+  assert {
+    condition     = azurerm_network_interface.box.ip_configuration[0].subnet_id == "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/seaweedfs-lab/providers/Microsoft.Network/virtualNetworks/az1-blk-vnet/subnets/box"
+    error_message = "its NIC sits on the given subnet"
+  }
+}
 run "on_demand" {
   command = apply
   variables { priority = "Regular" }

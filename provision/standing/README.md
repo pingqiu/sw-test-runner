@@ -13,6 +13,25 @@ handed over by the owner, never fetched here).
   its private key stays on the workstation.
 - Premium SSD OS disk 256 GiB.
 
+## Two test groups (optional)
+`groups-setup.sh GO_VERSION GO_SHA256` (with `az1-disks.sh` copied next to it), run once over SSH as root after apply, makes the box hold two parallel test
+groups, a and b, each with:
+- its own user (`swa`, `swb`) and its own `/mnt/a` or `/mnt/b` (run root, TMPDIR, GOCACHE, GOPATH): its own local
+  NVMe disk on a box with exactly two (an L-series box such as `Standard_L16as_v3`), else a directory on the temp disk;
+- its own network namespace (`ns-a`, `ns-b`, loopback only), so two all-package or -race runs never collide on a port.
+
+Local disks come back blank after every deallocate, so a boot unit (`az1-groups.service`) formats and mounts them
+and recreates the directories and namespaces.
+`az1-disks.sh` makes the disk decision (two local NVMe disks, one, or the temporary disk mounted on `/mnt`) and
+refuses when `lsblk` fails, when there are more than two local NVMe disks, or when `/mnt` is not a mounted disk
+separate from the OS disk; the unit then fails and `az1-run` refuses while it is not active, so a test store never
+lands on the OS disk. Go goes to `/opt/GO_VERSION` (OS disk) from the official tarball, checked against `GO_SHA256`.
+`az1-run a|b CMD...` runs a command in one group and holds the idle guard's job marker while it runs. Without the
+marker an SSH-less run would look idle.
+
+For a shared, existing RG set `create_resource_group = false` and tag the box with `extra_tags` (for example
+`{ owner = "claude04", purpose = "az1-standing" }`); teardown removes only this module's resources.
+
 ## Idle guard
 A systemd timer (every 5 min; the idle clock lives in `/run`, so it restarts at each boot; any inspection failure means "do not stop") treats the box as active while an SSH connection is established or a job marker
 `/run/standing/job-*` exists (a CI job must write one while it runs). After `idle_minutes` (default 60) of neither, it
@@ -29,6 +48,11 @@ seaweed-cloud standing apply   --name N --resource-group RG --launch-token ID   
 seaweed-cloud standing start|stop|status --name N --resource-group RG          # stop = deallocate
 seaweed-cloud standing destroy --name N --resource-group RG --launch-token ID   # then RG listed empty / gone
 ```
+A box in an existing, shared RG (`create_resource_group = false`) is planned with `--shared-rg`, and every later
+command repeats it: `standing apply|start|stop|status|destroy --name N --resource-group RG --shared-rg [...]`.
+Its destroy verifies only the resources tagged `standing_box=N`; the RG and its other resources are never touched.
+A box that joins another box's subnet (`existing_subnet_id`) inherits that subnet's NSG: its own
+`allow_subnet_traffic` does not change the existing subnet's rules (set it on the box that owns the subnet).
 State lives under `~/.local/state/seaweed-cloud/standing/<name>/` in plan generations `gNNNN/` (module copy, pinned
 `box.tfvars.json`, `identity.json` with subscription/RG/name, `standing.tfplan`, Terraform state, `READY`, `ATTEMPT`,
 `apply.json`). The tfvars must carry `subscription_id` and name the same RG and box as the command.
@@ -43,7 +67,17 @@ State lives under `~/.local/state/seaweed-cloud/standing/<name>/` in plan genera
 
 **Crash scope:** the files are written atomically (temp, fsync, rename) and survive a controller **process** restart.
 A **machine** crash is out of scope (no directory fsync): afterwards run `seaweed-cloud standing status`, and if
-anything is unclear, tear down at the RG level (the box's own RG holds every resource) as the backstop.
+anything is unclear:
+- **Own RG** (`rg-<seat>-standing-<date>`, which holds only this box): tear down at the RG level as the backstop.
+- **Shared RG** (`--shared-rg`): **never delete the RG**, which holds resources this box does not own. Use
+  `standing destroy ... --shared-rg` while the generation state is readable. If it is not, delete only the
+  resources tagged with this box, by id, and **always in the box's own subscription** `SUB`: the
+  `subscription_id` of its `identity.json` (or of its launch notice's tfvars), never the ambient `az` default.
+  First check that `az account show --subscription SUB --query id -o tsv` prints exactly `SUB` and stop if not;
+  then `az resource list --subscription SUB --tag standing_box=N --query "[?resourceGroup=='RG'].id"`,
+  `az resource delete --subscription SUB --ids <those ids>` (each id must contain `/subscriptions/SUB/`; the VM
+  first, then NIC, public IP, NSG, subnet, VNet), and list again (same `--subscription SUB`) until nothing tagged
+  `standing_box=N` is left in RG.
 
 ## Tests (no account calls)
 ```

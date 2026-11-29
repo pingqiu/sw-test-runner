@@ -34,6 +34,9 @@ type fakeStanding struct {
 	calls     []toolCall
 	failApply bool
 	rgExists  string
+	// rgAll is what an untagged `az resource list` of the RG returns, taggedLeft what a list filtered by
+	// --tag returns (both default "[]").
+	rgAll, taggedLeft string
 }
 
 func (f *fakeStanding) native(_ context.Context, dir, tool string, args ...string) ([]byte, error) {
@@ -54,7 +57,15 @@ func (f *fakeStanding) native(_ context.Context, dir, tool string, args ...strin
 		return []byte(`{"resource_changes":[{"address":"azurerm_linux_virtual_machine.box","change":{"actions":["create"]}}]}`), nil
 	case tool == "az" && strings.HasPrefix(j, "group exists"):
 		return []byte(f.rgExists), nil
+	case tool == "az" && strings.HasPrefix(j, "resource list --tag "):
+		if f.taggedLeft != "" {
+			return []byte(f.taggedLeft), nil
+		}
+		return []byte("[]"), nil
 	case tool == "az" && strings.HasPrefix(j, "resource list"):
+		if f.rgAll != "" {
+			return []byte(f.rgAll), nil
+		}
 		return []byte("[]"), nil
 	case tool == "az" && strings.Contains(j, "get-instance-view"):
 		return []byte(`{"instanceView":{"statuses":[{"code":"PowerState/deallocated"}]}}`), nil
@@ -548,10 +559,12 @@ case "$2:$4" in
   status:a) echo '{"power_state":"stopped","code":"OK"}' ;;
   status:b) echo '{"power_state":"running","code":"OK"}' ;;
   status:c) echo '{"code":"UNKNOWN"}' ;;
+  status:d) [ "$7" = --shared-rg ] && echo '{"power_state":"stopped","code":"OK"}' || echo '{"code":"USAGE"}' ;;
   stop:a) echo '{"power_state":"deallocated","code":"OK"}' ;;
+  stop:d) [ "$7" = --shared-rg ] && echo '{"power_state":"deallocated","code":"OK"}' ;;
 esac
 `), 0o755)
-	cmd := exec.Command("bash", filepath.Join("..", "..", "provision", "standing", "reaper.sh"), fake, "a:rg-a-standing-20261121", "b:rg-b-standing-20261121", "c:rg-c-standing-20261121")
+	cmd := exec.Command("bash", filepath.Join("..", "..", "provision", "standing", "reaper.sh"), fake, "a:rg-a-standing-20261121", "b:rg-b-standing-20261121", "c:rg-c-standing-20261121", "d:seaweedfs-lab:shared")
 	cmd.Env = append(os.Environ(), "REAP_ONCE=1", "REAP_STATE="+filepath.Join(dir, "state"))
 	out, err := cmd.CombinedOutput()
 	if err != nil { // c is UNKNOWN once: logged, not yet an alert (REAP_ALERT_AFTER default 3)
@@ -567,8 +580,8 @@ esac
 			stops = append(stops, l)
 		}
 	}
-	if len(stops) != 1 || stops[0] != "standing stop --name a --resource-group rg-a-standing-20261121" {
-		t.Fatalf("reaper must deallocate only the stopped box a: %q (output %s)", stops, out)
+	if len(stops) != 2 || stops[0] != "standing stop --name a --resource-group rg-a-standing-20261121" || stops[1] != "standing stop --name d --resource-group seaweedfs-lab --shared-rg" {
+		t.Fatalf("reaper must deallocate only the stopped boxes a and d (d in a shared RG, with --shared-rg): %q (output %s)", stops, out)
 	}
 }
 
@@ -604,5 +617,193 @@ esac
 	}
 	if out, rc := pass("good"); rc != 0 || strings.Contains(out, "ALERT") {
 		t.Fatalf("a good pass must reset the count: rc %d: %s", rc, out)
+	}
+}
+
+// A shared, existing RG (--shared-rg): the box is the resources tagged standing_box=NAME. Plan refuses unless
+// the module will not create the RG; actions refuse a flag that differs from the pinned identity; destroy verifies
+// only the box's tagged resources and never lists, deletes or judges the RG's other resources. Control: an
+// untagged resource of someone else stays in the RG, and a check of the whole RG would call that NOT_CLEAN.
+func TestStandingSharedRGTouchesOnlyTheBoxsTaggedResources(t *testing.T) {
+	f, _ := setupStanding(t)
+	const shared = "seaweedfs-lab"
+	vars := filepath.Join(t.TempDir(), "box.json")
+	write := func(extra string) {
+		if err := os.WriteFile(vars, []byte(`{"subscription_id":"`+tSub+`","resource_group_name":"`+shared+`","name":"`+tBox+`"`+extra+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := func(flags ...string) standingResult {
+		return standingRun(t, append([]string{"plan", "--name", tBox, "--resource-group", shared, "--module", tModule, "--vars", vars}, flags...)...)
+	}
+	write(`,"create_resource_group":false`)
+	if r := plan(); r.Code != "USAGE" {
+		t.Fatalf("a shared RG name without --shared-rg: %+v; want USAGE", r)
+	}
+	write(``)
+	if r := plan("--shared-rg"); r.Code != "REFUSED" || !strings.Contains(r.Reason, "create_resource_group = false") {
+		t.Fatalf("--shared-rg without create_resource_group=false: %+v", r)
+	}
+	write(`,"create_resource_group":true`)
+	if r := plan("--shared-rg"); r.Code != "REFUSED" {
+		t.Fatalf("--shared-rg with create_resource_group=true: %+v", r)
+	}
+	write(`,"create_resource_group":false`)
+	if r := plan("--shared-rg"); r.Code != "OK" {
+		t.Fatalf("shared plan: %+v", r)
+	}
+	act := func(action string, flags ...string) standingResult {
+		args := []string{action, "--name", tBox, "--resource-group", shared}
+		if action == "apply" || action == "destroy" {
+			args = append(args, "--launch-token", tTok)
+		}
+		return standingRun(t, append(args, flags...)...)
+	}
+	if r := act("apply", "--shared-rg"); r.Code != "OK" {
+		t.Fatalf("shared apply: %+v", r)
+	}
+	n := len(f.calls)
+	if r := act("status"); r.Code != "USAGE" || len(f.calls) != n {
+		t.Fatalf("status without --shared-rg on a shared box: %+v (calls %d->%d)", r, n, len(f.calls))
+	}
+	f.rgExists = "true" // the shared RG stays
+	f.rgAll = `[{"name":"other-team-vm","tags":{}},{"name":"` + tBox + `","tags":{"standing_box":"` + tBox + `"}}]`
+	f.taggedLeft = `[{"name":"` + tBox + `-nic","resourceGroup":"SEAWEEDFS-LAB","tags":{"standing_box":"` + tBox + `"}}]`
+	if r := act("destroy", "--shared-rg"); r.Code != "NOT_CLEAN" || !strings.Contains(r.Reason, "standing_box="+tBox) {
+		t.Fatalf("a tagged resource left after destroy: %+v; want NOT_CLEAN naming the tag", r)
+	}
+	// the box's resources are gone from the shared RG; other-team-vm (untagged) stays there, and a box of the
+	// same name in another RG is not this box
+	f.taggedLeft = `[{"name":"` + tBox + `","resourceGroup":"rg-other-20261129","tags":{"standing_box":"` + tBox + `"}}]`
+	n = len(f.calls)
+	r := act("destroy", "--shared-rg")
+	if r.Code != "OK" {
+		t.Fatalf("shared destroy with only an untagged resource of someone else left: %+v; want OK (a whole-RG check would say NOT_CLEAN)", r)
+	}
+	var azCalls []string
+	for _, c := range f.calls[n:] {
+		if c.tool == "az" {
+			azCalls = append(azCalls, strings.Join(c.args, " "))
+		}
+	}
+	if len(azCalls) != 1 || azCalls[0] != "resource list --tag standing_box="+tBox+" --subscription "+tSub+" --output json --only-show-errors" {
+		t.Fatalf("shared destroy's az calls %q; want exactly the tag-filtered list", azCalls)
+	}
+	for _, c := range f.calls {
+		if j := strings.Join(c.args, " "); c.tool == "az" && (strings.Contains(j, "delete") || strings.HasPrefix(j, "group ")) {
+			t.Fatalf("an az call touched the shared RG itself: %q", j)
+		}
+	}
+}
+
+// The --shared-rg flag must match the pinned identity on every action. With an RG name valid in either mode (the
+// dedicated pattern), the first parse check passes, so only the pinned-mode guard can refuse: a shared box asked
+// without the flag, and a dedicated box asked with it, are refused before any tool call.
+func TestStandingSharedRGFlagMustMatchThePinnedIdentity(t *testing.T) {
+	f, _ := setupStanding(t)
+	shared := writeVars(t, `,"create_resource_group":false`)
+	if r := standingRun(t, append(planArgs(shared), "--shared-rg")...); r.Code != "OK" {
+		t.Fatalf("shared plan on a dedicated-pattern RG: %+v", r)
+	}
+	if r := standingRun(t, append(tokArgs("apply"), "--shared-rg")...); r.Code != "OK" {
+		t.Fatalf("shared apply: %+v", r)
+	}
+	n := len(f.calls)
+	if r := standingRun(t, append([]string{"status"}, target(tRG)...)...); r.Code != "REFUSED" || !strings.Contains(r.Reason, "shared_rg=true") || len(f.calls) != n {
+		t.Fatalf("status without --shared-rg on a shared box: %+v (calls %d->%d)", r, n, len(f.calls))
+	}
+
+	g, vars := setupStanding(t) // a dedicated box
+	if r := standingRun(t, planArgs(vars)...); r.Code != "OK" {
+		t.Fatalf("plan: %+v", r)
+	}
+	if r := standingRun(t, tokArgs("apply")...); r.Code != "OK" {
+		t.Fatalf("apply: %+v", r)
+	}
+	n = len(g.calls)
+	if r := standingRun(t, append(append([]string{"status"}, target(tRG)...), "--shared-rg")...); r.Code != "REFUSED" || !strings.Contains(r.Reason, "shared_rg=false") || len(g.calls) != n {
+		t.Fatalf("status with --shared-rg on a dedicated box: %+v (calls %d->%d)", r, n, len(g.calls))
+	}
+}
+
+// Any valid Azure RG name, one character included, is accepted with --shared-rg; a name ending in a period, or one
+// over 90 characters, is not; without --shared-rg only the dedicated pattern is.
+func TestStandingSharedRGNameBoundaries(t *testing.T) {
+	for _, c := range []struct {
+		rg     string
+		shared bool
+		want   bool
+	}{
+		{"a", true, true}, {"seaweedfs-lab", true, true}, {"Lab_(1).x", true, true}, {strings.Repeat("a", 90), true, true},
+		{"a.", true, false}, {strings.Repeat("a", 91), true, false}, {"", true, false}, {"a b", true, false},
+		{"seaweedfs-lab", false, false}, {tRG, false, true}, {tRG, true, true},
+	} {
+		if got := standingRGAllowed(c.rg, c.shared); got != c.want {
+			t.Errorf("standingRGAllowed(%q, %v) = %v; want %v", c.rg, c.shared, got, c.want)
+		}
+	}
+}
+
+// az1-disks.sh decides where the test groups' roots go, and refuses rather than guess: a failed lsblk, more than
+// two local NVMe disks, or (with none) a /mnt that is not a mounted disk separate from the OS disk all refuse, so
+// the test store never lands on the OS disk. Stubs stand in for lsblk and findmnt; no disk is touched.
+func TestStandingGroupDiskDecision(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bash disk decision runs on Linux")
+	}
+	bin := t.TempDir()
+	// lsblk: the disk list (-dn), or one device's NAME and PKNAME by major:minor (-ndP) from a fixed table:
+	// 8:1 sda1 and 8:2 sda2 are partitions of the OS disk sda, 8:17 sdb1 is the temporary disk's partition.
+	_ = os.WriteFile(filepath.Join(bin, "lsblk"), []byte(`#!/bin/bash
+[ -n "$LSBLK_FAIL" ] && exit 1
+if [ "$1" = -ndP ]; then
+  case "$4" in
+    /dev/block/8:1) echo 'NAME="sda1" PKNAME="sda"';;
+    /dev/block/8:2) echo 'NAME="sda2" PKNAME="sda"';;
+    /dev/block/8:17) echo 'NAME="sdb1" PKNAME="sdb"';;
+    *) exit 32;;
+  esac
+  exit 0
+fi
+printf '%b' "$LSBLK_OUT"
+`), 0o755)
+	// findmnt -n -o MAJ:MIN PATH: the device backing /mnt (MNT_MM; unmounted when empty) or / (ROOT_MM).
+	_ = os.WriteFile(filepath.Join(bin, "findmnt"), []byte("#!/bin/bash\ncase \"$4\" in /mnt) [ -n \"$MNT_MM\" ] || exit 1; echo \"$MNT_MM\";; /) echo \"$ROOT_MM\";; esac\n"), 0o755)
+	script := filepath.Join("..", "..", "provision", "standing", "az1-disks.sh")
+	nvme := func(names ...string) string {
+		var b strings.Builder
+		b.WriteString("sda Virtual Disk\n")
+		for _, n := range names {
+			b.WriteString(n + " Microsoft NVMe Direct Disk\n")
+		}
+		return b.String()
+	}
+	for _, c := range []struct {
+		name string
+		env  []string
+		ok   bool
+		want string
+	}{
+		{"two disks, sorted", []string{"LSBLK_OUT=" + nvme("nvme1n1", "nvme0n1")}, true, "two /dev/nvme0n1 /dev/nvme1n1"},
+		{"one disk", []string{"LSBLK_OUT=" + nvme("nvme0n1")}, true, "one /dev/nvme0n1"},
+		{"temp disk on /mnt", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=8:17", "ROOT_MM=8:1"}, true, "temp /dev/sdb1"},
+		{"lsblk fails", []string{"LSBLK_FAIL=1"}, false, "lsblk failed"},
+		{"three disks", []string{"LSBLK_OUT=" + nvme("nvme0n1", "nvme1n1", "nvme2n1")}, false, "expected at most 2"},
+		{"no disk, /mnt not mounted", []string{"LSBLK_OUT=" + nvme(), "ROOT_MM=8:1"}, false, "not a mounted temporary disk"},
+		{"no disk, /mnt a bind or alias of the OS filesystem", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=8:1", "ROOT_MM=8:1"}, false, "OS filesystem's device"},
+		{"no disk, /mnt another partition of the OS disk", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=8:2", "ROOT_MM=8:1"}, false, "on the OS disk sda"},
+		{"no disk, /mnt's disk unreadable", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=9:9", "ROOT_MM=8:1"}, false, "cannot read /mnt's disk"},
+	} {
+		cmd := exec.Command("bash", script)
+		cmd.Env = append([]string{"PATH=" + bin + ":/usr/bin:/bin"}, c.env...)
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		err := cmd.Run()
+		switch {
+		case c.ok && (err != nil || strings.TrimSpace(out.String()) != c.want):
+			t.Errorf("%s: %v %q %q; want %q", c.name, err, out.String(), errb.String(), c.want)
+		case !c.ok && (err == nil || out.Len() != 0 || !strings.Contains(errb.String(), c.want)):
+			t.Errorf("%s: err %v out %q stderr %q; want a refusal naming %q and nothing on stdout", c.name, err, out.String(), errb.String(), c.want)
+		}
 	}
 }
