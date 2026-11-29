@@ -21,7 +21,9 @@
    {"case": "kill_restart_unhealthy", "kind": "violation", "checkers": "C6", "why": "a kill whose restart was issued and whose healthy wait then ran out inside the history: the product did not come back in its bound"},
    {"case": "kill_restart_failed", "kind": "violation", "checkers": "C6", "why": "a kill with no healthy point after it whose restart was issued and answered other than ok (refused, unknown, or never answered): the product was asked to come back and did not, whether or not a healthy record followed"},
    {"case": "kill_unrecovered_in_history", "kind": "coverage", "checkers": "C6", "why": "a kill with no healthy point after it where the history ends before the restart, or after a restart answered ok but before a healthy record after it: no evidence of the recovery either way"},
-   {"case": "incomplete_history", "kind": "coverage", "checkers": "every checker", "why": "an empty history, or one without its end record: an unfinished history judges nothing, so every checker answers FAIL (coverage) with that one reason; never a product violation"}
+   {"case": "incomplete_history", "kind": "coverage", "checkers": "every checker", "why": "an empty history, or one without its end record: an unfinished history judges nothing, so every checker answers FAIL (coverage) with that one reason; never a product violation"},
+   {"case": "stall_harness", "kind": "coverage", "checkers": "C0", "why": "a blockmaster restart unknown because the stall watch fired, with the process stopped (state T) and the history recording the harness stopping that pid and start (the kill during start's own attempt record): the harness's doing, no product finding; the run fails (coverage)"},
+   {"case": "stall_product", "kind": "violation", "checkers": "C0", "why": "a blockmaster restart unknown because the stall watch fired with the process not stopped (any state but T): a product finding candidate, named with the stall file, the goroutine dump and the main goroutine's top frames"}
   ]
  },
  "bounds": [],

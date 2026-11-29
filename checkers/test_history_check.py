@@ -2089,6 +2089,66 @@ class Attempts(unittest.TestCase):
 CONFLICT = 'head_conflict: storage: capture CAS not applied: storage: chunk HEAD precondition failed'
 
 
+class C0StalledMasterRestart(unittest.TestCase):
+    """The architect's ruling on a blockmaster restart unknown because the
+    stall watch fired, classed by the evidence the history holds: harness
+    (coverage) only with state T AND the harness's own stop of that pid and
+    start recorded (the kill during start's attempt record); state T with
+    no such record: unknown environment ("something else stopped it");
+    any other state: a product finding candidate naming the stall file, the
+    dump and goroutine 1's top frames. C6 never resolves the restart."""
+
+    FRAMES = ['main.main at /src/cmd/blockmaster/main.go:212', 'github.com/x/core/host/master.(*Host).Start at /src/core/host/master/host.go:380']
+
+    def recs(self, state, harness_stop=False):
+        recs = [{'seq': 1, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': 1, 'result': {'healthy': True, 'down': [], 'not_serving': []}}]
+        if harness_stop:
+            recs += [{'seq': 2, 'kind': 'invoke', 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'args': {'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, 'mono_ns': 2},
+                     {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'mono_ns': 3, 'outcome': 'ok',
+                      'result': {'attempts': [{'attempt': 1, 'pid': '88', 'start': '800', 'continued': True, 'port_held': 'false', 'killed': True}]}}]
+        n = len(recs)
+        stall = {'pid': '88', 'start': '800', 'state': state, 'wchan': 'futex_wait_queue', 'since_reload_ms': '5012', 'bound_s': '5', 'sigquit': 'sent',
+                 'file': '/w/log/blockmaster-restart1.88.stall', 'log': '/w/log/blockmaster-restart1.log',
+                 'dump_header': 'goroutine 1 [select]', 'dump_frames': self.FRAMES}
+        recs += [{'seq': n + 1, 'kind': 'invoke', 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'args': {'process': 'blockmaster'}, 'mono_ns': n + 1},
+                 {'seq': n + 2, 'kind': 'observe', 'client': 'runner', 'verb': 'stall', 'mono_ns': n + 2, 'result': stall},
+                 {'seq': n + 3, 'kind': 'complete', 'of': n + 1, 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'mono_ns': n + 3, 'outcome': 'unknown',
+                  'result': {'detail': 'stall: ...'}},
+                 {'seq': n + 4, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': n + 4, 'result': {'healthy': True, 'down': [], 'not_serving': []}},
+                 {'seq': n + 5, 'kind': 'end', 'mono_ns': n + 5}]
+        return recs
+
+    def test_state_t_with_the_harness_stop_recorded_is_harness(self):
+        v = hc.check(dump(self.recs('T', harness_stop=True)))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        f = [x for x in v['findings'] if 'stopped (state T) by the harness' in x]
+        self.assertTrue(f and 'the kill during start seq 2 stopped that pid and start; no product finding' in f[0], v)
+
+    def test_red_state_t_without_a_harness_stop_is_unknown_environment(self):
+        v = hc.check(dump(self.recs('T')))['C0']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('something else stopped it (unknown environment, not a product finding)' in x for x in v['findings']), v)
+
+    def test_red_a_harness_stop_of_another_pid_does_not_make_it_harness(self):
+        recs = self.recs('T', harness_stop=True)
+        recs[2]['result']['attempts'][0]['start'] = '801'
+        v = hc.check(dump(recs))['C0']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_red_a_sleeping_stall_with_a_dump_is_a_product_candidate(self):
+        for state in ('S', 'R', 'D'):
+            v = hc.check(dump(self.recs(state, harness_stop=True)))['C0']
+            self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), (state, v))
+            f = [x for x in v['findings'] if 'product finding candidate' in x]
+            self.assertTrue(f and 'stall file /w/log/blockmaster-restart1.88.stall' in f[0] and 'goroutine dump in /w/log/blockmaster-restart1.log' in f[0]
+                            and 'goroutine 1 goroutine 1 [select]: main.main at /src/cmd/blockmaster/main.go:212' in f[0], (state, f))
+
+    def test_c6_never_resolves_the_restart(self):
+        for state in ('T', 'S'):
+            v = hc.check(dump(self.recs(state)))['C6']
+            self.assertIn('unknowns resolved: 0', ' '.join(v['findings']), v)
+
+
 class C0KillStartingNotExercised(unittest.TestCase):
     """T5 K1/K3: a kill during start whose every attempt missed is the cell
     not exercised (coverage), never an unresolved outcome. Red controls: the

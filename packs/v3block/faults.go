@@ -371,6 +371,13 @@ func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runne
 	for k, v := range facts {
 		rec[k] = v
 	}
+	// The main goroutine's top frames from the SIGQUIT dump in the master's
+	// log, so the history holds where it stood (the checker reads them).
+	if lg := facts["log"]; lg != "" {
+		dump, _, _, _ := node.Run(ctx, goroutineOneCmd(lg))
+		header, frames := parseGoroutineOne(dump)
+		rec["dump_header"], rec["dump_frames"] = header, frames
+	}
 	why := fmt.Sprintf("stall: blockmaster pid %s logged \"durable authority reload\" and no \"listen=\" for %s ms (bound %s s); state %s, wchan %s; SIGQUIT %s; its goroutine stacks are in %s",
 		pid, facts["since_reload_ms"], facts["bound_s"], facts["state"], facts["wchan"], facts["sigquit"], facts["log"])
 	if facts["harness"] != "" {
@@ -390,6 +397,44 @@ func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runne
 		return tr.OutcomeUnknown, why + "; the stall observation was not recorded: " + err.Error()
 	}
 	return tr.OutcomeUnknown, why
+}
+
+// goroutineOneCmd prints goroutine 1's block of the last SIGQUIT dump in
+// log (from its "goroutine 1 [" line to the blank line after it).
+func goroutineOneCmd(log string) string {
+	return fmt.Sprintf(`awk '/^goroutine 1 \[/{b=""; p=1} p{b=b $0 "\n"} p&&/^$/{p=0; last=b} END{if (p) last=b; printf "%%s", last}' %s 2>/dev/null | head -60`, shellQuote(log))
+}
+
+// parseGoroutineOne is goroutine 1's header and its top frames (up to 8,
+// "function at file:line") from a Go goroutine dump block.
+func parseGoroutineOne(dump string) (string, []string) {
+	lines := strings.Split(strings.ReplaceAll(dump, "\r", ""), "\n")
+	header, frames := "", []string{}
+	for i := 0; i < len(lines); i++ {
+		l := lines[i]
+		if header == "" {
+			if strings.HasPrefix(l, "goroutine 1 [") {
+				header = strings.TrimSuffix(l, ":")
+			}
+			continue
+		}
+		if l == "" || len(frames) == 8 {
+			break
+		}
+		if strings.HasPrefix(l, "\t") || strings.HasPrefix(l, "created by ") {
+			continue
+		}
+		frame := l
+		if i+1 < len(lines) && strings.HasPrefix(lines[i+1], "\t") {
+			loc := strings.TrimSpace(lines[i+1])
+			if k := strings.Index(loc, " +0x"); k >= 0 {
+				loc = loc[:k]
+			}
+			frame += " at " + loc
+		}
+		frames = append(frames, frame)
+	}
+	return header, frames
 }
 
 // stallLookupCmd prints the stall file dir/base, or stall_absent=1 only

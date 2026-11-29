@@ -310,7 +310,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			p.PID, p.Start, p.KilledPID = pid, start, pid
 			p.save(actx)
 			res["pid"], res["pid_start"], res["attempt"] = pid, start, n
-			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "continued": continued, "port_held": facts["port_held"], "killed": sent && gone == ""})
+			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "start": start, "continued": continued, "port_held": facts["port_held"], "killed": sent && gone == ""})
 			res["attempts"] = tried
 			if !sent || gone != "" {
 				res["detail"] = fmt.Sprintf("attempt %d: SIGKILL of pid %s not certain (sent %v, %s)", n, pid, sent, gone)

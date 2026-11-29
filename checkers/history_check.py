@@ -502,7 +502,8 @@ def unknown_environment(recs):
 KIND_NAMES = ('violation', 'coverage', 'note')
 # The cases this module names; checks.json must give each its kind.
 CASES = ('not_exercised', 'context', 'unread_write', 'deleted_unobserved', 'unknown_unobserved', 'unknown_unplaced',
-         'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history')
+         'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history',
+         'stall_harness', 'stall_product')
 FINDING_KINDS = {}   # case -> kind (checks.json finding_kinds), set by load_product
 
 
@@ -561,6 +562,7 @@ def c0(recs):
     did not, or settled) passes; one unresolved, in a third state,
     unsettled, or of a verb with no rule fails."""
     f, judged = [], 0   # judged: operations (requests, by their last attempt) with a known or resolved outcome checked
+    env = []   # a stalled master restart stopped by something the history does not name: unknown environment
     ops_ = operations(recs)
     if not ops_:
         return verdict([Coverage('no operation in the history: nothing was exercised')])
@@ -596,6 +598,11 @@ def c0(recs):
             # each attempt's process was killed, none during its start. The
             # cell was not exercised: coverage, not an unresolved outcome.
             f.append(Coverage('cell not exercised: %s: %s' % (name, (comp.get('result') or {}).get('detail', ''))))
+        elif comp['outcome'] == 'unknown' and stall_of(recs, inv, comp) is not None:
+            # A master restart unknown because the stall watch fired: classed
+            # by the evidence the history holds (stall_class), never resolved.
+            kind, text = stall_class(recs, inv, stall_of(recs, inv, comp))
+            (env if kind == 'environment' else f).append(text)
         elif comp['outcome'] == 'unknown':
             state, why = 'not placed: C6 does not judge this history', []
             if placing:
@@ -614,7 +621,61 @@ def c0(recs):
     for key, resource, start, end in fault_windows(recs):
         if end is None:
             f.append('fault left applied: %s on %s (applied at seq %d, no fault_restore completed ok after it)' % (key, resource, start))
-    return verdict(f, judged=judged)
+    if env and not f:
+        return {'verdict': 'UNKNOWN', 'findings': env, 'judged': judged}
+    return verdict(f + env, judged=judged)
+
+
+def stall_of(recs, inv, comp):
+    """The stall observation (verb stall) a blockmaster restart recorded
+    between its invocation and its completion (the stall watch fired during
+    it), or None."""
+    if inv['verb'] != 'restart' or MASTER is None or PRODUCT.process_of(inv) != MASTER or comp is None:
+        return None
+    return next((r for r in recs if inv['seq'] < r['seq'] < comp['seq'] and r['kind'] == 'observe' and r.get('verb') == 'stall'), None)
+
+
+def harness_stop_of(recs, pid, start):
+    """The seq of the harness's own record of stopping the process (pid,
+    start): a kill during start (the kill-start catch) whose per-attempt
+    facts name that pid and start time; None when the history holds none."""
+    if not pid or not start:
+        return None
+    for inv, comp in operations(recs):
+        if inv['verb'] != 'kill' or (inv.get('args') or {}).get('during') != 'start' or comp is None:
+            continue
+        for a in (comp.get('result') or {}).get('attempts') or []:
+            if isinstance(a, dict) and str(a.get('pid')) == str(pid) and str(a.get('start')) == str(start):
+                return inv['seq']
+    return None
+
+
+def stall_class(recs, inv, stall):
+    """The architect's ruling on a master restart unknown because the stall
+    watch fired, by the evidence the history holds: ('harness', coverage)
+    only when the process was stopped (state T) AND the history records the
+    harness stopping that pid and start; ('environment', text) for state T
+    with no such record: something else stopped it (C0 UNKNOWN, neither a
+    product finding nor the harness); ('product', violation) for any other
+    state: a product finding candidate, named with the stall file, the dump
+    and the top frames of the main goroutine (goroutine 1) the runner read
+    from the dump."""
+    res = stall.get('result') or {}
+    pid, start, state = res.get('pid'), res.get('start'), res.get('state')
+    name = 'seq %d restart %s (stall seq %d)' % (inv['seq'], MASTER, stall['seq'])
+    if state == 'T':
+        by = harness_stop_of(recs, pid, start)
+        if by is not None:
+            return 'harness', Finding('%s: pid %s (start %s) stopped (state T) by the harness: the kill during start seq %d stopped that pid and start; '
+                                      'no product finding' % (name, pid, start, by), 'stall_harness')
+        return 'environment', ('%s: pid %s (start %s) stopped (state T) with no harness stop of it recorded: something else stopped it '
+                               '(unknown environment, not a product finding)' % (name, pid, start))
+    frames = res.get('dump_frames') if isinstance(res.get('dump_frames'), list) else []
+    top = '; '.join(str(x) for x in frames[:5]) if frames else 'no goroutine 1 in the dump'
+    return 'product', Finding('%s: product finding candidate: %s pid %s stalled %s ms after its store reload with no listen line (state %s, wchan %s); '
+                              'stall file %s; goroutine dump in %s; goroutine 1 %s: %s'
+                              % (name, MASTER, pid, res.get('since_reload_ms'), state, res.get('wchan'), res.get('file'), res.get('log'),
+                                 res.get('dump_header') or '', top), 'stall_product')
 
 
 class Shadow:

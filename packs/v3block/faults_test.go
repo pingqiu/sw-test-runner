@@ -1366,3 +1366,61 @@ func TestStallLookupCertifiesAbsenceOnlyFromAListing(t *testing.T) {
 		t.Errorf("an unlistable directory: %v", f)
 	}
 }
+
+// The stall observation carries goroutine 1's header and top frames from
+// the master's SIGQUIT dump (the architect's ruling: a product finding
+// candidate names them, so a reader starts from the stack). The dump block
+// is the LAST "goroutine 1 [" block of the log; the frames are "function
+// at file:line" without the +0x offsets.
+func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
+	dump := "SIGQUIT: quit\nPC=0x46e2a1 m=0 sigcode=0\n\ngoroutine 7 [running]:\nruntime.x()\n\t/go/src/runtime/x.go:1 +0x1\n\n" +
+		"goroutine 1 [select, 2 minutes]:\nmain.main()\n\t/src/cmd/blockmaster/main.go:212 +0x5a5\n" +
+		"github.com/x/core/host/master.(*Host).Start(0xc000123456)\n\t/src/core/host/master/host.go:380 +0x1f\n" +
+		"created by main.init\n\t/src/cmd/blockmaster/init.go:9 +0x2\n\ngoroutine 9 [IO wait]:\nnet.x()\n\t/go/src/net/x.go:2 +0x3\n"
+	header, frames := parseGoroutineOne("goroutine 1 [select, 2 minutes]:\nmain.main()\n\t/src/cmd/blockmaster/main.go:212 +0x5a5\n" +
+		"github.com/x/core/host/master.(*Host).Start(0xc000123456)\n\t/src/core/host/master/host.go:380 +0x1f\n" +
+		"created by main.init\n\t/src/cmd/blockmaster/init.go:9 +0x2\n\n")
+	want := []string{"main.main() at /src/cmd/blockmaster/main.go:212", "github.com/x/core/host/master.(*Host).Start(0xc000123456) at /src/core/host/master/host.go:380"}
+	if header != "goroutine 1 [select, 2 minutes]" || !slices.Equal(frames, want) {
+		t.Fatalf("parsed %q %q", header, frames)
+	}
+	if h, f := parseGoroutineOne("no dump here\n"); h != "" || len(f) != 0 {
+		t.Errorf("no dump: %q %q", h, f)
+	}
+	// The block extracted from a real log by the shell: the last dump's.
+	if sh, err := exec.LookPath("bash"); err == nil {
+		lg := filepath.Join(t.TempDir(), "m.log")
+		if err := os.WriteFile(lg, []byte("durable authority reload: 1 records\n"+strings.Replace(dump, "select, 2 minutes", "select, 1 minutes", 1)+"later\n"+dump), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command(sh, "-c", goroutineOneCmd(filepath.ToSlash(lg))).Output()
+		if h, f := parseGoroutineOne(string(out)); err != nil || h != "goroutine 1 [select, 2 minutes]" || !slices.Equal(f, want) {
+			t.Errorf("from the log: %q %q (%v)\n%s", h, f, err, out)
+		}
+	}
+	// Through the restart: the stall observation holds them.
+	actx, p, e := faultSetup(t)
+	masterKilled(actx)
+	stall := "pid=88\nstart=800\nstate=S\nwchan=futex\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	f := (&fakeNode{}).
+		on("/proc/77", ok("absent\n")).
+		on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
+		on("/own.sh spawn", ok("88\n")).
+		on("stall_absent", ok(stall)).
+		on("goroutine 1", ok(dump[strings.Index(dump, "goroutine 1 ["):strings.Index(dump, "goroutine 9")])).
+		on("/proc/88", ok("start 800\n")).
+		on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
+	if out, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second); err != nil || out["value"] != tr.OutcomeUnknown {
+		t.Fatalf("%v %v", out, err)
+	}
+	for _, r := range closeRecords(t, actx, p) {
+		if r.Verb == "stall" {
+			got, _ := r.Result["dump_frames"].([]any)
+			if r.Result["dump_header"] != "goroutine 1 [select, 2 minutes]" || len(got) != 2 || got[0] != want[0] {
+				t.Errorf("stall observation %+v", r.Result)
+			}
+			return
+		}
+	}
+	t.Fatal("no stall observation")
+}
