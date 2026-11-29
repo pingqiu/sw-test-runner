@@ -2803,6 +2803,10 @@ def fm(recs):
     Host 1's image comes from the PRODUCT's answers: the move's kept
     generation and LSN must agree with host 0's last printed HEAD (generation
     and head_diag position) before the move, a disagreement UNKNOWN, named;
+    when the image is judged by LSN each of these is required (missing:
+    UNKNOWN, named); the kept generation and host 1's first observed one are
+    required always (missing: UNKNOWN, or coverage with no host 1
+    observation);
     a write is in the image when its recorded LSN (its completion's
     net_cut.write_lsn) is at or below the kept LSN; the mapping is refused
     when two writes to the volume overlap in the history (the recorded LSN
@@ -2932,14 +2936,6 @@ def fm(recs):
             mres = mcomp.get('result') or {}
             kept_lsn = mres.get(nc['kept_lsn'])
             last0 = next((r for r in reversed(obs) if r.get('volume') == vol and r['seq'] < minv['seq'] and (r.get('result') or {}).get(hf) == host0), None)
-            agree = True
-            if last0 is not None and mres.get(nc['kept_gen']) is not None and kept_lsn is not None \
-                    and PRODUCT.observed_gen(last0) is not None and PRODUCT.observed_position(last0) is not None:
-                if (PRODUCT.observed_gen(last0), PRODUCT.observed_position(last0)) != (mres.get(nc['kept_gen']), kept_lsn):
-                    agree = False
-                    env.append('%s: move seq %d kept generation %s, LSN %s, but host 0 last printed generation %s, position %s (observation seq %d): '
-                               'the image is not known (UNKNOWN, not judged)' % (name, minv['seq'], mres.get(nc['kept_gen']), kept_lsn,
-                                                                                PRODUCT.observed_gen(last0), PRODUCT.observed_position(last0), last0['seq']))
             def lsn_of(c):
                 """(before, after] of the write's LSN, from result
                 lsn_before and lsn_after, or a plain lsn as before = after;
@@ -2965,6 +2961,27 @@ def fm(recs):
                        and c is not None and c['outcome'] == 'ok' and _fm_host(i, nc) in (host0, None)]
             quiet = bool(attach0) and str((attach0[-1].get('args') or {}).get(nc['timer_arg'])) == nc['timer_off'] \
                 and str((attach0[-1].get('args') or {}).get(nc['schedule_arg'])) == nc['schedule_off']
+            # The identity proof: the move's kept generation and LSN against
+            # host 0's last printed HEAD before the move. The LSN mapping rests
+            # on it: when that mapping is the one used, each piece of evidence
+            # is required, and a missing one is UNKNOWN, named, never a silent
+            # agreement. The quiet fallback (the recorded cuts) does not rest
+            # on it: there only a disagreement of evidence present counts.
+            by_lsn = bool(mapped) and isinstance(kept_lsn, int)
+            g0 = PRODUCT.observed_gen(last0) if last0 is not None else None
+            p0 = PRODUCT.observed_position(last0) if last0 is not None else None
+            missing = [what for what, v in (('the move\'s kept generation (%s)' % nc['kept_gen'], mres.get(nc['kept_gen'])),
+                                            ('an observation of host 0 before the move' if last0 is None else 'its printed generation (observation seq %d)' % last0['seq'], g0),
+                                            ('its printed position', p0 if last0 is not None else 0)) if v is None]
+            agree = True
+            if by_lsn and missing:
+                agree = False
+                env.append('%s: move seq %d kept LSN %d, but %s not recorded: the image by LSN is not proven (UNKNOWN, not judged)'
+                           % (name, minv['seq'], kept_lsn, ', '.join(missing)))
+            elif not missing and kept_lsn is not None and (g0, p0) != (mres.get(nc['kept_gen']), kept_lsn):
+                agree = False
+                env.append('%s: move seq %d kept generation %s, LSN %s, but host 0 last printed generation %s, position %s (observation seq %d): '
+                           'the image is not known (UNKNOWN, not judged)' % (name, minv['seq'], mres.get(nc['kept_gen']), kept_lsn, g0, p0, last0['seq']))
             cands = _fm_candidates(ops_, nc, vol, host0, minv['seq'])
             if not agree:
                 pass
@@ -3013,9 +3030,18 @@ def fm(recs):
                     if unread and not acked:
                         f.append(Coverage('%s: %d write(s) acknowledged after cut seq %d and none read back on host 1: the loss is not counted'
                                           % (name, len(unread), cand[0]['seq'])))
+            # The kept generation against host 1's first observed one: each
+            # side is required; a missing one is never a silent agreement.
             kept = (mcomp.get('result') or {}).get(nc['kept_gen'])
             first1 = next((r for r in obs if r.get('volume') == vol and r['seq'] > mcomp['seq'] and r.get('result', {}).get(hf) == host1), None)
-            if kept is not None and first1 is not None and PRODUCT.observed_gen(first1) is not None and PRODUCT.observed_gen(first1) != kept:
+            if kept is None:
+                env.append('%s: move seq %d answered no kept generation (%s): host 1\'s generation not proven (UNKNOWN, not judged)' % (name, minv['seq'], nc['kept_gen']))
+            elif first1 is None:
+                f.append(Coverage('%s: no observation of host 1 after move seq %d: its generation against the kept %s not judged' % (name, minv['seq'], kept)))
+            elif PRODUCT.observed_gen(first1) is None:
+                env.append('%s: host 1\'s first observation after move seq %d (seq %d) prints no generation: the kept generation %s not proven (UNKNOWN, not judged)'
+                           % (name, minv['seq'], first1['seq'], kept))
+            elif PRODUCT.observed_gen(first1) != kept:
                 f.append('%s: move seq %d kept generation %s, but host 1 first shows generation %s (observation seq %d)'
                          % (name, minv['seq'], kept, PRODUCT.observed_gen(first1), first1['seq']))
             # (4) with no kill drawn, host 0's last acknowledgement before host 1 serves.

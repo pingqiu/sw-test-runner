@@ -4581,6 +4581,40 @@ class FM(unittest.TestCase):
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertTrue(any('(unknown)' in x and '0 of 0 read back' in x for x in v['findings']), v)
 
+    # #208 review: missing identity evidence is never a silent agreement.
+    def test_red_a_missing_kept_generation_is_unknown(self):
+        v = self.fm(kept=None)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('answered no kept generation (kept_gen)' in x for x in v['findings']), v)
+        self.assertEqual(self.fm()['verdict'], 'PASS')
+
+    def test_red_host_1s_first_observation_without_a_generation_is_unknown(self):
+        v = self.fm(gen1=None)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('prints no generation: the kept generation 7 not proven' in x for x in v['findings']), v)
+
+    def test_red_no_host_1_observation_after_the_move_is_coverage(self):
+        recs = [r for r in fm_history() if not (r['kind'] == 'observe' and (r.get('result') or {}).get('host') == 'host1')]
+        v = hc.check(dump(renumber(recs)))['FM']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'no observation of host 1 after move seq', 'coverage'), v)
+
+    def test_red_the_lsn_mapping_without_its_identity_evidence_is_unknown(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=3, read1='b' * 64)
+        self.assertEqual(self.fm(last0=(7, 3), **base)['verdict'], 'PASS')
+        # each piece absent in turn: the kept generation, host 0's position
+        # (its last observation is the pre-cut one, generation only), its
+        # generation
+        for kw, text in ((dict(last0=(7, 3), kept=None), "the move's kept generation (kept_gen)"),
+                         (dict(), 'its printed position'),
+                         (dict(last0=(None, 3)), 'its printed generation (observation seq')):
+            v = self.fm(**dict(base, **kw))
+            self.assertEqual(v['verdict'], 'UNKNOWN', (kw, v))
+            self.assertTrue(any('kept LSN 3, but' in x and text in x and 'the image by LSN is not proven' in x for x in v['findings']), (kw, v))
+            self.assertFalse(any("host 1's image is the kept LSN" in x for x in v['findings']), (kw, v))
+        # the quiet fallback does not rest on it: no host 0 position, still PASS
+        self.assertEqual(self.fm()['verdict'], 'PASS')
+
     def test_red_kept_generation_not_host_1s(self):
         v = self.fm(gen1=8)
         self.assertTrue(self.has(v, 'kept generation 7, but host 1 first shows generation 8'), v)
