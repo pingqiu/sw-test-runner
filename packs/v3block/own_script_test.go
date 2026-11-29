@@ -357,3 +357,57 @@ func TestOwnSpawnSameNameUsesItsOwnExchange(t *testing.T) {
 		t.Fatalf("the second launch is in the ledger %d times: %q", n, ledger)
 	}
 }
+
+// Review P1 (re-read, m0-own.sh waiter): a child the spawn cannot own is
+// never left running. A failed identity read or a failed ledger append:
+// the waiter kills and reaps its own child, the spawn fails, the ledger has
+// no line for it and no such process runs. A failed exchange (the pid
+// published too late for the parent): the child is in the ledger, so the
+// teardown stops it and nothing is left.
+func TestOwnSpawnNeverLeavesAnUnownedChild(t *testing.T) {
+	needLinux(t)
+	running := func(tag string) bool {
+		return exec.Command("pgrep", "-f", "sleep "+tag).Run() == nil
+	}
+	for _, fail := range []string{"identity", "append"} {
+		dir := t.TempDir()
+		work := filepath.Join(dir, "work")
+		tok, _ := own(t, nil, "claim", work)
+		tok = strings.TrimSpace(tok)
+		_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+		tag := "61" + strconv.Itoa(os.Getpid()) + map[string]string{"identity": "1", "append": "2"}[fail]
+		out, code := own(t, []string{"OWN_TEST_FAIL=" + fail}, "spawn", work, tok, "m", "--", "sleep", tag)
+		if code == 0 || !strings.Contains(out, "not started: not owned") {
+			t.Fatalf("%s: spawn %d %q", fail, code, out)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if running(tag) {
+			t.Fatalf("%s: the unowned child still runs", fail)
+		}
+		if b, _ := os.ReadFile(filepath.Join(work, "owned")); strings.Contains(string(b), " m\n") {
+			t.Fatalf("%s: the ledger names the child: %q", fail, b)
+		}
+	}
+	// A failed exchange: the publication 12 s late, past the parent's 10 s.
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	tag := "62" + strconv.Itoa(os.Getpid())
+	out, code := own(t, []string{"OWN_TEST_PUBLISH_DELAY=12"}, "spawn", work, tok, "m", "--", "sleep", tag)
+	if code == 0 || !strings.Contains(out, "no pid published") {
+		t.Fatalf("exchange: spawn %d %q", code, out)
+	}
+	if !running(tag) {
+		t.Fatal("exchange: the child is not running (the control needs it to)")
+	}
+	sys := filepath.Join(dir, "sys")
+	_ = os.MkdirAll(sys, 0o755)
+	if out, code := own(t, []string{"NVME_SYSFS=" + sys}, "teardown", work, tok, "nqn.2026-11.io.seaweedfs:op-run-1-"); code != 0 {
+		t.Fatalf("exchange: teardown %d %q", code, out)
+	}
+	if running(tag) {
+		t.Fatal("exchange: the teardown left the child running")
+	}
+}

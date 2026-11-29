@@ -917,12 +917,20 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}, false
 	}
-	stdout, stderr, code, err := Call(ctx, s.node.Run, WrapperLaunch(argv, logPath))
+	if err := ctx.Err(); err != nil {
+		return tr.OutcomeUnknown, map[string]any{"detail": "start: not run: " + err.Error()}, false
+	}
+	// The launch, the identity and the ownership run in a context of their
+	// own, not the step's deadline: a child once launched is always read and
+	// owned (a launch answered after the step's deadline would lose its pid).
+	octx, cancel := context.WithTimeout(context.Background(), OwnershipBound)
+	defer cancel()
+	stdout, stderr, code, err := Call(octx, s.node.Run, WrapperLaunch(argv, logPath))
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !digitsRe.MatchString(pid) {
 		return tr.OutcomeUnknown, map[string]any{"detail": "start: " + FirstLine(stderr)}, false
 	}
-	start, state := ProcStart(ctx, s.node, pid)
+	start, state := ProcStart(octx, s.node, pid)
 	res := map[string]any{"pid": pid, "pid_start": start, "log": logPath}
 	if err := x.values(s, res, p.ResultLaunched); err != nil {
 		res["detail"] = err.Error()
@@ -932,10 +940,30 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		res["detail"] = p.Name + " exited at once, or its identity could not be read"
 		return tr.OutcomeUnknown, res, false
 	}
-	// The swap's hash check is read here but answered only after the new
-	// process is recorded and owned: a launched child with a wrong binary is
-	// still the run's, so the teardown finds and stops it.
-	swapWhy := ""
+	// Ownership FIRST, right after the identity is read: the process is
+	// recorded in the subject and run through the Owned probes (the run's
+	// ledger, which the teardown reads) in a context of its own, not the
+	// step's deadline, so a slow hash below can never leave a live child
+	// outside the teardown. If the ownership cannot be recorded, the child
+	// is stopped and reaped by its identity and the failure answered.
+	b, _ := json.Marshal(argv)
+	for _, kv := range [][2]string{{"pid", pid}, {"pid_start", start}, {"launch_argv", string(b)}, {"exit_file", logPath + ".exit"}} {
+		if err := setp(kv[0], kv[1]); err != nil {
+			res["detail"] = "recording the process: " + err.Error() + x.stopUnowned(s, pid, start)
+			return tr.OutcomeUnknown, res, false
+		}
+	}
+	s.vals["launched.pid"], s.vals["launched.start"], s.vals["launched.log"] = pid, start, logPath
+	for i := range p.Owned {
+		if _, detail, ok := x.probe(s, octx, &p.Owned[i], nil, set); !ok {
+			res["detail"] = detail + x.stopUnowned(s, pid, start)
+			_ = setp("pid", "")
+			_ = setp("pid_start", "")
+			return tr.OutcomeUnknown, res, false
+		}
+	}
+	cancel()
+	// Then the swap's hash and the build, within the step's deadline.
 	for _, dir := range []string{swapDir(s, p), checkDir(s, p)} {
 		if dir == "" {
 			continue
@@ -943,8 +971,8 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		got, want, why := ExeHash(ctx, s.node, pid, dir, argv[0])
 		res["exe"], res["exe_sha256"], res["exe_want"] = argv[0], got, want
 		if why != "" {
-			swapWhy = "binary swap: " + why
-			break
+			res["detail"] = "binary swap: " + why
+			return tr.OutcomeUnknown, res, true
 		}
 	}
 	if p.Build != nil {
@@ -958,27 +986,6 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 				_ = setp("build", "")
 			}
 		}
-	}
-	b, _ := json.Marshal(argv)
-	for _, kv := range [][2]string{{"pid", pid}, {"pid_start", start}, {"launch_argv", string(b)}, {"exit_file", logPath + ".exit"}} {
-		if err := setp(kv[0], kv[1]); err != nil {
-			res["detail"] = "recording the process: " + err.Error()
-			return tr.OutcomeUnknown, res, false
-		}
-	}
-	s.vals["launched.pid"], s.vals["launched.start"], s.vals["launched.log"] = pid, start, logPath
-	for i := range p.Owned {
-		if _, detail, ok := x.probe(s, ctx, &p.Owned[i], nil, set); !ok {
-			res["detail"] = detail
-			if swapWhy != "" {
-				res["detail"] = swapWhy + "; " + detail
-			}
-			return tr.OutcomeUnknown, res, true
-		}
-	}
-	if swapWhy != "" {
-		res["detail"] = swapWhy
-		return tr.OutcomeUnknown, res, true
 	}
 	r := p.Ready
 	bound := time.Duration(atoi(s.vals[r.WithinParam])) * time.Second
@@ -1258,4 +1265,26 @@ func (s *scope) hold(h Hold, data map[string]any) bool {
 		return g > w
 	}
 	return g >= w
+}
+
+// OwnershipBound bounds the recording of a launched process's ownership
+// (the Owned probes) and, on its failure, the stop of the child: a context
+// of its own, not the step's deadline.
+var OwnershipBound = 30 * time.Second
+
+// stopUnowned stops and reaps a launched child whose ownership could not be
+// recorded, by its identity (pid and start time), in a bounded context of its
+// own; it returns what to add to the answer's detail.
+func (x *Executor) stopUnowned(s *scope, pid, start string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), OwnershipBound)
+	defer cancel()
+	out, _, code, err := Call(ctx, s.node.Run, KillCmd("/proc", pid, start))
+	o := strings.TrimSpace(out)
+	if err != nil || code != 0 || (o != "gone" && !strings.HasPrefix(o, "sent ")) {
+		return fmt.Sprintf("; the unowned child (pid %s) could not be stopped (exit %d): left running", pid, code)
+	}
+	if why := WaitGone(ctx, s.node, pid, start, OwnershipBound/2); why != "" {
+		return fmt.Sprintf("; the unowned child (pid %s) was signalled but not seen gone: %s", pid, why)
+	}
+	return fmt.Sprintf("; the unowned child (pid %s) was stopped", pid)
 }

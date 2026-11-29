@@ -163,26 +163,38 @@ spawn)
   done
   # One exchange per launch, so a name started again never reads an earlier
   # launch's files. The waiter records the process in the ledger itself, at
-  # once (the teardown owns it even if the exchange fails), then publishes
-  # its pid to WORK/log/NAME.NONCE.pid; its exit status "<wait status> <unix
-  # ns>" goes to WORK/log/NAME.PID.exit (each file written whole, by a
-  # rename), so a graceful stop answers by exactly that process's status.
-  # OWN_TEST_PUBLISH_DELAY (seconds) delays the publication: a test control.
+  # once, and only then publishes its pid to WORK/log/NAME.NONCE.pid: the
+  # teardown owns every child whose pid was published, and one whose
+  # exchange fails after the record. If the identity cannot be read or the
+  # ledger append fails, the waiter kills and reaps its own child (it is its
+  # parent: the pid cannot be reused before the wait) and leaves
+  # NAME.NONCE.pid.fail instead: the spawn fails, nothing is left running.
+  # The exit status "<wait status> <unix ns>" goes to WORK/log/NAME.PID.exit
+  # (each file written whole, by a rename). Test controls:
+  # OWN_TEST_PUBLISH_DELAY (seconds) delays the publication;
+  # OWN_TEST_FAIL=identity|append fails that step.
   nonce=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
   pidf="$w/log/$name.$nonce.pid"
   (
     setsid "$@" > "$w/log/$name.log" 2>&1 < /dev/null &
     c=$!
-    cs=$(start_of "$c") && echo "$c $cs $name" >> "$w/owned"
-    [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"
-    echo "$c" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
+    if [ "${OWN_TEST_FAIL:-}" != identity ] && cs=$(start_of "$c") && [ "${OWN_TEST_FAIL:-}" != append ] && echo "$c $cs $name" >> "$w/owned"; then
+      [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"
+      echo "$c" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
+    else
+      kill -KILL "$c" 2>/dev/null
+      wait "$c" 2>/dev/null
+      echo "not owned: its identity could not be read or the ledger append failed; killed and reaped" > "$pidf.fail.tmp" && mv "$pidf.fail.tmp" "$pidf.fail"
+      exit 0
+    fi
     wait "$c"
     s=$?
     exitf="$w/log/$name.$c.exit"
     echo "$s $(date +%s%N)" > "$exitf.tmp" && mv "$exitf.tmp" "$exitf"
   ) > /dev/null 2>&1 < /dev/null &
-  for i in $(seq 1 200); do [ -s "$pidf" ] && break; sleep 0.05; done
-  pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (the waiter's ledger line owns it; see $w/log/$name.log)"
+  for i in $(seq 1 200); do [ -s "$pidf" ] || [ -s "$pidf.fail" ] && break; sleep 0.05; done
+  [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
+  pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
   st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
   for i in $(seq 1 240); do
     [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"

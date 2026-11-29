@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -426,4 +427,89 @@ func runOwned(t *testing.T, hashes string) (*ruleNode, map[string]string, *subje
 		t.Fatal(err)
 	}
 	return n, out, sub
+}
+
+// ownedRun is the swap restart with an ownership probe, over node n, under
+// the step context ctx.
+func ownedRun(t *testing.T, ctx context.Context, n *ruleNode) (map[string]string, *subject) {
+	t.Helper()
+	desc := strings.Replace(swapDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+	x, actx, _ := processSetupDesc(t, desc, n, map[string]*subject{"s1": sub})
+	out, err := x.Handler("p_restart")(ctx, actx, tr.Action{Params: map[string]string{"proc": "s1", "swap_bin_dir": "/new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out, sub
+}
+
+// Review P1 (re-read): ownership is registered FIRST, right after the
+// identity, in a context of its own: a step deadline reached while the swap
+// is hashed leaves the child owned (the ledger record ran, before any hash),
+// and a failed registration stops and reaps the child and answers the
+// failure, never a live unowned child.
+func TestProcessOwnershipComesBeforeTheHash(t *testing.T) {
+	n := (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("/own.sh record", answer{}).stuck("sha256sum")
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	out, sub := ownedRun(t, ctx, n)
+	rec, hash := -1, -1
+	for i, c := range n.calls {
+		if strings.Contains(c, "/own.sh record /w tok svcd 6666") && rec < 0 {
+			rec = i
+		}
+		if strings.Contains(c, "sha256sum") && hash < 0 {
+			hash = i
+		}
+	}
+	if out["value"] != tr.OutcomeUnknown || rec < 0 || hash < 0 || rec > hash || sub.f["pid"] != "6666" || sub.f["pid_start"] != "88" {
+		t.Fatalf("the deadline during the hash: %v record at %d, hash at %d, subject %+v", out, rec, hash, sub.f)
+	}
+	// Red: the registration fails (a read-only ledger): the child is stopped
+	// by its identity and reaped, and the answer says so.
+	n = (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("kill -KILL", answer{out: "sent YQ==\n"}).on("/proc/6666", answer{out: "start 88\n"}, answer{out: "absent\n"}).
+		on("/own.sh record", answer{code: 1, errOut: "ledger: read-only file system"})
+	out, sub = ownedRun(t, context.Background(), n)
+	if out["value"] != tr.OutcomeUnknown || n.issued("kill -KILL 6666") != 1 || n.issued("sha256sum") != 0 || sub.f["pid"] != "" {
+		t.Fatalf("a failed registration: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
+}
+
+// cancelOn cancels the step's context as soon as a command containing match
+// is run (the step's deadline reached right after the launch).
+type cancelOn struct {
+	*ruleNode
+	match  string
+	cancel context.CancelFunc
+}
+
+func (c cancelOn) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	o, e, code, err := c.ruleNode.Run(ctx, cmd)
+	if strings.Contains(cmd, c.match) {
+		c.cancel()
+	}
+	return o, e, code, err
+}
+
+// The step's deadline reached right after the launch: the identity read and
+// the ledger record still run (their own context), so the child is owned;
+// the hash after them finds the step expired and answers unknown.
+func TestProcessOwnershipSurvivesTheStepDeadline(t *testing.T) {
+	n := (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("/own.sh record", answer{}).on("sha256sum", answer{out: "x x\n"})
+	ctx, cancel := context.WithCancel(context.Background())
+	desc := strings.Replace(swapDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+	x, actx, _ := processSetupDesc(t, desc, cancelOn{n, "setsid sh -c", cancel}, map[string]*subject{"s1": sub})
+	out, err := x.Handler("p_restart")(ctx, actx, tr.Action{Params: map[string]string{"proc": "s1", "swap_bin_dir": "/new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["value"] != tr.OutcomeUnknown || n.issued("/own.sh record /w tok svcd 6666") != 1 || sub.f["pid"] != "6666" || sub.f["pid_start"] != "88" {
+		t.Fatalf("the step expired after the launch: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
 }

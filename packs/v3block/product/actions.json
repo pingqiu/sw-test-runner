@@ -307,7 +307,7 @@
           {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
            "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "{{launched.pid}}"],
            "failure": "recording ownership: {{stderr_first_line}}",
-           "cite": "scenarios/v3block/m0-own.sh:195-200 (record): the run's ledger, so the teardown stops the process by its identity"}
+           "cite": "scenarios/v3block/m0-own.sh:207-212 (record): the run's ledger, so the teardown stops the process by its identity"}
         ],
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,
@@ -350,7 +350,7 @@
       "runner_deadline_seconds": 60, "plus_param": {"name": "kill_seconds", "default": 20},
       "record": {"volume": "", "args": {"process": "{{process}}", "volume": {"template": "{{process.volume}}", "optional": true}, "signal": "KILL", "pid": {"template": "{{process.pid}}", "type": "int", "optional": true}}},
       "process": {"op": "kill", "subject": "process", "name": "process", "within_param": "kill_seconds",
-        "cite": "the process from the run's records (blockmaster: the ownership ledger, scenarios/v3block/m0-own.sh:154-194 spawn; blockvolume:<i>: the holder v3_op_attach started for volume i of v3_op_spec), killed by its pid and start time"},
+        "cite": "the process from the run's records (blockmaster: the ownership ledger, scenarios/v3block/m0-own.sh:154-206 spawn; blockvolume:<i>: the holder v3_op_attach started for volume i of v3_op_spec), killed by its pid and start time"},
       "note": "a fault touches every volume: the record's volume is empty and its args name the process and, for a holder, its volume"
     },
     {
@@ -423,7 +423,7 @@
           {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
            "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{process.server}}", "{{launched.pid}}"],
            "failure": "recording ownership: {{stderr_first_line}}",
-           "cite": "scenarios/v3block/m0-own.sh:195-200 (record): a restarted process is in the same ledger, so the teardown stops it like any other"}
+           "cite": "scenarios/v3block/m0-own.sh:207-212 (record): a restarted process is in the same ledger, so the teardown stops it like any other"}
         ],
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,

@@ -155,7 +155,9 @@ func TestDeclaredAttachEquivalent(t *testing.T) {
 		{name: "exits at once", params: p, rules: attachRules(map[string][]eqAnswer{"/proc/5555": {{out: "absent\n"}}})},
 		{name: "identity unreadable", params: p, rules: attachRules(map[string][]eqAnswer{"/proc/5555": {{errOut: "x", code: 3}}})},
 		{name: "recorded as owned", params: p, vars: own, rules: attachRules(nil)},
-		{name: "ownership not recorded", params: p, vars: own, rules: attachRules(map[string][]eqAnswer{"/own.sh record": {{errOut: "ledger busy\nx", code: 1}}})},
+		// "ownership not recorded" is a deliberate change (review P1): the
+		// declared attach stops and reaps the unowned child; its own test
+		// below (TestDeclaredAttachStopsAChildItCannotOwn).
 		{name: "exits before serving", params: p, rules: attachRules(map[string][]eqAnswer{"/proc/5555": {{out: "start 200\n"}, {out: "absent\n"}}})},
 		{name: "not healthy, bound 0", params: with("ready_seconds", "0"), rules: attachRules(map[string][]eqAnswer{"/status?volume=v1": {statusOf("v1", 1, false)}})},
 		{name: "another volume answers, bound 0", params: with("ready_seconds", "0"), rules: attachRules(map[string][]eqAnswer{"/status?volume=v1": {statusOf("v9", 1, true)}})},
@@ -807,5 +809,32 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 	}
 	if recs, err := run(map[string]string{}); err == nil || len(recs) != 0 {
 		t.Errorf("a header without product_loop_interval: %+v %v", recs, err)
+	}
+}
+
+// Review P1 (re-read): an attach whose ownership cannot be recorded (the
+// ledger refuses the line) stops and reaps the child it launched, by its
+// identity, and answers unknown saying so; the frozen handler left it
+// running outside the teardown.
+func TestDeclaredAttachStopsAChildItCannotOwn(t *testing.T) {
+	own := map[string]string{"own_script": "/own.sh", "owner": "tok", "guest_connect_variant": "csi_plain"}
+	rules := attachRules(map[string][]eqAnswer{
+		"/own.sh record":  {{errOut: "ledger busy\nx", code: 1}},
+		"kill -KILL 5555": {{out: "sent YQ==\n"}},
+		"/proc/5555":      {{out: "start 200\n"}, {out: "absent\n"}},
+	})
+	r := runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "own", params: map[string]string{"volume": "v1"}, vars: own, rules: rules}, false)
+	var done tr.HistoryRecord
+	for _, rec := range r.records {
+		if rec.Kind == tr.HistoryComplete {
+			done = rec
+		}
+	}
+	killed := false
+	for _, c := range r.calls {
+		killed = killed || strings.Contains(c, "kill -KILL 5555")
+	}
+	if done.Outcome != tr.OutcomeUnknown || !killed || !strings.Contains(fmt.Sprint(done.Result["detail"]), "the unowned child (pid 5555) was stopped") {
+		t.Fatalf("an attach it cannot own: %+v killed %v calls %q", done, killed, r.calls)
 	}
 }
