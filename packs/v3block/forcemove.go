@@ -4,13 +4,23 @@ package v3block
 // volume to the other host, or its --dry-run preview, recorded in the
 // history contract of the FM checker (checks.json net_cut: verb force_move,
 // args {target_host, dry_run (a JSON boolean), request, confirm}; on an
-// admitted move result kept_gen and kept_lsn; on a refusal before the
+// admitted move result kept_gen, kept_lsn, new_epoch, new_host and
+// new_replica (host 1's holder identity, FM's check of its first HEAD); on a refusal before the
 // barrier result reason "barrier" with the "admissible at" text in detail).
 //
 // Params: volume, epoch (the expected epoch, retyped into --confirm-forced
 // V@EPOCH), target_host, target_data, target_ctrl, dry_run (required,
 // exactly true or false: anything else is refused locally, nothing sent),
-// request (default <volume>-force-<epoch>).
+// request (default <volume>-force-<epoch>), typed_answer (optional: "true"
+// asks the move, not a dry run, for its typed answer, `force-move --json`;
+// "" or "false" the text answer; anything else is refused locally).
+//
+// The lost range (lost_range_typed, lost_range_proven, lost_after_lsn,
+// lost_until_ns) is recorded only from the typed answer, never from the
+// readout text (a sentence for a human). The text answer's identity
+// (new_epoch, new_host, new_replica) comes from its issued line and is
+// recorded with identity_source "text"; the typed answer's with "typed",
+// and only when the answer carries all three fields.
 //
 // The product's answers (cmd/sw-block/workspace.go at the runner's pin):
 // a move issued prints "forced move issued: volume V request R: r@E on H ->
@@ -27,6 +37,7 @@ package v3block
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -98,12 +109,118 @@ func forceMoveOutcome(dryRun bool, volume, request string, exit int, stdout, std
 			res["detail"] = "the issued line's numbers do not parse: " + firstLine(stdout)
 			return tr.OutcomeUnknown, res
 		}
-		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"] = gen, lsn, newEpoch, m[8]
+		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"], res["new_replica"] = gen, lsn, newEpoch, m[8], m[6]
 		res["lost_range_proven"] = exit == 0
+		// The text answer carries no typed lost range: its readout is a
+		// sentence for a human, never parsed (the architect's ruling). The
+		// identity above comes from the issued line's text: said so.
+		res["identity_source"] = "text"
 		if exit == 4 {
 			res["detail"] = "the move is issued; its lost range is not proven: " + detail
 		}
 		return tr.OutcomeOK, res
+	}
+	return forceExitOutcome(exit, res, both, detail, barrier)
+}
+
+// forceMoveJSON is the typed answer of `force-move --json` (product #768,
+// cmd/sw-block/workspace.go workspaceForceMoveAnswer and
+// workspaceForceMoveLoss): admitted, until, code, move_id, kept_gen,
+// kept_lsn and lost_range {proven, after_lsn, until (RFC3339Nano, master
+// clock)}; new_epoch, new_host and new_replica once the product adds them.
+type forceMoveJSON struct {
+	Admitted  bool    `json:"admitted"`
+	Until     string  `json:"until"`
+	Code      string  `json:"code"`
+	MoveID    string  `json:"move_id"`
+	KeptGen   *uint64 `json:"kept_gen"`
+	KeptLSN   *uint64 `json:"kept_lsn"`
+	LostRange *struct {
+		Proven   bool    `json:"proven"`
+		AfterLSN *uint64 `json:"after_lsn"`
+		Until    string  `json:"until"`
+	} `json:"lost_range"`
+	NewEpoch   *uint64 `json:"new_epoch"`
+	NewHost    *string `json:"new_host"`
+	NewReplica *string `json:"new_replica"`
+}
+
+// forceMoveTypedOutcome maps one `force-move --json` answer of a move (not a
+// dry run). Every value comes from the typed answer: a field it lacks is not
+// recorded (FM and C1/DUR read its absence as UNKNOWN). identity_source is
+// "typed" only when new_epoch, new_host and new_replica are all present;
+// lost_range_typed when lost_range is.
+func forceMoveTypedOutcome(request string, exit int, stdout, stderr string) (string, map[string]any) {
+	res := map[string]any{"exit": exit, "answer": "json"}
+	detail := strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
+	var a forceMoveJSON
+	decoded := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &a) == nil
+	if decoded {
+		res["code"] = a.Code
+	}
+	switch exit {
+	case 0, 4:
+		if !decoded {
+			res["detail"] = "the --json answer does not decode: " + firstLine(stdout)
+			return tr.OutcomeUnknown, res
+		}
+		if !a.Admitted || a.MoveID != request {
+			res["detail"] = fmt.Sprintf("the --json answer does not name this move (admitted %v, move_id %q)", a.Admitted, a.MoveID)
+			return tr.OutcomeUnknown, res
+		}
+		if a.KeptGen != nil {
+			res["kept_gen"] = *a.KeptGen
+		}
+		if a.KeptLSN != nil {
+			res["kept_lsn"] = *a.KeptLSN
+		}
+		if a.LostRange != nil {
+			res["lost_range_typed"] = true
+			// Exit 4 is the product's "the lost range is not proven"
+			// (cmd/sw-block/workspace.go:15-22): it wins over the answer's
+			// proven, so a contradicting answer never enables an exclusion.
+			res["lost_range_proven"] = a.LostRange.Proven && exit == 0
+			if a.LostRange.AfterLSN != nil {
+				res["lost_after_lsn"] = *a.LostRange.AfterLSN
+			}
+			if a.LostRange.Until != "" {
+				if t, err := time.Parse(time.RFC3339Nano, a.LostRange.Until); err == nil {
+					res["lost_until_ns"] = t.UnixNano()
+				} else {
+					// no end recorded: C1 and DUR leave the range UNKNOWN
+					res["lost_until_unparsed"] = a.LostRange.Until
+				}
+			}
+		}
+		if a.NewEpoch != nil && a.NewHost != nil && a.NewReplica != nil {
+			res["new_epoch"], res["new_host"], res["new_replica"], res["identity_source"] = *a.NewEpoch, *a.NewHost, *a.NewReplica, "typed"
+		}
+		if exit == 4 {
+			res["detail"] = "the move is issued; its lost range is not proven: " + detail
+			if a.LostRange != nil && a.LostRange.Proven {
+				res["detail"] = res["detail"].(string) + " (the answer says lost_range.proven true at exit 4: recorded not proven)"
+			}
+		}
+		return tr.OutcomeOK, res
+	}
+	// A refusal or an unknown is judged by its exit code, as the text
+	// answer's is (a refusal may print no JSON): the barrier's time from the
+	// typed until when the answer decodes and carries it, else from the
+	// printed "admissible at" text, as for the text answer.
+	both := stdout + "\n" + stderr
+	barrier := func() {
+		if decoded && a.Until != "" {
+			if t, err := time.Parse(time.RFC3339Nano, a.Until); err == nil {
+				res["reason"], res["admissible_at_ns"] = forceBarrierReason, t.UnixNano()
+				return
+			}
+		}
+		if m := forceAdmissibleRE.FindStringSubmatch(both); m != nil {
+			res["reason"] = forceBarrierReason
+			if t, err := time.Parse(time.RFC3339Nano, m[1]); err == nil {
+				res["admissible_at_ns"] = t.UnixNano()
+			}
+		}
 	}
 	return forceExitOutcome(exit, res, both, detail, barrier)
 }
@@ -133,7 +250,7 @@ func forceExitOutcome(exit int, res map[string]any, both, detail string, barrier
 
 // forceMoveArgs are the command's arguments; "" means refused before any
 // command (a missing parameter).
-func forceMoveArgs(master, volume, epoch, host, data, ctrl, request string, dryRun bool) ([]string, string) {
+func forceMoveArgs(master, volume, epoch, host, data, ctrl, request string, dryRun, typed bool) ([]string, string) {
 	for _, p := range [][2]string{{"master", master}, {"volume", volume}, {"epoch", epoch}, {"target_host", host}, {"target_data", data}, {"target_ctrl", ctrl}, {"request", request}} {
 		if p[1] == "" {
 			return nil, p[0] + " is required: nothing sent"
@@ -146,6 +263,8 @@ func forceMoveArgs(master, volume, epoch, host, data, ctrl, request string, dryR
 		"--target-ctrl", ctrl, "--request-id", request, "--confirm-forced", volume + "@" + epoch}
 	if dryRun {
 		args = append(args, "--dry-run")
+	} else if typed {
+		args = append(args, "--json")
 	}
 	return args, ""
 }
@@ -162,6 +281,11 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	rawDry := optionalParam(act, "dry_run")
 	dryRun, dryOK := map[string]bool{"true": true, "false": false}[rawDry]
 	request := optionalParam(act, "request")
+	// typed_answer "true": the product answers `force-move --json` (#768);
+	// the move (not a dry run) then reads every value from the typed answer.
+	// "" or "false" the text answer; anything else is refused locally.
+	rawTyped := optionalParam(act, "typed_answer")
+	typed, typedOK := map[string]bool{"": false, "true": true, "false": false}[rawTyped]
 	if request == "" && volume != "" && epoch != "" {
 		request = volume + "-force-" + epoch
 	}
@@ -175,13 +299,19 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 		if !dryOK {
 			return tr.OutcomeRefused, map[string]any{"detail": fmt.Sprintf("dry_run %q is not true or false: nothing sent", rawDry), "reason": "refused_locally"}
 		}
-		argv, why := forceMoveArgs(e.master, volume, epoch, host, data, ctrl, request, dryRun)
+		if !typedOK {
+			return tr.OutcomeRefused, map[string]any{"detail": fmt.Sprintf("typed_answer %q is not true or false: nothing sent", rawTyped), "reason": "refused_locally"}
+		}
+		argv, why := forceMoveArgs(e.master, volume, epoch, host, data, ctrl, request, dryRun, typed)
 		if why != "" {
 			return tr.OutcomeRefused, map[string]any{"detail": why, "reason": "refused_locally"}
 		}
 		stdout, stderr, code, err := node.Run(ctx, shellQuote(e.cli())+" "+strings.Join(quoteAll(argv), " "))
 		if err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": "the command did not run to an answer: " + err.Error()}
+		}
+		if typed && !dryRun {
+			return forceMoveTypedOutcome(request, code, stdout, stderr)
 		}
 		return forceMoveOutcome(dryRun, volume, request, code, stdout, stderr)
 	})

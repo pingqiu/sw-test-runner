@@ -298,6 +298,8 @@ func ValidateAgainstRegistry(s *Scenario, r *Registry) []error {
 	return append(problems, ValidateVars(s, r)...)
 }
 
+// ValidateVars also runs the pack's whole-scenario rules (AddScenarioCheck).
+//
 // ValidateVars refuses, at load, a step whose action reads run vars
 // (Registry.SetRequiredVars) none of whose alternatives is set: a var is
 // set when the step's param of that name, or else the scenario's env
@@ -355,6 +357,9 @@ func ValidateVars(s *Scenario, r *Registry) []error {
 					phase.Name, i, act.Action, strings.Join(unset, ", or ")))
 			}
 		}
+	}
+	for _, check := range r.scenarioChecks {
+		problems = append(problems, check(s)...)
 	}
 	return problems
 }

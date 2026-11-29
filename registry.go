@@ -120,6 +120,18 @@ type Registry struct {
 	AllowMutating bool
 
 	leaseEnvelope LeaseEnvelopeFunc
+
+	// scenarioChecks: a pack's whole-scenario rules (AddScenarioCheck),
+	// run by ValidateVars at load, so every load path refuses a scenario
+	// that breaks one.
+	scenarioChecks []func(*Scenario) []error
+}
+
+// AddScenarioCheck adds a whole-scenario rule a pack states (a step one
+// action needs elsewhere in the scenario, say): ValidateVars runs it at load
+// and refuses the scenario on any problem it returns.
+func (r *Registry) AddScenarioCheck(check func(*Scenario) []error) {
+	r.scenarioChecks = append(r.scenarioChecks, check)
 }
 
 // NewRegistry creates an empty registry.
