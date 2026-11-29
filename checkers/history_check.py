@@ -1064,18 +1064,20 @@ def master_restart_between(restarts, lo, hi):
 
 
 def master_outage_between(windows, lo, hi):
-    """The longest recorded master outage lying between seqs lo and hi, on
-    the history's clock (ns): an ok kill of the master invoked after lo and
-    the next ok restart of it completed before hi (master_windows), from the
-    kill's completion to the restart's completion. None when there is none.
+    """The recorded master outages lying between seqs lo and hi, on the
+    history's clock: an ok kill of the master invoked after lo and the next
+    ok restart of it completed before hi (master_windows). (the longest
+    outage, from a kill's completion to its restart's completion, in ns;
+    the latest restart's completion, mono_ns), or None when there is none.
     windows: master_windows(recs)."""
-    out = None
+    longest = latest = None
     for kinv, kcomp, rinv, rcomp in windows:
         if rcomp is None or kinv['seq'] <= lo or rcomp['seq'] >= hi:
             continue
         d = rcomp['mono_ns'] - kcomp['mono_ns']
-        out = d if out is None else max(out, d)
-    return out
+        longest = d if longest is None else max(longest, d)
+        latest = rcomp['mono_ns'] if latest is None else max(latest, rcomp['mono_ns'])
+    return None if longest is None else (longest, latest)
 
 
 def named_parts(diff, a, b):
@@ -1095,7 +1097,7 @@ def released_between(rel, vol, lo, hi):
     return sum(1 for i, c, s, t in rel if s == vol and lo < i and c < hi)
 
 
-def state_diff(a, b, restart_wall_ns=None, released=0, outage_ns=None):
+def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
     """The parts in which two comparable states differ, and the parts not
     compared because neither records them, or (None, why) when they cannot be
     compared."""
@@ -1107,7 +1109,7 @@ def state_diff(a, b, restart_wall_ns=None, released=0, outage_ns=None):
         return None, 'records %s in one observation only' % ', '.join(one)
     # `a` is the earlier observation: the product reader decides whether the
     # later value is the same state (it may allow a step that time alone makes).
-    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage_ns=outage_ns)], [p for p in STATE_PARTS if p not in sa]
+    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage=outage)], [p for p in STATE_PARTS if p not in sa]
 
 
 def show_part(state, part):

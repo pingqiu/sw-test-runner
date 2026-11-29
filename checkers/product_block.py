@@ -102,8 +102,9 @@ RELEASE_KEYS = {'verb', 'outcomes', 'restored_by', 'restored_outcomes', 'source_
 _time_derived = {}
 # Of those, the fields whose row allows a step across a recorded master
 # outage by arithmetic (the row's across_master_outage, the architect's
-# C5 ruling on #200): {field}.
-_outage_derived = set()
+# C5 ruling on #200): {field: (lease ns, serving bound ns)}.
+_outage_derived = {}
+OUTAGE_KEYS = {'why', 'cite', 'lease_seconds', 'serving_bound_seconds', 'bound_cite'}
 
 
 def placement_rows(checks):
@@ -151,14 +152,17 @@ def bind(checks):
     NOTED = _NOTED + heads
     rows = (checks.get('observation') or {}).get('time_derived') or []
     _time_derived = {r['field']: (r['fact'], r['validity'], frozenset(tuple(x) for x in r['steps'])) for r in rows}
-    _outage_derived = set()
+    _outage_derived = {}
     for r in rows:
         o = r.get('across_master_outage')
         if o is None:
             continue
-        if not isinstance(o, dict) or set(o) != {'why', 'cite'} or not o['why'] or not o['cite']:
-            raise ValueError('time_derived row %r: across_master_outage is {why, cite}' % r.get('field'))
-        _outage_derived.add(r['field'])
+        ok = isinstance(o, dict) and set(o) == OUTAGE_KEYS and all(o[k] for k in ('why', 'cite', 'bound_cite'))
+        ints = ok and all(isinstance(o[k], int) and not isinstance(o[k], bool) and o[k] > 0 for k in ('lease_seconds', 'serving_bound_seconds'))
+        if not ints or o['serving_bound_seconds'] > o['lease_seconds']:
+            raise ValueError('time_derived row %r: across_master_outage is {%s}, the lease and the serving bound positive ints, the bound within the lease'
+                             % (r.get('field'), ', '.join(sorted(OUTAGE_KEYS))))
+        _outage_derived[r['field']] = (o['lease_seconds'] * 10**9, o['serving_bound_seconds'] * 10**9)
     _release = None
     rel = (checks.get('observation') or {}).get('release_on_delete')
     if rel is not None:
@@ -582,20 +586,31 @@ def time_explains(key, bv, av, before, after, fact_compared=False):
     return bc[validity] <= ac['at_ns'] - bc['from_ns']
 
 
-def outage_explains(key, bv, av, before, outage_ns):
-    """Whether a recorded master outage alone steps a time_derived fact
-    from bv to av (the row's across_master_outage): a listed step, and the
-    outage on the history's clock (outage_ns, the history reader's
-    master_outage_between) at least the validity left at the earlier
-    observation. The fact itself (the expiry) is a time field and may
-    differ. None outage: no recorded outage, no allowance."""
-    if outage_ns is None or key not in _outage_derived:
+def outage_explains(key, bv, av, before, after, outage):
+    """Whether a recorded master outage steps a time_derived fact from bv
+    to av (the row's across_master_outage, the architect's corrected
+    ruling): a listed step, judged from the LATER observation. Its expiry is
+    the lease of the last renewal, so the last renewal is that expiry minus
+    the lease length; the step is explained only when the master's restart
+    completed (the latest one between, on the history's clock) later than
+    the last renewal + the serving bound, the restart's completion put on
+    the wall clock by the later observation's own relation of its wall and
+    monotonic times (its reading end in wall time minus its stamp). When the
+    two clocks cannot be related, only the sufficient form: the longest
+    outage at least the full serving bound. outage: (longest outage ns,
+    latest restart completion mono_ns), or None (no allowance)."""
+    if outage is None or key not in _outage_derived:
         return False
     fact, validity, steps = _time_derived[key]
     if (bv, av) not in steps:
         return False
-    v = (before.clock or {}).get(validity)
-    return isinstance(v, int) and v >= 0 and outage_ns >= v
+    lease, bound = _outage_derived[key]
+    longest, restarted = outage
+    ac = after.clock or {}
+    expiry, end, at = ac.get(fact), ac.get('end_wall_ns'), ac.get('at_ns')
+    if isinstance(expiry, int) and isinstance(end, int) and isinstance(at, int):
+        return restarted + (end - at) > expiry - lease + bound
+    return longest >= bound
 
 
 def changed_fields(part, before, after):
@@ -649,7 +664,7 @@ def released_head(before, after, released):
     return before[2:] == after[2:] and isinstance(b, int) and isinstance(a, int) and b < a <= b + released * _release['per_release']
 
 
-def same_part(part, before, after, restart_wall_ns=None, released=0, outage_ns=None):
+def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None):
     """Whether the later value of a part shows the same state as the earlier
     one. Equal values are; so is a workspace answer whose only difference is
     one step of a time_derived fact that time alone explains (checks.json
@@ -660,8 +675,8 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage_ns=N
     compared (restart_expiry), step or no step. released: the restore
     targets of this volume released between the two (releases): its HEAD
     generation may move later by that many (released_head), nothing else.
-    outage_ns: the longest recorded master outage between the two (kill to
-    restart, on the history's clock), or None: across it a listed lease
+    outage: the recorded master outages between the two (the history
+    reader's master_outage_between), or None: across them a listed lease
     state step is explained by arithmetic (outage_explains); the time
     fields are not kept facts, and every other kept fact (holder, epoch,
     replica, host, moves, bindings, ACK) must still be equal."""
@@ -681,7 +696,7 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage_ns=N
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, across is True) or outage_explains(bk, bv, av, before, outage_ns)):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, across is True) or outage_explains(bk, bv, av, before, after, outage)):
             stepped = True
             continue
         return False
