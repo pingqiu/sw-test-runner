@@ -29,7 +29,9 @@ import (
 var deviceDeadlineFrozen, devicePollFrozen = 120 * time.Second, 200 * time.Millisecond
 
 func nvmeScanFrozen(ctx context.Context, node runner, nqn string) (state, dev, why string) {
-	cmd := fmt.Sprintf(`for d in /sys/class/nvme/nvme*; do [ -e "$d" ] || continue; q=$(cat "$d/subsysnqn") || exit 3; [ "$q" = %s ] || continue; echo "ctrl $(basename "$d")"; for n in "$d"/nvme*n*; do [ -e "$n" ] && echo "ns $(basename "$n")"; done; done; echo end`, shellQuote(nqn))
+	// Kept equal to the declared scan by one deliberate change: a controller whose
+	// subsysnqn is gone (another run's disconnect during the scan) is skipped.
+	cmd := fmt.Sprintf(`for d in /sys/class/nvme/nvme*; do [ -e "$d" ] || continue; q=$(cat "$d/subsysnqn" 2>/dev/null) || { [ -e "$d/subsysnqn" ] && exit 3; continue; }; [ "$q" = %s ] || continue; echo "ctrl $(basename "$d")"; for n in "$d"/nvme*n*; do [ -e "$n" ] && echo "ns $(basename "$n")"; done; done; echo end`, shellQuote(nqn))
 	stdout, stderr, code, err := node.Run(ctx, cmd)
 	lines := strings.Split(strings.TrimSpace(stdout), "\n")
 	if err != nil || code != 0 || len(lines) == 0 || lines[len(lines)-1] != "end" {
