@@ -47,7 +47,10 @@ env:
   run_tag: ""
   # An exclusive scenario has the host alone: its claim is refused while any
   # other run holds one, and refuses other runs while it runs (m0-own.sh claim).
-  exclusive: "false"
+  # True by default here: the pass line has timing rules (C6 and MO each judges against
+  # seconds from checks.json), which another run's load on the host would
+  # bend. A run that sets it false gives up those timings' meaning.
+  exclusive: "true"
   work_prefix: "/root/m2-run-"
   # The generator. gen_seed is the run's seed; nightly_seed, when a nightly
   # driver drew gen_seed from one, is recorded next to it in the header.
