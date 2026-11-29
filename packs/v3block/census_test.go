@@ -155,7 +155,11 @@ func TestCensusCheckStepAgainstTheProductUnderTest(t *testing.T) {
 // The census step cannot be forgotten: a scenario using a net_cut fault
 // (the typed step, or a generated run with fault_net_cut above 0, given or
 // from env) with no v3_census_check before it is refused at load, naming
-// it; the census step first, or no net_cut, loads; t8-netcut loads.
+// it; the census step first, or no net_cut, loads; t8-netcut loads. Through
+// the real parser and load check: a census step the engine may skip (when),
+// whose failure it ignores (ignore_error), in a parallel phase (with the cut
+// or before it) or in an always phase does not count, and the refusal names
+// it and why.
 func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
 	r := tr.NewRegistry()
 	RegisterPack(r)
@@ -184,7 +188,27 @@ func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
 		"a generated run with net cuts empty": {fmt.Sprintf(head, "genempty", "") + gen, false},
 		"a generated run with net cuts given as off": {fmt.Sprintf(head, "genoff2", "2") +
 			"      - {action: v3_gen_run, node: host, fault_net_cut: \"off\"}\n", false},
+		// Only a census step whose failure stops the run before the cut counts.
+		"a census the engine may skip (when), then the cut": {fmt.Sprintf(head, "skipped", "0") +
+			"      - {action: v3_census_check, node: host, product_src: /p, when: {var: n, equals: \"0\"}}\n" + cut, true},
+		"a census whose failure is ignored, then the cut": {fmt.Sprintf(head, "ignored", "0") +
+			"      - {action: v3_census_check, node: host, product_src: /p, ignore_error: true}\n" + cut, true},
+		"a census in a parallel phase with the cut": {fmt.Sprintf(head, "parallel", "0") + census + cut, true},
+		"a census in a parallel phase, the cut after it": {fmt.Sprintf(head, "parallel2", "0") + census +
+			"  - name: sequence\n    actions:\n" + cut, true},
+		// the cut in a later ordinary phase: a cut in the always phase itself
+		// is refused by its own rule (TestANetCutInAnAlwaysPhaseIsRefusedAtLoad)
+		"a census in an always phase, then the cut": {fmt.Sprintf(head, "always", "0") + census +
+			"  - name: sequence\n    actions:\n" + cut, true},
+		"the census in its own sequential phase, the cut after it": {fmt.Sprintf(head, "ok2", "0") + census +
+			"  - name: sequence\n    actions:\n" + cut, false},
 	} {
+		switch {
+		case strings.HasPrefix(name, "a census in a parallel phase"):
+			c.y = strings.Replace(c.y, "  - name: build\n", "  - name: build\n    parallel: true\n", 1)
+		case strings.HasPrefix(name, "a census in an always phase"):
+			c.y = strings.Replace(c.y, "  - name: build\n", "  - name: build\n    always: true\n", 1)
+		}
 		errs := load(c.y)
 		got := strings.Join(func() []string {
 			var out []string
@@ -200,6 +224,16 @@ func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
 		if c.refuse && !strings.Contains(got, "scenario \"") {
 			t.Errorf("%s: the refusal does not name the scenario: %s", name, got)
 		}
+		for prefix, why := range map[string]string{
+			"a census the engine may skip": "carries when (n = \"0\"): the engine may skip it",
+			"a census whose failure":       "carries ignore_error: its failure would not stop the run",
+			"a census in a parallel phase": "sits in a parallel phase: it races the phase's other steps",
+			"a census in an always phase":  "sits in an always phase",
+		} {
+			if strings.HasPrefix(name, prefix) && !strings.Contains(got, "a census step that does not gate it: phase \"build\" action 0 "+why) {
+				t.Errorf("%s: the refusal does not name the census step and why: %s", name, got)
+			}
+		}
 	}
 	s, err := tr.ParseFile("../../scenarios/v3block/t8-netcut.yaml")
 	if err != nil {
@@ -207,5 +241,56 @@ func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
 	}
 	for _, e := range netCutNeedsCensus(s) {
 		t.Errorf("t8-netcut: %v", e)
+	}
+}
+
+// A net_cut use in an always phase is refused at load whatever comes
+// before it: the engine runs always phases after a failed phase, so a
+// census step that failed would not stop it. Through the real parser and
+// load check; a cut in an ordinary phase after the census, and an always
+// phase with no cut, load.
+func TestANetCutInAnAlwaysPhaseIsRefusedAtLoad(t *testing.T) {
+	r := tr.NewRegistry()
+	RegisterPack(r)
+	load := func(y string) string {
+		t.Helper()
+		s, err := tr.Parse([]byte(y))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range tr.ValidateVars(s, r) {
+			out = append(out, e.Error())
+		}
+		return strings.Join(out, "; ")
+	}
+	const head = "name: %s\ntimeout: 1m\nenv: {n: \"%s\"}\ntopology: {nodes: {host: {is_local: true}}}\nphases:\n  - name: build\n    actions:\n" +
+		"      - {action: v3_census_check, node: host, product_src: /p}\n"
+	later := func(always bool, step string) string {
+		ph := "  - name: later\n"
+		if always {
+			ph += "    always: true\n"
+		}
+		return ph + "    actions:\n" + step
+	}
+	cut := "      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: \"60\", max_cut_seconds: \"30\", barrier_seconds: \"65\"}\n"
+	gen := "      - {action: v3_gen_run, node: host, fault_net_cut: \"{{ n }}\"}\n"
+	for name, c := range map[string]struct {
+		y      string
+		refuse bool
+	}{
+		"the census, then a cut in an always phase":           {fmt.Sprintf(head, "always", "0") + later(true, cut), true},
+		"the census, then a generated cut in an always phase": {fmt.Sprintf(head, "alwaysgen", "2") + later(true, gen), true},
+		"the census, then a cut in an ordinary phase":         {fmt.Sprintf(head, "ordinary", "0") + later(false, cut), false},
+		"the census, then an always phase with no cut":        {fmt.Sprintf(head, "nocut", "off") + later(true, gen), false},
+	} {
+		got := load(c.y)
+		refused := strings.Contains(got, "uses a net_cut fault in an always phase: the engine runs it after a failed phase")
+		if refused != c.refuse {
+			t.Errorf("%s: refused %v, want %v (%s)", name, refused, c.refuse, got)
+		}
+		if c.refuse && !strings.Contains(got, "phase \"later\", action 0") {
+			t.Errorf("%s: the refusal does not name the step: %s", name, got)
+		}
 	}
 }
