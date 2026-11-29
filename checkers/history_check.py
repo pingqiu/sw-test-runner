@@ -957,8 +957,11 @@ def replay(recs, losses=None):
                         s[lba] = s[lba] | {args['sha256']}
             before = sh.may_hold(vol, lba)
             sh.write(vol, lba, args['sha256'], out)
-            if out in ('ok', 'unknown'):
-                sh.moved.discard((vol, lba))   # a write replaces the move's alternatives
+            if out == 'ok':
+                # An acknowledged write replaces the move's alternatives. An
+                # unknown one does not: its value is pending (it may land or
+                # not), apart from the recovered image a read still settles.
+                sh.moved.discard((vol, lba))
             if at_move and out in ('ok', 'unknown'):
                 hist.setdefault((vol, lba), []).append((r['seq'], before, sh.may_hold(vol, lba)))
             events.append(('write', inv, r))
@@ -1858,7 +1861,10 @@ def dur(recs, losses=None):
             b = block(vol, args['lba'])
             before = set(b['cur'])
             drop_kill(b)
-            b['moved'] = False   # a write replaces the move's alternatives
+            if out == 'ok':
+                # An acknowledged write replaces the move's alternatives; an
+                # unknown one stays open beside them (a read still settles them).
+                b['moved'] = False
             b['settled'] = None
             b['produced'].add(sha)
             if out == 'ok':
@@ -1930,12 +1936,17 @@ def dur(recs, losses=None):
                 newer = {s for s, _ in k[2]}   # writes after the durable point
                 b['durable'] = {got} if got in k[1] and got not in newer else k[1] | {got}
                 b['settled'] = (k[0], inv['seq'], got)
-            if b.get('moved') and got in b['cur'] and got not in b['open']:
+            if b.get('moved') and got in allowed and got in b['open']:
+                # An open unknown's value read: that write landed and
+                # replaces the recovered alternatives for later reads. Its
+                # durability is not known, so the durable alternatives stay
+                # for a later kill, and the image stays unsettled.
+                b['cur'] = {got}
+            elif b.get('moved') and got in b['cur']:
                 # The move selected one image: the value read is the block's
                 # current and durable value from now on, so neither a later
                 # read nor a later kill brings back an alternative it did
-                # not choose. A value only an open unknown explains settles
-                # nothing here (that write may still land, or be lost).
+                # not choose. Open unknowns stay open: they may still land.
                 b['cur'], b['durable'], b['volatile'], b['moved'] = {got}, {got}, [], False
             last_read[(vol, lba)] = i
     for b in st.values():

@@ -5037,8 +5037,9 @@ class FM(unittest.TestCase):
             self.assertEqual(dur['verdict'], 'PASS', (flush, dur))
 
     def ops_history(self, steps, until=1000):
-        """A history of `steps` (verb, volume, args, result, time), each
-        answered ok, after a run header (one host) and an observation that
+        """A history of `steps` (verb, volume, args, result, time[, outcome]),
+        each answered ok unless an outcome is given (an unknown write:
+        'unknown'), after a run header (one host) and an observation that
         relates the clock to wall time; a result 'move' is an admitted move
         keeping LSN 1 whose proven range ends at `until` s."""
         S = FM_S
@@ -5054,9 +5055,10 @@ class FM(unittest.TestCase):
         add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': {'master_same_host': True}}, 0.1)
         add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'from_mono_ns': S // 2, 'from_wall_ns': S // 2 + FM_W0,
              'result': {'host': 'host0'}}, 1)
-        for verb, vol, args, result, at in steps:
+        for step in steps:
+            verb, vol, args, result, at = step[:5]
             add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
-            add({'kind': 'complete', 'of': len(recs), 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': 'ok',
+            add({'kind': 'complete', 'of': len(recs), 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': step[5] if len(step) > 5 else 'ok',
                  'result': dict(move) if result == 'move' else result}, at)
         add({'kind': 'end'}, 60)
         return hc.check(dump(recs))
@@ -5083,6 +5085,36 @@ class FM(unittest.TestCase):
             self.assertEqual(v['verdict'], 'PASS', (n, v))
             self.assertEqual(sum("counted by FM as the forced move's loss" in x for x in v['findings']), 1, (n, v))
             self.assertTrue(any("%s: 0 write(s) excluded as move seq" % n in x and 'FM counts 0' in x for x in v['findings']), (n, v))
+
+    def test_red_an_unknown_write_after_the_move_does_not_unsettle_the_image(self):
+        # Z then B on host 0, the move (B lost: the image holds Z or B), then
+        # an UNKNOWN write of C on host 1: C may land or not, apart from the
+        # image; a read of Z or B still settles the image
+        Z, B, C = 'z' * 64, 'b' * 64, 'c' * 64
+        steps = lambda *reads: [('write', 'v1', {'lba': 0, 'sha256': Z, 'host': 'host0'}, {'lsn': 1}, 2),
+                                ('write', 'v1', {'lba': 0, 'sha256': B, 'host': 'host0', 'flush': False}, {'lsn': 2}, 3),
+                                ('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'move', 10),
+                                ('write', 'v1', {'lba': 0, 'sha256': C, 'host': 'host1'}, {}, 11, 'unknown')] + \
+            [('read', 'v1', {'lba': 0, 'host': 'host1'}, {'sha256': got}, 12 + n) for n, got in enumerate(reads)]
+        # red: the image read as Z, then as B (and the reverse)
+        for reads in ((Z, B), (B, Z)):
+            out = self.ops_history(steps(*reads))
+            for n in ('C1', 'DUR'):
+                v = out[n]
+                self.assertEqual(v['verdict'], 'FAIL', (reads[0][0], n, v))
+                self.assertTrue(any('read v1 lba 0 seq' in x and 'not one of' in x for x in v['findings']), (reads[0][0], n, v))
+        # green: the image read as Z, then C landed: C, and C again
+        for reads in ((Z, C), (Z, Z), (C,), (C, C)):
+            out = self.ops_history(steps(*reads))
+            for n in ('C1', 'DUR'):
+                self.assertEqual(out[n]['verdict'], 'PASS', (''.join(x[0] for x in reads), n, out[n]))
+        # red: C read (it landed and replaces both), then Z or B
+        for later in (Z, B):
+            out = self.ops_history(steps(C, later))
+            for n in ('C1', 'DUR'):
+                v = out[n]
+                self.assertEqual(v['verdict'], 'FAIL', (later[0], n, v))
+                self.assertTrue(any('read v1 lba 0 seq' in x and 'not one of' in x for x in v['findings']), (later[0], n, v))
 
     def test_red_a_later_write_that_is_not_lost_stops_the_rollback(self):
         # Z, then B (declared lost: acknowledged before the range's end at
