@@ -248,6 +248,35 @@ exit 125
 	}
 }
 
+// An actual daemon can lose its bind and exit before spawn reads /proc.
+// Both sides of that race must be actionable: either attribution names
+// the lost port, or ownership fails closed and points at the same log
+// containing the address-in-use error. No successful launch is allowed.
+func TestOwnSpawnImmediateBindExitNamesTheFailureOrItsLog(t *testing.T) {
+	needLinux(t)
+	work := filepath.Join(t.TempDir(), "run")
+	tok := claimed(t, nil, work, "", "false")
+	if err := os.MkdirAll(filepath.Join(work, "log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(freePort(t))
+	message := "listen tcp 127.0.0.1:" + port + ": bind: address already in use"
+	out, code := own(t, nil, "spawn", work, tok, "immediate", port, "--",
+		"bash", "-c", "echo '"+message+"'; exit 1")
+	log := filepath.Join(work, "log", "immediate.log")
+	if got := readFile(t, log); !strings.Contains(got, message) {
+		t.Fatalf("immediate bind error missing from %s: %q (exit %d, %q)", log, got, code, out)
+	}
+	attributed := code == 3 && strings.Contains(out, "unknown_environment") &&
+		strings.Contains(out, "no longer held: "+port) && strings.Contains(out, "not a product failure")
+	refused := code == 1 && strings.Contains(out, "not owned:") &&
+		strings.Contains(out, "killed and reaped") && strings.Contains(out, "see "+log) &&
+		!strings.Contains(out, "unknown_environment")
+	if !attributed && !refused {
+		t.Fatalf("immediate bind exit has neither attribution nor a fail-closed log reference: exit %d %q", code, out)
+	}
+}
+
 // listenOn starts a process that listens on 127.0.0.1:PORT until the test
 // ends, and returns its pid once the port listens.
 func listenOn(t *testing.T, port string) int {
