@@ -121,7 +121,8 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
-				"weed_master_port": "4", "weed_master_grpc_port": "5", "weed_volume_port": "6", "weed_volume_grpc_port": "7", "weed_filer_port": "8"}, Log: func(string, ...interface{}) {}}
+				"weed_master_port": "4", "weed_master_grpc_port": "5", "weed_volume_port": "6", "weed_volume_grpc_port": "7", "weed_filer_port": "8",
+				"slots": "21 31", "listeners": "-/127.0.0.1/1", "netns_name": "cut-x"}, Log: func(string, ...interface{}) {}}
 			res := tr.NewEngine(r, nil).Run(context.Background(), s, actx)
 			if res.Status != tr.StatusPass {
 				t.Fatalf("status %s error %q", res.Status, res.Error)
