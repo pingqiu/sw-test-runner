@@ -3,6 +3,7 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -18,7 +19,26 @@ var runHeaderFields = []string{"product_loop_interval"}
 // loss run's draw (loss_kill or loss_live) and the seed it came from;
 // tls_fingerprints, the sha256 fingerprints of a mutual-TLS run's
 // certificates (never a key).
-var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints"}
+// master_same_host ("true" or "false"), master_clock_offset_ns (the
+// master's clock minus the runner's, measured: an int) and
+// master_clock_offset_err_ns (its uncertainty: an int >= 0), FM's
+// declared-loss clock; a value of the wrong form is refused.
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "master_same_host", "master_clock_offset_ns", "master_clock_offset_err_ns"}
+
+// runHeaderValueOK checks the typed optional fields.
+func runHeaderValueOK(k, v string) bool {
+	switch k {
+	case "master_same_host":
+		return v == "true" || v == "false"
+	case "master_clock_offset_ns":
+		_, err := strconv.ParseInt(v, 10, 64)
+		return err == nil
+	case "master_clock_offset_err_ns":
+		n, err := strconv.ParseInt(v, 10, 64)
+		return err == nil && n >= 0
+	}
+	return true
+}
 
 // v3RunHeader writes one observe record run_header: the run's settings a
 // checker reads from the history alone. product_loop_interval is the
@@ -41,6 +61,9 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	}
 	for _, k := range runHeaderOptional {
 		if v := act.Params[k]; v != "" {
+			if !runHeaderValueOK(k, v) {
+				return nil, fmt.Errorf("v3_run_header: %s %q is not of its form", k, v)
+			}
 			res[k] = v
 		}
 	}

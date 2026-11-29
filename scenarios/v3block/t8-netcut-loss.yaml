@@ -125,6 +125,8 @@ phases:
         deviation: "{{ deviation }}"
         variant: "{{ variant }}"
         gen_seed: "{{ gen_seed }}"
+        # One machine: the master and the runner share a clock (FM).
+        master_same_host: "true"
       - action: exec
         node: host
         timeout: 30s

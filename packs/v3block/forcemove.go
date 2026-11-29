@@ -98,7 +98,7 @@ func forceMoveOutcome(dryRun bool, volume, request string, exit int, stdout, std
 			res["detail"] = "the issued line's numbers do not parse: " + firstLine(stdout)
 			return tr.OutcomeUnknown, res
 		}
-		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"] = gen, lsn, newEpoch, m[8]
+		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"], res["new_replica"] = gen, lsn, newEpoch, m[8], m[6]
 		res["lost_range_proven"] = exit == 0
 		if exit == 4 {
 			res["detail"] = "the move is issued; its lost range is not proven: " + detail

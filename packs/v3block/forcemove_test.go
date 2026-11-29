@@ -130,7 +130,7 @@ func TestForceMoveRecordsTheFMContract(t *testing.T) {
 	if done[1].Outcome != tr.OutcomeRefused || done[1].Result["reason"] != "barrier" || !strings.Contains(done[1].Result["detail"].(string), "admissible at") {
 		t.Fatalf("barrier completion %+v", done[1])
 	}
-	if done[2].Outcome != tr.OutcomeOK || done[2].Result["kept_gen"] != float64(7) || done[2].Result["kept_lsn"] != float64(1234) {
+	if done[2].Outcome != tr.OutcomeOK || done[2].Result["kept_gen"] != float64(7) || done[2].Result["kept_lsn"] != float64(1234) || done[2].Result["new_replica"] != "r1" {
 		t.Fatalf("move completion %+v", done[2])
 	}
 	if done[3].Outcome != tr.OutcomeRefused || done[3].Result["reason"] != "refused_locally" {
