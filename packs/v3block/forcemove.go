@@ -8,7 +8,8 @@ package v3block
 // barrier result reason "barrier" with the "admissible at" text in detail).
 //
 // Params: volume, epoch (the expected epoch, retyped into --confirm-forced
-// V@EPOCH), target_host, target_data, target_ctrl, dry_run (true|false),
+// V@EPOCH), target_host, target_data, target_ctrl, dry_run (required,
+// exactly true or false: anything else is refused locally, nothing sent),
 // request (default <volume>-force-<epoch>).
 //
 // The product's answers (cmd/sw-block/workspace.go at the runner's pin):
@@ -90,9 +91,13 @@ func forceMoveOutcome(dryRun bool, volume, request string, exit int, stdout, std
 			res["detail"] = "the answer does not name this move: " + firstLine(stdout)
 			return tr.OutcomeUnknown, res
 		}
-		gen, _ := strconv.ParseUint(m[9], 10, 64)
-		lsn, _ := strconv.ParseUint(m[10], 10, 64)
-		newEpoch, _ := strconv.ParseUint(m[7], 10, 64)
+		gen, gerr := strconv.ParseUint(m[9], 10, 64)
+		lsn, lerr := strconv.ParseUint(m[10], 10, 64)
+		newEpoch, eerr := strconv.ParseUint(m[7], 10, 64)
+		if gerr != nil || lerr != nil || eerr != nil {
+			res["detail"] = "the issued line's numbers do not parse: " + firstLine(stdout)
+			return tr.OutcomeUnknown, res
+		}
 		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"] = gen, lsn, newEpoch, m[8]
 		res["lost_range_proven"] = exit == 0
 		if exit == 4 {
@@ -152,13 +157,24 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	}
 	volume, epoch := optionalParam(act, "volume"), optionalParam(act, "epoch")
 	host, data, ctrl := optionalParam(act, "target_host"), optionalParam(act, "target_data"), optionalParam(act, "target_ctrl")
-	dryRun := optionalParam(act, "dry_run") == "true"
+	// dry_run is required and exactly true or false: a misspelt or
+	// unresolved value must never select the authority-moving command.
+	rawDry := optionalParam(act, "dry_run")
+	dryRun, dryOK := map[string]bool{"true": true, "false": false}[rawDry]
 	request := optionalParam(act, "request")
-	if request == "" && volume != "" {
+	if request == "" && volume != "" && epoch != "" {
 		request = volume + "-force-" + epoch
 	}
-	args := map[string]any{"target_host": host, "dry_run": dryRun, "request": request, "confirm": volume + "@" + epoch}
+	args := map[string]any{"target_host": host, "request": request, "confirm": volume + "@" + epoch}
+	if dryOK {
+		args["dry_run"] = dryRun
+	} else {
+		args["dry_run_param"] = rawDry
+	}
 	return recordBounded(ctx, actx, e, "force_move", volume, args, func(ctx context.Context) (string, map[string]any) {
+		if !dryOK {
+			return tr.OutcomeRefused, map[string]any{"detail": fmt.Sprintf("dry_run %q is not true or false: nothing sent", rawDry), "reason": "refused_locally"}
+		}
 		argv, why := forceMoveArgs(e.master, volume, epoch, host, data, ctrl, request, dryRun)
 		if why != "" {
 			return tr.OutcomeRefused, map[string]any{"detail": why, "reason": "refused_locally"}

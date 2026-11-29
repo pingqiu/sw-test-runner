@@ -145,3 +145,98 @@ func TestForceMoveRecordsTheFMContract(t *testing.T) {
 		t.Fatalf("%d force-move commands, want 3 (none for the refused-locally attempt)", n)
 	}
 }
+
+// Every captured value is read from the answer, not assumed: varied values
+// (zeros included) come back exactly, the barrier's time is the printed
+// one, and an issued line whose numbers do not parse is unknown.
+func TestForceMoveCapturesExactValues(t *testing.T) {
+	for _, c := range []struct {
+		line         string
+		exit         int
+		gen, lsn, ep uint64
+		host         string
+		proven       bool
+	}{
+		{"forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r2@9 on host-b (kept HEAD gen 0, remote LSN 0)\n", 0, 0, 0, 9, "host-b", true},
+		{"forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r1@4 on b-v1 (kept HEAD gen 18446744073709551615, remote LSN 42)\n", 4, 18446744073709551615, 42, 4, "b-v1", false},
+	} {
+		got, res := forceMoveOutcome(false, "v1", "v1-force-3", c.exit, c.line, "")
+		if got != tr.OutcomeOK || res["kept_gen"] != c.gen || res["kept_lsn"] != c.lsn || res["new_epoch"] != c.ep || res["new_host"] != c.host || res["lost_range_proven"] != c.proven {
+			t.Errorf("%q: %s %v", c.line, got, res)
+		}
+	}
+	over := "forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r1@4 on b-v1 (kept HEAD gen 18446744073709551616, remote LSN 1)\n"
+	if got, res := forceMoveOutcome(false, "v1", "v1-force-3", 0, over, ""); got != tr.OutcomeUnknown {
+		t.Errorf("an overflowing generation: %s %v", got, res)
+	}
+	_, res := forceMoveOutcome(false, "v1", "v1-force-3", 1, "", fmRefusedErr)
+	if want := int64(1796169665500000000); res["admissible_at_ns"] != want {
+		t.Errorf("admissible_at_ns %v, want %d (2026-12-02T00:01:05.5Z)", res["admissible_at_ns"], want)
+	}
+	_, res = forceMoveOutcome(true, "v1", "v1-force-3", 0, strings.Replace(fmPreviewNo, "00:01:05.5Z", "07:30:00Z", 1), "")
+	if want := int64(1796196600000000000); res["admissible_at_ns"] != want {
+		t.Errorf("preview admissible_at_ns %v, want %d (2026-12-02T07:30:00Z)", res["admissible_at_ns"], want)
+	}
+}
+
+// dry_run is exactly true or false: a misspelt, upper-case, unresolved or
+// absent value is refused locally and sends no command at all (it must
+// never select the real move); each missing parameter alone is refused the
+// same way.
+func TestForceMoveRefusesBadParamsWithNoCommand(t *testing.T) {
+	full := map[string]string{"volume": "v1", "epoch": "3", "target_host": "b-v1", "target_data": "10.88.1.1:21010", "target_ctrl": "10.88.1.1:21011", "dry_run": "true"}
+	cases := map[string]map[string]string{}
+	for _, bad := range []string{"tru", "TRUE", "True", "1", "{{dry}}", ""} {
+		p := map[string]string{}
+		for k, v := range full {
+			p[k] = v
+		}
+		p["dry_run"] = bad
+		cases["dry_run "+bad] = p
+	}
+	for _, missing := range []string{"volume", "epoch", "target_host", "target_data", "target_ctrl"} {
+		p := map[string]string{}
+		for k, v := range full {
+			if k != missing {
+				p[k] = v
+			}
+		}
+		cases["no "+missing] = p
+	}
+	for name, params := range cases {
+		node := (&fakeNode{}).on("force-move", ok(fmIssued))
+		actx, p := deadlineCtx(t, node)
+		if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: params}); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		var done []tr.HistoryRecord
+		for _, r := range historyRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				done = append(done, r)
+			}
+		}
+		if len(done) != 1 || done[0].Outcome != tr.OutcomeRefused || done[0].Result["reason"] != "refused_locally" {
+			t.Errorf("%s: %+v", name, done)
+		}
+		if node.issued("force-move") {
+			t.Errorf("%s: a force-move command was sent", name)
+		}
+	}
+	for _, dry := range []string{"true", "false"} { // the valid values do send one command
+		node := (&fakeNode{}).on("force-move", ok(fmPreviewYes), ok(fmIssued))
+		actx, _ := deadlineCtx(t, node)
+		params := map[string]string{}
+		for k, v := range full {
+			params[k] = v
+		}
+		params["dry_run"] = dry
+		if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: params}); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		if !node.issued("force-move") || (dry == "true") != node.issued("--dry-run") {
+			t.Errorf("dry_run %s: commands %v", dry, node.calls)
+		}
+	}
+}
