@@ -28,6 +28,8 @@ var genHandlers = map[string]tr.ActionHandlerFunc{
 	"v3_op_stop": blockActions.Handler("v3_op_stop"), "v3_op_move": blockActions.Handler("v3_op_move"), "v3_op_delete": blockActions.Handler("v3_op_delete"), "v3_op_observe": blockActions.Handler("v3_op_observe"),
 	"v3_op_kill": blockActions.Handler("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_healthy": v3OpHealthy,
 	"v3_op_fault_apply_store": blockActions.Handler("v3_op_fault_apply_store"), "v3_op_fault_restore_store": blockActions.Handler("v3_op_fault_restore_store"),
+	// T8's network cut and uncut (the net_cut event kind).
+	"v3_op_fault_apply_net": blockActions.Handler("v3_op_fault_apply_net"), "v3_op_fault_restore_net": blockActions.Handler("v3_op_fault_restore_net"),
 	"v3_op_flush":   blockActions.Handler("v3_op_flush"),
 	"v3_op_release": blockActions.Handler("v3_op_release"),
 }

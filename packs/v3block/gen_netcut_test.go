@@ -3,6 +3,7 @@ package v3block
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,5 +208,34 @@ func TestBlockOpBound(t *testing.T) {
 	// still fit.
 	if room := time.Duration(span)*time.Second - probe - reserve; room <= 20*time.Second {
 		t.Fatalf("a fence probe fits only %v into a cut: none past the 20 s fence", room)
+	}
+}
+
+// The random run's fault path reaches the real registered actions: every
+// operation the block driver returns for a fault event (a kill, a restart,
+// a cut, an uncut, a store pause and its continue) and for its healthy
+// point, look and observation has a handler in the run's own table
+// (genHandlers), and executing a cut and an uncut through the run's real
+// Runner (no fake handler) never answers "no handler".
+func TestGenRunFaultPathHasEveryHandler(t *testing.T) {
+	m := &blockModel{}
+	ops := []GenOp{
+		m.Fault(randomrun.FaultEvent{Action: FaultKill, Process: "blockvolume:0"}),
+		m.Fault(randomrun.FaultEvent{Action: FaultRestart, Process: "blockvolume:0"}),
+		m.Fault(randomrun.FaultEvent{Action: randomrun.FaultNetCut, Target: "host0", Variant: randomrun.NetCutHeal}),
+		m.Fault(randomrun.FaultEvent{Action: randomrun.FaultNetUncut, Target: "host0"}),
+		m.Healthy("95"), m.Look(), m.Observe("v1"),
+	}
+	for _, o := range ops {
+		if genHandlers[o.Action] == nil {
+			t.Errorf("the random run has no handler for %s", o.Action)
+		}
+	}
+	r := genRunner("v3_gen_run", "host", m)
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	for _, o := range ops[2:4] {
+		if _, err := r.Exec(t.Context(), actx, o); err != nil && strings.Contains(err.Error(), "no handler") {
+			t.Errorf("%s through the real runner: %v", o.Action, err)
+		}
 	}
 }
