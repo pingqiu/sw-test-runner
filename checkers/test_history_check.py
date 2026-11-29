@@ -5036,6 +5036,76 @@ class FM(unittest.TestCase):
             _, dur, _ = self.cd(reads1_more=((108, 1, Z),), **base)
             self.assertEqual(dur['verdict'], 'PASS', (flush, dur))
 
+    def ops_history(self, steps, until=1000):
+        """A history of `steps` (verb, volume, args, result, time), each
+        answered ok, after a run header (one host) and an observation that
+        relates the clock to wall time; a result 'move' is an admitted move
+        keeping LSN 1 whose proven range ends at `until` s."""
+        S = FM_S
+        recs = []
+
+        def add(r, at):
+            r['seq'] = len(recs) + 1
+            r['mono_ns'] = int(at * S)
+            recs.append(r)
+
+        move = {'kept_gen': 7, 'kept_lsn': 1, 'lost_range_typed': True, 'lost_range_proven': True, 'lost_after_lsn': 1,
+                'lost_until_ns': FM_W0 + int(until * S), 'exit': 0}
+        add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': {'master_same_host': True}}, 0.1)
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'from_mono_ns': S // 2, 'from_wall_ns': S // 2 + FM_W0,
+             'result': {'host': 'host0'}}, 1)
+        for verb, vol, args, result, at in steps:
+            add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+            add({'kind': 'complete', 'of': len(recs), 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': 'ok',
+                 'result': dict(move) if result == 'move' else result}, at)
+        add({'kind': 'end'}, 60)
+        return hc.check(dump(recs))
+
+    def test_red_a_second_move_of_the_same_volume_does_not_relift_the_first_ones_loss(self):
+        # v1: Z then B on host 0; moved (B lost), host 1 reads Z; moved again;
+        # B read after the second move: the second move's window starts after
+        # the first, so B is not its loss again
+        Z, B = 'z' * 64, 'b' * 64
+        steps = lambda last: [('write', 'v1', {'lba': 0, 'sha256': Z, 'host': 'host0'}, {'lsn': 1}, 2),
+                              ('write', 'v1', {'lba': 0, 'sha256': B, 'host': 'host0', 'flush': False}, {'lsn': 2}, 3),
+                              ('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'move', 10),
+                              ('read', 'v1', {'lba': 0, 'host': 'host1'}, {'sha256': Z}, 12),
+                              ('force_move', 'v1', {'target_host': 'host0', 'dry_run': False}, 'move', 20),
+                              ('read', 'v1', {'lba': 0, 'host': 'host0'}, {'sha256': last}, 22)]
+        out = self.ops_history(steps(B))
+        for n in ('C1', 'DUR'):
+            v = out[n]
+            self.assertEqual(v['verdict'], 'FAIL', (n, v))
+            self.assertTrue(any('read v1 lba 0 seq' in x and 'not one of' in x for x in v['findings']), (n, v))
+        out = self.ops_history(steps(Z))
+        for n in ('C1', 'DUR'):
+            v = out[n]
+            self.assertEqual(v['verdict'], 'PASS', (n, v))
+            self.assertEqual(sum("counted by FM as the forced move's loss" in x for x in v['findings']), 1, (n, v))
+            self.assertTrue(any("%s: 0 write(s) excluded as move seq" % n in x and 'FM counts 0' in x for x in v['findings']), (n, v))
+
+    def test_red_a_later_write_that_is_not_lost_stops_the_rollback(self):
+        # Z, then B (declared lost: acknowledged before the range's end at
+        # 4 s), then C (acknowledged after it: late, not lost) at the same
+        # block: host 1 reading Z or B rolls back past C, which stands
+        Z, B, C = 'z' * 64, 'b' * 64, 'c' * 64
+        steps = lambda got: [('write', 'v1', {'lba': 0, 'sha256': Z, 'host': 'host0'}, {'lsn': 1}, 2),
+                             ('write', 'v1', {'lba': 0, 'sha256': B, 'host': 'host0', 'flush': False}, {'lsn': 2}, 3),
+                             ('write', 'v1', {'lba': 0, 'sha256': C, 'host': 'host0', 'flush': False}, {'lsn': 3}, 5),
+                             ('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'move', 10),
+                             ('read', 'v1', {'lba': 0, 'host': 'host1'}, {'sha256': got}, 12)]
+        for got in (Z, B):
+            out = self.ops_history(steps(got), until=4)
+            for n in ('C1', 'DUR'):
+                v = out[n]
+                self.assertEqual(v['verdict'], 'FAIL', (got[0], n, v))
+                self.assertTrue(any('read v1 lba 0 seq' in x and 'not one of' in x for x in v['findings']), (got[0], n, v))
+        # C read back: not a FAIL (the counts differ: UNKNOWN, named)
+        out = self.ops_history(steps(C), until=4)
+        for n in ('C1', 'DUR'):
+            self.assertEqual(out[n]['verdict'], 'UNKNOWN', (n, out[n]))
+            self.assertTrue(any('1 write(s) excluded, FM counts 2: the counts differ' in x for x in out[n]['findings']), (n, out[n]))
+
     def two_moves(self, between):
         """v1 and v2, each written Z (LSN 1) then B (LSN 2, unflushed: DUR
         exercised) on host 0; v1

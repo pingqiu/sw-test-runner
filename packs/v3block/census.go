@@ -176,7 +176,9 @@ var netCutFaultActions = map[string]bool{"v3_op_fault_apply_net": true}
 // whose failure it ignores (ignore_error), that races the steps of a
 // parallel phase (the cut among them, or not), or that sits in an always
 // phase (whose steps run on after a failure) does not, and a cut after it
-// is refused, naming it.
+// is refused, naming it. A net_cut use in an always phase is refused
+// whatever comes before it: the engine runs always phases after a failed
+// phase, so no census step gates it.
 func netCutNeedsCensus(s *tr.Scenario) []error {
 	census := false
 	var ungated []string // census steps that do not gate the cut, and why
@@ -200,6 +202,13 @@ func netCutNeedsCensus(s *tr.Scenario) []error {
 				// randomrun reads fault_net_cut "" or "off" as none) or 0.
 				// Any other value is a use: it is not parsed as a number here.
 				uses = uses || !(v == "" || strings.EqualFold(v, "off") || v == "0")
+			}
+			if uses && ph.Always {
+				// The engine runs an always phase after a failed phase, the
+				// census step's included: no census before it gates it.
+				return []error{fmt.Errorf("scenario %q: phase %q, action %d (%s) uses a net_cut fault in an always phase: the engine runs it after a failed phase, "+
+					"a failed v3_census_check included, so FM's HEAD-write causes may not have been checked against the product under test "+
+					"(apply net cuts only in ordinary phases after the census)", s.Name, ph.Name, i, act.Action)}
 			}
 			if uses && !census {
 				aside := ""

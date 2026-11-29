@@ -196,7 +196,10 @@ func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
 		"a census in a parallel phase with the cut": {fmt.Sprintf(head, "parallel", "0") + census + cut, true},
 		"a census in a parallel phase, the cut after it": {fmt.Sprintf(head, "parallel2", "0") + census +
 			"  - name: sequence\n    actions:\n" + cut, true},
-		"a census in an always phase, then the cut": {fmt.Sprintf(head, "always", "0") + census + cut, true},
+		// the cut in a later ordinary phase: a cut in the always phase itself
+		// is refused by its own rule (TestANetCutInAnAlwaysPhaseIsRefusedAtLoad)
+		"a census in an always phase, then the cut": {fmt.Sprintf(head, "always", "0") + census +
+			"  - name: sequence\n    actions:\n" + cut, true},
 		"the census in its own sequential phase, the cut after it": {fmt.Sprintf(head, "ok2", "0") + census +
 			"  - name: sequence\n    actions:\n" + cut, false},
 	} {
@@ -238,5 +241,56 @@ func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
 	}
 	for _, e := range netCutNeedsCensus(s) {
 		t.Errorf("t8-netcut: %v", e)
+	}
+}
+
+// A net_cut use in an always phase is refused at load whatever comes
+// before it: the engine runs always phases after a failed phase, so a
+// census step that failed would not stop it. Through the real parser and
+// load check; a cut in an ordinary phase after the census, and an always
+// phase with no cut, load.
+func TestANetCutInAnAlwaysPhaseIsRefusedAtLoad(t *testing.T) {
+	r := tr.NewRegistry()
+	RegisterPack(r)
+	load := func(y string) string {
+		t.Helper()
+		s, err := tr.Parse([]byte(y))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range tr.ValidateVars(s, r) {
+			out = append(out, e.Error())
+		}
+		return strings.Join(out, "; ")
+	}
+	const head = "name: %s\ntimeout: 1m\nenv: {n: \"%s\"}\ntopology: {nodes: {host: {is_local: true}}}\nphases:\n  - name: build\n    actions:\n" +
+		"      - {action: v3_census_check, node: host, product_src: /p}\n"
+	later := func(always bool, step string) string {
+		ph := "  - name: later\n"
+		if always {
+			ph += "    always: true\n"
+		}
+		return ph + "    actions:\n" + step
+	}
+	cut := "      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: \"60\", max_cut_seconds: \"30\", barrier_seconds: \"65\"}\n"
+	gen := "      - {action: v3_gen_run, node: host, fault_net_cut: \"{{ n }}\"}\n"
+	for name, c := range map[string]struct {
+		y      string
+		refuse bool
+	}{
+		"the census, then a cut in an always phase":           {fmt.Sprintf(head, "always", "0") + later(true, cut), true},
+		"the census, then a generated cut in an always phase": {fmt.Sprintf(head, "alwaysgen", "2") + later(true, gen), true},
+		"the census, then a cut in an ordinary phase":         {fmt.Sprintf(head, "ordinary", "0") + later(false, cut), false},
+		"the census, then an always phase with no cut":        {fmt.Sprintf(head, "nocut", "off") + later(true, gen), false},
+	} {
+		got := load(c.y)
+		refused := strings.Contains(got, "uses a net_cut fault in an always phase: the engine runs it after a failed phase")
+		if refused != c.refuse {
+			t.Errorf("%s: refused %v, want %v (%s)", name, refused, c.refuse, got)
+		}
+		if c.refuse && !strings.Contains(got, "phase \"later\", action 0") {
+			t.Errorf("%s: the refusal does not name the step: %s", name, got)
+		}
 	}
 }
