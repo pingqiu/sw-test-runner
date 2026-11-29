@@ -55,7 +55,8 @@
 # OWN_SETSID (default setsid: the pause helper's launcher) and OWN_ACK_DELAY
 # (default 0: seconds the pause waits before reading its acknowledgement)
 # exist for the controls; so do OWN_LOCK_DIR (default /run/lock/sw-test-runner:
-# the claims), OWN_NETNS_DIR (default /var/run/netns) and OWN_ACK_WAIT.
+# the claims), OWN_NETNS_DIR (default /var/run/netns), OWN_ACK_WAIT and
+# OWN_CLAIM_LEDGER (default WORK/owned: where the claim records its holder).
 set -u
 SYS=${NVME_SYSFS:-/sys/class/nvme}
 PROC=${PROC:-/proc}
@@ -201,17 +202,28 @@ claim)
       say "claimed"
       exec sleep infinity' _ "$ld" "$w" "$excl" "$ack" $slots > /dev/null 2>&1 < /dev/null &
     hp=$!
+    # abandon WHY: stop and reap the holder this script launched (its own
+    # child: no other process can hold that pid while it is unreaped), so
+    # its locks are released, give back WORK, and fail the claim.
+    abandon() {
+      kill "$hp" 2> /dev/null
+      wait "$hp" 2> /dev/null
+      rm -f "$w/.owner" "$w/owned" "$w/.claim.ack" && rmdir "$w"
+      die "$1: this run acquires nothing"
+    }
     i=0
     while [ ! -e "$ack" ] && [ "$i" -lt $(( ${OWN_ACK_WAIT:-5} * 10 )) ]; do sleep 0.1; i=$((i + 1)); done
     read -r what rest < "$ack" 2> /dev/null || what=none
     if [ "$what" != claimed ]; then
-      kill "$hp" 2> /dev/null
-      rm -f "$w/.owner" "$w/owned" "$w/.claim.ack" && rmdir "$w"
-      [ "$what" = refused ] && die "claim refused: $rest: this run acquires nothing"
-      die "claim not acknowledged within ${OWN_ACK_WAIT:-5} s: this run acquires nothing"
+      [ "$what" = refused ] && abandon "claim refused: $rest"
+      abandon "claim not acknowledged within ${OWN_ACK_WAIT:-5} s"
     fi
-    st=$(start_of "$hp") || die "the claim holder (pid $hp) is gone"
-    echo "$hp $st claim-holder" >> "$w/owned"
+    # The holder owns the locks now: unless it is registered in the ledger
+    # (its pid and start time), no teardown could release them. A failed
+    # identity read or a failed append abandons the claim.
+    st=$(start_of "$hp") || abandon "the claim holder's identity (pid $hp) cannot be read"
+    ledger=${OWN_CLAIM_LEDGER:-$w/owned}
+    echo "$hp $st claim-holder" >> "$ledger" 2> /dev/null || abandon "the claim holder (pid $hp) cannot be recorded in $ledger"
   fi
   echo "$tok" ;;
 preflight)

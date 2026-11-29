@@ -180,3 +180,38 @@ func TestOwnSpawnNamesABindLostAfterThePreflightAsTheEnvironment(t *testing.T) {
 		t.Fatalf("another early exit: exit %d %q", code, out)
 	}
 }
+
+// The claim holder already holds the locks when the claim records it: a
+// failed identity read, or a failed ledger append, must stop and reap that
+// holder and fail the claim (no teardown could release an unrecorded
+// holder). Each failure is followed by a fresh claim of the same slots,
+// which succeeds only if the locks were released.
+func TestOwnClaimAbandonsAHolderItCannotRecord(t *testing.T) {
+	needLinux(t)
+	env, dir := claimEnv(t), t.TempDir()
+	for name, extra := range map[string][]string{
+		"identity read fails": {"PROC=" + t.TempDir()},             // no /proc entry for the holder
+		"ledger append fails": {"OWN_CLAIM_LEDGER=" + t.TempDir()}, // a directory: the append fails
+	} {
+		w := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+		out, code := own(t, append(append([]string{}, env...), extra...), "claim", w, "21 31", "false")
+		if code == 0 || !strings.Contains(out, "this run acquires nothing") {
+			t.Fatalf("%s: exit %d %q", name, code, out)
+		}
+		if _, err := os.Stat(w); !os.IsNotExist(err) {
+			t.Fatalf("%s: the failed claim kept its work directory", name)
+		}
+		// The locks were released: the same slots can be claimed at once.
+		claimed(t, env, w+"-again", "21 31", "false")
+		own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", w+"-again", strings.Fields(readFile(t, filepath.Join(w+"-again", ".owner")))[0], "nqn.x:t-")
+	}
+}
+
+func readFile(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
