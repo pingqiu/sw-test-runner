@@ -85,6 +85,17 @@ class ExpectNotOK(unittest.TestCase):
     def test_declared_not_ok_unknown_passes(self):
         v = hc.check(dump(self.history('unknown')))['C0']
         self.assertEqual(v['verdict'], 'PASS', v)
+        # the PASS shows how many answers were excused, and where
+        notes = [str(x) for x in v['findings'] if str(x).startswith('declared not ok: ')]
+        self.assertEqual(notes, ['declared not ok: 1 (seq 74 read v2); answers excused: 1'], v)
+
+    def test_no_declaration_no_note(self):
+        v = hc.check(dump(load()))['C0']
+        self.assertFalse(any(str(x).startswith('declared not ok') for x in v['findings']), v)
+
+    def test_answered_ok_is_counted_not_excused(self):
+        v = hc.check(dump(self.history('ok')))['C0']
+        self.assertIn('declared not ok: 1 (seq 74 read v2); answers excused: 0', [str(x) for x in v['findings']], v)
 
     def test_red_declared_not_ok_answered_ok(self):
         v = hc.check(dump(self.history('ok')))['C0']

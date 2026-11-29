@@ -16,11 +16,27 @@
 package randomrun
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
+
+// ScenarioOnlyExpect is the expect value a written scenario step may declare
+// and a generated or random plan never may: expect "not_ok" (an I/O
+// expected not to answer ok) excuses that answer in C0, so a model drawing
+// it could hide a product failure behind a declaration.
+const ScenarioOnlyExpect = "not_ok"
+
+// CheckGenerated refuses an operation of a generated or random plan that
+// declares the scenario-only expect.
+func CheckGenerated(o Op) error {
+	if o.Params["expect"] == ScenarioOnlyExpect {
+		return fmt.Errorf("generated operation %s %s declares expect %q: that declaration is a written scenario step's only, never a generated plan's", o.Action, o.Volume, ScenarioOnlyExpect)
+	}
+	return nil
+}
 
 // Op is one proposed operation: the typed action and its params.
 type Op struct {

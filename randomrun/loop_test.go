@@ -477,6 +477,7 @@ func TestLoopDeclarationRefusedAtLoad(t *testing.T) {
 		"lbas used but not declared":     {`"lbas": 2,`, ``, "unknown field {lbas}"},
 		"writes without a sweep":         {`"sweep": {"action": "read", "params": {"volume": "{subject}", "lbas": "{written}"}},`, ``, "no sweep"},
 		"cadence on a setup step":        {`{"action": "create", "params"`, `{"action": "create", "every": 2, "params"`, "cycle steps"},
+		"the scenario-only expect":       {`"round": "i{iteration}"}`, `"round": "i{iteration}", "expect": "not_ok"}`, "never a loop's"},
 	} {
 		s := strings.Replace(testLoopJSON, c.old, c.new, 1)
 		if s == testLoopJSON {
@@ -523,5 +524,28 @@ func TestLoopConfigAndDuration(t *testing.T) {
 	}
 	if err := CheckLoop(p, testDriver{}.Observe, testProcess); err != nil {
 		t.Fatalf("duration run: %v", err)
+	}
+}
+
+// A loop that reaches the run with the scenario-only expect (its parse
+// bypassed) is refused before any step runs (the run re-checks the
+// declaration; the step guard stands behind it).
+func TestLoopRunRefusesTheScenarioOnlyExpect(t *testing.T) {
+	c := baseConfig(t)
+	c.Loop.Cycle = append([]LoopStep(nil), c.Loop.Cycle...)
+	p := map[string]string{}
+	for k, v := range c.Loop.Cycle[0].Params {
+		p[k] = v
+	}
+	p["expect"] = ScenarioOnlyExpect
+	c.Loop.Cycle[0].Params = p
+	actx, _ := loopCtx(t)
+	f := &fakeLoopProduct{}
+	r := LoopRunner{Runner: Runner{Name: "loop", Node: "n", Driver: testDriver{}, Handlers: f.handlers()}}
+	if _, err := r.RunLoop(context.Background(), actx, c); err == nil || !strings.Contains(err.Error(), `expect "not_ok"`) || !strings.Contains(err.Error(), "never a") {
+		t.Fatalf("a loop step with expect not_ok: %v", err)
+	}
+	if f.seen[c.Loop.Cycle[0].Action] != 0 {
+		t.Fatalf("the step ran: %v", f.seen)
 	}
 }
