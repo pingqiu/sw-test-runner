@@ -4331,7 +4331,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
                no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
-               dry_refusal=None, b_interval=None, host0_read=None):
+               dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4388,9 +4388,10 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     if admit_before:
         op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'ok', {}, 30, 30)
     if master_restart_at is not None:
-        op('restart', '', {'process': 'blockmaster'}, 'ok', {'started_wall_ns': 1}, master_restart_at - 1, master_restart_at)
+        op('restart', '', {'process': 'blockmaster'}, 'ok', {'started_wall_ns': 1}, master_restart_at - 1 if restart_from is None else restart_from, master_restart_at)
     if refuse_after:
-        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': refuse_detail}, refuse_at, refuse_at)
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': refuse_detail}, refuse_at,
+           refuse_at if refuse_done is None else refuse_done)
     kept_res = {'kept_gen': kept}
     if kept_lsn is not None:
         kept_res['kept_lsn'] = kept_lsn
@@ -4471,6 +4472,22 @@ class FM(unittest.TestCase):
         # green: the same restart completed before the refusal moves its ceiling
         v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90)
         self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+
+    def test_a_master_restart_overlapping_the_refusal_call_is_not_judged(self):
+        # the refusal invoked at 90 s (ceiling 85 s) and answered at 92 s; a
+        # master restart overlapping it may have re-armed the barrier the call
+        # met (activation precedes the restart's completion): not judged,
+        # never a FAIL. Completed inside the call (90..91), and straddling it
+        # whole (89..93).
+        for frm, done in ((90, 91), (89, 93)):
+            v = self.fm(refuse_after=True, refuse_at=90, refuse_done=92, restart_from=frm, master_restart_at=done)
+            self.assertFalse(any('refused by the barrier' in x for x in v['findings']), (frm, done, v))
+            self.assertTrue(any('a master restart overlapped the call' in x and 'not judged' in x for x in v['findings']), (frm, done, v))
+            self.assertEqual(v['verdict'], 'PASS', (frm, done, v))
+        # invoked at 93 s, after the refusal's completion at 92 s: still FAILS
+        v = self.fm(refuse_after=True, refuse_at=90, refuse_done=92, restart_from=93, master_restart_at=94)
+        self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s'), v)
+        self.assertEqual(v['verdict'], 'FAIL', v)
 
     def test_the_floor_is_said_to_sit_below_the_real_barrier(self):
         v = self.fm()
