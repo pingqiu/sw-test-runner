@@ -598,14 +598,16 @@ def outage_explains(key, bv, av, before, after, outage):
     monotonic times (its reading end in wall time minus its stamp). When the
     two clocks cannot be related, only the sufficient form: the longest
     outage at least the full serving bound. outage: (longest outage ns,
-    latest restart completion mono_ns), or None (no allowance)."""
-    if outage is None or key not in _outage_derived:
+    latest restart completion mono_ns, the starts that interrupt it), or
+    None (no allowance). An interrupted outage explains nothing: a start
+    that may have run the master may have renewed the lease inside it."""
+    if outage is None or key not in _outage_derived or outage[2]:
         return False
     fact, validity, steps = _time_derived[key]
     if (bv, av) not in steps:
         return False
     lease, bound = _outage_derived[key]
-    longest, restarted = outage
+    longest, restarted = outage[0], outage[1]
     ac = after.clock or {}
     expiry, end, at = ac.get(fact), ac.get('end_wall_ns'), ac.get('at_ns')
     if isinstance(expiry, int) and isinstance(end, int) and isinstance(at, int):

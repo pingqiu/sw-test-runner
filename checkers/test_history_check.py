@@ -3095,7 +3095,7 @@ class AcrossMasterOutage(unittest.TestCase):
                 'holder: r1@1 (logical replica)', 'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity),
                 'recorded ACK: none', 'host: unknown (not recorded by the master); issued moves and bindings below are separate facts']
 
-    def pair(self, outage, gap=None, related=True, restart=True, astate='expired', bvalid=None, epoch=1):
+    def pair(self, outage, gap=None, related=True, restart=True, astate='expired', bvalid=None, epoch=1, inside=(), edit=None):
         """gap: the restart's completion in wall time minus (the last renewal
         + 20 s), which sets the later observation's expiry. related False:
         no from_wall_ns and no fit (the earlier validity clamped at the TTL)."""
@@ -3104,14 +3104,16 @@ class AcrossMasterOutage(unittest.TestCase):
         after = {'workspace': {'exit': 0, 'text': self.text(astate, 0, 0 if astate == 'expired' else 5 * self.S, epoch)}, 'dirs': WS['dirs'], 'snapshots': []}
         steps = [('obs', 'v1', 1, FILES, before)]
         if restart:
-            steps += [('kill', '', {'process': 'blockmaster', 'signal': 'TERM'}, 'ok'), ('restart', '', {'process': 'blockmaster'}, 'ok')]
+            steps += [('kill', '', {'process': 'blockmaster', 'signal': 'TERM'}, 'ok')] + list(inside) + [('restart', '', {'process': 'blockmaster'}, 'ok')]
         steps += [('obs', 'v1', 1, FILES, after)]
         recs = history(*steps)
+        if edit is not None:
+            recs = edit(recs)
         # The history's clock: 1 s per record, the outage from the kill's
         # completion to the restart's completion; readings of 0.5 s.
         t, rc = 0, None
         for r in recs:
-            if r['kind'] == 'complete' and r['verb'] == 'restart':
+            if r['kind'] == 'complete' and r['verb'] == 'restart' and r['outcome'] == 'ok':
                 kc = next(x for x in recs if x['kind'] == 'complete' and x['verb'] == 'kill')
                 t = rc = kc['mono_ns'] + outage
                 r['result'] = {'started_wall_ns': rc + self.OFF - self.S}
@@ -3166,9 +3168,42 @@ class AcrossMasterOutage(unittest.TestCase):
     def test_red_an_expiry_change_with_no_recorded_restart_is_unknown(self):
         self.assertTrue(self.lease_changed(self.pair(self.OUTAGE, self.GAP, restart=False)))
 
+    # Review P1 (6101997957): an outage another start of the master may have
+    # interrupted (the master back and renewing inside it) explains nothing.
+    def test_red_an_unknown_restart_inside_the_outage_explains_nothing(self):
+        checked, f = self.pair(self.OUTAGE, self.GAP, inside=[('restart', '', {'process': 'blockmaster'}, 'unknown')])
+        self.assertTrue(f and 'workspace (lease state)' in f[0] and 'outage interrupted: master start seq 4' in f[0], f)
+
+    def test_red_a_restart_with_no_completion_inside_the_outage_explains_nothing(self):
+        def drop(recs):
+            gone = next(r for r in recs if r['kind'] == 'complete' and r['verb'] == 'restart' and r['outcome'] == 'unknown')
+            return renumber([r for r in recs if r is not gone])
+        checked, f = self.pair(self.OUTAGE, self.GAP, inside=[('restart', '', {'process': 'blockmaster'}, 'unknown')], edit=drop)
+        self.assertTrue(f and 'outage interrupted' in f[0], f)
+
+    def test_a_kill_while_starting_inside_the_outage(self):
+        start = ('kill', '', {'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, 'unknown')
+        def facts(attempts):
+            def edit(recs):
+                c = [r for r in recs if r['kind'] == 'complete' and r['verb'] == 'kill'][1]
+                c['result'] = {} if attempts is None else {'attempts': attempts, 'not_exercised': True}
+                return recs
+            return edit
+        quiet = [{'attempt': 1, 'pid': '9', 'continued': True, 'port_held': 'false', 'killed': True},
+                 {'attempt': 2, 'pid': '10', 'continued': False, 'port_held': '', 'killed': True}]
+        # Every launch proven unable to renew (never let go, or its port
+        # never held at the kill): the outage still explains.
+        self.assertEqual(self.pair(self.OUTAGE, self.GAP, inside=[start], edit=facts(quiet)), (1, []))
+        # Red: no per-attempt facts (a record from before them), a launch
+        # that held its port, or a kill not certain: interrupted.
+        for name, att in (('no facts', None), ('port held', [dict(quiet[0], port_held='true')]),
+                          ('port unreadable', [dict(quiet[0], port_held='unreadable')]), ('kill uncertain', [dict(quiet[0], killed=False)])):
+            checked, f = self.pair(self.OUTAGE, self.GAP, inside=[start], edit=facts(att))
+            self.assertTrue(f and 'outage interrupted' in f[0], (name, f))
+
     def test_no_window_no_outage(self):
         recs = hc.read_history(dump(history(('obs', 'v1', 1, FILES))))
-        self.assertIsNone(hc.master_outage_between(hc.master_windows(recs), 0, 99))
+        self.assertIsNone(hc.master_outage_between(hc.master_outages(recs), 0, 99))
 
 
 class C6UnitRestartAfterMasterOutage(unittest.TestCase):

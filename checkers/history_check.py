@@ -1067,29 +1067,78 @@ def master_restart_between(restarts, lo, hi):
     return max(walls)
 
 
-def master_outage_between(windows, lo, hi):
+def start_without_effect(comp):
+    """Whether a kill during start of the master (v3_op_kill_starting)
+    proves that none of its launches ran as a master that could renew a
+    lease: refused (nothing started), or every attempt recorded with its
+    process never let go (continued false) or its listen port not held at
+    the kill (port_held "false": it never listened, so it answered no
+    renewal), each SIGKILL certain. A record without per-attempt facts
+    proves nothing."""
+    if comp is None:
+        return False
+    if comp['outcome'] == 'refused':
+        return True
+    att = (comp.get('result') or {}).get('attempts')
+    if not isinstance(att, list) or not att:
+        return False
+    return all(isinstance(a, dict) and a.get('killed') is True and (a.get('continued') is False or a.get('port_held') == 'false') for a in att)
+
+
+def master_outages(recs):
+    """master_windows with what interrupts each: [(kill invoke, kill
+    completion, restart invoke, restart completion or None, [seq])], the
+    seqs of the starts of the master between the kill's completion and the
+    ok restart's invoke that may have run it and renewed leases inside the
+    window: a restart of it answered other than ok or never completed, or a
+    kill during its start that does not prove its launches without effect
+    (start_without_effect)."""
+    ops_ = operations(recs)
+    out = []
+    for kinv, kcomp, rinv, rcomp in master_windows(recs):
+        hi = rinv['seq'] if rinv is not None else float('inf')
+        cut = []
+        for inv, comp in ops_:
+            if not (kcomp['seq'] < inv['seq'] < hi) or PRODUCT.process_of(inv) != MASTER:
+                continue
+            if inv['verb'] == 'restart' and (comp is None or comp['outcome'] != 'ok'):
+                cut.append(inv['seq'])
+            elif inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') == 'start' and not start_without_effect(comp):
+                cut.append(inv['seq'])
+        out.append((kinv, kcomp, rinv, rcomp, cut))
+    return out
+
+
+def master_outage_between(outages, lo, hi):
     """The recorded master outages lying between seqs lo and hi, on the
     history's clock: an ok kill of the master invoked after lo and the next
-    ok restart of it completed before hi (master_windows). (the longest
+    ok restart of it completed before hi (master_outages). (the longest
     outage, from a kill's completion to its restart's completion, in ns;
-    the latest restart's completion, mono_ns), or None when there is none.
-    windows: master_windows(recs)."""
+    the latest restart's completion, mono_ns; the seqs of the starts that
+    interrupt one of them), or None when there is none. An interrupted
+    outage explains nothing (product outage_explains)."""
     longest = latest = None
-    for kinv, kcomp, rinv, rcomp in windows:
+    cut = []
+    for kinv, kcomp, rinv, rcomp, interrupts in outages:
         if rcomp is None or kinv['seq'] <= lo or rcomp['seq'] >= hi:
             continue
         d = rcomp['mono_ns'] - kcomp['mono_ns']
         longest = d if longest is None else max(longest, d)
         latest = rcomp['mono_ns'] if latest is None else max(latest, rcomp['mono_ns'])
-    return None if longest is None else (longest, latest)
+        cut += interrupts
+    return None if longest is None else (longest, latest, cut)
 
 
-def named_parts(diff, a, b):
-    """The changed parts, a workspace part with the facts that changed."""
+def named_parts(diff, a, b, outage=None):
+    """The changed parts, a workspace part with the facts that changed; and
+    "outage interrupted" with the starts that interrupted a master outage
+    between the two (which then explains nothing)."""
     out = []
     for p in diff:
         fields = PRODUCT.changed_fields(p, a[0].get(p), b[0].get(p)) if hasattr(PRODUCT, 'changed_fields') else []
         out.append('%s (%s)' % (p, ', '.join(fields)) if fields else p)
+    if out and outage is not None and outage[2]:
+        out.append('outage interrupted: master start seq %s' % ', '.join(str(x) for x in outage[2]))
     return out
 
 
@@ -1152,7 +1201,7 @@ def baseline(recs, compared=None):
     filled as note_compared does."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
-    windows = master_windows(recs)
+    windows = master_outages(recs)
     fit = history_wall_fit(recs)
     rel = PRODUCT.releases(recs)
     for r in recs:
@@ -1164,14 +1213,15 @@ def baseline(recs, compared=None):
             vol = r['volume']
             if vol in last:
                 sa, sb, rw = observed_state(last[vol], fit), observed_state(r, fit), master_restart_between(restarts, last[vol]['seq'], r['seq'])
-                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), master_outage_between(windows, last[vol]['seq'], r['seq']))
+                outage = master_outage_between(windows, last[vol]['seq'], r['seq'])
+                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), outage)
                 if diff is not None:
                     note_compared(compared, last[vol], r, sa, sb, rw)
                 if diff is not None:
                     checked += 1
                     if diff:
                         f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal'
-                                 % (vol, ', '.join(named_parts(diff, sa, sb)), last[vol]['seq'], r['seq']))
+                                 % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq']))
             last[vol] = r
     return checked, f
 
@@ -1209,7 +1259,7 @@ def c5(recs):
     earlier = superseded(recs)
     refusals = [(inv, comp) for inv, comp in ops_ if comp is not None and comp['outcome'] in REFUSALS]
     restarts = master_restarts(recs)
-    windows = master_windows(recs)
+    windows = master_outages(recs)
     fit = history_wall_fit(recs)
     rel = PRODUCT.releases(recs)
     # An observation that contradicts itself (a lease printed expired while

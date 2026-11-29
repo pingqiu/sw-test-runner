@@ -151,6 +151,7 @@ port_state() { o=$(ss -Hltn "sport = :$port") || { echo unreadable; return 0; };
 : > "$mark" || { echo "why=the launch marker was not written"; exit 0; }
 same || { echo "why=the identity changed or is unreadable before the SIGCONT: nothing sent"; exit 0; }
 kill -CONT "$pid" || { echo "why=SIGCONT failed"; exit 0; }
+echo continued=1
 end=$(( $(date +%%s) + bound )); trig=none
 while :; do
   e=$(readlink "/proc/$pid/exe" 2>/dev/null) || { trig=gone; break; }
@@ -243,6 +244,10 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		}
 		res := map[string]any{"port": port, "mode": mode}
 		var misses []string
+		// Per attempt, what C5 needs to know whether a launch could have run
+		// as the product and answered (a master renewing leases inside an
+		// outage): let go (continued), its port at the kill, the kill certain.
+		var tried []map[string]any
 		for n := 1; n <= attempts; n++ {
 			if held, why := portHeld(ctx, node, port); why != "" || held {
 				res["detail"] = fmt.Sprintf("port %s is held before the start (%s): nothing started", port, why)
@@ -261,6 +266,8 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			if err != nil || code != 0 || !digits.MatchString(pid) {
 				res["detail"] = fmt.Sprintf("spawn exit %d: %s", code, firstLine(stderr))
 				res["misses"] = misses
+				tried = append(tried, map[string]any{"attempt": n, "spawn_failed": true, "killed": false})
+				res["attempts"] = tried
 				if n == 1 {
 					return tr.OutcomeRefused, res
 				}
@@ -288,6 +295,8 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			p.PID, p.Start, p.KilledPID = pid, start, pid
 			p.save(actx)
 			res["pid"], res["pid_start"], res["attempt"] = pid, start, n
+			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "continued": facts["continued"] == "1", "port_held": facts["port_held"], "killed": sent && gone == ""})
+			res["attempts"] = tried
 			if !sent || gone != "" {
 				res["detail"] = fmt.Sprintf("attempt %d: SIGKILL of pid %s not certain (sent %v, %s)", n, pid, sent, gone)
 				res["misses"] = misses

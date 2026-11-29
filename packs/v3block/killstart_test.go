@@ -36,7 +36,7 @@ func killStartComplete(t *testing.T, r eqRun) tr.HistoryRecord {
 
 // seen is the catch script's answer: what it observed of the stopped process.
 func seen(trigger, state, start, exe, held, fds, changed string) eqAnswer {
-	return eqAnswer{out: "trigger=" + trigger + "\nbinary=/w/bin/blockmaster\nstate=" + state + "\nstart=" + start + "\nexe=" + exe +
+	return eqAnswer{out: "continued=1\ntrigger=" + trigger + "\nbinary=/w/bin/blockmaster\nstate=" + state + "\nstart=" + start + "\nexe=" + exe +
 		"\nport_held=" + held + "\nstore_fds=" + fds + "\nstore_changed=" + changed + "\n"}
 }
 
@@ -68,6 +68,11 @@ func TestKillStartingCatchesTheBinaryInItsStart(t *testing.T) {
 	if c.Outcome != tr.OutcomeOK || c.Result["pid"] != "88" || c.Result["port"] != "21003" || c.Result["port_held"] != false || c.Result["stopped_after_exec"] != true ||
 		c.Result["exe"] != "/w/bin/blockmaster" || c.Result["store_fds"] != float64(2) || c.Result["store_changed"] != float64(1) || c.Result["attempt"] != float64(1) {
 		t.Fatalf("hit: %+v", c)
+	}
+	// Per attempt, what C5 reads: let go, the port at the kill, the kill certain.
+	att, _ := c.Result["attempts"].([]any)
+	if a, _ := att[0].(map[string]any); len(att) != 1 || a["continued"] != true || a["port_held"] != "false" || a["killed"] != true || a["pid"] != "88" {
+		t.Errorf("attempts %v", att)
 	}
 	var inv tr.HistoryRecord
 	var spawn, catch string
@@ -121,7 +126,7 @@ func TestKillStartingCatchesTheBinaryInItsStart(t *testing.T) {
 		done := killStartComplete(t, killStartCase(t, true, "1", masterRules(c.ans)))
 		misses, _ := done.Result["misses"].([]any)
 		if done.Outcome != tr.OutcomeUnknown || done.Result["not_exercised"] != true || len(misses) != 1 || !strings.Contains(misses[0].(string), c.want) ||
-			!strings.Contains(done.Result["detail"].(string), "NOT EXERCISED") {
+			!strings.Contains(done.Result["detail"].(string), "NOT EXERCISED") || len(done.Result["attempts"].([]any)) != 1 {
 			t.Errorf("%s: %+v", name, done)
 		}
 	}
@@ -175,7 +180,7 @@ func TestKillStartingAHolderByItsStatus(t *testing.T) {
 		return runEq(t, v3OpKillStarting, cs, false), nvme
 	}
 	ans := func(trigger, held string) eqAnswer {
-		return eqAnswer{out: "trigger=" + trigger + "\nbinary=/w/bin/blockvolume\nstate=T\nstart=600\nexe=/w/bin/blockvolume\nport_held=" + held + "\nstore_fds=4\nstore_changed=0\n"}
+		return eqAnswer{out: "continued=1\ntrigger=" + trigger + "\nbinary=/w/bin/blockvolume\nstate=T\nstart=600\nexe=/w/bin/blockvolume\nport_held=" + held + "\nstore_fds=4\nstore_changed=0\n"}
 	}
 	r, nvme := run(ans("status", "false"))
 	done := killStartComplete(t, r)
