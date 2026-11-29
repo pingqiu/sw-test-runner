@@ -333,3 +333,44 @@ func TestT8TLSScenarioKeyCustody(t *testing.T) {
 		t.Errorf("teardown without a directory: %v", err)
 	}
 }
+
+// Found by the first Linux smoke: the dry run before the barrier is refused
+// by design and declares it (C0 counted it unexpected); exec env values are
+// expanded one level only, so every TLS step names the directory as
+// {{ work }}/tls, the same as tls_dir (a nested {{ tls_dir }} reached the
+// shell unexpanded).
+func TestT8LossScenariosDeclareTheBarrierRefusalAndOneTLSDir(t *testing.T) {
+	for _, f := range []string{lossScenario, tlsScenario} {
+		s, err := tr.ParseFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dry []tr.Action
+		for _, a := range lossPhase(t, s, "sequence") {
+			if a.Action == "v3_op_force_move" {
+				dry = append(dry, a)
+			}
+		}
+		if len(dry) != 3 || dry[0].Params["expect"] != "refused" || dry[1].Params["expect"] != "" || dry[2].Params["expect"] != "" {
+			t.Errorf("%s: the force moves %+v: only the first (before the barrier) expects refused", f, dry)
+		}
+	}
+	s, _ := tr.ParseFile(tlsScenario)
+	if s.Env["tls_dir"] != "{{ work }}/tls" {
+		t.Fatalf("tls_dir %q", s.Env["tls_dir"])
+	}
+	n := 0
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if v, ok := a.Params["env.TLS"]; ok {
+				n++
+				if v != "{{ work }}/tls" {
+					t.Errorf("phase %s: env.TLS %q: a nested template is not expanded in exec env", p.Name, v)
+				}
+			}
+		}
+	}
+	if n != 3 {
+		t.Errorf("%d steps set env.TLS, want 3 (mint, master, teardown)", n)
+	}
+}

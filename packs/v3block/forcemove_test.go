@@ -287,10 +287,10 @@ func TestForceMoveUsesAndUpdatesTheVolumeState(t *testing.T) {
 	// The admitted move: exactly host 1's at the new epoch, with host 0's
 	// holder (pid, start, host, command line, exit file) kept for its return.
 	want := *v
-	want.Cur, want.Epoch, want.PID, want.PIDStart = 1, 4, "", ""
+	want.Cur, want.PID, want.PIDStart = 1, "", "" // the epoch stays 3: host 1's attach must serve above it
 	want.Extra = map[string]string{"launch_argv": v.Extra["launch_argv"], "exit_file": v.Extra["exit_file"],
 		"moved_from_pid": "4242", "moved_from_start": "999", "moved_from_host": "0",
-		"moved_from_argv": v.Extra["launch_argv"], "moved_from_exit_file": v.Extra["exit_file"]}
+		"moved_from_argv": v.Extra["launch_argv"], "moved_from_exit_file": v.Extra["exit_file"], "moved_epoch": "4"}
 	after, _ := loadVolume(actx, "v1")
 	got, _ := json.Marshal(after)
 	exp, _ := json.Marshal(&want)

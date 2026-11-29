@@ -222,8 +222,12 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 			v.Extra["moved_from_pid"], v.Extra["moved_from_start"], v.Extra["moved_from_host"] = v.PID, v.PIDStart, strconv.Itoa(v.Cur)
 			v.Extra["moved_from_argv"], v.Extra["moved_from_exit_file"] = v.Extra["launch_argv"], v.Extra["exit_file"]
 			v.Cur, v.PID, v.PIDStart = to, "", ""
+			// The epoch stays the one before the move: host 1's attach must
+			// serve ABOVE it (its min_epoch), and its holder serves at the
+			// move's new epoch (kept beside, moved_epoch); the attach records
+			// the epoch it then serves at.
 			if ep, ok := res["new_epoch"].(uint64); ok {
-				v.Epoch = ep
+				v.Extra["moved_epoch"] = strconv.FormatUint(ep, 10)
 			}
 			saveVolume(actx, v)
 		}

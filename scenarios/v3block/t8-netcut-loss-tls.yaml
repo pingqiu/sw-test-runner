@@ -201,7 +201,7 @@ phases:
         node: host
         timeout: 2m
         save_as: tls_fingerprints
-        env.TLS: "{{ tls_dir }}"
+        env.TLS: "{{ work }}/tls"
         env.TOK: "{{ owner }}"
         env.IP: "{{ cut_root_addr }}"
         env.NETNS: "{{ netns_name }}"
@@ -328,7 +328,7 @@ phases:
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
-        env.TLS: "{{ tls_dir }}"
+        env.TLS: "{{ work }}/tls"
         env.IP: "{{ cut_root_addr }}"
         env.MP: "{{ master_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
@@ -365,8 +365,9 @@ phases:
       - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}"}
       # The draw: host 0's holder SIGKILLed (by its recorded identity), or left.
       - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: variant, equals: loss_kill}}
-      # Before the barrier's floor: the dry run must be refused (barrier).
-      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true"}
+      # Before the barrier's floor: the dry run must be refused (barrier);
+      # its refusal is expected (C0).
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true", expect: refused}
       - action: exec
         node: host
         timeout: 3m
@@ -426,7 +427,7 @@ phases:
       - action: exec
         node: host
         timeout: 30s
-        env.TLS: "{{ tls_dir }}"
+        env.TLS: "{{ work }}/tls"
         env.TOK: "{{ owner }}"
         cmd: |
           set -u
