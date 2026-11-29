@@ -3033,7 +3033,9 @@ def nh(recs):
     bound, bwhere = nc['serving_bound_seconds'], nc['serving_bound_cite']
     regrant, rwhere = RECOVERY['regrant']
     wait, wwhere = RECOVERY['start_wait']
-    retry, ywhere = RECOVERY.get('holder_retry', (0, 'no holder_retry row'))
+    # Without the row the deadline is not known (0 would be stricter than
+    # the product): V2's re-grant deadline is then not judged.
+    retry, ywhere = RECOVERY.get('holder_retry', (None, 'holder_retry not declared'))
     cuts = [(i, c) for i, c in ops_ if i['verb'] == 'fault_apply' and (i.get('args') or {}).get('fault_key') == nc['fault_key']
             and c is not None and c['outcome'] == 'ok']
     if not cuts:
@@ -3073,17 +3075,26 @@ def nh(recs):
                 f.append(Coverage('%s: no uncut after the cut: the heal not exercised' % name))
                 continue
             # V2: re-granted and serving again within the bound.
-            deadline = max(t_cut + regrant * S, uncut[1]['mono_ns'] + retry * S) + wait * S
+            back = next((r for r in recs if r['seq'] > uncut[1]['seq'] and r.get('volume') == vol and serving_obs(r, host0)), None)
+            if retry is None:
+                f.append(Coverage('%s: V2: holder_retry not declared (checks.json recovery): the re-grant deadline not judged' % name))
+                if back is None:
+                    continue
+                deadline = None
+            else:
+                deadline = max(t_cut + regrant * S, uncut[1]['mono_ns'] + retry * S) + wait * S
             late = lambda ns: (ns - t_cut) / 1e9
-            terms = 'max(the cut + regrant %g s, the uncut + holder_retry %g s) + start wait %g s (%s; %s; %s)' % (regrant, retry, wait, rwhere, ywhere, wwhere)
-            if back is None:
+            terms = '' if deadline is None else 'max(the cut + regrant %g s, the uncut + holder_retry %g s) + start wait %g s (%s; %s; %s)' % (regrant, retry, wait, rwhere, ywhere, wwhere)
+            if deadline is None:
+                pass
+            elif back is None:
                 past = next((r for r in recs if r['kind'] == 'observe' and r['seq'] > uncut[1]['seq'] and r['mono_ns'] > deadline), None)
                 if past is not None:
                     f.append('%s: V2: host 0 not shown serving again by %.3f s after the cut = %s' % (name, late(deadline), terms))
                 else:
                     f.append(Coverage('%s: V2: the history ends before host 0 is shown serving again (deadline %.3f s after the cut)' % (name, late(deadline))))
                 continue
-            if back['mono_ns'] > deadline:
+            if deadline is not None and back['mono_ns'] > deadline:
                 f.append('%s: V2: host 0 serving again only at %.3f s after the cut (observation seq %d), past %.3f s = %s'
                          % (name, late(back['mono_ns']), back['seq'], late(deadline), terms))
             # V2: nothing acknowledged on host 0 lost.

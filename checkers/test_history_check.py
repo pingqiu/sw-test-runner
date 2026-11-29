@@ -4650,6 +4650,14 @@ class NH(unittest.TestCase):
 
     # The architect's term on NH: the holder's renewal retry after the
     # uncut (at most 10 s plus a 2 s call: checks.json holder_retry 12 s).
+    def test_v2_without_the_holder_retry_row_the_deadline_is_not_judged(self):
+        with mock.patch.dict(hc.RECOVERY):
+            del hc.RECOVERY['holder_retry']
+            v = hc.check(dump(nh_history(back_at=130, end_at=140)))['NH']   # late by every deadline
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(self.has(v, 'holder_retry not declared', 'coverage'), v)
+        self.assertFalse(any('serving again only at' in x for x in v['findings']), v)
+
     def test_v2_the_holder_retry_after_a_late_uncut(self):
         # the cut at 20 s: cut + 65 + 30 = 115 s. The uncut at 80 s: the
         # deadline is max(85, 80 + 12) + 30 = 122 s.
