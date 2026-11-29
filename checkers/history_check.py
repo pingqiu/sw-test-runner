@@ -1063,6 +1063,30 @@ def master_restart_between(restarts, lo, hi):
     return max(walls)
 
 
+def master_outage_between(windows, lo, hi):
+    """The longest recorded master outage lying between seqs lo and hi, on
+    the history's clock (ns): an ok kill of the master invoked after lo and
+    the next ok restart of it completed before hi (master_windows), from the
+    kill's completion to the restart's completion. None when there is none.
+    windows: master_windows(recs)."""
+    out = None
+    for kinv, kcomp, rinv, rcomp in windows:
+        if rcomp is None or kinv['seq'] <= lo or rcomp['seq'] >= hi:
+            continue
+        d = rcomp['mono_ns'] - kcomp['mono_ns']
+        out = d if out is None else max(out, d)
+    return out
+
+
+def named_parts(diff, a, b):
+    """The changed parts, a workspace part with the facts that changed."""
+    out = []
+    for p in diff:
+        fields = PRODUCT.changed_fields(p, a[0].get(p), b[0].get(p)) if hasattr(PRODUCT, 'changed_fields') else []
+        out.append('%s (%s)' % (p, ', '.join(fields)) if fields else p)
+    return out
+
+
 def released_between(rel, vol, lo, hi):
     """How many deletes of restore targets of `vol` the product reader's
     releases (rel) show invoked and completed between seqs lo and hi: the
@@ -1071,7 +1095,7 @@ def released_between(rel, vol, lo, hi):
     return sum(1 for i, c, s, t in rel if s == vol and lo < i and c < hi)
 
 
-def state_diff(a, b, restart_wall_ns=None, released=0):
+def state_diff(a, b, restart_wall_ns=None, released=0, outage_ns=None):
     """The parts in which two comparable states differ, and the parts not
     compared because neither records them, or (None, why) when they cannot be
     compared."""
@@ -1083,7 +1107,7 @@ def state_diff(a, b, restart_wall_ns=None, released=0):
         return None, 'records %s in one observation only' % ', '.join(one)
     # `a` is the earlier observation: the product reader decides whether the
     # later value is the same state (it may allow a step that time alone makes).
-    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released)], [p for p in STATE_PARTS if p not in sa]
+    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage_ns=outage_ns)], [p for p in STATE_PARTS if p not in sa]
 
 
 def show_part(state, part):
@@ -1122,6 +1146,7 @@ def baseline(recs, compared=None):
     filled as note_compared does."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
+    windows = master_windows(recs)
     fit = history_wall_fit(recs)
     rel = PRODUCT.releases(recs)
     for r in recs:
@@ -1133,14 +1158,14 @@ def baseline(recs, compared=None):
             vol = r['volume']
             if vol in last:
                 sa, sb, rw = observed_state(last[vol], fit), observed_state(r, fit), master_restart_between(restarts, last[vol]['seq'], r['seq'])
-                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']))
+                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), master_outage_between(windows, last[vol]['seq'], r['seq']))
                 if diff is not None:
                     note_compared(compared, last[vol], r, sa, sb, rw)
                 if diff is not None:
                     checked += 1
                     if diff:
                         f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal'
-                                 % (vol, ', '.join(diff), last[vol]['seq'], r['seq']))
+                                 % (vol, ', '.join(named_parts(diff, sa, sb)), last[vol]['seq'], r['seq']))
             last[vol] = r
     return checked, f
 
@@ -1178,6 +1203,7 @@ def c5(recs):
     earlier = superseded(recs)
     refusals = [(inv, comp) for inv, comp in ops_ if comp is not None and comp['outcome'] in REFUSALS]
     restarts = master_restarts(recs)
+    windows = master_windows(recs)
     fit = history_wall_fit(recs)
     rel = PRODUCT.releases(recs)
     # An observation that contradicts itself (a lease printed expired while
@@ -1231,7 +1257,7 @@ def c5(recs):
             continue
         b, a = observed_state(before, fit), observed_state(after, fit)
         rw = master_restart_between(restarts, before['seq'], after['seq'])
-        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']))
+        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']), master_outage_between(windows, before['seq'], after['seq']))
         if diff is not None:
             note_compared(compared, before, after, b, a, rw)
         if diff is None:

@@ -100,6 +100,10 @@ RELEASE_KEYS = {'verb', 'outcomes', 'restored_by', 'restored_outcomes', 'source_
 # workspace fact derived from another fact and the clock, and the (earlier,
 # later) values time alone may step it through.
 _time_derived = {}
+# Of those, the fields whose row allows a step across a recorded master
+# outage by arithmetic (the row's across_master_outage, the architect's
+# C5 ruling on #200): {field}.
+_outage_derived = set()
 
 
 def placement_rows(checks):
@@ -134,7 +138,7 @@ def placement_rows(checks):
 
 def bind(checks):
     """Take the product facts this module reads from checks.json."""
-    global _master, _time_derived, _placement, _restart_allow, _release, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
+    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
     masters = [t['name'] for t in checks.get('fault_targets', []) if t.get('role') == 'master']
     _master = masters[0] if masters else None
     _placement = placement_rows(checks)
@@ -147,6 +151,14 @@ def bind(checks):
     NOTED = _NOTED + heads
     rows = (checks.get('observation') or {}).get('time_derived') or []
     _time_derived = {r['field']: (r['fact'], r['validity'], frozenset(tuple(x) for x in r['steps'])) for r in rows}
+    _outage_derived = set()
+    for r in rows:
+        o = r.get('across_master_outage')
+        if o is None:
+            continue
+        if not isinstance(o, dict) or set(o) != {'why', 'cite'} or not o['why'] or not o['cite']:
+            raise ValueError('time_derived row %r: across_master_outage is {why, cite}' % r.get('field'))
+        _outage_derived.add(r['field'])
     _release = None
     rel = (checks.get('observation') or {}).get('release_on_delete')
     if rel is not None:
@@ -570,6 +582,31 @@ def time_explains(key, bv, av, before, after, fact_compared=False):
     return bc[validity] <= ac['at_ns'] - bc['from_ns']
 
 
+def outage_explains(key, bv, av, before, outage_ns):
+    """Whether a recorded master outage alone steps a time_derived fact
+    from bv to av (the row's across_master_outage): a listed step, and the
+    outage on the history's clock (outage_ns, the history reader's
+    master_outage_between) at least the validity left at the earlier
+    observation. The fact itself (the expiry) is a time field and may
+    differ. None outage: no recorded outage, no allowance."""
+    if outage_ns is None or key not in _outage_derived:
+        return False
+    fact, validity, steps = _time_derived[key]
+    if (bv, av) not in steps:
+        return False
+    v = (before.clock or {}).get(validity)
+    return isinstance(v, int) and v >= 0 and outage_ns >= v
+
+
+def changed_fields(part, before, after):
+    """The kept facts of a workspace answer that differ between two values
+    (the names a finding gives), or [] for any other part."""
+    if part != 'workspace' or not isinstance(before, Workspace) or not isinstance(after, Workspace):
+        return []
+    bf, af = dict(before[1]), dict(after[1])
+    return [k for k in list(bf) + [k for k in af if k not in bf] if bf.get(k) != af.get(k)]
+
+
 def releases(recs):
     """[(invoke seq, complete seq, source, target)] of each delete
     (release_on_delete verb, an outcome it lists) of a volume the history
@@ -612,7 +649,7 @@ def released_head(before, after, released):
     return before[2:] == after[2:] and isinstance(b, int) and isinstance(a, int) and b < a <= b + released * _release['per_release']
 
 
-def same_part(part, before, after, restart_wall_ns=None, released=0):
+def same_part(part, before, after, restart_wall_ns=None, released=0, outage_ns=None):
     """Whether the later value of a part shows the same state as the earlier
     one. Equal values are; so is a workspace answer whose only difference is
     one step of a time_derived fact that time alone explains (checks.json
@@ -622,7 +659,12 @@ def same_part(part, before, after, restart_wall_ns=None, released=0):
     While the lease is in a state that does not renew, its expiry IS
     compared (restart_expiry), step or no step. released: the restore
     targets of this volume released between the two (releases): its HEAD
-    generation may move later by that many (released_head), nothing else."""
+    generation may move later by that many (released_head), nothing else.
+    outage_ns: the longest recorded master outage between the two (kill to
+    restart, on the history's clock), or None: across it a listed lease
+    state step is explained by arithmetic (outage_explains); the time
+    fields are not kept facts, and every other kept fact (holder, epoch,
+    replica, host, moves, bindings, ACK) must still be equal."""
     if part == (_release or {}).get('part') and before != after:
         return released_head(before, after, released)
     across = restart_expiry(before, after, restart_wall_ns) if part == 'workspace' else None
@@ -639,7 +681,7 @@ def same_part(part, before, after, restart_wall_ns=None, released=0):
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and time_explains(bk, bv, av, before, after, across is True):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, across is True) or outage_explains(bk, bv, av, before, outage_ns)):
             stepped = True
             continue
         return False

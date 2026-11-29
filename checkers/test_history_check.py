@@ -730,7 +730,7 @@ class C5(unittest.TestCase):
         v = self.c5(('obs', 'v0', 1, FILES, tick(1)), ('obs', 'v0', 1, FILES, dict(tick(2), workspace={'exit': 0, 'text': ws_text(state='revoking')})),
                     ('obs', 'v1', 4, FILES, tick(3)), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES, tick(4)), base=False)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('baseline: v0 changed with no operation on it (workspace;', v['findings'][0])
+        self.assertIn('baseline: v0 changed with no operation on it (workspace (lease state);', v['findings'][0])
 
     def test_workspace_stderr_is_no_baseline_change(self):
         # The observation keeps the first lines of the show's stderr (why a
@@ -767,11 +767,11 @@ class C5(unittest.TestCase):
             # red control: a validity longer than the readings' window did not run out by time
             v = self.c5(*steps(a, 'expired', 3), base=False)
             self.assertEqual(v['verdict'], 'UNKNOWN', (a, v))
-            self.assertIn('baseline: v0 changed with no operation on it (workspace;', v['findings'][0])
+            self.assertIn('baseline: v0 changed with no operation on it (workspace (lease state);', v['findings'][0])
         # red control: the reverse is a change
         v = self.c5(*steps('expired', 'revoking'), base=False)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('baseline: v0 changed with no operation on it (workspace;', v['findings'][0])
+        self.assertIn('baseline: v0 changed with no operation on it (workspace (lease state);', v['findings'][0])
 
     def test_a_garbled_workspace_text_leaves_the_refusal_not_judged(self):
         bad = dict(WS, workspace={'exit': 0, 'text': ['lease state granted']})
@@ -2874,7 +2874,10 @@ class AcrossMasterRestart(unittest.TestCase):
             self.assertEqual(self.pair(self.W + 86400 * self.S, states, wall=False), (1, []), states)
             self.assertEqual(self.pair(self.E - self.S, states, wall=False), (1, []), states)
         self.assertEqual(self.pair(self.E, ('revoking', 'expired'), wall=False), (1, []))
-        self.assertTrue(self.changed(self.pair(self.W + 20 * self.S, ('revoking', 'expired'), wall=False)))
+        # The step with its expiry moved stays a change unless the recorded
+        # outage covers the validity left (the architect's ruling,
+        # AcrossMasterOutage): here 10 s left, an outage of a few ns.
+        self.assertTrue(self.changed(self.pair(self.W + 20 * self.S, ('revoking', 'expired'), wall=False, bvalid=10 * self.S)))
         # Across no restart rule 1 still applies in an old-format history.
         self.assertTrue(self.changed(self.pair(self.E - self.S, ('revoking', 'revoking'), restart=False, wall=False)))
         self.assertTrue(self.changed(self.pair(self.W + 86400 * self.S, ('revoking', 'revoking'), restart=False, wall=False)))
@@ -3064,6 +3067,82 @@ class ExpiryPairsNote(unittest.TestCase):
             w = hc.check(dump(history(*(BASE + steps))))['C5']
         self.assertFalse(any(x.startswith('lease expiry pairs compared') for x in w['findings']), w)
         self.assertEqual((v['verdict'], v['judged']), (w['verdict'], w['judged']))
+
+
+class AcrossMasterOutage(unittest.TestCase):
+    """The architect's C5 ruling on #200, field by field across a RECORDED
+    master outage (an ok kill of blockmaster and its next ok restart between
+    two observations of a volume with no operation on it): the time fields
+    (the expiry, the validity) may change; the lease state granted ->
+    expired is explained only when the outage on the history's clock is at
+    least the validity left at the earlier observation; any other kept fact
+    changed is not explained, and the finding names it. No recorded outage:
+    the rule is unchanged. Numbers from the K1 run (gates4, seq 125 vs 138):
+    18.15 s left, outage 37.9 s."""
+
+    E1, V1, E2 = 1795935897549891921, 18151319461, 1795935907435385730
+    OUTAGE = 93985679939 - 56096805928
+    S = 10**9
+
+    def text(self, state, expiry, validity, epoch=1):
+        return ['volume: v1 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: %d' % epoch, 'lease state: %s' % state,
+                'holder: r1@1 (logical replica)', 'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity),
+                'recorded ACK: none', 'host: unknown (not recorded by the master); issued moves and bindings below are separate facts']
+
+    def pair(self, outage, restart=True, bstate='granted', astate='expired', bvalid=None, aexpiry=None, epoch=1):
+        bvalid = self.V1 if bvalid is None else bvalid
+        aexpiry = self.E2 if aexpiry is None else aexpiry
+        before = {'workspace': {'exit': 0, 'text': self.text(bstate, self.E1, bvalid)}, 'dirs': WS['dirs'], 'snapshots': []}
+        after = {'workspace': {'exit': 0, 'text': self.text(astate, aexpiry, 0 if astate == 'expired' else 5 * self.S, epoch)}, 'dirs': WS['dirs'], 'snapshots': []}
+        steps = [('obs', 'v1', 1, FILES, before)]
+        if restart:
+            steps += [('kill', '', {'process': 'blockmaster', 'signal': 'TERM'}, 'ok'), ('restart', '', {'process': 'blockmaster'}, 'ok')]
+        steps += [('obs', 'v1', 1, FILES, after)]
+        recs = history(*steps)
+        # The history's clock: 1 s per record, the outage from the kill's
+        # completion to the restart's completion; the observations' reading
+        # windows 1 s each.
+        t = 0
+        for r in recs:
+            if r['kind'] == 'complete' and r['verb'] == 'restart':
+                kc = next(x for x in recs if x['kind'] == 'complete' and x['verb'] == 'kill')
+                t = kc['mono_ns'] + outage
+                r['result'] = {'started_wall_ns': 1795935913743766768}
+            else:
+                t += self.S
+            if r['kind'] == 'observe':
+                r['from_mono_ns'], r['mono_ns'] = t, t + self.S // 2
+            else:
+                r['mono_ns'] = t
+        return hc.baseline(hc.read_history(dump(recs)))
+
+    def test_the_k1_pair_granted_to_expired_across_a_37_9_s_outage_is_explained(self):
+        self.assertEqual(self.pair(self.OUTAGE), (1, []))
+        self.assertEqual(self.pair(self.V1), (1, []))   # the outage equal to the validity left
+        # Only time fields changed (the expiry and validity), state the same.
+        self.assertEqual(self.pair(5 * self.S, astate='granted'), (1, []))
+
+    def test_red_expired_after_a_5_s_outage_with_18_s_left_is_unknown(self):
+        checked, f = self.pair(5 * self.S, bvalid=18 * self.S)
+        self.assertEqual(checked, 1)
+        self.assertTrue(f and 'changed with no operation on it (workspace (lease state)' in f[0], f)
+        checked, f = self.pair(self.V1 - 1)
+        self.assertTrue(f and 'workspace (lease state)' in f[0], f)
+
+    def test_red_an_epoch_change_across_a_restart_is_unknown_naming_it(self):
+        checked, f = self.pair(self.OUTAGE, epoch=2)
+        self.assertTrue(f and 'workspace (epoch' in f[0], f)
+        checked, f = self.pair(self.OUTAGE, astate='granted', epoch=2)
+        self.assertTrue(f and 'workspace (epoch)' in f[0], f)
+
+    def test_red_an_expiry_change_with_no_recorded_restart_is_unknown(self):
+        checked, f = self.pair(self.OUTAGE, restart=False)
+        self.assertTrue(f and 'workspace (lease state)' in f[0], f)
+
+    def test_c5_reads_the_same_rule(self):
+        # C5's verdict on the K1 pair: no baseline change; red: the 5 s outage.
+        recs = hc.read_history(dump(history(('obs', 'v1', 1, FILES))))
+        self.assertIsNone(hc.master_outage_between(hc.master_windows(recs), 0, 99))
 
 
 class ExpiredLeaseObservation(unittest.TestCase):
