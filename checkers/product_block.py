@@ -96,6 +96,83 @@ def replay_refusals(recs):
     return out
 
 
+# The HEAD writes a holder makes in the background, by its own decision and
+# never at a master's or an operator's request: its cleaning session's begin
+# and end, and the retirement of a snapshot its retention schedule expired.
+# Census causes (product #713/#732), read at product main 77bc0fd2:
+# core/frontend/chunkstore/layout/head_cause.go:33-37 (CauseCleanBegin
+# "clean-begin", CauseCleanEnd "clean-end": the holder's cleaning session;
+# CauseSnapshotRetire "snapshot-retire": retention retires an expired
+# snapshot), the rows of core/frontend/chunkstore/layout/head-write-census.json;
+# written at clean.go:55, layout_remote.go:832, snapshots.go:136.
+# "snapshot-delete" (head_cause.go:38-39) is an operator's and is not one.
+BACKGROUND_HEAD_CAUSES = ('clean-begin', 'clean-end', 'snapshot-retire')
+
+
+def head_gen_step(hb, ha):
+    """d > 0 when two head values (_head's ('head', gen, epoch, holder,
+    state)) differ in the generation alone and it grew; else None."""
+    if not (isinstance(hb, (list, tuple)) and isinstance(ha, (list, tuple)) and len(hb) == 5 == len(ha)
+            and hb[0] == 'head' == ha[0] and tuple(hb[2:]) == tuple(ha[2:])):
+        return None
+    d = ha[1] - hb[1]
+    return d if d > 0 else None
+
+
+def explain_background(before, after, sa, sb, diff, effect_part):
+    """C5's hook: take out of diff a HEAD that changed in its generation alone
+    (epoch, holder and state equal) and judge it by rule (b), explain_head_gen.
+    Returns (diff, explained, not explained) with one line per judged part."""
+    d = head_gen_step(sa.get('head'), sb.get('head')) if 'head' in diff and effect_part != 'head' else None
+    if d is None:
+        return diff, [], []
+    ok, why = explain_head_gen(before, after, d)
+    line = 'HEAD generation +%d %s: %s' % (d, 'explained' if ok else 'NOT explained', why)
+    return [p for p in diff if p != 'head'], ([line] if ok else []), ([] if ok else [line])
+
+
+def explain_head_gen(before, after, d):
+    """C5's rule (b), the architect's ruling on #201: a HEAD generation change
+    of d between two observations of a volume, a refusal between them, is
+    explained only if the SAME holder process's acknowledged HEAD-write
+    counters (the observation's holder field, from /status/durable) moved by
+    exactly d in total, only in BACKGROUND_HEAD_CAUSES, and its unknown-outcome
+    counters did not move: then the master wrote nothing. Returns
+    (explained, why); anything else (counters missing, another process,
+    another total, another cause) is not explained, and says why."""
+    span = 'observations seq %d, %d' % (before['seq'], after['seq'])
+    hb, ha = (before.get('result') or {}).get('holder'), (after.get('result') or {}).get('holder')
+    if not isinstance(hb, dict) or not isinstance(ha, dict):
+        return False, 'the holder\'s HEAD-write counters are not recorded in both %s' % span
+    pb, pa = hb.get('process_id'), ha.get('process_id')
+    if not pb or not pa:
+        return False, 'the holder\'s process identity is not recorded in both %s' % span
+    if pb != pa:
+        return False, 'another holder process (%s, then %s) in %s: its counters restarted' % (pb, pa, span)
+    moved = {}
+    for key in ('head_writes', 'unknown_outcome'):
+        cb, ca = hb.get(key), ha.get(key)
+        if not isinstance(cb, dict) or not isinstance(ca, dict):
+            return False, 'the holder\'s %s counters are missing in %s' % (key, span)
+        for c in sorted(set(cb) | set(ca)):
+            n = int(ca.get(c, 0)) - int(cb.get(c, 0))
+            if n:
+                moved[(key, c)] = n
+    if any(n < 0 for n in moved.values()):
+        return False, 'a counter went down in %s: %s' % (span, moved)
+    unknown = sorted(c for k, c in moved if k == 'unknown_outcome')
+    if unknown:
+        return False, 'unknown-outcome HEAD writes moved (%s) in %s: whether they persisted is not known' % (', '.join(unknown), span)
+    other = sorted(c for k, c in moved if c not in BACKGROUND_HEAD_CAUSES)
+    if other:
+        return False, 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, moved[('head_writes', c)]) for c in other), span)
+    total = sum(moved.values())
+    counted = ', '.join('%s +%d' % (c, n) for (_, c), n in sorted(moved.items())) or 'nothing'
+    if total != d:
+        return False, 'the holder counted %d background HEAD write(s) (%s) for a generation change of %d in %s' % (total, counted, d, span)
+    return True, 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+
+
 def no_such_volume(res, vol):
     """The show answered that the master has no record of vol."""
     se = res.get('show_error')

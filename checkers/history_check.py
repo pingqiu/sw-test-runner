@@ -76,6 +76,11 @@ code is 0 only when every checker passes.
       required part (REQUIRED_PARTS: HEAD and the workspace answer), whose
       absence leaves the refusal not judged; a part recorded in one only, an
       unreadable HEAD, or a listing error leaves the refusal not judged.
+      The product reader may lay a part's change to the subject's own
+      background work (explain_background; for the block product, rule (b):
+      a HEAD that moved in its generation alone, explained only by the same
+      holder process's HEAD-write counters in its background causes, exactly;
+      otherwise UNKNOWN, named, never a pass).
       BASELINE: two consecutive observations of a volume with no operation
       touching it invoked between them must show the same state; the product
       works in the background (checkpoint publishing, cleaning), and a
@@ -1134,6 +1139,7 @@ def c5(recs):
     inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}   # a completion carries no args
     limit = limits_of(recs)
     f, notes, gaps = [], [], set()
+    unexplained = []   # rule (b): a HEAD generation change the holder's counters do not account for
     per = {}   # limit -> [refusals, judged], every refused attempt
     compared = {}   # (earlier seq, later seq) -> the reader's rule that compared the pair (a note)
     attempts_judged = 0   # of those, attempts a later attempt of the same request replaced
@@ -1195,6 +1201,14 @@ def c5(recs):
             notes.append('not judged: %s: observations seq %d, %d record no %s (its effect)' % (name, before['seq'], after['seq'], effect['part']))
             continue
         span = '(observations seq %d, %d)' % (before['seq'], after['seq'])
+        # The product reader may lay a part's change to the subject's own
+        # background work it can account for (the architect's rule (b) on
+        # #201): such a part leaves the diff, explained (a note) or not
+        # explained (UNKNOWN, named), never a pass on what it cannot count.
+        if hasattr(PRODUCT, 'explain_background'):
+            diff, done, open_ = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None)
+            notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in done]
+            unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
         found = ['%s (%s) %s but its %s changed: %s -> %s %s'
                  % (name, lim, comp['outcome'], part, show_part(b, part), show_part(a, part), span)
                  for part in diff if effect is None or part != effect['part']]
@@ -1236,7 +1250,9 @@ def c5(recs):
     if bf or not checked:   # a change at a refusal may be the background work: not laid to the refusal
         return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes}
     if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(report + notes)}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(unexplained + report + notes)}
+    if unexplained:
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + report + notes}
     unjudged = [lim for lim, (n, j) in sorted(per.items()) if not j]
     if unjudged or guarded:
         first = ['limit(s) with no judged refusal: %s' % ', '.join(unjudged)] if unjudged else []
