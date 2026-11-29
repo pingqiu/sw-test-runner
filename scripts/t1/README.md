@@ -20,7 +20,7 @@ management or global cache clearing is hidden in this harness.
 - `report.py`: per-label, per-metric median/min/max/sample count. A suite is
   counted only with the three file/product comparator labels, matching source revisions,
   the exact job/metric matrix and repeat IDs {1,2,3}, and individually counted participant results. The mixed job has one sample, not three.
-- `rehearse.py`: a 16 MiB ext4-file, 1-second-window rehearsal, with the actual
+- `rehearse.py`: a 16 MiB ext4-file rehearsal (ordinary jobs 1 s, mixed job 3 s), with the actual
   fio binary and a 2,000 create/write/fsync workload. It only plans raw reads;
   it never opens a raw device. No root, ports, mounts or services. Results are
   explicitly `counted=false`; it does not stand in for either release frontend.

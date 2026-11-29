@@ -74,7 +74,7 @@ def plan(m):
             if kind=='raw-readonly':argv+=['--readonly']
             jobs.append(dict(name=name,repeat=repeat,label=LABELS[kind],argv=argv))
     if kind!='raw-readonly':
-        duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 1)
+        duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 3)
         require(type(duration) is int and 1<=duration<=600,'bounded mixed duration required')
         if m['mode']=='counted':require(duration==600,'counted mixed job requires ten minutes')
         argv=[a for a in common if not a.startswith('--runtime=')]+[
@@ -381,7 +381,7 @@ def run(m,output,allow_mutating):
             argv=job['argv']
             if job['name']=='mixed-70r30w':
                 argv=[a.replace('_log=mixed','_log='+str(output.resolve()/'mixed')) for a in argv]
-            duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 1) if job['name']=='mixed-70r30w' else m.get('runtime_seconds',60)
+            duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 3) if job['name']=='mixed-70r30w' else m.get('runtime_seconds',60)
             sampler=None;begin=time.time_ns()
             if m['kind'] in ('nvme-tcp','iscsi'):
                 sampler=CutSampler(m['status_url'],m['volume'],output/(str(i)+'-cut-status.jsonl'));sampler.start()

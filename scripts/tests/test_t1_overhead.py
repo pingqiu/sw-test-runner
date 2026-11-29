@@ -34,6 +34,7 @@ class T1Tests(unittest.TestCase):
         m=self.manifest('file-ext4-direct'); m['target']='/data/baseline.bin'
         jobs=self.m.plan(m)
         self.assertEqual(len(jobs),6)
+        self.assertIn('--runtime=3',next(j for j in jobs if j['name']=='mixed-70r30w')['argv'])
         self.assertTrue(all(j['label']=='file on ext4, O_DIRECT, not raw' for j in jobs))
         sync=next(j for j in jobs if j['name']=='write-fsync-qd1')
         for flag in ['--direct=1','--fsync=1','--iodepth=1']:
