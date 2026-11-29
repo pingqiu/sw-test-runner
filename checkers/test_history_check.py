@@ -2385,15 +2385,16 @@ class MainOnly(unittest.TestCase):
         steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0)), CUT_UNKNOWN] + [('obs', 'v1', x) for x in afters]
         return with_header(m2(*steps), '')
 
-    def test_only_narrows_what_it_requires_not_what_it_reports(self):
-        # Every checker is still written; only the set (and any violation)
-        # is printed. Outside the set here: C5, C7, AW... all coverage gaps
-        # (not exercised), which do not fail the run.
+    def test_only_marks_the_gating_set_and_drops_nothing(self):
+        # r2.527: every checker appears in checks.json and in the summary; the
+        # non-gating ones here hold coverage gaps only (not exercised), which
+        # do not fail the run.
         code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6', '--only')
-        self.assertIn('C5', v)
+        self.assertEqual(sorted(v), sorted(hc.CHECKERS))
         self.assertEqual((v['AW']['verdict'], v['AW']['fail_kind']), ('FAIL', 'coverage'), v['AW'])
         self.assertEqual((code, err), (0, ''))
-        self.assertEqual(sorted(l.split()[0] for l in self.stdout.splitlines()), ['C0', 'C6'])
+        self.assertEqual(sorted(l.split()[0] for l in self.stdout.splitlines()), sorted(hc.CHECKERS))
+        self.assertIn('AW FAIL (coverage) (non-gating)', self.stdout)
 
     def test_red_a_violation_outside_the_pass_line_fails_the_run(self):
         # A planted violation in an unlisted checker: an await that requires a
@@ -2408,8 +2409,15 @@ class MainOnly(unittest.TestCase):
         code, v, err = self.run_main(recs, '--checkers', 'C0,C6', '--only')
         self.assertEqual(code, 1, (v['AW'], err))
         self.assertEqual(v['AW']['fail_kind'], 'violation', v['AW'])
-        self.assertIn('AW FAIL (a violation, outside the pass line)', err)
-        self.assertTrue(any(l.startswith('AW FAIL') for l in self.stdout.splitlines()), self.stdout)
+        self.assertIn('AW FAIL (non-gating): a violation', err)
+        self.assertTrue(any(l.startswith('AW FAIL (non-gating)') for l in self.stdout.splitlines()), self.stdout)
+        # The same violation with AW blocked: the run does not fail, and the
+        # summary says NOT VERIFIED.
+        code, v, err = self.run_main(recs, '--checkers', 'C0,C6', '--only', '--blocked', 'AW=a known product defect')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(v['AW']['blocked'], 'a known product defect')
+        self.assertIn('NOT VERIFIED by AW', self.stdout)
+        self.assertIn('NOT VERIFIED by AW', err)
 
     def test_red_a_required_failure_is_named_on_stderr(self):
         code, v, err = self.run_main(self.recs([cut_obs(9, 0, kind='snap')]), '--checkers', 'C0,C6', '--only')
