@@ -94,31 +94,74 @@ type AfterRead struct {
 	Cite                  string `json:"cite"`
 }
 
-// pickDurableHeadLSN is pick durable_head_lsn on one /status/durable answer.
-func pickDurableHeadLSN(answer, volume string) (uint64, string) {
+// afterOKNamesCollide refuses after_ok names (its result, its before name,
+// and each one's generated _unread) that collide with an io result (by key,
+// whatever its value) or with each other.
+func afterOKNamesCollide(r *AfterRead, result map[string]string) error {
+	names := []string{r.Result, r.Result + "_unread"}
+	if r.Before != "" {
+		names = append(names, r.Before, r.Before+"_unread")
+	}
+	seen := map[string]bool{}
+	for _, n := range names {
+		if _, taken := result[n]; taken || seen[n] {
+			return fmt.Errorf("io: after_ok's name %q collides with another result", n)
+		}
+		seen[n] = true
+	}
+	return nil
+}
+
+// pickDurableHeadLSN is pick durable_head_lsn on one /status/durable answer:
+// this volume's HeadLSN while its frontier is known, and the identity of the
+// store it counts in (the served replica; the store's replica, path,
+// implementation, superblock id, epoch and endpoint version). Two reads
+// bound one write only with the same identity: a store replaced or another
+// replica in between would join unrelated histories. A store with no
+// superblock id cannot prove that, so it reads nothing; a volume named
+// twice reads nothing.
+func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 	var st struct {
-		Volumes []struct {
-			VolumeID      string
-			FrontierKnown bool
-			HeadLSN       *uint64
+		ReplicaID string
+		Volumes   []struct {
+			VolumeID        string
+			ReplicaID       string
+			Path            string
+			Impl            string
+			StoreID         string
+			Epoch           uint64
+			EndpointVersion uint64
+			FrontierKnown   bool
+			HeadLSN         *uint64
 		}
 	}
 	if err := json.Unmarshal([]byte(answer), &st); err != nil {
-		return 0, "the status answer is not JSON: " + err.Error()
+		return 0, "", "the status answer is not JSON: " + err.Error()
 	}
-	for _, v := range st.Volumes {
+	found := -1
+	for i, v := range st.Volumes {
 		if v.VolumeID != volume {
 			continue
 		}
-		switch {
-		case !v.FrontierKnown:
-			return 0, "the store's frontier is not known"
-		case v.HeadLSN == nil:
-			return 0, "the status names no HeadLSN"
+		if found >= 0 {
+			return 0, "", "the status names volume " + volume + " twice"
 		}
-		return *v.HeadLSN, ""
+		found = i
 	}
-	return 0, "the status names no volume " + volume
+	if found < 0 {
+		return 0, "", "the status names no volume " + volume
+	}
+	v := st.Volumes[found]
+	switch {
+	case !v.FrontierKnown:
+		return 0, "", "the store's frontier is not known"
+	case v.HeadLSN == nil:
+		return 0, "", "the status names no HeadLSN"
+	case v.StoreID == "":
+		return 0, "", "the store carries no StoreID: its continuity across reads is not proven"
+	}
+	id := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", st.ReplicaID, v.ReplicaID, v.Path, v.Impl, v.StoreID, v.Epoch, v.EndpointVersion)
+	return *v.HeadLSN, id, ""
 }
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
@@ -232,8 +275,8 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 		if len(r.Command) == 0 || r.Pick != "durable_head_lsn" || r.Result == "" || r.Volume == "" || r.RunnerDeadlineSeconds <= 0 || strings.TrimSpace(r.Cite) == "" {
 			return errors.New("io: after_ok needs a command, pick durable_head_lsn, volume, result, runner_deadline_seconds and cite")
 		}
-		if io.Result[r.Result] != "" || (r.Before != "" && (io.Result[r.Before] != "" || r.Before == r.Result)) {
-			return fmt.Errorf("io: after_ok's result or before name collides with another result")
+		if err := afterOKNamesCollide(r, io.Result); err != nil {
+			return err
 		}
 		if err := checkWords(r.Command, defined(names)); err != nil {
 			return fmt.Errorf("io: after_ok: %w", err)
@@ -345,9 +388,9 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		deadline = x.Deadline(deadline)
 	}
 	var beforeV uint64
-	var beforeWhy string
+	var beforeID, beforeWhy string
 	if r := io.AfterOK; r != nil && r.Before != "" {
-		beforeV, beforeWhy = x.afterRead(s, ctx, r)
+		beforeV, beforeID, beforeWhy = x.afterRead(s, ctx, r)
 	}
 	stdout, stderr, code, err := RunDetached(ctx, s.node, io.AsRoot, dir, cmd, deadline, x.poll())
 	if err != nil {
@@ -379,7 +422,13 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		res[k] = v
 	}
 	if r := io.AfterOK; r != nil {
-		if v, why := x.afterRead(s, ctx, r); why != "" {
+		v, id, why := x.afterRead(s, ctx, r)
+		if r.Before != "" && why == "" && beforeWhy == "" && id != beforeID {
+			// Not one store's history: neither bound belongs to this write.
+			why = "the store's identity changed between the reads (" + beforeID + " -> " + id + ")"
+			beforeWhy = why
+		}
+		if why != "" {
 			res[r.Result+"_unread"] = why
 		} else {
 			res[r.Result] = v
@@ -395,21 +444,27 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	return tr.OutcomeOK, res
 }
 
-// afterRead runs an ok I/O's after_ok read under its own deadline.
-func (x *Executor) afterRead(s *scope, ctx context.Context, r *AfterRead) (uint64, string) {
+// afterRead runs one after_ok read under its own deadline (scaled like the
+// I/O's by x.Deadline): the value, its store identity, or why it read
+// nothing.
+func (x *Executor) afterRead(s *scope, ctx context.Context, r *AfterRead) (uint64, string, string) {
 	cmd, err := s.command(r.Command)
 	if err != nil {
-		return 0, err.Error()
+		return 0, "", err.Error()
 	}
 	vol, err := s.expand(r.Volume)
 	if err != nil {
-		return 0, err.Error()
+		return 0, "", err.Error()
 	}
-	rctx, cancel := context.WithTimeout(ctx, time.Duration(r.RunnerDeadlineSeconds)*time.Second)
+	deadline := time.Duration(r.RunnerDeadlineSeconds) * time.Second
+	if x.Deadline != nil {
+		deadline = x.Deadline(deadline)
+	}
+	rctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	stdout, stderr, code, err := Call(rctx, s.node.Run, cmd)
 	if err != nil || code != 0 {
-		return 0, fmt.Sprintf("the read did not answer (exit %d): %s %v", code, FirstLine(stderr), err)
+		return 0, "", fmt.Sprintf("the read did not answer (exit %d): %s %v", code, FirstLine(stderr), err)
 	}
 	return pickDurableHeadLSN(stdout, vol)
 }
