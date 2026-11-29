@@ -694,6 +694,13 @@ def barrier_floor_mono(obs):
     return expiry + row['skew'] - (end - at)
 
 
+def observed_position(obs):
+    """HEAD's Position (the published LSN) an observation shows
+    (head_diag.position), or None."""
+    hd = (obs.get('result') or {}).get('head_diag')
+    return hd.get('position') if isinstance(hd, dict) and _int(hd.get('position')) is not None else None
+
+
 def observed_gen(obs):
     """The HEAD generation an observation shows, or None."""
     head = (obs.get('result') or {}).get('head')

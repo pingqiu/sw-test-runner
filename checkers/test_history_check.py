@@ -4329,7 +4329,8 @@ def fm_ws(state, expiry, validity):
 
 def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, ack0_after_serving=False, kill=False,
                host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
-               no_dry_run=False, kept=7, gen1=7):
+               no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
+               refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock'):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4342,7 +4343,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
 
     def add(r, at):
         r['seq'] = len(recs) + 1
-        r['mono_ns'] = at * S
+        r['mono_ns'] = int(at * S)
         recs.append(r)
         return r
 
@@ -4357,14 +4358,19 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
         return r
 
     A, B, Z = 'a' * 64, 'b' * 64, 'z' * 64
+    w = lambda n: {'lsn': n} if lsn else {}
+    # host 0's attach: its cut timer and snapshot schedule off (or the timer on)
+    op('attach', 'v1', {'host': 'host0', 'chunk_capture_interval': '60s' if timer_on else '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {}, 0.5, 0.6)
     # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
     obs('v1', 1, {'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)})
-    op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', {}, 2, 2)
-    op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', {}, 3, 3)
+    op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', w(1), 2, 2)
+    op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
     op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
-    op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', {}, 6, 6)
+    op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', w(3), 6, 6)
     if unread_after:
-        op('write', 'v1', {'lba': 5, 'sha256': B, 'host': 'host0'}, 'ok', {}, 7, 7)
+        op('write', 'v1', {'lba': 5, 'sha256': B, 'host': 'host0'}, 'ok', w(4), 7, 7)
+    if last0 is not None:
+        obs('v1', 10, {'host': 'host0', 'head': {'gen': last0[0]}, 'head_diag': {'position': last0[1]}})
     if unknown_later_cut:
         op('cut', 'v1', {'host': 'host0'}, 'unknown', {}, 8, 9)
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
@@ -4374,9 +4380,14 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
         op('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'signal': 'KILL'}, 'ok', {}, 26, 26)
     if admit_before:
         op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'ok', {}, 30, 30)
+    if master_restart_at is not None:
+        op('restart', '', {'process': 'blockmaster'}, 'ok', {'started_wall_ns': 1}, master_restart_at - 1, master_restart_at)
     if refuse_after:
-        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': 'admissible at ...'}, 90, 90)
-    op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', {'kept_gen': kept}, 100, 101)
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': refuse_detail}, refuse_at, refuse_at)
+    kept_res = {'kept_gen': kept}
+    if kept_lsn is not None:
+        kept_res['kept_lsn'] = kept_lsn
+    op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', kept_res, 100, 101)
     serving = obs('v1', 103, {'host': 'host1', 'serving': True, 'pid': 4243, 'start': '901', 'head': {'gen': gen1}})
     if ack0_after_serving:
         # a host-0 write answered after host 1 served: two holders
@@ -4423,7 +4434,52 @@ class FM(unittest.TestCase):
 
     def test_red_a_move_refused_after_the_barrier(self):
         v = self.fm(refuse_after=True)
-        self.assertTrue(self.has(v, "refused 5.000 s after the barrier's ceiling (the cut + regrant 65 s"), v)
+        self.assertTrue(self.has(v, "refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s"), v)
+
+    # The architect's early read (#208): the narrowings and the image from
+    # the product's answers.
+    def test_a_non_barrier_refusal_after_the_ceiling_is_not_a_violation(self):
+        v = self.fm(refuse_after=True, refuse_detail='refused: request id already used')
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+        self.assertTrue(any('for another reason' in x and 'not judged' in x for x in v['findings']), v)
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_a_master_restart_moves_the_ceiling(self):
+        # the cut at 20 s: ceiling 85 s; a master restart completed at 60 s
+        # moves it to 60 + 50 = 110 s.
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90)
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=99)
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+        v = self.fm(refuse_after=True, master_restart_at=40, refuse_at=95)   # 40 + 50 = 90 > 85: refused 5 s after
+        self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the master restart seq'), v)
+
+    def test_the_floor_is_said_to_sit_below_the_real_barrier(self):
+        v = self.fm()
+        self.assertTrue(any('below the real barrier (the stored horizon): this PASS does not show the barrier exact' in x for x in v['findings']), v)
+
+    def test_green_a_background_cut_covered_by_the_kept_lsn(self):
+        # host 0's timer on (it may cut by itself): a background cut published
+        # B (LSN 3) after the recorded cut; the move kept LSN 3; host 1 reads B.
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3), read1='b' * 64)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any("host 1's image is the kept LSN 3" in x and '0 of 0 read back' in x for x in v['findings']), v)
+        # a write above the kept LSN read back new is a mix
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), read1='b' * 64)
+        self.assertTrue(self.has(v, 'read values written above the kept LSN 2'), v)
+        # one read back old is the counted loss
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        self.assertTrue(any('lost on host 1 (expected, counted): 1 of 1 read back' in x for x in v['findings']), v)
+
+    def test_red_kept_lsn_disagreeing_with_host_0s_last_head_is_unknown(self):
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 2), read1='b' * 64)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('but host 0 last printed generation 7, position 2' in x and 'UNKNOWN' in x for x in v['findings']), v)
+
+    def test_red_the_timer_on_with_no_lsn_is_coverage_never_a_mix(self):
+        v = self.fm(timer_on=True, read1='b' * 64)
+        self.assertFalse(any('is a mix' in x for x in v['findings']), v)
+        self.assertTrue(self.has(v, 'host 0 may have cut by itself', 'coverage'), v)
 
     def test_red_no_refusal_before_the_barrier_is_coverage(self):
         v = self.fm(no_dry_run=True)
