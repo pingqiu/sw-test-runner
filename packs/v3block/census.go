@@ -171,12 +171,22 @@ var netCutFaultActions = map[string]bool{"v3_op_fault_apply_net": true}
 // with no v3_census_check step before its first use: FM's HEAD-write causes
 // would then not be checked against the product under test. It is a
 // whole-scenario rule (Registry.AddScenarioCheck), so every scenario,
-// present and future, is held to it.
+// present and future, is held to it. Only a census step whose failure
+// stops the run before the cut counts: one the engine may skip (when),
+// whose failure it ignores (ignore_error), that races the steps of a
+// parallel phase (the cut among them, or not), or that sits in an always
+// phase (whose steps run on after a failure) does not, and a cut after it
+// is refused, naming it.
 func netCutNeedsCensus(s *tr.Scenario) []error {
 	census := false
+	var ungated []string // census steps that do not gate the cut, and why
 	for _, ph := range s.Phases {
 		for i, act := range ph.Actions {
 			if act.Action == "v3_census_check" {
+				if why := censusUngated(ph, act); why != "" {
+					ungated = append(ungated, fmt.Sprintf("phase %q action %d %s", ph.Name, i, why))
+					continue
+				}
 				census = true
 				continue
 			}
@@ -192,11 +202,35 @@ func netCutNeedsCensus(s *tr.Scenario) []error {
 				uses = uses || !(v == "" || strings.EqualFold(v, "off") || v == "0")
 			}
 			if uses && !census {
-				return []error{fmt.Errorf("scenario %q: phase %q, action %d (%s) uses a net_cut fault and no v3_census_check step comes before it: "+
-					"FM's HEAD-write causes would not be checked against the product under test (add v3_census_check with product_src to the build phase)",
-					s.Name, ph.Name, i, act.Action)}
+				aside := ""
+				if len(ungated) > 0 {
+					aside = " (a census step that does not gate it: " + strings.Join(ungated, "; ") + ")"
+				}
+				return []error{fmt.Errorf("scenario %q: phase %q, action %d (%s) uses a net_cut fault and no v3_census_check step comes before it%s: "+
+					"FM's HEAD-write causes would not be checked against the product under test (add v3_census_check with product_src to the build phase, "+
+					"in a sequential phase, with no when and no ignore_error)",
+					s.Name, ph.Name, i, act.Action, aside)}
 			}
 		}
 	}
 	return nil
+}
+
+// censusUngated says why a v3_census_check step would not stop the run
+// before a later step on failure ("" when it would): the engine skips a
+// step whose when does not hold, passes a step with ignore_error, runs a
+// parallel phase's steps at once, and runs an always phase's steps on
+// after a failure.
+func censusUngated(ph tr.Phase, act tr.Action) string {
+	switch {
+	case act.When != nil:
+		return fmt.Sprintf("carries when (%s = %q): the engine may skip it", act.When.Var, act.When.Equals)
+	case act.IgnoreError:
+		return "carries ignore_error: its failure would not stop the run"
+	case ph.Parallel:
+		return "sits in a parallel phase: it races the phase's other steps"
+	case ph.Always:
+		return "sits in an always phase: the steps after it run on after its failure"
+	}
+	return ""
 }
