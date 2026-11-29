@@ -4330,7 +4330,8 @@ def fm_ws(state, expiry, validity):
 def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, ack0_after_serving=False, kill=False,
                host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
                no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
-               refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False):
+               refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
+               dry_refusal=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4378,7 +4379,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
         op('cut', 'v1', {'host': 'host0'}, 'unknown', {}, 8, 9)
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
     if not no_dry_run:
-        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'refused', {'detail': 'admissible at ...'}, 25, 25)
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'refused',
+           dry_refusal or {'reason': 'barrier', 'detail': 'admissible at 2026-11-29T05:00:00Z, master clock'}, 25, 25)
     if kill:
         op('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'signal': 'KILL'}, 'ok', {}, 26, 26)
     if admit_before:
@@ -4500,7 +4502,17 @@ class FM(unittest.TestCase):
 
     def test_red_no_refusal_before_the_barrier_is_coverage(self):
         v = self.fm(no_dry_run=True)
-        self.assertTrue(self.has(v, 'no forced move refused before the barrier', 'coverage'), v)
+        self.assertTrue(self.has(v, 'no forced move refused by the barrier', 'coverage'), v)
+
+    # #210: exit 2 (refused locally), exit 5 (not authorized) and exit 1
+    # without 'admissible at' are all recorded refused; only reason
+    # "barrier" shows the barrier exercised.
+    def test_red_a_refusal_not_by_the_barrier_does_not_exercise_it(self):
+        for res in ({'reason': 'refused_locally', 'detail': 'refused locally: nothing sent'}, {'reason': 'not_authorized', 'detail': 'not authorized'},
+                    {'detail': 'refused: no such volume'}):
+            v = self.fm(dry_refusal=res)
+            self.assertTrue(self.has(v, 'no forced move refused by the barrier (reason barrier) before its floor: the barrier not exercised', 'coverage'), (res, v))
+            self.assertNotEqual(v['verdict'], 'PASS', (res, v))
 
     # (2) host 1's image is one cut's
     def test_red_a_mix_newer_than_the_published_cut(self):

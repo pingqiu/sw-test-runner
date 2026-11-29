@@ -2860,14 +2860,18 @@ def fm(recs):
                     else:
                         notes.append('%s: forced move seq %d refused after the barrier\'s ceiling for another reason (%s): not judged'
                                      % (name, i['seq'], str(cres.get('reason') or cres.get('detail') or '')[:80]))
-                if c['outcome'] in REFUSALS and floor is not None and c['mono_ns'] < floor:
+                # Only the master's barrier refusal (result reason
+                # net_cut.barrier_reason) shows the barrier exercised: a refusal
+                # made locally, not authorized, or for another reason does not.
+                if c['outcome'] in REFUSALS and floor is not None and c['mono_ns'] < floor \
+                        and (c.get('result') or {}).get('reason') == nc['barrier_reason']:
                     refused_before = True
                 if c['outcome'] == 'ok' and not dry and admitted is None:
                     admitted = (i, c)
             if floor is None:
                 f.append(Coverage('%s: no lease observed before the cut: the barrier\'s floor is not known' % name))
             elif not refused_before:
-                f.append(Coverage('%s: no forced move refused before the barrier\'s floor: the refusal not exercised' % name))
+                f.append(Coverage('%s: no forced move refused by the barrier (reason %s) before its floor: the barrier not exercised' % (name, nc['barrier_reason'])))
             if admitted is None:
                 f.append(Coverage('%s: no forced move admitted: the move not exercised' % name))
                 continue
