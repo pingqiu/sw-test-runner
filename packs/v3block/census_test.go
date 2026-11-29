@@ -15,6 +15,7 @@ package v3block
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"regexp"
@@ -148,5 +149,59 @@ func TestCensusCheckStepAgainstTheProductUnderTest(t *testing.T) {
 	}
 	if err := run(green, map[string]string{}); err == nil || !strings.Contains(err.Error(), "product_src is required") {
 		t.Errorf("no product_src: %v", err)
+	}
+}
+
+// The census step cannot be forgotten: a scenario using a net_cut fault
+// (the typed step, or a generated run with fault_net_cut above 0, given or
+// from env) with no v3_census_check before it is refused at load, naming
+// it; the census step first, or no net_cut, loads; t8-netcut loads.
+func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
+	r := tr.NewRegistry()
+	RegisterPack(r)
+	load := func(y string) []error {
+		t.Helper()
+		s, err := tr.Parse([]byte(y))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tr.ValidateVars(s, r)
+	}
+	const head = "name: %s\ntimeout: 1m\nenv: {n: \"%s\"}\ntopology: {nodes: {host: {is_local: true}}}\nphases:\n  - name: build\n    actions:\n"
+	census := "      - {action: v3_census_check, node: host, product_src: /p}\n"
+	cut := "      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: \"60\", max_cut_seconds: \"30\", barrier_seconds: \"65\"}\n"
+	gen := "      - {action: v3_gen_run, node: host, fault_net_cut: \"{{ n }}\"}\n"
+	for name, c := range map[string]struct {
+		y      string
+		refuse bool
+	}{
+		"a cut without the census":        {fmt.Sprintf(head, "nocensus", "0") + cut, true},
+		"a cut before the census":         {fmt.Sprintf(head, "late", "0") + cut + census, true},
+		"a generated run with net cuts":   {fmt.Sprintf(head, "gen", "2") + gen, true},
+		"the census, then the cut":        {fmt.Sprintf(head, "ok", "0") + census + cut, false},
+		"a generated run with no net cut": {fmt.Sprintf(head, "gen0", "0") + gen, false},
+	} {
+		errs := load(c.y)
+		got := strings.Join(func() []string {
+			var out []string
+			for _, e := range errs {
+				out = append(out, e.Error())
+			}
+			return out
+		}(), "; ")
+		refused := strings.Contains(got, "uses a net_cut fault and no v3_census_check step comes before it")
+		if refused != c.refuse {
+			t.Errorf("%s: refused %v, want %v (%s)", name, refused, c.refuse, got)
+		}
+		if c.refuse && !strings.Contains(got, "scenario \"") {
+			t.Errorf("%s: the refusal does not name the scenario: %s", name, got)
+		}
+	}
+	s, err := tr.ParseFile("../../scenarios/v3block/t8-netcut.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range netCutNeedsCensus(s) {
+		t.Errorf("t8-netcut: %v", e)
 	}
 }

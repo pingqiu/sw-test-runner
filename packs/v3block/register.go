@@ -68,6 +68,7 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_run_header", tr.TierBlock, v3RunHeader)
 	// FM's HEAD-write cause lists against the census of the product under test (census.go).
 	r.RegisterFunc("v3_census_check", tr.TierDevOps, v3CensusCheck)
+	r.AddScenarioCheck(netCutNeedsCensus)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
 		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),

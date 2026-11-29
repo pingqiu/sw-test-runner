@@ -162,3 +162,38 @@ func v3CensusCheck(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	actx.Log("  v3_census_check: %d census causes and %d attach causes match the product under test", len(census), len(nc.Attach))
 	return map[string]string{"value": fmt.Sprint(len(census))}, nil
 }
+
+// netCutFaultActions are the steps that apply a net_cut fault directly; a
+// generated run applies them when its fault_net_cut param is above 0.
+var netCutFaultActions = map[string]bool{"v3_op_fault_apply_net": true}
+
+// netCutNeedsCensus refuses, at load, a scenario that uses a net_cut fault
+// with no v3_census_check step before its first use: FM's HEAD-write causes
+// would then not be checked against the product under test. It is a
+// whole-scenario rule (Registry.AddScenarioCheck), so every scenario,
+// present and future, is held to it.
+func netCutNeedsCensus(s *tr.Scenario) []error {
+	census := false
+	for _, ph := range s.Phases {
+		for i, act := range ph.Actions {
+			if act.Action == "v3_census_check" {
+				census = true
+				continue
+			}
+			uses := netCutFaultActions[act.Action]
+			if v, ok := act.Params["fault_net_cut"]; ok {
+				v = strings.TrimSpace(v)
+				if m := regexp.MustCompile(`^\{\{\s*(\w+)\s*\}\}$`).FindStringSubmatch(v); m != nil {
+					v = strings.TrimSpace(s.Env[m[1]])
+				}
+				uses = uses || (v != "" && v != "0")
+			}
+			if uses && !census {
+				return []error{fmt.Errorf("scenario %q: phase %q, action %d (%s) uses a net_cut fault and no v3_census_check step comes before it: "+
+					"FM's HEAD-write causes would not be checked against the product under test (add v3_census_check with product_src to the build phase)",
+					s.Name, ph.Name, i, act.Action)}
+			}
+		}
+	}
+	return nil
+}
