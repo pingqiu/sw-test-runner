@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -520,9 +521,13 @@ func TestDeclaredDeleteAttempts(t *testing.T) {
 func TestDeclaredObserveEquivalent(t *testing.T) {
 	head := `{"head":{"Gen":5,"Epoch":2,"Holder":"r1","State":"serving","Snapshots":{"b":{},"a":1}}}`
 	ws := eqAnswer{out: strings.Repeat("key: value\n", 15)}
+	// The holder's counters (the "holder" step, a script naming
+	// /status/durable): one answer for every case; the frozen handler has
+	// no such step.
+	holderAns := eqAnswer{out: `{"ProcessID":"p1","HeadWrites":{"clean-begin":2,"claim":1},"UnknownOutcome":{},"LastPass":{"atNs":5,"removed":1},"PassesOk":3}`}
 	obs := func(show, wsA, dirs, files eqAnswer) []eqRule {
 		return []eqRule{{"ops chunk show", []eqAnswer{show}}, {"ops workspace show", []eqAnswer{wsA}},
-			{"namePattern", []eqAnswer{dirs}}, {"python3", []eqAnswer{files}}}
+			{"/status/durable", []eqAnswer{holderAns}}, {"namePattern", []eqAnswer{dirs}}, {"python3", []eqAnswer{files}}}
 	}
 	okDirs, okFiles := eqAnswer{out: `["v1-01234567"]` + "\n"}, eqAnswer{out: `["root/x","pool/1"]`}
 	with := func(show eqAnswer) []eqRule { return obs(show, ws, okDirs, okFiles) }
@@ -556,11 +561,39 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	}
 	cases = append(cases, commonErrorCases(p, with(eqAnswer{out: head}))...)
 	// The deliberate changes since the frozen handler: the workspace field
-	// also keeps the first 4 lines of the show's stderr, and a readable
-	// HEAD also records the rest of HEAD beside it (head_diag); every
-	// other field, and the head the frozen handler records, is unchanged.
+	// also keeps the first 4 lines of the show's stderr, a readable HEAD
+	// also records the rest of HEAD beside it (head_diag), a failed show
+	// that ran also records its error body's message beside the code (C6
+	// tells a volume the master does not know from another bad request by
+	// it), and a volume with a layout id also records its holder's process
+	// identity, HEAD-write counters by cause and last maintenance pass
+	// (holder: C5 explains a HEAD generation change by them); every other
+	// field, and the head the frozen handler records, is unchanged.
+	holderScript, err := os.ReadFile("scripts/holder_counters.py")
+	if err != nil {
+		t.Fatal(err)
+	}
 	checkEquivalentAs(t, "v3_op_observe", v3OpObserveFrozen, cases, func(c eqCase, r *eqRun) {
+		if c.params["volume"] == "v1" && r.err == nil { // the holder step runs for a volume with a layout id
+			r.calls = append(r.calls, "python3 -I -c "+shellQuote(strings.TrimRight(string(holderScript), "\n"))+" 127.0.0.1:20012 v1")
+		}
 		for _, rec := range r.records {
+			if c.params["volume"] == "v1" && rec.Kind == tr.HistoryObserve {
+				var want map[string]any
+				_ = json.Unmarshal([]byte(`{"process_id":"p1","head_writes":{"clean-begin":2,"claim":1},"unknown_outcome":{},"last_pass":{"atNs":5,"removed":1},"passes_ok":3}`), &want)
+				rec.Result["holder"] = want
+			}
+			if se, ok := rec.Result["show_error"].(map[string]any); ok {
+				for _, rule := range c.rules {
+					if rule.match == "ops chunk show" && rule.answers[0].err == nil {
+						var b struct {
+							Message string `json:"message"`
+						}
+						_ = json.Unmarshal([]byte(strings.TrimSpace(rule.answers[0].out)), &b)
+						se["message"] = b.Message
+					}
+				}
+			}
 			if _, ok := rec.Result["head"].(map[string]any); ok {
 				for _, rule := range c.rules {
 					if rule.match == "ops chunk show" {

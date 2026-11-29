@@ -26,7 +26,7 @@
       "scan": {
         "command": [
           {
-            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(cat \"$d/subsysnqn\") || exit 3; [ \"$q\" ="
+            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
           },
           "{{subsystem}}",
           {
@@ -92,7 +92,7 @@
       "disconnect": {
         "command": [
           {
-            "raw": "n=0; for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(cat \"$d/subsysnqn\") || exit 3; [ \"$q\" ="
+            "raw": "n=0; for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
           },
           "{{subsystem}}",
           {
@@ -111,7 +111,7 @@
       "readback": {
         "command": [
           {
-            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(cat \"$d/subsysnqn\") || exit 3; [ \"$q\" ="
+            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
           },
           "{{subsystem}}",
           {
@@ -783,7 +783,8 @@
               "snapshots_error": "chunk show: HEAD unreadable"
             },
             "failure_body": {
-              "code": "string"
+              "code": "string",
+              "message": "string"
             },
             "on_failure": {
               "show_error": {
@@ -791,7 +792,8 @@
                   "exit": {
                     "int": "{{exit}}"
                   },
-                  "code": "{{body.code}}"
+                  "code": "{{body.code}}",
+                  "message": "{{body.message}}"
                 }
               },
               "snapshots_error": "chunk show: exit {{exit}} code {{body.code|q}}"
@@ -870,6 +872,49 @@
             "into": "files",
             "error_into": "listing_error",
             "error": "listing: {{stderr_first_line}}"
+          }
+        },
+        {
+          "name": "holder",
+          "when": {
+            "field": "volume.layout_id",
+            "not_equals": ""
+          },
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/holder_counters.py"},
+            "{{volume.status_addr}}",
+            "{{volume.name}}"
+          ],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:378, 717 (the holder's GET /status/durable at the pin, which has no counters yet); product #732 and #713 (read at main 77bc0fd2, after the pin: the holder's GET /status/durable, status_server handleStatusDurable lines 781-831, top-level ProcessID the host incarnation; durable VolumeStatus HeadWrites and UnknownOutcome by census cause, provider lines 362-364 and 801-808; ChunkStatus.Maintenance.lastPass, maintenance_status MaintenanceStatus; docs/status-schema lines 73-79, 221-237)",
+          "read": {
+            "kind": "json_object",
+            "schema": {
+              "ProcessID": "string",
+              "HeadWrites": "object",
+              "UnknownOutcome": "object",
+              "LastPass": "object",
+              "PassesOk": "int"
+            },
+            "fields": {
+              "holder": {
+                "object": {
+                  "process_id": {"value": "ProcessID"},
+                  "head_writes": {"value": "HeadWrites"},
+                  "unknown_outcome": {"value": "UnknownOutcome"},
+                  "last_pass": {"value": "LastPass"},
+                  "passes_ok": {"value": "PassesOk"}
+                }
+              }
+            },
+            "on_unreadable": {"holder_error": "holder status: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_error": "holder status: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_error": "holder status: {{error}}"},
+            "error_into": "holder_error"
           }
         }
       ],

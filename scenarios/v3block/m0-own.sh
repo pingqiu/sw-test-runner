@@ -1,12 +1,35 @@
 #!/usr/bin/env bash
 # m0-own.sh: what one M0 run owns, and the only things its teardown touches.
 #
-#   m0-own.sh claim WORK                      create WORK exclusively; print this run's owner token
+#   m0-own.sh claim WORK [SLOTS [EXCLUSIVE]]  create WORK exclusively; print this run's owner token.
+#                                             With SLOTS (the run plan's slots, space separated):
+#                                             also claim each slot exclusively, and the host shared
+#                                             (EXCLUSIVE "true": the host exclusively, refused while
+#                                             any other run holds a claim, and refusing other runs
+#                                             while it runs), through ONE detached holder that keeps
+#                                             the locks (flock, in OWN_LOCK_DIR) for the run's life;
+#                                             the holder is recorded in the ledger, so the teardown
+#                                             releases the claim last. A held claim is refused,
+#                                             naming its holder; WORK is then not acquired
+#   m0-own.sh preflight WORK TOKEN NQN_PREFIX NETNS -- LISTENER...
+#                                             before any daemon starts, refuse (exit 2, each reason
+#                                             named) when: a LISTENER (NAMESPACE/ADDRESS/PORT, "-" the
+#                                             root namespace) cannot be bound; a port lies inside the
+#                                             kernel's ip_local_port_range; a controller already
+#                                             carries this run's NQN prefix; the run's network
+#                                             namespace NETNS already exists. Prints the machine's
+#                                             totals (controllers, namespaces) as information, unjudged
 #   m0-own.sh spawn WORK TOKEN NAME [--log PATH] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
 #                                             and is held by that process (or it exits: fail); its
-#                                             exit status, once it exits, in WORK/log/NAME.exit
+#                                             exit status, once it exits, in WORK/log/NAME.exit. When
+#                                             its log says the address was in use, the listener of
+#                                             each port (declared, or named in the log) is looked
+#                                             up: held by a process of this run's ledger, a fault
+#                                             of the run named (exit 1); held by a process outside
+#                                             the run, or no longer held: exit 3,
+#                                             "unknown_environment", never a product failure
 #   m0-own.sh record WORK TOKEN NAME PID      record a process started elsewhere, with its start time
 #   m0-own.sh pause WORK TOKEN NAME BOUND     pause the recorded process NAME, found by its pid and
 #                                             start time in WORK/owned only, through ONE detached
@@ -34,7 +57,9 @@
 # nothing. NVME_SYSFS (default /sys/class/nvme), PROC (default /proc),
 # OWN_SETSID (default setsid: the pause helper's launcher) and OWN_ACK_DELAY
 # (default 0: seconds the pause waits before reading its acknowledgement)
-# exist for the controls.
+# exist for the controls; so do OWN_LOCK_DIR (default /run/lock/sw-test-runner:
+# the claims), OWN_NETNS_DIR (default /var/run/netns), OWN_ACK_WAIT and
+# OWN_CLAIM_LEDGER (default WORK/owned: where the claim records its holder).
 set -u
 SYS=${NVME_SYSFS:-/sys/class/nvme}
 PROC=${PROC:-/proc}
@@ -76,6 +101,47 @@ listening() { # PORT -> the pids holding a listener on it, or nothing; fails if 
   out=$(ss -Hltnp "sport = :$1") || return 2
   printf '%s\n' "$out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
   return 0
+}
+
+# lost_bind WORK NAME PID PORT...: NAME exited with "address already in use".
+# Who listens on each port (the declared ones and those its log names) is
+# compared with the run's own processes (the ledger, by pid and start
+# time). A listener of the run's own: the run collided with itself, a fault
+# of the runner or the product, named (exit 1). A listener outside the run,
+# or none any more: the environment took the port (exit 3); a ledger pid
+# alive with another start time is recycled, another process: outside.
+# Attribution fails closed: listeners, the ledger, or the identity of a
+# ledger pid matching a listener that cannot be read give exit 1,
+# "attribution unavailable", never the environment.
+# OWN_BIND_LEDGER (default WORK/owned) and OWN_BIND_PROC (default PROC) exist
+# for the controls.
+lost_bind() {
+  local w=$1 name=$2 pid=$3 p q h own_pid own_st own_name outside="" gone="" ledger="" state
+  local PROC=${OWN_BIND_PROC:-$PROC} lf=${OWN_BIND_LEDGER:-$1/owned} lg=${log:-$1/log/$2.log}   # the daemon log (spawn --log)
+  local na="attribution unavailable: $name (pid $pid) lost a bind (see $lg), and"
+  shift 3
+  local ports=("$@")
+  for q in $(grep -io ':[0-9]*: bind: address already in use' "$lg" | cut -d: -f2); do ports+=("$q"); done
+  for p in $(printf '%s\n' "${ports[@]}" | sort -un); do
+    h=$(listening "$p") || die "$na the listeners of port $p cannot be read: not filed as the environment"
+    [ -n "$h" ] || { gone="$gone $p"; continue; }
+    [ -n "$ledger" ] || ledger=$(cat "$lf" 2> /dev/null) || die "$na the run's ledger $lf cannot be read: not filed as the environment"
+    for q in $h; do
+      local recycled=""
+      while read -r own_pid own_st own_name; do
+        [ "$own_pid" = "$q" ] || continue
+        state=$(proc_state "$own_pid" "$own_st")
+        case "$state" in
+          running) die "$name (pid $pid) could not bind port $p: it is held by this run's own $own_name (pid $q): the run collided with itself, a runner or product fault, not the environment (see $lg)" ;;
+          unreadable) die "$na the identity of pid $q (this run's $own_name in the ledger), which listens on port $p, cannot be read: not filed as the environment" ;;
+          *) recycled=", a recycled pid of this run's $own_name" ;;
+        esac
+      done <<< "$ledger"
+      outside="$outside $p (pid $q$recycled)"
+    done
+  done
+  echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: held outside the run:${outside:- none}; no longer held:${gone:- none} (see $lg); not a product failure" >&2
+  exit 3
 }
 
 # ledger_proc NAME: "pid start" of the last process recorded as NAME in the
@@ -144,13 +210,118 @@ continue)
   kill -CONT "$pid" || fail_json "$name" "SIGCONT of pid $pid failed"
   printf '{"outcome":"ok","process":"%s","pid":%s,"continued_ns":%s,"error":""}\n' "$name" "$pid" "$(date +%s%N)" ;;
 claim)
-  w=$2
+  w=$2 slots=${3:-} excl=${4:-false}
   case "$w" in /*) ;; *) die "WORK must be absolute" ;; esac
+  case "$excl" in true|false) ;; *) die "EXCLUSIVE must be true or false, not $excl" ;; esac
+  for sl in $slots; do case "$sl" in *[!0-9]*) die "slot $sl" ;; esac; done
   mkdir "$w" 2>/dev/null || die "$w exists: this run acquires nothing"
   tok=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
   printf '%s\n' "$tok" > "$w/.owner"
   : > "$w/owned"
+  if [ -n "$slots" ]; then
+    # ONE detached holder takes the host lock (shared, or exclusive for an
+    # exclusive run) and each slot's lock, writes who holds each, then
+    # becomes a sleep that keeps the locks' descriptors: the claim lasts
+    # until the teardown stops it. It acknowledges "claimed" or "refused
+    # WHY" whole (a rename).
+    ld=${OWN_LOCK_DIR:-/run/lock/sw-test-runner}
+    ack="$w/.claim.ack"
+    setsid bash -c 'ld=$1 w=$2 excl=$3 ack=$4; shift 4
+      say() { printf "%s\n" "$1" > "$ack.tmp" && mv "$ack.tmp" "$ack"; }
+      fix="(a run killed hard keeps its claim until its teardown: m0-own.sh teardown WORK TOKEN PREFIX of that work dir releases it)"
+      # held_whos: who holds each slot lock that is HELD now (a who file of
+      # a run that ended, whose lock is free, is not named).
+      held_whos() {
+        local f out=""
+        for f in "$ld"/slot-*.lock; do
+          [ -e "$f" ] || continue
+          exec 8> "$f" || continue
+          if flock -n 8; then flock -u 8; else out="$out $(cat "${f%.lock}.who" 2> /dev/null);"; fi
+          exec 8>&-
+        done
+        echo "$out"
+      }
+      mkdir -p "$ld" || { say "refused the lock directory $ld cannot be made"; exit 0; }
+      exec 9> "$ld/host.lock" || { say "refused the host lock cannot be opened"; exit 0; }
+      if [ "$excl" = true ]; then
+        flock -n -x 9 || { say "refused an exclusive run needs the host alone, and other runs hold claims:$(held_whos) $fix"; exit 0; }
+        echo "$w (exclusive)" > "$ld/host.who"
+      else
+        flock -n -s 9 || { say "refused an exclusive run holds the host: $(cat "$ld/host.who" 2> /dev/null) $fix"; exit 0; }
+      fi
+      fd=10
+      for sl; do
+        eval "exec $fd> \"\$ld/slot-\$sl.lock\"" || { say "refused the lock of slot $sl cannot be opened"; exit 0; }
+        flock -n "$fd" || { say "refused slot $sl is held by $(cat "$ld/slot-$sl.who" 2> /dev/null) $fix"; exit 0; }
+        echo "$w (pid $$)" > "$ld/slot-$sl.who"
+        fd=$((fd + 1))
+      done
+      say "claimed"
+      exec sleep infinity' _ "$ld" "$w" "$excl" "$ack" $slots > /dev/null 2>&1 < /dev/null &
+    hp=$!
+    # abandon WHY: stop and reap the holder this script launched (its own
+    # child: no other process can hold that pid while it is unreaped), so
+    # its locks are released, give back WORK, and fail the claim.
+    abandon() {
+      kill "$hp" 2> /dev/null
+      wait "$hp" 2> /dev/null
+      rm -f "$w/.owner" "$w/owned" "$w/.claim.ack" && rmdir "$w"
+      die "$1: this run acquires nothing"
+    }
+    i=0
+    while [ ! -e "$ack" ] && [ "$i" -lt $(( ${OWN_ACK_WAIT:-5} * 10 )) ]; do sleep 0.1; i=$((i + 1)); done
+    read -r what rest < "$ack" 2> /dev/null || what=none
+    if [ "$what" != claimed ]; then
+      [ "$what" = refused ] && abandon "claim refused: $rest"
+      abandon "claim not acknowledged within ${OWN_ACK_WAIT:-5} s"
+    fi
+    # The holder owns the locks now: unless it is registered in the ledger
+    # (its pid and start time), no teardown could release them. A failed
+    # identity read or a failed append abandons the claim.
+    st=$(start_of "$hp") || abandon "the claim holder's identity (pid $hp) cannot be read"
+    ledger=${OWN_CLAIM_LEDGER:-$w/owned}
+    echo "$hp $st claim-holder" >> "$ledger" 2> /dev/null || abandon "the claim holder (pid $hp) cannot be recorded in $ledger"
+  fi
   echo "$tok" ;;
+preflight)
+  w=$2 tok=$3 prefix=$4 ns=$5; shift 5
+  owned "$w" "$tok" || die "not this run's WORK: nothing checked"
+  [ "${1:-}" = -- ] || die "preflight needs -- before the listeners"; shift
+  case "$prefix" in nqn.*-) ;; *) die "NQN prefix $prefix is not run-scoped" ;; esac
+  why=()
+  read -r lo hi < "$PROC/sys/net/ipv4/ip_local_port_range" 2> /dev/null || why+=("ip_local_port_range unreadable")
+  binds=()
+  for l in "$@"; do
+    lns=${l%%/*} rest=${l#*/}; addr=${rest%%/*} port=${rest#*/}
+    case "$port" in ''|*[!0-9]*) die "listener $l" ;; esac
+    if [ -n "${lo:-}" ] && [ "$port" -ge "$lo" ] && [ "$port" -le "$hi" ]; then why+=("port $port is inside the kernel's ip_local_port_range $lo-$hi"); fi
+    binds+=("$lns $addr $port")
+  done
+  # Bind each listener where the daemon will bind it: a process outside
+  # the runner holding a port refuses the run before anything starts.
+  for b in "${binds[@]}"; do
+    set -- $b
+    run=(python3 -c 'import socket,sys
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try: s.bind((sys.argv[1], int(sys.argv[2])))
+except OSError as e: print(e); sys.exit(1)' "$2" "$3")
+    [ "$1" = - ] || run=(ip netns exec "$1" "${run[@]}")
+    out=$("${run[@]}" 2>&1) || why+=("listener $1/$2/$3 cannot be bound: $out")
+  done
+  for d in "$SYS"/nvme*; do
+    [ -e "$d" ] || continue
+    case "$(cat "$d/subsysnqn" 2> /dev/null)" in "$prefix"*) why+=("controller $(basename "$d") already carries this run's NQN prefix $prefix") ;; esac
+  done
+  nsdir=${OWN_NETNS_DIR:-/var/run/netns}
+  [ -n "$ns" ] && [ -e "$nsdir/$ns" ] && why+=("network namespace $ns already exists")
+  nc=0; for d in "$SYS"/nvme*; do [ -e "$d" ] && nc=$((nc + 1)); done
+  nn=0; for d in "$nsdir"/*; do [ -e "$d" ] && nn=$((nn + 1)); done
+  echo "m0-own: machine totals (information, not judged): $nc NVMe controllers, $nn network namespaces"
+  if [ "${#why[@]}" -gt 0 ]; then
+    for x in "${why[@]}"; do echo "m0-own: preflight refused: $x" >&2; done
+    exit 2
+  fi
+  echo "m0-own: preflight ok: ${#binds[@]} listeners free, no controller of $prefix" ;;
 spawn)
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
@@ -197,9 +368,19 @@ spawn)
   for i in $(seq 1 200); do [ -s "$pidf" ] || [ -s "$pidf.fail" ] && break; sleep 0.05; done
   [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
   pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
-  st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
+  # exited WHY: the daemon is gone before it listened. When its log says the
+  # address was in use, the lost bind is named by who holds the port
+  # (lost_bind), whether it exited at once or later; otherwise the daemon
+  # failed. The log is where spawn wrote it ($log, set by --log).
+  exited() {
+    grep -qi 'address already in use' "$log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
+    die "$name $1 (see $log)"
+  }
+  st=$(start_of "$pid") || exited "exited at once"
   for i in $(seq 1 240); do
-    [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
+    if [ "$(start_of "$pid" 2>/dev/null)" != "$st" ]; then
+      exited "(pid $pid) exited before it listened"
+    fi
     all=1
     for p in "${ports[@]}"; do held=$(listening "$p") && printf '%s\n' "$held" | grep -qx "$pid" || all=0; done
     [ $all = 1 ] && { echo "$pid"; exit 0; }
@@ -225,11 +406,13 @@ teardown)
   # Newest first: the run's own processes before the store they depend on.
   # The list is read once; an unreadable list certifies nothing.
   list=$(tac "$w/owned") || { echo "m0-own: cannot read $w/owned: cleanup not certified" >&2; exit 1; }
-  while read -r pid st name; do
-    [ -n "$pid" ] || continue
+  # stop_owned PID START NAME: stop one recorded process by its identity;
+  # rc=1 when it cannot be certified gone.
+  stop_owned() {
+    local pid=$1 st=$2 name=$3
     case "$(proc_state "$pid" "$st")" in
-      gone) echo "m0-own: $name (pid $pid) already gone or recycled: untouched"; continue ;;
-      unreadable) echo "m0-own: identity of $name (pid $pid) unreadable: not certified" >&2; rc=1; continue ;;
+      gone) echo "m0-own: $name (pid $pid) already gone or recycled: untouched"; return ;;
+      unreadable) echo "m0-own: identity of $name (pid $pid) unreadable: not certified" >&2; rc=1; return ;;
     esac
     kill "$pid" 2>/dev/null
     for i in $(seq 1 60); do [ "$(proc_state "$pid" "$st")" = running ] || break; sleep 0.5; done
@@ -239,6 +422,15 @@ teardown)
       running) echo "m0-own: $name (pid $pid) still running" >&2; rc=1 ;;
       *) echo "m0-own: $name (pid $pid): its state after the stop is unreadable: not certified" >&2; rc=1 ;;
     esac
+  }
+  # The claim holder is released last, and only after every other process
+  # and every controller of this run is certified gone: until then another
+  # run must not take the slots (or the host, for an exclusive run).
+  holders=()
+  while read -r pid st name; do
+    [ -n "$pid" ] || continue
+    [ "$name" = claim-holder ] && { holders+=("$pid $st"); continue; }
+    stop_owned "$pid" "$st" "$name"
   done <<< "$list"
   # The kernel removes a deleted controller asynchronously: wait (bounded)
   # until none of this run's prefix is left before calling one a leftover.
@@ -253,6 +445,18 @@ teardown)
     sleep 0.25
   done
   [ -z "$left" ] || { echo "m0-own: controllers of this run remain after 10 s:$left" >&2; rc=1; }
+  for h in ${holders[@]+"${holders[@]}"}; do
+    set -- $h
+    if [ "$rc" = 0 ]; then
+      stop_owned "$1" "$2" claim-holder
+    else
+      echo "m0-own: the claim is kept (claim holder pid $1): this run's resources above are not certified gone, so no other run may take its slots; once they are cleared, release it with: m0-own.sh teardown $w $tok $prefix" >&2
+    fi
+  done
+  # The leftover judged above is this run's prefix only; the machine's
+  # totals are information, never judged (other runs own the rest).
+  nc=0; for d in "$SYS"/nvme*; do [ -e "$d" ] && nc=$((nc + 1)); done
+  echo "m0-own: machine totals (information, not judged): $nc NVMe controllers"
   exit $rc ;;
-*) die "usage: claim | spawn | record | pause | continue | teardown" ;;
+*) die "usage: claim | preflight | spawn | record | pause | continue | teardown" ;;
 esac

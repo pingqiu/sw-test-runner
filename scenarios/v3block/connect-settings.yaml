@@ -23,6 +23,9 @@ env:
   # The work directory is work_prefix + tag and the NQN prefix carries the tag;
   # empty: the run id without its dashes.
   run_tag: ""
+  # An exclusive scenario has the host alone: its claim is refused while any
+  # other run holds one, and refuses other runs while it runs (m0-own.sh claim).
+  exclusive: "false"
   work_prefix: "/root/connect-run-"
   # The generator. gen_seed is the run's seed; nightly_seed, when a nightly
   # driver drew gen_seed from one, is recorded next to it in the header.
@@ -70,7 +73,24 @@ phases:
         save_as: owner
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.WORK: "{{ work }}"
-        cmd: bash "$OWN" claim "$WORK"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # Before any daemon starts (DAG F5): refused when a listener of the run
+      # plan cannot be bound (a process outside the runner holds it), a port
+      # lies in the kernel's ephemeral range, a controller already carries
+      # this run's NQN prefix, or the run's network namespace exists. The
+      # machine's totals are printed as information, unjudged.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
       - action: exec
         node: host
         timeout: 20m

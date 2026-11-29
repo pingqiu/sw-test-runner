@@ -33,7 +33,9 @@ func checkerPython() string {
 // checkers/history_check.py. Green: HEAD
 // stays put, C5 judges both refused attempts under "ordinary delete" and
 // passes. Red control: the observation after the first refused attempt
-// shows HEAD moved; C5 FAILS, although the request's last attempt is ok.
+// shows HEAD moved by one, the holder's counters present and nothing
+// counted; C5 FAILS (a violation, rule (b)), although the request's last
+// attempt is ok. With the counters absent the same is UNKNOWN.
 func TestDriverRerunJudgedByC5(t *testing.T) {
 	py := checkerPython()
 	if py == "" {
@@ -48,11 +50,17 @@ func TestDriverRerunJudgedByC5(t *testing.T) {
 	}
 	ws := eqAnswer{out: strings.Join([]string{"volume: v1 (query snapshot, not authority to serve)", "replica: none", "epoch: none", "lease state: none", "holder: none",
 		"recorded ACK: none", "host: unknown (not recorded by the master); issued moves and bindings below are separate facts"}, "\n") + "\n"}
-	judge := func(shows []eqAnswer) map[string]any {
+	// The holder's HEAD-write counters (the observation's holder step, a
+	// script naming /status/durable): present, the same process, nothing
+	// counted; or not answered (the counters absent).
+	counters := eqAnswer{out: `{"ProcessID":"p1","HeadWrites":{},"UnknownOutcome":{},"LastPass":null,"PassesOk":0}`}
+	noCounters := eqAnswer{code: 1, errOut: "connection refused"}
+	judgeWith := func(holder eqAnswer, shows []eqAnswer) map[string]any {
 		t.Helper()
 		var hist string
 		c := eqCase{params: map[string]string{"volume": "v1"}, rules: []eqRule{
 			{"volume-delete", []eqAnswer{live, live, deleted}}, {"ops chunk show", shows}, {"ops workspace show", []eqAnswer{ws}},
+			{"/status/durable", []eqAnswer{holder}},
 			{"namePattern", []eqAnswer{{out: `["v1-01234567"]` + "\n"}}}, {"python3", []eqAnswer{{out: `["HEAD","VOLUME"]`}}}}}
 		r := runEq(t, func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 			hist = actx.History.Path()
@@ -83,6 +91,7 @@ func TestDriverRerunJudgedByC5(t *testing.T) {
 		}
 		return v["C5"]
 	}
+	judge := func(shows []eqAnswer) map[string]any { return judgeWith(counters, shows) }
 	findings := func(v map[string]any) string {
 		b, _ := json.MarshalIndent(v, "", " ")
 		return string(b)
@@ -92,9 +101,17 @@ func TestDriverRerunJudgedByC5(t *testing.T) {
 	if green["verdict"] != "PASS" || !strings.Contains(findings(green), "limit ordinary delete: 2 of 2 refusal(s) judged") {
 		t.Fatalf("green: %s", findings(green))
 	}
+	// Red: HEAD moved by one across the first refused attempt, the holder's
+	// counters present and nothing counted: another writer wrote HEAD, a
+	// violation (C5 rule (b)), though the request's last attempt is ok.
 	red := judge([]eqAnswer{head("5"), head("5"), head("6")})
-	if red["verdict"] != "FAIL" || !strings.Contains(findings(red), "(attempt 1, replaced by a later attempt) (ordinary delete) refused but its head changed") {
+	if red["verdict"] != "FAIL" || !strings.Contains(findings(red), "(attempt 1, replaced by a later attempt) (ordinary delete) refused: HEAD generation +1 a VIOLATION") {
 		t.Fatalf("red: %s", findings(red))
+	}
+	// The same with the counters absent: not explained, UNKNOWN, never a pass.
+	absent := judgeWith(noCounters, []eqAnswer{head("5"), head("5"), head("6")})
+	if absent["verdict"] != "UNKNOWN" || !strings.Contains(findings(absent), "(attempt 1, replaced by a later attempt) (ordinary delete) refused: HEAD generation +1 NOT explained") {
+		t.Fatalf("counters absent: %s", findings(absent))
 	}
 	// HEAD moves during the pause after attempt 1 (between the observation
 	// right after it and the one right before attempt 2): a baseline

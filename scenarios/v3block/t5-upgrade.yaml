@@ -43,6 +43,11 @@ env:
   weed: ""
   port_base: "21000"
   run_tag: ""
+  # An exclusive scenario has the host alone: its claim is refused while any
+  # other run holds one, and refuses other runs while it runs (m0-own.sh claim).
+  # True by default here: the pass line has timing rules (C6 and TM judge
+  # against seconds), which another run's load on the host would bend.
+  exclusive: "true"
   work_prefix: "/root/t5-run-"
   # The volumes' size: the row's is 1 GiB (size_bytes 1073741824,
   # durable_blocks 262144); the default is small, for the fake and one host.
@@ -149,7 +154,23 @@ phases:
         save_as: owner
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.WORK: "{{ work }}"
-        cmd: bash "$OWN" claim "$WORK"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # Before any daemon starts (DAG F5): refused when a listener of the run
+      # plan cannot be bound, a port lies in the kernel's ephemeral range, a
+      # controller already carries this run's NQN prefix, or the run's
+      # network namespace exists.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
       # The two builds, each from its own commit (T5 R1); bin/host starts as
       # a copy of bin/old.
       - action: exec
