@@ -1,7 +1,7 @@
 # T1 / G4 overhead harness
 
-The rc.1 lab comparison is not run during development. Its physical raw NVMe
-cells are **read-only**. The write baseline is always labelled
+The rc.1 lab comparison is not run during development. Raw reads and writes
+are **NOT RUN** this round: M01 has no writable raw device, and reading never-written blocks is not a measurement. The write baseline is always labelled
 **file on ext4, O_DIRECT, not raw** in each JSON/report row. True raw writes are
 NOT RUN; ublk is unsupported. No provisioning, attach, format, mount, service
 management or global cache clearing is hidden in this harness.
@@ -21,7 +21,7 @@ management or global cache clearing is hidden in this harness.
   counted only with the three file/product comparator labels, matching source revisions,
   the exact job/metric matrix and repeat IDs {1,2,3}, and individually counted participant results. The mixed job has one sample, not three.
 - `rehearse.py`: a 16 MiB ext4-file rehearsal (ordinary jobs 1 s, mixed job 3 s), with the actual
-  fio binary and a 2,000 create/write/fsync workload. It only plans raw reads;
+  fio binary and a 2,000 create/write/fsync workload. Its raw plan emits no jobs and prints NOT RUN;
   it never opens a raw device. No root, ports, mounts or services. Results are
   explicitly `counted=false`; it does not stand in for either release frontend.
 - `scenarios/v3block/t1-participant.yaml`: ordinary runner exec plus always
@@ -45,8 +45,7 @@ in the booked fixture's provenance; a pin is not proof which daemon is running.
 The baseline must already exist, be fully preallocated, and be a regular file
 on ext4. Release fio targets must be unmounted block devices identifying as
 SeaweedFS V3 BlockVol (NVMe/TCP) or BlockVol (iSCSI). The harness never creates a
-baseline or chooses a device during a counted run. For raw, fio has --readonly
-and only read jobs; raw writes/fsync/agent-filesystem rows stay NOT RUN.
+baseline or chooses a device during a counted run. For raw, planning emits no jobs and execution returns NOT RUN before any target lookup or subprocess. Both raw reads and writes move to a separately booked scratch partition, filled before reads; no physical mapping or M01 repartition is used.
 
 Every non-raw counted manifest contains exactly these six workloads:
 `npm-ci`, `git-clone`, `untar-5000`, `untar-100000`, `cold-find-stat`,
@@ -96,7 +95,7 @@ swblock run --allow-mutating \
   -env harness=/absolute/runner/scripts/t1/overhead.py \
   -env manifest=/absolute/participant.json -env output=/absolute/absent-results \
   scenarios/v3block/t1-participant.yaml
-python3 scripts/t1/report.py raw/result.json local/result.json nvme/result.json iscsi/result.json
+python3 scripts/t1/report.py local/result.json nvme/result.json iscsi/result.json
 ```
 
 Small native-ext4 rehearsal in a granted WSL slot:
@@ -117,13 +116,13 @@ M01 execution needs its separate packet, CI pause and lab token. It has not run.
 Before any timed read or write, the owned file or released frontend range is
 filled in full with fio sequential writes, refreshed random nonzero buffers
 and a final flush. The fill JSON must report exactly size_bytes written without
-an error; it is retained separately and is not a timing result. Raw NVMe remains
-read-only and is a separate non-gating diagnostic table (`mode: diagnostic`).
-Its existing contents are not modified or represented as a prepared thin-volume
-comparison. It runs only random and sequential reads, records physical model
-and serial, and never fills, writes or contributes to the G4 counted flag.
-The three complete file/product participants qualify G4 independently; omitted
-or failed raw diagnostics cannot qualify or disqualify that write comparison.
+an error; it is retained separately and is not a timing result. Raw reads and writes are NOT RUN in this round, with the explicit reason
+"no writable raw device on M01; reads of never-written blocks are not a measurement".
+The raw plan has no jobs; a raw invocation returns NOT RUN without preflight,
+lsblk, fio or opening the requested device. The three complete file/product
+participants qualify G4 independently. Raw read and write measurements move to
+a separately booked scratch partition: fill first, then read and write, in a
+separate non-gating table. No physical-mapping trick or M01 repartition.
 
 
 Every fio direction, including QD32, reports completion p50/p99/p99.9 in ms.
@@ -152,13 +151,14 @@ baseline_path, same_filesystem=true, physical={model,serial,filesystem_uuid}.
 The fixture must collect that mapping from the host and bind the named guest to
 its backing disk; this harness validates the pinned receipt but does not discover
 or prove a hypervisor mapping itself. An absent mapping refuses qualification.
-Raw read results are emitted under raw_rows, separate from the G4 rows; every
-row includes physical_medium and execution_scope. The write baseline label
-remains file on ext4, O_DIRECT, not raw. This is the like-for-like write baseline:
-the product also stores per-volume files under durable_root and syncs those
-files. Both sides therefore use the same ext4 filesystem and journal. Raw reads
-answer a separate device-overhead question; true raw writes require a later
-scratch-device booking and never repartition M01.
+The raw_rows table is empty this round; raw_read and raw_write both print
+NOT RUN with the reason. Every measured row includes physical_medium and
+execution_scope. The write baseline remains file on ext4, O_DIRECT, not raw.
+This is the like-for-like write baseline: the product also stores per-volume
+files under durable_root and syncs those files. Both sides therefore use the
+same ext4 filesystem and journal. Raw results, when later collected on a
+prepared scratch partition, answer a separate device-overhead question.
+
 
 Every command streams complete stdout/stderr to commands/ID/ before checking
 its result. command.json records argv, cwd, PID, deadline, exit status and

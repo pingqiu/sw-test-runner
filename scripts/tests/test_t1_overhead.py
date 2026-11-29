@@ -24,7 +24,7 @@ class T1Tests(unittest.TestCase):
 
     def test_raw_never_writes(self):
         jobs = self.m.plan(self.manifest())
-        self.assertEqual({j['name'] for j in jobs}, {'random-read-qd32','sequential-read'})
+        self.assertEqual(jobs, [])
         for j in jobs:
             self.assertIn('--readonly', j['argv'])
             self.assertNotIn('--rw=randwrite', j['argv'])
@@ -79,7 +79,9 @@ class T1Tests(unittest.TestCase):
             p=pathlib.Path(d)/'manifest.json';m=self.manifest();m['target']='/dev/DOES-NOT-EXIST';p.write_text(json.dumps(m))
             r=subprocess.run([sys.executable,str(SCRIPT),'--manifest',str(p),'--plan-only'],capture_output=True,text=True)
             self.assertEqual(r.returncode,0,r.stderr)
-            self.assertFalse(json.loads(r.stdout)['counted'])
+            planned=json.loads(r.stdout)
+            self.assertFalse(planned['counted']);self.assertEqual(planned['jobs'],[])
+            self.assertIn('no writable raw device on M01',planned['raw_read'])
             self.assertEqual(len(list(pathlib.Path(d).iterdir())),1)
 
     def test_timeout_kills_and_reaps_its_group(self):
@@ -197,14 +199,16 @@ class CustodyControls(unittest.TestCase):
             if kind in ('nvme-tcp','iscsi'):
                 r['postfill_wait']={'status':'IDLE'}
                 r['cut_windows']=[dict(name=c['name'],repeat=c['repeat'],cut_overlap=c['name']=='mixed-70r30w') for c in r['fio']]
+            if kind=='raw-readonly':r.update(status='NOT RUN',fio=[],workloads=[])
             rs.append(r)
         self.assertTrue(report.summarize(rs)['counted'])
         self.assertTrue(report.summarize(rs[1:])['counted'])
         summary=report.summarize(rs)
-        self.assertTrue(summary['raw_rows'])
+        self.assertEqual(summary['raw_rows'],[])
+        self.assertIn('no writable raw device on M01',summary['raw_read'])
         self.assertFalse(any(row['label']==self.m.LABELS['raw-readonly'] for row in summary['rows']))
         failed_raw=copy.deepcopy(rs);failed_raw[0]['status']='FAILED'
-        self.assertTrue(report.summarize(failed_raw)['counted'])
+        with self.assertRaises(ValueError):report.summarize(failed_raw)
         for mutation in ('delete_job','delete_metric','duplicate_repeat','different_disk','different_fs','different_scope'):
             broken=copy.deepcopy(rs)
             if mutation=='delete_job':broken[1]['fio'].pop()
@@ -219,18 +223,13 @@ class ObservationControls(unittest.TestCase):
     setUpClass=T1Tests.__dict__['setUpClass']
     manifest=T1Tests.manifest
 
-    def test_raw_execution_never_fills_or_counts(self):
-        raw={'jobs':[dict(error=0,read=dict(iops=1,bw_bytes=4096,clat_ns=dict(percentile={'50':1,'99':2,'99.9':3})))]}
-        def execute(argv,*args,**kwargs):
-            if argv[0]=='lsblk':return json.dumps(dict(blockdevices=[dict(model='disk',serial='one')]))
-            if '--version' in argv:return 'fio fixture'
-            self.assertIn('--readonly',argv)
-            return json.dumps(raw)
-        with tempfile.TemporaryDirectory() as d,patch.object(self.m,'preflight'),patch.object(self.m,'execute',side_effect=execute),patch.object(self.m,'fill_plan') as fill:
-            m=self.manifest();m['mode']='diagnostic'
+    def test_raw_execution_is_not_run_without_target_or_subprocess_access(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(self.m,'preflight') as preflight,patch.object(self.m,'execute') as execute,patch.object(self.m,'fill_plan') as fill:
+            m=self.manifest();m['mode']='diagnostic';m['target']='/dev/DOES-NOT-EXIST'
             result=self.m.run(m,pathlib.Path(d)/'result',False)
-            self.assertFalse(result['counted']);self.assertEqual(result['status'],'PASS')
-            fill.assert_not_called()
+            self.assertFalse(result['counted']);self.assertEqual(result['status'],'NOT RUN')
+            self.assertIn('no writable raw device on M01',result['reason'])
+            preflight.assert_not_called();execute.assert_not_called();fill.assert_not_called()
 
     def test_flush_uses_deadlined_separate_worker(self):
         with patch.object(self.m,'execute') as execute:

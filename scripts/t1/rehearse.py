@@ -37,4 +37,4 @@ with (root/'raw-plan-output.json').open('w') as out:
 subprocess.run([str(python),str(script/'overhead.py'),'--manifest',str(manifest),'--output',str(root/'results'),'--allow-mutating'],check=True)
 with (root/'summary.json').open('w') as out:
  subprocess.run([str(python),str(script/'report.py'),str(root/'results/result.json')],stdout=out,check=True)
-print('REHEARSAL PASS; counted=false; raw was plan-only; release frontends/workload kit NOT RUN')
+print('REHEARSAL PASS; counted=false; raw NOT RUN (plan has no jobs); release frontends/workload kit NOT RUN')

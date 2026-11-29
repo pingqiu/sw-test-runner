@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """T1 participant benchmark; setup/teardown belongs to the runner scenario.
 
-Raw NVMe is always read-only. Writes use a preallocated ext4 file or an
+Raw reads and writes are NOT RUN in this round. Writes use a preallocated ext4 file or an
 explicitly identified released frontend. Rehearsals never emit counted evidence.
 """
 import argparse
@@ -28,6 +28,7 @@ LABELS = {'raw-readonly':'raw NVMe, read-only',
           'file-ext4-direct':'file on ext4, O_DIRECT, not raw',
           'nvme-tcp':'release walstore-chunk, NVMe/TCP',
           'iscsi':'release walstore-chunk, iSCSI'}
+RAW_NOT_RUN='NOT RUN: no writable raw device on M01; reads of never-written blocks are not a measurement; raw fill/read/write deferred to a separately booked scratch partition'
 WORKLOADS = {'npm-ci','git-clone','untar-5000','untar-100000','cold-find-stat','create-fsync-2000'}
 
 def require(ok, reason):
@@ -56,14 +57,13 @@ def plan(m):
         if kind in ('nvme-tcp','iscsi'):require(m.get('product_binary') in pins,'release binary must be pinned')
         if kind!='raw-readonly':
             require(len(m.get('workloads',[]))==6 and {w['name'] for w in m['workloads']}==WORKLOADS,'all six README workloads required')
+    if kind=='raw-readonly':return []
     common=[m.get('fio','fio'),'--output-format=json','--size='+str(size),'--offset='+str(offset),
             '--filename='+target,'--allow_file_create=0','--direct=1','--time_based=1',
             '--runtime='+str(runtime),'--ramp_time='+str(ramp),'--numjobs=1',
             '--group_reporting=1','--percentile_list=50:99:99.9','--clat_percentiles=1','--lat_percentiles=1']
-    defs=[('random-read-qd32','randread','4k',32),('sequential-read','read','1m',32)]
-    if kind!='raw-readonly':
-        defs=[('write-fsync-qd1','randwrite','4k',1),*defs,
-              ('random-write-qd32','randwrite','4k',32),('sequential-write','write','1m',32)]
+    defs=[('write-fsync-qd1','randwrite','4k',1),('random-read-qd32','randread','4k',32),
+          ('sequential-read','read','1m',32),('random-write-qd32','randwrite','4k',32),('sequential-write','write','1m',32)]
     jobs=[]
     for repeat in range(1,reps+1):
         for name,rw,bs,qd in defs:
@@ -71,7 +71,6 @@ def plan(m):
                          '--ioengine='+('psync' if qd==1 else 'libaio')]
             if qd==1:argv+=['--fsync=1']
             if rw in ('write','randwrite'):argv+=['--end_fsync=1']
-            if kind=='raw-readonly':argv+=['--readonly']
             jobs.append(dict(name=name,repeat=repeat,label=LABELS[kind],argv=argv))
     if kind!='raw-readonly':
         duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 3)
@@ -347,29 +346,27 @@ def run(m,output,allow_mutating):
     output.mkdir(parents=False,exist_ok=False)
     result=dict(schema='t1-result/v1',mode=m.get('mode'),counted=False,label=LABELS.get(m.get('kind')),
                 product_revision=m.get('product_revision'),runner_revision=m.get('runner_revision'),
-                status='FAILED',fio=[],workloads=[],unsupported=['ublk'],raw_write='NOT RUN: no sacrificial device')
+                status='FAILED',fio=[],workloads=[],unsupported=['ublk'],raw_read=RAW_NOT_RUN,raw_write=RAW_NOT_RUN)
     def progress(stage):
         result['stage']=stage
         (output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     token=AUDIT.set(output/'commands')
     progress('PREFLIGHT')
     try:
-        jobs=plan(m);preflight(m,allow_mutating)
+        jobs=plan(m)
+        if m['kind']=='raw-readonly':
+            result.update(kind=m['kind'],status='NOT RUN',reason=RAW_NOT_RUN)
+            return result
+        preflight(m,allow_mutating)
         result['kind']=m['kind'];result['repetitions']=m.get('repetitions',3)
         result['workload_inputs']={w['name']:bind_workload(m,w,1) for w in m.get('workloads',[])}
         result['execution_scope']=m.get('execution_scope','host')
         if m['mode']=='counted':result['physical']=physical_identity(m)
-        if m['kind']=='raw-readonly':
-            result['range_preparation']='NOT MODIFIED: existing raw contents; diagnostic only'
-            media=json.loads(execute(['lsblk','-d','-J','-o','MODEL,SERIAL',m['target']],10))['blockdevices']
-            require(len(media)==1 and media[0].get('model') and media[0].get('serial'),'physical raw model/serial required')
-            result['physical']=dict(model=media[0]['model'].strip(),serial=media[0]['serial'].strip())
-        else:
-            progress('FILL')
-            fill=execute(fill_plan(m),m.get('fill_timeout_seconds',1800))
-            rawfill=json.loads(fill);require(len(rawfill.get('jobs',[]))==1 and rawfill['jobs'][0].get('error')==0 and rawfill['jobs'][0].get('write',{}).get('io_bytes')==m['size_bytes'],'incomplete range fill')
-            (output/'fill.json').write_text(fill)
-            result['filled_bytes']=m['size_bytes']
+        progress('FILL')
+        fill=execute(fill_plan(m),m.get('fill_timeout_seconds',1800))
+        rawfill=json.loads(fill);require(len(rawfill.get('jobs',[]))==1 and rawfill['jobs'][0].get('error')==0 and rawfill['jobs'][0].get('write',{}).get('io_bytes')==m['size_bytes'],'incomplete range fill')
+        (output/'fill.json').write_text(fill)
+        result['filled_bytes']=m['size_bytes']
         if m['kind'] in ('nvme-tcp','iscsi'):
             progress('POST_FILL_WAIT')
             result['postfill_wait']=wait_postfill_idle(m,output)
@@ -443,7 +440,7 @@ def main():
     a=p.parse_args()
     try:
         m=json.loads(a.manifest.read_text());jobs=plan(m)
-        if a.plan_only:print(json.dumps(dict(mode=m['mode'],counted=False,label=LABELS[m['kind']],jobs=jobs),indent=2));return 0
+        if a.plan_only:print(json.dumps(dict(mode=m['mode'],counted=False,label=LABELS[m['kind']],jobs=jobs,raw_read=RAW_NOT_RUN,raw_write=RAW_NOT_RUN),indent=2));return 0
         require(a.output is not None,'--output required for execution')
         print(json.dumps(run(m,a.output,a.allow_mutating),indent=2));return 0
     except Exception as e:print('T1 refused/failed: '+str(e),file=sys.stderr);return 1
