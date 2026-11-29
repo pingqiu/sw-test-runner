@@ -292,8 +292,8 @@ signal.pause()`
 		} else if b, _ := os.ReadFile(m[0]); strings.TrimSpace(string(b)) != strconv.Itoa(pid) {
 			t.Fatalf("%s: pid file %q, spawn answered %d", name, b, pid)
 		}
-		if err := syscall.Kill(pid, sig); err != nil {
-			t.Fatal(err)
+		if !ownTestProc(t, pid).signal(sig) {
+			t.Fatalf("%s: pid %d not signalled", name, pid)
 		}
 		want := map[string]string{"term": "0", "kill": "137"}[name]
 		var got string
@@ -329,7 +329,10 @@ func TestOwnSpawnSameNameUsesItsOwnExchange(t *testing.T) {
 		t.Fatalf("first spawn %d %q", code, out)
 	}
 	first, _ := strconv.Atoi(strings.TrimSpace(out))
-	_ = syscall.Kill(first, syscall.SIGKILL)
+	firstProc := ownTestProc(t, first)
+	if !firstProc.signal(syscall.SIGKILL) {
+		t.Fatalf("the first launch (pid %d) was not signalled", first)
+	}
 	firstExit := filepath.Join(work, "log", "m."+strconv.Itoa(first)+".exit")
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		if _, err := os.Stat(firstExit); err == nil {
@@ -339,13 +342,16 @@ func TestOwnSpawnSameNameUsesItsOwnExchange(t *testing.T) {
 	if _, err := os.Stat(firstExit); err != nil {
 		t.Fatalf("the first launch's exit status was not recorded: %v", err)
 	}
+	if !firstProc.waitGone(5 * time.Second) {
+		t.Fatal("the first launch is still running")
+	}
 	// The second launch of "m", its publication delayed 1 s.
 	out, code = own(t, []string{"OWN_TEST_PUBLISH_DELAY=1"}, "spawn", work, tok, "m", "--", "sleep", "60")
 	if code != 0 {
 		t.Fatalf("second spawn %d %q", code, out)
 	}
 	second, _ := strconv.Atoi(strings.TrimSpace(out))
-	t.Cleanup(func() { _ = syscall.Kill(second, syscall.SIGKILL) })
+	ownTestProc(t, second)
 	if second == first || second == 0 {
 		t.Fatalf("the same-name restart answered pid %d (the first launch was %d)", second, first)
 	}
@@ -449,7 +455,7 @@ func TestOwnSpawnNeverLeavesAnUnownedChild(t *testing.T) {
 // the command on its own (never stopped).
 func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	needLinux(t)
-	launch := func(stop bool) (string, string, string, string) {
+	launch := func(stop bool) (string, string, string, string, *testProc) {
 		dir := t.TempDir()
 		work := filepath.Join(dir, "work")
 		tok, _ := own(t, nil, "claim", work)
@@ -465,13 +471,13 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 			t.Fatalf("spawn %d %q", code, out)
 		}
 		pid := strings.TrimSpace(out)
-		t.Cleanup(func() {
-			if n, err := strconv.Atoi(pid); err == nil {
-				_ = syscall.Kill(n, syscall.SIGKILL)
-			}
-		})
+		n, err := strconv.Atoi(pid)
+		if err != nil {
+			t.Fatalf("spawn answered %q", pid)
+		}
+		proc := ownTestProc(t, n)
 		ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
-		return pid, tag, string(ledger), work
+		return pid, tag, string(ledger), work, proc
 	}
 	stat := func(pid string) (string, string, string) {
 		b, err := os.ReadFile("/proc/" + pid + "/stat")
@@ -490,7 +496,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid, tag, ledger, work := launch(true)
+	pid, tag, ledger, work, proc := launch(true)
 	var state, start, cmdline string
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if state, start, cmdline = stat(pid); state == "T" {
@@ -514,20 +520,15 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	if _, _, c := stat(pid); !strings.HasPrefix(c, "sleep "+tag) {
 		t.Fatalf("stopped after its exec, the command line is %q", c)
 	}
-	n, _ := strconv.Atoi(pid)
-	if err := syscall.Kill(n, syscall.SIGKILL); err != nil {
-		t.Fatal(err)
+	if proc.start != start || !proc.signal(syscall.SIGKILL) {
+		t.Fatalf("the stopped process (start %s, owned %s) was not signalled", start, proc.start)
 	}
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		if s, st, _ := stat(pid); s == "" || s == "Z" || st != start {
-			break
-		}
-	}
-	if s, st, _ := stat(pid); s != "" && s != "Z" && st == start {
+	if !proc.waitGone(5 * time.Second) {
+		s, _, _ := stat(pid)
 		t.Fatalf("the stopped process survived SIGKILL: state %q", s)
 	}
 	// Red control: without the stop, the command runs on its own.
-	pid, tag, _, _ = launch(false)
+	pid, tag, _, _, _ = launch(false)
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
 			break
