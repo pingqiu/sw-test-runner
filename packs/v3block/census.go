@@ -186,7 +186,10 @@ func netCutNeedsCensus(s *tr.Scenario) []error {
 				if m := regexp.MustCompile(`^\{\{\s*(\w+)\s*\}\}$`).FindStringSubmatch(v); m != nil {
 					v = strings.TrimSpace(s.Env[m[1]])
 				}
-				uses = uses || (v != "" && v != "0")
+				// No cuts: empty, "off" (the generated run's own word,
+				// randomrun reads fault_net_cut "" or "off" as none) or 0.
+				// Any other value is a use: it is not parsed as a number here.
+				uses = uses || !(v == "" || strings.EqualFold(v, "off") || v == "0")
 			}
 			if uses && !census {
 				return []error{fmt.Errorf("scenario %q: phase %q, action %d (%s) uses a net_cut fault and no v3_census_check step comes before it: "+

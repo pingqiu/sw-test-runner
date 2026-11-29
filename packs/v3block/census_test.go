@@ -175,11 +175,15 @@ func TestANetCutScenarioWithoutTheCensusStepIsRefusedAtLoad(t *testing.T) {
 		y      string
 		refuse bool
 	}{
-		"a cut without the census":        {fmt.Sprintf(head, "nocensus", "0") + cut, true},
-		"a cut before the census":         {fmt.Sprintf(head, "late", "0") + cut + census, true},
-		"a generated run with net cuts":   {fmt.Sprintf(head, "gen", "2") + gen, true},
-		"the census, then the cut":        {fmt.Sprintf(head, "ok", "0") + census + cut, false},
-		"a generated run with no net cut": {fmt.Sprintf(head, "gen0", "0") + gen, false},
+		"a cut without the census":            {fmt.Sprintf(head, "nocensus", "0") + cut, true},
+		"a cut before the census":             {fmt.Sprintf(head, "late", "0") + cut + census, true},
+		"a generated run with net cuts":       {fmt.Sprintf(head, "gen", "2") + gen, true},
+		"the census, then the cut":            {fmt.Sprintf(head, "ok", "0") + census + cut, false},
+		"a generated run with no net cut":     {fmt.Sprintf(head, "gen0", "0") + gen, false},
+		"a generated run with net cuts off":   {fmt.Sprintf(head, "genoff", "off") + gen, false},
+		"a generated run with net cuts empty": {fmt.Sprintf(head, "genempty", "") + gen, false},
+		"a generated run with net cuts given as off": {fmt.Sprintf(head, "genoff2", "2") +
+			"      - {action: v3_gen_run, node: host, fault_net_cut: \"off\"}\n", false},
 	} {
 		errs := load(c.y)
 		got := strings.Join(func() []string {
