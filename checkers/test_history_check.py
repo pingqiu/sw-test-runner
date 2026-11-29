@@ -2105,15 +2105,15 @@ class C0StalledMasterRestart(unittest.TestCase):
         if harness_stop:
             recs += [{'seq': 2, 'kind': 'invoke', 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'args': {'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, 'mono_ns': 2},
                      {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'mono_ns': 3, 'outcome': 'ok',
-                      'result': {'attempts': [{'attempt': 1, 'pid': '88', 'start': '800', 'continued': True, 'port_held': 'false', 'killed': True}]}}]
+                      'result': {'attempts': [{'attempt': 1, 'pid': '88', 'start': '800', 'continued': True, 'port_held': 'false', 'killed': True, 'stopped': True}]}}]
         n = len(recs)
-        stall = {'pid': '88', 'start': '800', 'state': state, 'wchan': 'futex_wait_queue', 'since_reload_ms': '5012', 'bound_s': '5', 'sigquit': 'sent',
+        stall = {'name': 'blockmaster-restart1', 'pid': '88', 'start': '800', 'state': state, 'wchan': 'futex_wait_queue', 'since_reload_ms': '5012', 'bound_s': '5', 'sigquit': 'sent',
                  'file': '/w/log/blockmaster-restart1.88.stall', 'log': '/w/log/blockmaster-restart1.log',
                  'dump_header': 'goroutine 1 [select]', 'dump_frames': self.FRAMES}
         recs += [{'seq': n + 1, 'kind': 'invoke', 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'args': {'process': 'blockmaster'}, 'mono_ns': n + 1},
                  {'seq': n + 2, 'kind': 'observe', 'client': 'runner', 'verb': 'stall', 'mono_ns': n + 2, 'result': stall},
                  {'seq': n + 3, 'kind': 'complete', 'of': n + 1, 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'mono_ns': n + 3, 'outcome': 'unknown',
-                  'result': {'detail': 'stall: ...'}},
+                  'result': {'detail': 'stall: ...', 'name': 'blockmaster-restart1', 'pid': '88', 'pid_start': '800'}},
                  {'seq': n + 4, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': n + 4, 'result': {'healthy': True, 'down': [], 'not_serving': []}},
                  {'seq': n + 5, 'kind': 'end', 'mono_ns': n + 5}]
         return recs
@@ -2217,7 +2217,7 @@ class C0StalledMasterRestart(unittest.TestCase):
             st['sigquit'] = 'not sent: the identity changed or is unreadable'   # the restart's own verdict aside
             v = hc.check(dump(recs))['C0']
             self.assertFalse(any('product finding candidate' in x for x in v['findings']), (name, v))
-            self.assertTrue(any("the stall's state is not known" in x or 'its goroutine dump is not known' in x for x in v['findings']), (name, v))
+            self.assertTrue(any("the stall's state is not known" in x or 'its goroutine dump is not known' in x or 'not attributed' in x for x in v['findings']), (name, v))
             stall_kinds = [hc.kind_of(x) for x in v['findings'] if '(stall seq' in x]
             self.assertNotIn('violation', stall_kinds, (name, v))
         # Alone (the restart harness-ended aside), an unknown stall keeps C0 UNKNOWN.
@@ -2226,6 +2226,31 @@ class C0StalledMasterRestart(unittest.TestCase):
         st.pop('state')
         v = hc.check(dump(recs))['C0']
         self.assertEqual(v.get('fail_kind'), 'coverage', v)   # harness-ended (coverage) + the unknown stall as a note
+
+    # Review P2 (6102802374): an attempt that only aimed at the pid is no
+    # harness stop; a stall that does not name the restart's launch is not
+    # attributed (UNKNOWN, the restart not harness-ended).
+    def test_red_an_attempt_that_did_not_stop_it_is_no_harness_stop(self):
+        recs = self.recs('T', harness_stop=True)
+        recs[2]['result']['attempts'][0]['stopped'] = False
+        v = hc.check(dump(recs))['C0']
+        self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), v)
+        recs[2]['result']['attempts'][0].pop('stopped')   # an older record: proves nothing
+        v = hc.check(dump(recs))['C0']
+        self.assertFalse(any('by the harness' in x for x in v['findings']), v)
+
+    def test_red_a_stall_of_another_launch_is_not_attributed(self):
+        for key, val in (('pid', '89'), ('start', '801'), ('name', 'blockmaster-restart2'), ('name', None)):
+            recs = self.recs('S')
+            st = next(r for r in recs if r.get('verb') == 'stall')['result']
+            if val is None:
+                st.pop(key)
+            else:
+                st[key] = val
+            v = hc.check(dump(recs))['C0']
+            self.assertFalse(any('harness-ended' in x or 'product finding candidate' in x for x in v['findings']), (key, val, v))
+            self.assertTrue(any("does not match the restart's launch: not attributed" in x for x in v['findings']), (key, val, v))
+            self.assertTrue(any(x.startswith('outcome unknown: restart') for x in v['findings']), (key, val, v))
 
     def test_c6_never_resolves_the_restart(self):
         for state in ('T', 'S'):

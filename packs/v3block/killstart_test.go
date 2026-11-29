@@ -74,7 +74,7 @@ func TestKillStartingCatchesTheBinaryInItsStart(t *testing.T) {
 	}
 	// Per attempt, what C5 reads: let go, the port at the kill, the kill certain.
 	att, _ := c.Result["attempts"].([]any)
-	if a, _ := att[0].(map[string]any); len(att) != 1 || a["continued"] != true || a["port_held"] != "false" || a["killed"] != true || a["pid"] != "88" || a["start"] != "800" {
+	if a, _ := att[0].(map[string]any); len(att) != 1 || a["continued"] != true || a["port_held"] != "false" || a["killed"] != true || a["pid"] != "88" || a["start"] != "800" || a["stopped"] != true {
 		t.Errorf("attempts %v", att)
 	}
 	var inv tr.HistoryRecord

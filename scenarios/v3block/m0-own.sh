@@ -256,13 +256,20 @@ spawn)
         if [ -e "$cf" ] && [ ! -r "$cf" ]; then
           catches_alive=unreadable catch_stop=unreadable
         elif [ -e "$cf" ]; then
-          while read -r kind c t _; do
-            case "$kind" in
-              begin) cp=${c#catch=}; cpid=${cp%@*}; cst=${cp#*@}
-                     [ "$(start_of "$cpid" 2>/dev/null)" = "$cst" ] && catches_alive="$catches_alive $cp->${t#target=}" ;;
-              stop) [ "${t#target=}" = "$pid@$st" ] && catch_stop="$catch_stop ${c#catch=}" ;;
-            esac
-          done < "$cf"
+          # Read whole first: a failed read is unreadable, never partial
+          # evidence. A STOP counts only by its receipt ("stopped"), never
+          # by the intent written before the signal ("stop").
+          if ledger=$(cat "$cf" 2>/dev/null); then
+            while read -r kind c t _; do
+              case "$kind" in
+                begin) cp=${c#catch=}; cpid=${cp%@*}; cst=${cp#*@}
+                       [ "$(start_of "$cpid" 2>/dev/null)" = "$cst" ] && catches_alive="$catches_alive $cp->${t#target=}" ;;
+                stopped) [ "${t#target=}" = "$pid@$st" ] && catch_stop="$catch_stop ${c#catch=}" ;;
+              esac
+            done <<< "$ledger"
+          else
+            catches_alive=unreadable catch_stop=unreadable
+          fi
         fi
         # The stall is recorded BEFORE any signal: written, renamed into
         # place and read back with sigquit=pending; a failed write, rename or

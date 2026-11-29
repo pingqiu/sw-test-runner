@@ -600,6 +600,14 @@ def c0(recs):
             f.append(Coverage('cell not exercised: %s: %s' % (name, (comp.get('result') or {}).get('detail', ''))))
         elif comp['outcome'] == 'unknown':
             stalled = stall_of(recs, inv, comp)
+            if stalled is not None and not stall_matches(stalled, comp):
+                # A stall that does not name this restart's launch (name, pid,
+                # start): not attributed. UNKNOWN, and the restart is judged
+                # as any unknown (not harness-ended).
+                env.append('seq %d restart %s (stall seq %d): stall: its identity (name %r, pid %r, start %r) does not match the restart\'s launch: not attributed'
+                           % (inv['seq'], MASTER, stalled['seq'], (stalled.get('result') or {}).get('name'), (stalled.get('result') or {}).get('pid'),
+                              (stalled.get('result') or {}).get('start')))
+                stalled = None
             if stalled is not None:
                 # A master restart during which the stall watch fired: two
                 # verdicts. The STALL is classed by the evidence the history
@@ -651,17 +659,28 @@ def stall_of(recs, inv, comp):
     return next((r for r in recs if inv['seq'] < r['seq'] < comp['seq'] and r['kind'] == 'observe' and r.get('verb') == 'stall'), None)
 
 
+def stall_matches(stall, comp):
+    """Whether the stall observation names the restart's launched identity:
+    its launch name, pid and start time equal those the restart's
+    completion records (name, pid, pid_start), each present."""
+    res, launched = stall.get('result') or {}, comp.get('result') or {}
+    keys = (('name', 'name'), ('pid', 'pid'), ('start', 'pid_start'))
+    return all(res.get(a) not in (None, '') and str(res.get(a)) == str(launched.get(b)) for a, b in keys)
+
+
 def harness_stop_of(recs, pid, start):
     """The seq of the harness's own record of stopping the process (pid,
     start): a kill during start (the kill-start catch) whose per-attempt
-    facts name that pid and start time; None when the history holds none."""
+    facts name that pid and start time AND record that its stop went and the
+    process was seen stopped (stopped true); an attempt that only aimed at
+    it proves nothing. None when the history holds none."""
     if not pid or not start:
         return None
     for inv, comp in operations(recs):
         if inv['verb'] != 'kill' or (inv.get('args') or {}).get('during') != 'start' or comp is None:
             continue
         for a in (comp.get('result') or {}).get('attempts') or []:
-            if isinstance(a, dict) and str(a.get('pid')) == str(pid) and str(a.get('start')) == str(start):
+            if isinstance(a, dict) and str(a.get('pid')) == str(pid) and str(a.get('start')) == str(start) and a.get('stopped') is True:
                 return inv['seq']
     return None
 

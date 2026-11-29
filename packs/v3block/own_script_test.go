@@ -3,6 +3,7 @@
 package v3block
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -813,11 +814,11 @@ func TestCatchLedgerAndTheStallWatch(t *testing.T) {
 		if len(f) >= 2 && strings.HasPrefix(f[1], "catch=") {
 			kinds = append(kinds, f[0])
 		}
-		if (f[0] == "begin" || f[0] == "stop") && (len(f) < 3 || f[2] != target) {
+		if (f[0] == "begin" || f[0] == "stop" || f[0] == "stopped") && (len(f) < 3 || f[2] != target) {
 			t.Errorf("ledger line %q does not name %s", l, target)
 		}
 	}
-	if strings.Join(kinds, " ") != "begin stop end" {
+	if strings.Join(kinds, " ") != "begin stop stopped end" {
 		t.Fatalf("the catch's ledger: %q", lines)
 	}
 	launched.stop(5 * time.Second) // stopped by the catch: SIGKILL, not the teardown's SIGTERM
@@ -825,7 +826,9 @@ func TestCatchLedgerAndTheStallWatch(t *testing.T) {
 	// that recorded a STOP of the stalled pid at its start, and one alive
 	// whose target is another process.
 	me := fmt.Sprintf("%d@%s", os.Getpid(), procStartOf(os.Getpid()))
-	watch := func(name string, stopsIt bool) map[string]string {
+	// receipt: write the "stopped" receipt too (a STOP that went), or only
+	// the "stop" intent (a STOP that did not).
+	watch := func(name string, stopsIt, receipt bool) map[string]string {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -838,10 +841,22 @@ print("durable authority reload: 1 records", flush=True)
 time.sleep(5)
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen()
 time.sleep(60)`
-		cmd := exec.Command("bash", ownScript, "spawn", work, tok, name, "--stall", "2", port, "--", py, "-c", code, port)
+		// Bounded and joined on every path, a failed publication included.
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+		cmd := exec.CommandContext(ctx, "bash", ownScript, "spawn", work, tok, name, "--stall", "2", port, "--", py, "-c", code, port)
+		cmd.WaitDelay = 5 * time.Second
 		if err := cmd.Start(); err != nil {
+			cancel()
 			t.Fatal(err)
 		}
+		waited := false
+		defer func() {
+			if !waited {
+				cancel()
+				_ = cmd.Wait()
+			}
+			cancel()
+		}()
 		var pub []string
 		for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && len(pub) != 2; time.Sleep(20 * time.Millisecond) {
 			if m, _ := filepath.Glob(filepath.Join(work, "log", name+".*.pid")); len(m) == 1 {
@@ -861,15 +876,24 @@ time.sleep(60)`
 			t.Fatal(err)
 		}
 		fmt.Fprintf(lf, "begin catch=%s target=%s\nstop catch=%s target=%s at=1\n", me, tgt, me, tgt)
+		if receipt {
+			fmt.Fprintf(lf, "stopped catch=%s target=%s at=2\n", me, tgt)
+		}
 		lf.Close()
 		_ = cmd.Wait()
+		waited = true
 		b, _ := os.ReadFile(filepath.Join(work, "log", name+"."+pub[0]+".stall"))
 		return killStartFacts(string(b))
 	}
-	if f := watch("stopped", true); !strings.Contains(f["catch_stop"], me) || !strings.Contains(f["catches_alive"], me+"->") {
+	if f := watch("stopped", true, true); !strings.Contains(f["catch_stop"], me) || !strings.Contains(f["catches_alive"], me+"->") {
 		t.Errorf("a live catch that recorded the STOP: %v", f)
 	}
-	if f := watch("other", false); f["catch_stop"] != "" || !strings.Contains(f["catches_alive"], me+"->1@1") {
+	if f := watch("other", false, true); f["catch_stop"] != "" || !strings.Contains(f["catches_alive"], me+"->1@1") {
 		t.Errorf("red control: a live catch of another target: %v", f)
+	}
+	// Review P2 (6102802374): the intent written before a STOP that did not
+	// go (no "stopped" receipt) is no harness stop.
+	if f := watch("intent", true, false); f["catch_stop"] != "" || !strings.Contains(f["catches_alive"], me+"->") {
+		t.Errorf("red control: a STOP intent without its receipt: %v", f)
 	}
 }

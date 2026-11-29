@@ -1393,13 +1393,21 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 	if h, f := parseGoroutineOne("no dump here\n"); h != "" || len(f) != 0 {
 		t.Errorf("no dump: %q %q", h, f)
 	}
+	// Review P2 (6102802374): the runtime's system traceback header form.
+	if h, f := parseGoroutineOne("goroutine 1 gp=0xc000002380 m=nil [select]:\nmain.main()\n\t/src/cmd/blockmaster/main.go:212 +0x5a5\n\n"); h != "goroutine 1 gp=0xc000002380 m=nil [select]" || len(f) != 1 || f[0] != want[0] {
+		t.Errorf("the gp= header: %q %q", h, f)
+	}
 	// The block extracted from a real log by the shell: the last dump's.
 	if sh, err := exec.LookPath("bash"); err == nil {
 		lg := filepath.Join(t.TempDir(), "m.log")
 		if err := os.WriteFile(lg, []byte("durable authority reload: 1 records\n"+strings.Replace(dump, "select, 2 minutes", "select, 1 minutes", 1)+"later\n"+dump), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, err := exec.Command(sh, "-c", goroutineOneCmd(filepath.ToSlash(lg))).Output()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, sh, "-c", goroutineOneCmd(filepath.ToSlash(lg)))
+		cmd.WaitDelay = 5 * time.Second
+		out, err := cmd.Output()
 		if h, f := parseGoroutineOne(string(out)); err != nil || h != "goroutine 1 [select, 2 minutes]" || !slices.Equal(f, want) {
 			t.Errorf("from the log: %q %q (%v)\n%s", h, f, err, out)
 		}
@@ -1419,14 +1427,46 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 	if out, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second); err != nil || out["value"] != tr.OutcomeUnknown {
 		t.Fatalf("%v %v", out, err)
 	}
+	var seen bool
 	for _, r := range closeRecords(t, actx, p) {
 		if r.Verb == "stall" {
 			got, _ := r.Result["dump_frames"].([]any)
-			if r.Result["dump_header"] != "goroutine 1 [select, 2 minutes]" || len(got) != 2 || got[0] != want[0] {
+			if r.Result["dump_header"] != "goroutine 1 [select, 2 minutes]" || len(got) != 2 || got[0] != want[0] || r.Result["dump_error"] != nil {
 				t.Errorf("stall observation %+v", r.Result)
 			}
-			return
+			seen = true
 		}
 	}
-	t.Fatal("no stall observation")
+	if !seen {
+		t.Fatal("no stall observation")
+	}
+	// Review P2 (6102802374): a failed or cut extraction, and an unreadable
+	// log, are recorded as dump_error, never as an empty dump.
+	for name, c := range map[string]struct {
+		ans  fakeAnswer
+		want string
+	}{
+		"failed":     {fakeAnswer{code: 124, errOut: "timeout"}, "the extraction failed (exit 124)"},
+		"unreadable": {ok("dump_error=unreadable\n"), "is unreadable"},
+		"no dump":    {ok(""), "no goroutine 1 in the log"},
+	} {
+		actx, p, e := faultSetup(t)
+		masterKilled(actx)
+		f := (&fakeNode{}).
+			on("/proc/77", ok("absent\n")).
+			on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
+			on("/own.sh spawn", ok("88\n")).
+			on("stall_absent", ok(stall)).
+			on("goroutine 1", c.ans).
+			on("/proc/88", ok("start 800\n")).
+			on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
+		if _, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range closeRecords(t, actx, p) {
+			if r.Verb == "stall" && !strings.Contains(fmt.Sprint(r.Result["dump_error"]), c.want) {
+				t.Errorf("%s: dump_error %v", name, r.Result["dump_error"])
+			}
+		}
+	}
 }

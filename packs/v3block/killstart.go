@@ -145,7 +145,9 @@ func argvFlag(argv []string, flag string) string {
 // Every catch also keeps the run's catch ledger, stoplog (WORK/log/
 // catch-stops; empty: none): "begin catch=PID@START target=PID@START" when
 // it starts, "stop catch=... target=... at=NS" right before each SIGSTOP it
-// sends, "end catch=..." when it exits, so a stall watch can tell a stop
+// sends (the intent), "stopped catch=... target=... at=NS" once that SIGSTOP
+// went (the receipt; a failed one is trigger stop_failed), "end catch=..."
+// when it exits, so a stall watch can tell a stop
 // the harness sent (and which catches were alive) from one it did not.
 func killStartCatchCmd(pid, want, argv0, port, store, mark, mode, url, sport, stoplog string, bound int) string {
 	return fmt.Sprintf(`pid=%s; want=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; sport=%s; bound=%d
@@ -154,7 +156,9 @@ same() { st=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1; st=${st##*) }; set
 stoplog=%s
 me=$(cat /proc/$$/stat 2>/dev/null); me=${me##*) }; me=$(echo "$me" | awk '{print $20}')
 if [ -n "$stoplog" ]; then echo "begin catch=$$@$me target=$pid@$want" >> "$stoplog"; trap 'echo "end catch=$$@$me" >> "$stoplog"' EXIT; fi
-stop_as() { if same; then [ -z "$stoplog" ] || echo "stop catch=$$@$me target=$pid@$want at=$(date +%%s%%N)" >> "$stoplog"; kill -STOP "$pid"; trig=$1; else trig=identity_changed; fi; }
+stop_as() { if same; then [ -z "$stoplog" ] || echo "stop catch=$$@$me target=$pid@$want at=$(date +%%s%%N)" >> "$stoplog"
+  if kill -STOP "$pid"; then [ -z "$stoplog" ] || echo "stopped catch=$$@$me target=$pid@$want at=$(date +%%s%%N)" >> "$stoplog"; trig=$1; else trig=stop_failed; fi
+else trig=identity_changed; fi; }
 bin=$(readlink -f %s) || { echo continued=0; echo "why=the binary path does not resolve"; exit 0; }
 port_state() { o=$(ss -Hltn "sport = :$port") || { echo unreadable; return 0; }; if [ -n "$o" ]; then echo true; else echo false; fi; }
 : > "$mark" || { echo continued=0; echo "why=the launch marker was not written"; exit 0; }
@@ -319,7 +323,10 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			p.PID, p.Start, p.KilledPID = pid, start, pid
 			p.save(actx)
 			res["pid"], res["pid_start"], res["attempt"] = pid, start, n
-			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "start": start, "continued": continued, "port_held": facts["port_held"], "killed": sent && gone == ""})
+			// stopped: the catch's own SIGSTOP went and the process was then seen
+			// stopped (state T): the harness's stop, as a stall's class reads it.
+			stoppedByCatch := facts["state"] == "T" && facts["trigger"] != "" && facts["trigger"] != "identity_changed" && facts["trigger"] != "gone" && facts["trigger"] != "stop_failed" && facts["trigger"] != "none"
+			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "start": start, "continued": continued, "port_held": facts["port_held"], "killed": sent && gone == "", "stopped": stoppedByCatch})
 			res["attempts"] = tried
 			if !sent || gone != "" {
 				res["detail"] = fmt.Sprintf("attempt %d: SIGKILL of pid %s not certain (sent %v, %s)", n, pid, sent, gone)
