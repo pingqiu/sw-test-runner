@@ -299,12 +299,17 @@ phases:
       - {action: v3_op_guest_disconnect, node: host, volume: v1}
       - {action: v3_op_attach, node: host, volume: v1, host: "1"}
       - {action: v3_op_observe, node: host, volume: v1}
+      # Every block written before the move read back on host 1 FIRST (its
+      # image, judged by FM), and only then a write there (an overwrite is
+      # no verification: a block rewritten before it was read is coverage).
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
       - {action: v3_op_write, node: host, volume: v1, lbas: "2", round: m1}
       - {action: v3_op_fault_restore_net, node: host}
       # Host 0 returns (its waiting holder, or the killed one started again):
       # refused, exits 78 reason=moved, never serves.
       - {action: v3_op_host_return, node: host, volume: v1, wait_seconds: "{{ return_wait_seconds }}"}
-      # Every block written before the move, read back on host 1.
+      # Every acknowledged block read back on host 1 again (host 1's own
+      # write included, judged by C1).
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1}
