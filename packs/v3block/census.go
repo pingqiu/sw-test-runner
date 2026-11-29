@@ -1,0 +1,164 @@
+package v3block
+
+// v3_census_check (F4): the HEAD-write causes FM reads (checks.json net_cut
+// write_causes and attach_causes) against the census of the product UNDER
+// TEST, before a run that uses them starts. FM refuses a counted cause it
+// does not know as UNKNOWN, so a list older than the product would turn
+// every write of a new cause into "a cause off the census"; this step makes
+// such a run fail its build phase instead, naming each cause that is new or
+// gone.
+//
+// Params: product_src (required), the product checkout the run builds. The
+// step reads, from that tree as built, the census rows (head-write-census.json,
+// in table order) and the cause strings head_cause.go declares. It changes
+// nothing and records nothing in the history; any difference, or a file it
+// cannot read, fails the step.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+const (
+	censusPath    = "core/frontend/chunkstore/layout/head-write-census.json"
+	headCausePath = "core/frontend/chunkstore/layout/head_cause.go"
+)
+
+var headCauseConst = regexp.MustCompile(`(?m)^\s*Cause\w+\s+HeadWriteCause\s*=\s*"([^"]+)"`)
+
+// netCutCauses are checks.json net_cut's cause lists and where they were read.
+type netCutCauses struct {
+	Write  []string `json:"write_causes"`
+	Attach []string `json:"attach_causes"`
+	ReadAt string   `json:"causes_read_at"`
+}
+
+func readNetCutCauses(b []byte) (netCutCauses, error) {
+	var d struct {
+		NetCut netCutCauses `json:"net_cut"`
+	}
+	if err := json.Unmarshal(b, &d); err != nil {
+		return netCutCauses{}, err
+	}
+	if len(d.NetCut.Write) == 0 || len(d.NetCut.Attach) == 0 {
+		return netCutCauses{}, fmt.Errorf("checks.json net_cut names no write_causes or attach_causes")
+	}
+	return d.NetCut, nil
+}
+
+// censusCauses reads the census rows' causes, in table order.
+func censusCauses(raw []byte) ([]string, error) {
+	var c struct {
+		Rows []struct {
+			Cause string `json:"cause"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(c.Rows))
+	for _, r := range c.Rows {
+		out = append(out, r.Cause)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("the census has no rows")
+	}
+	return out, nil
+}
+
+// declaredCauses reads the cause strings head_cause.go declares.
+func declaredCauses(src string) []string {
+	var out []string
+	for _, m := range headCauseConst.FindAllStringSubmatch(src, -1) {
+		out = append(out, m[1])
+	}
+	return out
+}
+
+// minus is a's members not in b, sorted.
+func minus(a, b []string) []string {
+	in := map[string]bool{}
+	for _, x := range b {
+		in[x] = true
+	}
+	var out []string
+	for _, x := range a {
+		if !in[x] {
+			out = append(out, x)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// causeDrift lists every difference between the product's causes (the
+// census rows in order, the set head_cause.go declares) and net_cut's,
+// naming each cause that is new or gone.
+func causeDrift(census, declared []string, nc netCutCauses) []string {
+	var bad []string
+	if n := minus(census, nc.Write); len(n) > 0 {
+		bad = append(bad, fmt.Sprintf("cause(s) new in the census, not in write_causes: %s", strings.Join(n, ", ")))
+	}
+	if g := minus(nc.Write, census); len(g) > 0 {
+		bad = append(bad, fmt.Sprintf("cause(s) in write_causes, gone from the census: %s", strings.Join(g, ", ")))
+	}
+	if len(bad) == 0 && strings.Join(census, ",") != strings.Join(nc.Write, ",") {
+		bad = append(bad, fmt.Sprintf("write_causes %v are not the census rows' order %v", nc.Write, census))
+	}
+	if n := minus(declared, census); len(n) > 0 {
+		bad = append(bad, fmt.Sprintf("cause(s) %s declares and the census rows do not: %s", headCausePath, strings.Join(n, ", ")))
+	}
+	if g := minus(census, declared); len(g) > 0 {
+		bad = append(bad, fmt.Sprintf("cause(s) in the census rows that %s does not declare: %s", headCausePath, strings.Join(g, ", ")))
+	}
+	if a := minus(nc.Attach, census); len(a) > 0 {
+		bad = append(bad, fmt.Sprintf("attach cause(s) not in the census: %s", strings.Join(a, ", ")))
+	}
+	return bad
+}
+
+func v3CensusCheck(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	src := strings.TrimSpace(act.Params["product_src"])
+	if src == "" {
+		return nil, fmt.Errorf("v3_census_check: product_src is required")
+	}
+	nc, err := readNetCutCauses(checksJSON)
+	if err != nil {
+		return nil, fmt.Errorf("v3_census_check: %w", err)
+	}
+	node, err := opNode(actx, act.Node)
+	if err != nil {
+		return nil, fmt.Errorf("v3_census_check: %w", err)
+	}
+	read := func(path string) (string, error) {
+		out, stderr, code, err := node.Run(ctx, "cat -- "+shellQuote(strings.TrimRight(src, "/")+"/"+path))
+		if err != nil || code != 0 {
+			return "", fmt.Errorf("%s under product_src %s: exit %d %v %s", path, src, code, err, strings.TrimSpace(stderr))
+		}
+		return out, nil
+	}
+	raw, err := read(censusPath)
+	if err != nil {
+		return nil, fmt.Errorf("v3_census_check: %w", err)
+	}
+	census, err := censusCauses([]byte(raw))
+	if err != nil {
+		return nil, fmt.Errorf("v3_census_check: %s: %w", censusPath, err)
+	}
+	decl, err := read(headCausePath)
+	if err != nil {
+		return nil, fmt.Errorf("v3_census_check: %w", err)
+	}
+	if bad := causeDrift(census, declaredCauses(decl), nc); len(bad) > 0 {
+		return nil, fmt.Errorf("v3_census_check: checks.json net_cut's HEAD-write causes (read at %s) are stale for the product under test (%s): %s",
+			nc.ReadAt, src, strings.Join(bad, "; "))
+	}
+	actx.Log("  v3_census_check: %d census causes and %d attach causes match the product under test", len(census), len(nc.Attach))
+	return map[string]string{"value": fmt.Sprint(len(census))}, nil
+}
