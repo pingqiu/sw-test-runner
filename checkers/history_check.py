@@ -2764,7 +2764,10 @@ def forced_move_losses(recs):
     on C1 and DUR after a forced move). Its candidates are the old host's
     acknowledged writes to the moved volume completed before the move's
     invocation whose LSN interval lies wholly above the move's kept LSN or
-    straddles it (FM counts them as the move's loss). A candidate is
+    straddles it (FM counts them as the move's loss). The range is read only
+    from the move's typed answer (net_cut.lost_typed true; net_cut.typed_why),
+    never from its readout text: a move with no typed range leaves every
+    candidate unplaced, named. A candidate is
     declared lost when the move proved its lost range (net_cut.lost_proven)
     and its acknowledgment lies before the range's end (net_cut.lost_until),
     a time on the MASTER's clock; the acknowledgment is the runner's (its
@@ -2814,7 +2817,11 @@ def forced_move_losses(recs):
                     cands.append((i, c, lsn))
         until = res.get(nc['lost_until'])
         why = None
-        if res.get(nc['lost_proven']) is not True:
+        # The range only from the move's TYPED answer (net_cut.lost_typed),
+        # never from its readout text (the architect's ruling).
+        if res.get(nc['lost_typed']) is not True:
+            why = 'move seq %d: the lost range is not typed: --json lacks it at this product, or the pin predates #768' % mi['seq']
+        elif res.get(nc['lost_proven']) is not True:
             why = 'move seq %d did not prove its lost range (%s)' % (mi['seq'], nc['lost_proven'])
         elif not isinstance(until, int) or isinstance(until, bool):
             why = 'move seq %d recorded no end of its lost range (%s)' % (mi['seq'], nc['lost_until'])
@@ -3329,6 +3336,12 @@ def fm(recs):
                     env.append('%s: move seq %d, host 1\'s first observation seq %d: %s not recorded: host 1\'s identity not proven (UNKNOWN, not judged)'
                                % (name, minv['seq'], fs, ', '.join(gaps)))
                 else:
+                    # What the judged identity rests on: a move whose answer
+                    # is not typed (net_cut.identity_source) is named, so a
+                    # PASS says its identity is the issued line's text.
+                    if mres.get(nc['identity_source']) != nc['identity_typed']:
+                        notes.append('%s: move seq %d: identity from the issued line\'s text, not a typed answer (%s %r)'
+                                     % (name, minv['seq'], nc['identity_source'], mres.get(nc['identity_source'])))
                     if p1 != kept_lsn:
                         f.append('%s: host 1 first shows position %s, not the kept LSN %s of move seq %d (observation seq %d): a mix' % (name, p1, kept_lsn, minv['seq'], fs))
                     if e1 != new_epoch or h1 != want:

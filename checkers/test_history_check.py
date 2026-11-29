@@ -4427,7 +4427,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
                no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
-               lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None):
+               lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None, text_move=False, typed_no_id=False):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4500,8 +4500,18 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     kl = 3 if kept_lsn is None else kept_lsn
     kept_res = {'kept_gen': kept, 'kept_lsn': kl, 'new_epoch': 2, 'new_host': 'srv1', 'new_replica': 'r2', 'exit': 0 if lost_proven else 4,
                 'lost_range_proven': lost_proven}
+    kept_res['lost_range_typed'], kept_res['identity_source'] = True, 'typed'
     if lost_until is not None:
         kept_res['lost_until_ns'] = FM_W0 + int(lost_until * S)
+    if text_move:
+        # the text answer: no typed range, the identity from the issued line
+        kept_res.pop('lost_range_typed')
+        kept_res.pop('lost_until_ns', None)
+        kept_res['identity_source'] = 'text'
+    if typed_no_id:
+        # a --json answer without the identity fields (the product before they are added)
+        for k in ('new_epoch', 'new_host', 'new_replica', 'identity_source'):
+            kept_res.pop(k)
     op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', kept_res, 100, 101)
     g1 = (7 if kept is None else kept) + 1 if gen1 is None else gen1
     head1 = {'epoch': epoch1, 'holder': holder1}
@@ -4949,6 +4959,30 @@ class FM(unittest.TestCase):
             self.assertEqual(c1['verdict'], 'UNKNOWN', (kw, c1))
             self.assertTrue(any(text in x and 'write seq' in x for x in c1['findings']), (kw, c1))
             self.assertFalse(any("counted by FM as the forced move's loss" in x for x in c1['findings']), (kw, c1))
+
+    # The architect's interim: the range only typed; a text identity flagged.
+    def test_a_text_only_move_gives_unknown_losses_and_a_flagged_identity(self):
+        c1, dur, fm = self.cd(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), text_move=True)
+        for v, n in ((c1, 'C1'), (dur, 'DUR')):
+            self.assertTrue(any('the lost range is not typed: --json lacks it at this product, or the pin predates #768' in x and 'write seq' in x for x in v['findings']), (n, v))
+            self.assertFalse(any("counted by FM as the forced move's loss" in x for x in v['findings']), (n, v))
+        self.assertEqual(c1['verdict'], 'UNKNOWN', c1)
+        # the PASS names what it rests on
+        self.assertEqual(fm['verdict'], 'PASS', fm)
+        self.assertTrue(any("identity from the issued line's text, not a typed answer" in x for x in fm['findings']), fm)
+
+    def test_a_typed_move_gives_the_typed_range_and_no_flag(self):
+        c1, _, fm = self.cd(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        self.assertEqual(c1['verdict'], 'PASS', c1)
+        self.assertTrue(any("counted by FM as the forced move's loss" in x for x in c1['findings']), c1)
+        self.assertFalse(any("identity from the issued line's text" in x for x in fm['findings']), fm)
+
+    def test_a_typed_move_without_the_identity_fields_is_unknown_identity(self):
+        _, _, fm = self.cd(typed_no_id=True)
+        self.assertEqual(fm['verdict'], 'UNKNOWN', fm)
+        self.assertFalse(any("identity from the issued line's text" in x for x in fm['findings']), fm)
+        self.assertTrue(any("the move's new epoch (new_epoch), the move's new host and replica (new_host, new_replica) not recorded: host 1's identity not proven" in x
+                            for x in fm['findings']), fm)
 
     # (4) two holders, with no kill drawn
     def test_red_host_0_acknowledges_after_host_1_serves(self):
