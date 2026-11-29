@@ -614,3 +614,50 @@ func TestCutSpanCheck(t *testing.T) {
 		t.Errorf("no ok uncut: %d %s", code, out)
 	}
 }
+
+// Host 0's write with a shortened I/O bound (io_seconds): the holder's
+// HeadLSN is read inside its namespace (its status endpoint is on the
+// namespace's loopback) right before and right after the write, which the
+// guest issues from the root namespace; both bounds are recorded.
+func TestHost0WriteLSNReadInsideItsNamespace(t *testing.T) {
+	head := func(lsn int) eqAnswer {
+		return eqAnswer{out: fmt.Sprintf(`{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":%d}]}`, lsn)}
+	}
+	vs := eqVolumes()
+	vs[0].Hosts[0].Netns = "cut-x"
+	rules := append(append(genOK("v1", "r1", 7), eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}, eqRule{"dd if=", []eqAnswer{{}}}),
+		eqRule{"status/durable", []eqAnswer{head(4700), head(4711)}})
+	run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "host0", vols: vs,
+		vars:   map[string]string{cutSpecVar: "cut-x"},
+		params: map[string]string{"volume": "v1", "round": "r1", "lbas": "7", "io_seconds": "15"}, rules: rules}})
+	if run.err != nil {
+		t.Fatal(run.err)
+	}
+	var order []string
+	for _, c := range run.calls {
+		switch {
+		case strings.Contains(c, "status/durable"):
+			if !strings.Contains(c, "ip netns exec cut-x sh -c") {
+				t.Errorf("host 0's LSN read ran outside its namespace: %s", c)
+			}
+			order = append(order, "lsn")
+		case strings.Contains(c, "dd if="):
+			if strings.Contains(c, "ip netns exec") {
+				t.Errorf("the guest's write ran inside the namespace: %s", c)
+			}
+			order = append(order, "dd")
+		}
+	}
+	if got := strings.Join(order, " "); got != "lsn dd lsn" {
+		t.Fatalf("the LSN reads do not bracket the write: %s", got)
+	}
+	var done *tr.HistoryRecord
+	for i := range run.records {
+		if run.records[i].Kind == tr.HistoryComplete {
+			done = &run.records[i]
+		}
+	}
+	if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn_before"] != float64(4700) || done.Result["lsn_after"] != float64(4711) {
+		t.Fatalf("the write's completion: %+v", done)
+	}
+}
