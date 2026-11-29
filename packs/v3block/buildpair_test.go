@@ -120,4 +120,19 @@ func TestUpgradeRunBuildsTwoProductsEachFromItsOwnCommit(t *testing.T) {
 	if _, out, err := runPair(t, oldSrc, newSrc, prebuiltDir(t, oldHead, ""), d); err == nil || !strings.Contains(out, "blockvolume is ") {
 		t.Fatalf("replaced binary: %v %s", err, out)
 	}
+	// Review P2: a source replaced BETWEEN its check and the copy. The
+	// copied bytes are checked against the original manifest before
+	// anything is published: refused, and the directory holds no
+	// product.sha and no SHA256SUMS.
+	nd := prebuiltDir(t, newHead, "")
+	t.Setenv("BUILD_BINS_TEST_BETWEEN", `case "$1" in *`+filepath.Base(nd)+`) printf swapped > "$1/sw-block" ;; esac`)
+	work, out, err = runPair(t, oldSrc, newSrc, prebuiltDir(t, oldHead, ""), nd)
+	if err == nil || !strings.Contains(out, "the copy of sw-block in ") || !strings.Contains(out, "nothing published") {
+		t.Fatalf("a source replaced after its check: %v %s", err, out)
+	}
+	for _, f := range []string{"product.sha", "SHA256SUMS"} {
+		if _, err := os.Stat(filepath.Join(work, "bin", "new", f)); err == nil {
+			t.Fatalf("bin/new/%s was published after a failed copy check", f)
+		}
+	}
 }

@@ -25,15 +25,28 @@ if [ -n "$PREBUILT" ]; then
   built=$(cat "$PREBUILT/product.sha")
   [ "$built" = "$head" ] || { echo "prebuilt $PREBUILT was built from $built, its checkout $SRC is at $head" >&2; exit 2; }
   [ -f "$PREBUILT/SHA256SUMS" ] || { echo "prebuilt $PREBUILT has no SHA256SUMS" >&2; exit 2; }
+  declare -A WANT
   for b in $BINS; do
     [ -x "$PREBUILT/$b" ] || { echo "prebuilt $PREBUILT lacks an executable $b" >&2; exit 2; }
     want=$(awk -v n="$b" '$2 == n || $2 == "*" n { print $1 }' "$PREBUILT/SHA256SUMS")
     [ -n "$want" ] || { echo "prebuilt $PREBUILT SHA256SUMS has no line for $b" >&2; exit 2; }
     got=$(sha256sum < "$PREBUILT/$b" | cut -c1-64)
     [ "$got" = "$want" ] || { echo "prebuilt $PREBUILT $b is $got, its SHA256SUMS says $want" >&2; exit 2; }
+    WANT[$b]=$want
   done
+  # BUILD_BINS_TEST_BETWEEN (a shell command, given PREBUILT as $1) runs
+  # here, between the check of the source and the copy: a test control
+  # replaces a source binary.
+  [ -z "${BUILD_BINS_TEST_BETWEEN:-}" ] || bash -c "$BUILD_BINS_TEST_BETWEEN" _ "$PREBUILT"
   mkdir -p "$OUT"
   for b in $BINS; do cp "$PREBUILT/$b" "$OUT/$b"; done
+  # The COPIED bytes are what the run starts: each checked against the
+  # original manifest's line before anything is published (no product.sha,
+  # no SHA256SUMS written on a mismatch).
+  for b in $BINS; do
+    got=$(sha256sum < "$OUT/$b" | cut -c1-64)
+    [ "$got" = "${WANT[$b]}" ] || { echo "the copy of $b in $OUT is $got, the checked $PREBUILT/SHA256SUMS says ${WANT[$b]}: nothing published" >&2; exit 2; }
+  done
   echo "binaries $OUT: prebuilt from $PREBUILT"
 else
   mkdir -p "$OUT"
