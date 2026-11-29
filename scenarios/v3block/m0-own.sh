@@ -32,12 +32,13 @@
 #                                             table lives inside NETNS)
 #   m0-own.sh cut WORK TOKEN NETNS TABLE ROOT_ADDR FAILSAFE MAX_CUT BARRIER PROBE_PORT SERVER_PORTS HOST_PORTS
 #                                             T8's network cut of host 0 (a namespace of WORK/netns):
-#                                             nft table inet TABLE INSIDE NETNS drops TCP between the
-#                                             namespace and ROOT_ADDR, both directions: to and from
-#                                             SERVER_PORTS (comma separated: blockmaster and weed, the
-#                                             root's) and to and from HOST_PORTS (host 0's data and
-#                                             ctrl, which the master dials); nothing else; never port
-#                                             22. The
+#                                             nft table inet TABLE INSIDE NETNS drops TCP BY PORT, on
+#                                             any address, both directions: to and from SERVER_PORTS
+#                                             (comma separated: the root's servers host 0 dials, the
+#                                             relay to blockmaster and weed) and to and from HOST_PORTS
+#                                             (host 0's data and ctrl, which the master dials); nothing
+#                                             else (never host 0's NVMe or status port, so the guest's
+#                                             I/O goes on); never port 22. ROOT_ADDR is the probe's. The
 #                                             FAIL-SAFE first: ONE detached process, recorded in the
 #                                             ledger, that deletes the table FAILSAFE seconds later
 #                                             whatever happens to the run; FAILSAFE must exceed MAX_CUT
@@ -437,11 +438,13 @@ subprocess.run(["ip","netns","exec",sys.argv[2],"nft","delete","table","inet",sy
   fst=$(start_of "$fpid") && echo "$fpid $fst cut-failsafe" >> "$w/owned" || {
     kill "$fpid" 2> /dev/null; fpid=0; cut_json refused "the fail-safe could not be armed and recorded: no cut added"; exit 2; }
   sp=$(printf '%s' "$sports" | sed 's/,/, /g') hp=$(printf '%s' "$hports" | sed 's/,/, /g')
-  rules="ip daddr $ra tcp dport { $sp } drop"
-  inrules="ip saddr $ra tcp sport { $sp } drop"
+  # By port, never by address: whatever address host 0 reaches a server
+  # by, or the master reaches host 0 from, the cut holds.
+  rules="tcp dport { $sp } drop"
+  inrules="tcp sport { $sp } drop"
   if [ -n "$hports" ]; then
-    rules="$rules; ip daddr $ra tcp sport { $hp } drop"
-    inrules="$inrules; ip saddr $ra tcp dport { $hp } drop"
+    rules="$rules; tcp sport { $hp } drop"
+    inrules="$inrules; tcp dport { $hp } drop"
   fi
   if ! printf 'table inet %s {\n  chain out {\n    type filter hook output priority 0; policy accept;\n    %s\n  }\n  chain in {\n    type filter hook input priority 0; policy accept;\n    %s\n  }\n}\n' \
       "$table" "$rules" "$inrules" | ip netns exec "$ns" nft -f - 2> "$w/log/cut.err"; then

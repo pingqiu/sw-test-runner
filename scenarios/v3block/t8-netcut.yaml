@@ -13,12 +13,34 @@
 # guest inside the namespace would hang at every heal. The cut drops only host
 # 0's traffic to and from the master's and the filer's ports, never the NVMe
 # or the status port, so it tests a holder that lost its master, not a
-# disconnected guest. The master
-# and the filer run outside, listening on cut_root_addr: the namespace reaches
-# them through the veth, the link a cut drops; every other holder reaches them
-# there too. Queries of the master's view (create, resolve, workspace show,
-# chunk show) run outside. The cut itself (an nft table inside the namespace)
-# is commit 2's; the root namespace's nft ruleset is never touched.
+# disconnected guest. weed runs outside, listening on cut_root_addr: the
+# namespace reaches it through the veth, the link a cut drops; every other
+# holder reaches it there too. blockmaster refuses a non-loopback listener
+# without mutual TLS (cmd/blockmaster/main.go:197), so it listens on the root
+# namespace's 127.0.0.1, where the root's holders and the runner's queries of
+# the master's view (create, resolve, workspace show, chunk show) reach it;
+# host 0's holders reach it through the run's TCP RELAY
+# (scenarios/v3block/tcp-relay.py): an owned process in the root namespace,
+# launched by m0-own.sh spawn (ledgered, identity-checked, stopped by the
+# teardown), listening on cut_root_addr:cut_relay_port and forwarding to
+# 127.0.0.1:master_port; host 0's holder dials it (--master cut_master).
+# Host 0's NVMe listens on cut_ns_addr with --allow-external-nvme-bind (the
+# NVMe target refuses a non-loopback bind otherwise: cmd/blockvolume/
+# main.go:544-559); its data and ctrl have no such guard.
+#
+# DEVIATION (declared, and recorded in the run header): the master judges a
+# workspace holder by its network peer (INV-AUTH-HOLDER-IDENTITY-001), and
+# through the relay host 0's calls come from 127.0.0.1, so the cluster spec
+# registers host 0 with the relay's address too (its node's addr): the
+# holder-host identity check is not exercised in this run. The relay is a
+# single-host device of this scenario only: a two-host run must not use it
+# (it needs blockmaster on a real address with mutual TLS).
+#
+# The cut (an nft table inside the namespace) drops BY PORT: the relay's and
+# weed's ports, host 0's data and ctrl; never host 0's NVMe or status port.
+# A read of host 0's volume during the cut, before the fence, must answer ok
+# (the guest's NVMe I/O goes on through a cut): the run fails otherwise. The
+# root namespace's nft ruleset is never touched.
 #
 # One host, run as root (kernel NVMe/TCP, ip netns). Linux only.
 #
@@ -61,9 +83,11 @@ env:
   chunk_path: "/t8"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
-  # The master and the filer on the veth's root end (v3_run_plan cut_root_addr).
-  master: "{{ cut_root_addr }}:{{ master_port }}"
+  # blockmaster on the root's loopback (host 0 dials the relay instead:
+  # v3_op_spec cut_master); the filer on the veth's root end.
+  master: "127.0.0.1:{{ master_port }}"
   filer: "{{ cut_root_addr }}:{{ weed_filer_grpc_port }}"
+  deviation: "the holder-host identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised; host 0 is registered with the relay's address too"
   root: "{{ work }}/vol"
   client: "c1"
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
@@ -85,6 +109,12 @@ phases:
         cut_volumes: "{{ cut_volumes }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
+      # The run's declared deviation, in the result (the history's
+      # run_header); the product loop is off.
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        deviation: "{{ deviation }}"
       - action: exec
         node: host
         timeout: 30s
@@ -201,6 +231,7 @@ phases:
         cut_volumes: "{{ cut_volumes }}"
         cut_netns: "{{ netns_name }}"
         cut_addr: "{{ cut_ns_addr }}"
+        cut_master: "{{ cut_master }}"
       - action: exec
         node: host
         timeout: 3m
@@ -209,15 +240,20 @@ phases:
         env.WORK: "{{ work }}"
         env.IP: "{{ cut_root_addr }}"
         env.MP: "{{ master_port }}"
+        env.RP: "{{ cut_relay_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
         env.CP: "{{ chunk_path }}"
+        env.RELAY: "{{ runner_src }}/scenarios/v3block/tcp-relay.py"
         cmd: |
           set -eu
           mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
-          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen $IP:$MP \
+          # On the root's loopback: an unauthenticated listener stays there.
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
             --workspace-rpc --chunk-filer $IP:$FG --chunk-path "$CP"
+          # Host 0's way to it: the owned relay on the veth's root end (single host only).
+          bash "$OWN" spawn "$WORK" "$TOK" relay-master $RP -- python3 -I "$RELAY" $IP $RP 127.0.0.1 $MP
   # Host 0's volume served from inside the namespace, its guest inside it;
   # v2 from the root namespace beside it.
   - name: sequence
@@ -250,6 +286,10 @@ phases:
       # as its unit would, and shows it re-granted within the bound; every
       # acknowledged write is read back (C1).
       - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}"}
+      # The guest's NVMe I/O during the cut, before the fence: the cut drops
+      # by port and never host 0's NVMe port, so this read must answer ok
+      # (checked at the end of the phase).
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, save_as: cut_read}
       - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: c1}
       - {action: v3_op_write, node: host, volume: v2, lbas: "{{ lbas }}", round: c1}
       - action: exec
@@ -268,6 +308,12 @@ phases:
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_stop, node: host, volume: v2}
       - {action: v3_op_observe, node: host, volume: v1}
+      # The read during the cut answered ok, or the run fails.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.GOT: "{{ cut_read }}"
+        cmd: '[ "$GOT" = ok ] || { echo "the read of v1 during the cut, before the fence, answered $GOT, not ok: the guest NVMe I/O did not go on through the cut" >&2; exit 1; }'
 
   # Only what this run acquired: its processes, then its namespace and veth.
   - name: teardown

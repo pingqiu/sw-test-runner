@@ -73,6 +73,27 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 		}
 	}()
 	port := fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
+	// A second server on the root end on a port the cut does not name (as
+	// host 0's NVMe is never named): the cut drops by port, so it stays
+	// reachable through the cut.
+	l2, err := net.Listen("tcp", nt+".1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	go func() {
+		for {
+			c, err := l2.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	other := fmt.Sprint(l2.Addr().(*net.TCPAddr).Port)
+	reach := func(p string) bool {
+		return exec.Command("ip", "netns", "exec", ns, "timeout", "3", "bash", "-c", "exec 3<>/dev/tcp/"+nt+".1/"+p).Run() == nil
+	}
 	listed := func() bool {
 		return exec.Command("ip", "netns", "exec", ns, "nft", "list", "table", "inet", table).Run() == nil
 	}
@@ -95,6 +116,9 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 	}
 	if !strings.Contains(readFile(t, filepath.Join(w, "owned")), fmt.Sprintf("%d ", a.FailsafePID)) {
 		t.Fatal("the fail-safe is not in the ledger")
+	}
+	if !reach(other) || reach(port) {
+		t.Fatalf("during the cut: port %s (not cut) reachable %v, port %s (cut) reachable %v", other, reach(other), port, reach(port))
 	}
 	// Refused: a second cut while the table exists.
 	if b, code := cut("300", "120", "65", port); code != 2 || b.Outcome != "refused" {

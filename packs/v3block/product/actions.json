@@ -303,12 +303,15 @@
         ],
         "argv": ["{{config.bin_dir}}/blockvolume",
           {"when": {"field": "config.lock_dirs_test_only", "equals": "true"}, "words": ["--volume-lock-dir-test-only", "{{config.root}}/{{volume.server}}.locks"]},
-          "--master", "{{config.master}}", "--server-id", "{{volume.server}}", "--volume-id", "{{volume.name}}", "--replica-id", "r1",
+          {"when": {"field": "volume.master", "equals": ""}, "words": ["--master", "{{config.master}}"]},
+          {"when": {"field": "volume.master", "not_equals": ""}, "words": ["--master", "{{volume.master}}"]},
+          "--server-id", "{{volume.server}}", "--volume-id", "{{volume.name}}", "--replica-id", "r1",
           "--layout-id", "{{volume.layout_id}}", "--data-addr", "{{volume.data_addr}}", "--ctrl-addr", "{{volume.ctrl_addr}}", "--status-addr", "{{volume.status_addr}}",
           "--durable-root", "{{config.root}}/{{volume.server}}", "--durable-impl", "walstore-chunk",
           "--durable-blocks", "{{durable_blocks}}", "--durable-blocksize", "4096",
           "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
-          "--nvme-listen", "{{volume.nvme_addr}}", "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}"],
+          "--nvme-listen", "{{volume.nvme_addr}}", {"when": {"field": "volume.netns", "not_equals": ""}, "words": ["--allow-external-nvme-bind"]},
+          "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}"],
         "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
         "launcher": {"when": {"field": "config.own_script", "not_equals": ""}, "netns": "{{volume.netns}}", 
           "command": ["bash", "{{config.own_script}}", "spawn", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "--log", "{{launched.log}}", "--"],
@@ -410,7 +413,7 @@
         "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
           "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{config.cut_probe_port}}", "{{config.cut_server_ports}}", "{{config.cut_host_ports}}"],
         "runner_deadline_seconds": 30,
-        "cite": "scenarios/v3block/m0-own.sh:33-51 (cut: the fail-safe first, recorded in the ledger, its bound above the longest cut plus the barrier; then nft table inet TABLE inside host 0's namespace dropping TCP between it and the root end on the servers' ports and host 0's own; ok only when the table is listed AND a probe from the namespace to blockmaster answers timeout; refused when nothing was added; unknown otherwise); what it cuts: the holder's links to blockmaster and the filer, cmd/blockvolume/main.go:186-198 (--master, --chunk-filer as the holder's command line uses them)",
+        "cite": "scenarios/v3block/m0-own.sh:33-52 (cut: the fail-safe first, recorded in the ledger, its bound above the longest cut plus the barrier; then nft table inet TABLE inside host 0's namespace dropping TCP by port (any address) on the servers' ports (the relay to blockmaster, weed) and host 0's data and ctrl, never its NVMe or status port; ok only when the table is listed AND a probe from the namespace to the relay answers timeout; refused when nothing was added; unknown otherwise); what it cuts: the holder's links to blockmaster and the filer, cmd/blockvolume/main.go:186-198 (--master, --chunk-filer as the holder's command line uses them)",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
           "result": {"at_ns": "at_ns", "failsafe_pid": "failsafe_pid", "failsafe_seconds": "failsafe_seconds", "probe": "probe"}, "detail": "net cut: {{answer.error}}"}
@@ -424,7 +427,7 @@
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{config.cut_probe_port}}"],
         "runner_deadline_seconds": 30,
-        "cite": "scenarios/v3block/m0-own.sh:52-57 (uncut: the table deleted; ok only when it is absent AND the probe answers, open or refused, not timeout; the fail-safe stopped by its recorded identity; refused when no table of the run was there); what it restores: the holder's links of cmd/blockvolume/main.go:186-198",
+        "cite": "scenarios/v3block/m0-own.sh:53-58 (uncut: the table deleted; ok only when it is absent AND the probe answers, open or refused, not timeout; the fail-safe stopped by its recorded identity; refused when no table of the run was there); what it restores: the holder's links of cmd/blockvolume/main.go:186-198",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
           "result": {"at_ns": "at_ns", "probe": "probe"}, "detail": "net uncut: {{answer.error}}"}
@@ -1025,7 +1028,7 @@
   "runner_setup": [
     {"action": "v3_op_spec", "why": "writes the cluster spec file the blockmaster reads and the runner's own record of each volume (hosts, ports, NQN); it calls no product command or API and records nothing in the history"},
     {"action": "v3_run_plan", "why": "computes one run's ports, work directory and NQN prefix from port_base and the run's tag and sets them as vars; no command runs and nothing is recorded"},
-    {"action": "v3_run_header", "why": "one observe record run_header with the run's settings a checker reads and no step records: product_loop_interval, the master's --lifecycle-product-loop-interval (empty: the loop off, the v1.0.0 standalone default); it calls no product command"},
+    {"action": "v3_run_header", "why": "one observe record run_header with the run's settings a checker reads and no step records: product_loop_interval, the master's --lifecycle-product-loop-interval (empty: the loop off, the v1.0.0 standalone default), and deviation when a step declares one (the scenario's departure from the product's normal setup, such as T8's single-host relay); it calls no product command"},
     {"action": "v3_history_end", "why": "closes the run's history file (its end record) so a later phase judges a whole history; a runner bookkeeping step with no product call"}
   ],
   "exceptions": [

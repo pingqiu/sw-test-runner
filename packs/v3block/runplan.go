@@ -17,6 +17,7 @@ package v3block
 //
 // Ports, P = port_base, n = len(volumes):
 //   P+0 weed master    P+1 weed volume    P+2 weed filer    P+3 blockmaster
+//   P+4 (cut_volumes only) the TCP relay to blockmaster on the veth's root end
 //   P+10 .. P+10n+7    the holders (v3_op_spec with base_port P)
 //   P+10000 .. P+10002 the weed master, volume and filer gRPC ports
 //                      (SeaweedFS's port+10000; the typed ops find the filer's
@@ -135,18 +136,25 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 // volumes whose first host, host 0, lives in the run's network namespace
 // netns_name; DAG F4). From the run's slot S (the subnet's):
 //
-//	cut_root_addr  10.88.S.1, the root end of the veth: blockmaster and weed
+//	cut_root_addr  10.88.S.1, the root end of the veth: weed and the relay
 //	               listen here, so the namespace reaches them through the
-//	               link a cut drops, and the root's holders as well
-//	cut_ns_addr    10.88.S.2, the namespace's end: host 0's data and ctrl
+//	               link a cut drops, and the root's holders reach weed there
+//	cut_relay_port P+4: the run's TCP relay (scenarios/v3block/tcp-relay.py,
+//	               launched by m0-own.sh spawn) on cut_root_addr, to
+//	               blockmaster on 127.0.0.1:P+3 (blockmaster refuses a
+//	               non-loopback listener without mutual TLS); single-host
+//	               runs only, a two-host run needs mutual TLS instead
+//	cut_master     cut_root_addr:cut_relay_port, the master address host 0's
+//	               holders dial (v3_op_spec cut_master)
+//	cut_ns_addr    10.88.S.2, the namespace's end: host 0's data, ctrl, NVMe
 //	veth_root, veth_ns  cv<S>r and cv<S>n, the pair's names (15 bytes max)
 //	cut_listeners  the listeners that exist only once the namespace is up:
-//	               the daemons on cut_root_addr (root namespace), host 0's
-//	               data and ctrl on cut_ns_addr and its status and NVMe on
-//	               the namespace's loopback (namespace netns_name)
+//	               weed and the relay on cut_root_addr (root namespace),
+//	               host 0's data, ctrl and NVMe on cut_ns_addr and its
+//	               status on the namespace's loopback (namespace netns_name)
 //
 // listeners keeps only the rows bound in the root namespace on 127.0.0.1
-// before the namespace exists: every other host's.
+// before the namespace exists: blockmaster's and every other host's.
 func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 	slot := (portBase / slotPorts) % 256
 	root, ns, netns := fmt.Sprintf("10.88.%d.1", slot), fmt.Sprintf("10.88.%d.2", slot), vars["netns_name"]
@@ -163,10 +171,19 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 		isCut[i] = true
 	}
 	row := func(n, addr string, port int) string { return n + "/" + addr + "/" + strconv.Itoa(port) }
-	var keep, later []string
-	for _, k := range []int{0, 1, 2, 3, 10000, 10001, 10002} {
+	// blockmaster stays on the root's loopback: it refuses a non-loopback
+	// listener without mutual TLS (cmd/blockmaster/main.go:197,
+	// core/host/master/journal_isolation.go:175-190). Host 0 reaches it
+	// through the run's TCP relay (scenarios/v3block/tcp-relay.py) on the
+	// veth's root end, port P+4 (a free port of the slot). weed accepts a
+	// non-loopback listener and stays on the root end.
+	relay := portBase + 4
+	keep := []string{row("-", "127.0.0.1", portBase+3)}
+	var later []string
+	for _, k := range []int{0, 1, 2, 10000, 10001, 10002} {
 		later = append(later, row("-", root, portBase+k))
 	}
+	later = append(later, row("-", root, relay))
 	for i := range pool {
 		for k := 0; k < 8; k++ {
 			port := portBase + (i+1)*10 + k
@@ -181,11 +198,13 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 		}
 	}
 	vars["listeners"], vars["cut_listeners"] = strings.Join(keep, " "), strings.Join(later, " ")
-	// The cut's ports (m0-own.sh cut): the root's servers host 0 dials
-	// (blockmaster, weed and their gRPC ports), host 0's data and ctrl that
-	// the master dials, and the probe's port (blockmaster's).
+	// The cut's ports (m0-own.sh cut, which drops by port, never by
+	// address): the root's servers host 0 dials (the relay to blockmaster,
+	// weed and its gRPC ports), host 0's data and ctrl that the master
+	// dials, and the probe's port (the relay's). Never host 0's NVMe or
+	// status port.
 	var server, host []string
-	for _, k := range []int{0, 1, 2, 3, 10000, 10001, 10002} {
+	for _, k := range []int{0, 1, 2, 4, 10000, 10001, 10002} {
 		server = append(server, strconv.Itoa(portBase+k))
 	}
 	for i := range pool {
@@ -193,8 +212,11 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 			host = append(host, strconv.Itoa(portBase+(i+1)*10), strconv.Itoa(portBase+(i+1)*10+1))
 		}
 	}
-	vars["cut_server_ports"], vars["cut_host_ports"], vars["cut_probe_port"] = strings.Join(server, ","), strings.Join(host, ","), strconv.Itoa(portBase+3)
+	vars["cut_server_ports"], vars["cut_host_ports"], vars["cut_probe_port"] = strings.Join(server, ","), strings.Join(host, ","), strconv.Itoa(relay)
 	vars["cut_root_addr"], vars["cut_ns_addr"] = root, ns
+	// The relay (cut_relay_port on the root end, to blockmaster on the
+	// root's loopback) and the master address host 0's holders dial.
+	vars["cut_relay_port"], vars["cut_master"] = strconv.Itoa(relay), root+":"+strconv.Itoa(relay)
 	vars["veth_root"], vars["veth_ns"] = fmt.Sprintf("cv%dr", slot), fmt.Sprintf("cv%dn", slot)
 	vars["cut_volumes"] = strings.Join(cut, " ")
 	// host 0's server of each cut volume (specVolumes: a-<name>), for the

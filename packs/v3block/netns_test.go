@@ -3,10 +3,14 @@ package v3block
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/actions"
@@ -29,23 +33,37 @@ func TestCutPlanPlacesHost0InTheNamespace(t *testing.T) {
 		t.Fatalf("addresses and links: %v", vars)
 	}
 	before, later := strings.Fields(vars["listeners"]), strings.Fields(vars["cut_listeners"])
-	want := []string{"-/10.88.21.1/21000", "-/10.88.21.1/21001", "-/10.88.21.1/21002", "-/10.88.21.1/21003",
-		"-/10.88.21.1/31000", "-/10.88.21.1/31001", "-/10.88.21.1/31002",
+	// weed on the root end, the relay (P+4) beside it; blockmaster stays on
+	// the root's loopback (a row of listeners).
+	want := []string{"-/10.88.21.1/21000", "-/10.88.21.1/21001", "-/10.88.21.1/21002",
+		"-/10.88.21.1/31000", "-/10.88.21.1/31001", "-/10.88.21.1/31002", "-/10.88.21.1/21004",
 		"cut-t8a/10.88.21.2/21010", "cut-t8a/10.88.21.2/21011", "cut-t8a/127.0.0.1/21012", "cut-t8a/10.88.21.2/21013"}
 	if strings.Join(later, " ") != strings.Join(want, " ") {
 		t.Fatalf("cut listeners %v, want %v", later, want)
+	}
+	if before[0] != "-/127.0.0.1/21003" {
+		t.Fatalf("blockmaster is not on the root's loopback: %v", before)
+	}
+	if vars["cut_relay_port"] != "21004" || vars["cut_master"] != "10.88.21.1:21004" || vars["cut_probe_port"] != "21004" {
+		t.Fatalf("the relay: port %q, host 0's master %q, the probe %q", vars["cut_relay_port"], vars["cut_master"], vars["cut_probe_port"])
+	}
+	// The cut drops by port: the relay's and weed's, host 0's data and
+	// ctrl; never blockmaster's own port (only the relay reaches it), host
+	// 0's NVMe (21013) or status (21012).
+	if vars["cut_server_ports"] != "21000,21001,21002,21004,31000,31001,31002" || vars["cut_host_ports"] != "21010,21011" {
+		t.Fatalf("cut ports %q / %q", vars["cut_server_ports"], vars["cut_host_ports"])
 	}
 	ports := map[string]int{}
 	for _, l := range append(before, later...) {
 		ports[l[strings.LastIndex(l, "/")+1:]]++
 	}
-	for _, l := range all {
+	for _, l := range append(all, "-/10.88.21.1/21004") {
 		if p := l[strings.LastIndex(l, "/")+1:]; ports[p] != 1 {
 			t.Errorf("port %s listed %d times across the two lists", p, ports[p])
 		}
 	}
-	if len(before)+len(later) != len(all) {
-		t.Errorf("%d + %d listeners, the plan has %d", len(before), len(later), len(all))
+	if len(before)+len(later) != len(all)+1 {
+		t.Errorf("%d + %d listeners, the plan has %d and the relay", len(before), len(later), len(all))
 	}
 	for _, l := range before {
 		if !strings.HasPrefix(l, "-/127.0.0.1/") {
@@ -65,24 +83,146 @@ func TestCutPlanPlacesHost0InTheNamespace(t *testing.T) {
 // namespace or address is refused.
 func TestPlaceInNetns(t *testing.T) {
 	vs, _ := specVolumes([]string{"v1", "v2"}, 21000, "nqn.x:")
-	if err := placeInNetns(vs, []string{"v1"}, "cut-t8a", "10.88.21.2"); err != nil {
+	if err := placeInNetns(vs, []string{"v1"}, "cut-t8a", "10.88.21.2", "10.88.21.1:21004"); err != nil {
 		t.Fatal(err)
 	}
 	h := vs[0].Hosts[0]
 	if h.Netns != "cut-t8a" || h.Data != "10.88.21.2:21010" || h.Ctrl != "10.88.21.2:21011" || h.Status != "127.0.0.1:21012" || h.NVMe != "10.88.21.2:21013" {
 		t.Fatalf("host 0: %+v", h)
 	}
-	if vs[0].Hosts[1].Netns != "" || vs[1].Hosts[0].Netns != "" || vs[1].Hosts[0].Data != "127.0.0.1:21020" {
+	// Its holder dials the relay; the spec registers the relay's address
+	// (the peer the master sees) beside data and ctrl.
+	if h.Master != "10.88.21.1:21004" || h.Peer != "127.0.0.1:21010" {
+		t.Fatalf("host 0's master %q, peer %q", h.Master, h.Peer)
+	}
+	if o := vs[0].Hosts[1]; o.Netns != "" || o.Master != "" || o.Peer != "" || vs[1].Hosts[0].Netns != "" || vs[1].Hosts[0].Data != "127.0.0.1:21020" || vs[1].Hosts[0].Master != "" {
 		t.Fatalf("other hosts changed: %+v %+v", vs[0].Hosts[1], vs[1].Hosts[0])
 	}
-	for _, c := range []struct{ ns, addr string }{{"", "10.88.21.2"}, {"a b", "10.88.21.2"}, {"cut-x", "nowhere"}, {"cut-x", "::1"}} {
+	for _, c := range []struct{ ns, addr, master string }{{"", "10.88.21.2", "10.88.21.1:21004"}, {"a b", "10.88.21.2", "10.88.21.1:21004"},
+		{"cut-x", "nowhere", "10.88.21.1:21004"}, {"cut-x", "::1", "10.88.21.1:21004"},
+		{"cut-x", "10.88.21.2", ""}, {"cut-x", "10.88.21.2", "10.88.21.1"}, {"cut-x", "10.88.21.2", "127.0.0.1:21003"}} {
 		vs, _ := specVolumes([]string{"v1"}, 21000, "nqn.x:")
-		if err := placeInNetns(vs, []string{"v1"}, c.ns, c.addr); err == nil {
-			t.Errorf("namespace %q address %q accepted", c.ns, c.addr)
+		if err := placeInNetns(vs, []string{"v1"}, c.ns, c.addr, c.master); err == nil {
+			t.Errorf("namespace %q address %q master %q accepted", c.ns, c.addr, c.master)
 		}
 	}
-	if err := placeInNetns(vs, []string{"v9"}, "cut-x", "10.88.21.2"); err == nil {
+	if err := placeInNetns(vs, []string{"v9"}, "cut-x", "10.88.21.2", "10.88.21.1:21004"); err == nil {
 		t.Error("a cut volume not in the spec accepted")
+	}
+}
+
+// v3_op_spec's cluster spec registers host 0 with the relay's address too
+// (addr 127.0.0.1:port beside its data_addr and ctrl_addr on the
+// namespace's address): through the relay its calls reach the master from
+// 127.0.0.1, which the holder-host identity check compares with the
+// registry's hosts. Every other node has no addr line.
+func TestSpecRegistersHost0WithTheRelaysAddress(t *testing.T) {
+	vs, _ := specVolumes([]string{"v1", "v2"}, 21000, "nqn.x:")
+	if err := placeInNetns(vs, []string{"v1"}, "cut-t8a", "10.88.21.2", "10.88.21.1:21004"); err != nil {
+		t.Fatal(err)
+	}
+	spec := specText(vs)
+	want := "  - server_id: a-v1\n    data_addr: 10.88.21.2:21010\n    ctrl_addr: 10.88.21.2:21011\n    addr: 127.0.0.1:21010\n  - server_id: b-v1\n"
+	if !strings.Contains(spec, want) {
+		t.Fatalf("the spec does not register host 0 with the relay's address:\n%s", spec)
+	}
+	if strings.Count(spec, "\n    addr: ") != 1 {
+		t.Fatalf("an addr line on another node:\n%s", spec)
+	}
+}
+
+// The relay (scenarios/v3block/tcp-relay.py) copies both ways, and the
+// server behind it sees the relay's own address (127.0.0.1) as the peer:
+// the reason the scenario registers host 0 with that address. Its upstream
+// refusing a connect closes the client's connection.
+func TestTCPRelayCopiesBothWays(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if py, err = exec.LookPath("python"); err != nil {
+			t.Skip("no python")
+		}
+	}
+	up, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	peers := make(chan string, 4)
+	go func() {
+		for {
+			c, err := up.Accept()
+			if err != nil {
+				return
+			}
+			peers <- c.RemoteAddr().(*net.TCPAddr).IP.String()
+			go func(c net.Conn) {
+				defer c.Close()
+				b := make([]byte, 64)
+				n, _ := c.Read(b)
+				c.Write(append([]byte("echo:"), b[:n]...))
+			}(c)
+		}
+	}()
+	free := func() int {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		return l.Addr().(*net.TCPAddr).Port
+	}
+	start := func(target int) (int, func()) {
+		port := free()
+		cmd := exec.Command(py, "-I", "../../scenarios/v3block/tcp-relay.py", "127.0.0.1", strconv.Itoa(port), "127.0.0.1", strconv.Itoa(target))
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 100; i++ {
+			if c, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port)); err == nil {
+				c.Close()
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		return port, func() { cmd.Process.Kill(); cmd.Wait() }
+	}
+	port, stop := start(up.Addr().(*net.TCPAddr).Port)
+	defer stop()
+	c, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := c.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(c)
+	if err != nil || string(b) != "echo:hello" {
+		t.Fatalf("through the relay: %q %v", b, err)
+	}
+	// The readiness dial above made one upstream connection too.
+	for i := 0; i < 2; i++ {
+		select {
+		case p := <-peers:
+			if p != "127.0.0.1" {
+				t.Fatalf("the server saw peer %s, not the relay's 127.0.0.1", p)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no upstream connection")
+		}
+	}
+	// Red: an upstream that refuses: the client's connection is closed.
+	port2, stop2 := start(free())
+	defer stop2()
+	c2, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(port2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	c2.SetDeadline(time.Now().Add(10 * time.Second))
+	if b, err := io.ReadAll(c2); err != nil || len(b) != 0 {
+		t.Fatalf("an upstream refusing: %q %v, want the connection closed", b, err)
 	}
 }
 
@@ -148,7 +288,8 @@ func TestT8ScenarioBuildsHost0FirstAndRegistersItsActions(t *testing.T) {
 			}
 			cmd := a.Params["cmd"]
 			for _, k := range [][2]string{{" claim ", "claim"}, {" preflight ", "preflight"}, {" netns-up ", "netns-up"},
-				{`spawn "$WORK" "$TOK" weed-master`, "weed-master"}, {`spawn "$WORK" "$TOK" blockmaster`, "blockmaster"}} {
+				{`spawn "$WORK" "$TOK" weed-master`, "weed-master"}, {`spawn "$WORK" "$TOK" blockmaster`, "blockmaster"},
+				{`spawn "$WORK" "$TOK" relay-master $RP -- python3 -I "$RELAY" $IP $RP 127.0.0.1 $MP`, "relay"}} {
 				if strings.Contains(cmd, k[0]) {
 					order = append(order, k[1])
 				}
@@ -156,18 +297,27 @@ func TestT8ScenarioBuildsHost0FirstAndRegistersItsActions(t *testing.T) {
 			if a.Action == "v3_run_plan" && a.Params["cut_volumes"] != "{{ cut_volumes }}" {
 				t.Errorf("v3_run_plan without cut_volumes: %v", a.Params)
 			}
-			if a.Action == "v3_op_spec" && (a.Params["cut_netns"] != "{{ netns_name }}" || a.Params["cut_addr"] != "{{ cut_ns_addr }}") {
+			if a.Action == "v3_op_spec" && (a.Params["cut_netns"] != "{{ netns_name }}" || a.Params["cut_addr"] != "{{ cut_ns_addr }}" || a.Params["cut_master"] != "{{ cut_master }}") {
 				t.Errorf("v3_op_spec does not place host 0 from the plan: %v", a.Params)
+			}
+			if strings.Contains(cmd, "bin/blockmaster\" --listen") && !strings.Contains(cmd, "--listen 127.0.0.1:$MP") {
+				t.Errorf("blockmaster not on the root's loopback: %s", cmd)
+			}
+			if a.Action == "v3_run_header" && a.Params["deviation"] != "{{ deviation }}" {
+				t.Errorf("the run header does not record the deviation: %v", a.Params)
 			}
 		}
 	}
-	if got := strings.Join(order, " "); got != "claim preflight netns-up preflight weed-master blockmaster" {
+	if got := strings.Join(order, " "); got != "claim preflight netns-up preflight weed-master blockmaster relay" {
 		t.Fatalf("order %q", got)
 	}
-	for _, k := range []string{"master", "filer"} {
-		if !strings.HasPrefix(s.Env[k], "{{ cut_root_addr }}:") {
-			t.Errorf("env %s %q is not on the veth's root end", k, s.Env[k])
-		}
+	if s.Env["master"] != "127.0.0.1:{{ master_port }}" || s.Env["filer"] != "{{ cut_root_addr }}:{{ weed_filer_grpc_port }}" {
+		t.Errorf("env master %q (the root's loopback), filer %q (the veth's root end)", s.Env["master"], s.Env["filer"])
+	}
+	// The architect's condition, word for word, in the scenario and so in
+	// the run header.
+	if s.Env["deviation"] != "the holder-host identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised; host 0 is registered with the relay's address too" {
+		t.Errorf("deviation %q", s.Env["deviation"])
 	}
 	pool := " " + s.Env["pool"] + " "
 	for _, v := range strings.Fields(s.Env["cut_volumes"]) {
@@ -327,5 +477,35 @@ func TestHostLabelAndServingObservation(t *testing.T) {
 	r = run("v3_op_observe", map[string]string{"volume": "v1"}, false, obsRules)
 	if _, ok := r.records[0].Result["serving"]; ok {
 		t.Errorf("an observation without the topology ran the serving step: %v", r.records[0].Result)
+	}
+}
+
+// Host 0's holder dials the relay (--master volume.master) and binds its
+// NVMe on the namespace's address with --allow-external-nvme-bind (the
+// target refuses a non-loopback bind otherwise); a holder in the root
+// namespace dials config.master and keeps the loopback-only default.
+func TestHost0HolderDialsTheRelayAndBindsNVMeOutside(t *testing.T) {
+	launch := func(netns, master string) string {
+		vs := eqVolumes()
+		vs[0].Hosts[0].Netns, vs[0].Hosts[0].Master = netns, master
+		r := runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "attach", params: map[string]string{"volume": "v1"}, vars: map[string]string{"guest_connect_variant": "csi_plain"}, vols: vs, rules: attachRules(nil)}, false)
+		if r.err != nil {
+			t.Fatalf("attach %q: %v", netns, r.err)
+		}
+		for _, c := range r.calls {
+			if strings.Contains(c, "/blockvolume ") {
+				return c
+			}
+		}
+		t.Fatalf("attach %q launched no holder: %q", netns, r.calls)
+		return ""
+	}
+	c := launch("cut-x", "10.88.21.1:21004")
+	if !strings.Contains(c, "--master 10.88.21.1:21004 ") || strings.Contains(c, "127.0.0.1:9333") || !strings.Contains(c, "--allow-external-nvme-bind") {
+		t.Errorf("host 0's holder: %s", c)
+	}
+	c = launch("", "")
+	if !strings.Contains(c, "--master 127.0.0.1:9333 ") || strings.Contains(c, "--allow-external-nvme-bind") {
+		t.Errorf("a root holder: %s", c)
 	}
 }
