@@ -34,6 +34,9 @@ type fakeStanding struct {
 	calls     []toolCall
 	failApply bool
 	rgExists  string
+	// rgAll is what an untagged `az resource list` of the RG returns, taggedLeft what a list filtered by
+	// --tag returns (both default "[]").
+	rgAll, taggedLeft string
 }
 
 func (f *fakeStanding) native(_ context.Context, dir, tool string, args ...string) ([]byte, error) {
@@ -54,7 +57,15 @@ func (f *fakeStanding) native(_ context.Context, dir, tool string, args ...strin
 		return []byte(`{"resource_changes":[{"address":"azurerm_linux_virtual_machine.box","change":{"actions":["create"]}}]}`), nil
 	case tool == "az" && strings.HasPrefix(j, "group exists"):
 		return []byte(f.rgExists), nil
+	case tool == "az" && strings.HasPrefix(j, "resource list") && strings.Contains(j, " --tag "):
+		if f.taggedLeft != "" {
+			return []byte(f.taggedLeft), nil
+		}
+		return []byte("[]"), nil
 	case tool == "az" && strings.HasPrefix(j, "resource list"):
+		if f.rgAll != "" {
+			return []byte(f.rgAll), nil
+		}
 		return []byte("[]"), nil
 	case tool == "az" && strings.Contains(j, "get-instance-view"):
 		return []byte(`{"instanceView":{"statuses":[{"code":"PowerState/deallocated"}]}}`), nil
@@ -604,5 +615,79 @@ esac
 	}
 	if out, rc := pass("good"); rc != 0 || strings.Contains(out, "ALERT") {
 		t.Fatalf("a good pass must reset the count: rc %d: %s", rc, out)
+	}
+}
+
+// A shared, existing RG (--shared-rg): the box is the resources tagged standing_box=NAME. Plan refuses unless
+// the module will not create the RG; actions refuse a flag that differs from the pinned identity; destroy verifies
+// only the box's tagged resources and never lists, deletes or judges the RG's other resources. Control: an
+// untagged resource of someone else stays in the RG, and a check of the whole RG would call that NOT_CLEAN.
+func TestStandingSharedRGTouchesOnlyTheBoxsTaggedResources(t *testing.T) {
+	f, _ := setupStanding(t)
+	const shared = "seaweedfs-lab"
+	vars := filepath.Join(t.TempDir(), "box.json")
+	write := func(extra string) {
+		if err := os.WriteFile(vars, []byte(`{"subscription_id":"`+tSub+`","resource_group_name":"`+shared+`","name":"`+tBox+`"`+extra+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := func(flags ...string) standingResult {
+		return standingRun(t, append([]string{"plan", "--name", tBox, "--resource-group", shared, "--module", tModule, "--vars", vars}, flags...)...)
+	}
+	write(`,"create_resource_group":false`)
+	if r := plan(); r.Code != "USAGE" {
+		t.Fatalf("a shared RG name without --shared-rg: %+v; want USAGE", r)
+	}
+	write(``)
+	if r := plan("--shared-rg"); r.Code != "REFUSED" || !strings.Contains(r.Reason, "create_resource_group = false") {
+		t.Fatalf("--shared-rg without create_resource_group=false: %+v", r)
+	}
+	write(`,"create_resource_group":true`)
+	if r := plan("--shared-rg"); r.Code != "REFUSED" {
+		t.Fatalf("--shared-rg with create_resource_group=true: %+v", r)
+	}
+	write(`,"create_resource_group":false`)
+	if r := plan("--shared-rg"); r.Code != "OK" {
+		t.Fatalf("shared plan: %+v", r)
+	}
+	act := func(action string, flags ...string) standingResult {
+		args := []string{action, "--name", tBox, "--resource-group", shared}
+		if action == "apply" || action == "destroy" {
+			args = append(args, "--launch-token", tTok)
+		}
+		return standingRun(t, append(args, flags...)...)
+	}
+	if r := act("apply", "--shared-rg"); r.Code != "OK" {
+		t.Fatalf("shared apply: %+v", r)
+	}
+	n := len(f.calls)
+	if r := act("status"); r.Code != "USAGE" || len(f.calls) != n {
+		t.Fatalf("status without --shared-rg on a shared box: %+v (calls %d->%d)", r, n, len(f.calls))
+	}
+	f.rgExists = "true" // the shared RG stays
+	f.rgAll = `[{"name":"other-team-vm","tags":{}},{"name":"` + tBox + `","tags":{"standing_box":"` + tBox + `"}}]`
+	f.taggedLeft = `[{"name":"` + tBox + `-nic","tags":{"standing_box":"` + tBox + `"}}]`
+	if r := act("destroy", "--shared-rg"); r.Code != "NOT_CLEAN" || !strings.Contains(r.Reason, "standing_box="+tBox) {
+		t.Fatalf("a tagged resource left after destroy: %+v; want NOT_CLEAN naming the tag", r)
+	}
+	f.taggedLeft = "[]" // the box's resources are gone; other-team-vm (untagged) stays in the RG
+	n = len(f.calls)
+	r := act("destroy", "--shared-rg")
+	if r.Code != "OK" {
+		t.Fatalf("shared destroy with only an untagged resource of someone else left: %+v; want OK (a whole-RG check would say NOT_CLEAN)", r)
+	}
+	var azCalls []string
+	for _, c := range f.calls[n:] {
+		if c.tool == "az" {
+			azCalls = append(azCalls, strings.Join(c.args, " "))
+		}
+	}
+	if len(azCalls) != 1 || azCalls[0] != "resource list --resource-group "+shared+" --tag standing_box="+tBox+" --subscription "+tSub+" --output json --only-show-errors" {
+		t.Fatalf("shared destroy's az calls %q; want exactly the tag-filtered list", azCalls)
+	}
+	for _, c := range f.calls {
+		if j := strings.Join(c.args, " "); c.tool == "az" && (strings.Contains(j, "delete") || strings.HasPrefix(j, "group ")) {
+			t.Fatalf("an az call touched the shared RG itself: %q", j)
+		}
 	}
 }

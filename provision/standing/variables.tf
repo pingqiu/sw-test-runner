@@ -98,3 +98,15 @@ variable "extra_tags" {
   type        = map(string)
   default     = {}
 }
+
+variable "existing_subnet_id" {
+  description = "Join this existing subnet (another standing box's subnet_id output) instead of making a VNet, subnet and subnet NSG association; the subnet's NSG then governs this box too."
+  type        = string
+  default     = ""
+}
+
+variable "allow_subnet_traffic" {
+  description = "Allow all inbound traffic from the subnet to the subnet (two boxes talking over the real network); off by default."
+  type        = bool
+  default     = false
+}

@@ -41,6 +41,9 @@ type standingIdentity struct {
 	ResourceGroup  string `json:"resource_group_name"`
 	SubscriptionID string `json:"subscription_id"`
 	VarsSHA256     string `json:"vars_sha256"`
+	// SharedRG: the RG is an existing, shared one (--shared-rg). The box's resources are those tagged
+	// standing_box=Name; teardown verifies none of them is left, and never touches the RG itself.
+	SharedRG bool `json:"shared_rg,omitempty"`
 }
 
 // standingApply is a generation's durable apply receipt: "started" before terraform apply runs, "applied" only on
@@ -51,8 +54,10 @@ type standingApply struct {
 }
 
 var (
-	standingName  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,23}$`)
-	standingRG    = regexp.MustCompile(`^rg-[a-z0-9]+-standing-[0-9]{8}$`)
+	standingName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,23}$`)
+	standingRG   = regexp.MustCompile(`^rg-[a-z0-9]+-standing-[0-9]{8}$`)
+	// azureRGName is any valid Azure RG name; it is accepted only with --shared-rg.
+	azureRGName   = regexp.MustCompile(`^[A-Za-z0-9._()-]{1,89}[A-Za-z0-9_()-]$`)
 	standingToken = regexp.MustCompile(`^[0-9a-f]{24}$`)
 	standingUUID  = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
 	standingGen   = regexp.MustCompile(`^g[0-9]{4}$`)
@@ -98,11 +103,12 @@ func runStanding(args []string, w io.Writer) int {
 	fs := flag.NewFlagSet("standing", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&r.Name, "name", "", "box name (VM name)")
-	rg := fs.String("resource-group", "", "the box's own RG, rg-<seat>-standing-<yyyymmdd>")
+	rg := fs.String("resource-group", "", "the box's own RG, rg-<seat>-standing-<yyyymmdd> (or an existing RG with --shared-rg)")
+	shared := fs.Bool("shared-rg", false, "the RG is an existing, shared one: the box's resources are those tagged standing_box=NAME")
 	module := fs.String("module", "", "path of provision/standing (plan only)")
 	vars := fs.String("vars", "", "tfvars JSON for the box (plan only)")
 	token := fs.String("launch-token", "", "manager's launch hub id (apply, destroy)")
-	ok := len(args) > 0 && fs.Parse(args[1:]) == nil && fs.NArg() == 0 && standingName.MatchString(r.Name) && standingRG.MatchString(*rg)
+	ok := len(args) > 0 && fs.Parse(args[1:]) == nil && fs.NArg() == 0 && standingName.MatchString(r.Name) && standingRGAllowed(*rg, *shared)
 	needToken := r.Action == "apply" || r.Action == "destroy"
 	switch {
 	case !ok || !strings.Contains(" plan apply start stop status destroy ", " "+r.Action+" "):
@@ -118,7 +124,7 @@ func runStanding(args []string, w io.Writer) int {
 		defer stop()
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 		defer cancel()
-		standingDo(ctx, &r, *rg, *module, *vars)
+		standingDo(ctx, &r, *rg, *shared, *module, *vars)
 	}
 	if json.NewEncoder(w).Encode(r) != nil {
 		return 2
@@ -129,7 +135,12 @@ func runStanding(args []string, w io.Writer) int {
 	return 2
 }
 
-func standingDo(ctx context.Context, r *standingResult, rg, module, vars string) {
+// standingRGAllowed: the box's own rg-<seat>-standing-<date>, or, with shared, any valid existing RG name.
+func standingRGAllowed(rg string, shared bool) bool {
+	return standingRG.MatchString(rg) || (shared && azureRGName.MatchString(rg))
+}
+
+func standingDo(ctx context.Context, r *standingResult, rg string, shared bool, module, vars string) {
 	home, err := standingHome()
 	if err != nil {
 		r.Code, r.Reason = "UNKNOWN", "no home directory"
@@ -149,7 +160,7 @@ func standingDo(ctx context.Context, r *standingResult, rg, module, vars string)
 		case live != "":
 			r.Code, r.Reason = "REFUSED", "generation "+live+" is applied; destroy it before planning again"
 		default:
-			standingPlan(ctx, r, box, rg, module, vars)
+			standingPlan(ctx, r, box, rg, shared, module, vars)
 		}
 		return
 	}
@@ -189,6 +200,10 @@ func standingDo(ctx context.Context, r *standingResult, rg, module, vars string)
 	}
 	if id.Name != r.Name || id.ResourceGroup != rg {
 		r.Code, r.Reason = "REFUSED", fmt.Sprintf("target %s/%s does not match generation %s's box %s/%s", rg, r.Name, gen, id.ResourceGroup, id.Name)
+		return
+	}
+	if id.SharedRG != shared {
+		r.Code, r.Reason = "REFUSED", fmt.Sprintf("--shared-rg=%t does not match generation %s (shared_rg=%t)", shared, gen, id.SharedRG)
 		return
 	}
 	if err := checkPinnedVars(work, id); err != nil {
@@ -256,15 +271,20 @@ func standingDo(ctx context.Context, r *standingResult, rg, module, vars string)
 
 // standingPlan revokes apply eligibility first, then builds a NEW generation; CURRENT names it only once the
 // plan has completed, so a failed re-plan leaves no eligible plan at all.
-func standingPlan(ctx context.Context, r *standingResult, box, rg, module, vars string) {
+func standingPlan(ctx context.Context, r *standingResult, box, rg string, shared bool, module, vars string) {
 	b, err := os.ReadFile(vars)
 	var v struct {
 		ResourceGroup  string `json:"resource_group_name"`
 		Name           string `json:"name"`
 		SubscriptionID string `json:"subscription_id"`
+		CreateRG       *bool  `json:"create_resource_group"`
 	}
 	if err != nil || json.Unmarshal(b, &v) != nil {
 		r.Code, r.Reason = "REFUSED", "unreadable --vars JSON"
+		return
+	}
+	if shared && (v.CreateRG == nil || *v.CreateRG) {
+		r.Code, r.Reason = "REFUSED", "--shared-rg needs create_resource_group = false in --vars: a shared RG is never created or destroyed by the module"
 		return
 	}
 	if v.ResourceGroup != rg || v.Name != r.Name || !standingUUID.MatchString(v.SubscriptionID) {
@@ -307,7 +327,7 @@ func standingPlan(ctx context.Context, r *standingResult, box, rg, module, vars 
 		return
 	}
 	r.Generation = gen
-	id := standingIdentity{Name: r.Name, ResourceGroup: rg, SubscriptionID: v.SubscriptionID, VarsSHA256: fmt.Sprintf("%x", sha256.Sum256(b))}
+	id := standingIdentity{Name: r.Name, ResourceGroup: rg, SubscriptionID: v.SubscriptionID, VarsSHA256: fmt.Sprintf("%x", sha256.Sum256(b)), SharedRG: shared}
 	idb, _ := json.Marshal(id)
 	if err := copyModule(module, work); err != nil {
 		r.Code, r.Reason = "FAILED", "copy module: "+err.Error()
@@ -390,7 +410,19 @@ func standingLive(box string) (string, string, error) {
 }
 
 // standingVerifyGone checks the pinned RG in the pinned subscription: gone, or present and listing no resources.
+// In a shared RG it checks only the box's resources (tagged standing_box=Name): none may be left.
 func standingVerifyGone(az func(...string) ([]byte, error), id standingIdentity) (string, string) {
+	if id.SharedRG {
+		left, err := az("resource", "list", "--resource-group", id.ResourceGroup, "--tag", "standing_box="+id.Name)
+		var items []json.RawMessage
+		if err != nil || json.Unmarshal(left, &items) != nil || items == nil {
+			return "UNKNOWN", "shared RG resource list unreadable: " + lastLine(left)
+		}
+		if len(items) > 0 {
+			return "NOT_CLEAN", fmt.Sprintf("shared RG still lists %d resource(s) tagged standing_box=%s after destroy", len(items), id.Name)
+		}
+		return "OK", "shared RG lists no resource tagged standing_box=" + id.Name
+	}
 	out, err := az("group", "exists", "--name", id.ResourceGroup)
 	if err != nil {
 		return "UNKNOWN", "az group exists failed: " + lastLine(out)
@@ -418,7 +450,7 @@ func readIdentity(work string) (standingIdentity, error) {
 	if err == nil {
 		err = json.Unmarshal(b, &id)
 	}
-	if err == nil && (!standingName.MatchString(id.Name) || !standingRG.MatchString(id.ResourceGroup) || !standingUUID.MatchString(id.SubscriptionID)) {
+	if err == nil && (!standingName.MatchString(id.Name) || !standingRGAllowed(id.ResourceGroup, id.SharedRG) || !standingUUID.MatchString(id.SubscriptionID)) {
 		err = fmt.Errorf("invalid pinned identity")
 	}
 	return id, err

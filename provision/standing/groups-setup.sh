@@ -7,8 +7,9 @@
 #
 # Per group X in {a, b}:
 #   - user swX; /mnt/X with run/, tmp/, gocache/ and gopath/: on its own
-#     local NVMe disk when the box has exactly two (an L-series box), else a
-#     directory on the temp disk; local disks come back blank after every
+#     local NVMe disk when the box has exactly two (Standard_L16as_v3), on the
+#     one local NVMe disk when it has one (Standard_L8as_v3, a one-group box),
+#     else a directory on the temp disk; local disks come back blank after every
 #     deallocate, so a boot unit formats, mounts and recreates them;
 #   - network namespace ns-X with only loopback up: each group has a whole
 #     port space of its own, so two all-package or -race runs never collide on
@@ -51,6 +52,12 @@ set -euo pipefail
 # after a deallocate). Otherwise both groups live in directories on /mnt.
 mapfile -t disks < <(lsblk -dn -o NAME,MODEL | awk '/NVMe Direct Disk/ {print "/dev/" $1}' | sort)
 groups=(a b)
+if (( ${#disks[@]} == 1 )) && ! mountpoint -q /mnt/nvme; then
+	# One local NVMe disk (a one-group box such as Standard_L8as_v3): both group roots live on it.
+	install -d -m 0755 /mnt/nvme
+	blkid "${disks[0]}" >/dev/null 2>&1 || mkfs.ext4 -q -F -L az1-nvme "${disks[0]}"
+	mount -o noatime "${disks[0]}" /mnt/nvme
+fi
 for i in 0 1; do
 	g=${groups[$i]}
 	install -d -m 0755 "/mnt/$g"
@@ -60,6 +67,9 @@ for i in 0 1; do
 			blkid "$d" >/dev/null 2>&1 || mkfs.ext4 -q -F -L "az1-$g" "$d"
 			mount -o noatime "$d" "/mnt/$g"
 		fi
+	elif (( ${#disks[@]} == 1 )) && ! mountpoint -q "/mnt/$g"; then
+		install -d -m 0755 "/mnt/nvme/$g"
+		mount --bind "/mnt/nvme/$g" "/mnt/$g"
 	fi
 done
 for g in a b; do
