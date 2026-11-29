@@ -2837,7 +2837,10 @@ def fm(recs):
     last cut known published on host 0, or a later one whose outcome was
     unknown, never a mix (a block newer than every candidate, or older than
     its in-cut value); the move's kept generation equals host 1's first
-    observed one. (3) the writes acknowledged after the image's cut are an
+    observed one (host 1's identity: its first observation shows the kept
+    position, the move's new epoch and holder, and a generation at or above
+    the kept one, the rise counted by its own attach writes; and the root
+    host 0 last showed at the kept position, when recorded). (3) the writes acknowledged after the image's cut are an
     expected, COUNTED loss, reported (lost of acknowledged, unread), never
     silently zero: every block written before the move must be read back on
     host 1, each one not read back is coverage, named (its in-image value
@@ -3118,20 +3121,61 @@ def fm(recs):
                                           '%d acknowledged after cut seq %d uncounted): the image and the loss not fully judged'
                                           % (name, gone, minv['seq'], sum(c['mono_ns'] < cand[0]['mono_ns'] for i, c in gw), cand[0]['seq'],
                                              sum(i['mono_ns'] > cand[1]['mono_ns'] for i, c in gw), cand[0]['seq'])))
-            # The kept generation against host 1's first observed one: each
-            # side is required; a missing one is never a silent agreement.
-            kept = (mcomp.get('result') or {}).get(nc['kept_gen'])
+            # Host 1's identity after the move (the architect's ruling): its
+            # first observation shows the position the move kept, the move's
+            # new epoch exactly, host 1's own holder (the move's new host and
+            # replica, net_cut.holder_join), and a generation at or above the
+            # kept one whose difference host 1's own counters account for under
+            # its attach causes (its claim writes one; net_cut.attach_causes, of
+            # the census net_cut.write_causes). When the root is recorded on both
+            # sides at the kept position, it equals host 0's last before the move.
+            kept = mres.get(nc['kept_gen'])
             first1 = next((r for r in obs if r.get('volume') == vol and r['seq'] > mcomp['seq'] and r.get('result', {}).get(hf) == host1), None)
-            if kept is None:
-                env.append('%s: move seq %d answered no kept generation (%s): host 1\'s generation not proven (UNKNOWN, not judged)' % (name, minv['seq'], nc['kept_gen']))
-            elif first1 is None:
-                f.append(Coverage('%s: no observation of host 1 after move seq %d: its generation against the kept %s not judged' % (name, minv['seq'], kept)))
-            elif PRODUCT.observed_gen(first1) is None:
-                env.append('%s: host 1\'s first observation after move seq %d (seq %d) prints no generation: the kept generation %s not proven (UNKNOWN, not judged)'
-                           % (name, minv['seq'], first1['seq'], kept))
-            elif PRODUCT.observed_gen(first1) != kept:
-                f.append('%s: move seq %d kept generation %s, but host 1 first shows generation %s (observation seq %d)'
-                         % (name, minv['seq'], kept, PRODUCT.observed_gen(first1), first1['seq']))
+            if first1 is None:
+                f.append(Coverage('%s: no observation of host 1 after move seq %d: its identity against the move not judged' % (name, minv['seq'])))
+            else:
+                fs = first1['seq']
+                g1, p1 = PRODUCT.observed_gen(first1), PRODUCT.observed_position(first1)
+                e1, h1 = PRODUCT.observed_epoch(first1), PRODUCT.observed_holder(first1)
+                new_epoch = mres.get(nc['new_epoch'])
+                nhost, nrep = mres.get(nc['new_host']), mres.get(nc['new_replica'])
+                want = nhost + nc['holder_join'] + nrep if isinstance(nhost, str) and nhost and isinstance(nrep, str) and nrep else None
+                gaps = [what for what, v in (('the move\'s kept generation (%s)' % nc['kept_gen'], kept), ('the move\'s kept LSN (%s)' % nc['kept_lsn'], kept_lsn),
+                                             ('the move\'s new epoch (%s)' % nc['new_epoch'], new_epoch),
+                                             ('the move\'s new host and replica (%s, %s)' % (nc['new_host'], nc['new_replica']), want),
+                                             ('host 1\'s printed generation', g1), ('host 1\'s printed position', p1),
+                                             ('host 1\'s printed epoch', e1), ('host 1\'s printed holder', h1)) if v is None]
+                if gaps:
+                    env.append('%s: move seq %d, host 1\'s first observation seq %d: %s not recorded: host 1\'s identity not proven (UNKNOWN, not judged)'
+                               % (name, minv['seq'], fs, ', '.join(gaps)))
+                else:
+                    if p1 != kept_lsn:
+                        f.append('%s: host 1 first shows position %s, not the kept LSN %s of move seq %d (observation seq %d): a mix' % (name, p1, kept_lsn, minv['seq'], fs))
+                    if e1 != new_epoch or h1 != want:
+                        f.append('%s: host 1 first shows epoch %s, holder %r, not move seq %d\'s new epoch %s, holder %r (observation seq %d; %s): not this move\'s holder'
+                                 % (name, e1, h1, minv['seq'], new_epoch, want, fs, nc['holder_cite']))
+                    if g1 < kept:
+                        f.append('%s: move seq %d kept generation %s, but host 1 first shows generation %s, below it (observation seq %d)' % (name, minv['seq'], kept, g1, fs))
+                    elif g1 > kept:
+                        got = PRODUCT.attach_writes(first1, nc['attach_causes'], nc['write_causes'])
+                        if got[0] != 'counted':
+                            env.append('%s: host 1 first shows generation %s, the kept %s + %d, not counted: %s (%s; UNKNOWN, not judged)' % (name, g1, kept, g1 - kept, got[1], nc['causes_cite']))
+                        elif got[1] != g1 - kept:
+                            env.append('%s: host 1 first shows generation %s, the kept %s + %d, and its own counters count %d attach write(s) (%s; observation seq %d): not counted (UNKNOWN, not judged)'
+                                       % (name, g1, kept, g1 - kept, got[1], got[2], fs))
+                        else:
+                            notes.append('%s: host 1 first shows generation %s, the kept %s + %d, counted by its own attach writes (%s; observation seq %d)' % (name, g1, kept, g1 - kept, got[2], fs))
+                    rec1, r1 = PRODUCT.observed_root(first1)
+                    rec0, r0 = PRODUCT.observed_root(last0) if last0 is not None else (False, None)
+                    if not (rec0 and rec1):
+                        notes.append('%s: image compared by position only: no root (%s) recorded in %s' % (
+                            name, nc['root_field'], 'host 0\'s last observation before the move' if not rec0 else 'host 1\'s first observation (seq %d)' % fs))
+                    elif PRODUCT.observed_position(last0) != kept_lsn:
+                        notes.append('%s: image compared by position only: host 0\'s last observation before the move (seq %d) shows position %s, not the kept LSN %s: its root is not the kept one'
+                                     % (name, last0['seq'], PRODUCT.observed_position(last0), kept_lsn))
+                    elif r1 != r0:
+                        f.append('%s: host 1 first shows root %r, not host 0\'s %r at the kept LSN %s (observations seq %d, %d): another image at the same position'
+                                 % (name, r1, r0, kept_lsn, last0['seq'], fs))
             # (4) with no kill drawn, host 0's last acknowledgement before host 1 serves.
             killed = any(i['verb'] == 'kill' and (i.get('args') or {}).get('volume') == vol and cinv['seq'] < i['seq'] < minv['seq'] for i, _ in ops_)
             serving1 = next((r for r in recs if r['kind'] == 'observe' and r.get('volume') == vol and r['seq'] > minv['seq']

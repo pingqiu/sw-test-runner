@@ -4423,14 +4423,17 @@ def fm_ws(state, expiry, validity):
 
 def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, ack0_after_serving=False, kill=False,
                host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
-               no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
+               no_dry_run=False, kept=7, gen1=None, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
-               dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None):
+               dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
+               no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
     (the pre-cut lease expiry + 20 s skew = 40 s); the move admitted at 60 s;
-    host 1 serves generation `gen1`; host 1 reads lba 0 (A) and lba 1 (its
+    host 1 serves generation `gen1` (the kept + 1: its claim, counted by its
+    own counters), at the kept LSN (3 unless given), the move's new epoch 2
+    and holder srv1/r2, root R0 (host 0's); host 1 reads lba 0 (A) and lba 1 (its
     pre-cut value Z: the expected, counted loss); the uncut; host 0 exits 78
     moved. Each keyword plants one red."""
     S = FM_S
@@ -4457,7 +4460,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     # host 0's attach: its cut timer and snapshot schedule off (or the timer on)
     op('attach', 'v1', {'host': 'host0', 'chunk_capture_interval': '60s' if timer_on else '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {}, 0.5, 0.6)
     # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
-    obs('v1', 1, {'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)})
+    diag0 = {} if no_root else {'head_diag': {'current': 'R0'}}
+    obs('v1', 1, dict({'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)}, **diag0))
     op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', w(1), 2, 2)
     op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
     op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
@@ -4468,7 +4472,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     if unread_after:
         op('write', 'v1', {'lba': 5, 'sha256': B, 'host': 'host0'}, 'ok', w(4), 7, 7)
     if last0 is not None:
-        obs('v1', 10, {'host': 'host0', 'head': {'gen': last0[0]}, 'head_diag': {'position': last0[1]}})
+        obs('v1', 10, {'host': 'host0', 'head': {'gen': last0[0]}, 'head_diag': dict({'position': last0[1]}, **({} if no_root else {'current': 'R0'}))})
     if unknown_later_cut:
         op('cut', 'v1', {'host': 'host0'}, 'unknown', {}, 8, 9)
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
@@ -4486,11 +4490,21 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     if refuse_after:
         op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': refuse_detail}, refuse_at,
            refuse_at if refuse_done is None else refuse_done)
-    kept_res = {'kept_gen': kept}
-    if kept_lsn is not None:
-        kept_res['kept_lsn'] = kept_lsn
+    kl = 3 if kept_lsn is None else kept_lsn
+    kept_res = {'kept_gen': kept, 'kept_lsn': kl, 'new_epoch': 2, 'new_host': 'srv1', 'new_replica': 'r2'}
     op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', kept_res, 100, 101)
-    serving = obs('v1', 103, {'host': 'host1', 'serving': True, 'pid': 4243, 'start': '901', 'head': {'gen': gen1}})
+    g1 = (7 if kept is None else kept) + 1 if gen1 is None else gen1
+    head1 = {'epoch': epoch1, 'holder': holder1}
+    if not no_gen1:
+        head1['gen'] = g1
+    diag1 = {'position': kl if pos1 is None else pos1}
+    if not no_root:
+        diag1['current'] = root1
+    claims = {'claim': g1 - (7 if kept is None else kept)} if counters is None else counters
+    res1 = {'host': 'host1', 'serving': True, 'pid': 4243, 'start': '901', 'head': head1, 'head_diag': diag1}
+    if claims != 'missing':
+        res1['holder'] = {'process_id': 'p9', 'head_writes': claims, 'unknown_outcome': {}}
+    serving = obs('v1', 103, res1)
     if ack0_after_serving:
         # a host-0 write answered after host 1 served: two holders
         inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'args': {'lba': 2, 'sha256': A, 'host': 'host0'}}, 99)
@@ -4696,13 +4710,13 @@ class FM(unittest.TestCase):
     def test_red_a_missing_kept_generation_is_unknown(self):
         v = self.fm(kept=None)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertTrue(any('answered no kept generation (kept_gen)' in x for x in v['findings']), v)
+        self.assertTrue(any("the move's kept generation (kept_gen) not recorded: host 1's identity not proven" in x for x in v['findings']), v)
         self.assertEqual(self.fm()['verdict'], 'PASS')
 
     def test_red_host_1s_first_observation_without_a_generation_is_unknown(self):
-        v = self.fm(gen1=None)
+        v = self.fm(no_gen1=True)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertTrue(any('prints no generation: the kept generation 7 not proven' in x for x in v['findings']), v)
+        self.assertTrue(any("host 1's printed generation not recorded: host 1's identity not proven" in x for x in v['findings']), v)
 
     def test_red_no_host_1_observation_after_the_move_is_coverage(self):
         recs = [r for r in fm_history() if not (r['kind'] == 'observe' and (r.get('result') or {}).get('host') == 'host1')]
@@ -4727,8 +4741,52 @@ class FM(unittest.TestCase):
         self.assertEqual(self.fm()['verdict'], 'PASS')
 
     def test_red_kept_generation_not_host_1s(self):
-        v = self.fm(gen1=8)
-        self.assertTrue(self.has(v, 'kept generation 7, but host 1 first shows generation 8'), v)
+        # below the kept generation: FAIL
+        v = self.fm(gen1=6, counters={})
+        self.assertTrue(self.has(v, 'kept generation 7, but host 1 first shows generation 6, below it'), v)
+
+    # The architect's ruling on host 1's identity after the move.
+    def test_green_the_claim_write_counted_passes(self):
+        # the smoke's case: kept generation 4, host 1 at 5 with one counted claim write
+        v = self.fm(kept=4, gen1=5, counters={'claim': 1})
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('host 1 first shows generation 5, the kept 4 + 1, counted by its own attach writes (claim 1' in x for x in v['findings']), v)
+        # no write at all: the kept generation itself
+        self.assertEqual(self.fm(kept=4, gen1=4, counters={})['verdict'], 'PASS')
+
+    def test_red_host_1_at_another_position_is_a_mix(self):
+        v = self.fm(kept_lsn=3, pos1=2)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(self.has(v, 'host 1 first shows position 2, not the kept LSN 3 of move seq'), v)
+
+    def test_red_a_rise_not_counted_is_unknown(self):
+        for counters, text in (({}, 'its own counters count 0 attach write(s)'),
+                               ('missing', 'its HEAD-write counters are not recorded'),
+                               ({'claim': 1, 'clean-begin': 1}, 'causes other than its attach moved (clean-begin 1'),
+                               ({'claim': 1, 'mystery': 1}, 'name a cause the census does not (mystery'),
+                               ({'claim': 'x'}, 'are not non-negative integers')):
+            v = self.fm(kept=4, gen1=5, counters=counters)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (counters, v))
+            self.assertTrue(any('the kept 4 + 1' in x and text in x for x in v['findings']), (counters, v))
+
+    def test_red_the_right_position_under_another_epoch_or_holder(self):
+        for kw in (dict(epoch1=3), dict(epoch1=1), dict(holder1='srv0/r1')):
+            v = self.fm(**kw)
+            self.assertEqual(v['verdict'], 'FAIL', (kw, v))
+            self.assertTrue(self.has(v, "not this move's holder"), (kw, v))
+            self.assertFalse(any('host 1 first shows position' in x for x in v['findings']), (kw, v))
+
+    def test_red_the_right_position_and_epoch_under_another_root(self):
+        # host 0 last showed root R0 at the kept LSN 3: host 1 at R9 FAILS
+        v = self.fm(last0=(7, 3), root1='R9')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(self.has(v, "host 1 first shows root 'R9', not host 0's 'R0' at the kept LSN 3"), v)
+        self.assertEqual(self.fm(last0=(7, 3))['verdict'], 'PASS')
+        self.assertFalse(any('compared by position only' in x for x in self.fm(last0=(7, 3))['findings']))
+        # no root recorded: compared by position only, said
+        v = self.fm(last0=(7, 3), no_root=True)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('image compared by position only: no root (head_diag.current) recorded' in x for x in v['findings']), v)
 
     # (3) the counted loss
     def test_red_a_loss_before_the_published_cut(self):

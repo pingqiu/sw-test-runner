@@ -4,7 +4,8 @@ package v3block
 // volume to the other host, or its --dry-run preview, recorded in the
 // history contract of the FM checker (checks.json net_cut: verb force_move,
 // args {target_host, dry_run (a JSON boolean), request, confirm}; on an
-// admitted move result kept_gen and kept_lsn; on a refusal before the
+// admitted move result kept_gen, kept_lsn, new_epoch, new_host and
+// new_replica (host 1's holder identity, FM's check of its first HEAD); on a refusal before the
 // barrier result reason "barrier" with the "admissible at" text in detail).
 //
 // Params: volume, epoch (the expected epoch, retyped into --confirm-forced
@@ -98,7 +99,7 @@ func forceMoveOutcome(dryRun bool, volume, request string, exit int, stdout, std
 			res["detail"] = "the issued line's numbers do not parse: " + firstLine(stdout)
 			return tr.OutcomeUnknown, res
 		}
-		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"] = gen, lsn, newEpoch, m[8]
+		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"], res["new_replica"] = gen, lsn, newEpoch, m[8], m[6]
 		res["lost_range_proven"] = exit == 0
 		if exit == 4 {
 			res["detail"] = "the move is issued; its lost range is not proven: " + detail
