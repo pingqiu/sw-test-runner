@@ -1346,8 +1346,14 @@ func TestStallLookupCertifiesAbsenceOnlyFromAListing(t *testing.T) {
 		t.Skip("no bash")
 	}
 	dir := t.TempDir()
+	// Each lookup is bounded: a hung shell is killed at 30 s (and its pipes
+	// closed 5 s after), never hanging the test.
 	look := func(d, b string) map[string]string {
-		out, err := exec.Command(sh, "-c", stallLookupCmd(filepath.ToSlash(d), b)).Output()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, sh, "-c", stallLookupCmd(filepath.ToSlash(d), b))
+		cmd.WaitDelay = 5 * time.Second
+		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("lookup: %v %s", err, out)
 		}
