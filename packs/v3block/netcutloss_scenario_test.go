@@ -14,6 +14,19 @@ import (
 
 const lossScenario = "../../scenarios/v3block/t8-netcut-loss.yaml"
 
+// runHeaders counts a scenario's v3_run_header steps.
+func runHeaders(s *tr.Scenario) int {
+	n := 0
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if a.Action == "v3_run_header" {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 func lossPhase(t *testing.T, s *tr.Scenario, name string) []tr.Action {
 	t.Helper()
 	for _, p := range s.Phases {
@@ -38,6 +51,9 @@ func TestT8LossScenarioSteps(t *testing.T) {
 	r := tr.NewRegistry()
 	actions.RegisterSystemActions(r)
 	RegisterPack(r)
+	if n := runHeaders(s); n != 1 {
+		t.Errorf("%d run headers, want exactly one", n)
+	}
 	for _, p := range s.Phases {
 		for _, a := range p.Actions {
 			if !r.Has(a.Action) {
@@ -80,8 +96,8 @@ func TestT8LossScenarioSteps(t *testing.T) {
 		!strings.HasSuffix(d, "the holder-host identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised; host 0 is registered with the relay's address too") {
 		t.Errorf("deviation %q", d)
 	}
-	if !strings.Contains(","+s.Env["checkers"]+",", ",FM,") || strings.Contains(","+s.Env["checkers"]+",", ",C1,") {
-		t.Errorf("checkers %q: FM judges the loss, C1 does not gate it", s.Env["checkers"])
+	if s.Env["checkers"] != "C0,FM" {
+		t.Errorf("checkers %q: C0 (the faults' records) and FM (the loss) gate it, C1 does not", s.Env["checkers"])
 	}
 }
 

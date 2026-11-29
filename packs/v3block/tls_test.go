@@ -119,3 +119,29 @@ func TestTLSDirGivesTheHolderItsCertificate(t *testing.T) {
 	}
 	t.Fatal("no v3_op_attach")
 }
+
+// The two other runner-side calls of the master carry the prefix with
+// tls_dir and none without: a workspace command (sw-block) and the master
+// probe (v3ctl resolve).
+func TestTLSDirGivesWorkspaceAndResolveTheCertificate(t *testing.T) {
+	for _, tls := range []string{"/w/tls", ""} {
+		e := opEnv{bin: "/w/bin", master: "10.88.21.1:21003", tlsDir: tls}
+		node := (&fakeNode{}).on("ops workspace", ok("{}")).on("resolve", ok("{}"))
+		_, _, _, _ = e.workspace(context.Background(), node, "v1", "show")
+		_ = masterAnswers(context.Background(), node, e, "v1")
+		for _, want := range []string{"/w/bin/sw-block ops workspace show", "/w/bin/v3ctl resolve --master"} {
+			var call string
+			for _, c := range node.calls {
+				if strings.Contains(c, want) {
+					call = c
+				}
+			}
+			if call == "" {
+				t.Fatalf("tls_dir %q: no call of %s in %v", tls, want, node.calls)
+			}
+			if has := strings.HasPrefix(call, tlsEnvPrefix); has != (tls != "") || (tls == "" && strings.Contains(call, "SW_BLOCK_TLS")) {
+				t.Errorf("tls_dir %q: %s", tls, call)
+			}
+		}
+	}
+}

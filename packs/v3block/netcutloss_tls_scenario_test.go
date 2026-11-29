@@ -48,6 +48,12 @@ func TestT8TLSScenarioIsTheLossSequenceWithoutTheRelay(t *testing.T) {
 	r := tr.NewRegistry()
 	actions.RegisterSystemActions(r)
 	RegisterPack(r)
+	if n := runHeaders(s); n != 1 {
+		t.Errorf("%d run headers, want exactly one", n)
+	}
+	if s.Env["checkers"] != "C0,FM" {
+		t.Errorf("checkers %q, want C0,FM", s.Env["checkers"])
+	}
 	var master string
 	for _, p := range s.Phases {
 		for _, a := range p.Actions {
@@ -62,7 +68,8 @@ func TestT8TLSScenarioIsTheLossSequenceWithoutTheRelay(t *testing.T) {
 			if (a.Action == "v3_run_plan" || a.Action == "v3_op_spec") && a.Params["cut_relay"] != "false" {
 				t.Errorf("%s with the relay: %v", a.Action, a.Params)
 			}
-			if a.Action == "v3_run_header" && a.Params["tls_fingerprints"] != "{{ tls_fingerprints }}" {
+			if a.Action == "v3_run_header" && (a.Params["tls_fingerprints"] != "{{ tls_fingerprints }}" || a.Params["deviation"] != "{{ deviation }}" ||
+				a.Params["variant"] != "{{ variant }}" || a.Params["gen_seed"] != "{{ gen_seed }}") {
 				t.Errorf("the run header does not record the fingerprints: %v", a.Params)
 			}
 			if strings.Contains(a.Params["cmd"], "bin/blockmaster\" --listen") {

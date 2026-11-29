@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -254,14 +255,20 @@ func TestForceMoveUsesAndUpdatesTheVolumeState(t *testing.T) {
 	actx.Vars[cutSpecVar] = "v1"
 	v := &opVolume{Name: "v1", Epoch: 3, Cur: 0, PID: "4242", PIDStart: "999", Hosts: []vsHost{
 		{Server: "a-v1", Data: "10.88.1.2:21010", Ctrl: "10.88.1.2:21011", Status: "127.0.0.1:21012", NVMe: "10.88.1.2:21013", Netns: "cut-t8a"},
-		{Server: "b-v1", Data: "127.0.0.1:21014", Ctrl: "127.0.0.1:21015", Status: "127.0.0.1:21016", NVMe: "127.0.0.1:21017"}}}
+		{Server: "b-v1", Data: "127.0.0.1:21014", Ctrl: "127.0.0.1:21015", Status: "127.0.0.1:21016", NVMe: "127.0.0.1:21017"}},
+		Extra: map[string]string{"launch_argv": `["/w/bin/blockvolume","--server-id","a-v1"]`, "exit_file": "/w/log/blockvolume-a-v1.4242.exit"}}
 	saveVolume(actx, v)
-	for _, dry := range []string{"true", "false", "false"} {
+	seeded, _ := json.Marshal(v)
+	// The preview (not admitted) and the refusal leave the whole state as it was.
+	for i, dry := range []string{"true", "false", "false"} {
 		if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "dry_run": dry}}); err != nil {
 			t.Fatal(err)
 		}
-		if after, _ := loadVolume(actx, "v1"); dry == "true" && after.Cur != 0 {
-			t.Fatal("a dry run moved the volume")
+		if i < 2 {
+			after, _ := loadVolume(actx, "v1")
+			if got, _ := json.Marshal(after); string(got) != string(seeded) {
+				t.Fatalf("call %d (dry_run %s) changed the volume:\n%s\nwas\n%s", i, dry, got, seeded)
+			}
 		}
 	}
 	_ = actx.History.Close()
@@ -277,8 +284,17 @@ func TestForceMoveUsesAndUpdatesTheVolumeState(t *testing.T) {
 	if !node.issued("--target-host b-v1 --target-data 127.0.0.1:21014 --target-ctrl 127.0.0.1:21015") {
 		t.Fatalf("the command did not name host 1's endpoints: %v", node.calls)
 	}
+	// The admitted move: exactly host 1's at the new epoch, with host 0's
+	// holder (pid, start, host, command line, exit file) kept for its return.
+	want := *v
+	want.Cur, want.Epoch, want.PID, want.PIDStart = 1, 4, "", ""
+	want.Extra = map[string]string{"launch_argv": v.Extra["launch_argv"], "exit_file": v.Extra["exit_file"],
+		"moved_from_pid": "4242", "moved_from_start": "999", "moved_from_host": "0",
+		"moved_from_argv": v.Extra["launch_argv"], "moved_from_exit_file": v.Extra["exit_file"]}
 	after, _ := loadVolume(actx, "v1")
-	if after.Cur != 1 || after.Epoch != 4 || after.PID != "" || after.Extra["moved_from_pid"] != "4242" || after.Extra["moved_from_start"] != "999" || after.Extra["moved_from_host"] != "0" {
-		t.Fatalf("volume after the admitted move: %+v", after)
+	got, _ := json.Marshal(after)
+	exp, _ := json.Marshal(&want)
+	if string(got) != string(exp) {
+		t.Fatalf("volume after the admitted move:\n%s\nwant\n%s", got, exp)
 	}
 }
