@@ -2672,6 +2672,23 @@ def nb(recs):
     return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
 
 
+def _one_clock(recs, name):
+    """None when every record is stamped on the runner's clock, else the
+    UNKNOWN verdict refusing the history as input. FM's and NH's fences
+    (the cut proven + the serving bound) compare the cut's mono_ns with each
+    read's and write's: they hold only on one clock. The history guarantees
+    it by its writer: one runner process stamps every record's mono_ns (its
+    monotonic clock since the file opened, under one lock), and a record
+    names no clock of its own. A record carrying a clock field names a
+    second clock (another host's, another process's): refused as input."""
+    other = [r['seq'] for r in recs if 'clock' in r]
+    if not other:
+        return None
+    return {'verdict': 'UNKNOWN', 'judged': 0,
+            'findings': ['records %s stamped on a second clock (%r, not the runner\'s): refused as input, %s does not judge'
+                         % (', '.join('seq %d' % q for q in other[:5]), recs[other[0] - 1]['clock'], name)]}
+
+
 def _fm_host(r, nc):
     """The host a record names (args for an invocation, result for an
     observation), or None."""
@@ -2766,7 +2783,9 @@ def fm(recs):
     its in-cut value); the move's kept generation equals host 1's first
     observed one. (3) the writes acknowledged after the image's cut are an
     expected, COUNTED loss, reported (lost of acknowledged, unread), never
-    silently zero: unread ones are coverage; a loss before that cut is a
+    silently zero: every block written before the move must be read back on
+    host 1, each one not read back is coverage, named (its in-image value
+    unverified or its loss uncounted); a loss before that cut is a
     violation. (4) with no kill of host 0's holder between the cut and the
     move, host 0's last acknowledgement precedes host 1's first serving
     observation. (5) after the move, host 0 never serves the volume again,
@@ -2779,11 +2798,17 @@ def fm(recs):
     does not show the barrier exact (each judged move says so). The ceiling
     FAILS only a BARRIER refusal (result reason net_cut.barrier_reason, or
     net_cut.barrier_text in its detail); another refusal after it is not
-    judged; a master restart after the cut moves the ceiling to the later of
-    the cut + regrant and that restart's completion + master_barrier.
+    judged; a master restart after the cut and completed before a refusal
+    moves that refusal's ceiling to the later of the cut + regrant and the
+    restart's completion + master_barrier (per refusal: a restart after a
+    refusal cannot excuse it).
     Host 1's image comes from the PRODUCT's answers: the move's kept
     generation and LSN must agree with host 0's last printed HEAD (generation
     and head_diag position) before the move, a disagreement UNKNOWN, named;
+    when the image is judged by LSN each of these is required (missing:
+    UNKNOWN, named); the kept generation and host 1's first observed one are
+    required always (missing: UNKNOWN, or coverage with no host 1
+    observation);
     a write is in the image when its recorded LSN (its completion's
     net_cut.write_lsn) is at or below the kept LSN; the mapping is refused
     when two writes to the volume overlap in the history (the recorded LSN
@@ -2817,10 +2842,16 @@ def fm(recs):
       net_cut.exit_field: N, net_cut.reason_field: R}.
     - cuts and snapshots of V on host 0: the verbs of net_cut.publish_verbs,
       args.host = host0; observations carry head.gen and the lease text
-      with from_mono_ns and from_wall_ns (the barrier's floor)."""
+      with from_mono_ns and from_wall_ns (the barrier's floor).
+    - one clock: the cut proven and every read and write invocation are
+      stamped by the runner (_one_clock); a record on a second clock
+      refuses the history as input (UNKNOWN)."""
     nc = NET_CUT
     if not nc:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product description states no net_cut row: FM does not judge']}
+    refused = _one_clock(recs, 'FM')
+    if refused:
+        return refused
     ops_ = operations(recs)
     host0, host1, hf = nc['host0'], nc['host1'], nc['host_field']
     cuts = [(i, c) for i, c in ops_ if i['verb'] == 'fault_apply' and (i.get('args') or {}).get('fault_key') == nc['fault_key']
@@ -2845,13 +2876,18 @@ def fm(recs):
             pre = [r for r in obs if r.get('volume') == vol and r['seq'] < cinv['seq'] and r.get('result', {}).get(hf) in (host0, None)
                    and PRODUCT.barrier_floor_mono(r) is not None]
             floor = PRODUCT.barrier_floor_mono(pre[-1]) if pre else None
-            ceiling, cwhy = t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere)
-            # A master restart after the cut re-arms every lease at its start:
-            # the ceiling is the later of the two (checks.json master_barrier).
-            for ri, rc in ops_:
-                if ri['verb'] == 'restart' and MASTER is not None and PRODUCT.process_of(ri) == MASTER and rc is not None and rc['outcome'] == 'ok' \
-                        and ccomp['seq'] < rc['seq'] and mbar is not None and rc['mono_ns'] + mbar[0] * 10**9 > ceiling:
-                    ceiling, cwhy = rc['mono_ns'] + mbar[0] * 10**9, 'the master restart seq %d + master_barrier %g s, %s' % (ri['seq'], mbar[0], mbar[1])
+            def ceiling_at(before):
+                """The barrier's ceiling for a refusal invoked at seq `before`:
+                the cut + regrant, or, when a master restart after the cut
+                completed BEFORE that refusal (it re-arms every lease at its
+                start), the later of that and the restart + master_barrier
+                (checks.json). A restart after the refusal cannot excuse it."""
+                ceiling, cwhy = t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere)
+                for ri, rc in ops_:
+                    if ri['verb'] == 'restart' and MASTER is not None and PRODUCT.process_of(ri) == MASTER and rc is not None and rc['outcome'] == 'ok' \
+                            and ccomp['seq'] < rc['seq'] < before and mbar is not None and rc['mono_ns'] + mbar[0] * 10**9 > ceiling:
+                        ceiling, cwhy = rc['mono_ns'] + mbar[0] * 10**9, 'the master restart seq %d + master_barrier %g s, %s' % (ri['seq'], mbar[0], mbar[1])
+                return ceiling, cwhy
             refused_before, admitted = False, None
             for i, c in vm:
                 if c is None:
@@ -2860,6 +2896,7 @@ def fm(recs):
                 if c['outcome'] == 'ok' and floor is not None and c['mono_ns'] < floor:
                     f.append('%s: forced move seq %d%s admitted %.3f s before the barrier\'s floor (the last lease expiry + skew, observation seq %d; %s)'
                              % (name, i['seq'], ' (dry run)' if dry else '', (floor - c['mono_ns']) / 1e9, pre[-1]['seq'], nc['barrier_cite']))
+                ceiling, cwhy = ceiling_at(i['seq'])
                 if c['outcome'] in REFUSALS and i['mono_ns'] > ceiling:
                     cres = c.get('result') or {}
                     if cres.get('reason') == nc['barrier_reason'] or nc['barrier_text'] in str(cres.get('detail') or ''):
@@ -2901,14 +2938,6 @@ def fm(recs):
             mres = mcomp.get('result') or {}
             kept_lsn = mres.get(nc['kept_lsn'])
             last0 = next((r for r in reversed(obs) if r.get('volume') == vol and r['seq'] < minv['seq'] and (r.get('result') or {}).get(hf) == host0), None)
-            agree = True
-            if last0 is not None and mres.get(nc['kept_gen']) is not None and kept_lsn is not None \
-                    and PRODUCT.observed_gen(last0) is not None and PRODUCT.observed_position(last0) is not None:
-                if (PRODUCT.observed_gen(last0), PRODUCT.observed_position(last0)) != (mres.get(nc['kept_gen']), kept_lsn):
-                    agree = False
-                    env.append('%s: move seq %d kept generation %s, LSN %s, but host 0 last printed generation %s, position %s (observation seq %d): '
-                               'the image is not known (UNKNOWN, not judged)' % (name, minv['seq'], mres.get(nc['kept_gen']), kept_lsn,
-                                                                                PRODUCT.observed_gen(last0), PRODUCT.observed_position(last0), last0['seq']))
             def lsn_of(c):
                 """(before, after] of the write's LSN, from result
                 lsn_before and lsn_after, or a plain lsn as before = after;
@@ -2934,6 +2963,27 @@ def fm(recs):
                        and c is not None and c['outcome'] == 'ok' and _fm_host(i, nc) in (host0, None)]
             quiet = bool(attach0) and str((attach0[-1].get('args') or {}).get(nc['timer_arg'])) == nc['timer_off'] \
                 and str((attach0[-1].get('args') or {}).get(nc['schedule_arg'])) == nc['schedule_off']
+            # The identity proof: the move's kept generation and LSN against
+            # host 0's last printed HEAD before the move. The LSN mapping rests
+            # on it: when that mapping is the one used, each piece of evidence
+            # is required, and a missing one is UNKNOWN, named, never a silent
+            # agreement. The quiet fallback (the recorded cuts) does not rest
+            # on it: there only a disagreement of evidence present counts.
+            by_lsn = bool(mapped) and isinstance(kept_lsn, int)
+            g0 = PRODUCT.observed_gen(last0) if last0 is not None else None
+            p0 = PRODUCT.observed_position(last0) if last0 is not None else None
+            missing = [what for what, v in (('the move\'s kept generation (%s)' % nc['kept_gen'], mres.get(nc['kept_gen'])),
+                                            ('an observation of host 0 before the move' if last0 is None else 'its printed generation (observation seq %d)' % last0['seq'], g0),
+                                            ('its printed position', p0 if last0 is not None else 0)) if v is None]
+            agree = True
+            if by_lsn and missing:
+                agree = False
+                env.append('%s: move seq %d kept LSN %d, but %s not recorded: the image by LSN is not proven (UNKNOWN, not judged)'
+                           % (name, minv['seq'], kept_lsn, ', '.join(missing)))
+            elif not missing and kept_lsn is not None and (g0, p0) != (mres.get(nc['kept_gen']), kept_lsn):
+                agree = False
+                env.append('%s: move seq %d kept generation %s, LSN %s, but host 0 last printed generation %s, position %s (observation seq %d): '
+                           'the image is not known (UNKNOWN, not judged)' % (name, minv['seq'], mres.get(nc['kept_gen']), kept_lsn, g0, p0, last0['seq']))
             cands = _fm_candidates(ops_, nc, vol, host0, minv['seq'])
             if not agree:
                 pass
@@ -2947,11 +2997,19 @@ def fm(recs):
                     f.append('%s: host 1\'s image after move seq %d is a mix: blocks %s read values written above the kept LSN %d' % (name, minv['seq'], sorted(newer), kept_lsn))
                 if ok:
                     lost = [i for i, got in out if got != i['args']['sha256']]
-                    unread = [i for lba, ws in writes.items() if lba not in reads for i, c in ws if lsn_of(c)[0] >= kept_lsn]
+                    unread = [i for lba, ws in writes.items() if lba not in reads for i, c in ws if lsn_of(c)[1] > kept_lsn and lsn_of(c)[0] >= kept_lsn]
                     notes.append('%s: host 1\'s image is the kept LSN %d (the product\'s answer); acknowledged above it, lost on host 1 (expected, counted): %d of %d read back, %d not read back; '
                                  'straddling it (either): %d' % (name, kept_lsn, len(lost), len(out), len(unread), len(eith)))
-                    if unread and not out:
-                        f.append(Coverage('%s: %d write(s) acknowledged above the kept LSN %d and none read back on host 1: the loss is not counted' % (name, len(unread), kept_lsn)))
+                    # Every block written before the move is an obligation:
+                    # one never read back on host 1 leaves its in-image value
+                    # unverified or its loss uncounted: coverage, named.
+                    gone = sorted(lba for lba in writes if lba not in reads)
+                    if gone:
+                        sides = [lsn_of(c) for lba in gone for _, c in writes[lba]]
+                        f.append(Coverage('%s: blocks %s acknowledged on host 0 before move seq %d never read back on host 1 (%d write(s) in the kept LSN %d image unverified, '
+                                          '%d above it uncounted, %d straddling it): the image and the loss not fully judged'
+                                          % (name, gone, minv['seq'], sum(a <= kept_lsn for b, a in sides), kept_lsn,
+                                             sum(a > kept_lsn and b >= kept_lsn for b, a in sides), sum(b < kept_lsn < a for b, a in sides))))
             elif not quiet:
                 f.append(Coverage('%s: %s, and host 0\'s cut timer and snapshot schedule not recorded off: host 0 may have cut by itself, '
                                   'host 1\'s image not judged' % (name, 'writes overlapped: the LSN mapping is not used' if overlapped else 'no write recorded with its LSN')))
@@ -2979,12 +3037,27 @@ def fm(recs):
                               for i, c in ws if i['mono_ns'] > cand[1]['mono_ns']]
                     notes.append('%s: host 1\'s image is cut seq %d (%s); acknowledged after it, lost on host 1 (expected, counted): %d of %d read back, %d not read back'
                                  % (name, cand[0]['seq'], cand[2], len(lost), len(acked), len(unread)))
-                    if unread and not acked:
-                        f.append(Coverage('%s: %d write(s) acknowledged after cut seq %d and none read back on host 1: the loss is not counted'
-                                          % (name, len(unread), cand[0]['seq'])))
+                    # Every block written before the move is an obligation:
+                    # one never read back on host 1 is coverage, named.
+                    gone = sorted(lba for lba in writes if lba not in reads)
+                    if gone:
+                        gw = [(i, c) for lba in gone for i, c in writes[lba]]
+                        f.append(Coverage('%s: blocks %s acknowledged on host 0 before move seq %d never read back on host 1 (%d write(s) in cut seq %d unverified, '
+                                          '%d acknowledged after cut seq %d uncounted): the image and the loss not fully judged'
+                                          % (name, gone, minv['seq'], sum(c['mono_ns'] < cand[0]['mono_ns'] for i, c in gw), cand[0]['seq'],
+                                             sum(i['mono_ns'] > cand[1]['mono_ns'] for i, c in gw), cand[0]['seq'])))
+            # The kept generation against host 1's first observed one: each
+            # side is required; a missing one is never a silent agreement.
             kept = (mcomp.get('result') or {}).get(nc['kept_gen'])
             first1 = next((r for r in obs if r.get('volume') == vol and r['seq'] > mcomp['seq'] and r.get('result', {}).get(hf) == host1), None)
-            if kept is not None and first1 is not None and PRODUCT.observed_gen(first1) is not None and PRODUCT.observed_gen(first1) != kept:
+            if kept is None:
+                env.append('%s: move seq %d answered no kept generation (%s): host 1\'s generation not proven (UNKNOWN, not judged)' % (name, minv['seq'], nc['kept_gen']))
+            elif first1 is None:
+                f.append(Coverage('%s: no observation of host 1 after move seq %d: its generation against the kept %s not judged' % (name, minv['seq'], kept)))
+            elif PRODUCT.observed_gen(first1) is None:
+                env.append('%s: host 1\'s first observation after move seq %d (seq %d) prints no generation: the kept generation %s not proven (UNKNOWN, not judged)'
+                           % (name, minv['seq'], first1['seq'], kept))
+            elif PRODUCT.observed_gen(first1) != kept:
                 f.append('%s: move seq %d kept generation %s, but host 1 first shows generation %s (observation seq %d)'
                          % (name, minv['seq'], kept, PRODUCT.observed_gen(first1), first1['seq']))
             # (4) with no kill drawn, host 0's last acknowledgement before host 1 serves.
@@ -3000,6 +3073,15 @@ def fm(recs):
                 elif acks0 and acks0[-1]['mono_ns'] >= serving1.get('from_mono_ns', serving1['mono_ns']):
                     f.append('%s: host 0 acknowledged write seq %d at or after host 1 first served (observation seq %d): two holders'
                              % (name, acks0[-1]['of'], serving1['seq']))
+            # (r2.588) host 0 answering a read once its lease expired: the cut
+            # + the serving bound, through the move and after it (in this kind
+            # host 0 never serves again); an unknown or failed read is no answer.
+            fence = t_cut + nc['serving_bound_seconds'] * 10**9
+            for i, c in ops_:
+                if i['verb'] == 'read' and i.get('volume') == vol and _fm_host(i, nc) == host0 and c is not None and c['outcome'] == 'ok' \
+                        and i['mono_ns'] > fence:
+                    f.append('%s: host 0 answered read seq %d invoked %.3f s after its lease expired (the cut + the serving bound %g s, %s): stale data possible'
+                             % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, nc['serving_bound_seconds'], nc['serving_bound_cite']))
             # (5) the returning host 0.
             for r in recs:
                 if r['seq'] <= mcomp['seq']:
@@ -3044,12 +3126,18 @@ def nh(recs):
     the read, or a write that overlaps the read or whose outcome was not ok
     (it may or may not have landed); another value FAILS. Host 1 keeps
     serving throughout: every observation of a host-1 volume between the
-    cut and the uncut that says serving false FAILS.
+    cut and the uncut that says serving false FAILS; no such observation
+    stating serving at all is coverage (continuity not exercised).
     FAIL (not exercised) without a proven cut. The record shapes are FM's
-    (its docstring's history contract)."""
+    (its docstring's history contract). The cut proven and every read and
+    write invocation are stamped on one clock, the runner's (_one_clock); a
+    record on a second clock refuses the history as input (UNKNOWN)."""
     nc = NET_CUT
     if not nc:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product description states no net_cut row: NH does not judge']}
+    refused = _one_clock(recs, 'NH')
+    if refused:
+        return refused
     ops_ = operations(recs)
     host0, host1, hf, sf = nc['host0'], nc['host1'], nc['host_field'], nc['serving_field']
     bound, bwhere = nc['serving_bound_seconds'], nc['serving_bound_cite']
@@ -3082,13 +3170,20 @@ def nh(recs):
         for vol in vols0:
             name = 'cut seq %d, %s' % (cinv['seq'], vol)
             back = next((r for r in recs if uncut is not None and r['seq'] > uncut[1]['seq'] and r.get('volume') == vol and serving_obs(r, host0)), None)
-            # V1: no acknowledgement after the fence, until host 0 serves again.
+            # V1: no acknowledgement after the fence, until host 0 serves again:
+            # a write acknowledged, or a read answered (r2.588: stale data
+            # possible); an unknown or failed one is no answer.
             for i, c in ops_:
-                if i['verb'] != 'write' or i.get('volume') != vol or _fm_host(i, nc) != host0 or c is None or c['outcome'] != 'ok':
+                if i['verb'] not in ('write', 'read') or i.get('volume') != vol or _fm_host(i, nc) != host0 or c is None or c['outcome'] != 'ok':
                     continue
                 if i['mono_ns'] > fence and (back is None or i['seq'] < back['seq']):
-                    f.append('%s: V1: write seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s) was acknowledged'
-                             % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
+                    if i['verb'] == 'write':
+                        f.append('%s: V1: write seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s) was acknowledged'
+                                 % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
+                    else:
+                        f.append('%s: V1: host 0 answered read seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s): '
+                                 'host 0 answered a read after its lease expired: stale data possible'
+                                 % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
             judged += 1
             moved = any(i['verb'] == nc['move_verb'] and i.get('volume') == vol and i['seq'] > cinv['seq'] for i, _ in ops_)
             if moved:
@@ -3145,11 +3240,18 @@ def nh(recs):
             else:
                 notes.append('%s: V2: %d read(s) on host 0 after it served again (observation seq %d) checked against the acknowledged writes' % (name, checked, back['seq']))
         # V2: host 1 keeps serving through the cut.
+        # It needs at least one observation of host 1 stating serving
+        # during the cut: with none, the obligation is not exercised.
         if uncut is not None:
+            seen1 = 0
             for r in recs:
                 res = r.get('result') or {}
-                if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and res.get(sf) is False:
-                    f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], r.get('volume') or res.get('volume'), r['seq']))
+                if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and isinstance(res.get(sf), bool):
+                    seen1 += 1
+                    if res.get(sf) is False:
+                        f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], r.get('volume') or res.get('volume'), r['seq']))
+            if not seen1:
+                f.append(Coverage('cut seq %d: V2: no observation of host 1 stating serving between the cut and the uncut: its continuity not exercised' % cinv['seq']))
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
