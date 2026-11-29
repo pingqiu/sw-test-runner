@@ -4461,6 +4461,17 @@ class FM(unittest.TestCase):
         v = self.fm(refuse_after=True, master_restart_at=40, refuse_at=95)   # 40 + 50 = 90 > 85: refused 5 s after
         self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the master restart seq'), v)
 
+    def test_red_a_later_master_restart_does_not_excuse_an_earlier_late_refusal(self):
+        # the ceiling is computed per refusal, from restarts completed before
+        # it: the refusal at 90 s (ceiling 85 s) FAILS though a restart at
+        # 120 s would put a ceiling at 170 s.
+        v = self.fm(refuse_after=True, master_restart_at=120, refuse_at=90)
+        self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s'), v)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        # green: the same restart completed before the refusal moves its ceiling
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90)
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+
     def test_the_floor_is_said_to_sit_below_the_real_barrier(self):
         v = self.fm()
         self.assertTrue(any('below the real barrier (the stored horizon): this PASS does not show the barrier exact' in x for x in v['findings']), v)

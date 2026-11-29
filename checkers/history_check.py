@@ -2796,8 +2796,10 @@ def fm(recs):
     does not show the barrier exact (each judged move says so). The ceiling
     FAILS only a BARRIER refusal (result reason net_cut.barrier_reason, or
     net_cut.barrier_text in its detail); another refusal after it is not
-    judged; a master restart after the cut moves the ceiling to the later of
-    the cut + regrant and that restart's completion + master_barrier.
+    judged; a master restart after the cut and completed before a refusal
+    moves that refusal's ceiling to the later of the cut + regrant and the
+    restart's completion + master_barrier (per refusal: a restart after a
+    refusal cannot excuse it).
     Host 1's image comes from the PRODUCT's answers: the move's kept
     generation and LSN must agree with host 0's last printed HEAD (generation
     and head_diag position) before the move, a disagreement UNKNOWN, named;
@@ -2868,13 +2870,18 @@ def fm(recs):
             pre = [r for r in obs if r.get('volume') == vol and r['seq'] < cinv['seq'] and r.get('result', {}).get(hf) in (host0, None)
                    and PRODUCT.barrier_floor_mono(r) is not None]
             floor = PRODUCT.barrier_floor_mono(pre[-1]) if pre else None
-            ceiling, cwhy = t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere)
-            # A master restart after the cut re-arms every lease at its start:
-            # the ceiling is the later of the two (checks.json master_barrier).
-            for ri, rc in ops_:
-                if ri['verb'] == 'restart' and MASTER is not None and PRODUCT.process_of(ri) == MASTER and rc is not None and rc['outcome'] == 'ok' \
-                        and ccomp['seq'] < rc['seq'] and mbar is not None and rc['mono_ns'] + mbar[0] * 10**9 > ceiling:
-                    ceiling, cwhy = rc['mono_ns'] + mbar[0] * 10**9, 'the master restart seq %d + master_barrier %g s, %s' % (ri['seq'], mbar[0], mbar[1])
+            def ceiling_at(before):
+                """The barrier's ceiling for a refusal invoked at seq `before`:
+                the cut + regrant, or, when a master restart after the cut
+                completed BEFORE that refusal (it re-arms every lease at its
+                start), the later of that and the restart + master_barrier
+                (checks.json). A restart after the refusal cannot excuse it."""
+                ceiling, cwhy = t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere)
+                for ri, rc in ops_:
+                    if ri['verb'] == 'restart' and MASTER is not None and PRODUCT.process_of(ri) == MASTER and rc is not None and rc['outcome'] == 'ok' \
+                            and ccomp['seq'] < rc['seq'] < before and mbar is not None and rc['mono_ns'] + mbar[0] * 10**9 > ceiling:
+                        ceiling, cwhy = rc['mono_ns'] + mbar[0] * 10**9, 'the master restart seq %d + master_barrier %g s, %s' % (ri['seq'], mbar[0], mbar[1])
+                return ceiling, cwhy
             refused_before, admitted = False, None
             for i, c in vm:
                 if c is None:
@@ -2883,6 +2890,7 @@ def fm(recs):
                 if c['outcome'] == 'ok' and floor is not None and c['mono_ns'] < floor:
                     f.append('%s: forced move seq %d%s admitted %.3f s before the barrier\'s floor (the last lease expiry + skew, observation seq %d; %s)'
                              % (name, i['seq'], ' (dry run)' if dry else '', (floor - c['mono_ns']) / 1e9, pre[-1]['seq'], nc['barrier_cite']))
+                ceiling, cwhy = ceiling_at(i['seq'])
                 if c['outcome'] in REFUSALS and i['mono_ns'] > ceiling:
                     cres = c.get('result') or {}
                     if cres.get('reason') == nc['barrier_reason'] or nc['barrier_text'] in str(cres.get('detail') or ''):
