@@ -80,6 +80,8 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 			return miss("no recorded live holder: " + why)
 		}
 		v := p.vol
+		var lastSample time.Time
+		var samples, maxGap int64
 		statusCmd := "curl -fsS --max-time 2 " + shellQuote("http://"+v.Hosts[v.Cur].Status+"/status/durable?volume="+v.Name)
 		headCmd := strings.Join(quoteAll([]string{e.cli(), "ops", "chunk", "show", "--volume", v.Name, "--master", e.master, "--chunk-filer", e.filer, "--chunk-path", e.chunkPath, "--timeout", "5s"}), " ")
 		readStatus := func() (*cutCrashStatus, any, error) {
@@ -90,6 +92,15 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 				}
 			}
 			raw, err := cutCrashRead(ctx, node, statusCmd, &d)
+			now := time.Now()
+			if !lastSample.IsZero() {
+				gap := now.Sub(lastSample).Nanoseconds()
+				maxGap = max(maxGap, gap)
+				res["status_gap_last_ns"], res["status_gap_max_ns"] = gap, maxGap
+			}
+			lastSample = now
+			samples++
+			res["status_samples"] = samples
 			if err != nil {
 				return nil, raw, err
 			}
@@ -108,6 +119,7 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 			return found, raw, nil
 		}
 		previous, raw, err := readStatus()
+		previousRaw := raw
 		res["baseline_status"] = raw
 		if err != nil {
 			return miss(err.Error())
@@ -142,12 +154,12 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 				return miss(err.Error())
 			}
 			last, sraw, err := readStatus()
-			res["previous_status"], res["last_status"] = previous, sraw
+			res["previous_status"], res["last_status"] = previousRaw, sraw
 			if err != nil {
 				return miss(err.Error())
 			}
 			if !cutCrashInFlight(mode, previous, last) {
-				previous = last
+				previous, previousRaw = last, sraw
 				if !pause(ctx, 20*time.Millisecond) {
 					break
 				}
@@ -180,6 +192,10 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 				return miss("HEAD changed or missing: kill after publication, not exercised")
 			}
 			res["not_exercised"], res["exercised"] = false, true
+			res["in_flight_inferred"] = mode == "counters"
+			if mode == "counters" {
+				res["detail"] = "S1 inferred staging sign (StagedChunks rose, CutSeq unchanged), plus unchanged unpublished HEAD; not a direct in-flight report"
+			}
 			return tr.OutcomeOK, res
 		}
 		return miss("no in-flight status sample before the kill window ended")

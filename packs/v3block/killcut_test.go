@@ -9,6 +9,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 func TestCutCrashProofNeedsBothTypedReads(t *testing.T) {
@@ -60,14 +61,25 @@ func TestCutCrashProofNeedsBothTypedReads(t *testing.T) {
 }
 
 type cutCrashNode struct {
-	mu                    sync.Mutex
-	calls                 []string
-	status, after, signal string
-	statuses, heads       int
-	started               <-chan struct{}
+	mu                            sync.Mutex
+	calls                         []string
+	status, after, signal         string
+	statuses, heads               int
+	started                       <-chan struct{}
+	cutStarted, killed, cutExited chan struct{}
 }
 
 func (n *cutCrashNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "ops chunk cut") && n.cutStarted != nil {
+		close(n.cutStarted)
+		defer close(n.cutExited)
+		select {
+		case <-n.killed:
+		case <-ctx.Done():
+			return "", "", 1, ctx.Err()
+		}
+		return "", "Post /chunk/cut: EOF after holder kill", 1, nil
+	}
 	if strings.Contains(cmd, "ops chunk show") {
 		select {
 		case <-n.started:
@@ -93,6 +105,9 @@ func (n *cutCrashNode) Run(ctx context.Context, cmd string) (string, string, int
 		}
 		return `{"head":{"Gen":9,"Position":42}}`, "", 0, nil
 	case strings.Contains(cmd, "kill -KILL"):
+		if n.killed != nil {
+			close(n.killed)
+		}
 		return n.signal, "", 0, nil
 	case strings.Contains(cmd, "echo absent"):
 		return "absent", "", 0, nil
@@ -173,6 +188,16 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 				if done.Result["pre_kill_head"] == nil || done.Result["last_status"] == nil || done.Result["before_first_start_head"] == nil {
 					t.Fatal("raw typed evidence lost")
 				}
+				prev, ok := done.Result["previous_status"].(map[string]any)
+				if !ok || prev["Volumes"] == nil {
+					t.Fatal("previous status is not the raw response", done.Result)
+				}
+				if done.Result["status_samples"].(float64) < 2 || done.Result["status_gap_max_ns"].(float64) <= 0 {
+					t.Fatal("cadence missing", done.Result)
+				}
+				if done.Result["in_flight_inferred"] != (tc.mode == "counters") {
+					t.Fatal("inference not disclosed", done.Result)
+				}
 				order := strings.Join(n.calls, "\n")
 				firstHead, kill, post := strings.Index(order, "ops chunk show"), strings.Index(order, "kill -KILL"), strings.LastIndex(order, "ops chunk show")
 				lastStatus := firstHead + strings.Index(order[firstHead:], "curl ")
@@ -185,5 +210,46 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The real declared handler, including its detached-command protocol, sees
+// the CLI lose its HTTP reply after the SIGKILL. It records unknown and
+// returns nil; the deferred join must not turn a proven hit into a miss.
+func TestKillCutRealUnknownHandlerKeepsCoverage(t *testing.T) {
+	started, killed, exited := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	n := &cutCrashNode{status: `{"CurrentCut":{"phase":"upload"}}`, after: `{"head":{"Gen":9,"Position":42}}`, signal: "sent " + cmdline(holderArgv), started: started, cutStarted: started, killed: killed, cutExited: exited}
+	host := &declared.SimHost{Inner: n}
+	oldNode := opNode
+	opNode = func(*tr.ActionContext, string) (runner, error) { return host, nil }
+	defer func() { opNode = oldNode }()
+	a, path, _ := faultSetup(t)
+	for k, v := range eqBaseVars() {
+		a.Vars[k] = v
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := v3OpKillCut(ctx, a, tr.Action{Params: map[string]string{"process": "blockvolume:0", "trigger": "current"}})
+	if err != nil || out["value"] != tr.OutcomeOK {
+		t.Fatalf("hit lost on real unknown handler: %v %v", out, err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(time.Second):
+		t.Fatal("cut CLI not reaped")
+	}
+	var unknown, hit bool
+	for _, r := range closeRecords(t, a, path) {
+		if r.Kind == tr.HistoryComplete {
+			if r.Verb == "cut" {
+				unknown = r.Outcome == tr.OutcomeUnknown
+			}
+			if r.Verb == "kill" {
+				hit = r.Outcome == tr.OutcomeOK && r.Result["not_exercised"] == false
+			}
+		}
+	}
+	if !unknown || !hit {
+		t.Fatalf("unknown cut=%v exercised kill=%v", unknown, hit)
 	}
 }
