@@ -7,10 +7,10 @@ variable "subscription_id" {
   }
 }
 variable "resource_group_name" {
-  description = "The standing box's own RG (rg-<seat>-standing-<date>); created here when create_resource_group = true."
+  description = "The standing box's RG. When created here (create_resource_group = true) it must be its own rg-<seat>-standing-<date>; an existing RG may be shared, and teardown removes only this module's resources (tag them with extra_tags)."
   type        = string
   validation {
-    condition     = can(regex("^rg-[a-z0-9]+-standing-[0-9]{8}$", var.resource_group_name))
+    condition     = can(regex("^rg-[a-z0-9]+-standing-[0-9]{8}$", var.resource_group_name)) || !var.create_resource_group
     error_message = "Use rg-<seat>-standing-<yyyymmdd>: the standing box never shares a run RG."
   }
 }
@@ -91,4 +91,10 @@ variable "network_cidr" {
 variable "subnet_cidr" {
   type    = string
   default = "10.85.1.0/24"
+}
+
+variable "extra_tags" {
+  description = "Tags added to every resource (for example owner and purpose in a shared RG); standing_box and managed_by are always the module's."
+  type        = map(string)
+  default     = {}
 }

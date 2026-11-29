@@ -69,6 +69,22 @@ run "rejects_shared_rg" {
   variables { resource_group_name = "rg-codex02-azure-test-20261029" }
   expect_failures = [var.resource_group_name]
 }
+run "existing_shared_rg_with_tags" {
+  command = plan
+  variables {
+    create_resource_group = false
+    resource_group_name   = "seaweedfs-lab"
+    extra_tags            = { owner = "claude04", purpose = "az1-standing", managed_by = "someone-else" }
+  }
+  assert {
+    condition     = length(azurerm_resource_group.box) == 0 && azurerm_linux_virtual_machine.box.resource_group_name == "seaweedfs-lab"
+    error_message = "an existing RG is used, not created"
+  }
+  assert {
+    condition     = azurerm_linux_virtual_machine.box.tags["owner"] == "claude04" && azurerm_linux_virtual_machine.box.tags["purpose"] == "az1-standing" && azurerm_linux_virtual_machine.box.tags["managed_by"] == "sw-test-runner"
+    error_message = "extra tags are applied, and managed_by stays the module's"
+  }
+}
 run "on_demand" {
   command = apply
   variables { priority = "Regular" }

@@ -6,7 +6,7 @@ provider "azurerm" {
 }
 locals {
   rg   = var.create_resource_group ? azurerm_resource_group.box[0].name : var.resource_group_name
-  tags = { standing_box = var.name, managed_by = "sw-test-runner", purpose = "standing-test-box" }
+  tags = merge({ purpose = "standing-test-box" }, var.extra_tags, { standing_box = var.name, managed_by = "sw-test-runner" })
 }
 resource "azurerm_resource_group" "box" {
   count    = var.create_resource_group ? 1 : 0

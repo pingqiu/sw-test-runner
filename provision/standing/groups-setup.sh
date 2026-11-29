@@ -6,13 +6,14 @@
 # It is idempotent; running it again changes nothing that is already right.
 #
 # Per group X in {a, b}:
-#   - user swX; directory /mnt/X on the local temp disk with run/, tmp/,
-#     gocache/ and gopath/ (the temp disk is wiped on every deallocate, so a
-#     boot unit recreates them);
+#   - user swX; /mnt/X with run/, tmp/, gocache/ and gopath/: on its own
+#     local NVMe disk when the box has exactly two (an L-series box), else a
+#     directory on the temp disk; local disks come back blank after every
+#     deallocate, so a boot unit formats, mounts and recreates them;
 #   - network namespace ns-X with only loopback up: each group has a whole
 #     port space of its own, so two all-package or -race runs never collide on
 #     a port (and gRPC listeners stay below 32768 without slicing).
-# Go is installed once to /opt/go-GO_VERSION (OS disk, kept across
+# Go is installed once to /opt/GO_VERSION (OS disk, kept across
 # deallocate) from the official tarball, checked against GO_SHA256.
 # /usr/local/bin/az1-run X CMD... runs CMD in group X: in ns-X, as swX, with
 # HOME/TMPDIR/GOCACHE/GOPATH under /mnt/X, and holds the idle guard's job
@@ -45,6 +46,22 @@ done
 cat >/usr/local/sbin/az1-groups-boot <<'EOF'
 #!/bin/bash
 set -euo pipefail
+# With exactly two local NVMe disks (an L-series box), group a gets the first
+# and group b the second, each formatted at every boot (they come back blank
+# after a deallocate). Otherwise both groups live in directories on /mnt.
+mapfile -t disks < <(lsblk -dn -o NAME,MODEL | awk '/NVMe Direct Disk/ {print "/dev/" $1}' | sort)
+groups=(a b)
+for i in 0 1; do
+	g=${groups[$i]}
+	install -d -m 0755 "/mnt/$g"
+	if (( ${#disks[@]} == 2 )); then
+		d=${disks[$i]}
+		if ! mountpoint -q "/mnt/$g"; then
+			blkid "$d" >/dev/null 2>&1 || mkfs.ext4 -q -F -L "az1-$g" "$d"
+			mount -o noatime "$d" "/mnt/$g"
+		fi
+	fi
+done
 for g in a b; do
 	install -d -o "sw$g" -g "sw$g" -m 0750 "/mnt/$g"
 	for d in run tmp gocache gopath; do install -d -o "sw$g" -g "sw$g" -m 0750 "/mnt/$g/$d"; done

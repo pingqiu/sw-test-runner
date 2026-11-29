@@ -16,14 +16,17 @@ handed over by the owner, never fetched here).
 ## Two test groups (optional)
 `groups-setup.sh GO_VERSION GO_SHA256`, run once over SSH as root after apply, makes the box hold two parallel test
 groups, a and b, each with:
-- its own user (`swa`, `swb`) and its own directory on the local temp disk (`/mnt/a`, `/mnt/b`: run root, TMPDIR,
-  GOCACHE, GOPATH);
+- its own user (`swa`, `swb`) and its own `/mnt/a` or `/mnt/b` (run root, TMPDIR, GOCACHE, GOPATH): its own local
+  NVMe disk on a box with exactly two (an L-series box such as `Standard_L16as_v3`), else a directory on the temp disk;
 - its own network namespace (`ns-a`, `ns-b`, loopback only), so two all-package or -race runs never collide on a port.
 
-The temp disk is wiped on every deallocate, so a boot unit (`az1-groups.service`) recreates the directories and
-namespaces. Go goes to `/opt/GO_VERSION` (OS disk) from the official tarball, checked against `GO_SHA256`.
+Local disks come back blank after every deallocate, so a boot unit (`az1-groups.service`) formats and mounts them
+and recreates the directories and namespaces. Go goes to `/opt/GO_VERSION` (OS disk) from the official tarball, checked against `GO_SHA256`.
 `az1-run a|b CMD...` runs a command in one group and holds the idle guard's job marker while it runs. Without the
 marker an SSH-less run would look idle.
+
+For a shared, existing RG set `create_resource_group = false` and tag the box with `extra_tags` (for example
+`{ owner = "claude04", purpose = "az1-standing" }`); teardown removes only this module's resources.
 
 ## Idle guard
 A systemd timer (every 5 min; the idle clock lives in `/run`, so it restarts at each boot; any inspection failure means "do not stop") treats the box as active while an SSH connection is established or a job marker
