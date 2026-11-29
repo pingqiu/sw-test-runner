@@ -208,12 +208,12 @@ class CustodyControls(unittest.TestCase):
         self.assertEqual(summary['raw_rows'],[])
         self.assertIn('no writable raw device on M01',summary['raw_read'])
         self.assertFalse(any(row['label']==self.m.LABELS['raw-readonly'] for row in summary['rows']))
-        for revision in ('other',None):
-            failed_raw=copy.deepcopy(rs);failed_raw[0].update(status='FAILED',product_revision=revision,runner_revision=None)
+        for status,revision in [(s,r) for s in ('NOT RUN','FAILED') for r in ('other',None)]:
+            failed_raw=copy.deepcopy(rs);failed_raw[0].update(status=status,product_revision=revision,runner_revision=None)
             diagnostic=report.summarize(failed_raw)
             self.assertTrue(diagnostic['counted'])
             self.assertEqual(diagnostic['raw_diagnostic_status'][0]['product_revision'],revision)
-            self.assertEqual(diagnostic['raw_diagnostic_status'][0]['status'],'FAILED')
+            self.assertEqual(diagnostic['raw_diagnostic_status'][0]['status'],status)
         for mutation in ('delete_job','delete_metric','duplicate_repeat','different_disk','different_fs','different_scope','different_revision'):
             broken=copy.deepcopy(rs)
             if mutation=='delete_job':broken[1]['fio'].pop()
@@ -340,7 +340,7 @@ class PostFillControls(unittest.TestCase):
     def test_failed_short_cut_between_polls_still_marks_overlap(self):
         with tempfile.TemporaryDirectory() as d:
             sampler=self.m.CutSampler('http://127.0.0.1:9181/status/durable?volume=v','v',pathlib.Path(d)/'status.jsonl')
-            sampler.records=[dict(stats=dict(CutsOK=0,CutsFailed=0)),dict(stats=dict(CutsOK=0,CutsFailed=1))]
+            sampler.records=[dict(stats=dict(CutsOK=0,CutsFailed=0,CutsRefused=None)),dict(stats=dict(CutsOK=0,CutsFailed=1,CutsRefused={}))]
             with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),patch.object(sampler,'capture'):
                 self.assertEqual(sampler.finish(90,120),0)
             self.assertTrue(sampler.overlap)
