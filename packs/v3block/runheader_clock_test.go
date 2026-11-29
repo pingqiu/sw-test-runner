@@ -8,10 +8,10 @@ import (
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// FM's declared-loss clock in the run header: master_same_host is true or
-// false, master_clock_offset_ns an int, master_clock_offset_err_ns an int
-// at least 0; each is recorded as given, and a value of another form is
-// refused with nothing recorded. Both T8 loss scenarios (one machine)
+// FM's declared-loss clock in the run header: master_same_host a bool,
+// master_clock_offset_ns an int, master_clock_offset_err_ns an int at least
+// 0, each recorded typed; a value of another form is refused with nothing
+// recorded. Both T8 loss scenarios (one machine)
 // record master_same_host true.
 func TestRunHeaderRecordsTheMasterClock(t *testing.T) {
 	run := func(params map[string]string) ([]tr.HistoryRecord, error) {
@@ -33,11 +33,11 @@ func TestRunHeaderRecordsTheMasterClock(t *testing.T) {
 		return obs, rerr
 	}
 	recs, err := run(map[string]string{"master_same_host": "false", "master_clock_offset_ns": "-1500000", "master_clock_offset_err_ns": "200000"})
-	if err != nil || len(recs) != 1 || recs[0].Result["master_same_host"] != "false" || recs[0].Result["master_clock_offset_ns"] != "-1500000" || recs[0].Result["master_clock_offset_err_ns"] != "200000" {
+	if err != nil || len(recs) != 1 || recs[0].Result["master_same_host"] != false || recs[0].Result["master_clock_offset_ns"] != float64(-1500000) || recs[0].Result["master_clock_offset_err_ns"] != float64(200000) {
 		t.Fatalf("%+v %v", recs, err)
 	}
 	for _, bad := range []map[string]string{
-		{"master_same_host": "yes"}, {"master_same_host": "True"},
+		{"master_same_host": "yes"}, {"master_same_host": "maybe"},
 		{"master_clock_offset_ns": "1.5"}, {"master_clock_offset_ns": "{{ x }}"},
 		{"master_clock_offset_err_ns": "-1"}, {"master_clock_offset_err_ns": "x"},
 	} {

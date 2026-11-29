@@ -820,6 +820,18 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 		t.Fatalf("a header: %+v", recs)
 	} else if _, ok := recs[0].Result["deviation"]; ok {
 		t.Errorf("a deviation recorded that no step gave: %+v", recs[0].Result)
+	} else if _, ok := recs[0].Result["master_same_host"]; ok {
+		t.Errorf("master_same_host recorded that no step gave: %+v", recs[0].Result)
+	}
+	// The master's clock against the runner's, typed.
+	recs, err := run(map[string]string{"product_loop_interval": "", "master_same_host": "false", "master_clock_offset_ns": "-1500", "master_clock_offset_err_ns": "200"})
+	if err != nil || len(recs) != 1 || recs[0].Result["master_same_host"] != false || recs[0].Result["master_clock_offset_ns"] != float64(-1500) || recs[0].Result["master_clock_offset_err_ns"] != float64(200) {
+		t.Errorf("the clock fields: %+v %v", recs, err)
+	}
+	for k, v := range map[string]string{"master_same_host": "maybe", "master_clock_offset_ns": "1.5", "master_clock_offset_err_ns": "-1"} {
+		if _, err := run(map[string]string{"product_loop_interval": "", k: v}); err == nil {
+			t.Errorf("%s %q was recorded", k, v)
+		}
 	}
 }
 

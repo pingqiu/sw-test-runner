@@ -4,7 +4,8 @@ package v3block
 // volume to the other host, or its --dry-run preview, recorded in the
 // history contract of the FM checker (checks.json net_cut: verb force_move,
 // args {target_host, dry_run (a JSON boolean), request, confirm}; on an
-// admitted move result kept_gen and kept_lsn; on a refusal before the
+// admitted move result kept_gen, kept_lsn, new_epoch, new_host and
+// new_replica (host 1's holder identity, FM's check of its first HEAD); on a refusal before the
 // barrier result reason "barrier" with the "admissible at" text in detail).
 //
 // Params: volume, epoch (the expected epoch, retyped into --confirm-forced
@@ -45,6 +46,11 @@ var (
 	forceAdmissibleRE  = regexp.MustCompile(`admissible at (\S+), master clock`)
 	forcePreviewRE     = regexp.MustCompile(`(?m)^forced move (admitted|not admitted)(?:: (.*?))?\r?$`)
 	forceBarrierReason = "barrier"
+	// The lost range's readout (core/rpc/wsclient/wsclient.go Readout): the
+	// LSN at or below which writes are preserved, and the master-clock time
+	// before which the old holder's acknowledged writes above it may be lost.
+	forceLostRE    = regexp.MustCompile(`writes with LSN <= (\d+) are preserved; writes acknowledged by \S+ after that and before (\S+), master clock, may be lost`)
+	forceNoImageRE = regexp.MustCompile(`no remote image exists: everything written by \S+ is lost\.`)
 )
 
 // forceMoveOutcome maps one force-move answer (its exit code, stdout and
@@ -100,6 +106,19 @@ func forceMoveOutcome(dryRun bool, volume, request string, exit int, stdout, std
 		}
 		res["kept_gen"], res["kept_lsn"], res["new_epoch"], res["new_host"], res["new_replica"] = gen, lsn, newEpoch, m[8], m[6]
 		res["lost_range_proven"] = exit == 0
+		// The declared loss (C1 and DUR exclude it, FM counts it): writes
+		// above lost_after_lsn acknowledged before lost_until_ns may be lost;
+		// lost_all when no remote image existed. Absent: not printed.
+		if m := forceLostRE.FindStringSubmatch(stdout); m != nil {
+			if after, err := strconv.ParseUint(m[1], 10, 64); err == nil {
+				res["lost_after_lsn"] = after
+			}
+			if t, err := time.Parse(time.RFC3339Nano, m[2]); err == nil {
+				res["lost_until_ns"] = t.UnixNano()
+			}
+		} else if forceNoImageRE.MatchString(stdout) {
+			res["lost_all"] = true
+		}
 		if exit == 4 {
 			res["detail"] = "the move is issued; its lost range is not proven: " + detail
 		}
