@@ -76,6 +76,13 @@ code is 0 only when every checker passes.
       required part (REQUIRED_PARTS: HEAD and the workspace answer), whose
       absence leaves the refusal not judged; a part recorded in one only, an
       unreadable HEAD, or a listing error leaves the refusal not judged.
+      The product reader may lay a part's change to the subject's own
+      background work (explain_background; for the block product, rule (b):
+      a HEAD that moved in its generation alone, explained only by the same
+      holder process's HEAD-write counters in its background causes, exactly;
+      fewer counted writes than the change, with the counters present and no
+      other operation between, is a violation; anything it cannot count is
+      UNKNOWN, named, never a pass).
       BASELINE: two consecutive observations of a volume with no operation
       touching it invoked between them must show the same state; the product
       works in the background (checkpoint publishing, cleaning), and a
@@ -1396,6 +1403,7 @@ def c5(recs):
     inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}   # a completion carries no args
     limit = limits_of(recs)
     f, notes, gaps = [], [], set()
+    unexplained = []   # rule (b): a HEAD generation change the holder's counters do not account for
     per = {}   # limit -> [refusals, judged], every refused attempt
     compared = {}   # (earlier seq, later seq) -> the reader's rule that compared the pair (a note)
     attempts_judged = 0   # of those, attempts a later attempt of the same request replaced
@@ -1457,9 +1465,21 @@ def c5(recs):
             notes.append('not judged: %s: observations seq %d, %d record no %s (its effect)' % (name, before['seq'], after['seq'], effect['part']))
             continue
         span = '(observations seq %d, %d)' % (before['seq'], after['seq'])
+        # The product reader may lay a part's change to the subject's own
+        # background work it can account for (the architect's rule (b) on
+        # #201): such a part leaves the diff, explained (a note) or not
+        # explained (UNKNOWN, named), never a pass on what it cannot count.
+        violations = []
+        if hasattr(PRODUCT, 'explain_background'):
+            # alone: no operation but this one touched the volume between the two observations
+            alone = not any(r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs)
+            diff, done, open_, bad = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None, alone)
+            notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in done]
+            unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
+            violations = ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
         found = ['%s (%s) %s but its %s changed: %s -> %s %s'
                  % (name, lim, comp['outcome'], part, show_part(b, part), show_part(a, part), span)
-                 for part in diff if effect is None or part != effect['part']]
+                 for part in diff if effect is None or part != effect['part']] + violations
         if effect is not None:
             # The effect is a state that stays: after the operation its part
             # HAS the documented value (before: another value, or already
@@ -1498,7 +1518,9 @@ def c5(recs):
     if bf or not checked:   # a change at a refusal may be the background work: not laid to the refusal
         return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes}
     if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(report + notes)}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(unexplained + report + notes)}
+    if unexplained:
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + report + notes}
     unjudged = [lim for lim, (n, j) in sorted(per.items()) if not j]
     if unjudged or guarded:
         first = ['limit(s) with no judged refusal: %s' % ', '.join(unjudged)] if unjudged else []
@@ -2647,6 +2669,13 @@ def check(lines):
         return {name: mark({'verdict': 'FAIL', 'judged': 0, 'findings': [Finding('empty history: no evidence', 'incomplete_history')]}) for name in CHECKERS}
     if recs[-1]['kind'] != 'end':
         return {name: mark({'verdict': 'FAIL', 'judged': 0, 'findings': [Finding('the history has no end record: incomplete evidence (seq %d is the last)' % recs[-1]['seq'], 'incomplete_history')]}) for name in CHECKERS}
+    # A refusal the product reader says changed something (a replay that
+    # removes an earlier attempt's record) is read as unknown by every
+    # checker, and placed like any unknown.
+    reread = PRODUCT.replay_refusals(recs) if hasattr(PRODUCT, 'replay_refusals') else {}
+    if reread:
+        recs = [dict(r, outcome='unknown', result=dict(r.get('result') or {}, reread_unknown=reread[r['seq']]))
+                if r['kind'] == 'complete' and r['seq'] in reread else r for r in recs]
     out = {}
     for name, fn in CHECKERS.items():
         try:

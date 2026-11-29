@@ -56,6 +56,242 @@ import statistics
 
 TOMBSTONE = {'HEAD', 'VOLUME'}   # a deleted volume's directory keeps exactly these
 LIVE = {'HEAD', 'VOLUME'}        # a live volume's directory holds at least these
+# `ops chunk show` of a name the master has no record of: the CLI resolves
+# the name at the master first and answers bad_request with this message
+# (cmd/sw-block/chunk_b.go:101-103 "resolve --%s %q at the master: %w";
+# core/host/master/services.go:236-237 GetVolume answers NotFound "volume not
+# found" when it has no record; chunk_b.go:132-133 refs() failing is
+# bad_request). The same code answers every other bad request (a flag, the
+# filer dial, ...), so only this exact message, for the observed name, says
+# "no such volume".
+NO_SUCH_VOLUME = 'resolve --volume "%s" at the master: rpc error: code = NotFound desc = volume not found'
+
+
+_restore_refusal_text = None
+
+
+def replay_refusals(recs):
+    """Completions the runner recorded refused that the checkers read as
+    unknown (the architect's ruling on #201): a restore refused with the
+    foreign-source text (outcomes.json) whose target an EARLIER restore
+    attempt in the history left possibly recorded, that attempt answered
+    unknown (Unavailable among them) or never completed. Product #710
+    removes the target's record before it answers that text, so on a replay
+    the refusal removes the earlier attempt's record: it changed something,
+    and "a refusal changes nothing" does not hold. Both are then placed by
+    the observation (place_by_status: no record at the master and no
+    directory is did not take effect). A first such refusal of a target, with
+    no earlier attempt of it, stays refused. Returns {complete seq: why}."""
+    if not _restore_refusal_text:
+        return {}
+    out, pending = {}, {}   # pending: target -> seq of an earlier restore attempt answered unknown or never completed
+    comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
+    for r in recs:
+        if r['kind'] != 'invoke' or r.get('verb') != 'restore':
+            continue
+        vol, c = r.get('volume'), comp.get(r['seq'])
+        detail = str((c.get('result') or {}).get('detail', '')) if c else ''
+        if c is not None and c['outcome'] == 'refused' and _restore_refusal_text in detail and vol in pending:
+            out[c['seq']] = ('a replay of restore %s: the earlier attempt seq %d answered unknown or never completed, and the '
+                             'refusal removes its target record (product #710): not a refusal that changed nothing' % (vol, pending[vol]))
+        if c is None or c['outcome'] == 'unknown':
+            pending[vol] = r['seq']
+    return out
+
+
+# The HEAD writes a holder makes in the background, by its own decision and
+# never at a master's or an operator's request: its cleaning session's begin
+# and end, and the retirement of a snapshot its retention schedule expired.
+# Census causes (product #713/#732), read at product main 77bc0fd2:
+# core/frontend/chunkstore/layout/head_cause.go:33-37 (CauseCleanBegin
+# "clean-begin", CauseCleanEnd "clean-end": the holder's cleaning session;
+# CauseSnapshotRetire "snapshot-retire": retention retires an expired
+# snapshot), the rows of core/frontend/chunkstore/layout/head-write-census.json;
+# written at clean.go:55, layout_remote.go:832, snapshots.go:136.
+# "snapshot-delete" (head_cause.go:38-39) is an operator's and is not one.
+BACKGROUND_HEAD_CAUSES = ('clean-begin', 'clean-end', 'snapshot-retire')
+RETIRE_CAUSE = 'snapshot-retire'
+# The retention class retention retires (core/frontend/chunkstore/layout/head.go:54-58
+# ClassScheduled "scheduled"; SnapshotMeta.Class at :84; retain/retain.go:107-124
+# plans the scheduled class by its own schedule). The observation records it as
+# head_diag.snapshots[name].Meta.Class (ops chunk show prints layout.Head with
+# its Go field names; the declared observe keeps head.Snapshots whole).
+SCHEDULED_CLASS = 'scheduled'
+
+
+def head_gen_step(hb, ha):
+    """d > 0 when two head values (_head's ('head', gen, epoch, holder,
+    state)) differ in the generation alone and it grew; else None."""
+    if not (isinstance(hb, (list, tuple)) and isinstance(ha, (list, tuple)) and len(hb) == 5 == len(ha)
+            and hb[0] == 'head' == ha[0] and tuple(hb[2:]) == tuple(ha[2:])):
+        return None
+    d = ha[1] - hb[1]
+    return d if d > 0 else None
+
+
+def explain_background(before, after, sa, sb, diff, effect_part, alone):
+    """C5's hook, rule (b) (the architect's rulings on #201): a HEAD that
+    changed in its generation alone (epoch, holder and state equal), with
+    or without snapshots removed, is judged by the holder's HEAD-write
+    counters (account_head_writes). alone: no other operation on the volume
+    between the two observations. Returns (diff without the judged parts,
+    explained, not explained, violations), one line each."""
+    d = head_gen_step(sa.get('head'), sb.get('head')) if 'head' in diff and effect_part != 'head' else None
+    if d is None:
+        return diff, [], [], []   # no generation-only change: the parts are compared as before
+    removed = ()
+    if 'snapshots' in diff:
+        nb, na = sa.get('snapshots'), sb.get('snapshots')
+        if effect_part == 'snapshots' or not (isinstance(nb, (list, tuple)) and isinstance(na, (list, tuple))) or set(na) - set(nb):
+            return diff, [], [], []   # a snapshot added (or no names to compare): compared as before
+        removed = sorted(set(nb) - set(na))
+    rest = [p for p in diff if p not in ('head', 'snapshots')]
+    line = 'HEAD generation +%d%s ' % (d, (', snapshot(s) %s removed,' % ', '.join(removed)) if removed else '')
+    if removed:
+        classes = snapshot_classes(before)
+        if classes is None:
+            return rest, [], [line + 'NOT explained: the observation seq %d records no snapshot classes' % before['seq']], []
+        # A removed name with no class recorded (absent from head_diag, or no
+        # string Class) is missing evidence: not judged. Class "" is a known
+        # class (the product allows it), not scheduled.
+        unrecorded = [n for n in removed if not isinstance(classes.get(n), str)]
+        if unrecorded:
+            return rest, [], [line + 'NOT explained: the observation seq %d records no class of %s' % (before['seq'], ', '.join(unrecorded))], []
+        operator = [n for n in removed if classes.get(n) != SCHEDULED_CLASS]
+        if operator:
+            which = ', '.join('%s class %r' % (n, classes.get(n)) for n in operator)
+            policy = retention_policy(before, after)
+            if policy == 'set':
+                return rest, [], [line + 'NOT explained: retention policy set: removal of a %s snapshot not judged (%s; a RETENTION entry in the volume\'s files)'
+                                  % ('/'.join(sorted({repr(classes.get(n)) for n in operator})), which)], []
+            if policy is None:
+                return rest, [], [line + 'NOT explained: whether a retention policy is set is not observable (no file listing in both observations): removal of %s not judged' % which], []
+            return rest, [], [], [line + 'a VIOLATION: removed snapshot(s) not of the scheduled class (%s); with no RETENTION entry the default policy keeps the newest %d unpinned snapshots of a HEAD that holds at most %d, so retention removes only scheduled ones'
+                                  % (which, DEFAULT_KEEP_NEWEST, MAX_SNAPSHOTS)]
+    kind, why = account_head_writes(before, after, d, len(removed), alone)
+    out = {'explained': ([], [], []), 'unknown': ([], [], []), 'violation': ([], [], [])}
+    out[kind][('explained', 'unknown', 'violation').index(kind)].append(
+        line + {'explained': 'explained', 'unknown': 'NOT explained', 'violation': 'a VIOLATION'}[kind] + ': ' + why)
+    return (rest,) + out[kind]
+
+
+# Retention's policy is the volume's RETENTION entry beside VOLUME
+# (core/frontend/chunkstore/retain_b.go:16-19 at product main 77bc0fd2; read
+# at :23-26, absent is the default policy), written only by the operator's
+# `ops chunk retain --set-policy` (cmd/sw-block/chunk_b.go:389-393; SetRetention,
+# retain_b.go:71-87, the only caller of WriteRetention). The holder's
+# maintenance runs retention every pass with whatever policy is there
+# (cmd/blockvolume/chunk_maintenance.go:37). The default (retain/retain.go:
+# DefaultKeepNewest 10, DefaultPolicy) keeps the newest 10 unpinned
+# non-scheduled snapshots, and a HEAD holds at most 10 (layout/head.go:25
+# MaxSnapshots): so with no RETENTION entry, retention never removes a snapshot
+# of another class; with one, it may. The observation's file listing records
+# the entry (result.files).
+RETENTION_ENTRY = 'RETENTION'
+DEFAULT_KEEP_NEWEST, MAX_SNAPSHOTS = 10, 10
+
+
+def retention_policy(before, after):
+    """'set' when either observation's file listing holds the volume's
+    RETENTION entry, 'unset' when both listings are recorded without it, None
+    when a listing is missing (not observable)."""
+    lists = [(o.get('result') or {}).get('files') for o in (before, after)]
+    if any(isinstance(f, list) and RETENTION_ENTRY in f for f in lists):
+        return 'set'
+    if all(isinstance(f, list) for f in lists):
+        return 'unset'
+    return None
+
+
+def snapshot_classes(obs):
+    """{name: class} of the snapshots HEAD held at an observation (its
+    head_diag.snapshots, Meta.Class), or None when it records none."""
+    snaps = ((obs.get('result') or {}).get('head_diag') or {}).get('snapshots')
+    if not isinstance(snaps, dict):
+        return None
+    return {n: (((s if isinstance(s, dict) else {}).get('Meta') or {}).get('Class')) for n, s in snaps.items()}
+
+
+def account_head_writes(before, after, d, retired, alone):
+    """Rule (b)'s accounting of a HEAD generation change of d (retired: the
+    scheduled snapshots it removed) by the holder's counters, the
+    observation's holder field (/status/durable HeadWrites and
+    UnknownOutcome, ProcessID). Returns (kind, why):
+      'explained'  the same process's acknowledged counters moved by exactly
+                   d, only in BACKGROUND_HEAD_CAUSES, snapshot-retire by at
+                   least `retired`, unknown_outcome unmoved: the master wrote
+                   nothing;
+      'violation'  counters present and valid (non-negative integers), the
+                   same process, unknown_outcome unmoved, only background
+                   causes moved (checked before the total), no other
+                   operation on the volume between the observations (alone),
+                   and fewer counted writes than d (or
+                   fewer retirements than removals): another writer wrote
+                   HEAD, and the refused operation is the only candidate;
+      'unknown'    counters absent or not non-negative integers (a fraction,
+                   a string, a bool, null, a negative), another or no process
+                   identity, an
+                   unknown-outcome count moved, a counter that went down,
+                   another cause, a total greater than d, or fewer counted
+                   with another operation between. A total greater than d
+                   can come from the read order (the counters are read after
+                   HEAD in the observation, so a background write between the
+                   two reads is counted and not seen): it errs toward saying
+                   less, never toward a pass or a violation."""
+    span = 'observations seq %d, %d' % (before['seq'], after['seq'])
+    hb, ha = (before.get('result') or {}).get('holder'), (after.get('result') or {}).get('holder')
+    if not isinstance(hb, dict) or not isinstance(ha, dict):
+        return 'unknown', 'the holder\'s HEAD-write counters are not recorded in both %s' % span
+    pb, pa = hb.get('process_id'), ha.get('process_id')
+    if not pb or not pa:
+        return 'unknown', 'the holder\'s process identity is not recorded in both %s' % span
+    if pb != pa:
+        return 'unknown', 'another holder process (%s, then %s) in %s: its counters restarted' % (pb, pa, span)
+    moved = {}
+    for key in ('head_writes', 'unknown_outcome'):
+        cb, ca = hb.get(key), ha.get(key)
+        if not isinstance(cb, dict) or not isinstance(ca, dict):
+            return 'unknown', 'the holder\'s %s counters are missing in %s' % (key, span)
+        for side, cs in (('before', cb), ('after', ca)):
+            bad = sorted(c for c, n in cs.items() if isinstance(n, bool) or not isinstance(n, int) or n < 0)
+            if bad:
+                return 'unknown', 'the holder\'s %s counters %s are not non-negative integers in the observation %s (seq %d) in %s' % (
+                    key, ', '.join('%s=%r' % (c, cs[c]) for c in bad), side, before['seq'] if side == 'before' else after['seq'], span)
+        for c in sorted(set(cb) | set(ca)):
+            n = ca.get(c, 0) - cb.get(c, 0)
+            if n:
+                moved[(key, c)] = n
+    if any(n < 0 for n in moved.values()):
+        return 'unknown', 'a counter went down in %s: %s' % (span, moved)
+    unknown = sorted(c for k, c in moved if k == 'unknown_outcome')
+    if unknown:
+        return 'unknown', 'unknown-outcome HEAD writes moved (%s) in %s: whether they persisted is not known' % (', '.join(unknown), span)
+    writes = {c: n for (k, c), n in moved.items() if k == 'head_writes'}
+    total = sum(writes.values())
+    counted = ', '.join('%s +%d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
+    # Admissible causes first: a cause other than the holder's background
+    # makes the accounting unknown, whatever the total.
+    other = sorted(c for c in writes if c not in BACKGROUND_HEAD_CAUSES)
+    if other:
+        return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
+    if total > d:
+        return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
+    if total < d:
+        why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
+        if alone:
+            return 'violation', why + ': another writer wrote HEAD, and the refused operation is the only operation on the volume between them'
+        return 'unknown', why + ', and another operation on the volume ran between them'
+    if writes.get(RETIRE_CAUSE, 0) < retired:
+        why = '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        return ('violation', why + ': another writer removed them') if alone else ('unknown', why + ', with another operation between')
+    return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+
+
+def no_such_volume(res, vol):
+    """The show answered that the master has no record of vol."""
+    se = res.get('show_error')
+    return (isinstance(se, dict) and se.get('code') == 'bad_request'
+            and se.get('message') == NO_SUCH_VOLUME % vol)
 # The master's answer to a create of a deleted name (v1: the name's deletion
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
@@ -209,9 +445,18 @@ ITEM = object()
 def bind_product_dir(product_dir):
     """Read the actions of the description next to checks.json. The block
     reader needs them (followup_calls): a missing actions.json is an error,
-    never an empty set."""
-    global _actions
+    never an empty set. Also the text of restore's refused not_admitted
+    (outcomes.json, the row's message_contains: one definition), which
+    replay_refusals reads."""
+    global _actions, _restore_refusal_text
     _actions = {}
+    _restore_refusal_text = None
+    po = os.path.join(product_dir, 'outcomes.json')
+    if os.path.exists(po):
+        with open(po, encoding='utf-8') as fh:
+            for r in json.load(fh).get('rows', []):
+                if r.get('action') == 'restore' and r.get('code') == 'not_admitted' and r.get('outcome') == 'refused':
+                    _restore_refusal_text = r.get('message_contains')
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
         raise ValueError('%s: no actions.json: the block reader cannot resolve the follow-ups of a store fault' % product_dir)
@@ -1057,10 +1302,18 @@ def place_by_status(inv, obs, base):
                 return None, 'no listing (%s)' % res.get('listing_error', 'none recorded')
             missing = sorted(LIVE - set(files))
             return ('third', 'HEAD answers but %s missing' % ', '.join(missing)) if missing else ('took effect', 'HEAD and VOLUME present')
-        if err == 'volume_not_found':
+        unknown_name = no_such_volume(res, inv.get('volume'))
+        if err == 'volume_not_found' or unknown_name:
             if res.get('listing_error'):
                 return None, 'no listing (%s)' % res['listing_error']
-            return ('third', 'no HEAD but objects present: %s' % ', '.join(sorted(files)[:4])) if files else ('did not', 'no such volume')
+            # A name the master does not know has no layout id, so no file
+            # listing: its directories (any <name>-<id>) are the evidence.
+            if unknown_name and (res.get('dirs_error') or not isinstance(res.get('dirs'), list)):
+                return None, 'no directory listing (%s)' % res.get('dirs_error', 'none recorded')
+            left = sorted(files or []) + (sorted(res['dirs']) if unknown_name else [])
+            if left:
+                return 'third', 'no HEAD but objects present: %s' % ', '.join(left[:4])
+            return 'did not', ('the master has no record of it, and no directory' if unknown_name else 'no such volume')
         return None, 'no status (%r)' % (head if head is not None else res.get('show_error'))
     if not isinstance(head, dict):
         if verb == 'delete' and err == 'volume_not_found':

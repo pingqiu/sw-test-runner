@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -65,5 +66,38 @@ func TestM2ScenarioIsM1WithTheFaultSchedule(t *testing.T) {
 	procs := strings.Fields(m2.Env["fault_processes"])
 	if _, err := NewFaultSchedule(1, 300, procs, 0.05, 20); err != nil {
 		t.Errorf("the default schedule is refused: %v", err)
+	}
+}
+
+// timingCheckers judge against seconds from checks.json: C6 (recovery and
+// latency bounds) and MO (master_outage).
+var timingCheckers = []string{"C6", "MO"}
+
+// Exclusive is a property of the scenario: one whose pass line has a timing
+// rule (a timing checker among its checkers) defaults to exclusive: "true" in
+// its own file, so another run's load cannot bend its timings.
+func TestTimingScenariosAreExclusiveByDefault(t *testing.T) {
+	files, err := filepath.Glob("../../scenarios/v3block/*.yaml")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no scenarios: %v", err)
+	}
+	timed := 0
+	for _, f := range files {
+		s, err := tr.ParseFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range strings.Split(s.Env["checkers"], ",") {
+			if slices.Contains(timingCheckers, strings.TrimSpace(c)) {
+				timed++
+				if s.Env["exclusive"] != "true" {
+					t.Errorf("%s: checker %s judges timings, but exclusive defaults to %q", f, c, s.Env["exclusive"])
+				}
+				break
+			}
+		}
+	}
+	if timed < 2 {
+		t.Fatalf("%d timed scenarios found, want at least m2-faults and soak", timed)
 	}
 }

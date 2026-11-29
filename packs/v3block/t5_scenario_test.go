@@ -121,7 +121,8 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
-				"weed_master_port": "4", "weed_master_grpc_port": "5", "weed_volume_port": "6", "weed_volume_grpc_port": "7", "weed_filer_port": "8"}, Log: func(string, ...interface{}) {}}
+				"weed_master_port": "4", "weed_master_grpc_port": "5", "weed_volume_port": "6", "weed_volume_grpc_port": "7", "weed_filer_port": "8",
+				"slots": "21 31", "listeners": "-/127.0.0.1/1", "netns_name": "cut-x"}, Log: func(string, ...interface{}) {}}
 			res := tr.NewEngine(r, nil).Run(context.Background(), s, actx)
 			if res.Status != tr.StatusPass {
 				t.Fatalf("status %s error %q", res.Status, res.Error)
@@ -382,13 +383,14 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 				if !strings.Contains(a.Params["cmd"], `--checkers "{{ checkers }}" --only`) {
 					t.Errorf("the judge does not restrict to the pass line: %q", a.Params["cmd"])
 				}
-				// VF is blocked on product #709: the summary says the run is
-				// not verified by it.
+				// The blocked mechanism stays wired (a checker named there is
+				// written, decides nothing, and the summary says the run is
+				// not verified by it), and nothing is blocked now: VF (#709)
+				// and BL (#737, after #705) are in product main 77bc0fd2.
+				// Red control: an entry left behind names its checker.
 				if !strings.Contains(a.Params["cmd"], `IFS='|'; for b in $BLOCKED;`) || !strings.Contains(a.Params["cmd"], `--only "$@"`) ||
-					a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" || !strings.HasPrefix(s.Env["blocked_checkers"], "VF=") ||
-					!strings.Contains(s.Env["blocked_checkers"], "#709") || !strings.Contains(s.Env["blocked_checkers"], "|BL=") ||
-					!strings.Contains(s.Env["blocked_checkers"], "#705") || !strings.Contains(s.Env["blocked_checkers"], "#737") {
-					t.Errorf("the judge does not name VF blocked: %q, env %q", a.Params["cmd"], s.Env["blocked_checkers"])
+					a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" || s.Env["blocked_checkers"] != "" {
+					t.Errorf("the judge blocks a checker or lost the mechanism: %q, env %q", a.Params["cmd"], s.Env["blocked_checkers"])
 				}
 			}
 		}
