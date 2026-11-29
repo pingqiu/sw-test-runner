@@ -26,7 +26,7 @@
       "scan": {
         "command": [
           {
-            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(cat \"$d/subsysnqn\" 2>/dev/null) || { [ -e \"$d/subsysnqn\" ] && exit 3; continue; }; [ \"$q\" ="
+            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
           },
           "{{subsystem}}",
           {
@@ -92,7 +92,7 @@
       "disconnect": {
         "command": [
           {
-            "raw": "n=0; for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(cat \"$d/subsysnqn\" 2>/dev/null) || { [ -e \"$d/subsysnqn\" ] && exit 3; continue; }; [ \"$q\" ="
+            "raw": "n=0; for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
           },
           "{{subsystem}}",
           {
@@ -111,7 +111,7 @@
       "readback": {
         "command": [
           {
-            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(cat \"$d/subsysnqn\" 2>/dev/null) || { [ -e \"$d/subsysnqn\" ] && exit 3; continue; }; [ \"$q\" ="
+            "raw": "for d in /sys/class/nvme/nvme*; do [ -e \"$d\" ] || continue; q=$(LC_ALL=C cat \"$d/subsysnqn\" 2>&1) || { case \"$q\" in *\"No such file or directory\"*) continue ;; esac; echo \"$q\" >&2; exit 3; }; [ \"$q\" ="
           },
           "{{subsystem}}",
           {
