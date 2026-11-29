@@ -2030,6 +2030,13 @@ def check(lines):
         return {name: mark({'verdict': 'FAIL', 'judged': 0, 'findings': [Finding('empty history: no evidence', 'incomplete_history')]}) for name in CHECKERS}
     if recs[-1]['kind'] != 'end':
         return {name: mark({'verdict': 'FAIL', 'judged': 0, 'findings': [Finding('the history has no end record: incomplete evidence (seq %d is the last)' % recs[-1]['seq'], 'incomplete_history')]}) for name in CHECKERS}
+    # A refusal the product reader says changed something (a replay that
+    # removes an earlier attempt's record) is read as unknown by every
+    # checker, and placed like any unknown.
+    reread = PRODUCT.replay_refusals(recs) if hasattr(PRODUCT, 'replay_refusals') else {}
+    if reread:
+        recs = [dict(r, outcome='unknown', result=dict(r.get('result') or {}, reread_unknown=reread[r['seq']]))
+                if r['kind'] == 'complete' and r['seq'] in reread else r for r in recs]
     out = {}
     for name, fn in CHECKERS.items():
         try:

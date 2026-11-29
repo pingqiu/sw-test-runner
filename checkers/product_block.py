@@ -64,6 +64,38 @@ LIVE = {'HEAD', 'VOLUME'}        # a live volume's directory holds at least thes
 NO_SUCH_VOLUME = 'resolve --volume "%s" at the master: rpc error: code = NotFound desc = volume not found'
 
 
+_restore_refusal_text = None
+
+
+def replay_refusals(recs):
+    """Completions the runner recorded refused that the checkers read as
+    unknown (the architect's ruling on #201): a restore refused with the
+    foreign-source text (outcomes.json) whose target an EARLIER restore
+    attempt in the history left possibly recorded, that attempt answered
+    unknown (Unavailable among them) or never completed. Product #710
+    removes the target's record before it answers that text, so on a replay
+    the refusal removes the earlier attempt's record: it changed something,
+    and "a refusal changes nothing" does not hold. Both are then placed by
+    the observation (place_by_status: no record at the master and no
+    directory is did not take effect). A first such refusal of a target, with
+    no earlier attempt of it, stays refused. Returns {complete seq: why}."""
+    if not _restore_refusal_text:
+        return {}
+    out, pending = {}, {}   # pending: target -> seq of an earlier restore attempt answered unknown or never completed
+    comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
+    for r in recs:
+        if r['kind'] != 'invoke' or r.get('verb') != 'restore':
+            continue
+        vol, c = r.get('volume'), comp.get(r['seq'])
+        detail = str((c.get('result') or {}).get('detail', '')) if c else ''
+        if c is not None and c['outcome'] == 'refused' and _restore_refusal_text in detail and vol in pending:
+            out[c['seq']] = ('a replay of restore %s: the earlier attempt seq %d answered unknown or never completed, and the '
+                             'refusal removes its target record (product #710): not a refusal that changed nothing' % (vol, pending[vol]))
+        if c is None or c['outcome'] == 'unknown':
+            pending[vol] = r['seq']
+    return out
+
+
 def no_such_volume(res, vol):
     """The show answered that the master has no record of vol."""
     se = res.get('show_error')
@@ -180,9 +212,18 @@ ITEM = object()
 def bind_product_dir(product_dir):
     """Read the actions of the description next to checks.json. The block
     reader needs them (followup_calls): a missing actions.json is an error,
-    never an empty set."""
-    global _actions
+    never an empty set. Also the text of restore's refused not_admitted
+    (outcomes.json, the row's message_contains: one definition), which
+    replay_refusals reads."""
+    global _actions, _restore_refusal_text
     _actions = {}
+    _restore_refusal_text = None
+    po = os.path.join(product_dir, 'outcomes.json')
+    if os.path.exists(po):
+        with open(po, encoding='utf-8') as fh:
+            for r in json.load(fh).get('rows', []):
+                if r.get('action') == 'restore' and r.get('code') == 'not_admitted' and r.get('outcome') == 'refused':
+                    _restore_refusal_text = r.get('message_contains')
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
         raise ValueError('%s: no actions.json: the block reader cannot resolve the follow-ups of a store fault' % product_dir)

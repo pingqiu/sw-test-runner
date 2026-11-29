@@ -1316,6 +1316,58 @@ RESTART = ('restart', '', {'process': 'blockvolume:0'}, 'ok', {})
 MOVE = {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1, 'request': 'v1-move-1'}
 
 
+class RestoreReplay(unittest.TestCase):
+    """The architect's ruling on #201: a restore refused with the
+    foreign-source text (outcomes.json, product #710) is a refusal only the
+    first time; after an earlier attempt of the same target answered
+    unknown (Unavailable among them) or never completed, the refusal removes
+    that attempt's record, so every checker reads it as unknown and places
+    it by the observation (product_block.replay_refusals)."""
+    TEXT = 'not_admitted: rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume\'s chunks: "v10-s1"'
+    NONE = {'show_error': {'exit': 2, 'code': 'bad_request',
+                           'message': 'resolve --volume "v2" at the master: rpc error: code = NotFound desc = volume not found'},
+            'dirs': [], 'workspace': {'exit': 1, 'text': [''], 'stderr': ['workspace show: workspace show: workspace move requires an existing RF1 volume']}}
+    RESTORE = {'source': 'v1', 'snapshot': 's1', 'expect': 'refused'}
+
+    def check(self, earlier=None, target='v2', text=None):
+        steps = list(BASE)
+        if earlier:
+            steps += [('obs', 'v2', 4, None), ('restore', earlier[0], self.RESTORE, earlier[1])]
+        steps += [('obs', 'v2', 4, None), ('restore', target, self.RESTORE, 'refused'), ('obs', 'v2', 4, None)]
+        recs = history(*steps)
+        for r in recs:
+            if r['kind'] == 'observe' and r['volume'] == 'v2':
+                r['result'] = dict(self.NONE)
+            if r['kind'] == 'complete' and r['verb'] == 'restore':
+                r['result'] = {'detail': (text or self.TEXT) if r['outcome'] == 'refused' else 'remote_unavailable: create volume: created, store not ready; retry'}
+        return hc.check(dump(recs))
+
+    def test_a_first_refusal_of_a_target_is_judged_a_refusal(self):
+        v = self.check()
+        self.assertEqual(v['C5']['verdict'], 'PASS', v['C5'])
+        self.assertIn('limit ordinary restore: 1 of 1 refusal(s) judged', v['C5']['findings'])
+        self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+
+    def test_red_the_replay_after_an_unknown_attempt_is_not_judged_a_refusal(self):
+        v = self.check(earlier=('v2', 'unknown'))
+        self.assertEqual(v['C5']['verdict'], 'FAIL', v['C5'])
+        self.assertIn('no refused operation in the history', v['C5']['findings'][0])
+        # read as unknown and placed by the observation, with the earlier attempt
+        self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
+        self.assertIn('unknowns resolved: 2', v['C6']['findings'])
+        self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+
+    def test_a_refusal_after_an_earlier_refusal_or_another_target_stays_a_refusal(self):
+        for earlier in (('v2', 'refused'), ('v3', 'unknown')):
+            v = self.check(earlier=earlier)
+            self.assertEqual(v['C5']['verdict'], 'PASS', (earlier, v['C5']))
+            self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), (earlier, v['C5']))
+
+    def test_another_refusal_text_after_an_unknown_attempt_is_not_reread(self):
+        v = self.check(earlier=('v2', 'unknown'), text='not_admitted: rpc error: code = FailedPrecondition desc = something else')
+        self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), v['C5'])
+
+
 class C6(unittest.TestCase):
     def c6(self, *steps):
         return hc.check(dump(m2(*steps)))['C6']
