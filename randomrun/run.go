@@ -924,17 +924,41 @@ func (f *faultRun) netUncut(ctx context.Context, actx *tr.ActionContext, e Fault
 		return fmt.Errorf("%s of %s after operation %d: nothing is cut", e.Action, e.Target, e.AfterOp)
 	}
 	e.Target = f.cut
-	got, err := f.r.Exec(ctx, actx, f.r.Driver.Fault(e))
-	if err != nil {
-		return fmt.Errorf("%s %s after operation %d: %w", e.Action, e.Target, e.AfterOp, err)
+	got := ""
+	attempts := 0
+	for attempts < uncutAttempts && got != tr.OutcomeOK {
+		attempts++
+		var err error
+		if got, err = f.r.Exec(ctx, actx, f.r.Driver.Fault(e)); err != nil {
+			return fmt.Errorf("%s %s after operation %d: %w", e.Action, e.Target, e.AfterOp, err)
+		}
 	}
 	if f.gen != nil {
 		f.gen.Fault(e.Action, e.Target)
-		f.gen.m.FaultRan(e.Action, e.Target, got)
+		f.gen.m.FaultRan(e.Action, e.Target, got) // the model ends the cut on ok only
+	}
+	if got != tr.OutcomeOK {
+		// Not proven: the cut stays open for every purpose (custody, the
+		// model's fence, no other fault). The run ends here, the cut left
+		// to its fail-safe.
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_uncut_unproven", Result: map[string]any{
+			"after_op": e.AfterOp, "host": e.Target, "attempts": attempts, "outcome": got}}); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s after operation %d answered %s %d time(s); the run ends with %s cut, left to the cut's fail-safe",
+			errCutUnresolved, e.Action, e.AfterOp, got, attempts, e.Target)
 	}
 	f.cut = ""
 	return f.healthy(ctx, actx)
 }
+
+// uncutAttempts bounds the uncut's retries by the same action: a cut
+// ends only on an uncut answered ok.
+const uncutAttempts = 3
+
+// errCutUnresolved ends a run whose uncut was not proven: the cut stays
+// open, left to its fail-safe.
+var errCutUnresolved = errors.New("network cut not proven uncut")
 
 // spanGuard keeps a cut inside the driver's cut-span bound (NetCutter):
 // once the time since the cut plus the longest operation measured so far

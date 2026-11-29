@@ -156,3 +156,20 @@ func TestCutVolumesTakeOnlyWritesDuringACut(t *testing.T) {
 		}
 	}
 }
+
+// The model ends a cut only on a proven uncut: an uncut answered unknown
+// or refused keeps the cut volumes fenced (only writes proposed).
+func TestModelKeepsTheCutOnAnUnprovenUncut(t *testing.T) {
+	for _, out := range []string{tr.OutcomeUnknown, tr.OutcomeRefused} {
+		m := &blockModel{cutVols: map[string]bool{"g1": true}}
+		m.FaultRan(randomrun.FaultNetCut, "host0", tr.OutcomeOK)
+		m.FaultRan(randomrun.FaultNetUncut, "host0", out)
+		if !m.cutOpen || !m.cutBlocks(op("v3_op_read", "g1", "lbas", "1")) {
+			t.Errorf("an uncut answered %s ended the cut for the model", out)
+		}
+		m.FaultRan(randomrun.FaultNetUncut, "host0", tr.OutcomeOK)
+		if m.cutOpen {
+			t.Errorf("a proven uncut after %s did not end it", out)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package randomrun
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -133,6 +134,13 @@ func (d spanDriver) NetCutSpan() (int, bool) { return d.span, d.span > 0 }
 // order of the fault, healthy and observe calls, on a fake clock.
 func netCutRun(t *testing.T, d Driver, events []FaultEvent) (*faultRun, *tr.ActionContext, *[]string, *time.Time) {
 	t.Helper()
+	return netCutRunAnswering(t, d, events, nil)
+}
+
+// netCutRunAnswering is netCutRun whose handlers answer outcome[name]
+// (default ok).
+func netCutRunAnswering(t *testing.T, d Driver, events []FaultEvent, outcome map[string]string) (*faultRun, *tr.ActionContext, *[]string, *time.Time) {
+	t.Helper()
 	var calls []string
 	h := map[string]tr.ActionHandlerFunc{}
 	for _, name := range []string{FaultNetCut, FaultNetUncut, "healthy", "observe"} {
@@ -142,9 +150,13 @@ func netCutRun(t *testing.T, d Driver, events []FaultEvent) (*faultRun, *tr.Acti
 			if name == "healthy" {
 				return map[string]string{"value": tr.OutcomeOK, HealthyKey: HealthyTrue}, nil
 			}
+			out := tr.OutcomeOK
+			if o := outcome[name]; o != "" {
+				out = o
+			}
 			seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X." + name, Verb: name})
-			_ = actx.History.Complete(seq, tr.OutcomeOK, nil)
-			return map[string]string{"value": tr.OutcomeOK}, nil
+			_ = actx.History.Complete(seq, out, nil)
+			return map[string]string{"value": out}, nil
 		}
 	}
 	p := filepath.Join(t.TempDir(), "history.jsonl")
@@ -316,5 +328,67 @@ func TestReplayFollowsTheRecordedForcedUncut(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sc.ForcedUncuts, map[int]bool{2: true}) || sc.Steps[1].Recorded != tr.OutcomeOK {
 		t.Fatalf("forced %v, steps %+v", sc.ForcedUncuts, sc.Steps)
+	}
+}
+
+// Only a PROVEN uncut (ok) ends a cut. An uncut answered unknown or refused
+// is retried by the same action (bounded: uncutAttempts); still not ok, the
+// cut stays open for every purpose (custody kept, no healthy point, no next
+// fault: the run ends, the cut left to its fail-safe, recorded as
+// net_cut_uncut_unproven), on the scheduled path, the forced one and at
+// the finish.
+func TestUnprovenUncutKeepsTheCut(t *testing.T) {
+	ctx := context.Background()
+	for _, out := range []string{tr.OutcomeUnknown, tr.OutcomeRefused} {
+		events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0"), {AfterOp: 4, Action: FaultKill, Process: "p1"}, {AfterOp: 5, Action: FaultRestart, Process: "p1"}}
+		f, actx, calls, _ := netCutRunAnswering(t, spanDriver{span: 85}, events, map[string]string{FaultNetUncut: out})
+		_ = f.afterOp(ctx, actx, 1)
+		_ = f.afterOp(ctx, actx, 2)
+		err := f.afterOp(ctx, actx, 3)
+		if err == nil || !errors.Is(err, errCutUnresolved) || f.cut != "host0" {
+			t.Fatalf("%s uncut: err %v, cut %q", out, err, f.cut)
+		}
+		want := "net_cut " + strings.TrimSpace(strings.Repeat("net_uncut ", uncutAttempts))
+		if got := strings.Join(*calls, " "); got != want {
+			t.Fatalf("%s uncut: calls %q, want %q (no healthy point, no next fault)", out, got, want)
+		}
+		_ = actx.History.Close()
+		recorded := false
+		for _, r := range readRecs(t, actx.History.Path()) {
+			if r.Verb == "net_cut_uncut_unproven" && r.Result["outcome"] == out && r.Result["host"] == "host0" {
+				recorded = true
+			}
+		}
+		if !recorded {
+			t.Fatalf("%s uncut: no net_cut_uncut_unproven record", out)
+		}
+	}
+	// The forced path and the finish keep it too.
+	f, actx, _, clock := netCutRunAnswering(t, spanDriver{span: 85}, []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}, map[string]string{FaultNetUncut: tr.OutcomeUnknown})
+	_ = f.afterOp(ctx, actx, 1)
+	*clock = clock.Add(time.Hour)
+	if err := f.afterOp(ctx, actx, 2); !errors.Is(err, errCutUnresolved) || f.cut == "" {
+		t.Fatalf("forced: %v, cut %q", err, f.cut)
+	}
+	f, actx, _, _ = netCutRunAnswering(t, spanDriver{span: 85}, []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}, map[string]string{FaultNetUncut: tr.OutcomeUnknown})
+	_ = f.afterOp(ctx, actx, 1)
+	if err := f.finish(ctx, actx); !errors.Is(err, errCutUnresolved) || f.cut == "" {
+		t.Fatalf("finish: %v, cut %q", err, f.cut)
+	}
+	// A retry that answers ok ends it as proven.
+	n := 0
+	f, actx, calls, _ := netCutRunAnswering(t, spanDriver{span: 85}, []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(2, "host0")}, nil)
+	f.r.Handlers[FaultNetUncut] = func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		n++
+		*calls = append(*calls, FaultNetUncut)
+		out := tr.OutcomeUnknown
+		if n == 2 {
+			out = tr.OutcomeOK
+		}
+		return map[string]string{"value": out}, nil
+	}
+	_ = f.afterOp(ctx, actx, 1)
+	if err := f.afterOp(ctx, actx, 2); err != nil || f.cut != "" || strings.Join(*calls, " ") != "net_cut net_uncut net_uncut healthy" {
+		t.Fatalf("a retry answering ok: %v, cut %q, calls %q", err, f.cut, *calls)
 	}
 }

@@ -1260,7 +1260,11 @@ func (m *blockModel) FaultRan(action, process, outcome string) {
 		m.cutOpen = outcome != tr.OutcomeRefused // a refused cut cut nothing
 		return
 	case randomrun.FaultNetUncut:
-		m.cutOpen = false // the uncut's healthy point says what serves again
+		// Only a proven uncut ends the cut; the uncut's healthy point says
+		// what serves again.
+		if outcome == tr.OutcomeOK {
+			m.cutOpen = false
+		}
 		return
 	}
 	rest, ok := strings.CutPrefix(process, "blockvolume:")
