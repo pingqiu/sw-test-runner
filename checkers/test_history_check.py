@@ -2548,6 +2548,7 @@ class BL(unittest.TestCase):
         v = self.bl(self.BACKLOG[:1], after)
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(v['findings'][0].startswith('v1: the backlog is not cleaned to zero: 2 unreachable before the upgrade, 1 after'), v)
+        self.assertEqual((hc.kind_of(v['findings'][0]), v['fail_kind']), ('violation', 'violation'), v)
 
     def test_red_a_first_pass_that_removed_no_root_or_segment(self):
         # Chunks only (main's cleaning before PR #705): the backlog's roots stay.
@@ -2555,6 +2556,7 @@ class BL(unittest.TestCase):
         v = self.bl(self.BACKLOG[:1], after)
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(v['findings'][0].startswith('v1: the first new-build pass (seq 4) removed no root or segment of the backlog'), v)
+        self.assertEqual((hc.kind_of(v['findings'][0]), v['fail_kind']), ('violation', 'violation'), v)
 
     def test_red_no_first_pass_or_no_clean_pass_is_not_judged(self):
         cases = {
