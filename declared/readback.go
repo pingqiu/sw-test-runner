@@ -49,6 +49,10 @@ func parseOptions(s string) (map[string]int, error) {
 }
 
 func (x *Executor) readback(s *scope, ctx context.Context, pr *Probe, res map[string]any) (string, string, bool) {
+	node, err := s.nodeIn(pr.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, "netns: " + err.Error(), false
+	}
 	subsystem, err := s.expand(pr.Subsystem)
 	if err != nil {
 		return tr.OutcomeUnknown, err.Error(), false
@@ -75,7 +79,7 @@ func (x *Executor) readback(s *scope, ctx context.Context, pr *Probe, res map[st
 	for _, o := range opts {
 		files = append(files, pr.Files[o])
 	}
-	unit, byFile, why := x.DeviceReadback(ctx, s.node, pr.Resolver, subsystem, files)
+	unit, byFile, why := x.DeviceReadback(ctx, node, pr.Resolver, subsystem, files)
 	eff := map[string]string{}
 	for _, o := range opts {
 		if v, ok := byFile[pr.Files[o]]; ok {
@@ -97,7 +101,7 @@ func (x *Executor) readback(s *scope, ctx context.Context, pr *Probe, res map[st
 			n, err = t, nil
 		}
 		if !shown || err != nil || n != declared[o] {
-			is := resolverScope(ctx, s.node, map[string]string{"option": o, "declared": strconv.Itoa(declared[o]), "shown": got})
+			is := resolverScope(ctx, node, map[string]string{"option": o, "declared": strconv.Itoa(declared[o]), "shown": got})
 			item, _ := is.expand(rb.MismatchItem)
 			bad = append(bad, item)
 		}
@@ -118,7 +122,7 @@ func (x *Executor) readback(s *scope, ctx context.Context, pr *Probe, res map[st
 	if match {
 		return "", "", true
 	}
-	ms := resolverScope(ctx, s.node, map[string]string{"mismatches": strings.Join(bad, "; "), "subsystem": subsystem})
+	ms := resolverScope(ctx, node, map[string]string{"mismatches": strings.Join(bad, "; "), "subsystem": subsystem})
 	msg, _ := ms.expand(rb.Mismatch)
 	if why != "" {
 		msg += " (" + why + ")"

@@ -530,19 +530,19 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 			if v.PID != "" && !alive(ctx, node, v.PID, v.PIDStart) {
 				down = append(down, fmt.Sprintf("blockvolume:%d", i))
 			}
-			if st, ok := readStatus(ctx, node, v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
+			if st, ok := readStatus(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
 				notServing = append(notServing, n)
 			}
 		case intentNotHeld:
 			for _, h := range v.Hosts {
-				if st, ok := readStatus(ctx, node, h.Status, n); ok && st.serving(n) {
+				if st, ok := readStatus(ctx, hostNode(node, h), h.Status, n); ok && st.serving(n) {
 					servedNotHeld = append(servedNotHeld, n)
 					break
 				}
 			}
 		}
 		if v.PID != "" {
-			holders[n] = liveHolder(ctx, node, v.Hosts[v.Cur].Status)
+			holders[n] = liveHolder(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
 		}
 	}
 	healthy := len(down) == 0 && answers && len(notServing) == 0 && len(thirdState) == 0 && len(pending) == 0 && len(servedNotHeld) == 0
@@ -781,8 +781,8 @@ func (e opEnv) settle(ctx context.Context, node runner, v *opVolume) (state stri
 	if v.PID != "" {
 		switch procState(ctx, node, v.PID, v.PIDStart) {
 		case procRunning:
-			st, ok := readStatus(ctx, node, h.Status, v.Name)
-			live := liveHolder(ctx, node, h.Status)
+			st, ok := readStatus(ctx, hostNode(node, h), h.Status, v.Name)
+			live := liveHolder(ctx, hostNode(node, h), h.Status)
 			if ok && st.serving(v.Name) && fmt.Sprint(live["pid"]) == v.PID && live["start"] == v.PIDStart {
 				return intentHeld, map[string]any{"pid": v.PID, "start": v.PIDStart, "epoch": st.Epoch, "serving": true}, ""
 			}

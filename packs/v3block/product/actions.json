@@ -1,7 +1,7 @@
 {
   "product": "block",
   "read_at": "seaweed-block 032eb1971cfddd6622ddeb46d20e17854d12c205",
-  "about": "The block product's declared actions, run by the generic executor (package declared). Each action names where it runs, its parameters, what its invocation records, one or more variants (the first whose condition holds runs), each with its command as a template, a timeout, a decoding of the answer and the citation of the product's command and flags, read at read_at. Every substituted value is one shell-quoted word. Outcomes of error bodies come from outcomes.json, by (decode.action or the verb, decode.path, code). Templates name config.<key> (the shared configuration below; a computed key is the pack's, from the others), a parameter, <subject param>.<field> (a volume: name, nqn, layout_id, layout8 (its first 8 characters), epoch, pid, pid_start, written; the current host's server, data_addr, ctrl_addr, status_addr, nvme_addr; the move target's next_cur, next_server, next_data_addr, next_ctrl_addr; holder_alive: the recorded holder runs. A process: pid, pid_start, killed_pid, killed_argv, volume, and its volume's fields), variant, and in a decoding answer.<field>, stderr or exit. Every action has a runner deadline: the RUNNER's bound on one operation, never a product bound and never a checker's. A declared command runs detached on its node (its output and exit code in files under runner_io_dir, polled), so nothing can hold the runner past the deadline; at it the command's session is killed, the operation completes unknown with the detail 'timeout after <n>s', and any process that survives the kill is recorded under 'abandoned' by pid and start time. A declared deadline lies above the command's own bound, so it ends only a call that does not answer. An exception's deadline grows by its plus_param's seconds (a wait the step may set). The step kinds (package declared) run one operation under the action's own runner_deadline_seconds: device (I/O through the subject's block device), process (a long-lived process by its recorded identity: start, kill, restart) and sequence (product steps that feed each other; any failure after the first state change is unknown). The exceptions are the actions that stay Go handlers, each with its reason.",
+  "about": "The block product's declared actions, run by the generic executor (package declared). Each action names where it runs, its parameters, what its invocation records, one or more variants (the first whose condition holds runs), each with its command as a template, a timeout, a decoding of the answer and the citation of the product's command and flags, read at read_at. Every substituted value is one shell-quoted word. Outcomes of error bodies come from outcomes.json, by (decode.action or the verb, decode.path, code). Templates name config.<key> (the shared configuration below; a computed key is the pack's, from the others), a parameter, <subject param>.<field> (a volume: name, nqn, layout_id, layout8 (its first 8 characters), epoch, pid, pid_start, written; the current host's server, data_addr, ctrl_addr, status_addr, nvme_addr, netns (its network namespace, empty in the root one: a step whose netns template names one runs its commands inside it, declared/netns.go); the move target's next_cur, next_server, next_data_addr, next_ctrl_addr; holder_alive: the recorded holder runs. A process: pid, pid_start, killed_pid, killed_argv, volume, and its volume's fields), variant, and in a decoding answer.<field>, stderr or exit. Every action has a runner deadline: the RUNNER's bound on one operation, never a product bound and never a checker's. A declared command runs detached on its node (its output and exit code in files under runner_io_dir, polled), so nothing can hold the runner past the deadline; at it the command's session is killed, the operation completes unknown with the detail 'timeout after <n>s', and any process that survives the kill is recorded under 'abandoned' by pid and start time. A declared deadline lies above the command's own bound, so it ends only a call that does not answer. An exception's deadline grows by its plus_param's seconds (a wait the step may set). The step kinds (package declared) run one operation under the action's own runner_deadline_seconds: device (I/O through the subject's block device), process (a long-lived process by its recorded identity: start, kill, restart) and sequence (product steps that feed each other; any failure after the first state change is unknown). The exceptions are the actions that stay Go handlers, each with its reason.",
   "config": {
     "keys": [
       {"name": "bin_dir", "required": true},
@@ -176,7 +176,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"name": "{{name}}", "request": "{{volume.name}}-{{name}}"}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--name", "{{name}}", "--request-id", "{{volume.name}}-{{name}}"],
+        "netns": "{{volume.netns}}", "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--name", "{{name}}", "--request-id", "{{volume.name}}-{{name}}"],
         "runner_deadline_seconds": 90,
         "cite": "cmd/sw-block/chunk.go:81-82 (dispatch), :207-208, :216-219 (--volume, --status-addr, --name, --request-id), :226 (--timeout 60s)",
         "decode": {"kind": "error_body", "path": "ops chunk snapshot"}
@@ -195,7 +195,7 @@
       "record": {"volume": "{{volume.name}}", "args": {"name": "{{name}}", "via": "{{variant}}"}},
       "variants": [
         {
-          "name": "holder", "when": {"field": "volume.holder_alive", "equals": "true"},
+          "name": "holder", "when": {"field": "volume.holder_alive", "equals": "true"}, "netns": "{{volume.netns}}", 
           "command": ["curl", "-s", "-m", "60", "-X", "POST", "-H", "Content-Type: application/json", "--data", {"json": {"volumeID": "{{volume.name}}", "name": "{{name}}"}}, "-w", "\\n%{http_code}", "http://{{volume.status_addr}}/chunk/snapshot/delete"],
           "runner_deadline_seconds": 90,
           "cite": "core/host/volume/chunk_control.go:241 (route), :533-553 (POST, body volumeID and name, 200 on success, the error body otherwise)",
@@ -288,7 +288,7 @@
              "outcome_field": "outcome", "exits": {"ok": 0, "refused": 1, "unknown": 3}, "match": {"volume": "{{volume.name}}"}, "ok_length": {"layout_id": 32}, "detail": "resolve: {{answer.error}}"},
            "on_ok_set": {"volume.layout_id": "{{answer.layout_id}}"},
            "cite": "packs/v3block/v3ctl/main.go:12 (resolve --master --volume), :153-160 (the answer; the exits as create's): the layout id from the master when the runner does not know it"},
-          {"name": "endpoints", "kind": "ports_free", "addresses": ["{{volume.data_addr}}", "{{volume.ctrl_addr}}", "{{volume.status_addr}}", "{{volume.nvme_addr}}"],
+          {"name": "endpoints", "kind": "ports_free", "netns": "{{volume.netns}}", "addresses": ["{{volume.data_addr}}", "{{volume.ctrl_addr}}", "{{volume.status_addr}}", "{{volume.nvme_addr}}"],
            "cite": "declared/process.go:252-281 (the listener read): readiness is credited only to the launched process, so a listener already on one of the host's endpoints refuses the start"},
           {"name": "dirs", "kind": "command", "command": ["mkdir", "-p", "{{config.root}}/{{volume.server}}", {"when": {"field": "config.lock_dirs_test_only", "equals": "true"}, "words": ["{{config.root}}/{{volume.server}}.locks"]}],
            "failure": "mkdir", "cite": "cmd/blockvolume/main.go:223 (--durable-root)"}
@@ -302,7 +302,7 @@
           "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
           "--nvme-listen", "{{volume.nvme_addr}}", "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}"],
         "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
-        "launcher": {"when": {"field": "config.own_script", "not_equals": ""},
+        "launcher": {"when": {"field": "config.own_script", "not_equals": ""}, "netns": "{{volume.netns}}", 
           "command": ["bash", "{{config.own_script}}", "spawn", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "--log", "{{launched.log}}", "--"],
           "exit_file": "{{config.work}}/log/blockvolume-{{volume.server}}.{{launched.pid}}.exit",
           "cite": "scenarios/v3block/m0-own.sh:154-208 (spawn: the waiter, the child's parent, records the child in the run's ledger before it prints its pid, or kills and reaps it; --log its output; the exit status in WORK/log/NAME.PID.exit): the child is owned before the runner sees it"},
@@ -316,13 +316,13 @@
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,
           "probes": [
-            {"name": "status", "kind": "json", "command": ["curl", "-s", "-m", "2", "http://{{volume.status_addr}}/status?volume={{volume.name}}"],
+            {"name": "status", "kind": "json", "netns": "{{volume.netns}}", "command": ["curl", "-s", "-m", "2", "http://{{volume.status_addr}}/status?volume={{volume.name}}"],
              "schema": {"VolumeID": "string", "Epoch": "uint", "Healthy": "bool", "AuthorityRole": "string", "FrontendPrimaryReady": "bool"},
              "holds": [{"path": "VolumeID", "equals": "{{volume.name}}"}, {"path": "Healthy", "equals": "true"}, {"path": "AuthorityRole", "equals": "primary"},
                {"path": "FrontendPrimaryReady", "equals": "true"}, {"path": "Epoch", "above": "0"}, {"path": "Epoch", "above": "{{volume.epoch}}"}],
              "capture": {"epoch": "Epoch"},
              "cite": "core/host/volume/status_server.go:113, 119 (volumeID, epoch), :193-196 (FrontendPrimaryReady), :204-205 (AuthorityRole), :174 (primary), :376 (the /status route)"},
-            {"name": "listeners", "kind": "listeners_held", "addresses": ["{{volume.status_addr}}", "{{volume.nvme_addr}}"],
+            {"name": "listeners", "kind": "listeners_held", "netns": "{{volume.netns}}", "addresses": ["{{volume.status_addr}}", "{{volume.nvme_addr}}"],
              "cite": "declared/process.go:252-281 (the listener read): the status and NVMe listeners are held by the launched pid; cmd/blockvolume/main.go:201, :214 (--status-addr, --nvme-listen)"}
           ],
           "not_ready": "not serving above epoch {{volume.epoch}} from its own listeners within {{ready.within}}",
@@ -331,11 +331,11 @@
         "on_ready_set": {"volume.epoch": "{{ready.epoch}}"},
         "result_ready": {"epoch": {"template": "{{ready.epoch}}", "type": "int"}},
         "after": [
-          {"name": "connect", "kind": "device_connect", "resolver": "nvme_namespace", "address": "{{volume.nvme_addr}}", "subsystem": "{{volume.nqn}}", "options": "{{run.guest_connect_options}}",
+          {"name": "connect", "kind": "device_connect", "netns": "{{volume.netns}}", "resolver": "nvme_namespace", "address": "{{volume.nvme_addr}}", "subsystem": "{{volume.nqn}}", "options": "{{run.guest_connect_options}}",
            "cite": "the run's guest connect (guest.connect: the documented connect by default, docs/standalone-deployment.md:463-464), as the product's connect does it (core/csi/linux_util.go:318: nvme connect -t -a -s -n), through the kernel's fabrics interface"},
-          {"name": "device", "kind": "device", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 20, "into": "device",
+          {"name": "device", "kind": "device", "netns": "{{volume.netns}}", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 20, "into": "device",
            "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
-          {"name": "readback", "kind": "device_readback", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "expect": "{{run.guest_connect_options}}",
+          {"name": "readback", "kind": "device_readback", "netns": "{{volume.netns}}", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "expect": "{{run.guest_connect_options}}",
            "files": {"ctrl_loss_tmo": "ctrl_loss_tmo", "reconnect_delay": "reconnect_delay", "fast_io_fail_tmo": "fast_io_fail_tmo", "keep_alive_tmo": "kato"},
            "into": "guest_connect_effective", "fail_run": true, "record_verb": "guest_connect",
            "record_fields": {"name": "{{run.guest_connect_name}}", "label": "{{run.guest_connect}}", "evidence": "{{run.guest_connect_evidence}}"},
@@ -416,13 +416,13 @@
         "op": "restart", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "declared/process.go:55-71 (SwapStep: a binary swap, an upgrade's: argv[0] from swap_bin_dir, or the binary renamed in place and checked against check_bin_dir), :715-777 (the running executable's sha256 against that directory's SHA256SUMS); scenarios/v3block/build-bins.sh:46-47 (the SHA256SUMS each build writes)"}, "build": {"dirs": "{{config.builds}}", "cite": "declared/process.go:73-83 (BuildStep: the build a launched process runs, by its executable's sha256 in each build directory's SHA256SUMS, named by that directory's commit file), :723-743 (ExeBuild); scenarios/v3block/build-bins.sh:45-46 (each build's commit file and SHA256SUMS)"}, "subject": "process", "name": "blockvolume",
         "cite": "declared/process.go:212-228 (the command line read from /proc before the kill), :234-245 (relaunched under the same wrapper)",
         "before": [
-          {"name": "endpoints", "kind": "ports_free", "addresses": ["{{process.data_addr}}", "{{process.ctrl_addr}}", "{{process.status_addr}}", "{{process.nvme_addr}}"],
+          {"name": "endpoints", "kind": "ports_free", "netns": "{{process.netns}}", "addresses": ["{{process.data_addr}}", "{{process.ctrl_addr}}", "{{process.status_addr}}", "{{process.nvme_addr}}"],
            "cite": "declared/process.go:252-281 (the listener read): a listener already on one of the host's endpoints refuses the start"},
           {"name": "dirs", "kind": "command", "command": ["mkdir", "-p", "{{config.root}}/{{process.server}}", {"when": {"field": "config.lock_dirs_test_only", "equals": "true"}, "words": ["{{config.root}}/{{process.server}}.locks"]}],
            "failure": "mkdir", "cite": "cmd/blockvolume/main.go:223 (--durable-root)"}
         ],
         "log": "{{config.root}}/{{process.server}}.{{now_ns}}.log",
-        "launcher": {"when": {"field": "config.own_script", "not_equals": ""},
+        "launcher": {"when": {"field": "config.own_script", "not_equals": ""}, "netns": "{{process.netns}}", 
           "command": ["bash", "{{config.own_script}}", "spawn", "{{config.work}}", "{{config.owner}}", "blockvolume-{{process.server}}", "--log", "{{launched.log}}", "--"],
           "exit_file": "{{config.work}}/log/blockvolume-{{process.server}}.{{launched.pid}}.exit",
           "cite": "scenarios/v3block/m0-own.sh:154-208 (spawn: the waiter, the child's parent, records the child in the run's ledger before it prints its pid, or kills and reaps it; --log its output; the exit status in WORK/log/NAME.PID.exit): the child is owned before the runner sees it"},
@@ -436,13 +436,13 @@
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,
           "probes": [
-            {"name": "status", "kind": "json", "command": ["curl", "-s", "-m", "2", "http://{{process.status_addr}}/status?volume={{process.volume}}"],
+            {"name": "status", "kind": "json", "netns": "{{process.netns}}", "command": ["curl", "-s", "-m", "2", "http://{{process.status_addr}}/status?volume={{process.volume}}"],
              "schema": {"VolumeID": "string", "Epoch": "uint", "Healthy": "bool", "AuthorityRole": "string", "FrontendPrimaryReady": "bool"},
              "holds": [{"path": "VolumeID", "equals": "{{process.volume}}"}, {"path": "Healthy", "equals": "true"}, {"path": "AuthorityRole", "equals": "primary"},
                {"path": "FrontendPrimaryReady", "equals": "true"}, {"path": "Epoch", "above": "0"}, {"path": "Epoch", "at_least": "{{process.epoch}}"}],
              "capture": {"epoch": "Epoch"},
              "cite": "core/host/volume/status_server.go:113, 119 (volumeID, epoch), :193-196 (FrontendPrimaryReady), :204-205 (AuthorityRole), :174 (primary), :376 (the /status route)"},
-            {"name": "listeners", "kind": "listeners_held", "addresses": ["{{process.status_addr}}", "{{process.nvme_addr}}"],
+            {"name": "listeners", "kind": "listeners_held", "netns": "{{process.netns}}", "addresses": ["{{process.status_addr}}", "{{process.nvme_addr}}"],
              "cite": "declared/process.go:252-281 (the listener read): the status and NVMe listeners are held by the relaunched pid"}
           ],
           "not_ready": "not serving above epoch {{process.epoch}} from its own listeners within {{ready.within}}",
@@ -451,11 +451,11 @@
         "on_ready_set": {"process.epoch": "{{ready.epoch}}"},
         "result_ready": {"epoch": {"template": "{{ready.epoch}}", "type": "int"}},
         "after": [
-          {"name": "connect", "kind": "device_connect", "resolver": "nvme_namespace", "address": "{{process.nvme_addr}}", "subsystem": "{{process.nqn}}", "options": "{{run.guest_connect_options}}", "unless_present": true,
+          {"name": "connect", "kind": "device_connect", "netns": "{{process.netns}}", "resolver": "nvme_namespace", "address": "{{process.nvme_addr}}", "subsystem": "{{process.nqn}}", "options": "{{run.guest_connect_options}}", "unless_present": true,
            "cite": "declared/resolver.go:206-274 (the scan: no controller of the subsystem left), :309-342 (the connect); the run's guest connect (guest.connect), as the product's connect does it (core/csi/linux_util.go:318)"},
-          {"name": "device", "kind": "device", "resolver": "nvme_namespace", "subsystem": "{{process.nqn}}", "within_seconds": 20, "into": "device",
+          {"name": "device", "kind": "device", "netns": "{{process.netns}}", "resolver": "nvme_namespace", "subsystem": "{{process.nqn}}", "within_seconds": 20, "into": "device",
            "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
-          {"name": "readback", "kind": "device_readback", "resolver": "nvme_namespace", "subsystem": "{{process.nqn}}", "expect": "{{run.guest_connect_options}}",
+          {"name": "readback", "kind": "device_readback", "netns": "{{process.netns}}", "resolver": "nvme_namespace", "subsystem": "{{process.nqn}}", "expect": "{{run.guest_connect_options}}",
            "files": {"ctrl_loss_tmo": "ctrl_loss_tmo", "reconnect_delay": "reconnect_delay", "fast_io_fail_tmo": "fast_io_fail_tmo", "keep_alive_tmo": "kato"},
            "into": "guest_connect_effective", "fail_run": true, "record_verb": "guest_connect",
            "record_fields": {"name": "{{run.guest_connect_name}}", "label": "{{run.guest_connect}}", "evidence": "{{run.guest_connect_evidence}}"},
@@ -475,10 +475,10 @@
         "changes_from": "disconnect",
         "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
         "steps": [
-          {"name": "disconnect", "kind": "device_disconnect", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}",
+          {"name": "disconnect", "kind": "device_disconnect", "netns": "{{volume.netns}}", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}",
            "observe": {"verb": "disconnect", "subsystem": "nqn", "removed": "controllers"}, "failure": "{{why}}",
            "cite": "declared/resolver.go:346-388 (delete through sysfs, certified by a scan); cmd/sw-block/workspace.go:46-48 (the planned hand-over order)"},
-          {"name": "detach", "kind": "command",
+          {"name": "detach", "kind": "command", "netns": "{{volume.netns}}", 
            "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "detach", "--plain", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "120s"],
            "judge": {"kind": "error_body", "action": "detach", "path": "ops chunk detach"},
            "failure": "detach: {{detail}}", "not_run": "{{error}}", "result_failure": {"detach": "{{outcome}}"},
@@ -638,9 +638,9 @@
       },
       "on_invoke_set": {"volume.written": "{{item}}"},
       "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "sha256": "{{input.sha256}}", "round": "{{round}}", "flush": {"template": "{{derived.flush_arg}}", "type": "bool", "optional": true}}},
-      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
+      "device": {"netns": "{{volume.netns}}", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
       "io": {
-        "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
+        "netns": "{{volume.netns}}", "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
         "runner_deadline_seconds": 120,
         "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); oflag=direct and conv=fsync,notrunc are dd(1)'s",
         "failure": "dd exit {{exit}}: {{stderr_first_line}}"
@@ -656,9 +656,9 @@
       "runner_deadline_seconds": 150,
       "each": "lbas",
       "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}}},
-      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
+      "device": {"netns": "{{volume.netns}}", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
       "io": {
-        "command": ["bash", "-c", "set -o pipefail; dd if={{device}} bs=4096 skip={{item}} count=1 iflag=direct status=none | sha256sum | cut -c1-64"], "as_root": true,
+        "netns": "{{volume.netns}}", "command": ["bash", "-c", "set -o pipefail; dd if={{device}} bs=4096 skip={{item}} count=1 iflag=direct status=none | sha256sum | cut -c1-64"], "as_root": true,
         "runner_deadline_seconds": 120,
         "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); iflag=direct is dd(1)'s",
         "ok_stdout": "^[0-9a-f]{64}$",
@@ -674,9 +674,9 @@
       ],
       "runner_deadline_seconds": 150,
       "record": {"volume": "{{volume.name}}", "args": {}},
-      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
+      "device": {"netns": "{{volume.netns}}", "resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
       "io": {
-        "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/device_fsync.py"}, "{{device}}"], "as_root": true,
+        "netns": "{{volume.netns}}", "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/device_fsync.py"}, "{{device}}"], "as_root": true,
         "runner_deadline_seconds": 120,
         "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); fsync(2) of the block device",
         "failure": "fsync exit {{exit}}: {{stderr_first_line}}",
@@ -876,6 +876,7 @@
         },
         {
           "name": "holder",
+          "netns": "{{volume.netns}}",
           "when": {
             "field": "volume.layout_id",
             "not_equals": ""
@@ -928,7 +929,7 @@
       "record": {"volume": "{{volume.name}}", "args": {}},
       "variants": [
         {
-          "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
+          "netns": "{{volume.netns}}", "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
           "runner_deadline_seconds": 90,
           "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout 60s: POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON)",
           "decode": {"kind": "error_body", "path": "ops chunk cut"}
@@ -944,7 +945,7 @@
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {
-          "name": "maintenance",
+          "name": "maintenance", "netns": "{{volume.netns}}", 
           "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_maintenance.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
           "runner_deadline_seconds": 30,
           "cite": "core/host/volume/status_server.go:378 (the holder's status route /status/durable), core/frontend/durable/provider.go:382 (each volume's Chunk status, where the maintenance loop's object goes)",

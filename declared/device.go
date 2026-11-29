@@ -41,6 +41,9 @@ import (
 
 // DeviceLookup is a device action's lookup of the subject's block device.
 type DeviceLookup struct {
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns         string `json:"netns,omitempty"`
 	Resolver      string `json:"resolver"`
 	Subsystem     string `json:"subsystem"`
 	WithinSeconds int    `json:"within_seconds"`
@@ -59,6 +62,9 @@ type Input struct {
 
 // IO is a device action's I/O command and the reading of its answer.
 type IO struct {
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns                 string `json:"netns,omitempty"`
 	Command               []Word `json:"command"`
 	AsRoot                bool   `json:"as_root,omitempty"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
@@ -159,6 +165,11 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 	}
 	if err := checkWords(io.Command, defined(names)); err != nil {
 		return fmt.Errorf("io: %w", err)
+	}
+	for what, t := range map[string]string{"device": d.Netns, "io": io.Netns} {
+		if err := defined(names)(t); err != nil {
+			return fmt.Errorf("%s netns: %w", what, err)
+		}
 	}
 	for _, t := range io.ResultUnanswered {
 		if err := defined(names)(t); err != nil {
@@ -263,7 +274,11 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 	}
-	dev, why := x.DeviceOf(ctx, s.node, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
+	lookupNode, err := s.nodeIn(d.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
+	}
+	dev, why := x.DeviceOf(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
 	if why != "" {
 		return tr.OutcomeUnknown, map[string]any{"detail": why}
 	}
@@ -280,7 +295,11 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
-	stdout, stderr, code, err := RunDetached(ctx, s.node, io.AsRoot, dir, cmd, deadline, x.poll())
+	ioNode, err := s.nodeIn(io.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
+	}
+	stdout, stderr, code, err := RunDetached(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll())
 	if err != nil {
 		// No answer: its deadline ended it (what survived is abandoned and
 		// watched), or it could not be run.

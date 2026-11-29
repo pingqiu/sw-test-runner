@@ -19,6 +19,17 @@
 #                                             carries this run's NQN prefix; the run's network
 #                                             namespace NETNS already exists. Prints the machine's
 #                                             totals (controllers, namespaces) as information, unjudged
+#   m0-own.sh netns-up WORK TOKEN NETNS ROOT_ADDR NS_ADDR VETH_ROOT VETH_NS
+#                                             build T8's host 0 (DAG F4): network namespace NETNS
+#                                             with a veth pair, VETH_ROOT ROOT_ADDR/24 in the root
+#                                             namespace, VETH_NS NS_ADDR/24 and lo up inside it.
+#                                             Refused (exit 2, nothing built) when NETNS or
+#                                             VETH_ROOT exists, or any address or route of the
+#                                             /24 is in use in the root namespace. What it builds
+#                                             is recorded in WORK/netns BEFORE it is built, so the
+#                                             teardown removes a half-built one too; the root
+#                                             namespace's nft ruleset is never touched (a cut's
+#                                             table lives inside NETNS)
 #   m0-own.sh spawn WORK TOKEN NAME [--log PATH] [--stall S] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
@@ -50,7 +61,10 @@
 #                                             NVMe controllers whose subsystem NQN starts with this
 #                                             run's own prefix; stop each recorded process only if
 #                                             its start time still matches (a recycled pid is
-#                                             another process); fail if anything owned remains
+#                                             another process); fail if anything owned remains;
+#                                             then remove the namespaces of WORK/netns (only if no
+#                                             process runs in one), certified gone with their veth
+#                                             and the /24's routes
 #
 # Identity is (pid, start time from /proc/PID/stat), never a pid alone. A run
 # that did not acquire WORK (no token, or a token that is not WORK's) changes
@@ -142,6 +156,11 @@ lost_bind() {
   done
   echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: held outside the run:${outside:- none}; no longer held:${gone:- none} (see $lg); not a product failure" >&2
   exit 3
+}
+
+# route_of NET: a route of NET.0/24 (NET: three octets) in the root namespace.
+route_of() {
+  ip route | awk -v n="$1." 'index($1, n) == 1 { f = 1 } END { exit !f }'
 }
 
 # ledger_proc NAME: "pid start" of the last process recorded as NAME in the
@@ -322,6 +341,32 @@ except OSError as e: print(e); sys.exit(1)' "$2" "$3")
     exit 2
   fi
   echo "m0-own: preflight ok: ${#binds[@]} listeners free, no controller of $prefix" ;;
+netns-up)
+  w=$2 tok=$3 ns=$4 ra=$5 na=$6 vr=$7 vn=$8
+  owned "$w" "$tok" || die "not this run's WORK: nothing built"
+  for a in "$ra" "$na"; do
+    case "$a" in 10.88.*.*) ;; *) die "address $a is not of the run's 10.88.S.0/24" ;; esac
+  done
+  net=${ra%.*}
+  [ "${na%.*}" = "$net" ] || die "$ra and $na are not of one /24"
+  why=()
+  ip netns list | awk '{print $1}' | grep -qx -- "$ns" && why+=("network namespace $ns already exists")
+  ip link show "$vr" > /dev/null 2>&1 && why+=("link $vr already exists")
+  ip -o addr show | grep -qF " $net." && why+=("an address of $net.0/24 is in use in the root namespace")
+  route_of "$net" && why+=("a route of $net.0/24 exists in the root namespace")
+  if [ "${#why[@]}" -gt 0 ]; then
+    for r in "${why[@]}"; do echo "m0-own: netns-up refused: $r" >&2; done
+    exit 2
+  fi
+  echo "$ns $vr $net" >> "$w/netns" || die "cannot record $ns in $w/netns: nothing built"
+  ip netns add "$ns" \
+    && ip link add "$vr" type veth peer name "$vn" netns "$ns" \
+    && ip addr add "$ra/24" dev "$vr" && ip link set "$vr" up \
+    && ip netns exec "$ns" ip addr add "$na/24" dev "$vn" \
+    && ip netns exec "$ns" ip link set "$vn" up \
+    && ip netns exec "$ns" ip link set lo up \
+    || die "could not build $ns (recorded in $w/netns: the teardown removes what was built)"
+  echo "m0-own: netns-up ok: $ns, $vr $ra/24 (root) <-> $vn $na/24 ($ns)" ;;
 spawn)
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
@@ -546,6 +591,28 @@ teardown)
     sleep 0.25
   done
   [ -z "$left" ] || { echo "m0-own: controllers of this run remain after 10 s:$left" >&2; rc=1; }
+  # The run's network namespaces (netns-up), after its processes: one a
+  # process still runs in is not removed (it is not this run's to kill by
+  # name) and the teardown fails. Removed: the namespace, its veth (the
+  # pair goes with it), and no route of its /24 left in the root namespace.
+  if [ -s "$w/netns" ]; then
+    while read -r ns vr net; do
+      [ -n "$ns" ] || continue
+      if ip netns list | awk '{print $1}' | grep -qx -- "$ns"; then
+        pids=$(ip netns pids "$ns" 2> /dev/null | tr '\n' ' ')
+        if [ -n "${pids// /}" ]; then
+          echo "m0-own: network namespace $ns still runs pids $pids: not removed" >&2; rc=1; continue
+        fi
+        ip netns del "$ns" || { echo "m0-own: delete of network namespace $ns failed" >&2; rc=1; continue; }
+      fi
+      ip link del "$vr" 2> /dev/null
+      gone=1
+      ip netns list | awk '{print $1}' | grep -qx -- "$ns" && { echo "m0-own: network namespace $ns remains" >&2; gone=0; }
+      ip link show "$vr" > /dev/null 2>&1 && { echo "m0-own: link $vr remains" >&2; gone=0; }
+      route_of "$net" && { echo "m0-own: a route of $net.0/24 remains" >&2; gone=0; }
+      [ "$gone" = 1 ] && echo "m0-own: removed network namespace $ns and link $vr" || rc=1
+    done < "$w/netns"
+  fi
   for h in ${holders[@]+"${holders[@]}"}; do
     set -- $h
     if [ "$rc" = 0 ]; then
@@ -559,5 +626,5 @@ teardown)
   nc=0; for d in "$SYS"/nvme*; do [ -e "$d" ] && nc=$((nc + 1)); done
   echo "m0-own: machine totals (information, not judged): $nc NVMe controllers"
   exit $rc ;;
-*) die "usage: claim | preflight | spawn | record | pause | continue | teardown" ;;
+*) die "usage: claim | preflight | netns-up | spawn | record | pause | continue | teardown" ;;
 esac

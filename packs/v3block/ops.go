@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,6 +95,22 @@ type vsHost struct {
 	Ctrl   string `json:"ctrl"`
 	Status string `json:"status"`
 	NVMe   string `json:"nvme"`
+	// Netns, when set, is the network namespace this host lives in (T8's
+	// host 0): its holder, its guest and the runner's reads of its own
+	// endpoints run inside it (hostNode); data and ctrl are on the
+	// namespace's address, status and NVMe on its loopback.
+	Netns string `json:"netns,omitempty"`
+}
+
+// hostNode is node inside h's network namespace, when h lives in one: the
+// commands that address h's own endpoints (its status and NVMe listeners,
+// its listener table, its launch) must not cross the namespace's link.
+func hostNode(node runner, h vsHost) runner {
+	n, err := declared.InNetns(node, h.Netns)
+	if err != nil {
+		return node // a name v3_op_spec refused; never reached
+	}
+	return n
 }
 
 func volVar(name string) string { return "v3op_vol_" + name }
@@ -321,6 +338,9 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
+	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr")); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
 	var nodes, vols strings.Builder
 	for _, v := range vs {
 		name := v.Name
@@ -337,6 +357,37 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
 	}
 	return map[string]string{"value": strconv.Itoa(len(names))}, nil
+}
+
+// placeInNetns puts the first host (host 0) of each volume named in cut
+// into network namespace ns: its data and ctrl listeners on the namespace's
+// address addr (the master reaches them through the veth), its status and
+// NVMe listeners on the namespace's own loopback (the runner and the guest
+// read them inside it), each on its own port. No cut volumes: nothing
+// changes. Params of v3_op_spec: cut_volumes, cut_netns, cut_addr.
+func placeInNetns(vs []*opVolume, cut []string, ns, addr string) error {
+	if len(cut) == 0 {
+		return nil
+	}
+	if _, err := declared.InNetns(nil, ns); err != nil || ns == "" {
+		return fmt.Errorf("cut_netns %q", ns)
+	}
+	if ip := net.ParseIP(addr); ip == nil || ip.To4() == nil {
+		return fmt.Errorf("cut_addr %q is not an IPv4 address", addr)
+	}
+	byName := map[string]*opVolume{}
+	for _, v := range vs {
+		byName[v.Name] = v
+	}
+	for _, n := range cut {
+		v := byName[n]
+		if v == nil {
+			return fmt.Errorf("cut volume %q is not a volume of the spec", n)
+		}
+		h := &v.Hosts[0]
+		h.Data, h.Ctrl, h.Netns = addr+":"+portOf(h.Data), addr+":"+portOf(h.Ctrl), ns
+	}
+	return nil
 }
 
 // specVolumes lays out the named volumes: volume i (from 0) gets two hosts on
@@ -377,6 +428,7 @@ func portOf(addr string) string { return declared.PortOf(addr) }
 // it; a restart connects the kernel host only when no controller of the
 // volume's NQN is left.
 func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool) (string, map[string]any) {
+	node = hostNode(node, h) // a host in a namespace: its listeners, its launch and its guest inside it
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {

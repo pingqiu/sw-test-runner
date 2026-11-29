@@ -77,12 +77,13 @@ func (s *volumeSubject) Field(ctx context.Context, node declared.Runner, f strin
 			return "", fmt.Errorf("volume %q: no current host %d", v.Name, v.Cur)
 		}
 		return v.Hosts[v.Cur].Status, nil
-	case "server", "data_addr", "ctrl_addr", "nvme_addr":
+	case "server", "data_addr", "ctrl_addr", "nvme_addr", "netns":
 		if v.Cur < 0 || v.Cur >= len(v.Hosts) {
 			return "", fmt.Errorf("volume %q: no current host %d", v.Name, v.Cur)
 		}
 		h := v.Hosts[v.Cur]
-		return map[string]string{"server": h.Server, "data_addr": h.Data, "ctrl_addr": h.Ctrl, "nvme_addr": h.NVMe}[f], nil
+		// netns: the current host's network namespace, empty in the root one
+		return map[string]string{"server": h.Server, "data_addr": h.Data, "ctrl_addr": h.Ctrl, "nvme_addr": h.NVMe, "netns": h.Netns}[f], nil
 	case "next_cur", "next_server", "next_data_addr", "next_ctrl_addr":
 		// The planned move's target: the volume's other host.
 		to := 1 - v.Cur

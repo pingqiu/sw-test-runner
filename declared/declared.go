@@ -358,6 +358,9 @@ type Variant struct {
 	Name    string `json:"name,omitempty"`
 	When    *Cond  `json:"when,omitempty"`
 	Command []Word `json:"command"`
+	// Netns, when it expands to a name, runs the command inside that
+	// network namespace (netns.go).
+	Netns string `json:"netns,omitempty"`
 	// RunnerDeadlineSeconds is the runner's bound on the command, not a
 	// product bound: at it the command's session is killed (what survives
 	// is abandoned and recorded) and the operation is unknown.
@@ -798,6 +801,9 @@ func (a *Action) check(keys, run map[string]bool) error {
 		}
 		if len(v.Command) == 0 || strings.TrimSpace(v.Cite) == "" || v.RunnerDeadlineSeconds <= 0 {
 			return fmt.Errorf("%s: command, cite and a positive runner_deadline_seconds are required", at)
+		}
+		if err := base(v.Netns); err != nil {
+			return fmt.Errorf("%s: netns: %w", at, err)
 		}
 		if err := checkWords(v.Command, base); err != nil {
 			return fmt.Errorf("%s: %w", at, err)
@@ -1603,7 +1609,11 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}, true
 	}
-	stdout, stderr, code, err := RunDetached(s.ctx, s.node, a.AsRoot, dir, cmd, deadline, poll)
+	node, err := s.nodeIn(v.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}, true
+	}
+	stdout, stderr, code, err := RunDetached(s.ctx, node, a.AsRoot, dir, cmd, deadline, poll)
 	if t, ok := AsDetached(err); ok {
 		return tr.OutcomeUnknown, Abandon(s.ctx, t), true
 	}
