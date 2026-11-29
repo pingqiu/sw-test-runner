@@ -2777,8 +2777,10 @@ def fm(recs):
     generation and LSN must agree with host 0's last printed HEAD (generation
     and head_diag position) before the move, a disagreement UNKNOWN, named;
     a write is in the image when its recorded LSN (its completion's
-    net_cut.write_lsn) is at or below the kept LSN. With no LSN recorded per
-    write, the recorded cuts are the candidates only when host 0's attach
+    net_cut.write_lsn) is at or below the kept LSN; the mapping is refused
+    when two writes to the volume overlap in the history (the recorded LSN
+    is a write's own only one at a time). With no LSN recorded per write, or
+    the mapping refused, the recorded cuts are the candidates only when host 0's attach
     recorded its cut timer and snapshot schedule off (net_cut.timer_arg,
     schedule_arg); otherwise (host 0 may cut by itself) the image is not
     judged: coverage.
@@ -2897,6 +2899,15 @@ def fm(recs):
                                                                                 PRODUCT.observed_gen(last0), PRODUCT.observed_position(last0), last0['seq']))
             lsn_of = lambda c: (c.get('result') or {}).get(nc['write_lsn'])
             mapped = writes and all(isinstance(lsn_of(c), int) for ws in writes.values() for _, c in ws)
+            # The recorded LSN (the volume's newest LSN read right after the
+            # ack) is a write's own only one write at a time: two writes to the
+            # volume overlapping in the history (one invoked before another's
+            # completion, or one never completed) refuse the mapping.
+            vw = sorted(((i, c) for i, c in ops_ if i['verb'] == 'write' and i.get('volume') == vol and i['seq'] < minv['seq']), key=lambda ic: ic[0]['seq'])
+            overlapped = any(c is None or (n + 1 < len(vw) and vw[n + 1][0]['seq'] < c['seq']) for n, (i, c) in enumerate(vw))
+            if mapped and overlapped:
+                mapped = False
+                notes.append('%s: writes overlapped: the LSN mapping is not used' % name)
             attach0 = [i for i, c in ops_ if i['verb'] == nc['attach_verb'] and i.get('volume') == vol and i['seq'] < cinv['seq']
                        and c is not None and c['outcome'] == 'ok' and _fm_host(i, nc) in (host0, None)]
             quiet = bool(attach0) and str((attach0[-1].get('args') or {}).get(nc['timer_arg'])) == nc['timer_off'] \
@@ -2920,8 +2931,8 @@ def fm(recs):
                     if unread and not out:
                         f.append(Coverage('%s: %d write(s) acknowledged above the kept LSN %d and none read back on host 1: the loss is not counted' % (name, len(unread), kept_lsn)))
             elif not quiet:
-                f.append(Coverage('%s: no write recorded with its LSN, and host 0\'s cut timer and snapshot schedule not recorded off: host 0 may have cut by itself, '
-                                  'host 1\'s image not judged' % name))
+                f.append(Coverage('%s: %s, and host 0\'s cut timer and snapshot schedule not recorded off: host 0 may have cut by itself, '
+                                  'host 1\'s image not judged' % (name, 'writes overlapped: the LSN mapping is not used' if overlapped else 'no write recorded with its LSN')))
             elif not cands:
                 f.append(Coverage('%s: no cut known published on host 0 before the move: host 1\'s image not judged' % name))
             else:

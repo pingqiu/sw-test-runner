@@ -4330,7 +4330,7 @@ def fm_ws(state, expiry, validity):
 def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, ack0_after_serving=False, kill=False,
                host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
                no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
-               refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock'):
+               refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4367,6 +4367,9 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
     op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
     op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', w(3), 6, 6)
+    if overlap_writes:
+        # a write to lba 4 in flight across the one above (invoked before its completion)
+        op('write', 'v1', {'lba': 4, 'sha256': A, 'host': 'host0'}, 'ok', w(3), 5.5, 6.5)
     if unread_after:
         op('write', 'v1', {'lba': 5, 'sha256': B, 'host': 'host0'}, 'ok', w(4), 7, 7)
     if last0 is not None:
@@ -4470,6 +4473,20 @@ class FM(unittest.TestCase):
         # one read back old is the counted loss
         v = self.fm(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
         self.assertTrue(any('lost on host 1 (expected, counted): 1 of 1 read back' in x for x in v['findings']), v)
+
+    # The architect's condition on 909ee61: overlapping writes refuse the
+    # LSN mapping (the recorded LSN is a write's own only one at a time).
+    def test_red_overlapping_writes_do_not_use_the_lsn_mapping(self):
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3), read1='b' * 64, overlap_writes=True)
+        self.assertFalse(any("host 1's image is the kept LSN" in x for x in v['findings']), v)
+        self.assertTrue(self.has(v, 'writes overlapped: the LSN mapping is not used', 'coverage'), v)
+        # with the timer and schedule recorded off, the recorded cuts decide instead
+        v = self.fm(lsn=True, kept_lsn=3, last0=(7, 3), overlap_writes=True)
+        self.assertTrue(any('writes overlapped: the LSN mapping is not used' in x for x in v['findings']), v)
+        self.assertTrue(any("host 1's image is cut seq" in x for x in v['findings']), v)
+        # one at a time, the mapping is used
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3), read1='b' * 64)
+        self.assertTrue(any("host 1's image is the kept LSN 3" in x for x in v['findings']), v)
 
     def test_red_kept_lsn_disagreeing_with_host_0s_last_head_is_unknown(self):
         v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 2), read1='b' * 64)
