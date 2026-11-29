@@ -173,9 +173,9 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 			switch {
 			case !isCut[i] || k >= 4: // another volume, or the move target (host 1): the root
 				keep = append(keep, row("-", "127.0.0.1", port))
-			case k < 2: // host 0's data and ctrl, on the namespace's address
+			case k != 2: // host 0's data, ctrl and NVMe, on the namespace's address
 				later = append(later, row(netns, ns, port))
-			default: // host 0's status and NVMe, on the namespace's loopback
+			default: // host 0's status, on the namespace's loopback
 				later = append(later, row(netns, "127.0.0.1", port))
 			}
 		}

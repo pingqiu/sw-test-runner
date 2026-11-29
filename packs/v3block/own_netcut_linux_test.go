@@ -118,11 +118,13 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 	if b, code := uncut(); code != 0 {
 		t.Fatalf("uncut after the unproven cut: exit %d %+v", code, b)
 	}
-	// The fail-safe alone removes the table at its bound.
-	if b, code := cut("3", "0", "1", port); code != 0 || !listed() {
-		t.Fatalf("a cut with a 3 s fail-safe: exit %d %+v", code, b)
+	// The fail-safe alone removes the table at its bound: a bound well above
+	// the probe's 3 s timeout (the cut's proof waits for it), the table seen
+	// right after the answer, then gone within the bound plus 5 s.
+	if b, code := cut("10", "0", "1", port); code != 0 || !listed() {
+		t.Fatalf("a cut with a 10 s fail-safe: exit %d %+v", code, b)
 	}
-	for i := 0; i < 50 && listed(); i++ {
+	for i := 0; i < 75 && listed(); i++ {
 		time.Sleep(200 * time.Millisecond)
 	}
 	if listed() {

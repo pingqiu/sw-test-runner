@@ -96,9 +96,10 @@ type vsHost struct {
 	Status string `json:"status"`
 	NVMe   string `json:"nvme"`
 	// Netns, when set, is the network namespace this host lives in (T8's
-	// host 0): its holder, its guest and the runner's reads of its own
-	// endpoints run inside it (hostNode); data and ctrl are on the
-	// namespace's address, status and NVMe on its loopback.
+	// host 0): its holder and the runner's reads of its status endpoint run
+	// inside it (hostNode); data, ctrl and NVMe are on the namespace's
+	// address, status on its loopback. The guest stays in the root
+	// namespace and dials the NVMe address through the veth.
 	Netns string `json:"netns,omitempty"`
 }
 
@@ -360,10 +361,11 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 }
 
 // placeInNetns puts the first host (host 0) of each volume named in cut
-// into network namespace ns: its data and ctrl listeners on the namespace's
-// address addr (the master reaches them through the veth), its status and
-// NVMe listeners on the namespace's own loopback (the runner and the guest
-// read them inside it), each on its own port. No cut volumes: nothing
+// into network namespace ns: its data, ctrl and NVMe listeners on the
+// namespace's address addr (the master and the guest, both in the root
+// namespace, reach them through the veth), its status listener on the
+// namespace's own loopback (the runner reads it inside), each on its own
+// port. No cut volumes: nothing
 // changes. Params of v3_op_spec: cut_volumes, cut_netns, cut_addr.
 func placeInNetns(vs []*opVolume, cut []string, ns, addr string) error {
 	if len(cut) == 0 {
@@ -385,7 +387,11 @@ func placeInNetns(vs []*opVolume, cut []string, ns, addr string) error {
 			return fmt.Errorf("cut volume %q is not a volume of the spec", n)
 		}
 		h := &v.Hosts[0]
-		h.Data, h.Ctrl, h.Netns = addr+":"+portOf(h.Data), addr+":"+portOf(h.Ctrl), ns
+		// NVMe on the namespace's address too: the guest connects from the
+		// root namespace through the veth, and so does the kernel's reconnect
+		// after a holder restart (it runs from init_net, never from the
+		// namespace a connect was made in).
+		h.Data, h.Ctrl, h.NVMe, h.Netns = addr+":"+portOf(h.Data), addr+":"+portOf(h.Ctrl), addr+":"+portOf(h.NVMe), ns
 	}
 	return nil
 }
@@ -428,7 +434,11 @@ func portOf(addr string) string { return declared.PortOf(addr) }
 // it; a restart connects the kernel host only when no controller of the
 // volume's NQN is left.
 func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool) (string, map[string]any) {
-	node = hostNode(node, h) // a host in a namespace: its listeners, its launch and its guest inside it
+	// A host in a namespace: its listeners, its launch and its status inside
+	// it; the guest (the scan, the connect, the device) stays in the root
+	// namespace and dials the host's NVMe address through the veth.
+	guest := node
+	node = hostNode(node, h)
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {
@@ -488,7 +498,7 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 					v.Epoch, res["epoch"] = st.Epoch, st.Epoch
 					connect := true
 					if restart {
-						state, _, why := nvmeScan(ctx, node, v.NQN)
+						state, _, why := nvmeScan(ctx, guest, v.NQN)
 						if state == nvmeUnreadable {
 							res["detail"] = why
 							return tr.OutcomeUnknown, res
@@ -497,12 +507,12 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 					}
 					host, port, _ := strings.Cut(h.NVMe, ":")
 					if connect {
-						if why := nvmeConnect(ctx, node, host, port, v.NQN, e.connect.Options); why != "" {
+						if why := nvmeConnect(ctx, guest, host, port, v.NQN, e.connect.Options); why != "" {
 							res["detail"] = why
 							return tr.OutcomeUnknown, res
 						}
 					}
-					dev, why := deviceOf(ctx, node, v.NQN, 20*time.Second)
+					dev, why := deviceOf(ctx, guest, v.NQN, 20*time.Second)
 					if why != "" {
 						res["detail"] = why
 						return tr.OutcomeUnknown, res

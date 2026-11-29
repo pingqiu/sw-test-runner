@@ -4,12 +4,16 @@
 # a veth pair from the run's slot subnet 10.88.S.0/24 (cut_root_addr 10.88.S.1
 # in the root namespace, cut_ns_addr 10.88.S.2 inside). The first host of each
 # volume in cut_volumes lives there: its holder runs INSIDE the namespace, its
-# data and ctrl listeners on cut_ns_addr, its status and NVMe listeners on the
-# namespace's own loopback. The guest's I/O on its volume (connect, scan,
-# read, write, flush, disconnect) and the runner's reads of that holder
-# (status, listeners, the counters, a snapshot or a cut through its status
-# address) run INSIDE the namespace too (the declared steps' netns field), so
-# a cut later tests a partitioned holder, not a disconnected guest. The master
+# data, ctrl and NVMe listeners on cut_ns_addr, its status listener on the
+# namespace's own loopback. The runner's reads of that holder (status,
+# listeners, the counters, a snapshot or a cut through its status address) run
+# INSIDE the namespace (the declared steps' netns field). The guest stays in
+# the ROOT namespace and dials host 0's NVMe address through the veth: the
+# kernel's NVMe/TCP reconnect after a holder restart runs from init_net, so a
+# guest inside the namespace would hang at every heal. The cut drops only host
+# 0's traffic to and from the master's and the filer's ports, never the NVMe
+# or the status port, so it tests a holder that lost its master, not a
+# disconnected guest. The master
 # and the filer run outside, listening on cut_root_addr: the namespace reaches
 # them through the veth, the link a cut drops; every other holder reaches them
 # there too. Queries of the master's view (create, resolve, workspace show,
@@ -228,6 +232,12 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
       - {action: v3_op_read, node: host, volume: v2, lbas: written}
+      # The reconnect control: host 0's holder stopped (SIGTERM) and restarted
+      # with the guest connected from the root namespace; the guest's next
+      # read succeeds through the kernel's own reconnect (from init_net).
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:0"}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0"}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
       # The heal kind (plan r1 kind (a)), judged by NC: the cut, proven (the
       # table listed, a probe from host 0 to blockmaster timing out). A write
       # to host 0's volume right after it, before the fence (the cut-off

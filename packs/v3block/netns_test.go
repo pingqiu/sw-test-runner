@@ -30,7 +30,7 @@ func TestCutPlanPlacesHost0InTheNamespace(t *testing.T) {
 	before, later := strings.Fields(vars["listeners"]), strings.Fields(vars["cut_listeners"])
 	want := []string{"-/10.88.21.1/21000", "-/10.88.21.1/21001", "-/10.88.21.1/21002", "-/10.88.21.1/21003",
 		"-/10.88.21.1/31000", "-/10.88.21.1/31001", "-/10.88.21.1/31002",
-		"cut-t8a/10.88.21.2/21010", "cut-t8a/10.88.21.2/21011", "cut-t8a/127.0.0.1/21012", "cut-t8a/127.0.0.1/21013"}
+		"cut-t8a/10.88.21.2/21010", "cut-t8a/10.88.21.2/21011", "cut-t8a/127.0.0.1/21012", "cut-t8a/10.88.21.2/21013"}
 	if strings.Join(later, " ") != strings.Join(want, " ") {
 		t.Fatalf("cut listeners %v, want %v", later, want)
 	}
@@ -59,7 +59,8 @@ func TestCutPlanPlacesHost0InTheNamespace(t *testing.T) {
 
 // v3_op_spec's placement: host 0 of a cut volume gets the namespace, its data
 // and ctrl on the namespace's address (same ports), its status and NVMe on
-// the namespace's loopback; host 1 and the other volumes are unchanged; a bad
+// the namespace's loopback, its NVMe on the namespace's address (the guest
+// dials it from the root); host 1 and the other volumes are unchanged; a bad
 // namespace or address is refused.
 func TestPlaceInNetns(t *testing.T) {
 	vs, _ := specVolumes([]string{"v1", "v2"}, 21000, "nqn.x:")
@@ -67,7 +68,7 @@ func TestPlaceInNetns(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := vs[0].Hosts[0]
-	if h.Netns != "cut-t8a" || h.Data != "10.88.21.2:21010" || h.Ctrl != "10.88.21.2:21011" || h.Status != "127.0.0.1:21012" || h.NVMe != "127.0.0.1:21013" {
+	if h.Netns != "cut-t8a" || h.Data != "10.88.21.2:21010" || h.Ctrl != "10.88.21.2:21011" || h.Status != "127.0.0.1:21012" || h.NVMe != "10.88.21.2:21013" {
 		t.Fatalf("host 0: %+v", h)
 	}
 	if vs[0].Hosts[1].Netns != "" || vs[1].Hosts[0].Netns != "" || vs[1].Hosts[0].Data != "127.0.0.1:21020" {
@@ -84,45 +85,41 @@ func TestPlaceInNetns(t *testing.T) {
 	}
 }
 
-// The declared steps that address host 0's own endpoints run inside its
-// namespace: a read's device scan and its I/O; the master's view (the
-// observation's chunk show and workspace show) is read from the root
-// namespace. Green: host 0 in the namespace; red control: the same volume in
-// the root namespace runs nothing inside one.
-func TestHost0StepsRunInsideTheNamespace(t *testing.T) {
+// Host 0's status endpoint is read inside its namespace (a cut through its
+// status address), while the guest (a read's device scan and its I/O) runs
+// in the root namespace even for host 0: the kernel's NVMe/TCP reconnect after
+// a holder restart comes from init_net, so a guest inside the namespace would
+// hang at every heal. Red controls: a host-0 read that ran inside the
+// namespace, or a status read that did not, fail; a root volume runs nothing
+// inside one.
+func TestHost0StatusInsideGuestInRoot(t *testing.T) {
 	sum := strings.Repeat("ab", 32)
-	run := func(netns string) []string {
+	run := func(action, netns string, params map[string]string, rules []eqRule) []string {
 		vs := eqVolumes()
 		vs[0].Hosts[0].Netns = netns
-		c := eqCase{name: "read", params: map[string]string{"volume": "v1", "lbas": "7"}, vols: vs,
-			rules: []eqRule{{"subsysnqn", []eqAnswer{{out: scanOne}}}, {"skip=", []eqAnswer{{out: sum + "\n"}}}}}
-		r := runEq(t, blockActions.Handler("v3_op_read"), c, true)
+		c := eqCase{name: action, params: params, vols: vs, rules: rules}
+		r := runEq(t, blockActions.Handler(action), c, true)
 		if r.err != nil {
-			t.Fatalf("%s: %v", netns, r.err)
+			t.Fatalf("%s %s: %v", action, netns, r.err)
 		}
 		return r.calls
 	}
-	inside := run("cut-x")
+	readRules := []eqRule{{"subsysnqn", []eqAnswer{{out: scanOne}}}, {"skip=", []eqAnswer{{out: sum + "\n"}}}}
 	var scan, io bool
-	for _, c := range inside {
-		in := strings.Contains(c, "ip netns exec cut-x sh -c")
-		if strings.Contains(c, "subsysnqn") {
-			scan = true
-			if !in {
-				t.Errorf("host 0's device scan ran outside its namespace: %s", c)
-			}
-		}
-		if strings.Contains(c, "skip=") {
-			io = true
-			if !in {
-				t.Errorf("host 0's read ran outside its namespace: %s", c)
-			}
+	for _, c := range run("v3_op_read", "cut-x", map[string]string{"volume": "v1", "lbas": "7"}, readRules) {
+		scan, io = scan || strings.Contains(c, "subsysnqn"), io || strings.Contains(c, "skip=")
+		if strings.Contains(c, "ip netns exec") {
+			t.Errorf("host 0's guest ran inside the namespace: %s", c)
 		}
 	}
 	if !scan || !io {
-		t.Fatalf("no scan or no read among %q", inside)
+		t.Fatal("no scan or no read")
 	}
-	for _, c := range run("") {
+	cut := run("v3_op_cut", "cut-x", map[string]string{"volume": "v1"}, []eqRule{{"ops chunk cut", []eqAnswer{{out: "{}"}}}})
+	if len(cut) != 1 || !strings.Contains(cut[0], "ip netns exec cut-x sh -c") || !strings.Contains(cut[0], "ops chunk cut") {
+		t.Errorf("host 0's cut through its status address ran outside its namespace: %q", cut)
+	}
+	for _, c := range run("v3_op_cut", "", map[string]string{"volume": "v1"}, []eqRule{{"ops chunk cut", []eqAnswer{{out: "{}"}}}}) {
 		if strings.Contains(c, "ip netns exec") {
 			t.Errorf("a volume in the root namespace ran a command inside one: %s", c)
 		}
