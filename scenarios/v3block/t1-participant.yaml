@@ -1,0 +1,28 @@
+# One prepared file-ext4-direct, nvme-tcp or iscsi participant.
+# Raw reads/writes are NOT RUN this round. Setup belongs to its booked fixture, not this
+# measurement action. This scenario never provisions, mounts or formats.
+name: v3block-t1-participant
+timeout: 90m
+always_timeout: 5m
+env:
+  harness: ""
+  manifest: ""
+  output: ""
+topology:
+  nodes:
+    participant:
+      is_local: true
+phases:
+  - name: benchmark
+    actions:
+      - action: exec
+        node: participant
+        timeout: 80m
+        cmd: 'python3 "{{ harness }}" --manifest "{{ manifest }}" --output "{{ output }}" --allow-mutating'
+  - name: collect
+    always: true
+    actions:
+      - action: collect_path
+        node: participant
+        path: "{{ output }}"
+        name: t1-participant-evidence
