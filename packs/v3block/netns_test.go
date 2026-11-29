@@ -661,3 +661,23 @@ func TestHost0WriteLSNReadInsideItsNamespace(t *testing.T) {
 		t.Fatalf("the write's completion: %+v", done)
 	}
 }
+
+// expect "not_ok" is a device step's only: a create (a variant step) and
+// an observation (a sequence) declaring it are refused before anything
+// runs or is recorded.
+func TestExpectNotOKRefusedOffDeviceSteps(t *testing.T) {
+	for _, c := range []struct{ action, volume string }{{"v3_op_create", "tgt"}, {"v3_op_observe", "v1"}} {
+		r := runEq(t, blockActions.Handler(c.action), eqCase{name: c.action, params: map[string]string{"volume": c.volume, "expect": "not_ok"}}, true)
+		if r.err == nil || !strings.Contains(r.err.Error(), "is a device step's") {
+			t.Errorf("%s with expect not_ok: %v", c.action, r.err)
+		}
+		for _, rec := range r.records {
+			if rec.Kind != tr.HistoryEnd {
+				t.Errorf("%s with expect not_ok recorded %+v", c.action, rec)
+			}
+		}
+		if len(r.calls) != 0 {
+			t.Errorf("%s with expect not_ok ran %q", c.action, r.calls)
+		}
+	}
+}
