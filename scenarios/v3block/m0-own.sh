@@ -399,7 +399,8 @@ spawn)
   # unreadable identity), so a Go process writes every goroutine's stack
   # into its log. The recorded launch identity (st, the waiter's tuple) is
   # checked before /proc is read and again right before the signal. A
-  # stopped process (state T) is the harness's doing, named so. Once per
+  # stall file records the state only; whose doing a stopped process
+  # (state T) was is the checker's class, from the history. Once per
   # launch. Test controls: OWN_TEST_STALL_IDENTITY replaces the start time
   # read at the stall; OWN_TEST_PUBLISH_START replaces the start time the
   # waiter publishes (a recorded identity the running pid does not have);
@@ -430,15 +431,20 @@ spawn)
           kstack=$(cat "$PROC/$pid/stack" 2>/dev/null | tr '\n' '|')
           [ -n "$kstack" ] || kstack=unreadable
         fi
-        harness=""
-        [ "$sstate" = T ] && harness="stopped (state T)"
         # This run's kill-start catches (their ledger WORK/log/catch-stops):
         # the ones alive at the stall (catch pid@start -> target pid@start)
         # and the ones that recorded a STOP of this pid at its start.
         catches_alive="" catch_stop="" cf="$w/log/catch-stops"
-        if [ -e "$cf" ] && [ ! -r "$cf" ]; then
+        # The ledger's absence only from a listing of WORK/log that lacks it;
+        # a directory that cannot be listed, or a ledger that cannot be read,
+        # is unreadable (which proves nothing), never absent.
+        if ! dl=$(ls -1A "$w/log" 2>/dev/null); then
           catches_alive=unreadable catch_stop=unreadable
-        elif [ -e "$cf" ]; then
+        elif ! printf '%s\n' "$dl" | grep -qxF catch-stops; then
+          :
+        elif [ ! -r "$cf" ]; then
+          catches_alive=unreadable catch_stop=unreadable
+        else
           # Read whole first: a failed read is unreadable, never partial
           # evidence. A STOP counts only by its receipt ("stopped"), never
           # by the intent written before the signal ("stop").
@@ -459,7 +465,7 @@ spawn)
         # read-back sends nothing and ends the spawn, "stall not recorded".
         stall_facts() {
           echo "pid=$pid"; echo "start=$st"; echo "state=$sstate"; echo "wchan=$wchan"; echo "stack=$kstack"
-          echo "since_reload_ms=$since"; echo "bound_s=$stall"; echo "sigquit=$1"; echo "harness=$harness"; echo "log=$log"
+          echo "since_reload_ms=$since"; echo "bound_s=$stall"; echo "sigquit=$1"; echo "log=$log"
           echo "catches_alive=${catches_alive# }"; echo "catch_stop=${catch_stop# }"
         }
         if ! { stall_facts pending > "$sf.tmp" && mv "$sf.tmp" "$sf" && grep -qx "pid=$pid" "$sf" && grep -qx "sigquit=pending" "$sf"; } 2>/dev/null; then

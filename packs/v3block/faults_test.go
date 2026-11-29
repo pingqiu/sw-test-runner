@@ -1255,7 +1255,7 @@ func TestUnitPolicyIsReadFromTheBuildItStarts(t *testing.T) {
 // answered; a stopped process is named harness. Red controls: no stall
 // file is the restart as before (ok); an unreadable stall file is unknown.
 func TestMasterRestartNamesAStall(t *testing.T) {
-	stallFile := "pid=88\nstart=800\nstate=S\nwchan=futex_wait_queue\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	stallFile := "pid=88\nstart=800\nstate=S\nwchan=futex_wait_queue\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nlog=/w/log/blockmaster-restart1.log\n"
 	run := func(stall fakeAnswer, spawn fakeAnswer) (map[string]string, []tr.HistoryRecord) {
 		actx, p, e := faultSetup(t)
 		masterKilled(actx)
@@ -1302,10 +1302,16 @@ func TestMasterRestartNamesAStall(t *testing.T) {
 		!strings.Contains(fmt.Sprint(c.Result["detail"]), "spawn exit 1") {
 		t.Errorf("a stall, then the spawn failed: %v %+v", out, c)
 	}
-	// A stopped process at the stall is the harness's.
-	out, recs = run(ok(strings.Replace(strings.Replace(stallFile, "state=S", "state=T", 1), "harness=\n", "harness=stopped (state T)\ncatch_stop=4321@555\n", 1)), ok("88\n"))
-	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "stopped (state T); a STOP of it recorded by this run's catch 4321@555") {
+	// A stopped process: the state recorded, no attribution (the class is
+	// the checker's alone, the architect's P2-4 ruling); a catch's recorded
+	// STOP of it is named as a fact.
+	out, recs = run(ok(strings.Replace(stallFile, "state=S", "state=T\ncatch_stop=4321@555", 1)), ok("88\n"))
+	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "state T, wchan futex_wait_queue; SIGQUIT sent") ||
+		!strings.Contains(fmt.Sprint(c.Result["detail"]), "a STOP of it recorded by this run's catch 4321@555") || strings.Contains(fmt.Sprint(c.Result["detail"]), "harness") {
 		t.Errorf("a stopped process: %+v", c)
+	}
+	if s := find(recs, "stall"); s == nil || s.Result["harness"] != nil {
+		t.Errorf("the stall observation carries an attribution: %+v", s)
 	}
 	// Review P1 (6102529045): recorded before the signal. A stall file
 	// still pending (the update after the signal failed) is unknown and says
@@ -1412,10 +1418,29 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 			t.Errorf("from the log: %q %q (%v)\n%s", h, f, err, out)
 		}
 	}
+	// Review 6102839348 (follow-up): the REAL command with a reader that
+	// fails after the -r test answers dump_error=read_failed, not frames.
+	if sh, err := exec.LookPath("bash"); err == nil {
+		stub := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stub, "awk"), []byte("#!/bin/sh\nprintf 'goroutine 1 [select]:\\nmain.main()\\n'\nexit 2\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lg := filepath.Join(t.TempDir(), "m.log")
+		_ = os.WriteFile(lg, []byte(dump), 0o644)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, sh, "-c", goroutineOneCmd(filepath.ToSlash(lg)))
+		cmd.Env = append(os.Environ(), "PATH="+filepath.ToSlash(stub)+":"+os.Getenv("PATH"))
+		cmd.WaitDelay = 5 * time.Second
+		out, err := cmd.Output()
+		if h, f := parseGoroutineOne(string(out)); err != nil || !strings.Contains(string(out), "dump_error=read_failed") || h != "" || len(f) != 0 {
+			t.Errorf("a failing reader: %q %q %q (%v)", out, h, f, err)
+		}
+	}
 	// Through the restart: the stall observation holds them.
 	actx, p, e := faultSetup(t)
 	masterKilled(actx)
-	stall := "pid=88\nstart=800\nstate=S\nwchan=futex\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	stall := "pid=88\nstart=800\nstate=S\nwchan=futex\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nlog=/w/log/blockmaster-restart1.log\n"
 	f := (&fakeNode{}).
 		on("/proc/77", ok("absent\n")).
 		on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
@@ -1446,9 +1471,10 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 		ans  fakeAnswer
 		want string
 	}{
-		"failed":     {fakeAnswer{code: 124, errOut: "timeout"}, "the extraction failed (exit 124)"},
-		"unreadable": {ok("dump_error=unreadable\n"), "is unreadable"},
-		"no dump":    {ok(""), "no goroutine 1 in the log"},
+		"failed":      {fakeAnswer{code: 124, errOut: "timeout"}, "the extraction failed (exit 124)"},
+		"unreadable":  {ok("dump_error=unreadable\n"), "is unreadable"},
+		"read failed": {ok("dump_error=read_failed\n"), "reading the log /w/log/blockmaster-restart1.log failed"},
+		"no dump":     {ok(""), "no goroutine 1 in the log"},
 	} {
 		actx, p, e := faultSetup(t)
 		masterKilled(actx)

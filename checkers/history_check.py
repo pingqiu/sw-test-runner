@@ -675,16 +675,18 @@ def stall_matches(stall, comp):
     return all(res.get(a) not in (None, '') and str(res.get(a)) == str(launched.get(b)) for a, b in keys)
 
 
-def harness_stop_of(recs, pid, start):
+def harness_stop_of(recs, pid, start, before):
     """The seq of the harness's own record of stopping the process (pid,
     start): a kill during start (the kill-start catch) whose per-attempt
     facts name that pid and start time AND record that its stop went and the
     process was seen stopped (stopped true); an attempt that only aimed at
-    it proves nothing. None when the history holds none."""
+    it proves nothing. Only a stop recorded before the stall (its completion
+    before seq `before`) explains it: a later one cannot. None when the
+    history holds none."""
     if not pid or not start:
         return None
     for inv, comp in operations(recs):
-        if inv['verb'] != 'kill' or (inv.get('args') or {}).get('during') != 'start' or comp is None:
+        if inv['verb'] != 'kill' or (inv.get('args') or {}).get('during') != 'start' or comp is None or comp['seq'] >= before:
             continue
         for a in (comp.get('result') or {}).get('attempts') or []:
             if isinstance(a, dict) and str(a.get('pid')) == str(pid) and str(a.get('start')) == str(start) and a.get('stopped') is True:
@@ -716,7 +718,7 @@ def stall_class(recs, inv, stall):
         return 'environment', ('%s: stall: the stall\'s state is not known (state %r, pid %r, start %r%s): UNKNOWN, not a product finding'
                                % (name, state, pid, start, '; the stall file unreadable: %s' % res.get('unreadable') if res.get('unreadable') else ''))
     if state == 'T':
-        by = harness_stop_of(recs, pid, start)
+        by = harness_stop_of(recs, pid, start, stall['seq'])
         # A catch left running that stopped this pid: the run's catch ledger
         # read at the stall (catch_stop: the catches that recorded a STOP of
         # this pid at its start; unreadable proves nothing).
