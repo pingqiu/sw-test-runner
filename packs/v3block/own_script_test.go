@@ -520,6 +520,19 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	if _, _, c := stat(pid); !strings.HasPrefix(c, "sleep "+tag) {
 		t.Fatalf("stopped after its exec, the command line is %q", c)
 	}
+	// Review P1: a failed listener read is unreadable, never free. The same
+	// catch with an ss that fails reports port_held=unreadable (which
+	// v3_op_kill_starting never credits).
+	stub := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stub, "ss"), []byte("#!/bin/sh\necho 'ss: cannot open netlink socket' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", 10))
+	failing.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"))
+	out, err = failing.Output()
+	if f := killStartFacts(string(out)); err != nil || f["port_held"] != "unreadable" || f["state"] != "T" {
+		t.Fatalf("with a failing ss the catch saw %v (%v)", f, err)
+	}
 	if proc.start != start || !proc.signal(syscall.SIGKILL) {
 		t.Fatalf("the stopped process (start %s, owned %s) was not signalled", start, proc.start)
 	}

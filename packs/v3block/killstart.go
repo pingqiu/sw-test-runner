@@ -127,12 +127,13 @@ func argvFlag(argv []string, flag string) string {
 // killStartCatchCmd is the host-side script of one attempt: it writes the
 // marker, lets the stopped shell go, stops the process at the mode's
 // observation (or at the bound), then prints what it observes of it,
-// key=value per line: trigger, binary, state, start, exe, port_held,
+// key=value per line: trigger, binary, state, start, exe, port_held (true,
+// false, or unreadable when ss fails: never read as free),
 // store_fds, store_changed. It never kills.
 func killStartCatchCmd(pid, argv0, port, store, mark, mode, url string, bound int) string {
 	return fmt.Sprintf(`pid=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; bound=%d
 bin=$(readlink -f %s) || { echo "why=the binary path does not resolve"; exit 0; }
-held() { ss -Hltn "sport = :$port" | grep -q . ; }
+port_state() { o=$(ss -Hltn "sport = :$port") || { echo unreadable; return 0; }; if [ -n "$o" ]; then echo true; else echo false; fi; }
 : > "$mark" || { echo "why=the launch marker was not written"; exit 0; }
 kill -CONT "$pid" || { echo "why=SIGCONT failed"; exit 0; }
 end=$(( $(date +%%s) + bound )); trig=none
@@ -140,7 +141,10 @@ while :; do
   e=$(readlink "/proc/$pid/exe" 2>/dev/null) || { trig=gone; break; }
   if [ "$e" = "$bin" ]; then
     if [ "$mode" = exe ]; then kill -STOP "$pid"; trig=exe; break; fi
-    if held; then kill -STOP "$pid"; trig=port_held_first; break; fi
+    case $(port_state) in
+      true) kill -STOP "$pid"; trig=port_held_first; break ;;
+      unreadable) kill -STOP "$pid"; trig=port_unreadable; break ;;
+    esac
     r=$(curl -s -m 1 "$url" 2>/dev/null | grep -o '"FrontendPrimaryReady": *[a-z]*' | grep -o '[a-z]*$')
     case "$r" in
       false) kill -STOP "$pid"; trig=status; break ;;
@@ -153,7 +157,7 @@ echo "trigger=$trig"
 echo "binary=$bin"
 if s=$(cat "/proc/$pid/stat" 2>/dev/null); then s=${s##*) }; set -- $s; echo "state=$1"; echo "start=${20}"; fi
 echo "exe=$(readlink "/proc/$pid/exe" 2>/dev/null)"
-if held; then echo port_held=true; else echo port_held=false; fi
+echo "port_held=$(port_state)"
 echo "store_fds=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -cF -- "-> $store/")"
 echo "store_changed=$(find "$store" -newer "$mark" 2>/dev/null | wc -l)"
 `, shellQuote(pid), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), bound, shellQuote(argv0))
@@ -271,6 +275,8 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 					miss = "not stopped at the observation"
 				case facts["exe"] != facts["binary"] || facts["binary"] == "":
 					miss = "killed before its exec (stopped_before_exec): the binary never ran"
+				case facts["port_held"] == "unreadable":
+					miss = "the listeners of port " + port + " were unreadable: not credited"
 				case facts["port_held"] != "false":
 					miss = "it held port " + port + ": it may have answered"
 				case mode == "status" && facts["trigger"] != "status":

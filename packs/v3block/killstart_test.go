@@ -112,6 +112,7 @@ func TestKillStartingCatchesTheBinaryInItsStart(t *testing.T) {
 		"before its exec": {seen("bound", "T", "800", "/usr/bin/dash", "false", "0", "0"), "killed before its exec (stopped_before_exec)"},
 		"touched nothing": {seen("exe", "T", "800", "/w/bin/blockmaster", "false", "0", "0"), "it touched nothing"},
 		"port held":       {seen("exe", "T", "800", "/w/bin/blockmaster", "true", "3", "2"), "it held port 21003"},
+		"port unreadable": {seen("exe", "T", "800", "/w/bin/blockmaster", "unreadable", "3", "2"), "were unreadable: not credited"},
 		"not stopped":     {seen("exe", "S", "800", "/w/bin/blockmaster", "false", "3", "2"), "not stopped at the observation"},
 		"another process": {seen("exe", "T", "801", "/w/bin/blockmaster", "false", "3", "2"), "another process"},
 		"no answer":       {eqAnswer{out: "why=SIGCONT failed\n"}, "the observation failed"},
@@ -201,7 +202,8 @@ func TestKillStartingAHolderByItsStatus(t *testing.T) {
 	if err != nil || v.PID != "5151" || v.Extra["killed_pid"] != "5151" || v.Extra["argv"] == "" {
 		t.Errorf("v1 after the kill: %+v %v", v, err)
 	}
-	for _, c := range [][3]string{{"ready_first", "false", "its status did not show it starting"}, {"port_held_first", "true", "it held port"}} {
+	for _, c := range [][3]string{{"ready_first", "false", "its status did not show it starting"}, {"port_held_first", "true", "it held port"},
+		{"status", "unreadable", "were unreadable: not credited"}, {"port_unreadable", "unreadable", "were unreadable: not credited"}} {
 		r, _ := run(ans(c[0], c[1]))
 		done := killStartComplete(t, r)
 		misses, _ := done.Result["misses"].([]any)
