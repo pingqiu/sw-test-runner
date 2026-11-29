@@ -1426,6 +1426,22 @@ class HeadCounters(unittest.TestCase):
             self.assertEqual(v['verdict'], 'FAIL', (cls, v))
             self.assertIn("a VIOLATION: removed snapshot(s) not of the scheduled class (s1 class %r)" % cls, v['findings'][0])
 
+    def test_a_retention_policy_set_makes_an_operator_removal_unknown(self):
+        # the volume's RETENTION entry in the listing: retention may retire any class
+        policy = FILES + ['RETENTION']
+        snaps = {'s1': {'Meta': {'Class': 'semantic'}}, 's2': {'Meta': {'Class': 'scheduled'}}}
+        before = dict(WS, holder=self.holder(), snapshots=['s1', 's2'], head_diag={'snapshots': snaps})
+        after = dict(WS, holder=self.holder(snapshot_retire=1), snapshots=['s2'])
+        steps = BASE + (('obs', 'v1', 7, policy, before), ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 8, policy, after))
+        v = hc.check(dump(history(*steps)))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn("retention policy set: removal of a 'semantic' snapshot not judged", v['findings'][0])
+        # the same with no RETENTION entry: a violation, unchanged
+        steps = BASE + (('obs', 'v1', 7, FILES, before), ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 8, FILES, after))
+        v = hc.check(dump(history(*steps)))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('a VIOLATION: removed snapshot(s) not of the scheduled class', v['findings'][0])
+
     def test_red_a_scheduled_snapshot_removed_and_not_counted_is_a_violation(self):
         v = self.snap('scheduled', 0)
         self.assertEqual(v['verdict'], 'FAIL', v)

@@ -150,13 +150,48 @@ def explain_background(before, after, sa, sb, diff, effect_part, alone):
             return rest, [], [line + 'NOT explained: the observation seq %d records no snapshot classes' % before['seq']], []
         operator = [n for n in removed if classes.get(n) != SCHEDULED_CLASS]
         if operator:
-            return rest, [], [], [line + 'a VIOLATION: removed snapshot(s) not of the scheduled class (%s); retention removes only scheduled ones'
-                                  % ', '.join('%s class %r' % (n, classes.get(n)) for n in operator)]
+            which = ', '.join('%s class %r' % (n, classes.get(n)) for n in operator)
+            policy = retention_policy(before, after)
+            if policy == 'set':
+                return rest, [], [line + 'NOT explained: retention policy set: removal of a %s snapshot not judged (%s; a RETENTION entry in the volume\'s files)'
+                                  % ('/'.join(sorted({repr(classes.get(n)) for n in operator})), which)], []
+            if policy is None:
+                return rest, [], [line + 'NOT explained: whether a retention policy is set is not observable (no file listing in both observations): removal of %s not judged' % which], []
+            return rest, [], [], [line + 'a VIOLATION: removed snapshot(s) not of the scheduled class (%s); with no RETENTION entry the default policy keeps the newest %d unpinned snapshots of a HEAD that holds at most %d, so retention removes only scheduled ones'
+                                  % (which, DEFAULT_KEEP_NEWEST, MAX_SNAPSHOTS)]
     kind, why = account_head_writes(before, after, d, len(removed), alone)
     out = {'explained': ([], [], []), 'unknown': ([], [], []), 'violation': ([], [], [])}
     out[kind][('explained', 'unknown', 'violation').index(kind)].append(
         line + {'explained': 'explained', 'unknown': 'NOT explained', 'violation': 'a VIOLATION'}[kind] + ': ' + why)
     return (rest,) + out[kind]
+
+
+# Retention's policy is the volume's RETENTION entry beside VOLUME
+# (core/frontend/chunkstore/retain_b.go:16-19 at product main 77bc0fd2; read
+# at :23-26, absent is the default policy), written only by the operator's
+# `ops chunk retain --set-policy` (cmd/sw-block/chunk_b.go:389-393; SetRetention,
+# retain_b.go:71-87, the only caller of WriteRetention). The holder's
+# maintenance runs retention every pass with whatever policy is there
+# (cmd/blockvolume/chunk_maintenance.go:37). The default (retain/retain.go:
+# DefaultKeepNewest 10, DefaultPolicy) keeps the newest 10 unpinned
+# non-scheduled snapshots, and a HEAD holds at most 10 (layout/head.go:25
+# MaxSnapshots): so with no RETENTION entry, retention never removes a snapshot
+# of another class; with one, it may. The observation's file listing records
+# the entry (result.files).
+RETENTION_ENTRY = 'RETENTION'
+DEFAULT_KEEP_NEWEST, MAX_SNAPSHOTS = 10, 10
+
+
+def retention_policy(before, after):
+    """'set' when either observation's file listing holds the volume's
+    RETENTION entry, 'unset' when both listings are recorded without it, None
+    when a listing is missing (not observable)."""
+    lists = [(o.get('result') or {}).get('files') for o in (before, after)]
+    if any(isinstance(f, list) and RETENTION_ENTRY in f for f in lists):
+        return 'set'
+    if all(isinstance(f, list) for f in lists):
+        return 'unset'
+    return None
 
 
 def snapshot_classes(obs):
