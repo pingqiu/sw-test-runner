@@ -265,4 +265,34 @@ class AdditionalInputControls(unittest.TestCase):
             self.assertNotIn('error',sampler.records[0])
             self.assertEqual(sampler.records[0]['stats']['CutsOK'],1)
 
+class FlushReceiptControl(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    manifest=T1Tests.manifest
+    def test_stalled_flush_keeps_public_run_result(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);out=root/'result';assets=root/'assets.json';assets.write_text('{}')
+            worker=SCRIPT.parent/'workload.py'
+            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable),worker,assets)]
+            args=['--name','create-fsync-2000','--root',str(root),'--assets',str(assets),'--repeat','{repeat}']
+            w=dict(name='create-fsync-2000',cwd=str(root),prepare_argv=[sys.executable,str(worker),'prepare']+args,argv=[sys.executable,str(worker),'run']+args)
+            m=self.manifest('file-ext4-direct');m.update(pins=pins,workloads=[w],fio=sys.executable)
+            execute=self.m.execute
+            def command(argv,timeout,cwd=None):
+                if '--version' in argv:return 'fixture fio version'
+                if 'prepare' in argv:return ''
+                if 'run' in argv:return json.dumps(dict(schema='t1-workload/v1',name=w['name'],verified=True,items=2000,operation_seconds=1e-12))
+                return execute(argv,timeout,cwd)
+            def stalled(root):
+                # Assert the actual public run receipt exists before the real blocked worker.
+                self.assertEqual(json.loads((out/'result.json').read_text())['stage'],'FINAL_FLUSH '+w['name'])
+                execute([sys.executable,'-c','import time; time.sleep(30)'],0.1)
+            filled={'jobs':[{'error':0,'write':{'io_bytes':m['size_bytes']}}]}
+            fill=[sys.executable,'-c','print('+repr(json.dumps(filled))+')']
+            with patch.object(self.m,'plan',return_value=[]),patch.object(self.m,'preflight'),patch.object(self.m,'fill_plan',return_value=fill),patch.object(self.m,'execute',side_effect=command),patch.object(self.m,'syncfs',side_effect=stalled):
+                with self.assertRaises(TimeoutError):self.m.run(m,out,True)
+            self.assertEqual(json.loads((out/'result.json').read_text())['status'],'FAILED')
+            receipts=[json.loads(p.read_text()) for p in (out/'commands').glob('*/command.json')]
+            self.assertTrue(any(r.get('state')=='TIMED_OUT_REAPED' for r in receipts))
+
 if __name__=='__main__':unittest.main()
