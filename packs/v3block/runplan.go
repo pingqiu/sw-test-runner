@@ -181,6 +181,19 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 		}
 	}
 	vars["listeners"], vars["cut_listeners"] = strings.Join(keep, " "), strings.Join(later, " ")
+	// The cut's ports (m0-own.sh cut): the root's servers host 0 dials
+	// (blockmaster, weed and their gRPC ports), host 0's data and ctrl that
+	// the master dials, and the probe's port (blockmaster's).
+	var server, host []string
+	for _, k := range []int{0, 1, 2, 3, 10000, 10001, 10002} {
+		server = append(server, strconv.Itoa(portBase+k))
+	}
+	for i := range pool {
+		if isCut[i] {
+			host = append(host, strconv.Itoa(portBase+(i+1)*10), strconv.Itoa(portBase+(i+1)*10+1))
+		}
+	}
+	vars["cut_server_ports"], vars["cut_host_ports"], vars["cut_probe_port"] = strings.Join(server, ","), strings.Join(host, ","), strconv.Itoa(portBase+3)
 	vars["cut_root_addr"], vars["cut_ns_addr"] = root, ns
 	vars["veth_root"], vars["veth_ns"] = fmt.Sprintf("cv%dr", slot), fmt.Sprintf("cv%dn", slot)
 	vars["cut_volumes"] = strings.Join(cut, " ")

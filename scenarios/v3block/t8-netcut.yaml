@@ -41,6 +41,14 @@ env:
   pool: "v1 v2"
   cut_volumes: "v1"
   lbas: "0 1 2"
+  # The cut (v3_op_fault_apply_net). Its fail-safe deletes the cut by itself
+  # after cut_failsafe_seconds whatever happens to the run, and must exceed the
+  # longest cut the scenario holds (cut_max_seconds) plus the re-grant barrier
+  # (regrant_seconds: checks.json recovery "regrant", docs/volume-lifecycle.md:
+  # 352-356, held equal to it by TestT8ScenarioCutBounds).
+  cut_max_seconds: "120"
+  regrant_seconds: "65"
+  cut_failsafe_seconds: "300"
   chunk_path: "/t8"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
@@ -214,6 +222,15 @@ phases:
       - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_read, node: host, volume: v2, lbas: written}
+      # The cut, proven (the table listed, a probe from host 0 to blockmaster
+      # timing out), and the uncut, proven in reverse; v2, in the root
+      # namespace, keeps serving through it.
+      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}"}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ lbas }}", round: c1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_fault_restore_net, node: host}
+      - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v2, lbas: written}
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_stop, node: host, volume: v2}

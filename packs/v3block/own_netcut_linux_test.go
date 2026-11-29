@@ -1,0 +1,131 @@
+//go:build linux
+
+package v3block
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type cutAnswer struct {
+	Outcome         string `json:"outcome"`
+	Table           string `json:"table"`
+	FailsafePID     int    `json:"failsafe_pid"`
+	FailsafeSeconds int    `json:"failsafe_seconds"`
+	Probe           string `json:"probe"`
+	Error           string `json:"error"`
+}
+
+func lastJSON(t *testing.T, out string) cutAnswer {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	var a cutAnswer
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &a); err != nil {
+		t.Fatalf("no JSON answer in %q", out)
+	}
+	return a
+}
+
+// m0-own.sh cut and uncut on a real namespace: the fail-safe armed first and
+// recorded; the cut proven by the table listed AND the probe timing out; the
+// uncut proven by the table gone AND the probe answering; a second cut is
+// refused; a fail-safe bound not above the longest cut plus the barrier is
+// refused; a table that does not drop the probe's port is not proven
+// (unknown); the fail-safe removes the table by itself at its bound.
+func TestOwnNetCutAndUncut(t *testing.T) {
+	needNetns(t)
+	env, dir := claimEnv(t), t.TempDir()
+	nt := freeNet(t)
+	ns, vr, vn, table := fmt.Sprintf("cut-tsc%d", os.Getpid()%100000), "cvtscr", "cvtscn", fmt.Sprintf("cut-tsc%d", os.Getpid()%100000)
+	w := filepath.Join(dir, "run")
+	if out, code := own(t, env, "claim", w, "251", "false"); code != 0 {
+		t.Fatalf("claim: %d %s", code, out)
+	}
+	tok := strings.TrimSpace(readFile(t, filepath.Join(w, ".owner")))
+	t.Cleanup(func() {
+		own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir()), "teardown", w, tok, "nqn.x:t-")
+		exec.Command("ip", "netns", "del", ns).Run()
+		exec.Command("ip", "link", "del", vr).Run()
+	})
+	if out, code := own(t, env, "netns-up", w, tok, ns, nt+".1", nt+".2", vr, vn); code != 0 {
+		t.Fatalf("netns-up: %d %s", code, out)
+	}
+	// A server on the root end: what the cut must stop host 0 reaching.
+	l, err := net.Listen("tcp", nt+".1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	port := fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
+	listed := func() bool {
+		return exec.Command("ip", "netns", "exec", ns, "nft", "list", "table", "inet", table).Run() == nil
+	}
+	cut := func(fsec, maxc, barrier, sports string) (cutAnswer, int) {
+		out, code := own(t, env, "cut", w, tok, ns, table, nt+".1", fsec, maxc, barrier, port, sports, "")
+		return lastJSON(t, out), code
+	}
+	uncut := func() (cutAnswer, int) {
+		out, code := own(t, env, "uncut", w, tok, ns, table, nt+".1", port)
+		return lastJSON(t, out), code
+	}
+	// Refused: a fail-safe not above the longest cut plus the barrier; nothing added.
+	if a, code := cut("185", "120", "65", port); code != 2 || a.Outcome != "refused" || listed() {
+		t.Fatalf("a short fail-safe: exit %d %+v", code, a)
+	}
+	// Green: cut, proven; the fail-safe recorded in the ledger.
+	a, code := cut("300", "120", "65", port)
+	if code != 0 || a.Outcome != "ok" || a.Probe != "timeout" || !listed() || a.FailsafePID <= 0 {
+		t.Fatalf("cut: exit %d %+v", code, a)
+	}
+	if !strings.Contains(readFile(t, filepath.Join(w, "owned")), fmt.Sprintf("%d ", a.FailsafePID)) {
+		t.Fatal("the fail-safe is not in the ledger")
+	}
+	// Refused: a second cut while the table exists.
+	if b, code := cut("300", "120", "65", port); code != 2 || b.Outcome != "refused" {
+		t.Fatalf("a second cut: exit %d %+v", code, b)
+	}
+	// Green: uncut, proven; the fail-safe stopped.
+	if b, code := uncut(); code != 0 || b.Outcome != "ok" || b.Probe != "open" || listed() {
+		t.Fatalf("uncut: exit %d %+v", code, b)
+	}
+	if exec.Command("kill", "-0", fmt.Sprint(a.FailsafePID)).Run() == nil {
+		t.Fatal("the fail-safe still runs after the uncut")
+	}
+	// Refused: an uncut with no table.
+	if b, code := uncut(); code != 2 || b.Outcome != "refused" {
+		t.Fatalf("an uncut with nothing cut: exit %d %+v", code, b)
+	}
+	// Red: a table that does not drop the probe's port: not proven, unknown.
+	if b, code := cut("300", "120", "65", "1"); code != 1 || b.Outcome != "unknown" || !strings.Contains(b.Error, "not proven") {
+		t.Fatalf("a cut that does not cut the probe: exit %d %+v", code, b)
+	}
+	if b, code := uncut(); code != 0 {
+		t.Fatalf("uncut after the unproven cut: exit %d %+v", code, b)
+	}
+	// The fail-safe alone removes the table at its bound.
+	if b, code := cut("3", "0", "1", port); code != 0 || !listed() {
+		t.Fatalf("a cut with a 3 s fail-safe: exit %d %+v", code, b)
+	}
+	for i := 0; i < 50 && listed(); i++ {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if listed() {
+		t.Fatal("the fail-safe did not remove the table")
+	}
+}

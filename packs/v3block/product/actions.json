@@ -14,6 +14,12 @@
       {"name": "work"},
       {"name": "owner"},
       {"name": "lock_dirs_test_only"},
+      {"name": "netns_name"},
+      {"name": "nft_table"},
+      {"name": "cut_root_addr"},
+      {"name": "cut_server_ports"},
+      {"name": "cut_host_ports"},
+      {"name": "cut_probe_port"},
     {"name": "builds"},
       {"name": "chunk_listing", "computed": "the chunk path in the filer's HTTP listing: http://<filer host>:<filer port - 10000><chunk path without its trailing slashes> (the filer's HTTP port is its gRPC port minus 10000, SeaweedFS's convention); a filer with no such port cannot have one (packs/v3block/declared.go chunkListing)"}
     ],
@@ -389,6 +395,39 @@
           "result": {"pid": "pid", "continued_ns": "continued_ns"}, "detail": "store continue: {{answer.error}}"}
       }],
       "note": "the fault_restore of v3_op_fault_apply_store: the time it continued is in the record"
+    },
+    {
+      "action": "v3_op_fault_apply_net", "verb": "fault_apply", "op": "Env.NetCut", "runs_on": "step_node",
+      "params": [
+        {"name": "failsafe_seconds", "kind": "int", "required": true},
+        {"name": "max_cut_seconds", "kind": "int", "required": true},
+        {"name": "barrier_seconds", "kind": "int", "required": true}
+      ],
+      "record": {"volume": "", "args": {"fault_key": "net_cut:{{config.netns_name}}", "process": "{{config.netns_name}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"}}},
+      "variants": [{
+        "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
+          "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{config.cut_probe_port}}", "{{config.cut_server_ports}}", "{{config.cut_host_ports}}"],
+        "runner_deadline_seconds": 30,
+        "cite": "scenarios/v3block/m0-own.sh:33-51 (cut: the fail-safe first, recorded in the ledger, its bound above the longest cut plus the barrier; then nft table inet TABLE inside host 0's namespace dropping TCP between it and the root end on the servers' ports and host 0's own; ok only when the table is listed AND a probe from the namespace to blockmaster answers timeout; refused when nothing was added; unknown otherwise); what it cuts: the holder's links to blockmaster and the filer, cmd/blockvolume/main.go:186-198 (--master, --chunk-filer as the holder's command line uses them)",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "failsafe_pid": "failsafe_pid", "failsafe_seconds": "failsafe_seconds", "probe": "probe"}, "detail": "net cut: {{answer.error}}"}
+      }],
+      "note": "T8's network cut of host 0 (DAG F4, plan r1): a fault (fault_apply) of the namespace's link to the root's servers, restored by v3_op_fault_restore_net (fault_restore, the same fault_key); its proof (the table listed, the probe's timeout) and the time it was proven are in the record; a fault touches every volume: the record's volume is empty"
+    },
+    {
+      "action": "v3_op_fault_restore_net", "verb": "fault_restore", "op": "Env.NetUncut", "runs_on": "step_node",
+      "params": [],
+      "record": {"volume": "", "args": {"fault_key": "net_cut:{{config.netns_name}}", "process": "{{config.netns_name}}"}},
+      "variants": [{
+        "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{config.cut_probe_port}}"],
+        "runner_deadline_seconds": 30,
+        "cite": "scenarios/v3block/m0-own.sh:52-57 (uncut: the table deleted; ok only when it is absent AND the probe answers, open or refused, not timeout; the fail-safe stopped by its recorded identity; refused when no table of the run was there); what it restores: the holder's links of cmd/blockvolume/main.go:186-198",
+        "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
+          "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
+          "result": {"at_ns": "at_ns", "probe": "probe"}, "detail": "net uncut: {{answer.error}}"}
+      }],
+      "note": "the fault_restore of v3_op_fault_apply_net: the time the uncut was proven is in the record"
     },
     {
       "action": "v3_op_kill_term", "verb": "kill", "op": "Env.Kill", "kind": "process", "runs_on": "step_node",

@@ -1,6 +1,9 @@
 package v3block
 
 import (
+	"encoding/json"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -173,5 +176,93 @@ func TestT8ScenarioBuildsHost0FirstAndRegistersItsActions(t *testing.T) {
 		if !strings.Contains(pool, " "+v+" ") {
 			t.Errorf("cut volume %s not in the pool", v)
 		}
+	}
+}
+
+// The cut's bounds in the T8 scenario: the barrier is checks.json's recovery
+// regrant row (one number, read from there), and the fail-safe exceeds the
+// longest cut plus that barrier, as m0-own.sh cut requires.
+func TestT8ScenarioCutBounds(t *testing.T) {
+	s, err := tr.ParseFile("../../scenarios/v3block/t8-netcut.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checks struct {
+		Recovery []struct {
+			Term    string `json:"term"`
+			Seconds int    `json:"seconds"`
+		} `json:"recovery"`
+	}
+	b, err := os.ReadFile("product/checks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &checks); err != nil {
+		t.Fatal(err)
+	}
+	regrant := -1
+	for _, r := range checks.Recovery {
+		if r.Term == "regrant" {
+			regrant = r.Seconds
+		}
+	}
+	atoi := func(k string) int {
+		n, err := strconv.Atoi(s.Env[k])
+		if err != nil {
+			t.Fatalf("env %s %q", k, s.Env[k])
+		}
+		return n
+	}
+	if regrant < 0 || atoi("regrant_seconds") != regrant {
+		t.Fatalf("regrant_seconds %s, checks.json regrant %d", s.Env["regrant_seconds"], regrant)
+	}
+	if atoi("cut_failsafe_seconds") <= atoi("cut_max_seconds")+atoi("regrant_seconds") {
+		t.Fatalf("the fail-safe %s s does not exceed the longest cut %s s plus the barrier %s s", s.Env["cut_failsafe_seconds"], s.Env["cut_max_seconds"], s.Env["regrant_seconds"])
+	}
+}
+
+// The cut and the uncut decode their own answers: ok only on exit 0 with
+// outcome ok and this run's table; refused on exit 2 with outcome refused;
+// anything else unknown. The record names the fault (net_cut:<netns>) for C0's
+// restore rule, and the cut's proof is in the result.
+func TestNetCutDecodesItsAnswer(t *testing.T) {
+	vars := map[string]string{"netns_name": "cut-t8a", "nft_table": "cut-t8a", "cut_root_addr": "10.88.21.1", "cut_probe_port": "21003",
+		"cut_server_ports": "21000,21001", "cut_host_ports": "21010,21011", "own_script": "/r/m0-own.sh", "owner": "tok"}
+	ans := func(outcome, table string, code int) eqAnswer {
+		return eqAnswer{out: `{"outcome":"` + outcome + `","table":"` + table + `","at_ns":5,"failsafe_pid":9,"failsafe_seconds":300,"probe":"timeout","error":""}` + "\n", code: code}
+	}
+	params := map[string]string{"failsafe_seconds": "300", "max_cut_seconds": "120", "barrier_seconds": "65"}
+	for _, c := range []struct {
+		name string
+		a    eqAnswer
+		want string
+	}{
+		{"ok", ans("ok", "cut-t8a", 0), tr.OutcomeOK},
+		{"refused", ans("refused", "cut-t8a", 2), tr.OutcomeRefused},
+		{"unknown", ans("unknown", "cut-t8a", 1), tr.OutcomeUnknown},
+		{"ok with another table", ans("ok", "cut-other", 0), tr.OutcomeUnknown},
+		{"ok with the wrong exit", ans("ok", "cut-t8a", 1), tr.OutcomeUnknown},
+		{"no answer", eqAnswer{out: "boom", code: 1}, tr.OutcomeUnknown},
+	} {
+		r := runEq(t, blockActions.Handler("v3_op_fault_apply_net"), eqCase{name: c.name, params: params, vars: vars,
+			rules: []eqRule{{" cut ", []eqAnswer{c.a}}}}, true)
+		if r.err != nil {
+			t.Fatalf("%s: %v", c.name, r.err)
+		}
+		if r.ret["value"] != c.want {
+			t.Errorf("%s: %v, want %s", c.name, r.ret, c.want)
+		}
+		if len(r.calls) != 1 || !strings.Contains(r.calls[0], "m0-own.sh cut /w tok cut-t8a cut-t8a 10.88.21.1 300 120 65 21003 21000,21001 21010,21011") {
+			t.Errorf("%s: command %q", c.name, r.calls)
+		}
+		inv := r.records[0]
+		if inv.Verb != "fault_apply" || inv.Op != "Env.NetCut" || inv.Args["fault_key"] != "net_cut:cut-t8a" {
+			t.Errorf("%s: invocation %+v", c.name, inv)
+		}
+	}
+	r := runEq(t, blockActions.Handler("v3_op_fault_restore_net"), eqCase{name: "uncut", vars: vars,
+		rules: []eqRule{{" uncut ", []eqAnswer{ans("ok", "cut-t8a", 0)}}}}, true)
+	if r.err != nil || r.ret["value"] != tr.OutcomeOK || r.records[0].Verb != "fault_restore" || r.records[0].Args["fault_key"] != "net_cut:cut-t8a" {
+		t.Fatalf("uncut: %v %v %+v", r.ret, r.err, r.records)
 	}
 }

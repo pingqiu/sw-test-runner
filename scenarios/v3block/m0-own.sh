@@ -30,6 +30,31 @@
 #                                             teardown removes a half-built one too; the root
 #                                             namespace's nft ruleset is never touched (a cut's
 #                                             table lives inside NETNS)
+#   m0-own.sh cut WORK TOKEN NETNS TABLE ROOT_ADDR FAILSAFE MAX_CUT BARRIER PROBE_PORT SERVER_PORTS HOST_PORTS
+#                                             T8's network cut of host 0 (a namespace of WORK/netns):
+#                                             nft table inet TABLE INSIDE NETNS drops TCP between the
+#                                             namespace and ROOT_ADDR, both directions: to and from
+#                                             SERVER_PORTS (comma separated: blockmaster and weed, the
+#                                             root's) and to and from HOST_PORTS (host 0's data and
+#                                             ctrl, which the master dials); nothing else; never port
+#                                             22. The
+#                                             FAIL-SAFE first: ONE detached process, recorded in the
+#                                             ledger, that deletes the table FAILSAFE seconds later
+#                                             whatever happens to the run; FAILSAFE must exceed MAX_CUT
+#                                             (the longest cut the schedule draws) + BARRIER (the
+#                                             re-grant bound). Proven by the table listed AND a probe
+#                                             from the namespace to ROOT_ADDR:PROBE_PORT answering
+#                                             timeout. One JSON line {outcome, table, at_ns,
+#                                             failsafe_pid, failsafe_seconds, probe, error}: ok (exit
+#                                             0); refused (exit 2) when nothing was added (the table
+#                                             already exists, or the fail-safe could not be armed);
+#                                             unknown (exit 1) otherwise
+#   m0-own.sh uncut WORK TOKEN NETNS TABLE ROOT_ADDR PROBE_PORT
+#                                             delete that table; proven by the table absent AND the
+#                                             probe answering (open or refused, not timeout); the
+#                                             fail-safe is stopped by its recorded identity. JSON as
+#                                             cut's: ok (exit 0), unknown (exit 1); refused (exit 2)
+#                                             when no table of this run was there
 #   m0-own.sh spawn WORK TOKEN NAME [--log PATH] [--stall S] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
@@ -156,6 +181,29 @@ lost_bind() {
   done
   echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: held outside the run:${outside:- none}; no longer held:${gone:- none} (see $lg); not a product failure" >&2
   exit 3
+}
+
+# probe NETNS ADDR PORT: a TCP connect from inside NETNS: open, refused (the
+# kernel's affirmative answer), timeout (3 s, nothing answered: a drop) or
+# other:RC.
+probe() {
+  local out rc
+  out=$(ip netns exec "$1" timeout 3 bash -c "exec 3<>/dev/tcp/$2/$3" 2>&1); rc=$?
+  if [ $rc = 0 ]; then echo open
+  elif printf '%s' "$out" | grep -q 'Connection refused'; then echo refused
+  elif [ $rc = 124 ]; then echo timeout
+  else echo "other:$rc"; fi
+}
+
+# cut_json OUTCOME ERROR: the cut's or uncut's one JSON line.
+cut_json() {
+  printf '{"outcome":"%s","table":"%s","at_ns":%s,"failsafe_pid":%s,"failsafe_seconds":%s,"probe":"%s","error":"%s"}\n' \
+    "$1" "$table" "$(date +%s%N)" "${fpid:-0}" "${fsec:-0}" "${pstate:-}" "$(printf '%s' "$2" | tr -d '"\\')"
+}
+
+# our_netns WORK NETNS: NETNS is one this run built (WORK/netns).
+our_netns() {
+  [ -s "$1/netns" ] && awk '{print $1}' "$1/netns" | grep -qx -- "$2"
 }
 
 # route_of NET: a route of NET.0/24 (NET: three octets) in the root namespace.
@@ -367,6 +415,58 @@ netns-up)
     && ip netns exec "$ns" ip link set lo up \
     || die "could not build $ns (recorded in $w/netns: the teardown removes what was built)"
   echo "m0-own: netns-up ok: $ns, $vr $ra/24 (root) <-> $vn $na/24 ($ns)" ;;
+cut)
+  w=$2 tok=$3 ns=$4 table=$5 ra=$6 fsec=$7 maxcut=$8 barrier=$9 pport=${10} sports=${11:-} hports=${12:-}
+  set -- $(printf '%s %s' "$sports" "$hports" | tr ',' ' ')
+  owned "$w" "$tok" || { cut_json refused "not this run's WORK: nothing cut"; exit 2; }
+  our_netns "$w" "$ns" || { cut_json refused "$ns is not a namespace of this run (WORK/netns): nothing cut"; exit 2; }
+  case "$table" in [a-z]*) ;; *) cut_json refused "table $table"; exit 2 ;; esac
+  mkdir -p "$w/log"
+  for n in "$fsec" "$maxcut" "$barrier" "$pport" "$@"; do case "$n" in ''|*[!0-9]*) cut_json refused "not a number: $n"; exit 2 ;; esac; done
+  [ $# -gt 0 ] || { cut_json refused "no port to cut"; exit 2; }
+  for port in "$@"; do [ "$port" != 22 ] || { cut_json refused "port 22 is never cut"; exit 2; }; done
+  [ "$fsec" -gt $((maxcut + barrier)) ] || { cut_json refused "fail-safe ${fsec}s does not exceed the longest cut ${maxcut}s plus the barrier ${barrier}s"; exit 2; }
+  if ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1; then cut_json refused "table inet $table already exists in $ns"; exit 2; fi
+  # The fail-safe BEFORE the add: one process (no shell left waiting), in
+  # its own session, deletes the table after fsec seconds whatever happens
+  # to this run; recorded in the ledger so the uncut and the teardown stop
+  # it by its identity.
+  fpid=$(setsid python3 -c 'import os,subprocess,sys,time
+time.sleep(int(sys.argv[1]))
+subprocess.run(["ip","netns","exec",sys.argv[2],"nft","delete","table","inet",sys.argv[3]])' "$fsec" "$ns" "$table" > /dev/null 2>&1 < /dev/null & echo $!)
+  fst=$(start_of "$fpid") && echo "$fpid $fst cut-failsafe" >> "$w/owned" || {
+    kill "$fpid" 2> /dev/null; fpid=0; cut_json refused "the fail-safe could not be armed and recorded: no cut added"; exit 2; }
+  sp=$(printf '%s' "$sports" | sed 's/,/, /g') hp=$(printf '%s' "$hports" | sed 's/,/, /g')
+  rules="ip daddr $ra tcp dport { $sp } drop"
+  inrules="ip saddr $ra tcp sport { $sp } drop"
+  if [ -n "$hports" ]; then
+    rules="$rules; ip daddr $ra tcp sport { $hp } drop"
+    inrules="$inrules; ip saddr $ra tcp dport { $hp } drop"
+  fi
+  if ! printf 'table inet %s {\n  chain out {\n    type filter hook output priority 0; policy accept;\n    %s\n  }\n  chain in {\n    type filter hook input priority 0; policy accept;\n    %s\n  }\n}\n' \
+      "$table" "$rules" "$inrules" | ip netns exec "$ns" nft -f - 2> "$w/log/cut.err"; then
+    cut_json unknown "nft add failed: $(head -1 "$w/log/cut.err"); the fail-safe deletes whatever was added"; exit 1
+  fi
+  listed=no; ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1 && listed=yes
+  pstate=$(probe "$ns" "$ra" "$pport")
+  if [ "$listed" = yes ] && [ "$pstate" = timeout ]; then cut_json ok ""; exit 0; fi
+  cut_json unknown "not proven: table listed $listed, probe to $ra:$pport answered $pstate"; exit 1 ;;
+uncut)
+  w=$2 tok=$3 ns=$4 table=$5 ra=$6 pport=$7
+  owned "$w" "$tok" || { cut_json refused "not this run's WORK: nothing uncut"; exit 2; }
+  our_netns "$w" "$ns" || { cut_json refused "$ns is not a namespace of this run (WORK/netns): nothing uncut"; exit 2; }
+  ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1 || { cut_json refused "no table inet $table in $ns: nothing to uncut"; exit 2; }
+  ip netns exec "$ns" nft delete table inet "$table" 2> "$w/log/uncut.err"
+  listed=yes; ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1 || listed=no
+  pstate=$(probe "$ns" "$ra" "$pport")
+  # The fail-safe has nothing left to do: stopped by its recorded identity.
+  set -- $(ledger_proc "$w" cut-failsafe)
+  if [ -n "${1:-}" ] && [ "$(proc_state "$1" "$2")" = running ]; then kill "$1" 2> /dev/null; fi
+  fpid=${1:-0}
+  case "$listed:$pstate" in
+    no:open|no:refused) cut_json ok ""; exit 0 ;;
+  esac
+  cut_json unknown "not proven: table listed $listed, probe to $ra:$pport answered $pstate"; exit 1 ;;
 spawn)
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
@@ -626,5 +726,5 @@ teardown)
   nc=0; for d in "$SYS"/nvme*; do [ -e "$d" ] && nc=$((nc + 1)); done
   echo "m0-own: machine totals (information, not judged): $nc NVMe controllers"
   exit $rc ;;
-*) die "usage: claim | preflight | netns-up | spawn | record | pause | continue | teardown" ;;
+*) die "usage: claim | preflight | netns-up | cut | uncut | spawn | record | pause | continue | teardown" ;;
 esac

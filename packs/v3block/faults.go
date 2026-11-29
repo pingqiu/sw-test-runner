@@ -52,6 +52,15 @@ func init() {
 	opIDs["fault_restore"] = "Env.StoreContinue"
 }
 
+// actionOps names the op of a declared fault action that shares its verb
+// (fault_apply, fault_restore) with the store fault: T8's network cut of
+// host 0 and its uncut (actions.json v3_op_fault_apply_net,
+// v3_op_fault_restore_net). The environment's, as a kill is.
+var actionOps = map[string]string{
+	"v3_op_fault_apply_net":   "Env.NetCut",
+	"v3_op_fault_restore_net": "Env.NetUncut",
+}
+
 var digits = regexp.MustCompile(`^[0-9]+$`)
 
 // faultProc is one daemon the runner may fault.
