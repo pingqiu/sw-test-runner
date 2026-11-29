@@ -194,10 +194,15 @@ type Action struct {
 	PlusParam             *PlusParam `json:"plus_param,omitempty"`
 	// Kind "device": Each names a list param (one operation per item),
 	// Input a runner-generated input, Device the lookup, IO the I/O.
-	Each   string        `json:"each,omitempty"`
-	Input  *Input        `json:"input,omitempty"`
-	Device *DeviceLookup `json:"device,omitempty"`
-	IO     *IO           `json:"io,omitempty"`
+	Each string `json:"each,omitempty"`
+	// NotOKWhen, on a device action, is the condition under which a step may
+	// declare expect "not_ok" (ExpectNotOK): a step whose condition does not
+	// hold, or of an action without one, is refused before it runs. The
+	// binding rule is C0's (the step inside a proven cut of its host).
+	NotOKWhen *Cond         `json:"not_ok_when,omitempty"`
+	Input     *Input        `json:"input,omitempty"`
+	Device    *DeviceLookup `json:"device,omitempty"`
+	IO        *IO           `json:"io,omitempty"`
 	// OnInvokeSet updates a subject's field just before each invoke:
 	// "<subject param>.<field>" -> template.
 	OnInvokeSet map[string]string `json:"on_invoke_set,omitempty"`
@@ -734,6 +739,14 @@ func (a *Action) check(keys, run map[string]bool) error {
 	base := defined(nil)
 	if err := base(a.Record.Volume); err != nil {
 		return err
+	}
+	if a.NotOKWhen != nil {
+		if a.Kind != "device" {
+			return errors.New("not_ok_when belongs to device actions")
+		}
+		if i := strings.IndexByte(a.NotOKWhen.Field, '.'); i <= 0 || !subjects[a.NotOKWhen.Field[:i]] {
+			return fmt.Errorf("not_ok_when %q: not <subject>.<field>", a.NotOKWhen.Field)
+		}
 	}
 	if a.Kind == "observe" {
 		return a.checkObserve(defined)

@@ -333,19 +333,43 @@ func TestDeviceIOWithinParam(t *testing.T) {
 }
 
 // expect "not_ok" is a device step's declaration (an I/O expected not to
-// answer ok): recorded as args.expect; another kind of step may not
-// declare it.
+// answer ok), and only where the action's not_ok_when holds: recorded as
+// args.expect there; refused before anything runs where it does not hold,
+// on an action without a not_ok_when, and for an undeclarable value.
 func TestDeviceExpectNotOK(t *testing.T) {
-	n := (&ruleNode{}).on("subsysnqn", answer{out: oneNS}).stuck("rd ")
-	x, actx, p := deviceSetup(t, &SimHost{Inner: n, Unkillable: true}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
-	x.Deadline = func(time.Duration) time.Duration { return 100 * time.Millisecond }
-	if out, err := x.Handler("p_read")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "1", "expect": ExpectNotOK}}); err != nil || out["value"] != tr.OutcomeUnknown {
-		t.Fatalf("%v %v", out, err)
+	desc := strings.Replace(deviceDesc, `{"action": "p_read", "verb": "read", "op": "Disk.Read", "kind": "device", "runs_on": "step_node",`,
+		`{"action": "p_read", "verb": "read", "op": "Disk.Read", "kind": "device", "runs_on": "step_node", "not_ok_when": {"field": "volume.host", "equals": "h0"},`, 1)
+	if desc == deviceDesc {
+		t.Fatal("the description was not rewritten")
 	}
-	if rs := readRecords(t, p); rs[0].Args["expect"] != ExpectNotOK {
-		t.Fatalf("args %+v", rs[0].Args)
+	read := func(d, host, expect string) (map[string]string, error, []tr.HistoryRecord, *ruleNode) {
+		n := (&ruleNode{}).on("subsysnqn", answer{out: oneNS}).stuck("rd ")
+		x, actx, p := deviceSetupDesc(t, d, &SimHost{Inner: n, Unkillable: true}, &subject{f: map[string]string{"nqn": "nqn.x:v1", "host": host}})
+		x.Deadline = func(time.Duration) time.Duration { return 100 * time.Millisecond }
+		out, err := x.Handler("p_read")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "1", "expect": expect}})
+		_ = actx.History.Close()
+		return out, err, readRecords(t, p), n
 	}
-	if _, err := x.Handler("p_read")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "1", "expect": "later"}}); err == nil {
-		t.Fatal("an undeclarable expect accepted")
+	out, err, rs, _ := read(desc, "h0", ExpectNotOK)
+	if err != nil || out["value"] != tr.OutcomeUnknown || rs[0].Args["expect"] != ExpectNotOK {
+		t.Fatalf("on the cut host: %v %v %+v", out, err, rs)
+	}
+	for name, c := range map[string][3]string{
+		"another host":          {desc, "h1", ExpectNotOK},
+		"no not_ok_when":        {deviceDesc, "h0", ExpectNotOK},
+		"an undeclarable value": {desc, "h0", "later"},
+	} {
+		_, err, rs, n := read(c[0], c[1], c[2])
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if n.issued("subsysnqn")+n.issued("rd ") != 0 || len(rs) > 1 {
+			t.Errorf("%s: ran or recorded something: %d records", name, len(rs))
+		}
+	}
+	// not_ok_when belongs to device actions, on a subject's field.
+	bad := strings.Replace(desc, `"not_ok_when": {"field": "volume.host", "equals": "h0"}`, `"not_ok_when": {"field": "host", "equals": "h0"}`, 1)
+	if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "not_ok_when") {
+		t.Errorf("a not_ok_when not on a subject's field: %v", err)
 	}
 }
