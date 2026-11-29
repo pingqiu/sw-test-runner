@@ -176,7 +176,10 @@ func forceMoveTypedOutcome(request string, exit int, stdout, stderr string) (str
 		}
 		if a.LostRange != nil {
 			res["lost_range_typed"] = true
-			res["lost_range_proven"] = a.LostRange.Proven
+			// Exit 4 is the product's "the lost range is not proven"
+			// (cmd/sw-block/workspace.go:15-22): it wins over the answer's
+			// proven, so a contradicting answer never enables an exclusion.
+			res["lost_range_proven"] = a.LostRange.Proven && exit == 0
 			if a.LostRange.AfterLSN != nil {
 				res["lost_after_lsn"] = *a.LostRange.AfterLSN
 			}
@@ -194,6 +197,9 @@ func forceMoveTypedOutcome(request string, exit int, stdout, stderr string) (str
 		}
 		if exit == 4 {
 			res["detail"] = "the move is issued; its lost range is not proven: " + detail
+			if a.LostRange != nil && a.LostRange.Proven {
+				res["detail"] = res["detail"].(string) + " (the answer says lost_range.proven true at exit 4: recorded not proven)"
+			}
 		}
 		return tr.OutcomeOK, res
 	}

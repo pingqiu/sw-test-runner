@@ -171,6 +171,21 @@ func TestForceMoveTypedAnswer(t *testing.T) {
 	if got, res := forceMoveTypedOutcome("v1-force-3", 4, unproven, "load failed"); got != tr.OutcomeOK || res["lost_range_typed"] != true || res["lost_range_proven"] != false || res["lost_until_ns"] != nil {
 		t.Errorf("exit 4: %s %v", got, res)
 	}
+	// Exit 4 is not proven whatever the answer says: a contradicting
+	// proven true is recorded false, with a diagnostic.
+	if got, res := forceMoveTypedOutcome("v1-force-3", 4, issued, "load failed"); got != tr.OutcomeOK || res["lost_range_proven"] != false ||
+		!strings.Contains(res["detail"].(string), "lost_range.proven true at exit 4: recorded not proven") {
+		t.Errorf("exit 4 with proven true: %s %v", got, res)
+	}
+	// The range's start is recorded as the answer gives it, or not at all
+	// (the checkers judge a missing or mismatched start UNKNOWN).
+	noStart := strings.Replace(issued, `"after_lsn":42,`, "", 1)
+	if _, res := forceMoveTypedOutcome("v1-force-3", 0, noStart, ""); res["lost_after_lsn"] != nil || res["lost_range_proven"] != true {
+		t.Errorf("a proven range with no after_lsn: %v", res)
+	}
+	if _, res := forceMoveTypedOutcome("v1-force-3", 0, strings.Replace(issued, `"after_lsn":42`, `"after_lsn":41`, 1), ""); res["lost_after_lsn"] != uint64(41) || res["kept_lsn"] != uint64(42) {
+		t.Errorf("a mismatched after_lsn: %v", res)
+	}
 	if got, _ := forceMoveTypedOutcome("v1-force-3", 0, strings.Replace(issued, "v1-force-3", "other", 1), ""); got != tr.OutcomeUnknown {
 		t.Errorf("another move's answer: %s", got)
 	}

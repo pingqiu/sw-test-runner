@@ -2818,7 +2818,9 @@ def forced_move_losses(recs):
     """The loss each ADMITTED forced move (net_cut.move_verb, not a dry run,
     answered ok) declares, as the product states it (the architect's ruling
     on C1 and DUR after a forced move). Its candidates are the old host's
-    acknowledged writes to the moved volume completed before the move's
+    (net_cut.host_field equal to net_cut.host0; a write that names no host
+    is not attributed: unattributed, UNKNOWN, named; another host's write is
+    no candidate) acknowledged writes to the moved volume completed before the move's
     invocation (and after the same volume's previous admitted move: an
     earlier write was that move's to declare) whose LSN interval lies wholly
     above the move's kept LSN or straddles it (FM counts them as the move's
@@ -2838,11 +2840,12 @@ def forced_move_losses(recs):
     the end, declared; invoked more than e after it, late (not declared: the
     stale-write findings judge it); between, unplaced. Two hosts with no
     offset, or no same-host field at all, leave every candidate unplaced:
-    never a direct comparison. Unplaced too: the range unproven, its end not
-    recorded, no wall reading.
+    never a direct comparison. Unplaced too: the range unproven, its start
+    (net_cut.lost_after) not recorded on a proven range or not the move's
+    kept LSN, its end not recorded, no wall reading.
     [{volume, move, done (the move's completion seq), kept, cands, declared,
-    late, unplaced, why}], each candidate (invocation, completion, (before,
-    after))."""
+    late, unplaced, why, unattributed}], each candidate (invocation,
+    completion, (before, after))."""
     nc = NET_CUT
     if not nc:
         return []
@@ -2868,14 +2871,18 @@ def forced_move_losses(recs):
         res = mc.get('result') or {}
         kept, vol = res.get(nc['kept_lsn']), mi.get('volume')
         after, prev[vol] = prev.get(vol, 0), mc['seq']
-        cands = []
+        cands, unattributed = [], []
         for i, c in ops_:
-            if i['verb'] == 'write' and i.get('volume') == vol and c is not None and c['outcome'] == 'ok' and after < c['seq'] < mi['seq'] \
-                    and _fm_host(i, nc) in (nc['host0'], None):
+            if i['verb'] == 'write' and i.get('volume') == vol and c is not None and c['outcome'] == 'ok' and after < c['seq'] < mi['seq']:
+                host = _fm_host(i, nc)
+                if host not in (nc['host0'], None):
+                    continue   # another host's write: not the old holder's, judged as any write
                 lsn = _write_lsn(c, nc)
                 if lsn is not None and isinstance(kept, int) and lsn[1] > kept:
-                    cands.append((i, c, lsn))
-        until = res.get(nc['lost_until'])
+                    # Only the old host's own write qualifies; a write that
+                    # names no host is not attributed (UNKNOWN, named).
+                    (cands if host == nc['host0'] else unattributed).append((i, c, lsn))
+        until, start = res.get(nc['lost_until']), res.get(nc['lost_after'])
         why = None
         # The range only from the move's TYPED answer (net_cut.lost_typed),
         # never from its readout text (the architect's ruling).
@@ -2883,6 +2890,11 @@ def forced_move_losses(recs):
             why = 'move seq %d: the lost range is not typed: --json lacks it at this product, or the pin predates #768' % mi['seq']
         elif res.get(nc['lost_proven']) is not True:
             why = 'move seq %d did not prove its lost range (%s)' % (mi['seq'], nc['lost_proven'])
+        elif not isint(start):
+            why = 'move seq %d recorded no start of its proven lost range (%s)' % (mi['seq'], nc['lost_after'])
+        elif start != kept:
+            why = 'move seq %d: its lost range starts above LSN %s (%s), not its kept LSN %s (%s): the range and the image disagree' % (
+                mi['seq'], start, nc['lost_after'], kept, nc['kept_lsn'])
         elif not isinstance(until, int) or isinstance(until, bool):
             why = 'move seq %d recorded no end of its lost range (%s)' % (mi['seq'], nc['lost_until'])
         elif off is None:
@@ -2905,7 +2917,8 @@ def forced_move_losses(recs):
                 unplaced.append(x)
         if unplaced and why is None:
             why = ('acknowledged within the offset\'s uncertainty %d ns of the lost range\'s end' % merr) if merr else 'acknowledged across the lost range\'s end'
-        out.append({'volume': vol, 'move': mi, 'done': mc['seq'], 'kept': kept, 'cands': cands, 'declared': declared, 'late': late, 'unplaced': unplaced, 'why': why})
+        out.append({'volume': vol, 'move': mi, 'done': mc['seq'], 'kept': kept, 'cands': cands, 'declared': declared, 'late': late, 'unplaced': unplaced, 'why': why,
+                    'unattributed': unattributed})
     return out
 
 
@@ -2929,11 +2942,15 @@ def with_declared_loss(name, core):
         losses = forced_move_losses(recs)
         if not losses:
             return core(recs)
-        spec = [(L['done'], L['volume'], {c['seq'] for _, c, _ in L['declared'] + L['unplaced']}) for L in losses]
+        spec = [(L['done'], L['volume'], {c['seq'] for _, c, _ in L['declared'] + L['unplaced'] + L['unattributed']}) for L in losses]
         out = core(recs, losses=spec)
         notes, unknown = [], []
         for L in losses:
             ms = L['move']['seq']
+            for i, c, l in L['unattributed']:
+                unknown.append('%s lba %s write seq %d (LSN (%d, %d], above the kept LSN %s of move seq %d): the write names no host (%s): whether it is the old host\'s, '
+                               'and so the move\'s declared loss, is not known (UNKNOWN, not judged)'
+                               % (L['volume'], (i.get('args') or {}).get('lba'), i['seq'], l[0], l[1], L['kept'], ms, NET_CUT['host_field']))
             for i, c, l in L['declared']:
                 notes.append("%s lba %s write seq %d (LSN (%d, %d], above the kept LSN %s of move seq %d): counted by FM as the forced move's loss"
                              % (L['volume'], (i.get('args') or {}).get('lba'), i['seq'], l[0], l[1], L['kept'], ms))

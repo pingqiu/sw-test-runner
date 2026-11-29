@@ -4428,7 +4428,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
                no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
                lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None, text_move=False, typed_no_id=False,
-               host0_read1=None, b_unflushed=False):
+               host0_read1=None, b_unflushed=False, lost_after='kept', b_host='host0'):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4473,7 +4473,10 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', w(1), 2, 2)
     op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
     op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
-    op('write', 'v1', dict({'lba': 1, 'sha256': B, 'host': 'host0'}, **({'flush': False} if b_unflushed else {})), 'ok',
+    b_args = dict({'lba': 1, 'sha256': B}, **({'flush': False} if b_unflushed else {}))
+    if b_host is not None:
+        b_args['host'] = b_host   # None: the write names no host
+    op('write', 'v1', b_args, 'ok',
        {'lsn_before': b_interval[0], 'lsn_after': b_interval[1]} if b_interval else w(3), 6, 6)
     if overlap_writes:
         # a write to lba 4 in flight across the one above (invoked before its completion)
@@ -4506,6 +4509,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     kept_res = {'kept_gen': kept, 'kept_lsn': kl, 'new_epoch': 2, 'new_host': 'srv1', 'new_replica': 'r2', 'exit': 0 if lost_proven else 4,
                 'lost_range_proven': lost_proven}
     kept_res['lost_range_typed'], kept_res['identity_source'] = True, 'typed'
+    if lost_after is not None:
+        kept_res['lost_after_lsn'] = kl if lost_after == 'kept' else lost_after   # the range's start: the kept LSN
     if lost_until is not None:
         kept_res['lost_until_ns'] = FM_W0 + int(lost_until * S)
     if text_move:
@@ -5014,7 +5019,7 @@ class FM(unittest.TestCase):
             add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
             add({'kind': 'complete', 'of': len(recs), 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': 'ok', 'result': result}, at)
 
-        move = {'kept_gen': 7, 'kept_lsn': 1, 'lost_range_typed': True, 'lost_range_proven': True, 'lost_until_ns': FM_W0 + 1000 * S, 'exit': 0}
+        move = {'kept_gen': 7, 'kept_lsn': 1, 'lost_range_typed': True, 'lost_range_proven': True, 'lost_after_lsn': 1, 'lost_until_ns': FM_W0 + 1000 * S, 'exit': 0}
         add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': {'master_same_host': True}}, 0.1)
         add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'from_mono_ns': S // 2, 'from_wall_ns': S // 2 + FM_W0,
              'result': {'host': 'host0'}}, 1)
@@ -5044,6 +5049,35 @@ class FM(unittest.TestCase):
             v = out[n]
             self.assertEqual(v['verdict'], 'PASS', (n, v))
             self.assertEqual(sum("counted by FM as the forced move's loss" in x for x in v['findings']), 2, (n, v))
+
+    # The second review (P2): only the old host's writes, and only a range
+    # that starts at the kept LSN.
+    def test_red_a_write_naming_no_host_is_unattributed_unknown(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        c1, dur, _ = self.cd(b_host=None, **base)
+        for v, n in ((c1, 'C1'), (dur, 'DUR')):
+            self.assertTrue(any('write seq' in x and 'the write names no host (host)' in x and 'UNKNOWN, not judged' in x for x in v['findings']), (n, v))
+            self.assertFalse(any("counted by FM as the forced move's loss" in x for x in v['findings']), (n, v))
+        self.assertEqual(c1['verdict'], 'UNKNOWN', c1)
+
+    def test_red_another_hosts_write_is_not_the_declared_loss(self):
+        # B written on host 1 before the move, read back Z after it: not excused
+        c1, _, _ = self.cd(b_host='host1', timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        self.assertEqual(c1['verdict'], 'FAIL', c1)
+        self.assertTrue(any('read v1 lba 1' in x and 'not one of' in x for x in c1['findings']), c1)
+        self.assertFalse(any("counted by FM as the forced move's loss" in x for x in c1['findings']), c1)
+
+    def test_red_a_proven_range_with_no_or_another_start_is_unknown(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        for kw, text in ((dict(lost_after=None), 'recorded no start of its proven lost range (lost_after_lsn)'),
+                         (dict(lost_after=1), 'its lost range starts above LSN 1 (lost_after_lsn), not its kept LSN 2 (kept_lsn)')):
+            c1, dur, _ = self.cd(**dict(base, **kw))
+            for v, n in ((c1, 'C1'), (dur, 'DUR')):
+                self.assertTrue(any(text in x and 'write seq' in x for x in v['findings']), (kw, n, v))
+                self.assertFalse(any("counted by FM as the forced move's loss" in x for x in v['findings']), (kw, n, v))
+            self.assertEqual(c1['verdict'], 'UNKNOWN', (kw, c1))
+        # green: the start is the kept LSN
+        self.assertEqual(self.cd(lost_after=2, **base)[0]['verdict'], 'PASS')
 
     # The architect's interim: the range only typed; a text identity flagged.
     def test_a_text_only_move_gives_unknown_losses_and_a_flagged_identity(self):
