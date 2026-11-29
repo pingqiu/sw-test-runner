@@ -468,10 +468,13 @@ phases:
   # The cells still to build, by their names (T5 row r1).
   - name: TODO-cells
     actions:
-      # TODO K2: kill -9 a holder during its final cut on stop, triggered by the
-      #          stop's observed admission-closed status, never timed (page "If a step is interrupted").
-      # TODO S1: a stop with a cut in flight: an old holder killed mid-cut, the
-      #          new build starting dirty.
+      # TODO K2 (page "If a step is interrupted": a holder killed during its
+      #          cut): SIGKILL the holder while its cut is in flight, triggered
+      #          by the holder status's Chunk.CurrentCut (a product field not on
+      #          main at 7d00e97 nor on its open PRs), never timed; then the
+      #          unit starts it again on the new binary.
+      # TODO S1: a stop with a cut in flight: an old holder killed mid-cut by
+      #          the same observed trigger, the new build starting dirty.
       - action: exec
         node: host
         timeout: 10s
