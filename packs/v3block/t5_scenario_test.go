@@ -33,7 +33,7 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 			}
 		}
 	}
-	want := []string{"build", "store", "master", "setup", "master-upgrade", "M1", "holders", "R1", "holders-rest", "cli", "C1", "procedures", "TODO-cells", "teardown", "judge"}
+	want := []string{"build", "store", "master", "setup", "master-upgrade", "M1", "holders", "R1", "holders-rest", "cli", "C1", "procedures", "D1", "TODO-cells", "teardown", "judge"}
 	var got []string
 	for _, p := range s.Phases {
 		got = append(got, p.Name)
@@ -64,7 +64,7 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 // Red controls: the loop interval reaches the master's command line ON
 // and is absent OFF; no swap step names bin/old.
 func TestT5ScenarioOrderAndBinaries(t *testing.T) {
-	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}, {"", "in_place", "K3"}, {"", "in_place", "K4"}, {"", "seal_return", "K4"}} {
+	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}, {"", "in_place", "K3"}, {"", "in_place", "K4"}, {"", "seal_return", "K4"}, {"", "in_place", "D1"}} {
 		loop, path, cell := c.loop, c.path, c.cell
 		t.Run("loop="+loop+",path="+path+",cell="+cell, func(t *testing.T) {
 			s, err := tr.ParseFile(t5Scenario)
@@ -75,7 +75,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			s.Env["product_loop_interval"], s.Env["holder_path"], s.Env["cell"] = loop, path, cell
 			s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
 			var mu sync.Mutex
-			var steps, bad []string
+			var steps, bad, oldSteps []string
 			var masterCmd, loopEnv string
 			handler := func(_ context.Context, actx *tr.ActionContext, a tr.Action) (map[string]string, error) {
 				mu.Lock()
@@ -85,7 +85,13 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 						bad = append(bad, fmt.Sprintf("%s %s=%q", a.Action, k, v))
 					}
 					if strings.Contains(v, "/bin/old") && a.Action != "exec" {
-						bad = append(bad, fmt.Sprintf("%s %s names the old build: %q", a.Action, k, v))
+						// Only D1's mistaken downgrade names the old build:
+						// its rename back and the holder's start on it.
+						if cell == "D1" && (a.Action == "v3_op_install" || a.Action == "v3_op_restart_holder") {
+							oldSteps = append(oldSteps, a.Action)
+						} else {
+							bad = append(bad, fmt.Sprintf("%s %s names the old build: %q", a.Action, k, v))
+						}
 					}
 				}
 				if strings.HasPrefix(a.Action, "v3_op_") && a.Action != "v3_op_spec" {
@@ -190,7 +196,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					}
 				}
 			}
-			if want := map[string]int{"K4": 8}[cell]; starts != max(want, 4) {
+			if want := map[string]int{"K4": 8, "D1": 5}[cell]; starts != max(want, 4) {
 				t.Errorf("%s: %d holder starts on the new build, want %d", path, starts, max(want, 4))
 			}
 			// C1's wait: after the CLI and before the --orphans verify, each
@@ -239,6 +245,19 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					if !strings.HasPrefix(steps[to+i], want) {
 						t.Errorf("K4: step %d is %q, want %q (each holder started again, healthy before the next)", to+i, steps[to+i], want)
 					}
+				}
+			case "D1":
+				// The mistaken downgrade, after the procedures: v5's holder
+				// stopped, the old binary renamed back, the same holder started
+				// on it (checked against bin/old), healthy, read back.
+				d := idxFrom("v3_op_kill_term blockvolume:4", idx("v3_op_move v2"))
+				for i, want := range []string{"v3_op_kill_term blockvolume:4", "v3_op_install blockvolume", "v3_op_restart_holder blockvolume:4 /w/bin/old", "v3_op_healthy", "v3_op_observe v5", "v3_op_read v5"} {
+					if !strings.HasPrefix(steps[d+i], want) {
+						t.Errorf("D1: step %d is %q, want %q", d+i, steps[d+i], want)
+					}
+				}
+				if strings.Join(oldSteps, " ") != "v3_op_install v3_op_restart_holder" {
+					t.Errorf("D1: the steps naming the old build are %q", oldSteps)
 				}
 			case "":
 				if kills != 0 {

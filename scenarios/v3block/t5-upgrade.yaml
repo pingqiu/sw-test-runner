@@ -17,9 +17,10 @@
 # "2. Each volume host") with R1 an unplanned restart after the swap (its
 # step 2: any blockvolume that starts again starts as the new build), the
 # CLI (page "3. The sw-block CLI"), C1 the first cleaning (page "After the
-# upgrade"), procedures 1, 2 and 5, and the cells still to build (page "If
-# a step is interrupted": K1-K4, S1; page "Downgrade": D1) as named TODO
-# phases. Nothing here
+# upgrade"), procedures 1, 2 and 5, D1 (page "Downgrade"), and the cells
+# still to build as a named TODO phase. The crash cells of page "If a step
+# is interrupted" (K1, K3, K4) and D1 run one per run, selected by the run
+# var cell; K2 and S1 wait for an observed in-flight cut. Nothing here
 # decides a result: the checkers judge the history.
 #
 # One host, run as root (kernel NVMe/TCP). Inputs: product_src_old and
@@ -447,6 +448,23 @@ phases:
       # 5. A restore to a new volume, read back exact: C1's v6 above (v2's
       # first snapshot, taken before the upgrade) and M1's v5.
 
+  # D1 (page "Downgrade": not supported and not a tested procedure; the
+  # hazard is a volume above 256 GiB, which v1.0.0 cannot cut in time): a
+  # MISTAKEN downgrade of a small volume loses nothing. v5's holder (on the
+  # new build since holders-rest) is stopped, the old blockvolume renamed
+  # back where the processes run it from, and the same holder started again
+  # on it, checked against bin/old; it must serve and read back exact (C1,
+  # DUR). A documented refusal is not claimed: the page states no refusal.
+  - name: D1
+    actions:
+      - {action: v3_op_observe, node: host, volume: v5, when: {var: cell, equals: D1}}
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:4", when: {var: cell, equals: D1}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old", when: {var: cell, equals: D1}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:4", check_bin_dir: "{{ work }}/bin/old", when: {var: cell, equals: D1}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: D1}}
+      - {action: v3_op_observe, node: host, volume: v5, when: {var: cell, equals: D1}}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}", when: {var: cell, equals: D1}}
+
   # The cells still to build, by their names (T5 row r1).
   - name: TODO-cells
     actions:
@@ -454,13 +472,10 @@ phases:
       #          stop's observed admission-closed status, never timed (page "If a step is interrupted").
       # TODO S1: a stop with a cut in flight: an old holder killed mid-cut, the
       #          new build starting dirty.
-      # TODO D1: a mistaken downgrade of a volume of at most 256 GiB loses
-      #          nothing: the old build started on an upgraded store, then C1/DUR
-      #          on a small volume (page "Downgrade" names the hazard above 256 GiB).
       - action: exec
         node: host
         timeout: 10s
-        cmd: 'echo "T5 cells not yet built: K2 S1 D1"'
+        cmd: 'echo "T5 cells not yet built: K2 S1"'
 
   - name: teardown
     always: true
