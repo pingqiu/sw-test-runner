@@ -393,6 +393,11 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
+	if off, err := cutRelayOff(optionalParam(act, "cut_relay")); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	} else if off && optionalParam(act, "cut_volumes") != "" {
+		registerByPeer(vs, optionalParam(act, "cut_master"))
+	}
 	if optionalParam(act, "cut_volumes") != "" {
 		actx.Vars[cutSpecVar] = optionalParam(act, "cut_netns")
 	}
@@ -467,6 +472,42 @@ func placeInNetns(vs []*opVolume, cut []string, ns, addr, master string) error {
 		h.Master, h.Peer = master, "127.0.0.1:"+portOf(h.Data)
 	}
 	return nil
+}
+
+// cutRelayOff reads v3_op_spec's cut_relay: "" or "true" (the relay, the
+// default), "false" (none); anything else is refused.
+func cutRelayOff(v string) (bool, error) {
+	switch v {
+	case "", "true":
+		return false, nil
+	case "false":
+		return true, nil
+	}
+	return false, fmt.Errorf("cut_relay %q: true (the default) or false", v)
+}
+
+// registerByPeer is the spec without the relay (cut_relay false: a
+// blockmaster under mutual TLS listens on the veth's root end, master): each
+// host is registered by the address its calls reach the master from, as the
+// holder-host identity check compares it (core/host/master/
+// server_host_identity.go:79-97, the host part of the call's peer against the
+// registered data, ctrl and plain addresses). Host 0, in the namespace, dials
+// from its own address (its data address): no plain address. A host in the
+// root namespace dials from the veth's root end: registered with addr there
+// (its listeners stay on loopback). Called after placeInNetns, which
+// checked master.
+func registerByPeer(vs []*opVolume, master string) {
+	root, _, _ := net.SplitHostPort(master)
+	for _, v := range vs {
+		for i := range v.Hosts {
+			h := &v.Hosts[i]
+			if h.Netns != "" {
+				h.Peer = ""
+			} else {
+				h.Peer = root + ":" + portOf(h.Data)
+			}
+		}
+	}
 }
 
 // specVolumes lays out the named volumes: volume i (from 0) gets two hosts on

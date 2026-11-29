@@ -538,3 +538,35 @@ func TestT8ScenarioGatesAndHealthyAfterTheReconnect(t *testing.T) {
 		t.Fatalf("no read past the fence before the write: %s", got)
 	}
 }
+
+// Without the relay (cut_relay false: blockmaster under mutual TLS on the
+// veth's root end), each host is registered by the address its calls come
+// from: host 0 by its own data address (no addr line), every host in the
+// root namespace with addr on the veth's root end. cut_relay is true (the
+// default) or false; anything else is refused.
+func TestSpecWithoutTheRelayRegistersEachHostByItsPeer(t *testing.T) {
+	vs, _ := specVolumes([]string{"v1", "v2"}, 21000, "nqn.x:")
+	if err := placeInNetns(vs, []string{"v1"}, "cut-t8a", "10.88.21.2", "10.88.21.1:21004"); err != nil {
+		t.Fatal(err)
+	}
+	registerByPeer(vs, "10.88.21.1:21004")
+	if vs[0].Hosts[0].Peer != "" || vs[0].Hosts[0].Master != "10.88.21.1:21004" || vs[0].Hosts[1].Peer != "10.88.21.1:21014" {
+		t.Fatalf("v1 hosts %+v", vs[0].Hosts)
+	}
+	want := strings.Join([]string{"  - server_id: a-v1", "    data_addr: 10.88.21.2:21010", "    ctrl_addr: 10.88.21.2:21011",
+		"  - server_id: b-v1", "    data_addr: 127.0.0.1:21014", "    ctrl_addr: 127.0.0.1:21015", "    addr: 10.88.21.1:21014",
+		"  - server_id: a-v2", "    data_addr: 127.0.0.1:21020", "    ctrl_addr: 127.0.0.1:21021", "    addr: 10.88.21.1:21020", ""}, "\n")
+	if spec := specText(vs); !strings.Contains(spec, want) {
+		t.Fatalf("spec without the relay:\n%s", spec)
+	}
+	for v, off := range map[string]bool{"": false, "true": false, "false": true} {
+		if got, err := cutRelayOff(v); err != nil || got != off {
+			t.Errorf("cut_relay %q: %v %v", v, got, err)
+		}
+	}
+	for _, bad := range []string{"no", "False", "{{ cut_relay }}"} {
+		if _, err := cutRelayOff(bad); err == nil {
+			t.Errorf("cut_relay %q accepted", bad)
+		}
+	}
+}
