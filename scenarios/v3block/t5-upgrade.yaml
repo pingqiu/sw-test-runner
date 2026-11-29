@@ -525,6 +525,7 @@ phases:
         node: host
         path: "{{ work }}/vol"
         name: "volume-logs"
+      # exec runs the command under sh (POSIX, dash on Debian/Ubuntu): no bash syntax.
       - action: exec
         node: host
         timeout: 2m
@@ -533,5 +534,5 @@ phases:
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         env.BLOCKED: "{{ blocked_checkers }}"
         cmd: |
-          B=(); IFS='|' read -ra E <<< "$BLOCKED"; for b in "${E[@]}"; do [ -n "$b" ] && B+=(--blocked "$b"); done
-          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only "${B[@]}"
+          set -f; set --; IFS='|'; for b in $BLOCKED; do if [ -n "$b" ]; then set -- "$@" --blocked "$b"; fi; done; unset IFS; set +f
+          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only "$@"

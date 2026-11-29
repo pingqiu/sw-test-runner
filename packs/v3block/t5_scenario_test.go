@@ -3,6 +3,10 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -363,7 +367,7 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 				}
 				// VF is blocked on product #709: the summary says the run is
 				// not verified by it.
-				if !strings.Contains(a.Params["cmd"], `IFS='|' read -ra E <<< "$BLOCKED"`) || !strings.Contains(a.Params["cmd"], `--only "${B[@]}"`) ||
+				if !strings.Contains(a.Params["cmd"], `IFS='|'; for b in $BLOCKED;`) || !strings.Contains(a.Params["cmd"], `--only "$@"`) ||
 					a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" || !strings.HasPrefix(s.Env["blocked_checkers"], "VF=") ||
 					!strings.Contains(s.Env["blocked_checkers"], "#709") || !strings.Contains(s.Env["blocked_checkers"], "|BL=") ||
 					!strings.Contains(s.Env["blocked_checkers"], "#705") || !strings.Contains(s.Env["blocked_checkers"], "#737") {
@@ -374,5 +378,74 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 	}
 	if !found {
 		t.Error("no judge step")
+	}
+}
+
+// exec runs a command under sh -c (actions.prefixEnvVars), which is dash on
+// Debian and Ubuntu: every T5 exec command must parse there, and the judge's
+// --blocked arguments must come out one per "|"-separated entry, spaces kept.
+// Red control: the earlier bash form (B=(), read -ra, <<<) fails dash -n
+// ("Syntax error: "(" unexpected", the run of 2026-11-28). Needs dash; a
+// system without it (Windows) skips.
+func TestT5ExecCommandsRunUnderPOSIXSh(t *testing.T) {
+	dash, err := exec.LookPath("dash")
+	if err != nil {
+		t.Skip("no dash: the POSIX parse is checked on Linux")
+	}
+	s, err := tr.ParseFile(t5Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vars := regexp.MustCompile(`\{\{ *[a-z_]+ *\}\}`)
+	parse := func(cmd string) error {
+		c := exec.Command(dash, "-n", "-c", cmd)
+		if out, err := c.CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %s", err, out)
+		}
+		return nil
+	}
+	if parse(`B=(); IFS='|' read -ra E <<< "$BLOCKED"`) == nil {
+		t.Fatal("red control: dash parsed the bash form")
+	}
+	var judge string
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action != "exec" {
+				continue
+			}
+			cmd := vars.ReplaceAllString(a.Params["cmd"], "X")
+			if err := parse(cmd); err != nil {
+				t.Errorf("phase %s: exec does not parse under sh: %v\n%s", ph.Name, err, a.Params["cmd"])
+			}
+			if strings.Contains(a.Params["env.CHECK"], "history_check.py") {
+				judge = cmd
+			}
+		}
+	}
+	if judge == "" {
+		t.Fatal("no judge step")
+	}
+	// The judge's arguments, with python3 a stub that prints them one per line.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	args := func(blocked string) []string {
+		c := exec.Command(dash, "-c", judge)
+		c.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "BLOCKED="+blocked, "HIST=h", "OUT=o", "CHECK=c")
+		out, err := c.Output()
+		if err != nil {
+			t.Fatalf("judge under sh, BLOCKED %q: %v", blocked, err)
+		}
+		return strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	}
+	got := args("VF=verify * #709|BL=a b, #705||")
+	i := slices.Index(got, "--only")
+	if i < 0 || !slices.Equal(got[i+1:], []string{"--blocked", "VF=verify * #709", "--blocked", "BL=a b, #705"}) {
+		t.Errorf("blocked args %q", got)
+	}
+	got = args("")
+	if i := slices.Index(got, "--only"); i < 0 || i != len(got)-1 {
+		t.Errorf("no blocked checker, args %q", got)
 	}
 }

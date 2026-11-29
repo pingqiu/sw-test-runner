@@ -33,13 +33,28 @@ func TestDeclaredScripts(t *testing.T) {
 		}
 	}
 	walk(d)
+	// The scripts/ directory itself, not a count: a script added there and
+	// not named (or named and not there, or not embedded) fails.
+	dir, err := os.ReadDir("scripts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	onDisk := map[string]bool{}
+	for _, e := range dir {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".py") {
+			onDisk["packs/v3block/scripts/"+e.Name()] = true
+		}
+	}
 	files := declaredScripts()
-	if len(named) != 4 || len(files) != len(named) {
-		t.Fatalf("named %v, files %d", named, len(files))
+	if len(named) == 0 || len(onDisk) != len(named) || len(files) != len(named) {
+		t.Fatalf("named %v, files %d, scripts/ %v", named, len(files), onDisk)
 	}
 	for p := range named {
 		if _, ok := files[p]; !ok {
 			t.Errorf("%s is named and not a file of scripts/", p)
+		}
+		if !onDisk[p] {
+			t.Errorf("%s is named and not in the scripts/ directory", p)
 		}
 	}
 	// No inline program is left in the description.
