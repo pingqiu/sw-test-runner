@@ -5,6 +5,7 @@ package v3block
 import (
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -171,15 +172,56 @@ func TestOwnSpawnNamesABindLostAfterThePreflightAsTheEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := strconv.Itoa(freePort(t))
-	out, code := own(t, nil, "spawn", work, tok, "daemon", p, "--", "bash", "-c", "echo 'listen tcp 127.0.0.1:"+p+": bind: address already in use'; exit 1")
-	if code != 3 || !strings.Contains(out, "unknown_environment") || !strings.Contains(out, "not a product failure") {
-		t.Fatalf("a bind lost after the preflight: exit %d %q", code, out)
+	lost := func(port string) []string {
+		return []string{"bash", "-c", "echo 'listen tcp 127.0.0.1:" + port + ": bind: address already in use'; exit 1"}
+	}
+	// No longer held: the environment.
+	out, code := own(t, nil, append([]string{"spawn", work, tok, "daemon", p, "--"}, lost(p)...)...)
+	if code != 3 || !strings.Contains(out, "unknown_environment") || !strings.Contains(out, "no longer held: "+p) || !strings.Contains(out, "not a product failure") {
+		t.Fatalf("a bind lost, the port no longer held: exit %d %q", code, out)
+	}
+	// Held by a process outside the run: the environment, the holder named.
+	q := strconv.Itoa(freePort(t))
+	outside := listenOn(t, q)
+	out, code = own(t, nil, append([]string{"spawn", work, tok, "daemon2", p, "--"}, lost(q)...)...)
+	if code != 3 || !strings.Contains(out, "held outside the run: "+q+" (pid "+strconv.Itoa(outside)+")") {
+		t.Fatalf("a bind lost to a process outside the run: exit %d %q", code, out)
+	}
+	// Held by the run's own process: a fault of the run, named, never the environment.
+	r := strconv.Itoa(freePort(t))
+	mine := listenOn(t, r)
+	if out, code := own(t, nil, "record", work, tok, "squatter", strconv.Itoa(mine)); code != 0 {
+		t.Fatalf("record: exit %d %q", code, out)
+	}
+	out, code = own(t, nil, append([]string{"spawn", work, tok, "daemon3", p, "--"}, lost(r)...)...)
+	if code != 1 || strings.Contains(out, "unknown_environment") || !strings.Contains(out, "held by this run's own squatter (pid "+strconv.Itoa(mine)+")") {
+		t.Fatalf("a bind lost to the run's own process: exit %d %q", code, out)
 	}
 	// Any other early exit stays the daemon's failure (exit 1).
-	out, code = own(t, nil, "spawn", work, tok, "daemon2", p, "--", "bash", "-c", "echo 'boom'; exit 1")
+	out, code = own(t, nil, "spawn", work, tok, "daemon4", p, "--", "bash", "-c", "echo 'boom'; exit 1")
 	if code != 1 || strings.Contains(out, "unknown_environment") {
 		t.Fatalf("another early exit: exit %d %q", code, out)
 	}
+}
+
+// listenOn starts a process that listens on 127.0.0.1:PORT until the test
+// ends, and returns its pid once the port listens.
+func listenOn(t *testing.T, port string) int {
+	t.Helper()
+	cmd := exec.Command("python3", "-c", "import socket,time\ns=socket.socket()\ns.bind(('127.0.0.1',"+port+"))\ns.listen()\ntime.sleep(600)")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	for i := 0; i < 100; i++ {
+		if c, err := net.Dial("tcp", "127.0.0.1:"+port); err == nil {
+			c.Close()
+			return cmd.Process.Pid
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("nothing listens on %s", port)
+	return 0
 }
 
 // The claim holder already holds the locks when the claim records it: a

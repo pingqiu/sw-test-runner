@@ -22,11 +22,13 @@
 #   m0-own.sh spawn WORK TOKEN NAME PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
-#                                             and is held by that process (or it exits: fail; when
-#                                             its log says the address was in use, the port was
-#                                             taken after the preflight by a process outside the
-#                                             run: exit 3, "unknown_environment", never a product
-#                                             failure)
+#                                             and is held by that process (or it exits: fail). When
+#                                             its log says the address was in use, the listener of
+#                                             each port (declared, or named in the log) is looked
+#                                             up: held by a process of this run's ledger, a fault
+#                                             of the run named (exit 1); held by a process outside
+#                                             the run, or no longer held: exit 3,
+#                                             "unknown_environment", never a product failure
 #   m0-own.sh record WORK TOKEN NAME PID      record a process started elsewhere, with its start time
 #   m0-own.sh pause WORK TOKEN NAME BOUND     pause the recorded process NAME, found by its pid and
 #                                             start time in WORK/owned only, through ONE detached
@@ -98,6 +100,33 @@ listening() { # PORT -> the pids holding a listener on it, or nothing; fails if 
   out=$(ss -Hltnp "sport = :$1") || return 2
   printf '%s\n' "$out" | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
   return 0
+}
+
+# lost_bind WORK NAME PID PORT...: NAME exited with "address already in use".
+# Who listens on each port (the declared ones and those its log names) is
+# compared with the run's own processes (the ledger, by pid and start
+# time). A listener of the run's own: the run collided with itself, a fault
+# of the runner or the product, named (exit 1). A listener outside the run,
+# or none any more: the environment took the port (exit 3). Listeners that
+# cannot be read are not filed as the environment (exit 1).
+lost_bind() {
+  local w=$1 name=$2 pid=$3 p q h own_pid own_st own_name outside="" gone=""
+  shift 3
+  local ports=("$@")
+  for q in $(grep -io ':[0-9]*: bind: address already in use' "$w/log/$name.log" | cut -d: -f2); do ports+=("$q"); done
+  for p in $(printf '%s\n' "${ports[@]}" | sort -un); do
+    h=$(listening "$p") || die "$name (pid $pid) lost a bind, and the listeners of port $p cannot be read: not filed as the environment (see $w/log/$name.log)"
+    [ -n "$h" ] || { gone="$gone $p"; continue; }
+    for q in $h; do
+      while read -r own_pid own_st own_name; do
+        [ "$own_pid" = "$q" ] && [ "$(proc_state "$own_pid" "$own_st")" = running ] &&
+          die "$name (pid $pid) could not bind port $p: it is held by this run's own $own_name (pid $q): the run collided with itself, a runner or product fault, not the environment (see $w/log/$name.log)"
+      done < "$w/owned"
+      outside="$outside $p (pid $q)"
+    done
+  done
+  echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: held outside the run:${outside:- none}; no longer held:${gone:- none} (see $w/log/$name.log); not a product failure" >&2
+  exit 3
 }
 
 # ledger_proc NAME: "pid start" of the last process recorded as NAME in the
@@ -294,10 +323,7 @@ spawn)
   echo "$pid $st $name" >> "$w/owned"
   for i in $(seq 1 240); do
     if [ "$(start_of "$pid" 2>/dev/null)" != "$st" ]; then
-      grep -qi 'address already in use' "$w/log/$name.log" 2> /dev/null && {
-        echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: a process outside the run took it (see $w/log/$name.log); not a product failure" >&2
-        exit 3
-      }
+      grep -qi 'address already in use' "$w/log/$name.log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
       die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
     fi
     all=1

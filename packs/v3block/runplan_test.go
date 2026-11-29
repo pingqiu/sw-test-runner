@@ -102,3 +102,24 @@ func TestRunSlotsShareWhenPortsCanOverlap(t *testing.T) {
 		t.Error("runs 1000 apart share a slot")
 	}
 }
+
+// No two listeners of a run share namespace, address and port, for every
+// volume count the plan accepts; one more volume than that is refused.
+func TestRunListenersAreUnique(t *testing.T) {
+	for n := 1; ; n++ {
+		v, err := runPlan(1024, n, "n1", "/w-", "nqn.x:")
+		if err != nil {
+			if n < 999 {
+				t.Fatalf("%d volumes refused: %v", n, err)
+			}
+			break
+		}
+		seen := map[string]bool{}
+		for _, l := range strings.Fields(v["listeners"]) {
+			if seen[l] {
+				t.Fatalf("%d volumes: listener %s twice", n, l)
+			}
+			seen[l] = true
+		}
+	}
+}
