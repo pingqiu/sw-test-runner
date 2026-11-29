@@ -752,8 +752,23 @@ func TestStandingGroupDiskDecision(t *testing.T) {
 		t.Skip("bash disk decision runs on Linux")
 	}
 	bin := t.TempDir()
-	_ = os.WriteFile(filepath.Join(bin, "lsblk"), []byte("#!/bin/bash\n[ -n \"$LSBLK_FAIL\" ] && exit 1\nprintf '%b' \"$LSBLK_OUT\"\n"), 0o755)
-	_ = os.WriteFile(filepath.Join(bin, "findmnt"), []byte("#!/bin/bash\ncase \"$4\" in /mnt) [ -n \"$MNT_SRC\" ] || exit 1; echo \"$MNT_SRC\";; /) echo \"$ROOT_SRC\";; esac\n"), 0o755)
+	// lsblk: the disk list (-dn), or one device's NAME and PKNAME by major:minor (-ndP) from a fixed table:
+	// 8:1 sda1 and 8:2 sda2 are partitions of the OS disk sda, 8:17 sdb1 is the temporary disk's partition.
+	_ = os.WriteFile(filepath.Join(bin, "lsblk"), []byte(`#!/bin/bash
+[ -n "$LSBLK_FAIL" ] && exit 1
+if [ "$1" = -ndP ]; then
+  case "$4" in
+    /dev/block/8:1) echo 'NAME="sda1" PKNAME="sda"';;
+    /dev/block/8:2) echo 'NAME="sda2" PKNAME="sda"';;
+    /dev/block/8:17) echo 'NAME="sdb1" PKNAME="sdb"';;
+    *) exit 32;;
+  esac
+  exit 0
+fi
+printf '%b' "$LSBLK_OUT"
+`), 0o755)
+	// findmnt -n -o MAJ:MIN PATH: the device backing /mnt (MNT_MM; unmounted when empty) or / (ROOT_MM).
+	_ = os.WriteFile(filepath.Join(bin, "findmnt"), []byte("#!/bin/bash\ncase \"$4\" in /mnt) [ -n \"$MNT_MM\" ] || exit 1; echo \"$MNT_MM\";; /) echo \"$ROOT_MM\";; esac\n"), 0o755)
 	script := filepath.Join("..", "..", "provision", "standing", "az1-disks.sh")
 	nvme := func(names ...string) string {
 		var b strings.Builder
@@ -771,11 +786,13 @@ func TestStandingGroupDiskDecision(t *testing.T) {
 	}{
 		{"two disks, sorted", []string{"LSBLK_OUT=" + nvme("nvme1n1", "nvme0n1")}, true, "two /dev/nvme0n1 /dev/nvme1n1"},
 		{"one disk", []string{"LSBLK_OUT=" + nvme("nvme0n1")}, true, "one /dev/nvme0n1"},
-		{"temp disk on /mnt", []string{"LSBLK_OUT=" + nvme(), "MNT_SRC=/dev/sdb1", "ROOT_SRC=/dev/sda1"}, true, "temp /dev/sdb1"},
+		{"temp disk on /mnt", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=8:17", "ROOT_MM=8:1"}, true, "temp /dev/sdb1"},
 		{"lsblk fails", []string{"LSBLK_FAIL=1"}, false, "lsblk failed"},
 		{"three disks", []string{"LSBLK_OUT=" + nvme("nvme0n1", "nvme1n1", "nvme2n1")}, false, "expected at most 2"},
-		{"no disk, /mnt not mounted", []string{"LSBLK_OUT=" + nvme(), "ROOT_SRC=/dev/sda1"}, false, "not a mounted temporary disk"},
-		{"no disk, /mnt on the OS disk", []string{"LSBLK_OUT=" + nvme(), "MNT_SRC=/dev/sda1", "ROOT_SRC=/dev/sda1"}, false, "on the OS disk"},
+		{"no disk, /mnt not mounted", []string{"LSBLK_OUT=" + nvme(), "ROOT_MM=8:1"}, false, "not a mounted temporary disk"},
+		{"no disk, /mnt a bind or alias of the OS filesystem", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=8:1", "ROOT_MM=8:1"}, false, "OS filesystem's device"},
+		{"no disk, /mnt another partition of the OS disk", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=8:2", "ROOT_MM=8:1"}, false, "on the OS disk sda"},
+		{"no disk, /mnt's disk unreadable", []string{"LSBLK_OUT=" + nvme(), "MNT_MM=9:9", "ROOT_MM=8:1"}, false, "cannot read /mnt's disk"},
 	} {
 		cmd := exec.Command("bash", script)
 		cmd.Env = append([]string{"PATH=" + bin + ":/usr/bin:/bin"}, c.env...)
