@@ -290,7 +290,13 @@ phases:
       # line, its running executable the new build's (by its hash).
       - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new"}
       # page "1. blockmaster": volumes keep serving through a short restart.
-      - {action: v3_op_healthy, node: host}
+      # A long one (K1: the kills while it starts, then its start) lapses the
+      # holders' leases: they exit 75, the unit starts them again, and they
+      # wait for the re-grant after the master's barrier. So the healthy
+      # point waits, bounded by the re-grant and the start wait (healthy_wait,
+      # checks.json recovery: regrant + start_wait), and C6 judges the return.
+      # After a short restart it answers at its first look.
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
 
   # M1, the mixed state (page "1. blockmaster", last paragraph): the master is the new build, every
   # holder still the old one. Real writes, a snapshot and a restore, before

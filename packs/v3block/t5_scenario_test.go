@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/actions"
@@ -462,5 +464,53 @@ func TestT5ExecCommandsRunUnderPOSIXSh(t *testing.T) {
 	got = args("")
 	if i := slices.Index(got, "--only"); i < 0 || i != len(got)-1 {
 		t.Errorf("no blocked checker, args %q", got)
+	}
+}
+
+// After the master's restart the healthy point WAITS (K1, gates4 seq 137:
+// one look, healthy false, and the run went on while the holders waited
+// for their re-grant): the step right after the master's start is
+// v3_op_healthy with wait_seconds healthy_wait, and healthy_wait is the
+// re-grant plus the start wait of product/checks.json recovery. Every
+// other healthy point of the row waits the same. Red control: the step as
+// it was (no wait_seconds) is caught.
+func TestT5HealthyAfterTheMasterRestartWaitsForTheRegrant(t *testing.T) {
+	s, err := tr.ParseFile(t5Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regrant, startWait, err := recoveryTerms()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strconv.Itoa(int((regrant + startWait) / time.Second)); s.Env["healthy_wait"] != want {
+		t.Fatalf("healthy_wait %q, want the re-grant plus the start wait %s", s.Env["healthy_wait"], want)
+	}
+	waits := func(a tr.Action) bool {
+		return a.Action == "v3_op_healthy" && a.Params["wait_seconds"] == "{{ healthy_wait }}"
+	}
+	var afterMaster []tr.Action
+	healthy := 0
+	for _, ph := range s.Phases {
+		for i, a := range ph.Actions {
+			if a.Action == "v3_op_swap" && a.Params["process"] == "blockmaster" && i+1 < len(ph.Actions) {
+				afterMaster = append(afterMaster, ph.Actions[i+1])
+			}
+			if a.Action == "v3_op_healthy" && a.Params["look"] == "" {
+				healthy++
+				if !waits(a) {
+					t.Errorf("phase %s: a healthy point that does not wait: %v", ph.Name, a.Params)
+				}
+			}
+		}
+	}
+	if len(afterMaster) != 1 || !waits(afterMaster[0]) {
+		t.Fatalf("the step after the master's start: %+v", afterMaster)
+	}
+	if healthy < 2 {
+		t.Fatalf("%d healthy points", healthy)
+	}
+	if waits(tr.Action{Action: "v3_op_healthy", Params: map[string]string{}}) {
+		t.Fatal("red control: a healthy step with no wait_seconds passed")
 	}
 }
