@@ -670,7 +670,9 @@ def stall_class(recs, inv, stall):
     """The architect's ruling on a master restart unknown because the stall
     watch fired, by the evidence the history holds: ('harness', coverage)
     only when the process was stopped (state T) AND the history records the
-    harness stopping that pid and start; ('environment', text) for state T
+    harness stopping that pid and start (a kill during start's attempt
+    record, or a STOP of that pid and start in the run's catch ledger the
+    stall observation carries, catch_stop); ('environment', text) for state T
     with no such record: something else stopped it (C0 UNKNOWN, neither a
     product finding nor the harness); ('product', violation) for any other
     state: a product finding candidate, named with the stall file, the dump
@@ -681,9 +683,17 @@ def stall_class(recs, inv, stall):
     name = 'seq %d restart %s (stall seq %d)' % (inv['seq'], MASTER, stall['seq'])
     if state == 'T':
         by = harness_stop_of(recs, pid, start)
-        if by is not None:
-            return 'harness', Finding('%s: stall: pid %s (start %s) stopped (state T) by the harness: the kill during start seq %d stopped that pid and start; '
-                                      'no product finding' % (name, pid, start, by), 'stall_harness')
+        # A catch left running that stopped this pid: the run's catch ledger
+        # read at the stall (catch_stop: the catches that recorded a STOP of
+        # this pid at its start; unreadable proves nothing).
+        catch = str(res.get('catch_stop') or '').strip()
+        if catch == 'unreadable':
+            catch = ''
+        if by is not None or catch:
+            source = ('the kill during start seq %d stopped that pid and start' % by) if by is not None else \
+                ('the run\'s catch %s recorded a STOP of that pid and start (catches alive at the stall: %s)' % (catch, res.get('catches_alive') or 'none'))
+            return 'harness', Finding('%s: stall: pid %s (start %s) stopped (state T) by the harness: %s; no product finding'
+                                      % (name, pid, start, source), 'stall_harness')
         return 'environment', ('%s: stall: pid %s (start %s) stopped (state T) with no harness stop of it recorded: something else stopped it '
                                '(unknown environment, not a product finding)' % (name, pid, start))
     frames = res.get('dump_frames') if isinstance(res.get('dump_frames'), list) else []

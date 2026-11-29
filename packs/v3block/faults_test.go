@@ -1303,8 +1303,8 @@ func TestMasterRestartNamesAStall(t *testing.T) {
 		t.Errorf("a stall, then the spawn failed: %v %+v", out, c)
 	}
 	// A stopped process at the stall is the harness's.
-	out, recs = run(ok(strings.Replace(strings.Replace(stallFile, "state=S", "state=T", 1), "harness=\n", "harness=stopped (state T): the harness's doing, not a product stall\n", 1)), ok("88\n"))
-	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "harness: stopped (state T)") {
+	out, recs = run(ok(strings.Replace(strings.Replace(stallFile, "state=S", "state=T", 1), "harness=\n", "harness=stopped (state T)\ncatch_stop=4321@555\n", 1)), ok("88\n"))
+	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "stopped (state T); a STOP of it recorded by this run's catch 4321@555") {
 		t.Errorf("a stopped process: %+v", c)
 	}
 	// Review P1 (6102529045): recorded before the signal. A stall file

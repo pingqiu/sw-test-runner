@@ -141,11 +141,20 @@ func argvFlag(argv []string, flag string) string {
 // and right after the request; a foreign listener stops the catch with
 // trigger status_foreign, an unreadable one with status_owner_unreadable,
 // and none yet keeps it polling.
-func killStartCatchCmd(pid, want, argv0, port, store, mark, mode, url, sport string, bound int) string {
+//
+// Every catch also keeps the run's catch ledger, stoplog (WORK/log/
+// catch-stops; empty: none): "begin catch=PID@START target=PID@START" when
+// it starts, "stop catch=... target=... at=NS" right before each SIGSTOP it
+// sends, "end catch=..." when it exits, so a stall watch can tell a stop
+// the harness sent (and which catches were alive) from one it did not.
+func killStartCatchCmd(pid, want, argv0, port, store, mark, mode, url, sport, stoplog string, bound int) string {
 	return fmt.Sprintf(`pid=%s; want=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; sport=%s; bound=%d
 owner_state() { o=$(ss -Hltnp "sport = :$sport") || { echo unreadable; return 0; }; case "$o" in "") echo none ;; *"pid=$pid,"*) echo ours ;; *) echo foreign ;; esac; }
 same() { st=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1; st=${st##*) }; set -- $st; [ -n "$want" ] && [ "${20:-}" = "$want" ]; }
-stop_as() { if same; then kill -STOP "$pid"; trig=$1; else trig=identity_changed; fi; }
+stoplog=%s
+me=$(cat /proc/$$/stat 2>/dev/null); me=${me##*) }; me=$(echo "$me" | awk '{print $20}')
+if [ -n "$stoplog" ]; then echo "begin catch=$$@$me target=$pid@$want" >> "$stoplog"; trap 'echo "end catch=$$@$me" >> "$stoplog"' EXIT; fi
+stop_as() { if same; then [ -z "$stoplog" ] || echo "stop catch=$$@$me target=$pid@$want at=$(date +%%s%%N)" >> "$stoplog"; kill -STOP "$pid"; trig=$1; else trig=identity_changed; fi; }
 bin=$(readlink -f %s) || { echo continued=0; echo "why=the binary path does not resolve"; exit 0; }
 port_state() { o=$(ss -Hltn "sport = :$port") || { echo unreadable; return 0; }; if [ -n "$o" ]; then echo true; else echo false; fi; }
 : > "$mark" || { echo continued=0; echo "why=the launch marker was not written"; exit 0; }
@@ -189,7 +198,7 @@ echo "exe=$(readlink "/proc/$pid/exe" 2>/dev/null)"
 echo "port_held=$(port_state)"
 echo "store_fds=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -cF -- "-> $store/")"
 echo "store_changed=$(find "$store" -newer "$mark" 2>/dev/null | wc -l)"
-`, shellQuote(pid), shellQuote(want), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), shellQuote(sport), bound, shellQuote(argv0))
+`, shellQuote(pid), shellQuote(want), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), shellQuote(sport), bound, shellQuote(stoplog), shellQuote(argv0))
 }
 
 // killStartFacts parses the catch script's key=value lines.
@@ -290,7 +299,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				miss = fmt.Sprintf("pid %s was not seen stopped before its exec (state %q) %s", pid, stopped, swhy)
 			default:
 				mark := e.work + "/log/" + name + ".mark"
-				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, start, p.Argv[0], port, store, mark, mode, url, sport, catch))
+				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, start, p.Argv[0], port, store, mark, mode, url, sport, e.work+"/log/catch-stops", catch))
 				facts = killStartFacts(out)
 				switch {
 				case facts["continued"] == "1":

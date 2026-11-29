@@ -509,7 +509,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	}
 	store := filepath.Join(filepath.Dir(work), "store")
 	_ = os.MkdirAll(store, 0o755)
-	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", "", 10)).Output()
+	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", "", "", 10)).Output()
 	if err != nil {
 		t.Fatalf("catch: %v %s", err, out)
 	}
@@ -528,7 +528,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stub, "ss"), []byte("#!/bin/sh\necho 'ss: cannot open netlink socket' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", "", 10))
+	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", "", "", 10))
 	failing.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"))
 	out, err = failing.Output()
 	if f := killStartFacts(string(out)); err != nil || f["port_held"] != "unreadable" || f["state"] != "T" {
@@ -557,7 +557,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 		if want == "" {
 			want = pr.start
 		}
-		cmd := exec.Command("bash", "-c", killStartCatchCmd(p, want, sleepBin, "1", store, filepath.Join(w, "log", name+".mark"), mode, "http://127.0.0.1:1/status?volume=v1", "1", 1))
+		cmd := exec.Command("bash", "-c", killStartCatchCmd(p, want, sleepBin, "1", store, filepath.Join(w, "log", name+".mark"), mode, "http://127.0.0.1:1/status?volume=v1", "1", "", 1))
 		if stubCat {
 			// cat answers the real stat once (the check before the SIGCONT),
 			// then a stat with another start time: the pid recycled mid-catch.
@@ -630,7 +630,7 @@ http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),H).serve_forever()`, sp)
 				break
 			}
 		}
-		out, err := exec.Command("bash", "-c", killStartCatchCmd(p, pr.start, sleepBin, "1", store, filepath.Join(w, "log", "foreign.mark"), "status", "http://127.0.0.1:"+sp+"/status?volume=v1", sp, 5)).Output()
+		out, err := exec.Command("bash", "-c", killStartCatchCmd(p, pr.start, sleepBin, "1", store, filepath.Join(w, "log", "foreign.mark"), "status", "http://127.0.0.1:"+sp+"/status?volume=v1", sp, "", 5)).Output()
 		if f := killStartFacts(string(out)); err != nil || f["trigger"] != "status_foreign" {
 			t.Fatalf("a foreign status endpoint: %v (%v)", f, err)
 		}
@@ -760,5 +760,116 @@ time.sleep(60)`
 	out, stall, logText, rc = run("replaced", "stalls", []string{"OWN_TEST_PUBLISH_START=1"})
 	if rc == 0 || !strings.Contains(out, "is not running as launched") || stall != "" || strings.Contains(logText, "most recent call first") {
 		t.Errorf("a recorded identity the pid does not have: rc %d %q stall %q", rc, out, stall)
+	}
+}
+
+// The run's catch ledger, real processes: a kill-start catch writes
+// "begin", a "stop" right before its SIGSTOP and "end" to WORK/log/
+// catch-stops; the stall watch reads it at a stall and records the catches
+// alive (catch pid@start -> target) and those that recorded a STOP of the
+// stalled pid at its start (catch_stop). Red control: a live catch whose
+// ledger names another target records no catch_stop.
+func TestCatchLedgerAndTheStallWatch(t *testing.T) {
+	needLinux(t)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	sleepBin, _ := exec.LookPath("sleep")
+	// (a) a catch's own lines.
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	sys := filepath.Join(dir, "sys")
+	_ = os.MkdirAll(sys, 0o755)
+	t.Cleanup(func() {
+		own(t, []string{"NVME_SYSFS=" + sys}, "teardown", work, tok, "nqn.2026-11.io.seaweedfs:op-run-1-")
+	})
+	out, rc := own(t, nil, "spawn", work, tok, "ks", "--", "sh", "-c", killStartStop, "ks", "sleep", "64"+strconv.Itoa(os.Getpid()))
+	if rc != 0 {
+		t.Fatalf("spawn %d %q", rc, out)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(out))
+	start := procStartOf(pid)
+	launched := ownTestProc(t, pid)
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if b, _ := testReadStat(pid); len(b) > 0 {
+			if st, _, ok := parseStat(b); ok && st == "T" {
+				break
+			}
+		}
+	}
+	ledger := filepath.Join(work, "log", "catch-stops")
+	if b, err := exec.Command("bash", "-c", killStartCatchCmd(strconv.Itoa(pid), start, sleepBin, "1", filepath.Join(dir, "store"), filepath.Join(work, "log", "ks.mark"), "exe", "", "", ledger, 5)).Output(); err != nil {
+		t.Fatalf("catch: %v %s", err, b)
+	}
+	lines, _ := os.ReadFile(ledger)
+	target := fmt.Sprintf("target=%d@%s", pid, start)
+	var kinds []string
+	for _, l := range strings.Split(strings.TrimSpace(string(lines)), "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 2 && strings.HasPrefix(f[1], "catch=") {
+			kinds = append(kinds, f[0])
+		}
+		if (f[0] == "begin" || f[0] == "stop") && (len(f) < 3 || f[2] != target) {
+			t.Errorf("ledger line %q does not name %s", l, target)
+		}
+	}
+	if strings.Join(kinds, " ") != "begin stop end" {
+		t.Fatalf("the catch's ledger: %q", lines)
+	}
+	launched.stop(5 * time.Second) // stopped by the catch: SIGKILL, not the teardown's SIGTERM
+	// (b) the stall watch reads it: a "catch" alive (this test process)
+	// that recorded a STOP of the stalled pid at its start, and one alive
+	// whose target is another process.
+	me := fmt.Sprintf("%d@%s", os.Getpid(), procStartOf(os.Getpid()))
+	watch := func(name string, stopsIt bool) map[string]string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		code := `import faulthandler,signal,socket,sys,time
+faulthandler.register(signal.SIGQUIT, chain=False)
+print("durable authority reload: 1 records", flush=True)
+time.sleep(5)
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen()
+time.sleep(60)`
+		cmd := exec.Command("bash", ownScript, "spawn", work, tok, name, "--stall", "2", port, "--", py, "-c", code, port)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var pub []string
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && len(pub) != 2; time.Sleep(20 * time.Millisecond) {
+			if m, _ := filepath.Glob(filepath.Join(work, "log", name+".*.pid")); len(m) == 1 {
+				b, _ := os.ReadFile(m[0])
+				pub = strings.Fields(string(b))
+			}
+		}
+		if len(pub) != 2 {
+			t.Fatalf("%s: no published identity", name)
+		}
+		tgt := pub[0] + "@" + pub[1]
+		if !stopsIt {
+			tgt = "1@1"
+		}
+		lf, err := os.OpenFile(ledger, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(lf, "begin catch=%s target=%s\nstop catch=%s target=%s at=1\n", me, tgt, me, tgt)
+		lf.Close()
+		_ = cmd.Wait()
+		b, _ := os.ReadFile(filepath.Join(work, "log", name+"."+pub[0]+".stall"))
+		return killStartFacts(string(b))
+	}
+	if f := watch("stopped", true); !strings.Contains(f["catch_stop"], me) || !strings.Contains(f["catches_alive"], me+"->") {
+		t.Errorf("a live catch that recorded the STOP: %v", f)
+	}
+	if f := watch("other", false); f["catch_stop"] != "" || !strings.Contains(f["catches_alive"], me+"->1@1") {
+		t.Errorf("red control: a live catch of another target: %v", f)
 	}
 }

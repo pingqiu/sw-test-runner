@@ -248,13 +248,29 @@ spawn)
           [ -n "$kstack" ] || kstack=unreadable
         fi
         harness=""
-        [ "$sstate" = T ] && harness="stopped (state T): the harness's doing, not a product stall"
+        [ "$sstate" = T ] && harness="stopped (state T)"
+        # This run's kill-start catches (their ledger WORK/log/catch-stops):
+        # the ones alive at the stall (catch pid@start -> target pid@start)
+        # and the ones that recorded a STOP of this pid at its start.
+        catches_alive="" catch_stop="" cf="$w/log/catch-stops"
+        if [ -e "$cf" ] && [ ! -r "$cf" ]; then
+          catches_alive=unreadable catch_stop=unreadable
+        elif [ -e "$cf" ]; then
+          while read -r kind c t _; do
+            case "$kind" in
+              begin) cp=${c#catch=}; cpid=${cp%@*}; cst=${cp#*@}
+                     [ "$(start_of "$cpid" 2>/dev/null)" = "$cst" ] && catches_alive="$catches_alive $cp->${t#target=}" ;;
+              stop) [ "${t#target=}" = "$pid@$st" ] && catch_stop="$catch_stop ${c#catch=}" ;;
+            esac
+          done < "$cf"
+        fi
         # The stall is recorded BEFORE any signal: written, renamed into
         # place and read back with sigquit=pending; a failed write, rename or
         # read-back sends nothing and ends the spawn, "stall not recorded".
         stall_facts() {
           echo "pid=$pid"; echo "start=$st"; echo "state=$sstate"; echo "wchan=$wchan"; echo "stack=$kstack"
           echo "since_reload_ms=$since"; echo "bound_s=$stall"; echo "sigquit=$1"; echo "harness=$harness"; echo "log=$log"
+          echo "catches_alive=${catches_alive# }"; echo "catch_stop=${catch_stop# }"
         }
         if ! { stall_facts pending > "$sf.tmp" && mv "$sf.tmp" "$sf" && grep -qx "pid=$pid" "$sf" && grep -qx "sigquit=pending" "$sf"; } 2>/dev/null; then
           die "$name (pid $pid): stall not recorded ($sf): no SIGQUIT sent (see $log)"

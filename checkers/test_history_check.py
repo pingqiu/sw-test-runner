@@ -2177,6 +2177,26 @@ class C0StalledMasterRestart(unittest.TestCase):
             self.assertTrue(any(x.startswith('outcome unknown: restart') and '(unruled)' in x for x in v['findings']), (q, v))
             self.assertTrue(any('product finding candidate' in x for x in v['findings']), (q, v))
 
+    # The 36 s suspicion's case: a catch left running that stopped the next
+    # process. Its pid is in no attempt record; the run's catch ledger read
+    # at the stall says which catch recorded the STOP.
+    def test_a_live_catch_that_recorded_the_stop_gives_harness(self):
+        recs = self.recs('T')
+        st = next(r for r in recs if r.get('verb') == 'stall')['result']
+        st['catches_alive'], st['catch_stop'] = '4321@555->88@800', '4321@555'
+        v = hc.check(dump(recs))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        f = [x for x in v['findings'] if 'by the harness' in x]
+        self.assertTrue(f and "the run's catch 4321@555 recorded a STOP of that pid and start (catches alive at the stall: 4321@555->88@800)" in f[0], v)
+
+    def test_red_a_live_catch_with_no_stop_of_it_stays_unknown_environment(self):
+        for catch in ('', 'unreadable'):
+            recs = self.recs('T')
+            st = next(r for r in recs if r.get('verb') == 'stall')['result']
+            st['catches_alive'], st['catch_stop'] = '4321@555->77@700', catch
+            v = hc.check(dump(recs))['C0']
+            self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), (catch, v))
+
     def test_c6_never_resolves_the_restart(self):
         for state in ('T', 'S'):
             v = hc.check(dump(self.recs(state)))['C6']
