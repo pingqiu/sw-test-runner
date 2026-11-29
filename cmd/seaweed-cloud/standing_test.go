@@ -559,9 +559,9 @@ case "$2:$4" in
   status:a) echo '{"power_state":"stopped","code":"OK"}' ;;
   status:b) echo '{"power_state":"running","code":"OK"}' ;;
   status:c) echo '{"code":"UNKNOWN"}' ;;
-  status:d) [ "$6" = --shared-rg ] && echo '{"power_state":"stopped","code":"OK"}' || echo '{"code":"USAGE"}' ;;
+  status:d) [ "$7" = --shared-rg ] && echo '{"power_state":"stopped","code":"OK"}' || echo '{"code":"USAGE"}' ;;
   stop:a) echo '{"power_state":"deallocated","code":"OK"}' ;;
-  stop:d) [ "$6" = --shared-rg ] && echo '{"power_state":"deallocated","code":"OK"}' ;;
+  stop:d) [ "$7" = --shared-rg ] && echo '{"power_state":"deallocated","code":"OK"}' ;;
 esac
 `), 0o755)
 	cmd := exec.Command("bash", filepath.Join("..", "..", "provision", "standing", "reaper.sh"), fake, "a:rg-a-standing-20261121", "b:rg-b-standing-20261121", "c:rg-c-standing-20261121", "d:seaweedfs-lab:shared")
