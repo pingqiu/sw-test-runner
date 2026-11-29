@@ -529,7 +529,8 @@ func TestLoopConfigAndDuration(t *testing.T) {
 
 // A loop that reaches the run with the scenario-only expect (its parse
 // bypassed) is refused before any step runs (the run re-checks the
-// declaration; the step guard stands behind it).
+// declaration; the execution boundary stands behind it:
+// TestExecBoundaryRefusesTheScenarioOnlyExpect).
 func TestLoopRunRefusesTheScenarioOnlyExpect(t *testing.T) {
 	c := baseConfig(t)
 	c.Loop.Cycle = append([]LoopStep(nil), c.Loop.Cycle...)

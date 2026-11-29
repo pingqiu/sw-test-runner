@@ -210,9 +210,6 @@ func (r LoopRunner) RunLoop(ctx context.Context, actx *tr.ActionContext, c LoopC
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("%s: %w after %d operations", r.Name, ctx.Err(), no)
 		}
-		if err := CheckGenerated(o); err != nil {
-			return "", fmt.Errorf("%s: %s: %w", r.Name, phase, err)
-		}
 		no++
 		o.No = no
 		out, err := r.Step(ctx, actx, o)
