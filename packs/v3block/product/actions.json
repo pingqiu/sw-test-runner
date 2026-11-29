@@ -270,13 +270,14 @@
         {"name": "durable_blocks", "kind": "int", "default": "4096", "vars": true},
         {"name": "chunk_capture_interval", "kind": "enum", "values": ["0", "5m", "15m", "30m", "1h"], "default": "0", "vars": true},
         {"name": "chunk_snapshot_schedule", "kind": "enum", "values": ["off"], "default": "off", "vars": true},
+        {"name": "chunk_maintenance_interval", "kind": "enum", "values": ["1h", "1m", "30s"], "default": "1h", "vars": true},
         {"name": "ready_seconds", "kind": "int", "default": "60"},
         {"name": "swap_bin_dir"},
         {"name": "check_bin_dir"}
       ],
       "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60},
       "on_invoke_set": {"volume.cur": "{{host}}"},
-      "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "min_epoch": {"template": "{{volume.epoch}}", "type": "int"}, "guest_connect": "{{run.guest_connect}}", "chunk_capture_interval": "{{chunk_capture_interval}}", "chunk_snapshot_schedule": "{{chunk_snapshot_schedule}}", "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
+      "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "min_epoch": {"template": "{{volume.epoch}}", "type": "int"}, "guest_connect": "{{run.guest_connect}}", "chunk_capture_interval": "{{chunk_capture_interval}}", "chunk_snapshot_schedule": "{{chunk_snapshot_schedule}}", "chunk_maintenance_interval": "{{chunk_maintenance_interval}}", "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
       "process": {
         "op": "start", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "declared/process.go:55-71 (SwapStep: a binary swap, an upgrade's: argv[0] from swap_bin_dir, or the binary renamed in place and checked against check_bin_dir), :715-777 (the running executable's sha256 against that directory's SHA256SUMS); scenarios/v3block/build-bins.sh:46-47 (the SHA256SUMS each build writes)"}, "build": {"dirs": "{{config.builds}}", "cite": "declared/process.go:73-83 (BuildStep: the build a launched process runs, by its executable's sha256 in each build directory's SHA256SUMS, named by that directory's commit file), :723-743 (ExeBuild); scenarios/v3block/build-bins.sh:45-46 (each build's commit file and SHA256SUMS)"}, "subject": "volume", "name": "blockvolume",
         "cite": "cmd/blockvolume/main.go:186-198, :201, :214-215, :223-224, :229-231, :237 (the holder's flags as the command line uses them); launched by declared/process.go:235-246 (the wrapper that keeps its pid and writes its exit status)",
@@ -299,7 +300,7 @@
           "--durable-root", "{{config.root}}/{{volume.server}}", "--durable-impl", "walstore-chunk",
           "--durable-blocks", "{{durable_blocks}}", "--durable-blocksize", "4096",
           "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
-          "--nvme-listen", "{{volume.nvme_addr}}", "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}"],
+          "--nvme-listen", "{{volume.nvme_addr}}", "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}"],
         "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
         "result_launched": {"layout_id": "{{volume.layout_id}}", "guest_connect": "{{run.guest_connect}}"},
         "owned": [
@@ -881,6 +882,31 @@
         }
       ],
       "note": "one cut of the volume's local image to the store (T5 in_place, r2.496: the cut before the holder's SIGTERM stop, so the stop leaves a recent recovery point); exit 0 is ok; a failed answer is decided by the outcome table, and every answer without a row is unknown (the cut may have committed). An upgrade step does not stop on a retryable or unknown cut: the stop and the restart follow anyway"
+    },
+    {
+      "action": "v3_op_maintenance", "verb": "maintenance", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {
+          "name": "maintenance",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_maintenance.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:378 (the holder's status route /status/durable), core/frontend/durable/provider.go:382 (each volume's Chunk status, where the maintenance loop's object goes)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"maintenance": "object"},
+            "require": "maintenance",
+            "fields": {"maintenance": {"value": "maintenance"}},
+            "on_unreadable": {"maintenance_error": "holder status unreadable"},
+            "on_failure": {"maintenance_error": "holder status: {{stderr_first_line}}"},
+            "on_not_run": {"maintenance_error": "holder status not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "the holder's maintenance loop, observed (T5 C1): Volumes[].Chunk.Maintenance of GET /status/durable?volume=V, passesOk (completed passes since this holder process started) and lastPass (atNs, planned and removed by kind, error), as product PR #737 (branch feat/maintenance-status, not merged: docs/status-schema.md, core/frontend/durable/maintenance_status.go there) states them; until it merges the field is absent and the observation records present false. Read by v3_op_await (observe v3_op_maintenance, field maintenance.passesOk) to wait for a completed pass, and by the backlog checker (BL) to judge the first new-build cleaning. No log read"
     }
   ],
   "runner_setup": [

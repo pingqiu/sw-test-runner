@@ -199,11 +199,14 @@ func TestAttachRecordsItsCaptureInterval(t *testing.T) {
 			p["chunk_capture_interval"] = tc.param
 		}
 		r := runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "capture", params: p, vars: map[string]string{"guest_connect_variant": "csi_plain"}, rules: attachRules(nil)}, false)
-		var got, sched any = "(no invoke)", "(no invoke)"
+		var got, sched, maint any = "(no invoke)", "(no invoke)", "(no invoke)"
 		for _, rec := range r.records {
 			if rec.Kind == tr.HistoryInvoke && rec.Verb == "attach" {
-				got, sched = rec.Args["chunk_capture_interval"], rec.Args["chunk_snapshot_schedule"]
+				got, sched, maint = rec.Args["chunk_capture_interval"], rec.Args["chunk_snapshot_schedule"], rec.Args["chunk_maintenance_interval"]
 			}
+		}
+		if maint != "1h" {
+			t.Errorf("param %q: the attach invoke records chunk_maintenance_interval %v, want the default 1h", tc.param, maint)
 		}
 		if got != tc.want || sched != "off" {
 			t.Errorf("param %q: the attach invoke records chunk_capture_interval %v (want %q), chunk_snapshot_schedule %v (want off: the holder runs --chunk-snapshot-schedule off)", tc.param, got, tc.want, sched)
@@ -407,14 +410,32 @@ func TestProcessEquivalenceRedControls(t *testing.T) {
 
 // withoutReadback sets aside a declared run's connect read-back: its
 // command, its result field and the run's guest_connect record.
+// maintenanceFlag is the attach's --chunk-maintenance-interval and its
+// value in a recorded command, quoted or not.
+var maintenanceFlag = regexp.MustCompile(` '?--chunk-maintenance-interval'? '?[0-9a-z]+'?`)
+
+// maintenanceArgv is the same pair in a recorded command line (a JSON argv
+// a subject keeps, its quotes escaped or not).
+var maintenanceArgv = regexp.MustCompile(`,\\?"--chunk-maintenance-interval\\?",\\?"[0-9a-z]+\\?"`)
+
 func withoutReadback(r eqRun) eqRun {
 	var calls []string
 	for _, c := range r.calls {
 		if !strings.Contains(c, "fast_io_fail_tmo kato") {
-			calls = append(calls, c)
+			// The third deliberate addition: the holder's maintenance
+			// interval on its command line (the frozen handler passes none,
+			// so the product default, 1h, the attach's default too).
+			calls = append(calls, maintenanceFlag.ReplaceAllString(c, ""))
 		}
 	}
 	r.calls = calls
+	if r.vars != nil {
+		vars := map[string]string{}
+		for k, v := range r.vars {
+			vars[k] = maintenanceArgv.ReplaceAllString(v, "")
+		}
+		r.vars = vars
+	}
 	var recs []tr.HistoryRecord
 	renum := map[uint64]uint64{}
 	for _, rec := range r.records {
@@ -431,7 +452,7 @@ func withoutReadback(r eqRun) eqRun {
 			// (TestAttachRecordsItsCaptureInterval).
 			args := map[string]any{}
 			for k, v := range rec.Args {
-				if k != "chunk_capture_interval" && k != "chunk_snapshot_schedule" {
+				if k != "chunk_capture_interval" && k != "chunk_snapshot_schedule" && k != "chunk_maintenance_interval" {
 					args[k] = v
 				}
 			}

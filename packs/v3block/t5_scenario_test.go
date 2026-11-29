@@ -105,7 +105,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete"} {
+				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete", "v3_op_maintenance"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -192,6 +192,15 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			}
 			if starts != 4 {
 				t.Errorf("%s: %d holder starts on the new build, want 4", path, starts)
+			}
+			// C1's wait: after the CLI and before the --orphans verify, each
+			// backlog volume's maintenance observed, two waits for a pass, then
+			// its store listing.
+			for _, v := range []string{"v1", "v2"} {
+				m := idxFrom("v3_op_maintenance "+v, idx("v3_op_install sw-block"))
+				if steps[m+1] != "v3_op_await "+v || steps[m+2] != "v3_op_await "+v || steps[m+3] != "v3_op_observe "+v || m > idx("v3_op_verify_orphans v1") {
+					t.Errorf("%s: C1's wait for %s is not maintenance, await, await, observe before the --orphans verify: %q", path, v, steps[m:m+4])
+				}
 			}
 			if !strings.Contains(strings.Join(steps, "\n"), "v3_op_release v2 v3") {
 				t.Errorf("%s: no release of the live restore target (C5's refusal)", path)

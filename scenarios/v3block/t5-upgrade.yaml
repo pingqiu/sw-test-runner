@@ -75,6 +75,12 @@ env:
   # A restarted holder serves again within the re-grant (65 s) and the
   # start wait (30 s): docs/volume-lifecycle.md:352-356, :368-370.
   healthy_wait: "95"
+  # The holders' maintenance interval (--chunk-maintenance-interval; the
+  # product's default is 1h, too long for a run): a pass every minute on
+  # both builds, so C1 sees the first new-build passes; the wait for one is
+  # three intervals.
+  chunk_maintenance_interval: "1m"
+  maintenance_wait: "180"
   chunk_path: "/t5"
   lock_dirs_test_only: "true"
   # Every process and every CLI call runs from bin/host; the swaps rename
@@ -351,10 +357,23 @@ phases:
       - {action: v3_op_verify, node: host, volume: v1}
       - {action: v3_op_verify, node: host, volume: v2}
       - {action: v3_op_verify, node: host, volume: v3}
-      # TODO C1: wait for each volume's first cleaning pass of the new build
-      # (page "After the upgrade") by a product answer. None tells it today: the pass reports
-      # no completion (the holder logs only its errors), so this step waits
-      # for a product change or a ruling. Never a log read.
+      # C1's wait (page "After the upgrade": v1.0.1's cleaning removes the
+      # old cuts' roots and segments; run the --orphans check once a pass has
+      # completed without an error and removed nothing). For each volume with
+      # the old build's backlog: the holder's maintenance loop observed from
+      # its status (v3_op_maintenance: Volumes[].Chunk.Maintenance of
+      # /status/durable, product PR #737), a wait for a completed pass
+      # (passesOk moves), a wait for the next one (on this small store the
+      # first removes the backlog, the next removes nothing), then the store
+      # listing: BL judges that the backlog shrank. No log read.
+      - {action: v3_op_maintenance, node: host, volume: v1}
+      - {action: v3_op_await, node: host, volume: v1, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_await, node: host, volume: v1, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_maintenance, node: host, volume: v2}
+      - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v2}
       # Then verify WITH --orphans and --all-snapshots (page "After the upgrade").
       - {action: v3_op_verify_orphans, node: host, volume: v1}
       - {action: v3_op_verify_orphans, node: host, volume: v2}

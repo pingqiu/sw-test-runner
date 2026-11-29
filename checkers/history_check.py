@@ -223,8 +223,12 @@ code is 0 only when every checker passes.
       (objects by kind; the unreachable ones HEAD no longer names). FAIL
       when no volume holds an unreachable object there (the cleaning would
       pass with nothing to remove), or when the history has no upgrade.
-      The shrink after the first new-build cleaning is noted, not judged,
-      until a product answer says a pass completed.
+      Then each such volume after the swap: the first maintenance
+      observation (product MAINTENANCE_VERBS) of a completed pass that
+      removed nothing with no error, and the volume's next observation: its
+      unreachable count must be below the backlog, or FAIL naming both. No
+      such pass or observation: FAIL, not judged (a holder status without
+      its maintenance loop, or a run that did not wait).
   TM  the pages' timing rules for a start (checks.json start_after): after
       a completion (ok) of the row's verb on a volume, the next invocation
       of its then verb on that volume comes within within_seconds, or at
@@ -1997,14 +2001,20 @@ def vf(recs):
 
 
 def bl(recs):
-    """BL, the backlog the old build leaves: before the first record of the
-    product's UPGRADE_MARKS (the first binary swap), the last observation of
-    each volume, counted by the product reader's backlog (objects by kind,
-    and the unreachable ones HEAD names no longer). FAIL when no volume has
-    an unreachable object there: the first new-build cleaning (the T5 C1
-    cell) would then pass with nothing to remove. Whether that cleaning
-    shrinks the backlog is not judged yet: no product answer says a pass
-    completed (C1's wait), noted."""
+    """BL, the backlog the old build leaves and the first new-build cleaning
+    (the T5 C1 cell). Before the first record of the product's
+    UPGRADE_MARKS (the first binary swap), the last observation of each
+    volume, counted by the product reader's backlog (objects by kind, and
+    the unreachable ones HEAD names no longer): FAIL when no volume holds an
+    unreachable object there (the cleaning would pass with nothing to
+    remove). Then, for each volume that held a backlog: after the swap, the
+    first maintenance observation (product MAINTENANCE_VERBS, read by its
+    maintenance_pass) showing a completed pass that removed nothing and
+    reported no error, and the next observation of the volume after it: its
+    unreachable count must be below the backlog (the cleaning shrank it), a
+    FAIL naming both counts otherwise. No such pass or observation: FAIL,
+    not judged (the holder status lacks the maintenance loop, or the run
+    did not wait for a pass)."""
     marks = getattr(PRODUCT, 'UPGRADE_MARKS', ())
     if not marks or not hasattr(PRODUCT, 'backlog'):
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no upgrade mark or backlog reader: BL not judged']}
@@ -2017,7 +2027,7 @@ def bl(recs):
             break
         if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
             last[r['volume']] = r
-    f, report, judged = [], [], 0
+    f, report, before = [], [], {}
     for vol in sorted(last):
         counts, why = PRODUCT.backlog(last[vol])
         if counts is None:
@@ -2025,10 +2035,40 @@ def bl(recs):
             continue
         report.append('%s before the upgrade (observation seq %d): %s' % (vol, last[vol]['seq'], why))
         if counts.get('unreachable', 0) > 0:
-            judged += 1
-    if not judged:
+            before[vol] = counts['unreachable']
+    if not before:
         f.append('no volume holds an unreachable object before the upgrade (seq %d): the first new-build cleaning has nothing to remove' % upgrade)
-    report.append('the shrink after the first new-build cleaning: not judged (no product answer that a pass completed: the C1 wait)')
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': f + report}
+    mverbs = getattr(PRODUCT, 'MAINTENANCE_VERBS', ())
+    judged = 0
+    for vol in sorted(before):
+        clean = removing = None
+        for r in recs:
+            if r['seq'] <= upgrade or r['kind'] != 'observe' or r.get('verb') not in mverbs or r.get('volume') != vol:
+                continue
+            state, why = PRODUCT.maintenance_pass(r)
+            if state == 'removed' and removing is None:
+                removing = (r, why)
+            if state == 'clean':
+                clean = (r, why)
+                break
+        if clean is None:
+            f.append('%s: the cleaning not judged: no completed pass that removed nothing after the upgrade (seq %d) in a maintenance observation'
+                     ' (the holder status lacks its maintenance loop, or the run did not wait for a pass)' % (vol, upgrade))
+            continue
+        after = next((r for r in recs if r['seq'] > clean[0]['seq'] and r['kind'] == 'observe' and r.get('verb') == 'observe'
+                      and r.get('volume') == vol), None)
+        counts, why = PRODUCT.backlog(after) if after else (None, 'no observation after it')
+        if counts is None:
+            f.append('%s: the cleaning not judged: after the clean pass (seq %d): %s' % (vol, clean[0]['seq'], why))
+            continue
+        judged += 1
+        report.append('%s: %s (seq %d)%s; after it (observation seq %d): %s' % (
+            vol, clean[1], clean[0]['seq'], '' if removing is None else '; earlier, %s (seq %d)' % (removing[1], removing[0]['seq']),
+            after['seq'], why))
+        if counts['unreachable'] >= before[vol]:
+            f.append('%s: the cleaning did not shrink the backlog: %d unreachable before the upgrade, %d after a completed pass that removed'
+                     ' nothing (seq %d, observation seq %d)' % (vol, before[vol], counts['unreachable'], clean[0]['seq'], after['seq']))
     return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
 
 

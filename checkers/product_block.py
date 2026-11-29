@@ -871,6 +871,36 @@ def backlog(obs):
     return counts, 'root %(root)d (unreachable %(unreachable)d), seg %(seg)d, pool %(pool)d' % counts
 
 
+# The observations of the holder's maintenance loop (v3_op_maintenance).
+MAINTENANCE_VERBS = ('maintenance',)
+
+
+def maintenance_pass(obs):
+    """One maintenance observation (the holder status's
+    Volumes[].Chunk.Maintenance, product PR #737): (state, why), state
+    'clean' (a completed pass, passesOk > 0, whose last pass removed nothing
+    and reported no error: the page's "After the upgrade" condition for the
+    --orphans check), 'removed' (the last pass removed objects), 'error'
+    (it failed), 'none' (no pass yet) or 'absent' (the status has no
+    maintenance loop, or it was not read)."""
+    m = (obs.get('result') or {}).get('maintenance')
+    if not isinstance(m, dict) or not m.get('present'):
+        return 'absent', 'no maintenance loop in the holder status'
+    last, n = m.get('lastPass'), m.get('passesOk')
+    if not _is_int(n) or not isinstance(last, dict):
+        return 'none', 'no pass ended yet (passesOk %r)' % (n,)
+    removed = last.get('removed')
+    totals = 'passesOk %d, last pass removed %r (roots %r, segments %r, chunks %r)' % (
+        n, removed, last.get('removedRoots'), last.get('removedSegments'), last.get('removedChunks'))
+    if last.get('error'):
+        return 'error', totals + ', error %r' % last['error']
+    if _is_int(removed) and removed > 0:
+        return 'removed', totals
+    if n > 0 and removed == 0:
+        return 'clean', totals
+    return 'none', totals
+
+
 # The head_commit cases on which the checker reads the next observation.
 READ_ON = ('session_open',)
 

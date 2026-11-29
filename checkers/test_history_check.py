@@ -1822,7 +1822,7 @@ class Judged(unittest.TestCase):
             'MO outage': mo_history(MO.GOOD),
             'VF clean': vf_history(('verify', 0, VF_CLEAN)),
             'TM start': tm_history(10),
-            'BL backlog': with_install(m2(('healthy', True), ('obs', 'v1', bl_obs([1, 2], current=2))), 2),
+            'BL backlog': bl_corpus(),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2404,30 +2404,79 @@ def with_install(recs, at):
     return reclock(recs)
 
 
+def bl_corpus():
+    recs = with_install(m2(('healthy', True), ('obs', 'v1', bl_obs([1, 2], current=2))), 2)
+    end = recs.pop()
+    recs += [{'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'maintenance', 'volume': 'v1', 'mono_ns': 0, 'result': maint(1, 0)},
+             {'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'mono_ns': 0, 'result': bl_obs([2], current=2)}, end]
+    return reclock(recs)
+
+
+def maint(passes, removed, error='', present=True, roots=0):
+    """A maintenance observation's result (the holder status's maintenance
+    loop): passesOk passes, the last one removed removed objects."""
+    if not present:
+        return {'maintenance': {'present': False}}
+    last = None if passes == 0 else {'atNs': 1, 'planned': 9, 'removed': removed, 'removedRoots': roots, 'removedSegments': 0,
+                                     'removedChunks': removed - roots, 'error': error}
+    m = {'present': True, 'passesOk': passes, 'inProgress': False, 'currentStartNs': 0}
+    if last:
+        m['lastPass'] = last
+    return {'maintenance': m}
+
+
 class BL(unittest.TestCase):
-    """BL: the backlog the old build leaves for the first new-build cleaning:
-    the last observation of each volume before the first binary swap, its
-    unreachable roots counted against HEAD (Current and snapshot roots)."""
+    """BL: the backlog the old build leaves (the last observation of each
+    volume before the first binary swap, its unreachable roots counted
+    against HEAD), and the first new-build cleaning: after a maintenance
+    observation of a completed pass that removed nothing, the volume's next
+    observation must hold fewer unreachable roots."""
 
     def bl(self, before, after=(), install=True):
+        """before: (volume, observation) before the swap; after: (verb,
+        volume, result) records after it."""
         steps = [('healthy', True)] + [('obs', v, o) for v, o in before]
         recs = m2(*steps)
         if install:
             recs = with_install(recs, len(recs) - 1)
         if after:
             end = recs.pop()
-            for v, o in after:
-                recs.append({'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': v, 'mono_ns': 0, 'result': o})
+            for verb, v, o in after:
+                recs.append({'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': verb, 'volume': v, 'mono_ns': 0, 'result': o})
             recs.append(end)
             reclock(recs)
         return hc.check(dump(recs))['BL']
 
-    def test_superseded_roots_are_the_backlog(self):
-        v = self.bl([('v1', bl_obs([1, 2, 3], current=3)), ('v2', bl_obs([5, 6, 7], current=7, snaps=[5]))])
+    BACKLOG = [('v1', bl_obs([1, 2, 3], current=3)), ('v2', bl_obs([5, 6, 7], current=7, snaps=[5]))]
+
+    def test_the_cleaning_shrinks_the_backlog(self):
+        after = [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([3], current=3)),
+                 ('maintenance', 'v2', maint(1, 0)), ('observe', 'v2', bl_obs([5, 7], current=7, snaps=[5]))]
+        v = self.bl(self.BACKLOG, after)
         self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
         self.assertIn('v1 before the upgrade (observation seq 2): root 3 (unreachable 2), seg 3, pool 4', v['findings'])
-        self.assertIn('v2 before the upgrade (observation seq 3): root 3 (unreachable 1), seg 3, pool 4', v['findings'])
-        self.assertTrue(any('not judged (no product answer that a pass completed' in x for x in v['findings']), v)
+        self.assertTrue(any(x.startswith('v1: passesOk 2, last pass removed 0') and 'earlier, passesOk 1, last pass removed 4 (roots 2' in x
+                            and x.endswith('root 1 (unreachable 0), seg 1, pool 4') for x in v['findings']), v)
+
+    def test_red_no_shrink_after_a_clean_pass(self):
+        after = [('maintenance', 'v1', maint(1, 0)), ('observe', 'v1', bl_obs([1, 2, 3], current=3)),
+                 ('maintenance', 'v2', maint(1, 0)), ('observe', 'v2', bl_obs([7], current=7))]
+        v = self.bl(self.BACKLOG, after)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v1: the cleaning did not shrink the backlog: 2 unreachable before the upgrade, 2 after'), v)
+
+    def test_red_no_clean_pass_is_not_judged(self):
+        # The holder status without its maintenance loop (product main
+        # before PR #737), a pass that only removed, a failed pass, or none.
+        for m in (maint(0, 0, present=False), maint(1, 3), maint(1, 0, error='boom'), maint(0, 0)):
+            v = self.bl(self.BACKLOG[:1], [('maintenance', 'v1', m), ('observe', 'v1', bl_obs([3], current=3))])
+            self.assertEqual(v['verdict'], 'FAIL', (m, v))
+            self.assertTrue(v['findings'][0].startswith('v1: the cleaning not judged: no completed pass that removed nothing'), v)
+
+    def test_red_no_observation_after_the_clean_pass(self):
+        v = self.bl(self.BACKLOG[:1], [('observe', 'v1', bl_obs([3], current=3)), ('maintenance', 'v1', maint(1, 0))])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('v1: the cleaning not judged: after the clean pass (seq 5): no observation after it', v['findings'])
 
     def test_red_no_unreachable_root_is_a_vacuous_cleaning(self):
         # The first T5 run's store: every root is HEAD's current or a snapshot's.
@@ -2436,12 +2485,10 @@ class BL(unittest.TestCase):
         self.assertTrue(v['findings'][0].startswith('no volume holds an unreachable object before the upgrade'), v)
 
     def test_red_only_the_last_observation_before_the_upgrade_counts(self):
-        # A backlog seen earlier but gone by the last observation before the
-        # swap, or seen only after it, is not the backlog the cleaning meets.
         v = self.bl([('v1', bl_obs([1, 2], current=2)), ('v1', bl_obs([2], current=2))])
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        v = self.bl([('v1', bl_obs([2], current=2))], after=[('v1', bl_obs([1, 2], current=2))])
-        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no volume holds an unreachable object'), v)
+        v = self.bl([('v1', bl_obs([2], current=2))], after=[('observe', 'v1', bl_obs([1, 2], current=2))])
+        self.assertTrue(v['findings'][0].startswith('no volume holds an unreachable object'), v)
 
     def test_red_no_upgrade_is_not_exercised(self):
         v = self.bl([('v1', bl_obs([1, 2], current=2))], install=False)

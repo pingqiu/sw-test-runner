@@ -14,7 +14,10 @@ package v3block
 // key of a map, or of a "key: value" line of its recorded text (the value
 // up to the first ";"), as `ops workspace show` prints "lease expiry_ns:
 // N; host validity_ns at query: M" (cmd/sw-block/workspace_show.go:60).
-// Params: volume, field, within_seconds (60), every_seconds (2).
+// Params: volume, field, within_seconds (60), every_seconds (2), and
+// observe: the observation repeated, v3_op_observe (the default) or
+// v3_op_maintenance (the holder's maintenance loop, T5 C1: field
+// maintenance.passesOk, the count of completed passes).
 
 import (
 	"context"
@@ -28,8 +31,13 @@ import (
 	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
-// awaitObserve is the observation v3_op_await repeats (a test replaces it).
-var awaitObserve = func() tr.ActionHandlerFunc { return blockActions.Handler("v3_op_observe") }
+// awaitObserves are the observations v3_op_await may repeat, by action,
+// with the verb each records.
+var awaitObserves = map[string]string{"v3_op_observe": randomrun.VerbObserve, "v3_op_maintenance": "maintenance"}
+
+// awaitObserve is the handler of the observation v3_op_await repeats (a
+// test replaces it).
+var awaitObserve = func(action string) tr.ActionHandlerFunc { return blockActions.Handler(action) }
 
 // awaitField reads field ("<part>.<key>") of an observation's result.
 func awaitField(res map[string]any, field string) (string, bool) {
@@ -69,16 +77,24 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	}
 	within := time.Duration(actions.ParseInt(optionalParam(act, "within_seconds"), 60)) * time.Second
 	every := time.Duration(actions.ParseInt(optionalParam(act, "every_seconds"), 2)) * time.Second
-	observe := awaitObserve()
+	action := optionalParam(act, "observe")
+	if action == "" {
+		action = "v3_op_observe"
+	}
+	verb, ok := awaitObserves[action]
+	if !ok {
+		return nil, fmt.Errorf("v3_op_await: observe %q is not one of v3_op_observe, v3_op_maintenance", action)
+	}
+	observe := awaitObserve(action)
 	var from, to string
 	known, tries, outcome := false, 0, tr.OutcomeUnknown
 	end := nowFn().Add(within)
 	for {
-		if _, err := observe(ctx, actx, tr.Action{Action: "v3_op_observe", Node: act.Node, Params: map[string]string{"volume": vol}}); err != nil {
+		if _, err := observe(ctx, actx, tr.Action{Action: action, Node: act.Node, Params: map[string]string{"volume": vol}}); err != nil {
 			return nil, fmt.Errorf("v3_op_await: %w", err)
 		}
 		tries++
-		res, err := randomrun.LastObservation(actx.History, vol)
+		res, err := randomrun.LastObserved(actx.History, verb, vol)
 		if err != nil {
 			return nil, fmt.Errorf("v3_op_await: %w", err)
 		}
@@ -94,7 +110,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			break
 		}
 	}
-	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries, "outcome": outcome, "within_seconds": int(within.Seconds())}
+	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries, "outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action}
 	if outcome == tr.OutcomeOK {
 		rec["to"] = to
 	} else if !known {

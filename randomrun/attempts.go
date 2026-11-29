@@ -168,6 +168,12 @@ func withPlacement(out map[string]string, placed, why string) map[string]string 
 // just observed, read back as the model reads observations (the record, not
 // the handler's answer). nil when there is none.
 func LastObservation(h *tr.History, subject string) (map[string]any, error) {
+	return LastObserved(h, VerbObserve, subject)
+}
+
+// LastObserved is the result of the last observe record of verb about
+// subject in the history (nil when there is none).
+func LastObserved(h *tr.History, verb, subject string) (map[string]any, error) {
 	f, err := os.Open(h.Path())
 	if err != nil {
 		return nil, err
@@ -178,7 +184,7 @@ func LastObservation(h *tr.History, subject string) (map[string]any, error) {
 	s.Buffer(make([]byte, 1<<20), 64<<20)
 	for s.Scan() {
 		var r tr.HistoryRecord
-		if json.Unmarshal(s.Bytes(), &r) == nil && r.Kind == tr.HistoryObserve && r.Verb == VerbObserve && r.Volume == subject {
+		if json.Unmarshal(s.Bytes(), &r) == nil && r.Kind == tr.HistoryObserve && r.Verb == verb && r.Volume == subject {
 			last = r.Result
 			if last == nil {
 				last = map[string]any{}
