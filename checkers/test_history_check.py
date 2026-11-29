@@ -361,7 +361,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL', 'FM': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -2107,6 +2107,7 @@ class Judged(unittest.TestCase):
             'BL backlog': bl_corpus(),
             'AW renewal': aw_history(AW_OK),
             'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
+            'FM forced move': fm_history(),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -4313,3 +4314,169 @@ class ReleaseProbeExemption(unittest.TestCase):
         self.assertTrue(self.owed(v['C3']), v['C3'])
         self.assertEqual(v['C3']['exempt_directions'], 0)
         self.assertTrue(any(x.startswith('declared refusal answered ok: release v1') for x in v['C0']['findings']), v['C0'])
+
+
+FM_S = 10**9
+FM_W0 = 1795900000000000000   # wall - mono offset of every observation
+
+
+def fm_ws(state, expiry, validity):
+    return {'exit': 0, 'text': ['volume: v1 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: 1', 'lease state: %s' % state,
+                                'holder: r1@1 (logical replica)', 'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity),
+                                'recorded ACK: none', 'host: unknown (not recorded by the master); issued moves and bindings below are separate facts']}
+
+
+def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, ack0_after_serving=False, kill=False,
+               host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
+               no_dry_run=False, kept=7, gen1=7):
+    """A T8 forced-move history on the history's clock (1 s steps): v1 on
+    host 0; lba 0 written (A) before the published cut, lba 1 written (B)
+    after it; the cut proven at 20 s; a dry run refused before the floor
+    (the pre-cut lease expiry + 20 s skew = 40 s); the move admitted at 60 s;
+    host 1 serves generation `gen1`; host 1 reads lba 0 (A) and lba 1 (its
+    pre-cut value Z: the expected, counted loss); the uncut; host 0 exits 78
+    moved. Each keyword plants one red."""
+    S = FM_S
+    recs = []
+
+    def add(r, at):
+        r['seq'] = len(recs) + 1
+        r['mono_ns'] = at * S
+        recs.append(r)
+        return r
+
+    def op(verb, vol, args, outcome, result, at, done=None):
+        inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+        add({'kind': 'complete', 'of': inv['seq'], 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result}, done if done is not None else at)
+        return inv
+
+    def obs(vol, at, result):
+        r = add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'from_mono_ns': at * S - S // 2, 'result': result}, at)
+        r['from_wall_ns'] = r['from_mono_ns'] + FM_W0
+        return r
+
+    A, B, Z = 'a' * 64, 'b' * 64, 'z' * 64
+    # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
+    obs('v1', 1, {'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)})
+    op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', {}, 2, 2)
+    op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', {}, 3, 3)
+    op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
+    op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', {}, 6, 6)
+    if unread_after:
+        op('write', 'v1', {'lba': 5, 'sha256': B, 'host': 'host0'}, 'ok', {}, 7, 7)
+    if unknown_later_cut:
+        op('cut', 'v1', {'host': 'host0'}, 'unknown', {}, 8, 9)
+    op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
+    if not no_dry_run:
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'refused', {'detail': 'admissible at ...'}, 25, 25)
+    if kill:
+        op('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'signal': 'KILL'}, 'ok', {}, 26, 26)
+    if admit_before:
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'ok', {}, 30, 30)
+    if refuse_after:
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': 'admissible at ...'}, 90, 90)
+    op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', {'kept_gen': kept}, 100, 101)
+    serving = obs('v1', 103, {'host': 'host1', 'serving': True, 'head': {'gen': gen1}})
+    if ack0_after_serving:
+        # a host-0 write answered after host 1 served: two holders
+        inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'args': {'lba': 2, 'sha256': A, 'host': 'host0'}}, 99)
+        add({'kind': 'complete', 'of': inv['seq'], 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'outcome': 'ok', 'result': {}}, 104)
+    op('read', 'v1', {'lba': 0, 'host': 'host1'}, 'ok', {'sha256': read0 or A}, 105, 105)
+    op('read', 'v1', {'lba': 1, 'host': 'host1'}, 'ok', {'sha256': read1 or Z}, 106, 106)
+    op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 110, 110)
+    if host0_serves_after:
+        obs('v1', 112, {'host': 'host0', 'serving': True})
+    add({'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'result': {'volume': 'v1', 'host': 'host0', 'exit_status': exit_status, 'reason': reason}}, 115)
+    add({'kind': 'end'}, 120)
+    # The records' order is the clock's: sort by time, renumber.
+    recs.sort(key=lambda r: (r['mono_ns'], r['seq']))
+    old = {r['seq']: i + 1 for i, r in enumerate(recs)}
+    for i, r in enumerate(recs):
+        r['seq'] = i + 1
+        if r['kind'] == 'complete':
+            r['of'] = old[r['of']]
+    return recs
+
+
+class FM(unittest.TestCase):
+    """FM, T8's forced move after a network cut (checks.json net_cut), each
+    rule a violation with its red and its green, on the history's clock."""
+
+    def fm(self, **kw):
+        return hc.check(dump(fm_history(**kw)))['FM']
+
+    def has(self, v, text, kind='violation'):
+        return any(text in x and hc.kind_of(x) == kind for x in v['findings'])
+
+    def test_green_the_whole_forced_move(self):
+        v = self.fm()
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+        self.assertTrue(any("host 1's image is cut seq" in x and '(published)' in x and 'lost on host 1 (expected, counted): 1 of 1 read back, 0 not read back' in x
+                            for x in v['findings']), v)
+
+    # (1) the barrier
+    def test_red_a_move_admitted_before_the_barrier(self):
+        v = self.fm(admit_before=True)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(self.has(v, "(dry run) admitted 10.000 s before the barrier's floor"), v)
+
+    def test_red_a_move_refused_after_the_barrier(self):
+        v = self.fm(refuse_after=True)
+        self.assertTrue(self.has(v, "refused 5.000 s after the barrier's ceiling (the cut + regrant 65 s"), v)
+
+    def test_red_no_refusal_before_the_barrier_is_coverage(self):
+        v = self.fm(no_dry_run=True)
+        self.assertTrue(self.has(v, 'no forced move refused before the barrier', 'coverage'), v)
+
+    # (2) host 1's image is one cut's
+    def test_red_a_mix_newer_than_the_published_cut(self):
+        v = self.fm(read1='b' * 64)
+        self.assertTrue(self.has(v, "host 1's image after move seq"), v)
+        self.assertTrue(self.has(v, 'is a mix'), v)
+
+    def test_green_a_later_cut_of_unknown_outcome_explains_it(self):
+        v = self.fm(read1='b' * 64, unknown_later_cut=True)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('(unknown)' in x and '0 of 0 read back' in x for x in v['findings']), v)
+
+    def test_red_kept_generation_not_host_1s(self):
+        v = self.fm(gen1=8)
+        self.assertTrue(self.has(v, 'kept generation 7, but host 1 first shows generation 8'), v)
+
+    # (3) the counted loss
+    def test_red_a_loss_before_the_published_cut(self):
+        v = self.fm(read0='z' * 64)
+        self.assertTrue(self.has(v, 'lost BEFORE the last published cut'), v)
+
+    def test_red_writes_after_the_cut_never_read_back_is_coverage_never_zero(self):
+        recs = fm_history(unread_after=True)
+        # drop host 1's read of lba 1: the post-cut writes are all unread
+        drop = [r for r in recs if r['kind'] == 'invoke' and r['verb'] == 'read' and r['args']['lba'] == 1][0]
+        recs = renumber([r for r in recs if r is not drop and not (r['kind'] == 'complete' and r.get('of') == drop['seq'])])
+        v = hc.check(dump(recs))['FM']
+        self.assertTrue(self.has(v, 'acknowledged after cut seq', 'coverage'), v)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+
+    # (4) two holders, with no kill drawn
+    def test_red_host_0_acknowledges_after_host_1_serves(self):
+        v = self.fm(ack0_after_serving=True)
+        self.assertTrue(self.has(v, 'at or after host 1 first served'), v)
+
+    def test_green_a_kill_drawn_leaves_rule_4_aside(self):
+        v = self.fm(kill=True, ack0_after_serving=True)
+        self.assertFalse(any('at or after host 1 first served' in x for x in v['findings']), v)
+
+    # (5) the returning host 0
+    def test_red_the_returning_host_serves(self):
+        v = self.fm(host0_serves_after=True)
+        self.assertTrue(self.has(v, 'host 0 serves after move seq'), v)
+
+    def test_red_the_returning_host_exits_otherwise(self):
+        for st, why in ((75, 'lease_expired'), (78, 'other')):
+            v = self.fm(exit_status=st, reason=why)
+            self.assertTrue(self.has(v, 'the returning host 0 exited %r' % st), (st, why, v))
+
+    def test_not_exercised_without_a_cut(self):
+        recs = [r for r in fm_history() if (r.get('args') or {}).get('fault_key') is None]
+        v = hc.check(dump(renumber([r for r in recs if not (r['kind'] == 'complete' and r['verb'] in ('fault_apply', 'fault_restore'))])))['FM']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
