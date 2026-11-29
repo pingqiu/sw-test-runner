@@ -468,23 +468,34 @@ netns-up)
     exit 2
   fi
   mkdir -p "$w/log"
-  # Acquire, then record: the create refuses an existing name; only what
-  # this run created is recorded, with its identity. A created object whose
-  # identity cannot be read is left in place unrecorded (never deleted by
-  # name) and named.
+  # Intent, acquire, then record. An "intent" line goes to WORK/netns
+  # BEFORE each create (no intent written, nothing created); the create
+  # refuses an existing name, and its failure writes "released" (this run
+  # created nothing under that name). After a create, the identity record
+  # ("netns"/"veth" with the identity) resolves the intent and is the only
+  # deletion authority. A created object whose identity cannot be read or
+  # recorded leaves its intent UNRESOLVED: never deleted by name, and the
+  # teardown neither certifies nor releases the claim while that name
+  # exists (unresolved custody). OWN_TEST_NS_ID_FAIL (a control) makes the
+  # identity read after the create fail.
+  echo "intent netns $ns $net" >> "$w/netns" || die "cannot record the intent for $ns in $w/netns: nothing built"
   if ! ip netns add "$ns" 2> "$w/log/netns-up.err"; then
-    echo "m0-own: netns-up refused: network namespace $ns could not be created: $(head -1 "$w/log/netns-up.err"); nothing built, nothing recorded" >&2
+    echo "released netns $ns" >> "$w/netns"
+    echo "m0-own: netns-up refused: network namespace $ns could not be created: $(head -1 "$w/log/netns-up.err"); nothing built" >&2
     exit 2
   fi
   nid=$(ns_id "$ns")
-  case "$nid" in absent|unreadable) die "created network namespace $ns, but its identity is $nid: not recorded, left in place for an operator" ;; esac
-  echo "netns $ns $nid $net" >> "$w/netns" || die "cannot record $ns in $w/netns: it is left in place for an operator (identity $nid)"
+  [ -n "${OWN_TEST_NS_ID_FAIL:-}" ] && nid=unreadable
+  case "$nid" in absent|unreadable) die "created network namespace $ns, but its identity is $nid: its custody stays unresolved (the teardown keeps the claim while it exists; it is never deleted by name)" ;; esac
+  echo "netns $ns $nid $net" >> "$w/netns" || die "cannot record $ns in $w/netns: its custody stays unresolved (identity $nid)"
+  echo "intent veth $vr $ns" >> "$w/netns" || die "cannot record the intent for link $vr in $w/netns: not created (network namespace $ns is recorded: the teardown removes it)"
   if ! ip link add "$vr" type veth peer name "$vn" netns "$ns" 2> "$w/log/netns-up.err"; then
+    echo "released veth $vr" >> "$w/netns"
     die "link $vr could not be created: $(head -1 "$w/log/netns-up.err") (network namespace $ns is recorded: the teardown removes it)"
   fi
   lid=$(link_id "$vr")
-  case "$lid" in absent|unreadable) die "created link $vr, but its identity is $lid: not recorded (its namespace $ns is: the teardown removes it, and the pair with it)" ;; esac
-  echo "veth $vr $lid $ns" >> "$w/netns" || die "cannot record link $vr in $w/netns (its namespace $ns is recorded: the teardown removes it, and the pair with it)"
+  case "$lid" in absent|unreadable) die "created link $vr, but its identity is $lid: its custody stays unresolved (its namespace $ns is recorded: the teardown removes it, and the pair with it)" ;; esac
+  echo "veth $vr $lid $ns" >> "$w/netns" || die "cannot record link $vr in $w/netns: its custody stays unresolved (its namespace $ns is recorded: the teardown removes it, and the pair with it)"
   ip addr add "$ra/24" dev "$vr" && ip link set "$vr" up \
     && ip netns exec "$ns" ip addr add "$na/24" dev "$vn" \
     && ip netns exec "$ns" ip link set "$vn" up \
@@ -841,7 +852,7 @@ teardown)
     while read -r kind name id net; do
       [ -n "$kind" ] || continue
       case "$kind" in
-        veth) continue ;;
+        veth|intent|released) continue ;;
         netns) ;;
         *) echo "m0-own: unrecognized record in $w/netns ($kind $name): nothing touched, not certified" >&2; rc=1; continue ;;
       esac
@@ -871,6 +882,18 @@ teardown)
         2) echo "m0-own: the routes cannot be read: $net.0/24 not certified clear" >&2; gone=0 ;;
       esac
       [ "$gone" = 1 ] && echo "m0-own: removed network namespace $name" || rc=1
+    done <<< "$recs"
+    # Unresolved custody: an intent with neither its identity record nor a
+    # release. While its name exists the run may have created it: nothing
+    # is deleted by name, the run is not certified, the claim is kept.
+    while read -r kind what name rest; do
+      [ "$kind" = intent ] || continue
+      printf '%s\n' "$recs" | awk -v k="$what" -v n="$name" '($1 == k && $2 == n) || ($1 == "released" && $2 == k && $3 == n) { f = 1 } END { exit !f }' && continue
+      case "$what" in netns) cur=$(ns_id "$name") ;; veth) cur=$(link_id "$name") ;; *) cur=unreadable ;; esac
+      case "$cur" in
+        absent) echo "m0-own: $what $name: created by this run without a recorded identity, and gone now" ;;
+        *) echo "m0-own: $what $name may have been created by this run, but its identity was not recorded (custody unresolved, now $cur): not touched, not certified; remove it by hand once it is confirmed this run's" >&2; rc=1 ;;
+      esac
     done <<< "$recs"
   fi
   for h in ${holders[@]+"${holders[@]}"}; do
