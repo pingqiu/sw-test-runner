@@ -27,9 +27,9 @@
 # C1, C6 and NH; the cut-span check at the end fails the run, naming it,
 # when any cut lasted past ctrl_loss_tmo minus the heal's wait.
 #
-# A run with fault_net_cut but no cut_volumes, or without the topology, is
-# refused before anything is acquired (the guard below; v3_gen_run refuses
-# it too).
+# A run with fault_net_cut but no cut_volumes, or without the topology, or
+# with exclusive set other than true, is refused before anything is
+# acquired (the guard below; v3_gen_run refuses the first two too).
 #
 # One host, run as root (kernel NVMe/TCP, ip netns). Linux only.
 #
@@ -97,16 +97,20 @@ phases:
         cut_volumes: "{{ cut_volumes }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
-      # The guard, before anything is acquired: net cuts need the cut
-      # host's volumes and the T8 topology the run plan derives from them.
+      # The guard, before anything is acquired: the host alone (the span,
+      # fence and re-grant bounds are timing rules; an exclusive override is
+      # refused), and net cuts need the cut host's volumes and the T8
+      # topology the run plan derives from them.
       - action: exec
         node: host
         timeout: 10s
+        env.EXCL: "{{ exclusive }}"
         env.NC: "{{ fault_net_cut }}"
         env.CV: "{{ cut_volumes }}"
         env.RA: "{{ cut_root_addr }}"
         env.HOST: "{{ fault_net_cut_host }}"
         cmd: |
+          [ "$EXCL" = true ] || { echo "exclusive $EXCL: this scenario runs only with the host alone (exclusive true): refused before the claim" >&2; exit 2; }
           case "$NC" in ""|off) exit 0 ;; esac
           [ -n "$CV" ] || { echo "fault_net_cut $NC without cut_volumes: refused before the build" >&2; exit 2; }
           case "$RA" in 10.88.*.1) ;; *) echo "fault_net_cut $NC without the T8 topology (the run plan set no cut_root_addr): refused before the build" >&2; exit 2 ;; esac

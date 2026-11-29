@@ -27,7 +27,7 @@ func TestM2NetCutScenario(t *testing.T) {
 	RegisterPack(r)
 	var order []string
 	var gen, spec tr.Action
-	var guard, judge string
+	var guard, guardExcl, judge string
 	for _, p := range s.Phases {
 		for _, a := range p.Actions {
 			if !r.Has(a.Action) {
@@ -42,7 +42,7 @@ func TestM2NetCutScenario(t *testing.T) {
 			step := a.Action
 			switch {
 			case a.Action == "exec" && strings.Contains(cmd, "without cut_volumes"):
-				step, guard = "guard", a.Params["cmd"]
+				step, guard, guardExcl = "guard", a.Params["cmd"], a.Params["env.EXCL"]
 			case a.Action == "exec":
 				step = ""
 				for _, k := range [][2]string{{" claim ", "claim"}, {" preflight ", "preflight"}, {" netns-up ", "netns-up"}, {"go build", "build"},
@@ -68,6 +68,9 @@ func TestM2NetCutScenario(t *testing.T) {
 	want := "v3_run_plan guard claim preflight netns-up preflight build store v3_op_spec blockmasterrelay v3_gen_run teardown v3_run_header v3_history_end judge"
 	if got := strings.Join(order, " "); got != want {
 		t.Fatalf("order\n got %s\nwant %s", got, want)
+	}
+	if guardExcl != "{{ exclusive }}" {
+		t.Errorf("the guard does not read exclusive: %q", guardExcl)
 	}
 	if s.Env["checkers"] != "C0,C1,C6,NH" || s.Env["exclusive"] != "true" {
 		t.Errorf("checkers %q, exclusive %q", s.Env["checkers"], s.Env["exclusive"])
@@ -113,18 +116,23 @@ func TestM2NetCutScenario(t *testing.T) {
 		t.Skip("no bash: the guard's controls not run")
 	}
 	for _, c := range []struct {
-		nc, cv, ra, host string
-		code             int
+		nc, cv, ra, host, excl string
+		code                   int
 	}{
-		{"0.03", "v01", "10.88.21.1", "host0", 0},
-		{"off", "", "", "", 0},
-		{"0.03", "", "10.88.21.1", "host0", 2},
-		{"0.03", "v01", "{{ cut_root_addr }}", "host0", 2},
-		{"0.03", "v01", "", "host0", 2},
-		{"0.03", "v01", "10.88.21.1", "host1", 2},
+		{"0.03", "v01", "10.88.21.1", "host0", "true", 0},
+		{"off", "", "", "", "true", 0},
+		{"0.03", "", "10.88.21.1", "host0", "true", 2},
+		{"0.03", "v01", "{{ cut_root_addr }}", "host0", "true", 2},
+		{"0.03", "v01", "", "host0", "true", 2},
+		{"0.03", "v01", "10.88.21.1", "host1", "true", 2},
+		// The exclusive override is refused: the scenario's timing and
+		// topology need the host alone.
+		{"0.03", "v01", "10.88.21.1", "host0", "false", 2},
+		{"off", "", "", "", "false", 2},
+		{"0.03", "v01", "10.88.21.1", "host0", "", 2},
 	} {
 		cmd := exec.Command(bash, "-c", guard)
-		cmd.Env = append(cmd.Environ(), "NC="+c.nc, "CV="+c.cv, "RA="+c.ra, "HOST="+c.host)
+		cmd.Env = append(cmd.Environ(), "NC="+c.nc, "CV="+c.cv, "RA="+c.ra, "HOST="+c.host, "EXCL="+c.excl)
 		code := 0
 		if err := cmd.Run(); err != nil {
 			e, ok := err.(*exec.ExitError)
