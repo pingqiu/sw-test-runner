@@ -312,11 +312,13 @@ teardown)
   # Newest first: the run's own processes before the store they depend on.
   # The list is read once; an unreadable list certifies nothing.
   list=$(tac "$w/owned") || { echo "m0-own: cannot read $w/owned: cleanup not certified" >&2; exit 1; }
-  while read -r pid st name; do
-    [ -n "$pid" ] || continue
+  # stop_owned PID START NAME: stop one recorded process by its identity;
+  # rc=1 when it cannot be certified gone.
+  stop_owned() {
+    local pid=$1 st=$2 name=$3
     case "$(proc_state "$pid" "$st")" in
-      gone) echo "m0-own: $name (pid $pid) already gone or recycled: untouched"; continue ;;
-      unreadable) echo "m0-own: identity of $name (pid $pid) unreadable: not certified" >&2; rc=1; continue ;;
+      gone) echo "m0-own: $name (pid $pid) already gone or recycled: untouched"; return ;;
+      unreadable) echo "m0-own: identity of $name (pid $pid) unreadable: not certified" >&2; rc=1; return ;;
     esac
     kill "$pid" 2>/dev/null
     for i in $(seq 1 60); do [ "$(proc_state "$pid" "$st")" = running ] || break; sleep 0.5; done
@@ -326,6 +328,15 @@ teardown)
       running) echo "m0-own: $name (pid $pid) still running" >&2; rc=1 ;;
       *) echo "m0-own: $name (pid $pid): its state after the stop is unreadable: not certified" >&2; rc=1 ;;
     esac
+  }
+  # The claim holder is released last, and only after every other process
+  # and every controller of this run is certified gone: until then another
+  # run must not take the slots (or the host, for an exclusive run).
+  holders=()
+  while read -r pid st name; do
+    [ -n "$pid" ] || continue
+    [ "$name" = claim-holder ] && { holders+=("$pid $st"); continue; }
+    stop_owned "$pid" "$st" "$name"
   done <<< "$list"
   # The kernel removes a deleted controller asynchronously: wait (bounded)
   # until none of this run's prefix is left before calling one a leftover.
@@ -340,6 +351,14 @@ teardown)
     sleep 0.25
   done
   [ -z "$left" ] || { echo "m0-own: controllers of this run remain after 10 s:$left" >&2; rc=1; }
+  for h in ${holders[@]+"${holders[@]}"}; do
+    set -- $h
+    if [ "$rc" = 0 ]; then
+      stop_owned "$1" "$2" claim-holder
+    else
+      echo "m0-own: the claim is kept (claim holder pid $1): this run's resources above are not certified gone, so no other run may take its slots; once they are cleared, release it with: m0-own.sh teardown $w $tok $prefix" >&2
+    fi
+  done
   # The leftover judged above is this run's prefix only; the machine's
   # totals are information, never judged (other runs own the rest).
   nc=0; for d in "$SYS"/nvme*; do [ -e "$d" ] && nc=$((nc + 1)); done

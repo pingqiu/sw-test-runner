@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Controls of m0-own.sh's concurrency checks (DAG F5): the claim holds the
@@ -214,4 +215,97 @@ func readFile(t *testing.T, p string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// holderOf is the claim holder's pid and start time from a run's ledger.
+func holderOf(t *testing.T, work string) (string, string) {
+	t.Helper()
+	for _, l := range strings.Split(readFile(t, filepath.Join(work, "owned")), "\n") {
+		if f := strings.Fields(l); len(f) == 3 && f[2] == "claim-holder" {
+			return f[0], f[1]
+		}
+	}
+	t.Fatalf("no claim holder in %s/owned", work)
+	return "", ""
+}
+
+// The teardown keeps the claim until every other process and every
+// controller of the run is certified gone: a competing exclusive claim in
+// that window is refused. A delayed controller removal: refused while the
+// teardown waits, granted after it. A failed process cleanup: the claim is
+// kept with the recovery command named; granted after a clean teardown.
+func TestOwnTeardownKeepsTheClaimUntilEverythingIsGone(t *testing.T) {
+	needLinux(t)
+	env, dir := claimEnv(t), t.TempDir()
+	const prefix = "nqn.2026-11.io.seaweedfs:op-t3-"
+	// A delayed controller removal.
+	w := filepath.Join(dir, "run")
+	tok := claimed(t, env, w, "21", "false")
+	sys := t.TempDir()
+	fakeController(t, sys, "nvme3", prefix+"v1")
+	done := make(chan struct{})
+	var tdOut string
+	var tdCode int
+	go func() {
+		tdOut, tdCode = own(t, append(append([]string{}, env...), "NVME_SYSFS="+sys), "teardown", w, tok, prefix)
+		close(done)
+	}()
+	time.Sleep(1500 * time.Millisecond) // the teardown waits for the controller
+	if out, code := own(t, env, "claim", filepath.Join(dir, "excl1"), "40", "true"); code == 0 {
+		t.Fatalf("an exclusive claim while the teardown waited for a controller: exit %d %q", code, out)
+	}
+	if err := os.RemoveAll(filepath.Join(sys, "nvme3")); err != nil { // the kernel removes it, late
+		t.Fatal(err)
+	}
+	<-done
+	if tdCode != 0 {
+		t.Fatalf("teardown after the late removal: exit %d %q", tdCode, tdOut)
+	}
+	claimed(t, env, filepath.Join(dir, "excl1b"), "40", "true")
+	own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", filepath.Join(dir, "excl1b"), strings.TrimSpace(readFile(t, filepath.Join(dir, "excl1b", ".owner"))), "nqn.x:t-")
+
+	// A failed process cleanup: a recorded process whose identity cannot be read.
+	w2 := filepath.Join(dir, "run2")
+	tok2 := claimed(t, env, w2, "22", "false")
+	hp, hst := holderOf(t, w2)
+	proc := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(proc, hp), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proc, hp, "stat"), []byte(readFile(t, "/proc/"+hp+"/stat")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(proc, "999999", "stat"), 0o755); err != nil { // stat a directory: unreadable
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(w2, "owned"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("999999 1 stuck\n")
+	f.Close()
+	out, code := own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir(), "PROC="+proc), "teardown", w2, tok2, prefix)
+	if code == 0 || !strings.Contains(out, "the claim is kept (claim holder pid "+hp+")") || !strings.Contains(out, "m0-own.sh teardown "+w2+" "+tok2+" "+prefix) {
+		t.Fatalf("a failed cleanup: exit %d %q", code, out)
+	}
+	if startOf(t, mustAtoi(t, hp)) != hst {
+		t.Fatal("the claim holder was stopped after a failed cleanup")
+	}
+	if out, code := own(t, env, "claim", filepath.Join(dir, "excl2"), "40", "true"); code == 0 {
+		t.Fatalf("an exclusive claim after a failed cleanup: exit %d %q", code, out)
+	}
+	// The recovery: a teardown that certifies everything releases the claim.
+	if out, code := own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", w2, tok2, prefix); code != 0 {
+		t.Fatalf("the recovery teardown: exit %d %q", code, out)
+	}
+	claimed(t, env, filepath.Join(dir, "excl2b"), "40", "true")
+}
+
+func mustAtoi(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
