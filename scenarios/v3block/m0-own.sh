@@ -25,11 +25,15 @@
 #                                             namespace, VETH_NS NS_ADDR/24 and lo up inside it.
 #                                             Refused (exit 2, nothing built) when NETNS or
 #                                             VETH_ROOT exists, or any address or route of the
-#                                             /24 is in use in the root namespace. What it builds
-#                                             is recorded in WORK/netns BEFORE it is built, so the
-#                                             teardown removes a half-built one too; the root
-#                                             namespace's nft ruleset is never touched (a cut's
-#                                             table lives inside NETNS)
+#                                             /24 is in use in the root namespace. Each create
+#                                             refuses an existing name itself (after the checks
+#                                             too), and an object is recorded in WORK/netns only
+#                                             AFTER this run created it, with its identity (the
+#                                             namespace's nsfs inode, the link's ifindex): the
+#                                             teardown deletes only a recorded object that still
+#                                             has that identity, never one that was there before
+#                                             or replaced it. The root namespace's nft ruleset is
+#                                             never touched (a cut's table lives inside NETNS)
 #   m0-own.sh cut WORK TOKEN NETNS TABLE ROOT_ADDR FAILSAFE MAX_CUT BARRIER PROBE_PORT SERVER_PORTS HOST_PORTS
 #                                             T8's network cut of host 0 (a namespace of WORK/netns):
 #                                             nft table inet TABLE INSIDE NETNS drops TCP BY PORT, on
@@ -224,14 +228,37 @@ armed_failsafes() {
   return 0
 }
 
-# our_netns WORK NETNS: NETNS is one this run built (WORK/netns).
-our_netns() {
-  [ -s "$1/netns" ] && awk '{print $1}' "$1/netns" | grep -qx -- "$2"
+# ns_id NETNS: the identity of network namespace NETNS (the device and
+# inode of the namespace its name is bound to), "absent" when no such name
+# exists, "unreadable" when it cannot be read.
+ns_id() {
+  local f=${OWN_NETNS_DIR:-/var/run/netns}/$1
+  [ -e "$f" ] || { echo absent; return 0; }
+  stat -L -c '%d:%i' "$f" 2> /dev/null || echo unreadable
 }
 
-# route_of NET: a route of NET.0/24 (NET: three octets) in the root namespace.
+# link_id LINK: the ifindex of LINK in the root namespace, "absent" when no
+# such link exists, "unreadable" when it cannot be read.
+link_id() {
+  [ -e "/sys/class/net/$1" ] || { echo absent; return 0; }
+  cat "/sys/class/net/$1/ifindex" 2> /dev/null || echo unreadable
+}
+
+# our_netns WORK NETNS: NETNS is one this run created (a "netns" record of
+# WORK/netns) and its name still has the identity recorded.
+our_netns() {
+  local id
+  [ -s "$1/netns" ] || return 1
+  id=$(awk -v n="$2" '$1 == "netns" && $2 == n { print $3 }' "$1/netns" | tail -1)
+  [ -n "$id" ] && [ "$(ns_id "$2")" = "$id" ]
+}
+
+# route_of NET: exit 0 when a route of NET.0/24 (NET: three octets) exists
+# in the root namespace, 1 when none does, 2 when the routes cannot be read.
 route_of() {
-  ip route | awk -v n="$1." 'index($1, n) == 1 { f = 1 } END { exit !f }'
+  local out
+  out=$(ip route) || return 2
+  printf '%s\n' "$out" | awk -v n="$1." 'index($1, n) == 1 { f = 1 } END { exit !f }'
 }
 
 # ledger_proc NAME: "pid start" of the last process recorded as NAME in the
@@ -421,22 +448,42 @@ netns-up)
   net=${ra%.*}
   [ "${na%.*}" = "$net" ] || die "$ra and $na are not of one /24"
   why=()
-  ip netns list | awk '{print $1}' | grep -qx -- "$ns" && why+=("network namespace $ns already exists")
-  ip link show "$vr" > /dev/null 2>&1 && why+=("link $vr already exists")
-  ip -o addr show | grep -qF " $net." && why+=("an address of $net.0/24 is in use in the root namespace")
-  route_of "$net" && why+=("a route of $net.0/24 exists in the root namespace")
+  # The checks (OWN_TEST_SKIP_PRECHECK, a control, skips them: a name taken
+  # between the checks and the create must be refused by the create itself).
+  if [ -z "${OWN_TEST_SKIP_PRECHECK:-}" ]; then
+    [ "$(ns_id "$ns")" = absent ] || why+=("network namespace $ns already exists")
+    [ "$(link_id "$vr")" = absent ] || why+=("link $vr already exists")
+    a=$(ip -o addr show) || why+=("the root namespace's addresses cannot be read")
+    printf '%s' "$a" | grep -qF " $net." && why+=("an address of $net.0/24 is in use in the root namespace")
+    route_of "$net"; case $? in 0) why+=("a route of $net.0/24 exists in the root namespace") ;; 2) why+=("the root namespace's routes cannot be read") ;; esac
+  fi
   if [ "${#why[@]}" -gt 0 ]; then
     for r in "${why[@]}"; do echo "m0-own: netns-up refused: $r" >&2; done
     exit 2
   fi
-  echo "$ns $vr $net" >> "$w/netns" || die "cannot record $ns in $w/netns: nothing built"
-  ip netns add "$ns" \
-    && ip link add "$vr" type veth peer name "$vn" netns "$ns" \
-    && ip addr add "$ra/24" dev "$vr" && ip link set "$vr" up \
+  mkdir -p "$w/log"
+  # Acquire, then record: the create refuses an existing name; only what
+  # this run created is recorded, with its identity. A created object whose
+  # identity cannot be read is left in place unrecorded (never deleted by
+  # name) and named.
+  if ! ip netns add "$ns" 2> "$w/log/netns-up.err"; then
+    echo "m0-own: netns-up refused: network namespace $ns could not be created: $(head -1 "$w/log/netns-up.err"); nothing built, nothing recorded" >&2
+    exit 2
+  fi
+  nid=$(ns_id "$ns")
+  case "$nid" in absent|unreadable) die "created network namespace $ns, but its identity is $nid: not recorded, left in place for an operator" ;; esac
+  echo "netns $ns $nid $net" >> "$w/netns" || die "cannot record $ns in $w/netns: it is left in place for an operator (identity $nid)"
+  if ! ip link add "$vr" type veth peer name "$vn" netns "$ns" 2> "$w/log/netns-up.err"; then
+    die "link $vr could not be created: $(head -1 "$w/log/netns-up.err") (network namespace $ns is recorded: the teardown removes it)"
+  fi
+  lid=$(link_id "$vr")
+  case "$lid" in absent|unreadable) die "created link $vr, but its identity is $lid: not recorded (its namespace $ns is: the teardown removes it, and the pair with it)" ;; esac
+  echo "veth $vr $lid $ns" >> "$w/netns" || die "cannot record link $vr in $w/netns (its namespace $ns is recorded: the teardown removes it, and the pair with it)"
+  ip addr add "$ra/24" dev "$vr" && ip link set "$vr" up \
     && ip netns exec "$ns" ip addr add "$na/24" dev "$vn" \
     && ip netns exec "$ns" ip link set "$vn" up \
     && ip netns exec "$ns" ip link set lo up \
-    || die "could not build $ns (recorded in $w/netns: the teardown removes what was built)"
+    || die "could not configure $ns and $vr (both recorded: the teardown removes them)"
   echo "m0-own: netns-up ok: $ns, $vr $ra/24 (root) <-> $vn $na/24 ($ns)" ;;
 cut)
   w=$2 tok=$3 ns=$4 table=$5 ra=$6 fsec=$7 maxcut=$8 barrier=$9 pport=${10} sports=${11:-} hports=${12:-}
@@ -736,27 +783,59 @@ teardown)
     sleep 0.25
   done
   [ -z "$left" ] || { echo "m0-own: controllers of this run remain after 10 s:$left" >&2; rc=1; }
-  # The run's network namespaces (netns-up), after its processes: one a
-  # process still runs in is not removed (it is not this run's to kill by
-  # name) and the teardown fails. Removed: the namespace, its veth (the
-  # pair goes with it), and no route of its /24 left in the root namespace.
+  # The run's network objects (netns-up), after its processes: only what
+  # this run created (a WORK/netns record) and only while its name still
+  # has the identity recorded. A name now held by another object, or an
+  # identity that cannot be read, is left untouched and not certified (the
+  # claim is kept). A namespace a process still runs in is not removed (it
+  # is not this run's to kill by name). Unreadable evidence (the pids, the
+  # identities, the routes) is never taken for absence.
   if [ -s "$w/netns" ]; then
-    while read -r ns vr net; do
-      [ -n "$ns" ] || continue
-      if ip netns list | awk '{print $1}' | grep -qx -- "$ns"; then
-        pids=$(ip netns pids "$ns" 2> /dev/null | tr '\n' ' ')
-        if [ -n "${pids// /}" ]; then
-          echo "m0-own: network namespace $ns still runs pids $pids: not removed" >&2; rc=1; continue
-        fi
-        ip netns del "$ns" || { echo "m0-own: delete of network namespace $ns failed" >&2; rc=1; continue; }
-      fi
-      ip link del "$vr" 2> /dev/null
+    recs=$(cat "$w/netns") || { echo "m0-own: cannot read $w/netns: not certified" >&2; rc=1; recs=""; }
+    # Links first, by their recorded ifindex.
+    while read -r kind name id rest; do
+      [ "$kind" = veth ] || continue
+      case "$(link_id "$name")" in
+        absent) echo "m0-own: link $name already gone" ;;
+        "$id") ip link del "$name" 2> /dev/null || { echo "m0-own: delete of link $name failed" >&2; rc=1; } ;;
+        unreadable) echo "m0-own: the identity of link $name cannot be read: untouched, not certified" >&2; rc=1 ;;
+        *) echo "m0-own: link $name is not this run's (ifindex $(link_id "$name"), recorded $id): untouched, not certified" >&2; rc=1 ;;
+      esac
+    done <<< "$recs"
+    while read -r kind name id net; do
+      [ -n "$kind" ] || continue
+      case "$kind" in
+        veth) continue ;;
+        netns) ;;
+        *) echo "m0-own: unrecognized record in $w/netns ($kind $name): nothing touched, not certified" >&2; rc=1; continue ;;
+      esac
+      cur=$(ns_id "$name")
+      case "$cur" in
+        absent) echo "m0-own: network namespace $name already gone" ;;
+        "$id")
+          if ! pids=$(ip netns pids "$name" 2>&1); then
+            echo "m0-own: the pids of network namespace $name cannot be read ($pids): not removed, not certified" >&2; rc=1; continue
+          fi
+          pids=$(printf '%s' "$pids" | tr '\n' ' ')
+          if [ -n "${pids// /}" ]; then
+            echo "m0-own: network namespace $name still runs pids $pids: not removed" >&2; rc=1; continue
+          fi
+          ip netns del "$name" || { echo "m0-own: delete of network namespace $name failed" >&2; rc=1; continue; } ;;
+        unreadable) echo "m0-own: the identity of network namespace $name cannot be read: untouched, not certified" >&2; rc=1; continue ;;
+        *) echo "m0-own: network namespace $name is not this run's (identity $cur, recorded $id): untouched, not certified" >&2; rc=1; continue ;;
+      esac
       gone=1
-      ip netns list | awk '{print $1}' | grep -qx -- "$ns" && { echo "m0-own: network namespace $ns remains" >&2; gone=0; }
-      ip link show "$vr" > /dev/null 2>&1 && { echo "m0-own: link $vr remains" >&2; gone=0; }
-      route_of "$net" && { echo "m0-own: a route of $net.0/24 remains" >&2; gone=0; }
-      [ "$gone" = 1 ] && echo "m0-own: removed network namespace $ns and link $vr" || rc=1
-    done < "$w/netns"
+      case "$(ns_id "$name")" in
+        absent) ;;
+        "$id") echo "m0-own: network namespace $name remains" >&2; gone=0 ;;
+        unreadable) echo "m0-own: network namespace $name: its absence cannot be read" >&2; gone=0 ;;
+      esac
+      route_of "$net"; case $? in
+        0) echo "m0-own: a route of $net.0/24 remains" >&2; gone=0 ;;
+        2) echo "m0-own: the routes cannot be read: $net.0/24 not certified clear" >&2; gone=0 ;;
+      esac
+      [ "$gone" = 1 ] && echo "m0-own: removed network namespace $name" || rc=1
+    done <<< "$recs"
   fi
   for h in ${holders[@]+"${holders[@]}"}; do
     set -- $h
