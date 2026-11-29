@@ -368,11 +368,18 @@ spawn)
   for i in $(seq 1 200); do [ -s "$pidf" ] || [ -s "$pidf.fail" ] && break; sleep 0.05; done
   [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
   pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
-  st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
+  # exited WHY: the daemon is gone before it listened. When its log says the
+  # address was in use, the lost bind is named by who holds the port
+  # (lost_bind), whether it exited at once or later; otherwise the daemon
+  # failed. The log is where spawn wrote it ($log, set by --log).
+  exited() {
+    grep -qi 'address already in use' "$log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
+    die "$name $1 (see $log)"
+  }
+  st=$(start_of "$pid") || exited "exited at once"
   for i in $(seq 1 240); do
     if [ "$(start_of "$pid" 2>/dev/null)" != "$st" ]; then
-      grep -qi 'address already in use' "$log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
-      die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
+      exited "(pid $pid) exited before it listened"
     fi
     all=1
     for p in "${ports[@]}"; do held=$(listening "$p") && printf '%s\n' "$held" | grep -qx "$pid" || all=0; done
