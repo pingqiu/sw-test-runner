@@ -559,10 +559,12 @@ case "$2:$4" in
   status:a) echo '{"power_state":"stopped","code":"OK"}' ;;
   status:b) echo '{"power_state":"running","code":"OK"}' ;;
   status:c) echo '{"code":"UNKNOWN"}' ;;
+  status:d) [ "$6" = --shared-rg ] && echo '{"power_state":"stopped","code":"OK"}' || echo '{"code":"USAGE"}' ;;
   stop:a) echo '{"power_state":"deallocated","code":"OK"}' ;;
+  stop:d) [ "$6" = --shared-rg ] && echo '{"power_state":"deallocated","code":"OK"}' ;;
 esac
 `), 0o755)
-	cmd := exec.Command("bash", filepath.Join("..", "..", "provision", "standing", "reaper.sh"), fake, "a:rg-a-standing-20261121", "b:rg-b-standing-20261121", "c:rg-c-standing-20261121")
+	cmd := exec.Command("bash", filepath.Join("..", "..", "provision", "standing", "reaper.sh"), fake, "a:rg-a-standing-20261121", "b:rg-b-standing-20261121", "c:rg-c-standing-20261121", "d:seaweedfs-lab:shared")
 	cmd.Env = append(os.Environ(), "REAP_ONCE=1", "REAP_STATE="+filepath.Join(dir, "state"))
 	out, err := cmd.CombinedOutput()
 	if err != nil { // c is UNKNOWN once: logged, not yet an alert (REAP_ALERT_AFTER default 3)
@@ -578,8 +580,8 @@ esac
 			stops = append(stops, l)
 		}
 	}
-	if len(stops) != 1 || stops[0] != "standing stop --name a --resource-group rg-a-standing-20261121" {
-		t.Fatalf("reaper must deallocate only the stopped box a: %q (output %s)", stops, out)
+	if len(stops) != 2 || stops[0] != "standing stop --name a --resource-group rg-a-standing-20261121" || stops[1] != "standing stop --name d --resource-group seaweedfs-lab --shared-rg" {
+		t.Fatalf("reaper must deallocate only the stopped boxes a and d (d in a shared RG, with --shared-rg): %q (output %s)", stops, out)
 	}
 }
 

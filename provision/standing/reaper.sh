@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# reaper.sh SEAWEED_CLOUD NAME:RG [NAME:RG...]: the controller-side half of the idle guard. The box holds no Azure
+# reaper.sh SEAWEED_CLOUD NAME:RG[:shared] [...]: the controller-side half of the idle guard. The box holds no Azure
 # identity, so its idle guard can only power the OS off, which leaves the VM "stopped" (allocated, compute still
 # billing). Every REAP_INTERVAL seconds (default 300) this asks `standing status` for each box and runs `standing stop`
 # (= deallocate) for a box reported stopped. Anything else (running, deallocated) is left alone and logged.
@@ -8,7 +8,7 @@
 # REAP_STATE (default ~/.local/state/seaweed-cloud/standing/reaper) keeps the per-box failure counts across passes and
 # the "last" stamp (time of the last completed pass) that the cost line reports.
 set -uo pipefail
-[ $# -ge 2 ] || { echo "usage: reaper.sh SEAWEED_CLOUD NAME:RG [NAME:RG...]" >&2; exit 2; }
+[ $# -ge 2 ] || { echo "usage: reaper.sh SEAWEED_CLOUD NAME:RG[:shared] [NAME:RG[:shared]...]" >&2; exit 2; }
 sc=$1; shift
 interval=${REAP_INTERVAL:-300} after=${REAP_ALERT_AFTER:-3}
 st=${REAP_STATE:-$HOME/.local/state/seaweed-cloud/standing/reaper}
@@ -17,10 +17,15 @@ state() { sed -n 's/.*"power_state":"\([a-z]*\)".*/\1/p' <<< "$1"; }
 while :; do
   alert=0
   for box in "$@"; do
-    name=${box%%:*} rg=${box#*:} ok=1
-    out=$("$sc" standing status --name "$name" --resource-group "$rg" 2>&1); s=$(state "$out")
+    name=${box%%:*} rest=${box#*:} ok=1
+    rg=${rest%%:*} flags=()
+    # NAME:RG:shared is a box in an existing, shared RG (standing ... --shared-rg)
+    if [ "$rest" != "$rg" ]; then
+      if [ "${rest#*:}" = shared ]; then flags=(--shared-rg); else rg=""; fi
+    fi
+    out=$("$sc" standing status --name "$name" --resource-group "$rg" "${flags[@]}" 2>&1); s=$(state "$out")
     if [ "$s" = stopped ]; then
-      r=$("$sc" standing stop --name "$name" --resource-group "$rg" 2>&1); rs=$(state "$r")
+      r=$("$sc" standing stop --name "$name" --resource-group "$rg" "${flags[@]}" 2>&1); rs=$(state "$r")
       [ "$rs" = deallocated ] || [ "$rs" = deallocating ] || ok=0
       echo "$(date -u +%FT%TZ) $name: stopped (allocated, billing) -> deallocate: ${rs:-FAILED} $(tail -c 160 <<< "$r")"
     elif [ -z "$s" ] || [ "$s" = UNKNOWN ]; then
