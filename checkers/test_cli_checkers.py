@@ -23,7 +23,7 @@ class Checkers(unittest.TestCase):
     def test_the_m0_set_passes_on_the_m0_run(self):
         code, out = run('--checkers', 'C0,C1,C2,C3,C7')
         self.assertEqual(code, 0, out)
-        self.assertIn('C6 FAIL (not required)', out)
+        self.assertIn('C6 FAIL (coverage) (not required)', out)
 
     def test_all_by_default(self):
         # The M0 run exercises no fault: C6, DUR and MO answer FAIL (not exercised).

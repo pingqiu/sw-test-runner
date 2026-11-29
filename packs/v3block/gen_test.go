@@ -1176,6 +1176,12 @@ func pairGaps(ops []GenOp) []string {
 						for b := range content[t] {
 							common = common || content[s][b]
 						}
+						// The release probe stands for the target's direction
+						// when the checker's exemption holds for it
+						// (checks.json c3_exemption, probeExempts).
+						if side == t && v == s && o.Forced == "probe" && probeExempts(ops, s, t, answer) {
+							continue
+						}
 						if common && !crossed[s+"|"+t+"|"+side] {
 							bad = append(bad, fmt.Sprintf("op %d %s %s: no write on %s read back across", o.No, o.Action, v, side))
 						}
@@ -1521,7 +1527,7 @@ func pairsUnexercised(ops []GenOp, notes []string) []string {
 	var bad []string
 	for _, p := range pairs {
 		key := p.s + "|" + p.t
-		if crossed[key+"|"+p.s] && crossed[key+"|"+p.t] {
+		if crossed[key+"|"+p.s] && (crossed[key+"|"+p.t] || probeExempts(ops, p.s, p.t, answer)) {
 			continue
 		}
 		excused := false
@@ -1666,6 +1672,99 @@ func TestOutOfRunVolumesAreObservedAndReadIfServing(t *testing.T) {
 		}
 		if !c.reads && slices.Contains(got, "read 2 5") {
 			t.Fatalf("%s: read a volume that does not serve: %q", name, got)
+		}
+	}
+}
+
+// probeExempts is the checker's exemption (checks.json c3_exemption,
+// checkers/history_check.py release_probe_exempts) on a proposal list
+// answered as outcome answers it: the target -> source of the pair (s, t)
+// is exempt only for a release of t by s, after their restore, that is
+// DECLARED (proposed forced "probe"), answered refused, with no write to t
+// (ok or unknown) between the restore and it, with s stopped at it (an ok
+// stop after its last ok attach) and never serving after it (no ok or
+// unknown attach, no ok read or write of s).
+func probeExempts(ops []GenOp, s, t string, outcome func(GenOp) string) bool {
+	restored := -1
+	for i, o := range ops {
+		if o.Action == "v3_op_restore" && o.Volume == s && o.Params["target_volume"] == t && o.Negative == "" && outcome(o) == "ok" {
+			restored = i
+		}
+		if restored < 0 || o.Action != "v3_op_release" || o.Volume != s || o.Params["target_volume"] != t {
+			continue
+		}
+		if o.Forced != "probe" || outcome(o) != "refused" {
+			continue
+		}
+		written, attached, stopped := false, -1, -1
+		for j := restored + 1; j < i; j++ {
+			p, out := ops[j], outcome(ops[j])
+			switch {
+			case p.Action == "v3_op_write" && p.Volume == t && (out == "ok" || out == "unknown"):
+				written = true
+			case p.Action == "v3_op_attach" && p.Volume == s && out == "ok":
+				attached = j
+			case p.Action == "v3_op_stop" && p.Volume == s && out == "ok":
+				stopped = j
+			}
+		}
+		serves := false
+		for _, p := range ops[i+1:] {
+			out := outcome(p)
+			if p.Volume == s && ((p.Action == "v3_op_attach" || p.Action == "v3_op_read" || p.Action == "v3_op_write") && out == "ok" ||
+				p.Action == "v3_op_attach" && out == "unknown") {
+				serves = true // an unknown attach may have brought the source back
+			}
+		}
+		if !written && stopped > attached && !serves {
+			return true
+		}
+	}
+	return false
+}
+
+// The oracles' excuse is the checker's rule, not a looser one: a declared,
+// refused probe release of a stopped source with the target unwritten
+// exempts; a release answered ok, a target write before it, an undeclared
+// release, a source serving at it or after it do not.
+func TestProbeExemptsIsTheCheckersRule(t *testing.T) {
+	stop := op("v3_op_stop", "g1")
+	stop.Forced = "probe"
+	rel := op("v3_op_release", "g1", "target_volume", "g2", "expect", "refused")
+	rel.Negative, rel.Forced = limReleaseLive, "probe"
+	base := []GenOp{op("v3_op_create", "g1"), op("v3_op_attach", "g1", "host", "0"), op("v3_op_write", "g1", "lbas", "1", "round", "r"),
+		op("v3_op_snapshot", "g1", "name", "g1-s1"), op("v3_op_restore", "g1", "snapshot", "g1-s1", "target_volume", "g2"),
+		op("v3_op_attach", "g2", "host", "0")}
+	with := func(extra ...GenOp) []GenOp { return append(slices.Clone(base), extra...) }
+	if !probeExempts(with(stop, rel), "g1", "g2", answer) {
+		t.Fatal("the declared probe on a stopped source was not exempt")
+	}
+	okRel := func(o GenOp) string {
+		if o.Action == "v3_op_release" {
+			return "ok"
+		}
+		return answer(o)
+	}
+	undeclared := rel
+	undeclared.Forced = ""
+	for name, c := range map[string]struct {
+		ops     []GenOp
+		outcome func(GenOp) string
+	}{
+		"the release answered ok":              {with(stop, rel), okRel},
+		"a target write before the release":    {with(op("v3_op_write", "g2", "lbas", "1", "round", "w"), stop, rel), answer},
+		"an undeclared release":                {with(stop, undeclared), answer},
+		"the source serving at the release":    {with(rel), answer},
+		"the source serving after the release": {with(stop, rel, op("v3_op_attach", "g1", "host", "0")), answer},
+		"an unknown attach of the source after the release": {with(stop, rel, op("v3_op_attach", "g1", "host", "1")), func(o GenOp) string {
+			if o.Action == "v3_op_attach" && o.Params["host"] == "1" {
+				return "unknown"
+			}
+			return answer(o)
+		}},
+	} {
+		if probeExempts(c.ops, "g1", "g2", c.outcome) {
+			t.Errorf("%s: exempt", name)
 		}
 	}
 }

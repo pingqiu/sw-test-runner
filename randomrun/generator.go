@@ -403,6 +403,18 @@ func (g *Generator) Coverage() map[string]any {
 		for k, v := range g.fcells {
 			fcells[k] = v
 		}
+		// A model's own fault cells (FaultCeller), in a run with holder
+		// kills (ordinary or in-operation): possible in principle, reached
+		// when counted above zero.
+		if fc, ok := g.m.(FaultCeller); ok && (g.cfg.Faults != 0 || len(g.cfg.InOp.During) != 0) {
+			for c, n := range fc.FaultCells() {
+				if n > 0 {
+					fcells[c] = n
+				} else {
+					missed = append(missed, c)
+				}
+			}
+		}
 		var want []string
 		if g.cfg.Faults != 0 {
 			for _, p := range g.cfg.FaultProcesses {
@@ -462,6 +474,14 @@ func (g *Generator) Coverage() map[string]any {
 	}
 	if notes := g.m.Notes(); len(notes) > 0 {
 		cov["notes"] = notes
+	}
+	// A model's own coverage (CoverageExtra): its keys beside these.
+	if x, ok := g.m.(interface{ CoverageExtra() map[string]any }); ok {
+		for k, v := range x.CoverageExtra() {
+			if _, taken := cov[k]; !taken {
+				cov[k] = v
+			}
+		}
 	}
 	return cov
 }

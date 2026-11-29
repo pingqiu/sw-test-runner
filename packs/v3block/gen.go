@@ -260,6 +260,9 @@ type blockModel struct {
 	lastW map[string]map[int]wrote
 	c3    map[string]*c3Pair
 	wins  []*pairWin
+	hold  holdCost
+	// asideChosen: the run's pair for the release probe is chosen (setAside).
+	asideChosen bool
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -378,10 +381,13 @@ func (m *blockModel) firstName(ok func(v *genVol) bool) string {
 // that the operator pages do not say is refused.
 func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	var cs []GenOp
+	withheld := 0
+	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
 		// A side of a pending restore pair is not stopped, moved or deleted
 		// before its pair window (C3).
-		if (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && m.pending(m.vols[o.Volume]) {
+		if (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && m.held(m.vols[o.Volume]) {
+			withheld++
 			return
 		}
 		cs = append(cs, o)
@@ -425,7 +431,13 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			add(op("v3_op_delete", n))
 		case stServing:
 			if !v.fenced {
-				add(op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next)))
+				// The set-aside target stays unwritten until its release
+				// probe ran (the probe may wait for its source's lease).
+				if m.probeTarget(v) {
+					withheld++
+				} else {
+					add(op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next)))
+				}
 				add(op("v3_op_read", n, "lbas", m.readLBAs(r, v)))
 			}
 			if len(v.snaps) < MaxSnapshots {
@@ -436,8 +448,14 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 					add(op("v3_op_snapshot_delete", n, "name", s))
 					// A snapshot of a restore target names its source's chunks
 					// and cannot be restored (SD:688, SD:693).
+					// Not from a source set aside for the release probe: its
+					// stop would end a second pair's C3 directions.
 					if unborn != "" && v.source == "" {
-						add(op("v3_op_restore", n, "snapshot", s, "target_volume", unborn))
+						if m.probeSource(v) {
+							m.hold.probeRestores++
+						} else {
+							add(op("v3_op_restore", n, "snapshot", s, "target_volume", unborn))
+						}
 					}
 					break
 				}
@@ -459,6 +477,8 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 // other documented refusal would answer first, so the limit names the cause.
 func (m *blockModel) Negatives() []GenOp {
 	var cs []GenOp
+	withheld := 0 // held candidates, counted once per enumeration
+	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp, limit string) {
 		o.Params["expect"] = "refused"
 		o.Negative = limit
@@ -478,7 +498,9 @@ func (m *blockModel) Negatives() []GenOp {
 			// Answered unknown (the actions cannot prove it changed
 			// nothing), it takes its volume out of the run: not on a side of
 			// a pending restore pair, whose C3 directions it would end.
-			if len(v.snaps) >= MaxSnapshots && (oldPairs || !m.pending(v)) {
+			if len(v.snaps) >= MaxSnapshots && !oldPairs && m.held(v) {
+				withheld++
+			} else if len(v.snaps) >= MaxSnapshots {
 				add(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)), limEleventhSnap)
 			}
 			if len(v.snaps) > 0 {
@@ -567,7 +589,7 @@ func (m *blockModel) Negatives() []GenOp {
 func (m *blockModel) Learn(o GenOp, outcome string) {
 	v := m.vols[o.Volume]
 	m.c3Learn(o, outcome)
-	if o.Forced == "pair" {
+	if o.Forced == "pair" || o.Forced == "probe" {
 		m.winLearnt(o)
 	}
 	if o.Forced != "" {
@@ -1037,6 +1059,12 @@ func (m *blockModel) Tail() (GenOp, bool) {
 	if o, ok := m.winNext(); ok {
 		return o, true
 	}
+	// A release probe waiting for its source's lease to be seen expired:
+	// at the end no drawn operation brings the lease observation, so the
+	// tail observes the source, at most probeLeaseLooks times.
+	if o, ok := m.probeLeaseLook(); ok {
+		return o, true
+	}
 	for {
 		switch t.stage {
 		case 0:
@@ -1194,6 +1222,13 @@ func (m *blockModel) FaultRan(action, process, outcome string) {
 	switch {
 	case action == FaultKill && (outcome == tr.OutcomeOK || outcome == tr.OutcomeUnknown):
 		v.killed, v.restarted = true, false
+		if m.inDependency(v) {
+			if m.pending(v) {
+				m.hold.depKillsIn++
+			} else {
+				m.hold.depKillsOut++
+			}
+		}
 	case action == FaultRestart && v.killed && outcome == tr.OutcomeOK:
 		v.restarted = true
 	case action == FaultRestart && v.killed:
@@ -1229,7 +1264,7 @@ func (m *blockModel) KillTarget(scheduled string) (string, bool) {
 func (m *blockModel) OutageWrites(after int) []GenOp {
 	var out []GenOp
 	for _, n := range m.order {
-		if v := m.vols[n]; v.state == stServing && !v.killed {
+		if v := m.vols[n]; v.state == stServing && !v.killed && !m.probeTarget(v) {
 			out = append(out, op("v3_op_write", n, "lbas", strconv.Itoa(after%m.blocks), "round", fmt.Sprintf("o%d", after)))
 		}
 	}

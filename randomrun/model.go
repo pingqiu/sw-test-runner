@@ -178,3 +178,10 @@ type Model interface {
 	// included). They are recorded as ordinary operations, not proposals.
 	Sweep() []Op
 }
+
+// FaultCeller is an optional part of a Model: fault cells of its own, each
+// with its count; in a run with holder kills each is possible in
+// principle, and one counted zero is never reached (cells_never_reached).
+type FaultCeller interface {
+	FaultCells() map[string]int
+}

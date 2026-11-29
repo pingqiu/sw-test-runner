@@ -275,3 +275,122 @@ func TestUnionHoldsAFaultCellAnyRunReached(t *testing.T) {
 		t.Fatalf("the night's reason: %s %v", rep.Verdict, rep.Findings)
 	}
 }
+
+// The night separates its failing checkers by kind (checks.json
+// "fail_kind"): a coverage FAIL, or a count of zero, is coverage; a FAIL of
+// kind violation, a FAIL from before the kinds, another verdict or a
+// checker not run is a violation. Either fails the night.
+func TestNightSeparatesViolationsFromCoverage(t *testing.T) {
+	cov := coverageFile(t, map[string]int{"c": 1}, nil)
+	pass := map[string]any{"verdict": "PASS", "judged": 3}
+	checks := func(c3 map[string]any) string {
+		return writeJSON(t, "checks.json", map[string]any{"C0": pass, "C3": c3})
+	}
+	h := historyFile(t, "C0,C3")
+	rep := Judge(7, []NightRun{
+		{Index: 0, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 0, "fail_kind": "coverage"})},
+		{Index: 1, Exit: 0, Coverage: cov, History: h, Checks: checks(pass)},
+		{Index: 2, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 4, "fail_kind": "violation"})},
+		{Index: 3, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 89, "fail_kind": "coverage"})},
+		{Index: 4, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 1})},
+	})
+	if want := "violations: 2 checkers (run-2 C3, run-4 C3); coverage: 2 checkers (run-0 C3, run-3 C3)"; rep.Summary != want {
+		t.Fatalf("summary %q, want %q", rep.Summary, want)
+	}
+	if rep.Verdict != "FAIL" {
+		t.Fatalf("a night with coverage fails counted: %s", rep.Verdict)
+	}
+	// Coverage alone still fails the night: a counted night needs both at zero.
+	only := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov, History: h, Checks: checks(map[string]any{"verdict": "FAIL", "judged": 5, "fail_kind": "coverage"})}})
+	if only.Verdict != "FAIL" || only.Summary != "violations: 0 checkers; coverage: 1 checkers (run-0 C3)" {
+		t.Fatalf("coverage only: %s %q", only.Verdict, only.Summary)
+	}
+	clean := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov, History: h, Checks: checks(pass)}})
+	if clean.Summary != "violations: 0 checkers; coverage: 0 checkers" {
+		t.Fatalf("a clean night: %q", clean.Summary)
+	}
+}
+
+// The night prints each run's pair hold (its coverage "pair_hold"), the
+// longest hold also as a share of the run, so a hold that covers most of a
+// short run shows; the dependency-kill cell is a fault cell of the union.
+func TestNightPrintsThePairHoldAndUnionsTheDependencyKillCell(t *testing.T) {
+	ck, h := checksFile(t, "unknowns resolved: 1"), historyFile(t, "C0")
+	hold := map[string]any{"pairs": 2, "withheld_ops": 30, "withheld_draws": 12, "deflected_fault_targets": 1, "deflected_store_pause_detaches": 0,
+		"longest_hold_ops": 240, "held_ops": 300, "learnt_ops": 300, "dependency_kills_in_hold": 2, "dependency_kills_outside_hold": 0}
+	cov := func(n int) string {
+		c := map[string]any{"cells": map[string]int{"c": 1}, "fault_cells": map[string]int{}, "cells_never_reached": []string{}, "pair_hold": hold}
+		if n > 0 {
+			c["fault_cells"] = map[string]int{"kill|restore_dependency_outside_pair_window": n}
+		} else {
+			c["cells_never_reached"] = []string{"kill|restore_dependency_outside_pair_window"}
+		}
+		return writeJSON(t, "gen-coverage.json", c)
+	}
+	rep := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov(0), Checks: ck, History: h}})
+	want := "run 0 pair hold: 2 pairs; withheld 30 operations in 12 draws; deflected 1 fault targets and 0 store-pause detaches; longest hold 240 ops (80% of 300); dependency kills 2 in a hold, 0 outside"
+	if rep.Runs[0].HoldLine != want {
+		t.Fatalf("hold line %q, want %q", rep.Runs[0].HoldLine, want)
+	}
+	if !slices.Contains(rep.UnionNeverReached, "kill|restore_dependency_outside_pair_window") {
+		t.Fatalf("the cell missed by every run is not in the union's never reached: %v", rep.UnionNeverReached)
+	}
+	rep = Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov(0), Checks: ck, History: h}, {Index: 1, Exit: 0, Coverage: cov(1), Checks: ck, History: h}})
+	if slices.Contains(rep.UnionNeverReached, "kill|restore_dependency_outside_pair_window") || rep.UnionFaultCells["kill|restore_dependency_outside_pair_window"] != 1 {
+		t.Fatalf("one run reached it: %v %v", rep.UnionNeverReached, rep.UnionFaultCells)
+	}
+}
+
+// A run whose history has no end record says what ended it: the history's
+// last record (an operation never answered, a completion the runner's
+// deadline ended) and the run's exit (a signal, an exit status), so a
+// product that hung and a runner stop are told apart without the log.
+func TestNightSaysWhatCutARunShort(t *testing.T) {
+	hist := func(lines ...string) string {
+		p := filepath.Join(t.TempDir(), "history.jsonl")
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	head := `{"seq":1,"kind":"observe","verb":"gen_header","result":{"checkers":"C0"}}`
+	hung := hist(head, `{"seq":2,"kind":"invoke","verb":"write","volume":"v1"}`)
+	timedOut := hist(head, `{"seq":2,"kind":"invoke","verb":"write","volume":"v1"}`, `{"seq":3,"kind":"complete","of":2,"verb":"write","outcome":"unknown","result":{"detail":"timeout after 150s"}}`)
+	whole := hist(head, `{"seq":2,"kind":"end"}`)
+	for name, c := range map[string]struct {
+		r    NightRun
+		want string
+	}{
+		"the product never answered, the run killed": {NightRun{History: hung, Exit: -1, Error: "signal: killed"},
+			"an operation never answered: write v1 seq 2 is the history's last record; the run was ended by a signal: killed"},
+		"a runner deadline, the run exited 1": {NightRun{History: timedOut, Exit: 1, Error: "exit status 1"},
+			"a runner deadline: the last record, seq 3, completes seq 2 unknown (timeout after 150s); the run exited 1"},
+		"a whole history": {NightRun{History: whole}, ""},
+	} {
+		if got := cutShort(c.r); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+	rep := Judge(7, []NightRun{{Index: 0, Seed: 9, Exit: -1, Error: "signal: killed", History: hung, Coverage: coverageFile(t, map[string]int{"c": 1}, nil)}})
+	if !slices.ContainsFunc(rep.Findings, func(f string) bool {
+		return strings.HasPrefix(f, "run 0 (seed 9) cut short: an operation never answered")
+	}) {
+		t.Fatalf("the night does not say what cut the run short: %v", rep.Findings)
+	}
+}
+
+// The night prints each run's C3 exempt directions (checks.json
+// c3_exemption) with its hold line.
+func TestNightPrintsTheC3ExemptDirections(t *testing.T) {
+	h := historyFile(t, "C0,C3")
+	ck := writeJSON(t, "checks.json", map[string]any{"C0": map[string]any{"verdict": "PASS", "judged": 3},
+		"C3": map[string]any{"verdict": "PASS", "judged": 9, "exempt_directions": 1}})
+	cov := writeJSON(t, "gen-coverage.json", map[string]any{"cells": map[string]int{"c": 1}, "pair_hold": map[string]any{"pairs": 2, "learnt_ops": 10}})
+	rep := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov, Checks: ck, History: h}})
+	if l := rep.Runs[0].HoldLine; !strings.HasSuffix(l, "; C3 exempt directions 1") {
+		t.Fatalf("hold line %q", l)
+	}
+	if e := rep.Runs[0].C3Exempt; e == nil || *e != 1 {
+		t.Fatalf("C3 exempt %v", e)
+	}
+}
