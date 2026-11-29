@@ -199,6 +199,14 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			if want := map[string]int{"K4": 8, "D1": 5}[cell]; starts != max(want, 4) {
 				t.Errorf("%s: %d holder starts on the new build, want %d", path, starts, max(want, 4))
 			}
+			// The first new-build pass of each backlog volume, waited for right
+			// after its holder's start on the new build (BL: count 1).
+			for _, c := range [][2]string{{"v1", "v3_op_read v1"}, {"v2", "v3_op_read v2"}} {
+				m := idxFrom("v3_op_maintenance "+c[0], idx("v3_op_install blockvolume"))
+				if !strings.HasPrefix(steps[m-1], c[1]) || steps[m+1] != "v3_op_await "+c[0] || m > idx("v3_op_install sw-block") {
+					t.Errorf("%s: %s's first-pass wait is not right after its read-back on the new build: %q", path, c[0], steps[m-1:m+2])
+				}
+			}
 			// C1's wait: after the CLI and before the --orphans verify, each
 			// backlog volume's maintenance observed, two waits for a pass, then
 			// its store listing.
@@ -348,8 +356,10 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 				}
 				// VF is blocked on product #709: the summary says the run is
 				// not verified by it.
-				if !strings.Contains(a.Params["cmd"], `${BLOCKED:+--blocked "$BLOCKED"}`) || a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" ||
-					!strings.HasPrefix(s.Env["blocked_checkers"], "VF=") || !strings.Contains(s.Env["blocked_checkers"], "#709") {
+				if !strings.Contains(a.Params["cmd"], `IFS='|' read -ra E <<< "$BLOCKED"`) || !strings.Contains(a.Params["cmd"], `--only "${B[@]}"`) ||
+					a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" || !strings.HasPrefix(s.Env["blocked_checkers"], "VF=") ||
+					!strings.Contains(s.Env["blocked_checkers"], "#709") || !strings.Contains(s.Env["blocked_checkers"], "|BL=") ||
+					!strings.Contains(s.Env["blocked_checkers"], "#705") || !strings.Contains(s.Env["blocked_checkers"], "#737") {
 					t.Errorf("the judge does not name VF blocked: %q, env %q", a.Params["cmd"], s.Env["blocked_checkers"])
 				}
 			}

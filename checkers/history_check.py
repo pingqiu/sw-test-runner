@@ -223,10 +223,11 @@ code is 0 only when every checker passes.
       (objects by kind; the unreachable ones HEAD no longer names). FAIL
       when no volume holds an unreachable object there (the cleaning would
       pass with nothing to remove), or when the history has no upgrade.
-      Then each such volume after the swap: the first maintenance
-      observation (product MAINTENANCE_VERBS) of a completed pass that
-      removed nothing with no error, and the volume's next observation: its
-      unreachable count must be below the backlog, or FAIL naming both. No
+      Then each such volume after the swap (the rc.1 bar): the maintenance
+      observation (product MAINTENANCE_VERBS) of the first new-build pass
+      (a completed pass count of 1) must show roots and segments removed
+      (> 0); a later completed pass that removed nothing with no error, and
+      the volume's next observation: zero unreachable roots, or FAIL. No
       such pass or observation: FAIL, not judged (a holder status without
       its maintenance loop, or a run that did not wait).
   TM  the pages' timing rules for a start (checks.json start_after): after
@@ -2007,12 +2008,12 @@ def bl(recs):
     volume, counted by the product reader's backlog (objects by kind, and
     the unreachable ones HEAD names no longer): FAIL when no volume holds an
     unreachable object there (the cleaning would pass with nothing to
-    remove). Then, for each volume that held a backlog: after the swap, the
-    first maintenance observation (product MAINTENANCE_VERBS, read by its
-    maintenance_pass) showing a completed pass that removed nothing and
-    reported no error, and the next observation of the volume after it: its
-    unreachable count must be below the backlog (the cleaning shrank it), a
-    FAIL naming both counts otherwise. No such pass or observation: FAIL,
+    remove). Then, for each volume that held a backlog, after the swap: the
+    maintenance observation (product MAINTENANCE_VERBS) of the first
+    new-build pass (count 1) must show roots and segments removed (> 0);
+    then a later completed pass that removed nothing with no error, and the
+    volume's next observation: its unreachable count must be ZERO (the rc.1
+    bar), a FAIL naming the counts otherwise. No such pass or observation: FAIL,
     not judged (the holder status lacks the maintenance loop, or the run
     did not wait for a pass)."""
     marks = getattr(PRODUCT, 'UPGRADE_MARKS', ())
@@ -2042,19 +2043,16 @@ def bl(recs):
     mverbs = getattr(PRODUCT, 'MAINTENANCE_VERBS', ())
     judged = 0
     for vol in sorted(before):
-        clean = removing = None
-        for r in recs:
-            if r['seq'] <= upgrade or r['kind'] != 'observe' or r.get('verb') not in mverbs or r.get('volume') != vol:
-                continue
-            state, why = PRODUCT.maintenance_pass(r)
-            if state == 'removed' and removing is None:
-                removing = (r, why)
-            if state == 'clean':
-                clean = (r, why)
-                break
+        mrecs = [r for r in recs if r['seq'] > upgrade and r['kind'] == 'observe' and r.get('verb') in mverbs and r.get('volume') == vol]
+        first = next((r for r in mrecs if PRODUCT.maintenance_count(r) == 1), None)
+        if first is None:
+            f.append('%s: the cleaning not judged: no maintenance observation of the first new-build pass (a completed pass count of 1) after the'
+                     ' upgrade (seq %d): the holder status lacks its maintenance loop, or the run did not wait for that pass' % (vol, upgrade))
+            continue
+        meta = PRODUCT.maintenance_removed_meta(first)
+        clean = next(((r, why) for r in mrecs if r['seq'] > first['seq'] for state, why in [PRODUCT.maintenance_pass(r)] if state == 'clean'), None)
         if clean is None:
-            f.append('%s: the cleaning not judged: no completed pass that removed nothing after the upgrade (seq %d) in a maintenance observation'
-                     ' (the holder status lacks its maintenance loop, or the run did not wait for a pass)' % (vol, upgrade))
+            f.append('%s: the cleaning not judged: no later completed pass that removed nothing after the first (seq %d)' % (vol, first['seq']))
             continue
         after = next((r for r in recs if r['seq'] > clean[0]['seq'] and r['kind'] == 'observe' and r.get('verb') == 'observe'
                       and r.get('volume') == vol), None)
@@ -2063,11 +2061,13 @@ def bl(recs):
             f.append('%s: the cleaning not judged: after the clean pass (seq %d): %s' % (vol, clean[0]['seq'], why))
             continue
         judged += 1
-        report.append('%s: %s (seq %d)%s; after it (observation seq %d): %s' % (
-            vol, clean[1], clean[0]['seq'], '' if removing is None else '; earlier, %s (seq %d)' % (removing[1], removing[0]['seq']),
-            after['seq'], why))
-        if counts['unreachable'] >= before[vol]:
-            f.append('%s: the cleaning did not shrink the backlog: %d unreachable before the upgrade, %d after a completed pass that removed'
+        report.append('%s: first pass (seq %d) removed %s roots and segments; %s (seq %d); after it (observation seq %d): %s' % (
+            vol, first['seq'], meta, clean[1], clean[0]['seq'], after['seq'], why))
+        if not meta or meta <= 0:
+            f.append('%s: the first new-build pass (seq %d) removed no root or segment of the backlog (%d unreachable before the upgrade)'
+                     % (vol, first['seq'], before[vol]))
+        if counts['unreachable'] != 0:
+            f.append('%s: the backlog is not cleaned to zero: %d unreachable before the upgrade, %d after a completed pass that removed'
                      ' nothing (seq %d, observation seq %d)' % (vol, before[vol], counts['unreachable'], clean[0]['seq'], after['seq']))
     return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
 

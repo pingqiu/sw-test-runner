@@ -932,6 +932,10 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		res["detail"] = p.Name + " exited at once, or its identity could not be read"
 		return tr.OutcomeUnknown, res, false
 	}
+	// The swap's hash check is read here but answered only after the new
+	// process is recorded and owned: a launched child with a wrong binary is
+	// still the run's, so the teardown finds and stops it.
+	swapWhy := ""
 	for _, dir := range []string{swapDir(s, p), checkDir(s, p)} {
 		if dir == "" {
 			continue
@@ -939,8 +943,8 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		got, want, why := ExeHash(ctx, s.node, pid, dir, argv[0])
 		res["exe"], res["exe_sha256"], res["exe_want"] = argv[0], got, want
 		if why != "" {
-			res["detail"] = "binary swap: " + why
-			return tr.OutcomeUnknown, res, false
+			swapWhy = "binary swap: " + why
+			break
 		}
 	}
 	if p.Build != nil {
@@ -966,8 +970,15 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	for i := range p.Owned {
 		if _, detail, ok := x.probe(s, ctx, &p.Owned[i], nil, set); !ok {
 			res["detail"] = detail
+			if swapWhy != "" {
+				res["detail"] = swapWhy + "; " + detail
+			}
 			return tr.OutcomeUnknown, res, true
 		}
+	}
+	if swapWhy != "" {
+		res["detail"] = swapWhy
+		return tr.OutcomeUnknown, res, true
 	}
 	r := p.Ready
 	bound := time.Duration(atoi(s.vals[r.WithinParam])) * time.Second

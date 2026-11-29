@@ -901,6 +901,25 @@ def maintenance_pass(obs):
     return 'none', totals
 
 
+def maintenance_count(obs):
+    """The completed pass count (passesOk) a maintenance observation shows,
+    or None when the status has no maintenance loop."""
+    m = (obs.get('result') or {}).get('maintenance')
+    if not isinstance(m, dict) or not m.get('present') or not _is_int(m.get('passesOk')):
+        return None
+    return m['passesOk']
+
+
+def maintenance_removed_meta(obs):
+    """The roots and segments the last pass removed (removedRoots +
+    removedSegments), or None when not recorded."""
+    m = (obs.get('result') or {}).get('maintenance')
+    last = m.get('lastPass') if isinstance(m, dict) else None
+    if not isinstance(last, dict) or not _is_int(last.get('removedRoots')) or not _is_int(last.get('removedSegments')):
+        return None
+    return last['removedRoots'] + last['removedSegments']
+
+
 # The head_commit cases on which the checker reads the next observation.
 READ_ON = ('session_open',)
 

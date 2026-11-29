@@ -2431,7 +2431,8 @@ def with_install(recs, at):
 def bl_corpus():
     recs = with_install(m2(('healthy', True), ('obs', 'v1', bl_obs([1, 2], current=2))), 2)
     end = recs.pop()
-    recs += [{'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'maintenance', 'volume': 'v1', 'mono_ns': 0, 'result': maint(1, 0)},
+    recs += [{'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'maintenance', 'volume': 'v1', 'mono_ns': 0, 'result': maint(1, 2, roots=1)},
+             {'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'maintenance', 'volume': 'v1', 'mono_ns': 0, 'result': maint(2, 0)},
              {'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'mono_ns': 0, 'result': bl_obs([2], current=2)}, end]
     return reclock(recs)
 
@@ -2473,32 +2474,46 @@ class BL(unittest.TestCase):
 
     BACKLOG = [('v1', bl_obs([1, 2, 3], current=3)), ('v2', bl_obs([5, 6, 7], current=7, snaps=[5]))]
 
-    def test_the_cleaning_shrinks_the_backlog(self):
+    def test_the_cleaning_removes_the_backlog_to_zero(self):
+        # The rc.1 bar: the first new-build pass (count 1) removes roots and
+        # segments, a later pass removes nothing, and no unreachable root
+        # is left.
         after = [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([3], current=3)),
-                 ('maintenance', 'v2', maint(1, 0)), ('observe', 'v2', bl_obs([5, 7], current=7, snaps=[5]))]
+                 ('maintenance', 'v2', maint(1, 3, roots=1)), ('maintenance', 'v2', maint(2, 0)), ('observe', 'v2', bl_obs([5, 7], current=7, snaps=[5]))]
         v = self.bl(self.BACKLOG, after)
         self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
         self.assertIn('v1 before the upgrade (observation seq 2): root 3 (unreachable 2), seg 3, pool 4', v['findings'])
-        self.assertTrue(any(x.startswith('v1: passesOk 2, last pass removed 0') and 'earlier, passesOk 1, last pass removed 4 (roots 2' in x
+        self.assertTrue(any(x.startswith('v1: first pass (seq 5) removed 2 roots and segments; passesOk 2, last pass removed 0')
                             and x.endswith('root 1 (unreachable 0), seg 1, pool 4') for x in v['findings']), v)
 
-    def test_red_no_shrink_after_a_clean_pass(self):
-        after = [('maintenance', 'v1', maint(1, 0)), ('observe', 'v1', bl_obs([1, 2, 3], current=3)),
-                 ('maintenance', 'v2', maint(1, 0)), ('observe', 'v2', bl_obs([7], current=7))]
-        v = self.bl(self.BACKLOG, after)
+    def test_red_a_backlog_left_after_a_clean_pass(self):
+        # Shrunk but not to zero: the bar is zero.
+        after = [('maintenance', 'v1', maint(1, 4, roots=1)), ('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([2, 3], current=3))]
+        v = self.bl(self.BACKLOG[:1], after)
         self.assertEqual(v['verdict'], 'FAIL', v)
-        self.assertTrue(v['findings'][0].startswith('v1: the cleaning did not shrink the backlog: 2 unreachable before the upgrade, 2 after'), v)
+        self.assertTrue(v['findings'][0].startswith('v1: the backlog is not cleaned to zero: 2 unreachable before the upgrade, 1 after'), v)
 
-    def test_red_no_clean_pass_is_not_judged(self):
-        # The holder status without its maintenance loop (product main
-        # before PR #737), a pass that only removed, a failed pass, or none.
-        for m in (maint(0, 0, present=False), maint(1, 3), maint(1, 0, error='boom'), maint(0, 0)):
-            v = self.bl(self.BACKLOG[:1], [('maintenance', 'v1', m), ('observe', 'v1', bl_obs([3], current=3))])
-            self.assertEqual(v['verdict'], 'FAIL', (m, v))
-            self.assertTrue(v['findings'][0].startswith('v1: the cleaning not judged: no completed pass that removed nothing'), v)
+    def test_red_a_first_pass_that_removed_no_root_or_segment(self):
+        # Chunks only (main's cleaning before PR #705): the backlog's roots stay.
+        after = [('maintenance', 'v1', maint(1, 3, roots=0)), ('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([3], current=3))]
+        v = self.bl(self.BACKLOG[:1], after)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v1: the first new-build pass (seq 4) removed no root or segment of the backlog'), v)
+
+    def test_red_no_first_pass_or_no_clean_pass_is_not_judged(self):
+        cases = {
+            'status without the loop (main before PR #737)': [('maintenance', 'v1', maint(0, 0, present=False))],
+            'the first pass never observed': [('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([3], current=3))],
+            'no later clean pass': [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(2, 1)), ('observe', 'v1', bl_obs([3], current=3))],
+            'a failed later pass': [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(1, 0, error='boom'))],
+        }
+        for name, after in cases.items():
+            v = self.bl(self.BACKLOG[:1], after)
+            self.assertEqual(v['verdict'], 'FAIL', (name, v))
+            self.assertTrue(v['findings'][0].startswith('v1: the cleaning not judged'), (name, v))
 
     def test_red_no_observation_after_the_clean_pass(self):
-        v = self.bl(self.BACKLOG[:1], [('observe', 'v1', bl_obs([3], current=3)), ('maintenance', 'v1', maint(1, 0))])
+        v = self.bl(self.BACKLOG[:1], [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(2, 0))])
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertIn('v1: the cleaning not judged: after the clean pass (seq 5): no observation after it', v['findings'])
 

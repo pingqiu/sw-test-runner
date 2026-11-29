@@ -256,6 +256,14 @@ func TestProcessRestartSwapsTheBinaryCheckedByItsHash(t *testing.T) {
 		!strings.Contains(out["detail"], "runs a binary of sha256 "+strings.Repeat("cd", 32)+", not /new/svcd") {
 		t.Fatalf("wrong binary: %v", out)
 	}
+	// P1 (review): the wrong binary's child is still recorded and owned
+	// before the answer: the subject names its pid, start time and argv, and
+	// the ownership probe ran with that pid, so the owned teardown finds it.
+	n, out, sub = runOwned(t, strings.Repeat("cd", 32)+" "+newHash+"\n")
+	if out["value"] != tr.OutcomeUnknown || sub.f["pid"] != "6666" || sub.f["pid_start"] != "88" || sub.f["launch_argv"] != `["/new/svcd","--x","a b"]` ||
+		n.issued("/own.sh record /w tok svcd 6666") != 1 {
+		t.Fatalf("a hash mismatch left the child unrecorded or unowned: %v subject %+v calls %q", out, sub.f, n.calls)
+	}
 	// Red: no line for it in the directory's SHA256SUMS.
 	if _, out, _ := run(newHash+"\n", map[string]string{"proc": "s1", "swap_bin_dir": "/new"}); out["value"] != tr.OutcomeUnknown || !strings.Contains(out["detail"], "has no line for svcd") {
 		t.Fatalf("no line: %v", out)
@@ -401,4 +409,21 @@ func TestProcessStopAnswersByTheExitStatus(t *testing.T) {
 			t.Errorf("a stop with %s loaded", sig)
 		}
 	}
+}
+
+// runOwned is the swap restart with an ownership probe (the run's ledger,
+// as the block pack declares it) and the given hash answer.
+func runOwned(t *testing.T, hashes string) (*ruleNode, map[string]string, *subject) {
+	t.Helper()
+	desc := strings.Replace(swapDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	n := (&ruleNode{}).on("sha256sum < /proc/6666/exe", answer{out: hashes}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("/own.sh record", answer{}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+	sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+	x, actx, _ := processSetupDesc(t, desc, n, map[string]*subject{"s1": sub})
+	out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: map[string]string{"proc": "s1", "swap_bin_dir": "/new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n, out, sub
 }

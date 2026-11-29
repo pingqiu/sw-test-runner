@@ -91,7 +91,10 @@ env:
   # name-<id8>) on every healthy volume until product PR #709 merges. It
   # still runs and is written, decides nothing, and the summary says the run
   # is NOT verified by it. Empty once #709 is in the new build.
-  blocked_checkers: "VF=verify misreads the production volume directory (product B1, fixed by PR #709, not merged)"
+  # Entries separated by "|". BL waits on product A3 (the cleaning that
+  # removes old roots and segments, PR #705) and C7 (the holder status's
+  # maintenance loop, PR #737), neither merged.
+  blocked_checkers: "VF=verify misreads the production volume directory (product B1, fixed by PR #709, not merged)|BL=the cleaning of old roots and segments and the maintenance status (product A3 PR #705, C7 PR #737, not merged)"
   chunk_path: "/t5"
   lock_dirs_test_only: "true"
   # Every process and every CLI call runs from bin/host; the swaps rename
@@ -329,6 +332,11 @@ phases:
       # page "2. Each volume host" 3.2: check that it serves (the healthy point above), then observe.
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # C1, the first new-build pass on v1's backlog (BL: its count is 1 and it
+      # removes roots and segments): the holder's maintenance loop observed,
+      # and a wait for its first completed pass.
+      - {action: v3_op_maintenance, node: host, volume: v1}
+      - {action: v3_op_await, node: host, volume: v1, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
       # K4 (page "If a step is interrupted": a whole host lost power
       # mid-procedure; start its units again, then resume at the step it had
       # not finished): mid-way through the host, after v1's holder serves on
@@ -359,6 +367,9 @@ phases:
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_op_observe, node: host, volume: v2}
       - {action: v3_op_read, node: host, volume: v2, lbas: written}
+      # C1, the first new-build pass on v2's backlog (BL).
+      - {action: v3_op_maintenance, node: host, volume: v2}
+      - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
 
   # page "2. Each volume host" 3: the host's other holders, one at a time, the same way.
   - name: holders-rest
@@ -512,4 +523,6 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         env.BLOCKED: "{{ blocked_checkers }}"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only ${BLOCKED:+--blocked "$BLOCKED"}
+        cmd: |
+          B=(); IFS='|' read -ra E <<< "$BLOCKED"; for b in "${E[@]}"; do [ -n "$b" ] && B+=(--blocked "$b"); done
+          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only "${B[@]}"
