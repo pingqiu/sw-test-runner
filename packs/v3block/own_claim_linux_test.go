@@ -1,0 +1,182 @@
+//go:build linux
+
+package v3block
+
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// Controls of m0-own.sh's concurrency checks (DAG F5): the claim holds the
+// run's slots, and the host shared or (an exclusive scenario) exclusively,
+// for the run's life; the preflight refuses a run before any daemon starts
+// when a listener cannot be bound, a port lies in the kernel's ephemeral
+// range, a controller already carries the run's NQN prefix, or its network
+// namespace exists; a daemon that cannot bind after a passed preflight is
+// the environment's, never the product's. Real bash, flock, python3 and
+// sockets: Linux only (the runner CI, WSL).
+
+// claimEnv is a lock directory of this test only.
+func claimEnv(t *testing.T) []string {
+	return []string{"OWN_LOCK_DIR=" + filepath.Join(t.TempDir(), "locks")}
+}
+
+// claimed claims work with slots (exclusive or not) and returns the token,
+// releasing the claim (the teardown) when the test ends.
+func claimed(t *testing.T, env []string, work, slots, exclusive string) string {
+	t.Helper()
+	out, code := own(t, env, "claim", work, slots, exclusive)
+	if code != 0 {
+		t.Fatalf("claim %s %q: exit %d %s", work, slots, code, out)
+	}
+	lines := strings.Fields(out)
+	tok := lines[len(lines)-1]
+	t.Cleanup(func() { own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", work, tok, "nqn.x:t-") })
+	return tok
+}
+
+func TestOwnClaimRefusesAHeldSlotNamingItsHolder(t *testing.T) {
+	needLinux(t)
+	env, dir := claimEnv(t), t.TempDir()
+	w1, w2 := filepath.Join(dir, "run1"), filepath.Join(dir, "run2")
+	tok := claimed(t, env, w1, "21 31", "false")
+	out, code := own(t, env, "claim", w2, "31 40", "false")
+	if code == 0 || !strings.Contains(out, "slot 31 is held by "+w1) {
+		t.Fatalf("a held slot: exit %d %q", code, out)
+	}
+	if _, err := os.Stat(w2); !os.IsNotExist(err) {
+		t.Fatal("a refused claim acquired its work directory")
+	}
+	// Disjoint slots run side by side.
+	claimed(t, env, filepath.Join(dir, "run3"), "22 32", "false")
+	// The teardown releases the claim: the slot can be claimed again.
+	if out, code := own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", w1, tok, "nqn.x:t-"); code != 0 {
+		t.Fatalf("teardown: exit %d %q", code, out)
+	}
+	claimed(t, env, w2, "31 40", "false")
+}
+
+func TestOwnExclusiveRunHasTheHostAlone(t *testing.T) {
+	needLinux(t)
+	env, dir := claimEnv(t), t.TempDir()
+	w1, wx := filepath.Join(dir, "run1"), filepath.Join(dir, "exclusive")
+	tok := claimed(t, env, w1, "21", "false")
+	out, code := own(t, env, "claim", wx, "40", "true")
+	if code == 0 || !strings.Contains(out, "an exclusive run needs the host alone") || !strings.Contains(out, w1) {
+		t.Fatalf("an exclusive scenario with another claim present: exit %d %q", code, out)
+	}
+	own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", w1, tok, "nqn.x:t-")
+	claimed(t, env, wx, "40", "true")
+	out, code = own(t, env, "claim", filepath.Join(dir, "run2"), "50", "false")
+	if code == 0 || !strings.Contains(out, "an exclusive run holds the host: "+wx) {
+		t.Fatalf("a run while an exclusive one runs: exit %d %q", code, out)
+	}
+}
+
+// preflightEnv is a fake ephemeral range (so the test's own ports are
+// outside it), a fake sysfs and a fake netns directory.
+func preflightEnv(t *testing.T, lo, hi int) (env []string, sys, netns string) {
+	t.Helper()
+	proc, sys, netns := t.TempDir(), t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(proc, "sys/net/ipv4"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proc, "sys/net/ipv4/ip_local_port_range"), []byte(strconv.Itoa(lo)+"\t"+strconv.Itoa(hi)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"PROC=" + proc, "NVME_SYSFS=" + sys, "OWN_NETNS_DIR=" + netns}, sys, netns
+}
+
+func freePort(t *testing.T) int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	return p
+}
+
+func TestOwnPreflightRefusesWhatAnotherRunOrProcessHolds(t *testing.T) {
+	needLinux(t)
+	dir := t.TempDir()
+	work := filepath.Join(dir, "run")
+	tok := claimed(t, nil, work, "", "false")
+	const prefix = "nqn.2026-11.io.seaweedfs:op-t1-"
+	held, err := net.Listen("tcp", "127.0.0.1:0") // a process outside the runner holds a port
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	hp, fp := held.Addr().(*net.TCPAddr).Port, freePort(t)
+	lst := func(p int) string { return "-/127.0.0.1/" + strconv.Itoa(p) }
+	pre := func(env []string, ports ...int) (string, int) {
+		args := []string{"preflight", work, tok, prefix, "cut-t1", "--"}
+		for _, p := range ports {
+			args = append(args, lst(p))
+		}
+		return own(t, env, args...)
+	}
+	env, sys, netns := preflightEnv(t, 1, 2)
+	if out, code := pre(env, fp); code != 0 || !strings.Contains(out, "preflight ok") || !strings.Contains(out, "machine totals (information, not judged)") {
+		t.Fatalf("free: exit %d %q", code, out)
+	}
+	// Red: a port held by an outside process.
+	if out, code := pre(env, fp, hp); code != 2 || !strings.Contains(out, "listener -/127.0.0.1/"+strconv.Itoa(hp)+" cannot be bound") {
+		t.Fatalf("a held port: exit %d %q", code, out)
+	}
+	// Red: a port inside the kernel's ephemeral range.
+	envIn, _, _ := preflightEnv(t, fp-1, fp+1)
+	if out, code := pre(envIn, fp); code != 2 || !strings.Contains(out, "inside the kernel's ip_local_port_range") {
+		t.Fatalf("an ephemeral port: exit %d %q", code, out)
+	}
+	// Red: a controller with this run's prefix (planted); another run's prefix is not this run's.
+	fakeController(t, sys, "nvme7", "nqn.2026-11.io.seaweedfs:op-t2-v1")
+	if out, code := pre(env, fp); code != 0 {
+		t.Fatalf("another run's controller refused this run: exit %d %q", code, out)
+	}
+	fakeController(t, sys, "nvme8", prefix+"v1")
+	out, code := pre(env, fp)
+	if code != 2 || !strings.Contains(out, "controller nvme8 already carries this run's NQN prefix") || !strings.Contains(out, "2 NVMe controllers") {
+		t.Fatalf("a planted controller: exit %d %q", code, out)
+	}
+	// Red: the run's network namespace already exists.
+	env2, _, netns2 := preflightEnv(t, 1, 2)
+	_ = netns
+	if err := os.WriteFile(filepath.Join(netns2, "cut-t1"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := pre(env2, fp); code != 2 || !strings.Contains(out, "network namespace cut-t1 already exists") {
+		t.Fatalf("an existing namespace: exit %d %q", code, out)
+	}
+	// A run that did not acquire WORK checks nothing.
+	if out, code := own(t, env, "preflight", work, strings.Repeat("a", 32), prefix, "", "--", lst(fp)); code == 0 {
+		t.Fatalf("a foreign token: exit %d %q", code, out)
+	}
+}
+
+// A daemon that cannot bind after a passed preflight lost its port to a
+// process outside the run: spawn answers exit 3, unknown_environment, never
+// the product's failure.
+func TestOwnSpawnNamesABindLostAfterThePreflightAsTheEnvironment(t *testing.T) {
+	needLinux(t)
+	work := filepath.Join(t.TempDir(), "run")
+	tok := claimed(t, nil, work, "", "false")
+	if err := os.MkdirAll(filepath.Join(work, "log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := strconv.Itoa(freePort(t))
+	out, code := own(t, nil, "spawn", work, tok, "daemon", p, "--", "bash", "-c", "echo 'listen tcp 127.0.0.1:"+p+": bind: address already in use'; exit 1")
+	if code != 3 || !strings.Contains(out, "unknown_environment") || !strings.Contains(out, "not a product failure") {
+		t.Fatalf("a bind lost after the preflight: exit %d %q", code, out)
+	}
+	// Any other early exit stays the daemon's failure (exit 1).
+	out, code = own(t, nil, "spawn", work, tok, "daemon2", p, "--", "bash", "-c", "echo 'boom'; exit 1")
+	if code != 1 || strings.Contains(out, "unknown_environment") {
+		t.Fatalf("another early exit: exit %d %q", code, out)
+	}
+}
