@@ -375,7 +375,11 @@ phases:
       # Past the ceiling: the dry run, then the move (host 1, the next epoch).
       - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true"}
       - {action: v3_op_force_move, node: host, volume: v1, dry_run: "false"}
-      # Host 1 serves: its holder started in the root namespace at the move's epoch.
+      # The guest drops its lost path to host 0 (same NQN: the kernel refuses
+      # a second connect while it exists), then host 1 serves: its holder
+      # started in the root namespace at the move's epoch, the guest
+      # connected to it.
+      - {action: v3_op_guest_disconnect, node: host, volume: v1}
       - {action: v3_op_attach, node: host, volume: v1, host: "1"}
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_write, node: host, volume: v1, lbas: "2", round: m1}

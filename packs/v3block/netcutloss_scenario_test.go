@@ -85,7 +85,7 @@ func TestT8LossScenarioSteps(t *testing.T) {
 		got = append(got, step)
 	}
 	want := []string{"v3_op_fault_apply_net", "v3_op_kill:blockvolume:0:when=loss_kill", "v3_op_force_move:dry=true",
-		"exec:sleep {{ move_wait_seconds }}", "v3_op_force_move:dry=true", "v3_op_force_move:dry=false", "v3_op_attach:host=1",
+		"exec:sleep {{ move_wait_seconds }}", "v3_op_force_move:dry=true", "v3_op_force_move:dry=false", "v3_op_guest_disconnect", "v3_op_attach:host=1",
 		"v3_op_observe", "v3_op_write", "v3_op_fault_restore_net", "v3_op_host_return:{{ return_wait_seconds }}", "v3_op_read:written"}
 	j := strings.Index(strings.Join(got, "\n"), "v3_op_fault_apply_net")
 	if j < 0 || !strings.HasPrefix(strings.Join(got, "\n")[j:], strings.Join(want, "\n")) {
