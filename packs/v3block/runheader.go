@@ -15,8 +15,10 @@ var runHeaderFields = []string{"product_loop_interval"}
 // deviation, the scenario's declared departure from the product's normal
 // setup that a reader of the result must see (T8's single-host relay: the
 // holder-host identity check not exercised); variant and gen_seed, a T8
-// loss run's draw (loss_kill or loss_live) and the seed it came from.
-var runHeaderOptional = []string{"deviation", "variant", "gen_seed"}
+// loss run's draw (loss_kill or loss_live) and the seed it came from;
+// tls_fingerprints, the sha256 fingerprints of a mutual-TLS run's
+// certificates (never a key).
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints"}
 
 // v3RunHeader writes one observe record run_header: the run's settings a
 // checker reads from the history alone. product_loop_interval is the

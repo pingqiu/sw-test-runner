@@ -1,0 +1,448 @@
+# T8 network cut, the loss kind, under mutual TLS on one machine (DAG F4,
+# G3b's qualification layout): host 0 cut off and its volume force-moved to
+# host 1. Judged by FM (checks.json net_cut).
+#
+# The loss sequence is t8-netcut-loss.yaml's, with one step more (the
+# identity probe). The topology is G3a's (t8-netcut.yaml: host 0's holder in
+# the namespace cut-<tag>, the guest in the root namespace, the cut by port
+# inside the namespace) WITHOUT the relay: blockmaster listens on the veth's
+# root end under mutual TLS (the four TLS flags and --audit-log), host 0
+# dials it from its namespace address and host 1 from the root namespace,
+# each registered by its real address (v3_op_spec cut_relay false), so the
+# master tells the hosts apart by their peers. The identity probe shows the
+# check live: host 0's server id presented from the root namespace is
+# refused wrong_host. The certificates are minted per run by the operator
+# guide's commands, host 0's key inside its namespace; the runner calls the
+# CLI with its admin certificate; the audit log shows the forced move's
+# attempt by runner; every key is removed at the end.
+#
+# DEVIATION (declared, and recorded in the run header): one kernel; host 0
+# to master over a veth.
+#
+# One host, run as root (kernel NVMe/TCP, ip netns, openssl). Linux only.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env port_base=21000 -env run_tag=t8t \
+#     -env gen_seed=1 scenarios/v3block/t8-netcut-loss-tls.yaml
+
+name: v3block-t8-netcut-loss-tls
+timeout: 2h
+always_timeout: 5m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  prebuilt_bin: ""
+  port_base: "21000"
+  run_tag: ""
+  # The fence and re-grant bounds of the pass line are timing rules: the
+  # host alone.
+  exclusive: "true"
+  work_prefix: "/root/t8-run-"
+  # The pool, and the volumes whose first host is host 0 (in the namespace):
+  # v1 alone; its second host (host 1) in the root namespace.
+  pool: "v1"
+  cut_volumes: "v1"
+  lbas: "0 1 2"
+  # The cut (v3_op_fault_apply_net). Its fail-safe deletes the cut by itself
+  # after cut_failsafe_seconds whatever happens to the run, and must exceed the
+  # longest cut the scenario holds (cut_max_seconds) plus the re-grant barrier
+  # (regrant_seconds: checks.json recovery "regrant", docs/volume-lifecycle.md:
+  # 352-356, held equal to it by TestT8ScenarioCutBounds).
+  # The loss holds the cut through the move and host 1's start: the wait to
+  # the barrier's ceiling, three move calls, an attach (ready_seconds 60), a
+  # write.
+  cut_max_seconds: "240"
+  regrant_seconds: "65"
+  cut_failsafe_seconds: "420"
+  # The wait from the first dry run to the barrier's ceiling: the cut +
+  # regrant (checks.json recovery, docs/volume-lifecycle.md:352-356) plus a
+  # margin; the first dry run is invoked right after the cut (and the kill).
+  move_wait_seconds: "70"
+  # How long host 0's returning holder may run before its exit (refused at
+  # its first master contact after the uncut: exit 78 reason=moved).
+  return_wait_seconds: "120"
+  # The draw: variant loss_kill (host 0's holder SIGKILLed right after the
+  # cut, started again with its old command line after the uncut) or
+  # loss_live (left running: it fences and exits by itself, and is started
+  # again as its unit would). Empty: drawn from gen_seed (odd loss_kill,
+  # even loss_live).
+  gen_seed: "1"
+  variant: ""
+  chunk_path: "/t8"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  # blockmaster on the veth's root end under mutual TLS (no relay): host 0
+  # dials it from its namespace, host 1 from the root namespace; the filer
+  # beside it.
+  master: "{{ cut_root_addr }}:{{ master_port }}"
+  # The run's certificates (minted in the build phase by the operator
+  # guide's commands); every key is removed at the end of the run.
+  tls_dir: "{{ work }}/tls"
+  filer: "{{ cut_root_addr }}:{{ weed_filer_grpc_port }}"
+  deviation: "one kernel; host 0 to master over a veth"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  # FM: the loss kind's checker (checks.json net_cut). C1 does not gate: the
+  # writes acknowledged after host 0's last publish are an expected loss,
+  # FM's to count.
+  checkers: "C0,FM"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      # The draw, before anything is built; recorded in the run header.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: variant
+        env.V: "{{ variant }}"
+        env.SEED: "{{ gen_seed }}"
+        cmd: |
+          set -eu
+          case "$V" in
+            loss_kill|loss_live) echo "$V" ;;
+            "") case "$SEED" in *[!0-9]*|"") echo "gen_seed is not a number: $SEED" >&2; exit 2 ;; esac
+                if [ $((SEED % 2)) -eq 1 ]; then echo loss_kill; else echo loss_live; fi ;;
+            *) echo "variant is loss_kill or loss_live, not $V" >&2; exit 2 ;;
+          esac
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ pool }}"
+        cut_volumes: "{{ cut_volumes }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+        cut_relay: "false"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # Before anything is built: the root namespace's listeners free, the
+      # ports outside the ephemeral range, no controller of the run's prefix,
+      # and the namespace absent.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      # Host 0: the namespace and the veth pair, refused if any of it, or an
+      # address or route of the /24, already exists; recorded before it is
+      # built, so the teardown removes exactly this run's.
+      - action: exec
+        node: host
+        timeout: 1m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NETNS: "{{ netns_name }}"
+        env.RA: "{{ cut_root_addr }}"
+        env.NA: "{{ cut_ns_addr }}"
+        env.VR: "{{ veth_root }}"
+        env.VN: "{{ veth_ns }}"
+        cmd: bash "$OWN" netns-up "$WORK" "$TOK" "$NETNS" "$RA" "$NA" "$VR" "$VN"
+      # The listeners that exist only with the namespace: the daemons on the
+      # veth's root end, host 0's inside the namespace, each bound where it
+      # will listen.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.LISTENERS: "{{ cut_listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "" -- $LISTENERS
+      # The identity probe's four spare ports (P+4..P+7, in the run's slot,
+      # unused without the relay), free on the root's loopback.
+      - action: exec
+        node: host
+        timeout: 1m
+        save_as: probe_ports
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.PB: "{{ port_base }}"
+        cmd: |
+          set -eu
+          p="$((PB+4)) $((PB+5)) $((PB+6)) $((PB+7))"
+          rows=""; for x in $p; do rows="$rows -/127.0.0.1/$x"; done
+          bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "" -- $rows >&2
+          echo $p
+      # The certificates, by docs/operator-guide.md "Issue the certificates"
+      # (its commands as written; the blockmaster's subjectAltName goes in a
+      # file, the shell here has no process substitution): one CA for this
+      # run, blockmaster's certificate for the address the hosts dial, one
+      # node certificate per host (CN = its server id) and the runner's
+      # admin client certificate (a forced move needs admin), each listed in
+      # the role file by its sha256 fingerprint. Host 0's key is generated
+      # INSIDE its namespace and only its request is signed. Keys mode 0600
+      # (umask 077); no key is ever collected or logged; all are removed at
+      # the end. It prints the certificates' fingerprints (run header).
+      - action: exec
+        node: host
+        timeout: 2m
+        save_as: tls_fingerprints
+        env.TLS: "{{ tls_dir }}"
+        env.IP: "{{ cut_root_addr }}"
+        env.NETNS: "{{ netns_name }}"
+        env.POOL: "{{ pool }}"
+        env.CUT: "{{ cut_volumes }}"
+        cmd: |
+          set -eu
+          umask 077
+          [ ! -e "$TLS" ] || { echo "tls_dir $TLS already exists" >&2; exit 2; }
+          mkdir -p "$TLS" && cd "$TLS"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj "/CN=sw-block CA" -keyout ca.key -out ca.crt 2>/dev/null
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=blockmaster" \
+            -keyout master.key -out master.csr 2>/dev/null
+          printf "subjectAltName=IP:%s" "$IP" > master.ext
+          openssl x509 -req -in master.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 \
+            -extfile master.ext -out master.crt 2>/dev/null
+          issue() { # name role [netns]: the key where the host is, the request signed here
+            if [ -n "${3:-}" ]; then
+              ip netns exec "$3" openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" \
+                -keyout "$1.key" -out "$1.csr" 2>/dev/null
+            else
+              openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" \
+                -keyout "$1.key" -out "$1.csr" 2>/dev/null
+            fi
+            openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out "$1.crt" 2>/dev/null
+            echo "sha256:$(openssl x509 -in "$1.crt" -outform DER | sha256sum | cut -d' ' -f1) $2 $1" >> roles
+          }
+          issue runner admin
+          for v in $POOL; do
+            ns=""; for c in $CUT; do [ "$c" = "$v" ] && ns="$NETNS"; done
+            issue "a-$v" node "$ns"
+            issue "b-$v" node
+          done
+          chmod 600 ./*.key
+          for k in ./*.key; do [ "$(stat -c %a "$k")" = 600 ] || { echo "$k is not mode 0600" >&2; exit 1; }; done
+          fp=""; for c in ./*.crt; do n=$(basename "$c" .crt); fp="$fp $n=sha256:$(openssl x509 -in "$c" -outform DER | sha256sum | cut -d' ' -f1)"; done
+          echo $fp
+      # The run's declared deviation and the certificates' fingerprints, in
+      # the result (the history's run_header); the product loop is off.
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        deviation: "{{ deviation }}"
+        variant: "{{ variant }}"
+        gen_seed: "{{ gen_seed }}"
+        tls_fingerprints: "{{ tls_fingerprints }}"
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        env.PREBUILT: "{{ prebuilt_bin }}"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          if [ -n "$PREBUILT" ]; then
+            [ "$(cat "$PREBUILT/product.sha")" = "$(cat "$WORK/product.sha")" ] || { echo "prebuilt_bin was built from another commit" >&2; exit 2; }
+            for b in blockmaster blockvolume sw-block v3ctl; do
+              want=$(awk -v n="$b" '$2 == n || $2 == "*" n { print $1 }' "$PREBUILT/SHA256SUMS")
+              got=$(sha256sum < "$PREBUILT/$b" | cut -c1-64)
+              [ -n "$want" ] && [ "$got" = "$want" ] || { echo "prebuilt_bin $b is not its SHA256SUMS line" >&2; exit 2; }
+              cp "$PREBUILT/$b" "$WORK/bin/$b"
+            done
+          else
+            for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+            d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+            (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          fi
+          (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl)
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.IP: "{{ cut_root_addr }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          # On the veth's root end: reachable from host 0's namespace (through the link a cut drops) and from the root.
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=$IP -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=$IP -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=$IP:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=$IP -port=$FP -port.grpc=$FG -master=$IP:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://$IP:$FP/t8-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+  - name: master
+    actions:
+      # host 0 of each cut volume in the namespace, on its address.
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ pool }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+        cut_volumes: "{{ cut_volumes }}"
+        cut_netns: "{{ netns_name }}"
+        cut_addr: "{{ cut_ns_addr }}"
+        cut_master: "{{ cut_master }}"
+        cut_relay: "false"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.TLS: "{{ tls_dir }}"
+        env.IP: "{{ cut_root_addr }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          # On the veth's root end, under mutual TLS (docs/operator-guide.md
+          # "Authenticate the control API": the four flags and --audit-log).
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen $IP:$MP \
+            --tls-cert "$TLS/master.crt" --tls-key "$TLS/master.key" --tls-client-ca "$TLS/ca.crt" \
+            --role-file "$TLS/roles" --audit-log "$WORK/log/audit.jsonl" \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer $IP:$FG --chunk-path "$CP"
+  # Host 0's volume served from inside the namespace; host 1 in the root
+  # namespace takes it over by the forced move.
+  - name: sequence
+    actions:
+      - {action: v3_op_create, node: host, volume: v1}
+      - {action: v3_op_attach, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      # The identity check live: host 0's server id from the root namespace
+      # (the wrong address) must be refused wrong_host (checked below).
+      - {action: v3_op_identity_probe, node: host, volume: v1, ports: "{{ probe_ports }}", save_as: identity_probe}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ lbas }}", round: r1}
+      # host 0's last publish: host 1's image is this cut's (or a later one)
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # acknowledged after the publish: FM's expected, counted loss
+      - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: r2}
+      # The loss kind (plan r1 event (b)), judged by FM: the cut, proven.
+      - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}"}
+      # The draw: host 0's holder SIGKILLed (by its recorded identity), or left.
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: variant, equals: loss_kill}}
+      # Before the barrier's floor: the dry run must be refused (barrier).
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true"}
+      - action: exec
+        node: host
+        timeout: 3m
+        cmd: sleep {{ move_wait_seconds }}
+      # Past the ceiling: the dry run, then the move (host 1, the next epoch).
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true"}
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "false"}
+      # Host 1 serves: its holder started in the root namespace at the move's epoch.
+      - {action: v3_op_attach, node: host, volume: v1, host: "1"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "2", round: m1}
+      - {action: v3_op_fault_restore_net, node: host}
+      # Host 0 returns (its waiting holder, or the killed one started again):
+      # refused, exits 78 reason=moved, never serves.
+      - {action: v3_op_host_return, node: host, volume: v1, wait_seconds: "{{ return_wait_seconds }}"}
+      # Every block written before the move, read back on host 1.
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_stop, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      # The identity probe answered wrong_host, or the run fails.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.GOT: "{{ identity_probe }}"
+        cmd: '[ "$GOT" = ok ] || { echo "the identity probe answered $GOT, not ok: the holder-host identity check was not shown live" >&2; exit 1; }'
+      # The forced move in the audit log: an attempt by runner (admin)
+      # written before it ran, then its ok outcome (core/auth/audit.go:
+      # 147-151, the attempt line before the handler).
+      - action: exec
+        node: host
+        timeout: 10s
+        env.AUDIT: "{{ work }}/log/audit.jsonl"
+        cmd: |
+          set -eu
+          a=$(grep -n '"event":"attempt","method":"[^"]*/MoveWorkspace","role":"admin","id":"runner"' "$AUDIT" | head -1 | cut -d: -f1)
+          [ -n "$a" ] || { echo "no MoveWorkspace attempt by runner (admin) in the audit log" >&2; exit 1; }
+          o=$(grep -n '"method":"[^"]*/MoveWorkspace","role":"admin","id":"runner"' "$AUDIT" | grep -v '"event":"attempt"' | grep '"result":"ok"' | head -1 | cut -d: -f1)
+          [ -n "$o" ] && [ "$o" -gt "$a" ] || { echo "no ok MoveWorkspace outcome after its attempt (line $a) in the audit log" >&2; exit 1; }
+          echo "audit: MoveWorkspace attempt line $a, ok outcome line $o"
+
+  # Only what this run acquired: its processes, then its namespace and veth.
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+      # Every key of the run (the CA's included) removed; certificates and
+      # the role file stay. Refused if any key is left.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.TLS: "{{ tls_dir }}"
+        cmd: |
+          set -u
+          [ -d "${TLS:?}" ] || exit 0
+          rm -f -- "${TLS:?}"/*.key
+          ! ls "${TLS:?}"/*.key >/dev/null 2>&1 || { echo "a key is left in $TLS" >&2; exit 1; }
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
