@@ -674,13 +674,21 @@ def stall_class(recs, inv, stall):
     record, or a STOP of that pid and start in the run's catch ledger the
     stall observation carries, catch_stop); ('environment', text) for state T
     with no such record: something else stopped it (C0 UNKNOWN, neither a
-    product finding nor the harness); ('product', violation) for any other
-    state: a product finding candidate, named with the stall file, the dump
-    and the top frames of the main goroutine (goroutine 1) the runner read
-    from the dump."""
+    product finding nor the harness); ('product', violation) only for a
+    positively read R, S or D with the stalled identity (pid and start) and
+    a goroutine dump (top frames, no extraction error): a product finding
+    candidate, named with the stall file, the dump and the top frames of the
+    main goroutine (goroutine 1) the runner read from the dump. Anything
+    else (the stall file unreadable, its state missing, empty, unreadable or
+    unrecognised, the identity missing, no dump) is ('environment', text):
+    UNKNOWN, "the stall's state is not known" or "its dump is not known",
+    never a violation."""
     res = stall.get('result') or {}
     pid, start, state = res.get('pid'), res.get('start'), res.get('state')
     name = 'seq %d restart %s (stall seq %d)' % (inv['seq'], MASTER, stall['seq'])
+    if res.get('unreadable') or not pid or not start or state not in ('T', 'R', 'S', 'D'):
+        return 'environment', ('%s: stall: the stall\'s state is not known (state %r, pid %r, start %r%s): UNKNOWN, not a product finding'
+                               % (name, state, pid, start, '; the stall file unreadable: %s' % res.get('unreadable') if res.get('unreadable') else ''))
     if state == 'T':
         by = harness_stop_of(recs, pid, start)
         # A catch left running that stopped this pid: the run's catch ledger
@@ -697,7 +705,10 @@ def stall_class(recs, inv, stall):
         return 'environment', ('%s: stall: pid %s (start %s) stopped (state T) with no harness stop of it recorded: something else stopped it '
                                '(unknown environment, not a product finding)' % (name, pid, start))
     frames = res.get('dump_frames') if isinstance(res.get('dump_frames'), list) else []
-    top = '; '.join(str(x) for x in frames[:5]) if frames else 'no goroutine 1 in the dump'
+    if not frames or res.get('dump_error'):
+        return 'environment', ('%s: stall: pid %s (start %s) in state %s, but its goroutine dump is not known (%s): UNKNOWN, not a product finding'
+                               % (name, pid, start, state, res.get('dump_error') or 'no goroutine 1 frames recorded'))
+    top = '; '.join(str(x) for x in frames[:5])
     return 'product', Finding('%s: stall: product finding candidate: %s pid %s stalled %s ms after its store reload with no listen line (state %s, wchan %s); '
                               'stall file %s; goroutine dump in %s; goroutine 1 %s: %s'
                               % (name, MASTER, pid, res.get('since_reload_ms'), state, res.get('wchan'), res.get('file'), res.get('log'),

@@ -2197,6 +2197,36 @@ class C0StalledMasterRestart(unittest.TestCase):
             v = hc.check(dump(recs))['C0']
             self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), (catch, v))
 
+    # Review P1 (6102802374): only a positively read R, S or D with the
+    # identity and a dump is a product candidate; anything not known is
+    # UNKNOWN, never a violation.
+    def test_red_an_unknown_state_identity_or_dump_is_never_a_violation(self):
+        cases = {
+            'state missing': lambda r: r.pop('state'),
+            'state empty': lambda r: r.update(state=''),
+            'state unreadable': lambda r: r.update(state='unreadable'),
+            'stall file unreadable': lambda r: [r.clear(), r.update(unreadable='exit 1: permission denied', sigquit='')],
+            'identity missing': lambda r: r.pop('start'),
+            'dump missing': lambda r: r.pop('dump_frames'),
+            'dump failed': lambda r: r.update(dump_frames=[], dump_error='the log is unreadable'),
+        }
+        for name, edit in cases.items():
+            recs = self.recs('S')
+            st = next(r for r in recs if r.get('verb') == 'stall')['result']
+            edit(st)
+            st['sigquit'] = 'not sent: the identity changed or is unreadable'   # the restart's own verdict aside
+            v = hc.check(dump(recs))['C0']
+            self.assertFalse(any('product finding candidate' in x for x in v['findings']), (name, v))
+            self.assertTrue(any("the stall's state is not known" in x or 'its goroutine dump is not known' in x for x in v['findings']), (name, v))
+            stall_kinds = [hc.kind_of(x) for x in v['findings'] if '(stall seq' in x]
+            self.assertNotIn('violation', stall_kinds, (name, v))
+        # Alone (the restart harness-ended aside), an unknown stall keeps C0 UNKNOWN.
+        recs = self.recs('S')
+        st = next(r for r in recs if r.get('verb') == 'stall')['result']
+        st.pop('state')
+        v = hc.check(dump(recs))['C0']
+        self.assertEqual(v.get('fail_kind'), 'coverage', v)   # harness-ended (coverage) + the unknown stall as a note
+
     def test_c6_never_resolves_the_restart(self):
         for state in ('T', 'S'):
             v = hc.check(dump(self.recs(state)))['C6']
