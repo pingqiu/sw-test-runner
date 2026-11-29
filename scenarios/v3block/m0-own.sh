@@ -507,12 +507,27 @@ cut)
   # The fail-safe BEFORE the add: one process (no shell left waiting), in
   # its own session, deletes the table after fsec seconds whatever happens
   # to this run; recorded in the ledger so the uncut and the teardown stop
-  # it by its identity.
+  # it by its identity. It is armed only once it has written its receipt
+  # (its own pid, after the interpreter started and before its sleep): no
+  # rule is added before that. OWN_TEST_FAILSAFE_FAIL (a control) makes the
+  # helper exit before its receipt.
+  rcpt="$w/log/cut-failsafe.$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n').armed"
   fpid=$(setsid python3 -c 'import os,subprocess,sys,time
+if os.environ.get("OWN_TEST_FAILSAFE_FAIL"):
+    sys.exit(1)
+r = sys.argv[4]
+with open(r + ".tmp", "w") as f:
+    f.write("%d\n" % os.getpid())
+os.rename(r + ".tmp", r)
 time.sleep(int(sys.argv[1]))
-subprocess.run(["ip","netns","exec",sys.argv[2],"nft","delete","table","inet",sys.argv[3]])' "$fsec" "$ns" "$table" > /dev/null 2>&1 < /dev/null & echo $!)
+subprocess.run(["ip","netns","exec",sys.argv[2],"nft","delete","table","inet",sys.argv[3]])' "$fsec" "$ns" "$table" "$rcpt" > /dev/null 2>&1 < /dev/null & echo $!)
   fst=$(start_of "$fpid") && echo "$fpid $fst cut-failsafe" >> "$w/owned" || {
     kill "$fpid" 2> /dev/null; fpid=0; cut_json refused "the fail-safe could not be armed and recorded: no cut added"; exit 2; }
+  for i in $(seq 1 100); do [ -s "$rcpt" ] && break; [ "$(proc_state "$fpid" "$fst")" = running ] || break; sleep 0.05; done
+  if [ "$(cat "$rcpt" 2> /dev/null)" != "$fpid" ] || [ "$(proc_state "$fpid" "$fst")" != running ]; then
+    [ "$(proc_state "$fpid" "$fst")" = running ] && kill "$fpid" 2> /dev/null
+    cut_json refused "the fail-safe (pid $fpid) did not report itself armed: no cut added"; exit 2
+  fi
   sp=$(printf '%s' "$sports" | sed 's/,/, /g') hp=$(printf '%s' "$hports" | sed 's/,/, /g')
   # By port, never by address: whatever address host 0 reaches a server
   # by, or the master reaches host 0 from, the cut holds.

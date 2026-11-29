@@ -109,6 +109,12 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 		out, code := own(t, env, "uncut", w, tok, ns, table, nt+".1", port)
 		return lastJSON(t, out), code
 	}
+	// Refused: a fail-safe that exits before it reports itself armed (it is
+	// refused as not armed, or as not recorded when it is gone before its
+	// identity is read); nothing added.
+	if out, code := own(t, append(append([]string{}, env...), "OWN_TEST_FAILSAFE_FAIL=1"), "cut", w, tok, ns, table, nt+".1", "300", "120", "65", port, port, ""); code != 2 || lastJSON(t, out).Outcome != "refused" || listed() {
+		t.Fatalf("a cut whose fail-safe failed to start: exit %d %s", code, out)
+	}
 	// Refused: a fail-safe not above the longest cut plus the barrier; nothing added.
 	if a, code := cut("185", "120", "65", port); code != 2 || a.Outcome != "refused" || listed() {
 		t.Fatalf("a short fail-safe: exit %d %+v", code, a)
