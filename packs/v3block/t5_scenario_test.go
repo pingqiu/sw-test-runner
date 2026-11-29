@@ -195,8 +195,15 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			for i, st := range steps {
 				if strings.HasPrefix(st, "v3_op_restart_holder ") || (strings.HasPrefix(st, "v3_op_attach ") && strings.HasSuffix(st, "/w/bin/new")) {
 					starts++
-					if i+1 >= len(steps) || steps[i+1] != "v3_op_healthy" {
-						t.Errorf("%s: %q (step %d) is not followed by a healthy point: %q", path, st, i, steps[min(i+1, len(steps)-1)])
+					// Other holders started right after it (K4: the host's
+					// units at boot) touch no volume; the healthy point
+					// follows the last of them.
+					j := i + 1
+					for j < len(steps) && strings.HasPrefix(st, "v3_op_restart_holder ") && strings.HasPrefix(steps[j], "v3_op_restart_holder ") {
+						j++
+					}
+					if j >= len(steps) || steps[j] != "v3_op_healthy" {
+						t.Errorf("%s: %q (step %d) is not followed by a healthy point: %q", path, st, i, steps[min(j, len(steps)-1)])
 					}
 				}
 			}
@@ -252,11 +259,19 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				if strings.Join(killed, " ") != "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:4" {
 					t.Errorf("K4: killed %q between v1's read-back and the restarts", killed)
 				}
-				for i, want := range []string{"v3_op_restart_holder blockvolume:0", "v3_op_healthy", "v3_op_restart_holder blockvolume:1", "v3_op_healthy",
-					"v3_op_restart_holder blockvolume:2", "v3_op_healthy", "v3_op_restart_holder blockvolume:4", "v3_op_healthy"} {
+				// All started again as a boot starts the host's units, then one
+				// healthy point: the healthy step is host-wide, so one after
+				// each restart waits out its bound on the holders not yet
+				// started (the run of 2026-11-28: C6 timed each restart to
+				// the last). Red control: a healthy step between restarts.
+				for i, want := range []string{"v3_op_restart_holder blockvolume:0", "v3_op_restart_holder blockvolume:1",
+					"v3_op_restart_holder blockvolume:2", "v3_op_restart_holder blockvolume:4", "v3_op_healthy"} {
 					if !strings.HasPrefix(steps[to+i], want) {
-						t.Errorf("K4: step %d is %q, want %q (each holder started again, healthy before the next)", to+i, steps[to+i], want)
+						t.Errorf("K4: step %d is %q, want %q (all holders started again, then one healthy point)", to+i, steps[to+i], want)
 					}
+				}
+				if strings.HasPrefix(steps[to+5], "v3_op_healthy") {
+					t.Errorf("K4: a second healthy step after the restarts: %q", steps[to+5])
 				}
 			case "D1":
 				// The mistaken downgrade, after the procedures: v5's holder
