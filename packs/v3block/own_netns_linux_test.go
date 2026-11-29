@@ -58,7 +58,11 @@ func TestOwnNetnsUpAndTeardown(t *testing.T) {
 	needNetns(t)
 	env, dir := claimEnv(t), t.TempDir()
 	net := freeNet(t)
-	ns, vr, vn := fmt.Sprintf("cut-tst%d", os.Getpid()%100000), "cvtstr", "cvtstn"
+	n := os.Getpid() % 100000
+	ns, vr, vn := fmt.Sprintf("cut-tst%d", n), fmt.Sprintf("cvt%dr", n), fmt.Sprintf("cvt%dn", n)
+	if nsExists(ns) || exec.Command("ip", "link", "show", vr).Run() == nil {
+		t.Skipf("%s or %s exists before the test: not this test's", ns, vr)
+	}
 	w := filepath.Join(dir, "run")
 	out, code := own(t, env, "claim", w, "250", "false")
 	if code != 0 {
@@ -68,13 +72,16 @@ func TestOwnNetnsUpAndTeardown(t *testing.T) {
 	teardown := func() (string, int) {
 		return own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir()), "teardown", w, tok, "nqn.x:t-")
 	}
-	t.Cleanup(func() { exec.Command("ip", "netns", "del", ns).Run(); exec.Command("ip", "link", "del", vr).Run() })
+	// The cleanup removes only what the run acquired (the teardown deletes
+	// only recorded objects that keep their identity): after a refusal it
+	// removes nothing.
+	t.Cleanup(func() { teardown() })
 	up := func() (string, int) { return own(t, env, "netns-up", w, tok, ns, net+".1", net+".2", vr, vn) }
 	if out, code := up(); code != 0 || !nsExists(ns) {
 		t.Fatalf("netns-up: exit %d %s", code, out)
 	}
-	if !strings.Contains(readFile(t, filepath.Join(w, "netns")), ns+" "+vr+" "+net) {
-		t.Fatal("netns-up recorded nothing")
+	if rec := readFile(t, filepath.Join(w, "netns")); !strings.Contains(rec, "netns "+ns+" ") || !strings.Contains(rec, " "+net+"\n") || !strings.Contains(rec, "veth "+vr+" ") {
+		t.Fatalf("netns-up did not record what it created with its identity: %q", rec)
 	}
 	// The namespace reaches the root end of the veth.
 	if out, err := exec.Command("ip", "netns", "exec", ns, "ping", "-c", "1", "-W", "2", net+".1").CombinedOutput(); err != nil {
@@ -104,5 +111,109 @@ func TestOwnNetnsUpAndTeardown(t *testing.T) {
 	}
 	if routes, _ := exec.Command("ip", "route").Output(); strings.Contains(string(routes), net+".") {
 		t.Fatalf("a route of %s.0/24 remains", net)
+	}
+}
+
+// netns-up never takes a name it did not create, and the teardown deletes
+// only what this run created and still has the identity it recorded. The
+// foreign objects here are planted by the test itself (fresh names, created
+// only when absent) and removed only by it: a namespace or a link already
+// there is refused by the checks and, with the checks skipped (a name taken
+// between the checks and the create), by the create itself; the teardown
+// leaves each untouched; a namespace replaced after netns-up is not this
+// run's: untouched, and the claim kept until it is gone.
+func TestOwnNetnsNeverTakesAForeignObject(t *testing.T) {
+	needNetns(t)
+	env, dir := claimEnv(t), t.TempDir()
+	net := freeNet(t)
+	n := os.Getpid() % 100000
+	ns, vr, vn := fmt.Sprintf("cut-tsf%d", n), fmt.Sprintf("cvf%dr", n), fmt.Sprintf("cvf%dn", n)
+	if nsExists(ns) || exec.Command("ip", "link", "show", vr).Run() == nil {
+		t.Skipf("%s or %s exists before the test: not this test's to plant", ns, vr)
+	}
+	w := filepath.Join(dir, "run")
+	if out, code := own(t, env, "claim", w, "248", "false"); code != 0 {
+		t.Fatalf("claim: %d %s", code, out)
+	}
+	tok := strings.TrimSpace(readFile(t, filepath.Join(w, ".owner")))
+	teardown := func() (string, int) {
+		return own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir()), "teardown", w, tok, "nqn.x:t-")
+	}
+	// The test's own planted objects, removed only while planted.
+	plantedNS, plantedLink := false, false
+	plantNS := func() {
+		if err := exec.Command("ip", "netns", "add", ns).Run(); err != nil {
+			t.Fatalf("plant namespace %s: %v", ns, err)
+		}
+		plantedNS = true
+	}
+	unplantNS := func() {
+		if plantedNS {
+			exec.Command("ip", "netns", "del", ns).Run()
+			plantedNS = false
+		}
+	}
+	plantLink := func() {
+		if err := exec.Command("ip", "link", "add", vr, "type", "dummy").Run(); err != nil {
+			t.Fatalf("plant link %s: %v", vr, err)
+		}
+		plantedLink = true
+	}
+	unplantLink := func() {
+		if plantedLink {
+			exec.Command("ip", "link", "del", vr).Run()
+			plantedLink = false
+		}
+	}
+	t.Cleanup(func() { unplantNS(); unplantLink(); teardown() })
+	linkExists := func() bool { return exec.Command("ip", "link", "show", vr).Run() == nil }
+	up := func(extra ...string) (string, int) {
+		return own(t, append(append([]string{}, env...), extra...), "netns-up", w, tok, ns, net+".1", net+".2", vr, vn)
+	}
+	recorded := func() string { b, _ := os.ReadFile(filepath.Join(w, "netns")); return string(b) }
+
+	// A namespace already there: refused by the checks, then by the create.
+	plantNS()
+	if out, code := up(); code != 2 || !strings.Contains(out, "already exists") || recorded() != "" {
+		t.Fatalf("netns-up over a namespace there before: exit %d %s (recorded %q)", code, out, recorded())
+	}
+	if out, code := up("OWN_TEST_SKIP_PRECHECK=1"); code != 2 || !strings.Contains(out, "could not be created") || recorded() != "" {
+		t.Fatalf("netns-up whose create meets a namespace taken after the checks: exit %d %s (recorded %q)", code, out, recorded())
+	}
+	if out, code := teardown(); code != 0 || !nsExists(ns) {
+		t.Fatalf("teardown after the refusals: exit %d %s; the planted namespace exists: %v", code, out, nsExists(ns))
+	}
+	unplantNS()
+
+	// A link already there: refused by the checks; with them skipped, the
+	// namespace this run created is recorded and removed, the link is not.
+	plantLink()
+	if out, code := up(); code != 2 || !strings.Contains(out, "link "+vr+" already exists") || recorded() != "" {
+		t.Fatalf("netns-up over a link there before: exit %d %s", code, out)
+	}
+	if out, code := up("OWN_TEST_SKIP_PRECHECK=1"); code != 1 || !strings.Contains(out, "could not be created") || !strings.Contains(recorded(), "netns "+ns+" ") || strings.Contains(recorded(), "veth ") {
+		t.Fatalf("netns-up whose link create meets a link taken after the checks: exit %d %s (recorded %q)", code, out, recorded())
+	}
+	if out, code := teardown(); code != 0 || nsExists(ns) || !linkExists() {
+		t.Fatalf("teardown: exit %d %s; namespace left %v, the planted link exists %v", code, out, nsExists(ns), linkExists())
+	}
+	unplantLink()
+
+	// Replaced after netns-up: the name now holds another namespace; the
+	// teardown leaves it and keeps the claim, then certifies once it is gone.
+	if out, code := up(); code != 0 {
+		t.Fatalf("netns-up: exit %d %s", code, out)
+	}
+	if err := exec.Command("ip", "netns", "del", ns).Run(); err != nil {
+		t.Fatal(err)
+	}
+	plantNS()
+	if out, code := teardown(); code == 0 || !strings.Contains(out, "is not this run's") || !nsExists(ns) || !strings.Contains(out, "the claim is kept") {
+		t.Fatalf("teardown over a replaced namespace: exit %d %s; the planted namespace exists %v", code, out, nsExists(ns))
+	}
+	unplantNS()
+	// The name is gone, and the recorded identity with it: certified.
+	if out, code := teardown(); code != 0 {
+		t.Fatalf("teardown once the replacement is gone: exit %d %s", code, out)
 	}
 }

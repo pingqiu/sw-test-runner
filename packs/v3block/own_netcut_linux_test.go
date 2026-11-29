@@ -43,16 +43,20 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 	needNetns(t)
 	env, dir := claimEnv(t), t.TempDir()
 	nt := freeNet(t)
-	ns, vr, vn, table := fmt.Sprintf("cut-tsc%d", os.Getpid()%100000), "cvtscr", "cvtscn", fmt.Sprintf("cut-tsc%d", os.Getpid()%100000)
+	n := os.Getpid() % 100000
+	ns, vr, vn, table := fmt.Sprintf("cut-tsc%d", n), fmt.Sprintf("cvs%dr", n), fmt.Sprintf("cvs%dn", n), fmt.Sprintf("cut-tsc%d", n)
+	if nsExists(ns) || exec.Command("ip", "link", "show", vr).Run() == nil {
+		t.Skipf("%s or %s exists before the test: not this test's", ns, vr)
+	}
 	w := filepath.Join(dir, "run")
 	if out, code := own(t, env, "claim", w, "251", "false"); code != 0 {
 		t.Fatalf("claim: %d %s", code, out)
 	}
 	tok := strings.TrimSpace(readFile(t, filepath.Join(w, ".owner")))
+	// Only what the run acquired: the teardown deletes recorded objects that
+	// keep their identity, nothing by name.
 	t.Cleanup(func() {
 		own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir()), "teardown", w, tok, "nqn.x:t-")
-		exec.Command("ip", "netns", "del", ns).Run()
-		exec.Command("ip", "link", "del", vr).Run()
 	})
 	if out, code := own(t, env, "netns-up", w, tok, ns, nt+".1", nt+".2", vr, vn); code != 0 {
 		t.Fatalf("netns-up: %d %s", code, out)
@@ -105,6 +109,12 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 		out, code := own(t, env, "uncut", w, tok, ns, table, nt+".1", port)
 		return lastJSON(t, out), code
 	}
+	// Refused: a fail-safe that exits before it reports itself armed (it is
+	// refused as not armed, or as not recorded when it is gone before its
+	// identity is read); nothing added.
+	if out, code := own(t, append(append([]string{}, env...), "OWN_TEST_FAILSAFE_FAIL=1"), "cut", w, tok, ns, table, nt+".1", "300", "120", "65", port, port, ""); code != 2 || lastJSON(t, out).Outcome != "refused" || listed() {
+		t.Fatalf("a cut whose fail-safe failed to start: exit %d %s", code, out)
+	}
 	// Refused: a fail-safe not above the longest cut plus the barrier; nothing added.
 	if a, code := cut("185", "120", "65", port); code != 2 || a.Outcome != "refused" || listed() {
 		t.Fatalf("a short fail-safe: exit %d %+v", code, a)
@@ -145,8 +155,22 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 	// The fail-safe alone removes the table at its bound: a bound well above
 	// the probe's 3 s timeout (the cut's proof waits for it), the table seen
 	// right after the answer, then gone within the bound plus 5 s.
-	if b, code := cut("10", "0", "1", port); code != 0 || !listed() {
+	b, code := cut("10", "0", "1", port)
+	if code != 0 || !listed() {
 		t.Fatalf("a cut with a 10 s fail-safe: exit %d %+v", code, b)
+	}
+	// Red (a failed delete): the uncut is not proven, answers unknown, and
+	// leaves the fail-safe ARMED; the table stays until the fail-safe's bound.
+	failed, fcode := own(t, append(append([]string{}, env...), "OWN_TEST_NFT_DELETE_FAIL=1"), "uncut", w, tok, ns, table, nt+".1", port)
+	if a := lastJSON(t, failed); fcode != 1 || a.Outcome != "unknown" || !strings.Contains(a.Error, "stays armed") || !listed() {
+		t.Fatalf("an uncut whose delete failed: exit %d %s", fcode, failed)
+	}
+	if exec.Command("kill", "-0", fmt.Sprint(b.FailsafePID)).Run() != nil {
+		t.Fatal("a failed uncut stopped the fail-safe")
+	}
+	// Refused: no new cut while that fail-safe is armed.
+	if c, code := cut("300", "120", "65", port); code != 2 || !strings.Contains(c.Error, "still armed") {
+		t.Fatalf("a cut while an earlier fail-safe is armed: exit %d %+v", code, c)
 	}
 	for i := 0; i < 75 && listed(); i++ {
 		time.Sleep(200 * time.Millisecond)
