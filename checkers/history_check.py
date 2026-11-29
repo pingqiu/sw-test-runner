@@ -223,6 +223,12 @@ code is 0 only when every checker passes.
       a timeout, an unreadable field, a number that moved earlier or a held
       field that changed FAILS, naming the record. FAIL (not exercised)
       without one.
+  NB  every intended process started the NEW build: for each binary the
+      run renamed in (the product's INSTALL_VERB record: its name and the
+      build's product.sha), each process it starts (the product's
+      launch_key) that the history launched has its last ok launch, before
+      any later rename of that binary to another build, after the rename
+      and naming that build; FAIL naming each other one.
   BL  the backlog the old build leaves for the first new-build cleaning: the
       last observation of each volume before the upgrade (the first record
       the product reader names in UPGRADE_MARKS), counted by its backlog
@@ -2100,7 +2106,53 @@ def aw(recs):
     return {'verdict': 'FAIL' if f else 'PASS', 'judged': len(awaits), 'findings': f + report}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
+def nb(recs):
+    """NB, every intended process started the NEW build: for each binary the
+    run renamed in (the product's INSTALL_VERB records: its name and the
+    build's product.sha), every process key that binary starts (the
+    product's launch_key: the blockmaster, each volume's holder) and that
+    the history launched at all must have its last ok launch, before any
+    later rename of that binary to another build, AFTER the rename and
+    naming that build (the launch's recorded build). FAIL naming each that
+    still runs another build; FAIL (not exercised) with no rename."""
+    iverb = getattr(PRODUCT, 'INSTALL_VERB', None)
+    if not iverb or not hasattr(PRODUCT, 'launch_key'):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no install record or launch key: NB not judged']}
+    first, end = {}, {}
+    for r in recs:
+        if r['kind'] != 'observe' or r.get('verb') != iverb:
+            continue
+        res = r.get('result') or {}
+        name, sha = res.get('name'), res.get('product_sha')
+        if name not in first:
+            first[name] = (r['seq'], sha)
+        elif sha != first[name][1] and name not in end:
+            end[name] = r['seq']
+    if not first:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': ['no binary renamed in: NB not exercised']}
+    last = {}
+    for inv, comp in operations(recs):
+        key = PRODUCT.launch_key(inv)
+        if key is None or key[1] not in first or comp is None or comp['outcome'] != 'ok':
+            continue
+        if inv['seq'] < end.get(key[1], float('inf')):
+            last[key] = (inv, comp)
+    if not last:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': ['no process a renamed-in binary starts was launched: NB not exercised']}
+    f, judged = [], 0
+    for (proc, binary), (inv, comp) in sorted(last.items()):
+        seq, sha = first[binary]
+        build = (comp.get('result') or {}).get('build')
+        judged += 1
+        if inv['seq'] < seq:
+            f.append('%s: its last launch (seq %d) is before %s was renamed in (seq %d): still the old build %s' % (proc, inv['seq'], binary, seq, build))
+        elif build != sha:
+            f.append('%s: its last launch (seq %d) runs build %s, not the new %s (renamed in at seq %d)' % (proc, inv['seq'], build, sha, seq))
+    report = ['processes judged on the new build: %d (%s)' % (judged, ', '.join('%s %s' % (b, first[b][1]) for b in sorted(first)))]
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

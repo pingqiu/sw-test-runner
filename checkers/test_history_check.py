@@ -358,7 +358,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -1824,6 +1824,7 @@ class Judged(unittest.TestCase):
             'TM start': tm_history(10),
             'BL backlog': bl_corpus(),
             'AW renewal': aw_history(AW_OK),
+            'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2582,6 +2583,67 @@ class AW(unittest.TestCase):
         v = self.aw({'volume': 'v1', 'field': 'maintenance.passesOk', 'from': '0', 'tries': 2, 'outcome': 'unknown', 'why': 'stayed'})
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(v['findings'][0].startswith('no await that requires a value'), v)
+
+
+OLD_SHA, NEW_SHA = 'o' * 40, 'n' * 40
+
+
+def nb_history(*steps):
+    """steps: ('install', name, sha) an install record, or a launch:
+    ('attach', vol, build) / ('restart', process, vol, build)."""
+    recs = []
+    for st in steps:
+        n = len(recs)
+        if st[0] == 'install':
+            recs.append({'seq': n + 1, 'kind': 'observe', 'client': 'runner', 'verb': 'binary_install', 'volume': '', 'mono_ns': n + 1,
+                         'result': {'name': st[1], 'product_sha': st[2]}})
+            continue
+        if st[0] == 'attach':
+            verb, vol, args, build = 'attach', st[1], {}, st[2]
+        else:
+            verb, vol, args, build = 'restart', '', {'process': st[1], **({'volume': st[2]} if st[2] else {})}, st[3]
+        recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args, 'mono_ns': n + 1})
+        recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': vol, 'mono_ns': n + 2, 'outcome': 'ok',
+                     'result': {'build': build}})
+    recs.append({'seq': len(recs) + 1, 'kind': 'end', 'mono_ns': len(recs) + 1})
+    return recs
+
+
+class NB(unittest.TestCase):
+    """NB: every process a renamed-in binary starts has its last launch on
+    that new build (the master, each volume's holder)."""
+
+    def nb(self, *steps):
+        return hc.check(dump(nb_history(*steps)))['NB']
+
+    def test_every_process_on_the_new_build(self):
+        v = self.nb(('attach', 'v1', OLD_SHA), ('attach', 'v2', OLD_SHA), ('install', 'blockmaster', NEW_SHA),
+                    ('restart', 'blockmaster', '', NEW_SHA), ('install', 'blockvolume', NEW_SHA),
+                    ('restart', 'blockvolume:0', 'v1', NEW_SHA), ('restart', 'blockvolume:1', 'v2', NEW_SHA))
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 3), v)
+
+    def test_red_a_holder_never_restarted_after_the_rename(self):
+        v = self.nb(('attach', 'v1', OLD_SHA), ('attach', 'v2', OLD_SHA), ('install', 'blockvolume', NEW_SHA),
+                    ('restart', 'blockvolume:0', 'v1', NEW_SHA))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v2: its last launch (seq 3) is before blockvolume was renamed in (seq 5): still the old build'), v)
+
+    def test_red_a_restart_on_another_build(self):
+        v = self.nb(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', OLD_SHA))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v1: its last launch (seq 4) runs build ' + OLD_SHA + ', not the new ' + NEW_SHA), v)
+
+    def test_a_later_rename_to_another_build_ends_the_window(self):
+        # D1, the mistaken downgrade: the old binary renamed back; the holder's
+        # start on it is after the window and not the upgrade's.
+        v = self.nb(('attach', 'v5', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:4', 'v5', NEW_SHA),
+                    ('install', 'blockvolume', OLD_SHA), ('restart', 'blockvolume:4', 'v5', OLD_SHA))
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+
+    def test_red_no_rename_is_not_exercised(self):
+        v = self.nb(('attach', 'v1', OLD_SHA))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no binary renamed in'), v)
 
 
 class KillTouches(unittest.TestCase):

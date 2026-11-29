@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -308,6 +310,21 @@ func ValidateVars(s *Scenario, r *Registry) []error {
 		return nil
 	}
 	var problems []error
+	names := make([]string, 0, len(s.EnvEnums))
+	for k := range s.EnvEnums {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		v, ok := s.Env[k]
+		if !ok {
+			problems = append(problems, fmt.Errorf("env_enums %q: not an env entry", k))
+			continue
+		}
+		if !slices.Contains(s.EnvEnums[k], v) {
+			problems = append(problems, fmt.Errorf("env %s=%q is not one of %q", k, v, s.EnvEnums[k]))
+		}
+	}
 	for _, phase := range s.Phases {
 		for i, act := range phase.Actions {
 			anyOf := r.RequiredVars(act.Action)

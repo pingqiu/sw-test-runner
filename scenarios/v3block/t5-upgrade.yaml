@@ -73,11 +73,12 @@ env:
   # restart before the next host (row step 2: "the volume serves again
   # before the next host"), TM and VF the procedures' documented outcomes,
   # BL the backlog the first new-build cleaning (C1) has to remove, AW M1's
-  # renewal of an old holder under the new master.
+  # renewal of an old holder under the new master, NB every intended process
+  # (the master, each volume's holder) started on the new build.
   # Not C3: the row's restore procedure is judged by C2 (read back exact);
   # C3's both-direction isolation needs writes on each side after the
   # restore, which the row does not ask for.
-  checkers: "AW,BL,C0,C1,C2,DUR,C5,C6,TM,VF"
+  checkers: "AW,BL,C0,C1,C2,DUR,C5,C6,NB,TM,VF"
   # A restarted holder serves again within the re-grant (65 s) and the
   # start wait (30 s): docs/volume-lifecycle.md:352-356, :368-370.
   healthy_wait: "95"
@@ -110,6 +111,11 @@ env:
   root: "{{ work }}/vol"
   client: "c1"
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+# The values these env entries may take; any other is refused at load.
+env_enums:
+  holder_path: ["in_place", "seal_return"]
+  cell: ["", "K1", "K3", "K4", "D1"]
 
 topology:
   nodes:

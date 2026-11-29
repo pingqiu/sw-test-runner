@@ -500,3 +500,19 @@ func TestValidateVarsRefusesAnUnsetVarAtLoad(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateVarsRefusesAValueOutsideItsEnum(t *testing.T) {
+	r := NewRegistry()
+	s := &Scenario{Env: map[string]string{"mode": "a"}, EnvEnums: map[string][]string{"mode": {"a", "b"}}}
+	if errs := ValidateVars(s, r); len(errs) != 0 {
+		t.Fatalf("a value of the enum refused: %v", errs)
+	}
+	s.Env["mode"] = "c"
+	if errs := ValidateVars(s, r); len(errs) != 1 || !strings.Contains(errs[0].Error(), `env mode="c" is not one of ["a" "b"]`) {
+		t.Fatalf("a value outside the enum: %v", errs)
+	}
+	s.EnvEnums["missing"] = []string{"x"}
+	if errs := ValidateVars(s, r); len(errs) != 2 || !strings.Contains(errs[0].Error(), `env_enums "missing": not an env entry`) {
+		t.Fatalf("an enum on no env entry: %v", errs)
+	}
+}

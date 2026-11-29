@@ -920,6 +920,27 @@ def maintenance_removed_meta(obs):
     return last['removedRoots'] + last['removedSegments']
 
 
+# NB: the record that names a binary renamed in (its name and the build's
+# product.sha), and what a launch record starts.
+INSTALL_VERB = 'binary_install'
+
+
+def launch_key(inv):
+    """(process key, binary) a launch invocation starts, or None: an attach
+    starts the volume's holder (blockvolume); a restart starts the
+    blockmaster (args.process blockmaster) or a volume's holder
+    (args.volume)."""
+    args = inv.get('args') or {}
+    if inv.get('verb') == 'attach' and inv.get('volume'):
+        return inv['volume'], 'blockvolume'
+    if inv.get('verb') == 'restart':
+        if args.get('process') == 'blockmaster':
+            return 'blockmaster', 'blockmaster'
+        if args.get('volume'):
+            return args['volume'], 'blockvolume'
+    return None
+
+
 # The head_commit cases on which the checker reads the next observation.
 READ_ON = ('session_open',)
 

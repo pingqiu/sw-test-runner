@@ -21,6 +21,10 @@ type Scenario struct {
 	Targets       map[string]TargetSpec `yaml:"targets"`
 	Phases        []Phase               `yaml:"phases"`
 	Artifacts     ArtifactSpec          `yaml:"artifacts"`
+
+	// EnvEnums names the values an env entry may take; ValidateVars refuses
+	// any other at load, after the -env overrides.
+	EnvEnums map[string][]string `yaml:"env_enums,omitempty"`
 }
 
 // ClusterSpec declares what cluster the scenario needs.

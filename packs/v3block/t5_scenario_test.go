@@ -320,6 +320,13 @@ func TestT5ScenarioRefusesAnUnsetVarAtLoad(t *testing.T) {
 	if errs := load(func(map[string]string) {}); len(errs) != 0 {
 		t.Fatalf("the run with both checkouts is refused: %v", errs)
 	}
+	// Review P2: holder_path and cell are enums, refused at load.
+	for _, bad := range [][2]string{{"holder_path", "in-place"}, {"holder_path", ""}, {"cell", "K9"}} {
+		errs := load(func(env map[string]string) { env[bad[0]] = bad[1] })
+		if !strings.Contains(fmt.Sprint(errs), fmt.Sprintf("env %s=%q is not one of", bad[0], bad[1])) {
+			t.Errorf("%s=%q loaded: %v", bad[0], bad[1], errs)
+		}
+	}
 	for name, edit := range map[string]func(map[string]string){
 		"no build_srcs (the first run's YAML)": func(env map[string]string) { delete(env, "build_srcs") },
 		"the new checkout empty":               func(env map[string]string) { env["product_src_new"] = "" },
@@ -343,7 +350,7 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Env["checkers"]; got != "AW,BL,C0,C1,C2,DUR,C5,C6,TM,VF" {
+	if got := s.Env["checkers"]; got != "AW,BL,C0,C1,C2,DUR,C5,C6,NB,TM,VF" {
 		t.Errorf("checkers %q", got)
 	}
 	found := false
