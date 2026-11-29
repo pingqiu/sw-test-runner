@@ -315,7 +315,11 @@ class ProductFlag(unittest.TestCase):
         a = self.run_checker()
         b = self.run_checker('--product', str(PRODUCT))
         self.assertEqual(a, b)
-        self.assertEqual(a[2], '', a)
+        # Nothing else on stderr (no import or load warning): the one line a
+        # run with a required checker not PASS writes there is its reason.
+        other = [l for l in a[2].splitlines() if not l.startswith('required checker(s) not PASS: ')]
+        self.assertEqual(other, [], a)
+        self.assertEqual(a[0] != 0, a[2] != '', a)
 
     def test_red_a_missing_product_directory_is_an_error(self):
         rc, _, err = self.run_checker('--product', str(HERE / 'testdata' / 'no-such-product'))

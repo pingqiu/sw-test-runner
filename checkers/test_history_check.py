@@ -2334,6 +2334,46 @@ class CutPlacement(unittest.TestCase):
         self.assert_c0(self.check(live(), [live()]), 'FAIL', 'not recorded')
 
 
+class MainOnly(unittest.TestCase):
+    """The command line: --only writes and prints only the --checkers set
+    (a scenario whose pass line is exactly that set), and a required
+    checker that does not PASS is named on stderr too (a scenario's exec
+    step shows only stderr)."""
+
+    def run_main(self, recs, *flags):
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            hist, out = Path(d) / 'h.jsonl', Path(d) / 'v.json'
+            hist.write_text('\n'.join(dump(recs)) + '\n', encoding='utf-8')
+            err = io.StringIO()
+            with mock.patch('sys.stdout'), mock.patch('sys.stderr', err):
+                code = hc.main([str(hist), '--json', str(out)] + list(flags))
+            return code, json.loads(out.read_text(encoding='utf-8')), err.getvalue()
+
+    def recs(self, afters):
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0)), CUT_UNKNOWN] + [('obs', 'v1', x) for x in afters]
+        return with_header(m2(*steps), '')
+
+    def test_only_writes_exactly_the_named_checkers(self):
+        code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6', '--only')
+        self.assertEqual(sorted(v), ['C0', 'C6'])
+        self.assertEqual((code, err), (0, ''))
+        code, v, _ = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6')
+        self.assertIn('C5', v)   # without --only every checker is still written
+
+    def test_red_a_required_failure_is_named_on_stderr(self):
+        code, v, err = self.run_main(self.recs([cut_obs(9, 0, kind='snap')]), '--checkers', 'C0,C6', '--only')
+        self.assertEqual(code, 1)
+        self.assertEqual(v['C0']['verdict'], 'FAIL', v['C0'])
+        self.assertIn('required checker(s) not PASS: C0 FAIL', err)
+
+    def test_red_only_without_checkers_is_refused(self):
+        with self.assertRaises(SystemExit):
+            with mock.patch('sys.stderr'):
+                self.run_main(self.recs([cut_obs(12, 7)]), '--only')
+
+
 class KillTouches(unittest.TestCase):
     """A holder kill or restart touches the volume its holder serves (the
     product's kill_scope): two observations of that volume around it are no

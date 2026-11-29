@@ -105,7 +105,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header"} {
+				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -174,6 +174,25 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					}
 				}
 			}
+			// Each holder started on the new build (a restart, or the seal
+			// path's attach checked against bin/new) is followed by a
+			// healthy point before anything else touches a volume (row step
+			// 2, C6), and the released refusal is declared.
+			starts := 0
+			for i, st := range steps {
+				if strings.HasPrefix(st, "v3_op_restart_holder ") || (strings.HasPrefix(st, "v3_op_attach ") && strings.HasSuffix(st, "/w/bin/new")) {
+					starts++
+					if i+1 >= len(steps) || steps[i+1] != "v3_op_healthy" {
+						t.Errorf("%s: %q (step %d) is not followed by a healthy point: %q", path, st, i, steps[min(i+1, len(steps)-1)])
+					}
+				}
+			}
+			if starts != 4 {
+				t.Errorf("%s: %d holder starts on the new build, want 4", path, starts)
+			}
+			if !strings.Contains(strings.Join(steps, "\n"), "v3_op_release v2 v3") {
+				t.Errorf("%s: no release of the live restore target (C5's refusal)", path)
+			}
 			if want := map[string]int{"in_place": 3, "seal_return": 0}[path]; cuts != want {
 				t.Errorf("%s: %d cuts, want %d", path, cuts, want)
 			}
@@ -230,5 +249,31 @@ func TestT5ScenarioRefusesAnUnsetVarAtLoad(t *testing.T) {
 		if !strings.Contains(fmt.Sprint(errs), `phase "master-upgrade", action 2 (v3_op_swap): a run var it reads is unset or empty`) {
 			t.Errorf("%s: %v", name, errs)
 		}
+	}
+}
+
+// T5 judges exactly the row's pass line: the judge runs the checker with
+// that set and --only, so no other checker's verdict is written or decides.
+func TestT5JudgesExactlyThePassLine(t *testing.T) {
+	s, err := tr.ParseFile(t5Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Env["checkers"]; got != "C0,C1,C2,DUR,C5,C6,TM,VF" {
+		t.Errorf("checkers %q", got)
+	}
+	found := false
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "exec" && strings.Contains(a.Params["env.CHECK"], "history_check.py") {
+				found = true
+				if !strings.Contains(a.Params["cmd"], `--checkers "{{ checkers }}" --only`) {
+					t.Errorf("the judge does not restrict to the pass line: %q", a.Params["cmd"])
+				}
+			}
+		}
+	}
+	if !found {
+		t.Error("no judge step")
 	}
 }
