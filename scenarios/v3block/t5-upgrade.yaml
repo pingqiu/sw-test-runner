@@ -314,6 +314,12 @@ phases:
       - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new"}
       # page "2. Each volume host" 3.1: restart the same holder with the unchanged settings; its
       # running executable must be the new build's.
+      # K3 (page "If a step is interrupted": the new blockvolume killed while
+      # it starts; its unit starts it again): the new holder started and
+      # SIGKILLed while its NVMe/TCP port is not yet held, so before it
+      # serves (observed); the restart below starts it again. With the
+      # default holder_path, in_place.
+      - {action: v3_op_kill_starting, node: host, process: "blockvolume:0", when: {var: cell, equals: K3}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: in_place}}
       - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: holder_path, equals: seal_return}}
       # The volume serves again before the next host (row step 2): a healthy
@@ -427,7 +433,6 @@ phases:
     actions:
       # TODO K2: kill -9 a holder during its final cut on stop, triggered by the
       #          stop's observed admission-closed status, never timed (page "If a step is interrupted").
-      # TODO K3: kill -9 the NEW holder during its start, after the swap (page "If a step is interrupted").
       # TODO K4: SIGKILL every process on one host mid-procedure, then resume (page "If a step is interrupted").
       # TODO S1: a stop with a cut in flight: an old holder killed mid-cut, the
       #          new build starting dirty.
@@ -437,7 +442,7 @@ phases:
       - action: exec
         node: host
         timeout: 10s
-        cmd: 'echo "T5 cells not yet built: K2 K3 K4 S1 D1"'
+        cmd: 'echo "T5 cells not yet built: K2 K4 S1 D1"'
 
   - name: teardown
     always: true

@@ -97,3 +97,37 @@ func TestKillStartingCatchesAStartBeforeItsPort(t *testing.T) {
 		t.Fatalf("held before: %+v", c)
 	}
 }
+
+// K3: the new holder (v1's, the runner stopped it: pid 4242 with its
+// command line) started again and SIGKILLed while its NVMe/TCP port is not
+// yet held, before it serves: ok, and the volume's state names the killed
+// new pid with its command line, so v3_op_restart_holder starts it again.
+func TestKillStartingAHolderByItsNVMePort(t *testing.T) {
+	vols := faultVols(true)
+	nvme := portOf(vols[0].Hosts[vols[0].Cur].NVMe)
+	rules := []eqRule{
+		{"ss -Hltn", []eqAnswer{{}, {}}},
+		{"/own.sh spawn", []eqAnswer{{out: "5151\n"}}},
+		{"kill -KILL", []eqAnswer{{out: "sent YQ==\n"}}},
+		{"/proc/5151", []eqAnswer{{out: "start 600\n"}, {out: "start 600\n"}, {out: "absent\n"}}},
+	}
+	c := eqCase{name: "k3", params: map[string]string{"process": "blockvolume:0"}, vars: faultVars(t, map[string]string{"own_script": "/own.sh", "owner": "tok"}), vols: vols, rules: rules}
+	r := runEq(t, v3OpKillStarting, c, false)
+	done := killStartComplete(t, r)
+	if done.Outcome != tr.OutcomeOK || done.Result["pid"] != "5151" || done.Result["port"] != nvme || nvme == "" {
+		t.Fatalf("holder hit: %+v (nvme port %q)", done, nvme)
+	}
+	var spawned bool
+	for _, call := range r.calls {
+		if strings.Contains(call, "/own.sh spawn") {
+			spawned = strings.Contains(call, "blockvolume-v1-killstart1 -- ") && strings.Contains(call, "--volume-id v1")
+		}
+	}
+	if !spawned {
+		t.Errorf("the holder was not started with its recorded command line and no port: %q", r.calls)
+	}
+	v, err := loadVolume(&tr.ActionContext{Vars: r.vars}, "v1")
+	if err != nil || v.PID != "5151" || v.Extra["killed_pid"] != "5151" || v.Extra["argv"] == "" {
+		t.Errorf("v1 after the kill: %+v %v", v, err)
+	}
+}

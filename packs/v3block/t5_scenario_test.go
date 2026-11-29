@@ -64,7 +64,7 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 // Red controls: the loop interval reaches the master's command line ON
 // and is absent OFF; no swap step names bin/old.
 func TestT5ScenarioOrderAndBinaries(t *testing.T) {
-	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}} {
+	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}, {"", "in_place", "K3"}} {
 		loop, path, cell := c.loop, c.path, c.cell
 		t.Run("loop="+loop+",path="+path+",cell="+cell, func(t *testing.T) {
 			s, err := tr.ParseFile(t5Scenario)
@@ -214,6 +214,11 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				k := idx("v3_op_kill_starting blockmaster")
 				if kills != 1 || k <= idx("v3_op_install blockmaster") || k >= idx("v3_op_swap blockmaster") {
 					t.Errorf("K1: the kill while the new master starts is not once, between its install and its start (%d kills)", kills)
+				}
+			case "K3":
+				k := idx("v3_op_kill_starting blockvolume:0")
+				if kills != 1 || k <= idx("v3_op_install blockvolume") || k >= idx("v3_op_restart_holder blockvolume:0") {
+					t.Errorf("K3: the kill while the new holder starts is not once, between the rename and its restart (%d kills)", kills)
 				}
 			case "":
 				if kills != 0 {

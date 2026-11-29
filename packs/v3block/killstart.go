@@ -4,7 +4,7 @@ package v3block
 // again with its recorded command line and SIGKILLed while it starts,
 // before it can answer. "While it starts" is observed, never timed: right
 // after the start, the port it serves on (the blockmaster's listen port, a
-// holder's status port) is read; the process is killed only while it runs
+// holder's NVMe/TCP port: the frontend it serves the guest on) is read; the process is killed only while it runs
 // and that port is not yet held, so it cannot have answered a call. A start
 // that already holds its port is a miss: it is killed too and started
 // again, up to attempts times. Recorded as the kill it is (verb kill,
@@ -28,7 +28,7 @@ import (
 )
 
 // killStartPort is the port p serves on: the blockmaster's listen port, a
-// holder's status port.
+// holder's NVMe/TCP port (it listens there once it serves the guest).
 func killStartPort(p *faultProc, e opEnv) string {
 	if p.vol == nil {
 		return portOf(e.master)
@@ -36,7 +36,7 @@ func killStartPort(p *faultProc, e opEnv) string {
 	if p.vol.Cur < 0 || p.vol.Cur >= len(p.vol.Hosts) {
 		return ""
 	}
-	return portOf(p.vol.Hosts[p.vol.Cur].Status)
+	return portOf(p.vol.Hosts[p.vol.Cur].NVMe)
 }
 
 // portHeld reads whether anything listens on port: (held, why); why is
