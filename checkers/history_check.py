@@ -2800,9 +2800,9 @@ def fm(recs):
     net_cut.barrier_text in its detail); another refusal after it is not
     judged; a master restart after the cut and completed before a refusal
     moves that refusal's ceiling to the later of the cut + regrant and the
-    restart's completion + master_barrier (per refusal: a restart completed
-    after a refusal's completion cannot excuse it; one completed during the
-    call leaves that refusal not judged, a note).
+    restart's completion + master_barrier (per refusal: a restart invoked
+    after a refusal's completion cannot excuse it; one whose invocation to
+    completion overlaps the call's leaves that refusal not judged, a note).
     Host 1's image comes from the PRODUCT's answers: the move's kept
     generation and LSN must agree with host 0's last printed HEAD (generation
     and head_diag position) before the move, a disagreement UNKNOWN, named;
@@ -2891,11 +2891,15 @@ def fm(recs):
                 return ceiling, cwhy
 
             def restart_during(inv, comp):
-                """A master restart answered ok whose completion lies between
-                a call's invocation and its completion: it may have re-armed
-                the barrier the call then met. None, or its invocation."""
+                """A master restart answered ok whose [invocation, completion]
+                overlaps the call's: the master may re-arm the barrier before
+                the restart's own completion is recorded (activation precedes
+                completion), so it may have re-armed the barrier the call met.
+                None, or its invocation. One invoked after the call's
+                completion does not overlap; one completed before its
+                invocation is ceiling_at's."""
                 return next((ri for ri, rc in ops_ if ri['verb'] == 'restart' and MASTER is not None and PRODUCT.process_of(ri) == MASTER
-                             and rc is not None and rc['outcome'] == 'ok' and inv['seq'] < rc['seq'] < comp['seq']), None)
+                             and rc is not None and rc['outcome'] == 'ok' and ri['seq'] < comp['seq'] and rc['seq'] > inv['seq']), None)
             refused_before, admitted = False, None
             for i, c in vm:
                 if c is None:
@@ -2907,7 +2911,7 @@ def fm(recs):
                 ceiling, cwhy = ceiling_at(i['seq'])
                 during = restart_during(i, c) if c['outcome'] in REFUSALS and i['mono_ns'] > ceiling else None
                 if during is not None:
-                    notes.append('%s: forced move seq %d refused after its ceiling (%s), but a master restart completed during the call (restart seq %d): '
+                    notes.append('%s: forced move seq %d refused after its ceiling (%s), but a master restart overlapped the call (restart seq %d): '
                                  'it may have re-armed the barrier, not judged' % (name, i['seq'], cwhy, during['seq']))
                 elif c['outcome'] in REFUSALS and i['mono_ns'] > ceiling:
                     cres = c.get('result') or {}
