@@ -185,7 +185,7 @@ spawn)
     c=$!
     if [ "${OWN_TEST_FAIL:-}" != identity ] && cs=$(start_of "$c") && [ "${OWN_TEST_FAIL:-}" != append ] && echo "$c $cs $name" >> "$w/owned"; then
       [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"
-      echo "$c" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
+      echo "$c ${OWN_TEST_PUBLISH_START:-$cs}" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
     else
       kill -KILL "$c" 2>/dev/null
       wait "$c" 2>/dev/null
@@ -199,8 +199,13 @@ spawn)
   ) > /dev/null 2>&1 < /dev/null &
   for i in $(seq 1 200); do [ -s "$pidf" ] || [ -s "$pidf.fail" ] && break; sleep 0.05; done
   [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
-  pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
-  st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
+  pub=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
+  # The launch's identity is the one the waiter recorded (pid and start
+  # time, the ledger's tuple), never a fresh read: a pid that exited and was
+  # reused before this point is another process, refused here.
+  pid=${pub%% *} st=${pub#* }
+  case "$pid:$st" in *[!0-9:]*|:*|*:) die "$name: the published identity $pub is malformed" ;; esac
+  [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || die "$name (pid $pid, start $st) is not running as launched: it exited or its pid is another process now (see $w/log/$name.log)"
   # The stall watch (--stall S, a blockmaster's start): once its own log
   # (only this pid writes it) holds "durable authority reload" (the store
   # loaded: core/host/bootstrap/bootstrap.go:134) and still no "listen="
@@ -211,9 +216,12 @@ spawn)
   # reload line was first seen, and whether SIGQUIT went: sent only while
   # the pid still has the recorded start time (nothing on a changed or
   # unreadable identity), so a Go process writes every goroutine's stack
-  # into its log. A stopped process (state T) is the harness's doing, named
-  # so. Once per launch. Test control: OWN_TEST_STALL_IDENTITY replaces the
-  # start time read at the stall.
+  # into its log. The recorded launch identity (st, the waiter's tuple) is
+  # checked before /proc is read and again right before the signal. A
+  # stopped process (state T) is the harness's doing, named so. Once per
+  # launch. Test controls: OWN_TEST_STALL_IDENTITY replaces the start time
+  # read at the stall; OWN_TEST_PUBLISH_START replaces the start time the
+  # waiter publishes (a recorded identity the running pid does not have).
   reload_at="" stalled=""
   for i in $(seq 1 240); do
     [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
@@ -230,13 +238,18 @@ spawn)
         sstate="" sstart=""
         if [ -n "$stat" ]; then rest=${stat##*) }; sstate=$(echo "$rest" | awk '{print $1}'); sstart=$(echo "$rest" | awk '{print $20}'); fi
         [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && sstart=$OWN_TEST_STALL_IDENTITY
-        wchan=$(cat "$PROC/$pid/wchan" 2>/dev/null) || wchan=unreadable
-        kstack=$(cat "$PROC/$pid/stack" 2>/dev/null | tr '\n' '|')
-        [ -n "$kstack" ] || kstack=unreadable
+        wchan="not read: the identity changed or is unreadable" kstack=$wchan
+        q="not sent: the identity changed or is unreadable"
         if [ -n "$sstart" ] && [ "$sstart" = "$st" ]; then
-          if kill -QUIT "$pid" 2>/dev/null; then q=sent; else q=failed; fi
-        else
-          q="not sent: the identity changed or is unreadable"
+          wchan=$(cat "$PROC/$pid/wchan" 2>/dev/null) || wchan=unreadable
+          kstack=$(cat "$PROC/$pid/stack" 2>/dev/null | tr '\n' '|')
+          [ -n "$kstack" ] || kstack=unreadable
+          # Again right before the signal: the recorded launch tuple.
+          now_start=$(start_of "$pid" 2>/dev/null) || now_start=""
+          [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && now_start=$OWN_TEST_STALL_IDENTITY
+          if [ "$now_start" = "$st" ]; then
+            if kill -QUIT "$pid" 2>/dev/null; then q=sent; else q=failed; fi
+          fi
         fi
         harness=""
         [ "$sstate" = T ] && harness="stopped (state T): the harness's doing, not a product stall"

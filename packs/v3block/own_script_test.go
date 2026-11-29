@@ -290,7 +290,7 @@ signal.pause()`
 		pid, _ := strconv.Atoi(strings.TrimSpace(out))
 		if m, _ := filepath.Glob(filepath.Join(work, "log", name+".*.pid")); len(m) != 1 {
 			t.Fatalf("%s: pid files %q, want one for the launch", name, m)
-		} else if b, _ := os.ReadFile(m[0]); strings.TrimSpace(string(b)) != strconv.Itoa(pid) {
+		} else if b, _ := os.ReadFile(m[0]); strings.Fields(string(b))[0] != strconv.Itoa(pid) || len(strings.Fields(string(b))) != 2 {
 			t.Fatalf("%s: pid file %q, spawn answered %d", name, b, pid)
 		}
 		if !ownTestProc(t, pid).signal(sig) {
@@ -670,46 +670,56 @@ func TestOwnSpawnStallWatch(t *testing.T) {
 	if err != nil {
 		t.Skip("no python3")
 	}
-	run := func(name string, listenAtOnce bool, env []string) (string, string, string, int) {
+	// mode: "stalls" (the reload line, past the bound, then listens; a
+	// nonfatal SIGQUIT handler), "listens" (listen= at once), "dies" (a
+	// Go-faithful SIGQUIT: the stack dump, then exit 2).
+	run := func(name, mode string, env []string) (string, string, string, int) {
 		dir := t.TempDir()
 		work := filepath.Join(dir, "work")
 		tok, _ := own(t, nil, "claim", work)
 		tok = strings.TrimSpace(tok)
 		_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+		// The teardown is armed before the spawn: every child the ledger
+		// owns is stopped whatever the spawn answers.
+		sys := filepath.Join(dir, "sys")
+		_ = os.MkdirAll(sys, 0o755)
+		t.Cleanup(func() {
+			own(t, []string{"NVME_SYSFS=" + sys}, "teardown", work, tok, "nqn.2026-11.io.seaweedfs:op-run-1-")
+		})
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
 		port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
 		l.Close()
-		code := `import faulthandler,signal,socket,sys,time
-faulthandler.register(signal.SIGQUIT, chain=False)
-port,at_once=int(sys.argv[1]),sys.argv[2]=="1"
+		code := `import faulthandler,os,signal,socket,sys,time,traceback
+port,mode=int(sys.argv[1]),sys.argv[2]
+if mode=="dies":
+    def quit(sig,frame):
+        sys.stderr.write("SIGQUIT: quit\n"); traceback.print_stack(frame); sys.stderr.write("most recent call first (dump)\n"); sys.stderr.flush(); os._exit(2)
+    signal.signal(signal.SIGQUIT, quit)
+else:
+    faulthandler.register(signal.SIGQUIT, chain=False)
 print("durable authority reload: 1 records", flush=True)
-if at_once:
+if mode=="listens":
     print("blockmaster: listen=127.0.0.1:%d" % port, flush=True)
 else:
     time.sleep(5)
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",port)); s.listen()
 time.sleep(60)`
-		first := "0"
-		if listenAtOnce {
-			first = "1"
+		out, rc := own(t, env, "spawn", work, tok, name, "--stall", "2", port, "--", py, "-c", code, port, mode)
+		stall := ""
+		if m, _ := filepath.Glob(filepath.Join(work, "log", name+".*.stall")); len(m) == 1 {
+			b, _ := os.ReadFile(m[0])
+			stall = string(b)
 		}
-		out, rc := own(t, env, "spawn", work, tok, name, "--stall", "2", port, "--", py, "-c", code, port, first)
-		pid, _ := strconv.Atoi(strings.TrimSpace(out))
-		if pid > 0 {
-			proc := ownTestProc(t, pid)
-			defer proc.stop(5 * time.Second)
-		}
-		stall, _ := os.ReadFile(filepath.Join(work, "log", name+"."+strings.TrimSpace(out)+".stall"))
 		logb, _ := os.ReadFile(filepath.Join(work, "log", name+".log"))
-		return strings.TrimSpace(out), string(stall), string(logb), rc
+		return strings.TrimSpace(out), stall, string(logb), rc
 	}
-	pid, stall, logText, rc := run("stalls", false, nil)
+	pid, stall, logText, rc := run("stalls", "stalls", nil)
 	f := killStartFacts(stall)
 	if rc != 0 || f["pid"] != pid || f["start"] == "" || f["state"] == "" || f["wchan"] == "" || f["sigquit"] != "sent" || f["bound_s"] != "2" {
-		t.Fatalf("a stall: rc %d pid %s stall %q", rc, pid, stall)
+		t.Fatalf("a stall: rc %d out %s stall %q", rc, pid, stall)
 	}
 	if ms, _ := strconv.Atoi(f["since_reload_ms"]); ms < 2000 {
 		t.Errorf("since_reload_ms %s, below the bound", f["since_reload_ms"])
@@ -717,11 +727,18 @@ time.sleep(60)`
 	if !strings.Contains(logText, "most recent call first") {
 		t.Errorf("no stack in the fake's log after SIGQUIT: %q", logText)
 	}
-	if _, stall, _, rc := run("listens", true, nil); rc != 0 || stall != "" {
+	if _, stall, _, rc := run("listens", "listens", nil); rc != 0 || stall != "" {
 		t.Errorf("red control: a fake that listened at once was a stall: rc %d %q", rc, stall)
 	}
-	_, stall, logText, _ = run("changed", false, []string{"OWN_TEST_STALL_IDENTITY=1"})
+	_, stall, logText, _ = run("changed", "stalls", []string{"OWN_TEST_STALL_IDENTITY=1"})
 	if f := killStartFacts(stall); !strings.HasPrefix(f["sigquit"], "not sent") || strings.Contains(logText, "most recent call first") {
 		t.Errorf("red control: a changed identity at the stall: %q, log %q", stall, logText)
+	}
+	// Review P1 (6102529045): the launch's identity is the waiter's recorded
+	// tuple, not a fresh read: a recorded start time the running pid does
+	// not have is refused at once, and nothing is read or signalled.
+	out, stall, logText, rc := run("replaced", "stalls", []string{"OWN_TEST_PUBLISH_START=1"})
+	if rc == 0 || !strings.Contains(out, "is not running as launched") || stall != "" || strings.Contains(logText, "most recent call first") {
+		t.Errorf("a recorded identity the pid does not have: rc %d %q stall %q", rc, out, stall)
 	}
 }
