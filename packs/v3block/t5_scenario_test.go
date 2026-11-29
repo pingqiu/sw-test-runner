@@ -382,13 +382,14 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 				if !strings.Contains(a.Params["cmd"], `--checkers "{{ checkers }}" --only`) {
 					t.Errorf("the judge does not restrict to the pass line: %q", a.Params["cmd"])
 				}
-				// VF is blocked on product #709: the summary says the run is
-				// not verified by it.
+				// The blocked mechanism stays wired (a checker named there is
+				// written, decides nothing, and the summary says the run is
+				// not verified by it), and nothing is blocked now: VF (#709)
+				// and BL (#737, after #705) are in product main 77bc0fd2.
+				// Red control: an entry left behind names its checker.
 				if !strings.Contains(a.Params["cmd"], `IFS='|'; for b in $BLOCKED;`) || !strings.Contains(a.Params["cmd"], `--only "$@"`) ||
-					a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" || !strings.HasPrefix(s.Env["blocked_checkers"], "VF=") ||
-					!strings.Contains(s.Env["blocked_checkers"], "#709") || !strings.Contains(s.Env["blocked_checkers"], "|BL=") ||
-					!strings.Contains(s.Env["blocked_checkers"], "#705") || !strings.Contains(s.Env["blocked_checkers"], "#737") {
-					t.Errorf("the judge does not name VF blocked: %q, env %q", a.Params["cmd"], s.Env["blocked_checkers"])
+					a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" || s.Env["blocked_checkers"] != "" {
+					t.Errorf("the judge blocks a checker or lost the mechanism: %q, env %q", a.Params["cmd"], s.Env["blocked_checkers"])
 				}
 			}
 		}

@@ -88,15 +88,21 @@ env:
   # three intervals.
   chunk_maintenance_interval: "1m"
   maintenance_wait: "180"
-  # A checker that cannot judge this run: VF reports product defect B1 (verify
-  # joins a chunk's owner NAME as its directory; the directories are
-  # name-<id8>) on every healthy volume until product PR #709 merges. It
-  # still runs and is written, decides nothing, and the summary says the run
-  # is NOT verified by it. Empty once #709 is in the new build.
-  # Entries separated by "|". BL waits on product A3 (the cleaning that
-  # removes old roots and segments, PR #705) and C7 (the holder status's
-  # maintenance loop, PR #737), neither merged.
-  blocked_checkers: "VF=verify misreads the production volume directory (product B1, fixed by PR #709, not merged)|BL=the cleaning of old roots and segments and the maintenance status (product A3 PR #705, C7 PR #737, not merged)"
+  # A checker that cannot judge this run is named here ("NAME=why", entries
+  # separated by "|"): it still runs and is written, decides nothing, and the
+  # summary says the run is NOT verified by it. None now, with the new build
+  # at product main 77bc0fd2 or later:
+  # - VF: verify reads the canonical store directory <name>-<id8> (product
+  #   PR #709): core/frontend/chunkstore/layout/verify.go:185 (the VOLUME's
+  #   name and id must match its store directory), cmd/sw-block/chunk_verify.go
+  #   :86 (with --master the name resolves to VolumeDir(name, id)).
+  # - BL: the holder status reports its maintenance passes (product PR #737,
+  #   after #705's cleaning of roots and segments):
+  #   core/frontend/durable/maintenance_status.go:11-31 (passesOk, lastPass
+  #   with removedRoots and removedSegments), core/frontend/durable/provider.go
+  #   :396-398 (Chunk.Maintenance in /status/durable's Volumes[],
+  #   core/host/volume/status_server.go:395, :822).
+  blocked_checkers: ""
   chunk_path: "/t5"
   lock_dirs_test_only: "true"
   # Every process and every CLI call runs from bin/host; the swaps rename
