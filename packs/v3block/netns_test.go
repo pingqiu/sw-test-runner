@@ -547,7 +547,7 @@ func TestT8ScenarioGatesAndHealthyAfterTheReconnect(t *testing.T) {
 		for i, a := range p.Actions {
 			if a.Action == "exec" && strings.HasPrefix(a.Params["cmd"], "sleep ") {
 				for _, b := range p.Actions[i+1 : i+3] {
-					if b.Params["io_seconds"] != "{{ past_fence_io_seconds }}" || b.Params["lbas"] == "written" {
+					if b.Params["io_seconds"] != "{{ past_fence_io_seconds }}" || b.Params["lbas"] == "written" || b.Params["expect"] != "not_ok" {
 						t.Errorf("past the fence without the short bound on one lba: %v", b.Params)
 					}
 					fence++
@@ -690,5 +690,72 @@ func TestNoRelayPlanCutsTheMastersOwnPort(t *testing.T) {
 	}
 	if n := len(strings.Fields(vars["listeners"])) + len(strings.Fields(vars["cut_listeners"])); n != len(strings.Fields(relay["listeners"]))+len(strings.Fields(relay["cut_listeners"]))-1 {
 		t.Fatalf("%d listeners: the relay plan's less the relay", n)
+	}
+}
+
+// Host 0's write with a shortened I/O bound (io_seconds): the holder's
+// HeadLSN is read inside its namespace (its status endpoint is on the
+// namespace's loopback) right before and right after the write, which the
+// guest issues from the root namespace; both bounds are recorded.
+func TestHost0WriteLSNReadInsideItsNamespace(t *testing.T) {
+	head := func(lsn int) eqAnswer {
+		return eqAnswer{out: fmt.Sprintf(`{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":%d}]}`, lsn)}
+	}
+	vs := eqVolumes()
+	vs[0].Hosts[0].Netns = "cut-x"
+	rules := append(append(genOK("v1", "r1", 7), eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}, eqRule{"dd if=", []eqAnswer{{}}}),
+		eqRule{"status/durable", []eqAnswer{head(4700), head(4711)}})
+	run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "host0", vols: vs,
+		vars:   map[string]string{cutSpecVar: "cut-x"},
+		params: map[string]string{"volume": "v1", "round": "r1", "lbas": "7", "io_seconds": "15"}, rules: rules}})
+	if run.err != nil {
+		t.Fatal(run.err)
+	}
+	var order []string
+	for _, c := range run.calls {
+		switch {
+		case strings.Contains(c, "status/durable"):
+			if !strings.Contains(c, "ip netns exec cut-x sh -c") {
+				t.Errorf("host 0's LSN read ran outside its namespace: %s", c)
+			}
+			order = append(order, "lsn")
+		case strings.Contains(c, "dd if="):
+			if strings.Contains(c, "ip netns exec") {
+				t.Errorf("the guest's write ran inside the namespace: %s", c)
+			}
+			order = append(order, "dd")
+		}
+	}
+	if got := strings.Join(order, " "); got != "lsn dd lsn" {
+		t.Fatalf("the LSN reads do not bracket the write: %s", got)
+	}
+	var done *tr.HistoryRecord
+	for i := range run.records {
+		if run.records[i].Kind == tr.HistoryComplete {
+			done = &run.records[i]
+		}
+	}
+	if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn_before"] != float64(4700) || done.Result["lsn_after"] != float64(4711) {
+		t.Fatalf("the write's completion: %+v", done)
+	}
+}
+
+// expect "not_ok" is a device step's only: a create (a variant step) and
+// an observation (a sequence) declaring it are refused before anything
+// runs or is recorded.
+func TestExpectNotOKRefusedOffDeviceSteps(t *testing.T) {
+	for _, c := range []struct{ action, volume string }{{"v3_op_create", "tgt"}, {"v3_op_observe", "v1"}} {
+		r := runEq(t, blockActions.Handler(c.action), eqCase{name: c.action, params: map[string]string{"volume": c.volume, "expect": "not_ok"}}, true)
+		if r.err == nil || !strings.Contains(r.err.Error(), "is a device step's") {
+			t.Errorf("%s with expect not_ok: %v", c.action, r.err)
+		}
+		for _, rec := range r.records {
+			if rec.Kind != tr.HistoryEnd {
+				t.Errorf("%s with expect not_ok recorded %+v", c.action, rec)
+			}
+		}
+		if len(r.calls) != 0 {
+			t.Errorf("%s with expect not_ok ran %q", c.action, r.calls)
+		}
 	}
 }

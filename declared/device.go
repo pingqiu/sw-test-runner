@@ -97,16 +97,17 @@ type IO struct {
 // a guest flush, trims, batched writes count too), so the write's LSN lies
 // in (before, after].
 type AfterRead struct {
-	Command []Word `json:"command"`
-	Pick    string `json:"pick"`
-	Volume  string `json:"volume"`
-	Result  string `json:"result"`
-	Before  string `json:"before,omitempty"`
-	// Netns runs the read inside that network namespace (the holder's own,
-	// whose status listener is on the namespace's loopback); "" the node's.
-	Netns                 string `json:"netns,omitempty"`
+	Command               []Word `json:"command"`
+	Pick                  string `json:"pick"`
+	Volume                string `json:"volume"`
+	Result                string `json:"result"`
+	Before                string `json:"before,omitempty"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
 	Cite                  string `json:"cite"`
+	// Netns, when it expands to a name, runs the read inside that network
+	// namespace (netns.go): a holder's status endpoint on a namespace's
+	// loopback (T8's host 0).
+	Netns string `json:"netns,omitempty"`
 }
 
 // afterOKNamesCollide refuses after_ok names (its result, its before name,
@@ -178,6 +179,13 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 	id := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", st.ReplicaID, v.ReplicaID, v.Path, v.Impl, v.StoreID, v.Epoch, v.EndpointVersion)
 	return *v.HeadLSN, id, ""
 }
+
+// ExpectNotOK is the declaration of a device step expected NOT to answer
+// ok (an I/O to a holder that has fenced: it hangs to its runner deadline
+// or fails): recorded as args.expect, judged by C0 (an ok answer is the
+// finding; an unknown or a refusal is the expected outcome, not an
+// unresolved one).
+const ExpectNotOK = "not_ok"
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
 func Pause(ctx context.Context, d time.Duration) bool {
@@ -280,7 +288,11 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 	if err := checkWords(io.Command, defined(names)); err != nil {
 		return fmt.Errorf("io: %w", err)
 	}
-	for what, t := range map[string]string{"device": d.Netns, "io": io.Netns} {
+	netnsOf := map[string]string{"device": d.Netns, "io": io.Netns}
+	if io.AfterOK != nil {
+		netnsOf["after_ok"] = io.AfterOK.Netns
+	}
+	for what, t := range netnsOf {
 		if err := defined(names)(t); err != nil {
 			return fmt.Errorf("%s netns: %w", what, err)
 		}
@@ -440,6 +452,9 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
 	}
+	// The LSN read before the I/O, then the I/O under its (possibly
+	// shortened: io.within_param) deadline, then the read after an ok one:
+	// the reads bracket the write whatever its deadline.
 	var beforeV uint64
 	var beforeID, beforeWhy string
 	if r := io.AfterOK; r != nil && r.Before != "" {
@@ -513,12 +528,12 @@ func (x *Executor) afterRead(s *scope, ctx context.Context, r *AfterRead) (uint6
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
-	rctx, cancel := context.WithTimeout(ctx, deadline)
-	defer cancel()
 	node, err := s.nodeIn(r.Netns)
 	if err != nil {
 		return 0, "", "netns: " + err.Error()
 	}
+	rctx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
 	stdout, stderr, code, err := Call(rctx, node.Run, cmd)
 	if err != nil || code != 0 {
 		return 0, "", fmt.Sprintf("the read did not answer (exit %d): %s %v", code, FirstLine(stderr), err)

@@ -1219,8 +1219,11 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	}
 	s := &scope{ctx: ctx, node: node, vals: map[string]string{}, subjects: map[string]Subject{}, params: act.Params, scripts: x.File.scripts}
 	expect := act.Params["expect"]
-	if expect != "" && expect != tr.OutcomeRefused {
-		return nil, fmt.Errorf("%s: expect %q; a step may declare only %q", name, expect, tr.OutcomeRefused)
+	if expect != "" && expect != tr.OutcomeRefused && expect != ExpectNotOK {
+		return nil, fmt.Errorf("%s: expect %q; a step may declare only %q or %q", name, expect, tr.OutcomeRefused, ExpectNotOK)
+	}
+	if expect == ExpectNotOK && a.Kind != "device" {
+		return nil, fmt.Errorf("%s: expect %q is a device step's (an I/O expected not to answer ok)", name, ExpectNotOK)
 	}
 	if a.Retry == nil && act.Params[AttemptParam] != "" {
 		return nil, fmt.Errorf("%s: %s is the driver's, for an action with a declared rerun only", name, AttemptParam)

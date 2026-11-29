@@ -582,12 +582,18 @@ def verdict(findings, unknown=False, judged=0):
 def c0(recs):
     """A refusal is expected only where its own invocation declares it
     (args.expect == "refused", one step of the scenario), never by verb.
+    An I/O expected NOT to answer ok (args.expect == "not_ok", a device
+    step of the scenario: a read or write to a holder past its fence) is
+    judged by that declaration alone: an ok answer is the finding, an
+    unknown or a refusal is the declared outcome (not an unresolved one;
+    a write's unknown is still placed by C6 and its data judged by C1).
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
     unsettled, or of a verb with no rule fails."""
     f, judged = [], 0   # judged: operations (requests, by their last attempt) with a known or resolved outcome checked
     env = []   # a stalled master restart stopped by something the history does not name: unknown environment
+    declared_not_ok = []   # (invoke, complete) of the steps declared expect not_ok
     ops_ = operations(recs)
     if not ops_:
         return verdict([Coverage('no operation in the history: nothing was exercised')])
@@ -615,12 +621,20 @@ def c0(recs):
                     '' if comp is None else (comp.get('result') or {}).get('detail', '')))
             continue
         expected = (inv.get('args') or {}).get('expect') == 'refused'
+        not_ok = (inv.get('args') or {}).get('expect') == 'not_ok'
+        if not_ok:
+            declared_not_ok.append((inv, comp))
         if comp is None:
             f.append('no completion: ' + name)
-        elif comp['outcome'] == 'unknown' and inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') == 'start' \
+        elif not_ok:
+            if comp['outcome'] == 'ok':
+                f.append('declared not ok (expect not_ok) answered ok: ' + name)
+            elif comp['outcome'] == 'unknown':
+                judged += 1   # the declared outcome: no answer, not an unresolved one
+        elif comp['outcome'] == 'unknown' and inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') in ('start', 'cut') \
                 and (comp.get('result') or {}).get('not_exercised') is True:
-            # v3_op_kill_starting whose every attempt missed (T5 K1, K3):
-            # each attempt's process was killed, none during its start. The
+            # An upgrade kill whose observation missed (start or cut):
+            # no attempt proved an unpublished in-flight cut or a start. The
             # cell was not exercised: coverage, not an unresolved outcome.
             f.append(Coverage('cell not exercised: %s: %s' % (name, (comp.get('result') or {}).get('detail', ''))))
         elif comp['outcome'] == 'unknown':
@@ -668,11 +682,20 @@ def c0(recs):
     for key, resource, start, end in fault_windows(recs):
         if end is None:
             f.append('fault left applied: %s on %s (applied at seq %d, no fault_restore completed ok after it)' % (key, resource, start))
+    # How many answers the not_ok declarations excused, and where: a PASS
+    # shows them (a note, deciding nothing).
+    notok_notes = []
+    if declared_not_ok:
+        excused = sum(1 for _, c in declared_not_ok if c is not None and c['outcome'] != 'ok')
+        notok_notes.append(Note('declared not ok: %d (%s); answers excused: %d' % (
+            len(declared_not_ok), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_not_ok), excused)))
     if env and not f:
-        return {'verdict': 'UNKNOWN', 'findings': env, 'judged': judged}
+        return {'verdict': 'UNKNOWN', 'findings': env + notok_notes, 'judged': judged}
     # Beside other findings an unknown environment stays what it is: not a
     # product finding and not the harness's (a note, deciding nothing).
-    return verdict(f + [Note(x) for x in env], judged=judged)
+    if not f and not env and notok_notes:
+        return {'verdict': 'PASS', 'findings': notok_notes, 'judged': judged}   # notes only: the PASS shows what was excused
+    return verdict(f + [Note(x) for x in env] + notok_notes, judged=judged)
 
 
 def stall_of(recs, inv, comp):

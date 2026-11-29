@@ -63,6 +63,7 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_loop_replay", tr.TierBlock, v3LoopReplay)
 	// One run's ports, work directory and NQN prefix (runplan.go), for concurrent runs.
 	r.RegisterFunc("v3_run_plan", tr.TierDevOps, v3RunPlan)
+	r.RegisterFunc("v3_op_kill_cut", tr.TierBlock, v3OpKillCut)
 	// The run's settings a checker reads (runheader.go): one run_header record.
 	r.RegisterFunc("v3_run_header", tr.TierBlock, v3RunHeader)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)

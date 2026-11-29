@@ -52,6 +52,62 @@ class Green(unittest.TestCase):
             self.assertEqual(v[name], 'PASS', (name, hc.check(dump(load()))[name]))
 
 
+class ExpectNotOK(unittest.TestCase):
+    """C0 and a device step declared not to answer ok (args.expect
+    "not_ok"): its unknown is the declared outcome; an ok answer is the
+    finding; an undeclared unknown read stays unresolved (red control)."""
+
+    def history(self, outcome, expect=True):
+        recs = load()
+        at = next(i for i, r in enumerate(recs) if r['seq'] == 73)
+        args = {'lba': 4095}
+        if expect:
+            args['expect'] = 'not_ok'
+        res = {'sha256': recs[at]['result']['sha256']} if outcome == 'ok' else {'detail': 'timeout after 15s'}
+        mono = recs[at]['mono_ns']
+        recs[at + 1:at + 1] = [
+            {'seq': 0, 'kind': 'invoke', 'client': 'c1', 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v2', 'args': args, 'mono_ns': mono + 1},
+            {'seq': 1, 'kind': 'complete', 'of': 0, 'client': 'c1', 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v2', 'mono_ns': mono + 2, 'outcome': outcome, 'result': res},
+        ]
+        # renumber: the inserted completion links to the inserted invocation
+        for i, r in enumerate(recs, 1):
+            r['_old'] = r['seq']
+            r['seq'] = i
+        recs[at + 2]['of'] = recs[at + 1]['seq']
+        old = {r['_old']: r['seq'] for r in recs if r is not recs[at + 1] and r is not recs[at + 2]}
+        for r in recs:
+            if r['kind'] == 'complete' and r is not recs[at + 2]:
+                r['of'] = old[r['of']]
+        for r in recs:
+            del r['_old']
+        return recs
+
+    def test_declared_not_ok_unknown_passes(self):
+        v = hc.check(dump(self.history('unknown')))['C0']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        # the PASS shows how many answers were excused, and where
+        notes = [str(x) for x in v['findings'] if str(x).startswith('declared not ok: ')]
+        self.assertEqual(notes, ['declared not ok: 1 (seq 74 read v2); answers excused: 1'], v)
+
+    def test_no_declaration_no_note(self):
+        v = hc.check(dump(load()))['C0']
+        self.assertFalse(any(str(x).startswith('declared not ok') for x in v['findings']), v)
+
+    def test_answered_ok_is_counted_not_excused(self):
+        v = hc.check(dump(self.history('ok')))['C0']
+        self.assertIn('declared not ok: 1 (seq 74 read v2); answers excused: 0', [str(x) for x in v['findings']], v)
+
+    def test_red_declared_not_ok_answered_ok(self):
+        v = hc.check(dump(self.history('ok')))['C0']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith('declared not ok (expect not_ok) answered ok: read v2') for x in v['findings']), v)
+
+    def test_red_undeclared_unknown_read_stays_unresolved(self):
+        v = hc.check(dump(self.history('unknown', expect=False)))['C0']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('outcome unknown: read v2' in str(x) for x in v['findings']), v)
+
+
 class Reader(unittest.TestCase):
     def assert_unknown_everywhere(self, lines):
         for name, v in hc.check(lines).items():
@@ -2571,6 +2627,12 @@ class C0KillStartingNotExercised(unittest.TestCase):
         v = self.c0({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, self.MISS)
         self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
         self.assertIn('cell not exercised: kill  seq 2', v['findings'][0])
+
+    def test_cut_miss_is_coverage_never_pass(self):
+        for why in ('no in-flight sample', 'HEAD changed after publish'):
+            v = self.c0({'process': 'blockvolume:0', 'signal': 'KILL', 'during': 'cut'},
+                        dict(self.MISS, detail=why))
+            self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
 
     def test_red_without_the_mark_or_not_during_start(self):
         for args, result in (({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, dict(self.MISS, not_exercised=False)),
