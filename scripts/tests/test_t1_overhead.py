@@ -208,16 +208,21 @@ class CustodyControls(unittest.TestCase):
         self.assertEqual(summary['raw_rows'],[])
         self.assertIn('no writable raw device on M01',summary['raw_read'])
         self.assertFalse(any(row['label']==self.m.LABELS['raw-readonly'] for row in summary['rows']))
-        failed_raw=copy.deepcopy(rs);failed_raw[0]['status']='FAILED'
-        with self.assertRaises(ValueError):report.summarize(failed_raw)
-        for mutation in ('delete_job','delete_metric','duplicate_repeat','different_disk','different_fs','different_scope'):
+        for revision in ('other',None):
+            failed_raw=copy.deepcopy(rs);failed_raw[0].update(status='FAILED',product_revision=revision,runner_revision=None)
+            diagnostic=report.summarize(failed_raw)
+            self.assertTrue(diagnostic['counted'])
+            self.assertEqual(diagnostic['raw_diagnostic_status'][0]['product_revision'],revision)
+            self.assertEqual(diagnostic['raw_diagnostic_status'][0]['status'],'FAILED')
+        for mutation in ('delete_job','delete_metric','duplicate_repeat','different_disk','different_fs','different_scope','different_revision'):
             broken=copy.deepcopy(rs)
             if mutation=='delete_job':broken[1]['fio'].pop()
             elif mutation=='delete_metric':broken[1]['fio'][0].pop('write_clat_p99_ms')
             elif mutation=='duplicate_repeat':broken[1]['fio'][1]['repeat']=1
             elif mutation=='different_disk':broken[1]['physical']['serial']='other'
             elif mutation=='different_fs':broken[1]['physical']['filesystem_uuid']='other'
-            else:broken[1]['execution_scope']='private-guest'
+            elif mutation=='different_scope':broken[1]['execution_scope']='private-guest'
+            else:broken[1]['product_revision']='different'
             with self.subTest(mutation=mutation),self.assertRaises(ValueError):report.summarize(broken)
 
 class ObservationControls(unittest.TestCase):
@@ -358,5 +363,17 @@ class BuildCapabilityControls(unittest.TestCase):
                     if passes:self.m.prove_current_cut(m,pathlib.Path(d))
                     else:
                         with self.assertRaises(ValueError):self.m.prove_current_cut(m,pathlib.Path(d))
+
+class AdjacentCounterControls(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    def test_midstream_failure_and_refusal_counter_resets_refuse_attribution(self):
+        for counters in ([dict(CutsFailed=n) for n in (2,0,2)],
+                         [dict(CutsRefused={'fenced':n}) for n in (2,0,2)],
+                         [dict(CutsRefused=v) for v in ({'fenced':2},{'admission':2},{'fenced':2})]):
+            with self.subTest(counters=counters),tempfile.TemporaryDirectory() as d:
+                sampler=self.m.CutSampler('http://127.0.0.1:9181/status/durable?volume=v','v',pathlib.Path(d)/'status.jsonl')
+                sampler.records=[dict(stats=dict(CutsOK=0,**v)) for v in counters]
+                with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),patch.object(sampler,'capture'):
+                    with self.assertRaises(ValueError):sampler.finish(90,120)
 
 if __name__=='__main__':unittest.main()

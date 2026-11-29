@@ -50,11 +50,11 @@ def validate(r):
 
 def summarize(results):
     groups=collections.defaultdict(list)
-    revisions={(r.get('product_revision'),r.get('runner_revision')) for r in results}
-    if len(revisions)>1:raise ValueError('cannot combine different source revisions')
     comparators=[r for r in results if r.get('kind')!='raw-readonly' and r.get('label')!=h.LABELS['raw-readonly']]
     raw=[r for r in results if r not in comparators]
-    h.require(len(raw)<=1 and all(r.get('status')=='NOT RUN' and r.get('counted') is not True and not r.get('fio') and not r.get('workloads') for r in raw),'raw reads/writes omitted this round; measured raw input refused')
+    h.require(len(raw)<=1 and all(r.get('counted') is not True and not r.get('fio') and not r.get('workloads') for r in raw),'raw reads/writes omitted this round; measured raw input refused')
+    revisions={(r.get('product_revision'),r.get('runner_revision')) for r in comparators}
+    if len(revisions)>1:raise ValueError('cannot combine different comparator source revisions')
     counted=bool(comparators) and all(r.get('counted') is True for r in comparators)
     if counted:
         for r in comparators:validate(r)
@@ -80,7 +80,7 @@ def summarize(results):
         row['cut_overlap_by_repeat']={str(w['repeat']):w['cut_overlap'] for w in participant.get('cut_windows',[]) if w['name']==row['workload']}
     raw_rows=[r for r in rows if r['label']==h.LABELS['raw-readonly']]
     rows=[r for r in rows if r['label']!=h.LABELS['raw-readonly']]
-    return dict(schema='t1-summary/v1',counted=counted,rows=rows,raw_rows=raw_rows,raw_diagnostic_status=[dict(status='NOT RUN',reason=h.RAW_NOT_RUN)],raw_read=h.RAW_NOT_RUN,raw_write=h.RAW_NOT_RUN,unsupported=['ublk'],not_measured=['snapshot cost','restore time'],labels=sorted({r['label'] for r in results}))
+    return dict(schema='t1-summary/v1',counted=counted,rows=rows,raw_rows=raw_rows,raw_diagnostic_status=[dict(status=r.get('status'),reason=r.get('reason',h.RAW_NOT_RUN),error=r.get('error',''),product_revision=r.get('product_revision'),runner_revision=r.get('runner_revision')) for r in raw] or [dict(status='NOT RUN',reason=h.RAW_NOT_RUN)],raw_read=h.RAW_NOT_RUN,raw_write=h.RAW_NOT_RUN,unsupported=['ublk'],not_measured=['snapshot cost','restore time'],labels=sorted({r['label'] for r in results}))
 
 
 def main():

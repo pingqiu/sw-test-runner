@@ -203,3 +203,10 @@ The source hashes, holder status and capability receipt are retained. A private
 guest needs that read-only source checkout as well as its host backing receipt.
 Only after this proof may an omitted CurrentCut mean idle, as the wire contract
 intends; omission on its own is never a capability signal.
+
+Cut-attribution counters are checked monotonically at every adjacent observation,
+including each refusal-reason counter. A visible restart/reset makes attribution
+unavailable and refuses that measurement even if the final total recovers. Raw
+metadata is partitioned before comparing source revisions: failed or unknown raw
+provenance is retained separately and cannot change a valid G4 comparator verdict.
+Measured raw cells are still refused because this round omits raw reads/writes.

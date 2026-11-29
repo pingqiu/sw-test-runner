@@ -205,10 +205,17 @@ class CutSampler:
         require(self.records and not any('error' in r for r in self.records),'cut sampler incomplete')
         cuts={};previous=self.records[0]['stats'].get('CutsOK',0)
         def attempts(stats):
-            return sum(stats.get(k,0) for k in ('CutsOK','CutsNoop','CutsFailed'))+sum(stats.get('CutsRefused',{}).values())
-        first=attempts(self.records[0]['stats']);last=attempts(self.records[-1]['stats'])
-        require(last>=first,'cut attempt counter restarted')
-        self.overlap=last>first or any(r.get('current_cut') for r in self.records)
+            counters={k:stats.get(k,0) for k in ('CutsOK','CutsNoop','CutsFailed')}
+            counters.update({'CutsRefused/'+reason:value for reason,value in (stats.get('CutsRefused') or {}).items()})
+            require(all(type(n) is int and n>=0 for n in counters.values()),'invalid cut attempt counter')
+            return counters
+        prior=attempts(self.records[0]['stats'])
+        self.overlap=any(r.get('current_cut') for r in self.records)
+        for row in self.records[1:]:
+            current=attempts(row['stats']);keys=set(prior)|set(current)
+            require(all(current.get(k,0)>=prior.get(k,0) for k in keys),'cut attempt counter reset; attribution unavailable')
+            self.overlap=self.overlap or any(current.get(k,0)>prior.get(k,0) for k in keys)
+            prior=current
         for row in self.records[1:]:
             stats=row['stats'];count=stats.get('CutsOK',0)
             require(previous<=count<=previous+1,'cut observations missed a successful cut or daemon restarted')
