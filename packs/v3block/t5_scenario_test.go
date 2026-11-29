@@ -59,7 +59,7 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 			}
 		}
 	}
-	want := []string{"build", "store", "master", "setup", "master-upgrade", "M1", "S1", "holders", "R1", "holders-rest", "K2", "cli", "C1", "procedures", "D1", "teardown", "judge"}
+	want := []string{"build", "store", "master", "setup", "master-upgrade", "M1", "S1", "holders", "R1", "holders-rest", "K2", "cli", "C1", "gate-procedures", "procedures", "D1", "teardown", "judge"}
 	var got []string
 	for _, p := range s.Phases {
 		got = append(got, p.Name)
@@ -136,7 +136,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			}
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
-				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
+				"v3_op_delete", "v3_op_restart", "v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
 				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete", "v3_op_maintenance", "v3_op_kill_starting"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
@@ -392,7 +392,7 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Env["checkers"]; got != "AW,BL,C0,C1,C2,DUR,C5,C6,NB,TM,VF" {
+	if got := s.Env["checkers"]; got != "AW,BL,C0,C1,C2,C3,DUR,C5,C6,C7,MO,NB,TM,VF" {
 		t.Errorf("checkers %q", got)
 	}
 	found := false
@@ -534,5 +534,73 @@ func TestT5HealthyAfterTheMasterRestartWaitsForTheRegrant(t *testing.T) {
 	}
 	if waits(tr.Action{Action: "v3_op_healthy", Params: map[string]string{}}) {
 		t.Fatal("red control: a healthy step with no wait_seconds passed")
+	}
+}
+
+// These are the gate's public scenario/typed-history seams: a new-build
+// restore of old data with both isolation directions, successful delete,
+// and a guest write and single healthy look inside the recorded outage.
+func TestT5PostUpgradeCoverage(t *testing.T) {
+	s, err := tr.ParseFile(t5Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	oldSnapshot, newCLI, restored := false, false, false
+	for _, phase := range s.Phases {
+		for _, a := range phase.Actions {
+			if phase.Name == "setup" && a.Action == "v3_op_snapshot" && a.Params["volume"] == "v2" && a.Params["name"] == "s1" {
+				oldSnapshot = true
+			}
+			if a.Action == "v3_op_install" && a.Params["name"] == "sw-block" {
+				newCLI = oldSnapshot
+			}
+			if phase.Name == "gate-procedures" && a.Action == "v3_op_restore" && a.Params["volume"] == "v2" && a.Params["snapshot"] == "s1" && a.Params["target_volume"] == "v6" {
+				restored = newCLI
+			}
+		}
+
+		if phase.Name != "gate-procedures" {
+			continue
+		}
+		for _, a := range phase.Actions {
+			if a.When != nil {
+				continue
+			}
+			steps = append(steps, strings.Join([]string{a.Action, a.Params["volume"], a.Params["target_volume"], a.Params["round"], a.Params["process"], a.Params["look"]}, "|"))
+		}
+	}
+	if !restored {
+		t.Error("old-build snapshot is not restored by the new CLI")
+	}
+	index := func(want string, from int) int {
+		for i := from; i < len(steps); i++ {
+			if steps[i] == want {
+				return i
+			}
+		}
+		t.Errorf("missing gate step %s", want)
+		return -1
+	}
+	ordered := func(wants ...string) {
+		last := -1
+		for _, want := range wants {
+			next := index(want, last+1)
+			if next <= last {
+				t.Errorf("gate step out of order: %s", want)
+			}
+			last = next
+		}
+	}
+	ordered("v3_op_restore|v2|v6|||", "v3_op_read|v6||||")
+	for _, target := range []string{"v3", "v5", "v6"} {
+		ordered("v3_op_write|v2||isolation_source||", "v3_op_read|"+target+"||||", "v3_op_write|"+target+"||isolation_"+target+"||", "v3_op_read|v2||||")
+	}
+	ordered("v3_op_stop|v6||||", "v3_op_delete|v6||||", "v3_op_observe|v6||||")
+	ordered("v3_op_kill||||blockmaster|", "v3_op_write|v1||master_outage||", "v3_op_healthy|||||single", "v3_op_restart||||blockmaster|")
+	for _, name := range []string{"C3", "C7", "MO"} {
+		if !slices.Contains(strings.Split(s.Env["checkers"], ","), name) {
+			t.Errorf("missing gate checker %s", name)
+		}
 	}
 }
