@@ -2572,6 +2572,12 @@ class C0KillStartingNotExercised(unittest.TestCase):
         self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
         self.assertIn('cell not exercised: kill  seq 2', v['findings'][0])
 
+    def test_cut_miss_is_coverage_never_pass(self):
+        for why in ('no in-flight sample', 'HEAD changed after publish'):
+            v = self.c0({'process': 'blockvolume:0', 'signal': 'KILL', 'during': 'cut'},
+                        dict(self.MISS, detail=why))
+            self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
+
     def test_red_without_the_mark_or_not_during_start(self):
         for args, result in (({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, dict(self.MISS, not_exercised=False)),
                              ({'process': 'blockmaster', 'signal': 'KILL'}, self.MISS)):
