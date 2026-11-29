@@ -203,6 +203,13 @@ phases:
             (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
           fi
           (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl)
+      # FM's HEAD-write causes (checks.json net_cut write_causes and
+      # attach_causes) against the census of the product built above: a list
+      # older or newer than the product under test fails the run here, naming
+      # each cause that is new or gone, before anything starts.
+      - action: v3_census_check
+        node: host
+        product_src: "{{ product_src }}"
 
   - name: store
     actions:

@@ -374,3 +374,18 @@ func TestT8LossScenariosDeclareTheBarrierRefusalAndOneTLSDir(t *testing.T) {
 		t.Errorf("%d steps set env.TLS, want 3 (mint, master, teardown)", n)
 	}
 }
+
+// Both loss scenarios pass the pack's load rule for a net_cut fault: the
+// census of FM's HEAD-write causes runs in the build phase, before the cut
+// (found by the smoke: without it the scenario is refused at load).
+func TestT8LossScenariosRunTheCensusBeforeTheCut(t *testing.T) {
+	for _, f := range []string{lossScenario, tlsScenario} {
+		s, err := tr.ParseFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if errs := netCutNeedsCensus(s); len(errs) != 0 {
+			t.Errorf("%s: %v", f, errs)
+		}
+	}
+}
