@@ -80,7 +80,9 @@ code is 0 only when every checker passes.
       background work (explain_background; for the block product, rule (b):
       a HEAD that moved in its generation alone, explained only by the same
       holder process's HEAD-write counters in its background causes, exactly;
-      otherwise UNKNOWN, named, never a pass).
+      fewer counted writes than the change, with the counters present and no
+      other operation between, is a violation; anything it cannot count is
+      UNKNOWN, named, never a pass).
       BASELINE: two consecutive observations of a volume with no operation
       touching it invoked between them must show the same state; the product
       works in the background (checkpoint publishing, cleaning), and a
@@ -1205,13 +1207,17 @@ def c5(recs):
         # background work it can account for (the architect's rule (b) on
         # #201): such a part leaves the diff, explained (a note) or not
         # explained (UNKNOWN, named), never a pass on what it cannot count.
+        violations = []
         if hasattr(PRODUCT, 'explain_background'):
-            diff, done, open_ = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None)
+            # alone: no operation but this one touched the volume between the two observations
+            alone = not any(r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs)
+            diff, done, open_, bad = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None, alone)
             notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in done]
             unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
+            violations = ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
         found = ['%s (%s) %s but its %s changed: %s -> %s %s'
                  % (name, lim, comp['outcome'], part, show_part(b, part), show_part(a, part), span)
-                 for part in diff if effect is None or part != effect['part']]
+                 for part in diff if effect is None or part != effect['part']] + violations
         if effect is not None:
             # The effect is a state that stays: after the operation its part
             # HAS the documented value (before: another value, or already

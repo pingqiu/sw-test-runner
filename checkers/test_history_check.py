@@ -627,6 +627,18 @@ def history(*steps):
 
 FILES = ['HEAD', 'VOLUME', 'seg/0-x']
 NEG = {'expect': 'refused'}
+ZERO_COUNTERS = {'process_id': 'p1', 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': None, 'passes_ok': 0}
+
+
+def counted(recs, holder=ZERO_COUNTERS):
+    """The same history with the holder's HEAD-write counters present (by
+    default the same process, nothing counted) in every observation: rule
+    (b) then lays a generation change no counter accounts for to another
+    writer, a violation."""
+    for r in recs:
+        if r['kind'] == 'observe' and r.get('verb') == 'observe':
+            r['result']['holder'] = dict(holder)
+    return recs
 
 
 BASE = (('obs', 'v0', 1, FILES), ('obs', 'v0', 1, FILES))   # a baseline pair on another volume
@@ -657,6 +669,13 @@ class C5(unittest.TestCase):
         self.assertIn('seq 4 write v1', v['findings'][0])
         self.assertIn('HEAD generation +1 NOT explained', v['findings'][0])
         self.assertIn('counters are not recorded', v['findings'][0])
+
+    def test_a_moved_generation_with_the_counters_present_and_nothing_counted_fails(self):
+        recs = counted(history(*(BASE + (('obs', 'v1', 4, FILES), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 5, FILES)))))
+        v = hc.check(dump(recs))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('seq 4 write v1', v['findings'][0])
+        self.assertIn('HEAD generation +1 a VIOLATION: the holder process p1 counted 0 HEAD write(s)', v['findings'][0])
 
     def test_a_moved_head_beyond_its_generation_fails(self):
         recs = history(*(BASE + (('obs', 'v1', 4, FILES), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 5, FILES))))
@@ -923,10 +942,14 @@ class C5(unittest.TestCase):
         self.assertEqual(v['findings'], ['limit ordinary delete: 2 of 2 refusal(s) judged', 'lease expiry pairs compared: 0 (across a master restart: 0)'])
 
     def test_red_refused_effect_another_part_changed(self):
-        v = hc.check(dump(self.effect_history(after_gen=5)))['C5']
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)   # rule (b): a generation alone, no counters
-        self.assertIn('seq 4 delete v1 (ordinary delete) refused_effect: HEAD generation +1 NOT explained', v['findings'][0])
+        v = hc.check(dump(counted(self.effect_history(after_gen=5))))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('seq 4 delete v1 (ordinary delete) refused_effect: HEAD generation +1 a VIOLATION', v['findings'][0])
         self.assertEqual(len([x for x in v['findings'] if 'refused_effect but' in x]), 0, 'the effect part itself is no finding')
+        # the counters absent: not explained, never a pass
+        v = hc.check(dump(self.effect_history(after_gen=5)))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('seq 4 delete v1 (ordinary delete) refused_effect: HEAD generation +1 NOT explained', v['findings'][0])
 
     def test_red_refused_effect_its_part_lacks_the_documented_state(self):
         # unchanged (still answering exit 0)
@@ -959,6 +982,9 @@ class C5(unittest.TestCase):
         v = hc.check(dump(self.effect_history(after=nostderr, after_gen=5)))['C5']
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue(any('HEAD generation +1 NOT explained' in x for x in v['findings']), v)
+        # with the counters present and nothing counted: a violation, as before
+        v = hc.check(dump(counted(self.effect_history(after=nostderr, after_gen=5))))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
 
     def test_red_refused_effect_without_its_effect_is_unreadable(self):
         # The runner copies the effect from the outcome map; a record without
@@ -1043,8 +1069,11 @@ class HeadDiag(unittest.TestCase):
 
     def test_red_the_same_difference_in_the_compared_head_fails(self):
         # The control can see a change: the generation, which head compares, moved.
+        v = hc.check(dump(counted(self.recs('write', self.BEFORE, self.BEFORE, gen_after=6))))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('HEAD generation +2 a VIOLATION', v['findings'][0])
         v = hc.check(dump(self.recs('write', self.BEFORE, self.BEFORE, gen_after=6)))['C5']
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)   # rule (b): a generation alone, no counters
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)   # rule (b): the counters absent
         self.assertIn('HEAD generation +2 NOT explained', v['findings'][0])
 
 
@@ -1357,10 +1386,57 @@ class HeadCounters(unittest.TestCase):
         v = self.c5(self.holder(), self.holder(snapshot_retire=1), gen=(7, 8))
         self.assertEqual(v['verdict'], 'PASS', v)
 
-    def test_red_two_steps_with_only_one_counted_is_unknown(self):
+    def test_red_two_steps_with_one_counted_and_nothing_else_on_the_volume_is_a_violation(self):
         v = self.c5(self.holder(), self.holder(clean_begin=1))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('a VIOLATION: the holder process p1 counted 1 HEAD write(s) (clean-begin +1) for a generation change of 2', v['findings'][0])
+
+    def test_red_two_steps_zero_counted_no_other_operation_is_a_violation(self):
+        v = self.c5(self.holder(), self.holder())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('another writer wrote HEAD, and the refused operation is the only operation on the volume between them', v['findings'][0])
+
+    def test_fewer_counted_with_another_operation_between_is_unknown(self):
+        steps = BASE + (('obs', 'v1', 7, FILES, dict(WS, holder=self.holder())), ('write', 'v1', {}, 'refused'),
+                        ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 9, FILES, dict(WS, holder=self.holder())))
+        v = hc.check(dump(history(*steps)))['C5']
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('NOT explained: the holder counted 1 background HEAD write(s) (clean-begin +1) for a generation change of 2', v['findings'][0])
+        self.assertTrue(any('another operation on the volume ran between them' in x for x in v['findings']), v)
+
+    def test_a_total_greater_than_the_change_is_unknown(self):
+        v = self.c5(self.holder(), self.holder(clean_begin=2, clean_end=1))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('counted 3 HEAD write(s)', v['findings'][0])
+
+    def snap(self, cls, retire, after_names=()):
+        snaps = {'s1': {'Meta': {'Class': cls}}, 's2': {'Meta': {'Class': 'scheduled'}}}
+        before = dict(WS, holder=self.holder(), snapshots=['s1', 's2'], head_diag={'snapshots': snaps})
+        after = dict(WS, holder=self.holder(snapshot_retire=retire) if retire else self.holder(), snapshots=list(after_names) or ['s2'])
+        steps = BASE + (('obs', 'v1', 7, FILES, before), ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 8, FILES, after))
+        return hc.check(dump(history(*steps)))['C5']
+
+    def test_a_scheduled_snapshot_retired_and_counted_is_explained(self):
+        v = self.snap('scheduled', 1)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('snapshot(s) s1 removed, explained' in x for x in v['findings']), v)
+
+    def test_red_an_operator_snapshot_removed_is_a_violation(self):
+        for cls in ('', 'semantic', 'pinned'):
+            v = self.snap(cls, 1)
+            self.assertEqual(v['verdict'], 'FAIL', (cls, v))
+            self.assertIn("a VIOLATION: removed snapshot(s) not of the scheduled class (s1 class %r)" % cls, v['findings'][0])
+
+    def test_red_a_scheduled_snapshot_removed_and_not_counted_is_a_violation(self):
+        v = self.snap('scheduled', 0)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+
+    def test_a_removal_without_the_classes_recorded_is_unknown(self):
+        before = dict(WS, holder=self.holder(), snapshots=['s1', 's2'])
+        after = dict(WS, holder=self.holder(snapshot_retire=1), snapshots=['s2'])
+        steps = BASE + (('obs', 'v1', 7, FILES, before), ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 8, FILES, after))
+        v = hc.check(dump(history(*steps)))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('records no snapshot classes', v['findings'][0])
 
     def test_red_a_delete_marking_count_does_not_explain(self):
         v = self.c5(self.holder(), self.holder(delete_marking=1), gen=(7, 8))
@@ -2121,7 +2197,7 @@ class Attempts(unittest.TestCase):
         # 5, seen by the driver's observation after it); the request's last
         # attempt is ok. End to end through the checker's command line.
         import tempfile
-        recs = self.case_ordinary(between=('obs', 'v1', 5, FILES, WS))   # both observations after attempt 1 show gen 5
+        recs = counted(self.case_ordinary(between=('obs', 'v1', 5, FILES, WS)))   # both observations after attempt 1 show gen 5; counters present, nothing counted
         with tempfile.TemporaryDirectory() as d:
             hist, out = Path(d) / 'h.jsonl', Path(d) / 'v.json'
             hist.write_text('\n'.join(dump(recs)) + '\n', encoding='utf-8')
@@ -2129,10 +2205,10 @@ class Attempts(unittest.TestCase):
                 code = hc.main([str(hist), '--json', str(out)])
             v = json.loads(out.read_text(encoding='utf-8'))
         self.assertNotEqual(code, 0)
-        self.assertEqual(v['C5']['verdict'], 'UNKNOWN', v['C5'])   # rule (b): a generation alone, no counters: never a pass
+        self.assertEqual(v['C5']['verdict'], 'FAIL', v['C5'])
         first = [r for r in recs if r['kind'] == 'invoke' and r['verb'] == 'delete'][0]
         self.assertTrue(v['C5']['findings'][0].startswith(
-            'seq %d delete v1 (attempt 1, replaced by a later attempt) (ordinary delete) refused: HEAD generation +1 NOT explained' % first['seq']), v['C5'])
+            'seq %d delete v1 (attempt 1, replaced by a later attempt) (ordinary delete) refused: HEAD generation +1 a VIOLATION' % first['seq']), v['C5'])
         self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])   # the request itself answered ok
 
     def test_a_change_during_the_pause_is_a_baseline_difference_blamed_on_neither_attempt(self):
@@ -2151,16 +2227,20 @@ class Attempts(unittest.TestCase):
         # before n+1, after n+1). A change at attempt 2 names the
         # observation right before it and the one right after it.
         moved = lambda n, when: ('obs', 'v1', 5 if n == 2 else 4, FILES, WS)
-        recs = self.case_ordinary(between=moved)
+        recs = counted(self.case_ordinary(between=moved))
         v = hc.check(dump(recs))
         dels = [r['seq'] for r in recs if r['kind'] == 'invoke' and r['verb'] == 'delete']
         obs = [r['seq'] for r in recs if r['kind'] == 'observe' and r.get('volume') == 'v1']
-        self.assertEqual(v['C5']['verdict'], 'UNKNOWN', v['C5'])   # rule (b): a generation alone, no counters
-        self.assertEqual(len([x for x in v['C5']['findings'] if 'NOT explained' in x]), 1, v['C5'])
+        self.assertEqual(v['C5']['verdict'], 'FAIL', v['C5'])
+        self.assertEqual(len([x for x in v['C5']['findings'] if 'a VIOLATION' in x]), 1, v['C5'])
         before2 = max(o for o in obs if o < dels[1])
         after2 = min(o for o in obs if o > dels[1])
-        self.assertIn('seq %d delete v1 (attempt 2, replaced by a later attempt) (ordinary delete) refused: HEAD generation +1 NOT explained' % dels[1], v['C5']['findings'][0])
+        self.assertIn('seq %d delete v1 (attempt 2, replaced by a later attempt) (ordinary delete) refused: HEAD generation +1 a VIOLATION' % dels[1], v['C5']['findings'][0])
         self.assertIn('observations seq %d, %d' % (before2, after2), v['C5']['findings'][0])
+        # the counters absent: the same pair, not explained
+        v = hc.check(dump(self.case_ordinary(between=moved)))
+        self.assertEqual(v['C5']['verdict'], 'UNKNOWN', v['C5'])
+        self.assertIn('seq %d delete v1 (attempt 2, replaced by a later attempt) (ordinary delete) refused: HEAD generation +1 NOT explained' % dels[1], v['C5']['findings'][0])
         # the baseline pair across the first pause (gen 4, 4) was read
         self.assertEqual(hc.baseline(hc.read_history(dump(recs)))[0] >= 2, True)
 
@@ -2588,7 +2668,8 @@ class ReleaseOnDelete(unittest.TestCase):
         v = hc.check(dump(history(*steps)))['C5']
         self.assertEqual(v['verdict'], 'PASS', v)
         steps = BASE + (self.RESTORE, ('obs', 'v1', 4, FILES, WS), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 5, FILES, WS))
-        self.assertEqual(hc.check(dump(history(*steps)))['C5']['verdict'], 'UNKNOWN')   # rule (b): no counters
+        self.assertEqual(hc.check(dump(counted(history(*steps))))['C5']['verdict'], 'FAIL')
+        self.assertEqual(hc.check(dump(history(*steps)))['C5']['verdict'], 'UNKNOWN')   # rule (b): the counters absent
 
     def test_the_row_is_data_and_a_bad_row_does_not_load(self):
         import copy

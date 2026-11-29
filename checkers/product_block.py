@@ -107,6 +107,13 @@ def replay_refusals(recs):
 # written at clean.go:55, layout_remote.go:832, snapshots.go:136.
 # "snapshot-delete" (head_cause.go:38-39) is an operator's and is not one.
 BACKGROUND_HEAD_CAUSES = ('clean-begin', 'clean-end', 'snapshot-retire')
+RETIRE_CAUSE = 'snapshot-retire'
+# The retention class retention retires (core/frontend/chunkstore/layout/head.go:54-58
+# ClassScheduled "scheduled"; SnapshotMeta.Class at :84; retain/retain.go:107-124
+# plans the scheduled class by its own schedule). The observation records it as
+# head_diag.snapshots[name].Meta.Class (ops chunk show prints layout.Head with
+# its Go field names; the declared observe keeps head.Snapshots whole).
+SCHEDULED_CLASS = 'scheduled'
 
 
 def head_gen_step(hb, ha):
@@ -119,58 +126,110 @@ def head_gen_step(hb, ha):
     return d if d > 0 else None
 
 
-def explain_background(before, after, sa, sb, diff, effect_part):
-    """C5's hook: take out of diff a HEAD that changed in its generation alone
-    (epoch, holder and state equal) and judge it by rule (b), explain_head_gen.
-    Returns (diff, explained, not explained) with one line per judged part."""
+def explain_background(before, after, sa, sb, diff, effect_part, alone):
+    """C5's hook, rule (b) (the architect's rulings on #201): a HEAD that
+    changed in its generation alone (epoch, holder and state equal), with
+    or without snapshots removed, is judged by the holder's HEAD-write
+    counters (account_head_writes). alone: no other operation on the volume
+    between the two observations. Returns (diff without the judged parts,
+    explained, not explained, violations), one line each."""
     d = head_gen_step(sa.get('head'), sb.get('head')) if 'head' in diff and effect_part != 'head' else None
     if d is None:
-        return diff, [], []
-    ok, why = explain_head_gen(before, after, d)
-    line = 'HEAD generation +%d %s: %s' % (d, 'explained' if ok else 'NOT explained', why)
-    return [p for p in diff if p != 'head'], ([line] if ok else []), ([] if ok else [line])
+        return diff, [], [], []   # no generation-only change: the parts are compared as before
+    removed = ()
+    if 'snapshots' in diff:
+        nb, na = sa.get('snapshots'), sb.get('snapshots')
+        if effect_part == 'snapshots' or not (isinstance(nb, (list, tuple)) and isinstance(na, (list, tuple))) or set(na) - set(nb):
+            return diff, [], [], []   # a snapshot added (or no names to compare): compared as before
+        removed = sorted(set(nb) - set(na))
+    rest = [p for p in diff if p not in ('head', 'snapshots')]
+    line = 'HEAD generation +%d%s ' % (d, (', snapshot(s) %s removed,' % ', '.join(removed)) if removed else '')
+    if removed:
+        classes = snapshot_classes(before)
+        if classes is None:
+            return rest, [], [line + 'NOT explained: the observation seq %d records no snapshot classes' % before['seq']], []
+        operator = [n for n in removed if classes.get(n) != SCHEDULED_CLASS]
+        if operator:
+            return rest, [], [], [line + 'a VIOLATION: removed snapshot(s) not of the scheduled class (%s); retention removes only scheduled ones'
+                                  % ', '.join('%s class %r' % (n, classes.get(n)) for n in operator)]
+    kind, why = account_head_writes(before, after, d, len(removed), alone)
+    out = {'explained': ([], [], []), 'unknown': ([], [], []), 'violation': ([], [], [])}
+    out[kind][('explained', 'unknown', 'violation').index(kind)].append(
+        line + {'explained': 'explained', 'unknown': 'NOT explained', 'violation': 'a VIOLATION'}[kind] + ': ' + why)
+    return (rest,) + out[kind]
 
 
-def explain_head_gen(before, after, d):
-    """C5's rule (b), the architect's ruling on #201: a HEAD generation change
-    of d between two observations of a volume, a refusal between them, is
-    explained only if the SAME holder process's acknowledged HEAD-write
-    counters (the observation's holder field, from /status/durable) moved by
-    exactly d in total, only in BACKGROUND_HEAD_CAUSES, and its unknown-outcome
-    counters did not move: then the master wrote nothing. Returns
-    (explained, why); anything else (counters missing, another process,
-    another total, another cause) is not explained, and says why."""
+def snapshot_classes(obs):
+    """{name: class} of the snapshots HEAD held at an observation (its
+    head_diag.snapshots, Meta.Class), or None when it records none."""
+    snaps = ((obs.get('result') or {}).get('head_diag') or {}).get('snapshots')
+    if not isinstance(snaps, dict):
+        return None
+    return {n: ((s or {}).get('Meta') or {}).get('Class') for n, s in snaps.items()}
+
+
+def account_head_writes(before, after, d, retired, alone):
+    """Rule (b)'s accounting of a HEAD generation change of d (retired: the
+    scheduled snapshots it removed) by the holder's counters, the
+    observation's holder field (/status/durable HeadWrites and
+    UnknownOutcome, ProcessID). Returns (kind, why):
+      'explained'  the same process's acknowledged counters moved by exactly
+                   d, only in BACKGROUND_HEAD_CAUSES, snapshot-retire by at
+                   least `retired`, unknown_outcome unmoved: the master wrote
+                   nothing;
+      'violation'  counters present, the same process, unknown_outcome
+                   unmoved, no other operation on the volume between the
+                   observations (alone), and fewer counted writes than d (or
+                   fewer retirements than removals): another writer wrote
+                   HEAD, and the refused operation is the only candidate;
+      'unknown'    counters absent, another or no process identity, an
+                   unknown-outcome count moved, a counter that went down,
+                   another cause, a total greater than d, or fewer counted
+                   with another operation between. A total greater than d
+                   can come from the read order (the counters are read after
+                   HEAD in the observation, so a background write between the
+                   two reads is counted and not seen): it errs toward saying
+                   less, never toward a pass or a violation."""
     span = 'observations seq %d, %d' % (before['seq'], after['seq'])
     hb, ha = (before.get('result') or {}).get('holder'), (after.get('result') or {}).get('holder')
     if not isinstance(hb, dict) or not isinstance(ha, dict):
-        return False, 'the holder\'s HEAD-write counters are not recorded in both %s' % span
+        return 'unknown', 'the holder\'s HEAD-write counters are not recorded in both %s' % span
     pb, pa = hb.get('process_id'), ha.get('process_id')
     if not pb or not pa:
-        return False, 'the holder\'s process identity is not recorded in both %s' % span
+        return 'unknown', 'the holder\'s process identity is not recorded in both %s' % span
     if pb != pa:
-        return False, 'another holder process (%s, then %s) in %s: its counters restarted' % (pb, pa, span)
+        return 'unknown', 'another holder process (%s, then %s) in %s: its counters restarted' % (pb, pa, span)
     moved = {}
     for key in ('head_writes', 'unknown_outcome'):
         cb, ca = hb.get(key), ha.get(key)
         if not isinstance(cb, dict) or not isinstance(ca, dict):
-            return False, 'the holder\'s %s counters are missing in %s' % (key, span)
+            return 'unknown', 'the holder\'s %s counters are missing in %s' % (key, span)
         for c in sorted(set(cb) | set(ca)):
             n = int(ca.get(c, 0)) - int(cb.get(c, 0))
             if n:
                 moved[(key, c)] = n
     if any(n < 0 for n in moved.values()):
-        return False, 'a counter went down in %s: %s' % (span, moved)
+        return 'unknown', 'a counter went down in %s: %s' % (span, moved)
     unknown = sorted(c for k, c in moved if k == 'unknown_outcome')
     if unknown:
-        return False, 'unknown-outcome HEAD writes moved (%s) in %s: whether they persisted is not known' % (', '.join(unknown), span)
-    other = sorted(c for k, c in moved if c not in BACKGROUND_HEAD_CAUSES)
+        return 'unknown', 'unknown-outcome HEAD writes moved (%s) in %s: whether they persisted is not known' % (', '.join(unknown), span)
+    writes = {c: n for (k, c), n in moved.items() if k == 'head_writes'}
+    total = sum(writes.values())
+    counted = ', '.join('%s +%d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
+    if total > d:
+        return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
+    if total < d:
+        why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
+        if alone:
+            return 'violation', why + ': another writer wrote HEAD, and the refused operation is the only operation on the volume between them'
+        return 'unknown', why + ', and another operation on the volume ran between them'
+    other = sorted(c for c in writes if c not in BACKGROUND_HEAD_CAUSES)
     if other:
-        return False, 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, moved[('head_writes', c)]) for c in other), span)
-    total = sum(moved.values())
-    counted = ', '.join('%s +%d' % (c, n) for (_, c), n in sorted(moved.items())) or 'nothing'
-    if total != d:
-        return False, 'the holder counted %d background HEAD write(s) (%s) for a generation change of %d in %s' % (total, counted, d, span)
-    return True, 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+        return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
+    if writes.get(RETIRE_CAUSE, 0) < retired:
+        why = '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        return ('violation', why + ': another writer removed them') if alone else ('unknown', why + ', with another operation between')
+    return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
 
 
 def no_such_volume(res, vol):
