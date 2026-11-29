@@ -118,6 +118,13 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 		if err := cutPlan(vars, pb, strings.Fields(act.Params["volumes"]), cut); err != nil {
 			return nil, fmt.Errorf("v3_run_plan: %w", err)
 		}
+		off, err := cutRelayOff(act.Params["cut_relay"])
+		if err != nil {
+			return nil, fmt.Errorf("v3_run_plan: %w", err)
+		}
+		if off {
+			noRelayPlan(vars, pb)
+		}
 	}
 	for k := range vars {
 		if actx.Vars[k] != "" && actx.Vars[k] != vars[k] {
@@ -227,6 +234,40 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 	}
 	vars["cut_servers"] = strings.Join(servers, " ")
 	return nil
+}
+
+// noRelayPlan is the T8 topology without the relay (v3_run_plan cut_relay
+// false): blockmaster under mutual TLS listens on the veth's root end
+// itself, port P+3 (with the four TLS flags it may listen off loopback:
+// docs/operator-guide.md:56-61), and host 0 dials it there. So its
+// listener row moves from the root's loopback to cut_root_addr (bound once
+// the namespace is up), the relay's row and cut_relay_port go, the cut
+// drops the master's port in place of the relay's, its probe dials the
+// master's port, and cut_master is cut_root_addr:P+3. Every other value is
+// cutPlan's.
+func noRelayPlan(vars map[string]string, portBase int) {
+	root, master, relay := vars["cut_root_addr"], strconv.Itoa(portBase+3), strconv.Itoa(portBase+4)
+	var keep, later []string
+	for _, r := range strings.Fields(vars["listeners"]) {
+		if r != "-/127.0.0.1/"+master {
+			keep = append(keep, r)
+		}
+	}
+	for _, r := range strings.Fields(vars["cut_listeners"]) {
+		if r != "-/"+root+"/"+relay {
+			later = append(later, r)
+		}
+	}
+	later = append([]string{"-/" + root + "/" + master}, later...)
+	ports := strings.Split(vars["cut_server_ports"], ",")
+	for i, p := range ports {
+		if p == relay {
+			ports[i] = master
+		}
+	}
+	vars["listeners"], vars["cut_listeners"] = strings.Join(keep, " "), strings.Join(later, " ")
+	vars["cut_server_ports"], vars["cut_probe_port"], vars["cut_master"] = strings.Join(ports, ","), master, root+":"+master
+	delete(vars, "cut_relay_port")
 }
 
 // slotPorts is the size of the slot a run claims: runs are given port_base

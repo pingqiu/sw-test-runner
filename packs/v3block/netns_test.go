@@ -570,3 +570,49 @@ func TestSpecWithoutTheRelayRegistersEachHostByItsPeer(t *testing.T) {
 		}
 	}
 }
+
+// Without the relay the master listens on the veth's root end (P+3): its
+// row moves from the root's loopback to the namespace-time listeners, the
+// relay's row and port go, and the cut drops and probes the master's port;
+// every other value is the relay plan's.
+func TestNoRelayPlanCutsTheMastersOwnPort(t *testing.T) {
+	relay, err := runPlan(21000, 2, "t8a", "/w-", "nqn.x:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cutPlan(relay, 21000, []string{"v1", "v2"}, []string{"v1"}); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{}
+	for k, v := range relay {
+		vars[k] = v
+	}
+	noRelayPlan(vars, 21000)
+	want := []string{"-/10.88.21.1/21003", "-/10.88.21.1/21000", "-/10.88.21.1/21001", "-/10.88.21.1/21002",
+		"-/10.88.21.1/31000", "-/10.88.21.1/31001", "-/10.88.21.1/31002",
+		"cut-t8a/10.88.21.2/21010", "cut-t8a/10.88.21.2/21011", "cut-t8a/127.0.0.1/21012", "cut-t8a/10.88.21.2/21013"}
+	if got := vars["cut_listeners"]; got != strings.Join(want, " ") {
+		t.Fatalf("cut listeners %q", got)
+	}
+	if strings.Contains(vars["listeners"], "/21003") || strings.Contains(vars["listeners"]+vars["cut_listeners"], "/21004") {
+		t.Fatalf("listeners %q / %q", vars["listeners"], vars["cut_listeners"])
+	}
+	if vars["cut_server_ports"] != "21000,21001,21002,21003,31000,31001,31002" || vars["cut_probe_port"] != "21003" || vars["cut_master"] != "10.88.21.1:21003" {
+		t.Fatalf("cut ports %q, probe %q, master %q", vars["cut_server_ports"], vars["cut_probe_port"], vars["cut_master"])
+	}
+	if _, has := vars["cut_relay_port"]; has {
+		t.Fatal("cut_relay_port kept")
+	}
+	for k, v := range relay {
+		switch k {
+		case "listeners", "cut_listeners", "cut_server_ports", "cut_probe_port", "cut_master", "cut_relay_port":
+		default:
+			if vars[k] != v {
+				t.Errorf("%s changed: %q -> %q", k, v, vars[k])
+			}
+		}
+	}
+	if n := len(strings.Fields(vars["listeners"])) + len(strings.Fields(vars["cut_listeners"])); n != len(strings.Fields(relay["listeners"]))+len(strings.Fields(relay["cut_listeners"]))-1 {
+		t.Fatalf("%d listeners: the relay plan's less the relay", n)
+	}
+}
