@@ -145,8 +145,22 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 	// The fail-safe alone removes the table at its bound: a bound well above
 	// the probe's 3 s timeout (the cut's proof waits for it), the table seen
 	// right after the answer, then gone within the bound plus 5 s.
-	if b, code := cut("10", "0", "1", port); code != 0 || !listed() {
+	b, code := cut("10", "0", "1", port)
+	if code != 0 || !listed() {
 		t.Fatalf("a cut with a 10 s fail-safe: exit %d %+v", code, b)
+	}
+	// Red (a failed delete): the uncut is not proven, answers unknown, and
+	// leaves the fail-safe ARMED; the table stays until the fail-safe's bound.
+	failed, fcode := own(t, append(append([]string{}, env...), "OWN_TEST_NFT_DELETE_FAIL=1"), "uncut", w, tok, ns, table, nt+".1", port)
+	if a := lastJSON(t, failed); fcode != 1 || a.Outcome != "unknown" || !strings.Contains(a.Error, "stays armed") || !listed() {
+		t.Fatalf("an uncut whose delete failed: exit %d %s", fcode, failed)
+	}
+	if exec.Command("kill", "-0", fmt.Sprint(b.FailsafePID)).Run() != nil {
+		t.Fatal("a failed uncut stopped the fail-safe")
+	}
+	// Refused: no new cut while that fail-safe is armed.
+	if c, code := cut("300", "120", "65", port); code != 2 || !strings.Contains(c.Error, "still armed") {
+		t.Fatalf("a cut while an earlier fail-safe is armed: exit %d %+v", code, c)
 	}
 	for i := 0; i < 75 && listed(); i++ {
 		time.Sleep(200 * time.Millisecond)

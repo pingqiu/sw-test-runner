@@ -52,10 +52,12 @@
 #                                             unknown (exit 1) otherwise
 #   m0-own.sh uncut WORK TOKEN NETNS TABLE ROOT_ADDR PROBE_PORT
 #                                             delete that table; proven by the table absent AND the
-#                                             probe answering (open or refused, not timeout); the
-#                                             fail-safe is stopped by its recorded identity. JSON as
-#                                             cut's: ok (exit 0), unknown (exit 1); refused (exit 2)
-#                                             when no table of this run was there
+#                                             probe answering (open or refused, not timeout). Only a
+#                                             PROVEN uncut stops the fail-safe (by its recorded
+#                                             identity); an unproven one leaves it armed, so the
+#                                             table still goes at its bound. JSON as cut's: ok (exit
+#                                             0), unknown (exit 1); refused (exit 2) when no table of
+#                                             this run was there
 #   m0-own.sh spawn WORK TOKEN NAME [--log PATH] [--stall S] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
@@ -200,6 +202,26 @@ probe() {
 cut_json() {
   printf '{"outcome":"%s","table":"%s","at_ns":%s,"failsafe_pid":%s,"failsafe_seconds":%s,"probe":"%s","error":"%s"}\n' \
     "$1" "$table" "$(date +%s%N)" "${fpid:-0}" "${fsec:-0}" "${pstate:-}" "$(printf '%s' "$2" | tr -d '"\\')"
+}
+
+# table_state NETNS TABLE: yes (table inet TABLE is listed inside NETNS), no
+# (nft answers that it does not exist), or unreadable (any other failure:
+# never taken for absence).
+table_state() {
+  local out
+  if out=$(ip netns exec "$1" nft list table inet "$2" 2>&1); then echo yes
+  elif printf '%s' "$out" | grep -q 'No such file or directory'; then echo no
+  else echo unreadable; fi
+}
+
+# armed_failsafes WORK: the pids of the run's cut fail-safes (ledger name
+# cut-failsafe) that still run with their recorded start time.
+armed_failsafes() {
+  local pid st name
+  while read -r pid st name; do
+    [ "$name" = cut-failsafe ] && [ "$(proc_state "$pid" "$st")" = running ] && echo "$pid"
+  done < "$1/owned"
+  return 0
 }
 
 # our_netns WORK NETNS: NETNS is one this run built (WORK/netns).
@@ -427,7 +449,14 @@ cut)
   [ $# -gt 0 ] || { cut_json refused "no port to cut"; exit 2; }
   for port in "$@"; do [ "$port" != 22 ] || { cut_json refused "port 22 is never cut"; exit 2; }; done
   [ "$fsec" -gt $((maxcut + barrier)) ] || { cut_json refused "fail-safe ${fsec}s does not exceed the longest cut ${maxcut}s plus the barrier ${barrier}s"; exit 2; }
-  if ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1; then cut_json refused "table inet $table already exists in $ns"; exit 2; fi
+  case "$(table_state "$ns" "$table")" in
+    yes) cut_json refused "table inet $table already exists in $ns"; exit 2 ;;
+    unreadable) cut_json refused "the tables of $ns cannot be read: nothing cut"; exit 2 ;;
+  esac
+  # A fail-safe of an earlier cut still armed (its uncut was not proven)
+  # would delete this cut's table at ITS bound: no new cut until it is gone.
+  old=$(armed_failsafes "$w" | tr '\n' ' ')
+  [ -z "${old// /}" ] || { cut_json refused "a fail-safe of an earlier cut is still armed (pids $old): nothing cut"; exit 2; }
   # The fail-safe BEFORE the add: one process (no shell left waiting), in
   # its own session, deletes the table after fsec seconds whatever happens
   # to this run; recorded in the ledger so the uncut and the teardown stop
@@ -450,7 +479,7 @@ subprocess.run(["ip","netns","exec",sys.argv[2],"nft","delete","table","inet",sy
       "$table" "$rules" "$inrules" | ip netns exec "$ns" nft -f - 2> "$w/log/cut.err"; then
     cut_json unknown "nft add failed: $(head -1 "$w/log/cut.err"); the fail-safe deletes whatever was added"; exit 1
   fi
-  listed=no; ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1 && listed=yes
+  listed=$(table_state "$ns" "$table")
   pstate=$(probe "$ns" "$ra" "$pport")
   if [ "$listed" = yes ] && [ "$pstate" = timeout ]; then cut_json ok ""; exit 0; fi
   cut_json unknown "not proven: table listed $listed, probe to $ra:$pport answered $pstate"; exit 1 ;;
@@ -458,18 +487,31 @@ uncut)
   w=$2 tok=$3 ns=$4 table=$5 ra=$6 pport=$7
   owned "$w" "$tok" || { cut_json refused "not this run's WORK: nothing uncut"; exit 2; }
   our_netns "$w" "$ns" || { cut_json refused "$ns is not a namespace of this run (WORK/netns): nothing uncut"; exit 2; }
-  ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1 || { cut_json refused "no table inet $table in $ns: nothing to uncut"; exit 2; }
-  ip netns exec "$ns" nft delete table inet "$table" 2> "$w/log/uncut.err"
-  listed=yes; ip netns exec "$ns" nft list table inet "$table" > /dev/null 2>&1 || listed=no
+  case "$(table_state "$ns" "$table")" in
+    no) cut_json refused "no table inet $table in $ns: nothing to uncut"; exit 2 ;;
+    unreadable) cut_json refused "the tables of $ns cannot be read: nothing uncut"; exit 2 ;;
+  esac
+  mkdir -p "$w/log"
+  # OWN_TEST_NFT_DELETE_FAIL (a control): the delete is not run, as a
+  # failed delete would leave the table.
+  if [ -n "${OWN_TEST_NFT_DELETE_FAIL:-}" ]; then
+    echo "test control: the delete was not run" > "$w/log/uncut.err"
+  else
+    ip netns exec "$ns" nft delete table inet "$table" 2> "$w/log/uncut.err"
+  fi
+  listed=$(table_state "$ns" "$table")
   pstate=$(probe "$ns" "$ra" "$pport")
-  # The fail-safe has nothing left to do: stopped by its recorded identity.
   set -- $(ledger_proc "$w" cut-failsafe)
-  if [ -n "${1:-}" ] && [ "$(proc_state "$1" "$2")" = running ]; then kill "$1" 2> /dev/null; fi
   fpid=${1:-0}
   case "$listed:$pstate" in
-    no:open|no:refused) cut_json ok ""; exit 0 ;;
+    no:open|no:refused)
+      # Proven: the fail-safe has nothing left to do, stopped by its
+      # recorded identity.
+      if [ -n "${1:-}" ] && [ "$(proc_state "$1" "$2")" = running ]; then kill "$1" 2> /dev/null; fi
+      cut_json ok ""; exit 0 ;;
   esac
-  cut_json unknown "not proven: table listed $listed, probe to $ra:$pport answered $pstate"; exit 1 ;;
+  # Not proven: the fail-safe stays armed and deletes the table at its bound.
+  cut_json unknown "not proven: table listed $listed, probe to $ra:$pport answered $pstate; the fail-safe (pid $fpid) stays armed and deletes the table at its bound"; exit 1 ;;
 spawn)
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
