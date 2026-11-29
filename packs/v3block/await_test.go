@@ -125,6 +125,52 @@ func TestAwaitAMaintenancePass(t *testing.T) {
 	}
 }
 
+// A field the product says it does not answer (present: false, the
+// maintenance status before #737) ends the await at its first try, unknown,
+// "field not present", not at the bound: the 30 s bound here would show as
+// tries > 1. Red control: present: true without the key, and an observation
+// without a present word, still wait out the bound (one second here).
+func TestAwaitEndsAtOnceOnAFieldNotPresent(t *testing.T) {
+	run := func(m map[string]any, within string) (map[string]string, map[string]any) {
+		defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
+		awaitObserve = func(string) tr.ActionHandlerFunc {
+			return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				return map[string]string{"value": "observed"}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "maintenance", Volume: act.Params["volume"],
+					Result: map[string]any{"maintenance": m}})
+			}
+		}
+		p := filepath.Join(t.TempDir(), "h.jsonl")
+		h, err := tr.OpenHistory(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+		out, err := v3OpAwait(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "field": "maintenance.passesOk", "within_seconds": within, "every_seconds": "0", "observe": "v3_op_maintenance"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Close()
+		var last map[string]any
+		for _, r := range records(t, p) {
+			if r.Verb == "await" {
+				last = r.Result
+			}
+		}
+		return out, last
+	}
+	out, rec := run(map[string]any{"present": false}, "30")
+	if out["value"] != tr.OutcomeUnknown || rec["tries"] != float64(1) || !strings.Contains(fmt.Sprint(rec["why"]), "field not present") {
+		t.Fatalf("absent field: %v %+v", out, rec)
+	}
+	for _, m := range []map[string]any{{"present": true}, {"passesOk": nil, "other": 1}} {
+		delete(m, "passesOk")
+		out, rec := run(m, "1")
+		if out["value"] != tr.OutcomeUnknown || rec["tries"] == float64(1) || strings.Contains(fmt.Sprint(rec["why"]), "field not present") {
+			t.Fatalf("%v ended as absent: %v %+v", m, out, rec)
+		}
+	}
+}
+
 // Review P1 (M1): the renewal is required, not hoped for. expect later:
 // the expiry must be a number that moved LATER; hold: the holder line must
 // be the same at the start and at the move. Red controls: a timeout, an

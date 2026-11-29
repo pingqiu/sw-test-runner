@@ -21,7 +21,9 @@ package v3block
 // the field must be a number that moved LATER (a lease expiry renewed), any
 // other move answers unknown; hold: a field that must keep its first value
 // at the try where the awaited one moved (the intended holder: a renewal by
-// another holder is no renewal of this one).
+// another holder is no renewal of this one). An observation whose part of
+// field answers present: false ends the step at once, unknown, "field not
+// present": waiting out the bound cannot make the product answer it.
 
 import (
 	"context"
@@ -75,6 +77,19 @@ func awaitField(res map[string]any, field string) (string, bool) {
 	return "", false
 }
 
+// awaitAbsent: the observation's part of field answers present: false, the
+// product's own word that it has no such field (v3_op_maintenance records
+// it when the status has no maintenance object, as before #737).
+func awaitAbsent(res map[string]any, field string) bool {
+	part, _, _ := strings.Cut(field, ".")
+	v, ok := res[part].(map[string]any)
+	if !ok {
+		return false
+	}
+	present, ok := v["present"].(bool)
+	return ok && !present
+}
+
 func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	vol, field := opParam(act, actx, "volume"), optionalParam(act, "field")
 	if vol == "" || field == "" || !strings.Contains(field, ".") {
@@ -123,6 +138,12 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		res, err := randomrun.LastObserved(actx.History, verb, vol)
 		if err != nil {
 			return nil, fmt.Errorf("v3_op_await: %w", err)
+		}
+		if awaitAbsent(res, field) {
+			// The product answered that it has no such field: no later try
+			// can show it move, so the step ends now, unknown.
+			why = fmt.Sprintf("%s: field not present (the observation answers present: false)", field)
+			break
 		}
 		hv, hok := "", false
 		if hold != "" {
