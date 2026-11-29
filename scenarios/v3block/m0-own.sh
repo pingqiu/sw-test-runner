@@ -107,22 +107,36 @@ listening() { # PORT -> the pids holding a listener on it, or nothing; fails if 
 # compared with the run's own processes (the ledger, by pid and start
 # time). A listener of the run's own: the run collided with itself, a fault
 # of the runner or the product, named (exit 1). A listener outside the run,
-# or none any more: the environment took the port (exit 3). Listeners that
-# cannot be read are not filed as the environment (exit 1).
+# or none any more: the environment took the port (exit 3); a ledger pid
+# alive with another start time is recycled, another process: outside.
+# Attribution fails closed: listeners, the ledger, or the identity of a
+# ledger pid matching a listener that cannot be read give exit 1,
+# "attribution unavailable", never the environment.
+# OWN_BIND_LEDGER (default WORK/owned) and OWN_BIND_PROC (default PROC) exist
+# for the controls.
 lost_bind() {
-  local w=$1 name=$2 pid=$3 p q h own_pid own_st own_name outside="" gone=""
+  local w=$1 name=$2 pid=$3 p q h own_pid own_st own_name outside="" gone="" ledger="" state
+  local PROC=${OWN_BIND_PROC:-$PROC} lf=${OWN_BIND_LEDGER:-$1/owned}
+  local na="attribution unavailable: $name (pid $pid) lost a bind (see $w/log/$name.log), and"
   shift 3
   local ports=("$@")
   for q in $(grep -io ':[0-9]*: bind: address already in use' "$w/log/$name.log" | cut -d: -f2); do ports+=("$q"); done
   for p in $(printf '%s\n' "${ports[@]}" | sort -un); do
-    h=$(listening "$p") || die "$name (pid $pid) lost a bind, and the listeners of port $p cannot be read: not filed as the environment (see $w/log/$name.log)"
+    h=$(listening "$p") || die "$na the listeners of port $p cannot be read: not filed as the environment"
     [ -n "$h" ] || { gone="$gone $p"; continue; }
+    [ -n "$ledger" ] || ledger=$(cat "$lf" 2> /dev/null) || die "$na the run's ledger $lf cannot be read: not filed as the environment"
     for q in $h; do
+      local recycled=""
       while read -r own_pid own_st own_name; do
-        [ "$own_pid" = "$q" ] && [ "$(proc_state "$own_pid" "$own_st")" = running ] &&
-          die "$name (pid $pid) could not bind port $p: it is held by this run's own $own_name (pid $q): the run collided with itself, a runner or product fault, not the environment (see $w/log/$name.log)"
-      done < "$w/owned"
-      outside="$outside $p (pid $q)"
+        [ "$own_pid" = "$q" ] || continue
+        state=$(proc_state "$own_pid" "$own_st")
+        case "$state" in
+          running) die "$name (pid $pid) could not bind port $p: it is held by this run's own $own_name (pid $q): the run collided with itself, a runner or product fault, not the environment (see $w/log/$name.log)" ;;
+          unreadable) die "$na the identity of pid $q (this run's $own_name in the ledger), which listens on port $p, cannot be read: not filed as the environment" ;;
+          *) recycled=", a recycled pid of this run's $own_name" ;;
+        esac
+      done <<< "$ledger"
+      outside="$outside $p (pid $q$recycled)"
     done
   done
   echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: held outside the run:${outside:- none}; no longer held:${gone:- none} (see $w/log/$name.log); not a product failure" >&2

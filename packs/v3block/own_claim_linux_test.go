@@ -197,6 +197,34 @@ func TestOwnSpawnNamesABindLostAfterThePreflightAsTheEnvironment(t *testing.T) {
 	if code != 1 || strings.Contains(out, "unknown_environment") || !strings.Contains(out, "held by this run's own squatter (pid "+strconv.Itoa(mine)+")") {
 		t.Fatalf("a bind lost to the run's own process: exit %d %q", code, out)
 	}
+	// Attribution fails closed. An unreadable ledger: exit 1, never the environment.
+	out, code = own(t, []string{"OWN_BIND_LEDGER=" + filepath.Join(t.TempDir(), "missing")},
+		append([]string{"spawn", work, tok, "daemon5", p, "--"}, lost(q)...)...)
+	if code != 1 || strings.Contains(out, "unknown_environment") || !strings.Contains(out, "attribution unavailable") || !strings.Contains(out, "ledger") {
+		t.Fatalf("a bind lost, the ledger unreadable: exit %d %q", code, out)
+	}
+	// An unreadable identity for the ledger pid that matches the listener.
+	fake := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(fake, strconv.Itoa(mine), "stat"), 0o755); err != nil { // stat a directory
+		t.Fatal(err)
+	}
+	out, code = own(t, []string{"OWN_BIND_PROC=" + fake}, append([]string{"spawn", work, tok, "daemon6", p, "--"}, lost(r)...)...)
+	if code != 1 || strings.Contains(out, "unknown_environment") || !strings.Contains(out, "attribution unavailable") ||
+		!strings.Contains(out, "identity of pid "+strconv.Itoa(mine)) {
+		t.Fatalf("a bind lost, the matching ledger pid's identity unreadable: exit %d %q", code, out)
+	}
+	// A recycled pid (the listener's pid in the ledger with another start
+	// time) stays outside the run, named as recycled.
+	f, err := os.OpenFile(filepath.Join(work, "owned"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(strconv.Itoa(outside) + " 1 ghost\n")
+	f.Close()
+	out, code = own(t, nil, append([]string{"spawn", work, tok, "daemon7", p, "--"}, lost(q)...)...)
+	if code != 3 || !strings.Contains(out, "a recycled pid of this run's ghost") {
+		t.Fatalf("a bind lost to a recycled pid: exit %d %q", code, out)
+	}
 	// Any other early exit stays the daemon's failure (exit 1).
 	out, code = own(t, nil, "spawn", work, tok, "daemon4", p, "--", "bash", "-c", "echo 'boom'; exit 1")
 	if code != 1 || strings.Contains(out, "unknown_environment") {
