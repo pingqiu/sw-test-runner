@@ -2773,6 +2773,13 @@ def fm(recs):
     no write is answered by it, and its holder exits moved_exit with
     moved_reason. FAIL (not exercised) without a proven cut or a move.
 
+    Host 0's lease bound runs on host 0's clock, the cut on the runner's:
+    the stale-read and stale-write rules after the cut FAIL only past the
+    cut + the serving bound + the runner-to-host-0 clock offset the run
+    header records (net_cut.clock_offset_field: the runner's clock minus
+    host 0's, in ns; positive when host 0's clock is behind). With no offset
+    recorded they report and never FAIL. A one-machine run records 0.
+
     The architect's early read, applied: the floor is the PRINTED lease
     expiry + the skew, which sits below the real barrier (the stored
     horizon): a move admitted before it is certainly early, but FM's PASS
@@ -2829,6 +2836,12 @@ def fm(recs):
         return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no proven network cut (%s): FM not exercised' % nc['fault_key'])]}
     regrant, rwhere = RECOVERY['regrant']
     mbar = RECOVERY.get('master_barrier')
+    # The runner-to-host-0 clock offset (ns), from the run header: the
+    # runner's clock minus host 0's (positive when host 0's clock is behind):
+    # host 0's lease bound ends, on the runner's clock, that much later.
+    hdr = next((r.get('result') or {} for r in recs if r['kind'] == 'observe' and r.get('verb') == nc['header_verb']), {})
+    offset = hdr.get(nc['clock_offset_field'])
+    offset = offset if isinstance(offset, int) and not isinstance(offset, bool) else None
     f, notes, judged, env = [], [], 0, []
     obs = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe']
     for cinv, ccomp in cuts:
@@ -3003,12 +3016,20 @@ def fm(recs):
             # (r2.588) host 0 answering a read once its lease expired: the cut
             # + the serving bound, through the move and after it (in this kind
             # host 0 never serves again); an unknown or failed read is no answer.
-            fence = t_cut + nc['serving_bound_seconds'] * 10**9
+            # The bound runs on host 0's clock and the cut on the runner's: the
+            # fence on the runner's clock is the cut + the bound + the recorded
+            # offset (run header net_cut.clock_offset_field); with no offset
+            # recorded the rule reports and never FAILS.
+            fence = None if offset is None else t_cut + nc['serving_bound_seconds'] * 10**9 + offset
             for i, c in ops_:
                 if i['verb'] == 'read' and i.get('volume') == vol and _fm_host(i, nc) == host0 and c is not None and c['outcome'] == 'ok' \
-                        and i['mono_ns'] > fence:
-                    f.append('%s: host 0 answered read seq %d invoked %.3f s after its lease expired (the cut + the serving bound %g s, %s): stale data possible'
-                             % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, nc['serving_bound_seconds'], nc['serving_bound_cite']))
+                        and i['mono_ns'] > t_cut + nc['serving_bound_seconds'] * 10**9:
+                    if fence is None:
+                        notes.append('%s: host 0 answered read seq %d %.3f s after the cut + the serving bound, but no runner-to-host-0 clock offset is recorded (%s): reported, not judged'
+                                     % (name, i['seq'], (i['mono_ns'] - t_cut) / 1e9 - nc['serving_bound_seconds'], nc['clock_offset_field']))
+                    elif i['mono_ns'] > fence:
+                        f.append('%s: host 0 answered read seq %d invoked %.3f s after its lease expired (the cut + the serving bound %g s + the clock offset %.3f s, %s): stale data possible'
+                                 % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, nc['serving_bound_seconds'], offset / 1e9, nc['serving_bound_cite']))
             # (5) the returning host 0.
             for r in recs:
                 if r['seq'] <= mcomp['seq']:
@@ -3018,7 +3039,14 @@ def fm(recs):
                     f.append('%s: host 0 serves after move seq %d (observation seq %d)' % (name, minv['seq'], r['seq']))
             for i, c in ops_:
                 if i['verb'] == 'write' and i.get('volume') == vol and i['seq'] > mcomp['seq'] and _fm_host(i, nc) == host0 and c is not None and c['outcome'] == 'ok':
-                    f.append('%s: host 0 acknowledged write seq %d after move seq %d' % (name, i['seq'], minv['seq']))
+                    # The same clock rule: FAILS only past the cut + the bound +
+                    # the recorded offset; with none, reported.
+                    if fence is None:
+                        notes.append('%s: host 0 acknowledged write seq %d after move seq %d, but no runner-to-host-0 clock offset is recorded (%s): reported, not judged'
+                                     % (name, i['seq'], minv['seq'], nc['clock_offset_field']))
+                    elif i['mono_ns'] > fence:
+                        f.append('%s: host 0 acknowledged write seq %d after move seq %d (past the cut + the serving bound + the clock offset %.3f s)'
+                                 % (name, i['seq'], minv['seq'], offset / 1e9))
             exits = [r for r in recs if r['kind'] == 'observe' and r['seq'] > mcomp['seq'] and (r.get('result') or {}).get(hf) == host0
                      and (r.get('result') or {}).get('volume') == vol and nc['exit_field'] in (r.get('result') or {})]
             if not exits:
@@ -3055,7 +3083,9 @@ def nh(recs):
     serving throughout: every observation of a host-1 volume between the
     cut and the uncut that says serving false FAILS.
     FAIL (not exercised) without a proven cut. The record shapes are FM's
-    (its docstring's history contract)."""
+    (its docstring's history contract). The heal kind runs on one machine
+    (one kernel, one clock): the runner-to-host-0 clock offset is 0 by
+    construction, so V1's fence is the cut + the serving bound."""
     nc = NET_CUT
     if not nc:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product description states no net_cut row: NH does not judge']}
