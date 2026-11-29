@@ -34,7 +34,7 @@ func TestDeclaredScripts(t *testing.T) {
 	}
 	walk(d)
 	files := declaredScripts()
-	if len(named) != 4 || len(files) != len(named) {
+	if len(named) != 5 || len(files) != len(named) {
 		t.Fatalf("named %v, files %d", named, len(files))
 	}
 	for p := range named {

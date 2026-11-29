@@ -199,5 +199,66 @@ class FilerFiles(unittest.TestCase):
         self.assertNotEqual(code, 0)
 
 
+class FakeHolder:
+    """A holder's GET /status/durable?volume=V answering body."""
+
+    def __init__(self, body):
+        holder = self
+        self.queries = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                holder.queries.append(self.path)
+                b = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = "127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class HolderCounters(unittest.TestCase):
+    """holder_counters.py ADDR VOLUME: the holder's process identity,
+    HEAD-write counters by cause and last maintenance pass, the counters
+    null when the holder sent none (never zero)."""
+
+    def holder(self, body):
+        h = FakeHolder(body)
+        self.addCleanup(h.close)
+        return h
+
+    def test_the_counters_and_the_last_pass(self):
+        h = self.holder({"ProcessID": "p1", "Volumes": [{"VolumeID": "v1", "HeadWrites": {"clean-begin": 2}, "UnknownOutcome": {},
+                                                          "Chunk": {"Maintenance": {"passesOk": 3, "lastPass": {"atNs": 5}}}}]})
+        code, out, err = run("holder_counters.py", h.addr, "v1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"ProcessID": "p1", "HeadWrites": {"clean-begin": 2}, "UnknownOutcome": {},
+                                           "LastPass": {"atNs": 5}, "PassesOk": 3})
+        self.assertEqual(h.queries, ["/status/durable?volume=v1"])
+
+    def test_red_control_counters_not_sent_are_null_not_zero(self):
+        h = self.holder({"Volumes": [{"VolumeID": "v1"}]})
+        code, out, err = run("holder_counters.py", h.addr, "v1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"ProcessID": None, "HeadWrites": None, "UnknownOutcome": None, "LastPass": None, "PassesOk": None})
+
+    def test_red_control_not_one_entry_of_the_volume_fails(self):
+        for vols in ([], [{"VolumeID": "v2"}], [{"VolumeID": "v1"}, {"VolumeID": "v1"}]):
+            h = self.holder({"Volumes": vols})
+            code, out, _ = run("holder_counters.py", h.addr, "v1")
+            self.assertNotEqual(code, 0, vols)
+            self.assertEqual(out.strip(), "")
+
+
 if __name__ == "__main__":
     unittest.main()
