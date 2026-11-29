@@ -872,7 +872,8 @@ def release_probe_exempts(recs, source, target, at):
           have been written and judged;
       (c) the source was stopped or reserved at it (an ok stop of the source
           after its last ok attach, before the release) and does not serve
-          again after it (no ok attach, read or write of the source): while
+          again after it (no ok or unknown attach, no ok read or write of
+          the source; an unknown attach may have brought it back): while
           the source serves, the target can still be written and the
           direction judged.
     The declaration only narrows: a declared probe whose history conditions
@@ -896,7 +897,10 @@ def release_probe_exempts(recs, source, target, at):
             continue
         attached = max((i['seq'] for i, _ in before if i['verb'] == 'attach' and i.get('volume') == source), default=0)
         stopped = any(i['verb'] == 'stop' and i.get('volume') == source and i['seq'] > attached for i, _ in before)
-        serves = any(i['verb'] in ('attach', 'read', 'write') and i.get('volume') == source and i['seq'] > rel and c is not None and c['outcome'] == 'ok'
+        # An attach answered unknown may have brought the source back: it
+        # counts as serving, as an unknown target write counts in (b).
+        serves = any(i.get('volume') == source and i['seq'] > rel and c is not None and
+                     (i['verb'] in ('attach', 'read', 'write') and c['outcome'] == 'ok' or i['verb'] == 'attach' and c['outcome'] == 'unknown')
                      for i, c in ops_)
         if stopped and not serves:   # (c)
             return comp['seq']

@@ -2899,6 +2899,7 @@ class ReleaseProbeExemption(unittest.TestCase):
             'a write to the target before it': self.pair() + (('write', 'v2', {'lba': 1, 'sha256': T}, 'ok', {}), self.stop(), self.release()),
             'refused while the source serves': self.pair() + (self.release(),),
             'the source serves again after it': self.pair() + (self.stop(), self.release(), ('attach', 'v1', {}, 'ok', {})),
+            'an unknown attach of the source after it': self.pair() + (self.stop(), self.release(), ('attach', 'v1', {}, 'unknown', {})),
         }.items():
             v = self.c3(*steps)
             self.assertTrue(self.owed(v), (name, v))

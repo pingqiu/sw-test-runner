@@ -1682,8 +1682,8 @@ func TestOutOfRunVolumesAreObservedAndReadIfServing(t *testing.T) {
 // is exempt only for a release of t by s, after their restore, that is
 // DECLARED (proposed forced "probe"), answered refused, with no write to t
 // (ok or unknown) between the restore and it, with s stopped at it (an ok
-// stop after its last ok attach) and never serving after it (no ok attach,
-// read or write of s).
+// stop after its last ok attach) and never serving after it (no ok or
+// unknown attach, no ok read or write of s).
 func probeExempts(ops []GenOp, s, t string, outcome func(GenOp) string) bool {
 	restored := -1
 	for i, o := range ops {
@@ -1710,8 +1710,10 @@ func probeExempts(ops []GenOp, s, t string, outcome func(GenOp) string) bool {
 		}
 		serves := false
 		for _, p := range ops[i+1:] {
-			if p.Volume == s && (p.Action == "v3_op_attach" || p.Action == "v3_op_read" || p.Action == "v3_op_write") && outcome(p) == "ok" {
-				serves = true
+			out := outcome(p)
+			if p.Volume == s && ((p.Action == "v3_op_attach" || p.Action == "v3_op_read" || p.Action == "v3_op_write") && out == "ok" ||
+				p.Action == "v3_op_attach" && out == "unknown") {
+				serves = true // an unknown attach may have brought the source back
 			}
 		}
 		if !written && stopped > attached && !serves {
@@ -1754,6 +1756,12 @@ func TestProbeExemptsIsTheCheckersRule(t *testing.T) {
 		"an undeclared release":                {with(stop, undeclared), answer},
 		"the source serving at the release":    {with(rel), answer},
 		"the source serving after the release": {with(stop, rel, op("v3_op_attach", "g1", "host", "0")), answer},
+		"an unknown attach of the source after the release": {with(stop, rel, op("v3_op_attach", "g1", "host", "1")), func(o GenOp) string {
+			if o.Action == "v3_op_attach" && o.Params["host"] == "1" {
+				return "unknown"
+			}
+			return answer(o)
+		}},
 	} {
 		if probeExempts(c.ops, "g1", "g2", c.outcome) {
 			t.Errorf("%s: exempt", name)
