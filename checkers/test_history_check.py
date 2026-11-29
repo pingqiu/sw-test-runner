@@ -4428,7 +4428,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
                no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
                lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None, text_move=False, typed_no_id=False,
-               host0_read1=None, b_unflushed=False, lost_after='kept', b_host='host0'):
+               host0_read1=None, b_unflushed=False, lost_after='kept', b_host='host0', reads1_more=(), kill_after=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4544,6 +4544,12 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
         op('write', 'v1', {'lba': 1, 'sha256': rewrite1[1], 'host': 'host1'}, rewrite1[0], w(5), 104, 104)
     op('read', 'v1', {'lba': 0, 'host': 'host1'}, 'ok', {'sha256': read0 or A}, 105, 105)
     op('read', 'v1', {'lba': 1, 'host': 'host1'}, 'ok', {'sha256': read1 or Z}, 106, 106)
+    if kill_after is not None:
+        # host 1's holder killed after the move (the history's clock)
+        op('kill', '', {'process': 'blockvolume:1', 'volume': 'v1', 'signal': 'KILL'}, 'ok', {}, kill_after, kill_after)
+    for at, lba, sha in reads1_more:
+        # host 1's later reads, after its first: (time, lba, value returned)
+        op('read', 'v1', {'lba': lba, 'host': 'host1'}, 'ok', {'sha256': sha}, at, at)
     op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 110, 110)
     if host0_serves_after:
         obs('v1', 112, {'host': 'host0', 'serving': True})
@@ -5001,6 +5007,34 @@ class FM(unittest.TestCase):
         _, dur, _ = self.cd(kill=True, host0_read1=(27, 'b' * 64), **base)
         self.assertEqual(dur['verdict'], 'PASS', dur)
         self.assertTrue(any("counted by FM as the forced move's loss" in x for x in dur['findings']), dur)
+
+    # The second review (residual P1): a completed move selects ONE image;
+    # the first read of a block after it settles the block's alternatives.
+    def test_red_a_read_after_the_move_settles_the_block(self):
+        Z, B = 'z' * 64, 'b' * 64
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), b_unflushed=True)
+        for kw, what in ((dict(reads1_more=((107, 1, B),)), 'Z then B'),
+                         (dict(read1=B, reads1_more=((107, 1, Z),)), 'B then Z')):
+            c1, dur, _ = self.cd(**dict(base, **kw))
+            for v, n in ((c1, 'C1'), (dur, 'DUR')):
+                self.assertEqual(v['verdict'], 'FAIL', (what, n, v))
+                self.assertTrue(any('read v1 lba 1 seq' in x and 'not one of' in x for x in v['findings']), (what, n, v))
+        # green: the same value again, either way
+        for kw in (dict(reads1_more=((107, 1, Z),)), dict(read1=B, reads1_more=((107, 1, B),))):
+            c1, dur, _ = self.cd(**dict(base, **kw))
+            self.assertEqual((c1['verdict'], dur['verdict']), ('PASS', 'PASS'), (kw, c1, dur))
+            self.assertTrue(any("counted by FM as the forced move's loss" in x for x in c1['findings']), c1)
+
+    def test_red_a_kill_after_the_settling_read_does_not_bring_back_the_lost_value(self):
+        Z, B = 'z' * 64, 'b' * 64
+        for flush in (False, True):
+            base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), b_unflushed=not flush, kill_after=107)
+            _, dur, _ = self.cd(reads1_more=((108, 1, B),), **base)
+            self.assertEqual(dur['verdict'], 'FAIL', (flush, dur))
+            self.assertTrue(any('after the kill at seq' in x and 'read v1 lba 1' in x for x in dur['findings']), (flush, dur))
+            # green: the settled value read again after the kill
+            _, dur, _ = self.cd(reads1_more=((108, 1, Z),), **base)
+            self.assertEqual(dur['verdict'], 'PASS', (flush, dur))
 
     def two_moves(self, between):
         """v1 and v2, each written Z (LSN 1) then B (LSN 2, unflushed: DUR

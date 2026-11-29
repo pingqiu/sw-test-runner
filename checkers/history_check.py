@@ -824,6 +824,10 @@ class Shadow:
         self.allowed = {}   # (volume, lba) -> set of sha256
         self.pending = {}   # (volume, lba) -> values of unknown writes (never shrink)
         self.base = {}      # volume -> {lba: set} its initial content (a restore's snapshot)
+        # (volume, lba) whose allowed values hold a completed forced move's
+        # alternatives (with_declared_loss), not yet chosen by a read: the
+        # move selected ONE image, so the first ok read settles them.
+        self.moved = set()
 
     def may_hold(self, vol, lba):
         s = self.allowed.get((vol, lba))
@@ -906,7 +910,9 @@ def replay(recs, losses=None):
     plus those of any write that completed during it. `losses`, from
     with_declared_loss: [(move completion seq, volume, lifted write
     completion seqs)]; at that completion, and not before, each block of the
-    volume may also hold what lost_suffix_values gives.
+    volume may also hold what lost_suffix_values gives, until the block's
+    first ok read after it chooses one of them (the move selected one
+    image) or a write replaces them.
     """
     sh = Shadow()
     events = []
@@ -925,6 +931,7 @@ def replay(recs, losses=None):
                     extra = lost_suffix_values(ws, lifted) if v == lvol else set()
                     if extra:
                         sh.allowed[(v, lba)] = sh.may_hold(v, lba) | extra
+                        sh.moved.add((v, lba))
         if r['kind'] == 'invoke' and r['verb'] == 'snapshot':
             vol = r['volume']
             snap_open[r['seq']] = (vol, {lba: sh.may_hold(vol, lba) for lba in sh.lbas(vol)})
@@ -950,12 +957,22 @@ def replay(recs, losses=None):
                         s[lba] = s[lba] | {args['sha256']}
             before = sh.may_hold(vol, lba)
             sh.write(vol, lba, args['sha256'], out)
+            if out in ('ok', 'unknown'):
+                sh.moved.discard((vol, lba))   # a write replaces the move's alternatives
             if at_move and out in ('ok', 'unknown'):
                 hist.setdefault((vol, lba), []).append((r['seq'], before, sh.may_hold(vol, lba)))
             events.append(('write', inv, r))
         elif verb == 'read':
             if out == 'ok':
-                events.append(('read', inv, r, sh.may_hold(vol, args['lba'])))
+                key, got = (vol, args['lba']), res.get('sha256')
+                may = sh.may_hold(*key)
+                events.append(('read', inv, r, may))
+                if key in sh.moved and got in may:
+                    # The move selected one image: the value read is this
+                    # block's from now on (an unknown write's value stays
+                    # pending: it may still land).
+                    sh.allowed[key] = {got}
+                    sh.moved.discard(key)
         elif verb == 'snapshot':
             _, taken = snap_open.pop(r['of'])
             if out == 'ok':
@@ -971,6 +988,7 @@ def replay(recs, losses=None):
                     sh.base[vol] = images[r['seq']]
                 for key in [k for k in hist if k[0] == vol]:
                     del hist[key]   # the restored image replaces the block's writes
+                sh.moved = {k for k in sh.moved if k[0] != vol}
             events.append(('restore', inv, r))
         else:
             events.append((verb, inv, r))
@@ -1728,7 +1746,9 @@ def dur(recs, losses=None):
     `losses` (with_declared_loss): at each listed move's completion, and not
     before, a block of the moved volume whose latest writes the move may
     have lost may also hold, and keep durable, what it held before the
-    first of them (lost_suffix_values)."""
+    first of them (lost_suffix_values), until the block's first ok read
+    after it chooses one (the move selected one image: that value is then
+    the block's current and durable one) or a write replaces them."""
     ops_ = operations(recs)
     at_move = {}   # move completion seq -> [(volume, lifted write completion seqs)]
     for done, lvol, lifted in losses or []:
@@ -1753,9 +1773,10 @@ def dur(recs, losses=None):
             init = set(base.get(vol, {}).get(lba, {ZERO}))
             # kill: (kill seq, durable, volatile, early unknowns, open unknowns) until the
             # first read after the kill; settled: the value that read fixed.
-            # writes: (completion seq, cur before, cur after) of each, for a declared loss.
+            # writes: (completion seq, cur before, cur after) of each, for a declared loss;
+            # moved: a completed move's alternatives, not yet chosen by a read.
             b = st[(vol, lba)] = {'durable': init, 'volatile': [], 'cur': set(init), 'open': set(),
-                                  'produced': set(init), 'kill': None, 'settled': None, 'writes': []}
+                                  'produced': set(init), 'kill': None, 'settled': None, 'writes': [], 'moved': False}
         return b
 
     kinds = {}   # kill seq -> what the findings say about it
@@ -1829,6 +1850,7 @@ def dur(recs, losses=None):
                 if extra:
                     b['cur'] |= extra
                     b['durable'] |= extra
+                    b['moved'] = True
         inv = inv_of[r['of']]
         verb, out, vol, args = inv['verb'], r['outcome'], inv.get('volume'), inv.get('args') or {}
         if verb == 'write' and out in ('ok', 'unknown'):
@@ -1836,6 +1858,7 @@ def dur(recs, losses=None):
             b = block(vol, args['lba'])
             before = set(b['cur'])
             drop_kill(b)
+            b['moved'] = False   # a write replaces the move's alternatives
             b['settled'] = None
             b['produced'].add(sha)
             if out == 'ok':
@@ -1907,6 +1930,13 @@ def dur(recs, losses=None):
                 newer = {s for s, _ in k[2]}   # writes after the durable point
                 b['durable'] = {got} if got in k[1] and got not in newer else k[1] | {got}
                 b['settled'] = (k[0], inv['seq'], got)
+            if b.get('moved') and got in b['cur'] and got not in b['open']:
+                # The move selected one image: the value read is the block's
+                # current and durable value from now on, so neither a later
+                # read nor a later kill brings back an alternative it did
+                # not choose. A value only an open unknown explains settles
+                # nothing here (that write may still land, or be lost).
+                b['cur'], b['durable'], b['volatile'], b['moved'] = {got}, {got}, [], False
             last_read[(vol, lba)] = i
     for b in st.values():
         drop_kill(b)
