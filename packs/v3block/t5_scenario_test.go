@@ -624,7 +624,7 @@ func TestT5PostUpgradeCoverage(t *testing.T) {
 	}
 	ordered("v3_op_restore|v2|v6|||", "v3_op_read|v6||||")
 	for _, target := range []string{"v3", "v5", "v6"} {
-		ordered("v3_op_write|v2||isolation_source||", "v3_op_read|"+target+"||||", "v3_op_write|"+target+"||isolation_"+target+"||", "v3_op_read|v2||||")
+		ordered("v3_op_write|v2||isolation_source||", "v3_op_read|"+target+"||||", "v3_op_write|"+target+"||isolation_"+target+"||", "v3_op_read|"+target+"||||", "v3_op_read|v2||||")
 	}
 	ordered("v3_op_stop|v6||||", "v3_op_delete|v6||||", "v3_op_observe|v6||||", "v3_op_create|v6||||", "v3_op_observe|v6||||")
 	ordered("v3_op_kill||||blockmaster|", "v3_op_write|v1||master_outage||", "v3_op_healthy|||||single", "v3_op_restart||||blockmaster|")

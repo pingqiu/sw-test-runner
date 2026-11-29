@@ -527,12 +527,15 @@ phases:
       - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: isolation_source}
       - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_write, node: host, volume: v3, lbas: "{{ v2_lbas }}", round: isolation_v3}
+      - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_write, node: host, volume: v5, lbas: "{{ v2_lbas }}", round: isolation_v5}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_write, node: host, volume: v6, lbas: "{{ v2_lbas }}", round: isolation_v6}
+      - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
       - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
       # The documented stop -> volume-delete -> observe sequence. C7 refuses
       # coverage unless delete answers ok and the following observation is gone.
