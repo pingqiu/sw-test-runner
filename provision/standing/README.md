@@ -13,6 +13,18 @@ handed over by the owner, never fetched here).
   its private key stays on the workstation.
 - Premium SSD OS disk 256 GiB.
 
+## Two test groups (optional)
+`groups-setup.sh GO_VERSION GO_SHA256`, run once over SSH as root after apply, makes the box hold two parallel test
+groups, a and b, each with:
+- its own user (`swa`, `swb`) and its own directory on the local temp disk (`/mnt/a`, `/mnt/b`: run root, TMPDIR,
+  GOCACHE, GOPATH);
+- its own network namespace (`ns-a`, `ns-b`, loopback only), so two all-package or -race runs never collide on a port.
+
+The temp disk is wiped on every deallocate, so a boot unit (`az1-groups.service`) recreates the directories and
+namespaces. Go goes to `/opt/GO_VERSION` (OS disk) from the official tarball, checked against `GO_SHA256`.
+`az1-run a|b CMD...` runs a command in one group and holds the idle guard's job marker while it runs. Without the
+marker an SSH-less run would look idle.
+
 ## Idle guard
 A systemd timer (every 5 min; the idle clock lives in `/run`, so it restarts at each boot; any inspection failure means "do not stop") treats the box as active while an SSH connection is established or a job marker
 `/run/standing/job-*` exists (a CI job must write one while it runs). After `idle_minutes` (default 60) of neither, it
