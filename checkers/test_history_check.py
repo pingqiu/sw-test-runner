@@ -4331,7 +4331,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
                no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
-               dry_refusal=None, b_interval=None):
+               dry_refusal=None, b_interval=None, host0_read=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4378,6 +4378,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     if unknown_later_cut:
         op('cut', 'v1', {'host': 'host0'}, 'unknown', {}, 8, 9)
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
+    if host0_read is not None:
+        op('read', 'v1', {'lba': 0, 'host': 'host0'}, host0_read[1], {'sha256': A} if host0_read[1] == 'ok' else {}, host0_read[0], host0_read[0])
     if not no_dry_run:
         op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'refused',
            dry_refusal or {'reason': 'barrier', 'detail': 'admissible at 2026-11-29T05:00:00Z, master clock'}, 25, 25)
@@ -4509,6 +4511,15 @@ class FM(unittest.TestCase):
         v = self.fm(b_interval=(3, 4), read1='b' * 64, **base)
         self.assertTrue(self.has(v, 'read values written above the kept LSN 3'), v)
 
+    # r2.588: host 0 answering a read once its lease expired, after the cut.
+    def test_red_host_0_answers_a_read_after_its_lease_expired(self):
+        v = self.fm(host0_read=(41, 'ok'))
+        self.assertTrue(self.has(v, 'host 0 answered read seq'), v)
+        self.assertTrue(self.has(v, 'after its lease expired (the cut + the serving bound 20 s'), v)
+        self.assertFalse(any('host 0 answered read' in x for x in self.fm(host0_read=(39, 'ok'))['findings']))
+        for outcome in ('unknown', 'refused'):   # a failed read answers refused
+            self.assertFalse(any('host 0 answered read' in x for x in self.fm(host0_read=(45, outcome))['findings']), outcome)
+
     def test_red_kept_lsn_disagreeing_with_host_0s_last_head_is_unknown(self):
         v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 2), read1='b' * 64)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
@@ -4597,7 +4608,7 @@ class FM(unittest.TestCase):
 
 
 def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_down=False, overlap=None, no_back=False, write_unknown=False, down_obs_at=None,
-               uncut_at=60):
+               uncut_at=60, read_at=None):
     """A T8 partition-heal history (1 s steps): v1 on host 0, v2 on host 1;
     lba 0 (A) and lba 1 (B) written on host 0 before the cut (proven at 20
     s: the fence at 40 s); lba 2 (C) written at 35 s, before the fence; host
@@ -4630,6 +4641,8 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
         op('write', 'v1', {'lba': 3, 'sha256': C, 'host': 'host0'}, 'ok', {}, 45)
     if write_unknown:
         op('write', 'v1', {'lba': 0, 'sha256': D, 'host': 'host0'}, 'unknown', {}, 46, 47)
+    if read_at is not None:
+        op('read', 'v1', {'lba': 0, 'host': 'host0'}, read_at[1], {'sha256': A} if read_at[1] == 'ok' else {}, read_at[0])
     obs('v2', 50, {'host': 'host1', 'serving': not host1_down, 'pid': 4343, 'start': '300'})
     op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, uncut_at)
     if not no_back:
@@ -4673,6 +4686,14 @@ class NH(unittest.TestCase):
         self.assertTrue(self.has(v, 'invoked 5.000 s after the fence (the cut + the serving bound 20 s'), v)
         # the write at 35 s (15 s after the cut, before the fence) passes
         self.assertEqual(self.nh()['verdict'], 'PASS')
+
+    # r2.588: host 0 answering a read after its lease expired.
+    def test_v1_red_a_read_answered_after_the_fence(self):
+        v = self.nh(read_at=(41, 'ok'))   # the cut at 20 s: 21 s after it
+        self.assertTrue(self.has(v, 'host 0 answered a read after its lease expired: stale data possible'), v)
+        self.assertEqual(self.nh(read_at=(39, 'ok'))['verdict'], 'PASS')   # 19 s after the cut
+        for outcome in ('unknown', 'refused'):   # a failed read answers refused
+            self.assertEqual(self.nh(read_at=(45, outcome))['verdict'], 'PASS', outcome)
 
     def test_v2_red_host_0_serving_again_late(self):
         v = self.nh(back_at=130, end_at=140)

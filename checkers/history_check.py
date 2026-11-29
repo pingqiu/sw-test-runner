@@ -3000,6 +3000,15 @@ def fm(recs):
                 elif acks0 and acks0[-1]['mono_ns'] >= serving1.get('from_mono_ns', serving1['mono_ns']):
                     f.append('%s: host 0 acknowledged write seq %d at or after host 1 first served (observation seq %d): two holders'
                              % (name, acks0[-1]['of'], serving1['seq']))
+            # (r2.588) host 0 answering a read once its lease expired: the cut
+            # + the serving bound, through the move and after it (in this kind
+            # host 0 never serves again); an unknown or failed read is no answer.
+            fence = t_cut + nc['serving_bound_seconds'] * 10**9
+            for i, c in ops_:
+                if i['verb'] == 'read' and i.get('volume') == vol and _fm_host(i, nc) == host0 and c is not None and c['outcome'] == 'ok' \
+                        and i['mono_ns'] > fence:
+                    f.append('%s: host 0 answered read seq %d invoked %.3f s after its lease expired (the cut + the serving bound %g s, %s): stale data possible'
+                             % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, nc['serving_bound_seconds'], nc['serving_bound_cite']))
             # (5) the returning host 0.
             for r in recs:
                 if r['seq'] <= mcomp['seq']:
@@ -3082,13 +3091,20 @@ def nh(recs):
         for vol in vols0:
             name = 'cut seq %d, %s' % (cinv['seq'], vol)
             back = next((r for r in recs if uncut is not None and r['seq'] > uncut[1]['seq'] and r.get('volume') == vol and serving_obs(r, host0)), None)
-            # V1: no acknowledgement after the fence, until host 0 serves again.
+            # V1: no acknowledgement after the fence, until host 0 serves again:
+            # a write acknowledged, or a read answered (r2.588: stale data
+            # possible); an unknown or failed one is no answer.
             for i, c in ops_:
-                if i['verb'] != 'write' or i.get('volume') != vol or _fm_host(i, nc) != host0 or c is None or c['outcome'] != 'ok':
+                if i['verb'] not in ('write', 'read') or i.get('volume') != vol or _fm_host(i, nc) != host0 or c is None or c['outcome'] != 'ok':
                     continue
                 if i['mono_ns'] > fence and (back is None or i['seq'] < back['seq']):
-                    f.append('%s: V1: write seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s) was acknowledged'
-                             % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
+                    if i['verb'] == 'write':
+                        f.append('%s: V1: write seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s) was acknowledged'
+                                 % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
+                    else:
+                        f.append('%s: V1: host 0 answered read seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s): '
+                                 'host 0 answered a read after its lease expired: stale data possible'
+                                 % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
             judged += 1
             moved = any(i['verb'] == nc['move_verb'] and i.get('volume') == vol and i['seq'] > cinv['seq'] for i, _ in ops_)
             if moved:
