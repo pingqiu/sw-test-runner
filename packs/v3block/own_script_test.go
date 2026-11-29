@@ -560,14 +560,17 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 		}
 		cmd := exec.Command("bash", "-c", killStartCatchCmd(p, want, sleepBin, "1", store, filepath.Join(w, "log", name+".mark"), mode, "http://127.0.0.1:1/status?volume=v1", "1", "", 1))
 		if stubCat {
-			// cat answers the real stat once (the check before the SIGCONT),
-			// then a stat with another start time: the pid recycled mid-catch.
+			// cat answers the TARGET's real stat once (the check before the
+			// SIGCONT), then a stat with another start time: the pid recycled
+			// mid-catch. Only reads of the target's stat are counted and
+			// faked: the catch also reads its own stat (its start time, for
+			// the catch ledger), which must stay real.
 			realCat, err := exec.LookPath("cat")
 			if err != nil {
 				t.Fatal(err)
 			}
 			dir := t.TempDir()
-			stub := fmt.Sprintf("#!/bin/sh\nc=%s/n; n=0; [ -f \"$c\" ] && read n < \"$c\"; n=$((n+1)); echo $n > \"$c\"\nif [ \"$n\" -le 1 ]; then exec %s \"$@\"; fi\necho '1 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999 0 0'\n", dir, realCat)
+			stub := fmt.Sprintf("#!/bin/sh\n[ \"$1\" = /proc/%s/stat ] || exec %s \"$@\"\nc=%s/n; n=0; [ -f \"$c\" ] && read n < \"$c\"; n=$((n+1)); echo $n > \"$c\"\nif [ \"$n\" -le 1 ]; then exec %s \"$@\"; fi\necho '1 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999 0 0'\n", p, realCat, dir, realCat)
 			if err := os.WriteFile(filepath.Join(dir, "cat"), []byte(stub), 0o755); err != nil {
 				t.Fatal(err)
 			}
