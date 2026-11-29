@@ -30,6 +30,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -75,6 +76,101 @@ type IO struct {
 	// an I/O that gave no answer (its deadline ended it, or it could not run).
 	Result           map[string]string `json:"result,omitempty"`
 	ResultUnanswered map[string]string `json:"result_unanswered,omitempty"`
+	// AfterOK reads one fact right after an ok I/O (the holder's newest LSN
+	// once the write is acknowledged) into the result. It never changes the
+	// outcome: an unreadable fact is recorded as <result>_unread with why.
+	AfterOK *AfterRead `json:"after_ok,omitempty"`
+}
+
+// AfterRead is one command run after an ok I/O, and the fact it picks from
+// the answer. Pick durable_head_lsn: the answer is the holder's
+// /status/durable; the value is Volumes[VolumeID == volume].HeadLSN, taken
+// only while that entry's FrontierKnown is true. With Before, the same read
+// also runs right before the I/O, recorded under that name: HeadLSN after
+// the ack is only an upper bound of the write's own LSN (barrier records of
+// a guest flush, trims, batched writes count too), so the write's LSN lies
+// in (before, after].
+type AfterRead struct {
+	Command []Word `json:"command"`
+	Pick    string `json:"pick"`
+	Volume  string `json:"volume"`
+	Result  string `json:"result"`
+	Before  string `json:"before,omitempty"`
+	// Netns runs the read inside that network namespace (the holder's own,
+	// whose status listener is on the namespace's loopback); "" the node's.
+	Netns                 string `json:"netns,omitempty"`
+	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
+	Cite                  string `json:"cite"`
+}
+
+// afterOKNamesCollide refuses after_ok names (its result, its before name,
+// and each one's generated _unread) that collide with an io result (by key,
+// whatever its value) or with each other.
+func afterOKNamesCollide(r *AfterRead, result map[string]string) error {
+	names := []string{r.Result, r.Result + "_unread"}
+	if r.Before != "" {
+		names = append(names, r.Before, r.Before+"_unread")
+	}
+	seen := map[string]bool{}
+	for _, n := range names {
+		if _, taken := result[n]; taken || seen[n] {
+			return fmt.Errorf("io: after_ok's name %q collides with another result", n)
+		}
+		seen[n] = true
+	}
+	return nil
+}
+
+// pickDurableHeadLSN is pick durable_head_lsn on one /status/durable answer:
+// this volume's HeadLSN while its frontier is known, and the identity of the
+// store it counts in (the served replica; the store's replica, path,
+// implementation, superblock id, epoch and endpoint version). Two reads
+// bound one write only with the same identity: a store replaced or another
+// replica in between would join unrelated histories. A store with no
+// superblock id cannot prove that, so it reads nothing; a volume named
+// twice reads nothing.
+func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
+	var st struct {
+		ReplicaID string
+		Volumes   []struct {
+			VolumeID        string
+			ReplicaID       string
+			Path            string
+			Impl            string
+			StoreID         string
+			Epoch           uint64
+			EndpointVersion uint64
+			FrontierKnown   bool
+			HeadLSN         *uint64
+		}
+	}
+	if err := json.Unmarshal([]byte(answer), &st); err != nil {
+		return 0, "", "the status answer is not JSON: " + err.Error()
+	}
+	found := -1
+	for i, v := range st.Volumes {
+		if v.VolumeID != volume {
+			continue
+		}
+		if found >= 0 {
+			return 0, "", "the status names volume " + volume + " twice"
+		}
+		found = i
+	}
+	if found < 0 {
+		return 0, "", "the status names no volume " + volume
+	}
+	v := st.Volumes[found]
+	switch {
+	case !v.FrontierKnown:
+		return 0, "", "the store's frontier is not known"
+	case v.HeadLSN == nil:
+		return 0, "", "the status names no HeadLSN"
+	case v.StoreID == "":
+		return 0, "", "the store carries no StoreID: its continuity across reads is not proven"
+	}
+	id := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", st.ReplicaID, v.ReplicaID, v.Path, v.Impl, v.StoreID, v.Epoch, v.EndpointVersion)
+	return *v.HeadLSN, id, ""
 }
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
@@ -189,6 +285,23 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 			return fmt.Errorf("io: %w", err)
 		}
 	}
+	if r := io.AfterOK; r != nil {
+		if len(r.Command) == 0 || r.Pick != "durable_head_lsn" || r.Result == "" || r.Volume == "" || r.RunnerDeadlineSeconds <= 0 || strings.TrimSpace(r.Cite) == "" {
+			return errors.New("io: after_ok needs a command, pick durable_head_lsn, volume, result, runner_deadline_seconds and cite")
+		}
+		if err := afterOKNamesCollide(r, io.Result); err != nil {
+			return err
+		}
+		if err := checkWords(r.Command, defined(names)); err != nil {
+			return fmt.Errorf("io: after_ok: %w", err)
+		}
+		if err := defined(names)(r.Volume); err != nil {
+			return fmt.Errorf("io: after_ok: %w", err)
+		}
+		if err := defined(names)(r.Netns); err != nil {
+			return fmt.Errorf("io: after_ok: netns: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -299,6 +412,11 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
 	}
+	var beforeV uint64
+	var beforeID, beforeWhy string
+	if r := io.AfterOK; r != nil && r.Before != "" {
+		beforeV, beforeID, beforeWhy = x.afterRead(s, ctx, r)
+	}
 	stdout, stderr, code, err := RunDetached(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll())
 	if err != nil {
 		// No answer: its deadline ended it (what survived is abandoned and
@@ -320,7 +438,7 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		return tr.OutcomeUnknown, map[string]any{"detail": msg}
 	}
 	s.vals["io.stdout"] = out
-	if len(io.Result) == 0 {
+	if len(io.Result) == 0 && io.AfterOK == nil {
 		return tr.OutcomeOK, nil
 	}
 	res := map[string]any{}
@@ -328,5 +446,54 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		v, _ := s.expand(tpl)
 		res[k] = v
 	}
+	if r := io.AfterOK; r != nil {
+		v, id, why := x.afterRead(s, ctx, r)
+		if r.Before != "" && why == "" && beforeWhy == "" && id != beforeID {
+			// Not one store's history: neither bound belongs to this write.
+			why = "the store's identity changed between the reads (" + beforeID + " -> " + id + ")"
+			beforeWhy = why
+		}
+		if why != "" {
+			res[r.Result+"_unread"] = why
+		} else {
+			res[r.Result] = v
+		}
+		if r.Before != "" {
+			if beforeWhy != "" {
+				res[r.Before+"_unread"] = beforeWhy
+			} else {
+				res[r.Before] = beforeV
+			}
+		}
+	}
 	return tr.OutcomeOK, res
+}
+
+// afterRead runs one after_ok read under its own deadline (scaled like the
+// I/O's by x.Deadline): the value, its store identity, or why it read
+// nothing.
+func (x *Executor) afterRead(s *scope, ctx context.Context, r *AfterRead) (uint64, string, string) {
+	cmd, err := s.command(r.Command)
+	if err != nil {
+		return 0, "", err.Error()
+	}
+	vol, err := s.expand(r.Volume)
+	if err != nil {
+		return 0, "", err.Error()
+	}
+	deadline := time.Duration(r.RunnerDeadlineSeconds) * time.Second
+	if x.Deadline != nil {
+		deadline = x.Deadline(deadline)
+	}
+	rctx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+	node, err := s.nodeIn(r.Netns)
+	if err != nil {
+		return 0, "", "netns: " + err.Error()
+	}
+	stdout, stderr, code, err := Call(rctx, node.Run, cmd)
+	if err != nil || code != 0 {
+		return 0, "", fmt.Sprintf("the read did not answer (exit %d): %s %v", code, FirstLine(stderr), err)
+	}
+	return pickDurableHeadLSN(stdout, vol)
 }
