@@ -382,6 +382,8 @@ func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runne
 		switch {
 		case err != nil || dcode != 0:
 			rec["dump_error"] = fmt.Sprintf("the extraction failed (exit %d): %s", dcode, firstLine(derr))
+		case strings.Contains(dump, "dump_error=read_failed"):
+			rec["dump_error"] = "reading the log " + lg + " failed"
 		case strings.Contains(dump, "dump_error="):
 			rec["dump_error"] = "the log " + lg + " is unreadable"
 		case header == "":
@@ -415,9 +417,10 @@ func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runne
 // goroutineOneCmd prints goroutine 1's block of the last SIGQUIT dump in
 // log (from its "goroutine 1 [" or "goroutine 1 gp=... [" line, the
 // runtime's system traceback form, to the blank line after it), or
-// dump_error=unreadable when the log cannot be read.
+// dump_error=unreadable when the log cannot be read, dump_error=read_failed
+// when the reader fails (its status is kept, not lost in a pipeline).
 func goroutineOneCmd(log string) string {
-	return fmt.Sprintf(`if [ -r %[1]s ]; then awk '/^goroutine 1( \[| gp=)/{b=""; p=1} p{b=b $0 "\n"} p&&/^$/{p=0; last=b} END{if (p) last=b; printf "%%s", last}' %[1]s | head -60; else echo dump_error=unreadable; fi`, shellQuote(log))
+	return fmt.Sprintf(`if [ -r %[1]s ]; then if d=$(awk '/^goroutine 1( \[| gp=)/{b=""; p=1} p{b=b $0 "\n"} p&&/^$/{p=0; last=b} END{if (p) last=b; printf "%%s", last}' %[1]s); then printf '%%s\n' "$d" | head -60; else echo dump_error=read_failed; fi; else echo dump_error=unreadable; fi`, shellQuote(log))
 }
 
 // parseGoroutineOne is goroutine 1's header and its top frames (up to 8,

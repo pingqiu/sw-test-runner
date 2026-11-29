@@ -803,7 +803,11 @@ func TestCatchLedgerAndTheStallWatch(t *testing.T) {
 		}
 	}
 	ledger := filepath.Join(work, "log", "catch-stops")
-	if b, err := exec.Command("bash", "-c", killStartCatchCmd(strconv.Itoa(pid), start, sleepBin, "1", filepath.Join(dir, "store"), filepath.Join(work, "log", "ks.mark"), "exe", "", "", ledger, 5)).Output(); err != nil {
+	catchCtx, catchCancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer catchCancel()
+	catch := exec.CommandContext(catchCtx, "bash", "-c", killStartCatchCmd(strconv.Itoa(pid), start, sleepBin, "1", filepath.Join(dir, "store"), filepath.Join(work, "log", "ks.mark"), "exe", "", "", ledger, 5))
+	catch.WaitDelay = 5 * time.Second
+	if b, err := catch.Output(); err != nil {
 		t.Fatalf("catch: %v %s", err, b)
 	}
 	lines, _ := os.ReadFile(ledger)

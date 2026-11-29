@@ -253,9 +253,16 @@ spawn)
         # the ones alive at the stall (catch pid@start -> target pid@start)
         # and the ones that recorded a STOP of this pid at its start.
         catches_alive="" catch_stop="" cf="$w/log/catch-stops"
-        if [ -e "$cf" ] && [ ! -r "$cf" ]; then
+        # The ledger's absence only from a listing of WORK/log that lacks it;
+        # a directory that cannot be listed, or a ledger that cannot be read,
+        # is unreadable (which proves nothing), never absent.
+        if ! dl=$(ls -1A "$w/log" 2>/dev/null); then
           catches_alive=unreadable catch_stop=unreadable
-        elif [ -e "$cf" ]; then
+        elif ! printf '%s\n' "$dl" | grep -qxF catch-stops; then
+          :
+        elif [ ! -r "$cf" ]; then
+          catches_alive=unreadable catch_stop=unreadable
+        else
           # Read whole first: a failed read is unreadable, never partial
           # evidence. A STOP counts only by its receipt ("stopped"), never
           # by the intent written before the signal ("stop").

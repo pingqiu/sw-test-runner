@@ -1412,6 +1412,25 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 			t.Errorf("from the log: %q %q (%v)\n%s", h, f, err, out)
 		}
 	}
+	// Review 6102839348 (follow-up): the REAL command with a reader that
+	// fails after the -r test answers dump_error=read_failed, not frames.
+	if sh, err := exec.LookPath("bash"); err == nil {
+		stub := t.TempDir()
+		if err := os.WriteFile(filepath.Join(stub, "awk"), []byte("#!/bin/sh\nprintf 'goroutine 1 [select]:\\nmain.main()\\n'\nexit 2\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lg := filepath.Join(t.TempDir(), "m.log")
+		_ = os.WriteFile(lg, []byte(dump), 0o644)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, sh, "-c", goroutineOneCmd(filepath.ToSlash(lg)))
+		cmd.Env = append(os.Environ(), "PATH="+filepath.ToSlash(stub)+":"+os.Getenv("PATH"))
+		cmd.WaitDelay = 5 * time.Second
+		out, err := cmd.Output()
+		if h, f := parseGoroutineOne(string(out)); err != nil || !strings.Contains(string(out), "dump_error=read_failed") || h != "" || len(f) != 0 {
+			t.Errorf("a failing reader: %q %q %q (%v)", out, h, f, err)
+		}
+	}
 	// Through the restart: the stall observation holds them.
 	actx, p, e := faultSetup(t)
 	masterKilled(actx)
@@ -1446,9 +1465,10 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 		ans  fakeAnswer
 		want string
 	}{
-		"failed":     {fakeAnswer{code: 124, errOut: "timeout"}, "the extraction failed (exit 124)"},
-		"unreadable": {ok("dump_error=unreadable\n"), "is unreadable"},
-		"no dump":    {ok(""), "no goroutine 1 in the log"},
+		"failed":      {fakeAnswer{code: 124, errOut: "timeout"}, "the extraction failed (exit 124)"},
+		"unreadable":  {ok("dump_error=unreadable\n"), "is unreadable"},
+		"read failed": {ok("dump_error=read_failed\n"), "reading the log /w/log/blockmaster-restart1.log failed"},
+		"no dump":     {ok(""), "no goroutine 1 in the log"},
 	} {
 		actx, p, e := faultSetup(t)
 		masterKilled(actx)

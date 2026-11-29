@@ -2252,6 +2252,19 @@ class C0StalledMasterRestart(unittest.TestCase):
             self.assertTrue(any("does not match the restart's launch: not attributed" in x for x in v['findings']), (key, val, v))
             self.assertTrue(any(x.startswith('outcome unknown: restart') for x in v['findings']), (key, val, v))
 
+    # Review 6102839348 (follow-up): a stop recorded AFTER the stall cannot
+    # explain it.
+    def test_red_a_later_stop_does_not_explain_an_earlier_stall(self):
+        recs = self.recs('T', harness_stop=True)
+        kill = recs[1:3]
+        rest = [r for r in recs if r not in kill]
+        end = rest.pop()
+        recs = renumber(rest + kill + [end])
+        for r in recs:
+            r['mono_ns'] = r['seq']
+        v = hc.check(dump(recs))['C0']
+        self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), v)
+
     def test_c6_never_resolves_the_restart(self):
         for state in ('T', 'S'):
             v = hc.check(dump(self.recs(state)))['C6']
