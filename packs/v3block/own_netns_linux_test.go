@@ -58,7 +58,11 @@ func TestOwnNetnsUpAndTeardown(t *testing.T) {
 	needNetns(t)
 	env, dir := claimEnv(t), t.TempDir()
 	net := freeNet(t)
-	ns, vr, vn := fmt.Sprintf("cut-tst%d", os.Getpid()%100000), "cvtstr", "cvtstn"
+	n := os.Getpid() % 100000
+	ns, vr, vn := fmt.Sprintf("cut-tst%d", n), fmt.Sprintf("cvt%dr", n), fmt.Sprintf("cvt%dn", n)
+	if nsExists(ns) || exec.Command("ip", "link", "show", vr).Run() == nil {
+		t.Skipf("%s or %s exists before the test: not this test's", ns, vr)
+	}
 	w := filepath.Join(dir, "run")
 	out, code := own(t, env, "claim", w, "250", "false")
 	if code != 0 {
@@ -68,7 +72,10 @@ func TestOwnNetnsUpAndTeardown(t *testing.T) {
 	teardown := func() (string, int) {
 		return own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir()), "teardown", w, tok, "nqn.x:t-")
 	}
-	t.Cleanup(func() { exec.Command("ip", "netns", "del", ns).Run(); exec.Command("ip", "link", "del", vr).Run() })
+	// The cleanup removes only what the run acquired (the teardown deletes
+	// only recorded objects that keep their identity): after a refusal it
+	// removes nothing.
+	t.Cleanup(func() { teardown() })
 	up := func() (string, int) { return own(t, env, "netns-up", w, tok, ns, net+".1", net+".2", vr, vn) }
 	if out, code := up(); code != 0 || !nsExists(ns) {
 		t.Fatalf("netns-up: exit %d %s", code, out)

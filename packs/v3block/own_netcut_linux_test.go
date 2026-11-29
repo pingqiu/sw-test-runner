@@ -43,16 +43,20 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 	needNetns(t)
 	env, dir := claimEnv(t), t.TempDir()
 	nt := freeNet(t)
-	ns, vr, vn, table := fmt.Sprintf("cut-tsc%d", os.Getpid()%100000), "cvtscr", "cvtscn", fmt.Sprintf("cut-tsc%d", os.Getpid()%100000)
+	n := os.Getpid() % 100000
+	ns, vr, vn, table := fmt.Sprintf("cut-tsc%d", n), fmt.Sprintf("cvs%dr", n), fmt.Sprintf("cvs%dn", n), fmt.Sprintf("cut-tsc%d", n)
+	if nsExists(ns) || exec.Command("ip", "link", "show", vr).Run() == nil {
+		t.Skipf("%s or %s exists before the test: not this test's", ns, vr)
+	}
 	w := filepath.Join(dir, "run")
 	if out, code := own(t, env, "claim", w, "251", "false"); code != 0 {
 		t.Fatalf("claim: %d %s", code, out)
 	}
 	tok := strings.TrimSpace(readFile(t, filepath.Join(w, ".owner")))
+	// Only what the run acquired: the teardown deletes recorded objects that
+	// keep their identity, nothing by name.
 	t.Cleanup(func() {
 		own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir()), "teardown", w, tok, "nqn.x:t-")
-		exec.Command("ip", "netns", "del", ns).Run()
-		exec.Command("ip", "link", "del", vr).Run()
 	})
 	if out, code := own(t, env, "netns-up", w, tok, ns, nt+".1", nt+".2", vr, vn); code != 0 {
 		t.Fatalf("netns-up: %d %s", code, out)
