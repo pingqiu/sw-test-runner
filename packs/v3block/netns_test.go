@@ -613,6 +613,18 @@ func TestCutSpanCheck(t *testing.T) {
 	if out, code := run(hist("180", 100*s, 0)); code != 1 || !strings.Contains(out, "cannot be made") {
 		t.Errorf("no ok uncut: %d %s", code, out)
 	}
+	// Every cut of a random run is checked: a first short cut and a second
+	// too long one fails on the second.
+	two := hist("180", 100*s, 150*s)
+	b, _ := os.ReadFile(two)
+	b = append(b, []byte(fmt.Sprintf(`{"seq":4,"kind":"complete","verb":"fault_apply","op":"Env.NetCut","outcome":"ok","result":{"at_ns":%d}}`+"\n"+
+		`{"seq":5,"kind":"complete","verb":"fault_restore","op":"Env.NetUncut","outcome":"ok","result":{"at_ns":%d}}`+"\n", 200*s, 300*s))...)
+	if err := os.WriteFile(two, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := run(two); code != 1 || !strings.Contains(out, "cut 2 of 2 lasted 100.0 s") {
+		t.Errorf("two cuts, the second too long: %d %s", code, out)
+	}
 }
 
 // Host 0's write with a shortened I/O bound (io_seconds): the holder's

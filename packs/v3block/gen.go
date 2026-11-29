@@ -446,7 +446,13 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				if m.probeTarget(v) {
 					withheld++
 				} else {
-					add(op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next)))
+					w := op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next))
+					if m.cutOpen && m.cutVols[n] {
+						// A fence probe: past the fence it does not answer, so
+						// a short I/O bound keeps the cut inside its span.
+						w.Params["io_seconds"] = strconv.Itoa(cutProbeIOSeconds)
+					}
+					add(w)
 				}
 				add(op("v3_op_read", n, "lbas", m.readLBAs(r, v)))
 			}
@@ -1373,6 +1379,11 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	}
 	return &Generator{Generator: g, m: m, vols: m.vols}, nil
 }
+
+// cutProbeIOSeconds is the I/O bound of a write on a cut volume during a cut
+// (io_seconds): past the fence it hangs to its bound, and the cut-span
+// bound must hold through it (t8-netcut's past_fence_io_seconds).
+const cutProbeIOSeconds = 15
 
 // cutBlocks says whether o may not be proposed now because it touches a
 // volume on the cut host (its volume, or a restore's target) while the cut

@@ -115,6 +115,16 @@ func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
+	if cfg.NetCut != 0 {
+		// A net cut needs the T8 topology: host 0 placed in its namespace by
+		// v3_op_spec, and the cut host's volumes.
+		if actx.Vars[cutSpecVar] == "" {
+			return nil, fmt.Errorf("v3_gen_run: fault_net_cut without the T8 topology (v3_op_spec placed no host in a namespace)")
+		}
+		if cfg.NetCutHost != "host0" {
+			return nil, fmt.Errorf("v3_gen_run: fault_net_cut_host %q: the topology's cut host is host0", cfg.NetCutHost)
+		}
+	}
 	g, err := NewGenerator(cfg)
 	if err != nil {
 		return nil, err

@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -130,6 +131,9 @@ func TestCutVolumesTakeOnlyWritesDuringACut(t *testing.T) {
 			case during[i] && involves && (o.Action != "v3_op_write" || o.Negative != ""):
 				t.Fatalf("seed %d op %d: %s %v (forced %q) proposed on a cut volume during the cut", seed, o.No, o.Action, o.Params, o.Forced)
 			case during[i] && involves:
+				if o.Params["io_seconds"] != strconv.Itoa(cutProbeIOSeconds) {
+					t.Fatalf("seed %d op %d: a fence probe without the short I/O bound: %v", seed, o.No, o.Params)
+				}
 				writes++
 			case during[i] && o.Action == "v3_op_read":
 				otherReads++
