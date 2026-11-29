@@ -206,6 +206,14 @@ func TestDeclaredWriteEquivalent(t *testing.T) {
 		{name: "scan garbage", params: one, rules: append(genOK("v1", "r1", 7), eqRule{"subsysnqn", []eqAnswer{{out: "x\nend\n"}}}, dd)},
 		{name: "bad guest connect", params: one, rules: ok, vars: map[string]string{"guest_connect_variant": "nope"}},
 		{name: "expected refusal recorded", params: with("expect", "refused"), rules: ok},
+		// The write's after_ok read (FM's write_lsn): the holder's HeadLSN
+		// recorded as lsn_after; an unknown frontier, another volume or a failed
+		// read recorded as lsn_after_unread, the write still ok.
+		{name: "lsn read", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":4711}]}`}}})},
+		{name: "lsn zero", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":0}]}`}}})},
+		{name: "lsn frontier unknown", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":false,"HeadLSN":9}]}`}}})},
+		{name: "lsn of another volume", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v2","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":9}]}`}}})},
+		{name: "lsn read fails", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{errOut: "connection refused", code: 7}}})},
 	})
 	cases = append(cases, devCases(commonErrorCases(one, ok))...)
 	checkDevEquivalent(t, "v3_op_write", v3OpWriteFrozen, cases)
@@ -318,5 +326,83 @@ func TestDeviceEquivalenceRedControls(t *testing.T) {
 	checkDevEquivalentTo(t, rep, "v3_op_read", v3OpReadFrozen, c)
 	if rep.n != 0 {
 		t.Errorf("green twin: %d reports", rep.n)
+	}
+}
+
+// The declared write records the holder's HeadLSN right before its I/O as
+// lsn_before and right after the ack as lsn_after (FM's net_cut.write_lsn_before,
+// write_lsn_after): the write's own LSN lies in (lsn_before, lsn_after], since HeadLSN after the ack is
+// only an upper bound (a guest flush's barrier records count too). An
+// unreadable read is recorded as <name>_unread, the write still ok.
+func TestDeclaredWriteRecordsItsLSN(t *testing.T) {
+	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
+	dd := eqRule{"dd if=", []eqAnswer{{}}}
+	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
+	head := func(lsn int, known bool) eqAnswer {
+		return eqAnswer{out: fmt.Sprintf(`{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":%v,"HeadLSN":%d}]}`, known, lsn)}
+	}
+	for _, c := range []struct {
+		name                 string
+		answers              []eqAnswer
+		before, after        any
+		beforeUnread, unread bool
+	}{
+		{"both read", []eqAnswer{head(4700, true), head(4711, true)}, float64(4700), float64(4711), false, false},
+		{"after unknown", []eqAnswer{head(4700, true), head(4711, false)}, float64(4700), nil, false, true},
+		{"before fails", []eqAnswer{{errOut: "connection refused", code: 7}, head(4711, true)}, nil, float64(4711), true, false},
+		// Another incarnation in between (the store replaced): neither bound
+		// belongs to this write.
+		{"store replaced", []eqAnswer{head(4700, true), {out: strings.Replace(head(12, true).out, `"StoreID":"aa11"`, `"StoreID":"bb22"`, 1)}}, nil, nil, true, true},
+		{"epoch moved", []eqAnswer{head(4700, true), {out: strings.Replace(head(4711, true).out, `"Epoch":3`, `"Epoch":4`, 1)}}, nil, nil, true, true},
+		{"no StoreID", []eqAnswer{{out: strings.Replace(head(4700, true).out, `"StoreID":"aa11",`, "", 1)}, {out: strings.Replace(head(4711, true).out, `"StoreID":"aa11",`, "", 1)}}, nil, nil, true, true},
+	} {
+		rules := append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", c.answers})
+		run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: c.name, params: one, rules: rules}})
+		var done *tr.HistoryRecord
+		for i := range run.records {
+			if run.records[i].Kind == tr.HistoryComplete {
+				done = &run.records[i]
+			}
+		}
+		if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn_after"] != c.after || done.Result["lsn_before"] != c.before {
+			t.Fatalf("%s: %+v", c.name, done)
+		}
+		_, bu := done.Result["lsn_before_unread"]
+		_, au := done.Result["lsn_after_unread"]
+		if bu != c.beforeUnread || au != c.unread {
+			t.Fatalf("%s: unread before %v after %v (%v)", c.name, bu, au, done.Result)
+		}
+	}
+}
+
+// A read that never answers ends at its own deadline (scaled like the I/O's)
+// and is recorded unread; the acknowledged write stays ok.
+func TestDeclaredWriteLSNReadThatHangsKeepsTheWriteOK(t *testing.T) {
+	defer func(d func(time.Duration) time.Duration) { blockActions.Deadline = d }(blockActions.Deadline)
+	blockActions.Deadline = func(time.Duration) time.Duration { return 200 * time.Millisecond }
+	inner := (&fakeNode{}).on("'v1|r1|7|'", ok(blockSHAFrozen("v1|r1|7|")+"\n")).on("subsysnqn", ok(scanOne)).on("dd if=", ok(""))
+	actx, p := deadlineCtx(t, &declared.SimHost{Inner: stuckOn{match: "status/durable", inner: inner}})
+	start := time.Now()
+	if _, err := blockActions.Handler("v3_op_write")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}}); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 20*time.Second {
+		t.Fatalf("the hung reads held the write %s", time.Since(start))
+	}
+	_ = actx.History.Close()
+	var done *tr.HistoryRecord
+	rs := historyRecords(t, p)
+	for i := range rs {
+		if rs[i].Kind == tr.HistoryComplete {
+			done = &rs[i]
+		}
+	}
+	if done == nil || done.Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", done)
+	}
+	for _, k := range []string{"lsn_before_unread", "lsn_after_unread"} {
+		if _, ok := done.Result[k]; !ok {
+			t.Fatalf("%s missing: %v", k, done.Result)
+		}
 	}
 }

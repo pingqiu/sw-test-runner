@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -145,6 +146,7 @@ func (e opEnv) writeBlockFrozen(ctx context.Context, node runner, v *opVolume, b
 	if why != "" {
 		return fail(why)
 	}
+	before, beforeID, beforeWhy := headLSNFrozen(ctx, node, v)
 	_, stderr, code, res := e.runDeviceFrozen(ctx, node, writeCmdFrozen(blk, dev, lba, flush))
 	if res != nil {
 		return tr.OutcomeUnknown, res
@@ -152,7 +154,23 @@ func (e opEnv) writeBlockFrozen(ctx context.Context, node runner, v *opVolume, b
 	if code != 0 {
 		return fail(fmt.Sprintf("dd exit %d: %s", code, firstLine(stderr)))
 	}
-	return tr.OutcomeOK, nil
+	out := map[string]any{}
+	after, afterID, why := headLSNFrozen(ctx, node, v)
+	if why == "" && beforeWhy == "" && afterID != beforeID {
+		why = "the store's identity changed between the reads (" + beforeID + " -> " + afterID + ")"
+		beforeWhy = why
+	}
+	if why != "" {
+		out["lsn_after_unread"] = why
+	} else {
+		out["lsn_after"] = after
+	}
+	if beforeWhy != "" {
+		out["lsn_before_unread"] = beforeWhy
+	} else {
+		out["lsn_before"] = before
+	}
+	return tr.OutcomeOK, out
 }
 
 func v3OpWriteFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -270,4 +288,64 @@ func v3OpReadFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		}
 	}
 	return last, nil
+}
+
+// headLSNFrozen is the write's after_ok read (T8 G3b, FM's write_lsn): the
+// holder's /status/durable, its Volumes[VolumeID].HeadLSN while
+// FrontierKnown, with the store's identity (served replica; the store's
+// replica, path, implementation, StoreID, epoch, endpoint version), or why
+// it read nothing (no StoreID, the volume named twice, ...). The write reads
+// it right before its I/O (lsn_before) and right after the ack (lsn_after);
+// a changed identity between them keeps neither.
+func headLSNFrozen(ctx context.Context, node runner, v *opVolume) (uint64, string, string) {
+	status := ""
+	if v.Cur >= 0 && v.Cur < len(v.Hosts) {
+		status = v.Hosts[v.Cur].Status
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	stdout, stderr, code, err := node.Run(rctx, "curl -sS --max-time 5 "+shellQuote("http://"+status+"/status/durable?volume="+v.Name))
+	if err != nil || code != 0 {
+		return 0, "", fmt.Sprintf("the read did not answer (exit %d): %s %v", code, firstLine(stderr), err)
+	}
+	var st struct {
+		ReplicaID string
+		Volumes   []struct {
+			VolumeID        string
+			ReplicaID       string
+			Path            string
+			Impl            string
+			StoreID         string
+			Epoch           uint64
+			EndpointVersion uint64
+			FrontierKnown   bool
+			HeadLSN         *uint64
+		}
+	}
+	if err := json.Unmarshal([]byte(stdout), &st); err != nil {
+		return 0, "", "the status answer is not JSON: " + err.Error()
+	}
+	found := -1
+	for i, x := range st.Volumes {
+		if x.VolumeID != v.Name {
+			continue
+		}
+		if found >= 0 {
+			return 0, "", "the status names volume " + v.Name + " twice"
+		}
+		found = i
+	}
+	if found < 0 {
+		return 0, "", "the status names no volume " + v.Name
+	}
+	x := st.Volumes[found]
+	switch {
+	case !x.FrontierKnown:
+		return 0, "", "the store's frontier is not known"
+	case x.HeadLSN == nil:
+		return 0, "", "the status names no HeadLSN"
+	case x.StoreID == "":
+		return 0, "", "the store carries no StoreID: its continuity across reads is not proven"
+	}
+	return *x.HeadLSN, fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", st.ReplicaID, x.ReplicaID, x.Path, x.Impl, x.StoreID, x.Epoch, x.EndpointVersion), ""
 }
