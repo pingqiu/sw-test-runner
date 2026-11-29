@@ -3197,7 +3197,12 @@ class AcrossMasterOutage(unittest.TestCase):
         # Red: no per-attempt facts (a record from before them), a launch
         # that held its port, or a kill not certain: interrupted.
         for name, att in (('no facts', None), ('port held', [dict(quiet[0], port_held='true')]),
-                          ('port unreadable', [dict(quiet[0], port_held='unreadable')]), ('kill uncertain', [dict(quiet[0], killed=False)])):
+                          ('port unreadable', [dict(quiet[0], port_held='unreadable')]), ('kill uncertain', [dict(quiet[0], killed=False)]),
+                          # Review P1 (6102030002): a catch whose output is missing
+                          # or failed: continued unknown (null, or absent).
+                          ('continued unknown', [dict(quiet[1], continued=None)]),
+                          ('continued absent', [{k: v for k, v in quiet[1].items() if k != 'continued'}]),
+                          ('unknown with no port read', [dict(quiet[0], continued=None, port_held='')])):
             checked, f = self.pair(self.OUTAGE, self.GAP, inside=[start], edit=facts(att))
             self.assertTrue(f and 'outage interrupted' in f[0], (name, f))
 

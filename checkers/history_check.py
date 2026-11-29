@@ -1073,10 +1073,12 @@ def start_without_effect(comp):
     """Whether a kill during start of the master (v3_op_kill_starting)
     proves that none of its launches ran as a master that could renew a
     lease: refused (nothing started), or every attempt recorded with its
-    process never let go (continued false) or its listen port not held at
-    the kill (port_held "false": it never listened, so it answered no
-    renewal), each SIGKILL certain. A record without per-attempt facts
-    proves nothing."""
+    process never let go (continued false, an authoritative record) or let
+    go with its listen port not held at the kill (continued true, port_held
+    "false": it never listened, so it answered no renewal), each SIGKILL
+    certain. continued unknown (null or absent: the catch's output missing
+    or failed) proves nothing; nor does a record without per-attempt
+    facts."""
     if comp is None:
         return False
     if comp['outcome'] == 'refused':
@@ -1084,7 +1086,12 @@ def start_without_effect(comp):
     att = (comp.get('result') or {}).get('attempts')
     if not isinstance(att, list) or not att:
         return False
-    return all(isinstance(a, dict) and a.get('killed') is True and (a.get('continued') is False or a.get('port_held') == 'false') for a in att)
+    # continued: true (the SIGCONT sent), false (an authoritative record it
+    # was not), or null/absent (unknown: the catch's output missing or
+    # failed). Only false, or true with the port read free at the kill,
+    # proves the launch could not renew; unknown interrupts.
+    return all(isinstance(a, dict) and a.get('killed') is True
+               and (a.get('continued') is False or (a.get('continued') is True and a.get('port_held') == 'false')) for a in att)
 
 
 def master_outages(recs):

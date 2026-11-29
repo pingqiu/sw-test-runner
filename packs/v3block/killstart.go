@@ -146,10 +146,10 @@ func killStartCatchCmd(pid, want, argv0, port, store, mark, mode, url, sport str
 owner_state() { o=$(ss -Hltnp "sport = :$sport") || { echo unreadable; return 0; }; case "$o" in "") echo none ;; *"pid=$pid,"*) echo ours ;; *) echo foreign ;; esac; }
 same() { st=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1; st=${st##*) }; set -- $st; [ -n "$want" ] && [ "${20:-}" = "$want" ]; }
 stop_as() { if same; then kill -STOP "$pid"; trig=$1; else trig=identity_changed; fi; }
-bin=$(readlink -f %s) || { echo "why=the binary path does not resolve"; exit 0; }
+bin=$(readlink -f %s) || { echo continued=0; echo "why=the binary path does not resolve"; exit 0; }
 port_state() { o=$(ss -Hltn "sport = :$port") || { echo unreadable; return 0; }; if [ -n "$o" ]; then echo true; else echo false; fi; }
-: > "$mark" || { echo "why=the launch marker was not written"; exit 0; }
-same || { echo "why=the identity changed or is unreadable before the SIGCONT: nothing sent"; exit 0; }
+: > "$mark" || { echo continued=0; echo "why=the launch marker was not written"; exit 0; }
+same || { echo continued=0; echo "why=the identity changed or is unreadable before the SIGCONT: nothing sent"; exit 0; }
 kill -CONT "$pid" || { echo "why=SIGCONT failed"; exit 0; }
 echo continued=1
 end=$(( $(date +%%s) + bound )); trig=none
@@ -276,6 +276,13 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			start, st := procStart(ctx, node, pid)
 			facts := map[string]string{}
 			miss := ""
+			// Whether the launch was let go (SIGCONT sent): false only on an
+			// authoritative path (the catch never ran, so nothing sent it, or
+			// the catch printed continued=0 on a path that exits before the
+			// SIGCONT, its run complete); true on continued=1; otherwise
+			// unknown (nil): a catch whose output is missing or failed may
+			// have sent it, and C5 then counts the launch as able to renew.
+			var continued any = false
 			switch stopped, swhy := waitStopped(ctx, node, pid, start, killStartStopBound); {
 			case st != procRunning:
 				miss = fmt.Sprintf("pid %s: identity %s at the launch", pid, st)
@@ -285,6 +292,14 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				mark := e.work + "/log/" + name + ".mark"
 				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, start, p.Argv[0], port, store, mark, mode, url, sport, catch))
 				facts = killStartFacts(out)
+				switch {
+				case facts["continued"] == "1":
+					continued = true
+				case facts["continued"] == "0" && err == nil && ccode == 0:
+					continued = false
+				default:
+					continued = nil
+				}
 				if err != nil || ccode != 0 || facts["why"] != "" {
 					miss = fmt.Sprintf("pid %s: the observation failed (exit %d): %s %s", pid, ccode, facts["why"], firstLine(cerr))
 				}
@@ -295,7 +310,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			p.PID, p.Start, p.KilledPID = pid, start, pid
 			p.save(actx)
 			res["pid"], res["pid_start"], res["attempt"] = pid, start, n
-			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "continued": facts["continued"] == "1", "port_held": facts["port_held"], "killed": sent && gone == ""})
+			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "continued": continued, "port_held": facts["port_held"], "killed": sent && gone == ""})
 			res["attempts"] = tried
 			if !sent || gone != "" {
 				res["detail"] = fmt.Sprintf("attempt %d: SIGKILL of pid %s not certain (sent %v, %s)", n, pid, sent, gone)

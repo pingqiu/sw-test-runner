@@ -2,7 +2,10 @@ package v3block
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -130,6 +133,28 @@ func TestKillStartingCatchesTheBinaryInItsStart(t *testing.T) {
 			t.Errorf("%s: %+v", name, done)
 		}
 	}
+	// Review P1 (6102030002): continued is true only on continued=1, false
+	// only on continued=0 from a complete run (a path that exits before the
+	// SIGCONT), and otherwise unknown (null): a missing or failed catch
+	// output may hide a SIGCONT, and C5 counts such a launch as able to
+	// renew (start_without_effect).
+	for name, c := range map[string]struct {
+		ans  eqAnswer
+		want any
+	}{
+		"missing output":             {eqAnswer{}, nil},
+		"failed run":                 {eqAnswer{out: "continued=0\n", code: 1}, nil},
+		"SIGCONT failed":             {eqAnswer{out: "why=SIGCONT failed\n"}, nil},
+		"exits before the SIGCONT":   {eqAnswer{out: "continued=0\nwhy=the identity changed or is unreadable before the SIGCONT: nothing sent\n"}, false},
+		"let go, output then failed": {eqAnswer{out: "continued=1\n", code: 1}, true},
+	} {
+		done := killStartComplete(t, killStartCase(t, true, "1", masterRules(c.ans)))
+		att, _ := done.Result["attempts"].([]any)
+		a, _ := att[0].(map[string]any)
+		if got, ok := a["continued"]; len(att) != 1 || !ok || got != c.want {
+			t.Errorf("%s: continued %v (present %v), want %v: %+v", name, got, ok, c.want, att)
+		}
+	}
 	// A miss, then a hit.
 	two := []eqRule{
 		{"kill -CONT", []eqAnswer{seen("exe", "T", "800", "/w/bin/blockmaster", "false", "0", "0"), seen("exe", "T", "900", "/w/bin/blockmaster", "false", "1", "0")}},
@@ -231,5 +256,116 @@ func TestKillStartingCatchParsesUnderSh(t *testing.T) {
 		if out, err := exec.Command(dash, "-n", "-c", cmd).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v %s", mode, err, out)
 		}
+	}
+}
+
+// Review P1 (6102030002), end to end from the action to C5: a kill while
+// the master starts whose catch output is missing records continued
+// unknown; inside a master outage (kill, that kill while starting, ok
+// restart) it interrupts the outage, and C5 judges the lease that expired
+// across it UNKNOWN "outage interrupted". Green control: the same history
+// without the kill while starting, the expiry is explained (no baseline
+// change).
+func TestKillStartingUnknownCatchInterruptsC5(t *testing.T) {
+	py := pythonFor(t)
+	r := killStartCase(t, true, "1", masterRules(eqAnswer{}))
+	var ksInv, ksComp tr.HistoryRecord
+	for _, rec := range r.records {
+		if rec.Verb == "kill" && rec.Kind == tr.HistoryInvoke {
+			ksInv = rec
+		}
+		if rec.Verb == "kill" && rec.Kind == tr.HistoryComplete {
+			ksComp = rec
+		}
+	}
+	att, _ := ksComp.Result["attempts"].([]any)
+	if a, _ := att[0].(map[string]any); len(att) != 1 || a["continued"] != nil {
+		t.Fatalf("the action recorded %v", att)
+	}
+	const S = int64(1e9)
+	off := int64(1795935819888250051) // wall - mono, as the K1 run
+	text := func(state string, expiry, validity int64) []any {
+		return []any{"volume: v1 (query snapshot, not authority to serve)", "replica: r1", "epoch: 1", "lease state: " + state,
+			"holder: r1@1 (logical replica)", fmt.Sprintf("lease expiry_ns: %d; host validity_ns at query: %d", expiry, validity),
+			"recorded ACK: none", "host: unknown (not recorded by the master); issued moves and bindings below are separate facts"}
+	}
+	obs := func(vol string, at int64, ws []any) tr.HistoryRecord {
+		return tr.HistoryRecord{Kind: "observe", Client: "c1", Verb: "observe", Volume: vol, FromNs: at, FromWallNs: at + off, MonoNs: at + S/2,
+			Result: map[string]any{"head": map[string]any{"gen": 1, "epoch": 1, "holder": "a/r1", "state": ""}, "files": []any{"HEAD", "VOLUME"},
+				"dirs": []any{vol + "-0123abcd"}, "snapshots": []any{}, "workspace": map[string]any{"exit": 0, "text": ws}}}
+	}
+	op := func(kind, verb, vol string, at int64, args map[string]any, outcome string, res map[string]any) tr.HistoryRecord {
+		return tr.HistoryRecord{Kind: kind, Client: "c1", Op: "X.Y", Verb: verb, Volume: vol, Args: args, MonoNs: at, Outcome: outcome, Result: res}
+	}
+	build := func(withStart bool) string {
+		v0 := text("granted", 1795935999000000000, 18*S)
+		recs := []tr.HistoryRecord{
+			obs("v0", 1*S, v0),
+			op("invoke", "release", "v0", 2*S, map[string]any{"expect": "refused"}, "", nil),
+			op("complete", "release", "v0", 3*S, nil, "refused", map[string]any{}),
+			obs("v0", 4*S, v0),
+			obs("v1", 5*S, text("granted", 1795935897549891921, 18151319461)),
+			op("invoke", "kill", "", 7*S, map[string]any{"process": "blockmaster", "signal": "TERM"}, "", nil),
+			op("complete", "kill", "", 8*S, nil, "ok", map[string]any{}),
+		}
+		if withStart {
+			inv, comp := ksInv, ksComp
+			inv.MonoNs, comp.MonoNs = 9*S, 10*S
+			recs = append(recs, inv, comp)
+		}
+		rc := 8*S + 37889*S/1000 // a 37.889 s outage
+		recs = append(recs,
+			op("invoke", "restart", "", 11*S, map[string]any{"process": "blockmaster"}, "", nil),
+			op("complete", "restart", "", rc, nil, "ok", map[string]any{"started_wall_ns": rc + off - S}),
+			// The later observation: the last renewal 16 s before the
+			// restart's completion less the serving bound (20 s).
+			obs("v1", rc+S, text("expired", rc+off-20*S-16*S+30*S, 0)),
+			tr.HistoryRecord{Kind: "end", MonoNs: rc + 2*S})
+		var b strings.Builder
+		for i := range recs {
+			recs[i].Seq = uint64(i + 1)
+			if recs[i].Kind == "complete" {
+				recs[i].Of = uint64(i)
+			}
+			line, _ := json.Marshal(recs[i])
+			b.Write(line)
+			b.WriteByte('\n')
+		}
+		p := filepath.Join(t.TempDir(), "history.jsonl")
+		if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	c5 := func(history string) (string, []any) {
+		out := filepath.Join(filepath.Dir(history), "checks.json")
+		end, err := checkerEnd(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := runBounded(end, py, "-I", filepath.Join("..", "..", "checkers", "history_check.py"), history, "--json", out,
+			"--product", "product", "--checkers", "C5")
+		if _, ok := err.(*exec.ExitError); err != nil && !ok {
+			t.Fatalf("checker: %v\n%s", err, b)
+		}
+		raw, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatalf("no checks.json: %v\n%s", err, b)
+		}
+		var all map[string]struct {
+			Verdict  string `json:"verdict"`
+			Findings []any  `json:"findings"`
+		}
+		if err := json.Unmarshal(raw, &all); err != nil {
+			t.Fatal(err)
+		}
+		return all["C5"].Verdict, all["C5"].Findings
+	}
+	if v, f := c5(build(false)); v != "PASS" {
+		t.Fatalf("green: the clean outage does not explain the expiry: %s %v", v, f)
+	}
+	v, f := c5(build(true))
+	if v != "UNKNOWN" || len(f) == 0 || !strings.Contains(fmt.Sprint(f[0]), "outage interrupted: master start seq 8") {
+		t.Fatalf("an unknown catch inside the outage: %s %v", v, f)
 	}
 }
