@@ -2735,7 +2735,33 @@ def fm(recs):
     move, host 0's last acknowledgement precedes host 1's first serving
     observation. (5) after the move, host 0 never serves the volume again,
     no write is answered by it, and its holder exits moved_exit with
-    moved_reason. FAIL (not exercised) without a proven cut or a move."""
+    moved_reason. FAIL (not exercised) without a proven cut or a move.
+
+    THE HISTORY CONTRACT (the field names are checks.json net_cut's; the
+    runner's net_cut fault, forced move and observations write them):
+    - the cut: invoke verb fault_apply, args.fault_key = net_cut.fault_key;
+      its completion answered ok = the cut proven, at that record's mono_ns.
+      The uncut: fault_restore of the same key.
+    - a move attempt: invoke verb net_cut.move_verb, volume V, args
+      {target_host: net_cut.host1, net_cut.dry_run_arg: true|false,
+      request, confirm}; completion outcome ok | refused | unknown; on ok
+      and not a dry run, result[net_cut.kept_gen] = the kept generation G
+      (from "kept HEAD gen G, remote LSN L"), and kept_lsn; on refused,
+      result.detail (and admissible_at_ns when printed).
+    - which host: args[net_cut.host_field] on every write and read of a
+      host volume, result[net_cut.host_field] on every observation of it:
+      net_cut.host0 (the holder inside the cut namespace) or net_cut.host1.
+    - a serving observation: observe of V with result {host, pid, start,
+      serving: true}, pid and start the holder's own (identity-checked:
+      its status port's listener is that pid at that start time). One
+      without pid and start is not counted as host 1 serving (rule 4 then
+      not judged); host 0 serving after the move FAILS whatever it names.
+    - host 0's exit: observe (the unit's restart record) with result
+      {volume V, host: net_cut.host0, pid, start,
+      net_cut.exit_field: N, net_cut.reason_field: R}.
+    - cuts and snapshots of V on host 0: the verbs of net_cut.publish_verbs,
+      args.host = host0; observations carry head.gen and the lease text
+      with from_mono_ns and from_wall_ns (the barrier's floor)."""
     nc = NET_CUT
     if not nc:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product description states no net_cut row: FM does not judge']}
@@ -2834,12 +2860,13 @@ def fm(recs):
             # (4) with no kill drawn, host 0's last acknowledgement before host 1 serves.
             killed = any(i['verb'] == 'kill' and (i.get('args') or {}).get('volume') == vol and cinv['seq'] < i['seq'] < minv['seq'] for i, _ in ops_)
             serving1 = next((r for r in recs if r['kind'] == 'observe' and r.get('volume') == vol and r['seq'] > minv['seq']
-                             and (r.get('result') or {}).get(hf) == host1 and (r.get('result') or {}).get(nc['serving_field']) is True), None)
+                             and (r.get('result') or {}).get(hf) == host1 and (r.get('result') or {}).get(nc['serving_field']) is True
+                             and (r.get('result') or {}).get('pid') and (r.get('result') or {}).get('start')), None)
             acks0 = [c for i, c in ops_ if i['verb'] == 'write' and i.get('volume') == vol and _fm_host(i, nc) == host0
                      and c is not None and c['outcome'] == 'ok']
             if not killed:
                 if serving1 is None:
-                    f.append(Coverage('%s: no serving observation of host 1 after move seq %d: two holders not judged' % (name, minv['seq'])))
+                    f.append(Coverage('%s: no serving observation of host 1 (with its holder\'s pid and start) after move seq %d: two holders not judged' % (name, minv['seq'])))
                 elif acks0 and acks0[-1]['mono_ns'] >= serving1.get('from_mono_ns', serving1['mono_ns']):
                     f.append('%s: host 0 acknowledged write seq %d at or after host 1 first served (observation seq %d): two holders'
                              % (name, acks0[-1]['of'], serving1['seq']))

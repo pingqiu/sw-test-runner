@@ -4376,7 +4376,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     if refuse_after:
         op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': 'admissible at ...'}, 90, 90)
     op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', {'kept_gen': kept}, 100, 101)
-    serving = obs('v1', 103, {'host': 'host1', 'serving': True, 'head': {'gen': gen1}})
+    serving = obs('v1', 103, {'host': 'host1', 'serving': True, 'pid': 4243, 'start': '901', 'head': {'gen': gen1}})
     if ack0_after_serving:
         # a host-0 write answered after host 1 served: two holders
         inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'args': {'lba': 2, 'sha256': A, 'host': 'host0'}}, 99)
@@ -4386,7 +4386,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 110, 110)
     if host0_serves_after:
         obs('v1', 112, {'host': 'host0', 'serving': True})
-    add({'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'result': {'volume': 'v1', 'host': 'host0', 'exit_status': exit_status, 'reason': reason}}, 115)
+    add({'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'result': {'volume': 'v1', 'host': 'host0', 'pid': '4242', 'start': '100', 'exit_status': exit_status, 'reason': reason}}, 115)
     add({'kind': 'end'}, 120)
     # The records' order is the clock's: sort by time, renumber.
     recs.sort(key=lambda r: (r['mono_ns'], r['seq']))
@@ -4461,6 +4461,14 @@ class FM(unittest.TestCase):
     def test_red_host_0_acknowledges_after_host_1_serves(self):
         v = self.fm(ack0_after_serving=True)
         self.assertTrue(self.has(v, 'at or after host 1 first served'), v)
+
+    def test_red_host_1_serving_without_its_identity_is_not_counted(self):
+        recs = fm_history(ack0_after_serving=True)
+        for r in recs:
+            if r['kind'] == 'observe' and (r.get('result') or {}).get('host') == 'host1':
+                r['result'].pop('pid')
+        v = hc.check(dump(recs))['FM']
+        self.assertTrue(self.has(v, "no serving observation of host 1 (with its holder's pid and start)", 'coverage'), v)
 
     def test_green_a_kill_drawn_leaves_rule_4_aside(self):
         v = self.fm(kill=True, ack0_after_serving=True)
