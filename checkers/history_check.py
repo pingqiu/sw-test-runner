@@ -3126,7 +3126,8 @@ def nh(recs):
     the read, or a write that overlaps the read or whose outcome was not ok
     (it may or may not have landed); another value FAILS. Host 1 keeps
     serving throughout: every observation of a host-1 volume between the
-    cut and the uncut that says serving false FAILS.
+    cut and the uncut that says serving false FAILS; no such observation
+    stating serving at all is coverage (continuity not exercised).
     FAIL (not exercised) without a proven cut. The record shapes are FM's
     (its docstring's history contract). The cut proven and every read and
     write invocation are stamped on one clock, the runner's (_one_clock); a
@@ -3239,11 +3240,18 @@ def nh(recs):
             else:
                 notes.append('%s: V2: %d read(s) on host 0 after it served again (observation seq %d) checked against the acknowledged writes' % (name, checked, back['seq']))
         # V2: host 1 keeps serving through the cut.
+        # It needs at least one observation of host 1 stating serving
+        # during the cut: with none, the obligation is not exercised.
         if uncut is not None:
+            seen1 = 0
             for r in recs:
                 res = r.get('result') or {}
-                if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and res.get(sf) is False:
-                    f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], r.get('volume') or res.get('volume'), r['seq']))
+                if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and isinstance(res.get(sf), bool):
+                    seen1 += 1
+                    if res.get(sf) is False:
+                        f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], r.get('volume') or res.get('volume'), r['seq']))
+            if not seen1:
+                f.append(Coverage('cut seq %d: V2: no observation of host 1 stating serving between the cut and the uncut: its continuity not exercised' % cinv['seq']))
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 

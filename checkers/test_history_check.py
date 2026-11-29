@@ -4822,6 +4822,15 @@ class NH(unittest.TestCase):
         self.assertEqual(self.nh(write_unknown=True, read0='d' * 64)['verdict'], 'PASS')
         self.assertEqual(self.nh(write_unknown=True)['verdict'], 'PASS')
 
+    def test_v2_red_no_host_1_observation_during_the_cut_is_coverage(self):
+        # #208 review: deleting host 1's only observation during the cut
+        # leaves its continuity unexercised: coverage, not PASS.
+        recs = [r for r in nh_history() if not (r['kind'] == 'observe' and (r.get('result') or {}).get('host') == 'host1')]
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'V2: no observation of host 1 stating serving between the cut and the uncut', 'coverage'), v)
+        self.assertEqual(self.nh()['verdict'], 'PASS')
+
     def test_v2_red_host_1_not_serving_during_the_cut(self):
         v = self.nh(host1_down=True)
         self.assertTrue(self.has(v, 'V2: host 1 not serving v2 during the cut'), v)
