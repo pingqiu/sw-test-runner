@@ -3171,6 +3171,75 @@ class AcrossMasterOutage(unittest.TestCase):
         self.assertIsNone(hc.master_outage_between(hc.master_windows(recs), 0, 99))
 
 
+class C6UnitRestartAfterMasterOutage(unittest.TestCase):
+    """The architect's C6 ruling, a VIOLATION in the page's own terms: a
+    holder the unit starts again after a master outage serves by max(its
+    exit + regrant 65 s, the master's restart completion + master_barrier
+    50 s) + start wait 30 s (checks.json recovery, docs/volume-lifecycle.md
+    :352-356, :368-370). Here the exit is at 20 s, the master's restart
+    completes at 41 s: the bound is max(85, 91) + 30 = 121 s. Reds: serving
+    1 s after the bound FAILS, 1 s before passes; a unit_restart with no
+    master outage is judged as before (the new rule adds nothing)."""
+
+    S = 10**9
+
+    def recs(self, served_at, outage=True):
+        S = self.S
+        r = [{'seq': 1, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': 1 * S,
+              'result': {'healthy': True, 'holders': {'v1': {'pid': 4, 'start': '1'}}, 'not_serving': [], 'down': []}}]
+        if outage:
+            r += [{'seq': 2, 'kind': 'invoke', 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'args': {'process': 'blockmaster', 'signal': 'TERM'}, 'mono_ns': 10 * S},
+                  {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'mono_ns': 11 * S, 'outcome': 'ok', 'result': {}}]
+        else:
+            r += [{'seq': 2, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 10 * S, 'result': {}},
+                  {'seq': 3, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 11 * S, 'result': {}}]
+        r += [{'seq': 4, 'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'mono_ns': 30 * S,
+               'result': {'volume': 'v1', 'exit_status': 75, 'exited_ms_before': 10000, 'new_pid': '5', 'new_start': '2', 'old_pid': '4', 'old_start': '1'}}]
+        if outage:
+            r += [{'seq': 5, 'kind': 'invoke', 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'args': {'process': 'blockmaster'}, 'mono_ns': 40 * S},
+                  {'seq': 6, 'kind': 'complete', 'of': 5, 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'mono_ns': 41 * S, 'outcome': 'ok', 'result': {'started_wall_ns': 1}}]
+        else:
+            r += [{'seq': 5, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 40 * S, 'result': {}},
+                  {'seq': 6, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 41 * S, 'result': {}}]
+        r += [{'seq': 7, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': served_at,
+               'result': {'healthy': True, 'holders': {'v1': {'pid': 5, 'start': '2'}}, 'not_serving': [], 'down': []}},
+              {'seq': 8, 'kind': 'end', 'mono_ns': served_at + 1}]
+        return r
+
+    def unit(self, served_at, outage=True):
+        recs = hc.read_history(dump(self.recs(served_at, outage)))
+        return hc.unit_restart_findings(recs, [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'healthy'])
+
+    def test_serving_1_s_before_the_bound_passes(self):
+        f, notes, timed = self.unit(120 * self.S)
+        self.assertEqual((f, timed), ([], 1), notes)
+        v = hc.check(dump(self.recs(120 * self.S)))['C6']
+        self.assertFalse(any('unit restart' in x for x in v['findings']), v)
+
+    def test_red_serving_1_s_after_the_bound_fails(self):
+        f, notes, timed = self.unit(122 * self.S)
+        self.assertEqual(timed, 1)
+        self.assertTrue(f and 'unit restart seq 4 v1: serving at 102.000 s after its exit (healthy seq 7), past the bound 101.000 s' in f[0], f)
+        self.assertIn('master_barrier 50 s', f[0])
+        v = hc.check(dump(self.recs(122 * self.S)))['C6']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+
+    def test_red_the_bound_is_not_outage_end_plus_regrant(self):
+        # outage end + 65 s + 30 s would be 136 s: 125 s is past the page's
+        # bound (121 s) and must fail.
+        f, _, _ = self.unit(125 * self.S)
+        self.assertTrue(f, 'a holder serving at 125 s passed: the bound is looser than the page')
+
+    def test_a_unit_restart_with_no_master_outage_is_judged_as_before(self):
+        f, notes, timed = self.unit(500 * self.S, outage=False)
+        self.assertEqual((f, notes, timed), ([], [], 0))
+        with_rule = hc.check(dump(self.recs(500 * self.S, outage=False)))['C6']
+        with mock.patch.dict(hc.RECOVERY):
+            del hc.RECOVERY['master_barrier']
+            without = hc.check(dump(self.recs(500 * self.S, outage=False)))['C6']
+        self.assertEqual(with_rule, without)
+
+
 class ExpiredLeaseObservation(unittest.TestCase):
     """C5's OBSERVATION rule: a lease printed in its expired state has no
     validity left, validity = expiry - skew/2 - now (checks.json

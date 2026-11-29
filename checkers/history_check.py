@@ -160,7 +160,11 @@ code is 0 only when every checker passes.
       the re-grant 65 s, the restart's completion) + the start wait 30 s
       (RECOVERY); a blockmaster restart, for which the pages
       state no bound, and a holder restart a master fault overlaps, are NOT
-      JUDGED and listed. Unknowns: a resolution point is a `healthy`
+      JUDGED and listed. A holder the unit starts again after a master
+      outage (a unit_restart record whose exit lies before the master's ok
+      restart completed) is shown serving by max(its exit + regrant, that
+      restart's completion + master_barrier 50 s) + start wait, or it is a
+      violation (unit_restart_findings). Unknowns: a resolution point is a `healthy`
       observation with healthy true and no operation in flight, or the end
       record. Every operation whose outcome is unknown (or that never
       completed) is due at the first point after it, and must be RESOLVED by
@@ -1812,6 +1816,69 @@ def recovery_findings(recs, ops_, healthy):
     return f, notes, timed
 
 
+def unit_restart_findings(recs, healthy):
+    """A holder the unit started again after a master outage, on the
+    history's one clock, in the page's own terms: a re-grant comes at most
+    regrant after the holder's process stopped and, if blockmaster
+    restarted meanwhile, at least master_barrier after that restart,
+    whichever is later; then the start wait. For each unit_restart record
+    after a recorded master outage (an ok kill of the master invoked before
+    the record, and its next ok restart completed after the holder's exit),
+    the bound is max(the exit + regrant, that restart's completion +
+    master_barrier) + start_wait, and the first healthy record after the
+    unit restart showing the volume served by a holder (in holders with a
+    pid, not in not_serving) must come by it: later is a violation. The
+    exit is the record's stamp minus exited_ms_before (an upper bound on
+    the exit: the bound is never tighter than the page's). A unit_restart
+    with no master outage around its exit is left to the rules as they
+    were. Returns (findings, notes, timed)."""
+    f, notes, timed = [], [], 0
+    if 'master_barrier' not in RECOVERY:
+        return f, notes, timed
+    regrant, rwhere = RECOVERY['regrant']
+    wait, wwhere = RECOVERY['start_wait']
+    barrier, bwhere = RECOVERY['master_barrier']
+    s = 10**9
+    windows = master_windows(recs)
+    for r in recs:
+        if r['kind'] != 'observe' or r.get('verb') != 'unit_restart':
+            continue
+        res = r.get('result') or {}
+        vol, ago = res.get('volume'), res.get('exited_ms_before')
+        if not vol or not isinstance(ago, int) or isinstance(ago, bool) or ago < 0:
+            continue
+        exited = r['mono_ns'] - ago * 10**6
+        rest = [rc for ki, kc, ri, rc in windows if rc is not None and ki['seq'] < r['seq'] and rc['mono_ns'] > exited]
+        if not rest:
+            continue
+        restarted = max(rc['mono_ns'] for rc in rest)
+        deadline = max(exited + regrant * s, restarted + barrier * s) + wait * s
+        name = 'unit restart seq %d %s' % (r['seq'], vol)
+        served = None
+        for h in healthy:
+            if h['seq'] <= r['seq']:
+                continue
+            hr = h.get('result') or {}
+            held = (hr.get('holders') or {}).get(vol)
+            if isinstance(held, dict) and 'pid' in held and vol not in (hr.get('not_serving') or []):
+                served = h
+                break
+        late = lambda ns: (ns - exited) / 1e9
+        terms = 'max(exit + regrant %g s = %.3f s, master restart seq %d completion + master_barrier %g s = %.3f s) + start wait %g s (%s; %s; %s)' % (
+            regrant, late(exited + regrant * s), max(rest, key=lambda rc: rc['mono_ns'])['seq'], barrier, late(restarted + barrier * s), wait, rwhere, bwhere, wwhere)
+        if served is None:
+            if any(h['seq'] > r['seq'] and h['mono_ns'] > deadline for h in healthy):
+                f.append('%s: not shown serving by the bound %.3f s after its exit = %s' % (name, late(deadline), terms))
+                timed += 1
+            else:
+                notes.append('recovery not judged: %s (no healthy record after it shows it serving, none past the bound)' % name)
+            continue
+        timed += 1
+        if served['mono_ns'] > deadline:
+            f.append('%s: serving at %.3f s after its exit (healthy seq %d), past the bound %.3f s = %s' % (name, late(served['mono_ns']), served['seq'], late(deadline), terms))
+    return f, notes, timed
+
+
 def _settle(recs, ops_, inv, comp):
     """An unknown lifecycle operation leaves its volume unsettled until a
     settled record of the volume places it, within the recovery deadline:
@@ -2058,6 +2125,10 @@ def c6(recs):
     f_rec, n_rec, timed = recovery_findings(recs, ops_, healthy)
     f += f_rec
     notes += n_rec
+    f_unit, n_unit, t_unit = unit_restart_findings(recs, healthy)
+    f += f_unit
+    notes += n_unit
+    timed += t_unit
     # A volume in neither consistent state, as the healthy record shows it.
     for r in healthy:
         for vol, why in PRODUCT.third_state(r):
