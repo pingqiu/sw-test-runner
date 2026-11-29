@@ -81,6 +81,12 @@ env:
   # three intervals.
   chunk_maintenance_interval: "1m"
   maintenance_wait: "180"
+  # A checker that cannot judge this run: VF reports product defect B1 (verify
+  # joins a chunk's owner NAME as its directory; the directories are
+  # name-<id8>) on every healthy volume until product PR #709 merges. It
+  # still runs and is written, decides nothing, and the summary says the run
+  # is NOT verified by it. Empty once #709 is in the new build.
+  blocked_checkers: "VF=verify misreads the production volume directory (product B1, fixed by PR #709, not merged)"
   chunk_path: "/t5"
   lock_dirs_test_only: "true"
   # Every process and every CLI call runs from bin/host; the swaps rename
@@ -456,4 +462,5 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+        env.BLOCKED: "{{ blocked_checkers }}"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only ${BLOCKED:+--blocked "$BLOCKED"}

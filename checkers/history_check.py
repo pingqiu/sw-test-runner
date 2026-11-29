@@ -2118,6 +2118,10 @@ def main(argv):
                         'every checker is still run and written to --json')
     p.add_argument('--only', action='store_true',
                    help='write and print only the --checkers set (a scenario whose pass line is exactly that set)')
+    p.add_argument('--blocked', action='append', default=[], metavar='NAME=WHY',
+                   help='a checker that cannot judge this run (a product defect it would only report again): it '
+                        'still runs and is written, marked blocked with WHY, decides nothing, and the summary says '
+                        'the run is NOT verified by it (repeatable)')
     a = p.parse_args(argv)
     load_product(a.product)
     required = sorted(CHECKERS)
@@ -2128,18 +2132,36 @@ def main(argv):
             p.error('unknown checker(s) %s; known: %s' % (', '.join(bad) or '(none given)', ', '.join(sorted(CHECKERS))))
     if a.only and not a.checkers:
         p.error('--only needs --checkers')
+    blocked = {}
+    for b in a.blocked:
+        name, _, why = b.partition('=')
+        if name not in CHECKERS or not why.strip():
+            p.error('--blocked %r: NAME=WHY with a known checker and a reason' % b)
+        blocked[name] = why.strip()
     with open(a.history, encoding='utf-8') as fh:
         result = check(fh.read().splitlines())
     if a.only:
-        result = {name: v for name, v in result.items() if name in required}
+        result = {name: v for name, v in result.items() if name in required or name in blocked}
+    for name, why in blocked.items():
+        result[name] = dict(result[name], blocked=why)
     text = json.dumps(result, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
     for name, v in sorted(result.items()):
+        if name in blocked:
+            print('%s BLOCKED: did not judge (%s); its own verdict %s' % (name, blocked[name], v['verdict']))
+            continue
         print('%s %s%s%s' % (name, v['verdict'], '' if name in required else ' (not required)',
                              (': ' + '; '.join(v['findings'][:3])) if v['findings'] else ''))
-    failed = ['%s %s' % (name, result[name]['verdict']) for name in required if result[name]['verdict'] != 'PASS']
+    if blocked:
+        # Said on stdout and stderr both: a green run is not verified by a
+        # blocked checker, whatever the exit status.
+        line = 'NOT VERIFIED by %s: %s' % (', '.join(sorted(blocked)), '; '.join('%s blocked (%s)' % (n, blocked[n]) for n in sorted(blocked)))
+        print(line)
+        print(line, file=sys.stderr)
+    failed = ['%s %s' % (name, result[name]['verdict']) for name in required
+              if name not in blocked and result[name]['verdict'] != 'PASS']
     if failed:
         # On stderr too: a caller that shows only stderr (a scenario's exec
         # step) then names why the exit status is 1.

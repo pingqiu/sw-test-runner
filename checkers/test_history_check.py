@@ -2347,10 +2347,34 @@ class MainOnly(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             hist, out = Path(d) / 'h.jsonl', Path(d) / 'v.json'
             hist.write_text('\n'.join(dump(recs)) + '\n', encoding='utf-8')
-            err = io.StringIO()
-            with mock.patch('sys.stdout'), mock.patch('sys.stderr', err):
+            err, std = io.StringIO(), io.StringIO()
+            with mock.patch('sys.stdout', std), mock.patch('sys.stderr', err):
                 code = hc.main([str(hist), '--json', str(out)] + list(flags))
+            self.stdout = std.getvalue()
             return code, json.loads(out.read_text(encoding='utf-8')), err.getvalue()
+
+    def test_a_blocked_checker_decides_nothing_and_the_run_says_not_verified(self):
+        # VF has no verify to judge here (FAIL, not exercised): blocked, it
+        # still runs and is written, marked, and the summary says so.
+        why = 'verify misreads the production layout until product PR #709'
+        code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6,VF', '--only', '--blocked', 'VF=' + why)
+        self.assertEqual(code, 0, (v, err))
+        self.assertEqual((v['VF']['verdict'], v['VF']['blocked']), ('FAIL', why), v['VF'])
+        self.assertIn('VF BLOCKED: did not judge (%s); its own verdict FAIL' % why, self.stdout)
+        self.assertIn('NOT VERIFIED by VF: VF blocked (%s)' % why, self.stdout)
+        self.assertIn('NOT VERIFIED by VF', err)
+
+    def test_red_unblocked_the_same_run_fails(self):
+        code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6,VF', '--only')
+        self.assertEqual(code, 1)
+        self.assertNotIn('blocked', v['VF'])
+        self.assertIn('required checker(s) not PASS: VF FAIL', err)
+
+    def test_red_a_blocked_name_must_be_a_checker_with_a_reason(self):
+        for b in ('XX=why', 'VF=', 'VF'):
+            with self.assertRaises(SystemExit):
+                with mock.patch('sys.stderr'):
+                    self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0', '--blocked', b)
 
     def recs(self, afters):
         steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0)), CUT_UNKNOWN] + [('obs', 'v1', x) for x in afters]

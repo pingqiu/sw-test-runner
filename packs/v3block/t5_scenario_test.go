@@ -284,6 +284,12 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 				if !strings.Contains(a.Params["cmd"], `--checkers "{{ checkers }}" --only`) {
 					t.Errorf("the judge does not restrict to the pass line: %q", a.Params["cmd"])
 				}
+				// VF is blocked on product #709: the summary says the run is
+				// not verified by it.
+				if !strings.Contains(a.Params["cmd"], `${BLOCKED:+--blocked "$BLOCKED"}`) || a.Params["env.BLOCKED"] != "{{ blocked_checkers }}" ||
+					!strings.HasPrefix(s.Env["blocked_checkers"], "VF=") || !strings.Contains(s.Env["blocked_checkers"], "#709") {
+					t.Errorf("the judge does not name VF blocked: %q, env %q", a.Params["cmd"], s.Env["blocked_checkers"])
+				}
 			}
 		}
 	}
