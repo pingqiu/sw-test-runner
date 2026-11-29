@@ -90,9 +90,11 @@ type NightRun struct {
 	// PairHold is the run's coverage "pair_hold" (a model's restore-pair
 	// holds and what they took from the run), when it has one; HoldLine is
 	// it as the night prints it.
-	PairHold   *PairHold `json:"pair_hold,omitempty"`
-	HoldLine   string    `json:"hold_line,omitempty"`
-	Violations []string  `json:"violations,omitempty"`
+	PairHold *PairHold `json:"pair_hold,omitempty"`
+	HoldLine string    `json:"hold_line,omitempty"`
+	// C3Exempt is the run's C3 exempt_directions, when its checks.json has it.
+	C3Exempt   *int     `json:"c3_exempt_directions,omitempty"`
+	Violations []string `json:"violations,omitempty"`
 }
 
 // PairHold is a run's coverage "pair_hold": the restore pairs, the
@@ -134,6 +136,8 @@ type verdict struct {
 	// its findings hold coverage and no violation, else "violation"); a
 	// checks.json from before the kinds has none: a violation.
 	FailKind string `json:"fail_kind"`
+	// Exempt is C3's exempt_directions (checks.json c3_exemption).
+	Exempt *int `json:"exempt_directions"`
 }
 
 // requiredCheckers reads the checker set from a history's gen_header.
@@ -313,6 +317,16 @@ func Judge(nightly uint64, runs []NightRun) NightReport {
 					rerr = fmt.Errorf("no checks.json in the bundle")
 				} else {
 					ran, rerr = checkersRun(r.Checks)
+				}
+			}
+			// C3's exempt directions (checks.json c3_exemption), printed with
+			// the run's hold line: at most one per run, by C3's own rule.
+			if v, ok := ran["C3"]; ok && v.Exempt != nil {
+				r.C3Exempt = v.Exempt
+				if r.HoldLine != "" {
+					r.HoldLine += fmt.Sprintf("; C3 exempt directions %d", *v.Exempt)
+				} else {
+					r.HoldLine = fmt.Sprintf("run %d C3 exempt directions %d", r.Index, *v.Exempt)
 				}
 			}
 			r.Judged = map[string]int{}

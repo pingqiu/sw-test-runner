@@ -769,6 +769,7 @@ def c3(recs):
     f, judged = [], 0   # judged: cross reads compared (a read of a block the other side wrote after the restore)
     if not restores(recs):
         return verdict([Coverage('no restore in the history: C3 judges nothing')])
+    exempted = []   # the target -> source directions the release probe exempts (checks.json c3_exemption)
     for target, source, snap, at in restores(recs):
         image = images.get(at) or {}
         written = {source: {}, target: {}}   # volume -> lba -> {sha: completion seq} after the restore (ok or unknown)
@@ -810,8 +811,97 @@ def c3(recs):
         if not exercised[source]:
             f.append(Coverage('%s -> %s not exercised: no write to the source read back on the target at the same block' % (source, target)))
         if not exercised[target]:
-            f.append(Coverage('%s -> %s not exercised: no write to the target read back on the source at the same block' % (target, source)))
-    return verdict(f, judged=judged)
+            rel = release_probe_exempts(recs, source, target, at)
+            if rel is not None:
+                exempted.append('%s -> %s exempt: the release probe, release seq %d' % (target, source, rel))
+            else:
+                f.append(Coverage('%s -> %s not exercised: no write to the target read back on the source at the same block' % (target, source)))
+    rule = CHECKS['c3_exemption']
+    declared, late = probe_declarations(recs)
+    if len(declared) > rule['per_run']:
+        f.append('C3 rule broken: %d %s steps declared (gen_step forced %r), at most %d per run' % (len(declared), rule['name'], rule['forced'], rule['per_run']))
+    for d in late:
+        f.append('C3 rule broken: gen_step seq %d declares a %s after its release completed (seq %d): a declaration is made at issue' % (d[0], rule['name'], d[1]))
+    v = verdict(f, judged=judged)
+    v['exempt_directions'] = len(exempted)
+    v['findings'] = v['findings'] + notes_of(exempted)
+    return v
+
+
+def probe_declarations(recs):
+    """The release probe's declarations (checks.json c3_exemption): each
+    gen_step of a release forced as the probe ('forced'), made when the step
+    was ISSUED: (step seq, release invoke seq) for a declaration followed by
+    its release's invocation, and, apart, (step seq, completion seq) for a
+    mark recorded after its release completed (refused: a declaration
+    cannot be added after the answer is known)."""
+    forced = CHECKS['c3_exemption']['forced']
+    ops_ = operations(recs)
+    declared, late = [], []
+    for r in recs:
+        res = r.get('result') or {}
+        if r['kind'] != 'observe' or r.get('verb') != 'gen_step' or res.get('forced') != forced or res.get('action') != 'v3_op_release':
+            continue
+        vol, tgt = r.get('volume'), (res.get('params') or {}).get('target_volume')
+        nxt = next((i for i, _ in ops_ if i['verb'] == 'release' and i['seq'] > r['seq'] and i.get('volume') == vol
+                    and (i.get('args') or {}).get('target') == tgt), None)
+        done = [c['seq'] for i, c in ops_ if i['verb'] == 'release' and c is not None and c['seq'] < r['seq'] and i.get('volume') == vol
+                and (i.get('args') or {}).get('target') == tgt]
+        if nxt is not None and not any(g['seq'] > r['seq'] for g in recs if g['seq'] < nxt['seq'] and g.get('verb') == 'gen_step'):
+            declared.append((r['seq'], nxt['seq']))
+        elif done:
+            late.append((r['seq'], done[-1]))
+        else:
+            declared.append((r['seq'], None))   # a declared probe whose release never came: still counted
+    return declared, late
+
+
+def release_probe_exempts(recs, source, target, at):
+    """The release probe's exemption of target -> source for the pair
+    (source, target) restored at completion seq `at`: the seq of the release
+    that exempts it, or None (the direction is owed). checks.json
+    c3_exemption declares it. A release of the target, by the source, after
+    the restore exempts the direction only when it is DECLARED and ALL three
+    history conditions hold:
+      the declaration: its gen_step, issued before it (probe_declarations),
+          is forced as the probe; an undeclared release never exempts;
+      (a) it answered the exemption's answer (refused: the negative release
+          of a live restore target, its declared answer);
+      (b) no write (ok or unknown) to the target came before it, after the
+          restore: the target still names the source's chunk, so it cannot
+          have been written and judged;
+      (c) the source was stopped or reserved at it (an ok stop of the source
+          after its last ok attach, before the release) and does not serve
+          again after it (no ok attach, read or write of the source): while
+          the source serves, the target can still be written and the
+          direction judged.
+    The declaration only narrows: a declared probe whose history conditions
+    fail is not exempt. A release never issued, undeclared, answered
+    otherwise, preceded by a target write, or followed by the source
+    serving leaves the direction owed."""
+    answer = CHECKS['c3_exemption']['answer']
+    issued = {rel for _, rel in probe_declarations(recs)[0] if rel is not None}
+    ops_ = operations(recs)
+    for inv, comp in ops_:
+        if inv['verb'] != 'release' or inv.get('volume') != source or (inv.get('args') or {}).get('target') != target or inv['seq'] <= at:
+            continue
+        if inv['seq'] not in issued:   # undeclared
+            continue
+        if comp is None or comp['outcome'] != answer:   # (a)
+            continue
+        rel = inv['seq']
+        before = [(i, c) for i, c in ops_ if i['seq'] < rel and c is not None and c['outcome'] == 'ok']
+        if any(i['verb'] == 'write' and i.get('volume') == target and i['seq'] > at
+               for i, c in ops_ if i['seq'] < rel and c is not None and c['outcome'] in ('ok', 'unknown')):   # (b)
+            continue
+        attached = max((i['seq'] for i, _ in before if i['verb'] == 'attach' and i.get('volume') == source), default=0)
+        stopped = any(i['verb'] == 'stop' and i.get('volume') == source and i['seq'] > attached for i, _ in before)
+        serves = any(i['verb'] in ('attach', 'read', 'write') and i.get('volume') == source and i['seq'] > rel and c is not None and c['outcome'] == 'ok'
+                     for i, c in ops_)
+        if stopped and not serves:   # (c)
+            return comp['seq']
+    return None
+
 
 def c7(recs):
     f = []

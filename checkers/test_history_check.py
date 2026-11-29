@@ -2839,3 +2839,99 @@ class RestartFailed(unittest.TestCase):
     def test_red_a_restart_answered_ok_with_no_healthy_record_after_it_stays_coverage(self):
         v = hc.check(dump(m2(('healthy', True), KILL, RESTART)))['C6']
         self.assertEqual([k for x, k in zip(v['findings'], v['kinds']) if 'no healthy point after it' in x], ['coverage'], v)
+
+
+class ReleaseProbeExemption(unittest.TestCase):
+    """checks.json c3_exemption: the set-aside pair's target -> source
+    direction is exempt only when the history shows its release answered
+    refused, with no target write before it, the source stopped or
+    reserved at it and never serving again; one per run at most."""
+
+    def pair(self, src='v1', tgt='v2', sha=A):
+        # Content, a snapshot, the restore, then source -> target exercised.
+        return (('write', src, {'lba': 0, 'sha256': sha}, 'ok', {}), ('snapshot', src, {'name': 's1'}, 'ok', {}),
+                ('restore', tgt, {'source': src, 'snapshot': 's1'}, 'ok', {}),
+                ('write', src, {'lba': 0, 'sha256': sha[:-1] + 'x'}, 'ok', {}), ('read', tgt, {'lba': 0}, 'ok', {'sha256': sha}))
+
+    def release(self, src='v1', tgt='v2', outcome='refused'):
+        return ('release', src, {'target': tgt, 'expect': 'refused'}, outcome, {})
+
+    def stop(self, vol='v1'):
+        return ('stop', vol, {}, 'ok', {})
+
+    def c3(self, *steps, declare='issue'):
+        """C3 on the history of steps; each release declared as the probe by
+        a gen_step forced probe written at issue (declare='issue'), after
+        its completion ('late'), or not at all (None)."""
+        return hc.check(dump(self.hist(steps, declare)))['C3']
+
+    def hist(self, steps, declare='issue'):
+        recs = m2(*steps)
+        out = []
+        for r in recs:
+            if declare and r['kind'] == 'invoke' and r['verb'] == 'release':
+                step = {'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'gen_step', 'volume': r['volume'], 'mono_ns': r['mono_ns'],
+                        'result': {'opno': 1, 'action': 'v3_op_release', 'forced': 'probe', 'negative': 'release a live restore target',
+                                   'params': {'volume': r['volume'], 'target_volume': r['args']['target'], 'expect': 'refused'}}}
+                if declare == 'issue':
+                    out.append(step)
+                    out.append(r)
+                    continue
+                self.late = step
+            out.append(r)
+            if declare == 'late' and r['kind'] == 'complete' and r.get('verb') == 'release':
+                out.append(dict(self.late, mono_ns=r['mono_ns']))
+        return renumber(out)
+
+    def owed(self, v):
+        return any('v2 -> v1 not exercised' in x for x in v['findings'])
+
+    def test_a_refused_release_of_a_stopped_source_exempts_target_to_source(self):
+        v = self.c3(*self.pair(), self.stop(), self.release())
+        self.assertEqual((v['verdict'], v['exempt_directions']), ('PASS', 1), v)
+        self.assertTrue(any('v2 -> v1 exempt: the release probe' in x for x in v['findings']), v)
+
+    def test_red_the_direction_stays_owed(self):
+        for name, steps in {
+            'no release issued': self.pair() + (self.stop(),),
+            'the release answered ok': self.pair() + (self.stop(), self.release(outcome='ok')),
+            'the release answered unknown': self.pair() + (self.stop(), self.release(outcome='unknown')),
+            'a write to the target before it': self.pair() + (('write', 'v2', {'lba': 1, 'sha256': T}, 'ok', {}), self.stop(), self.release()),
+            'refused while the source serves': self.pair() + (self.release(),),
+            'the source serves again after it': self.pair() + (self.stop(), self.release(), ('attach', 'v1', {}, 'ok', {})),
+        }.items():
+            v = self.c3(*steps)
+            self.assertTrue(self.owed(v), (name, v))
+            self.assertEqual(v['exempt_directions'], 0, (name, v))
+            self.assertEqual(v['fail_kind'], 'coverage', (name, v))
+
+    def test_red_two_declared_probes_in_one_run_break_the_rule(self):
+        steps = self.pair() + self.pair('v3', 'v4', S) + (self.stop(), self.release(), self.stop('v3'), self.release('v3', 'v4'))
+        v = self.c3(*steps)
+        self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'violation'), v)
+        self.assertTrue(any(x.startswith('C3 rule broken: 2 release probe steps declared') for x in v['findings']), v)
+        # Whatever their outcomes: two declared probes answered ok are a violation too.
+        v = self.c3(*(self.pair() + self.pair('v3', 'v4', S) + (self.stop(), self.release(outcome='ok'), self.stop('v3'), self.release('v3', 'v4', 'ok'))))
+        self.assertTrue(any(x.startswith('C3 rule broken: 2 release probe steps declared') for x in v['findings']), v)
+
+    def test_red_the_history_conditions_true_and_no_declaration_is_not_exempt(self):
+        v = self.c3(*self.pair(), self.stop(), self.release(), declare=None)
+        self.assertTrue(self.owed(v), v)
+        self.assertEqual((v['exempt_directions'], v['fail_kind']), (0, 'coverage'), v)
+        # Two accidental releases (run6-M1's case) are no violation: they declare nothing.
+        steps = self.pair() + self.pair('v3', 'v4', S) + (self.stop(), self.release(), self.stop('v3'), self.release('v3', 'v4'))
+        v = self.c3(*steps, declare=None)
+        self.assertEqual((v['fail_kind'], v['exempt_directions']), ('coverage', 0), v)
+
+    def test_red_a_declaration_recorded_after_the_completion_is_refused(self):
+        v = self.c3(*self.pair(), self.stop(), self.release(), declare='late')
+        self.assertTrue(self.owed(v), v)
+        self.assertEqual(v['fail_kind'], 'violation', v)
+        self.assertTrue(any('declares a release probe after its release completed' in x for x in v['findings']), v)
+
+    def test_red_a_declared_probe_answered_ok_is_not_exempt_and_c0_flags_it(self):
+        recs = self.hist(self.pair() + (self.stop(), self.release(outcome='ok')))
+        v = hc.check(dump(recs))
+        self.assertTrue(self.owed(v['C3']), v['C3'])
+        self.assertEqual(v['C3']['exempt_directions'], 0)
+        self.assertTrue(any(x.startswith('declared refusal answered ok: release v1') for x in v['C0']['findings']), v['C0'])

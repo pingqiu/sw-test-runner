@@ -419,283 +419,255 @@ complete  read g62 ok null null
 observe gen gen_step g1  null {"action":"v3_op_read","opno":96,"params":{"lbas":"0 1 4","volume":"g1"}}
 invoke  read g1  null null
 complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot","opno":97,"params":{"name":"g1-s2","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g1  null null
-complete  snapshot g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot","opno":98,"params":{"name":"g1-s3","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g1  null null
-complete  snapshot g1 ok null null
-observe gen gen_step g63  null {"action":"v3_op_create","opno":99,"params":{"volume":"g63"}}
-invoke  create g63  null null
-complete  create g63 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":100,"params":{"lbas":"5 0 2 1","round":"g100","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":101,"params":{"lbas":"4 7 1 6","round":"g101","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g62  null {"action":"v3_op_write","opno":102,"params":{"lbas":"1 0 4 5","round":"g102","volume":"g62"}}
-invoke  write g62  null null
-complete  write g62 ok null null
-invoke  write g62  null null
-complete  write g62 ok null null
-invoke  write g62  null null
-complete  write g62 ok null null
-invoke  write g62  null null
-complete  write g62 ok null null
-observe gen gen_step g62  null {"action":"v3_op_read","opno":103,"params":{"lbas":"3","volume":"g62"}}
-invoke  read g62  null null
-complete  read g62 ok null null
-observe gen gen_step g62  null {"action":"v3_op_read","opno":104,"params":{"lbas":"0 1 5 6","volume":"g62"}}
-invoke  read g62  null null
-complete  read g62 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","opno":105,"params":{"name":"g1-s2","volume":"g1"}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":106,"params":{"expect":"refused","name":"g1-s1","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g1  null {"action":"v3_op_read","opno":107,"params":{"lbas":"0 4","volume":"g1"}}
+observe gen gen_step g1  null {"action":"v3_op_read","opno":97,"params":{"lbas":"0 2 3 4","volume":"g1"}}
 invoke  read g1  null null
 complete  read g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","opno":98,"params":{"lbas":"1 4","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g62  null {"action":"v3_op_write","forced":"pair","opno":99,"params":{"lbas":"7","round":"p-g1-g62-2","volume":"g62"}}
+invoke  write g62  null null
+complete  write g62 ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","forced":"pair","opno":100,"params":{"lbas":"7","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","forced":"pair","opno":101,"params":{"lbas":"0 1 2 3","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","forced":"pair","opno":102,"params":{"lbas":"4 5 6 7","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g62  null {"action":"v3_op_read","forced":"pair","opno":103,"params":{"lbas":"0 1 2 3","volume":"g62"}}
+invoke  read g62  null null
+complete  read g62 ok null null
+observe gen gen_step g62  null {"action":"v3_op_read","forced":"pair","opno":104,"params":{"lbas":"4 5 6 7","volume":"g62"}}
+invoke  read g62  null null
+complete  read g62 ok null null
+observe gen gen_step g63  null {"action":"v3_op_create","opno":105,"params":{"volume":"g63"}}
+invoke  create g63  null null
+complete  create g63 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":106,"params":{"lbas":"5 0 2 1","round":"g106","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":107,"params":{"lbas":"4 7 1 6","round":"g107","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
 observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
 observe gen fault_kill   null {"after_op":107,"down":[],"process":"blockvolume:0","scheduled":"blockvolume:0","skipped":false}
 invoke  kill   {"process":"blockvolume:0"} null
 complete  kill  ok null null
-observe gen gen_step g62  null {"action":"v3_op_read","opno":108,"params":{"lbas":"0","volume":"g62"}}
-invoke  read g62  null null
-complete  read g62 ok null null
-observe gen gen_step g62  null {"action":"v3_op_read","opno":109,"params":{"lbas":"0 5 7","volume":"g62"}}
-invoke  read g62  null null
-complete  read g62 ok null null
-observe gen gen_step g62  null {"action":"v3_op_write","opno":110,"params":{"lbas":"6 3 1","round":"g110","volume":"g62"}}
-invoke  write g62  null null
-complete  write g62 unknown null null
-invoke  write g62  null null
-complete  write g62 unknown null null
-invoke  write g62  null null
-complete  write g62 unknown null null
+observe gen gen_step g62  null {"action":"v3_op_stop","opno":108,"params":{"volume":"g62"}}
+invoke  stop g62  null null
+complete  stop g62 unknown null null
+observe gen gen_step g64  null {"action":"v3_op_create","opno":109,"params":{"volume":"g64"}}
+invoke  create g64  null null
+complete  create g64 unknown null null
+observe gen gen_step g65  null {"action":"v3_op_create","opno":110,"params":{"volume":"g65"}}
+invoke  create g65  null null
+complete  create g65 unknown null null
 observe gen gen_step g63  null {"action":"v3_op_attach","opno":111,"params":{"host":"0","volume":"g63"}}
 invoke  attach g63  null null
 complete  attach g63 unknown null null
-observe gen gen_step g62  null {"action":"v3_op_write","opno":112,"params":{"lbas":"5 0 1 3","round":"g112","volume":"g62"}}
-invoke  write g62  null null
-complete  write g62 unknown null null
-invoke  write g62  null null
-complete  write g62 unknown null null
-invoke  write g62  null null
-complete  write g62 unknown null null
-invoke  write g62  null null
-complete  write g62 unknown null null
-observe gen gen_step g62  null {"action":"v3_op_snapshot","opno":113,"params":{"name":"g62-s2","volume":"g62"}}
-observe  observe g62  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g62  null null
-complete  snapshot g62 unknown null null
-observe gen gen_step g64  null {"action":"v3_op_create","opno":114,"params":{"volume":"g64"}}
-invoke  create g64  null null
-complete  create g64 unknown null null
-observe gen gen_step g65  null {"action":"v3_op_create","opno":115,"params":{"volume":"g65"}}
-invoke  create g65  null null
-complete  create g65 unknown null null
-observe gen gen_step g66  null {"action":"v3_op_create","opno":116,"params":{"volume":"g66"}}
+observe gen gen_step g66  null {"action":"v3_op_create","opno":112,"params":{"volume":"g66"}}
 invoke  create g66  null null
 complete  create g66 unknown null null
-observe gen gen_step g67  null {"action":"v3_op_create","opno":117,"params":{"volume":"g67"}}
+observe gen gen_step g67  null {"action":"v3_op_create","opno":113,"params":{"volume":"g67"}}
 invoke  create g67  null null
 complete  create g67 unknown null null
-observe gen gen_step g68  null {"action":"v3_op_create","opno":118,"params":{"volume":"g68"}}
+observe gen gen_step g68  null {"action":"v3_op_create","opno":114,"params":{"volume":"g68"}}
 invoke  create g68  null null
 complete  create g68 unknown null null
+observe gen gen_step g69  null {"action":"v3_op_create","opno":115,"params":{"volume":"g69"}}
+invoke  create g69  null null
+complete  create g69 unknown null null
+observe gen gen_step g70  null {"action":"v3_op_create","opno":116,"params":{"volume":"g70"}}
+invoke  create g70  null null
+complete  create g70 unknown null null
+observe gen gen_step g71  null {"action":"v3_op_create","opno":117,"params":{"volume":"g71"}}
+invoke  create g71  null null
+complete  create g71 unknown null null
+observe gen gen_step g72  null {"action":"v3_op_create","opno":118,"params":{"volume":"g72"}}
+invoke  create g72  null null
+complete  create g72 unknown null null
 invoke  restart   {"process":"blockvolume:0"} null
 complete  restart  ok null null
 observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
-invoke  read g62  null null
-complete  read g62 ok null null
-observe  observe g63  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  read g62  null null
-complete  read g62 ok null null
 observe  observe g62  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g64  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g65  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g63  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g66  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g67  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g68  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g1  null {"action":"v3_op_write","opno":119,"params":{"lbas":"6 3 1","round":"g119","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":120,"params":{"lbas":"4 7","volume":"g1"}}
+observe  observe g69  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g70  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g71  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g72  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g1  null {"action":"v3_op_read","opno":119,"params":{"lbas":"0","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","opno":120,"params":{"lbas":"1 3 4 7","volume":"g1"}}
 invoke  read g1  null null
 complete  read g1 ok null null
 observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
 observe gen fault_kill   null {"after_op":120,"down":[],"process":"blockvolume:0","scheduled":"blockvolume:1","skipped":false}
 invoke  kill   {"process":"blockvolume:0"} null
 complete  kill  ok null null
-observe gen gen_step g69  null {"action":"v3_op_create","opno":121,"params":{"volume":"g69"}}
-invoke  create g69  null null
-complete  create g69 unknown null null
-observe gen gen_step g70  null {"action":"v3_op_create","opno":122,"params":{"volume":"g70"}}
-invoke  create g70  null null
-complete  create g70 unknown null null
-observe gen gen_step g71  null {"action":"v3_op_create","opno":123,"params":{"volume":"g71"}}
-invoke  create g71  null null
-complete  create g71 unknown null null
-observe gen gen_step g72  null {"action":"v3_op_create","opno":124,"params":{"volume":"g72"}}
-invoke  create g72  null null
-complete  create g72 unknown null null
-observe gen gen_step g73  null {"action":"v3_op_create","opno":125,"params":{"volume":"g73"}}
+observe gen gen_step g73  null {"action":"v3_op_create","opno":121,"params":{"volume":"g73"}}
 invoke  create g73  null null
 complete  create g73 unknown null null
-observe gen gen_step g74  null {"action":"v3_op_create","opno":126,"params":{"volume":"g74"}}
+observe gen gen_step g74  null {"action":"v3_op_create","opno":122,"params":{"volume":"g74"}}
 invoke  create g74  null null
 complete  create g74 unknown null null
-observe gen gen_step g75  null {"action":"v3_op_create","opno":127,"params":{"volume":"g75"}}
+observe gen gen_step g75  null {"action":"v3_op_create","opno":123,"params":{"volume":"g75"}}
 invoke  create g75  null null
 complete  create g75 unknown null null
-observe gen gen_step g76  null {"action":"v3_op_create","opno":128,"params":{"volume":"g76"}}
+observe gen gen_step g76  null {"action":"v3_op_create","opno":124,"params":{"volume":"g76"}}
 invoke  create g76  null null
 complete  create g76 unknown null null
-observe gen gen_step g77  null {"action":"v3_op_create","opno":129,"params":{"volume":"g77"}}
+observe gen gen_step g77  null {"action":"v3_op_create","opno":125,"params":{"volume":"g77"}}
 invoke  create g77  null null
 complete  create g77 unknown null null
-observe gen gen_step g78  null {"action":"v3_op_create","opno":130,"params":{"volume":"g78"}}
+observe gen gen_step g78  null {"action":"v3_op_create","opno":126,"params":{"volume":"g78"}}
 invoke  create g78  null null
 complete  create g78 unknown null null
+observe gen gen_step g79  null {"action":"v3_op_create","opno":127,"params":{"volume":"g79"}}
+invoke  create g79  null null
+complete  create g79 unknown null null
+observe gen gen_step g80  null {"action":"v3_op_create","opno":128,"params":{"volume":"g80"}}
+invoke  create g80  null null
+complete  create g80 unknown null null
+observe gen gen_step g81  null {"action":"v3_op_create","opno":129,"params":{"volume":"g81"}}
+invoke  create g81  null null
+complete  create g81 unknown null null
+observe gen gen_step g82  null {"action":"v3_op_create","opno":130,"params":{"volume":"g82"}}
+invoke  create g82  null null
+complete  create g82 unknown null null
 invoke  restart   {"process":"blockvolume:0"} null
 complete  restart  ok null null
 observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
-observe  observe g69  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g70  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g71  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g72  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g73  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g74  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g75  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g76  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g77  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g78  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g1  null {"action":"v3_op_write","opno":131,"params":{"lbas":"6 7 0 3","round":"g131","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":132,"params":{"lbas":"5 1 6 3","round":"g132","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g79  null {"action":"v3_op_create","opno":133,"params":{"volume":"g79"}}
-invoke  create g79  null null
-complete  create g79 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":134,"params":{"lbas":"7 5 6 4","round":"g134","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":135,"params":{"lbas":"0 4 3 6","round":"g135","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":136,"params":{"lbas":"1 2 4","round":"g136","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":137,"params":{"lbas":"0 1 2","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":138,"params":{"lbas":"1","round":"g138","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":139,"params":{"lbas":"5","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":140,"params":{"lbas":"5","round":"g140","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":141,"params":{"lbas":"4 5","round":"g141","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":142,"params":{"lbas":"0 3 5","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":143,"params":{"lbas":"3 2","round":"g143","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_delete","negative":"delete while attached","opno":144,"params":{"expect":"refused","volume":"g1"}}
+observe  observe g79  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g80  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g81  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g82  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g1  null {"action":"v3_op_snapshot","opno":131,"params":{"name":"g1-s2","volume":"g1"}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g1  null null
+complete  snapshot g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_delete","negative":"delete while attached","opno":132,"params":{"expect":"refused","volume":"g1"}}
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 invoke  delete g1  null null
 complete  delete g1 refused null null
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g1  null {"action":"v3_op_write","opno":133,"params":{"lbas":"7 4 6 1","round":"g133","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","opno":134,"params":{"lbas":"2 4","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":135,"params":{"lbas":"7 4","round":"g135","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":136,"params":{"lbas":"5 0 3 1","round":"g136","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":137,"params":{"lbas":"5 3 6 2","round":"g137","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g83  null {"action":"v3_op_create","opno":138,"params":{"volume":"g83"}}
+invoke  create g83  null null
+complete  create g83 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":139,"params":{"lbas":"6 3 1","round":"g139","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":140,"params":{"lbas":"5 3","round":"g140","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_restore","opno":141,"params":{"snapshot":"g1-s2","target_volume":"g84","volume":"g1"}}
+invoke  restore g1  null null
+complete  restore g1 ok null null
+observe gen gen_step g84  null {"action":"v3_op_attach","forced":"pair-attach","opno":142,"params":{"host":"0","volume":"g84"}}
+invoke  attach g84  null null
+complete  attach g84 ok null null
+observe gen gen_step g84  null {"action":"v3_op_read","forced":"inherited","opno":143,"params":{"lbas":"0 1 2 3","volume":"g84"}}
+invoke  read g84  null null
+complete  read g84 ok null null
+observe gen gen_step g84  null {"action":"v3_op_read","forced":"inherited","opno":144,"params":{"lbas":"4 5 6 7","volume":"g84"}}
+invoke  read g84  null null
+complete  read g84 ok null null
 observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
 observe gen fault_kill   null {"after_op":144,"down":[],"process":"blockvolume:0","scheduled":"blockvolume:0","skipped":false}
 invoke  kill   {"process":"blockvolume:0"} null
 complete  kill  ok null null
-observe gen gen_step g79  null {"action":"v3_op_attach","opno":145,"params":{"host":"0","volume":"g79"}}
-invoke  attach g79  null null
-complete  attach g79 unknown null null
-observe gen gen_step g80  null {"action":"v3_op_create","opno":146,"params":{"volume":"g80"}}
-invoke  create g80  null null
-complete  create g80 unknown null null
-observe gen gen_step g81  null {"action":"v3_op_create","opno":147,"params":{"volume":"g81"}}
-invoke  create g81  null null
-complete  create g81 unknown null null
-observe gen gen_step g82  null {"action":"v3_op_create","opno":148,"params":{"volume":"g82"}}
-invoke  create g82  null null
-complete  create g82 unknown null null
-observe gen gen_step g83  null {"action":"v3_op_create","opno":149,"params":{"volume":"g83"}}
-invoke  create g83  null null
-complete  create g83 unknown null null
-observe gen gen_step g84  null {"action":"v3_op_create","opno":150,"params":{"volume":"g84"}}
-invoke  create g84  null null
-complete  create g84 unknown null null
-observe gen gen_step g85  null {"action":"v3_op_create","opno":151,"params":{"volume":"g85"}}
+observe gen gen_step g84  null {"action":"v3_op_write","opno":145,"params":{"lbas":"6 7","round":"g145","volume":"g84"}}
+invoke  write g84  null null
+complete  write g84 unknown null null
+invoke  write g84  null null
+complete  write g84 unknown null null
+observe gen gen_step g85  null {"action":"v3_op_create","opno":146,"params":{"volume":"g85"}}
 invoke  create g85  null null
 complete  create g85 unknown null null
+observe gen gen_step g84  null {"action":"v3_op_write","opno":147,"params":{"lbas":"6","round":"g147","volume":"g84"}}
+invoke  write g84  null null
+complete  write g84 unknown null null
+observe gen gen_step g84  null {"action":"v3_op_read","opno":148,"params":{"lbas":"0 1 4 7","volume":"g84"}}
+invoke  read g84  null null
+complete  read g84 ok null null
+observe gen gen_step g84  null {"action":"v3_op_read","opno":149,"params":{"lbas":"0 1 2 3","volume":"g84"}}
+invoke  read g84  null null
+complete  read g84 ok null null
+observe gen gen_step g84  null {"action":"v3_op_snapshot","opno":150,"params":{"name":"g84-s1","volume":"g84"}}
+observe  observe g84  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g84  null null
+complete  snapshot g84 unknown null null
+observe gen gen_step g83  null {"action":"v3_op_attach","opno":151,"params":{"host":"0","volume":"g83"}}
+invoke  attach g83  null null
+complete  attach g83 unknown null null
 observe gen gen_step g86  null {"action":"v3_op_create","opno":152,"params":{"volume":"g86"}}
 invoke  create g86  null null
 complete  create g86 unknown null null
@@ -711,351 +683,350 @@ complete  create g89 unknown null null
 invoke  restart   {"process":"blockvolume:0"} null
 complete  restart  ok null null
 observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
-observe  observe g79  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g80  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g81  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g82  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g83  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g84  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  read g84  null null
+complete  read g84 ok null null
 observe  observe g85  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  read g84  null null
+complete  read g84 ok null null
+observe  observe g84  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g83  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g86  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g87  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g88  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g89  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g1  null {"action":"v3_op_write","opno":156,"params":{"lbas":"6 5","round":"g156","volume":"g1"}}
+observe gen gen_step g90  null {"action":"v3_op_create","opno":156,"params":{"volume":"g90"}}
+invoke  create g90  null null
+complete  create g90 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":157,"params":{"lbas":"7 5 6 4","round":"g157","volume":"g1"}}
 invoke  write g1  null null
 complete  write g1 ok null null
 invoke  write g1  null null
 complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":157,"params":{"lbas":"0 1 3 5","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":158,"params":{"lbas":"0 4 3 6","round":"g158","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":159,"params":{"lbas":"1 2 4","round":"g159","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","opno":160,"params":{"lbas":"0 1 2","volume":"g1"}}
 invoke  read g1  null null
 complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":158,"params":{"lbas":"3","round":"g158","volume":"g1"}}
+observe gen gen_step g1  null {"action":"v3_op_write","opno":161,"params":{"lbas":"1","round":"g161","volume":"g1"}}
 invoke  write g1  null null
 complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":159,"params":{"lbas":"0","volume":"g1"}}
+observe gen gen_step g1  null {"action":"v3_op_read","opno":162,"params":{"lbas":"5","volume":"g1"}}
 invoke  read g1  null null
 complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":160,"params":{"lbas":"5 2","round":"g160","volume":"g1"}}
+observe gen gen_step g1  null {"action":"v3_op_write","opno":163,"params":{"lbas":"5","round":"g163","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":164,"params":{"lbas":"4 5","round":"g164","volume":"g1"}}
 invoke  write g1  null null
 complete  write g1 ok null null
 invoke  write g1  null null
 complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_restore","opno":161,"params":{"snapshot":"g1-s3","target_volume":"g90","volume":"g1"}}
+observe gen gen_step g1  null {"action":"v3_op_read","opno":165,"params":{"lbas":"0 3 5","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":166,"params":{"lbas":"3 2","round":"g166","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_restore","negative":"restore into an existing name","opno":167,"params":{"expect":"refused","snapshot":"g1-s1","target_volume":"g90","volume":"g1"}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 invoke  restore g1  null null
-complete  restore g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_attach","forced":"pair-attach","opno":162,"params":{"host":"0","volume":"g90"}}
-invoke  attach g90  null null
-complete  attach g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","forced":"inherited","opno":163,"params":{"lbas":"0 1 2 3","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","forced":"inherited","opno":164,"params":{"lbas":"4 5 6 7","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","forced":"pair","opno":165,"params":{"lbas":"0","round":"p-g1-g90-1","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","forced":"pair","opno":166,"params":{"lbas":"0","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":167,"params":{"lbas":"0 2 4","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":168,"params":{"lbas":"0 5 6","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":169,"params":{"lbas":"2 4 6 7","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":170,"params":{"lbas":"5","round":"g170","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":171,"params":{"lbas":"0 4 6 7","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":172,"params":{"lbas":"5 1","round":"g172","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":173,"params":{"lbas":"1 6","round":"g173","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":174,"params":{"lbas":"1 7 0 2","round":"g174","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":175,"params":{"lbas":"5 6 7","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":176,"params":{"lbas":"4 2 7","round":"g176","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","forced":"pair","opno":177,"params":{"lbas":"7","round":"p-g1-g90-2","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","forced":"pair","opno":178,"params":{"lbas":"7","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
-observe gen fault_kill   null {"after_op":178,"down":[],"process":"blockvolume:89","scheduled":"blockvolume:1","skipped":false}
-invoke  kill   {"process":"blockvolume:89"} null
-complete  kill  ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","forced":"pair","opno":179,"params":{"lbas":"0 1 2 3","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","forced":"pair","opno":180,"params":{"lbas":"4 5 6 7","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":181,"params":{"lbas":"2 7 1","round":"g181","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":182,"params":{"lbas":"1 2 5","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":183,"params":{"lbas":"7 0 1","round":"g183","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":184,"params":{"lbas":"1 7","round":"g184","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":185,"params":{"lbas":"0 3 5 7","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":186,"params":{"lbas":"7 3 6 4","round":"g186","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  write g1  null null
-complete  write g1 unknown null null
-invoke  restart   {"process":"blockvolume:89"} null
-complete  restart  ok null null
-observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
-invoke  read g1  null null
-complete  read g1 ok null null
-invoke  read g1  null null
-complete  read g1 ok null null
-invoke  read g1  null null
-complete  read g1 ok null null
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","forced":"pair","opno":187,"params":{"lbas":"0 1 2 3","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","forced":"pair","opno":188,"params":{"lbas":"4 5 6 7","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":189,"params":{"lbas":"3 6","round":"g189","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":190,"params":{"lbas":"2 0 5","round":"g190","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":191,"params":{"lbas":"7","round":"g191","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":192,"params":{"lbas":"0 1 2 5","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":193,"params":{"lbas":"3 1 2 4","round":"g193","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":194,"params":{"lbas":"0 3 4","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g91  null {"action":"v3_op_create","opno":195,"params":{"volume":"g91"}}
-invoke  create g91  null null
-complete  create g91 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":196,"params":{"lbas":"1 3","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":197,"params":{"expect":"refused","name":"g1-s3","volume":"g1"}}
+complete  restore g1 refused null null
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":168,"params":{"expect":"refused","name":"g1-s1","volume":"g1"}}
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 invoke  snapshot_delete g1  null null
 complete  snapshot_delete g1 refused null null
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g1  null {"action":"v3_op_read","opno":198,"params":{"lbas":"1 2 4 7","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":199,"params":{"lbas":"2 7","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":200,"params":{"lbas":"0 6 5 2","round":"g200","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-invoke  write g90  null null
-complete  write g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_delete","negative":"delete while attached","opno":201,"params":{"expect":"refused","volume":"g90"}}
-observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  delete g90  null null
-complete  delete g90 refused null null
-observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g90  null {"action":"v3_op_read","opno":202,"params":{"lbas":"0","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":203,"params":{"lbas":"5 7","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":204,"params":{"lbas":"1 2 6 7","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_delete","negative":"delete while attached","opno":205,"params":{"expect":"refused","volume":"g1"}}
+observe gen gen_step g1  null {"action":"v3_op_snapshot","opno":169,"params":{"name":"g1-s3","volume":"g1"}}
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  delete g1  null null
-complete  delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g90  null {"action":"v3_op_read","opno":206,"params":{"lbas":"1 2 3","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":207,"params":{"lbas":"1 5","round":"g207","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":208,"params":{"lbas":"0 4","round":"g208","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":209,"params":{"lbas":"2 4","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":210,"params":{"lbas":"1 2 3 5","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
-observe gen fault_kill   null {"after_op":210,"down":[],"process":"blockvolume:0","scheduled":"blockvolume:0","skipped":false}
-invoke  kill   {"process":"blockvolume:0"} null
-complete  kill  ok null null
-observe gen gen_step g90  null {"action":"v3_op_read","opno":211,"params":{"lbas":"1 2 6","volume":"g90"}}
-invoke  read g90  null null
-complete  read g90 ok null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":212,"params":{"lbas":"6 5 0","round":"g212","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 unknown null null
-invoke  write g90  null null
-complete  write g90 unknown null null
-invoke  write g90  null null
-complete  write g90 unknown null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":213,"params":{"lbas":"1 7 5","round":"g213","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 unknown null null
-invoke  write g90  null null
-complete  write g90 unknown null null
-invoke  write g90  null null
-complete  write g90 unknown null null
-observe gen gen_step g90  null {"action":"v3_op_write","opno":214,"params":{"lbas":"4 2 5 0","round":"g214","volume":"g90"}}
-invoke  write g90  null null
-complete  write g90 unknown null null
-invoke  write g90  null null
-complete  write g90 unknown null null
-invoke  write g90  null null
-complete  write g90 unknown null null
-invoke  write g90  null null
-complete  write g90 unknown null null
-observe gen gen_step g90  null {"action":"v3_op_snapshot","opno":215,"params":{"name":"g90-s1","volume":"g90"}}
-observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g90  null null
-complete  snapshot g90 unknown null null
-observe gen gen_step g91  null {"action":"v3_op_attach","opno":216,"params":{"host":"0","volume":"g91"}}
+invoke  snapshot g1  null null
+complete  snapshot g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_restore","opno":170,"params":{"snapshot":"g1-s3","target_volume":"g91","volume":"g1"}}
+invoke  restore g1  null null
+complete  restore g1 ok null null
+observe gen gen_step g91  null {"action":"v3_op_attach","forced":"pair-attach","opno":171,"params":{"host":"0","volume":"g91"}}
 invoke  attach g91  null null
-complete  attach g91 unknown null null
-observe gen gen_step g92  null {"action":"v3_op_create","opno":217,"params":{"volume":"g92"}}
-invoke  create g92  null null
-complete  create g92 unknown null null
-observe gen gen_step g93  null {"action":"v3_op_create","opno":218,"params":{"volume":"g93"}}
-invoke  create g93  null null
-complete  create g93 unknown null null
-observe gen gen_step g94  null {"action":"v3_op_create","opno":219,"params":{"volume":"g94"}}
-invoke  create g94  null null
-complete  create g94 unknown null null
-observe gen gen_step g95  null {"action":"v3_op_create","opno":220,"params":{"volume":"g95"}}
-invoke  create g95  null null
-complete  create g95 unknown null null
-observe gen gen_step g96  null {"action":"v3_op_create","opno":221,"params":{"volume":"g96"}}
-invoke  create g96  null null
-complete  create g96 unknown null null
-observe gen gen_step g97  null {"action":"v3_op_create","opno":222,"params":{"volume":"g97"}}
-invoke  create g97  null null
-complete  create g97 unknown null null
-observe gen gen_step g98  null {"action":"v3_op_create","opno":223,"params":{"volume":"g98"}}
-invoke  create g98  null null
-complete  create g98 unknown null null
-observe gen gen_step g99  null {"action":"v3_op_create","opno":224,"params":{"volume":"g99"}}
-invoke  create g99  null null
-complete  create g99 unknown null null
-observe gen gen_step g100  null {"action":"v3_op_create","opno":225,"params":{"volume":"g100"}}
-invoke  create g100  null null
-complete  create g100 unknown null null
-observe gen gen_step g101  null {"action":"v3_op_create","opno":226,"params":{"volume":"g101"}}
-invoke  create g101  null null
-complete  create g101 unknown null null
-observe gen gen_step g102  null {"action":"v3_op_create","opno":227,"params":{"volume":"g102"}}
-invoke  create g102  null null
-complete  create g102 unknown null null
-observe gen gen_step g103  null {"action":"v3_op_create","opno":228,"params":{"volume":"g103"}}
-invoke  create g103  null null
-complete  create g103 unknown null null
-observe gen gen_step g104  null {"action":"v3_op_create","opno":229,"params":{"volume":"g104"}}
-invoke  create g104  null null
-complete  create g104 unknown null null
-invoke  restart   {"process":"blockvolume:0"} null
+complete  attach g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","forced":"inherited","opno":172,"params":{"lbas":"0 1 2 3","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","forced":"inherited","opno":173,"params":{"lbas":"4 5 6 7","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","forced":"pair","opno":174,"params":{"lbas":"0","round":"p-g1-g91-1","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","forced":"pair","opno":175,"params":{"lbas":"0","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":176,"params":{"lbas":"7","round":"g176","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":177,"params":{"lbas":"0","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":178,"params":{"lbas":"7 1","round":"g178","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
+observe gen fault_kill   null {"after_op":178,"down":[],"process":"blockvolume:90","scheduled":"blockvolume:1","skipped":false}
+invoke  kill   {"process":"blockvolume:90"} null
+complete  kill  ok null null
+observe gen gen_step g1  null {"action":"v3_op_read","opno":179,"params":{"lbas":"6","volume":"g1"}}
+invoke  read g1  null null
+complete  read g1 ok null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":180,"params":{"lbas":"2","round":"g180","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 unknown null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":181,"params":{"lbas":"2 1 6 5","round":"g181","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":182,"params":{"lbas":"6","round":"g182","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 unknown null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":183,"params":{"lbas":"1 2","round":"g183","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":184,"params":{"lbas":"5 7 4","round":"g184","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+observe gen gen_step g1  null {"action":"v3_op_write","opno":185,"params":{"lbas":"0 6 3","round":"g185","volume":"g1"}}
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+invoke  write g1  null null
+complete  write g1 unknown null null
+observe gen gen_step g1  null {"action":"v3_op_snapshot","opno":186,"params":{"name":"g1-s4","volume":"g1"}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g1  null null
+complete  snapshot g1 unknown null null
+invoke  restart   {"process":"blockvolume:90"} null
 complete  restart  ok null null
 observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
-invoke  read g90  null null
-complete  read g90 ok null null
-invoke  read g90  null null
-complete  read g90 ok null null
-invoke  read g90  null null
-complete  read g90 ok null null
-observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  read g1  null null
+complete  read g1 ok null null
+invoke  read g1  null null
+complete  read g1 ok null null
+invoke  read g1  null null
+complete  read g1 ok null null
+invoke  read g1  null null
+complete  read g1 ok null null
+invoke  read g1  null null
+complete  read g1 ok null null
+invoke  read g1  null null
+complete  read g1 ok null null
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g91  null {"action":"v3_op_read","opno":187,"params":{"lbas":"0 2 4 7","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":188,"params":{"lbas":"1 3 4","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":189,"params":{"lbas":"0 2 3 6","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":190,"params":{"lbas":"7","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":191,"params":{"lbas":"7","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":192,"params":{"lbas":"6 5 0","round":"g192","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":193,"params":{"lbas":"1 2 4","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":194,"params":{"lbas":"4 6 3","round":"g194","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":195,"params":{"lbas":"4 1 0","round":"g195","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":196,"params":{"lbas":"2 5","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_snapshot","opno":197,"params":{"name":"g91-s1","volume":"g91"}}
 observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g91  null null
+complete  snapshot g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":198,"params":{"lbas":"6 5 0","round":"g198","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":199,"params":{"lbas":"1 7","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":200,"params":{"lbas":"7 4","round":"g200","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":201,"params":{"lbas":"0","round":"g201","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":202,"params":{"lbas":"5","round":"g202","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_snapshot","opno":203,"params":{"name":"g91-s2","volume":"g91"}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g91  null null
+complete  snapshot g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":204,"params":{"lbas":"2 3 5 6","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":205,"params":{"lbas":"5 7 3 1","round":"g205","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g92  null {"action":"v3_op_create","opno":206,"params":{"volume":"g92"}}
+invoke  create g92  null null
+complete  create g92 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":207,"params":{"lbas":"0 2 4 6","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":208,"params":{"lbas":"6 2","round":"g208","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","opno":209,"params":{"lbas":"0","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_write","opno":210,"params":{"lbas":"6 5 2","round":"g210","volume":"g91"}}
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+invoke  write g91  null null
+complete  write g91 ok null null
+observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
+observe gen fault_kill   null {"after_op":210,"down":[],"process":"blockvolume:90","scheduled":"blockvolume:0","skipped":false}
+invoke  kill   {"process":"blockvolume:90"} null
+complete  kill  ok null null
+observe gen gen_step g92  null {"action":"v3_op_attach","opno":211,"params":{"host":"0","volume":"g92"}}
+invoke  attach g92  null null
+complete  attach g92 unknown null null
+observe gen gen_step g93  null {"action":"v3_op_create","opno":212,"params":{"volume":"g93"}}
+invoke  create g93  null null
+complete  create g93 unknown null null
+observe gen gen_step g90  null {"action":"v3_op_attach","opno":213,"params":{"host":"0","volume":"g90"}}
+invoke  attach g90  null null
+complete  attach g90 unknown null null
+observe gen gen_step g94  null {"action":"v3_op_create","opno":214,"params":{"volume":"g94"}}
+invoke  create g94  null null
+complete  create g94 unknown null null
+observe gen gen_step g95  null {"action":"v3_op_create","opno":215,"params":{"volume":"g95"}}
+invoke  create g95  null null
+complete  create g95 unknown null null
+observe gen gen_step g96  null {"action":"v3_op_create","opno":216,"params":{"volume":"g96"}}
+invoke  create g96  null null
+complete  create g96 unknown null null
+observe gen gen_step g97  null {"action":"v3_op_create","opno":217,"params":{"volume":"g97"}}
+invoke  create g97  null null
+complete  create g97 unknown null null
+observe gen gen_step g98  null {"action":"v3_op_create","opno":218,"params":{"volume":"g98"}}
+invoke  create g98  null null
+complete  create g98 unknown null null
+observe gen gen_step g99  null {"action":"v3_op_create","opno":219,"params":{"volume":"g99"}}
+invoke  create g99  null null
+complete  create g99 unknown null null
+observe gen gen_step g100  null {"action":"v3_op_create","opno":220,"params":{"volume":"g100"}}
+invoke  create g100  null null
+complete  create g100 unknown null null
+observe gen gen_step g101  null {"action":"v3_op_create","opno":221,"params":{"volume":"g101"}}
+invoke  create g101  null null
+complete  create g101 unknown null null
+observe gen gen_step g102  null {"action":"v3_op_create","opno":222,"params":{"volume":"g102"}}
+invoke  create g102  null null
+complete  create g102 unknown null null
+observe gen gen_step g103  null {"action":"v3_op_create","opno":223,"params":{"volume":"g103"}}
+invoke  create g103  null null
+complete  create g103 unknown null null
+observe gen gen_step g104  null {"action":"v3_op_create","opno":224,"params":{"volume":"g104"}}
+invoke  create g104  null null
+complete  create g104 unknown null null
+observe gen gen_step g105  null {"action":"v3_op_create","opno":225,"params":{"volume":"g105"}}
+invoke  create g105  null null
+complete  create g105 unknown null null
+observe gen gen_step g106  null {"action":"v3_op_create","opno":226,"params":{"volume":"g106"}}
+invoke  create g106  null null
+complete  create g106 unknown null null
+observe gen gen_step g107  null {"action":"v3_op_create","opno":227,"params":{"volume":"g107"}}
+invoke  create g107  null null
+complete  create g107 unknown null null
+observe gen gen_step g108  null {"action":"v3_op_create","opno":228,"params":{"volume":"g108"}}
+invoke  create g108  null null
+complete  create g108 unknown null null
+observe gen gen_step g109  null {"action":"v3_op_create","opno":229,"params":{"volume":"g109"}}
+invoke  create g109  null null
+complete  create g109 unknown null null
+invoke  restart   {"process":"blockvolume:90"} null
+complete  restart  ok null null
+observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
 observe  observe g92  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g93  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g94  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g95  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g96  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
@@ -1067,459 +1038,466 @@ observe  observe g101  null {"workspace":{"exit":0,"text":["lease state: expired
 observe  observe g102  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g103  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g104  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g1  null {"action":"v3_op_write","opno":230,"params":{"lbas":"3 6","round":"g230","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot","opno":231,"params":{"name":"g1-s4","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g1  null null
-complete  snapshot g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":232,"params":{"lbas":"3 6 5","round":"g232","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":233,"params":{"lbas":"2 5","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":234,"params":{"lbas":"3 7 2 0","round":"g234","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g105  null {"action":"v3_op_create","opno":235,"params":{"volume":"g105"}}
-invoke  create g105  null null
-complete  create g105 ok null null
-observe gen gen_step g1  null {"action":"v3_op_write","opno":236,"params":{"lbas":"4 1 0","round":"g236","volume":"g1"}}
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-invoke  write g1  null null
-complete  write g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":237,"params":{"expect":"refused","name":"g1-s3","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g1  null {"action":"v3_op_read","opno":238,"params":{"lbas":"7","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","opno":239,"params":{"lbas":"0 1 2 6","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_read","forced":"readback","opno":240,"params":{"lbas":"3 4","volume":"g1"}}
-invoke  read g1  null null
-complete  read g1 ok null null
-observe gen gen_step g1  null {"action":"v3_op_stop","opno":241,"params":{"volume":"g1"}}
-invoke  stop g1  null null
-complete  stop g1 ok null null
-observe gen gen_step g105  null {"action":"v3_op_attach","opno":242,"params":{"host":"0","volume":"g105"}}
-invoke  attach g105  null null
-complete  attach g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":243,"params":{"lbas":"7 4","round":"g243","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":244,"params":{"lbas":"1 5 6","round":"g244","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":245,"params":{"expect":"refused","name":"g1-s3","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_read","opno":246,"params":{"lbas":"1","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":247,"params":{"expect":"refused","name":"g1-s1","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_read","opno":248,"params":{"lbas":"1 4 7","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","opno":249,"params":{"lbas":"5 6 7","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":250,"params":{"lbas":"3","round":"g250","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_snapshot","opno":251,"params":{"name":"g105-s1","volume":"g105"}}
 observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g105  null null
-complete  snapshot g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_restore","negative":"restore into an existing name","opno":252,"params":{"expect":"refused","snapshot":"g105-s1","target_volume":"g1","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  restore g105  null null
-complete  restore g105 refused null null
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_read","opno":253,"params":{"lbas":"6 7","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","opno":254,"params":{"lbas":"1 3 5","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
-observe gen fault_kill   null {"after_op":254,"down":[],"process":"blockvolume:104","scheduled":"blockvolume:1","skipped":false}
-invoke  kill   {"process":"blockvolume:104"} null
-complete  kill  ok null null
-observe gen gen_step g106  null {"action":"v3_op_create","opno":255,"params":{"volume":"g106"}}
-invoke  create g106  null null
-complete  create g106 unknown null null
-observe gen gen_step g107  null {"action":"v3_op_create","opno":256,"params":{"volume":"g107"}}
-invoke  create g107  null null
-complete  create g107 unknown null null
-observe gen gen_step g108  null {"action":"v3_op_create","opno":257,"params":{"volume":"g108"}}
-invoke  create g108  null null
-complete  create g108 unknown null null
-invoke  restart   {"process":"blockvolume:104"} null
-complete  restart  ok null null
-observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
 observe  observe g106  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g107  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g108  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_write","opno":258,"params":{"lbas":"7 6","round":"g258","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":259,"params":{"lbas":"6 5","round":"g259","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":260,"params":{"lbas":"6 3 7","round":"g260","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g1  null {"action":"v3_op_delete","negative":"delete a source whose snapshot has a restore target","opno":261,"params":{"expect":"refused","retry_horizon":"true","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  delete g1  null null
-complete  delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_write","opno":262,"params":{"lbas":"1 6 4","round":"g262","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":263,"params":{"lbas":"5 1","round":"g263","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g109  null {"action":"v3_op_create","opno":264,"params":{"volume":"g109"}}
-invoke  create g109  null null
-complete  create g109 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":265,"params":{"lbas":"2 5","round":"g265","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_snapshot","opno":266,"params":{"name":"g105-s2","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g105  null null
-complete  snapshot g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_snapshot","opno":267,"params":{"name":"g105-s3","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g105  null null
-complete  snapshot g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":268,"params":{"lbas":"7 4","round":"g268","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","forced":"readback","opno":269,"params":{"lbas":"1 2 3 4","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","forced":"readback","opno":270,"params":{"lbas":"5 6 7","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
-observe gen fault_kill   null {"after_op":270,"down":[],"process":"blockvolume:104","scheduled":"blockvolume:0","skipped":false}
-invoke  kill   {"process":"blockvolume:104"} null
-complete  kill  ok null null
-observe gen gen_step g110  null {"action":"v3_op_create","opno":271,"params":{"volume":"g110"}}
+observe  observe g109  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g91  null {"action":"v3_op_read","forced":"readback","opno":230,"params":{"lbas":"1 2 3 5","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_read","forced":"readback","opno":231,"params":{"lbas":"6 7","volume":"g91"}}
+invoke  read g91  null null
+complete  read g91 ok null null
+observe gen gen_step g91  null {"action":"v3_op_stop","opno":232,"params":{"volume":"g91"}}
+invoke  stop g91  null null
+complete  stop g91 ok null null
+observe gen gen_step g110  null {"action":"v3_op_create","opno":233,"params":{"volume":"g110"}}
 invoke  create g110  null null
-complete  create g110 unknown null null
-observe gen gen_step g111  null {"action":"v3_op_create","opno":272,"params":{"volume":"g111"}}
+complete  create g110 ok null null
+observe gen gen_step g111  null {"action":"v3_op_create","opno":234,"params":{"volume":"g111"}}
 invoke  create g111  null null
-complete  create g111 unknown null null
-observe gen gen_step g109  null {"action":"v3_op_attach","opno":273,"params":{"host":"0","volume":"g109"}}
-invoke  attach g109  null null
-complete  attach g109 unknown null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":274,"params":{"expect":"refused","name":"g1-s1","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g112  null {"action":"v3_op_create","opno":275,"params":{"volume":"g112"}}
+complete  create g111 ok null null
+observe gen gen_step g111  null {"action":"v3_op_delete","opno":235,"params":{"volume":"g111"}}
+invoke  delete g111  null null
+complete  delete g111 ok null null
+observe gen gen_step g110  null {"action":"v3_op_attach","opno":236,"params":{"host":"0","volume":"g110"}}
+invoke  attach g110  null null
+complete  attach g110 ok null null
+observe gen gen_step g110  null {"action":"v3_op_read","opno":237,"params":{"lbas":"7","volume":"g110"}}
+invoke  read g110  null null
+complete  read g110 ok null null
+observe gen gen_step g110  null {"action":"v3_op_write","opno":238,"params":{"lbas":"6 5","round":"g238","volume":"g110"}}
+invoke  write g110  null null
+complete  write g110 ok null null
+invoke  write g110  null null
+complete  write g110 ok null null
+observe gen gen_step g110  null {"action":"v3_op_snapshot","opno":239,"params":{"name":"g110-s1","volume":"g110"}}
+observe  observe g110  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g110  null null
+complete  snapshot g110 ok null null
+observe gen gen_step g112  null {"action":"v3_op_create","opno":240,"params":{"volume":"g112"}}
 invoke  create g112  null null
-complete  create g112 unknown null null
-observe gen gen_step g113  null {"action":"v3_op_create","opno":276,"params":{"volume":"g113"}}
+complete  create g112 ok null null
+observe gen gen_step g110  null {"action":"v3_op_read","forced":"readback","opno":241,"params":{"lbas":"5 6","volume":"g110"}}
+invoke  read g110  null null
+complete  read g110 ok null null
+observe gen gen_step g110  null {"action":"v3_op_stop","opno":242,"params":{"volume":"g110"}}
+invoke  stop g110  null null
+complete  stop g110 ok null null
+observe gen gen_step g113  null {"action":"v3_op_create","opno":243,"params":{"volume":"g113"}}
 invoke  create g113  null null
-complete  create g113 unknown null null
-observe gen gen_step g114  null {"action":"v3_op_create","opno":277,"params":{"volume":"g114"}}
+complete  create g113 ok null null
+observe gen gen_step g91  null {"action":"v3_op_observe","forced":"lease","opno":244,"params":{"volume":"g91"}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":245,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g113  null {"action":"v3_op_attach","opno":246,"params":{"host":"0","volume":"g113"}}
+invoke  attach g113  null null
+complete  attach g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_write","opno":247,"params":{"lbas":"4 0 2 6","round":"g247","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_write","opno":248,"params":{"lbas":"5","round":"g248","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_write","opno":249,"params":{"lbas":"5","round":"g249","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_read","opno":250,"params":{"lbas":"4 5 6","volume":"g113"}}
+invoke  read g113  null null
+complete  read g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_read","opno":251,"params":{"lbas":"2 4 5 6","volume":"g113"}}
+invoke  read g113  null null
+complete  read g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_read","opno":252,"params":{"lbas":"4 5","volume":"g113"}}
+invoke  read g113  null null
+complete  read g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_snapshot","opno":253,"params":{"name":"g113-s1","volume":"g113"}}
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g113  null null
+complete  snapshot g113 ok null null
+observe gen gen_step g110  null {"action":"v3_op_observe","forced":"lease","opno":254,"params":{"volume":"g110"}}
+observe  observe g110  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
+observe gen fault_kill   null {"after_op":254,"down":[],"process":"blockvolume:112","scheduled":"blockvolume:1","skipped":false}
+invoke  kill   {"process":"blockvolume:112"} null
+complete  kill  ok null null
+observe gen gen_step g114  null {"action":"v3_op_create","opno":255,"params":{"volume":"g114"}}
 invoke  create g114  null null
 complete  create g114 unknown null null
-observe gen gen_step g115  null {"action":"v3_op_create","opno":278,"params":{"volume":"g115"}}
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":256,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g115  null {"action":"v3_op_create","opno":257,"params":{"volume":"g115"}}
 invoke  create g115  null null
 complete  create g115 unknown null null
-observe gen gen_step g116  null {"action":"v3_op_create","opno":279,"params":{"volume":"g116"}}
-invoke  create g116  null null
-complete  create g116 unknown null null
-observe gen gen_step g117  null {"action":"v3_op_create","opno":280,"params":{"volume":"g117"}}
-invoke  create g117  null null
-complete  create g117 unknown null null
-observe gen gen_step g118  null {"action":"v3_op_create","opno":281,"params":{"volume":"g118"}}
-invoke  create g118  null null
-complete  create g118 unknown null null
-observe gen gen_step g119  null {"action":"v3_op_create","opno":282,"params":{"volume":"g119"}}
-invoke  create g119  null null
-complete  create g119 unknown null null
-observe gen gen_step g120  null {"action":"v3_op_create","opno":283,"params":{"volume":"g120"}}
-invoke  create g120  null null
-complete  create g120 unknown null null
-observe gen gen_step g121  null {"action":"v3_op_create","opno":284,"params":{"volume":"g121"}}
-invoke  create g121  null null
-complete  create g121 unknown null null
-invoke  restart   {"process":"blockvolume:104"} null
+invoke  restart   {"process":"blockvolume:112"} null
 complete  restart  ok null null
 observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
-observe  observe g110  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g109  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g112  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g114  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g115  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g113  null {"action":"v3_op_write","opno":258,"params":{"lbas":"6","round":"g258","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_write","opno":259,"params":{"lbas":"1 4 6 0","round":"g259","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_write","opno":260,"params":{"lbas":"7","round":"g260","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_restore","negative":"restore into an existing name","opno":261,"params":{"expect":"refused","snapshot":"g113-s1","target_volume":"g91","volume":"g113"}}
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  restore g113  null null
+complete  restore g113 refused null null
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g113  null {"action":"v3_op_write","opno":262,"params":{"lbas":"2 4 6","round":"g262","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_snapshot_delete","opno":263,"params":{"name":"g113-s1","volume":"g113"}}
+invoke  snapshot_delete g113  null null
+complete  snapshot_delete g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_write","opno":264,"params":{"lbas":"0 7 5","round":"g264","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_delete","negative":"delete while attached","opno":265,"params":{"expect":"refused","volume":"g113"}}
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  delete g113  null null
+complete  delete g113 refused null null
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g113  null {"action":"v3_op_read","opno":266,"params":{"lbas":"4 5","volume":"g113"}}
+invoke  read g113  null null
+complete  read g113 ok null null
+observe gen gen_step g116  null {"action":"v3_op_create","opno":267,"params":{"volume":"g116"}}
+invoke  create g116  null null
+complete  create g116 ok null null
+observe gen gen_step g113  null {"action":"v3_op_write","opno":268,"params":{"lbas":"1 6 7 0","round":"g268","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":269,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g113  null {"action":"v3_op_write","opno":270,"params":{"lbas":"2 5 1","round":"g270","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+observe runner healthy   null {"attempts":1,"down":[],"healthy":true,"holders":{},"look":"single","not_serving":[]}
+observe gen fault_kill   null {"after_op":270,"down":[],"process":"blockvolume:112","scheduled":"blockvolume:0","skipped":false}
+invoke  kill   {"process":"blockvolume:112"} null
+complete  kill  ok null null
+observe gen gen_step g116  null {"action":"v3_op_attach","opno":271,"params":{"host":"0","volume":"g116"}}
+invoke  attach g116  null null
+complete  attach g116 unknown null null
+observe gen gen_step g112  null {"action":"v3_op_attach","opno":272,"params":{"host":"0","volume":"g112"}}
+invoke  attach g112  null null
+complete  attach g112 unknown null null
+observe gen gen_step g117  null {"action":"v3_op_create","opno":273,"params":{"volume":"g117"}}
+invoke  create g117  null null
+complete  create g117 unknown null null
+observe gen gen_step g118  null {"action":"v3_op_create","opno":274,"params":{"volume":"g118"}}
+invoke  create g118  null null
+complete  create g118 unknown null null
+observe gen gen_step g119  null {"action":"v3_op_create","opno":275,"params":{"volume":"g119"}}
+invoke  create g119  null null
+complete  create g119 unknown null null
+observe gen gen_step g120  null {"action":"v3_op_create","opno":276,"params":{"volume":"g120"}}
+invoke  create g120  null null
+complete  create g120 unknown null null
+observe gen gen_step g121  null {"action":"v3_op_create","opno":277,"params":{"volume":"g121"}}
+invoke  create g121  null null
+complete  create g121 unknown null null
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":278,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g122  null {"action":"v3_op_create","opno":279,"params":{"volume":"g122"}}
+invoke  create g122  null null
+complete  create g122 unknown null null
+observe gen gen_step g123  null {"action":"v3_op_create","opno":280,"params":{"volume":"g123"}}
+invoke  create g123  null null
+complete  create g123 unknown null null
+observe gen gen_step g124  null {"action":"v3_op_create","opno":281,"params":{"volume":"g124"}}
+invoke  create g124  null null
+complete  create g124 unknown null null
+observe gen gen_step g125  null {"action":"v3_op_create","opno":282,"params":{"volume":"g125"}}
+invoke  create g125  null null
+complete  create g125 unknown null null
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":283,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g126  null {"action":"v3_op_create","opno":284,"params":{"volume":"g126"}}
+invoke  create g126  null null
+complete  create g126 unknown null null
+invoke  restart   {"process":"blockvolume:112"} null
+complete  restart  ok null null
+observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
 observe  observe g116  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g112  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g117  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g118  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g119  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g120  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g121  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_read","opno":285,"params":{"lbas":"1 2 5","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","opno":286,"params":{"lbas":"1 3 4 7","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":287,"params":{"lbas":"6 2 5 0","round":"g287","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_delete","negative":"delete while attached","opno":288,"params":{"expect":"refused","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  delete g105  null null
-complete  delete g105 refused null null
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_write","opno":289,"params":{"lbas":"4 6 3 7","round":"g289","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":290,"params":{"lbas":"3","round":"g290","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","opno":291,"params":{"lbas":"2 3 4","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_delete","negative":"delete while attached","opno":292,"params":{"expect":"refused","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  delete g105  null null
-complete  delete g105 refused null null
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_read","opno":293,"params":{"lbas":"3 4 5 7","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_snapshot","opno":294,"params":{"name":"g105-s4","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g105  null null
-complete  snapshot g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":295,"params":{"lbas":"5 2","round":"g295","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","opno":296,"params":{"lbas":"2 4","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_snapshot_delete","opno":297,"params":{"name":"g105-s1","volume":"g105"}}
-invoke  snapshot_delete g105  null null
-complete  snapshot_delete g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":298,"params":{"lbas":"0 5","round":"g298","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":299,"params":{"lbas":"0 3","round":"g299","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","opno":300,"params":{"lbas":"0 1 2 4","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","opno":301,"params":{"lbas":"0 2 3","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":302,"params":{"lbas":"7 4 6","round":"g302","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":303,"params":{"lbas":"0","round":"g303","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":304,"params":{"lbas":"6 4","round":"g304","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_write","opno":305,"params":{"lbas":"6 1 7 4","round":"g305","volume":"g105"}}
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-invoke  write g105  null null
-complete  write g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_snapshot","opno":306,"params":{"name":"g105-s5","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot g105  null null
-complete  snapshot g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_snapshot_delete","opno":307,"params":{"name":"g105-s2","volume":"g105"}}
-invoke  snapshot_delete g105  null null
-complete  snapshot_delete g105 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":308,"params":{"expect":"refused","name":"g1-s3","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_read","opno":309,"params":{"lbas":"4 7","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_read","forced":"readback","opno":310,"params":{"lbas":"0 1 5 6","volume":"g105"}}
-invoke  read g105  null null
-complete  read g105 ok null null
-observe gen gen_step g105  null {"action":"v3_op_stop","opno":311,"params":{"volume":"g105"}}
-invoke  stop g105  null null
-complete  stop g105 ok null null
-observe gen gen_step g122  null {"action":"v3_op_create","opno":312,"params":{"volume":"g122"}}
-invoke  create g122  null null
-complete  create g122 ok null null
-observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","negative":"delete a snapshot that has a restore target","opno":313,"params":{"expect":"refused","name":"g1-s1","volume":"g1"}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  snapshot_delete g1  null null
-complete  snapshot_delete g1 refused null null
-observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g123  null {"action":"v3_op_create","opno":314,"params":{"volume":"g123"}}
-invoke  create g123  null null
-complete  create g123 ok null null
-observe gen gen_step g122  null {"action":"v3_op_attach","opno":315,"params":{"host":"0","volume":"g122"}}
-invoke  attach g122  null null
-complete  attach g122 ok null null
-observe gen gen_step g122  null {"action":"v3_op_write","opno":316,"params":{"lbas":"7 5 3 4","round":"g316","volume":"g122"}}
-invoke  write g122  null null
-complete  write g122 ok null null
-invoke  write g122  null null
-complete  write g122 ok null null
-invoke  write g122  null null
-complete  write g122 ok null null
-invoke  write g122  null null
-complete  write g122 ok null null
-observe gen gen_step g122  null {"action":"v3_op_write","opno":317,"params":{"lbas":"3 0 7 5","round":"g317","volume":"g122"}}
-invoke  write g122  null null
-complete  write g122 ok null null
-invoke  write g122  null null
-complete  write g122 ok null null
-invoke  write g122  null null
-complete  write g122 ok null null
-invoke  write g122  null null
-complete  write g122 ok null null
-observe gen gen_step g122  null {"action":"v3_op_write","opno":318,"params":{"lbas":"7 3","round":"g318","volume":"g122"}}
-invoke  write g122  null null
-complete  write g122 ok null null
-invoke  write g122  null null
-complete  write g122 ok null null
-observe gen gen_step g122  null {"action":"v3_op_read","forced":"readback","opno":319,"params":{"lbas":"0 3 4 5","volume":"g122"}}
-invoke  read g122  null null
-complete  read g122 ok null null
-observe gen gen_step g122  null {"action":"v3_op_read","forced":"readback","opno":320,"params":{"lbas":"7","volume":"g122"}}
-invoke  read g122  null null
-complete  read g122 ok null null
-observe gen gen_step g122  null {"action":"v3_op_stop","opno":321,"params":{"volume":"g122"}}
-invoke  stop g122  null null
-complete  stop g122 ok null null
-observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
-observe gen gen_step g62  null {"action":"v3_op_observe","forced":"tail","opno":322,"params":{"volume":"g62"}}
-observe  observe g62  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g90  null {"action":"v3_op_observe","forced":"tail","opno":323,"params":{"volume":"g90"}}
-observe  observe g90  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g123  null {"action":"v3_op_delete","forced":"tail","opno":324,"params":{"volume":"g123"}}
-invoke  delete g123  null null
-complete  delete g123 ok null null
-observe gen gen_step g105  null {"action":"v3_op_observe","forced":"tail","opno":325,"params":{"volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_delete","forced":"tail","opno":326,"params":{"volume":"g105"}}
-invoke  delete g105  null null
-complete  delete g105 ok null null
-observe gen gen_step g123  null {"action":"v3_op_observe","forced":"tail","opno":327,"params":{"volume":"g123"}}
+observe  observe g122  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g123  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_observe","forced":"tail","opno":328,"params":{"volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_step g105  null {"action":"v3_op_create","forced":"tail","negative":"create a deleted name","opno":329,"params":{"expect":"refused","volume":"g105"}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-invoke  create g105  null null
-complete  create g105 refused null null
-observe  observe g105  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_sweep   null {"ops":[{"action":"v3_op_observe","params":{"volume":"g1"},"volume":"g1"},{"action":"v3_op_observe","params":{"volume":"g2"},"volume":"g2"},{"action":"v3_op_observe","params":{"volume":"g3"},"volume":"g3"},{"action":"v3_op_observe","params":{"volume":"g4"},"volume":"g4"},{"action":"v3_op_observe","params":{"volume":"g5"},"volume":"g5"},{"action":"v3_op_observe","params":{"volume":"g6"},"volume":"g6"},{"action":"v3_op_observe","params":{"volume":"g7"},"volume":"g7"},{"action":"v3_op_observe","params":{"volume":"g8"},"volume":"g8"},{"action":"v3_op_observe","params":{"volume":"g9"},"volume":"g9"},{"action":"v3_op_observe","params":{"volume":"g10"},"volume":"g10"},{"action":"v3_op_observe","params":{"volume":"g11"},"volume":"g11"},{"action":"v3_op_observe","params":{"volume":"g12"},"volume":"g12"},{"action":"v3_op_observe","params":{"volume":"g13"},"volume":"g13"},{"action":"v3_op_observe","params":{"volume":"g14"},"volume":"g14"},{"action":"v3_op_observe","params":{"volume":"g15"},"volume":"g15"},{"action":"v3_op_observe","params":{"volume":"g16"},"volume":"g16"},{"action":"v3_op_observe","params":{"volume":"g17"},"volume":"g17"},{"action":"v3_op_observe","params":{"volume":"g18"},"volume":"g18"},{"action":"v3_op_observe","params":{"volume":"g19"},"volume":"g19"},{"action":"v3_op_observe","params":{"volume":"g20"},"volume":"g20"},{"action":"v3_op_observe","params":{"volume":"g21"},"volume":"g21"},{"action":"v3_op_observe","params":{"volume":"g22"},"volume":"g22"},{"action":"v3_op_observe","params":{"volume":"g23"},"volume":"g23"},{"action":"v3_op_observe","params":{"volume":"g24"},"volume":"g24"},{"action":"v3_op_observe","params":{"volume":"g25"},"volume":"g25"},{"action":"v3_op_observe","params":{"volume":"g26"},"volume":"g26"},{"action":"v3_op_observe","params":{"volume":"g27"},"volume":"g27"},{"action":"v3_op_observe","params":{"volume":"g28"},"volume":"g28"},{"action":"v3_op_observe","params":{"volume":"g29"},"volume":"g29"},{"action":"v3_op_observe","params":{"volume":"g30"},"volume":"g30"},{"action":"v3_op_observe","params":{"volume":"g31"},"volume":"g31"},{"action":"v3_op_observe","params":{"volume":"g32"},"volume":"g32"},{"action":"v3_op_observe","params":{"volume":"g33"},"volume":"g33"},{"action":"v3_op_observe","params":{"volume":"g34"},"volume":"g34"},{"action":"v3_op_observe","params":{"volume":"g35"},"volume":"g35"},{"action":"v3_op_observe","params":{"volume":"g36"},"volume":"g36"},{"action":"v3_op_observe","params":{"volume":"g37"},"volume":"g37"},{"action":"v3_op_observe","params":{"volume":"g38"},"volume":"g38"},{"action":"v3_op_observe","params":{"volume":"g39"},"volume":"g39"},{"action":"v3_op_observe","params":{"volume":"g40"},"volume":"g40"},{"action":"v3_op_observe","params":{"volume":"g41"},"volume":"g41"},{"action":"v3_op_observe","params":{"volume":"g42"},"volume":"g42"},{"action":"v3_op_observe","params":{"volume":"g43"},"volume":"g43"},{"action":"v3_op_observe","params":{"volume":"g44"},"volume":"g44"},{"action":"v3_op_observe","params":{"volume":"g45"},"volume":"g45"},{"action":"v3_op_observe","params":{"volume":"g46"},"volume":"g46"},{"action":"v3_op_observe","params":{"volume":"g47"},"volume":"g47"},{"action":"v3_op_observe","params":{"volume":"g48"},"volume":"g48"},{"action":"v3_op_observe","params":{"volume":"g49"},"volume":"g49"},{"action":"v3_op_observe","params":{"volume":"g50"},"volume":"g50"},{"action":"v3_op_observe","params":{"volume":"g51"},"volume":"g51"},{"action":"v3_op_observe","params":{"volume":"g52"},"volume":"g52"},{"action":"v3_op_observe","params":{"volume":"g53"},"volume":"g53"},{"action":"v3_op_observe","params":{"volume":"g54"},"volume":"g54"},{"action":"v3_op_observe","params":{"volume":"g55"},"volume":"g55"},{"action":"v3_op_observe","params":{"volume":"g56"},"volume":"g56"},{"action":"v3_op_observe","params":{"volume":"g57"},"volume":"g57"},{"action":"v3_op_observe","params":{"volume":"g58"},"volume":"g58"},{"action":"v3_op_observe","params":{"volume":"g59"},"volume":"g59"},{"action":"v3_op_observe","params":{"volume":"g60"},"volume":"g60"},{"action":"v3_op_observe","params":{"volume":"g61"},"volume":"g61"},{"action":"v3_op_observe","params":{"volume":"g62"},"volume":"g62"},{"action":"v3_op_observe","params":{"volume":"g63"},"volume":"g63"},{"action":"v3_op_observe","params":{"volume":"g64"},"volume":"g64"},{"action":"v3_op_observe","params":{"volume":"g65"},"volume":"g65"},{"action":"v3_op_observe","params":{"volume":"g66"},"volume":"g66"},{"action":"v3_op_observe","params":{"volume":"g67"},"volume":"g67"},{"action":"v3_op_observe","params":{"volume":"g68"},"volume":"g68"},{"action":"v3_op_observe","params":{"volume":"g69"},"volume":"g69"},{"action":"v3_op_observe","params":{"volume":"g70"},"volume":"g70"},{"action":"v3_op_observe","params":{"volume":"g71"},"volume":"g71"},{"action":"v3_op_observe","params":{"volume":"g72"},"volume":"g72"},{"action":"v3_op_observe","params":{"volume":"g73"},"volume":"g73"},{"action":"v3_op_observe","params":{"volume":"g74"},"volume":"g74"},{"action":"v3_op_observe","params":{"volume":"g75"},"volume":"g75"},{"action":"v3_op_observe","params":{"volume":"g76"},"volume":"g76"},{"action":"v3_op_observe","params":{"volume":"g77"},"volume":"g77"},{"action":"v3_op_observe","params":{"volume":"g78"},"volume":"g78"},{"action":"v3_op_observe","params":{"volume":"g79"},"volume":"g79"},{"action":"v3_op_observe","params":{"volume":"g80"},"volume":"g80"},{"action":"v3_op_observe","params":{"volume":"g81"},"volume":"g81"},{"action":"v3_op_observe","params":{"volume":"g82"},"volume":"g82"},{"action":"v3_op_observe","params":{"volume":"g83"},"volume":"g83"},{"action":"v3_op_observe","params":{"volume":"g84"},"volume":"g84"},{"action":"v3_op_observe","params":{"volume":"g85"},"volume":"g85"},{"action":"v3_op_observe","params":{"volume":"g86"},"volume":"g86"},{"action":"v3_op_observe","params":{"volume":"g87"},"volume":"g87"},{"action":"v3_op_observe","params":{"volume":"g88"},"volume":"g88"},{"action":"v3_op_observe","params":{"volume":"g89"},"volume":"g89"},{"action":"v3_op_observe","params":{"volume":"g90"},"volume":"g90"},{"action":"v3_op_observe","params":{"volume":"g91"},"volume":"g91"},{"action":"v3_op_observe","params":{"volume":"g92"},"volume":"g92"},{"action":"v3_op_observe","params":{"volume":"g93"},"volume":"g93"},{"action":"v3_op_observe","params":{"volume":"g94"},"volume":"g94"},{"action":"v3_op_observe","params":{"volume":"g95"},"volume":"g95"},{"action":"v3_op_observe","params":{"volume":"g96"},"volume":"g96"},{"action":"v3_op_observe","params":{"volume":"g97"},"volume":"g97"},{"action":"v3_op_observe","params":{"volume":"g98"},"volume":"g98"},{"action":"v3_op_observe","params":{"volume":"g99"},"volume":"g99"},{"action":"v3_op_observe","params":{"volume":"g100"},"volume":"g100"},{"action":"v3_op_observe","params":{"volume":"g101"},"volume":"g101"},{"action":"v3_op_observe","params":{"volume":"g102"},"volume":"g102"},{"action":"v3_op_observe","params":{"volume":"g103"},"volume":"g103"},{"action":"v3_op_observe","params":{"volume":"g104"},"volume":"g104"},{"action":"v3_op_observe","params":{"volume":"g105"},"volume":"g105"},{"action":"v3_op_observe","params":{"volume":"g106"},"volume":"g106"},{"action":"v3_op_observe","params":{"volume":"g107"},"volume":"g107"},{"action":"v3_op_observe","params":{"volume":"g108"},"volume":"g108"},{"action":"v3_op_observe","params":{"volume":"g109"},"volume":"g109"},{"action":"v3_op_observe","params":{"volume":"g110"},"volume":"g110"},{"action":"v3_op_observe","params":{"volume":"g111"},"volume":"g111"},{"action":"v3_op_observe","params":{"volume":"g112"},"volume":"g112"},{"action":"v3_op_observe","params":{"volume":"g113"},"volume":"g113"},{"action":"v3_op_observe","params":{"volume":"g114"},"volume":"g114"},{"action":"v3_op_observe","params":{"volume":"g115"},"volume":"g115"},{"action":"v3_op_observe","params":{"volume":"g116"},"volume":"g116"},{"action":"v3_op_observe","params":{"volume":"g117"},"volume":"g117"},{"action":"v3_op_observe","params":{"volume":"g118"},"volume":"g118"},{"action":"v3_op_observe","params":{"volume":"g119"},"volume":"g119"},{"action":"v3_op_observe","params":{"volume":"g120"},"volume":"g120"},{"action":"v3_op_observe","params":{"volume":"g121"},"volume":"g121"},{"action":"v3_op_observe","params":{"volume":"g122"},"volume":"g122"},{"action":"v3_op_observe","params":{"volume":"g123"},"volume":"g123"}]}
+observe  observe g124  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g125  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g126  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g113  null {"action":"v3_op_write","opno":285,"params":{"lbas":"3 7","round":"g285","volume":"g113"}}
+invoke  write g113  null null
+complete  write g113 ok null null
+invoke  write g113  null null
+complete  write g113 ok null null
+observe gen gen_step g127  null {"action":"v3_op_create","opno":286,"params":{"volume":"g127"}}
+invoke  create g127  null null
+complete  create g127 ok null null
+observe gen gen_step g113  null {"action":"v3_op_read","forced":"readback","opno":287,"params":{"lbas":"0 1 2 3","volume":"g113"}}
+invoke  read g113  null null
+complete  read g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_read","forced":"readback","opno":288,"params":{"lbas":"5 6 7","volume":"g113"}}
+invoke  read g113  null null
+complete  read g113 ok null null
+observe gen gen_step g113  null {"action":"v3_op_stop","opno":289,"params":{"volume":"g113"}}
+invoke  stop g113  null null
+complete  stop g113 ok null null
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":290,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g128  null {"action":"v3_op_create","opno":291,"params":{"volume":"g128"}}
+invoke  create g128  null null
+complete  create g128 ok null null
+observe gen gen_step g127  null {"action":"v3_op_attach","opno":292,"params":{"host":"0","volume":"g127"}}
+invoke  attach g127  null null
+complete  attach g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_delete","negative":"delete while attached","opno":293,"params":{"expect":"refused","volume":"g127"}}
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  delete g127  null null
+complete  delete g127 refused null null
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g127  null {"action":"v3_op_read","opno":294,"params":{"lbas":"0","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_read","opno":295,"params":{"lbas":"5","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_read","opno":296,"params":{"lbas":"3","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":297,"params":{"lbas":"3 4","round":"g297","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":298,"params":{"lbas":"2","round":"g298","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":299,"params":{"lbas":"6","round":"g299","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g113  null {"action":"v3_op_observe","forced":"lease","opno":300,"params":{"volume":"g113"}}
+observe  observe g113  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":301,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g127  null {"action":"v3_op_read","opno":302,"params":{"lbas":"2 3 4 6","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":303,"params":{"lbas":"0 6 2 7","round":"g303","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":304,"params":{"lbas":"2","round":"g304","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":305,"params":{"lbas":"4 0","round":"g305","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g129  null {"action":"v3_op_create","opno":306,"params":{"volume":"g129"}}
+invoke  create g129  null null
+complete  create g129 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":307,"params":{"lbas":"2","round":"g307","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g111  null {"action":"v3_op_create","negative":"create a deleted name","opno":308,"params":{"expect":"refused","volume":"g111"}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g111  null null
+complete  create g111 refused null null
+observe  observe g111  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g127  null {"action":"v3_op_snapshot","opno":309,"params":{"name":"g127-s1","volume":"g127"}}
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g127  null null
+complete  snapshot g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_read","opno":310,"params":{"lbas":"0 7","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_read","opno":311,"params":{"lbas":"2 3 7","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":312,"params":{"lbas":"7 6 3 5","round":"g312","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":313,"params":{"lbas":"5 7 1 3","round":"g313","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_snapshot_delete","opno":314,"params":{"name":"g127-s1","volume":"g127"}}
+invoke  snapshot_delete g127  null null
+complete  snapshot_delete g127 ok null null
+observe gen gen_step g130  null {"action":"v3_op_create","opno":315,"params":{"volume":"g130"}}
+invoke  create g130  null null
+complete  create g130 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":316,"params":{"lbas":"0","round":"g316","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_snapshot","opno":317,"params":{"name":"g127-s2","volume":"g127"}}
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  snapshot g127  null null
+complete  snapshot g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_read","opno":318,"params":{"lbas":"3 4 6 7","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_read","opno":319,"params":{"lbas":"0 2 3 6","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g131  null {"action":"v3_op_create","opno":320,"params":{"volume":"g131"}}
+invoke  create g131  null null
+complete  create g131 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":321,"params":{"lbas":"2 7 4","round":"g321","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_restore","negative":"restore into an existing name","opno":322,"params":{"expect":"refused","snapshot":"g127-s2","target_volume":"g91","volume":"g127"}}
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  restore g127  null null
+complete  restore g127 refused null null
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g127  null {"action":"v3_op_read","opno":323,"params":{"lbas":"0 7","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":324,"params":{"lbas":"1 5","round":"g324","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_write","opno":325,"params":{"lbas":"5 6 0","round":"g325","volume":"g127"}}
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+invoke  write g127  null null
+complete  write g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_read","opno":326,"params":{"lbas":"4 5","volume":"g127"}}
+invoke  read g127  null null
+complete  read g127 ok null null
+observe gen gen_step g127  null {"action":"v3_op_snapshot_delete","opno":327,"params":{"name":"g127-s2","volume":"g127"}}
+invoke  snapshot_delete g127  null null
+complete  snapshot_delete g127 ok null null
+observe runner healthy   null {"down":[],"healthy":true,"not_serving":[]}
+observe gen gen_step g1  null {"action":"v3_op_observe","forced":"tail","opno":328,"params":{"volume":"g1"}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g62  null {"action":"v3_op_observe","forced":"tail","opno":329,"params":{"volume":"g62"}}
+observe  observe g62  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g84  null {"action":"v3_op_observe","forced":"tail","opno":330,"params":{"volume":"g84"}}
+observe  observe g84  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g128  null {"action":"v3_op_delete","forced":"tail","opno":331,"params":{"volume":"g128"}}
+invoke  delete g128  null null
+complete  delete g128 ok null null
+observe gen gen_step g91  null {"action":"v3_op_delete","forced":"tail","opno":332,"params":{"volume":"g91"}}
+invoke  delete g91  null null
+complete  delete g91 ok null null
+observe gen gen_step g128  null {"action":"v3_op_observe","forced":"tail","opno":333,"params":{"volume":"g128"}}
+observe  observe g128  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g91  null {"action":"v3_op_observe","forced":"tail","opno":334,"params":{"volume":"g91"}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_step g91  null {"action":"v3_op_create","forced":"tail","negative":"create a deleted name","opno":335,"params":{"expect":"refused","volume":"g91"}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  create g91  null null
+complete  create g91 refused null null
+observe  observe g91  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_sweep   null {"ops":[{"action":"v3_op_observe","params":{"volume":"g1"},"volume":"g1"},{"action":"v3_op_observe","params":{"volume":"g2"},"volume":"g2"},{"action":"v3_op_observe","params":{"volume":"g3"},"volume":"g3"},{"action":"v3_op_observe","params":{"volume":"g4"},"volume":"g4"},{"action":"v3_op_observe","params":{"volume":"g5"},"volume":"g5"},{"action":"v3_op_observe","params":{"volume":"g6"},"volume":"g6"},{"action":"v3_op_observe","params":{"volume":"g7"},"volume":"g7"},{"action":"v3_op_observe","params":{"volume":"g8"},"volume":"g8"},{"action":"v3_op_observe","params":{"volume":"g9"},"volume":"g9"},{"action":"v3_op_observe","params":{"volume":"g10"},"volume":"g10"},{"action":"v3_op_observe","params":{"volume":"g11"},"volume":"g11"},{"action":"v3_op_observe","params":{"volume":"g12"},"volume":"g12"},{"action":"v3_op_observe","params":{"volume":"g13"},"volume":"g13"},{"action":"v3_op_observe","params":{"volume":"g14"},"volume":"g14"},{"action":"v3_op_observe","params":{"volume":"g15"},"volume":"g15"},{"action":"v3_op_observe","params":{"volume":"g16"},"volume":"g16"},{"action":"v3_op_observe","params":{"volume":"g17"},"volume":"g17"},{"action":"v3_op_observe","params":{"volume":"g18"},"volume":"g18"},{"action":"v3_op_observe","params":{"volume":"g19"},"volume":"g19"},{"action":"v3_op_observe","params":{"volume":"g20"},"volume":"g20"},{"action":"v3_op_observe","params":{"volume":"g21"},"volume":"g21"},{"action":"v3_op_observe","params":{"volume":"g22"},"volume":"g22"},{"action":"v3_op_observe","params":{"volume":"g23"},"volume":"g23"},{"action":"v3_op_observe","params":{"volume":"g24"},"volume":"g24"},{"action":"v3_op_observe","params":{"volume":"g25"},"volume":"g25"},{"action":"v3_op_observe","params":{"volume":"g26"},"volume":"g26"},{"action":"v3_op_observe","params":{"volume":"g27"},"volume":"g27"},{"action":"v3_op_observe","params":{"volume":"g28"},"volume":"g28"},{"action":"v3_op_observe","params":{"volume":"g29"},"volume":"g29"},{"action":"v3_op_observe","params":{"volume":"g30"},"volume":"g30"},{"action":"v3_op_observe","params":{"volume":"g31"},"volume":"g31"},{"action":"v3_op_observe","params":{"volume":"g32"},"volume":"g32"},{"action":"v3_op_observe","params":{"volume":"g33"},"volume":"g33"},{"action":"v3_op_observe","params":{"volume":"g34"},"volume":"g34"},{"action":"v3_op_observe","params":{"volume":"g35"},"volume":"g35"},{"action":"v3_op_observe","params":{"volume":"g36"},"volume":"g36"},{"action":"v3_op_observe","params":{"volume":"g37"},"volume":"g37"},{"action":"v3_op_observe","params":{"volume":"g38"},"volume":"g38"},{"action":"v3_op_observe","params":{"volume":"g39"},"volume":"g39"},{"action":"v3_op_observe","params":{"volume":"g40"},"volume":"g40"},{"action":"v3_op_observe","params":{"volume":"g41"},"volume":"g41"},{"action":"v3_op_observe","params":{"volume":"g42"},"volume":"g42"},{"action":"v3_op_observe","params":{"volume":"g43"},"volume":"g43"},{"action":"v3_op_observe","params":{"volume":"g44"},"volume":"g44"},{"action":"v3_op_observe","params":{"volume":"g45"},"volume":"g45"},{"action":"v3_op_observe","params":{"volume":"g46"},"volume":"g46"},{"action":"v3_op_observe","params":{"volume":"g47"},"volume":"g47"},{"action":"v3_op_observe","params":{"volume":"g48"},"volume":"g48"},{"action":"v3_op_observe","params":{"volume":"g49"},"volume":"g49"},{"action":"v3_op_observe","params":{"volume":"g50"},"volume":"g50"},{"action":"v3_op_observe","params":{"volume":"g51"},"volume":"g51"},{"action":"v3_op_observe","params":{"volume":"g52"},"volume":"g52"},{"action":"v3_op_observe","params":{"volume":"g53"},"volume":"g53"},{"action":"v3_op_observe","params":{"volume":"g54"},"volume":"g54"},{"action":"v3_op_observe","params":{"volume":"g55"},"volume":"g55"},{"action":"v3_op_observe","params":{"volume":"g56"},"volume":"g56"},{"action":"v3_op_observe","params":{"volume":"g57"},"volume":"g57"},{"action":"v3_op_observe","params":{"volume":"g58"},"volume":"g58"},{"action":"v3_op_observe","params":{"volume":"g59"},"volume":"g59"},{"action":"v3_op_observe","params":{"volume":"g60"},"volume":"g60"},{"action":"v3_op_observe","params":{"volume":"g61"},"volume":"g61"},{"action":"v3_op_observe","params":{"volume":"g62"},"volume":"g62"},{"action":"v3_op_observe","params":{"volume":"g63"},"volume":"g63"},{"action":"v3_op_observe","params":{"volume":"g64"},"volume":"g64"},{"action":"v3_op_observe","params":{"volume":"g65"},"volume":"g65"},{"action":"v3_op_observe","params":{"volume":"g66"},"volume":"g66"},{"action":"v3_op_observe","params":{"volume":"g67"},"volume":"g67"},{"action":"v3_op_observe","params":{"volume":"g68"},"volume":"g68"},{"action":"v3_op_observe","params":{"volume":"g69"},"volume":"g69"},{"action":"v3_op_observe","params":{"volume":"g70"},"volume":"g70"},{"action":"v3_op_observe","params":{"volume":"g71"},"volume":"g71"},{"action":"v3_op_observe","params":{"volume":"g72"},"volume":"g72"},{"action":"v3_op_observe","params":{"volume":"g73"},"volume":"g73"},{"action":"v3_op_observe","params":{"volume":"g74"},"volume":"g74"},{"action":"v3_op_observe","params":{"volume":"g75"},"volume":"g75"},{"action":"v3_op_observe","params":{"volume":"g76"},"volume":"g76"},{"action":"v3_op_observe","params":{"volume":"g77"},"volume":"g77"},{"action":"v3_op_observe","params":{"volume":"g78"},"volume":"g78"},{"action":"v3_op_observe","params":{"volume":"g79"},"volume":"g79"},{"action":"v3_op_observe","params":{"volume":"g80"},"volume":"g80"},{"action":"v3_op_observe","params":{"volume":"g81"},"volume":"g81"},{"action":"v3_op_observe","params":{"volume":"g82"},"volume":"g82"},{"action":"v3_op_observe","params":{"volume":"g83"},"volume":"g83"},{"action":"v3_op_observe","params":{"volume":"g84"},"volume":"g84"},{"action":"v3_op_observe","params":{"volume":"g85"},"volume":"g85"},{"action":"v3_op_observe","params":{"volume":"g86"},"volume":"g86"},{"action":"v3_op_observe","params":{"volume":"g87"},"volume":"g87"},{"action":"v3_op_observe","params":{"volume":"g88"},"volume":"g88"},{"action":"v3_op_observe","params":{"volume":"g89"},"volume":"g89"},{"action":"v3_op_observe","params":{"volume":"g90"},"volume":"g90"},{"action":"v3_op_observe","params":{"volume":"g91"},"volume":"g91"},{"action":"v3_op_observe","params":{"volume":"g92"},"volume":"g92"},{"action":"v3_op_observe","params":{"volume":"g93"},"volume":"g93"},{"action":"v3_op_observe","params":{"volume":"g94"},"volume":"g94"},{"action":"v3_op_observe","params":{"volume":"g95"},"volume":"g95"},{"action":"v3_op_observe","params":{"volume":"g96"},"volume":"g96"},{"action":"v3_op_observe","params":{"volume":"g97"},"volume":"g97"},{"action":"v3_op_observe","params":{"volume":"g98"},"volume":"g98"},{"action":"v3_op_observe","params":{"volume":"g99"},"volume":"g99"},{"action":"v3_op_observe","params":{"volume":"g100"},"volume":"g100"},{"action":"v3_op_observe","params":{"volume":"g101"},"volume":"g101"},{"action":"v3_op_observe","params":{"volume":"g102"},"volume":"g102"},{"action":"v3_op_observe","params":{"volume":"g103"},"volume":"g103"},{"action":"v3_op_observe","params":{"volume":"g104"},"volume":"g104"},{"action":"v3_op_observe","params":{"volume":"g105"},"volume":"g105"},{"action":"v3_op_observe","params":{"volume":"g106"},"volume":"g106"},{"action":"v3_op_observe","params":{"volume":"g107"},"volume":"g107"},{"action":"v3_op_observe","params":{"volume":"g108"},"volume":"g108"},{"action":"v3_op_observe","params":{"volume":"g109"},"volume":"g109"},{"action":"v3_op_observe","params":{"volume":"g110"},"volume":"g110"},{"action":"v3_op_observe","params":{"volume":"g111"},"volume":"g111"},{"action":"v3_op_observe","params":{"volume":"g112"},"volume":"g112"},{"action":"v3_op_observe","params":{"volume":"g113"},"volume":"g113"},{"action":"v3_op_observe","params":{"volume":"g114"},"volume":"g114"},{"action":"v3_op_observe","params":{"volume":"g115"},"volume":"g115"},{"action":"v3_op_observe","params":{"volume":"g116"},"volume":"g116"},{"action":"v3_op_observe","params":{"volume":"g117"},"volume":"g117"},{"action":"v3_op_observe","params":{"volume":"g118"},"volume":"g118"},{"action":"v3_op_observe","params":{"volume":"g119"},"volume":"g119"},{"action":"v3_op_observe","params":{"volume":"g120"},"volume":"g120"},{"action":"v3_op_observe","params":{"volume":"g121"},"volume":"g121"},{"action":"v3_op_observe","params":{"volume":"g122"},"volume":"g122"},{"action":"v3_op_observe","params":{"volume":"g123"},"volume":"g123"},{"action":"v3_op_observe","params":{"volume":"g124"},"volume":"g124"},{"action":"v3_op_observe","params":{"volume":"g125"},"volume":"g125"},{"action":"v3_op_observe","params":{"volume":"g126"},"volume":"g126"},{"action":"v3_op_read","params":{"lbas":"0 1 2 3","volume":"g127"},"volume":"g127"},{"action":"v3_op_read","params":{"lbas":"4 5 6 7","volume":"g127"},"volume":"g127"},{"action":"v3_op_observe","params":{"volume":"g127"},"volume":"g127"},{"action":"v3_op_observe","params":{"volume":"g128"},"volume":"g128"},{"action":"v3_op_observe","params":{"volume":"g129"},"volume":"g129"},{"action":"v3_op_observe","params":{"volume":"g130"},"volume":"g130"},{"action":"v3_op_observe","params":{"volume":"g131"},"volume":"g131"}]}
 observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g2  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g3  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
@@ -1643,5 +1621,17 @@ observe  observe g120  null {"workspace":{"exit":0,"text":["lease state: expired
 observe  observe g121  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g122  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 observe  observe g123  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
-observe gen gen_coverage   null {"actions":{"v3_op_attach":13,"v3_op_create":122,"v3_op_delete":11,"v3_op_observe":5,"v3_op_read":70,"v3_op_restore":3,"v3_op_snapshot":12,"v3_op_snapshot_delete":11,"v3_op_stop":3,"v3_op_write":79},"cells":{"v3_op_attach|created":13,"v3_op_create|deleted":1,"v3_op_create|unborn":121,"v3_op_delete|created":1,"v3_op_delete|serving":8,"v3_op_delete|stopped":2,"v3_op_observe|deleted":2,"v3_op_observe|stopped":1,"v3_op_observe|unknown":2,"v3_op_read|serving":70,"v3_op_restore|serving":3,"v3_op_snapshot_delete|serving":6,"v3_op_snapshot_delete|stopped":5,"v3_op_snapshot|serving":12,"v3_op_stop|serving":3,"v3_op_write|serving":79},"cells_never_reached":["v3_op_attach|moved","v3_op_delete|moved","v3_op_delete|reserved","v3_op_move|serving","v3_op_release|serving","v3_op_release|stopped","while_down|v3_op_delete","while_down|v3_op_move","while_down|v3_op_release","while_down|v3_op_restore","while_down|v3_op_stop"],"drawn":300,"ended":"ops","estimated_ops_per_hour":924,"fault_cells":{"kill|blockvolume:0":6,"kill|blockvolume:1":5,"kill|restore_dependency_outside_pair_window":4,"restart|blockvolume:0":6,"restart|blockvolume:1":5,"while_down|v3_op_attach":8,"while_down|v3_op_create":109,"while_down|v3_op_read":7,"while_down|v3_op_snapshot":2,"while_down|v3_op_snapshot_delete":1,"while_down|v3_op_write":9},"forced":31,"ordinary_never_ran":["v3_op_move"],"pair_hold":{"deflected_fault_targets":0,"deflected_store_pause_detaches":0,"dependency_kills_in_hold":1,"dependency_kills_outside_hold":4,"held_ops":40,"learnt_ops":329,"longest_hold_ops":27,"pairs":2,"withheld_draws":18,"withheld_ops":35},"pairs_c3":[{"pair":"g1|g62","source_to_target":true,"target_to_source":true},{"pair":"g1|g90","source_to_target":true,"target_to_source":true}],"proposed":329}
+observe  observe g124  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g125  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g126  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+invoke  read g127  null null
+complete  read g127 ok null null
+invoke  read g127  null null
+complete  read g127 ok null null
+observe  observe g127  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g128  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g129  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g130  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe  observe g131  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
+observe gen gen_coverage   null {"actions":{"v3_op_attach":17,"v3_op_create":137,"v3_op_delete":9,"v3_op_observe":8,"v3_op_read":63,"v3_op_restore":6,"v3_op_snapshot":12,"v3_op_snapshot_delete":4,"v3_op_stop":4,"v3_op_write":75},"cells":{"v3_op_attach|created":17,"v3_op_create|deleted":9,"v3_op_create|unborn":128,"v3_op_delete|created":2,"v3_op_delete|serving":6,"v3_op_delete|stopped":1,"v3_op_observe|deleted":2,"v3_op_observe|stopped":3,"v3_op_observe|unknown":2,"v3_op_observe|unsettled":1,"v3_op_read|serving":63,"v3_op_restore|serving":6,"v3_op_snapshot_delete|serving":4,"v3_op_snapshot|serving":12,"v3_op_stop|serving":4,"v3_op_write|serving":75},"cells_never_reached":["v3_op_attach|moved","v3_op_delete|moved","v3_op_delete|reserved","v3_op_move|serving","v3_op_release|serving","v3_op_release|stopped","v3_op_snapshot_delete|stopped","while_down|v3_op_delete","while_down|v3_op_move","while_down|v3_op_release","while_down|v3_op_restore","while_down|v3_op_snapshot_delete"],"drawn":300,"ended":"ops","estimated_ops_per_hour":1002,"fault_cells":{"kill|blockvolume:0":6,"kill|blockvolume:1":5,"kill|restore_dependency_outside_pair_window":3,"restart|blockvolume:0":6,"restart|blockvolume:1":5,"while_down|v3_op_attach":10,"while_down|v3_op_create":112,"while_down|v3_op_read":3,"while_down|v3_op_snapshot":2,"while_down|v3_op_stop":1,"while_down|v3_op_write":8},"forced":36,"notes":["pair not exercised: g1|g84: g84: out of the run (an unknown outcome)","pair not exercised: g1|g91: g1: out of the run (an unknown outcome)"],"ordinary_never_ran":["v3_op_move"],"pair_hold":{"deflected_fault_targets":0,"deflected_store_pause_detaches":0,"dependency_kills_in_hold":2,"dependency_kills_outside_hold":3,"held_ops":46,"learnt_ops":335,"longest_hold_ops":21,"pairs":3,"withheld_draws":15,"withheld_ops":27},"pairs_c3":[{"pair":"g1|g62","source_to_target":true,"target_to_source":true},{"pair":"g1|g84","source_to_target":false,"target_to_source":false},{"pair":"g1|g91","source_to_target":true,"target_to_source":false}],"proposed":335}
 end     null {"open_invocations":0}

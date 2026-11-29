@@ -378,3 +378,19 @@ func TestNightSaysWhatCutARunShort(t *testing.T) {
 		t.Fatalf("the night does not say what cut the run short: %v", rep.Findings)
 	}
 }
+
+// The night prints each run's C3 exempt directions (checks.json
+// c3_exemption) with its hold line.
+func TestNightPrintsTheC3ExemptDirections(t *testing.T) {
+	h := historyFile(t, "C0,C3")
+	ck := writeJSON(t, "checks.json", map[string]any{"C0": map[string]any{"verdict": "PASS", "judged": 3},
+		"C3": map[string]any{"verdict": "PASS", "judged": 9, "exempt_directions": 1}})
+	cov := writeJSON(t, "gen-coverage.json", map[string]any{"cells": map[string]int{"c": 1}, "pair_hold": map[string]any{"pairs": 2, "learnt_ops": 10}})
+	rep := Judge(7, []NightRun{{Index: 0, Exit: 0, Coverage: cov, Checks: ck, History: h}})
+	if l := rep.Runs[0].HoldLine; !strings.HasSuffix(l, "; C3 exempt directions 1") {
+		t.Fatalf("hold line %q", l)
+	}
+	if e := rep.Runs[0].C3Exempt; e == nil || *e != 1 {
+		t.Fatalf("C3 exempt %v", e)
+	}
+}

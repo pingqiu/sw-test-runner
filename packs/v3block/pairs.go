@@ -68,6 +68,14 @@ type c3Pair struct {
 	tries    [2]int  // windows queued
 	open     [2]bool // a window of the direction still has steps
 	gaveUp   [2]bool // pairTries windows ran without exercising it
+	// aside: the pair set aside for the release probe (setAside): its
+	// target -> source direction is replaced by the probe window, which
+	// stops (probe 1) or stops and reserves (probe 2) the source and then
+	// releases the unwritten target (the negative, refused); probed: that
+	// window ran.
+	aside  bool
+	probe  int
+	probed bool
 }
 
 // holdCost is what the pair holds took from the run (coverage
@@ -85,6 +93,9 @@ type holdCost struct {
 	// dependency while its pair is held, and outside any hold (the fault
 	// cell CellDepKill).
 	depKillsIn, depKillsOut int
+	// probeRestores: restores withheld from a source set aside for the
+	// release probe (Ordinary), counted per candidate list.
+	probeRestores int
 }
 
 // CellDepKill is the fault cell of a holder kill of a volume in a live
@@ -132,7 +143,11 @@ func (m *blockModel) CoverageExtra() map[string]any {
 	pairs := []any{}
 	for _, key := range slices.Sorted(maps.Keys(m.c3)) {
 		c := m.c3[key]
-		pairs = append(pairs, map[string]any{"pair": key, "source_to_target": c.ex[0], "target_to_source": c.ex[1]})
+		p := map[string]any{"pair": key, "source_to_target": c.ex[0], "target_to_source": c.ex[1]}
+		if c.aside {
+			p["set_aside"], p["probe"], p["probed"] = true, []string{"", "stop", "reserve"}[c.probe], c.probed
+		}
+		pairs = append(pairs, p)
 	}
 	return map[string]any{
 		"pair_hold": map[string]any{"pairs": len(m.c3), "withheld_ops": m.hold.withheld, "withheld_draws": m.hold.draws,
@@ -145,9 +160,54 @@ func (m *blockModel) CoverageExtra() map[string]any {
 
 // pairWin is the forced steps of one direction of a pair, run in order.
 type pairWin struct {
-	key string
-	dir int
-	ops []GenOp
+	key   string
+	dir   int
+	ops   []GenOp
+	probe bool // the release probe's window (its steps are forced "probe")
+	looks int  // the tail's lease observations for this probe
+}
+
+// probeLeaseLooks bounds the tail's lease observations for one release
+// probe; past it the probe is dropped and its direction stays owed.
+const probeLeaseLooks = 20
+
+// probeLeaseLook is the tail's observation of a release probe's source
+// whose lease is not yet seen expired (the reserve probe waits for it).
+func (m *blockModel) probeLeaseLook() (GenOp, bool) {
+	for i, w := range m.wins {
+		if !w.probe || w.ops[0].Action != "v3_op_delete" {
+			continue
+		}
+		v := m.vols[w.ops[0].Volume]
+		if v.state != stStopped || v.leaseLapsed {
+			continue
+		}
+		if w.looks >= probeLeaseLooks {
+			m.notes = append(m.notes, "release probe dropped: "+w.key+": the lease of "+v.name+" not seen expired in "+strconv.Itoa(probeLeaseLooks)+" observations")
+			m.probeDropped(w)
+			if c := m.c3[w.key]; c != nil {
+				c.open[w.dir] = false
+			}
+			m.wins = slices.Delete(m.wins, i, i+1)
+			return GenOp{}, false
+		}
+		w.looks++
+		o := m.Observe(v.name)
+		o.Forced = "lease"
+		return o, true
+	}
+	return GenOp{}, false
+}
+
+// probeSource says v is the source of a pair set aside whose probe has not
+// run.
+func (m *blockModel) probeSource(v *genVol) bool {
+	for _, c := range m.c3 {
+		if c.aside && !c.probed && c.src == v.name {
+			return true
+		}
+	}
+	return false
 }
 
 // c3Learn applies a learnt operation to the C3 facts: a restore answered ok
@@ -186,7 +246,11 @@ func (m *blockModel) c3Learn(o GenOp, outcome string) {
 			m.lastW[o.Volume][b] = wrote{m.clock, outcome == "ok"}
 		}
 	case "v3_op_read":
-		if outcome != "ok" {
+		// Only a forced window read counts: a direction a drawn read
+		// happened to exercise still gets its window, so it is exercised
+		// by construction (and C3 judges it either way). The emulated old
+		// policy counted any read.
+		if outcome != "ok" || (o.Forced != "pair" && !oldPairs) {
 			return
 		}
 		for _, c := range m.c3 {
@@ -332,8 +396,12 @@ func (m *blockModel) settlePairs(now bool) {
 			m.c3[key] = c
 		}
 		if why := pairLost(src, tgt); why != "" {
-			m.pairDrop(key, why)
-			continue
+			// The release probe stops (or reserves) its own source on
+			// purpose: the set-aside pair is not lost by it.
+			if !(c.aside && c.ex[0] && (src.state == stStopped || src.state == stReserved)) {
+				m.pairDrop(key, why)
+				continue
+			}
 		}
 		if serves(src) && serves(tgt) {
 			ready, seen := m.pairReady[key]
@@ -343,6 +411,9 @@ func (m *blockModel) settlePairs(now bool) {
 			for dir := 0; dir < 2; dir++ {
 				if c.ex[dir] || c.open[dir] || c.gaveUp[dir] {
 					continue
+				}
+				if dir == 1 && m.setAside(c, src, tgt) {
+					continue // the release probe stands for target -> source
 				}
 				if (dir == 1 || oldPairs) && !now && m.drawn-ready < pairDelay {
 					continue
@@ -362,11 +433,76 @@ func (m *blockModel) settlePairs(now bool) {
 				continue
 			}
 		}
-		if (c.ex[0] || c.gaveUp[0]) && (c.ex[1] || c.gaveUp[1]) && !c.open[0] && !c.open[1] {
+		if (c.ex[0] || c.gaveUp[0]) && (c.ex[1] || c.gaveUp[1] || c.probed) && !c.open[0] && !c.open[1] {
 			src.pairDone[key] = true
 			m.hold.lengths = append(m.hold.lengths, m.clock-c.at)
 		}
 	}
+}
+
+// setAside is the release probe (checks.json c3_exemption): ONE pair per
+// run, and only once the run has two or more restore pairs (a run never
+// trades its only C3 judgement for the probe), whose target is still
+// unwritten and names its source's chunk (the release-live negative's
+// precondition) and whose source has no other target. Its source -> target
+// window runs as for any pair; once that direction is exercised, the probe
+// window replaces target -> source: the source's dirty blocks read back, its
+// stop, for probe 2 its lease seen expired and the source-delete negative
+// that reserves it, then the release of the target (the negative, expected
+// refused). C3 exempts target -> source only from what the history then
+// shows. The probe (stop or reserve) is chosen by the drawn count's parity
+// at the choice, so the run's seed decides it and the random stream is not
+// drawn. It reports whether the pair's target -> source is the probe's.
+func (m *blockModel) setAside(c *c3Pair, src, tgt *genVol) bool {
+	if !c.aside {
+		if oldPairs || noHold || m.asideChosen || len(m.c3) < 2 || c.tries[1] > 0 || !tgt.inherited || tgt.rewrote || len(src.targets) != 1 {
+			return false
+		}
+		c.aside, c.probe, m.asideChosen = true, 1+m.drawn%2, true
+	}
+	if c.probed || c.open[1] || !c.ex[0] || c.open[0] {
+		return true
+	}
+	ops := m.readsOf(src, sortedLBAs(src.dirty), "probe")
+	stop := op("v3_op_stop", src.name)
+	stop.Forced = "probe"
+	ops = append(ops, stop)
+	if c.probe == 2 {
+		del := op("v3_op_delete", src.name, "retry_horizon", "true", "expect", "refused")
+		del.Negative, del.Forced = limDeleteSource, "probe"
+		ops = append(ops, del)
+	}
+	rel := op("v3_op_release", src.name, "target_volume", tgt.name, "expect", "refused")
+	rel.Negative, rel.Forced = limReleaseLive, "probe"
+	ops = append(ops, rel)
+	m.wins = append(m.wins, &pairWin{key: pairKey(src, tgt), dir: 1, ops: ops, probe: true})
+	c.tries[1]++
+	c.open[1] = true
+	return true
+}
+
+// probeState is dueState for a step of the release probe: the stop on the
+// serving source, the source-delete once its lease is seen expired, the
+// release while the source is stopped or reserved; a step whose volume
+// left otherwise is dropped.
+func (m *blockModel) probeState(o GenOp) string {
+	v := m.vols[o.Volume]
+	switch o.Action {
+	case "v3_op_delete":
+		switch {
+		case v.state == stStopped && v.leaseLapsed:
+			return "go"
+		case v.state == stStopped:
+			return "wait"
+		}
+		return "drop"
+	case "v3_op_release":
+		if v.state == stStopped || v.state == stReserved {
+			return "go"
+		}
+		return "drop"
+	}
+	return m.dueState(o)
 }
 
 // pairDrop ends a pair that can no longer be judged, with its note.
@@ -390,10 +526,15 @@ func (m *blockModel) pairDrop(key, why string) {
 func (m *blockModel) winNext() (GenOp, bool) {
 	for i := 0; i < len(m.wins); i++ {
 		w := m.wins[i]
-		switch m.dueState(w.ops[0]) {
+		state := m.dueState
+		if w.probe {
+			state = m.probeState
+		}
+		switch state(w.ops[0]) {
 		case "go":
 			return w.ops[0], true
 		case "drop":
+			m.probeDropped(w)
 			if c := m.c3[w.key]; c != nil {
 				c.open[w.dir] = false
 			}
@@ -413,6 +554,7 @@ func (m *blockModel) winLearnt(o GenOp) {
 			if len(w.ops) == 0 {
 				if c := m.c3[w.key]; c != nil {
 					c.open[w.dir] = false
+					c.probed = c.probed || w.probe
 				}
 				m.wins = slices.Delete(m.wins, i, i+1)
 			}
@@ -428,3 +570,35 @@ var noHold = false
 
 // held says v is held: a side of a pending pair, unless the hold is off.
 func (m *blockModel) held(v *genVol) bool { return !noHold && m.pending(v) }
+
+// probeTarget says v is the target of the set-aside pair whose probe has
+// not run: it stays unwritten (a master outage's writes leave it out).
+func (m *blockModel) probeTarget(v *genVol) bool {
+	for _, c := range m.c3 {
+		if c.aside && !c.probed && c.tgt == v.name {
+			return true
+		}
+	}
+	return false
+}
+
+// probeDropped handles a release probe window dropped before its end: while
+// its source's stop has not run, the pair is no longer set aside and gets
+// its ordinary target -> source window (C3 still judges it); once the
+// source is stopped, the direction stays owed (noted).
+func (m *blockModel) probeDropped(w *pairWin) {
+	if !w.probe {
+		return
+	}
+	c := m.c3[w.key]
+	if c == nil {
+		return
+	}
+	stopPending := slices.ContainsFunc(w.ops, func(o GenOp) bool { return o.Action == "v3_op_stop" })
+	if stopPending {
+		c.aside, c.probe, c.tries[1] = false, 0, 0
+		m.notes = append(m.notes, "release probe given up before its stop: "+w.key+": target -> source by its window")
+		return
+	}
+	m.notes = append(m.notes, "release probe dropped after its stop: "+w.key+": target -> source owed")
+}
