@@ -303,6 +303,10 @@ phases:
         node: host
         timeout: 2m
         cmd: sleep {{ past_fence_seconds }}
+      # Past the fence: a read of host 0's volume, expected never to answer
+      # ok (unknown or failed): whether a fenced holder still serves reads
+      # (NH judges it). Then the write past the fence.
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
       - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: c2}
       - {action: v3_op_observe, node: host, volume: v1}
       # host 1 (v2, the root namespace) observed serving during the cut

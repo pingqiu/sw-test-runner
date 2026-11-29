@@ -533,4 +533,8 @@ func TestT8ScenarioGatesAndHealthyAfterTheReconnect(t *testing.T) {
 	if !strings.Contains(got, "v3_op_restart_holder v3_op_read v3_op_healthy v3_op_fault_apply_net") {
 		t.Fatalf("no healthy look between the reconnect control and the cut: %s", got)
 	}
+	// Past the fence: the sleep, a read of host 0's volume, then the write.
+	if !strings.Contains(got, "exec v3_op_read v3_op_write v3_op_observe v3_op_observe v3_op_fault_restore_net") {
+		t.Fatalf("no read past the fence before the write: %s", got)
+	}
 }
