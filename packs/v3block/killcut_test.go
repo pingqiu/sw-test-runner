@@ -153,10 +153,18 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 			}
 			recs := closeRecords(t, a, path)
 			var done tr.HistoryRecord
+			cutInvoked, cutCompleted := false, false
 			for _, r := range recs {
+				if r.Verb == "cut" {
+					cutInvoked = cutInvoked || r.Kind == tr.HistoryInvoke
+					cutCompleted = cutCompleted || r.Kind == tr.HistoryComplete
+				}
 				if r.Kind == tr.HistoryComplete && r.Verb == "kill" {
 					done = r
 				}
+			}
+			if !cutInvoked || !cutCompleted {
+				t.Fatal("typed cut invocation/completion missing")
 			}
 			if (out["value"] == tr.OutcomeOK) != tc.want || done.Result["not_exercised"] != !tc.want {
 				t.Fatalf("result=%v, completion=%+v", out, done)
@@ -167,7 +175,8 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 				}
 				order := strings.Join(n.calls, "\n")
 				firstHead, kill, post := strings.Index(order, "ops chunk show"), strings.Index(order, "kill -KILL"), strings.LastIndex(order, "ops chunk show")
-				if !(firstHead < kill && kill < post) {
+				lastStatus := firstHead + strings.Index(order[firstHead:], "curl ")
+				if !(firstHead < lastStatus && lastStatus < kill && kill < post) {
 					t.Fatal("read/kill/read order", order)
 				}
 				v, err := loadVolume(a, "v1")
