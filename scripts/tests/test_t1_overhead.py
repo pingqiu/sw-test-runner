@@ -1,5 +1,8 @@
 import importlib.util
 import pathlib
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -68,5 +71,29 @@ class T1Tests(unittest.TestCase):
             with patch.object(self.m,'syncfs',side_effect=OSError('flush failed')):
                 with self.assertRaisesRegex(OSError,'flush failed'):
                     self.m.timed_workload('control',lambda:None,pathlib.Path(d))
+
+    def test_real_cli_plan_does_not_open_nonexistent_raw_device(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)/'manifest.json';m=self.manifest();m['target']='/dev/DOES-NOT-EXIST';p.write_text(json.dumps(m))
+            r=subprocess.run([sys.executable,str(SCRIPT),'--manifest',str(p),'--plan-only'],capture_output=True,text=True)
+            self.assertEqual(r.returncode,0,r.stderr)
+            self.assertFalse(json.loads(r.stdout)['counted'])
+            self.assertEqual(len(list(pathlib.Path(d).iterdir())),1)
+
+    def test_timeout_kills_and_reaps_its_group(self):
+        with patch.object(self.m.subprocess,'Popen') as pop, patch.object(self.m.os,'killpg',create=True) as kill:
+            pop.return_value.pid=123
+            pop.return_value.communicate.side_effect=[subprocess.TimeoutExpired('fio',1),('','')]
+            with self.assertRaises(TimeoutError):self.m.execute(['fio'],1)
+            self.assertEqual(pop.return_value.communicate.call_count,2)
+            if self.m.os.name=='posix':kill.assert_called_once()
+            else:pop.return_value.kill.assert_called_once()
+
+    def test_report_refuses_mixed_revisions_and_never_counts_partial_suite(self):
+        spec=importlib.util.spec_from_file_location('t1report',SCRIPT.parent/'report.py')
+        report=importlib.util.module_from_spec(spec);spec.loader.exec_module(report)
+        r=dict(status='PASS',counted=True,label='raw NVMe, read-only',product_revision='a',runner_revision='b',fio=[],workloads=[])
+        self.assertFalse(report.summarize([r])['counted'])
+        with self.assertRaises(ValueError):report.summarize([r,dict(r,product_revision='c')])
 
 if __name__=='__main__':unittest.main()

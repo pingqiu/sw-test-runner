@@ -63,6 +63,7 @@ def plan(m):
             argv=common+['--name='+name,'--rw='+rw,'--bs='+bs,'--iodepth='+str(qd),
                          '--ioengine='+('psync' if qd==1 else 'libaio')]
             if qd==1:argv+=['--fsync=1']
+            if rw in ('write','randwrite'):argv+=['--end_fsync=1']
             if kind=='raw-readonly':argv+=['--readonly']
             jobs.append(dict(name=name,repeat=repeat,label=LABELS[kind],argv=argv))
     return jobs
@@ -112,7 +113,10 @@ def timed_workload(name,operation,root):
 def check_pins(m):
     for pin in m.get('pins',[]):
         p=pathlib.Path(pin['path']);require(p.is_file() and not p.is_symlink(),'pin is not a regular file')
-        require(hashlib.sha256(p.read_bytes()).hexdigest()==pin['sha256'],'pin mismatch: '+str(p))
+        h=hashlib.sha256()
+        with p.open('rb') as f:
+            for block in iter(lambda:f.read(1024*1024),b''):h.update(block)
+        require(h.hexdigest()==pin['sha256'],'pin mismatch: '+str(p))
 
 def preflight(m,allow_mutating):
     require(sys.platform=='linux','execution requires Linux; plan is portable')
