@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -112,36 +113,34 @@ func (e *testExpiry) Err() error {
 	}
 }
 
-// enrollSeen is the real backend; it only reports each enrollment the scope
-// hands to it, before the backend sees it.
-type enrollSeen struct {
-	*SSHJobs
-	seen chan struct{}
-}
-
-func (b enrollSeen) Enroll(ctx context.Context, id string, a RunAdmission, s JobSpec) (ProcessIdentity, error) {
-	b.seen <- struct{}{}
-	return b.SSHJobs.Enroll(ctx, id, a, s)
-}
-
-// No wall clock decides this test. The run's work bound is the test binary's
-// own timeout, so the eight real enrollments finish whenever load lets them.
-// The ninth is cancelled by the run context reaching its deadline on the
-// test's signal, sent only once the ninth is inside the backend and all eight
-// default slots are proven held, so it can only be waiting for a slot.
-func TestCustodyDefaultCapacityStillWaitsAndCancels(t *testing.T) {
+// capacityWaitsAndCancels runs eight real services and a ninth start on the
+// native backend, its slots preset to preset when not 0, and returns what
+// the control judges: the ninth must be seen blocked at the slot
+// acquisition with every slot held, then end NOT_STARTED with
+// DeadlineExceeded when the run context expires on the test's signal, and
+// Close must succeed. No wall clock decides it: the work bound is the test
+// binary's timeout less a margin to cancel, kill, join and settle (refused
+// when less remains), so the eight real enrollments finish whenever load
+// lets them.
+func capacityWaitsAndCancels(t *testing.T, preset int) error {
+	t.Helper()
+	const margin = 60 * time.Second
 	a, b, spec := nativeCustodyParts(t)
-	bound, ok := t.Deadline()
-	if !ok {
-		bound = time.Now().Add(24 * time.Hour)
+	a.CleanupReserve = time.Minute // The product's ceiling, for settling the real services.
+	a.WorkDeadline = time.Now().Add(24 * time.Hour)
+	if bound, ok := t.Deadline(); ok {
+		a.WorkDeadline = bound.Add(-margin - a.CleanupReserve)
+		if time.Until(a.WorkDeadline) < 30*time.Second {
+			t.Fatalf("refused: %s left before the test timeout, below the %s margin plus the %s cleanup reserve plus 30 s of work", time.Until(bound).Round(time.Second), margin, a.CleanupReserve)
+		}
 	}
-	a.WorkDeadline = bound
-	a.CleanupReserve = time.Minute // The product's ceiling, for settling eight real services.
 	a.HardDeadline = a.WorkDeadline.Add(a.CleanupReserve)
+	if preset != 0 {
+		b.slots = make(chan struct{}, preset)
+	}
 	run := newTestExpiry()
 	t.Cleanup(run.expire)
-	backend := enrollSeen{b, make(chan struct{}, 9)}
-	s, err := NewRunScope(run, a, backend, func(context.Context, RunAdmission) error { return nil })
+	s, err := NewRunScope(run, a, b, func(context.Context, RunAdmission) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,29 +150,61 @@ func TestCustodyDefaultCapacityStillWaitsAndCancels(t *testing.T) {
 		if _, err := s.Start(spec); err != nil {
 			t.Fatal(err)
 		}
-		<-backend.seen
+	}
+	if n := enrollParked(); n != 0 {
+		t.Fatalf("%d enrollments already wait for a slot before the ninth", n)
 	}
 	ninth := make(chan error, 1)
 	go func() {
 		_, err := s.Start(spec)
 		ninth <- err
 	}()
-	select {
-	case <-backend.seen:
-	case err := <-ninth:
-		t.Fatalf("ninth service refused before it reached the backend: %v", err)
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for parked := false; !parked; {
+		select {
+		case err := <-ninth:
+			run.expire()
+			_ = s.Close()
+			return fmt.Errorf("the ninth service returned without waiting for a slot (admitted when nil): %v", err)
+		case <-tick.C:
+			parked = enrollParked() == 1
+		}
 	}
 	b.mu.Lock()
 	slots := b.slots
 	b.mu.Unlock()
 	if cap(slots) != 8 || len(slots) != 8 {
-		t.Fatalf("default limit is not eight held slots: cap %d held %d", cap(slots), len(slots))
+		run.expire()
+		<-ninth
+		_ = s.Close()
+		return fmt.Errorf("the default limit is not eight held slots: cap %d held %d", cap(slots), len(slots))
 	}
 	run.expire()
 	if err := <-ninth; !errors.Is(err, ErrJobNotStarted) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("default limit no longer bounds the ninth live service: %v", err)
+		_ = s.Close()
+		return fmt.Errorf("default limit no longer bounds the ninth live service: %v", err)
 	}
 	if err := s.Close(); err != nil {
+		return fmt.Errorf("close: %w", err)
+	}
+	return nil
+}
+
+// The default custody capacity bounds the ninth live service: it waits AT
+// the slot acquisition (observed there, all eight slots held) and is
+// cancelled when the run's context reaches its deadline.
+func TestCustodyDefaultCapacityStillWaitsAndCancels(t *testing.T) {
+	if err := capacityWaitsAndCancels(t, 0); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Red control of the test above: with nine slots the ninth service is
+// admitted, so the control must fail, by the admission.
+func TestCustodyCapacityControlFailsWhenANinthIsAdmitted(t *testing.T) {
+	err := capacityWaitsAndCancels(t, 9)
+	if err == nil || !strings.Contains(err.Error(), "returned without waiting for a slot (admitted when nil): <nil>") {
+		t.Fatalf("with nine slots the control did not fail by the admission: %v", err)
 	}
 }
