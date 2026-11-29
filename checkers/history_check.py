@@ -271,6 +271,12 @@ code is 0 only when every checker passes.
       silent zero), a loss before it FAILS; with no kill, host 0's last
       acknowledgement precedes host 1's first serving observation; the
       returning host 0 never serves and exits moved_exit (moved_reason).
+  NH  T8's partition heal (checks.json net_cut): V1, no write to a host-0
+      volume invoked after the cut + the serving bound is acknowledged until
+      host 0 serves again; V2, after the uncut host 0's holder serves again
+      by max(the cut + regrant, the uncut) + the start wait, every read
+      there returns what was acknowledged (overlaps allowed), and host 1
+      keeps serving through the cut.
   MO  a short master outage interrupts nothing (checks.json master_outage):
       the window runs from an ok kill of the master's completion to its next
       ok restart's completion on the history's clock; one at most
@@ -2892,7 +2898,122 @@ def fm(recs):
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm}
+def nh(recs):
+    """NH, T8's partition-heal kind after a network cut of host 0 (checks.json
+    net_cut, the same field row as FM), on the history's one clock:
+    V1 (both kinds): an ok write to a host-0 volume INVOKED later than the
+    cut proven + the serving bound (net_cut serving_bound_seconds: a holder
+    serves at most that long after its last renewal, which is at or before
+    the cut) and before host 0 is shown serving again after the uncut FAILS:
+    a write acknowledged after the fence.
+    V2 (the heal kind: a volume of host 0 with no forced move after the
+    cut): after the uncut, host 0's holder of the volume is shown serving
+    again (an identity-checked serving observation) by max(the cut + the
+    recovery regrant, the uncut) + the start wait; later FAILS (no such
+    observation while one lies past that deadline: FAIL; the history ending
+    first: coverage). Nothing acknowledged on host 0 is lost: each read on
+    host 0 after it serves again returns the last write acknowledged before
+    the read, or a write that overlaps the read or whose outcome was not ok
+    (it may or may not have landed); another value FAILS. Host 1 keeps
+    serving throughout: every observation of a host-1 volume between the
+    cut and the uncut that says serving false FAILS.
+    FAIL (not exercised) without a proven cut. The record shapes are FM's
+    (its docstring's history contract)."""
+    nc = NET_CUT
+    if not nc:
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product description states no net_cut row: NH does not judge']}
+    ops_ = operations(recs)
+    host0, host1, hf, sf = nc['host0'], nc['host1'], nc['host_field'], nc['serving_field']
+    bound, bwhere = nc['serving_bound_seconds'], nc['serving_bound_cite']
+    regrant, rwhere = RECOVERY['regrant']
+    wait, wwhere = RECOVERY['start_wait']
+    cuts = [(i, c) for i, c in ops_ if i['verb'] == 'fault_apply' and (i.get('args') or {}).get('fault_key') == nc['fault_key']
+            and c is not None and c['outcome'] == 'ok']
+    if not cuts:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no proven network cut (%s): NH not exercised' % nc['fault_key'])]}
+    f, notes, judged = [], [], 0
+    S = 10**9
+
+    def serving_obs(r, host):
+        res = r.get('result') or {}
+        return r['kind'] == 'observe' and res.get(hf) == host and res.get(sf) is True and res.get('pid') and res.get('start')
+
+    for cinv, ccomp in cuts:
+        t_cut = ccomp['mono_ns']
+        fence = t_cut + bound * S
+        uncut = next(((i, c) for i, c in ops_ if i['verb'] == 'fault_restore' and (i.get('args') or {}).get('fault_key') == nc['fault_key']
+                      and i['seq'] > ccomp['seq'] and c is not None and c['outcome'] == 'ok'), None)
+        # Host 0's volumes: every volume the history names on host 0.
+        vols0 = sorted({i.get('volume') for i, _ in ops_ if i.get('volume') and _fm_host(i, nc) == host0}
+                       | {r.get('volume') for r in recs if r['kind'] == 'observe' and (r.get('result') or {}).get(hf) == host0 and r.get('volume')})
+        if not vols0:
+            f.append(Coverage('cut seq %d: no volume named on host 0: NH not exercised' % cinv['seq']))
+        for vol in vols0:
+            name = 'cut seq %d, %s' % (cinv['seq'], vol)
+            back = next((r for r in recs if uncut is not None and r['seq'] > uncut[1]['seq'] and r.get('volume') == vol and serving_obs(r, host0)), None)
+            # V1: no acknowledgement after the fence, until host 0 serves again.
+            for i, c in ops_:
+                if i['verb'] != 'write' or i.get('volume') != vol or _fm_host(i, nc) != host0 or c is None or c['outcome'] != 'ok':
+                    continue
+                if i['mono_ns'] > fence and (back is None or i['seq'] < back['seq']):
+                    f.append('%s: V1: write seq %d invoked %.3f s after the fence (the cut + the serving bound %g s, %s) was acknowledged'
+                             % (name, i['seq'], (i['mono_ns'] - fence) / 1e9, bound, bwhere))
+            judged += 1
+            moved = any(i['verb'] == nc['move_verb'] and i.get('volume') == vol and i['seq'] > cinv['seq'] for i, _ in ops_)
+            if moved:
+                continue   # the forced-move kind: FM judges the rest
+            if uncut is None:
+                f.append(Coverage('%s: no uncut after the cut: the heal not exercised' % name))
+                continue
+            # V2: re-granted and serving again within the bound.
+            deadline = max(t_cut + regrant * S, uncut[1]['mono_ns']) + wait * S
+            late = lambda ns: (ns - t_cut) / 1e9
+            terms = 'max(the cut + regrant %g s, the uncut) + start wait %g s (%s; %s)' % (regrant, wait, rwhere, wwhere)
+            if back is None:
+                past = next((r for r in recs if r['kind'] == 'observe' and r['seq'] > uncut[1]['seq'] and r['mono_ns'] > deadline), None)
+                if past is not None:
+                    f.append('%s: V2: host 0 not shown serving again by %.3f s after the cut = %s' % (name, late(deadline), terms))
+                else:
+                    f.append(Coverage('%s: V2: the history ends before host 0 is shown serving again (deadline %.3f s after the cut)' % (name, late(deadline))))
+                continue
+            if back['mono_ns'] > deadline:
+                f.append('%s: V2: host 0 serving again only at %.3f s after the cut (observation seq %d), past %.3f s = %s'
+                         % (name, late(back['mono_ns']), back['seq'], late(deadline), terms))
+            # V2: nothing acknowledged on host 0 lost.
+            writes = [(i, c) for i, c in ops_ if i['verb'] == 'write' and i.get('volume') == vol and _fm_host(i, nc) == host0]
+            reads = [(i, c) for i, c in ops_ if i['verb'] == 'read' and i.get('volume') == vol and _fm_host(i, nc) == host0
+                     and i['seq'] > back['seq'] and c is not None and c['outcome'] == 'ok']
+            checked = 0
+            for ri, rc in reads:
+                lba = ri['args']['lba']
+                ws = [(i, c) for i, c in writes if i['args']['lba'] == lba and i['mono_ns'] < rc['mono_ns']]
+                done = [(i, c) for i, c in ws if c is not None and c['outcome'] == 'ok' and c['mono_ns'] < ri['mono_ns']]
+                if not done:
+                    continue
+                base = done[-1]
+                allowed = {base[0]['args']['sha256']}
+                for i, c in ws:
+                    if i['mono_ns'] > base[0]['mono_ns'] and (c is None or c['outcome'] != 'ok' or c['mono_ns'] >= ri['mono_ns']):
+                        allowed.add(i['args']['sha256'])
+                checked += 1
+                got = (rc.get('result') or {}).get('sha256')
+                if got not in allowed:
+                    f.append('%s: V2: read seq %d of lba %s on host 0 after it serves again returned %s, not the acknowledged write seq %d (or one overlapping it)'
+                             % (name, ri['seq'], lba, (got or '?')[:12], base[0]['seq']))
+            if not checked:
+                f.append(Coverage('%s: V2: no read on host 0 after it serves again of a block acknowledged before: nothing-lost not judged' % name))
+            else:
+                notes.append('%s: V2: %d read(s) on host 0 after it served again (observation seq %d) checked against the acknowledged writes' % (name, checked, back['seq']))
+        # V2: host 1 keeps serving through the cut.
+        if uncut is not None:
+            for r in recs:
+                res = r.get('result') or {}
+                if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and res.get(sf) is False:
+                    f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], r.get('volume') or res.get('volume'), r['seq']))
+    return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

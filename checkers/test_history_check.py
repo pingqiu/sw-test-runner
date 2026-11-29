@@ -361,7 +361,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL', 'FM': 'FAIL'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL', 'FM': 'FAIL', 'NH': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -2108,6 +2108,7 @@ class Judged(unittest.TestCase):
             'AW renewal': aw_history(AW_OK),
             'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
             'FM forced move': fm_history(),
+            'NH heal': nh_history(),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -4487,4 +4488,124 @@ class FM(unittest.TestCase):
     def test_not_exercised_without_a_cut(self):
         recs = [r for r in fm_history() if (r.get('args') or {}).get('fault_key') is None]
         v = hc.check(dump(renumber([r for r in recs if not (r['kind'] == 'complete' and r['verb'] in ('fault_apply', 'fault_restore'))])))['FM']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+
+
+
+def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_down=False, overlap=None, no_back=False, write_unknown=False, down_obs_at=None):
+    """A T8 partition-heal history (1 s steps): v1 on host 0, v2 on host 1;
+    lba 0 (A) and lba 1 (B) written on host 0 before the cut (proven at 20
+    s: the fence at 40 s); lba 2 (C) written at 35 s, before the fence; host
+    1 serves v2 during the cut; the uncut at 60 s; host 0 serves v1 again at
+    `back_at` (the deadline max(20 + 65, 60) + 30 = 115 s); reads on host 0
+    of lba 0, 1, 2. Each keyword plants one red, or the overlap green."""
+    S = FM_S
+    recs = []
+
+    def add(r, at):
+        r['seq'] = len(recs) + 1
+        r['mono_ns'] = int(at * S)
+        recs.append(r)
+        return r
+
+    def op(verb, vol, args, outcome, result, at, done=None):
+        inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+        add({'kind': 'complete', 'of': inv['seq'], 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result}, done if done is not None else at)
+
+    def obs(vol, at, result):
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'from_mono_ns': int(at * S) - S // 2, 'result': result}, at)
+
+    A, B, C, D, Z = 'a' * 64, 'b' * 64, 'c' * 64, 'd' * 64, 'z' * 64
+    obs('v1', 1, {'host': 'host0', 'serving': True, 'pid': 4242, 'start': '100'})
+    op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', {}, 5)
+    op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', {}, 10)
+    op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
+    op('write', 'v1', {'lba': 2, 'sha256': C, 'host': 'host0'}, 'ok', {}, 35)
+    if ack_after_fence:
+        op('write', 'v1', {'lba': 3, 'sha256': C, 'host': 'host0'}, 'ok', {}, 45)
+    if write_unknown:
+        op('write', 'v1', {'lba': 0, 'sha256': D, 'host': 'host0'}, 'unknown', {}, 46, 47)
+    obs('v2', 50, {'host': 'host1', 'serving': not host1_down, 'pid': 4343, 'start': '300'})
+    op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 60)
+    if not no_back:
+        obs('v1', back_at, {'host': 'host0', 'serving': True, 'pid': 4545, 'start': '500'})
+    t = (back_at if not no_back else 62) + 2
+    if overlap is not None:
+        op('write', 'v1', {'lba': 0, 'sha256': D, 'host': 'host0'}, 'ok', {}, t - 0.5, t + 1.5)
+    op('read', 'v1', {'lba': 0, 'host': 'host0'}, 'ok', {'sha256': read0 or (D if overlap == 'new' else A)}, t, t + 0.2)
+    op('read', 'v1', {'lba': 1, 'host': 'host0'}, 'ok', {'sha256': B}, t + 3)
+    op('read', 'v1', {'lba': 2, 'host': 'host0'}, 'ok', {'sha256': C}, t + 4)
+    if down_obs_at is not None:
+        obs('v1', down_obs_at, {'host': 'host0', 'serving': False, 'pid': 4545, 'start': '500'})
+    add({'kind': 'end'}, max(end_at, t + 5))
+    recs.sort(key=lambda r: (r['mono_ns'], r['seq']))
+    old = {r['seq']: i + 1 for i, r in enumerate(recs)}
+    for i, r in enumerate(recs):
+        r['seq'] = i + 1
+        if r['kind'] == 'complete':
+            r['of'] = old[r['of']]
+    return recs
+
+
+class NH(unittest.TestCase):
+    """NH, T8's partition heal (checks.json net_cut): V1 and V2 as
+    violations, each with its red and its green, on the history's clock."""
+
+    def nh(self, **kw):
+        return hc.check(dump(nh_history(**kw)))['NH']
+
+    def has(self, v, text, kind='violation'):
+        return any(text in x and hc.kind_of(x) == kind for x in v['findings'])
+
+    def test_green_the_heal(self):
+        v = self.nh()
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+        self.assertTrue(any('V2: 3 read(s) on host 0 after it served again' in x for x in v['findings']), v)
+
+    def test_v1_red_an_ack_after_the_fence_and_green_one_before(self):
+        v = self.nh(ack_after_fence=True)
+        self.assertTrue(self.has(v, 'V1: write seq'), v)
+        self.assertTrue(self.has(v, 'invoked 5.000 s after the fence (the cut + the serving bound 20 s'), v)
+        # the write at 35 s (15 s after the cut, before the fence) passes
+        self.assertEqual(self.nh()['verdict'], 'PASS')
+
+    def test_v2_red_host_0_serving_again_late(self):
+        v = self.nh(back_at=130, end_at=140)
+        self.assertTrue(self.has(v, 'V2: host 0 serving again only at 110.000 s after the cut'), v)
+        self.assertTrue(self.has(v, 'past 95.000 s'), v)
+
+    def test_v2_red_never_serving_again_past_the_deadline(self):
+        v = self.nh(no_back=True, end_at=140, down_obs_at=130)
+        # observed past the deadline, never serving: FAILS
+        self.assertTrue(self.has(v, 'V2: host 0 not shown serving again by 95.000 s after the cut'), v)
+
+    def test_v2_the_history_ending_first_is_coverage(self):
+        recs = [r for r in nh_history(no_back=True, end_at=0) if not (r['kind'] != 'end' and r['mono_ns'] > 70 * FM_S)]
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertTrue(self.has(v, 'the history ends before host 0 is shown serving again', 'coverage'), v)
+
+    def test_v2_red_an_acknowledged_write_lost(self):
+        v = self.nh(read0='z' * 64)
+        self.assertTrue(self.has(v, 'V2: read seq'), v)
+        self.assertTrue(self.has(v, 'not the acknowledged write seq'), v)
+
+    def test_v2_green_an_overlapping_write_either_way(self):
+        for outcome in ('new', 'old'):
+            self.assertEqual(self.nh(overlap=outcome)['verdict'], 'PASS', outcome)
+
+    def test_v2_green_a_write_of_unknown_outcome_may_have_landed(self):
+        self.assertEqual(self.nh(write_unknown=True, read0='d' * 64)['verdict'], 'PASS')
+        self.assertEqual(self.nh(write_unknown=True)['verdict'], 'PASS')
+
+    def test_v2_red_host_1_not_serving_during_the_cut(self):
+        v = self.nh(host1_down=True)
+        self.assertTrue(self.has(v, 'V2: host 1 not serving v2 during the cut'), v)
+
+    def test_a_moved_volume_is_left_to_fm(self):
+        v = hc.check(dump(fm_history()))['NH']
+        self.assertFalse(any('V2:' in x for x in v['findings']), v)
+
+    def test_not_exercised_without_a_cut(self):
+        recs = [r for r in nh_history() if (r.get('args') or {}).get('fault_key') is None]
+        v = hc.check(dump(renumber([r for r in recs if not (r['kind'] == 'complete' and r['verb'] in ('fault_apply', 'fault_restore'))])))['NH']
         self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
