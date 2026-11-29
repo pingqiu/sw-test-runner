@@ -3265,6 +3265,38 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
         f, _, _ = self.unit(125 * self.S)
         self.assertTrue(f, 'a holder serving at 125 s passed: the bound is looser than the page')
 
+    def test_red_an_unobserved_unit_recovery_never_passes(self):
+        # Review P1 (6102030002): the history's healthy records end before
+        # the bound with the holder not shown serving: a coverage finding,
+        # C6 FAIL (coverage). In a mixed history (another C6 obligation
+        # judged on time) C6 must still not PASS.
+        S = self.S
+        recs = self.recs(100 * S)
+        last = recs[-2]
+        last['result'] = {'healthy': False, 'holders': {'v1': {'error': 'status port held by []'}}, 'not_serving': ['v1'], 'down': ['blockvolume:0']}
+        f, notes, timed = hc.unit_restart_findings(hc.read_history(dump(recs)), [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'healthy'])
+        self.assertTrue(f and 'the recovery is not observed' in f[0] and hc.kind_of(f[0]) == 'coverage', (f, notes))
+        # Mixed: a holder kill and restart judged on time before it.
+        mixed = [dict(r) for r in recs[:1]]
+        mixed += [{'seq': 2, 'kind': 'invoke', 'op': 'Env.Kill', 'verb': 'kill', 'volume': 'v2', 'args': {'process': 'blockvolume:1', 'volume': 'v2', 'signal': 'KILL'}, 'mono_ns': 2 * S},
+                  {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': 'v2', 'mono_ns': 3 * S, 'outcome': 'ok', 'result': {}},
+                  {'seq': 4, 'kind': 'invoke', 'op': 'Env.Restart', 'verb': 'restart', 'volume': 'v2', 'args': {'process': 'blockvolume:1', 'volume': 'v2'}, 'mono_ns': 4 * S},
+                  {'seq': 5, 'kind': 'complete', 'of': 4, 'op': 'Env.Restart', 'verb': 'restart', 'volume': 'v2', 'mono_ns': 5 * S, 'outcome': 'ok', 'result': {}},
+                  {'seq': 6, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': 6 * S,
+                   'result': {'healthy': True, 'holders': {'v1': {'pid': 4, 'start': '1'}, 'v2': {'pid': 7, 'start': '3'}}, 'not_serving': [], 'down': []}}]
+        for r in recs[1:]:
+            r = dict(r, seq=r['seq'] + 5)
+            if r['kind'] == 'complete':
+                r['of'] += 5
+            mixed.append(r)
+        v = hc.check(dump(mixed))['C6']
+        self.assertGreater(v.get('judged', 0), 0, v)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('the recovery is not observed' in x for x in v['findings']), v)
+        # The late and the no-service-after-the-bound violations stay.
+        f, _, _ = self.unit(122 * S)
+        self.assertEqual(hc.kind_of(f[0]), 'violation')
+
     def test_an_early_return_is_never_judged(self):
         # The 50 s is an upper bound only: a holder serving 20 s after the
         # master's restart (as in the K1 run), or right at it, passes.

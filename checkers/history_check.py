@@ -1876,7 +1876,10 @@ def unit_restart_findings(recs, healthy):
     start deadline start + TTL plus the skew: core/authority/authority.go
     :321, core/authority/workspace.go:477-490), whichever is later; then the
     start wait. An UPPER bound only: a holder serving earlier is never
-    judged, and this rule has no lower-bound check. For each unit_restart record
+    judged, and this rule has no lower-bound check. A unit restart with no
+    healthy record showing it serving and none past the bound is a
+    coverage finding (kill_unrecovered_in_history): the recovery is not
+    observed, so C6 FAILs (coverage), never PASS. For each unit_restart record
     after a recorded master outage (an ok kill of the master invoked before
     the record, and its next ok restart completed after the holder's exit),
     the bound is max(the exit + regrant, that restart's completion +
@@ -1926,7 +1929,12 @@ def unit_restart_findings(recs, healthy):
                 f.append('%s: not shown serving by the bound %.3f s after its exit = %s' % (name, late(deadline), terms))
                 timed += 1
             else:
-                notes.append('recovery not judged: %s (no healthy record after it shows it serving, none past the bound)' % name)
+                # No evidence of the recovery either way: the history ends
+                # (or its healthy records stop) before the bound. Coverage,
+                # as C6 treats a kill the history never shows recovered: the
+                # run FAILs (coverage), never PASS on it.
+                f.append(Finding('%s: no healthy record after it shows it serving, and none lies past the bound %.3f s after its exit = %s: the recovery is not observed'
+                                 % (name, late(deadline), terms), 'kill_unrecovered_in_history'))
             continue
         timed += 1
         if served['mono_ns'] > deadline:
