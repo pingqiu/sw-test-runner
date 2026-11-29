@@ -358,7 +358,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -1823,6 +1823,7 @@ class Judged(unittest.TestCase):
             'VF clean': vf_history(('verify', 0, VF_CLEAN)),
             'TM start': tm_history(10),
             'BL backlog': bl_corpus(),
+            'AW renewal': aw_history(AW_OK),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2540,6 +2541,47 @@ class BL(unittest.TestCase):
         v = self.bl([('v1', o)])
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertIn('v1: not counted (observation seq 2): head_diag current and snapshots not recorded', v['findings'])
+
+
+def aw_history(*results):
+    """A history of await records (each result an await's), after one healthy
+    observation."""
+    recs = m2(('healthy', True))
+    end = recs.pop()
+    for res in results:
+        recs.append({'seq': 0, 'kind': 'observe', 'client': 'runner', 'verb': 'await', 'volume': 'v1', 'mono_ns': 0, 'result': res})
+    recs.append(end)
+    return reclock(recs)
+
+
+AW_OK = {'volume': 'v1', 'field': 'workspace.lease expiry_ns', 'from': '100', 'to': '250', 'tries': 3, 'outcome': 'ok', 'expect': 'later',
+         'hold': 'workspace.holder', 'hold_from': 'r1@1', 'hold_to': 'r1@1'}
+
+
+class AW(unittest.TestCase):
+    """AW: a required wait (an await that states expect or hold) answered ok;
+    M1's renewal of an old holder under the new master."""
+
+    def aw(self, *results):
+        return hc.check(dump(aw_history(*results)))['AW']
+
+    def test_a_renewal_passes(self):
+        v = self.aw(AW_OK)
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+
+    def test_red_timeout_unreadable_and_earlier_fail(self):
+        for why, outcome in (('workspace.lease expiry_ns stayed 100 for 1m0s', 'unknown'),
+                             ('the field could not be read from any observation', 'unknown'),
+                             ('workspace.lease expiry_ns moved from 100 to 90: not a later number', 'unknown')):
+            v = self.aw(dict(AW_OK, outcome=outcome, why=why, to='90'))
+            self.assertEqual(v['verdict'], 'FAIL', v)
+            self.assertTrue(v['findings'][0].startswith('seq 2 await v1 workspace.lease expiry_ns (expect later, hold workspace.holder): unknown: ' + why), v)
+
+    def test_an_await_requiring_nothing_is_not_judged_here(self):
+        # C1's waits for a maintenance pass state no requirement: BL judges them.
+        v = self.aw({'volume': 'v1', 'field': 'maintenance.passesOk', 'from': '0', 'tries': 2, 'outcome': 'unknown', 'why': 'stayed'})
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no await that requires a value'), v)
 
 
 class KillTouches(unittest.TestCase):

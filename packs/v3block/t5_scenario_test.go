@@ -343,7 +343,7 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Env["checkers"]; got != "BL,C0,C1,C2,DUR,C5,C6,TM,VF" {
+	if got := s.Env["checkers"]; got != "AW,BL,C0,C1,C2,DUR,C5,C6,TM,VF" {
 		t.Errorf("checkers %q", got)
 	}
 	found := false

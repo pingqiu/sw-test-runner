@@ -217,6 +217,12 @@ code is 0 only when every checker passes.
       root names) FAILS too. An incomplete pass (exit 1), an answer that
       does not decode, or one whose exit and result disagree is UNKNOWN:
       not evidence. FAIL (not exercised) when the history holds none.
+  AW  a required wait answered: every await record that states what it
+      requires (expect "later": the field a number that moved later; hold:
+      a field that keeps its first value, the intended holder) answered ok;
+      a timeout, an unreadable field, a number that moved earlier or a held
+      field that changed FAILS, naming the record. FAIL (not exercised)
+      without one.
   BL  the backlog the old build leaves for the first new-build cleaning: the
       last observation of each volume before the upgrade (the first record
       the product reader names in UPGRADE_MARKS), counted by its backlog
@@ -2072,7 +2078,29 @@ def bl(recs):
     return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
 
 
-CHECKERS = {'BL': bl, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
+def aw(recs):
+    """AW, a required wait answered: every await record (observe verb
+    await) that states what it requires (expect: a later number; hold: a
+    field that keeps its first value) answered ok. An await that timed out,
+    could not read its field, saw the number move earlier, or saw the held
+    field change FAILS, naming its record. FAIL (not exercised) when the
+    history holds no such await."""
+    awaits = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'await'
+              and ((r.get('result') or {}).get('expect') or (r.get('result') or {}).get('hold'))]
+    if not awaits:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': ['no await that requires a value: AW not exercised']}
+    f = []
+    for r in awaits:
+        res = r.get('result') or {}
+        if res.get('outcome') != 'ok':
+            f.append('seq %d await %s %s (expect %s, hold %s): %s: %s' % (
+                r['seq'], r.get('volume', ''), res.get('field'), res.get('expect') or '-', res.get('hold') or '-',
+                res.get('outcome'), res.get('why', '')))
+    report = ['required awaits judged: %d' % len(awaits)]
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': len(awaits), 'findings': f + report}
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

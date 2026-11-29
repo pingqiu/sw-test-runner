@@ -72,11 +72,12 @@ env:
   # every refusal changes nothing, C6 each holder healthy again after its
   # restart before the next host (row step 2: "the volume serves again
   # before the next host"), TM and VF the procedures' documented outcomes,
-  # BL the backlog the first new-build cleaning (C1) has to remove.
+  # BL the backlog the first new-build cleaning (C1) has to remove, AW M1's
+  # renewal of an old holder under the new master.
   # Not C3: the row's restore procedure is judged by C2 (read back exact);
   # C3's both-direction isolation needs writes on each side after the
   # restore, which the row does not ask for.
-  checkers: "BL,C0,C1,C2,DUR,C5,C6,TM,VF"
+  checkers: "AW,BL,C0,C1,C2,DUR,C5,C6,TM,VF"
   # A restarted holder serves again within the re-grant (65 s) and the
   # start wait (30 s): docs/volume-lifecycle.md:352-356, :368-370.
   healthy_wait: "95"
@@ -295,7 +296,9 @@ phases:
       # An observed lease renewal of an old holder under the new master: the
       # observation repeated until v1's lease expiry moves (page "1. blockmaster": each
       # holder renews every 10 s or less).
-      - {action: v3_op_await, node: host, volume: v1, field: "workspace.lease expiry_ns", within_seconds: "60"}
+      # Required (AW): the expiry a number that moved LATER, with the holder
+      # line unchanged (the intended holder renewed, not another).
+      - {action: v3_op_await, node: host, volume: v1, field: "workspace.lease expiry_ns", within_seconds: "60", expect: later, hold: "workspace.holder"}
 
   # page "2. Each volume host", one at a time, by holder_path. A cut or a
   # stop answering refused or unknown does not stop the run: a typed step's

@@ -2,8 +2,10 @@ package v3block
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,5 +122,71 @@ func TestAwaitAMaintenancePass(t *testing.T) {
 	}
 	if _, err := run([]any{0}, "v3_op_verify"); err == nil {
 		t.Fatal("an observe action outside the two was accepted")
+	}
+}
+
+// Review P1 (M1): the renewal is required, not hoped for. expect later:
+// the expiry must be a number that moved LATER; hold: the holder line must
+// be the same at the start and at the move. Red controls: a timeout, an
+// unreadable expiry, an expiry that moved earlier, and a move under another
+// holder each answer unknown with the reason (AW fails them).
+func TestAwaitARequiredRenewal(t *testing.T) {
+	type try struct {
+		expiry string // "" leaves the expiry line out
+		holder string
+	}
+	run := func(tries []try, within string) (map[string]string, tr.HistoryRecord) {
+		defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
+		i := 0
+		awaitObserve = func(string) tr.ActionHandlerFunc {
+			return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				x := tries[min(i, len(tries)-1)]
+				i++
+				text := []any{"lease state: granted", "holder: " + x.holder + " (logical replica)"}
+				if x.expiry != "" {
+					text = append(text, "lease expiry_ns: "+x.expiry+"; host validity_ns at query: 5")
+				}
+				return map[string]string{"value": "observed"}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"],
+					Result: map[string]any{"workspace": map[string]any{"exit": 0, "text": text}}})
+			}
+		}
+		p := filepath.Join(t.TempDir(), "h.jsonl")
+		h, err := tr.OpenHistory(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+		out, err := v3OpAwait(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "field": "workspace.lease expiry_ns",
+			"within_seconds": within, "every_seconds": "0", "expect": "later", "hold": "workspace.holder"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Close()
+		var rec tr.HistoryRecord
+		for _, r := range records(t, p) {
+			if r.Verb == "await" {
+				rec = r
+			}
+		}
+		return out, rec
+	}
+	out, rec := run([]try{{"100", "r1@1"}, {"100", "r1@1"}, {"250", "r1@1"}}, "30")
+	if out["value"] != tr.OutcomeOK || rec.Result["expect"] != "later" || rec.Result["hold_from"] != "r1@1 (logical replica)" || rec.Result["hold_to"] != "r1@1 (logical replica)" {
+		t.Fatalf("a renewal: %v %+v", out, rec.Result)
+	}
+	for name, c := range map[string]struct {
+		tries  []try
+		within string
+		why    string
+	}{
+		"timeout":           {[]try{{"100", "r1@1"}}, "1", "stayed 100"},
+		"unreadable expiry": {[]try{{"", "r1@1"}}, "1", "could not be read"},
+		"moved earlier":     {[]try{{"100", "r1@1"}, {"90", "r1@1"}}, "30", "not a later number"},
+		"another holder":    {[]try{{"100", "r1@1"}, {"250", "r2@2"}}, "30", "not the intended holder"},
+	} {
+		out, rec := run(c.tries, c.within)
+		if out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(rec.Result["why"]), c.why) {
+			t.Errorf("%s: %v %+v", name, out, rec.Result)
+		}
 	}
 }

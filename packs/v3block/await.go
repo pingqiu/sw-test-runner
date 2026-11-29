@@ -17,11 +17,16 @@ package v3block
 // Params: volume, field, within_seconds (60), every_seconds (2), and
 // observe: the observation repeated, v3_op_observe (the default) or
 // v3_op_maintenance (the holder's maintenance loop, T5 C1: field
-// maintenance.passesOk, the count of completed passes).
+// maintenance.passesOk, the count of completed passes); expect "later":
+// the field must be a number that moved LATER (a lease expiry renewed), any
+// other move answers unknown; hold: a field that must keep its first value
+// at the try where the awaited one moved (the intended holder: a renewal by
+// another holder is no renewal of this one).
 
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,9 +90,16 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	if !ok {
 		return nil, fmt.Errorf("v3_op_await: observe %q is not one of v3_op_observe, v3_op_maintenance", action)
 	}
+	expect, hold := optionalParam(act, "expect"), optionalParam(act, "hold")
+	if expect != "" && expect != "later" {
+		return nil, fmt.Errorf("v3_op_await: expect %q is not later", expect)
+	}
+	if hold != "" && !strings.Contains(hold, ".") {
+		return nil, fmt.Errorf("v3_op_await: hold %q is not <part>.<key>", hold)
+	}
 	observe := awaitObserve(action)
-	var from, to string
-	known, tries, outcome := false, 0, tr.OutcomeUnknown
+	var from, to, holdFrom, holdTo, why string
+	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
 	end := nowFn().Add(within)
 	for {
 		if _, err := observe(ctx, actx, tr.Action{Action: action, Node: act.Node, Params: map[string]string{"volume": vol}}); err != nil {
@@ -98,11 +110,24 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		if err != nil {
 			return nil, fmt.Errorf("v3_op_await: %w", err)
 		}
+		hv, hok := "", false
+		if hold != "" {
+			hv, hok = awaitField(res, hold)
+		}
 		if v, ok := awaitField(res, field); ok {
 			if !known {
 				from, known = v, true
+				holdFrom, holdKnown = hv, hok
 			} else if v != from {
-				to, outcome = v, tr.OutcomeOK
+				to, holdTo = v, hv
+				switch {
+				case expect == "later" && !awaitLater(from, to):
+					why = fmt.Sprintf("%s moved from %s to %s: not a later number", field, from, to)
+				case hold != "" && (!holdKnown || !hok || hv != holdFrom):
+					why = fmt.Sprintf("%s was %q at the start and %q when %s moved: not the intended holder", hold, holdFrom, hv, field)
+				default:
+					outcome = tr.OutcomeOK
+				}
 				break
 			}
 		}
@@ -111,15 +136,36 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 	}
 	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries, "outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action}
-	if outcome == tr.OutcomeOK {
+	if expect != "" {
+		rec["expect"] = expect
+	}
+	if hold != "" {
+		rec["hold"], rec["hold_from"] = hold, holdFrom
+	}
+	if to != "" {
 		rec["to"] = to
-	} else if !known {
+		if hold != "" {
+			rec["hold_to"] = holdTo
+		}
+	}
+	switch {
+	case why != "":
+		rec["why"] = why
+	case outcome == tr.OutcomeOK:
+	case !known:
 		rec["why"] = "the field could not be read from any observation"
-	} else {
+	default:
 		rec["why"] = fmt.Sprintf("%s stayed %s for %s", field, from, within)
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "await", Volume: vol, Result: rec}); err != nil {
 		return nil, err
 	}
 	return map[string]string{"value": outcome, "from": from, "to": to}, nil
+}
+
+// awaitLater: both are integers and to is the larger.
+func awaitLater(from, to string) bool {
+	a, err1 := strconv.ParseInt(from, 10, 64)
+	b, err2 := strconv.ParseInt(to, 10, 64)
+	return err1 == nil && err2 == nil && b > a
 }
