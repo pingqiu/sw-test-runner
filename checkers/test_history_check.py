@@ -358,7 +358,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
+        self.assertEqual(v, {'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -1822,6 +1822,7 @@ class Judged(unittest.TestCase):
             'MO outage': mo_history(MO.GOOD),
             'VF clean': vf_history(('verify', 0, VF_CLEAN)),
             'TM start': tm_history(10),
+            'BL backlog': with_install(m2(('healthy', True), ('obs', 'v1', bl_obs([1, 2], current=2))), 2),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2372,6 +2373,87 @@ class MainOnly(unittest.TestCase):
         with self.assertRaises(SystemExit):
             with mock.patch('sys.stderr'):
                 self.run_main(self.recs([cut_obs(12, 7)]), '--only')
+
+
+def bl_obs(roots, current=1, snaps=(), pool=4, segs=None):
+    """An observation whose listing holds root/<hex> for each of roots (the
+    byte each 32-byte hash repeats), segs segments (default one per root)
+    and pool chunks, and whose head_diag names current and snaps."""
+    hexof = lambda b: bytes([b] * 32).hex()
+    files = ['HEAD', 'VOLUME'] + ['root/' + hexof(b) for b in roots] + ['seg/0-%d' % i for i in range(len(roots) if segs is None else segs)]
+    files += ['pool/0/%d-x' % i for i in range(pool)]
+    d = {'current': {'Hash': [current] * 32}, 'snapshots': {('s%d' % b): {'Root': {'Hash': [b] * 32}} for b in snaps} or None,
+         'position': 9, 'activity': {'kind': 'idle', 'session': ''}, 'claim_id': 'c'}
+    return dict(live(), files=files, head_diag=d)
+
+
+def reclock(recs):
+    """renumber, and each record's clock its new seq (records were added)."""
+    renumber(recs)
+    for r in recs:
+        r['mono_ns'] = r['seq']
+        if 'from_mono_ns' in r:
+            r['from_mono_ns'] = r['seq'] - 1
+    return recs
+
+
+def with_install(recs, at):
+    """recs with an observe binary_install record inserted before index at."""
+    recs.insert(at, {'seq': 0, 'kind': 'observe', 'client': 'runner', 'verb': 'binary_install', 'volume': '', 'mono_ns': 0,
+                     'result': {'name': 'blockmaster'}})
+    return reclock(recs)
+
+
+class BL(unittest.TestCase):
+    """BL: the backlog the old build leaves for the first new-build cleaning:
+    the last observation of each volume before the first binary swap, its
+    unreachable roots counted against HEAD (Current and snapshot roots)."""
+
+    def bl(self, before, after=(), install=True):
+        steps = [('healthy', True)] + [('obs', v, o) for v, o in before]
+        recs = m2(*steps)
+        if install:
+            recs = with_install(recs, len(recs) - 1)
+        if after:
+            end = recs.pop()
+            for v, o in after:
+                recs.append({'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': v, 'mono_ns': 0, 'result': o})
+            recs.append(end)
+            reclock(recs)
+        return hc.check(dump(recs))['BL']
+
+    def test_superseded_roots_are_the_backlog(self):
+        v = self.bl([('v1', bl_obs([1, 2, 3], current=3)), ('v2', bl_obs([5, 6, 7], current=7, snaps=[5]))])
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
+        self.assertIn('v1 before the upgrade (observation seq 2): root 3 (unreachable 2), seg 3, pool 4', v['findings'])
+        self.assertIn('v2 before the upgrade (observation seq 3): root 3 (unreachable 1), seg 3, pool 4', v['findings'])
+        self.assertTrue(any('not judged (no product answer that a pass completed' in x for x in v['findings']), v)
+
+    def test_red_no_unreachable_root_is_a_vacuous_cleaning(self):
+        # The first T5 run's store: every root is HEAD's current or a snapshot's.
+        v = self.bl([('v1', bl_obs([1, 2], current=2, snaps=[1]))])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no volume holds an unreachable object before the upgrade'), v)
+
+    def test_red_only_the_last_observation_before_the_upgrade_counts(self):
+        # A backlog seen earlier but gone by the last observation before the
+        # swap, or seen only after it, is not the backlog the cleaning meets.
+        v = self.bl([('v1', bl_obs([1, 2], current=2)), ('v1', bl_obs([2], current=2))])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        v = self.bl([('v1', bl_obs([2], current=2))], after=[('v1', bl_obs([1, 2], current=2))])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+
+    def test_red_no_upgrade_is_not_exercised(self):
+        v = self.bl([('v1', bl_obs([1, 2], current=2))], install=False)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no upgrade in the history'), v)
+
+    def test_an_observation_without_head_diag_is_not_counted(self):
+        o = bl_obs([1, 2], current=2)
+        del o['head_diag']
+        v = self.bl([('v1', o)])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('v1: not counted (observation seq 2): head_diag current and snapshots not recorded', v['findings'])
 
 
 class KillTouches(unittest.TestCase):

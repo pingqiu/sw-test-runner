@@ -828,6 +828,49 @@ def self_commit(recs, vol, before):
     return None
 
 
+# BL: the record that marks the upgrade (the first binary renamed over the
+# one the processes run), and the backlog an observation shows.
+UPGRADE_MARKS = ('binary_install',)
+
+
+def _hash_hex(root):
+    h = root.get('Hash') if isinstance(root, dict) else None
+    if not isinstance(h, list) or len(h) != 32 or not all(_is_int(b) and 0 <= b < 256 for b in h):
+        return None
+    return bytes(h).hex()
+
+
+def backlog(obs):
+    """The objects of one observation's volume directory by kind (the
+    listing, files: root/, seg/, pool/), and its unreachable roots: a root
+    object HEAD names neither as Current nor as a snapshot's Root
+    (layout.HeadRoots, core/frontend/chunkstore/layout/verify.go:182-200;
+    a root object is root/<hex of its hash>, layout.go:34-36). v1.0.0's
+    cleaning removes pool names only (core/frontend/chunkstore/clean_b.go:23-33),
+    so a root or segment an old cut superseded stays (docs/upgrade-v1.0.1.md
+    on main: "v1.0.0 left the roots and segments of old cuts in place").
+    Segments are counted, not attributed (a segment names no root).
+    (counts, why), counts None when the listing or HEAD is not recorded."""
+    res = obs.get('result') or {}
+    files, d = res.get('files'), res.get('head_diag')
+    if not isinstance(files, list):
+        return None, 'no listing (%s)' % res.get('listing_error', 'none recorded')
+    if not isinstance(d, dict) or 'current' not in d or 'snapshots' not in d:
+        return None, 'head_diag current and snapshots not recorded'
+    named = set()
+    if d.get('current') is not None:
+        named.add(_hash_hex(d['current']))
+    for snap in (d.get('snapshots') or {}).values():
+        if isinstance(snap, dict):
+            named.add(_hash_hex(snap.get('Root')))
+    if None in named:
+        return None, 'a root hash in head_diag is not 32 bytes'
+    roots = [f[len('root/'):] for f in files if f.startswith('root/')]
+    counts = {'root': len(roots), 'seg': sum(f.startswith('seg/') for f in files), 'pool': sum(f.startswith('pool/') for f in files)}
+    counts['unreachable'] = sum(r not in named for r in roots)
+    return counts, 'root %(root)d (unreachable %(unreachable)d), seg %(seg)d, pool %(pool)d' % counts
+
+
 # The head_commit cases on which the checker reads the next observation.
 READ_ON = ('session_open',)
 

@@ -217,6 +217,14 @@ code is 0 only when every checker passes.
       root names) FAILS too. An incomplete pass (exit 1), an answer that
       does not decode, or one whose exit and result disagree is UNKNOWN:
       not evidence. FAIL (not exercised) when the history holds none.
+  BL  the backlog the old build leaves for the first new-build cleaning: the
+      last observation of each volume before the upgrade (the first record
+      the product reader names in UPGRADE_MARKS), counted by its backlog
+      (objects by kind; the unreachable ones HEAD no longer names). FAIL
+      when no volume holds an unreachable object there (the cleaning would
+      pass with nothing to remove), or when the history has no upgrade.
+      The shrink after the first new-build cleaning is noted, not judged,
+      until a product answer says a pass completed.
   TM  the pages' timing rules for a start (checks.json start_after): after
       a completion (ok) of the row's verb on a volume, the next invocation
       of its then verb on that volume comes within within_seconds, or at
@@ -1988,7 +1996,43 @@ def vf(recs):
     return {'verdict': 'PASS', 'judged': judged, 'findings': report}
 
 
-CHECKERS = {'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
+def bl(recs):
+    """BL, the backlog the old build leaves: before the first record of the
+    product's UPGRADE_MARKS (the first binary swap), the last observation of
+    each volume, counted by the product reader's backlog (objects by kind,
+    and the unreachable ones HEAD names no longer). FAIL when no volume has
+    an unreachable object there: the first new-build cleaning (the T5 C1
+    cell) would then pass with nothing to remove. Whether that cleaning
+    shrinks the backlog is not judged yet: no product answer says a pass
+    completed (C1's wait), noted."""
+    marks = getattr(PRODUCT, 'UPGRADE_MARKS', ())
+    if not marks or not hasattr(PRODUCT, 'backlog'):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no upgrade mark or backlog reader: BL not judged']}
+    upgrade = next((r['seq'] for r in recs if r['kind'] == 'observe' and r.get('verb') in marks), None)
+    if upgrade is None:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': ['no upgrade in the history (%s): BL not exercised' % ', '.join(marks)]}
+    last = {}
+    for r in recs:
+        if r['seq'] >= upgrade:
+            break
+        if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
+            last[r['volume']] = r
+    f, report, judged = [], [], 0
+    for vol in sorted(last):
+        counts, why = PRODUCT.backlog(last[vol])
+        if counts is None:
+            report.append('%s: not counted (observation seq %d): %s' % (vol, last[vol]['seq'], why))
+            continue
+        report.append('%s before the upgrade (observation seq %d): %s' % (vol, last[vol]['seq'], why))
+        if counts.get('unreachable', 0) > 0:
+            judged += 1
+    if not judged:
+        f.append('no volume holds an unreachable object before the upgrade (seq %d): the first new-build cleaning has nothing to remove' % upgrade)
+    report.append('the shrink after the first new-build cleaning: not judged (no product answer that a pass completed: the C1 wait)')
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
+
+
+CHECKERS = {'BL': bl, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

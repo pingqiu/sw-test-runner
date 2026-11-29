@@ -63,11 +63,12 @@ env:
   # exact"), C0 every outcome resolved, DUR 0 acknowledged writes lost, C5
   # every refusal changes nothing, C6 each holder healthy again after its
   # restart before the next host (row step 2: "the volume serves again
-  # before the next host"), TM and VF the procedures' documented outcomes.
+  # before the next host"), TM and VF the procedures' documented outcomes,
+  # BL the backlog the first new-build cleaning (C1) has to remove.
   # Not C3: the row's restore procedure is judged by C2 (read back exact);
   # C3's both-direction isolation needs writes on each side after the
   # restore, which the row does not ask for.
-  checkers: "C0,C1,C2,DUR,C5,C6,TM,VF"
+  checkers: "BL,C0,C1,C2,DUR,C5,C6,TM,VF"
   # A restarted holder serves again within the re-grant (65 s) and the
   # start wait (30 s): docs/volume-lifecycle.md:352-356, :368-370.
   healthy_wait: "95"
@@ -190,11 +191,27 @@ phases:
 
   # The row's setup, on the old build: v1 written; v2 with two snapshots;
   # v3 a restore of v2's first. Every ACKed block is in the history.
+  # A backlog by construction for the first new-build cleaning (C1, BL):
+  # each cut after a write commits a new root and leaves the one before
+  # unreachable, and a snapshot taken and then deleted leaves its root;
+  # v1.0.0's cleaning removes pool names only
+  # (core/frontend/chunkstore/clean_b.go:23-33), so those roots and their
+  # segments stay. Each cut sits between two observations of its volume.
   - name: setup
     actions:
       - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
       - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}"}
       - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p2}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p3}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}"}
       - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}"}
@@ -202,6 +219,13 @@ phases:
       - {action: v3_op_snapshot, node: host, volume: v2, name: s1}
       - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: a2}
       - {action: v3_op_snapshot, node: host, volume: v2, name: s2}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: a3}
+      - {action: v3_op_snapshot, node: host, volume: v2, name: tmp}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: a4}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_cut, node: host, volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_snapshot_delete, node: host, volume: v2, name: tmp}
       - {action: v3_op_observe, node: host, volume: v2}
       - {action: v3_op_restore, node: host, volume: v2, snapshot: s1, target_volume: v3}
       - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}"}
@@ -211,6 +235,10 @@ phases:
       - {action: v3_op_snapshot, node: host, volume: v1, name: pre}
       - {action: v3_op_snapshot, node: host, volume: v2, name: pre}
       - {action: v3_op_snapshot, node: host, volume: v3, name: pre}
+      # The backlog's size, on the old build (BL): each volume's objects by
+      # kind, from the store listing of its directory.
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v2}
 
   # page:18-23, the blockmaster first.
   - name: master-upgrade

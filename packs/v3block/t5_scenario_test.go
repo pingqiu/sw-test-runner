@@ -105,7 +105,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release"} {
+				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -117,15 +117,16 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			for _, b := range bad {
 				t.Error(b)
 			}
-			idx := func(prefix string) int {
-				for i, s := range steps {
-					if strings.HasPrefix(s, prefix) {
+			idxFrom := func(prefix string, from int) int {
+				for i := from; i < len(steps); i++ {
+					if strings.HasPrefix(steps[i], prefix) {
 						return i
 					}
 				}
-				t.Fatalf("no step %q in\n%s", prefix, strings.Join(steps, "\n"))
+				t.Fatalf("no step %q from step %d in\n%s", prefix, from, strings.Join(steps, "\n"))
 				return -1
 			}
+			idx := func(prefix string) int { return idxFrom(prefix, 0) }
 			for _, o := range [][2]string{
 				{"v3_op_restore v2 v3", "v3_op_snapshot v1 pre"},
 				{"v3_op_snapshot v3 pre", "v3_op_stop_master"},
@@ -148,7 +149,9 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			}
 			// The holders' path: each holder stopped, then the rename, then
 			// started from bin/host checked against bin/new, by holder_path;
-			// the other path's steps do not run.
+			// the other path's steps do not run. Searched after the master's
+			// swap: the setup's cuts (the backlog) come before it.
+			swap := idx("v3_op_swap blockmaster")
 			first, stop, start, others := "v3_op_cut v1", "v3_op_kill_term blockvolume:0", "v3_op_restart_holder blockvolume:0 /w/bin/new", []string{"v3_op_move_same"}
 			if path == "seal_return" {
 				first, stop, start, others = "v3_op_move_same v1", "v3_op_move_same v1", "v3_op_attach v1 /w/bin/new", []string{"v3_op_kill_term", "v3_op_cut"}
@@ -157,7 +160,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				if o[0] == o[1] {
 					continue
 				}
-				if a, b := idx(o[0]), idx(o[1]); a >= b {
+				if a, b := idx(o[0]), idxFrom(o[1], swap); a >= b {
 					t.Errorf("%s: %q (step %d) is not before %q (step %d)", path, o[0], a, o[1], b)
 				}
 			}
@@ -193,10 +196,12 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			if !strings.Contains(strings.Join(steps, "\n"), "v3_op_release v2 v3") {
 				t.Errorf("%s: no release of the live restore target (C5's refusal)", path)
 			}
-			if want := map[string]int{"in_place": 3, "seal_return": 0}[path]; cuts != want {
+			// The setup's four (the backlog by construction) and, in place,
+			// one per holder.
+			if want := map[string]int{"in_place": 7, "seal_return": 4}[path]; cuts != want {
 				t.Errorf("%s: %d cuts, want %d", path, cuts, want)
 			}
-			for _, st := range steps {
+			for _, st := range steps[swap:] {
 				for _, other := range others {
 					if strings.HasPrefix(st, other) {
 						t.Errorf("%s: the other path's step ran: %q", path, st)
@@ -259,7 +264,7 @@ func TestT5JudgesExactlyThePassLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Env["checkers"]; got != "C0,C1,C2,DUR,C5,C6,TM,VF" {
+	if got := s.Env["checkers"]; got != "BL,C0,C1,C2,DUR,C5,C6,TM,VF" {
 		t.Errorf("checkers %q", got)
 	}
 	found := false
