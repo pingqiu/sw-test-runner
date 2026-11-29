@@ -57,7 +57,7 @@ func (f *fakeStanding) native(_ context.Context, dir, tool string, args ...strin
 		return []byte(`{"resource_changes":[{"address":"azurerm_linux_virtual_machine.box","change":{"actions":["create"]}}]}`), nil
 	case tool == "az" && strings.HasPrefix(j, "group exists"):
 		return []byte(f.rgExists), nil
-	case tool == "az" && strings.HasPrefix(j, "resource list") && strings.Contains(j, " --tag "):
+	case tool == "az" && strings.HasPrefix(j, "resource list --tag "):
 		if f.taggedLeft != "" {
 			return []byte(f.taggedLeft), nil
 		}
@@ -666,11 +666,13 @@ func TestStandingSharedRGTouchesOnlyTheBoxsTaggedResources(t *testing.T) {
 	}
 	f.rgExists = "true" // the shared RG stays
 	f.rgAll = `[{"name":"other-team-vm","tags":{}},{"name":"` + tBox + `","tags":{"standing_box":"` + tBox + `"}}]`
-	f.taggedLeft = `[{"name":"` + tBox + `-nic","tags":{"standing_box":"` + tBox + `"}}]`
+	f.taggedLeft = `[{"name":"` + tBox + `-nic","resourceGroup":"SEAWEEDFS-LAB","tags":{"standing_box":"` + tBox + `"}}]`
 	if r := act("destroy", "--shared-rg"); r.Code != "NOT_CLEAN" || !strings.Contains(r.Reason, "standing_box="+tBox) {
 		t.Fatalf("a tagged resource left after destroy: %+v; want NOT_CLEAN naming the tag", r)
 	}
-	f.taggedLeft = "[]" // the box's resources are gone; other-team-vm (untagged) stays in the RG
+	// the box's resources are gone from the shared RG; other-team-vm (untagged) stays there, and a box of the
+	// same name in another RG is not this box
+	f.taggedLeft = `[{"name":"` + tBox + `","resourceGroup":"rg-other-20261129","tags":{"standing_box":"` + tBox + `"}}]`
 	n = len(f.calls)
 	r := act("destroy", "--shared-rg")
 	if r.Code != "OK" {
@@ -682,7 +684,7 @@ func TestStandingSharedRGTouchesOnlyTheBoxsTaggedResources(t *testing.T) {
 			azCalls = append(azCalls, strings.Join(c.args, " "))
 		}
 	}
-	if len(azCalls) != 1 || azCalls[0] != "resource list --resource-group "+shared+" --tag standing_box="+tBox+" --subscription "+tSub+" --output json --only-show-errors" {
+	if len(azCalls) != 1 || azCalls[0] != "resource list --tag standing_box="+tBox+" --subscription "+tSub+" --output json --only-show-errors" {
 		t.Fatalf("shared destroy's az calls %q; want exactly the tag-filtered list", azCalls)
 	}
 	for _, c := range f.calls {

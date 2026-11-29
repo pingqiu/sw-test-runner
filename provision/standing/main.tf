@@ -98,6 +98,9 @@ resource "azurerm_network_interface" "box" {
     private_ip_address_allocation = "Dynamic"
     public_ip_address_id          = azurerm_public_ip.box.id
   }
+  # The NIC and the subnet NSG association both update the subnet; Azure refuses one of two concurrent updates
+  # ("another operation in progress"). Serialize them.
+  depends_on = [azurerm_subnet_network_security_group_association.box]
 }
 # Spot (default): evicted to Deallocated (disk kept), max price -1: evicted for capacity only, never for price.
 # Regular (on-demand): no eviction settings. Either way an OS power-off still bills compute; the controller deallocates.

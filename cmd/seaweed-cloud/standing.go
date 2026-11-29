@@ -413,13 +413,22 @@ func standingLive(box string) (string, string, error) {
 // In a shared RG it checks only the box's resources (tagged standing_box=Name): none may be left.
 func standingVerifyGone(az func(...string) ([]byte, error), id standingIdentity) (string, string) {
 	if id.SharedRG {
-		left, err := az("resource", "list", "--resource-group", id.ResourceGroup, "--tag", "standing_box="+id.Name)
-		var items []json.RawMessage
-		if err != nil || json.Unmarshal(left, &items) != nil || items == nil {
-			return "UNKNOWN", "shared RG resource list unreadable: " + lastLine(left)
+		// az refuses --tag together with --resource-group: list by tag, keep the pinned RG's (case-insensitive).
+		left, err := az("resource", "list", "--tag", "standing_box="+id.Name)
+		var items []struct {
+			ResourceGroup string `json:"resourceGroup"`
 		}
-		if len(items) > 0 {
-			return "NOT_CLEAN", fmt.Sprintf("shared RG still lists %d resource(s) tagged standing_box=%s after destroy", len(items), id.Name)
+		if err != nil || json.Unmarshal(left, &items) != nil || items == nil {
+			return "UNKNOWN", "tagged resource list unreadable: " + lastLine(left)
+		}
+		n := 0
+		for _, it := range items {
+			if strings.EqualFold(it.ResourceGroup, id.ResourceGroup) {
+				n++
+			}
+		}
+		if n > 0 {
+			return "NOT_CLEAN", fmt.Sprintf("shared RG still lists %d resource(s) tagged standing_box=%s after destroy", n, id.Name)
 		}
 		return "OK", "shared RG lists no resource tagged standing_box=" + id.Name
 	}
