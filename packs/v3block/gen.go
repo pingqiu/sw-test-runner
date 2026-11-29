@@ -1176,10 +1176,26 @@ func (m *blockModel) Resolution(o GenOp) (*GenOp, []string) {
 	return nil, []string{o.Volume, o.Params["target_volume"]}
 }
 
-// Fault is v3_op_kill or v3_op_restart of the process.
+// Fault is v3_op_kill or v3_op_restart of the process; a network cut is
+// v3_op_fault_apply_net (the heal variant: its bounds from the product's
+// facts, genNetCut) and its uncut v3_op_fault_restore_net, the same typed
+// actions a scenario drives (actions.json).
 func (m *blockModel) Fault(e randomrun.FaultEvent) GenOp {
+	switch e.Action {
+	case randomrun.FaultNetCut:
+		return GenOp{Action: "v3_op_fault_apply_net", Params: map[string]string{
+			"failsafe_seconds": strconv.Itoa(genNetCut.failsafeSeconds), "max_cut_seconds": strconv.Itoa(genNetCut.spanSeconds),
+			"barrier_seconds": strconv.Itoa(genNetCut.barrierSeconds)}}
+	case randomrun.FaultNetUncut:
+		return GenOp{Action: "v3_op_fault_restore_net", Params: map[string]string{}}
+	}
 	return GenOp{Action: "v3_op_" + e.Action, Params: map[string]string{"process": e.Process}}
 }
+
+// NetCutSpan is the cut-span bound (randomrun.NetCutter): the documented
+// guest connect's ctrl_loss_tmo minus the heal's wait, so the guest keeps
+// its controller through the heal (genNetCut).
+func (m *blockModel) NetCutSpan() (int, bool) { return genNetCut.spanSeconds, genNetCutOK }
 
 // Healthy is v3_op_healthy (wait: its wait_seconds).
 func (m *blockModel) Healthy(wait string) GenOp {
@@ -1285,6 +1301,8 @@ type GenConfig struct {
 	FaultProcesses []string // the processes the schedule may kill
 	RestartWithin  int      // a kill's restart comes within this many operations (default DefaultRestartWithin)
 	MasterOutage   float64  // chance of a short master outage after each operation outside a kill's interval
+	NetCut         float64  // chance of a heal cut of NetCutHost after each operation where nothing else is scheduled
+	NetCutHost     string   // the host a net cut cuts (T8's "host0")
 	// In-operation faults (randomrun inop.go): kills timed into an operation
 	// of each InOp.During action, a store pause around one of InOp.StoreAction.
 	InOp       randomrun.InOpFaults
@@ -1307,6 +1325,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	m := &blockModel{blocks: cfg.Blocks}
 	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights,
 		Faults: cfg.Faults, FaultProcesses: cfg.FaultProcesses, RestartWithin: cfg.RestartWithin, MasterOutage: cfg.MasterOutage,
+		NetCut: cfg.NetCut, NetCutHost: cfg.NetCutHost,
 		InOp: cfg.InOp, StoreBound: cfg.StoreBound}, m)
 	if err != nil {
 		return nil, err

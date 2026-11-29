@@ -87,6 +87,15 @@ type Driver interface {
 	OutageRestart() Op
 }
 
+// NetCutter is an optional part of a Driver: the longest a network cut may
+// last, in seconds, before the run uncuts it early (the guest's
+// controller-loss timeout minus the time the heal may take after the
+// uncut, so the guest keeps its device through the heal); ok false: no
+// bound.
+type NetCutter interface {
+	NetCutSpan() (seconds int, ok bool)
+}
+
 // SubjectNamer is an optional part of a Driver: the subjects an operation
 // names, observed around a negative or a refusal (default: its Volume).
 // An operation on a pair (a restore into a target) names both, so the

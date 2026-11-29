@@ -43,6 +43,11 @@ type Config struct {
 	// of StoreAction, and the pause's bound in seconds.
 	InOp       InOpFaults
 	StoreBound int
+	// Network cuts (AddNetCuts): the chance of a heal cut of NetCutHost
+	// after each operation where nothing else is scheduled; its uncut
+	// within RestartWithin operations.
+	NetCut     float64
+	NetCutHost string
 }
 
 // Generator proposes operations; Learn feeds back each outcome.
@@ -174,6 +179,10 @@ func (g *Generator) Header() map[string]any {
 		if g.cfg.MasterOutage != 0 {
 			h["fault_master_outage"] = g.cfg.MasterOutage
 		}
+		if g.cfg.NetCut != 0 {
+			h["fault_net_cut"] = g.cfg.NetCut
+			h["fault_net_cut_host"] = g.cfg.NetCutHost
+		}
 		if len(g.cfg.InOp.During) != 0 {
 			h["fault_during"] = slices.Clone(g.cfg.InOp.During)
 		}
@@ -187,7 +196,9 @@ func (g *Generator) Header() map[string]any {
 }
 
 // Faulty says a fault schedule is active (process faults or master outages).
-func (g *Generator) Faulty() bool { return g.cfg.Faults != 0 || g.cfg.MasterOutage != 0 }
+func (g *Generator) Faulty() bool {
+	return g.cfg.Faults != 0 || g.cfg.MasterOutage != 0 || g.cfg.NetCut != 0
+}
 
 // schedule derives a config's fault schedule: kills and restarts, then the
 // master outages. An ordinary kill never names the product's master: a
@@ -207,6 +218,15 @@ func schedule(cfg Config, m Model) (FaultSchedule, error) {
 			return s, fmt.Errorf("master outages on, but the product states no master outage")
 		}
 		if s, err = AddMasterOutages(s, cfg.Ops, master, cfg.MasterOutage, m.ValidProcess); err != nil {
+			return s, err
+		}
+	}
+	if cfg.NetCut != 0 {
+		within := cfg.RestartWithin
+		if within == 0 {
+			within = DefaultRestartWithin
+		}
+		if s, err = AddNetCuts(s, cfg.Ops, cfg.NetCutHost, cfg.NetCut, within); err != nil {
 			return s, err
 		}
 	}

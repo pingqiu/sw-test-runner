@@ -93,6 +93,7 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string { return opParam(act, actx, k) })
 	cfg := GenConfig{Seed: c.Seed, Ops: c.Ops, Pool: c.Pool, Negative: c.Negative, Weights: c.Weights,
 		Faults: c.Faults, FaultProcesses: c.FaultProcesses, RestartWithin: c.RestartWithin, MasterOutage: c.MasterOutage,
+		NetCut: c.NetCut, NetCutHost: c.NetCutHost,
 		InOp: c.InOp, StoreBound: c.StoreBound}
 	if err != nil {
 		return cfg, err

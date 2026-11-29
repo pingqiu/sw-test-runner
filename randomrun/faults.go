@@ -53,7 +53,21 @@ const (
 	// operation, continued after it (and by a detached bounded continue
 	// regardless), then a healthy point and the model's follow-ups.
 	FaultStorePause = "store_pause"
+	// FaultNetCut cuts the network of host Target (a fault of the product's
+	// topology, not a process: Process is empty) in the way its Variant
+	// names; FaultNetUncut restores it. One cut at a time, never while a
+	// process is down and with no other fault inside it; its uncut comes
+	// 1..within operations later (CheckFaultSchedule), and earlier when the
+	// driver's cut-span bound would be reached (NetCutter).
+	FaultNetCut   = "net_cut"
+	FaultNetUncut = "net_uncut"
+	// NetCutHeal is the heal variant: the cut host's holder fences, and is
+	// re-granted after the uncut (the healthy point after it).
+	NetCutHeal = "heal"
 )
+
+// NetCutVariants are the net_cut variants a schedule may name.
+var NetCutVariants = map[string]bool{NetCutHeal: true}
 
 // FaultEvent is one scheduled process fault.
 type FaultEvent struct {
@@ -64,6 +78,8 @@ type FaultEvent struct {
 	// in, and (kill_during) where in its measured duration, in thousandths.
 	Target   string `json:"target,omitempty"`
 	Permille int    `json:"permille,omitempty"`
+	// Variant is a net_cut's kind (NetCutVariants); Target is its host.
+	Variant string `json:"variant,omitempty"`
 }
 
 // FaultSchedule is the run's fault schedule, events in execution order.
@@ -265,20 +281,55 @@ func NewFaultScheduleIn(seed uint64, ops int, processes []string, rate float64, 
 // tests.
 func CheckFaultSchedule(events []FaultEvent, ops, within int, valid func(string) bool) error {
 	down, since, last := "", 0, 0
+	cut, cutSince := "", 0
 	for i, e := range events {
-		if e.Action == FaultStorePause {
+		switch e.Action {
+		case FaultStorePause:
 			// The store process is not a kill target: the product's store
 			// pause names it (its own validation).
 			if e.Process == "" || e.Target == "" {
 				return fmt.Errorf("event %d: a store pause needs its process and target", i)
 			}
-		} else if !valid(e.Process) {
-			return fmt.Errorf("event %d: process %q", i, e.Process)
+		case FaultNetCut, FaultNetUncut:
+			// A host's network, not a process.
+			if e.Target == "" || e.Process != "" {
+				return fmt.Errorf("event %d: a %s names its host (target) and no process", i, e.Action)
+			}
+		default:
+			if !valid(e.Process) {
+				return fmt.Errorf("event %d: process %q", i, e.Process)
+			}
 		}
 		if e.AfterOp < 1 || e.AfterOp > ops || e.AfterOp < last {
 			return fmt.Errorf("event %d: after_op %d out of order or outside 1..%d", i, e.AfterOp, ops)
 		}
 		last = e.AfterOp
+		if cut != "" && e.Action != FaultNetUncut {
+			if e.Action == FaultNetCut {
+				return fmt.Errorf("event %d: net_cut of %s while %s is already cut (one cut at a time)", i, e.Target, cut)
+			}
+			return fmt.Errorf("event %d: %s of %s while %s is cut (no other fault inside a cut)", i, e.Action, e.Process, cut)
+		}
+		switch e.Action {
+		case FaultNetCut:
+			if down != "" {
+				return fmt.Errorf("event %d: net_cut of %s while %s is down (one fault at a time)", i, e.Target, down)
+			}
+			if !NetCutVariants[e.Variant] {
+				return fmt.Errorf("event %d: net_cut variant %q is not one of the known variants", i, e.Variant)
+			}
+			cut, cutSince = e.Target, e.AfterOp
+			continue
+		case FaultNetUncut:
+			if cut == "" || cut != e.Target {
+				return fmt.Errorf("event %d: uncut of %s, which is not cut", i, e.Target)
+			}
+			if n := e.AfterOp - cutSince; n < 1 || n > within {
+				return fmt.Errorf("event %d: %s uncut %d operations after its cut, bound 1..%d", i, e.Target, n, within)
+			}
+			cut = ""
+			continue
+		}
 		switch e.Action {
 		case FaultKill, FaultKillDuring:
 			if down != "" {
@@ -311,7 +362,76 @@ func CheckFaultSchedule(events []FaultEvent, ops, within int, valid func(string)
 	if down != "" {
 		return fmt.Errorf("%s is killed and never restarted", down)
 	}
+	if cut != "" {
+		return fmt.Errorf("%s is cut and never uncut", cut)
+	}
 	return nil
+}
+
+// AddNetCuts adds heal cuts of host to a schedule, by their own seeded
+// stream (the schedule's other events unchanged): after each operation, at
+// chance rate, a cut whose uncut comes 1..within operations later, placed
+// only where nothing else is scheduled (outside every kill-to-restart
+// interval, every in-operation fault's window and every master outage), so
+// the schedule keeps CheckFaultSchedule's rules. A rate of 0 returns the
+// schedule as it was.
+func AddNetCuts(s FaultSchedule, ops int, host string, rate float64, within int) (FaultSchedule, error) {
+	if rate < 0 || rate > 1 {
+		return s, fmt.Errorf("fault schedule: net cut rate %v outside 0..1", rate)
+	}
+	if rate == 0 {
+		return s, nil
+	}
+	if host == "" {
+		return s, fmt.Errorf("fault schedule: net cuts on, but no host to cut")
+	}
+	if within < 1 {
+		return s, fmt.Errorf("fault schedule: uncut bound %d below 1", within)
+	}
+	busy := map[int]bool{}
+	start := 0
+	for _, e := range s.Events {
+		switch e.Action {
+		case FaultKill, FaultKillDuring:
+			start = e.AfterOp
+		case FaultRestart:
+			for k := start; k <= e.AfterOp; k++ {
+				busy[k] = true
+			}
+		case FaultStorePause:
+			for k := e.AfterOp; k <= e.AfterOp+within; k++ {
+				busy[k] = true
+			}
+		default:
+			busy[e.AfterOp] = true
+		}
+	}
+	rng := rand.New(rand.NewPCG(s.Seed^0x6e65745f63757400, s.Seed+0x2545f4914f6cdd1d))
+	events := slices.Clone(s.Events)
+	for k := 1; k < ops; k++ {
+		if rng.Float64() >= rate {
+			continue
+		}
+		w := 1 + rng.IntN(within)
+		if k+w > ops {
+			continue
+		}
+		free := true
+		for j := k; j <= k+w; j++ {
+			free = free && !busy[j]
+		}
+		if !free {
+			continue
+		}
+		events = append(events, FaultEvent{AfterOp: k, Action: FaultNetCut, Target: host, Variant: NetCutHeal},
+			FaultEvent{AfterOp: k + w, Action: FaultNetUncut, Target: host})
+		for j := k; j <= k+w; j++ {
+			busy[j] = true
+		}
+		k += w
+	}
+	slices.SortStableFunc(events, func(a, b FaultEvent) int { return a.AfterOp - b.AfterOp })
+	return FaultSchedule{Seed: s.Seed, Events: events}, nil
 }
 
 // Record is the fault_schedule observe record's result.
@@ -324,6 +444,9 @@ func (s FaultSchedule) Record() map[string]any {
 		}
 		if e.Permille != 0 {
 			m["permille"] = e.Permille
+		}
+		if e.Variant != "" {
+			m["variant"] = e.Variant
 		}
 		ev = append(ev, m)
 	}
@@ -354,6 +477,9 @@ func parseFaultEvents(res map[string]any) ([]FaultEvent, error) {
 		}
 		if pm, ok := m["permille"].(float64); ok {
 			e.Permille = int(pm)
+		}
+		if v, ok := m["variant"].(string); ok {
+			e.Variant = v
 		}
 		out = append(out, e)
 	}
