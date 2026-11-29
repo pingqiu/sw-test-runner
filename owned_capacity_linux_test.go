@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,15 +90,87 @@ func TestCustodyDeclaredServicesRemainLiveWhileLeafRuns(t *testing.T) {
 	}
 }
 
+// testExpiry is a run context that reaches its deadline when the test says so:
+// Err is DeadlineExceeded once expire is called, never because time passed.
+type testExpiry struct {
+	done chan struct{}
+	once sync.Once
+}
+
+func newTestExpiry() *testExpiry { return &testExpiry{done: make(chan struct{})} }
+
+func (e *testExpiry) expire()                   { e.once.Do(func() { close(e.done) }) }
+func (*testExpiry) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (e *testExpiry) Done() <-chan struct{}     { return e.done }
+func (*testExpiry) Value(any) any               { return nil }
+func (e *testExpiry) Err() error {
+	select {
+	case <-e.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// enrollSeen is the real backend; it only reports each enrollment the scope
+// hands to it, before the backend sees it.
+type enrollSeen struct {
+	*SSHJobs
+	seen chan struct{}
+}
+
+func (b enrollSeen) Enroll(ctx context.Context, id string, a RunAdmission, s JobSpec) (ProcessIdentity, error) {
+	b.seen <- struct{}{}
+	return b.SSHJobs.Enroll(ctx, id, a, s)
+}
+
+// No wall clock decides this test. The run's work bound is the test binary's
+// own timeout, so the eight real enrollments finish whenever load lets them.
+// The ninth is cancelled by the run context reaching its deadline on the
+// test's signal, sent only once the ninth is inside the backend and all eight
+// default slots are proven held, so it can only be waiting for a slot.
 func TestCustodyDefaultCapacityStillWaitsAndCancels(t *testing.T) {
-	s, _, spec := nativeCustodyScope(t, 2*time.Second)
+	a, b, spec := nativeCustodyParts(t)
+	bound, ok := t.Deadline()
+	if !ok {
+		bound = time.Now().Add(24 * time.Hour)
+	}
+	a.WorkDeadline = bound
+	a.CleanupReserve = time.Minute // The product's ceiling, for settling eight real services.
+	a.HardDeadline = a.WorkDeadline.Add(a.CleanupReserve)
+	run := newTestExpiry()
+	t.Cleanup(run.expire)
+	backend := enrollSeen{b, make(chan struct{}, 9)}
+	s, err := NewRunScope(run, a, backend, func(context.Context, RunAdmission) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
 	spec.Argv = []string{"s0a-empty-workload"}
 	for n := 0; n < 8; n++ {
 		if _, err := s.Start(spec); err != nil {
 			t.Fatal(err)
 		}
+		<-backend.seen
 	}
-	if _, err := s.Start(spec); !errors.Is(err, ErrJobNotStarted) || !errors.Is(err, context.DeadlineExceeded) {
+	ninth := make(chan error, 1)
+	go func() {
+		_, err := s.Start(spec)
+		ninth <- err
+	}()
+	select {
+	case <-backend.seen:
+	case err := <-ninth:
+		t.Fatalf("ninth service refused before it reached the backend: %v", err)
+	}
+	b.mu.Lock()
+	slots := b.slots
+	b.mu.Unlock()
+	if cap(slots) != 8 || len(slots) != 8 {
+		t.Fatalf("default limit is not eight held slots: cap %d held %d", cap(slots), len(slots))
+	}
+	run.expire()
+	if err := <-ninth; !errors.Is(err, ErrJobNotStarted) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("default limit no longer bounds the ninth live service: %v", err)
 	}
 	if err := s.Close(); err != nil {
