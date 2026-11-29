@@ -53,6 +53,22 @@ import statistics
 
 TOMBSTONE = {'HEAD', 'VOLUME'}   # a deleted volume's directory keeps exactly these
 LIVE = {'HEAD', 'VOLUME'}        # a live volume's directory holds at least these
+# `ops chunk show` of a name the master has no record of: the CLI resolves
+# the name at the master first and answers bad_request with this message
+# (cmd/sw-block/chunk_b.go:101-103 "resolve --%s %q at the master: %w";
+# core/host/master/services.go:236-237 GetVolume answers NotFound "volume not
+# found" when it has no record; chunk_b.go:132-133 refs() failing is
+# bad_request). The same code answers every other bad request (a flag, the
+# filer dial, ...), so only this exact message, for the observed name, says
+# "no such volume".
+NO_SUCH_VOLUME = 'resolve --volume "%s" at the master: rpc error: code = NotFound desc = volume not found'
+
+
+def no_such_volume(res, vol):
+    """The show answered that the master has no record of vol."""
+    se = res.get('show_error')
+    return (isinstance(se, dict) and se.get('code') == 'bad_request'
+            and se.get('message') == NO_SUCH_VOLUME % vol)
 # The master's answer to a create of a deleted name (v1: the name's deletion
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
@@ -690,10 +706,18 @@ def place_by_status(inv, obs, base):
                 return None, 'no listing (%s)' % res.get('listing_error', 'none recorded')
             missing = sorted(LIVE - set(files))
             return ('third', 'HEAD answers but %s missing' % ', '.join(missing)) if missing else ('took effect', 'HEAD and VOLUME present')
-        if err == 'volume_not_found':
+        unknown_name = no_such_volume(res, inv.get('volume'))
+        if err == 'volume_not_found' or unknown_name:
             if res.get('listing_error'):
                 return None, 'no listing (%s)' % res['listing_error']
-            return ('third', 'no HEAD but objects present: %s' % ', '.join(sorted(files)[:4])) if files else ('did not', 'no such volume')
+            # A name the master does not know has no layout id, so no file
+            # listing: its directories (any <name>-<id>) are the evidence.
+            if unknown_name and (res.get('dirs_error') or not isinstance(res.get('dirs'), list)):
+                return None, 'no directory listing (%s)' % res.get('dirs_error', 'none recorded')
+            left = sorted(files or []) + (sorted(res['dirs']) if unknown_name else [])
+            if left:
+                return 'third', 'no HEAD but objects present: %s' % ', '.join(left[:4])
+            return 'did not', ('the master has no record of it, and no directory' if unknown_name else 'no such volume')
         return None, 'no status (%r)' % (head if head is not None else res.get('show_error'))
     if not isinstance(head, dict):
         if verb == 'delete' and err == 'volume_not_found':

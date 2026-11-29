@@ -690,7 +690,8 @@
               "snapshots_error": "chunk show: HEAD unreadable"
             },
             "failure_body": {
-              "code": "string"
+              "code": "string",
+              "message": "string"
             },
             "on_failure": {
               "show_error": {
@@ -698,7 +699,8 @@
                   "exit": {
                     "int": "{{exit}}"
                   },
-                  "code": "{{body.code}}"
+                  "code": "{{body.code}}",
+                  "message": "{{body.message}}"
                 }
               },
               "snapshots_error": "chunk show: exit {{exit}} code {{body.code|q}}"

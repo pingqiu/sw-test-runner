@@ -556,11 +556,25 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	}
 	cases = append(cases, commonErrorCases(p, with(eqAnswer{out: head}))...)
 	// The deliberate changes since the frozen handler: the workspace field
-	// also keeps the first 4 lines of the show's stderr, and a readable
-	// HEAD also records the rest of HEAD beside it (head_diag); every
-	// other field, and the head the frozen handler records, is unchanged.
+	// also keeps the first 4 lines of the show's stderr, a readable HEAD
+	// also records the rest of HEAD beside it (head_diag), and a failed
+	// show that ran also records its error body's message beside the code
+	// (C6 tells a volume the master does not know from another bad
+	// request by it); every other field, and the head the frozen handler
+	// records, is unchanged.
 	checkEquivalentAs(t, "v3_op_observe", v3OpObserveFrozen, cases, func(c eqCase, r *eqRun) {
 		for _, rec := range r.records {
+			if se, ok := rec.Result["show_error"].(map[string]any); ok {
+				for _, rule := range c.rules {
+					if rule.match == "ops chunk show" && rule.answers[0].err == nil {
+						var b struct {
+							Message string `json:"message"`
+						}
+						_ = json.Unmarshal([]byte(strings.TrimSpace(rule.answers[0].out)), &b)
+						se["message"] = b.Message
+					}
+				}
+			}
 			if _, ok := rec.Result["head"].(map[string]any); ok {
 				for _, rule := range c.rules {
 					if rule.match == "ops chunk show" {

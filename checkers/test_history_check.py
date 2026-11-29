@@ -1509,6 +1509,31 @@ class C6(unittest.TestCase):
             self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
                            ('obs', 'v2', after))
 
+    # `ops chunk show` of a name the master has no record of (the CLI's
+    # bad_request with the master's NotFound, product_block.NO_SUCH_VOLUME)
+    NO_V2 = {'exit': 2, 'code': 'bad_request',
+             'message': 'resolve --volume "v2" at the master: rpc error: code = NotFound desc = volume not found'}
+
+    def test_an_unknown_restore_whose_target_the_master_does_not_know_did_not_take_effect(self):
+        v = self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                           ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': []}))
+        self.assertIn('unknowns resolved: 1', v['findings'])
+
+    def test_red_a_bad_request_for_another_reason_does_not_resolve(self):
+        for se, why in ((dict(self.NO_V2, message='--chunk-filer is required'), 'another bad request'),
+                        (dict(self.NO_V2, message='resolve --volume "v2" at the master: rpc error: code = Unavailable desc = connection refused'), 'the master did not answer'),
+                        (dict(self.NO_V2, message='resolve --volume "v3" at the master: rpc error: code = NotFound desc = volume not found'), 'another name'),
+                        ({'exit': 2, 'code': 'bad_request'}, 'no message recorded (histories before it was)'),
+                        (dict(self.NO_V2, code='internal'), 'the text under another code')):
+            self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                           ('obs', 'v2', {'show_error': se, 'dirs': []}), contains='no status')
+
+    def test_red_an_unknown_target_the_master_does_not_know_with_a_directory_left(self):
+        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': ['v2-0123abcd']}), contains='no HEAD but objects')
+        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs_error': 'listing: down'}), contains='no directory listing')
+
     def test_red_an_unknown_restore_leaving_volume_without_head(self):
         self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
                        ('obs', 'v2', {'show_error': {'exit': 1, 'code': 'volume_not_found'}, 'files': ['VOLUME']}), contains='no HEAD but objects')
