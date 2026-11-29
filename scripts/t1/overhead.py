@@ -182,31 +182,64 @@ class CutSampler:
         require(parsed.query=='volume='+urllib.parse.quote(volume,safe=''),'status volume query mismatch')
         self.url=url;self.volume=volume;self.output=output;self.stop=threading.Event();self.records=[]
         self.thread=threading.Thread(target=self.sample,daemon=True)
+    def capture(self):
+        row=dict(observed_ns=time.time_ns())
+        try:
+            with urllib.request.urlopen(self.url,timeout=2) as response:body=json.load(response)
+            rows=[v for v in body['Volumes'] if v['VolumeID']==self.volume]
+            require(len(rows)==1,'status volume missing/ambiguous')
+            row['stats']=rows[0]['Chunk']['Stats']
+            row['current_cut']=rows[0]['Chunk'].get('CurrentCut')
+        except Exception as e:row['error']=str(e)
+        self.records.append(row)
+        with self.output.open('a') as f:f.write(json.dumps(row)+'\n')
+        return row
     def sample(self):
-        with self.output.open('w') as f:
-            while not self.stop.is_set():
-                row=dict(observed_ns=time.time_ns())
-                try:
-                    with urllib.request.urlopen(self.url,timeout=2) as response:body=json.load(response)
-                    rows=[v for v in body['Volumes'] if v['VolumeID']==self.volume]
-                    require(len(rows)==1,'status volume missing/ambiguous')
-                    row['stats']=rows[0]['Chunk']['Stats']
-                except Exception as e:row['error']=str(e)
-                self.records.append(row);f.write(json.dumps(row)+'\n');f.flush()
-                self.stop.wait(1)
-    def start(self):self.thread.start()
+        while not self.stop.wait(1):self.capture()
+    def start(self):
+        self.capture()  # bracket even a sub-second cut with counter observations
+        self.thread.start()
     def finish(self,begin,end):
         self.stop.set();self.thread.join(3)
         require(not self.thread.is_alive(),'status sampler still running')
+        self.capture()
         require(self.records and not any('error' in r for r in self.records),'cut sampler incomplete')
         cuts={};previous=self.records[0]['stats'].get('CutsOK',0)
+        def attempts(stats):
+            return sum(stats.get(k,0) for k in ('CutsOK','CutsNoop','CutsFailed'))+sum(stats.get('CutsRefused',{}).values())
+        first=attempts(self.records[0]['stats']);last=attempts(self.records[-1]['stats'])
+        require(last>=first,'cut attempt counter restarted')
+        self.overlap=last>first or any(r.get('current_cut') for r in self.records)
         for row in self.records[1:]:
             stats=row['stats'];count=stats.get('CutsOK',0)
             require(previous<=count<=previous+1,'cut observations missed a successful cut or daemon restarted')
             if count>previous and begin<=stats.get('LastCutNs',0)<=end:cuts[stats['LastCutNs']]=stats.get('LastCut',{})
             previous=count
-        (self.output.parent/'cut-times.json').write_text(json.dumps([dict(completed_ns=n,started_ns=n-v.get('TotalNs',0),measurements=v) for n,v in sorted(cuts.items())],indent=2)+'\n')
+        (self.output.parent/(self.output.stem+'-times.json')).write_text(json.dumps([dict(completed_ns=n,started_ns=n-v.get('TotalNs',0),measurements=v) for n,v in sorted(cuts.items())],indent=2)+'\n')
         return len(cuts)
+
+
+def status_idle(row):
+    stats=row.get('stats',{})
+    return 'error' not in row and stats.get('DirtyChunks')==0 and stats.get('Reconciling') is False and stats.get('PendingUnresolved') is False and not row.get('current_cut')
+
+
+def wait_postfill_idle(m,output):
+    bound=m.get('postfill_idle_timeout_seconds',1800)
+    require(type(bound) in (int,float) and 0<bound<=1800,'bounded post-fill wait required')
+    sampler=CutSampler(m['status_url'],m['volume'],output/'postfill-status.jsonl')
+    started=time.monotonic();deadline=started+bound
+    receipt=dict(status='WAITING',timeout_seconds=bound)
+    def save():(output/'postfill-wait.json').write_text(json.dumps(receipt,indent=2)+'\n')
+    save()
+    while True:
+        row=sampler.capture();receipt['last_observation']=row
+        receipt['wait_seconds']=time.monotonic()-started
+        if status_idle(row):receipt['status']='IDLE';save();return receipt
+        if time.monotonic()>=deadline:
+            receipt['status']='NO_IDLE_WITHIN_BOUND';save()
+            raise TimeoutError('product did not become idle after fill within bound; retained as finding')
+        save();time.sleep(min(1,max(0,deadline-time.monotonic())))
 
 
 def check_pins(m):
@@ -337,6 +370,9 @@ def run(m,output,allow_mutating):
             rawfill=json.loads(fill);require(len(rawfill.get('jobs',[]))==1 and rawfill['jobs'][0].get('error')==0 and rawfill['jobs'][0].get('write',{}).get('io_bytes')==m['size_bytes'],'incomplete range fill')
             (output/'fill.json').write_text(fill)
             result['filled_bytes']=m['size_bytes']
+        if m['kind'] in ('nvme-tcp','iscsi'):
+            progress('POST_FILL_WAIT')
+            result['postfill_wait']=wait_postfill_idle(m,output)
         (output/'manifest.json').write_text(json.dumps(m,indent=2)+'\n')
         (output/'plan.json').write_text(json.dumps(jobs,indent=2)+'\n')
         (output/'fio-version.txt').write_text(execute([m.get('fio','fio'),'--version'],10))
@@ -347,16 +383,19 @@ def run(m,output,allow_mutating):
                 argv=[a.replace('_log=mixed','_log='+str(output.resolve()/'mixed')) for a in argv]
             duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 1) if job['name']=='mixed-70r30w' else m.get('runtime_seconds',60)
             sampler=None;begin=time.time_ns()
-            if job['name']=='mixed-70r30w' and m['kind'] in ('nvme-tcp','iscsi'):
-                sampler=CutSampler(m['status_url'],m['volume'],output/'cut-status.jsonl');sampler.start()
+            if m['kind'] in ('nvme-tcp','iscsi'):
+                sampler=CutSampler(m['status_url'],m['volume'],output/(str(i)+'-cut-status.jsonl'));sampler.start()
             try:raw=execute(argv,duration+m.get('ramp_seconds',10)+30)
             finally:
-                if sampler:result['cuts_observed']=sampler.finish(begin,time.time_ns())
+                if sampler:
+                    observed=sampler.finish(begin,time.time_ns())
+                    result.setdefault('cut_windows',[]).append(dict(name=job['name'],repeat=job['repeat'],begin_ns=begin,end_ns=time.time_ns(),cut_overlap=bool(sampler.overlap),installed_cuts=observed,status_log=sampler.output.name))
+                    if job['name']=='mixed-70r30w':result['cuts_observed']=observed
             if job['name']=='mixed-70r30w':
                 for suffix in ('_iops.log','_lat.log','_clat.log'):
                     log=output/('mixed'+suffix)
                     require(log.is_file() and log.stat().st_size>0,'mixed per-second log missing: '+suffix)
-            if sampler and m['mode']=='counted':require(result['cuts_observed']>0,'mixed window contained no cut: NOT QUALIFIED')
+            if sampler and job['name']=='mixed-70r30w' and m['mode']=='counted':require(result['cuts_observed']>0,'mixed window contained no cut: NOT QUALIFIED')
             (output/(str(i)+'.fio.json')).write_text(raw)
             result['fio'].append({**{k:v for k,v in job.items() if k!='argv'},**fio_metrics(json.loads(raw),job['name'])})
         if m['kind']!='raw-readonly':

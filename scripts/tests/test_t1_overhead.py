@@ -193,6 +193,9 @@ class CustodyControls(unittest.TestCase):
                 r['fio'].append(dict(name='mixed-70r30w',repeat=1,label=label,**{k:1 for k in self.m.metric_names('mixed-70r30w')}))
                 r['workload_inputs']={n:'hash' for n in self.m.WORKLOADS}
                 r['workloads']=[dict(name=n,repeat=i,operation_seconds=1,final_flush_seconds=1,total_seconds=2,receipt=dict(name=n,verified=True,items=1)) for n in self.m.WORKLOADS for i in (1,2,3)]
+            if kind in ('nvme-tcp','iscsi'):
+                r['postfill_wait']={'status':'IDLE'}
+                r['cut_windows']=[dict(name=c['name'],repeat=c['repeat'],cut_overlap=c['name']=='mixed-70r30w') for c in r['fio']]
             rs.append(r)
         self.assertTrue(report.summarize(rs)['counted'])
         self.assertTrue(report.summarize(rs[1:])['counted'])
@@ -238,13 +241,13 @@ class ObservationControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             sampler=self.m.CutSampler('http://127.0.0.1:9181/status/durable?volume=v','v',pathlib.Path(d)/'status.jsonl')
             sampler.records=[dict(observed_ns=90,stats=dict(CutsOK=0,LastCutNs=0)),dict(observed_ns=110,stats=dict(CutsOK=1,LastCutNs=100,LastCut=dict(TotalNs=10)))]
-            with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False):
+            with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),patch.object(sampler,'capture'):
                 self.assertEqual(sampler.finish(90,120),1)
-            cuts=json.loads((pathlib.Path(d)/'cut-times.json').read_text())
+            cuts=json.loads((pathlib.Path(d)/'status-times.json').read_text())
             self.assertEqual(cuts[0]['completed_ns'],100)
             self.assertEqual(cuts[0]['measurements']['TotalNs'],10)
             sampler.records=[dict(error='status down')]
-            with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),self.assertRaises(ValueError):sampler.finish(90,120)
+            with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),patch.object(sampler,'capture'),self.assertRaises(ValueError):sampler.finish(90,120)
 
     def test_cut_sampler_is_loopback_and_volume_bound(self):
         for url in ('http://198.51.100.1/status/durable?volume=v','http://127.0.0.1/status/durable?volume=other'):
@@ -274,7 +277,7 @@ class AdditionalInputControls(unittest.TestCase):
             def response(*args,**kwargs):
                 sampler.stop.set()
                 return io.StringIO(json.dumps(dict(Volumes=[dict(VolumeID='v',Chunk=dict(Stats=dict(CutsOK=1,LastCutNs=100)))])))
-            with patch.object(self.m.urllib.request,'urlopen',side_effect=response):sampler.sample()
+            with patch.object(self.m.urllib.request,'urlopen',side_effect=response):sampler.capture()
             self.assertNotIn('error',sampler.records[0])
             self.assertEqual(sampler.records[0]['stats']['CutsOK'],1)
 
@@ -307,5 +310,33 @@ class FlushReceiptControl(unittest.TestCase):
             self.assertEqual(json.loads((out/'result.json').read_text())['status'],'FAILED')
             receipts=[json.loads(p.read_text()) for p in (out/'commands').glob('*/command.json')]
             self.assertTrue(any(r.get('state')=='TIMED_OUT_REAPED' for r in receipts))
+
+class PostFillControls(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    def row(self,dirty=0,current=None):return dict(stats=dict(DirtyChunks=dirty,Reconciling=False,PendingUnresolved=False),current_cut=current)
+    def test_idle_refuses_pending_reconciliation_or_open_cut(self):
+        self.assertTrue(self.m.status_idle(self.row()))
+        for field in ('Reconciling','PendingUnresolved'):
+            row=self.row();row['stats'][field]=True
+            self.assertFalse(self.m.status_idle(row))
+        self.assertFalse(self.m.status_idle(self.row(dirty=1)))
+        self.assertFalse(self.m.status_idle(self.row(current=dict(phase='commit'))))
+        self.assertFalse(self.m.status_idle(dict(stats={})))
+
+    def test_postfill_wait_records_idle_and_bounded_failure(self):
+        m=dict(status_url='http://127.0.0.1:9181/status/durable?volume=v',volume='v',postfill_idle_timeout_seconds=0.01)
+        with tempfile.TemporaryDirectory() as d,patch.object(self.m.CutSampler,'capture',side_effect=[self.row(dirty=1),self.row()]):
+            got=self.m.wait_postfill_idle(m,pathlib.Path(d));self.assertEqual(got['status'],'IDLE')
+        with tempfile.TemporaryDirectory() as d,patch.object(self.m.CutSampler,'capture',return_value=self.row(dirty=1)):
+            with self.assertRaises(TimeoutError):self.m.wait_postfill_idle(m,pathlib.Path(d))
+            self.assertEqual(json.loads((pathlib.Path(d)/'postfill-wait.json').read_text())['status'],'NO_IDLE_WITHIN_BOUND')
+
+    def test_failed_short_cut_between_polls_still_marks_overlap(self):
+        with tempfile.TemporaryDirectory() as d:
+            sampler=self.m.CutSampler('http://127.0.0.1:9181/status/durable?volume=v','v',pathlib.Path(d)/'status.jsonl')
+            sampler.records=[dict(stats=dict(CutsOK=0,CutsFailed=0)),dict(stats=dict(CutsOK=0,CutsFailed=1))]
+            with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),patch.object(sampler,'capture'):
+                self.assertEqual(sampler.finish(90,120),0)
+            self.assertTrue(sampler.overlap)
 
 if __name__=='__main__':unittest.main()

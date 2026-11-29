@@ -37,7 +37,13 @@ def validate(r):
     h.require(r.get('physical',{}).get('model') and r['physical'].get('serial') and r['physical'].get('filesystem_uuid'),'physical disk/filesystem evidence missing')
     h.require(r.get('execution_scope') in ('host','private-guest'),'missing execution scope')
     if kind!='raw-readonly':h.require(r.get('filled_bytes',0)>0,'fill evidence missing')
-    if kind in ('nvme-tcp','iscsi'):h.require(r.get('cuts_observed',0)>0,'mixed run observed no product cut')
+    if kind in ('nvme-tcp','iscsi'):
+        h.require(r.get('cuts_observed',0)>0,'mixed run observed no product cut')
+        h.require(r.get('postfill_wait',{}).get('status')=='IDLE','post-fill idle proof missing')
+        windows=r.get('cut_windows',[])
+        identities=[(w['name'],w['repeat']) for w in windows]
+        h.require(len(identities)==len(set(identities)) and set(identities)=={(c['name'],c['repeat']) for c in r['fio']},'cut overlap evidence missing/duplicate')
+        h.require(all(type(w.get('cut_overlap')) is bool for w in windows),'cut overlap must be known')
 
 
 def summarize(results):
@@ -69,6 +75,7 @@ def summarize(results):
         participant=next(r for r in results if r['label']==row['label'])
         row['physical_medium']=participant.get('physical',{})
         row['execution_scope']=participant.get('execution_scope','not recorded')
+        row['cut_overlap_by_repeat']={str(w['repeat']):w['cut_overlap'] for w in participant.get('cut_windows',[]) if w['name']==row['workload']}
     raw_rows=[r for r in rows if r['label']==h.LABELS['raw-readonly']]
     rows=[r for r in rows if r['label']!=h.LABELS['raw-readonly']]
     return dict(schema='t1-summary/v1',counted=counted,rows=rows,raw_rows=raw_rows,raw_diagnostic_status=[dict(status=r['status'],error=r.get('error',''),physical=r.get('physical',{})) for r in raw],raw_write='NOT RUN: raw NVMe cells are read-only',unsupported=['ublk'],not_measured=['snapshot cost','restore time'],labels=sorted({r['label'] for r in results}))

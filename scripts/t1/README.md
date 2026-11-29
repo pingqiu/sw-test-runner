@@ -133,7 +133,7 @@ and 30% writes, with 1 s IOPS and latency logs using Unix epoch timestamps.
 Rehearsals shorten only this job via mixed_runtime_seconds and never count.
 For release participants, status_url is a loopback /status/durable?volume=NAME
 URL and volume is the same name. A separate 1 s sampler retains the product's
-CutsOK, LastCutNs and LastCut measurements in cut-status.jsonl and cut-times.json
+CutsOK, LastCutNs and LastCut measurements in JOB-cut-status.jsonl and JOB-cut-status-times.json
 beside fio's per-second logs. The times are the product's completion timestamp
 and completion minus TotalNs, not the observer's poll time. A counted mixed
 window needs an installed cut; missing/error observations, a restarted counter
@@ -173,3 +173,22 @@ Snapshot cost and restore time are **not measured here**. These need separate
 product-operation rows. The suite covers baseline flush latency, random IOPS,
 sequential throughput, mixed load across cuts and the six filesystem workloads;
 it does not claim a measured snapshot/restore result or a true raw-write result.
+
+After a release participant's fill, the harness waits up to
+postfill_idle_timeout_seconds (default/maximum 1800 s) for DirtyChunks=0,
+Reconciling=false, PendingUnresolved=false and no CurrentCut. It records every
+observation and elapsed wait in postfill-status.jsonl/postfill-wait.json. It does
+not force a cut or change the schedule. If the configured volume never becomes
+idle within that bound, the participant fails with NO_IDLE_WITHIN_BOUND as a
+finding, rather than measuring the initial backlog as the short-job baseline.
+This requires the typed CurrentCut status surface of the candidate release.
+
+Every release fio job, including each short repetition, is bracketed with status
+reads and sampled once per second. cut_windows and each report row's
+cut_overlap_by_repeat identify whether any cut attempt overlapped that window.
+An active CurrentCut or a change in successful/no-op/failed/refused attempt
+counters marks overlap, conservatively including attempts at the bracket edges.
+Thus an attempt finishing between polls is not silently called idle. Product
+completion timestamps describe successful cuts; status/attempt evidence also
+exposes failed attempts. Do not present a median of mixed populations without
+its per-repeat overlap flags.
