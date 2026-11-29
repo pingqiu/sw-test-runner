@@ -2695,25 +2695,33 @@ def _fm_candidates(ops_, nc, vol, host0, before):
 
 
 def _fm_image_by_lsn(writes, reads, kept_lsn, lsn_of):
-    """Host 1's reads against the image the move kept, by LSN: a write whose
-    recorded LSN is at or below kept_lsn is in it, one above is not. (fits,
-    lost_before, newer, out_writes): lost_before the blocks whose in-image
-    value did not read back, newer the blocks that read a value written only
-    above kept_lsn, out_writes [(write inv, read value)] above it."""
-    lost_before, newer, out_writes = [], [], []
+    """Host 1's reads against the image the move kept, by LSN. A write's LSN
+    is the interval (before, after] its recorded HeadLSN reads bracket
+    (lsn_of: (before, after); a plain lsn reads as before = after): IN the
+    image when after <= kept_lsn, OUT when before >= kept_lsn, EITHER (in or
+    out, never a mix by itself) between. (fits, lost_before, newer,
+    out_writes, either_writes): lost_before the blocks whose in-image value
+    did not read back, newer the blocks that read a value written only OUT,
+    out_writes and either_writes [(write inv, read value)]."""
+    lost_before, newer, out_writes, either_writes = [], [], [], []
     for lba, got in reads.items():
-        ws = sorted(writes.get(lba, []), key=lambda ic: lsn_of(ic[1]))
-        inside = [(i, c) for i, c in ws if lsn_of(c) <= kept_lsn]
-        after = [(i, c) for i, c in ws if lsn_of(c) > kept_lsn]
+        ws = sorted(writes.get(lba, []), key=lambda ic: ic[0]['seq'])   # one at a time: the history's order
+        side = lambda c: 'in' if lsn_of(c)[1] <= kept_lsn else 'out' if lsn_of(c)[0] >= kept_lsn else 'either'
+        inside = [(i, c) for i, c in ws if side(c) == 'in']
+        either = [(i, c) for i, c in ws if side(c) == 'either' and (not inside or i['seq'] > inside[-1][0]['seq'])]
+        after = [(i, c) for i, c in ws if side(c) == 'out']
         out_writes += [(i, got) for i, _ in after]
-        if inside and got != inside[-1][0]['args']['sha256']:
-            if any(got == i['args']['sha256'] for i, _ in after):
-                newer.append(lba)
-            else:
-                lost_before.append(lba)
-        elif not inside and any(got == i['args']['sha256'] for i, _ in after):
+        either_writes += [(i, got) for i, _ in either]
+        allowed = {i['args']['sha256'] for i, _ in either}
+        if inside:
+            allowed.add(inside[-1][0]['args']['sha256'])
+        if got in allowed:
+            continue
+        if any(got == i['args']['sha256'] for i, _ in after):
             newer.append(lba)
-    return not lost_before and not newer, lost_before, newer, out_writes
+        elif inside:
+            lost_before.append(lba)
+    return not lost_before and not newer, lost_before, newer, out_writes, either_writes
 
 
 def _fm_image(writes, reads, cand):
@@ -2901,8 +2909,18 @@ def fm(recs):
                     env.append('%s: move seq %d kept generation %s, LSN %s, but host 0 last printed generation %s, position %s (observation seq %d): '
                                'the image is not known (UNKNOWN, not judged)' % (name, minv['seq'], mres.get(nc['kept_gen']), kept_lsn,
                                                                                 PRODUCT.observed_gen(last0), PRODUCT.observed_position(last0), last0['seq']))
-            lsn_of = lambda c: (c.get('result') or {}).get(nc['write_lsn'])
-            mapped = writes and all(isinstance(lsn_of(c), int) for ws in writes.values() for _, c in ws)
+            def lsn_of(c):
+                """(before, after] of the write's LSN, from result
+                lsn_before and lsn_after, or a plain lsn as before = after;
+                None when not recorded."""
+                res = c.get('result') or {}
+                b, a = res.get(nc['write_lsn_before']), res.get(nc['write_lsn_after'])
+                isint = lambda v: isinstance(v, int) and not isinstance(v, bool)
+                if isint(b) and isint(a) and b <= a:
+                    return (b, a)
+                one = res.get(nc['write_lsn'])
+                return (one, one) if isint(one) else None
+            mapped = writes and all(lsn_of(c) is not None for ws in writes.values() for _, c in ws)
             # The recorded LSN (the volume's newest LSN read right after the
             # ack) is a write's own only one write at a time: two writes to the
             # volume overlapping in the history (one invoked before another's
@@ -2922,16 +2940,16 @@ def fm(recs):
             elif not reads:
                 f.append(Coverage('%s: no read on host 1 after the move: its image not judged' % name))
             elif mapped and isinstance(kept_lsn, int):
-                ok, lost_b, newer, out = _fm_image_by_lsn(writes, reads, kept_lsn, lsn_of)
+                ok, lost_b, newer, out, eith = _fm_image_by_lsn(writes, reads, kept_lsn, lsn_of)
                 if lost_b:
                     f.append('%s: blocks %s lost BEFORE the kept image (LSN <= %d) on host 1 after move seq %d' % (name, sorted(lost_b), kept_lsn, minv['seq']))
                 if newer:
                     f.append('%s: host 1\'s image after move seq %d is a mix: blocks %s read values written above the kept LSN %d' % (name, minv['seq'], sorted(newer), kept_lsn))
                 if ok:
                     lost = [i for i, got in out if got != i['args']['sha256']]
-                    unread = [i for lba, ws in writes.items() if lba not in reads for i, c in ws if lsn_of(c) > kept_lsn]
-                    notes.append('%s: host 1\'s image is the kept LSN %d (the product\'s answer); acknowledged above it, lost on host 1 (expected, counted): %d of %d read back, %d not read back'
-                                 % (name, kept_lsn, len(lost), len(out), len(unread)))
+                    unread = [i for lba, ws in writes.items() if lba not in reads for i, c in ws if lsn_of(c)[0] >= kept_lsn]
+                    notes.append('%s: host 1\'s image is the kept LSN %d (the product\'s answer); acknowledged above it, lost on host 1 (expected, counted): %d of %d read back, %d not read back; '
+                                 'straddling it (either): %d' % (name, kept_lsn, len(lost), len(out), len(unread), len(eith)))
                     if unread and not out:
                         f.append(Coverage('%s: %d write(s) acknowledged above the kept LSN %d and none read back on host 1: the loss is not counted' % (name, len(unread), kept_lsn)))
             elif not quiet:
