@@ -16,8 +16,11 @@ var runHeaderFields = []string{"product_loop_interval"}
 // runHeaderOptional are the settings recorded only when a step gives them:
 // deviation, the scenario's declared departure from the product's normal
 // setup that a reader of the result must see (T8's single-host relay: the
-// holder-host identity check not exercised).
-var runHeaderOptional = []string{"deviation"}
+// holder-host identity check not exercised); variant and gen_seed, a T8
+// loss run's draw (loss_kill or loss_live) and the seed it came from;
+// tls_fingerprints, the sha256 fingerprints of a mutual-TLS run's
+// certificates (never a key).
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints"}
 
 // The master's clock against the runner's (the architect's ruling on a
 // forced move's lost range, whose end is a master-clock time compared with
