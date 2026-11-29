@@ -319,13 +319,14 @@ func TestRestartMasterThroughTheOwnershipScript(t *testing.T) {
 		on("/proc/77", ok("absent\n")).
 		on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
 		on("/own.sh spawn", ok("88\n")).
+		on("stall_absent", ok("stall_absent=1\n")).
 		on("/proc/88", ok("start 800\n")).
 		on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
 	out, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second)
 	if err != nil || out["value"] != tr.OutcomeOK {
 		t.Fatalf("%v %v", out, err)
 	}
-	if !f.issued("bash /own.sh spawn /w tok blockmaster-restart1 21003 -- " + strings.Join(quoteAll(masterArgv), " ")) {
+	if !f.issued("bash /own.sh spawn /w tok blockmaster-restart1 --stall 5 21003 -- " + strings.Join(quoteAll(masterArgv), " ")) {
 		t.Errorf("spawn: %v", f.calls)
 	}
 	var m faultProc
@@ -828,6 +829,7 @@ func TestHealthyAndMasterRestartSupervise(t *testing.T) {
 		{match: "/proc/77", answers: []fakeAnswer{ok("absent\n")}},
 		{match: "cat /w/owned", answers: []fakeAnswer{ok(masterLedger), ok(masterLedger + "88 800 blockmaster-restart1\n")}},
 		{match: "/own.sh spawn", answers: []fakeAnswer{ok("88\n")}},
+		{match: "stall_absent", answers: []fakeAnswer{ok("stall_absent=1\n")}},
 		{match: "/proc/88", answers: []fakeAnswer{ok("start 800\n")}},
 		{match: "v3ctl resolve", answers: []fakeAnswer{{out: resolveRefused, code: 1}}},
 	}, f.rules...)
@@ -1241,5 +1243,74 @@ func TestUnitPolicyIsReadFromTheBuildItStarts(t *testing.T) {
 	f := (&fakeNode{}).on("/w/bin/host/blockvolume | cut -c1-64", fakeAnswer{errOut: "no build lists sha256 ab", code: 4})
 	if _, err := loadUnitPolicy(context.Background(), actx, f, e); err == nil || !strings.Contains(err.Error(), "is not known") {
 		t.Errorf("a binary of no build: %v", err)
+	}
+}
+
+// The stall watch (r2.562): the restart runs spawn with --stall 5, and a
+// stall file spawn wrote makes the restart unknown with the stall named and
+// recorded as an observation (verb stall, its facts), whatever spawn
+// answered; a stopped process is named harness. Red controls: no stall
+// file is the restart as before (ok); an unreadable stall file is unknown.
+func TestMasterRestartNamesAStall(t *testing.T) {
+	stallFile := "pid=88\nstart=800\nstate=S\nwchan=futex_wait_queue\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	run := func(stall fakeAnswer, spawn fakeAnswer) (map[string]string, []tr.HistoryRecord) {
+		actx, p, e := faultSetup(t)
+		masterKilled(actx)
+		f := (&fakeNode{}).
+			on("/proc/77", ok("absent\n")).
+			on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
+			on("/own.sh spawn", spawn).
+			on("stall_absent", stall).
+			on("/proc/88", ok("start 800\n")).
+			on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
+		out, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !f.issued("blockmaster-restart1 --stall 5 21003 -- ") {
+			t.Errorf("spawn without the stall watch: %v", f.calls)
+		}
+		return out, closeRecords(t, actx, p)
+	}
+	find := func(recs []tr.HistoryRecord, verb string) *tr.HistoryRecord {
+		for i := range recs {
+			if recs[i].Verb == verb && (verb != "restart" || recs[i].Kind == tr.HistoryComplete) {
+				return &recs[i]
+			}
+		}
+		return nil
+	}
+	// A stall, the master then listening (spawn exit 0): unknown, named.
+	out, recs := run(ok(stallFile), ok("88\n"))
+	c, s := find(recs, "restart"), find(recs, "stall")
+	if out["value"] != tr.OutcomeUnknown || c == nil || c.Outcome != tr.OutcomeUnknown || s == nil {
+		t.Fatalf("a stall: %v %+v", out, recs)
+	}
+	if d := fmt.Sprint(c.Result["detail"]); !strings.Contains(d, `stall: blockmaster pid 88 logged "durable authority reload" and no "listen=" for 5012 ms (bound 5 s)`) ||
+		!strings.Contains(d, "SIGQUIT sent") || !strings.Contains(d, "/w/log/blockmaster-restart1.log") {
+		t.Errorf("detail %q", d)
+	}
+	if s.Result["pid"] != "88" || s.Result["start"] != "800" || s.Result["wchan"] != "futex_wait_queue" || s.Result["name"] != "blockmaster-restart1" {
+		t.Errorf("stall observation %+v", s.Result)
+	}
+	// A stall after which the master died of its SIGQUIT (spawn failed).
+	out, recs = run(ok(stallFile), fakeAnswer{code: 1, errOut: "m0-own: blockmaster-restart1 (pid 88) exited before it listened"})
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "stall: ") ||
+		!strings.Contains(fmt.Sprint(c.Result["detail"]), "spawn exit 1") {
+		t.Errorf("a stall, then the spawn failed: %v %+v", out, c)
+	}
+	// A stopped process at the stall is the harness's.
+	out, recs = run(ok(strings.Replace(strings.Replace(stallFile, "state=S", "state=T", 1), "harness=\n", "harness=stopped (state T): the harness's doing, not a product stall\n", 1)), ok("88\n"))
+	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "harness: stopped (state T)") {
+		t.Errorf("a stopped process: %+v", c)
+	}
+	// Red: no stall file: the restart as before.
+	if out, _ := run(ok("stall_absent=1\n"), ok("88\n")); out["value"] != tr.OutcomeOK {
+		t.Errorf("no stall: %v", out)
+	}
+	// Red: the stall file unreadable: unknown, never ok.
+	out, recs = run(fakeAnswer{code: 1, errOut: "cat: permission denied"}, ok("88\n"))
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "is unreadable") {
+		t.Errorf("an unreadable stall file: %v %+v", out, c)
 	}
 }

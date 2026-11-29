@@ -654,3 +654,74 @@ http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),H).serve_forever()`, sp)
 		t.Fatalf("red control: the launch without the stop did not run its command (state %q)", state)
 	}
 }
+
+// The stall watch (r2.562), real processes: spawn --stall 2 PORT runs a
+// python fake whose log holds the reload line and no "listen=" line past
+// the bound: spawn writes NAME.PID.stall (the owned pid and start time, its
+// state, wchan, the time since the reload line) and sends SIGQUIT to the
+// owned pid, so the fake (faulthandler on SIGQUIT, as a Go process dumps
+// its goroutines) writes its stack into its log; it then listens, and spawn
+// answers its pid. Red controls: a fake that logs "listen=" at once is never
+// a stall; with the identity changed at the stall (OWN_TEST_STALL_IDENTITY)
+// nothing is sent: the stall file says so and the log holds no stack.
+func TestOwnSpawnStallWatch(t *testing.T) {
+	needLinux(t)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	run := func(name string, listenAtOnce bool, env []string) (string, string, string, int) {
+		dir := t.TempDir()
+		work := filepath.Join(dir, "work")
+		tok, _ := own(t, nil, "claim", work)
+		tok = strings.TrimSpace(tok)
+		_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		code := `import faulthandler,signal,socket,sys,time
+faulthandler.register(signal.SIGQUIT, chain=False)
+port,at_once=int(sys.argv[1]),sys.argv[2]=="1"
+print("durable authority reload: 1 records", flush=True)
+if at_once:
+    print("blockmaster: listen=127.0.0.1:%d" % port, flush=True)
+else:
+    time.sleep(5)
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",port)); s.listen()
+time.sleep(60)`
+		first := "0"
+		if listenAtOnce {
+			first = "1"
+		}
+		out, rc := own(t, env, "spawn", work, tok, name, "--stall", "2", port, "--", py, "-c", code, port, first)
+		pid, _ := strconv.Atoi(strings.TrimSpace(out))
+		if pid > 0 {
+			proc := ownTestProc(t, pid)
+			defer proc.stop(5 * time.Second)
+		}
+		stall, _ := os.ReadFile(filepath.Join(work, "log", name+"."+strings.TrimSpace(out)+".stall"))
+		logb, _ := os.ReadFile(filepath.Join(work, "log", name+".log"))
+		return strings.TrimSpace(out), string(stall), string(logb), rc
+	}
+	pid, stall, logText, rc := run("stalls", false, nil)
+	f := killStartFacts(stall)
+	if rc != 0 || f["pid"] != pid || f["start"] == "" || f["state"] == "" || f["wchan"] == "" || f["sigquit"] != "sent" || f["bound_s"] != "2" {
+		t.Fatalf("a stall: rc %d pid %s stall %q", rc, pid, stall)
+	}
+	if ms, _ := strconv.Atoi(f["since_reload_ms"]); ms < 2000 {
+		t.Errorf("since_reload_ms %s, below the bound", f["since_reload_ms"])
+	}
+	if !strings.Contains(logText, "most recent call first") {
+		t.Errorf("no stack in the fake's log after SIGQUIT: %q", logText)
+	}
+	if _, stall, _, rc := run("listens", true, nil); rc != 0 || stall != "" {
+		t.Errorf("red control: a fake that listened at once was a stall: rc %d %q", rc, stall)
+	}
+	_, stall, logText, _ = run("changed", false, []string{"OWN_TEST_STALL_IDENTITY=1"})
+	if f := killStartFacts(stall); !strings.HasPrefix(f["sigquit"], "not sent") || strings.Contains(logText, "most recent call first") {
+		t.Errorf("red control: a changed identity at the stall: %q, log %q", stall, logText)
+	}
+}

@@ -190,7 +190,7 @@ func decodeArgv(b64 string) ([]string, error) { return declared.DecodeArgv(b64) 
 // holds its port) and then a master call that answers; then the unit:
 // holders that fenced while it was down. A holder's restart is the declared
 // v3_op_restart_holder (v3OpRestart hands it there).
-func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node runner, process string, bound time.Duration, swapDir string, checkDir ...string) (map[string]string, error) {
+func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node runner, process string, bound time.Duration, stall int, swapDir string, checkDir ...string) (map[string]string, error) {
 	p, why := resolveProc(ctx, actx, node, e, process)
 	args := p.args(process)
 	if swapDir != "" {
@@ -218,7 +218,7 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		case procUnreadable:
 			return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 		}
-		return e.restartMaster(ctx, actx, node, p, bound, swapDir, check)
+		return e.restartMaster(ctx, actx, node, p, bound, stall, swapDir, check)
 	})
 	if err == nil && p != nil && p.vol == nil {
 		err = e.supervise(ctx, actx, node)
@@ -231,7 +231,15 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 // and the running executable must hash to that file's SHA256SUMS line
 // (declared.ExeHash), else the restart is unknown: the swap is checked by
 // the binary's hash, not its path.
-func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, swapDir string, checkDir ...string) (string, map[string]any) {
+//
+// The stall watch (r2.562): spawn runs with --stall (seconds; 0 off): when
+// the master's own log holds "durable authority reload" and no "listen="
+// line that long, spawn writes the stall's facts to WORK/log/NAME.PID.stall
+// and sends SIGQUIT to the owned pid, identity-checked, so the master's log
+// carries every goroutine's stack (the log stays in the run's bundle). A
+// stall file makes the restart unknown, the stall named and recorded as an
+// observation (verb stall), whatever spawn answered.
+func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, stall int, swapDir string, checkDir ...string) (string, map[string]any) {
 	if e.ownScript == "" || e.work == "" || e.owner == "" {
 		return tr.OutcomeRefused, map[string]any{"detail": "no ownership script, work directory or owner configured: nothing started"}
 	}
@@ -250,8 +258,12 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	if swapDir != "" {
 		argv = append([]string{strings.TrimRight(swapDir, "/") + "/" + path.Base(p.Argv[0])}, p.Argv[1:]...)
 	}
-	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s spawn %s %s %s %s -- %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner),
-		name, portOf(e.master), strings.Join(quoteAll(argv), " ")))
+	watch := ""
+	if stall > 0 {
+		watch = fmt.Sprintf("--stall %d ", stall)
+	}
+	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s spawn %s %s %s %s%s -- %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner),
+		name, watch, portOf(e.master), strings.Join(quoteAll(argv), " ")))
 	// The wall clock just after the spawn: the restarted master holds its
 	// port, so its start (when it re-arms every lease: core/authority/
 	// authority.go:316-322) is at or before this; the checkers bound a
@@ -269,6 +281,15 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	}
 	if err == nil && code == 0 && found {
 		res["started_wall_ns"] = startedWall
+	}
+	if found && stall > 0 {
+		if out, why := e.stallSeen(ctx, actx, node, name, started.pid); out != "" {
+			res["detail"] = why
+			if err != nil || code != 0 {
+				res["detail"] = fmt.Sprintf("%s; spawn exit %d: %s", why, code, firstLine(stderr))
+			}
+			return out, res
+		}
 	}
 	if err != nil || code != 0 {
 		res["detail"] = fmt.Sprintf("spawn exit %d: %s", code, firstLine(stderr))
@@ -325,6 +346,36 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 			return tr.OutcomeUnknown, res
 		}
 	}
+}
+
+// stallSeen reads WORK/log/NAME.PID.stall, the stall spawn's watch wrote:
+// (outcome, why) unknown with the stall named and recorded as an
+// observation (verb stall: its facts and the launch name) when it exists or
+// cannot be read; ("", "") when spawn wrote none.
+func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runner, name, pid string) (string, string) {
+	f := e.work + "/log/" + name + "." + pid + ".stall"
+	out, stderr, code, err := node.Run(ctx, fmt.Sprintf(`if [ -e %[1]s ]; then cat %[1]s; else echo stall_absent=1; fi`, shellQuote(f)))
+	facts := killStartFacts(out)
+	if err == nil && code == 0 && facts["stall_absent"] == "1" {
+		return "", ""
+	}
+	rec := map[string]any{"name": name, "file": f}
+	for k, v := range facts {
+		rec[k] = v
+	}
+	why := fmt.Sprintf("stall: blockmaster pid %s logged \"durable authority reload\" and no \"listen=\" for %s ms (bound %s s); state %s, wchan %s; SIGQUIT %s; its goroutine stacks are in %s",
+		pid, facts["since_reload_ms"], facts["bound_s"], facts["state"], facts["wchan"], facts["sigquit"], facts["log"])
+	if facts["harness"] != "" {
+		why += "; harness: " + facts["harness"]
+	}
+	if err != nil || code != 0 || facts["pid"] == "" {
+		rec["unreadable"] = fmt.Sprintf("exit %d: %s", code, firstLine(stderr))
+		why = fmt.Sprintf("stall: the stall file %s is unreadable (exit %d): %s", f, code, firstLine(stderr))
+	}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "stall", Result: rec}); err != nil {
+		return tr.OutcomeUnknown, why + "; the stall observation was not recorded: " + err.Error()
+	}
+	return tr.OutcomeUnknown, why
 }
 
 func firstOf(s []string) string {
@@ -744,7 +795,8 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if err != nil {
 		return nil, err
 	}
-	return e.restartMasterOp(ctx, actx, node, optionalParam(act, "process"), time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 60))*time.Second, optionalParam(act, "swap_bin_dir"), optionalParam(act, "check_bin_dir"))
+	return e.restartMasterOp(ctx, actx, node, optionalParam(act, "process"), time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 60))*time.Second,
+		actions.ParseInt(optionalParam(act, "stall_seconds"), 5), optionalParam(act, "swap_bin_dir"), optionalParam(act, "check_bin_dir"))
 }
 
 // v3OpStopMaster stops the blockmaster gracefully (T5 R3): SIGTERM to the

@@ -213,11 +213,14 @@ phases:
         cmd: |
           set -eu
           mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
-          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/host/blockmaster" --listen 127.0.0.1:$MP \
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/host/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
             ${LOOP:+--lifecycle-product-loop-interval "$LOOP"}
+          # The stall watch (m0-own.sh spawn --stall): a stall at the first
+          # start fails the step, its facts and the master's stacks in WORK/log.
+          if ls "$WORK"/log/blockmaster.*.stall >/dev/null 2>&1; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
 
   # The row's setup, on the old build: v1 written; v2 with two snapshots;
   # v3 a restore of v2's first. Every ACKed block is in the history.

@@ -2,7 +2,7 @@
 # m0-own.sh: what one M0 run owns, and the only things its teardown touches.
 #
 #   m0-own.sh claim WORK                      create WORK exclusively; print this run's owner token
-#   m0-own.sh spawn WORK TOKEN NAME [--log PATH] PORTS -- CMD...
+#   m0-own.sh spawn WORK TOKEN NAME [--log PATH] [--stall S] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
 #                                             and is held by that process (or it exits: fail); its
@@ -156,6 +156,9 @@ spawn)
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
   log="$w/log/$name.log"
   if [ "${1:-}" = --log ]; then log=$2; shift 2; fi
+  stall=""
+  if [ "${1:-}" = --stall ]; then stall=$2; shift 2; fi
+  case "$stall" in ''|*[!0-9]*) [ -z "$stall" ] || die "--stall $stall: whole seconds" ;; esac
   ports=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do ports+=("$1"); shift; done
   [ "${1:-}" = -- ] || die "spawn needs -- before the command"; shift
@@ -198,11 +201,49 @@ spawn)
   [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
   pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
   st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
+  # The stall watch (--stall S, a blockmaster's start): once its own log
+  # (only this pid writes it) holds "durable authority reload" (the store
+  # loaded: core/host/bootstrap/bootstrap.go:134) and still no "listen="
+  # line (core/host/master/host.go:387, both at product 77bc0fd2) S seconds
+  # after that was first seen, write the stall's
+  # facts to WORK/log/NAME.PID.stall (whole, by a rename): the pid and start
+  # time, its state, wchan and kernel stack, the milliseconds since the
+  # reload line was first seen, and whether SIGQUIT went: sent only while
+  # the pid still has the recorded start time (nothing on a changed or
+  # unreadable identity), so a Go process writes every goroutine's stack
+  # into its log. A stopped process (state T) is the harness's doing, named
+  # so. Once per launch. Test control: OWN_TEST_STALL_IDENTITY replaces the
+  # start time read at the stall.
+  reload_at="" stalled=""
   for i in $(seq 1 240); do
     [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
     all=1
     for p in "${ports[@]}"; do held=$(listening "$p") && printf '%s\n' "$held" | grep -qx "$pid" || all=0; done
     [ $all = 1 ] && { echo "$pid"; exit 0; }
+    if [ -n "$stall" ] && [ -z "$stalled" ] && grep -qF 'durable authority reload' "$log" 2>/dev/null && ! grep -qF 'listen=' "$log" 2>/dev/null; then
+      [ -n "$reload_at" ] || reload_at=$(date +%s%N)
+      since=$(( ($(date +%s%N) - reload_at) / 1000000 ))
+      if [ "$since" -ge $(( stall * 1000 )) ]; then
+        stalled=1
+        sf="$w/log/$name.$pid.stall"
+        stat=$(cat "$PROC/$pid/stat" 2>/dev/null) || stat=""
+        sstate="" sstart=""
+        if [ -n "$stat" ]; then rest=${stat##*) }; sstate=$(echo "$rest" | awk '{print $1}'); sstart=$(echo "$rest" | awk '{print $20}'); fi
+        [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && sstart=$OWN_TEST_STALL_IDENTITY
+        wchan=$(cat "$PROC/$pid/wchan" 2>/dev/null) || wchan=unreadable
+        kstack=$(cat "$PROC/$pid/stack" 2>/dev/null | tr '\n' '|')
+        [ -n "$kstack" ] || kstack=unreadable
+        if [ -n "$sstart" ] && [ "$sstart" = "$st" ]; then
+          if kill -QUIT "$pid" 2>/dev/null; then q=sent; else q=failed; fi
+        else
+          q="not sent: the identity changed or is unreadable"
+        fi
+        harness=""
+        [ "$sstate" = T ] && harness="stopped (state T): the harness's doing, not a product stall"
+        { echo "pid=$pid"; echo "start=$st"; echo "state=$sstate"; echo "wchan=$wchan"; echo "stack=$kstack"
+          echo "since_reload_ms=$since"; echo "bound_s=$stall"; echo "sigquit=$q"; echo "harness=$harness"; echo "log=$log"; } > "$sf.tmp" && mv "$sf.tmp" "$sf"
+      fi
+    fi
     sleep 0.5
   done
   die "$name (pid $pid) did not hold ports ${ports[*]} within 120 s" ;;
