@@ -20,7 +20,7 @@ file=root/'baseline.bin'
 with file.open('xb') as f:os.posix_fallocate(f.fileno(),0,16*1024*1024)
 assets=root/'assets.json';assets.write_text('{}\n')
 python=pathlib.Path(sys.executable).resolve();worker=script/'workload.py'
-pins=[dict(path=str(x),sha256=hashlib.sha256(x.read_bytes()).hexdigest()) for x in (python,worker,assets)]
+pins=[dict(path=str(x),sha256=hashlib.sha256(x.read_bytes()).hexdigest()) for x in (python,worker,assets,pathlib.Path(fio))]
 common=[str(python),str(worker)]
 args=['--name','create-fsync-2000','--root',str(root),'--assets',str(assets),'--repeat','{repeat}']
 m=dict(schema='t1/v1',mode='rehearsal',kind='file-ext4-direct',target=str(file),size_bytes=16*1024*1024,

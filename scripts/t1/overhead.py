@@ -5,7 +5,13 @@ Raw NVMe is always read-only. Writes use a preallocated ext4 file or an
 explicitly identified released frontend. Rehearsals never emit counted evidence.
 """
 import argparse
-import ctypes
+import contextvars
+import tempfile
+import threading
+import uuid
+import urllib.parse
+import urllib.request
+import ipaddress
 import hashlib
 import json
 import math
@@ -52,7 +58,7 @@ def plan(m):
     common=[m.get('fio','fio'),'--output-format=json','--size='+str(size),'--offset='+str(offset),
             '--filename='+target,'--allow_file_create=0','--direct=1','--time_based=1',
             '--runtime='+str(runtime),'--ramp_time='+str(ramp),'--numjobs=1',
-            '--group_reporting=1','--percentile_list=50:99','--lat_percentiles=1']
+            '--group_reporting=1','--percentile_list=50:99:99.9','--clat_percentiles=1','--lat_percentiles=1']
     defs=[('random-read-qd32','randread','4k',32),('sequential-read','read','1m',32)]
     if kind!='raw-readonly':
         defs=[('write-fsync-qd1','randwrite','4k',1),*defs,
@@ -66,57 +72,203 @@ def plan(m):
             if rw in ('write','randwrite'):argv+=['--end_fsync=1']
             if kind=='raw-readonly':argv+=['--readonly']
             jobs.append(dict(name=name,repeat=repeat,label=LABELS[kind],argv=argv))
+    if kind!='raw-readonly':
+        duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 1)
+        require(type(duration) is int and 1<=duration<=600,'bounded mixed duration required')
+        if m['mode']=='counted':require(duration==600,'counted mixed job requires ten minutes')
+        argv=[a for a in common if not a.startswith('--runtime=')]+[
+            '--name=mixed-70r30w','--rw=randrw','--rwmixread=70','--bs=4k',
+            '--iodepth=32','--ioengine=libaio','--runtime='+str(duration),
+            '--end_fsync=1','--write_iops_log=mixed','--write_lat_log=mixed',
+            '--log_avg_msec=1000','--log_unix_epoch=1','--per_job_logs=0']
+        jobs.append(dict(name='mixed-70r30w',repeat=1,label=LABELS[kind],argv=argv))
     return jobs
+
+
+def fill_plan(m):
+    require(m['kind']!='raw-readonly','raw is read-only; seeded range proof is not yet supported')
+    return [m.get('fio','fio'),'--name=full-range-fill','--output-format=json',
+            '--filename='+m['target'],'--size='+str(m['size_bytes']),
+            '--offset='+str(m.get('offset_bytes',0)),'--allow_file_create=0',
+            '--direct=1','--rw=write','--bs=1m','--ioengine=psync','--time_based=0',
+            '--refill_buffers=1','--scramble_buffers=1','--randrepeat=0',
+            '--zero_buffers=0','--end_fsync=1']
+
+def metric_names(name):
+    directions=('read','write') if name=='mixed-70r30w' else (('write',) if 'write' in name or 'fsync' in name else ('read',))
+    names=[]
+    for direction in directions:
+        names += [direction+'_iops',direction+'_bytes_per_second']
+        names += [direction+'_clat_p'+p+'_ms' for p in ('50','99','99_9')]
+    if name=='write-fsync-qd1':names += ['fsync_p'+p+'_ms' for p in ('50','99','99_9')]
+    return names
+
 
 def fio_metrics(raw,name):
     require(len(raw.get('jobs',[]))==1,'exactly one fio result required')
     job=raw['jobs'][0];require(job.get('error')==0,'fio reported an I/O error')
-    direction='write' if 'write' in name or 'fsync' in name else 'read'
-    io=job.get(direction,{})
-    out={'iops':io.get('iops'),'bytes_per_second':io.get('bw_bytes')}
-    require(all(type(v) in (int,float) and math.isfinite(v) and v>0 for v in out.values()),'missing/nonpositive fio metric')
-    if name=='write-fsync-qd1':
-        pct=job.get('sync',{}).get('lat_ns',{}).get('percentile',{})
-        for p in ('50','99'):
+    out={}
+    def percentiles(pct,prefix):
+        for p in ('50','99','99.9'):
             vals=[v for k,v in pct.items() if float(k)==float(p)]
-            require(len(vals)==1 and type(vals[0]) in (int,float) and math.isfinite(vals[0]) and vals[0]>=0,'missing fsync percentile')
-            out['fsync_p'+p+'_ms']=vals[0]/1e6
+            require(len(vals)==1 and type(vals[0]) in (int,float) and math.isfinite(vals[0]) and vals[0]>=0,'missing '+prefix+' percentile '+p)
+            out[prefix+'_p'+p.replace('.','_')+'_ms']=vals[0]/1e6
+    for direction in ('read','write') if name=='mixed-70r30w' else (('write',) if 'write' in name or 'fsync' in name else ('read',)):
+        io=job.get(direction,{})
+        for field,key in [('iops','iops'),('bw_bytes','bytes_per_second')]:
+            value=io.get(field)
+            require(type(value) in (int,float) and math.isfinite(value) and value>0,'missing/nonpositive fio metric')
+            out[direction+'_'+key]=value
+        percentiles(io.get('clat_ns',{}).get('percentile',{}),direction+'_clat')
+    if name=='write-fsync-qd1':percentiles(job.get('sync',{}).get('lat_ns',{}).get('percentile',{}),'fsync')
     return out
 
-def execute(argv,timeout,cwd=None):
+
+AUDIT=contextvars.ContextVar('command_audit',default=None)
+
+
+def execute(argv,timeout,cwd=None,evidence=None):
     require(isinstance(argv,list) and argv and all(isinstance(a,str) for a in argv),'argv vector required')
-    kwargs=dict(stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,cwd=cwd)
-    if os.name=='posix':kwargs['start_new_session']=True
-    p=subprocess.Popen(argv,**kwargs)
-    try:out,err=p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if os.name=='posix':os.killpg(p.pid,signal.SIGKILL)
-        else:p.kill()
-        p.communicate(timeout=10)
-        raise TimeoutError('command exceeded its deadline: '+argv[0])
-    require(p.returncode==0,'command failed: '+json.dumps(argv)+'; '+err[-2000:])
-    return out
+    require(type(timeout) in (int,float) and 0<timeout<=1800,'bounded command timeout required')
+    evidence=evidence or AUDIT.get()
+    if evidence is None:
+        with tempfile.TemporaryDirectory() as d:return execute(argv,timeout,cwd,pathlib.Path(d))
+    folder=pathlib.Path(evidence)/uuid.uuid4().hex;folder.mkdir(parents=True)
+    record=dict(argv=argv,cwd=cwd,timeout_seconds=timeout,started_ns=time.time_ns(),state='STARTING')
+    def save():(folder/'command.json').write_text(json.dumps(record,indent=2)+'\n')
+    save()
+    with (folder/'stdout').open('wb') as out,(folder/'stderr').open('wb') as err:
+        kwargs=dict(stdout=out,stderr=err,cwd=cwd)
+        if os.name=='posix':kwargs['start_new_session']=True
+        try:p=subprocess.Popen(argv,**kwargs)
+        except Exception as e:record.update(state='START_FAILED',error=str(e));save();raise
+        record.update(pid=p.pid,state='RUNNING');save()
+        try:p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            record['timed_out']=True
+            try:
+                if os.name=='posix':os.killpg(p.pid,signal.SIGKILL)
+                else:p.kill()
+            except ProcessLookupError:pass
+            try:p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                record.update(state='OUTCOME_UNKNOWN',unreaped_pid=p.pid)
+            else:record['state']='TIMED_OUT_REAPED'
+        else:record['state']='EXITED'
+        record.update(exit_code=p.returncode,ended_ns=time.time_ns());save()
+    if record.get('timed_out'):raise TimeoutError('command deadline; disposition '+record['state']+'; receipt '+str(folder))
+    require(p.returncode==0,'command failed; receipt '+str(folder))
+    return (folder/'stdout').read_text(errors='replace')
+
 
 def syncfs(root):
-    fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY)
-    try:
-        libc=ctypes.CDLL(None,use_errno=True)
-        if libc.syncfs(fd)!=0:raise OSError(ctypes.get_errno(),'syncfs failed')
-    finally:os.close(fd)
+    # A stuck syncfs is confined to a separately timed, evidenced worker.
+    execute([sys.executable,str(pathlib.Path(__file__).with_name('flush.py')),str(root)],30)
 
-def timed_workload(name,operation,root):
+
+def timed_workload(name,operation,root,before_flush=lambda:None):
     started=time.monotonic_ns();operation();finished=time.monotonic_ns()
-    syncfs(root);flushed=time.monotonic_ns()
+    before_flush();syncfs(root);flushed=time.monotonic_ns()
     return dict(name=name,operation_seconds=(finished-started)/1e9,
                 final_flush_seconds=(flushed-finished)/1e9,total_seconds=(flushed-started)/1e9)
 
+
+class CutSampler:
+    """Same-host durable status, with the product's own wall-clock cut times."""
+    def __init__(self,url,volume,output):
+        parsed=urllib.parse.urlparse(url)
+        require(parsed.scheme=='http' and parsed.hostname and ipaddress.ip_address(parsed.hostname).is_loopback and parsed.path=='/status/durable','loopback durable status URL required')
+        require(parsed.query=='volume='+urllib.parse.quote(volume,safe=''),'status volume query mismatch')
+        self.url=url;self.volume=volume;self.output=output;self.stop=threading.Event();self.records=[]
+        self.thread=threading.Thread(target=self.sample,daemon=True)
+    def sample(self):
+        with self.output.open('w') as f:
+            while not self.stop.is_set():
+                row=dict(observed_ns=time.time_ns())
+                try:
+                    with urllib.request.urlopen(self.url,timeout=2) as response:body=json.load(response)
+                    rows=[v for v in body['Volumes'] if v['VolumeID']==self.volume]
+                    require(len(rows)==1,'status volume missing/ambiguous')
+                    row['stats']=rows[0]['Chunk']['Stats']
+                except Exception as e:row['error']=str(e)
+                self.records.append(row);f.write(json.dumps(row)+'\n');f.flush()
+                self.stop.wait(1)
+    def start(self):self.thread.start()
+    def finish(self,begin,end):
+        self.stop.set();self.thread.join(3)
+        require(not self.thread.is_alive(),'status sampler still running')
+        require(self.records and not any('error' in r for r in self.records),'cut sampler incomplete')
+        cuts={};previous=self.records[0]['stats'].get('CutsOK',0)
+        for row in self.records[1:]:
+            stats=row['stats'];count=stats.get('CutsOK',0)
+            require(previous<=count<=previous+1,'cut observations missed a successful cut or daemon restarted')
+            if count>previous and begin<=stats.get('LastCutNs',0)<=end:cuts[stats['LastCutNs']]=stats.get('LastCut',{})
+            previous=count
+        (self.output.parent/'cut-times.json').write_text(json.dumps([dict(completed_ns=n,started_ns=n-v.get('TotalNs',0),measurements=v) for n,v in sorted(cuts.items())],indent=2)+'\n')
+        return len(cuts)
+
+
 def check_pins(m):
+    require(len({p['path'] for p in m.get('pins',[])})==len(m.get('pins',[])),'duplicate pin path')
     for pin in m.get('pins',[]):
         p=pathlib.Path(pin['path']);require(p.is_file() and not p.is_symlink(),'pin is not a regular file')
         h=hashlib.sha256()
         with p.open('rb') as f:
             for block in iter(lambda:f.read(1024*1024),b''):h.update(block)
         require(h.hexdigest()==pin['sha256'],'pin mismatch: '+str(p))
+
+def bind_workload(m,w,repeat):
+    pins={p['path']:p['sha256'] for p in m.get('pins',[])}
+    worker=pathlib.Path(__file__).with_name('workload.py').resolve()
+    identity=None
+    for field,phase in [('prepare_argv','prepare'),('argv','run')]:
+        argv=[str(a).replace('{repeat}',str(repeat)) for a in w[field]]
+        require(len(argv)==11 and argv[2]==phase,'supplied workload command required')
+        require(argv[0] in pins and argv[1] in pins,'interpreter and driver must be pinned')
+        require(hashlib.sha256(pathlib.Path(argv[1]).read_bytes()).hexdigest()==hashlib.sha256(worker.read_bytes()).hexdigest()==pins[argv[1]],'supplied driver bytes mismatch')
+        require(argv[3::2]==['--name','--root','--assets','--repeat'],'exact workload flags required')
+        values=argv[4::2]
+        require(values[0]==w['name'] and values[1]==w['cwd'] and values[3]==str(repeat),'workload name/root/repeat mismatch')
+        require(values[2] in pins,'asset config must be pinned')
+        require(hashlib.sha256(pathlib.Path(values[2]).read_bytes()).hexdigest()==pins[values[2]],'asset config mismatch')
+        if identity is not None:require(values==identity,'prepare/run identity mismatch')
+        identity=values
+    config=json.loads(pathlib.Path(identity[2]).read_text())
+    for asset in config.values():
+        if isinstance(asset,dict):require(pins.get(asset.get('path'))==asset.get('sha256') and asset.get('sha256'),'asset must be pinned')
+    needed={'npm-ci':'npm_tar','git-clone':'git_bundle','untar-5000':'tar5000','untar-100000':'tar100000','cold-find-stat':'tar100000'}.get(w['name'])
+    if needed:require(needed in config,'missing workload asset')
+    if w['name']=='git-clone':require(re.fullmatch('[0-9a-f]{40}',config.get('git_revision','')),'pinned git revision required')
+    normalized={k:({'sha256':v['sha256']} if isinstance(v,dict) else v) for k,v in config.items()}
+    return hashlib.sha256(json.dumps(normalized,sort_keys=True).encode()).hexdigest()
+
+
+def disk_identity(path):
+    # Both paths are measured on the same host; virtual frontend model is not physical media evidence.
+    fs=json.loads(execute(['findmnt','-J','-T',str(path),'-o','SOURCE,FSTYPE,UUID,MAJ:MIN'],10))['filesystems'][0]
+    require(fs.get('fstype')=='ext4' and fs.get('uuid'),'physical backing filesystem must be identified ext4')
+    tree=json.loads(execute(['lsblk','-s','-J','-o','TYPE,MODEL,SERIAL',fs['source']],10))
+    leaves=[]
+    def walk(row):
+        if row.get('type')=='disk':leaves.append(row)
+        for child in row.get('children',[]):walk(child)
+    for row in tree['blockdevices']:walk(row)
+    require(len(leaves)==1 and leaves[0].get('model') and leaves[0].get('serial'),'one physical disk model/serial required')
+    return dict(filesystem_uuid=fs['uuid'],model=leaves[0]['model'].strip(),serial=leaves[0]['serial'].strip())
+
+
+def physical_identity(m):
+    if m.get('execution_scope')!='private-guest':return disk_identity(m['durable_root'])
+    path=m.get('host_backing_receipt')
+    require(path in {p['path'] for p in m.get('pins',[])},'private guest requires a pinned host backing receipt')
+    receipt=json.loads(pathlib.Path(path).read_text())
+    require(receipt.get('schema')=='t1-host-backing/v1' and receipt.get('product_revision')==m['product_revision'] and receipt.get('participant')==m['kind'],'host backing receipt identity mismatch')
+    require(receipt.get('guest_id')==m.get('guest_id') and receipt.get('guest_id'),'guest backing identity required')
+    require(receipt.get('durable_root') and receipt.get('baseline_path') and receipt.get('same_filesystem') is True,'host must attest baseline/durable-root filesystem identity')
+    physical=receipt.get('physical',{})
+    require(all(physical.get(k) for k in ('model','serial','filesystem_uuid')),'host physical identity incomplete')
+    return physical
+
 
 def preflight(m,allow_mutating):
     require(sys.platform=='linux','execution requires Linux; plan is portable')
@@ -143,6 +295,17 @@ def preflight(m,allow_mutating):
             for child in row.get('children',[]):unmounted(child)
         for row in tree['blockdevices']:unmounted(row)
     check_pins(m)
+    for w in m.get('workloads',[]):
+        for repeat in range(1,m.get('repetitions',3)+1):bind_workload(m,w,repeat)
+    if m['mode']=='counted':
+        require(m['kind']!='raw-readonly','raw seeded-range qualification pending: NOT QUALIFIED')
+        require(m.get('execution_scope') in ('host','private-guest'),'record execution scope')
+        if m['execution_scope']=='host':
+            require(m.get('durable_root') and pathlib.Path(m['durable_root']).is_dir(),'existing durable root required')
+            if kind=='file-ext4-direct':require(disk_identity(p)==disk_identity(m['durable_root']),'baseline must share durable filesystem')
+        physical_identity(m)
+        if kind in ('nvme-tcp','iscsi'):
+            require(m.get('status_url') and m.get('volume'),'cut status source required')
 
 def run(m,output,allow_mutating):
     # Refuse an existing directory before any subprocess or target read.
@@ -151,13 +314,43 @@ def run(m,output,allow_mutating):
     result=dict(schema='t1-result/v1',mode=m.get('mode'),counted=False,label=LABELS.get(m.get('kind')),
                 product_revision=m.get('product_revision'),runner_revision=m.get('runner_revision'),
                 status='FAILED',fio=[],workloads=[],unsupported=['ublk'],raw_write='NOT RUN: no sacrificial device')
+    def progress(stage):
+        result['stage']=stage
+        (output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    token=AUDIT.set(output/'commands')
+    progress('PREFLIGHT')
     try:
         jobs=plan(m);preflight(m,allow_mutating)
+        result['kind']=m['kind'];result['repetitions']=m.get('repetitions',3)
+        result['workload_inputs']={w['name']:bind_workload(m,w,1) for w in m.get('workloads',[])}
+        result['execution_scope']=m.get('execution_scope','host')
+        if m['mode']=='counted':result['physical']=physical_identity(m)
+        if m['kind']=='raw-readonly':raise ValueError('raw seeded range not qualified; plan-only supported')
+        progress('FILL')
+        fill=execute(fill_plan(m),m.get('fill_timeout_seconds',1800))
+        rawfill=json.loads(fill);require(len(rawfill.get('jobs',[]))==1 and rawfill['jobs'][0].get('error')==0 and rawfill['jobs'][0].get('write',{}).get('io_bytes')==m['size_bytes'],'incomplete range fill')
+        (output/'fill.json').write_text(fill)
+        result['filled_bytes']=m['size_bytes']
         (output/'manifest.json').write_text(json.dumps(m,indent=2)+'\n')
         (output/'plan.json').write_text(json.dumps(jobs,indent=2)+'\n')
         (output/'fio-version.txt').write_text(execute([m.get('fio','fio'),'--version'],10))
         for i,job in enumerate(jobs):
-            raw=execute(job['argv'],m.get('runtime_seconds',60)+m.get('ramp_seconds',10)+30)
+            progress(job['name'])
+            argv=job['argv']
+            if job['name']=='mixed-70r30w':
+                argv=[a.replace('_log=mixed','_log='+str(output.resolve()/'mixed')) for a in argv]
+            duration=m.get('mixed_runtime_seconds',600 if m['mode']=='counted' else 1) if job['name']=='mixed-70r30w' else m.get('runtime_seconds',60)
+            sampler=None;begin=time.time_ns()
+            if job['name']=='mixed-70r30w' and m['kind'] in ('nvme-tcp','iscsi'):
+                sampler=CutSampler(m['status_url'],m['volume'],output/'cut-status.jsonl');sampler.start()
+            try:raw=execute(argv,duration+m.get('ramp_seconds',10)+30)
+            finally:
+                if sampler:result['cuts_observed']=sampler.finish(begin,time.time_ns())
+            if job['name']=='mixed-70r30w':
+                for suffix in ('_iops.log','_lat.log','_clat.log'):
+                    log=output/('mixed'+suffix)
+                    require(log.is_file() and log.stat().st_size>0,'mixed per-second log missing: '+suffix)
+            if sampler and m['mode']=='counted':require(result['cuts_observed']>0,'mixed window contained no cut: NOT QUALIFIED')
             (output/(str(i)+'.fio.json')).write_text(raw)
             result['fio'].append({**{k:v for k,v in job.items() if k!='argv'},**fio_metrics(json.loads(raw),job['name'])})
         if m['kind']!='raw-readonly':
@@ -175,7 +368,7 @@ def run(m,output,allow_mutating):
                     argv=[str(a).replace('{repeat}',str(repeat)) for a in w['argv']]
                     stdout=[]
                     def operation():stdout.append(execute(argv,w.get('timeout_seconds',300),str(root)))
-                    measured=timed_workload(w['name'],operation,root)
+                    measured=timed_workload(w['name'],operation,root,lambda:progress('FINAL_FLUSH '+w['name']))
                     receipt=json.loads(stdout[0])
                     require(receipt.get('schema')=='t1-workload/v1' and receipt.get('name')==w['name'] and receipt.get('verified') is True,'missing workload verification receipt')
                     require(receipt.get('items',0)>0,'workload did no work')
@@ -191,7 +384,10 @@ def run(m,output,allow_mutating):
         return result
     except Exception as e:
         result['error']=str(e);raise
-    finally:(output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    finally:
+        result['unreaped_commands']=[json.loads(p.read_text()) for p in (output/'commands').glob('*/command.json') if json.loads(p.read_text()).get('unreaped_pid')]
+        if result['unreaped_commands']:result['status']='OUTCOME_UNKNOWN'
+        progress(result['status']);AUDIT.reset(token)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)

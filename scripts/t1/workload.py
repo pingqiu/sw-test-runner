@@ -12,12 +12,20 @@ import pathlib
 import subprocess
 import tarfile
 import time
+import sys
 
 def require(ok,msg):
     if not ok:raise ValueError(msg)
 
 def checked(argv,cwd=None):
-    r=subprocess.run(argv,cwd=cwd,capture_output=True,text=True,timeout=300,check=True)
+    try:r=subprocess.run(argv,cwd=cwd,capture_output=True,text=True,timeout=300)
+    except subprocess.TimeoutExpired as e:
+        print(json.dumps(dict(argv=argv,cwd=cwd,timed_out=True)),file=sys.stderr)
+        for stream in (e.stdout,e.stderr):
+            if stream:print(stream.decode(errors='replace') if isinstance(stream,bytes) else stream,file=sys.stderr)
+        raise
+    print(json.dumps(dict(argv=argv,cwd=cwd,exit_code=r.returncode,stdout=r.stdout,stderr=r.stderr)),file=sys.stderr)
+    require(r.returncode==0,'nested workload command failed')
     return r.stdout
 
 def asset(config,key):

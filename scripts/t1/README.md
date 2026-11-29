@@ -19,7 +19,7 @@ management or global cache clearing is hidden in this harness.
   and expected cloned revision are pinned in the asset manifest.
 - `report.py`: per-label, per-metric median/min/max/sample count. A suite is
   counted only with all four comparator labels, matching source revisions,
-  three samples per metric and individually counted participant results.
+  the exact job/metric matrix and repeat IDs {1,2,3}, and individually counted participant results. The mixed job has one sample, not three.
 - `rehearse.py`: a 16 MiB ext4-file, 1-second-window rehearsal, with the actual
   fio binary and a 2,000 create/write/fsync workload. It only plans raw reads;
   it never opens a raw device. No root, ports, mounts or services. Results are
@@ -51,8 +51,7 @@ and only read jobs; raw writes/fsync/agent-filesystem rows stay NOT RUN.
 Every non-raw counted manifest contains exactly these six workloads:
 `npm-ci`, `git-clone`, `untar-5000`, `untar-100000`, `cold-find-stat`,
 `create-fsync-2000`. Each specifies `cwd` (existing participant filesystem),
-`prepare_argv` and `argv` as vectors, and a bounded timeout. The executable is
-pinned; also pin workload.py and the asset JSON/archive inputs. Use the supplied
+`prepare_argv` and `argv` as vectors, and a bounded timeout. The interpreter, supplied workload.py bytes and asset JSON/archive inputs must all be pinned; this is checked, not only requested. Duplicate pins and mismatched prepare/run name, root, assets or expanded repeat are refused. Use the supplied
 workload.py with prepare/run and the same --name/--root/--assets/--repeat
 arguments. `{repeat}` expands to 1,2,3. Each preparation gets an absent subdir
 under ROOT/t1-workloads/REPEAT/NAME; retain it until evidence is collected.
@@ -70,15 +69,14 @@ It refuses on a host instead of presenting a warm scan as cold.
 The planned matrix is QD1 4 KiB random writes with fsync after each write;
 QD32 4 KiB random reads/writes; 1 MiB sequential reads/writes. QD1 uses psync;
 QD32 uses libaio. direct=1 and allow_file_create=0 apply everywhere. Fsync p50
-and p99 come from fio's sync.lat_ns percentiles, not write completion latency.
+, p99 and p99.9 come from fio's sync.lat_ns percentiles, not write completion latency.
 All fio errors, nonzero subprocess exits, absent/nonpositive throughput,
 missing sync percentiles, workload verification errors and final-flush errors
 fail the participant. Each child has a deadline and its own process group;
-timeout kills and reaps that group. No shell interprets workload/fio argv.
+timeout kills that group and waits at most five more seconds. An unreapable worker is recorded with its PID as OUTCOME_UNKNOWN; cleanup is never certified for it. No shell interprets workload/fio argv.
 
 A workload's operation_seconds excludes driver preparation and verification;
-verification_seconds and driver_seconds are separately available. The harness
-measures syncfs after the verified operation. total_seconds = operation_seconds
+verification_seconds and driver_seconds are separately available. The harness persists a progress receipt, then measures syncfs after the verified operation in a separate worker with a 30-second deadline. total_seconds = operation_seconds
 + final_flush_seconds. A syncfs error is a failure, never a timing sample.
 All three repetitions remain available; no best-only selection or performance
 threshold is invented here.
@@ -113,3 +111,57 @@ refuses without installing it. Keep raw JSON, manifests, pins, exact argv and
 both failed/successful runs. The operator audits only their own process/root,
 collects evidence and removes finished ext4 run roots before END. Actual rc.1
 M01 execution needs its separate packet, CI pause and lab token. It has not run.
+
+## Measurement qualification
+
+Before any timed read or write, the owned file or released frontend range is
+filled in full with fio sequential writes, refreshed random nonzero buffers
+and a final flush. The fill JSON must report exactly size_bytes written without
+an error; it is retained separately and is not a timing result. Raw NVMe remains
+read-only: this revision supports its plan, but refuses execution/counting until
+a separately reviewed seeded-range proof is available. It never fills the OS
+NVMe. Consequently a complete counted suite is currently blocked on that raw
+range decision; partial rehearsal results cannot answer the full comparison.
+
+Every fio direction, including QD32, reports completion p50/p99/p99.9 in ms.
+The fsync job additionally reports sync latency at all three percentiles. One
+extra mixed-70r30w job per non-raw participant runs 600 s, 4 KiB, QD32, 70% reads
+and 30% writes, with 1 s IOPS and latency logs using Unix epoch timestamps.
+Rehearsals shorten only this job via mixed_runtime_seconds and never count.
+For release participants, status_url is a loopback /status/durable?volume=NAME
+URL and volume is the same name. A separate 1 s sampler retains the product's
+CutsOK, LastCutNs and LastCut measurements in cut-status.jsonl and cut-times.json
+beside fio's per-second logs. The times are the product's completion timestamp
+and completion minus TotalNs, not the observer's poll time. A counted mixed
+window needs an installed cut; missing/error observations, a restarted counter
+or more than one cut between observations refuse qualification.
+
+Record execution_scope as host or private-guest for every participant; the
+report refuses mixing them. Host counted manifests provide durable_root. The
+harness reads its ext4 UUID and physical disk model/serial with findmnt/lsblk.
+The baseline file must be on that same filesystem; the summary also compares
+all participants' disk model/serial and filesystem UUID. Product virtual-device
+model/serial does not substitute for the physical device below its durable root.
+For a private guest, the booked host fixture supplies a pinned
+host_backing_receipt file: schema t1-host-backing/v1, product_revision,
+participant (kind), guest_id (matching the manifest), durable_root,
+baseline_path, same_filesystem=true, physical={model,serial,filesystem_uuid}.
+The fixture must collect that mapping from the host and bind the named guest to
+its backing disk; this harness validates the pinned receipt but does not discover
+or prove a hypervisor mapping itself. An absent mapping refuses qualification.
+Raw read results belong in their own table; the write baseline label remains
+file on ext4, O_DIRECT, not raw.
+
+Every command streams complete stdout/stderr to commands/ID/ before checking
+its result. command.json records argv, cwd, PID, deadline, exit status and
+kill/reap disposition, including failed fio JSON and partial timed-out output.
+Nested workload commands relay their complete results into that audited stderr.
+result.json exists before preflight and before each final flush. A failure or
+unknown outcome is retained; it is never promoted into a performance sample.
+Workload inputs are hashed without machine-specific paths for cross-participant
+comparison. Preparation and full-range fill are outside measured job intervals.
+
+Snapshot cost and restore time are **not measured here**. These need separate
+product-operation rows. The suite covers baseline flush latency, random IOPS,
+sequential throughput, mixed load across cuts and the six filesystem workloads;
+it does not claim a measured snapshot/restore result or a true raw-write result.

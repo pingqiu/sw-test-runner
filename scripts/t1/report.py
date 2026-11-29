@@ -1,32 +1,67 @@
 #!/usr/bin/env python3
-"""Render every T1 row with its comparator label and sample count."""
+"""Validate the complete T1 matrix before summarizing any counted suite."""
 import argparse
 import collections
+import importlib.util
 import json
+import math
+import pathlib
 import statistics
 import sys
+spec=importlib.util.spec_from_file_location('t1_overhead',pathlib.Path(__file__).with_name('overhead.py'))
+h=importlib.util.module_from_spec(spec);spec.loader.exec_module(h)
+
+
+def validate(r):
+    kind=r.get('kind')
+    h.require(kind in h.LABELS and r.get('label')==h.LABELS[kind],'participant kind/label mismatch')
+    names=['random-read-qd32','sequential-read']
+    if kind!='raw-readonly':names=['write-fsync-qd1',*names,'random-write-qd32','sequential-write']
+    expected={(name,repeat) for name in names for repeat in (1,2,3)}
+    if kind!='raw-readonly':expected.add(('mixed-70r30w',1))
+    actual=[]
+    for cell in r.get('fio',[]):
+        actual.append((cell['name'],cell['repeat']))
+        metrics=h.metric_names(cell['name'])
+        h.require(set(cell)=={'name','repeat','label',*metrics},'unexpected/missing fio metric')
+        h.require(all(type(cell[k]) in (int,float) and math.isfinite(cell[k]) and cell[k]>=0 for k in metrics),'invalid fio metric')
+    h.require(len(actual)==len(set(actual)) and set(actual)==expected,'missing/duplicate/unexpected fio job or repeat')
+    expected={(name,repeat) for name in h.WORKLOADS for repeat in (1,2,3)} if kind!='raw-readonly' else set()
+    actual=[]
+    for cell in r.get('workloads',[]):
+        actual.append((cell['name'],cell['repeat']))
+        receipt=cell.get('receipt',{})
+        h.require(receipt.get('verified') is True and receipt.get('name')==cell['name'] and receipt.get('items',0)>0,'workload verification missing')
+        h.require(all(k in cell and type(cell[k]) in (int,float) and math.isfinite(cell[k]) and cell[k]>=0 for k in ('operation_seconds','final_flush_seconds','total_seconds')),'missing workload metric')
+    h.require(len(actual)==len(set(actual)) and set(actual)==expected,'missing/duplicate/unexpected workload or repeat')
+    h.require(r.get('physical',{}).get('model') and r['physical'].get('serial') and r['physical'].get('filesystem_uuid'),'physical disk/filesystem evidence missing')
+    h.require(r.get('execution_scope') in ('host','private-guest'),'missing execution scope')
+    if kind!='raw-readonly':h.require(r.get('filled_bytes',0)>0,'fill evidence missing')
+    if kind in ('nvme-tcp','iscsi'):h.require(r.get('cuts_observed',0)>0,'mixed run observed no product cut')
+
 
 def summarize(results):
     groups=collections.defaultdict(list)
-    kinds=set()
-    counted=bool(results) and all(r.get('counted') is True for r in results)
     revisions={(r.get('product_revision'),r.get('runner_revision')) for r in results}
     if len(revisions)>1:raise ValueError('cannot combine different source revisions')
+    counted=bool(results) and all(r.get('counted') is True for r in results)
+    if counted:
+        for r in results:validate(r)
+        h.require(len(results)==4 and {r['kind'] for r in results}==set(h.LABELS),'complete comparator suite required')
+        h.require(len({(r['physical']['serial'],r['physical']['model'],r['physical']['filesystem_uuid']) for r in results})==1,'baseline/product durable roots must share physical disk and filesystem')
+        h.require(len({r['execution_scope'] for r in results})==1,'mixed host/guest execution refused')
+        input_sets=[r.get('workload_inputs') for r in results if r['kind']!='raw-readonly']
+        h.require(all(isinstance(v,dict) and set(v)==h.WORKLOADS for v in input_sets) and all(v==input_sets[0] for v in input_sets),'workload input sets differ/incomplete')
     for r in results:
         if r.get('status')!='PASS':raise ValueError('failed/incomplete participant result')
-        label=r['label'];kinds.add(label)
+        label=r['label']
         for cell in r.get('fio',[]):
-            for metric in ('iops','bytes_per_second','fsync_p50_ms','fsync_p99_ms'):
-                if metric in cell:groups[(label,cell['name'],metric)].append(cell[metric])
+            for metric in h.metric_names(cell['name']):groups[(label,cell['name'],metric)].append(cell[metric])
         for cell in r.get('workloads',[]):
-            for metric in ('operation_seconds','final_flush_seconds','total_seconds'):
-                groups[(label,cell['name'],metric)].append(cell[metric])
+            for metric in ('operation_seconds','final_flush_seconds','total_seconds'):groups[(label,cell['name'],metric)].append(cell[metric])
     rows=[dict(label=k[0],workload=k[1],metric=k[2],n=len(v),median=statistics.median(v),minimum=min(v),maximum=max(v)) for k,v in sorted(groups.items())]
-    expected={'raw NVMe, read-only','file on ext4, O_DIRECT, not raw','release walstore-chunk, NVMe/TCP','release walstore-chunk, iSCSI'}
-    counted=counted and kinds==expected and all(r['n']==3 for r in rows)
-    return dict(schema='t1-summary/v1',counted=counted,rows=rows,
-                raw_write='NOT RUN: raw NVMe cells are read-only',
-                unsupported=['ublk'],labels=sorted(kinds))
+    return dict(schema='t1-summary/v1',counted=counted,rows=rows,raw_write='NOT RUN: raw NVMe cells are read-only',unsupported=['ublk'],not_measured=['snapshot cost','restore time'],labels=sorted({r['label'] for r in results}))
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('results',nargs='+');a=p.parse_args()

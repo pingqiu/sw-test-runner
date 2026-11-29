@@ -33,15 +33,15 @@ class T1Tests(unittest.TestCase):
     def test_baseline_label_and_direct_fsync(self):
         m=self.manifest('file-ext4-direct'); m['target']='/data/baseline.bin'
         jobs=self.m.plan(m)
-        self.assertEqual(len(jobs),5)
+        self.assertEqual(len(jobs),6)
         self.assertTrue(all(j['label']=='file on ext4, O_DIRECT, not raw' for j in jobs))
         sync=next(j for j in jobs if j['name']=='write-fsync-qd1')
         for flag in ['--direct=1','--fsync=1','--iodepth=1']:
             self.assertIn(flag,sync['argv'])
 
     def test_sync_percentiles_are_not_write_completion(self):
-        raw={'jobs':[{'error':0,'write':{'iops':10,'bw_bytes':40960,'clat_ns':{'percentile':{'50.000000':1}}},
-            'sync':{'lat_ns':{'percentile':{'50.000000':2000000,'99.000000':7000000}}}}]}
+        raw={'jobs':[{'error':0,'write':{'iops':10,'bw_bytes':40960,'clat_ns':{'percentile':{'50.000000':1,'99.000000':2,'99.900000':3}}},
+            'sync':{'lat_ns':{'percentile':{'50.000000':2000000,'99.000000':7000000,'99.900000':9000000}}}}]}
         result=self.m.fio_metrics(raw,'write-fsync-qd1')
         self.assertEqual(result['fsync_p50_ms'],2)
         self.assertEqual(result['fsync_p99_ms'],7)
@@ -61,7 +61,8 @@ class T1Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(FileExistsError):self.m.run(self.manifest(),pathlib.Path(d),False)
         with patch.object(self.m.subprocess,'Popen') as pop:
-            pop.return_value.communicate.return_value=('ok','')
+            pop.return_value.wait.return_value=0
+            pop.return_value.pid=123
             pop.return_value.returncode=0
             self.m.execute(['echo','a; touch /bad'],1)
             self.assertFalse(pop.call_args.kwargs.get('shell',False))
@@ -83,9 +84,10 @@ class T1Tests(unittest.TestCase):
     def test_timeout_kills_and_reaps_its_group(self):
         with patch.object(self.m.subprocess,'Popen') as pop, patch.object(self.m.os,'killpg',create=True) as kill:
             pop.return_value.pid=123
-            pop.return_value.communicate.side_effect=[subprocess.TimeoutExpired('fio',1),('','')]
+            pop.return_value.returncode=-9
+            pop.return_value.wait.side_effect=[subprocess.TimeoutExpired('fio',1),0]
             with self.assertRaises(TimeoutError):self.m.execute(['fio'],1)
-            self.assertEqual(pop.return_value.communicate.call_count,2)
+            self.assertEqual(pop.return_value.wait.call_count,2)
             if self.m.os.name=='posix':kill.assert_called_once()
             else:pop.return_value.kill.assert_called_once()
 
@@ -93,7 +95,174 @@ class T1Tests(unittest.TestCase):
         spec=importlib.util.spec_from_file_location('t1report',SCRIPT.parent/'report.py')
         report=importlib.util.module_from_spec(spec);spec.loader.exec_module(report)
         r=dict(status='PASS',counted=True,label='raw NVMe, read-only',product_revision='a',runner_revision='b',fio=[],workloads=[])
-        self.assertFalse(report.summarize([r])['counted'])
+        with self.assertRaises(ValueError):report.summarize([r])
         with self.assertRaises(ValueError):report.summarize([r,dict(r,product_revision='c')])
+
+class ReviewControls(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    manifest=T1Tests.manifest
+    def test_every_job_has_all_completion_percentiles(self):
+        raw={'jobs':[{'error':0,'read':{'iops':1,'bw_bytes':4096,'clat_ns':{'percentile':{'50.000000':1,'99.000000':2,'99.900000':3}}}}]}
+        got=self.m.fio_metrics(raw,'random-read-qd32')
+        self.assertEqual(got['read_clat_p99_9_ms'],3/1e6)
+
+    def test_fill_is_full_range_and_mixed_has_ten_minute_logs(self):
+        m=self.manifest('file-ext4-direct');m['mixed_runtime_seconds']=600
+        fill=self.m.fill_plan(m)
+        self.assertIn('--time_based=0',fill)
+        self.assertIn('--refill_buffers=1',fill)
+        mixed=next(j for j in self.m.plan(m) if j['name']=='mixed-70r30w')
+        self.assertIn('--runtime=600',mixed['argv'])
+        self.assertIn('--log_avg_msec=1000',mixed['argv'])
+
+    def test_four_empty_participants_are_not_counted(self):
+        spec=importlib.util.spec_from_file_location('t1report',SCRIPT.parent/'report.py')
+        report=importlib.util.module_from_spec(spec);spec.loader.exec_module(report)
+        rs=[dict(status='PASS',counted=True,label=label,product_revision='a',runner_revision='b',fio=[],workloads=[]) for label in self.m.LABELS.values()]
+        with self.assertRaises(ValueError):report.summarize(rs)
+
+    def test_failure_retains_full_streams(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                self.m.execute([sys.executable,'-c',"import sys; print('fio-json'); print('x'*3000,file=sys.stderr); sys.exit(7)"],5,evidence=pathlib.Path(d))
+            self.assertIn('fio-json',next(pathlib.Path(d).glob('*/stdout')).read_text())
+            self.assertGreater(len(next(pathlib.Path(d).glob('*/stderr')).read_text()),3000)
+            receipt=json.loads(next(pathlib.Path(d).glob('*/command.json')).read_text())
+            self.assertEqual(receipt['exit_code'],7)
+
+class CustodyControls(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    manifest=T1Tests.manifest
+    def test_timeout_keeps_partial_streams(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(TimeoutError):
+                self.m.execute([sys.executable,'-c',"import time; print('partial',flush=True); time.sleep(30)"],0.1,evidence=pathlib.Path(d))
+            self.assertIn('partial',next(pathlib.Path(d).glob('*/stdout')).read_text())
+            r=json.loads(next(pathlib.Path(d).glob('*/command.json')).read_text())
+            self.assertEqual(r['state'],'TIMED_OUT_REAPED')
+
+    def test_unreapable_worker_disclosed(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(self.m.subprocess,'Popen') as pop,patch.object(self.m.os,'killpg',create=True):
+            pop.return_value.pid=123;pop.return_value.returncode=None
+            pop.return_value.wait.side_effect=subprocess.TimeoutExpired('flush',1)
+            with self.assertRaisesRegex(TimeoutError,'OUTCOME_UNKNOWN'):
+                self.m.execute(['flush'],1,evidence=pathlib.Path(d))
+            r=json.loads(next(pathlib.Path(d).glob('*/command.json')).read_text())
+            self.assertEqual(r['unreaped_pid'],123)
+
+    def test_final_flush_progress_precedes_bounded_worker(self):
+        events=[]
+        with patch.object(self.m,'syncfs',side_effect=lambda root:events.append('flush')):
+            self.m.timed_workload('x',lambda:events.append('operation'),pathlib.Path('.'),lambda:events.append('receipt'))
+        self.assertEqual(events,['operation','receipt','flush'])
+
+    def test_driver_assets_and_identity_are_bound(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);assets=root/'assets.json';assets.write_text('{}')
+            worker=SCRIPT.parent/'workload.py'
+            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable),worker,assets)]
+            args=['--name','create-fsync-2000','--root',str(root),'--assets',str(assets),'--repeat','{repeat}']
+            w=dict(name='create-fsync-2000',cwd=str(root),prepare_argv=[sys.executable,str(worker),'prepare']+args,argv=[sys.executable,str(worker),'run']+args)
+            m=dict(pins=pins)
+            self.m.bind_workload(m,w,1)
+            for path in (str(worker),str(assets)):
+                with self.assertRaises(ValueError):self.m.bind_workload(dict(pins=[p for p in pins if p['path']!=path]),w,1)
+            w['prepare_argv'][-1]='2'
+            with self.assertRaises(ValueError):self.m.bind_workload(m,w,1)
+            w['prepare_argv'][-1]='{repeat}'
+            assets.write_text('{"changed":true}')
+            with self.assertRaises(ValueError):self.m.bind_workload(m,w,1)
+            assets.write_text('{}')
+            changed=root/'worker.py';changed.write_text('print("fake")')
+            w['argv'][1]=str(changed);m['pins'].append(dict(path=str(changed),sha256=hashlib.sha256(changed.read_bytes()).hexdigest()))
+            with self.assertRaises(ValueError):self.m.bind_workload(m,w,1)
+
+    def test_report_exact_matrix_and_repeats(self):
+        import copy
+        spec=importlib.util.spec_from_file_location('t1report',SCRIPT.parent/'report.py')
+        report=importlib.util.module_from_spec(spec);spec.loader.exec_module(report)
+        rs=[]
+        for kind,label in self.m.LABELS.items():
+            r=dict(status='PASS',counted=True,kind=kind,label=label,product_revision='a',runner_revision='b',physical=dict(serial='one',model='disk',filesystem_uuid='fs'),execution_scope='host',filled_bytes=4096,cuts_observed=1,fio=[],workloads=[])
+            names=['random-read-qd32','sequential-read']
+            if kind!='raw-readonly':names=['write-fsync-qd1',*names,'random-write-qd32','sequential-write']
+            for name in names:
+                for repeat in (1,2,3):r['fio'].append(dict(name=name,repeat=repeat,label=label,**{k:1 for k in self.m.metric_names(name)}))
+            if kind!='raw-readonly':
+                r['fio'].append(dict(name='mixed-70r30w',repeat=1,label=label,**{k:1 for k in self.m.metric_names('mixed-70r30w')}))
+                r['workload_inputs']={n:'hash' for n in self.m.WORKLOADS}
+                r['workloads']=[dict(name=n,repeat=i,operation_seconds=1,final_flush_seconds=1,total_seconds=2,receipt=dict(name=n,verified=True,items=1)) for n in self.m.WORKLOADS for i in (1,2,3)]
+            rs.append(r)
+        self.assertTrue(report.summarize(rs)['counted'])
+        for mutation in ('delete_job','delete_metric','duplicate_repeat','different_disk','different_fs','different_scope'):
+            broken=copy.deepcopy(rs)
+            if mutation=='delete_job':broken[1]['fio'].pop()
+            elif mutation=='delete_metric':broken[1]['fio'][0].pop('write_clat_p99_ms')
+            elif mutation=='duplicate_repeat':broken[1]['fio'][1]['repeat']=1
+            elif mutation=='different_disk':broken[1]['physical']['serial']='other'
+            elif mutation=='different_fs':broken[1]['physical']['filesystem_uuid']='other'
+            else:broken[1]['execution_scope']='private-guest'
+            with self.subTest(mutation=mutation),self.assertRaises(ValueError):report.summarize(broken)
+
+class ObservationControls(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    manifest=T1Tests.manifest
+
+    def test_raw_execution_refuses_before_fio(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(self.m,'preflight'),patch.object(self.m,'execute') as execute:
+            with self.assertRaisesRegex(ValueError,'raw seeded range'):
+                self.m.run(self.manifest(),pathlib.Path(d)/'result',False)
+            execute.assert_not_called()
+
+    def test_flush_uses_deadlined_separate_worker(self):
+        with patch.object(self.m,'execute') as execute:
+            self.m.syncfs(pathlib.Path('/root/own'))
+            self.assertEqual(execute.call_args.args[1],30)
+            self.assertTrue(execute.call_args.args[0][1].endswith('flush.py'))
+
+    def test_cut_receipt_uses_product_completion_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            sampler=self.m.CutSampler('http://127.0.0.1:9181/status/durable?volume=v','v',pathlib.Path(d)/'status.jsonl')
+            sampler.records=[dict(observed_ns=90,stats=dict(CutsOK=0,LastCutNs=0)),dict(observed_ns=110,stats=dict(CutsOK=1,LastCutNs=100,LastCut=dict(TotalNs=10)))]
+            with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False):
+                self.assertEqual(sampler.finish(90,120),1)
+            cuts=json.loads((pathlib.Path(d)/'cut-times.json').read_text())
+            self.assertEqual(cuts[0]['completed_ns'],100)
+            self.assertEqual(cuts[0]['measurements']['TotalNs'],10)
+            sampler.records=[dict(error='status down')]
+            with patch.object(sampler.thread,'join'),patch.object(sampler.thread,'is_alive',return_value=False),self.assertRaises(ValueError):sampler.finish(90,120)
+
+    def test_cut_sampler_is_loopback_and_volume_bound(self):
+        for url in ('http://198.51.100.1/status/durable?volume=v','http://127.0.0.1/status/durable?volume=other'):
+            with self.assertRaises(ValueError):self.m.CutSampler(url,'v',pathlib.Path('unused'))
+
+class AdditionalInputControls(unittest.TestCase):
+    setUpClass=T1Tests.__dict__['setUpClass']
+    def test_archive_pin_is_mandatory(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);assets=root/'assets.json';archive=root/'input.tar';archive.write_bytes(b'archive')
+            assets.write_text(json.dumps(dict(tar5000=dict(path=str(archive),sha256=hashlib.sha256(archive.read_bytes()).hexdigest()))))
+            worker=SCRIPT.parent/'workload.py'
+            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable),worker,assets)]
+            args=['--name','untar-5000','--root',str(root),'--assets',str(assets),'--repeat','{repeat}']
+            w=dict(name='untar-5000',cwd=str(root),prepare_argv=[sys.executable,str(worker),'prepare']+args,argv=[sys.executable,str(worker),'run']+args)
+            with self.assertRaisesRegex(ValueError,'asset must be pinned'):self.m.bind_workload(dict(pins=pins),w,1)
+            pins.append(dict(path=str(archive),sha256=hashlib.sha256(archive.read_bytes()).hexdigest()))
+            self.m.bind_workload(dict(pins=pins),w,1)
+            archive.write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError,'pin mismatch'):self.m.check_pins(dict(pins=pins))
+
+    def test_cut_sampler_reads_current_volumeid_schema(self):
+        import io
+        with tempfile.TemporaryDirectory() as d:
+            sampler=self.m.CutSampler('http://127.0.0.1:9181/status/durable?volume=v','v',pathlib.Path(d)/'status.jsonl')
+            def response(*args,**kwargs):
+                sampler.stop.set()
+                return io.StringIO(json.dumps(dict(Volumes=[dict(VolumeID='v',Chunk=dict(Stats=dict(CutsOK=1,LastCutNs=100)))])))
+            with patch.object(self.m.urllib.request,'urlopen',side_effect=response):sampler.sample()
+            self.assertNotIn('error',sampler.records[0])
+            self.assertEqual(sampler.records[0]['stats']['CutsOK'],1)
 
 if __name__=='__main__':unittest.main()
