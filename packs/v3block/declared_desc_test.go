@@ -67,8 +67,12 @@ func TestActionsDescription(t *testing.T) {
 		if a.Action != "v3_op_"+a.Verb && !strings.HasPrefix(a.Action, "v3_op_"+a.Verb+"_") {
 			t.Errorf("%s: verb %q does not name the action", a.Action, a.Verb)
 		}
-		if a.Op != opIDs[a.Verb] || (ops[a.Action] != "" && ops[a.Action] != a.Op) {
-			t.Errorf("%s: op %q; opIDs %q, operations.json %q", a.Action, a.Op, opIDs[a.Verb], ops[a.Action])
+		want := opIDs[a.Verb]
+		if op, ok := actionOps[a.Action]; ok {
+			want = op // a fault sharing its verb with another (faults.go actionOps)
+		}
+		if a.Op != want || (ops[a.Action] != "" && ops[a.Action] != a.Op) {
+			t.Errorf("%s: op %q; want %q, operations.json %q", a.Action, a.Op, want, ops[a.Action])
 		}
 		for _, st := range a.Steps {
 			if !strings.Contains(st.Cite, ".go:") {

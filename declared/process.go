@@ -94,6 +94,9 @@ type BuildStep struct {
 // pid) is where the launcher writes the child's exit status. The Owned
 // probes are not run for such a launch: the launcher did that.
 type LaunchStep struct {
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns    string `json:"netns,omitempty"`
 	When     *Cond  `json:"when,omitempty"`
 	Command  []Word `json:"command"`
 	ExitFile string `json:"exit_file"`
@@ -191,7 +194,10 @@ type Probe struct {
 	FailRun       bool                       `json:"fail_run,omitempty"`
 	RecordVerb    string                     `json:"record_verb,omitempty"`
 	RecordFields  map[string]string          `json:"record_fields,omitempty"`
-	Cite          string                     `json:"cite"`
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns string `json:"netns,omitempty"`
+	Cite  string `json:"cite"`
 }
 
 // Hold is one condition on a decoded value: equal to a template, or (as
@@ -468,6 +474,9 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 		if err := defined(names)(l.ExitFile); err != nil {
 			return fmt.Errorf("launcher: %w", err)
 		}
+		if err := defined(names)(l.Netns); err != nil {
+			return fmt.Errorf("launcher netns: %w", err)
+		}
 	}
 	if err := check("owned", p.Owned, false); err != nil {
 		return err
@@ -507,6 +516,9 @@ func (pr *Probe) check(defined func(string) error, subjects map[string]bool, rea
 		if err := defined("{{" + pr.When.Field + "}}"); err != nil {
 			return err
 		}
+	}
+	if err := defined(pr.Netns); err != nil {
+		return fmt.Errorf("netns: %w", err)
 	}
 	addrs := func() error {
 		if len(pr.Addresses) == 0 {
@@ -964,6 +976,7 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	octx, cancel := context.WithTimeout(context.Background(), OwnershipBound)
 	defer cancel()
 	launch, owning := WrapperLaunch(argv, logPath), false
+	launchNode := s.node
 	if l := p.Launcher; l != nil {
 		hold := true
 		if l.When != nil {
@@ -981,9 +994,12 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 				words = append(words, ShellQuote(a))
 			}
 			launch, owning = strings.Join(words, " "), true
+			if launchNode, err = s.nodeIn(l.Netns); err != nil {
+				return tr.OutcomeUnknown, map[string]any{"detail": "launcher: " + err.Error()}, false
+			}
 		}
 	}
-	stdout, stderr, code, err := Call(octx, s.node.Run, launch)
+	stdout, stderr, code, err := Call(octx, launchNode.Run, launch)
 	pid := lastLine(stdout)
 	if err != nil || code != 0 || !digitsRe.MatchString(pid) {
 		detail := "start: " + FirstLine(stderr)
@@ -1145,6 +1161,10 @@ func (x *Executor) values(s *scope, res map[string]any, vals map[string]Value) e
 
 // probe runs one probe: ok, or the outcome and detail that end the step.
 func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[string]any, set func(k, val string) error) (string, string, bool) {
+	node, err := s.nodeIn(pr.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, "netns: " + err.Error(), false
+	}
 	if pr.When != nil {
 		hold, err := s.holds(pr.When)
 		if err != nil {
@@ -1171,9 +1191,9 @@ func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[strin
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		run := s.node.Run
+		run := node.Run
 		if pr.AsRoot {
-			run = s.node.RunRoot
+			run = node.RunRoot
 		}
 		stdout, stderr, code, err := Call(ctx, run, cmd)
 		if pr.Decode == nil {
@@ -1211,7 +1231,7 @@ func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[strin
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		held, err := ListenerPIDs(ctx, s.node, ports)
+		held, err := ListenerPIDs(ctx, node, ports)
 		if err != nil {
 			return tr.OutcomeUnknown, "endpoint check: " + err.Error(), false
 		}
@@ -1226,7 +1246,7 @@ func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[strin
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		owners, err := ListenerPIDs(ctx, s.node, ports)
+		owners, err := ListenerPIDs(ctx, node, ports)
 		if err != nil {
 			return tr.OutcomeUnknown, "", false
 		}
@@ -1241,7 +1261,7 @@ func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[strin
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		stdout, _, code, err := Call(ctx, s.node.Run, cmd)
+		stdout, _, code, err := Call(ctx, node.Run, cmd)
 		if err != nil || code != 0 {
 			return tr.OutcomeUnknown, "", false
 		}
@@ -1272,7 +1292,7 @@ func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[strin
 			return tr.OutcomeUnknown, err.Error(), false
 		}
 		if pr.UnlessPresent {
-			state, _, why := x.DeviceScan(ctx, s.node, pr.Resolver, nqn)
+			state, _, why := x.DeviceScan(ctx, node, pr.Resolver, nqn)
 			if state == DeviceUnreadable {
 				return tr.OutcomeUnknown, why, false
 			}
@@ -1280,7 +1300,7 @@ func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[strin
 				return "", "", true // the kernel reconnects the controller it kept by itself
 			}
 		}
-		if why := x.DeviceConnect(ctx, s.node, pr.Resolver, addr, nqn, opts); why != "" {
+		if why := x.DeviceConnect(ctx, node, pr.Resolver, addr, nqn, opts); why != "" {
 			return tr.OutcomeUnknown, why, false
 		}
 		return "", "", true
@@ -1291,7 +1311,7 @@ func (x *Executor) probe(s *scope, ctx context.Context, pr *Probe, res map[strin
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		dev, why := x.DeviceOf(ctx, s.node, pr.Resolver, nqn, time.Duration(pr.WithinSeconds)*time.Second)
+		dev, why := x.DeviceOf(ctx, node, pr.Resolver, nqn, time.Duration(pr.WithinSeconds)*time.Second)
 		if why != "" {
 			return tr.OutcomeUnknown, why, false
 		}

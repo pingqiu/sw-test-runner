@@ -52,6 +52,94 @@ class Green(unittest.TestCase):
             self.assertEqual(v[name], 'PASS', (name, hc.check(dump(load()))[name]))
 
 
+class ExpectNotOK(unittest.TestCase):
+    """C0 and a device step declared not to answer ok (args.expect
+    "not_ok"): accepted only on a cut-off host (args.host the net_cut
+    fault's host, the invocation inside its proven window); there its
+    unknown is the declared outcome and an ok answer the finding; anywhere
+    else the declaration is the finding; an undeclared unknown read stays
+    unresolved (red control)."""
+
+    def history(self, outcome, expect=True, host='host0', where='inside'):
+        """The M0 fixture with, after seq 73: a proven net_cut of host0
+        (fault_apply ok ... fault_restore ok) and a read of v2 on `host`
+        placed inside the window, before it, or with no cut at all."""
+        recs = load()
+        at = next(i for i, r in enumerate(recs) if r['seq'] == 73)
+        args = {'lba': 4095, 'host': host}
+        if expect:
+            args['expect'] = 'not_ok'
+        res = {'sha256': recs[at]['result']['sha256']} if outcome == 'ok' else {'detail': 'timeout after 15s'}
+        key = {'fault_key': 'net_cut:host0'}
+
+        def pair(n, op, verb, a, out, r, vol=''):
+            return [{'_id': n, 'kind': 'invoke', 'client': 'c1', 'op': op, 'verb': verb, 'volume': vol, 'args': a},
+                    {'_id': n + 'c', '_of': n, 'kind': 'complete', 'client': 'c1', 'op': op, 'verb': verb, 'volume': vol, 'outcome': out, 'result': r}]
+        cut = pair('cut', 'Env.NetCut', 'fault_apply', key, 'ok', {'probe': 'timeout'})
+        uncut = pair('uncut', 'Env.NetUncut', 'fault_restore', key, 'ok', {'probe': 'open'})
+        read = pair('read', 'Guest.Read', 'read', args, outcome, res, 'v2')
+        added = {'inside': cut + read + uncut, 'before': read + cut + uncut, 'nocut': read}[where]
+        mono = recs[at]['mono_ns']
+        for i, r in enumerate(added, 1):
+            r['mono_ns'] = mono + i
+        recs[at + 1:at + 1] = added
+        old = {}
+        for i, r in enumerate(recs, 1):
+            if '_id' not in r:
+                old[r['seq']] = i
+            r['seq'] = i
+        ids = {r['_id']: r['seq'] for r in recs if '_id' in r}
+        for r in recs:
+            if r['kind'] == 'complete':
+                r['of'] = ids[r.pop('_of')] if '_of' in r else old[r['of']]
+            r.pop('_id', None)
+        self.read_seq = ids['read']
+        return recs
+
+    def c0(self, *a, **kw):
+        return hc.check(dump(self.history(*a, **kw)))['C0']
+
+    def test_declared_not_ok_on_the_cut_host_inside_the_cut_passes(self):
+        v = self.c0('unknown')
+        self.assertEqual(v['verdict'], 'PASS', v)
+        # the PASS shows how many answers were excused, and where
+        notes = [str(x) for x in v['findings'] if str(x).startswith('declared not ok: ')]
+        self.assertEqual(notes, ['declared not ok: 1 (seq %d read v2); answers excused: 1' % self.read_seq], v)
+
+    def test_no_declaration_no_note(self):
+        v = hc.check(dump(load()))['C0']
+        self.assertFalse(any(str(x).startswith('declared not ok') for x in v['findings']), v)
+
+    def test_answered_ok_is_counted_not_excused(self):
+        v = self.c0('ok')
+        self.assertIn('declared not ok: 1 (seq %d read v2); answers excused: 0' % self.read_seq, [str(x) for x in v['findings']], v)
+
+    def test_red_declared_not_ok_answered_ok(self):
+        v = self.c0('ok')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith('declared not ok (expect not_ok) answered ok: read v2') for x in v['findings']), v)
+
+    def test_red_declared_on_host1(self):
+        v = self.c0('unknown', host='host1')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith("not_ok declared outside a cut-off host's fence: read v2") for x in v['findings']), v)
+
+    def test_red_declared_before_the_cut(self):
+        v = self.c0('unknown', where='before')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith("not_ok declared outside a cut-off host's fence: read v2") for x in v['findings']), v)
+
+    def test_red_declared_with_no_cut(self):
+        v = self.c0('unknown', where='nocut')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith("not_ok declared outside a cut-off host's fence: read v2") for x in v['findings']), v)
+
+    def test_red_undeclared_unknown_read_stays_unresolved(self):
+        v = self.c0('unknown', expect=False)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('outcome unknown: read v2' in str(x) for x in v['findings']), v)
+
+
 class Reader(unittest.TestCase):
     def assert_unknown_everywhere(self, lines):
         for name, v in hc.check(lines).items():
@@ -361,7 +449,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL', 'FM': 'FAIL', 'NH': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -2107,6 +2195,8 @@ class Judged(unittest.TestCase):
             'BL backlog': bl_corpus(),
             'AW renewal': aw_history(AW_OK),
             'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
+            'FM forced move': fm_history(),
+            'NH heal': nh_history(),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2569,6 +2659,12 @@ class C0KillStartingNotExercised(unittest.TestCase):
         v = self.c0({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, self.MISS)
         self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
         self.assertIn('cell not exercised: kill  seq 2', v['findings'][0])
+
+    def test_cut_miss_is_coverage_never_pass(self):
+        for why in ('no in-flight sample', 'HEAD changed after publish'):
+            v = self.c0({'process': 'blockvolume:0', 'signal': 'KILL', 'during': 'cut'},
+                        dict(self.MISS, detail=why))
+            self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
 
     def test_red_without_the_mark_or_not_during_start(self):
         for args, result in (({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, dict(self.MISS, not_exercised=False)),
@@ -4313,3 +4409,548 @@ class ReleaseProbeExemption(unittest.TestCase):
         self.assertTrue(self.owed(v['C3']), v['C3'])
         self.assertEqual(v['C3']['exempt_directions'], 0)
         self.assertTrue(any(x.startswith('declared refusal answered ok: release v1') for x in v['C0']['findings']), v['C0'])
+
+
+FM_S = 10**9
+FM_W0 = 1795900000000000000   # wall - mono offset of every observation
+
+
+def fm_ws(state, expiry, validity):
+    return {'exit': 0, 'text': ['volume: v1 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: 1', 'lease state: %s' % state,
+                                'holder: r1@1 (logical replica)', 'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity),
+                                'recorded ACK: none', 'host: unknown (not recorded by the master); issued moves and bindings below are separate facts']}
+
+
+def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, ack0_after_serving=False, kill=False,
+               host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
+               no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
+               refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
+               dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None):
+    """A T8 forced-move history on the history's clock (1 s steps): v1 on
+    host 0; lba 0 written (A) before the published cut, lba 1 written (B)
+    after it; the cut proven at 20 s; a dry run refused before the floor
+    (the pre-cut lease expiry + 20 s skew = 40 s); the move admitted at 60 s;
+    host 1 serves generation `gen1`; host 1 reads lba 0 (A) and lba 1 (its
+    pre-cut value Z: the expected, counted loss); the uncut; host 0 exits 78
+    moved. Each keyword plants one red."""
+    S = FM_S
+    recs = []
+
+    def add(r, at):
+        r['seq'] = len(recs) + 1
+        r['mono_ns'] = int(at * S)
+        recs.append(r)
+        return r
+
+    def op(verb, vol, args, outcome, result, at, done=None):
+        inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+        add({'kind': 'complete', 'of': inv['seq'], 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result}, done if done is not None else at)
+        return inv
+
+    def obs(vol, at, result):
+        r = add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'from_mono_ns': at * S - S // 2, 'result': result}, at)
+        r['from_wall_ns'] = r['from_mono_ns'] + FM_W0
+        return r
+
+    A, B, Z = 'a' * 64, 'b' * 64, 'z' * 64
+    w = lambda n: {'lsn': n} if lsn else {}
+    # host 0's attach: its cut timer and snapshot schedule off (or the timer on)
+    op('attach', 'v1', {'host': 'host0', 'chunk_capture_interval': '60s' if timer_on else '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {}, 0.5, 0.6)
+    # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
+    obs('v1', 1, {'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)})
+    op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', w(1), 2, 2)
+    op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
+    op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
+    op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', {'lsn_before': b_interval[0], 'lsn_after': b_interval[1]} if b_interval else w(3), 6, 6)
+    if overlap_writes:
+        # a write to lba 4 in flight across the one above (invoked before its completion)
+        op('write', 'v1', {'lba': 4, 'sha256': A, 'host': 'host0'}, 'ok', w(3), 5.5, 6.5)
+    if unread_after:
+        op('write', 'v1', {'lba': 5, 'sha256': B, 'host': 'host0'}, 'ok', w(4), 7, 7)
+    if last0 is not None:
+        obs('v1', 10, {'host': 'host0', 'head': {'gen': last0[0]}, 'head_diag': {'position': last0[1]}})
+    if unknown_later_cut:
+        op('cut', 'v1', {'host': 'host0'}, 'unknown', {}, 8, 9)
+    op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
+    if host0_read is not None:
+        op('read', 'v1', {'lba': 0, 'host': 'host0'}, host0_read[1], {'sha256': A} if host0_read[1] == 'ok' else {}, host0_read[0], host0_read[0])
+    if not no_dry_run:
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'refused',
+           dry_refusal or {'reason': 'barrier', 'detail': 'admissible at 2026-11-29T05:00:00Z, master clock'}, 25, 25)
+    if kill:
+        op('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'signal': 'KILL'}, 'ok', {}, 26, 26)
+    if admit_before:
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'ok', {}, 30, 30)
+    if master_restart_at is not None:
+        op('restart', '', {'process': 'blockmaster'}, 'ok', {'started_wall_ns': 1}, master_restart_at - 1 if restart_from is None else restart_from, master_restart_at)
+    if refuse_after:
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': refuse_detail}, refuse_at,
+           refuse_at if refuse_done is None else refuse_done)
+    kept_res = {'kept_gen': kept}
+    if kept_lsn is not None:
+        kept_res['kept_lsn'] = kept_lsn
+    op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', kept_res, 100, 101)
+    serving = obs('v1', 103, {'host': 'host1', 'serving': True, 'pid': 4243, 'start': '901', 'head': {'gen': gen1}})
+    if ack0_after_serving:
+        # a host-0 write answered after host 1 served: two holders
+        inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'args': {'lba': 2, 'sha256': A, 'host': 'host0'}}, 99)
+        add({'kind': 'complete', 'of': inv['seq'], 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'outcome': 'ok', 'result': {}}, 104)
+    op('read', 'v1', {'lba': 0, 'host': 'host1'}, 'ok', {'sha256': read0 or A}, 105, 105)
+    op('read', 'v1', {'lba': 1, 'host': 'host1'}, 'ok', {'sha256': read1 or Z}, 106, 106)
+    op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 110, 110)
+    if host0_serves_after:
+        obs('v1', 112, {'host': 'host0', 'serving': True})
+    add({'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'result': {'volume': 'v1', 'host': 'host0', 'pid': '4242', 'start': '100', 'exit_status': exit_status, 'reason': reason}}, 115)
+    add({'kind': 'end'}, 120)
+    # The records' order is the clock's: sort by time, renumber.
+    recs.sort(key=lambda r: (r['mono_ns'], r['seq']))
+    old = {r['seq']: i + 1 for i, r in enumerate(recs)}
+    for i, r in enumerate(recs):
+        r['seq'] = i + 1
+        if r['kind'] == 'complete':
+            r['of'] = old[r['of']]
+    return recs
+
+
+class FM(unittest.TestCase):
+    """FM, T8's forced move after a network cut (checks.json net_cut), each
+    rule a violation with its red and its green, on the history's clock."""
+
+    def fm(self, **kw):
+        return hc.check(dump(fm_history(**kw)))['FM']
+
+    def has(self, v, text, kind='violation'):
+        return any(text in x and hc.kind_of(x) == kind for x in v['findings'])
+
+    def test_green_the_whole_forced_move(self):
+        v = self.fm()
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+        self.assertTrue(any("host 1's image is cut seq" in x and '(published)' in x and 'lost on host 1 (expected, counted): 1 of 1 read back, 0 not read back' in x
+                            for x in v['findings']), v)
+
+    # (1) the barrier
+    def test_red_a_move_admitted_before_the_barrier(self):
+        v = self.fm(admit_before=True)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(self.has(v, "(dry run) admitted 10.000 s before the barrier's floor"), v)
+
+    def test_red_a_move_refused_after_the_barrier(self):
+        v = self.fm(refuse_after=True)
+        self.assertTrue(self.has(v, "refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s"), v)
+
+    # The architect's early read (#208): the narrowings and the image from
+    # the product's answers.
+    def test_a_non_barrier_refusal_after_the_ceiling_is_not_a_violation(self):
+        v = self.fm(refuse_after=True, refuse_detail='refused: request id already used')
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+        self.assertTrue(any('for another reason' in x and 'not judged' in x for x in v['findings']), v)
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_a_master_restart_moves_the_ceiling(self):
+        # the cut at 20 s: ceiling 85 s; a master restart completed at 60 s
+        # moves it to 60 + 50 = 110 s.
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90)
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=99)
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+        v = self.fm(refuse_after=True, master_restart_at=40, refuse_at=95)   # 40 + 50 = 90 > 85: refused 5 s after
+        self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the master restart seq'), v)
+
+    def test_red_a_later_master_restart_does_not_excuse_an_earlier_late_refusal(self):
+        # the ceiling is computed per refusal, from restarts completed before
+        # it: the refusal at 90 s (ceiling 85 s) FAILS though a restart at
+        # 120 s would put a ceiling at 170 s.
+        v = self.fm(refuse_after=True, master_restart_at=120, refuse_at=90)
+        self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s'), v)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        # green: the same restart completed before the refusal moves its ceiling
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90)
+        self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
+
+    def test_a_master_restart_overlapping_the_refusal_call_is_not_judged(self):
+        # the refusal invoked at 90 s (ceiling 85 s) and answered at 92 s; a
+        # master restart overlapping it may have re-armed the barrier the call
+        # met (activation precedes the restart's completion): not judged,
+        # never a FAIL. Completed inside the call (90..91), and straddling it
+        # whole (89..93).
+        for frm, done in ((90, 91), (89, 93)):
+            v = self.fm(refuse_after=True, refuse_at=90, refuse_done=92, restart_from=frm, master_restart_at=done)
+            self.assertFalse(any('refused by the barrier' in x for x in v['findings']), (frm, done, v))
+            self.assertTrue(any('a master restart overlapped the call' in x and 'not judged' in x for x in v['findings']), (frm, done, v))
+            self.assertEqual(v['verdict'], 'PASS', (frm, done, v))
+        # invoked at 93 s, after the refusal's completion at 92 s: still FAILS
+        v = self.fm(refuse_after=True, refuse_at=90, refuse_done=92, restart_from=93, master_restart_at=94)
+        self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s'), v)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+
+    def test_the_floor_is_said_to_sit_below_the_real_barrier(self):
+        v = self.fm()
+        self.assertTrue(any('below the real barrier (the stored horizon): this PASS does not show the barrier exact' in x for x in v['findings']), v)
+
+    def test_green_a_background_cut_covered_by_the_kept_lsn(self):
+        # host 0's timer on (it may cut by itself): a background cut published
+        # B (LSN 3) after the recorded cut; the move kept LSN 3; host 1 reads B.
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3), read1='b' * 64)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any("host 1's image is the kept LSN 3" in x and '0 of 0 read back' in x for x in v['findings']), v)
+        # a write above the kept LSN read back new is a mix
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), read1='b' * 64)
+        self.assertTrue(self.has(v, 'read values written above the kept LSN 2'), v)
+        # one read back old is the counted loss
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        self.assertTrue(any('lost on host 1 (expected, counted): 1 of 1 read back' in x for x in v['findings']), v)
+
+    # The architect's condition on 909ee61: overlapping writes refuse the
+    # LSN mapping (the recorded LSN is a write's own only one at a time).
+    def test_red_overlapping_writes_do_not_use_the_lsn_mapping(self):
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3), read1='b' * 64, overlap_writes=True)
+        self.assertFalse(any("host 1's image is the kept LSN" in x for x in v['findings']), v)
+        self.assertTrue(self.has(v, 'writes overlapped: the LSN mapping is not used', 'coverage'), v)
+        # with the timer and schedule recorded off, the recorded cuts decide instead
+        v = self.fm(lsn=True, kept_lsn=3, last0=(7, 3), overlap_writes=True)
+        self.assertTrue(any('writes overlapped: the LSN mapping is not used' in x for x in v['findings']), v)
+        self.assertTrue(any("host 1's image is cut seq" in x for x in v['findings']), v)
+        # one at a time, the mapping is used
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3), read1='b' * 64)
+        self.assertTrue(any("host 1's image is the kept LSN 3" in x for x in v['findings']), v)
+
+    # #211: the write's LSN is an interval (before, after] from HeadLSN read
+    # before its invoke and after its ack.
+    def test_the_write_lsn_interval(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3))
+        # a flush between the ack and the after-read: (2, 5] straddles K = 3,
+        # EITHER: read back new or old, never a mix
+        for got in ('b' * 64, 'z' * 64):
+            v = self.fm(b_interval=(2, 5), read1=got, **base)
+            self.assertEqual(v['verdict'], 'PASS', (got, v))
+            self.assertTrue(any('straddling it (either): 1' in x for x in v['findings']), v)
+        # after <= K: in the image
+        v = self.fm(b_interval=(2, 3), read1='b' * 64, **base)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        # before >= K: out of it (the counted loss; read back new, a mix)
+        v = self.fm(b_interval=(3, 4), **base)
+        self.assertTrue(any('lost on host 1 (expected, counted): 1 of 1 read back' in x for x in v['findings']), v)
+        v = self.fm(b_interval=(3, 4), read1='b' * 64, **base)
+        self.assertTrue(self.has(v, 'read values written above the kept LSN 3'), v)
+
+    # r2.588: host 0 answering a read once its lease expired, after the cut.
+    def test_red_host_0_answers_a_read_after_its_lease_expired(self):
+        v = self.fm(host0_read=(41, 'ok'))
+        self.assertTrue(self.has(v, 'host 0 answered read seq'), v)
+        self.assertTrue(self.has(v, 'after its lease expired (the cut + the serving bound 20 s'), v)
+        self.assertFalse(any('host 0 answered read' in x for x in self.fm(host0_read=(39, 'ok'))['findings']))
+        for outcome in ('unknown', 'refused'):   # a failed read answers refused
+            self.assertFalse(any('host 0 answered read' in x for x in self.fm(host0_read=(45, outcome))['findings']), outcome)
+
+    def test_red_a_record_on_a_second_clock_is_refused_as_input(self):
+        # The fences compare mono_ns across records: one clock, the runner's.
+        recs = fm_history(host0_read=(41, 'ok'))
+        rd = next(r for r in recs if r['kind'] == 'invoke' and r['verb'] == 'read' and (r.get('args') or {}).get('host') == 'host0')
+        rd['clock'] = 'host0'
+        v = hc.check(dump(recs))['FM']
+        self.assertEqual((v['verdict'], v['judged']), ('UNKNOWN', 0), v)
+        self.assertTrue(any('seq %d stamped on a second clock' % rd['seq'] in x and 'refused as input' in x for x in v['findings']), v)
+        self.assertFalse(any('host 0 answered read' in x for x in v['findings']), v)
+        recs = nh_history()
+        recs[-2]['clock'] = 'host1'
+        v = hc.check(dump(recs))['NH']
+        self.assertEqual((v['verdict'], v['judged']), ('UNKNOWN', 0), v)
+        self.assertTrue(any('stamped on a second clock' in x for x in v['findings']), v)
+
+    def test_red_kept_lsn_disagreeing_with_host_0s_last_head_is_unknown(self):
+        v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 2), read1='b' * 64)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('but host 0 last printed generation 7, position 2' in x and 'UNKNOWN' in x for x in v['findings']), v)
+
+    def test_red_the_timer_on_with_no_lsn_is_coverage_never_a_mix(self):
+        v = self.fm(timer_on=True, read1='b' * 64)
+        self.assertFalse(any('is a mix' in x for x in v['findings']), v)
+        self.assertTrue(self.has(v, 'host 0 may have cut by itself', 'coverage'), v)
+
+    def test_red_no_refusal_before_the_barrier_is_coverage(self):
+        v = self.fm(no_dry_run=True)
+        self.assertTrue(self.has(v, 'no forced move refused by the barrier', 'coverage'), v)
+
+    # #210: exit 2 (refused locally), exit 5 (not authorized) and exit 1
+    # without 'admissible at' are all recorded refused; only reason
+    # "barrier" shows the barrier exercised.
+    def test_red_a_refusal_not_by_the_barrier_does_not_exercise_it(self):
+        for res in ({'reason': 'refused_locally', 'detail': 'refused locally: nothing sent'}, {'reason': 'not_authorized', 'detail': 'not authorized'},
+                    {'detail': 'refused: no such volume'}):
+            v = self.fm(dry_refusal=res)
+            self.assertTrue(self.has(v, 'no forced move refused by the barrier (reason barrier) before its floor: the barrier not exercised', 'coverage'), (res, v))
+            self.assertNotEqual(v['verdict'], 'PASS', (res, v))
+
+    # (2) host 1's image is one cut's
+    def test_red_a_mix_newer_than_the_published_cut(self):
+        v = self.fm(read1='b' * 64)
+        self.assertTrue(self.has(v, "host 1's image after move seq"), v)
+        self.assertTrue(self.has(v, 'is a mix'), v)
+
+    def test_green_a_later_cut_of_unknown_outcome_explains_it(self):
+        v = self.fm(read1='b' * 64, unknown_later_cut=True)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('(unknown)' in x and '0 of 0 read back' in x for x in v['findings']), v)
+
+    # #208 review: missing identity evidence is never a silent agreement.
+    def test_red_a_missing_kept_generation_is_unknown(self):
+        v = self.fm(kept=None)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('answered no kept generation (kept_gen)' in x for x in v['findings']), v)
+        self.assertEqual(self.fm()['verdict'], 'PASS')
+
+    def test_red_host_1s_first_observation_without_a_generation_is_unknown(self):
+        v = self.fm(gen1=None)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('prints no generation: the kept generation 7 not proven' in x for x in v['findings']), v)
+
+    def test_red_no_host_1_observation_after_the_move_is_coverage(self):
+        recs = [r for r in fm_history() if not (r['kind'] == 'observe' and (r.get('result') or {}).get('host') == 'host1')]
+        v = hc.check(dump(renumber(recs)))['FM']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'no observation of host 1 after move seq', 'coverage'), v)
+
+    def test_red_the_lsn_mapping_without_its_identity_evidence_is_unknown(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=3, read1='b' * 64)
+        self.assertEqual(self.fm(last0=(7, 3), **base)['verdict'], 'PASS')
+        # each piece absent in turn: the kept generation, host 0's position
+        # (its last observation is the pre-cut one, generation only), its
+        # generation
+        for kw, text in ((dict(last0=(7, 3), kept=None), "the move's kept generation (kept_gen)"),
+                         (dict(), 'its printed position'),
+                         (dict(last0=(None, 3)), 'its printed generation (observation seq')):
+            v = self.fm(**dict(base, **kw))
+            self.assertEqual(v['verdict'], 'UNKNOWN', (kw, v))
+            self.assertTrue(any('kept LSN 3, but' in x and text in x and 'the image by LSN is not proven' in x for x in v['findings']), (kw, v))
+            self.assertFalse(any("host 1's image is the kept LSN" in x for x in v['findings']), (kw, v))
+        # the quiet fallback does not rest on it: no host 0 position, still PASS
+        self.assertEqual(self.fm()['verdict'], 'PASS')
+
+    def test_red_kept_generation_not_host_1s(self):
+        v = self.fm(gen1=8)
+        self.assertTrue(self.has(v, 'kept generation 7, but host 1 first shows generation 8'), v)
+
+    # (3) the counted loss
+    def test_red_a_loss_before_the_published_cut(self):
+        v = self.fm(read0='z' * 64)
+        self.assertTrue(self.has(v, 'lost BEFORE the last published cut'), v)
+
+    def test_red_writes_after_the_cut_never_read_back_is_coverage_never_zero(self):
+        recs = fm_history(unread_after=True)
+        # drop host 1's read of lba 1: the post-cut writes are all unread
+        drop = [r for r in recs if r['kind'] == 'invoke' and r['verb'] == 'read' and r['args']['lba'] == 1][0]
+        recs = renumber([r for r in recs if r is not drop and not (r['kind'] == 'complete' and r.get('of') == drop['seq'])])
+        v = hc.check(dump(recs))['FM']
+        self.assertTrue(self.has(v, 'acknowledged after cut seq', 'coverage'), v)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+
+    def test_red_some_blocks_read_back_and_one_not_is_coverage_naming_it(self):
+        # #208 review: lba 5 written after the cut and never read back on
+        # host 1, while lba 0 and lba 1 are: coverage naming lba 5, not PASS.
+        v = self.fm(unread_after=True)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'blocks [5] acknowledged on host 0 before move seq', 'coverage'), v)
+        self.assertTrue(self.has(v, '(0 write(s) in cut seq', 'coverage'), v)
+        self.assertTrue(self.has(v, '1 acknowledged after cut seq', 'coverage'), v)
+        # the LSN mapping: lba 5 at LSN 4, above the kept LSN 3 (an uncounted
+        # loss), or below the kept LSN 4 (an unverified image block)
+        base = dict(timer_on=True, lsn=True, read1='b' * 64, unread_after=True)
+        v = self.fm(kept_lsn=3, last0=(7, 3), **base)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'blocks [5] acknowledged on host 0 before move seq', 'coverage'), v)
+        self.assertTrue(self.has(v, '(0 write(s) in the kept LSN 3 image unverified, 1 above it uncounted', 'coverage'), v)
+        v = self.fm(kept_lsn=4, last0=(7, 4), **base)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, '(1 write(s) in the kept LSN 4 image unverified, 0 above it uncounted', 'coverage'), v)
+
+    # (4) two holders, with no kill drawn
+    def test_red_host_0_acknowledges_after_host_1_serves(self):
+        v = self.fm(ack0_after_serving=True)
+        self.assertTrue(self.has(v, 'at or after host 1 first served'), v)
+
+    def test_red_host_1_serving_without_its_identity_is_not_counted(self):
+        recs = fm_history(ack0_after_serving=True)
+        for r in recs:
+            if r['kind'] == 'observe' and (r.get('result') or {}).get('host') == 'host1':
+                r['result'].pop('pid')
+        v = hc.check(dump(recs))['FM']
+        self.assertTrue(self.has(v, "no serving observation of host 1 (with its holder's pid and start)", 'coverage'), v)
+
+    def test_green_a_kill_drawn_leaves_rule_4_aside(self):
+        v = self.fm(kill=True, ack0_after_serving=True)
+        self.assertFalse(any('at or after host 1 first served' in x for x in v['findings']), v)
+
+    # (5) the returning host 0
+    def test_red_the_returning_host_serves(self):
+        v = self.fm(host0_serves_after=True)
+        self.assertTrue(self.has(v, 'host 0 serves after move seq'), v)
+
+    def test_red_the_returning_host_exits_otherwise(self):
+        for st, why in ((75, 'lease_expired'), (78, 'other')):
+            v = self.fm(exit_status=st, reason=why)
+            self.assertTrue(self.has(v, 'the returning host 0 exited %r' % st), (st, why, v))
+
+    def test_not_exercised_without_a_cut(self):
+        recs = [r for r in fm_history() if (r.get('args') or {}).get('fault_key') is None]
+        v = hc.check(dump(renumber([r for r in recs if not (r['kind'] == 'complete' and r['verb'] in ('fault_apply', 'fault_restore'))])))['FM']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+
+
+
+def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_down=False, overlap=None, no_back=False, write_unknown=False, down_obs_at=None,
+               uncut_at=60, read_at=None):
+    """A T8 partition-heal history (1 s steps): v1 on host 0, v2 on host 1;
+    lba 0 (A) and lba 1 (B) written on host 0 before the cut (proven at 20
+    s: the fence at 40 s); lba 2 (C) written at 35 s, before the fence; host
+    1 serves v2 during the cut; the uncut at 60 s; host 0 serves v1 again at
+    `back_at` (the deadline max(20 + 65, 60) + 30 = 115 s); reads on host 0
+    of lba 0, 1, 2. Each keyword plants one red, or the overlap green."""
+    S = FM_S
+    recs = []
+
+    def add(r, at):
+        r['seq'] = len(recs) + 1
+        r['mono_ns'] = int(at * S)
+        recs.append(r)
+        return r
+
+    def op(verb, vol, args, outcome, result, at, done=None):
+        inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+        add({'kind': 'complete', 'of': inv['seq'], 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result}, done if done is not None else at)
+
+    def obs(vol, at, result):
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'from_mono_ns': int(at * S) - S // 2, 'result': result}, at)
+
+    A, B, C, D, Z = 'a' * 64, 'b' * 64, 'c' * 64, 'd' * 64, 'z' * 64
+    obs('v1', 1, {'host': 'host0', 'serving': True, 'pid': 4242, 'start': '100'})
+    op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', {}, 5)
+    op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', {}, 10)
+    op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
+    op('write', 'v1', {'lba': 2, 'sha256': C, 'host': 'host0'}, 'ok', {}, 35)
+    if ack_after_fence:
+        op('write', 'v1', {'lba': 3, 'sha256': C, 'host': 'host0'}, 'ok', {}, 45)
+    if write_unknown:
+        op('write', 'v1', {'lba': 0, 'sha256': D, 'host': 'host0'}, 'unknown', {}, 46, 47)
+    if read_at is not None:
+        op('read', 'v1', {'lba': 0, 'host': 'host0'}, read_at[1], {'sha256': A} if read_at[1] == 'ok' else {}, read_at[0])
+    obs('v2', 50, {'host': 'host1', 'serving': not host1_down, 'pid': 4343, 'start': '300'})
+    op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, uncut_at)
+    if not no_back:
+        obs('v1', back_at, {'host': 'host0', 'serving': True, 'pid': 4545, 'start': '500'})
+    t = (back_at if not no_back else 62) + 2
+    if overlap is not None:
+        op('write', 'v1', {'lba': 0, 'sha256': D, 'host': 'host0'}, 'ok', {}, t - 0.5, t + 1.5)
+    op('read', 'v1', {'lba': 0, 'host': 'host0'}, 'ok', {'sha256': read0 or (D if overlap == 'new' else A)}, t, t + 0.2)
+    op('read', 'v1', {'lba': 1, 'host': 'host0'}, 'ok', {'sha256': B}, t + 3)
+    op('read', 'v1', {'lba': 2, 'host': 'host0'}, 'ok', {'sha256': C}, t + 4)
+    if down_obs_at is not None:
+        obs('v1', down_obs_at, {'host': 'host0', 'serving': False, 'pid': 4545, 'start': '500'})
+    add({'kind': 'end'}, max(end_at, t + 5))
+    recs.sort(key=lambda r: (r['mono_ns'], r['seq']))
+    old = {r['seq']: i + 1 for i, r in enumerate(recs)}
+    for i, r in enumerate(recs):
+        r['seq'] = i + 1
+        if r['kind'] == 'complete':
+            r['of'] = old[r['of']]
+    return recs
+
+
+class NH(unittest.TestCase):
+    """NH, T8's partition heal (checks.json net_cut): V1 and V2 as
+    violations, each with its red and its green, on the history's clock."""
+
+    def nh(self, **kw):
+        return hc.check(dump(nh_history(**kw)))['NH']
+
+    def has(self, v, text, kind='violation'):
+        return any(text in x and hc.kind_of(x) == kind for x in v['findings'])
+
+    def test_green_the_heal(self):
+        v = self.nh()
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+        self.assertTrue(any('V2: 3 read(s) on host 0 after it served again' in x for x in v['findings']), v)
+
+    def test_v1_red_an_ack_after_the_fence_and_green_one_before(self):
+        v = self.nh(ack_after_fence=True)
+        self.assertTrue(self.has(v, 'V1: write seq'), v)
+        self.assertTrue(self.has(v, 'invoked 5.000 s after the fence (the cut + the serving bound 20 s'), v)
+        # the write at 35 s (15 s after the cut, before the fence) passes
+        self.assertEqual(self.nh()['verdict'], 'PASS')
+
+    # r2.588: host 0 answering a read after its lease expired.
+    def test_v1_red_a_read_answered_after_the_fence(self):
+        v = self.nh(read_at=(41, 'ok'))   # the cut at 20 s: 21 s after it
+        self.assertTrue(self.has(v, 'host 0 answered a read after its lease expired: stale data possible'), v)
+        self.assertEqual(self.nh(read_at=(39, 'ok'))['verdict'], 'PASS')   # 19 s after the cut
+        for outcome in ('unknown', 'refused'):   # a failed read answers refused
+            self.assertEqual(self.nh(read_at=(45, outcome))['verdict'], 'PASS', outcome)
+
+    def test_v2_red_host_0_serving_again_late(self):
+        v = self.nh(back_at=130, end_at=140)
+        self.assertTrue(self.has(v, 'V2: host 0 serving again only at 110.000 s after the cut'), v)
+        self.assertTrue(self.has(v, 'past 95.000 s'), v)
+
+    # The architect's term on NH: the holder's renewal retry after the
+    # uncut (at most 10 s plus a 2 s call: checks.json holder_retry 12 s).
+    def test_v2_without_the_holder_retry_row_the_deadline_is_not_judged(self):
+        with mock.patch.dict(hc.RECOVERY):
+            del hc.RECOVERY['holder_retry']
+            v = hc.check(dump(nh_history(back_at=130, end_at=140)))['NH']   # late by every deadline
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(self.has(v, 'holder_retry not declared', 'coverage'), v)
+        self.assertFalse(any('serving again only at' in x for x in v['findings']), v)
+
+    def test_v2_the_holder_retry_after_a_late_uncut(self):
+        # the cut at 20 s: cut + 65 + 30 = 115 s. The uncut at 80 s: the
+        # deadline is max(85, 80 + 12) + 30 = 122 s.
+        v = self.nh(uncut_at=80, back_at=91, end_at=140)   # uncut + 11 s
+        self.assertEqual(v['verdict'], 'PASS', v)
+        v = self.nh(uncut_at=80, back_at=120, end_at=140)  # past 115 s only because the uncut came late
+        self.assertEqual(v['verdict'], 'PASS', v)
+        v = self.nh(uncut_at=80, back_at=123, end_at=140)  # past the new deadline
+        self.assertTrue(self.has(v, 'past 102.000 s = max(the cut + regrant 65 s, the uncut + holder_retry 12 s)'), v)
+
+    def test_v2_red_never_serving_again_past_the_deadline(self):
+        v = self.nh(no_back=True, end_at=140, down_obs_at=130)
+        # observed past the deadline, never serving: FAILS
+        self.assertTrue(self.has(v, 'V2: host 0 not shown serving again by 95.000 s after the cut'), v)
+
+    def test_v2_the_history_ending_first_is_coverage(self):
+        recs = [r for r in nh_history(no_back=True, end_at=0) if not (r['kind'] != 'end' and r['mono_ns'] > 70 * FM_S)]
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertTrue(self.has(v, 'the history ends before host 0 is shown serving again', 'coverage'), v)
+
+    def test_v2_red_an_acknowledged_write_lost(self):
+        v = self.nh(read0='z' * 64)
+        self.assertTrue(self.has(v, 'V2: read seq'), v)
+        self.assertTrue(self.has(v, 'not the acknowledged write seq'), v)
+
+    def test_v2_green_an_overlapping_write_either_way(self):
+        for outcome in ('new', 'old'):
+            self.assertEqual(self.nh(overlap=outcome)['verdict'], 'PASS', outcome)
+
+    def test_v2_green_a_write_of_unknown_outcome_may_have_landed(self):
+        self.assertEqual(self.nh(write_unknown=True, read0='d' * 64)['verdict'], 'PASS')
+        self.assertEqual(self.nh(write_unknown=True)['verdict'], 'PASS')
+
+    def test_v2_red_no_host_1_observation_during_the_cut_is_coverage(self):
+        # #208 review: deleting host 1's only observation during the cut
+        # leaves its continuity unexercised: coverage, not PASS.
+        recs = [r for r in nh_history() if not (r['kind'] == 'observe' and (r.get('result') or {}).get('host') == 'host1')]
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'V2: no observation of host 1 stating serving between the cut and the uncut', 'coverage'), v)
+        self.assertEqual(self.nh()['verdict'], 'PASS')
+
+    def test_v2_red_host_1_not_serving_during_the_cut(self):
+        v = self.nh(host1_down=True)
+        self.assertTrue(self.has(v, 'V2: host 1 not serving v2 during the cut'), v)
+
+    def test_a_moved_volume_is_left_to_fm(self):
+        v = hc.check(dump(fm_history()))['NH']
+        self.assertFalse(any('V2:' in x for x in v['findings']), v)
+
+    def test_not_exercised_without_a_cut(self):
+        recs = [r for r in nh_history() if (r.get('args') or {}).get('fault_key') is None]
+        v = hc.check(dump(renumber([r for r in recs if not (r['kind'] == 'complete' and r['verb'] in ('fault_apply', 'fault_restore'))])))['NH']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)

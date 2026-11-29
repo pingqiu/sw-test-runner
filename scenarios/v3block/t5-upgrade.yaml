@@ -1,4 +1,4 @@
-# T5: the v1.0.0 -> v1.0.1 upgrade row (T5-UPGRADE-ROW r1), its skeleton.
+# T5: the v1.0.0 -> v1.0.1 upgrade row, including the interrupted-cut cells.
 #
 # The procedure under test is docs/upgrade-v1.0.1.md as merged on product
 # main (read at 7d00e97); "page" below names its section, never a line.
@@ -17,9 +17,9 @@
 # "2. Each volume host") with R1 an unplanned restart after the swap (its
 # step 2: any blockvolume that starts again starts as the new build), the
 # CLI (page "3. The sw-block CLI"), C1 the first cleaning (page "After the
-# upgrade"), procedures 1, 2 and 5, D1 (page "Downgrade"), and the cells
-# still to build as a named TODO phase. The crash cells of page "If a step
-# is interrupted" (K1, K3, K4) and D1 run one per run, selected by the run
+# upgrade"), procedures 1, 2 and 5, D1 (page "Downgrade"). The crash cells
+# of page "If a step
+# is interrupted" (K1-K4 and S1) and D1 run one per run, selected by the run
 # var cell; K2 and S1 wait for an observed in-flight cut. Nothing here
 # decides a result: the checkers judge the history.
 #
@@ -80,10 +80,9 @@ env:
   # BL the backlog the first new-build cleaning (C1) has to remove, AW M1's
   # renewal of an old holder under the new master, NB every intended process
   # (the master, each volume's holder) started on the new build.
-  # Not C3: the row's restore procedure is judged by C2 (read back exact);
-  # C3's both-direction isolation needs writes on each side after the
-  # restore, which the row does not ask for.
-  checkers: "AW,BL,C0,C1,C2,DUR,C5,C6,NB,TM,VF"
+  # C3 exercises both isolation directions after restoring old snapshots;
+  # C7 requires a completed delete; MO requires writes during the outage.
+  checkers: "AW,BL,C0,C1,C2,C3,DUR,C5,C6,C7,MO,NB,TM,VF"
   # A restarted holder serves again within the re-grant (65 s) and the
   # start wait (30 s): docs/volume-lifecycle.md:352-356, :368-370.
   healthy_wait: "95"
@@ -126,7 +125,7 @@ env:
 # The values these env entries may take; any other is refused at load.
 env_enums:
   holder_path: ["in_place", "seal_return"]
-  cell: ["", "K1", "K3", "K4", "D1"]
+  cell: ["", "K1", "K2", "K3", "K4", "S1", "D1"]
 
 topology:
   nodes:
@@ -307,6 +306,8 @@ phases:
     actions:
       # page "1. blockmaster" 1: stop it.
       - {action: v3_op_stop_master, node: host}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: upgrade_outage}
+      - {action: v3_op_healthy, node: host, look: single}
       # page "1. blockmaster" 2: replace the binary (renamed over bin/host/blockmaster).
       - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/new"}
       # K1 (page "If a step is interrupted": blockmaster killed while it
@@ -347,6 +348,22 @@ phases:
       # Required (AW): the expiry a number that moved LATER, with the holder
       # line unchanged (the intended holder renewed, not another).
       - {action: v3_op_await, node: host, volume: v1, field: "workspace.lease expiry_ns", within_seconds: "60", expect: later, hold: "workspace.holder"}
+
+  # S1: an old holder killed during staging, then the FIRST Start uses new bytes.
+  # v1.0.0 chunk_seam.go:451-485: Stats.StagedChunks rises while Stats.CutSeq
+  # stays unchanged. Only a trigger; coverage also needs equal HEAD Gen and
+  # Position (remote LSN) at the last pre-kill read and before the first Start.
+  - name: S1
+    actions:
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: s1, when: {var: cell, equals: S1}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: S1}}
+      - {action: v3_op_kill_cut, node: host, process: "blockvolume:0", trigger: counters, when: {var: cell, equals: S1}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: S1}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new", when: {var: cell, equals: S1}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: S1}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: S1}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: S1}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: S1}}
 
   # page "2. Each volume host", one at a time, by holder_path. A cut or a
   # stop answering refused or unknown does not stop the run: a typed step's
@@ -449,6 +466,19 @@ phases:
       - {action: v3_op_observe, node: host, volume: v5}
       - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
 
+  # K2: the upgraded holder is killed only after Chunk.CurrentCut.phase is
+  # observed. The same two HEAD reads prove publication did not win the race.
+  - name: K2
+    actions:
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: k2, when: {var: cell, equals: K2}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: K2}}
+      - {action: v3_op_kill_cut, node: host, process: "blockvolume:0", trigger: current, when: {var: cell, equals: K2}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: K2}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K2}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: K2}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: K2}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: K2}}
+
   # page "3. The sw-block CLI", last: renamed over bin/host/sw-block; the
   # record names the new build's directory and product.sha.
   - name: cli
@@ -485,9 +515,44 @@ phases:
       - {action: v3_op_verify_orphans, node: host, volume: v2}
       - {action: v3_op_verify_orphans, node: host, volume: v3}
       # page "After the upgrade": a snapshot taken before the upgrade restores, read back exact.
+
+  # New-build commands against a snapshot taken on the old build. C3 checks
+  # every restore in the run: source writes are read on each target, and
+  # distinct target writes are read on the unchanged source at the same LBAs.
+  - name: gate-procedures
+    actions:
       - {action: v3_op_restore, node: host, volume: v2, snapshot: s1, target_volume: v6}
       - {action: v3_op_attach, node: host, volume: v6, durable_blocks: "{{ durable_blocks }}"}
       - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v2_lbas }}", round: isolation_source}
+      - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v3, lbas: "{{ v2_lbas }}", round: isolation_v3}
+      - {action: v3_op_read, node: host, volume: v3, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v5, lbas: "{{ v2_lbas }}", round: isolation_v5}
+      - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_write, node: host, volume: v6, lbas: "{{ v2_lbas }}", round: isolation_v6}
+      - {action: v3_op_read, node: host, volume: v6, lbas: "{{ v2_lbas }}"}
+      - {action: v3_op_read, node: host, volume: v2, lbas: "{{ v2_lbas }}"}
+      # The documented stop -> volume-delete -> observe sequence. C7 refuses
+      # coverage unless delete answers ok and the following observation is gone.
+      - {action: v3_op_stop, node: host, volume: v6}
+      - {action: v3_op_delete, node: host, volume: v6}
+      - {action: v3_op_observe, node: host, volume: v6}
+      - {action: v3_op_create, node: host, volume: v6, expect: refused}
+      - {action: v3_op_observe, node: host, volume: v6}
+      # A new-build master outage with a real guest write inside the recorded
+      # kill/restart window. MO checks the observed duration, not a sleep.
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_kill, node: host, process: blockmaster}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: master_outage}
+      - {action: v3_op_healthy, node: host, look: single}
+      - {action: v3_op_restart, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
 
   # The row's procedures 1, 2 and 5, on the new build.
   - name: procedures
@@ -529,21 +594,6 @@ phases:
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: D1}}
       - {action: v3_op_observe, node: host, volume: v5, when: {var: cell, equals: D1}}
       - {action: v3_op_read, node: host, volume: v5, lbas: "{{ v2_lbas }}", when: {var: cell, equals: D1}}
-
-  # The cells still to build, by their names (T5 row r1).
-  - name: TODO-cells
-    actions:
-      # TODO K2 (page "If a step is interrupted": a holder killed during its
-      #          cut): SIGKILL the holder while its cut is in flight, triggered
-      #          by the holder status's Chunk.CurrentCut (a product field not on
-      #          main at 7d00e97 nor on its open PRs), never timed; then the
-      #          unit starts it again on the new binary.
-      # TODO S1: a stop with a cut in flight: an old holder killed mid-cut by
-      #          the same observed trigger, the new build starting dirty.
-      - action: exec
-        node: host
-        timeout: 10s
-        cmd: 'echo "T5 cells not yet built: K2 S1"'
 
   - name: teardown
     always: true

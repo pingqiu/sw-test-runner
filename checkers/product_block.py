@@ -672,6 +672,41 @@ def reading_end_wall(obs, wall_fit=None):
     return None
 
 
+def barrier_floor_mono(obs):
+    """The earliest a forced move of the observed volume can be admitted, on
+    the history's clock (ns), from this observation's printed lease: its
+    expiry (wall) + the full skew (a forced move waits the whole bound:
+    core/authority/workspace.go:477-490 at 0dda54c, cmd/blockmaster/
+    main.go:138), put on the history's clock by the observation's own wall
+    and monotonic times. A renewal after this observation only moves the
+    expiry later, so this is a floor. None when the lease, the skew row or
+    the clock relation is missing."""
+    ws = (obs.get('result') or {}).get('workspace')
+    if not isinstance(ws, dict) or ws.get('exit') != 0 or not _restart_allow:
+        return None
+    end, at = reading_end_wall(obs), _int(obs.get('mono_ns'))
+    if end is None or at is None:
+        return None
+    fact, row = next(iter(_restart_allow.items()))
+    expiry = workspace_clock(ws.get('text')).get(fact)
+    if expiry is None:
+        return None
+    return expiry + row['skew'] - (end - at)
+
+
+def observed_position(obs):
+    """HEAD's Position (the published LSN) an observation shows
+    (head_diag.position), or None."""
+    hd = (obs.get('result') or {}).get('head_diag')
+    return hd.get('position') if isinstance(hd, dict) and _int(hd.get('position')) is not None else None
+
+
+def observed_gen(obs):
+    """The HEAD generation an observation shows, or None."""
+    head = (obs.get('result') or {}).get('head')
+    return head.get('gen') if isinstance(head, dict) and _int(head.get('gen')) is not None else None
+
+
 def wall_fit(observations):
     """For a history before from_wall_ns: its wall clock minus its own clock
     (ns), fitted from what the leases print. While a lease's validity at

@@ -3,6 +3,7 @@ package v3block
 import (
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
 func pool(n int) []string {
@@ -1767,4 +1769,46 @@ func TestProbeExemptsIsTheCheckersRule(t *testing.T) {
 			t.Errorf("%s: exempt", name)
 		}
 	}
+}
+
+// expect not_ok is a written scenario step's only: the block generator
+// never emits it over many seeds, with negatives and faults on; and a
+// model that proposes it is refused at the proposal (red control).
+func TestGeneratedPlansNeverDeclareNotOK(t *testing.T) {
+	drawn := 0
+	for seed := uint64(1); seed <= 20; seed++ {
+		ops, _ := run(t, GenConfig{Seed: seed, Ops: 200, Pool: pool(4), Blocks: 8, Negative: 0.2})
+		for _, o := range ops {
+			if o.Params["expect"] == randomrun.ScenarioOnlyExpect {
+				t.Fatalf("seed %d: generated %+v", seed, o)
+			}
+		}
+		drawn += len(ops)
+	}
+	if drawn < 1000 {
+		t.Fatalf("only %d operations drawn over 20 seeds", drawn)
+	}
+	m := &notOKModel{blockModel: &blockModel{blocks: 8}}
+	g, err := randomrun.New(randomrun.Config{Seed: 1, Ops: 10, Pool: pool(2)}, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "never a generated plan's") {
+			t.Fatalf("a model proposing expect not_ok was not refused: %v", r)
+		}
+	}()
+	g.Next()
+}
+
+// notOKModel is the block model with expect not_ok added to every
+// ordinary operation it proposes (a broken model, for the red control).
+type notOKModel struct{ *blockModel }
+
+func (m *notOKModel) Ordinary(r *rand.Rand, next int) []GenOp {
+	ops := m.blockModel.Ordinary(r, next)
+	for i := range ops {
+		ops[i].Params["expect"] = randomrun.ScenarioOnlyExpect
+	}
+	return ops
 }

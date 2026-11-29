@@ -811,6 +811,16 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 	if recs, err := run(map[string]string{}); err == nil || len(recs) != 0 {
 		t.Errorf("a header without product_loop_interval: %+v %v", recs, err)
 	}
+	// A declared deviation is recorded as given; none given, none recorded.
+	dev := "the holder-host identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised; host 0 is registered with the relay's address too"
+	if recs, err := run(map[string]string{"product_loop_interval": "", "deviation": dev}); err != nil || len(recs) != 1 || recs[0].Result["deviation"] != dev {
+		t.Errorf("a header with a deviation: %+v %v", recs, err)
+	}
+	if recs, _ := run(map[string]string{"product_loop_interval": ""}); len(recs) != 1 {
+		t.Fatalf("a header: %+v", recs)
+	} else if _, ok := recs[0].Result["deviation"]; ok {
+		t.Errorf("a deviation recorded that no step gave: %+v", recs[0].Result)
+	}
 }
 
 // Review P1 (re-read 6101291130): with the ownership script, the declared

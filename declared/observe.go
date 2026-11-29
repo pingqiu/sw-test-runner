@@ -39,6 +39,9 @@ import (
 
 // Step is one read of an observation.
 type Step struct {
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns                 string `json:"netns,omitempty"`
 	Name                  string `json:"name"`
 	When                  *Cond  `json:"when,omitempty"`
 	Command               []Word `json:"command"`
@@ -311,7 +314,11 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 		if poll <= 0 {
 			poll = 200 * time.Millisecond
 		}
-		stdout, stderr, code, runErr := RunDetached(s.ctx, s.node, a.AsRoot, dir, cmd, deadline, poll)
+		stepNode, err := s.nodeIn(st.Netns)
+		if err != nil {
+			return nil, fmt.Errorf("%s: step %s: netns: %w", a.Action, st.Name, err)
+		}
+		stdout, stderr, code, runErr := RunDetached(s.ctx, stepNode, a.AsRoot, dir, cmd, deadline, poll)
 		if t, ok := AsDetached(runErr); ok {
 			if got, _ := Abandon(s.ctx, t)[AbandonedKey].([]Proc); got != nil {
 				abandoned = append(abandoned, got...)
@@ -433,6 +440,9 @@ func (a *Action) checkObserve(defined func(map[string]bool) func(string) error) 
 			if err := base("{{" + st.When.Field + "}}"); err != nil {
 				return fmt.Errorf("%s: %w", at, err)
 			}
+		}
+		if err := base(st.Netns); err != nil {
+			return fmt.Errorf("%s: netns: %w", at, err)
 		}
 		for _, w := range st.Command {
 			for _, t := range append([]string{w.Text}, mapValues(w.JSON)...) {

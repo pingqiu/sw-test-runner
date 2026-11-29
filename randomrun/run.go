@@ -96,6 +96,13 @@ func (r Runner) Exec(ctx context.Context, actx *tr.ActionContext, o Op) (string,
 // the same history while one runs is refused (opGuard); only a fault may run
 // beside an operation (inop.go).
 func (r Runner) exec(ctx context.Context, actx *tr.ActionContext, o Op, hk *AttemptHooks) (string, int, error) {
+	// The common boundary of every operation a generated, random, loop or
+	// replayed run executes (its steps, the sweep, faults, outages, the
+	// replay): the scenario-only expect never passes it, whoever proposed
+	// the operation, and nothing of it runs.
+	if err := CheckGenerated(o); err != nil {
+		return "", 0, fmt.Errorf("%s: %w", r.Name, err)
+	}
 	h, ok := r.Handlers[o.Action]
 	if !ok {
 		return "", 0, fmt.Errorf("%s: no handler for %s", r.Name, o.Action)

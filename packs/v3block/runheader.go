@@ -11,6 +11,12 @@ import (
 // param (empty allowed) a checker reads and no other step records.
 var runHeaderFields = []string{"product_loop_interval"}
 
+// runHeaderOptional are the settings recorded only when a step gives them:
+// deviation, the scenario's declared departure from the product's normal
+// setup that a reader of the result must see (T8's single-host relay: the
+// holder-host identity check not exercised).
+var runHeaderOptional = []string{"deviation"}
+
 // v3RunHeader writes one observe record run_header: the run's settings a
 // checker reads from the history alone. product_loop_interval is the
 // master's --lifecycle-product-loop-interval, empty when the loop is off
@@ -29,6 +35,11 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			return nil, fmt.Errorf("v3_run_header: param %s is required (empty: off)", k)
 		}
 		res[k] = v
+	}
+	for _, k := range runHeaderOptional {
+		if v := act.Params[k]; v != "" {
+			res[k] = v
+		}
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: res}); err != nil {
 		return nil, err

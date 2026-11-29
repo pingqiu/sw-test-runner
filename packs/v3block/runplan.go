@@ -17,6 +17,7 @@ package v3block
 //
 // Ports, P = port_base, n = len(volumes):
 //   P+0 weed master    P+1 weed volume    P+2 weed filer    P+3 blockmaster
+//   P+4 (cut_volumes only) the TCP relay to blockmaster on the veth's root end
 //   P+10 .. P+10n+7    the holders (v3_op_spec with base_port P)
 //   P+10000 .. P+10002 the weed master, volume and filer gRPC ports
 //                      (SeaweedFS's port+10000; the typed ops find the filer's
@@ -113,6 +114,11 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("v3_run_plan: %w", err)
 	}
+	if cut := strings.Fields(act.Params["cut_volumes"]); len(cut) > 0 {
+		if err := cutPlan(vars, pb, strings.Fields(act.Params["volumes"]), cut); err != nil {
+			return nil, fmt.Errorf("v3_run_plan: %w", err)
+		}
+	}
 	for k := range vars {
 		if actx.Vars[k] != "" && actx.Vars[k] != vars[k] {
 			return nil, fmt.Errorf("v3_run_plan: %s is already set (%q): it comes from port_base and the run tag only", k, actx.Vars[k])
@@ -124,6 +130,103 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	actx.Log("  v3_run_plan: tag %s, work %s, ports %s..%d and %s..%s", tag, vars["work"], vars["weed_master_port"],
 		pb+10*len(strings.Fields(act.Params["volumes"]))+7, vars["weed_master_grpc_port"], vars["weed_filer_grpc_port"])
 	return map[string]string{"value": tag}, nil
+}
+
+// cutPlan adds the T8 topology to a run's vars (param cut_volumes: the
+// volumes whose first host, host 0, lives in the run's network namespace
+// netns_name; DAG F4). From the run's slot S (the subnet's):
+//
+//	cut_root_addr  10.88.S.1, the root end of the veth: weed and the relay
+//	               listen here, so the namespace reaches them through the
+//	               link a cut drops, and the root's holders reach weed there
+//	cut_relay_port P+4: the run's TCP relay (scenarios/v3block/tcp-relay.py,
+//	               launched by m0-own.sh spawn) on cut_root_addr, to
+//	               blockmaster on 127.0.0.1:P+3 (blockmaster refuses a
+//	               non-loopback listener without mutual TLS); single-host
+//	               runs only, a two-host run needs mutual TLS instead
+//	cut_master     cut_root_addr:cut_relay_port, the master address host 0's
+//	               holders dial (v3_op_spec cut_master)
+//	cut_ns_addr    10.88.S.2, the namespace's end: host 0's data, ctrl, NVMe
+//	veth_root, veth_ns  cv<S>r and cv<S>n, the pair's names (15 bytes max)
+//	cut_listeners  the listeners that exist only once the namespace is up:
+//	               weed and the relay on cut_root_addr (root namespace),
+//	               host 0's data, ctrl and NVMe on cut_ns_addr and its
+//	               status on the namespace's loopback (namespace netns_name)
+//
+// listeners keeps only the rows bound in the root namespace on 127.0.0.1
+// before the namespace exists: blockmaster's and every other host's.
+func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
+	slot := (portBase / slotPorts) % 256
+	root, ns, netns := fmt.Sprintf("10.88.%d.1", slot), fmt.Sprintf("10.88.%d.2", slot), vars["netns_name"]
+	index := map[string]int{}
+	for i, n := range pool {
+		index[n] = i
+	}
+	isCut := map[int]bool{}
+	for _, n := range cut {
+		i, ok := index[n]
+		if !ok {
+			return fmt.Errorf("cut volume %q is not in volumes", n)
+		}
+		isCut[i] = true
+	}
+	row := func(n, addr string, port int) string { return n + "/" + addr + "/" + strconv.Itoa(port) }
+	// blockmaster stays on the root's loopback: it refuses a non-loopback
+	// listener without mutual TLS (cmd/blockmaster/main.go:197,
+	// core/host/master/journal_isolation.go:175-190). Host 0 reaches it
+	// through the run's TCP relay (scenarios/v3block/tcp-relay.py) on the
+	// veth's root end, port P+4 (a free port of the slot). weed accepts a
+	// non-loopback listener and stays on the root end.
+	relay := portBase + 4
+	keep := []string{row("-", "127.0.0.1", portBase+3)}
+	var later []string
+	for _, k := range []int{0, 1, 2, 10000, 10001, 10002} {
+		later = append(later, row("-", root, portBase+k))
+	}
+	later = append(later, row("-", root, relay))
+	for i := range pool {
+		for k := 0; k < 8; k++ {
+			port := portBase + (i+1)*10 + k
+			switch {
+			case !isCut[i] || k >= 4: // another volume, or the move target (host 1): the root
+				keep = append(keep, row("-", "127.0.0.1", port))
+			case k != 2: // host 0's data, ctrl and NVMe, on the namespace's address
+				later = append(later, row(netns, ns, port))
+			default: // host 0's status, on the namespace's loopback
+				later = append(later, row(netns, "127.0.0.1", port))
+			}
+		}
+	}
+	vars["listeners"], vars["cut_listeners"] = strings.Join(keep, " "), strings.Join(later, " ")
+	// The cut's ports (m0-own.sh cut, which drops by port, never by
+	// address): the root's servers host 0 dials (the relay to blockmaster,
+	// weed and its gRPC ports), host 0's data and ctrl that the master
+	// dials, and the probe's port (the relay's). Never host 0's NVMe or
+	// status port.
+	var server, host []string
+	for _, k := range []int{0, 1, 2, 4, 10000, 10001, 10002} {
+		server = append(server, strconv.Itoa(portBase+k))
+	}
+	for i := range pool {
+		if isCut[i] {
+			host = append(host, strconv.Itoa(portBase+(i+1)*10), strconv.Itoa(portBase+(i+1)*10+1))
+		}
+	}
+	vars["cut_server_ports"], vars["cut_host_ports"], vars["cut_probe_port"] = strings.Join(server, ","), strings.Join(host, ","), strconv.Itoa(relay)
+	vars["cut_root_addr"], vars["cut_ns_addr"] = root, ns
+	// The relay (cut_relay_port on the root end, to blockmaster on the
+	// root's loopback) and the master address host 0's holders dial.
+	vars["cut_relay_port"], vars["cut_master"] = strconv.Itoa(relay), root+":"+strconv.Itoa(relay)
+	vars["veth_root"], vars["veth_ns"] = fmt.Sprintf("cv%dr", slot), fmt.Sprintf("cv%dn", slot)
+	vars["cut_volumes"] = strings.Join(cut, " ")
+	// host 0's server of each cut volume (specVolumes: a-<name>), for the
+	// cut's record: the checkers place a write on host 0 by its volume's start.
+	servers := make([]string, len(cut))
+	for i, n := range cut {
+		servers[i] = "a-" + n
+	}
+	vars["cut_servers"] = strings.Join(servers, " ")
+	return nil
 }
 
 // slotPorts is the size of the slot a run claims: runs are given port_base

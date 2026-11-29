@@ -173,7 +173,23 @@ func TestOwnSpawnNamesABindLostAfterThePreflightAsTheEnvironment(t *testing.T) {
 	}
 	p := strconv.Itoa(freePort(t))
 	lost := func(port string) []string {
-		return []string{"bash", "-c", "echo 'listen tcp 127.0.0.1:" + port + ": bind: address already in use'; exit 1"}
+		// Keep the fake daemon alive until spawn owns this exact identity.
+		// An immediate exit races the launcher's /proc read and exercises
+		// the earlier fail-closed ownership path instead of bind attribution.
+		return []string{"bash", "-c", `
+work=$1 port=$2
+stat=$(cat /proc/$$/stat) || exit 125
+start=$(printf '%s\n' "${stat##*) }" | awk '{print $20}')
+for i in $(seq 1 200); do
+  if awk -v pid="$$" -v start="$start" '$1 == pid && $2 == start {found=1} END {exit !found}' "$work/owned" 2>/dev/null; then
+    echo "listen tcp 127.0.0.1:$port: bind: address already in use"
+    exit 1
+  fi
+  sleep 0.01
+done
+echo 'bind fixture did not observe its ownership record' >&2
+exit 125
+`, "bind-failure-fixture", work, port}
 	}
 	// No longer held: the environment.
 	out, code := own(t, nil, append([]string{"spawn", work, tok, "daemon", p, "--"}, lost(p)...)...)
@@ -229,6 +245,35 @@ func TestOwnSpawnNamesABindLostAfterThePreflightAsTheEnvironment(t *testing.T) {
 	out, code = own(t, nil, "spawn", work, tok, "daemon4", p, "--", "bash", "-c", "echo 'boom'; exit 1")
 	if code != 1 || strings.Contains(out, "unknown_environment") {
 		t.Fatalf("another early exit: exit %d %q", code, out)
+	}
+}
+
+// An actual daemon can lose its bind and exit before spawn reads /proc.
+// Both sides of that race must be actionable: either attribution names
+// the lost port, or ownership fails closed and points at the same log
+// containing the address-in-use error. No successful launch is allowed.
+func TestOwnSpawnImmediateBindExitNamesTheFailureOrItsLog(t *testing.T) {
+	needLinux(t)
+	work := filepath.Join(t.TempDir(), "run")
+	tok := claimed(t, nil, work, "", "false")
+	if err := os.MkdirAll(filepath.Join(work, "log"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(freePort(t))
+	message := "listen tcp 127.0.0.1:" + port + ": bind: address already in use"
+	out, code := own(t, nil, "spawn", work, tok, "immediate", port, "--",
+		"bash", "-c", "echo '"+message+"'; exit 1")
+	log := filepath.Join(work, "log", "immediate.log")
+	if got := readFile(t, log); !strings.Contains(got, message) {
+		t.Fatalf("immediate bind error missing from %s: %q (exit %d, %q)", log, got, code, out)
+	}
+	attributed := code == 3 && strings.Contains(out, "unknown_environment") &&
+		strings.Contains(out, "no longer held: "+port) && strings.Contains(out, "not a product failure")
+	refused := code == 1 && strings.Contains(out, "not owned:") &&
+		strings.Contains(out, "killed and reaped") && strings.Contains(out, "see "+log) &&
+		!strings.Contains(out, "unknown_environment")
+	if !attributed && !refused {
+		t.Fatalf("immediate bind exit has neither attribution nor a fail-closed log reference: exit %d %q", code, out)
 	}
 }
 
