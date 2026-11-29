@@ -640,6 +640,9 @@ type faultRun struct {
 	cutAt   time.Time
 	cutDone bool
 	now     func() time.Time
+	// forcedUncuts: a replay's recorded forced uncuts, by after_op (non-nil
+	// in a replay: the span guard follows them, not the clock).
+	forcedUncuts map[int]bool
 }
 
 // stepOp runs one proposed operation: with the in-operation fault it fires
@@ -939,12 +942,24 @@ func (f *faultRun) netUncut(ctx context.Context, actx *tr.ActionContext, e Fault
 // is uncut now, recorded as net_cut_forced_uncut, and the scheduled uncut
 // then runs nothing. No bound, nothing forced.
 func (f *faultRun) spanGuard(ctx context.Context, actx *tr.ActionContext, opno int) error {
-	nc, ok := f.r.Driver.(NetCutter)
-	if f.cut == "" || !ok {
+	if f.forcedUncuts != nil {
+		// A replay: where the night forced it, and nowhere else.
+		if !f.forcedUncuts[opno] {
+			return nil
+		}
+		if f.cut == "" {
+			return fmt.Errorf("the recorded forced uncut after operation %d finds nothing cut", opno)
+		}
+	}
+	if f.cut == "" {
 		return nil
 	}
-	bound, ok := nc.NetCutSpan()
-	if !ok {
+	nc, hasBound := f.r.Driver.(NetCutter)
+	bound := 0
+	if hasBound {
+		bound, hasBound = nc.NetCutSpan()
+	}
+	if !hasBound && f.forcedUncuts == nil {
 		return nil
 	}
 	var longest time.Duration
@@ -954,7 +969,7 @@ func (f *faultRun) spanGuard(ctx context.Context, actx *tr.ActionContext, opno i
 		}
 	}
 	elapsed := f.now().Sub(f.cutAt)
-	if elapsed+longest < time.Duration(bound)*time.Second {
+	if f.forcedUncuts == nil && elapsed+longest < time.Duration(bound)*time.Second {
 		return nil
 	}
 	host := f.cut

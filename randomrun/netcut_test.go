@@ -241,3 +241,80 @@ func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 		t.Fatalf("finish: calls %q", got)
 	}
 }
+
+// A replay follows the night's forced uncuts by after_op, never its own
+// clock: the recorded op forces the uncut though the replay's clock shows
+// no time gone, and no other op forces it though its clock shows hours;
+// ReadScript reads the record back.
+func TestReplayFollowsTheRecordedForcedUncut(t *testing.T) {
+	events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}
+	ctx := context.Background()
+	f, actx, calls, clock := netCutRun(t, spanDriver{span: 85}, events)
+	f.forcedUncuts = map[int]bool{3: true}
+	_ = f.afterOp(ctx, actx, 1)
+	*clock = clock.Add(10 * time.Hour) // the replay's clock: no bearing
+	if err := f.afterOp(ctx, actx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(*calls, " "); got != "net_cut" {
+		t.Fatalf("forced by the replay's clock: %q", got)
+	}
+	*clock = clock.Add(-10 * time.Hour)
+	for op := 3; op <= 6; op++ {
+		if err := f.afterOp(ctx, actx, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy" {
+		t.Fatalf("calls %q", got)
+	}
+	// A driver without a bound still follows the record.
+	f, actx, calls, _ = netCutRun(t, toyDriver{}, events)
+	f.forcedUncuts = map[int]bool{2: true}
+	for op := 1; op <= 6; op++ {
+		if err := f.afterOp(ctx, actx, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy" {
+		t.Fatalf("no bound: calls %q", got)
+	}
+	// A recorded forced uncut with nothing cut is an error, not a skip.
+	f, actx, _, _ = netCutRun(t, toyDriver{}, nil)
+	f.forcedUncuts = map[int]bool{2: true}
+	if err := f.afterOp(ctx, actx, 2); err == nil {
+		t.Fatal("a forced uncut with nothing cut accepted")
+	}
+
+	// ReadScript reads the record.
+	p := filepath.Join(t.TempDir(), "history.jsonl")
+	h, err := tr.OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := func(verb string, res map[string]any) {
+		_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: verb, Result: res})
+	}
+	op := func(verb, outcome string) {
+		seq, _ := h.Invoke(tr.HistoryRecord{Op: "X." + verb, Verb: verb})
+		_ = h.Complete(seq, outcome, nil)
+	}
+	obs("gen_header", map[string]any{"generator": "toy-f/1", "seed": "1", "ops": 4, "fault_restart_within": 3})
+	obs("fault_schedule", FaultSchedule{Seed: 1, Events: []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0")}}.Record())
+	obs("gen_step", map[string]any{"opno": 1, "action": "write", "params": map[string]any{}})
+	op("write", tr.OutcomeOK)
+	op(VerbFaultApply, tr.OutcomeOK)
+	obs("gen_step", map[string]any{"opno": 2, "action": "write", "params": map[string]any{}})
+	op("write", tr.OutcomeOK)
+	obs("net_cut_forced_uncut", map[string]any{"after_op": 2, "host": "host0", "bound_seconds": 85})
+	op(VerbFaultRestore, tr.OutcomeOK)
+	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: VerbHealthy, Result: map[string]any{"healthy": true}})
+	_ = h.Close()
+	sc, err := ReadScript("toy", p, toyDriver{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(sc.ForcedUncuts, map[int]bool{2: true}) || sc.Steps[1].Recorded != tr.OutcomeOK {
+		t.Fatalf("forced %v, steps %+v", sc.ForcedUncuts, sc.Steps)
+	}
+}
