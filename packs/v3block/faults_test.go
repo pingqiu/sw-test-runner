@@ -1304,6 +1304,18 @@ func TestMasterRestartNamesAStall(t *testing.T) {
 	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "harness: stopped (state T)") {
 		t.Errorf("a stopped process: %+v", c)
 	}
+	// Review P1 (6102529045): recorded before the signal. A stall file
+	// still pending (the update after the signal failed) is unknown and says
+	// the signal may have gone; a stall spawn could not record (no signal)
+	// is unknown, "stall not recorded".
+	out, recs = run(ok(strings.Replace(stallFile, "sigquit=sent", "sigquit=pending", 1)), ok("88\n"))
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "the SIGQUIT's result was not recorded") {
+		t.Errorf("a pending stall: %v %+v", out, c)
+	}
+	out, recs = run(ok("stall_absent=1\n"), fakeAnswer{code: 1, errOut: "m0-own: blockmaster-restart1 (pid 88): stall not recorded (/w/log/blockmaster-restart1.88.stall): no SIGQUIT sent"})
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.HasPrefix(fmt.Sprint(c.Result["detail"]), "stall not recorded: spawn exit 1") {
+		t.Errorf("a stall not recorded: %v %+v", out, c)
+	}
 	// Red: no stall file: the restart as before.
 	if out, _ := run(ok("stall_absent=1\n"), ok("88\n")); out["value"] != tr.OutcomeOK {
 		t.Errorf("no stall: %v", out)

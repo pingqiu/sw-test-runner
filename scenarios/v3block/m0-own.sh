@@ -221,7 +221,9 @@ spawn)
   # stopped process (state T) is the harness's doing, named so. Once per
   # launch. Test controls: OWN_TEST_STALL_IDENTITY replaces the start time
   # read at the stall; OWN_TEST_PUBLISH_START replaces the start time the
-  # waiter publishes (a recorded identity the running pid does not have).
+  # waiter publishes (a recorded identity the running pid does not have);
+  # OWN_TEST_STALL_WRITE_FAIL makes the stall's recording fail;
+  # OWN_TEST_STALL_FINAL_FAIL skips the update after the signal.
   reload_at="" stalled=""
   for i in $(seq 1 240); do
     [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
@@ -234,27 +236,41 @@ spawn)
       if [ "$since" -ge $(( stall * 1000 )) ]; then
         stalled=1
         sf="$w/log/$name.$pid.stall"
+        [ -n "${OWN_TEST_STALL_WRITE_FAIL:-}" ] && sf="$w/no-such-dir/$name.$pid.stall"
         stat=$(cat "$PROC/$pid/stat" 2>/dev/null) || stat=""
         sstate="" sstart=""
         if [ -n "$stat" ]; then rest=${stat##*) }; sstate=$(echo "$rest" | awk '{print $1}'); sstart=$(echo "$rest" | awk '{print $20}'); fi
         [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && sstart=$OWN_TEST_STALL_IDENTITY
         wchan="not read: the identity changed or is unreadable" kstack=$wchan
-        q="not sent: the identity changed or is unreadable"
         if [ -n "$sstart" ] && [ "$sstart" = "$st" ]; then
           wchan=$(cat "$PROC/$pid/wchan" 2>/dev/null) || wchan=unreadable
           kstack=$(cat "$PROC/$pid/stack" 2>/dev/null | tr '\n' '|')
           [ -n "$kstack" ] || kstack=unreadable
-          # Again right before the signal: the recorded launch tuple.
-          now_start=$(start_of "$pid" 2>/dev/null) || now_start=""
-          [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && now_start=$OWN_TEST_STALL_IDENTITY
-          if [ "$now_start" = "$st" ]; then
-            if kill -QUIT "$pid" 2>/dev/null; then q=sent; else q=failed; fi
-          fi
         fi
         harness=""
         [ "$sstate" = T ] && harness="stopped (state T): the harness's doing, not a product stall"
-        { echo "pid=$pid"; echo "start=$st"; echo "state=$sstate"; echo "wchan=$wchan"; echo "stack=$kstack"
-          echo "since_reload_ms=$since"; echo "bound_s=$stall"; echo "sigquit=$q"; echo "harness=$harness"; echo "log=$log"; } > "$sf.tmp" && mv "$sf.tmp" "$sf"
+        # The stall is recorded BEFORE any signal: written, renamed into
+        # place and read back with sigquit=pending; a failed write, rename or
+        # read-back sends nothing and ends the spawn, "stall not recorded".
+        stall_facts() {
+          echo "pid=$pid"; echo "start=$st"; echo "state=$sstate"; echo "wchan=$wchan"; echo "stack=$kstack"
+          echo "since_reload_ms=$since"; echo "bound_s=$stall"; echo "sigquit=$1"; echo "harness=$harness"; echo "log=$log"
+        }
+        if ! { stall_facts pending > "$sf.tmp" && mv "$sf.tmp" "$sf" && grep -qx "pid=$pid" "$sf" && grep -qx "sigquit=pending" "$sf"; } 2>/dev/null; then
+          die "$name (pid $pid): stall not recorded ($sf): no SIGQUIT sent (see $log)"
+        fi
+        q="not sent: the identity changed or is unreadable"
+        # The recorded launch tuple, right before the signal.
+        now_start=$(start_of "$pid" 2>/dev/null) || now_start=""
+        [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && now_start=$OWN_TEST_STALL_IDENTITY
+        if [ -n "$sstart" ] && [ "$sstart" = "$st" ] && [ "$now_start" = "$st" ]; then
+          if kill -QUIT "$pid" 2>/dev/null; then q=sent; else q=failed; fi
+        fi
+        # The signal's result replaces pending; if that update fails the
+        # file still says pending (the signal may have gone), never absent.
+        if [ -z "${OWN_TEST_STALL_FINAL_FAIL:-}" ]; then
+          { stall_facts "$q" > "$sf.tmp" && mv "$sf.tmp" "$sf"; } 2>/dev/null
+        fi
       fi
     fi
     sleep 0.5

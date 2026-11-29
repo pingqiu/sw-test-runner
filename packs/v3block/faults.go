@@ -293,6 +293,10 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	}
 	if err != nil || code != 0 {
 		res["detail"] = fmt.Sprintf("spawn exit %d: %s", code, firstLine(stderr))
+		if strings.Contains(stderr, "stall not recorded") {
+			// spawn saw a stall it could not record: it sent no signal.
+			res["detail"] = fmt.Sprintf("stall not recorded: spawn exit %d: %s", code, firstLine(stderr))
+		}
 		if lwhy == "" && !found {
 			return tr.OutcomeRefused, res // spawn refused before starting anything
 		}
@@ -367,6 +371,9 @@ func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runne
 		pid, facts["since_reload_ms"], facts["bound_s"], facts["state"], facts["wchan"], facts["sigquit"], facts["log"])
 	if facts["harness"] != "" {
 		why += "; harness: " + facts["harness"]
+	}
+	if facts["sigquit"] == "pending" {
+		why += "; the SIGQUIT's result was not recorded (it may have been sent)"
 	}
 	if err != nil || code != 0 || facts["pid"] == "" {
 		rec["unreadable"] = fmt.Sprintf("exit %d: %s", code, firstLine(stderr))

@@ -734,10 +734,21 @@ time.sleep(60)`
 	if f := killStartFacts(stall); !strings.HasPrefix(f["sigquit"], "not sent") || strings.Contains(logText, "most recent call first") {
 		t.Errorf("red control: a changed identity at the stall: %q, log %q", stall, logText)
 	}
+	// Review P1 (6102529045): the stall is recorded before the signal. A
+	// failed recording sends nothing and ends the spawn ("stall not
+	// recorded"); a failed update after the signal leaves sigquit=pending.
+	out, stall, logText, rc := run("unrecorded", "stalls", []string{"OWN_TEST_STALL_WRITE_FAIL=1"})
+	if rc == 0 || !strings.Contains(out, "stall not recorded") || stall != "" || strings.Contains(logText, "most recent call first") {
+		t.Errorf("a stall not recorded: rc %d %q stall %q log %q", rc, out, stall, logText)
+	}
+	_, stall, logText, _ = run("pending", "stalls", []string{"OWN_TEST_STALL_FINAL_FAIL=1"})
+	if f := killStartFacts(stall); f["sigquit"] != "pending" || !strings.Contains(logText, "most recent call first") {
+		t.Errorf("a failed update after the signal: %q", stall)
+	}
 	// Review P1 (6102529045): the launch's identity is the waiter's recorded
 	// tuple, not a fresh read: a recorded start time the running pid does
 	// not have is refused at once, and nothing is read or signalled.
-	out, stall, logText, rc := run("replaced", "stalls", []string{"OWN_TEST_PUBLISH_START=1"})
+	out, stall, logText, rc = run("replaced", "stalls", []string{"OWN_TEST_PUBLISH_START=1"})
 	if rc == 0 || !strings.Contains(out, "is not running as launched") || stall != "" || strings.Contains(logText, "most recent call first") {
 		t.Errorf("a recorded identity the pid does not have: rc %d %q stall %q", rc, out, stall)
 	}
