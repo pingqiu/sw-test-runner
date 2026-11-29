@@ -156,9 +156,9 @@ func (e opEnv) writeBlockFrozen(ctx context.Context, node runner, v *opVolume, b
 	}
 	out := map[string]any{}
 	if after, why := headLSNFrozen(ctx, node, v); why != "" {
-		out["lsn_unread"] = why
+		out["lsn_after_unread"] = why
 	} else {
-		out["lsn"] = after
+		out["lsn_after"] = after
 	}
 	if beforeWhy != "" {
 		out["lsn_before_unread"] = beforeWhy
@@ -288,8 +288,8 @@ func v3OpReadFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 // headLSNFrozen is the write's after_ok read (T8 G3b, FM's write_lsn): the
 // holder's /status/durable, its Volumes[VolumeID].HeadLSN while
 // FrontierKnown, or why it read nothing. The write reads it right before
-// its I/O (lsn_before) and right after the ack (lsn): the write's own LSN
-// lies in (lsn_before, lsn].
+// its I/O (lsn_before) and right after the ack (lsn_after): the write's own
+// LSN lies in (lsn_before, lsn_after].
 func headLSNFrozen(ctx context.Context, node runner, v *opVolume) (uint64, string) {
 	status := ""
 	if v.Cur >= 0 && v.Cur < len(v.Hosts) {

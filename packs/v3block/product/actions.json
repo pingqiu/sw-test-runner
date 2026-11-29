@@ -648,10 +648,10 @@
           "command": ["curl", "-sS", "--max-time", "5", "http://{{volume.status_addr}}/status/durable?volume={{volume.name}}"],
           "pick": "durable_head_lsn",
           "volume": "{{volume.name}}",
-          "result": "lsn",
+          "result": "lsn_after",
           "before": "lsn_before",
           "runner_deadline_seconds": 10,
-          "cite": "core/host/volume/status_server.go:378 (the holder's GET /status/durable), docs/status-schema.md:85, :88 (Volumes[].FrontierKnown, HeadLSN: the newest LSN written); read right after the acknowledged write: FM's net_cut.write_lsn (T8 G3b), recorded as lsn (an upper bound of the write's own LSN: a guest flush's barrier records, trims and batched writes count too) with the same read right before the write as lsn_before, so the write's LSN lies in (lsn_before, lsn]; each unreadable one recorded as <name>_unread with why, never changing the write's outcome"
+          "cite": "core/host/volume/status_server.go:378 (the holder's GET /status/durable), docs/status-schema.md:85, :88 (Volumes[].FrontierKnown, HeadLSN: the newest LSN written); read right after the acknowledged write: FM's net_cut.write_lsn (T8 G3b), recorded as lsn_after (an upper bound of the write's own LSN: a guest flush's barrier records, trims and batched writes count too) with the same read right before the write as lsn_before, so the write's LSN lies in (lsn_before, lsn_after] (FM's net_cut.write_lsn_before, write_lsn_after); each unreadable one recorded as <name>_unread with why, never changing the write's outcome"
         }
       },
       "note": "one operation per lba (lbas: a list, or written: every lba a write was attempted on); ok on dd's exit 0, unknown otherwise. flush=false issues the write without the fsync and records flush: false, so it is durable only after a later acknowledged flush. The I/O runner deadline lies above fast_io_fail_tmo of every guest connect variant and below the kernel's default ctrl_loss_tmo (600 s), under which I/O to a dead controller stays blocked"

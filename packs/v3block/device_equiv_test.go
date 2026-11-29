@@ -207,8 +207,8 @@ func TestDeclaredWriteEquivalent(t *testing.T) {
 		{name: "bad guest connect", params: one, rules: ok, vars: map[string]string{"guest_connect_variant": "nope"}},
 		{name: "expected refusal recorded", params: with("expect", "refused"), rules: ok},
 		// The write's after_ok read (FM's write_lsn): the holder's HeadLSN
-		// recorded as lsn; an unknown frontier, another volume or a failed
-		// read recorded as lsn_unread, the write still ok.
+		// recorded as lsn_after; an unknown frontier, another volume or a failed
+		// read recorded as lsn_after_unread, the write still ok.
 		{name: "lsn read", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","FrontierKnown":true,"HeadLSN":4711}]}`}}})},
 		{name: "lsn zero", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","FrontierKnown":true,"HeadLSN":0}]}`}}})},
 		{name: "lsn frontier unknown", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","FrontierKnown":false,"HeadLSN":9}]}`}}})},
@@ -330,8 +330,8 @@ func TestDeviceEquivalenceRedControls(t *testing.T) {
 }
 
 // The declared write records the holder's HeadLSN right before its I/O as
-// lsn_before and right after the ack as lsn (FM's net_cut.write_lsn): the
-// write's own LSN lies in (lsn_before, lsn], since HeadLSN after the ack is
+// lsn_before and right after the ack as lsn_after (FM's net_cut.write_lsn_before,
+// write_lsn_after): the write's own LSN lies in (lsn_before, lsn_after], since HeadLSN after the ack is
 // only an upper bound (a guest flush's barrier records count too). An
 // unreadable read is recorded as <name>_unread, the write still ok.
 func TestDeclaredWriteRecordsItsLSN(t *testing.T) {
@@ -359,11 +359,11 @@ func TestDeclaredWriteRecordsItsLSN(t *testing.T) {
 				done = &run.records[i]
 			}
 		}
-		if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn"] != c.after || done.Result["lsn_before"] != c.before {
+		if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn_after"] != c.after || done.Result["lsn_before"] != c.before {
 			t.Fatalf("%s: %+v", c.name, done)
 		}
 		_, bu := done.Result["lsn_before_unread"]
-		_, au := done.Result["lsn_unread"]
+		_, au := done.Result["lsn_after_unread"]
 		if bu != c.beforeUnread || au != c.unread {
 			t.Fatalf("%s: unread before %v after %v (%v)", c.name, bu, au, done.Result)
 		}
