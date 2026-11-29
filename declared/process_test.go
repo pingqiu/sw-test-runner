@@ -513,3 +513,37 @@ func TestProcessOwnershipSurvivesTheStepDeadline(t *testing.T) {
 		t.Fatalf("the step expired after the launch: %v calls %q subject %+v", out, n.calls, sub.f)
 	}
 }
+
+// The owning launcher (every host): with a launcher declared, the process
+// starts through it (argv after its words), its Owned probes are not run
+// (the launcher owned the child before it answered), and its exit file is
+// the launcher's. An identity read that fails after the launch kills
+// nothing by a bare pid: the answer is unknown and says the launcher's
+// ledger has the child.
+func TestProcessOwningLauncher(t *testing.T) {
+	desc := strings.Replace(processDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "launcher": {"command": ["/own.sh", "spawn", "/w", "tok", "svcd", "--log", "{{launched.log}}", "--"], "exit_file": "/w/log/svcd.{{launched.pid}}.exit", "cite": "x.go:9"}, "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	run := func(n *ruleNode) (map[string]string, *subject) {
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+		x, actx, _ := processSetupDesc(t, desc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: map[string]string{"proc": "s1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, sub
+	}
+	n := (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("/own.sh spawn", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+	out, sub := run(n)
+	if out["value"] != tr.OutcomeOK || n.issued("/own.sh spawn /w tok svcd --log /logs/r.") != 1 || n.issued(" -- /old/svcd --x 'a b'") != 1 ||
+		n.issued("/own.sh record") != 0 || n.issued("setsid sh -c") != 0 || sub.f["exit_file"] != "/w/log/svcd.6666.exit" {
+		t.Fatalf("the owned launch: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
+	// Red: the identity read fails after the launch: nothing killed.
+	n = (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("/own.sh spawn", answer{out: "6666\n"}).
+		on("/proc/6666", answer{code: 3})
+	out, _ = run(n)
+	if out["value"] != tr.OutcomeUnknown || n.issued("kill -") != 0 {
+		t.Fatalf("a failed identity read: %v calls %q", out, n.calls)
+	}
+}

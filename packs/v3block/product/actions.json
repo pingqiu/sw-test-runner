@@ -302,12 +302,16 @@
           "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
           "--nvme-listen", "{{volume.nvme_addr}}", "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}"],
         "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
+        "launcher": {"when": {"field": "config.own_script", "not_equals": ""},
+          "command": ["bash", "{{config.own_script}}", "spawn", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "--log", "{{launched.log}}", "--"],
+          "exit_file": "{{config.work}}/log/blockvolume-{{volume.server}}.{{launched.pid}}.exit",
+          "cite": "scenarios/v3block/m0-own.sh:154-208 (spawn: the waiter, the child's parent, records the child in the run's ledger before it prints its pid, or kills and reaps it; --log its output; the exit status in WORK/log/NAME.PID.exit): the child is owned before the runner sees it"},
         "result_launched": {"layout_id": "{{volume.layout_id}}", "guest_connect": "{{run.guest_connect}}"},
         "owned": [
           {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
            "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{volume.server}}", "{{launched.pid}}"],
            "failure": "recording ownership: {{stderr_first_line}}",
-           "cite": "scenarios/v3block/m0-own.sh:207-212 (record): the run's ledger, so the teardown stops the process by its identity"}
+           "cite": "scenarios/v3block/m0-own.sh:209-214 (record): the run's ledger, so the teardown stops the process by its identity"}
         ],
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,
@@ -350,7 +354,7 @@
       "runner_deadline_seconds": 60, "plus_param": {"name": "kill_seconds", "default": 20},
       "record": {"volume": "", "args": {"process": "{{process}}", "volume": {"template": "{{process.volume}}", "optional": true}, "signal": "KILL", "pid": {"template": "{{process.pid}}", "type": "int", "optional": true}}},
       "process": {"op": "kill", "subject": "process", "name": "process", "within_param": "kill_seconds",
-        "cite": "the process from the run's records (blockmaster: the ownership ledger, scenarios/v3block/m0-own.sh:154-206 spawn; blockvolume:<i>: the holder v3_op_attach started for volume i of v3_op_spec), killed by its pid and start time"},
+        "cite": "the process from the run's records (blockmaster: the ownership ledger, scenarios/v3block/m0-own.sh:154-208 spawn; blockvolume:<i>: the holder v3_op_attach started for volume i of v3_op_spec), killed by its pid and start time"},
       "note": "a fault touches every volume: the record's volume is empty and its args name the process and, for a holder, its volume"
     },
     {
@@ -418,12 +422,16 @@
            "failure": "mkdir", "cite": "cmd/blockvolume/main.go:223 (--durable-root)"}
         ],
         "log": "{{config.root}}/{{process.server}}.{{now_ns}}.log",
+        "launcher": {"when": {"field": "config.own_script", "not_equals": ""},
+          "command": ["bash", "{{config.own_script}}", "spawn", "{{config.work}}", "{{config.owner}}", "blockvolume-{{process.server}}", "--log", "{{launched.log}}", "--"],
+          "exit_file": "{{config.work}}/log/blockvolume-{{process.server}}.{{launched.pid}}.exit",
+          "cite": "scenarios/v3block/m0-own.sh:154-208 (spawn: the waiter, the child's parent, records the child in the run's ledger before it prints its pid, or kills and reaps it; --log its output; the exit status in WORK/log/NAME.PID.exit): the child is owned before the runner sees it"},
         "result_launched": {"layout_id": "{{process.layout_id}}", "guest_connect": "{{run.guest_connect}}"},
         "owned": [
           {"name": "ledger", "kind": "command", "when": {"field": "config.own_script", "not_equals": ""},
            "command": ["bash", "{{config.own_script}}", "record", "{{config.work}}", "{{config.owner}}", "blockvolume-{{process.server}}", "{{launched.pid}}"],
            "failure": "recording ownership: {{stderr_first_line}}",
-           "cite": "scenarios/v3block/m0-own.sh:207-212 (record): a restarted process is in the same ledger, so the teardown stops it like any other"}
+           "cite": "scenarios/v3block/m0-own.sh:209-214 (record): a restarted process is in the same ledger, so the teardown stops it like any other"}
         ],
         "ready": {
           "within_param": "ready_seconds", "every_ms": 250,

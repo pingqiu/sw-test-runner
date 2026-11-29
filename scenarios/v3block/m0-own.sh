@@ -2,7 +2,7 @@
 # m0-own.sh: what one M0 run owns, and the only things its teardown touches.
 #
 #   m0-own.sh claim WORK                      create WORK exclusively; print this run's owner token
-#   m0-own.sh spawn WORK TOKEN NAME PORTS -- CMD...
+#   m0-own.sh spawn WORK TOKEN NAME [--log PATH] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
 #                                             and is held by that process (or it exits: fail); its
@@ -154,6 +154,8 @@ claim)
 spawn)
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
+  log="$w/log/$name.log"
+  if [ "${1:-}" = --log ]; then log=$2; shift 2; fi
   ports=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do ports+=("$1"); shift; done
   [ "${1:-}" = -- ] || die "spawn needs -- before the command"; shift
@@ -176,7 +178,7 @@ spawn)
   nonce=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
   pidf="$w/log/$name.$nonce.pid"
   (
-    setsid "$@" > "$w/log/$name.log" 2>&1 < /dev/null &
+    setsid "$@" > "$log" 2>&1 < /dev/null &
     c=$!
     if [ "${OWN_TEST_FAIL:-}" != identity ] && cs=$(start_of "$c") && [ "${OWN_TEST_FAIL:-}" != append ] && echo "$c $cs $name" >> "$w/owned"; then
       [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"

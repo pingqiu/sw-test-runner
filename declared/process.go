@@ -82,6 +82,24 @@ type BuildStep struct {
 	Cite string `json:"cite"`
 }
 
+// LaunchStep is a launcher that owns the child before it exposes it: it
+// starts argv (appended to Command, each word quoted) as its own child,
+// reads the child's identity and records it in the run's ledger, and only
+// then prints the child's pid (its last line of output); when it cannot
+// record it, it kills and reaps its own child (as its parent, the pid
+// cannot be reused before the wait) and fails. So whatever happens to the
+// answer (a launch call cut by its deadline, a later identity read that
+// fails), the child is either in the ledger, which the teardown reads, or
+// already reaped. ExitFile (a template; {{launched.pid}} is the child's
+// pid) is where the launcher writes the child's exit status. The Owned
+// probes are not run for such a launch: the launcher did that.
+type LaunchStep struct {
+	When     *Cond  `json:"when,omitempty"`
+	Command  []Word `json:"command"`
+	ExitFile string `json:"exit_file"`
+	Cite     string `json:"cite"`
+}
+
 // ProcessStep is a process action's step.
 type ProcessStep struct {
 	Op      string `json:"op"`
@@ -104,6 +122,10 @@ type ProcessStep struct {
 	Swap *SwapStep `json:"swap,omitempty"`
 	// Build, when set, names the build the launched process runs (BuildStep).
 	Build *BuildStep `json:"build,omitempty"`
+	// Launcher, when set (and its When holds), starts the process instead of
+	// WrapperLaunch: a launcher that OWNS the child before it exposes its pid
+	// (LaunchStep).
+	Launcher *LaunchStep `json:"launcher,omitempty"`
 	// kill
 	WithinParam string `json:"within_param,omitempty"`
 	// Signal is a "stop" op's signal (TERM): a graceful stop answered by the
@@ -431,6 +453,22 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 		}
 	}
 	names["launched.pid"], names["launched.start"], names["launched.log"] = true, true, true
+	if l := p.Launcher; l != nil {
+		if strings.TrimSpace(l.Cite) == "" || len(l.Command) == 0 || l.ExitFile == "" {
+			return errors.New("launcher: its command, exit_file and cite are required")
+		}
+		if l.When != nil {
+			if err := defined(names)("{{" + l.When.Field + "}}"); err != nil {
+				return fmt.Errorf("launcher: %w", err)
+			}
+		}
+		if err := checkWords(l.Command, defined(names)); err != nil {
+			return fmt.Errorf("launcher: %w", err)
+		}
+		if err := defined(names)(l.ExitFile); err != nil {
+			return fmt.Errorf("launcher: %w", err)
+		}
+	}
 	if err := check("owned", p.Owned, false); err != nil {
 		return err
 	}
@@ -925,10 +963,41 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	// owned (a launch answered after the step's deadline would lose its pid).
 	octx, cancel := context.WithTimeout(context.Background(), OwnershipBound)
 	defer cancel()
-	stdout, stderr, code, err := Call(octx, s.node.Run, WrapperLaunch(argv, logPath))
-	pid := strings.TrimSpace(stdout)
+	launch, owning := WrapperLaunch(argv, logPath), false
+	if l := p.Launcher; l != nil {
+		hold := true
+		if l.When != nil {
+			if hold, err = s.holds(l.When); err != nil {
+				return tr.OutcomeUnknown, map[string]any{"detail": "launcher: " + err.Error()}, false
+			}
+		}
+		if hold {
+			s.vals["launched.log"] = logPath
+			words, err := s.words(l.Command)
+			if err != nil {
+				return tr.OutcomeUnknown, map[string]any{"detail": "launcher: " + err.Error()}, false
+			}
+			for _, a := range argv {
+				words = append(words, ShellQuote(a))
+			}
+			launch, owning = strings.Join(words, " "), true
+		}
+	}
+	stdout, stderr, code, err := Call(octx, s.node.Run, launch)
+	pid := lastLine(stdout)
 	if err != nil || code != 0 || !digitsRe.MatchString(pid) {
-		return tr.OutcomeUnknown, map[string]any{"detail": "start: " + FirstLine(stderr)}, false
+		detail := "start: " + FirstLine(stderr)
+		if owning {
+			detail += " (the launcher records a child in the run's ledger before it answers, or reaps it: none is left unowned)"
+		}
+		return tr.OutcomeUnknown, map[string]any{"detail": detail}, false
+	}
+	exitFile := logPath + ".exit"
+	if owning {
+		s.vals["launched.pid"] = pid
+		if exitFile, err = s.expand(p.Launcher.ExitFile); err != nil {
+			return tr.OutcomeUnknown, map[string]any{"detail": "launcher exit_file: " + err.Error()}, false
+		}
 	}
 	start, state := ProcStart(octx, s.node, pid)
 	res := map[string]any{"pid": pid, "pid_start": start, "log": logPath}
@@ -938,6 +1007,9 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	}
 	if state != ProcRunning {
 		res["detail"] = p.Name + " exited at once, or its identity could not be read"
+		if owning {
+			res["detail"] = res["detail"].(string) + " (the launcher recorded it in the run's ledger: the teardown stops it)"
+		}
 		return tr.OutcomeUnknown, res, false
 	}
 	// Ownership FIRST, right after the identity is read: the process is
@@ -947,7 +1019,7 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	// outside the teardown. If the ownership cannot be recorded, the child
 	// is stopped and reaped by its identity and the failure answered.
 	b, _ := json.Marshal(argv)
-	for _, kv := range [][2]string{{"pid", pid}, {"pid_start", start}, {"launch_argv", string(b)}, {"exit_file", logPath + ".exit"}} {
+	for _, kv := range [][2]string{{"pid", pid}, {"pid_start", start}, {"launch_argv", string(b)}, {"exit_file", exitFile}} {
 		if err := setp(kv[0], kv[1]); err != nil {
 			res["detail"] = "recording the process: " + err.Error() + x.stopUnowned(s, pid, start)
 			return tr.OutcomeUnknown, res, false
@@ -955,6 +1027,9 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	}
 	s.vals["launched.pid"], s.vals["launched.start"], s.vals["launched.log"] = pid, start, logPath
 	for i := range p.Owned {
+		if owning {
+			break // the launcher owned it before it answered
+		}
 		if _, detail, ok := x.probe(s, octx, &p.Owned[i], nil, set); !ok {
 			res["detail"] = detail + x.stopUnowned(s, pid, start)
 			_ = setp("pid", "")
@@ -1287,4 +1362,10 @@ func (x *Executor) stopUnowned(s *scope, pid, start string) string {
 		return fmt.Sprintf("; the unowned child (pid %s) was signalled but not seen gone: %s", pid, why)
 	}
 	return fmt.Sprintf("; the unowned child (pid %s) was stopped", pid)
+}
+
+// lastLine is the last non-empty line of out, trimmed.
+func lastLine(out string) string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }

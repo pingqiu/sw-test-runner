@@ -222,9 +222,8 @@ func restartHolderNode(status string, ctrls string) *fakeNode {
 		on("/proc/4242", ok("absent\n")).
 		on("ss -Hltnp", ok(""), ok(own)).
 		on("mkdir -p", ok("")).
-		on("setsid", ok("5555\n")).
+		on("/own.sh spawn", ok("5555\n")).
 		on("/proc/5555", ok("start 200\n")).
-		on("/own.sh record", ok("")).
 		on("/status?volume=v1", ok(status)).
 		on("nvme-fabrics", ok("")).
 		on("subsysnqn", ok(ctrls))
@@ -252,8 +251,10 @@ func TestRestartHolderWithItsOwnCommandLine(t *testing.T) {
 			if f.issued("nvme-fabrics") != c.connect {
 				t.Errorf("connect issued %v, want %v", f.issued("nvme-fabrics"), c.connect)
 			}
-			if !f.issued("' sh "+strings.Join(quoteAll(holderArgv), " ")+" >/dev/null") || !f.issued("/own.sh record /w tok blockvolume-a-v1 5555") {
-				t.Errorf("not the killed command line, or not recorded as owned: %v", f.calls)
+			// Started by the owning launcher (m0-own.sh spawn: the child in the
+			// ledger before its pid is printed), with the killed command line.
+			if !f.issued("/own.sh spawn /w tok blockvolume-a-v1 --log ") || !f.issued(" -- "+strings.Join(quoteAll(holderArgv), " ")) || f.issued("/own.sh record") {
+				t.Errorf("not the owning launcher with the killed command line: %v", f.calls)
 			}
 			v := vol1(t, actx)
 			if v.PID != "5555" || v.PIDStart != "200" || v.Extra["killed_pid"] != "" || v.Extra["argv"] != "" {

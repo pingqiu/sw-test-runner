@@ -139,7 +139,7 @@ func TestDeclaredAttachEquivalent(t *testing.T) {
 		return out
 	}
 	tgtListeners := strings.NewReplacer("20012", "20022", "20013", "20023").Replace(ownListeners)
-	own := map[string]string{"own_script": "/own.sh", "owner": "tok"}
+	// (the ownership script's cases: TestDeclaredAttachLaunchesOwned)
 	cases := []eqCase{
 		{name: "ok", params: p, rules: attachRules(nil)},
 		{name: "ok, layout resolved first", params: map[string]string{"volume": "tgt"}, rules: attachRules(map[string][]eqAnswer{"ss -Hltnp": {{}, {out: tgtListeners}}})},
@@ -154,7 +154,9 @@ func TestDeclaredAttachEquivalent(t *testing.T) {
 		{name: "launch answers no pid", params: p, rules: attachRules(map[string][]eqAnswer{"setsid": {{out: "pid?"}}})},
 		{name: "exits at once", params: p, rules: attachRules(map[string][]eqAnswer{"/proc/5555": {{out: "absent\n"}}})},
 		{name: "identity unreadable", params: p, rules: attachRules(map[string][]eqAnswer{"/proc/5555": {{errOut: "x", code: 3}}})},
-		{name: "recorded as owned", params: p, vars: own, rules: attachRules(nil)},
+		// "recorded as owned" is a deliberate change (review P1): with the
+		// ownership script the declared attach launches through the owning
+		// launcher; its own test below (TestDeclaredAttachLaunchesOwned).
 		// "ownership not recorded" is a deliberate change (review P1): the
 		// declared attach stops and reaps the unowned child; its own test
 		// below (TestDeclaredAttachStopsAChildItCannotOwn).
@@ -295,7 +297,7 @@ func TestDeclaredKillEquivalent(t *testing.T) {
 
 func TestDeclaredRestartEquivalent(t *testing.T) {
 	vars := faultVars(t, nil)
-	own := faultVars(t, map[string]string{"own_script": "/own.sh", "owner": "tok"})
+	// (with the ownership script the restart launches through the owning launcher: TestRestartHolderWithItsOwnCommandLine)
 	restartRules := func(over map[string][]eqAnswer) []eqRule {
 		base := []eqRule{
 			{"/proc/4242", []eqAnswer{{out: "absent\n"}}},
@@ -324,8 +326,6 @@ func TestDeclaredRestartEquivalent(t *testing.T) {
 		}
 		return eqCase{name: name, params: p, vars: vars, vols: faultVols(killed), rules: rules}
 	}
-	withOwn := c("recorded as owned", restartRules(nil), true)
-	withOwn.vars = own
 	cases := []eqCase{
 		c("the kernel kept its controller", restartRules(nil), true),
 		c("no controller left: connect", restartRules(map[string][]eqAnswer{"subsysnqn": {{out: "end\n"}, {out: scanOne}}}), true),
@@ -344,7 +344,6 @@ func TestDeclaredRestartEquivalent(t *testing.T) {
 		c("unknown name", nil, true, "process", "nfs"),
 		c("no such index", nil, true, "process", "blockvolume:7"),
 		c("expected refusal recorded", restartRules(nil), true, "expect", "refused"),
-		withOwn,
 	}
 	noArgv := c("command line unknown", restartRules(nil), true)
 	noArgv.vols[0].Extra["argv"] = "[]"
@@ -812,17 +811,16 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 	}
 }
 
-// Review P1 (re-read): an attach whose ownership cannot be recorded (the
-// ledger refuses the line) stops and reaps the child it launched, by its
-// identity, and answers unknown saying so; the frozen handler left it
-// running outside the teardown.
-func TestDeclaredAttachStopsAChildItCannotOwn(t *testing.T) {
+// Review P1 (re-read 6101291130): with the ownership script, the declared
+// attach launches through the owning launcher (m0-own.sh spawn), which puts
+// the child in the run's ledger before it prints the pid, or kills and reaps
+// it: the runner never runs a separate ledger record, and its exit status is
+// read from WORK/log/NAME.PID.exit. A launcher that refuses (it could not
+// own the child) is answered unknown, saying none is left unowned; the
+// runner kills nothing by a bare pid.
+func TestDeclaredAttachLaunchesOwned(t *testing.T) {
 	own := map[string]string{"own_script": "/own.sh", "owner": "tok", "guest_connect_variant": "csi_plain"}
-	rules := attachRules(map[string][]eqAnswer{
-		"/own.sh record":  {{errOut: "ledger busy\nx", code: 1}},
-		"kill -KILL 5555": {{out: "sent YQ==\n"}},
-		"/proc/5555":      {{out: "start 200\n"}, {out: "absent\n"}},
-	})
+	rules := attachRules(map[string][]eqAnswer{"/own.sh spawn": {{out: "5555\n"}}})
 	r := runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "own", params: map[string]string{"volume": "v1"}, vars: own, rules: rules}, false)
 	var done tr.HistoryRecord
 	for _, rec := range r.records {
@@ -830,11 +828,35 @@ func TestDeclaredAttachStopsAChildItCannotOwn(t *testing.T) {
 			done = rec
 		}
 	}
-	killed := false
+	spawn, record, setsid := "", false, false
 	for _, c := range r.calls {
-		killed = killed || strings.Contains(c, "kill -KILL 5555")
+		if strings.Contains(c, "/own.sh spawn") {
+			spawn = c
+		}
+		record = record || strings.Contains(c, "/own.sh record")
+		setsid = setsid || strings.HasPrefix(c, "setsid sh -c")
 	}
-	if done.Outcome != tr.OutcomeUnknown || !killed || !strings.Contains(fmt.Sprint(done.Result["detail"]), "the unowned child (pid 5555) was stopped") {
-		t.Fatalf("an attach it cannot own: %+v killed %v calls %q", done, killed, r.calls)
+	if done.Outcome != tr.OutcomeOK || !strings.Contains(spawn, "/own.sh spawn /w tok blockvolume-a-v1 --log ") || !strings.Contains(spawn, " -- /w/bin/blockvolume ") || record || setsid {
+		t.Fatalf("the owned launch: %+v spawn %q record %v setsid %v", done, spawn, record, setsid)
+	}
+	v, err := loadVolume(&tr.ActionContext{Vars: r.vars}, "v1")
+	if err != nil || v.Extra["exit_file"] != "/w/log/blockvolume-a-v1.5555.exit" {
+		t.Errorf("exit file %q %v", v.Extra["exit_file"], err)
+	}
+	// The launcher refuses: unknown, nothing killed by the runner.
+	rules = attachRules(map[string][]eqAnswer{"/own.sh spawn": {{errOut: "m0-own: blockvolume-a-v1 not started: not owned", code: 1}}})
+	r = runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "own", params: map[string]string{"volume": "v1"}, vars: own, rules: rules}, false)
+	for _, rec := range r.records {
+		if rec.Kind == tr.HistoryComplete {
+			done = rec
+		}
+	}
+	for _, c := range r.calls {
+		if strings.Contains(c, "kill -") {
+			t.Errorf("the runner killed after a refused launch: %q", c)
+		}
+	}
+	if done.Outcome != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(done.Result["detail"]), "none is left unowned") {
+		t.Fatalf("a refused launch: %+v", done)
 	}
 }
