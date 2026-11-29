@@ -1255,7 +1255,7 @@ func TestUnitPolicyIsReadFromTheBuildItStarts(t *testing.T) {
 // answered; a stopped process is named harness. Red controls: no stall
 // file is the restart as before (ok); an unreadable stall file is unknown.
 func TestMasterRestartNamesAStall(t *testing.T) {
-	stallFile := "pid=88\nstart=800\nstate=S\nwchan=futex_wait_queue\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	stallFile := "pid=88\nstart=800\nstate=S\nwchan=futex_wait_queue\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nlog=/w/log/blockmaster-restart1.log\n"
 	run := func(stall fakeAnswer, spawn fakeAnswer) (map[string]string, []tr.HistoryRecord) {
 		actx, p, e := faultSetup(t)
 		masterKilled(actx)
@@ -1302,10 +1302,16 @@ func TestMasterRestartNamesAStall(t *testing.T) {
 		!strings.Contains(fmt.Sprint(c.Result["detail"]), "spawn exit 1") {
 		t.Errorf("a stall, then the spawn failed: %v %+v", out, c)
 	}
-	// A stopped process at the stall is the harness's.
-	out, recs = run(ok(strings.Replace(strings.Replace(stallFile, "state=S", "state=T", 1), "harness=\n", "harness=stopped (state T)\ncatch_stop=4321@555\n", 1)), ok("88\n"))
-	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "stopped (state T); a STOP of it recorded by this run's catch 4321@555") {
+	// A stopped process: the state recorded, no attribution (the class is
+	// the checker's alone, the architect's P2-4 ruling); a catch's recorded
+	// STOP of it is named as a fact.
+	out, recs = run(ok(strings.Replace(stallFile, "state=S", "state=T\ncatch_stop=4321@555", 1)), ok("88\n"))
+	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "state T, wchan futex_wait_queue; SIGQUIT sent") ||
+		!strings.Contains(fmt.Sprint(c.Result["detail"]), "a STOP of it recorded by this run's catch 4321@555") || strings.Contains(fmt.Sprint(c.Result["detail"]), "harness") {
 		t.Errorf("a stopped process: %+v", c)
+	}
+	if s := find(recs, "stall"); s == nil || s.Result["harness"] != nil {
+		t.Errorf("the stall observation carries an attribution: %+v", s)
 	}
 	// Review P1 (6102529045): recorded before the signal. A stall file
 	// still pending (the update after the signal failed) is unknown and says
@@ -1434,7 +1440,7 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 	// Through the restart: the stall observation holds them.
 	actx, p, e := faultSetup(t)
 	masterKilled(actx)
-	stall := "pid=88\nstart=800\nstate=S\nwchan=futex\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	stall := "pid=88\nstart=800\nstate=S\nwchan=futex\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nlog=/w/log/blockmaster-restart1.log\n"
 	f := (&fakeNode{}).
 		on("/proc/77", ok("absent\n")).
 		on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).

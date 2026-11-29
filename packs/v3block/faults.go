@@ -392,9 +392,6 @@ func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runne
 	}
 	why := fmt.Sprintf("stall: blockmaster pid %s logged \"durable authority reload\" and no \"listen=\" for %s ms (bound %s s); state %s, wchan %s; SIGQUIT %s; its goroutine stacks are in %s",
 		pid, facts["since_reload_ms"], facts["bound_s"], facts["state"], facts["wchan"], facts["sigquit"], facts["log"])
-	if facts["harness"] != "" {
-		why += "; " + facts["harness"]
-	}
 	if facts["catch_stop"] != "" {
 		why += "; a STOP of it recorded by this run's catch " + facts["catch_stop"]
 	}
