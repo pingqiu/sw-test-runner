@@ -161,9 +161,9 @@ class CustodyControls(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=pathlib.Path(d);assets=root/'assets.json';assets.write_text('{}')
             worker=SCRIPT.parent/'workload.py'
-            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable),worker,assets)]
+            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable).resolve(),worker,assets)]
             args=['--name','create-fsync-2000','--root',str(root),'--assets',str(assets),'--repeat','{repeat}']
-            w=dict(name='create-fsync-2000',cwd=str(root),prepare_argv=[sys.executable,str(worker),'prepare']+args,argv=[sys.executable,str(worker),'run']+args)
+            w=dict(name='create-fsync-2000',cwd=str(root),prepare_argv=[str(pathlib.Path(sys.executable).resolve()),str(worker),'prepare']+args,argv=[str(pathlib.Path(sys.executable).resolve()),str(worker),'run']+args)
             m=dict(pins=pins)
             self.m.bind_workload(m,w,1)
             for path in (str(worker),str(assets)):
@@ -261,9 +261,9 @@ class AdditionalInputControls(unittest.TestCase):
             root=pathlib.Path(d);assets=root/'assets.json';archive=root/'input.tar';archive.write_bytes(b'archive')
             assets.write_text(json.dumps(dict(tar5000=dict(path=str(archive),sha256=hashlib.sha256(archive.read_bytes()).hexdigest()))))
             worker=SCRIPT.parent/'workload.py'
-            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable),worker,assets)]
+            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable).resolve(),worker,assets)]
             args=['--name','untar-5000','--root',str(root),'--assets',str(assets),'--repeat','{repeat}']
-            w=dict(name='untar-5000',cwd=str(root),prepare_argv=[sys.executable,str(worker),'prepare']+args,argv=[sys.executable,str(worker),'run']+args)
+            w=dict(name='untar-5000',cwd=str(root),prepare_argv=[str(pathlib.Path(sys.executable).resolve()),str(worker),'prepare']+args,argv=[str(pathlib.Path(sys.executable).resolve()),str(worker),'run']+args)
             with self.assertRaisesRegex(ValueError,'asset must be pinned'):self.m.bind_workload(dict(pins=pins),w,1)
             pins.append(dict(path=str(archive),sha256=hashlib.sha256(archive.read_bytes()).hexdigest()))
             self.m.bind_workload(dict(pins=pins),w,1)
@@ -289,9 +289,9 @@ class FlushReceiptControl(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=pathlib.Path(d);out=root/'result';assets=root/'assets.json';assets.write_text('{}')
             worker=SCRIPT.parent/'workload.py'
-            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable),worker,assets)]
+            pins=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in (pathlib.Path(sys.executable).resolve(),worker,assets)]
             args=['--name','create-fsync-2000','--root',str(root),'--assets',str(assets),'--repeat','{repeat}']
-            w=dict(name='create-fsync-2000',cwd=str(root),prepare_argv=[sys.executable,str(worker),'prepare']+args,argv=[sys.executable,str(worker),'run']+args)
+            w=dict(name='create-fsync-2000',cwd=str(root),prepare_argv=[str(pathlib.Path(sys.executable).resolve()),str(worker),'prepare']+args,argv=[str(pathlib.Path(sys.executable).resolve()),str(worker),'run']+args)
             m=self.manifest('file-ext4-direct');m.update(pins=pins,workloads=[w],fio=sys.executable)
             execute=self.m.execute
             def command(argv,timeout,cwd=None):
