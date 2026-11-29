@@ -65,7 +65,7 @@ func TestM2NetCutScenario(t *testing.T) {
 			}
 		}
 	}
-	want := "v3_run_plan guard claim preflight netns-up preflight build store v3_op_spec blockmasterrelay v3_gen_run teardown v3_run_header v3_history_end judge"
+	want := "v3_run_plan guard claim preflight netns-up preflight build v3_census_check store v3_op_spec blockmasterrelay v3_gen_run teardown v3_run_header v3_history_end judge"
 	if got := strings.Join(order, " "); got != want {
 		t.Fatalf("order\n got %s\nwant %s", got, want)
 	}

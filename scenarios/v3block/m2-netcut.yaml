@@ -188,6 +188,13 @@ phases:
             (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
           fi
           (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl)
+      # FM's and C5's HEAD-write causes (checks.json net_cut write_causes and
+      # attach_causes) against the census of the product built above: a list
+      # older or newer than the product under test fails the run here, before
+      # any cut. A net_cut scenario without this step is refused at load.
+      - action: v3_census_check
+        node: host
+        product_src: "{{ product_src }}"
 
   - name: store
     actions:
