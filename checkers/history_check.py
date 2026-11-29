@@ -582,6 +582,11 @@ def verdict(findings, unknown=False, judged=0):
 def c0(recs):
     """A refusal is expected only where its own invocation declares it
     (args.expect == "refused", one step of the scenario), never by verb.
+    An I/O expected NOT to answer ok (args.expect == "not_ok", a device
+    step of the scenario: a read or write to a holder past its fence) is
+    judged by that declaration alone: an ok answer is the finding, an
+    unknown or a refusal is the declared outcome (not an unresolved one;
+    a write's unknown is still placed by C6 and its data judged by C1).
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
@@ -615,8 +620,14 @@ def c0(recs):
                     '' if comp is None else (comp.get('result') or {}).get('detail', '')))
             continue
         expected = (inv.get('args') or {}).get('expect') == 'refused'
+        not_ok = (inv.get('args') or {}).get('expect') == 'not_ok'
         if comp is None:
             f.append('no completion: ' + name)
+        elif not_ok:
+            if comp['outcome'] == 'ok':
+                f.append('declared not ok (expect not_ok) answered ok: ' + name)
+            elif comp['outcome'] == 'unknown':
+                judged += 1   # the declared outcome: no answer, not an unresolved one
         elif comp['outcome'] == 'unknown' and inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') in ('start', 'cut') \
                 and (comp.get('result') or {}).get('not_exercised') is True:
             # An upgrade kill whose observation missed (start or cut):

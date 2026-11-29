@@ -180,6 +180,13 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 	return *v.HeadLSN, id, ""
 }
 
+// ExpectNotOK is the declaration of a device step expected NOT to answer
+// ok (an I/O to a holder that has fenced: it hangs to its runner deadline
+// or fails): recorded as args.expect, judged by C0 (an ok answer is the
+// finding; an unknown or a refusal is the expected outcome, not an
+// unresolved one).
+const ExpectNotOK = "not_ok"
+
 // Pause waits d, or less when ctx ends; false when ctx has ended.
 func Pause(ctx context.Context, d time.Duration) bool {
 	select {

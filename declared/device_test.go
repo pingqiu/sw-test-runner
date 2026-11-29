@@ -331,3 +331,21 @@ func TestDeviceIOWithinParam(t *testing.T) {
 		t.Fatalf("a within_param whose default is not the deadline: %v", err)
 	}
 }
+
+// expect "not_ok" is a device step's declaration (an I/O expected not to
+// answer ok): recorded as args.expect; another kind of step may not
+// declare it.
+func TestDeviceExpectNotOK(t *testing.T) {
+	n := (&ruleNode{}).on("subsysnqn", answer{out: oneNS}).stuck("rd ")
+	x, actx, p := deviceSetup(t, &SimHost{Inner: n, Unkillable: true}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+	x.Deadline = func(time.Duration) time.Duration { return 100 * time.Millisecond }
+	if out, err := x.Handler("p_read")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "1", "expect": ExpectNotOK}}); err != nil || out["value"] != tr.OutcomeUnknown {
+		t.Fatalf("%v %v", out, err)
+	}
+	if rs := readRecords(t, p); rs[0].Args["expect"] != ExpectNotOK {
+		t.Fatalf("args %+v", rs[0].Args)
+	}
+	if _, err := x.Handler("p_read")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "1", "expect": "later"}}); err == nil {
+		t.Fatal("an undeclarable expect accepted")
+	}
+}

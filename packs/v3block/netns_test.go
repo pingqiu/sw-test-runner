@@ -547,7 +547,7 @@ func TestT8ScenarioGatesAndHealthyAfterTheReconnect(t *testing.T) {
 		for i, a := range p.Actions {
 			if a.Action == "exec" && strings.HasPrefix(a.Params["cmd"], "sleep ") {
 				for _, b := range p.Actions[i+1 : i+3] {
-					if b.Params["io_seconds"] != "{{ past_fence_io_seconds }}" || b.Params["lbas"] == "written" {
+					if b.Params["io_seconds"] != "{{ past_fence_io_seconds }}" || b.Params["lbas"] == "written" || b.Params["expect"] != "not_ok" {
 						t.Errorf("past the fence without the short bound on one lba: %v", b.Params)
 					}
 					fence++
