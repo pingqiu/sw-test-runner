@@ -2766,12 +2766,19 @@ def forced_move_losses(recs):
     invocation whose LSN interval lies wholly above the move's kept LSN or
     straddles it (FM counts them as the move's loss). A candidate is
     declared lost when the move proved its lost range (net_cut.lost_proven)
-    and its acknowledgment lies before the range's end (net_cut.lost_until,
-    master clock), compared on the runner's wall clock (an observation's
-    from_wall_ns - from_mono_ns: the master taken on the runner's clock, as
-    one host's); one acknowledged at or after the end is late (not declared:
-    the stale-write findings judge it); one that cannot be placed (the range
-    unproven, its end not recorded, no wall reading) is unplaced.
+    and its acknowledgment lies before the range's end (net_cut.lost_until),
+    a time on the MASTER's clock; the acknowledgment is the runner's (its
+    wall clock: an observation's from_wall_ns - from_mono_ns). The two are
+    related only by the run header (net_cut.header_verb): with
+    net_cut.same_host_field true (one host, one clock) they are compared
+    directly; false, the header's measured offset (net_cut.offset_field,
+    the master's clock minus the runner's) and its uncertainty e
+    (net_cut.offset_err_field) place the write: completed more than e before
+    the end, declared; invoked more than e after it, late (not declared: the
+    stale-write findings judge it); between, unplaced. Two hosts with no
+    offset, or no same-host field at all, leave every candidate unplaced:
+    never a direct comparison. Unplaced too: the range unproven, its end not
+    recorded, no wall reading.
     [{volume, move, kept, cands, declared, late, unplaced, why}], each
     candidate (invocation, completion, (before, after))."""
     nc = NET_CUT
@@ -2781,6 +2788,17 @@ def forced_move_losses(recs):
     offs = [r['from_wall_ns'] - r['from_mono_ns'] for r in recs if r['kind'] == 'observe'
             and isinstance(r.get('from_wall_ns'), int) and isinstance(r.get('from_mono_ns'), int)]
     off = max(offs) if offs else None
+    hdr = next(((r.get('result') or {}) for r in recs if r['kind'] == 'observe' and r.get('verb') == nc['header_verb']), {})
+    same = hdr.get(nc['same_host_field'])
+    isint = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    moff, merr = hdr.get(nc['offset_field']), hdr.get(nc['offset_err_field'])
+    clock_why = None
+    if not isinstance(same, bool):
+        clock_why = 'the run header records no %s: the master\'s clock is not related to the runner\'s' % nc['same_host_field']
+    elif not same and not (isint(moff) and isint(merr) and merr >= 0):
+        clock_why = 'the master runs on another host and the run header records no measured offset (%s, %s)' % (nc['offset_field'], nc['offset_err_field'])
+    elif same:
+        moff, merr = 0, 0
     out = []
     for mi, mc in ops_:
         if mi['verb'] != nc['move_verb'] or (mi.get('args') or {}).get(nc['dry_run_arg']) is True or mc is None or mc['outcome'] != 'ok':
@@ -2802,14 +2820,24 @@ def forced_move_losses(recs):
             why = 'move seq %d recorded no end of its lost range (%s)' % (mi['seq'], nc['lost_until'])
         elif off is None:
             why = 'no observation relates the history\'s clock to wall time (from_wall_ns)'
+        elif clock_why is not None:
+            why = clock_why
         declared, late, unplaced = [], [], []
         for x in cands:
             if why is not None:
                 unplaced.append(x)
-            elif x[1]['mono_ns'] + off < until:
+                continue
+            # On the master's clock: the write was acknowledged between its
+            # invocation and its completion.
+            lo, hi = x[0]['mono_ns'] + off + moff, x[1]['mono_ns'] + off + moff
+            if hi < until - merr:
                 declared.append(x)
-            else:
+            elif lo > until + merr if merr else lo >= until:
                 late.append(x)
+            else:
+                unplaced.append(x)
+        if unplaced and why is None:
+            why = ('acknowledged within the offset\'s uncertainty %d ns of the lost range\'s end' % merr) if merr else 'acknowledged across the lost range\'s end'
         out.append({'volume': vol, 'move': mi, 'kept': kept, 'cands': cands, 'declared': declared, 'late': late, 'unplaced': unplaced, 'why': why})
     return out
 

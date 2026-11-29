@@ -4427,7 +4427,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
                no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
-               lost_until=90, lost_proven=True):
+               lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4458,6 +4458,12 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
 
     A, B, Z = 'a' * 64, 'b' * 64, 'z' * 64
     w = lambda n: {'lsn': n} if lsn else {}
+    hdr = {}
+    if same_host is not None:
+        hdr['master_same_host'] = same_host
+    if moff is not None:
+        hdr['master_clock_offset_ns'], hdr['master_clock_offset_err_ns'] = int(moff * S), int(merr * S)
+    add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': hdr}, 0.1)
     # host 0's attach: its cut timer and snapshot schedule off (or the timer on)
     op('attach', 'v1', {'host': 'host0', 'chunk_capture_interval': '60s' if timer_on else '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {}, 0.5, 0.6)
     # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
@@ -4911,6 +4917,38 @@ class FM(unittest.TestCase):
         c1, _, _ = self.cd(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), lost_until=None)
         self.assertEqual(c1['verdict'], 'UNKNOWN', c1)
         self.assertTrue(any('recorded no end of its lost range (lost_until_ns)' in x for x in c1['findings']), c1)
+
+    # The architect's ruling: the lost range's end is on the master's clock.
+    def test_one_host_compares_directly(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        self.assertEqual(self.cd(**base)[0]['verdict'], 'PASS')
+        self.assertEqual(self.cd(lost_until=5, **base)[0]['verdict'], 'FAIL')
+
+    def test_two_hosts_place_the_ack_by_the_measured_offset(self):
+        # B invoked and acknowledged at 6 s on the runner; the master's clock
+        # 80 s behind it (offset -80 s), uncertainty 1 s: B at -74 s master
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), same_host=False, moff=-80, merr=1)
+        # the end at -70 s: clearly before, excluded (direct: 6 s is after it)
+        c1 = self.cd(lost_until=-70, **base)[0]
+        self.assertEqual(c1['verdict'], 'PASS', c1)
+        self.assertTrue(any("counted by FM as the forced move's loss" in x for x in c1['findings']), c1)
+        # the end at -74.5 s: inside the band, UNKNOWN, named
+        c1 = self.cd(lost_until=-74.5, **base)[0]
+        self.assertEqual(c1['verdict'], 'UNKNOWN', c1)
+        self.assertTrue(any("within the offset's uncertainty 1000000000 ns of the lost range's end" in x and 'write seq' in x for x in c1['findings']), c1)
+        # the end at -78 s: clearly after, not excluded: the read back old FAILS
+        c1 = self.cd(lost_until=-78, **base)[0]
+        self.assertEqual(c1['verdict'], 'FAIL', c1)
+        self.assertFalse(any("counted by FM as the forced move's loss" in x for x in c1['findings']), c1)
+
+    def test_two_hosts_with_no_offset_or_no_same_host_field_are_unknown(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        for kw, text in ((dict(same_host=False), 'the master runs on another host and the run header records no measured offset'),
+                         (dict(same_host=None), 'the run header records no master_same_host')):
+            c1 = self.cd(**dict(base, **kw))[0]
+            self.assertEqual(c1['verdict'], 'UNKNOWN', (kw, c1))
+            self.assertTrue(any(text in x and 'write seq' in x for x in c1['findings']), (kw, c1))
+            self.assertFalse(any("counted by FM as the forced move's loss" in x for x in c1['findings']), (kw, c1))
 
     # (4) two holders, with no kill drawn
     def test_red_host_0_acknowledges_after_host_1_serves(self):

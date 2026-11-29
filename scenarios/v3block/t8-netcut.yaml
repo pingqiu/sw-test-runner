@@ -126,6 +126,9 @@ phases:
         node: host
         product_loop_interval: ""
         deviation: "{{ deviation }}"
+        # T8 runs the master on the runner's host: one clock (a forced
+        # move's lost range is compared with the acknowledgments directly).
+        master_same_host: "true"
       - action: exec
         node: host
         timeout: 30s
