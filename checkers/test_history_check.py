@@ -4331,7 +4331,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                host0_serves_after=False, exit_status=78, reason='moved', unknown_later_cut=False, unread_after=False,
                no_dry_run=False, kept=7, gen1=7, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
-               dry_refusal=None, b_interval=None, host0_read=None, clock_offset=0):
+               dry_refusal=None, b_interval=None, host0_read=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4360,9 +4360,6 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
 
     A, B, Z = 'a' * 64, 'b' * 64, 'z' * 64
     w = lambda n: {'lsn': n} if lsn else {}
-    # the run header: the runner-to-host-0 clock offset (None: not recorded)
-    hdr = {} if clock_offset is None else {'host0_clock_offset_ns': int(clock_offset * S)}
-    add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': hdr}, 0.1)
     # host 0's attach: its cut timer and snapshot schedule off (or the timer on)
     op('attach', 'v1', {'host': 'host0', 'chunk_capture_interval': '60s' if timer_on else '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {}, 0.5, 0.6)
     # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
@@ -4523,18 +4520,20 @@ class FM(unittest.TestCase):
         for outcome in ('unknown', 'refused'):   # a failed read answers refused
             self.assertFalse(any('host 0 answered read' in x for x in self.fm(host0_read=(45, outcome))['findings']), outcome)
 
-    # The architect's condition (two hosts): the bound runs on host 0's
-    # clock: FAIL only past the cut + 20 s + the recorded offset.
-    def test_two_hosts_the_clock_offset_moves_the_stale_read_fence(self):
-        v = self.fm(host0_read=(42, 'ok'), clock_offset=5)   # cut + 22 s, offset +5 s: passes
-        self.assertFalse(any('host 0 answered read' in x and hc.kind_of(x) == 'violation' for x in v['findings']), v)
-        v = self.fm(host0_read=(46, 'ok'), clock_offset=5)   # cut + 26 s: FAILS
-        self.assertTrue(self.has(v, 'the clock offset 5.000 s'), v)
-
-    def test_no_clock_offset_recorded_reports_never_fails(self):
-        v = self.fm(host0_read=(46, 'ok'), clock_offset=None)
-        self.assertEqual(v['verdict'], 'PASS', v)   # reported as a note, never a FAIL
-        self.assertTrue(any('no runner-to-host-0 clock offset is recorded' in x for x in v['findings']), v)
+    def test_red_a_record_on_a_second_clock_is_refused_as_input(self):
+        # The fences compare mono_ns across records: one clock, the runner's.
+        recs = fm_history(host0_read=(41, 'ok'))
+        rd = next(r for r in recs if r['kind'] == 'invoke' and r['verb'] == 'read' and (r.get('args') or {}).get('host') == 'host0')
+        rd['clock'] = 'host0'
+        v = hc.check(dump(recs))['FM']
+        self.assertEqual((v['verdict'], v['judged']), ('UNKNOWN', 0), v)
+        self.assertTrue(any('seq %d stamped on a second clock' % rd['seq'] in x and 'refused as input' in x for x in v['findings']), v)
+        self.assertFalse(any('host 0 answered read' in x for x in v['findings']), v)
+        recs = nh_history()
+        recs[-2]['clock'] = 'host1'
+        v = hc.check(dump(recs))['NH']
+        self.assertEqual((v['verdict'], v['judged']), ('UNKNOWN', 0), v)
+        self.assertTrue(any('stamped on a second clock' in x for x in v['findings']), v)
 
     def test_red_kept_lsn_disagreeing_with_host_0s_last_head_is_unknown(self):
         v = self.fm(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 2), read1='b' * 64)
