@@ -81,6 +81,7 @@ func TestHostReturnRelaunchesAKilledHolder(t *testing.T) {
 	node := (&fakeNode{}).
 		on("/proc/4242/stat", ok("absent")).
 		on(" spawn ", ok("5151\n")).
+		on("awk -v p=5151", ok("777\n")).
 		on("/proc/5151/stat", ok("start 777"), ok("start 777"), ok("absent")).
 		on("else echo none", ok("78 1700000000000000000\n1700000001000000000\n")).
 		on("tail -n 200", ok(hostReturnLog))
@@ -116,28 +117,36 @@ func TestHostReturnUnreadableStartsNothing(t *testing.T) {
 
 // The relaunch's custody: a launch answer that fails or is lost starts no
 // other process (the launcher owned or reaped its child: nothing bare is
-// tried); a child whose identity cannot be read is recorded unknown, named
-// as ledger-owned; without the run's ledger nothing is started; a child
-// that exited before its identity was read has its exit file and log read
-// at once (no readiness, no wait).
+// tried); a ledger tuple or identity that cannot be read is recorded
+// unknown, named as ledger-owned; without the run's ledger nothing is
+// started. The identity is the ledger's recorded tuple, never a fresh read:
+// a child that exited before it was read (gone, or spawn's own "not running
+// as launched" answer naming the tuple) has its exit file and log read at
+// once, and a pid whose start changed after publication (a replacement) is
+// never adopted or signalled.
 func TestHostReturnRelaunchCustody(t *testing.T) {
 	exit78 := ok("78 1700000000000000000\n1700000001000000000\n")
 	for _, c := range []struct {
 		name   string
 		spawn  fakeAnswer
+		tuple  fakeAnswer
 		proc   []fakeAnswer
 		ledger bool
 		err    string
 		value  string
 		detail string
 	}{
-		{"launch refused", fakeAnswer{errOut: "ledger append failed", code: 1}, nil, true, "ledger append failed", "", ""},
-		{"launch answer without a pid", ok(""), nil, true, "none is left unowned", "", ""},
-		{"identity unreadable", ok("5151\n"), []fakeAnswer{{code: 3}}, true, "", tr.OutcomeUnknown, "the teardown stops it"},
-		{"no ledger", ok("5151\n"), nil, false, "no run ledger", "", ""},
-		{"exited at once", ok("5151\n"), []fakeAnswer{ok("absent")}, true, "", tr.OutcomeOK, ""},
+		{"launch refused", fakeAnswer{errOut: "ledger append failed", code: 1}, ok("777\n"), nil, true, "ledger append failed", "", ""},
+		{"launch answer without a pid", ok(""), ok("777\n"), nil, true, "none is left unowned", "", ""},
+		{"ledger tuple unreadable", ok("5151\n"), fakeAnswer{code: 2}, []fakeAnswer{ok("start 777")}, true, "", tr.OutcomeUnknown, "recorded identity"},
+		{"identity unreadable", ok("5151\n"), ok("777\n"), []fakeAnswer{{code: 3}}, true, "", tr.OutcomeUnknown, "the teardown stops it"},
+		{"no ledger", ok("5151\n"), ok("777\n"), nil, false, "no run ledger", "", ""},
+		{"exited at once", ok("5151\n"), ok("777\n"), []fakeAnswer{ok("absent")}, true, "", tr.OutcomeOK, ""},
+		{"spawn: not running as launched", fakeAnswer{errOut: "m0-own: blockvolume-a-v1 (pid 5151, start 777) is not running as launched: it exited at once (see /w/root/a-v1.1.log)", code: 1},
+			ok("777\n"), []fakeAnswer{ok("absent")}, true, "", tr.OutcomeOK, ""},
+		{"replaced after publication", ok("5151\n"), ok("777\n"), []fakeAnswer{ok("start 888")}, true, "", tr.OutcomeOK, ""},
 	} {
-		node := (&fakeNode{}).on("/proc/4242/stat", ok("absent")).on(" spawn ", c.spawn).
+		node := (&fakeNode{}).on("/proc/4242/stat", ok("absent")).on(" spawn ", c.spawn).on("awk -v p=5151", c.tuple).
 			on("else echo none", exit78).on("tail -n 200", ok(hostReturnLog))
 		if c.proc != nil {
 			node.on("/proc/5151/stat", c.proc...)
@@ -159,6 +168,9 @@ func TestHostReturnRelaunchCustody(t *testing.T) {
 		if node.issued("setsid") {
 			t.Errorf("%s: a bare wrapper launch was issued: %v", c.name, node.calls)
 		}
+		if node.issued("KILL") || node.issued("TERM") || node.issued("readlink /proc/5151") || node.issued("5151/status") {
+			t.Errorf("%s: acted on the relaunched pid beyond reading its exit: %v", c.name, node.calls)
+		}
 		n := 0
 		for _, call := range node.calls {
 			if strings.Contains(call, " spawn ") {
@@ -179,7 +191,7 @@ func TestHostReturnRelaunchCustody(t *testing.T) {
 		if d, _ := r["detail"].(string); c.detail != "" && !strings.Contains(d, c.detail) {
 			t.Errorf("%s: detail %q", c.name, d)
 		}
-		if c.value == tr.OutcomeOK && (r["exit_status"] != float64(78) || r["reason"] != "moved" || r["pid"] != "5151") {
+		if c.value == tr.OutcomeOK && (r["exit_status"] != float64(78) || r["reason"] != "moved" || r["pid"] != "5151" || r["start"] != "777") {
 			t.Errorf("%s: record %+v", c.name, r)
 		}
 	}

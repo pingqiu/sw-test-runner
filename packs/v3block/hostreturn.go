@@ -111,7 +111,10 @@ func v3OpHostReturn(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		// The holder's log, while it still runs: its stdout (a holder the
 		// declared launcher started logs under the volume root, its exit
 		// file is in WORK/log, and its log path is not recorded).
-		if out, _, c, err := hnode.Run(ctx, "readlink /proc/"+pid+"/fd/1"); err == nil && c == 0 && strings.HasPrefix(strings.TrimSpace(out), "/") {
+		// Kept only when the recorded identity still holds after the read
+		// (a reused pid's stdout is another process's file).
+		if out, _, c, err := hnode.Run(ctx, "readlink /proc/"+pid+"/fd/1"); err == nil && c == 0 && strings.HasPrefix(strings.TrimSpace(out), "/") &&
+			procState(ctx, hnode, pid, start) == procRunning {
 			logFile = strings.TrimSpace(out)
 		}
 	}

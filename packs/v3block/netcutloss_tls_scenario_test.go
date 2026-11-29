@@ -129,7 +129,7 @@ func TestT8TLSScenarioKeepsKeysOutOfTheBundle(t *testing.T) {
 			}
 		}
 	}
-	for _, w := range []string{"umask 077", `ip netns exec "$3" openssl req`, "chmod 600 ./*.key", `= 600 ] ||`, `[ ! -e "$TLS" ]`,
+	for _, w := range []string{"umask 077", `ip netns exec "$3" openssl req`, "chmod 600 ./*.key", `= 600 ] ||`, `mkdir -m 700 "$TLS" ||`, `echo "${TOK:?}" > "$TLS/.owner"`,
 		`issue runner admin`, `issue "a-$v" node "$ns"`, `issue "b-$v" node`} {
 		if !strings.Contains(mint, w) {
 			t.Errorf("the mint lacks %s", w)
@@ -213,7 +213,7 @@ func TestT8TLSScenarioMint(t *testing.T) {
 	}
 	dir := filepath.Join(t.TempDir(), "tls")
 	cmd := exec.Command("bash", "-c", mint)
-	cmd.Env = append(os.Environ(), "TLS="+dir, "IP=10.88.21.1", "NETNS=", "POOL=v1", "CUT=")
+	cmd.Env = append(os.Environ(), "TLS="+dir, "TOK=tok", "IP=10.88.21.1", "NETNS=", "POOL=v1", "CUT=")
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("mint: %v", err)
@@ -240,5 +240,96 @@ func TestT8TLSScenarioMint(t *testing.T) {
 		if strings.Contains(f, "key") || !strings.Contains(f, "=sha256:") {
 			t.Errorf("fingerprint %q", f)
 		}
+	}
+}
+
+// The run's certificate directory, by its own commands against planted
+// directories: the mint refuses a path that already exists and leaves it
+// (and a key in it) unchanged; the teardown removes keys only from a
+// directory whose .owner is this run's token, keeps its certificates, and
+// leaves a planted directory (no mark, or another run's) unchanged.
+func TestT8TLSScenarioKeyCustody(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	s, err := tr.ParseFile(tlsScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mint, teardown string
+	for _, a := range lossPhase(t, s, "build") {
+		if a.SaveAs == "tls_fingerprints" {
+			mint = a.Params["cmd"]
+		}
+	}
+	for _, a := range lossPhase(t, s, "teardown") {
+		if strings.Contains(a.Params["cmd"], ".key") {
+			teardown = a.Params["cmd"]
+		}
+	}
+	run := func(script, dir string) error {
+		cmd := exec.Command(sh, "-c", script)
+		cmd.Env = append(os.Environ(), "TLS="+filepath.ToSlash(dir), "TOK=tok", "IP=10.88.21.1", "NETNS=", "POOL=v1", "CUT=")
+		return cmd.Run()
+	}
+	plant := func(owner string) string {
+		d := filepath.Join(t.TempDir(), "tls")
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{"ca.key", "a-v1.key", "ca.crt"} {
+			if err := os.WriteFile(filepath.Join(d, f), []byte("planted "+f), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if owner != "" {
+			if err := os.WriteFile(filepath.Join(d, ".owner"), []byte(owner+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return d
+	}
+	unchanged := func(name, d string, mark bool) {
+		for _, f := range []string{"ca.key", "a-v1.key", "ca.crt"} {
+			if b, err := os.ReadFile(filepath.Join(d, f)); err != nil || string(b) != "planted "+f {
+				t.Errorf("%s: %s changed: %q %v", name, f, b, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(d, ".owner")); (err == nil) != mark {
+			t.Errorf("%s: .owner present %v, want %v", name, err == nil, mark)
+		}
+	}
+	// The mint on an existing directory: refused, nothing touched.
+	d := plant("")
+	if err := run(mint, d); err == nil {
+		t.Error("the mint accepted an existing tls_dir")
+	}
+	unchanged("mint on a planted directory", d, false)
+	// The teardown on a directory it did not acquire: left unchanged.
+	d = plant("")
+	if err := run(teardown, d); err != nil {
+		t.Errorf("teardown on an unmarked directory failed: %v", err)
+	}
+	unchanged("teardown, no mark", d, false)
+	d = plant("another-run")
+	if err := run(teardown, d); err != nil {
+		t.Errorf("teardown on another run's directory failed: %v", err)
+	}
+	unchanged("teardown, another run's mark", d, true)
+	// The run's own directory: its keys removed, its certificate kept.
+	d = plant("tok")
+	if err := run(teardown, d); err != nil {
+		t.Fatalf("teardown on the run's directory: %v", err)
+	}
+	if keys, _ := filepath.Glob(filepath.Join(d, "*.key")); len(keys) != 0 {
+		t.Errorf("keys left: %v", keys)
+	}
+	if _, err := os.Stat(filepath.Join(d, "ca.crt")); err != nil {
+		t.Errorf("the certificate was removed: %v", err)
+	}
+	// No directory at all: nothing to do.
+	if err := run(teardown, filepath.Join(t.TempDir(), "none")); err != nil {
+		t.Errorf("teardown without a directory: %v", err)
 	}
 }

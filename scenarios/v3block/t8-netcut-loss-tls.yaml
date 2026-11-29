@@ -202,6 +202,7 @@ phases:
         timeout: 2m
         save_as: tls_fingerprints
         env.TLS: "{{ tls_dir }}"
+        env.TOK: "{{ owner }}"
         env.IP: "{{ cut_root_addr }}"
         env.NETNS: "{{ netns_name }}"
         env.POOL: "{{ pool }}"
@@ -209,8 +210,12 @@ phases:
         cmd: |
           set -eu
           umask 077
-          [ ! -e "$TLS" ] || { echo "tls_dir $TLS already exists" >&2; exit 2; }
-          mkdir -p "$TLS" && cd "$TLS"
+          # Acquired new, atomically (mkdir without -p refuses an existing
+          # path, which is then left as it is), and marked this run's at once:
+          # the teardown removes keys only in a directory with this mark.
+          mkdir -m 700 "$TLS" || { echo "tls_dir $TLS could not be created new (it exists, or its parent is missing): refused, nothing touched" >&2; exit 2; }
+          echo "${TOK:?}" > "$TLS/.owner"
+          cd "$TLS"
           openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
             -subj "/CN=sw-block CA" -keyout ca.key -out ca.crt 2>/dev/null
           openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=blockmaster" \
@@ -414,15 +419,21 @@ phases:
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"
         cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
-      # Every key of the run (the CA's included) removed; certificates and
+      # Every key of the run (the CA's included) removed, only from the
+      # directory this run acquired (its .owner mark is this run's token);
+      # any other directory at that path is left unchanged. Certificates and
       # the role file stay. Refused if any key is left.
       - action: exec
         node: host
         timeout: 30s
         env.TLS: "{{ tls_dir }}"
+        env.TOK: "{{ owner }}"
         cmd: |
           set -u
           [ -d "${TLS:?}" ] || exit 0
+          if [ ! -f "$TLS/.owner" ] || [ "$(cat "$TLS/.owner")" != "${TOK:?}" ]; then
+            echo "tls_dir $TLS is not this run's (no .owner with its token): left unchanged" >&2; exit 0
+          fi
           rm -f -- "${TLS:?}"/*.key
           ! ls "${TLS:?}"/*.key >/dev/null 2>&1 || { echo "a key is left in $TLS" >&2; exit 1; }
 

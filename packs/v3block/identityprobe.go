@@ -133,26 +133,66 @@ func v3OpIdentityProbe(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		}()
 	}
 	statusAddr := "127.0.0.1:" + ports[2]
+	// The status answer is the probe's only while its status port is held
+	// by the probe's own pid with its recorded start, read before and after
+	// the request: an unbound port, a foreign listener (a probe that lost
+	// its bind would read another process's answer) or an unreadable one
+	// is never evidence.
+	ownsStatus := func() string {
+		if procState(ctx, node, pid, start) != procRunning {
+			return "gone"
+		}
+		held, err := listenerPIDs(ctx, node, []string{ports[2]})
+		switch {
+		case err != nil:
+			return "unreadable"
+		case len(held[ports[2]]) == 0:
+			return "unbound"
+		case contains(held[ports[2]], pid):
+			return ""
+		}
+		return "foreign"
+	}
+	// The probe's own log (a file of this launch's scratch), only from a
+	// read that succeeded.
+	readLog := func() (string, bool) {
+		out, _, c, err := node.Run(ctx, "tail -n 200 "+shellQuote(logPath))
+		return out, err == nil && c == 0
+	}
 	for end := time.Now().Add(wait); ; {
-		if st := holderStatusAt(ctx, node, statusAddr, name); st["read"] == true {
-			if mw, ok := st["master_wait"].(map[string]any); ok {
-				reason, _ := mw["reason"].(string)
-				res["reason"], res["detail"], res["source"] = reason, mw["detail"], "status"
-				if strings.Contains(reason, "wrong_host") {
-					return record(tr.OutcomeOK)
+		if state != procGone {
+			switch own := ownsStatus(); own {
+			case "":
+				st := holderStatusAt(ctx, node, statusAddr, name)
+				if ownsStatus() != "" || st["read"] != true {
+					break
 				}
-				if strings.HasPrefix(reason, "identity refused") {
+				if mw, ok := st["master_wait"].(map[string]any); ok {
+					reason, _ := mw["reason"].(string)
+					res["reason"], res["detail"], res["source"] = reason, mw["detail"], "status"
+					if strings.Contains(reason, "wrong_host") {
+						return record(tr.OutcomeOK)
+					}
+					if strings.HasPrefix(reason, "identity refused") {
+						return record(tr.OutcomeRefused)
+					}
+				}
+				if st["serving"] == true {
+					res["reason"], res["source"] = "admitted: the probe serves", "status"
 					return record(tr.OutcomeRefused)
 				}
-			}
-			if st["serving"] == true {
-				res["reason"], res["source"] = "admitted: the probe serves", "status"
-				return record(tr.OutcomeRefused)
+			case "foreign", "unreadable":
+				res["status_port"] = own
 			}
 		}
 		if state == procGone || procState(ctx, node, pid, start) == procGone {
-			out, _, _, _ := node.Run(ctx, "tail -n 200 "+shellQuote(logPath))
+			state = procGone
+			out, read := readLog()
 			res["source"] = "log"
+			if !read {
+				res["detail"] = "the probe exited and its log could not be read"
+				return record(tr.OutcomeUnknown)
+			}
 			if strings.Contains(out, "wrong_host") {
 				res["reason"] = "wrong_host (the probe's log; it exited)"
 				return record(tr.OutcomeOK)
@@ -161,11 +201,11 @@ func v3OpIdentityProbe(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 			return record(tr.OutcomeRefused)
 		}
 		if time.Now().After(end) || !declared.Pause(ctx, 500*time.Millisecond) {
-			if out, _, c, err := node.Run(ctx, "tail -n 200 "+shellQuote(logPath)); err == nil && c == 0 && strings.Contains(out, "wrong_host") {
+			if out, read := readLog(); read && strings.Contains(out, "wrong_host") {
 				res["reason"], res["source"] = "wrong_host (the probe's log)", "log"
 				return record(tr.OutcomeOK)
 			}
-			res["detail"] = fmt.Sprintf("no wrong_host refusal within %s", wait)
+			res["detail"] = fmt.Sprintf("no wrong_host refusal from the probe's own status or log within %s", wait)
 			if res["reason"] == nil {
 				return record(tr.OutcomeUnknown)
 			}
