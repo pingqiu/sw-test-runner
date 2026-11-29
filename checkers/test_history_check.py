@@ -1446,6 +1446,22 @@ class HeadCounters(unittest.TestCase):
         v = self.snap('scheduled', 0)
         self.assertEqual(v['verdict'], 'FAIL', v)
 
+    def test_a_removed_snapshot_missing_from_the_classes_is_unknown(self):
+        # head_diag present, but the removed name not in it (or without a
+        # Class): missing evidence, not a violation
+        for snaps in ({'s2': {'Meta': {'Class': 'scheduled'}}},
+                      {'s1': {'Meta': {}}, 's2': {'Meta': {'Class': 'scheduled'}}},
+                      {'s1': None, 's2': {'Meta': {'Class': 'scheduled'}}}):
+            before = dict(WS, holder=self.holder(), snapshots=['s1', 's2'], head_diag={'snapshots': snaps})
+            after = dict(WS, holder=self.holder(snapshot_retire=1), snapshots=['s2'])
+            steps = BASE + (('obs', 'v1', 7, FILES, before), ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 8, FILES, after))
+            v = hc.check(dump(history(*steps)))['C5']
+            self.assertEqual(v['verdict'], 'UNKNOWN', (snaps, v))
+            self.assertIn('records no class of s1', v['findings'][0])
+        # Class "" is a known class: still a violation with no retention policy
+        v = self.snap('', 1)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+
     def test_a_removal_without_the_classes_recorded_is_unknown(self):
         before = dict(WS, holder=self.holder(), snapshots=['s1', 's2'])
         after = dict(WS, holder=self.holder(snapshot_retire=1), snapshots=['s2'])
@@ -1458,6 +1474,23 @@ class HeadCounters(unittest.TestCase):
         v = self.c5(self.holder(), self.holder(delete_marking=1), gen=(7, 8))
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertIn('causes other than the holder\'s background moved (delete-marking +1)', v['findings'][0])
+
+    def test_red_a_shortfall_with_another_cause_is_unknown_not_a_violation(self):
+        # causes are checked before the total: D=2, snapshot-delete +1, nothing else ran
+        v = self.c5(self.holder(), self.holder(snapshot_delete=1))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn("causes other than the holder's background moved (snapshot-delete +1)", v['findings'][0])
+
+    def test_red_counters_that_are_not_non_negative_integers_are_unknown(self):
+        for bad in (1.5, '2', True, None, -1):
+            before = dict(self.holder(), head_writes={'clean-begin': 0})
+            after = dict(self.holder(), head_writes={'clean-begin': bad, 'clean-end': 1})
+            v = self.c5(before, after)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (bad, v))
+            self.assertIn('are not non-negative integers', v['findings'][0], (bad, v))
+        # in the earlier observation too
+        v = self.c5(dict(self.holder(), head_writes={'clean-begin': 0.5}), self.holder(clean_begin=1, clean_end=1))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
 
     def test_red_an_operator_snapshot_delete_does_not_explain(self):
         v = self.c5(self.holder(), self.holder(snapshot_delete=1), gen=(7, 8))

@@ -151,6 +151,12 @@ def explain_background(before, after, sa, sb, diff, effect_part, alone):
         classes = snapshot_classes(before)
         if classes is None:
             return rest, [], [line + 'NOT explained: the observation seq %d records no snapshot classes' % before['seq']], []
+        # A removed name with no class recorded (absent from head_diag, or no
+        # string Class) is missing evidence: not judged. Class "" is a known
+        # class (the product allows it), not scheduled.
+        unrecorded = [n for n in removed if not isinstance(classes.get(n), str)]
+        if unrecorded:
+            return rest, [], [line + 'NOT explained: the observation seq %d records no class of %s' % (before['seq'], ', '.join(unrecorded))], []
         operator = [n for n in removed if classes.get(n) != SCHEDULED_CLASS]
         if operator:
             which = ', '.join('%s class %r' % (n, classes.get(n)) for n in operator)
@@ -203,7 +209,7 @@ def snapshot_classes(obs):
     snaps = ((obs.get('result') or {}).get('head_diag') or {}).get('snapshots')
     if not isinstance(snaps, dict):
         return None
-    return {n: ((s or {}).get('Meta') or {}).get('Class') for n, s in snaps.items()}
+    return {n: (((s if isinstance(s, dict) else {}).get('Meta') or {}).get('Class')) for n, s in snaps.items()}
 
 
 def account_head_writes(before, after, d, retired, alone):
@@ -215,12 +221,16 @@ def account_head_writes(before, after, d, retired, alone):
                    d, only in BACKGROUND_HEAD_CAUSES, snapshot-retire by at
                    least `retired`, unknown_outcome unmoved: the master wrote
                    nothing;
-      'violation'  counters present, the same process, unknown_outcome
-                   unmoved, no other operation on the volume between the
-                   observations (alone), and fewer counted writes than d (or
+      'violation'  counters present and valid (non-negative integers), the
+                   same process, unknown_outcome unmoved, only background
+                   causes moved (checked before the total), no other
+                   operation on the volume between the observations (alone),
+                   and fewer counted writes than d (or
                    fewer retirements than removals): another writer wrote
                    HEAD, and the refused operation is the only candidate;
-      'unknown'    counters absent, another or no process identity, an
+      'unknown'    counters absent or not non-negative integers (a fraction,
+                   a string, a bool, null, a negative), another or no process
+                   identity, an
                    unknown-outcome count moved, a counter that went down,
                    another cause, a total greater than d, or fewer counted
                    with another operation between. A total greater than d
@@ -242,8 +252,13 @@ def account_head_writes(before, after, d, retired, alone):
         cb, ca = hb.get(key), ha.get(key)
         if not isinstance(cb, dict) or not isinstance(ca, dict):
             return 'unknown', 'the holder\'s %s counters are missing in %s' % (key, span)
+        for side, cs in (('before', cb), ('after', ca)):
+            bad = sorted(c for c, n in cs.items() if isinstance(n, bool) or not isinstance(n, int) or n < 0)
+            if bad:
+                return 'unknown', 'the holder\'s %s counters %s are not non-negative integers in the observation %s (seq %d) in %s' % (
+                    key, ', '.join('%s=%r' % (c, cs[c]) for c in bad), side, before['seq'] if side == 'before' else after['seq'], span)
         for c in sorted(set(cb) | set(ca)):
-            n = int(ca.get(c, 0)) - int(cb.get(c, 0))
+            n = ca.get(c, 0) - cb.get(c, 0)
             if n:
                 moved[(key, c)] = n
     if any(n < 0 for n in moved.values()):
@@ -254,6 +269,11 @@ def account_head_writes(before, after, d, retired, alone):
     writes = {c: n for (k, c), n in moved.items() if k == 'head_writes'}
     total = sum(writes.values())
     counted = ', '.join('%s +%d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
+    # Admissible causes first: a cause other than the holder's background
+    # makes the accounting unknown, whatever the total.
+    other = sorted(c for c in writes if c not in BACKGROUND_HEAD_CAUSES)
+    if other:
+        return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
     if total > d:
         return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
     if total < d:
@@ -261,9 +281,6 @@ def account_head_writes(before, after, d, retired, alone):
         if alone:
             return 'violation', why + ': another writer wrote HEAD, and the refused operation is the only operation on the volume between them'
         return 'unknown', why + ', and another operation on the volume ran between them'
-    other = sorted(c for c in writes if c not in BACKGROUND_HEAD_CAUSES)
-    if other:
-        return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
     if writes.get(RETIRE_CAUSE, 0) < retired:
         why = '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
         return ('violation', why + ': another writer removed them') if alone else ('unknown', why + ', with another operation between')
