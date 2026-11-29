@@ -71,9 +71,13 @@ anything is unclear:
 - **Own RG** (`rg-<seat>-standing-<date>`, which holds only this box): tear down at the RG level as the backstop.
 - **Shared RG** (`--shared-rg`): **never delete the RG**, which holds resources this box does not own. Use
   `standing destroy ... --shared-rg` while the generation state is readable. If it is not, delete only the
-  resources tagged with this box, by id: `az resource list --tag standing_box=N --query "[?resourceGroup=='RG'].id"`,
-  then `az resource delete --ids <those ids>` (the VM first, then NIC, public IP, NSG, subnet, VNet), and list
-  again until nothing tagged `standing_box=N` is left in RG.
+  resources tagged with this box, by id, and **always in the box's own subscription** `SUB`: the
+  `subscription_id` of its `identity.json` (or of its launch notice's tfvars), never the ambient `az` default.
+  First check that `az account show --subscription SUB --query id -o tsv` prints exactly `SUB` and stop if not;
+  then `az resource list --subscription SUB --tag standing_box=N --query "[?resourceGroup=='RG'].id"`,
+  `az resource delete --subscription SUB --ids <those ids>` (each id must contain `/subscriptions/SUB/`; the VM
+  first, then NIC, public IP, NSG, subnet, VNet), and list again (same `--subscription SUB`) until nothing tagged
+  `standing_box=N` is left in RG.
 
 ## Tests (no account calls)
 ```
