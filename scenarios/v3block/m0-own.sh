@@ -491,25 +491,36 @@ netns-up)
   # recorded leaves its intent UNRESOLVED: never deleted by name, and the
   # teardown neither certifies nor releases the claim while that name
   # exists (unresolved custody). OWN_TEST_NS_ID_FAIL (a control) makes the
-  # identity read after the create fail.
-  echo "intent netns $ns $net" >> "$w/netns" || die "cannot record the intent for $ns in $w/netns: nothing built"
+  # identity read after the create fail. Custody is per ATTEMPT: each
+  # intent carries a fresh attempt id, and only a "released" or identity
+  # row naming that same attempt resolves it (an earlier attempt's release
+  # of the same name never discharges a later one). Rows:
+  #   intent ATTEMPT netns NAME NET     released ATTEMPT netns NAME
+  #   netns NAME IDENTITY NET ATTEMPT
+  #   intent ATTEMPT veth NAME NETNS    released ATTEMPT veth NAME
+  #   veth NAME IFINDEX NETNS ATTEMPT
+  att=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  [ -n "$att" ] || die "no attempt id could be drawn: nothing built"
+  echo "intent $att netns $ns $net" >> "$w/netns" || die "cannot record the intent for $ns in $w/netns: nothing built"
   if ! ip netns add "$ns" 2> "$w/log/netns-up.err"; then
-    echo "released netns $ns" >> "$w/netns"
+    echo "released $att netns $ns" >> "$w/netns"
     echo "m0-own: netns-up refused: network namespace $ns could not be created: $(head -1 "$w/log/netns-up.err"); nothing built" >&2
     exit 2
   fi
   nid=$(ns_id "$ns")
   [ -n "${OWN_TEST_NS_ID_FAIL:-}" ] && nid=unreadable
   case "$nid" in absent|unreadable) die "created network namespace $ns, but its identity is $nid: its custody stays unresolved (the teardown keeps the claim while it exists; it is never deleted by name)" ;; esac
-  echo "netns $ns $nid $net" >> "$w/netns" || die "cannot record $ns in $w/netns: its custody stays unresolved (identity $nid)"
-  echo "intent veth $vr $ns" >> "$w/netns" || die "cannot record the intent for link $vr in $w/netns: not created (network namespace $ns is recorded: the teardown removes it)"
+  echo "netns $ns $nid $net $att" >> "$w/netns" || die "cannot record $ns in $w/netns: its custody stays unresolved (identity $nid)"
+  vatt=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  [ -n "$vatt" ] || die "no attempt id could be drawn for link $vr: not created (network namespace $ns is recorded: the teardown removes it)"
+  echo "intent $vatt veth $vr $ns" >> "$w/netns" || die "cannot record the intent for link $vr in $w/netns: not created (network namespace $ns is recorded: the teardown removes it)"
   if ! ip link add "$vr" type veth peer name "$vn" netns "$ns" 2> "$w/log/netns-up.err"; then
-    echo "released veth $vr" >> "$w/netns"
+    echo "released $vatt veth $vr" >> "$w/netns"
     die "link $vr could not be created: $(head -1 "$w/log/netns-up.err") (network namespace $ns is recorded: the teardown removes it)"
   fi
   lid=$(link_id "$vr")
   case "$lid" in absent|unreadable) die "created link $vr, but its identity is $lid: its custody stays unresolved (its namespace $ns is recorded: the teardown removes it, and the pair with it)" ;; esac
-  echo "veth $vr $lid $ns" >> "$w/netns" || die "cannot record link $vr in $w/netns: its custody stays unresolved (its namespace $ns is recorded: the teardown removes it, and the pair with it)"
+  echo "veth $vr $lid $ns $vatt" >> "$w/netns" || die "cannot record link $vr in $w/netns: its custody stays unresolved (its namespace $ns is recorded: the teardown removes it, and the pair with it)"
   ip addr add "$ra/24" dev "$vr" && ip link set "$vr" up \
     && ip netns exec "$ns" ip addr add "$na/24" dev "$vn" \
     && ip netns exec "$ns" ip link set "$vn" up \
@@ -851,13 +862,15 @@ teardown)
   # claim is kept). A namespace a process still runs in is not removed (it
   # is not this run's to kill by name). Unreadable evidence (the pids, the
   # identities, the routes) is never taken for absence.
-  # The record's absence counts only from a WORK listing that succeeded.
+  # The record's absence counts only from a WORK listing that succeeded;
+  # a record the listing shows must then be read, or nothing is certified.
   in_listing "$w" netns
-  if [ $? = 2 ]; then
-    echo "m0-own: $w cannot be listed: its network records not certified" >&2; rc=1
-  fi
-  if [ -e "$w/netns" ]; then
-    recs=$(cat "$w/netns") || { echo "m0-own: cannot read $w/netns: not certified" >&2; rc=1; recs=""; }
+  case $? in
+    0) recs=$(cat "$w/netns") || { echo "m0-own: $w/netns exists but cannot be read: not certified" >&2; rc=1; recs=""; } ;;
+    1) recs="" ;;
+    *) echo "m0-own: $w cannot be listed: its network records not certified" >&2; rc=1; recs="" ;;
+  esac
+  if [ -n "$recs" ]; then
     # Links first, by their recorded ifindex.
     while read -r kind name id rest; do
       [ "$kind" = veth ] || continue
@@ -868,7 +881,7 @@ teardown)
         *) echo "m0-own: link $name is not this run's (ifindex $(link_id "$name"), recorded $id): untouched, not certified" >&2; rc=1 ;;
       esac
     done <<< "$recs"
-    while read -r kind name id net; do
+    while read -r kind name id net _; do
       [ -n "$kind" ] || continue
       case "$kind" in
         veth|intent|released) continue ;;
@@ -905,9 +918,10 @@ teardown)
     # Unresolved custody: an intent with neither its identity record nor a
     # release. While its name exists the run may have created it: nothing
     # is deleted by name, the run is not certified, the claim is kept.
-    while read -r kind what name rest; do
+    while read -r kind att what name rest; do
       [ "$kind" = intent ] || continue
-      printf '%s\n' "$recs" | awk -v k="$what" -v n="$name" '($1 == k && $2 == n) || ($1 == "released" && $2 == k && $3 == n) { f = 1 } END { exit !f }' && continue
+      # Resolved only by a row of its own attempt.
+      printf '%s\n' "$recs" | awk -v a="$att" -v k="$what" -v n="$name" '($1 == k && $2 == n && $5 == a) || ($1 == "released" && $2 == a && $3 == k && $4 == n) { f = 1 } END { exit !f }' && continue
       case "$what" in netns) cur=$(ns_id "$name") ;; veth) cur=$(link_id "$name") ;; *) cur=unreadable ;; esac
       case "$cur" in
         absent) echo "m0-own: $what $name: created by this run without a recorded identity, and gone now" ;;

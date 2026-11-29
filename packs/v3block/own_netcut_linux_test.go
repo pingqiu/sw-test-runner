@@ -189,7 +189,9 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 // acquired, not to its name: the run's namespace is replaced under the
 // same name (by the test, which plants the replacement with a table of the
 // cut's name) while the fail-safe waits; at its bound the replacement's
-// table is untouched. The test removes only what it planted.
+// table is untouched, AND the acquired namespace's table is gone (read
+// through a process the test keeps inside it): the delete did act, on the
+// acquired namespace. The test removes only what it planted or started.
 func TestOwnNetCutFailsafeBindsTheAcquiredNamespace(t *testing.T) {
 	needNetns(t)
 	if _, err := exec.LookPath("nsenter"); err != nil {
@@ -208,7 +210,12 @@ func TestOwnNetCutFailsafeBindsTheAcquiredNamespace(t *testing.T) {
 	}
 	tok := strings.TrimSpace(readFile(t, filepath.Join(w, ".owner")))
 	planted := false
+	var holder *exec.Cmd
 	t.Cleanup(func() {
+		if holder != nil {
+			holder.Process.Kill()
+			holder.Wait()
+		}
 		if planted {
 			exec.Command("ip", "netns", "del", ns).Run()
 		}
@@ -237,6 +244,16 @@ func TestOwnNetCutFailsafeBindsTheAcquiredNamespace(t *testing.T) {
 	if code != 0 || a.Outcome != "ok" {
 		t.Fatalf("cut: exit %d %s", code, out)
 	}
+	// A handle on the acquired namespace: a process the test keeps in it.
+	holder = exec.Command("ip", "netns", "exec", ns, "sleep", "120")
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	acquired := fmt.Sprintf("--net=/proc/%d/ns/net", holder.Process.Pid)
+	if b, err := exec.Command("nsenter", acquired, "nft", "list", "tables", "inet").Output(); err != nil || !strings.Contains(string(b), "table inet "+table) {
+		t.Fatalf("the cut's table in the acquired namespace before the bound: %v %q", err, b)
+	}
 	// Replace the namespace under the same name, with a table of the cut's
 	// name in the replacement.
 	if err := exec.Command("ip", "netns", "del", ns).Run(); err != nil {
@@ -258,5 +275,9 @@ func TestOwnNetCutFailsafeBindsTheAcquiredNamespace(t *testing.T) {
 	}
 	if exec.Command("ip", "netns", "exec", ns, "nft", "list", "table", "inet", table).Run() != nil {
 		t.Fatal("the fail-safe deleted the table of the namespace that replaced the run's")
+	}
+	b, err := exec.Command("nsenter", acquired, "nft", "list", "tables", "inet").Output()
+	if err != nil || strings.Contains(string(b), "table inet "+table) {
+		t.Fatalf("the acquired namespace's table after the bound (the fail-safe's delete did not act on it): %v %q", err, b)
 	}
 }
