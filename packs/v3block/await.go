@@ -98,7 +98,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		return nil, fmt.Errorf("v3_op_await: hold %q is not <part>.<key>", hold)
 	}
 	observe := awaitObserve(action)
-	var from, to, holdFrom, holdTo, why string
+	var from, to, holdFrom, holdTo, why, late string
 	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
 	end := nowFn().Add(within)
 	for {
@@ -117,9 +117,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 		tries++
 		if cut || nowFn().After(end) {
-			if why == "" {
-				why = fmt.Sprintf("the observation of try %d ended after the bound of %s: not counted", tries, within)
-			}
+			late = fmt.Sprintf("the observation of try %d ended after the bound of %s: not counted", tries, within)
 			break
 		}
 		res, err := randomrun.LastObserved(actx.History, verb, vol)
@@ -167,12 +165,17 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	}
 	switch {
 	case why != "":
-		rec["why"] = why
 	case outcome == tr.OutcomeOK:
 	case !known:
-		rec["why"] = "the field could not be read from any observation"
+		why = "the field could not be read from any observation"
 	default:
-		rec["why"] = fmt.Sprintf("%s stayed %s for %s", field, from, within)
+		why = fmt.Sprintf("%s stayed %s for %s", field, from, within)
+	}
+	if late != "" {
+		why = strings.TrimPrefix(why+"; "+late, "; ")
+	}
+	if why != "" {
+		rec["why"] = why
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "await", Volume: vol, Result: rec}); err != nil {
 		return nil, err
