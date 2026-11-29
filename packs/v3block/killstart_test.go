@@ -194,7 +194,7 @@ func TestKillStartingAHolderByItsStatus(t *testing.T) {
 	if !strings.Contains(spawned, "blockvolume-v1-killstart1 -- sh -c ") || !strings.Contains(spawned, "--volume-id v1") {
 		t.Errorf("the holder was not launched with its recorded command line: %q", spawned)
 	}
-	for _, want := range []string{"mode=status", "/w/vol/a-v1", "/status?volume=v1", "FrontendPrimaryReady"} {
+	for _, want := range []string{"mode=status", "/w/vol/a-v1", "/status?volume=v1", "FrontendPrimaryReady", "ss -Hltnp", `*"pid=$pid,"*) echo ours`, "sport=" + portOf(faultVols(true)[0].Hosts[faultVols(true)[0].Cur].Status)} {
 		if !strings.Contains(catch, want) {
 			t.Errorf("the holder's catch lacks %q: %q", want, catch)
 		}
@@ -204,7 +204,8 @@ func TestKillStartingAHolderByItsStatus(t *testing.T) {
 		t.Errorf("v1 after the kill: %+v %v", v, err)
 	}
 	for _, c := range [][3]string{{"ready_first", "false", "its status did not show it starting"}, {"port_held_first", "true", "it held port"},
-		{"status", "unreadable", "were unreadable: not credited"}, {"port_unreadable", "unreadable", "were unreadable: not credited"}} {
+		{"status", "unreadable", "were unreadable: not credited"}, {"port_unreadable", "unreadable", "were unreadable: not credited"},
+		{"status_foreign", "false", "a process other than the launched one answers on its status port"}, {"status_owner_unreadable", "false", "its status did not show it starting"}} {
 		r, _ := run(ans(c[0], c[1]))
 		done := killStartComplete(t, r)
 		misses, _ := done.Result["misses"].([]any)
@@ -221,7 +222,7 @@ func TestKillStartingCatchParsesUnderSh(t *testing.T) {
 		t.Skip("no dash")
 	}
 	for _, mode := range []string{"exe", "status"} {
-		cmd := killStartCatchCmd("88", "800", "/w/bin/x", "21003", "/w/store", "/w/log/x.mark", mode, "http://127.0.0.1:1/status?volume=v1", 30)
+		cmd := killStartCatchCmd("88", "800", "/w/bin/x", "21003", "/w/store", "/w/log/x.mark", mode, "http://127.0.0.1:1/status?volume=v1", "1", 30)
 		if out, err := exec.Command(dash, "-n", "-c", cmd).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v %s", mode, err, out)
 		}

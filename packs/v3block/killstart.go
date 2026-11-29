@@ -135,8 +135,15 @@ func argvFlag(argv []string, flag string) string {
 // unreadable identity it sends nothing (trigger identity_changed, or why
 // before the SIGCONT). The SIGCONT goes to a stopped process, which cannot
 // exit before it; a SIGSTOP goes right after the check.
-func killStartCatchCmd(pid, want, argv0, port, store, mark, mode, url string, bound int) string {
-	return fmt.Sprintf(`pid=%s; want=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; bound=%d
+//
+// A holder's status answer counts only from the launched process: the
+// listener of the status port (sport) must be that pid (ss -p) right before
+// and right after the request; a foreign listener stops the catch with
+// trigger status_foreign, an unreadable one with status_owner_unreadable,
+// and none yet keeps it polling.
+func killStartCatchCmd(pid, want, argv0, port, store, mark, mode, url, sport string, bound int) string {
+	return fmt.Sprintf(`pid=%s; want=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; sport=%s; bound=%d
+owner_state() { o=$(ss -Hltnp "sport = :$sport") || { echo unreadable; return 0; }; case "$o" in "") echo none ;; *"pid=$pid,"*) echo ours ;; *) echo foreign ;; esac; }
 same() { st=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1; st=${st##*) }; set -- $st; [ -n "$want" ] && [ "${20:-}" = "$want" ]; }
 stop_as() { if same; then kill -STOP "$pid"; trig=$1; else trig=identity_changed; fi; }
 bin=$(readlink -f %s) || { echo "why=the binary path does not resolve"; exit 0; }
@@ -153,7 +160,20 @@ while :; do
       true) stop_as port_held_first; break ;;
       unreadable) stop_as port_unreadable; break ;;
     esac
-    r=$(curl -s -m 1 "$url" 2>/dev/null | grep -o '"FrontendPrimaryReady": *[a-z]*' | grep -o '[a-z]*$')
+    o1=$(owner_state)
+    case "$o1" in
+      foreign) stop_as status_foreign; break ;;
+      unreadable) stop_as status_owner_unreadable; break ;;
+    esac
+    r=""
+    if [ "$o1" = ours ]; then
+      r=$(curl -s -m 1 "$url" 2>/dev/null | grep -o '"FrontendPrimaryReady": *[a-z]*' | grep -o '[a-z]*$')
+      case $(owner_state) in
+        ours) ;;
+        foreign) stop_as status_foreign; break ;;
+        *) r="" ;;
+      esac
+    fi
     case "$r" in
       false) stop_as status; break ;;
       true) stop_as ready_first; break ;;
@@ -168,7 +188,7 @@ echo "exe=$(readlink "/proc/$pid/exe" 2>/dev/null)"
 echo "port_held=$(port_state)"
 echo "store_fds=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -cF -- "-> $store/")"
 echo "store_changed=$(find "$store" -newer "$mark" 2>/dev/null | wc -l)"
-`, shellQuote(pid), shellQuote(want), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), bound, shellQuote(argv0))
+`, shellQuote(pid), shellQuote(want), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), shellQuote(sport), bound, shellQuote(argv0))
 }
 
 // killStartFacts parses the catch script's key=value lines.
@@ -210,14 +230,15 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		if port == "" {
 			return tr.OutcomeRefused, map[string]any{"detail": "no port known for " + process + ": nothing started"}
 		}
-		base, mode, url, store := "blockmaster", "exe", "", argvFlag(p.Argv, "--authority-store")
+		base, mode, url, sport, store := "blockmaster", "exe", "", "", argvFlag(p.Argv, "--authority-store")
 		if p.vol != nil {
 			base, mode, store = "blockvolume-"+p.vol.Name, "status", argvFlag(p.Argv, "--durable-root")
 			if p.vol.Cur >= 0 && p.vol.Cur < len(p.vol.Hosts) && p.vol.Hosts[p.vol.Cur].Status != "" {
 				url = "http://" + p.vol.Hosts[p.vol.Cur].Status + "/status?volume=" + p.vol.Name
+				sport = portOf(p.vol.Hosts[p.vol.Cur].Status)
 			}
 		}
-		if store == "" || (mode == "status" && url == "") {
+		if store == "" || (mode == "status" && (url == "" || sport == "")) {
 			return tr.OutcomeRefused, map[string]any{"detail": "no store path in " + process + "'s command line, or no status address: nothing started"}
 		}
 		res := map[string]any{"port": port, "mode": mode}
@@ -255,7 +276,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				miss = fmt.Sprintf("pid %s was not seen stopped before its exec (state %q) %s", pid, stopped, swhy)
 			default:
 				mark := e.work + "/log/" + name + ".mark"
-				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, start, p.Argv[0], port, store, mark, mode, url, catch))
+				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, start, p.Argv[0], port, store, mark, mode, url, sport, catch))
 				facts = killStartFacts(out)
 				if err != nil || ccode != 0 || facts["why"] != "" {
 					miss = fmt.Sprintf("pid %s: the observation failed (exit %d): %s %s", pid, ccode, facts["why"], firstLine(cerr))
@@ -289,6 +310,8 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 					miss = "the listeners of port " + port + " were unreadable: not credited"
 				case facts["port_held"] != "false":
 					miss = "it held port " + port + ": it may have answered"
+				case facts["trigger"] == "status_foreign":
+					miss = "a process other than the launched one answers on its status port: not credited"
 				case mode == "status" && facts["trigger"] != "status":
 					miss = "its status did not show it starting"
 				case mode == "exe" && fds == 0 && changed == 0:

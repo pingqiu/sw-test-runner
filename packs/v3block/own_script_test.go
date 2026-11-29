@@ -509,7 +509,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	}
 	store := filepath.Join(filepath.Dir(work), "store")
 	_ = os.MkdirAll(store, 0o755)
-	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", 10)).Output()
+	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", "", 10)).Output()
 	if err != nil {
 		t.Fatalf("catch: %v %s", err, out)
 	}
@@ -528,7 +528,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stub, "ss"), []byte("#!/bin/sh\necho 'ss: cannot open netlink socket' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", 10))
+	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", "", 10))
 	failing.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"))
 	out, err = failing.Output()
 	if f := killStartFacts(string(out)); err != nil || f["port_held"] != "unreadable" || f["state"] != "T" {
@@ -557,7 +557,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 		if want == "" {
 			want = pr.start
 		}
-		cmd := exec.Command("bash", "-c", killStartCatchCmd(p, want, sleepBin, "1", store, filepath.Join(w, "log", name+".mark"), mode, "http://127.0.0.1:1/status?volume=v1", 1))
+		cmd := exec.Command("bash", "-c", killStartCatchCmd(p, want, sleepBin, "1", store, filepath.Join(w, "log", name+".mark"), mode, "http://127.0.0.1:1/status?volume=v1", "1", 1))
 		if stubCat {
 			// cat answers the real stat once (the check before the SIGCONT),
 			// then a stat with another start time: the pid recycled mid-catch.
@@ -593,6 +593,46 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		if st, _, _ := stat(strconv.Itoa(pr.pid)); f["trigger"] != "identity_changed" || st == "T" {
 			t.Fatalf("%s: %v, state %q (a SIGSTOP was sent)", c.name, f, st)
+		}
+	}
+	// Review P1: a foreign endpoint answering "starting" on the status
+	// port does not qualify: its listener is not the launched pid.
+	if py, err := exec.LookPath("python3"); err == nil {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		srv := exec.Command(py, "-c", `import http.server,sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b=b'{"FrontendPrimaryReady":false,"NotReadyReason":"lease_not_held"}'
+        self.send_response(200); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self,*a): pass
+http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),H).serve_forever()`, sp)
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		srvDone := make(chan struct{})
+		go func() { _ = srv.Wait(); close(srvDone) }()
+		defer func() { _ = srv.Process.Kill(); <-srvDone }()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if c, err := net.Dial("tcp", "127.0.0.1:"+sp); err == nil {
+				c.Close()
+				break
+			}
+		}
+		p, _, _, w, pr := launch(true)
+		extra = append(extra, pr)
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if st, _, _ := stat(p); st == "T" {
+				break
+			}
+		}
+		out, err := exec.Command("bash", "-c", killStartCatchCmd(p, pr.start, sleepBin, "1", store, filepath.Join(w, "log", "foreign.mark"), "status", "http://127.0.0.1:"+sp+"/status?volume=v1", sp, 5)).Output()
+		if f := killStartFacts(string(out)); err != nil || f["trigger"] != "status_foreign" {
+			t.Fatalf("a foreign status endpoint: %v (%v)", f, err)
 		}
 	}
 	// These ran "sleep TAG" too: stopped and gone before the red control
