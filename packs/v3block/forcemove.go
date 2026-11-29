@@ -208,7 +208,7 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 		if why != "" {
 			return tr.OutcomeRefused, map[string]any{"detail": why, "reason": "refused_locally"}
 		}
-		stdout, stderr, code, err := node.Run(ctx, shellQuote(e.cli())+" "+strings.Join(quoteAll(argv), " "))
+		stdout, stderr, code, err := node.Run(ctx, e.cliEnv()+shellQuote(e.cli())+" "+strings.Join(quoteAll(argv), " "))
 		if err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": "the command did not run to an answer: " + err.Error()}
 		}

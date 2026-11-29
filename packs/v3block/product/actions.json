@@ -14,6 +14,7 @@
       {"name": "work"},
       {"name": "owner"},
       {"name": "lock_dirs_test_only"},
+      {"name": "tls_dir"},
       {"name": "netns_name"},
       {"name": "nft_table"},
       {"name": "cut_root_addr"},
@@ -159,7 +160,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"size_bytes": {"template": "{{size_bytes}}", "type": "int"}}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/v3ctl", "create", "--master", "{{config.master}}", "--volume", "{{volume.name}}", "--size", "{{size_bytes}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/v3ctl", "create", "--master", "{{config.master}}", "--volume", "{{volume.name}}", "--size", "{{size_bytes}}"],
         "runner_deadline_seconds": 90,
         "cite": "the runner's client of the master's CreateVolume (core/host/master/services.go:57): packs/v3block/v3ctl/main.go:120-124 (flags), :139-152 (the call), :166-181 (the answer and its exit: ok 0, refused 1, unknown 3); its --timeout is 60s (:124)",
         "decode": {
@@ -184,7 +185,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"name": "{{name}}", "request": "{{volume.name}}-{{name}}"}},
       "variants": [{
-        "netns": "{{volume.netns}}", "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--name", "{{name}}", "--request-id", "{{volume.name}}-{{name}}"],
+        "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--name", "{{name}}", "--request-id", "{{volume.name}}-{{name}}"],
         "runner_deadline_seconds": 90,
         "cite": "cmd/sw-block/chunk.go:81-82 (dispatch), :207-208, :216-219 (--volume, --status-addr, --name, --request-id), :226 (--timeout 60s)",
         "decode": {"kind": "error_body", "path": "ops chunk snapshot"}
@@ -211,7 +212,7 @@
         },
         {
           "name": "store",
-          "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot-delete", "--volume", "{{volume.name}}", "--name", "{{name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
+          "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot-delete", "--volume", "{{volume.name}}", "--name", "{{name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
           "runner_deadline_seconds": 60,
           "cite": "cmd/sw-block/chunk.go:87-88 (dispatch); cmd/sw-block/chunk_b.go:187-192 (--volume through bindVolume :87-89, --name), :117-122 (--chunk-filer, --chunk-path, --master; --timeout 30s from :188)",
           "decode": {"kind": "error_body", "path": "ops chunk snapshot-delete"}
@@ -228,7 +229,7 @@
       ],
       "record": {"volume": "{{target_volume}}", "args": {"source": "{{volume.name}}", "snapshot": "{{snapshot}}"}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "restore", "--source", "{{volume.name}}", "--snapshot", "{{snapshot}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--request-id", "restore-{{target_volume}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "restore", "--source", "{{volume.name}}", "--snapshot", "{{snapshot}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--request-id", "restore-{{target_volume}}"],
         "runner_deadline_seconds": 420,
         "cite": "cmd/sw-block/chunk.go:101-102 (dispatch); cmd/sw-block/chunk_b.go:253-259 (--source, --target, --snapshot, --request-id; --timeout 6m), :122 (--master)",
         "decode": {"kind": "error_body", "path": "ops chunk restore"}
@@ -242,7 +243,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"target": "{{target_volume}}"}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "release", "--source", "{{volume.name}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "release", "--source", "{{volume.name}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
         "runner_deadline_seconds": 60,
         "cite": "cmd/sw-block/chunk.go:93-94 (dispatch); cmd/sw-block/chunk_b.go:305-309 (--source, --target through bindVolume; --timeout 30s), :117-122 (--chunk-filer, --chunk-path, --master)",
         "decode": {"kind": "error_body", "path": "ops chunk release"}
@@ -257,7 +258,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"layout_id": "{{volume.layout_id}}", "request": "delete-{{volume.name}}"}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "volume-delete", "--volume", "{{volume.name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--request-id", "delete-{{volume.name}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "volume-delete", "--volume", "{{volume.name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--request-id", "delete-{{volume.name}}"],
         "runner_deadline_seconds": 90,
         "cite": "cmd/sw-block/chunk.go:99-100 (dispatch); cmd/sw-block/chunk_volume_delete.go:19-32 (--volume, --request-id; rerun with the same id once the cause is cleared; --timeout 1m), cmd/sw-block/chunk_b.go:117-122 (--chunk-filer, --chunk-path, --master)",
         "decode": {"kind": "error_body", "path": "ops chunk volume-delete"}
@@ -288,10 +289,10 @@
       "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "min_epoch": {"template": "{{volume.epoch}}", "type": "int"}, "guest_connect": "{{run.guest_connect}}", "chunk_capture_interval": "{{chunk_capture_interval}}", "chunk_snapshot_schedule": "{{chunk_snapshot_schedule}}", "chunk_maintenance_interval": "{{chunk_maintenance_interval}}", "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
       "process": {
         "op": "start", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "declared/process.go:55-71 (SwapStep: a binary swap, an upgrade's: argv[0] from swap_bin_dir, or the binary renamed in place and checked against check_bin_dir), :715-777 (the running executable's sha256 against that directory's SHA256SUMS); scenarios/v3block/build-bins.sh:46-47 (the SHA256SUMS each build writes)"}, "build": {"dirs": "{{config.builds}}", "cite": "declared/process.go:73-83 (BuildStep: the build a launched process runs, by its executable's sha256 in each build directory's SHA256SUMS, named by that directory's commit file), :723-743 (ExeBuild); scenarios/v3block/build-bins.sh:45-46 (each build's commit file and SHA256SUMS)"}, "subject": "volume", "name": "blockvolume",
-        "cite": "cmd/blockvolume/main.go:186-198, :201, :214-215, :223-224, :229-231, :237 (the holder's flags as the command line uses them); launched by declared/process.go:235-246 (the wrapper that keeps its pid and writes its exit status)",
+        "cite": "cmd/blockvolume/main.go:186-198, :201, :214-215, :223-224, :229-231, :237 (the holder's flags as the command line uses them; with tls_dir, :188-190 --master-tls-cert, --master-tls-key, --master-ca: its own certificate, CN = --server-id, docs/operator-guide.md:94-95); launched by declared/process.go:235-246 (the wrapper that keeps its pid and writes its exit status)",
         "before": [
           {"name": "layout", "kind": "command", "when": {"field": "volume.layout_id", "equals": ""},
-           "command": ["{{config.bin_dir}}/v3ctl", "resolve", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/v3ctl", "resolve", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "decode": {"kind": "self_reported", "fields": {"outcome": "string", "volume": "string", "layout_id": "string", "store_ready": "bool", "call_ns": "int", "error": "string"},
              "outcome_field": "outcome", "exits": {"ok": 0, "refused": 1, "unknown": 3}, "match": {"volume": "{{volume.name}}"}, "ok_length": {"layout_id": 32}, "detail": "resolve: {{answer.error}}"},
            "on_ok_set": {"volume.layout_id": "{{answer.layout_id}}"},
@@ -311,6 +312,7 @@
           "--durable-blocks", "{{durable_blocks}}", "--durable-blocksize", "4096",
           "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
           "--nvme-listen", "{{volume.nvme_addr}}", {"when": {"field": "volume.netns", "not_equals": ""}, "words": ["--allow-external-nvme-bind"]},
+          {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["--master-tls-cert", "{{config.tls_dir}}/{{volume.server}}.crt", "--master-tls-key", "{{config.tls_dir}}/{{volume.server}}.key", "--master-ca", "{{config.tls_dir}}/ca.crt"]},
           "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}"],
         "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
         "launcher": {"when": {"field": "config.own_script", "not_equals": ""}, "netns": "{{volume.netns}}", 
@@ -523,7 +525,7 @@
            "observe": {"verb": "disconnect", "subsystem": "nqn", "removed": "controllers"}, "failure": "{{why}}",
            "cite": "declared/resolver.go:346-388 (delete through sysfs, certified by a scan); cmd/sw-block/workspace.go:46-48 (the planned hand-over order)"},
           {"name": "detach", "kind": "command", "netns": "{{volume.netns}}", 
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "detach", "--plain", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "120s"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "detach", "--plain", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "120s"],
            "judge": {"kind": "error_body", "action": "detach", "path": "ops chunk detach"},
            "failure": "detach: {{detail}}", "not_run": "{{error}}", "result_failure": {"detach": "{{outcome}}"},
            "answer": {
@@ -539,7 +541,7 @@
            "result": {"sealed_gen": {"template": "{{step.detach.gen}}", "type": "int"}},
            "cite": "cmd/sw-block/chunk.go:83 (dispatch), :268 (--plain); cmd/sw-block/chunk_plain.go:29-35 (the JSON answer and 'sealed HEAD generation: G' on stderr)"},
           {"name": "revoke", "kind": "command",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "revoke", "--replica", "r1", "--epoch", "{{volume.epoch}}", "--sealed-gen", "{{step.detach.gen}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "revoke", "--replica", "r1", "--epoch", "{{volume.epoch}}", "--sealed-gen", "{{step.detach.gen}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "judge": {"kind": "exit_code", "path": "ops workspace revoke"},
            "failure": "revoke: {{output_first_line}}",
            "result_failure": {"revoke_exit": {"template": "{{exit}}", "type": "int"}}, "result_not_run": {"revoke_exit": {"template": "{{exit}}", "type": "int"}},
@@ -549,7 +551,7 @@
            "on_ok_set": {"volume.pid": "", "volume.pid_start": ""},
            "cite": "declared/process.go:175-206 (gone by its recorded pid and start time); cmd/sw-block/workspace.go:46-48 (the holder exits after the revoke)"},
           {"name": "ack", "kind": "poll",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "show", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "show", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "pattern": "(?m)^recorded ACK: r1@{{volume.epoch}} HEAD generation (\\d+)\\r?$", "every_ms": 500, "within_seconds": 30,
            "capture": {"gen": "1"},
            "result": {"ack_gen": "{{step.ack.gen}}"},
@@ -573,7 +575,7 @@
         "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
         "steps": [
           {"name": "move", "kind": "command",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
              "--target-host", "{{volume.next_server}}", "--target-data", "{{volume.next_data_addr}}", "--target-ctrl", "{{volume.next_ctrl_addr}}",
              "--request-id", "{{volume.name}}-move-{{volume.epoch}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "judge": {"kind": "exit_code", "path": "ops workspace move --clean"},
@@ -603,7 +605,7 @@
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--timeout", "30m"],
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2",
          "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
@@ -619,7 +621,7 @@
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--orphans", "--timeout", "30m"],
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--orphans", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2",
          "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
@@ -640,7 +642,7 @@
         "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
         "steps": [
           {"name": "move", "kind": "command",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
              "--target-host", "{{volume.server}}", "--target-data", "{{volume.data_addr}}", "--target-ctrl", "{{volume.ctrl_addr}}",
              "--request-id", "{{volume.name}}-return-{{volume.epoch}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "judge": {"kind": "exit_code", "path": "ops workspace move --clean"},
@@ -758,7 +760,7 @@
         {
           "name": "head",
           "command": [
-            "{{config.bin_dir}}/sw-block",
+            {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block",
             "ops",
             "chunk",
             "show",
@@ -868,7 +870,7 @@
         {
           "name": "workspace",
           "command": [
-            "{{config.bin_dir}}/sw-block",
+            {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block",
             "ops",
             "workspace",
             "show",
@@ -1001,7 +1003,7 @@
       "record": {"volume": "{{volume.name}}", "args": {"host": {"template": "{{volume.host}}", "optional": true}}},
       "variants": [
         {
-          "netns": "{{volume.netns}}", "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
+          "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
           "runner_deadline_seconds": 90,
           "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout 60s: POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON)",
           "decode": {"kind": "error_body", "path": "ops chunk cut"}

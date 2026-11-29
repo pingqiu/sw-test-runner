@@ -482,7 +482,7 @@ func masterAnswers(ctx context.Context, node runner, e opEnv, vol string) bool {
 	if vol == "" {
 		return false
 	}
-	stdout, _, code, err := node.Run(ctx, fmt.Sprintf("%s resolve --master %s --volume %s", shellQuote(e.v3ctl()), shellQuote(e.master), shellQuote(vol)))
+	stdout, _, code, err := node.Run(ctx, e.cliEnv()+fmt.Sprintf("%s resolve --master %s --volume %s", shellQuote(e.v3ctl()), shellQuote(e.master), shellQuote(vol)))
 	if err != nil {
 		return false
 	}

@@ -52,6 +52,9 @@ type opEnv struct {
 	bin, master, filer, chunkPath, root, client string
 	// The run's ownership (m0-own.sh): its script, work directory and token.
 	ownScript, work, owner string
+	// tlsDir holds the run's certificates for blockmaster's mutual TLS (the
+	// runner's client pair and the CA); "" for a plaintext master.
+	tlsDir string
 	// expect is the step's declared outcome ("refused"), recorded in its
 	// invocation so the checkers know which refusal the scenario expected.
 	// Per step, never per verb: any other refusal still fails the run.
@@ -72,6 +75,18 @@ type opEnv struct {
 
 func (e opEnv) cli() string   { return e.bin + "/sw-block" }
 func (e opEnv) v3ctl() string { return e.bin + "/v3ctl" }
+
+// cliEnv is the shell prefix that gives sw-block and v3ctl the runner's
+// client certificate for blockmaster's mutual TLS (SW_BLOCK_TLS_CERT, _KEY,
+// _CA: cmd/sw-block/failover.go:28, docs/operator-guide.md:95-96
+// at the pin; v3ctl dials as the CLI does), from tls_dir's runner.crt,
+// runner.key and ca.crt; "" when tls_dir is unset (a plaintext master).
+func (e opEnv) cliEnv() string {
+	if e.tlsDir == "" {
+		return ""
+	}
+	return "env " + strings.Join(quoteAll([]string{"SW_BLOCK_TLS_CERT=" + e.tlsDir + "/runner.crt", "SW_BLOCK_TLS_KEY=" + e.tlsDir + "/runner.key", "SW_BLOCK_TLS_CA=" + e.tlsDir + "/ca.crt"}), " ") + " "
+}
 
 // opVolume is the runner's own state of one volume between operations: where
 // it may be served and by which process. It is not a judgment of anything.
@@ -226,7 +241,8 @@ func opConfig(actx *tr.ActionContext, act tr.Action, name string) (runner, opEnv
 	e := opEnv{bin: opParam(act, actx, "bin_dir"), master: opParam(act, actx, "master"), filer: opParam(act, actx, "filer"),
 		chunkPath: opParam(act, actx, "chunk_path"), root: opParam(act, actx, "root"), client: opParam(act, actx, "client"),
 		lockDirs: opParam(act, actx, "lock_dirs_test_only") == "true", expect: optionalParam(act, "expect"),
-		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner")}
+		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner"),
+		tlsDir: opParam(act, actx, "tls_dir")}
 	if e.expect != "" && e.expect != tr.OutcomeRefused {
 		return nil, opEnv{}, fmt.Errorf("%s: expect %q; a step may declare only %q", name, e.expect, tr.OutcomeRefused)
 	}
@@ -616,7 +632,7 @@ func contains(set []string, v string) bool {
 // workspace runs one `sw-block ops workspace` command of vol (the master's
 // workspace view: the settle step of faults.go reads its show).
 func (e opEnv) workspace(ctx context.Context, node runner, vol string, args ...string) (string, string, int, error) {
-	return node.Run(ctx, shellQuote(e.cli())+" ops workspace "+strings.Join(quoteAll(append(args, "--master", e.master, "--volume", vol)), " "))
+	return node.Run(ctx, e.cliEnv()+shellQuote(e.cli())+" ops workspace "+strings.Join(quoteAll(append(args, "--master", e.master, "--volume", vol)), " "))
 }
 
 // observeChunkShow records the answer of `ops chunk show`: HEAD's generation,
