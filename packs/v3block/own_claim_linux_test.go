@@ -173,7 +173,23 @@ func TestOwnSpawnNamesABindLostAfterThePreflightAsTheEnvironment(t *testing.T) {
 	}
 	p := strconv.Itoa(freePort(t))
 	lost := func(port string) []string {
-		return []string{"bash", "-c", "echo 'listen tcp 127.0.0.1:" + port + ": bind: address already in use'; exit 1"}
+		// Keep the fake daemon alive until spawn owns this exact identity.
+		// An immediate exit races the launcher's /proc read and exercises
+		// the earlier fail-closed ownership path instead of bind attribution.
+		return []string{"bash", "-c", `
+work=$1 port=$2
+stat=$(cat /proc/$$/stat) || exit 125
+start=$(printf '%s\n' "${stat##*) }" | awk '{print $20}')
+for i in $(seq 1 200); do
+  if awk -v pid="$$" -v start="$start" '$1 == pid && $2 == start {found=1} END {exit !found}' "$work/owned" 2>/dev/null; then
+    echo "listen tcp 127.0.0.1:$port: bind: address already in use"
+    exit 1
+  fi
+  sleep 0.01
+done
+echo 'bind fixture did not observe its ownership record' >&2
+exit 125
+`, "bind-failure-fixture", work, port}
 	}
 	// No longer held: the environment.
 	out, code := own(t, nil, append([]string{"spawn", work, tok, "daemon", p, "--"}, lost(p)...)...)
