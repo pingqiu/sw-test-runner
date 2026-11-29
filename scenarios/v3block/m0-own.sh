@@ -328,6 +328,10 @@ teardown)
     sleep 0.25
   done
   [ -z "$left" ] || { echo "m0-own: controllers of this run remain after 10 s:$left" >&2; rc=1; }
+  # The leftover judged above is this run's prefix only; the machine's
+  # totals are information, never judged (other runs own the rest).
+  nc=0; for d in "$SYS"/nvme*; do [ -e "$d" ] && nc=$((nc + 1)); done
+  echo "m0-own: machine totals (information, not judged): $nc NVMe controllers"
   exit $rc ;;
 *) die "usage: claim | preflight | spawn | record | pause | continue | teardown" ;;
 esac

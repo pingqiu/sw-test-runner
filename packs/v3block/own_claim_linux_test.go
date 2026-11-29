@@ -54,7 +54,7 @@ func TestOwnClaimRefusesAHeldSlotNamingItsHolder(t *testing.T) {
 	// Disjoint slots run side by side.
 	claimed(t, env, filepath.Join(dir, "run3"), "22 32", "false")
 	// The teardown releases the claim: the slot can be claimed again.
-	if out, code := own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", w1, tok, "nqn.x:t-"); code != 0 {
+	if out, code := own(t, append(env, "NVME_SYSFS="+t.TempDir()), "teardown", w1, tok, "nqn.x:t-"); code != 0 || !strings.Contains(out, "machine totals (information, not judged)") {
 		t.Fatalf("teardown: exit %d %q", code, out)
 	}
 	claimed(t, env, w2, "31 40", "false")

@@ -87,3 +87,22 @@ func TestSequentialPlanIsFiveRunsOneSeedEach(t *testing.T) {
 		}
 	}
 }
+
+// A plan whose ports can lie in the kernel's ephemeral range is refused
+// before any run starts (each run's preflight would refuse it): the default
+// night (port base 20000, five runs 1000 apart) puts runs 3 and 4's gRPC
+// ports (33000, 34000) inside Linux's default range 32768-60999; a port
+// base of 10000 keeps every run outside it.
+func TestPlanRefusesPortsInTheEphemeralRange(t *testing.T) {
+	runs := plan(20261127, 4, 300, 300, 20000, 1000)
+	bad := ephemeralOverlap(runs, 32768, 60999)
+	if len(bad) != 2 || !strings.Contains(bad[0], "run 3 ports 33000-33002") || !strings.Contains(bad[1], "run 4 ports 34000-34002") {
+		t.Fatalf("the default night: %v", bad)
+	}
+	if bad := ephemeralOverlap(plan(20261127, 4, 300, 300, 10000, 1000), 32768, 60999); len(bad) != 0 {
+		t.Fatalf("port base 10000: %v", bad)
+	}
+	if bad := ephemeralOverlap(planSequential(20261127, 5, 300, 32000, 1000), 32768, 60999); len(bad) == 0 {
+		t.Fatal("a slot crossing into the range passed")
+	}
+}
