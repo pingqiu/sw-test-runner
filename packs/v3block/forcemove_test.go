@@ -1,0 +1,242 @@
+package v3block
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// The product's texts, as cmd/sw-block/workspace.go prints them.
+const (
+	fmIssued     = "forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r1@4 on b-v1 (kept HEAD gen 7, remote LSN 1234)\nrestored to the last published image ...\nnext: start volume v1 on b-v1 (this command moved authority only)\n"
+	fmRefusedErr = "sw-block ops workspace force-move: refused by the master (nothing moved): rpc error: code = FailedPrecondition desc = forced move barrier\nsw-block ops workspace force-move: admissible at 2026-12-02T00:01:05.5Z, master clock (the lease horizon plus clock skew); wait, there is no bypass\n"
+	fmPreviewNo  = "preview (advisory): at master time 2026-12-02T00:00:30Z, may change; admission is re-checked at the move. Nothing was written; this is not a confirmation.\nforced move not admitted: the lease horizon has not passed\nadmissible at 2026-12-02T00:01:05.5Z, master clock\nHEAD now: gen 7, epoch 3, holder a-v1, remote LSN 1234, published at unknown\n"
+	fmPreviewYes = "preview (advisory): at master time 2026-12-02T00:02:00Z, may change; admission is re-checked at the move. Nothing was written; this is not a confirmation.\nforced move admitted\nHEAD now: gen 7, epoch 3, holder a-v1, remote LSN 1234, published at unknown\nif moved now: writes with LSN <= 1234 are kept; writes acknowledged after that and before 2026-12-02T00:01:05.5Z, master clock, may be lost\n"
+)
+
+// Every answer maps to the outcome and the fields FM reads: an issued move
+// is ok with kept_gen and kept_lsn; a barrier refusal is refused with
+// reason "barrier", the "admissible at" text in its detail and the time; a
+// preview that is not admitted is REFUSED (FM fails a move answered ok
+// before the barrier, a dry run included); an answer that does not name
+// this move is unknown, never this move.
+func TestForceMoveOutcomeMapsTheProductsAnswers(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		dry            bool
+		exit           int
+		out, errOut    string
+		want, reason   string
+		gen, lsn       uint64
+		admissibleNs   bool
+		detailContains string
+	}{
+		{name: "issued", exit: 0, out: fmIssued, want: tr.OutcomeOK, gen: 7, lsn: 1234},
+		{name: "issued, lost range not proven", exit: 4, out: fmIssued, errOut: "sw-block ops workspace force-move: lost range load failed", want: tr.OutcomeOK, gen: 7, lsn: 1234, detailContains: "not proven"},
+		{name: "another volume's move", exit: 0, out: strings.Replace(fmIssued, "volume v1", "volume v2", 1), want: tr.OutcomeUnknown},
+		{name: "another request's move", exit: 0, out: strings.Replace(fmIssued, "v1-force-3", "v1-force-9", 1), want: tr.OutcomeUnknown},
+		{name: "exit 0 with no issued line", exit: 0, out: "something else\n", want: tr.OutcomeUnknown},
+		{name: "the barrier refuses", exit: 1, errOut: fmRefusedErr, want: tr.OutcomeRefused, reason: "barrier", admissibleNs: true, detailContains: "admissible at"},
+		{name: "another refusal", exit: 1, errOut: "sw-block ops workspace force-move: refused by the master (nothing moved): epoch mismatch\n", want: tr.OutcomeRefused, reason: "refused"},
+		{name: "refused locally", exit: 2, errOut: "bad confirm\n", want: tr.OutcomeRefused, reason: "refused_locally"},
+		{name: "unknown", exit: 3, errOut: "outcome unknown: rerun with the SAME --request-id v1-force-3\n", want: tr.OutcomeUnknown},
+		{name: "not authorized", exit: 5, want: tr.OutcomeRefused, reason: "not_authorized"},
+		{name: "preview not admitted", dry: true, exit: 0, out: fmPreviewNo, want: tr.OutcomeRefused, reason: "barrier", admissibleNs: true, detailContains: "admissible at"},
+		{name: "preview admitted", dry: true, exit: 0, out: fmPreviewYes, want: tr.OutcomeOK},
+		{name: "preview with no verdict", dry: true, exit: 0, out: "preview (advisory): ...\n", want: tr.OutcomeUnknown},
+		{name: "preview call unknown", dry: true, exit: 3, errOut: "the preview failed; nothing was written\n", want: tr.OutcomeUnknown},
+	} {
+		got, res := forceMoveOutcome(c.dry, "v1", "v1-force-3", c.exit, c.out, c.errOut)
+		if got != c.want {
+			t.Errorf("%s: outcome %s, want %s (%v)", c.name, got, c.want, res)
+			continue
+		}
+		if c.reason != "" && res["reason"] != c.reason {
+			t.Errorf("%s: reason %v, want %s", c.name, res["reason"], c.reason)
+		}
+		if c.want == tr.OutcomeOK && !c.dry && (res["kept_gen"] != c.gen || res["kept_lsn"] != c.lsn) {
+			t.Errorf("%s: kept %v/%v, want %d/%d", c.name, res["kept_gen"], res["kept_lsn"], c.gen, c.lsn)
+		}
+		if _, ok := res["admissible_at_ns"]; ok != c.admissibleNs {
+			t.Errorf("%s: admissible_at_ns present %v, want %v (%v)", c.name, ok, c.admissibleNs, res)
+		}
+		if d, _ := res["detail"].(string); c.detailContains != "" && !strings.Contains(d, c.detailContains) {
+			t.Errorf("%s: detail %q lacks %q", c.name, d, c.detailContains)
+		}
+	}
+}
+
+// The command is the documented one (--confirm-forced V@EPOCH retyped,
+// --dry-run only for a preview); a missing parameter is refused before any
+// command.
+func TestForceMoveArgs(t *testing.T) {
+	argv, why := forceMoveArgs("m:9180", "v1", "3", "b-v1", "10.88.1.1:21010", "10.88.1.1:21011", "v1-force-3", true)
+	if why != "" || strings.Join(argv, " ") != "ops workspace force-move --master m:9180 --volume v1 --target-host b-v1 --target-data 10.88.1.1:21010 --target-ctrl 10.88.1.1:21011 --request-id v1-force-3 --confirm-forced v1@3 --dry-run" {
+		t.Fatalf("%q %s", argv, why)
+	}
+	if argv, _ := forceMoveArgs("m", "v1", "3", "h", "d", "c", "r", false); argv[len(argv)-1] == "--dry-run" {
+		t.Fatal("a real move carries --dry-run")
+	}
+	for _, c := range [][7]string{{"", "v1", "3", "h", "d", "c", "r"}, {"m", "v1", "", "h", "d", "c", "r"}, {"m", "v1", "x", "h", "d", "c", "r"}, {"m", "v1", "3", "h", "", "c", "r"}} {
+		if _, why := forceMoveArgs(c[0], c[1], c[2], c[3], c[4], c[5], c[6], false); why == "" {
+			t.Errorf("%v: not refused", c)
+		}
+	}
+}
+
+// Through the history, as FM reads it: verb force_move, args.dry_run a JSON
+// boolean, request and confirm; the barrier refusal and the admitted move's
+// kept_gen and kept_lsn in the completion; a refused-locally attempt sends
+// no command.
+func TestForceMoveRecordsTheFMContract(t *testing.T) {
+	node := (&fakeNode{}).on("force-move", fakeAnswer{out: fmPreviewNo}, fakeAnswer{errOut: fmRefusedErr, code: 1}, ok(fmIssued))
+	actx, p := deadlineCtx(t, node)
+	params := func(dry string) map[string]string {
+		return map[string]string{"volume": "v1", "epoch": "3", "target_host": "b-v1", "target_data": "10.88.1.1:21010", "target_ctrl": "10.88.1.1:21011", "dry_run": dry}
+	}
+	for _, dry := range []string{"true", "false", "false"} {
+		if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: params(dry)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "epoch": "3"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	var inv, done []tr.HistoryRecord
+	for _, r := range historyRecords(t, p) {
+		switch {
+		case r.Kind == tr.HistoryInvoke && r.Verb == "force_move":
+			inv = append(inv, r)
+		case r.Kind == tr.HistoryComplete:
+			done = append(done, r)
+		}
+	}
+	if len(inv) != 4 || len(done) != 4 {
+		t.Fatalf("invokes %d, completions %d", len(inv), len(done))
+	}
+	if d, ok := inv[0].Args["dry_run"].(bool); !ok || !d || inv[0].Args["request"] != "v1-force-3" || inv[0].Args["confirm"] != "v1@3" || inv[0].Args["target_host"] != "b-v1" {
+		t.Fatalf("dry-run invoke args %v", inv[0].Args)
+	}
+	if d, ok := inv[1].Args["dry_run"].(bool); !ok || d {
+		t.Fatalf("move invoke dry_run %v", inv[1].Args["dry_run"])
+	}
+	if done[0].Outcome != tr.OutcomeRefused || done[0].Result["reason"] != "barrier" {
+		t.Fatalf("preview completion %+v", done[0])
+	}
+	if done[1].Outcome != tr.OutcomeRefused || done[1].Result["reason"] != "barrier" || !strings.Contains(done[1].Result["detail"].(string), "admissible at") {
+		t.Fatalf("barrier completion %+v", done[1])
+	}
+	if done[2].Outcome != tr.OutcomeOK || done[2].Result["kept_gen"] != float64(7) || done[2].Result["kept_lsn"] != float64(1234) {
+		t.Fatalf("move completion %+v", done[2])
+	}
+	if done[3].Outcome != tr.OutcomeRefused || done[3].Result["reason"] != "refused_locally" {
+		t.Fatalf("refused-locally completion %+v", done[3])
+	}
+	n := 0
+	for _, c := range node.calls {
+		if strings.Contains(c, "force-move") {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("%d force-move commands, want 3 (none for the refused-locally attempt)", n)
+	}
+}
+
+// Every captured value is read from the answer, not assumed: varied values
+// (zeros included) come back exactly, the barrier's time is the printed
+// one, and an issued line whose numbers do not parse is unknown.
+func TestForceMoveCapturesExactValues(t *testing.T) {
+	for _, c := range []struct {
+		line         string
+		exit         int
+		gen, lsn, ep uint64
+		host         string
+		proven       bool
+	}{
+		{"forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r2@9 on host-b (kept HEAD gen 0, remote LSN 0)\n", 0, 0, 0, 9, "host-b", true},
+		{"forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r1@4 on b-v1 (kept HEAD gen 18446744073709551615, remote LSN 42)\n", 4, 18446744073709551615, 42, 4, "b-v1", false},
+	} {
+		got, res := forceMoveOutcome(false, "v1", "v1-force-3", c.exit, c.line, "")
+		if got != tr.OutcomeOK || res["kept_gen"] != c.gen || res["kept_lsn"] != c.lsn || res["new_epoch"] != c.ep || res["new_host"] != c.host || res["lost_range_proven"] != c.proven {
+			t.Errorf("%q: %s %v", c.line, got, res)
+		}
+	}
+	over := "forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r1@4 on b-v1 (kept HEAD gen 18446744073709551616, remote LSN 1)\n"
+	if got, res := forceMoveOutcome(false, "v1", "v1-force-3", 0, over, ""); got != tr.OutcomeUnknown {
+		t.Errorf("an overflowing generation: %s %v", got, res)
+	}
+	_, res := forceMoveOutcome(false, "v1", "v1-force-3", 1, "", fmRefusedErr)
+	if want := int64(1796169665500000000); res["admissible_at_ns"] != want {
+		t.Errorf("admissible_at_ns %v, want %d (2026-12-02T00:01:05.5Z)", res["admissible_at_ns"], want)
+	}
+	_, res = forceMoveOutcome(true, "v1", "v1-force-3", 0, strings.Replace(fmPreviewNo, "00:01:05.5Z", "07:30:00Z", 1), "")
+	if want := int64(1796196600000000000); res["admissible_at_ns"] != want {
+		t.Errorf("preview admissible_at_ns %v, want %d (2026-12-02T07:30:00Z)", res["admissible_at_ns"], want)
+	}
+}
+
+// dry_run is exactly true or false: a misspelt, upper-case, unresolved or
+// absent value is refused locally and sends no command at all (it must
+// never select the real move); each missing parameter alone is refused the
+// same way.
+func TestForceMoveRefusesBadParamsWithNoCommand(t *testing.T) {
+	full := map[string]string{"volume": "v1", "epoch": "3", "target_host": "b-v1", "target_data": "10.88.1.1:21010", "target_ctrl": "10.88.1.1:21011", "dry_run": "true"}
+	cases := map[string]map[string]string{}
+	for _, bad := range []string{"tru", "TRUE", "True", "1", "{{dry}}", ""} {
+		p := map[string]string{}
+		for k, v := range full {
+			p[k] = v
+		}
+		p["dry_run"] = bad
+		cases["dry_run "+bad] = p
+	}
+	for _, missing := range []string{"volume", "epoch", "target_host", "target_data", "target_ctrl"} {
+		p := map[string]string{}
+		for k, v := range full {
+			if k != missing {
+				p[k] = v
+			}
+		}
+		cases["no "+missing] = p
+	}
+	for name, params := range cases {
+		node := (&fakeNode{}).on("force-move", ok(fmIssued))
+		actx, p := deadlineCtx(t, node)
+		if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: params}); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		var done []tr.HistoryRecord
+		for _, r := range historyRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				done = append(done, r)
+			}
+		}
+		if len(done) != 1 || done[0].Outcome != tr.OutcomeRefused || done[0].Result["reason"] != "refused_locally" {
+			t.Errorf("%s: %+v", name, done)
+		}
+		if node.issued("force-move") {
+			t.Errorf("%s: a force-move command was sent", name)
+		}
+	}
+	for _, dry := range []string{"true", "false"} { // the valid values do send one command
+		node := (&fakeNode{}).on("force-move", ok(fmPreviewYes), ok(fmIssued))
+		actx, _ := deadlineCtx(t, node)
+		params := map[string]string{}
+		for k, v := range full {
+			params[k] = v
+		}
+		params["dry_run"] = dry
+		if _, err := v3OpForceMove(context.Background(), actx, tr.Action{Params: params}); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		if !node.issued("force-move") || (dry == "true") != node.issued("--dry-run") {
+			t.Errorf("dry_run %s: commands %v", dry, node.calls)
+		}
+	}
+}
