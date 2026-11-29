@@ -23,7 +23,8 @@
    {"case": "kill_unrecovered_in_history", "kind": "coverage", "checkers": "C6", "why": "a kill with no healthy point after it where the history ends before the restart, or after a restart answered ok but before a healthy record after it: no evidence of the recovery either way"},
    {"case": "incomplete_history", "kind": "coverage", "checkers": "every checker", "why": "an empty history, or one without its end record: an unfinished history judges nothing, so every checker answers FAIL (coverage) with that one reason; never a product violation"},
    {"case": "stall_harness", "kind": "coverage", "checkers": "C0", "why": "a blockmaster restart unknown because the stall watch fired, with the process stopped (state T) and the history recording the harness stopping that pid and start (the kill during start's own attempt record): the harness's doing, no product finding; the run fails (coverage)"},
-   {"case": "stall_product", "kind": "violation", "checkers": "C0", "why": "a blockmaster restart unknown because the stall watch fired with the process not stopped (any state but T): a product finding candidate, named with the stall file, the goroutine dump and the main goroutine's top frames"}
+   {"case": "stall_product", "kind": "violation", "checkers": "C0", "why": "a blockmaster restart unknown because the stall watch fired with the process not stopped (any state but T): a product finding candidate, named with the stall file, the goroutine dump and the main goroutine's top frames"},
+   {"case": "restart_harness_ended", "kind": "coverage", "checkers": "C0", "why": "a blockmaster restart during which the stall watch SENT its SIGQUIT: a Go process dumps every goroutine and exits (status 2), so the restart's outcome is the harness's: coverage, never resolved; the stall itself is classed separately (stall_harness, stall_product, or unknown environment)"}
   ]
  },
  "bounds": [],

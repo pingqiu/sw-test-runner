@@ -503,7 +503,7 @@ KIND_NAMES = ('violation', 'coverage', 'note')
 # The cases this module names; checks.json must give each its kind.
 CASES = ('not_exercised', 'context', 'unread_write', 'deleted_unobserved', 'unknown_unobserved', 'unknown_unplaced',
          'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history',
-         'stall_harness', 'stall_product')
+         'stall_harness', 'stall_product', 'restart_harness_ended')
 FINDING_KINDS = {}   # case -> kind (checks.json finding_kinds), set by load_product
 
 
@@ -598,12 +598,26 @@ def c0(recs):
             # each attempt's process was killed, none during its start. The
             # cell was not exercised: coverage, not an unresolved outcome.
             f.append(Coverage('cell not exercised: %s: %s' % (name, (comp.get('result') or {}).get('detail', ''))))
-        elif comp['outcome'] == 'unknown' and stall_of(recs, inv, comp) is not None:
-            # A master restart unknown because the stall watch fired: classed
-            # by the evidence the history holds (stall_class), never resolved.
-            kind, text = stall_class(recs, inv, stall_of(recs, inv, comp))
-            (env if kind == 'environment' else f).append(text)
         elif comp['outcome'] == 'unknown':
+            stalled = stall_of(recs, inv, comp)
+            if stalled is not None:
+                # A master restart during which the stall watch fired: two
+                # verdicts. The STALL is classed by the evidence the history
+                # holds (stall_class: harness, unknown environment, or a
+                # product candidate). The RESTART, once the watch SENT its
+                # SIGQUIT (a Go process dumps every goroutine and exits,
+                # status 2), was ended by the harness: coverage, never
+                # resolved. A SIGQUIT not sent (identity changed, recording
+                # failed, result not recorded) leaves the restart unknown,
+                # judged as any unknown below.
+                kind, text = stall_class(recs, inv, stalled)
+                (env if kind == 'environment' else f).append(text)
+                res = stalled.get('result') or {}
+                if res.get('sigquit') == 'sent':
+                    f.append(Finding('%s: harness-ended: the stall watch sent SIGQUIT to pid %s (start %s; a Go process dumps its goroutines and exits): '
+                                     'the restart\'s outcome is the harness\'s, not judged (stall seq %d)'
+                                     % (name, res.get('pid'), res.get('start'), stalled['seq']), 'restart_harness_ended'))
+                    continue
             state, why = 'not placed: C6 does not judge this history', []
             if placing:
                 _, state, why, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
@@ -623,7 +637,9 @@ def c0(recs):
             f.append('fault left applied: %s on %s (applied at seq %d, no fault_restore completed ok after it)' % (key, resource, start))
     if env and not f:
         return {'verdict': 'UNKNOWN', 'findings': env, 'judged': judged}
-    return verdict(f + env, judged=judged)
+    # Beside other findings an unknown environment stays what it is: not a
+    # product finding and not the harness's (a note, deciding nothing).
+    return verdict(f + [Note(x) for x in env], judged=judged)
 
 
 def stall_of(recs, inv, comp):
@@ -666,13 +682,13 @@ def stall_class(recs, inv, stall):
     if state == 'T':
         by = harness_stop_of(recs, pid, start)
         if by is not None:
-            return 'harness', Finding('%s: pid %s (start %s) stopped (state T) by the harness: the kill during start seq %d stopped that pid and start; '
+            return 'harness', Finding('%s: stall: pid %s (start %s) stopped (state T) by the harness: the kill during start seq %d stopped that pid and start; '
                                       'no product finding' % (name, pid, start, by), 'stall_harness')
-        return 'environment', ('%s: pid %s (start %s) stopped (state T) with no harness stop of it recorded: something else stopped it '
+        return 'environment', ('%s: stall: pid %s (start %s) stopped (state T) with no harness stop of it recorded: something else stopped it '
                                '(unknown environment, not a product finding)' % (name, pid, start))
     frames = res.get('dump_frames') if isinstance(res.get('dump_frames'), list) else []
     top = '; '.join(str(x) for x in frames[:5]) if frames else 'no goroutine 1 in the dump'
-    return 'product', Finding('%s: product finding candidate: %s pid %s stalled %s ms after its store reload with no listen line (state %s, wchan %s); '
+    return 'product', Finding('%s: stall: product finding candidate: %s pid %s stalled %s ms after its store reload with no listen line (state %s, wchan %s); '
                               'stall file %s; goroutine dump in %s; goroutine 1 %s: %s'
                               % (name, MASTER, pid, res.get('since_reload_ms'), state, res.get('wchan'), res.get('file'), res.get('log'),
                                  res.get('dump_header') or '', top), 'stall_product')

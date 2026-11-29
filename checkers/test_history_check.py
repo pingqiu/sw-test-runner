@@ -2125,15 +2125,23 @@ class C0StalledMasterRestart(unittest.TestCase):
         self.assertTrue(f and 'the kill during start seq 2 stopped that pid and start; no product finding' in f[0], v)
 
     def test_red_state_t_without_a_harness_stop_is_unknown_environment(self):
+        # The stall: unknown environment; the restart (SIGQUIT sent):
+        # harness-ended, coverage, so C0 FAILs (coverage) with both named.
         v = hc.check(dump(self.recs('T')))['C0']
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(any('harness-ended' in x for x in v['findings']), v)
         self.assertTrue(any('something else stopped it (unknown environment, not a product finding)' in x for x in v['findings']), v)
 
     def test_red_a_harness_stop_of_another_pid_does_not_make_it_harness(self):
         recs = self.recs('T', harness_stop=True)
         recs[2]['result']['attempts'][0]['start'] = '801'
         v = hc.check(dump(recs))['C0']
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), v)
+        # With the SIGQUIT not sent, the stall alone: UNKNOWN environment
+        # and the restart's unknown judged as before.
+        next(r for r in recs if r.get('verb') == 'stall')['result']['sigquit'] = 'not sent: the identity changed or is unreadable'
+        v = hc.check(dump(recs))['C0']
+        self.assertTrue(any('something else stopped it' in x for x in v['findings']), v)
 
     def test_red_a_sleeping_stall_with_a_dump_is_a_product_candidate(self):
         for state in ('S', 'R', 'D'):
@@ -2142,6 +2150,32 @@ class C0StalledMasterRestart(unittest.TestCase):
             f = [x for x in v['findings'] if 'product finding candidate' in x]
             self.assertTrue(f and 'stall file /w/log/blockmaster-restart1.88.stall' in f[0] and 'goroutine dump in /w/log/blockmaster-restart1.log' in f[0]
                             and 'goroutine 1 goroutine 1 [select]: main.main at /src/cmd/blockmaster/main.go:212' in f[0], (state, f))
+
+    # The architect's addition: the restart and the stall are two verdicts.
+    # Once the watch SENT its SIGQUIT the restart is harness-ended
+    # (coverage); the stall keeps its three-way class.
+    def test_red_sigquit_sent_and_state_s_two_verdicts(self):
+        v = hc.check(dump(self.recs('S')))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        ended = [x for x in v['findings'] if 'harness-ended: the stall watch sent SIGQUIT to pid 88 (start 800' in x]
+        cand = [x for x in v['findings'] if ': stall: product finding candidate' in x]
+        self.assertTrue(ended and hc.kind_of(ended[0]) == 'coverage', v)
+        self.assertTrue(cand and hc.kind_of(cand[0]) == 'violation', v)
+        self.assertFalse(any('outcome unknown' in x for x in v['findings']), v)
+
+    def test_state_t_harness_stop_and_sigquit_sent_is_coverage_only(self):
+        v = hc.check(dump(self.recs('T', harness_stop=True)))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(any('harness-ended' in x for x in v['findings']) and any('by the harness' in x for x in v['findings']), v)
+
+    def test_red_sigquit_not_sent_leaves_the_restart_unknown(self):
+        for q in ('not sent: the identity changed or is unreadable', 'pending', 'failed'):
+            recs = self.recs('S')
+            next(r for r in recs if r.get('verb') == 'stall')['result']['sigquit'] = q
+            v = hc.check(dump(recs))['C0']
+            self.assertFalse(any('harness-ended' in x for x in v['findings']), (q, v))
+            self.assertTrue(any(x.startswith('outcome unknown: restart') and '(unruled)' in x for x in v['findings']), (q, v))
+            self.assertTrue(any('product finding candidate' in x for x in v['findings']), (q, v))
 
     def test_c6_never_resolves_the_restart(self):
         for state in ('T', 'S'):
