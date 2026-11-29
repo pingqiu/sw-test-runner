@@ -2745,6 +2745,112 @@ def _one_clock(recs, name):
                          % (', '.join('seq %d' % q for q in other[:5]), recs[other[0] - 1]['clock'], name)]}
 
 
+def _write_lsn(c, nc):
+    """(before, after] of a write's LSN from its completion (net_cut
+    write_lsn_before and write_lsn_after, or a plain write_lsn as before =
+    after); None when not recorded."""
+    res = c.get('result') or {}
+    isint = lambda v: isinstance(v, int) and not isinstance(v, bool)
+    b, a = res.get(nc['write_lsn_before']), res.get(nc['write_lsn_after'])
+    if isint(b) and isint(a) and b <= a:
+        return (b, a)
+    one = res.get(nc['write_lsn'])
+    return (one, one) if isint(one) else None
+
+
+def forced_move_losses(recs):
+    """The loss each ADMITTED forced move (net_cut.move_verb, not a dry run,
+    answered ok) declares, as the product states it (the architect's ruling
+    on C1 and DUR after a forced move). Its candidates are the old host's
+    acknowledged writes to the moved volume completed before the move's
+    invocation whose LSN interval lies wholly above the move's kept LSN or
+    straddles it (FM counts them as the move's loss). A candidate is
+    declared lost when the move proved its lost range (net_cut.lost_proven)
+    and its acknowledgment lies before the range's end (net_cut.lost_until,
+    master clock), compared on the runner's wall clock (an observation's
+    from_wall_ns - from_mono_ns: the master taken on the runner's clock, as
+    one host's); one acknowledged at or after the end is late (not declared:
+    the stale-write findings judge it); one that cannot be placed (the range
+    unproven, its end not recorded, no wall reading) is unplaced.
+    [{volume, move, kept, cands, declared, late, unplaced, why}], each
+    candidate (invocation, completion, (before, after))."""
+    nc = NET_CUT
+    if not nc:
+        return []
+    ops_ = operations(recs)
+    offs = [r['from_wall_ns'] - r['from_mono_ns'] for r in recs if r['kind'] == 'observe'
+            and isinstance(r.get('from_wall_ns'), int) and isinstance(r.get('from_mono_ns'), int)]
+    off = max(offs) if offs else None
+    out = []
+    for mi, mc in ops_:
+        if mi['verb'] != nc['move_verb'] or (mi.get('args') or {}).get(nc['dry_run_arg']) is True or mc is None or mc['outcome'] != 'ok':
+            continue
+        res = mc.get('result') or {}
+        kept, vol = res.get(nc['kept_lsn']), mi.get('volume')
+        cands = []
+        for i, c in ops_:
+            if i['verb'] == 'write' and i.get('volume') == vol and c is not None and c['outcome'] == 'ok' and c['seq'] < mi['seq'] \
+                    and _fm_host(i, nc) in (nc['host0'], None):
+                lsn = _write_lsn(c, nc)
+                if lsn is not None and isinstance(kept, int) and lsn[1] > kept:
+                    cands.append((i, c, lsn))
+        until = res.get(nc['lost_until'])
+        why = None
+        if res.get(nc['lost_proven']) is not True:
+            why = 'move seq %d did not prove its lost range (%s)' % (mi['seq'], nc['lost_proven'])
+        elif not isinstance(until, int) or isinstance(until, bool):
+            why = 'move seq %d recorded no end of its lost range (%s)' % (mi['seq'], nc['lost_until'])
+        elif off is None:
+            why = 'no observation relates the history\'s clock to wall time (from_wall_ns)'
+        declared, late, unplaced = [], [], []
+        for x in cands:
+            if why is not None:
+                unplaced.append(x)
+            elif x[1]['mono_ns'] + off < until:
+                declared.append(x)
+            else:
+                late.append(x)
+        out.append({'volume': vol, 'move': mi, 'kept': kept, 'cands': cands, 'declared': declared, 'late': late, 'unplaced': unplaced, 'why': why})
+    return out
+
+
+def with_declared_loss(name, core):
+    """C1 or DUR with the product's declared loss after an admitted forced
+    move excluded (forced_move_losses): each declared or unplaced candidate
+    is judged as a write of unknown outcome (it may or may not have
+    survived), each declared one is named "counted by FM as the forced
+    move's loss" with the count beside FM's; unplaced ones, or counts that
+    differ (a late write is not excluded), make the verdict UNKNOWN unless
+    the checker FAILS on its own. Everything else is judged as before: a
+    write at or below the kept LSN read back old is still a violation."""
+    def judged(recs):
+        losses = forced_move_losses(recs)
+        if not losses:
+            return core(recs)
+        lift = {c['seq'] for L in losses for _, c, _ in L['declared'] + L['unplaced']}
+        out = core([dict(r, outcome='unknown') if r['kind'] == 'complete' and r['seq'] in lift else r for r in recs])
+        notes, unknown = [], []
+        for L in losses:
+            ms = L['move']['seq']
+            for i, c, l in L['declared']:
+                notes.append("%s lba %s write seq %d (LSN (%d, %d], above the kept LSN %s of move seq %d): counted by FM as the forced move's loss"
+                             % (L['volume'], (i.get('args') or {}).get('lba'), i['seq'], l[0], l[1], L['kept'], ms))
+            for i, c, l in L['unplaced']:
+                unknown.append('%s lba %s write seq %d (LSN (%d, %d], above the kept LSN %s of move seq %d): %s: whether the move declared it lost is not known (UNKNOWN, not judged)'
+                               % (L['volume'], (i.get('args') or {}).get('lba'), i['seq'], l[0], l[1], L['kept'], ms, L['why']))
+            notes.append('%s: %d write(s) excluded as move seq %d\'s declared loss; FM counts %d' % (name, len(L['declared']), ms, len(L['cands'])))
+            if not L['unplaced'] and len(L['declared']) != len(L['cands']):
+                unknown.append('%s: move seq %d: %d write(s) excluded, FM counts %d: the counts differ (write(s) %s acknowledged at or after the lost range\'s end are not its declared loss) (UNKNOWN)'
+                               % (name, ms, len(L['declared']), len(L['cands']), ', '.join('seq %d' % i['seq'] for i, _, _ in L['late'])))
+        if out['verdict'] == 'FAIL':
+            return dict(out, findings=list(out['findings']) + [Note(x) for x in unknown + notes])
+        if unknown:
+            return dict(out, verdict='UNKNOWN', findings=list(out['findings']) + unknown + notes)
+        return dict(out, findings=list(out['findings']) + notes)
+    judged.__doc__ = core.__doc__
+    return judged
+
+
 def _fm_host(r, nc):
     """The host a record names (args for an invocation, result for an
     observation), or None."""
@@ -3001,6 +3107,10 @@ def fm(recs):
                 continue
             judged += 1
             minv, mcomp = admitted
+            for L in forced_move_losses(recs):
+                if L['move']['seq'] == minv['seq']:
+                    notes.append('%s: FM counts move seq %d\'s loss: %d write(s) acknowledged on host 0 above or straddling the kept LSN %s (%s)'
+                                 % (name, minv['seq'], len(L['cands']), L['kept'], ', '.join('seq %d' % i['seq'] for i, _, _ in L['cands']) or 'none'))
             notes.append('%s: the barrier\'s floor is the printed lease expiry + skew, below the real barrier (the stored horizon): '
                          'this PASS does not show the barrier exact' % name)
             # (2) and (3): host 1's image, from the product's answers.
@@ -3413,7 +3523,7 @@ def nh(recs):
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh}
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

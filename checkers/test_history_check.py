@@ -4426,7 +4426,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                no_dry_run=False, kept=7, gen1=None, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
-               no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None):
+               no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
+               lost_until=90, lost_proven=True):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4491,7 +4492,10 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
         op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'refused', {'detail': refuse_detail}, refuse_at,
            refuse_at if refuse_done is None else refuse_done)
     kl = 3 if kept_lsn is None else kept_lsn
-    kept_res = {'kept_gen': kept, 'kept_lsn': kl, 'new_epoch': 2, 'new_host': 'srv1', 'new_replica': 'r2'}
+    kept_res = {'kept_gen': kept, 'kept_lsn': kl, 'new_epoch': 2, 'new_host': 'srv1', 'new_replica': 'r2', 'exit': 0 if lost_proven else 4,
+                'lost_range_proven': lost_proven}
+    if lost_until is not None:
+        kept_res['lost_until_ns'] = FM_W0 + int(lost_until * S)
     op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', kept_res, 100, 101)
     g1 = (7 if kept is None else kept) + 1 if gen1 is None else gen1
     head1 = {'epoch': epoch1, 'holder': holder1}
@@ -4861,6 +4865,52 @@ class FM(unittest.TestCase):
         v = self.fm(rewrite1=('unknown', N))
         self.assertFalse(any('image value of block 1' in x or "host 1's read seq" in x for x in v['findings']), v)
         self.assertEqual(v['verdict'], 'PASS', v)
+
+    # The architect's ruling: C1 and DUR exclude the forced move's declared loss.
+    def cd(self, **kw):
+        out = hc.check(dump(fm_history(**kw)))
+        return out['C1'], out['DUR'], out['FM']
+
+    def test_the_declared_loss_is_excluded_from_c1_and_dur_counted_once(self):
+        # the smoke's case: lba 1's B (LSN 3) above the kept LSN 2, read back Z
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        c1, dur, fm = self.cd(**base)
+        self.assertNotEqual(c1['verdict'], 'FAIL', c1)
+        for v, n in ((c1, 'C1'), (dur, 'DUR')):
+            self.assertFalse(any('not one of' in x for x in v['findings']), (n, v))
+            self.assertTrue(any("counted by FM as the forced move's loss" in x and 'write seq' in x for x in v['findings']), (n, v))
+            self.assertTrue(any("%s: 1 write(s) excluded as move seq" % n in x and 'FM counts 1' in x for x in v['findings']), (n, v))
+        self.assertEqual(c1['verdict'], 'PASS', c1)
+        self.assertTrue(any("FM counts move seq" in x and '1 write(s) acknowledged on host 0 above or straddling the kept LSN 2' in x for x in fm['findings']), fm)
+
+    def test_red_a_lost_write_at_or_below_the_kept_lsn_still_fails_c1(self):
+        # B at LSN 3 is inside the kept LSN 3: read back Z is a loss the move did not declare
+        c1, _, fm = self.cd(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3))
+        self.assertEqual(c1['verdict'], 'FAIL', c1)
+        self.assertTrue(any('lba 1' in x and 'not one of' in x for x in c1['findings']), c1)
+        self.assertTrue(self.has(fm, 'lost BEFORE the kept image'), fm)
+
+    def test_red_a_write_acknowledged_after_the_lost_range_end_is_not_excluded(self):
+        # the range ends at 5 s, B was acknowledged at 6 s: not declared lost
+        c1, _, _ = self.cd(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), lost_until=5)
+        self.assertEqual(c1['verdict'], 'FAIL', c1)
+        self.assertTrue(any('lba 1' in x and 'not one of' in x for x in c1['findings']), c1)
+        self.assertFalse(any("counted by FM as the forced move's loss" in x for x in c1['findings']), c1)
+
+    def test_red_unequal_counts_are_unknown(self):
+        # the late write read back new (C1 has nothing to fail): 0 excluded, FM counts 1
+        c1, _, _ = self.cd(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), lost_until=5, read1='b' * 64)
+        self.assertEqual(c1['verdict'], 'UNKNOWN', c1)
+        self.assertTrue(any('0 write(s) excluded, FM counts 1: the counts differ' in x for x in c1['findings']), c1)
+
+    def test_red_an_unproven_lost_range_is_unknown(self):
+        c1, dur, _ = self.cd(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), lost_proven=False)
+        self.assertEqual(c1['verdict'], 'UNKNOWN', c1)
+        self.assertTrue(any('did not prove its lost range (lost_range_proven)' in x and 'write seq' in x for x in c1['findings']), c1)
+        self.assertFalse(any('not one of' in x for x in c1['findings']), c1)
+        c1, _, _ = self.cd(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2), lost_until=None)
+        self.assertEqual(c1['verdict'], 'UNKNOWN', c1)
+        self.assertTrue(any('recorded no end of its lost range (lost_until_ns)' in x for x in c1['findings']), c1)
 
     # (4) two holders, with no kill drawn
     def test_red_host_0_acknowledges_after_host_1_serves(self):

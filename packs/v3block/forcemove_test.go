@@ -169,6 +169,20 @@ func TestForceMoveCapturesExactValues(t *testing.T) {
 	if got, res := forceMoveOutcome(false, "v1", "v1-force-3", 0, over, ""); got != tr.OutcomeUnknown {
 		t.Errorf("an overflowing generation: %s %v", got, res)
 	}
+	// The lost range's readout: the preserved LSN and the until time.
+	readout := "forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r1@4 on b-v1 (kept HEAD gen 7, remote LSN 3)\n" +
+		"volume v1 restored to the last published image at an unknown time (no filer time was recorded) (gen 7, LSN 3): writes with LSN <= 3 are preserved; " +
+		"writes acknowledged by r1@3 after that and before 2026-12-02T00:01:05.5Z, master clock, may be lost; the upper bound is a time, not an LSN.\n"
+	if _, res := forceMoveOutcome(false, "v1", "v1-force-3", 0, readout, ""); res["lost_after_lsn"] != uint64(3) || res["lost_until_ns"] != int64(1796169665500000000) {
+		t.Errorf("the lost range: %v", res)
+	}
+	noImage := "forced move issued: volume v1 request v1-force-3: r1@3 on a-v1 -> r1@4 on b-v1 (kept HEAD gen 0, remote LSN 0)\nno remote image exists: everything written by r1@3 is lost.\n"
+	if _, res := forceMoveOutcome(false, "v1", "v1-force-3", 0, noImage, ""); res["lost_all"] != true || res["lost_until_ns"] != nil {
+		t.Errorf("no remote image: %v", res)
+	}
+	if _, res := forceMoveOutcome(false, "v1", "v1-force-3", 0, fmIssued, ""); res["lost_until_ns"] != nil || res["lost_all"] != nil {
+		t.Errorf("no readout printed: %v", res)
+	}
 	_, res := forceMoveOutcome(false, "v1", "v1-force-3", 1, "", fmRefusedErr)
 	if want := int64(1796169665500000000); res["admissible_at_ns"] != want {
 		t.Errorf("admissible_at_ns %v, want %d (2026-12-02T00:01:05.5Z)", res["admissible_at_ns"], want)
