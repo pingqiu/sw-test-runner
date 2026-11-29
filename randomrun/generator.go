@@ -365,8 +365,13 @@ type queued struct {
 	state string
 }
 
-// propose numbers an operation and counts it in the coverage.
+// propose numbers an operation and counts it in the coverage. A model
+// proposing the scenario-only expect is a broken model: it panics, never
+// runs (CheckGenerated).
 func (g *Generator) propose(o Op) Op {
+	if err := CheckGenerated(o); err != nil {
+		panic(err)
+	}
 	g.no++
 	o.No = g.no
 	g.cells[o.Action+"|"+g.m.State(o.Volume)]++

@@ -75,6 +75,9 @@ type StepsOf struct {
 
 // SeqStep is one step of a sequence.
 type SeqStep struct {
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns   string     `json:"netns,omitempty"`
 	Name    string     `json:"name"`
 	Kind    string     `json:"kind"`
 	Cite    string     `json:"cite"`
@@ -245,6 +248,9 @@ func (f *File) checkSequence(a *Action, keys, run map[string]bool) error {
 		seen[st.Name] = true
 		changes = changes || st.Name == q.ChangesFrom
 		base := defined(captured)
+		if err := base(st.Netns); err != nil {
+			return fmt.Errorf("%s: netns: %w", at, err)
+		}
 		fail := map[string]bool{}
 		for k := range captured {
 			fail[k] = true
@@ -467,6 +473,10 @@ func (x *Executor) sequence(s *scope, actx *tr.ActionContext, act tr.Action, a *
 // seqStep runs one step: held, or its outcome and detail (res updated in
 // place; a NotRunDropsResult step empties it).
 func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep, res map[string]any, set func(k, val string) error) (string, string, bool) {
+	node, err := s.nodeIn(st.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, "netns: " + err.Error(), false
+	}
 	failWith := func(outcome string, extra map[string]Value, tpl string) (string, string, bool) {
 		_ = x.values(s, res, extra)
 		msg, _ := s.expand(tpl)
@@ -493,7 +503,7 @@ func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		n, why := x.DeviceDisconnect(ctx, s.node, st.Resolver, nqn)
+		n, why := x.DeviceDisconnect(ctx, node, st.Resolver, nqn)
 		if ref, ok := OpOf(ctx); ok && st.Observe != nil {
 			var removed any
 			if n >= 0 {
@@ -520,7 +530,7 @@ func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		if why := WaitGone(ctx, s.node, pid, start, time.Duration(st.WithinSeconds)*time.Second); why != "" {
+		if why := WaitGone(ctx, node, pid, start, time.Duration(st.WithinSeconds)*time.Second); why != "" {
 			s.vals["why"] = why
 			return failWith(tr.OutcomeUnknown, nil, st.Failure)
 		}
@@ -538,9 +548,9 @@ func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		run := s.node.Run
+		run := node.Run
 		if st.AsRoot {
-			run = s.node.RunRoot
+			run = node.RunRoot
 		}
 		for end := time.Now().Add(time.Duration(st.WithinSeconds) * time.Second); time.Now().Before(end); {
 			stdout, _, code, err := Call(ctx, run, cmd)
@@ -563,9 +573,9 @@ func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep
 		if err != nil {
 			return tr.OutcomeUnknown, err.Error(), false
 		}
-		run := s.node.Run
+		run := node.Run
 		if st.AsRoot {
-			run = s.node.RunRoot
+			run = node.RunRoot
 		}
 		stdout, stderr, code, err := Call(ctx, run, cmd)
 		s.vals["exit"], s.vals["error"] = strconv.Itoa(code), ""

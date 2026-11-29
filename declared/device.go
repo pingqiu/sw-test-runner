@@ -34,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,6 +43,9 @@ import (
 
 // DeviceLookup is a device action's lookup of the subject's block device.
 type DeviceLookup struct {
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns         string `json:"netns,omitempty"`
 	Resolver      string `json:"resolver"`
 	Subsystem     string `json:"subsystem"`
 	WithinSeconds int    `json:"within_seconds"`
@@ -60,12 +64,20 @@ type Input struct {
 
 // IO is a device action's I/O command and the reading of its answer.
 type IO struct {
+	// Netns, when it expands to a name, runs the step's commands inside that
+	// network namespace (netns.go).
+	Netns                 string `json:"netns,omitempty"`
 	Command               []Word `json:"command"`
 	AsRoot                bool   `json:"as_root,omitempty"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
-	Cite                  string `json:"cite"`
-	OKStdout              string `json:"ok_stdout,omitempty"`
-	Failure               string `json:"failure"`
+	// WithinParam, when set, names an int param of the action that SHORTENS
+	// the I/O's runner deadline for one step (1..RunnerDeadlineSeconds
+	// seconds; its default is the declared deadline): an I/O a scenario
+	// expects not to answer ends sooner. Never longer than declared.
+	WithinParam string `json:"within_param,omitempty"`
+	Cite        string `json:"cite"`
+	OKStdout    string `json:"ok_stdout,omitempty"`
+	Failure     string `json:"failure"`
 	// Result is recorded on ok; ResultUnanswered is added to the result of
 	// an I/O that gave no answer (its deadline ended it, or it could not run).
 	Result           map[string]string `json:"result,omitempty"`
@@ -92,6 +104,10 @@ type AfterRead struct {
 	Before                string `json:"before,omitempty"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
 	Cite                  string `json:"cite"`
+	// Netns, when it expands to a name, runs the read inside that network
+	// namespace (netns.go): a holder's status endpoint on a namespace's
+	// loopback (T8's host 0).
+	Netns string `json:"netns,omitempty"`
 }
 
 // afterOKNamesCollide refuses after_ok names (its result, its before name,
@@ -163,6 +179,17 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 	id := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", st.ReplicaID, v.ReplicaID, v.Path, v.Impl, v.StoreID, v.Epoch, v.EndpointVersion)
 	return *v.HeadLSN, id, ""
 }
+
+// ExpectNotOK is the declaration of a device step expected NOT to answer
+// ok (an I/O to a holder that has fenced: it hangs to its runner deadline
+// or fails): recorded as args.expect, judged by C0 (an ok answer is the
+// finding; an unknown or a refusal is the expected outcome, not an
+// unresolved one). Its limits: a written scenario step's param only,
+// declared in the plan before the run, never generated (randomrun refuses
+// it at its execution boundary); a device action's only, and only where
+// the action's not_ok_when holds (the step's host is the cut one); C0
+// accepts it only inside a proven cut of that host.
+const ExpectNotOK = "not_ok"
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
 func Pause(ctx context.Context, d time.Duration) bool {
@@ -245,6 +272,18 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 	if io.RunnerDeadlineSeconds >= a.RunnerDeadlineSeconds {
 		return errors.New("io: its runner deadline must lie inside the action's")
 	}
+	if io.WithinParam != "" {
+		ok := false
+		for _, p := range a.Params {
+			if p.Name == io.WithinParam && p.Kind == "int" {
+				d, err := strconv.Atoi(p.Default)
+				ok = err == nil && d == io.RunnerDeadlineSeconds
+			}
+		}
+		if !ok {
+			return fmt.Errorf("io: within_param %q must be an int param whose default is the I/O's runner deadline (%d)", io.WithinParam, io.RunnerDeadlineSeconds)
+		}
+	}
 	if io.OKStdout != "" {
 		if _, err := regexp.Compile(io.OKStdout); err != nil {
 			return fmt.Errorf("io: ok_stdout: %w", err)
@@ -252,6 +291,15 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 	}
 	if err := checkWords(io.Command, defined(names)); err != nil {
 		return fmt.Errorf("io: %w", err)
+	}
+	netnsOf := map[string]string{"device": d.Netns, "io": io.Netns}
+	if io.AfterOK != nil {
+		netnsOf["after_ok"] = io.AfterOK.Netns
+	}
+	for what, t := range netnsOf {
+		if err := defined(names)(t); err != nil {
+			return fmt.Errorf("%s netns: %w", what, err)
+		}
 	}
 	for _, t := range io.ResultUnanswered {
 		if err := defined(names)(t); err != nil {
@@ -290,6 +338,18 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 
 // device runs a device action: one bounded operation per item.
 func (x *Executor) device(s *scope, actx *tr.ActionContext, act tr.Action, a *Action, expect string) (map[string]string, error) {
+	if expect == ExpectNotOK {
+		if a.NotOKWhen == nil {
+			return nil, fmt.Errorf("expect %q: this action declares no not_ok_when (where an I/O may be expected not to answer ok)", ExpectNotOK)
+		}
+		hold, err := s.holds(a.NotOKWhen)
+		if err != nil {
+			return nil, fmt.Errorf("expect %q: not_ok_when: %w", ExpectNotOK, err)
+		}
+		if !hold {
+			return nil, fmt.Errorf("expect %q: not_ok_when does not hold (%s is not %q): a step may declare it only on a cut-off host", ExpectNotOK, a.NotOKWhen.Field, a.NotOKWhen.Equals)
+		}
+	}
 	items := []string{""}
 	if a.Each != "" {
 		items = strings.Fields(s.vals[a.Each])
@@ -303,6 +363,11 @@ func (x *Executor) device(s *scope, actx *tr.ActionContext, act tr.Action, a *Ac
 		}
 	}
 	defer save()
+	if io := a.IO; io != nil && io.WithinParam != "" {
+		if n, err := strconv.Atoi(s.vals[io.WithinParam]); err != nil || n < 1 || n > io.RunnerDeadlineSeconds {
+			return nil, fmt.Errorf("%s %q: whole seconds in 1..%d (it only shortens the I/O's runner deadline)", io.WithinParam, s.vals[io.WithinParam], io.RunnerDeadlineSeconds)
+		}
+	}
 	var last map[string]string
 	for _, item := range items {
 		if a.Each != "" {
@@ -370,7 +435,11 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 	}
-	dev, why := x.DeviceOf(ctx, s.node, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
+	lookupNode, err := s.nodeIn(d.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
+	}
+	dev, why := x.DeviceOf(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
 	if why != "" {
 		return tr.OutcomeUnknown, map[string]any{"detail": why}
 	}
@@ -384,15 +453,27 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
 	}
 	deadline := time.Duration(io.RunnerDeadlineSeconds) * time.Second
+	if io.WithinParam != "" {
+		if n, err := strconv.Atoi(s.vals[io.WithinParam]); err == nil && n >= 1 && n < io.RunnerDeadlineSeconds {
+			deadline = time.Duration(n) * time.Second
+		}
+	}
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
+	ioNode, err := s.nodeIn(io.Netns)
+	if err != nil {
+		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
+	}
+	// The LSN read before the I/O, then the I/O under its (possibly
+	// shortened: io.within_param) deadline, then the read after an ok one:
+	// the reads bracket the write whatever its deadline.
 	var beforeV uint64
 	var beforeID, beforeWhy string
 	if r := io.AfterOK; r != nil && r.Before != "" {
 		beforeV, beforeID, beforeWhy = x.afterRead(s, ctx, r)
 	}
-	stdout, stderr, code, err := RunDetached(ctx, s.node, io.AsRoot, dir, cmd, deadline, x.poll())
+	stdout, stderr, code, err := RunDetached(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll())
 	if err != nil {
 		// No answer: its deadline ended it (what survived is abandoned and
 		// watched), or it could not be run.
@@ -460,9 +541,13 @@ func (x *Executor) afterRead(s *scope, ctx context.Context, r *AfterRead) (uint6
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
+	node, err := s.nodeIn(r.Netns)
+	if err != nil {
+		return 0, "", "netns: " + err.Error()
+	}
 	rctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
-	stdout, stderr, code, err := Call(rctx, s.node.Run, cmd)
+	stdout, stderr, code, err := Call(rctx, node.Run, cmd)
 	if err != nil || code != 0 {
 		return 0, "", fmt.Sprintf("the read did not answer (exit %d): %s %v", code, FirstLine(stderr), err)
 	}

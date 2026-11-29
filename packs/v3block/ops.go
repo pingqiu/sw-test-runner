@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,6 +95,58 @@ type vsHost struct {
 	Ctrl   string `json:"ctrl"`
 	Status string `json:"status"`
 	NVMe   string `json:"nvme"`
+	// Netns, when set, is the network namespace this host lives in (T8's
+	// host 0): its holder and the runner's reads of its status endpoint run
+	// inside it (hostNode); data, ctrl and NVMe are on the namespace's
+	// address, status on its loopback. The guest stays in the root
+	// namespace and dials the NVMe address through the veth.
+	Netns string `json:"netns,omitempty"`
+	// Master, when set, is the master address this host's holder dials
+	// instead of config.master: for T8's host 0, the run's TCP relay on the
+	// veth's root end (blockmaster stays on the root's loopback).
+	Master string `json:"master,omitempty"`
+	// Peer, when set, is the address the master sees this host's calls come
+	// from when it is not its data address: through the relay, 127.0.0.1.
+	// The cluster spec registers it as the node's addr beside data_addr
+	// and ctrl_addr, so the holder-host identity check
+	// (INV-AUTH-HOLDER-IDENTITY-001: core/host/master/server_host_identity.go,
+	// the registry's data, ctrl and plain addresses) admits host 0's calls;
+	// that check is therefore not exercised in such a run.
+	Peer string `json:"peer,omitempty"`
+}
+
+// hostNode is node inside h's network namespace, when h lives in one: the
+// commands that address h's own endpoints (its status and NVMe listeners,
+// its listener table, its launch) must not cross the namespace's link.
+func hostNode(node runner, h vsHost) runner {
+	n, err := declared.InNetns(node, h.Netns)
+	if err != nil {
+		return node // a name v3_op_spec refused; never reached
+	}
+	return n
+}
+
+// cutSpecVar is set by v3_op_spec when it placed host 0 in a namespace:
+// the run has the T8 topology, and every holder has a host label.
+const cutSpecVar = "v3op_cut_netns"
+
+// hostLabel is the ONE name of the host a volume's current holder runs on,
+// in a run with the T8 topology (checks.json net_cut): "host0" for a holder
+// in the namespace, "host1" for one in the root namespace; "" in a run
+// without the topology. Writes, reads, snapshots, cuts and observations
+// record it (args.host, result.host): it names the HOLDER's host, never the
+// guest's (the guest stays in the root namespace).
+func hostLabel(actx *tr.ActionContext, v *opVolume) string {
+	if v.Cur < 0 || v.Cur >= len(v.Hosts) {
+		return ""
+	}
+	if v.Hosts[v.Cur].Netns != "" {
+		return "host0"
+	}
+	if actx != nil && actx.Vars[cutSpecVar] != "" {
+		return "host1"
+	}
+	return ""
 }
 
 func volVar(name string) string { return "v3op_vol_" + name }
@@ -321,22 +374,83 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
-	var nodes, vols strings.Builder
+	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	if optionalParam(act, "cut_volumes") != "" {
+		actx.Vars[cutSpecVar] = optionalParam(act, "cut_netns")
+	}
 	for _, v := range vs {
-		name := v.Name
-		for _, h := range v.Hosts {
-			fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", h.Server, h.Data, h.Ctrl)
-		}
-		fmt.Fprintf(&vols, "  - id: %s\n    replication_factor: 1\n    placements:\n      - server_id: %s\n        replica_id: r1\n", name, v.Hosts[0].Server)
 		saveVolume(actx, v)
 	}
 	// The spec's order: blockvolume:<i> of the process faults is volume i here.
 	actx.Vars[specOrderVar] = strings.Join(names, " ")
-	cmd := fmt.Sprintf("mkdir -p %s && cat > %s <<'V3OP_SPEC_EOF'\nnodes:\n%svolumes:\n%sV3OP_SPEC_EOF\n", shellQuote(dirOf(path)), shellQuote(path), nodes.String(), vols.String())
+	cmd := fmt.Sprintf("mkdir -p %s && cat > %s <<'V3OP_SPEC_EOF'\n%sV3OP_SPEC_EOF\n", shellQuote(dirOf(path)), shellQuote(path), specText(vs))
 	if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
 		return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
 	}
 	return map[string]string{"value": strconv.Itoa(len(names))}, nil
+}
+
+// specText is the cluster spec of vs: every host a node (data_addr,
+// ctrl_addr, and addr when the master sees its calls from another address:
+// Peer), every volume placed on its first host.
+func specText(vs []*opVolume) string {
+	var nodes, vols strings.Builder
+	for _, v := range vs {
+		for _, h := range v.Hosts {
+			fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", h.Server, h.Data, h.Ctrl)
+			if h.Peer != "" {
+				fmt.Fprintf(&nodes, "    addr: %s\n", h.Peer)
+			}
+		}
+		fmt.Fprintf(&vols, "  - id: %s\n    replication_factor: 1\n    placements:\n      - server_id: %s\n        replica_id: r1\n", v.Name, v.Hosts[0].Server)
+	}
+	return "nodes:\n" + nodes.String() + "volumes:\n" + vols.String()
+}
+
+// placeInNetns puts the first host (host 0) of each volume named in cut
+// into network namespace ns: its data, ctrl and NVMe listeners on the
+// namespace's address addr (the master and the guest, both in the root
+// namespace, reach them through the veth), its status listener on the
+// namespace's own loopback (the runner reads it inside), each on its own
+// port. Its holder dials the master at master (the run's TCP relay on the
+// veth's root end, since blockmaster stays on the root's loopback), and the
+// cluster spec registers it with the relay's address too (Peer, 127.0.0.1),
+// the address its calls reach the master from. No cut volumes: nothing
+// changes. Params of v3_op_spec: cut_volumes, cut_netns, cut_addr,
+// cut_master.
+func placeInNetns(vs []*opVolume, cut []string, ns, addr, master string) error {
+	if len(cut) == 0 {
+		return nil
+	}
+	if _, err := declared.InNetns(nil, ns); err != nil || ns == "" {
+		return fmt.Errorf("cut_netns %q", ns)
+	}
+	if ip := net.ParseIP(addr); ip == nil || ip.To4() == nil {
+		return fmt.Errorf("cut_addr %q is not an IPv4 address", addr)
+	}
+	if mh, mp, err := net.SplitHostPort(master); err != nil || mp == "" || net.ParseIP(mh) == nil || net.ParseIP(mh).To4() == nil || net.ParseIP(mh).IsLoopback() {
+		return fmt.Errorf("cut_master %q is not an IPv4 host:port outside loopback (the relay on the veth's root end)", master)
+	}
+	byName := map[string]*opVolume{}
+	for _, v := range vs {
+		byName[v.Name] = v
+	}
+	for _, n := range cut {
+		v := byName[n]
+		if v == nil {
+			return fmt.Errorf("cut volume %q is not a volume of the spec", n)
+		}
+		h := &v.Hosts[0]
+		// NVMe on the namespace's address too: the guest connects from the
+		// root namespace through the veth, and so does the kernel's reconnect
+		// after a holder restart (it runs from init_net, never from the
+		// namespace a connect was made in).
+		h.Data, h.Ctrl, h.NVMe, h.Netns = addr+":"+portOf(h.Data), addr+":"+portOf(h.Ctrl), addr+":"+portOf(h.NVMe), ns
+		h.Master, h.Peer = master, "127.0.0.1:"+portOf(h.Data)
+	}
+	return nil
 }
 
 // specVolumes lays out the named volumes: volume i (from 0) gets two hosts on
@@ -377,6 +491,11 @@ func portOf(addr string) string { return declared.PortOf(addr) }
 // it; a restart connects the kernel host only when no controller of the
 // volume's NQN is left.
 func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsHost, argv []string, bound time.Duration, restart bool) (string, map[string]any) {
+	// A host in a namespace: its listeners, its launch and its status inside
+	// it; the guest (the scan, the connect, the device) stays in the root
+	// namespace and dials the host's NVMe address through the veth.
+	guest := node
+	node = hostNode(node, h)
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {
@@ -436,7 +555,7 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 					v.Epoch, res["epoch"] = st.Epoch, st.Epoch
 					connect := true
 					if restart {
-						state, _, why := nvmeScan(ctx, node, v.NQN)
+						state, _, why := nvmeScan(ctx, guest, v.NQN)
 						if state == nvmeUnreadable {
 							res["detail"] = why
 							return tr.OutcomeUnknown, res
@@ -445,12 +564,12 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 					}
 					host, port, _ := strings.Cut(h.NVMe, ":")
 					if connect {
-						if why := nvmeConnect(ctx, node, host, port, v.NQN, e.connect.Options); why != "" {
+						if why := nvmeConnect(ctx, guest, host, port, v.NQN, e.connect.Options); why != "" {
 							res["detail"] = why
 							return tr.OutcomeUnknown, res
 						}
 					}
-					dev, why := deviceOf(ctx, node, v.NQN, 20*time.Second)
+					dev, why := deviceOf(ctx, guest, v.NQN, 20*time.Second)
 					if why != "" {
 						res["detail"] = why
 						return tr.OutcomeUnknown, res

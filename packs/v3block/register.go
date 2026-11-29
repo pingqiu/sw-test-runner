@@ -76,6 +76,8 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove,
 		// Store faults (actions.json): a pause of the store process and its continue.
 		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
+		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).
+		"v3_op_fault_apply_net": driven("v3_op_fault_apply_net"), "v3_op_fault_restore_net": driven("v3_op_fault_restore_net"),
 	} {
 		r.RegisterFunc(name, tr.TierBlock, f)
 	}

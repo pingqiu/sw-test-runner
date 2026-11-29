@@ -77,12 +77,15 @@ func (s *volumeSubject) Field(ctx context.Context, node declared.Runner, f strin
 			return "", fmt.Errorf("volume %q: no current host %d", v.Name, v.Cur)
 		}
 		return v.Hosts[v.Cur].Status, nil
-	case "server", "data_addr", "ctrl_addr", "nvme_addr":
+	case "server", "data_addr", "ctrl_addr", "nvme_addr", "netns", "master":
 		if v.Cur < 0 || v.Cur >= len(v.Hosts) {
 			return "", fmt.Errorf("volume %q: no current host %d", v.Name, v.Cur)
 		}
 		h := v.Hosts[v.Cur]
-		return map[string]string{"server": h.Server, "data_addr": h.Data, "ctrl_addr": h.Ctrl, "nvme_addr": h.NVMe}[f], nil
+		// netns: the current host's network namespace, empty in the root one;
+		// master: the master address its holder dials when it is not
+		// config.master (T8's host 0: the relay), else empty
+		return map[string]string{"server": h.Server, "data_addr": h.Data, "ctrl_addr": h.Ctrl, "nvme_addr": h.NVMe, "netns": h.Netns, "master": h.Master}[f], nil
 	case "next_cur", "next_server", "next_data_addr", "next_ctrl_addr":
 		// The planned move's target: the volume's other host.
 		to := 1 - v.Cur
@@ -91,6 +94,9 @@ func (s *volumeSubject) Field(ctx context.Context, node declared.Runner, f strin
 		}
 		h := v.Hosts[to]
 		return map[string]string{"next_cur": strconv.Itoa(to), "next_server": h.Server, "next_data_addr": h.Data, "next_ctrl_addr": h.Ctrl}[f], nil
+	case "host":
+		// host0 / host1 in a run with the T8 topology, else empty (hostLabel)
+		return hostLabel(s.actx, v), nil
 	case "epoch":
 		return strconv.FormatUint(v.Epoch, 10), nil
 	case "build", "exit_file":
