@@ -79,12 +79,12 @@ var vocabulary = map[string][]string{
 		"request_arg", "page_cite", "expected_refusal", "note"},
 	".actions[].retry.answers[]":        {"code", "message_contains"},
 	".actions[].retry.expected_refusal": {"param", "why"},
-	".actions[].variants[]":             {"name", "when", "command", "runner_deadline_seconds", "decode", "cite"},
+	".actions[].variants[]":             {"name", "when", "netns", "command", "runner_deadline_seconds", "decode", "cite"},
 	".actions[].variants[].when":        when,
 	".actions[].variants[].command[]":   word,
 	".actions[].variants[].decode": {"kind", "action", "path", "answer", "transport_failure", "fields", "outcome_field",
 		"exits", "match", "ok_length", "result", "result_ok", "detail"},
-	".actions[].steps[]":           {"name", "when", "command", "runner_deadline_seconds", "cite", "read"},
+	".actions[].steps[]":           {"name", "when", "netns", "command", "runner_deadline_seconds", "cite", "read"},
 	".actions[].steps[].when":      when,
 	".actions[].steps[].command[]": word,
 	".actions[].steps[].read": {"kind", "schema", "require", "fields", "on_unreadable", "on_failure", "on_not_run",
@@ -106,7 +106,7 @@ var vocabulary = map[string][]string{
 		"result_launched", "result_ready", "on_ready_set", "within_param", "swap", "build", "signal", "launcher"},
 	".actions[].process.swap":                     {"param", "check_param", "cite"},
 	".actions[].process.build":                    {"dirs", "cite"},
-	".actions[].process.launcher":                 {"when", "command", "exit_file", "cite"},
+	".actions[].process.launcher":                 {"when", "netns", "command", "exit_file", "cite"},
 	".actions[].process.launcher.when":            {"field", "equals", "not_equals"},
 	".actions[].process.launcher.command[]":       word,
 	".actions[].process.argv[]":                   word,
@@ -129,7 +129,7 @@ var vocabulary = map[string][]string{
 	".actions[].sequence":                         {"steps_of", "steps", "changes_from", "result"},
 	".actions[].sequence.steps_of":                {"action", "detail_prefix"},
 	".actions[].sequence.result.*":                typed,
-	".actions[].sequence.steps[]": {"name", "kind", "cite", "command", "as_root", "judge", "answer", "failure", "not_run",
+	".actions[].sequence.steps[]": {"name", "kind", "netns", "cite", "command", "as_root", "judge", "answer", "failure", "not_run",
 		"not_run_drops_result", "result_failure", "result_not_run", "result_answered", "result", "on_ok_set", "resolver",
 		"observe", "subsystem", "pid", "start", "within_seconds", "pattern", "every_ms", "capture"},
 	".actions[].sequence.steps[].command[]":               word,
@@ -157,7 +157,7 @@ var vocabulary = map[string][]string{
 	".device_resolvers.*.readback.command[]": word,
 }
 
-var probe = []string{"name", "kind", "when", "command", "as_root", "decode", "failure", "on_ok_set", "addresses", "schema",
+var probe = []string{"name", "kind", "when", "netns", "command", "as_root", "decode", "failure", "on_ok_set", "addresses", "schema",
 	"holds", "capture", "address", "subsystem", "options", "unless_present", "resolver", "within_seconds", "into", "cite",
 	"expect", "files", "fail_run", "record_verb", "record_fields"}
 
