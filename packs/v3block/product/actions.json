@@ -426,7 +426,7 @@
       "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}"}},
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{config.cut_probe_port}}"],
-        "runner_deadline_seconds": 30,
+        "runner_deadline_seconds": 10,
         "cite": "scenarios/v3block/m0-own.sh:53-58 (uncut: the table deleted; ok only when it is absent AND the probe answers, open or refused, not timeout; the fail-safe stopped by its recorded identity; refused when no table of the run was there); what it restores: the holder's links of cmd/blockvolume/main.go:186-198",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},

@@ -125,10 +125,16 @@ func TestAddNetCutsKeepsTheRules(t *testing.T) {
 // spanDriver is the toy product with a cut-span bound.
 type spanDriver struct {
 	toyDriver
-	span int
+	span   int
+	bounds map[string]time.Duration // the operations' deadlines by action; unlisted: none stated
 }
 
 func (d spanDriver) NetCutSpan() (int, bool) { return d.span, d.span > 0 }
+
+func (d spanDriver) OpBound(o Op) (time.Duration, bool) {
+	b, ok := d.bounds[o.Action]
+	return b, ok
+}
 
 // netCutRun is a fault run over the given events whose handlers record the
 // order of the fault, healthy and observe calls, on a fake clock.
@@ -143,7 +149,7 @@ func netCutRunAnswering(t *testing.T, d Driver, events []FaultEvent, outcome map
 	t.Helper()
 	var calls []string
 	h := map[string]tr.ActionHandlerFunc{}
-	for _, name := range []string{FaultNetCut, FaultNetUncut, "healthy", "observe"} {
+	for _, name := range []string{FaultNetCut, FaultNetUncut, "healthy", "observe", "write", "slow"} {
 		name := name
 		h[name] = func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 			calls = append(calls, name)
@@ -187,49 +193,86 @@ func TestNetCutRunsThroughTheDriverAndHeals(t *testing.T) {
 }
 
 // The cut-span bound (the driver's NetCutSpan: the guest's ctrl_loss_tmo
-// minus the heal's wait) forces the uncut once the span, with the longest
-// operation measured so far added, would reach it; the forced uncut is
-// recorded and the scheduled one then runs nothing. Without a bound
+// minus the heal's wait) is held by the operations' own deadlines (the
+// driver's OpBound), never by the durations measured so far: an operation
+// whose deadline, added to the time since the cut and the uncut's own
+// deadline (the reserve), would reach the bound is not run inside the cut
+// (the run uncuts first, recorded, then runs it); one that fits runs inside
+// it; after an operation, the time alone reaching the bound less the
+// reserve uncuts. The scheduled uncut then runs nothing. An operation
+// with no stated deadline is never run inside a cut. Without a bound
 // nothing is forced. A cut still open at the end is uncut, then healed.
 func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 	events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}
-	f, actx, calls, clock := netCutRun(t, spanDriver{span: 85}, events)
+	d := spanDriver{span: 85, bounds: map[string]time.Duration{"write": 20 * time.Second, "slow": 70 * time.Second, FaultNetUncut: 10 * time.Second}}
 	ctx := context.Background()
-	if err := f.afterOp(ctx, actx, 1); err != nil {
-		t.Fatal(err)
-	}
-	f.measure("write", 20*time.Second)
-	*clock = clock.Add(60 * time.Second) // 60 + 20 < 85: not yet
-	if err := f.afterOp(ctx, actx, 2); err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(*calls, " "); got != "net_cut" {
-		t.Fatalf("forced too early: %q", got)
-	}
-	*clock = clock.Add(6 * time.Second) // 66 + 20 >= 85
-	if err := f.afterOp(ctx, actx, 3); err != nil {
-		t.Fatal(err)
-	}
-	for op := 4; op <= 6; op++ {
-		if err := f.afterOp(ctx, actx, op); err != nil {
+	step := func(f *faultRun, actx *tr.ActionContext, no int, action string) {
+		t.Helper()
+		if _, err := f.stepOp(ctx, actx, f.r, Op{No: no, Action: action, Volume: "v1", Params: map[string]string{"volume": "v1"}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy" {
-		t.Fatalf("calls %q", got)
+	// A first, slow operation, no long one measured before it: its own
+	// deadline (70 s) at 10 s into the cut, with the 10 s reserve, crosses
+	// 85 s: the uncut runs first, then the operation.
+	f, actx, calls, clock := netCutRun(t, d, events)
+	_ = f.afterOp(ctx, actx, 1)
+	*clock = clock.Add(10 * time.Second)
+	step(f, actx, 2, "slow")
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy slow" {
+		t.Fatalf("a slow first operation: calls %q", got)
+	}
+	for op := 2; op <= 6; op++ {
+		_ = f.afterOp(ctx, actx, op)
+	}
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy slow" {
+		t.Fatalf("the scheduled uncut ran again: %q", got)
 	}
 	_ = actx.History.Close()
 	forced := 0
 	for _, r := range readRecs(t, actx.History.Path()) {
 		if r.Verb == "net_cut_forced_uncut" {
 			forced++
-			if r.Result["bound_seconds"] != float64(85) || r.Result["host"] != "host0" {
+			if r.Result["bound_seconds"] != float64(85) || r.Result["host"] != "host0" || r.Result["after_op"] != float64(1) ||
+				r.Result["next_op"] != "slow" || r.Result["next_op_seconds"] != float64(70) || r.Result["reserve_seconds"] != float64(10) {
 				t.Fatalf("forced record %+v", r.Result)
 			}
 		}
 	}
 	if forced != 1 {
 		t.Fatalf("%d forced uncut records", forced)
+	}
+	// One that fits (10 + 20 + 10 < 85) runs inside the cut; at 60 s the
+	// next write (60 + 20 + 10) does not.
+	f, actx, calls, clock = netCutRun(t, d, events)
+	_ = f.afterOp(ctx, actx, 1)
+	*clock = clock.Add(10 * time.Second)
+	step(f, actx, 2, "write")
+	*clock = clock.Add(50 * time.Second)
+	step(f, actx, 3, "write")
+	if got := strings.Join(*calls, " "); got != "net_cut write net_uncut healthy write" {
+		t.Fatalf("writes: calls %q", got)
+	}
+	// An operation with no stated deadline never runs inside a cut.
+	f, actx, calls, _ = netCutRun(t, d, events)
+	_ = f.afterOp(ctx, actx, 1)
+	step(f, actx, 2, "observe")
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy observe" {
+		t.Fatalf("no deadline: calls %q", got)
+	}
+	// After an operation: the time alone reaching the bound less the
+	// reserve (75 s) uncuts.
+	f, actx, calls, clock = netCutRun(t, d, events)
+	_ = f.afterOp(ctx, actx, 1)
+	*clock = clock.Add(74 * time.Second)
+	_ = f.afterOp(ctx, actx, 2)
+	if got := strings.Join(*calls, " "); got != "net_cut" {
+		t.Fatalf("forced too early: %q", got)
+	}
+	*clock = clock.Add(time.Second)
+	_ = f.afterOp(ctx, actx, 3)
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy" {
+		t.Fatalf("by the time: %q", got)
 	}
 
 	// No bound: nothing forced; the scheduled uncut runs.

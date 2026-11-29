@@ -31,6 +31,7 @@ func (x *Executor) opDeadline(s *scope, a *Action) time.Duration {
 		}
 		d += time.Duration(max(n, 0)) * time.Second
 	}
+	d -= a.ioShortening(s.params)
 	if x.OpDeadline != nil {
 		d = x.OpDeadline(d)
 	}
@@ -51,7 +52,22 @@ func (a *Action) RunnerDeadline(params map[string]string) (time.Duration, bool) 
 		}
 		d += time.Duration(max(n, 0)) * time.Second
 	}
-	return d, true
+	return d - a.ioShortening(params), true
+}
+
+// ioShortening is how much a step's io.within_param shortens a device
+// action's I/O deadline (the declared one less the param's value), and so
+// its operation's deadline by as much: the rest of the operation keeps its
+// share. 0 without the param, or outside 1..the declared I/O deadline.
+func (a *Action) ioShortening(params map[string]string) time.Duration {
+	if a.IO == nil || a.IO.WithinParam == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(params[a.IO.WithinParam])
+	if err != nil || n < 1 || n >= a.IO.RunnerDeadlineSeconds {
+		return 0
+	}
+	return time.Duration(a.IO.RunnerDeadlineSeconds-n) * time.Second
 }
 
 // runValues reads the description's run values into {{run.<name>}}.

@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/actions"
@@ -171,5 +172,40 @@ func TestModelKeepsTheCutOnAnUnprovenUncut(t *testing.T) {
 		if m.cutOpen {
 			t.Errorf("a proven uncut after %s did not end it", out)
 		}
+	}
+}
+
+// OpBound, from the description: a fence probe (one lba, io_seconds 10)
+// is bounded at 40 s (the write's 150 s less the 110 s the I/O is
+// shortened), so with the uncut's 10 s it fits a cut up to 35 s in; a
+// write per lba adds up; a read's each list multiplies; a healthy point's
+// wait adds to its deadline; an alias list or an unknown action states no
+// bound.
+func TestBlockOpBound(t *testing.T) {
+	m := &blockModel{}
+	for _, c := range []struct {
+		o    GenOp
+		want time.Duration
+		ok   bool
+	}{
+		{op("v3_op_write", "g1", "lbas", "3", "round", "r", "io_seconds", "10"), 40 * time.Second, true},
+		{op("v3_op_write", "g1", "lbas", "1 2 3", "round", "r"), 450 * time.Second, true},
+		{op("v3_op_read", "g1", "lbas", "1 2"), 300 * time.Second, true},
+		{GenOp{Action: "v3_op_fault_restore_net", Params: map[string]string{}}, 10 * time.Second, true},
+		{GenOp{Action: "v3_op_healthy", Params: map[string]string{"wait_seconds": "95"}}, 155 * time.Second, true},
+		{op("v3_op_read", "g1", "lbas", "written"), 0, false},
+		{GenOp{Action: "v3_op_nothing", Params: map[string]string{}}, 0, false},
+	} {
+		if d, ok := m.OpBound(c.o); d != c.want || ok != c.ok {
+			t.Errorf("%s %v: %v %v, want %v %v", c.o.Action, c.o.Params, d, ok, c.want, c.ok)
+		}
+	}
+	span, _ := m.NetCutSpan()
+	probe, _ := m.OpBound(op("v3_op_write", "g1", "lbas", "3", "round", "r", "io_seconds", strconv.Itoa(cutProbeIOSeconds)))
+	reserve, _ := m.OpBound(m.Fault(randomrun.FaultEvent{Action: randomrun.FaultNetUncut, Target: "host0"}))
+	// Past the fence (checks.json partition serve bound 20 s) a probe must
+	// still fit.
+	if room := time.Duration(span)*time.Second - probe - reserve; room <= 20*time.Second {
+		t.Fatalf("a fence probe fits only %v into a cut: none past the 20 s fence", room)
 	}
 }

@@ -323,6 +323,23 @@ func TestDeviceIOWithinParam(t *testing.T) {
 	if d, err := read(map[string]string{"volume": "v1", "blocks": "1", "io_s": "2"}); err != nil || d != 2*time.Second {
 		t.Fatalf("io_s 2: %v %v", d, err)
 	}
+	// The operation's deadline shrinks by as much (30 s less 3 s): the
+	// runner's bound of the step.
+	f, err := Parse([]byte(desc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range f.Actions {
+		if a.Action != "p_read" {
+			continue
+		}
+		if d, ok := a.RunnerDeadline(map[string]string{"io_s": "2"}); !ok || d != 27*time.Second {
+			t.Fatalf("the operation's deadline with io_s 2: %v %v", d, ok)
+		}
+		if d, _ := a.RunnerDeadline(map[string]string{}); d != 30*time.Second {
+			t.Fatalf("the operation's deadline: %v", d)
+		}
+	}
 	if _, err := read(map[string]string{"volume": "v1", "blocks": "1", "io_s": "9"}); err == nil {
 		t.Fatal("io_s above the declared deadline accepted")
 	}

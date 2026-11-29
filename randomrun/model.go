@@ -106,6 +106,13 @@ type Withholder interface {
 	Withhold(o Op) bool
 }
 
+// OpBounder is an optional part of a Driver: the longest an operation may
+// take (its declared deadlines, every call and attempt of it), so a cut
+// holds its span bound through it; false when none is stated.
+type OpBounder interface {
+	OpBound(o Op) (time.Duration, bool)
+}
+
 // SubjectNamer is an optional part of a Driver: the subjects an operation
 // names, observed around a negative or a refusal (default: its Volume).
 // An operation on a pair (a restore into a target) names both, so the

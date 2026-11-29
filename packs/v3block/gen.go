@@ -26,8 +26,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
@@ -448,8 +450,10 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				} else {
 					w := op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next))
 					if m.cutOpen && m.cutVols[n] {
-						// A fence probe: past the fence it does not answer, so
-						// a short I/O bound keeps the cut inside its span.
+						// A fence probe: one lba, and a short I/O bound, as
+						// past the fence it does not answer; its operation's
+						// deadline then fits the cut's span (OpBound).
+						w.Params["lbas"] = strings.Fields(w.Params["lbas"])[0]
 						w.Params["io_seconds"] = strconv.Itoa(cutProbeIOSeconds)
 					}
 					add(w)
@@ -1387,7 +1391,42 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 // cutProbeIOSeconds is the I/O bound of a write on a cut volume during a cut
 // (io_seconds): past the fence it hangs to its bound, and the cut-span
 // bound must hold through it (t8-netcut's past_fence_io_seconds).
-const cutProbeIOSeconds = 15
+const cutProbeIOSeconds = 10
+
+// OpBound is the longest operation o may take (randomrun.OpBounder), from
+// the description alone: for each of its calls (Calls), the action's
+// runner deadline for those params (runnerDeadline: an exception's, or a
+// declared action's, shortened by an io.within_param), times its items (a
+// device action's each list) and its attempts (a declared rerun's, with
+// their pauses). An action or a list it cannot bound states none.
+func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
+	var a *declared.Action
+	for i := range blockActions.File.Actions {
+		if blockActions.File.Actions[i].Action == o.Action {
+			a = &blockActions.File.Actions[i]
+		}
+	}
+	var total time.Duration
+	for _, p := range m.Calls(o) {
+		d, err := runnerDeadline(o.Action, p)
+		if err != nil || d <= 0 {
+			return 0, false
+		}
+		if a != nil && a.Each != "" {
+			items := strings.Fields(p[a.Each])
+			if len(items) == 0 || slices.ContainsFunc(items, func(s string) bool { _, err := strconv.Atoi(s); return err != nil }) {
+				return 0, false // an alias (written) or nothing: not bounded here
+			}
+			d *= time.Duration(len(items))
+		}
+		if a != nil && a.Retry != nil && a.Retry.MaxAttempts > 1 {
+			n := time.Duration(a.Retry.MaxAttempts)
+			d = d*n + time.Duration(a.Retry.EverySeconds)*time.Second*(n-1)
+		}
+		total += d
+	}
+	return total, total > 0
+}
 
 // cutBlocks says whether o may not be proposed now because it touches a
 // volume on the cut host (its volume, or a restore's target) while the cut
@@ -1398,7 +1437,9 @@ func (m *blockModel) cutBlocks(o GenOp) bool {
 	if !m.cutOpen || !(m.cutVols[o.Volume] || m.cutVols[o.Params["target_volume"]]) {
 		return false
 	}
-	return o.Action != "v3_op_write" || o.Negative != ""
+	// Only a fence probe: an ordinary write of one lba with the probe's short
+	// I/O bound (Ordinary makes them); a due or window write waits.
+	return o.Action != "v3_op_write" || o.Negative != "" || o.Params["io_seconds"] != strconv.Itoa(cutProbeIOSeconds) || len(strings.Fields(o.Params["lbas"])) != 1
 }
 
 // Withhold drops a queued operation the cut now blocks (randomrun.Withholder):

@@ -661,6 +661,9 @@ func (f *faultRun) stepOpN(ctx context.Context, actx *tr.ActionContext, r Runner
 	if o.Forced == ForcedFault {
 		f.forcing = false
 	}
+	if err := f.opGuard(ctx, actx, o); err != nil {
+		return "", 0, err
+	}
 	if e := f.inOpFor(o); e != nil {
 		got, n, fired, err := f.stepInOp(ctx, actx, o, *e)
 		if err != nil || fired {
@@ -960,11 +963,12 @@ const uncutAttempts = 3
 // open, left to its fail-safe.
 var errCutUnresolved = errors.New("network cut not proven uncut")
 
-// spanGuard keeps a cut inside the driver's cut-span bound (NetCutter):
-// once the time since the cut plus the longest operation measured so far
-// reaches it (the next operation could carry the span past it), the cut
-// is uncut now, recorded as net_cut_forced_uncut, and the scheduled uncut
-// then runs nothing. No bound, nothing forced.
+// spanGuard keeps a cut inside the driver's cut-span bound (NetCutter)
+// after each operation: once the time since the cut plus the uncut's own
+// reserve reaches it, the cut is uncut now, recorded as
+// net_cut_forced_uncut, and the scheduled uncut then runs nothing (before
+// each operation, opGuard bounds that operation by its own deadline). No
+// bound, nothing forced.
 func (f *faultRun) spanGuard(ctx context.Context, actx *tr.ActionContext, opno int) error {
 	if f.forcedUncuts != nil {
 		// A replay: where the night forced it, and nowhere else.
@@ -978,27 +982,76 @@ func (f *faultRun) spanGuard(ctx context.Context, actx *tr.ActionContext, opno i
 	if f.cut == "" {
 		return nil
 	}
-	nc, hasBound := f.r.Driver.(NetCutter)
-	bound := 0
-	if hasBound {
-		bound, hasBound = nc.NetCutSpan()
-	}
+	bound, reserve, hasBound := f.spanBound()
 	if !hasBound && f.forcedUncuts == nil {
 		return nil
 	}
-	var longest time.Duration
-	for _, ds := range f.durations {
-		for _, d := range ds {
-			longest = max(longest, d)
-		}
-	}
 	elapsed := f.now().Sub(f.cutAt)
-	if f.forcedUncuts == nil && elapsed+longest < time.Duration(bound)*time.Second {
+	if f.forcedUncuts == nil && elapsed+reserve < bound {
 		return nil
 	}
+	return f.forceUncut(ctx, actx, opno, map[string]any{"elapsed_seconds": elapsed.Seconds()})
+}
+
+// spanBound is the driver's cut-span bound and the reserve the uncut
+// itself needs (its own deadline, OpBound; 0 when it states none); false
+// when the driver states no bound.
+func (f *faultRun) spanBound() (bound, reserve time.Duration, ok bool) {
+	nc, ok := f.r.Driver.(NetCutter)
+	if !ok {
+		return 0, 0, false
+	}
+	secs, ok := nc.NetCutSpan()
+	if !ok {
+		return 0, 0, false
+	}
+	if ob, isB := f.r.Driver.(OpBounder); isB {
+		if d, stated := ob.OpBound(f.r.Driver.Fault(FaultEvent{Action: FaultNetUncut, Target: f.cut})); stated {
+			reserve = d
+		}
+	}
+	return time.Duration(secs) * time.Second, reserve, true
+}
+
+// opGuard holds the cut-span bound for the operation about to run while a
+// cut is open: its own deadline (the driver's OpBound), added to the time
+// since the cut and the uncut's reserve, must stay under the bound, or it
+// does not run inside the cut: the run uncuts first (recorded, after the
+// previous operation), then runs it. An operation with no stated deadline
+// never runs inside a cut. A replay follows the record instead (spanGuard).
+func (f *faultRun) opGuard(ctx context.Context, actx *tr.ActionContext, o Op) error {
+	if f.cut == "" || f.forcedUncuts != nil {
+		return nil
+	}
+	bound, reserve, ok := f.spanBound()
+	if !ok {
+		return nil
+	}
+	var d time.Duration
+	stated := false
+	if ob, isB := f.r.Driver.(OpBounder); isB {
+		d, stated = ob.OpBound(o)
+	}
+	elapsed := f.now().Sub(f.cutAt)
+	if stated && elapsed+d+reserve < bound {
+		return nil
+	}
+	res := map[string]any{"elapsed_seconds": elapsed.Seconds(), "next_op": o.Action}
+	if stated {
+		res["next_op_seconds"] = d.Seconds()
+	} else {
+		res["next_op_seconds"] = "not stated"
+	}
+	return f.forceUncut(ctx, actx, o.No-1, res)
+}
+
+// forceUncut uncuts now, recorded as net_cut_forced_uncut after operation
+// opno (with why: res), so the scheduled uncut then runs nothing.
+func (f *faultRun) forceUncut(ctx context.Context, actx *tr.ActionContext, opno int, res map[string]any) error {
+	bound, reserve, _ := f.spanBound()
 	host := f.cut
-	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_forced_uncut", Result: map[string]any{
-		"after_op": opno, "host": host, "elapsed_seconds": elapsed.Seconds(), "longest_op_seconds": longest.Seconds(), "bound_seconds": bound}}); err != nil {
+	res["after_op"], res["host"], res["bound_seconds"], res["reserve_seconds"] = opno, host, int(bound/time.Second), reserve.Seconds()
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_forced_uncut", Result: res}); err != nil {
 		return err
 	}
 	if err := f.netUncut(ctx, actx, FaultEvent{AfterOp: opno, Action: FaultNetUncut, Target: host}); err != nil {
