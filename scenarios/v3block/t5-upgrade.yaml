@@ -1,4 +1,4 @@
-# T5: the v1.0.0 -> v1.0.1 upgrade row (T5-UPGRADE-ROW r1), its skeleton.
+# T5: the v1.0.0 -> v1.0.1 upgrade row, including the interrupted-cut cells.
 #
 # The procedure under test is docs/upgrade-v1.0.1.md as merged on product
 # main (read at 7d00e97); "page" below names its section, never a line.
@@ -19,7 +19,7 @@
 # CLI (page "3. The sw-block CLI"), C1 the first cleaning (page "After the
 # upgrade"), procedures 1, 2 and 5, D1 (page "Downgrade"), and the cells
 # still to build as a named TODO phase. The crash cells of page "If a step
-# is interrupted" (K1, K3, K4) and D1 run one per run, selected by the run
+# is interrupted" (K1-K4 and S1) and D1 run one per run, selected by the run
 # var cell; K2 and S1 wait for an observed in-flight cut. Nothing here
 # decides a result: the checkers judge the history.
 #
