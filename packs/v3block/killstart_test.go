@@ -74,7 +74,7 @@ func TestKillStartingCatchesTheBinaryInItsStart(t *testing.T) {
 	}
 	// Per attempt, what C5 reads: let go, the port at the kill, the kill certain.
 	att, _ := c.Result["attempts"].([]any)
-	if a, _ := att[0].(map[string]any); len(att) != 1 || a["continued"] != true || a["port_held"] != "false" || a["killed"] != true || a["pid"] != "88" {
+	if a, _ := att[0].(map[string]any); len(att) != 1 || a["continued"] != true || a["port_held"] != "false" || a["killed"] != true || a["pid"] != "88" || a["start"] != "800" || a["stopped"] != true {
 		t.Errorf("attempts %v", att)
 	}
 	var inv tr.HistoryRecord
@@ -100,7 +100,7 @@ func TestKillStartingCatchesTheBinaryInItsStart(t *testing.T) {
 	}
 	// The catch: the master's mode (exe), its store from the command line,
 	// a marker in WORK/log, and it never kills.
-	for _, want := range []string{"want=800", "same || {", "mode=exe", "/w/master/authority", "killstart1.mark", `readlink "/proc/$pid/exe"`, `kill -STOP "$pid"`} {
+	for _, want := range []string{"want=800", "same || {", "mode=exe", "/w/master/authority", "killstart1.mark", `readlink "/proc/$pid/exe"`, `kill -STOP "$pid"`, "/w/log/catch-stops", `echo "begin catch=$$@$me target=$pid@$want"`, `echo "stop catch=$$@$me target=$pid@$want`} {
 		if !strings.Contains(catch, want) {
 			t.Errorf("the catch lacks %q: %q", want, catch)
 		}
@@ -252,7 +252,7 @@ func TestKillStartingCatchParsesUnderSh(t *testing.T) {
 		t.Skip("no dash")
 	}
 	for _, mode := range []string{"exe", "status"} {
-		cmd := killStartCatchCmd("88", "800", "/w/bin/x", "21003", "/w/store", "/w/log/x.mark", mode, "http://127.0.0.1:1/status?volume=v1", "1", 30)
+		cmd := killStartCatchCmd("88", "800", "/w/bin/x", "21003", "/w/store", "/w/log/x.mark", mode, "http://127.0.0.1:1/status?volume=v1", "1", "/w/log/catch-stops", 30)
 		if out, err := exec.Command(dash, "-n", "-c", cmd).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v %s", mode, err, out)
 		}

@@ -518,6 +518,7 @@ func TestMasterSwapIsCheckedByTheBinarysHash(t *testing.T) {
 				{"/proc/77", []eqAnswer{{out: "absent\n"}}},
 				{"cat /w/owned", []eqAnswer{{out: masterLedger}, {out: masterLedger + "88 800 blockmaster-restart1\n"}}},
 				{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
+				{"stall_absent", []eqAnswer{{out: "stall_absent=1\n"}}},
 				{"/proc/88", []eqAnswer{{out: "start 800\n"}}},
 				{"v3ctl", []eqAnswer{{out: `{"outcome":"refused","volume":"v1","error":"not created"}`, code: 1}}},
 			}}
@@ -678,6 +679,7 @@ func TestMasterRecordsTheBuildItRuns(t *testing.T) {
 				{"/proc/77", []eqAnswer{{out: "absent\n"}}},
 				{"cat /w/owned", []eqAnswer{{out: masterLedger}, {out: masterLedger + "88 800 blockmaster-restart1\n"}}},
 				{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
+				{"stall_absent", []eqAnswer{{out: "stall_absent=1\n"}}},
 				{"/proc/88", []eqAnswer{{out: "start 800\n"}}},
 				{"v3ctl", []eqAnswer{{out: `{"outcome":"refused","volume":"v1","error":"not created"}`, code: 1}}},
 			}}

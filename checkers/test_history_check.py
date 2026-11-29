@@ -2372,6 +2372,175 @@ class Attempts(unittest.TestCase):
 CONFLICT = 'head_conflict: storage: capture CAS not applied: storage: chunk HEAD precondition failed'
 
 
+class C0StalledMasterRestart(unittest.TestCase):
+    """The architect's ruling on a blockmaster restart unknown because the
+    stall watch fired, classed by the evidence the history holds: harness
+    (coverage) only with state T AND the harness's own stop of that pid and
+    start recorded (the kill during start's attempt record); state T with
+    no such record: unknown environment ("something else stopped it");
+    any other state: a product finding candidate naming the stall file, the
+    dump and goroutine 1's top frames. C6 never resolves the restart."""
+
+    FRAMES = ['main.main at /src/cmd/blockmaster/main.go:212', 'github.com/x/core/host/master.(*Host).Start at /src/core/host/master/host.go:380']
+
+    def recs(self, state, harness_stop=False):
+        recs = [{'seq': 1, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': 1, 'result': {'healthy': True, 'down': [], 'not_serving': []}}]
+        if harness_stop:
+            recs += [{'seq': 2, 'kind': 'invoke', 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'args': {'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, 'mono_ns': 2},
+                     {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'mono_ns': 3, 'outcome': 'ok',
+                      'result': {'attempts': [{'attempt': 1, 'pid': '88', 'start': '800', 'continued': True, 'port_held': 'false', 'killed': True, 'stopped': True}]}}]
+        n = len(recs)
+        stall = {'name': 'blockmaster-restart1', 'pid': '88', 'start': '800', 'state': state, 'wchan': 'futex_wait_queue', 'since_reload_ms': '5012', 'bound_s': '5', 'sigquit': 'sent',
+                 'file': '/w/log/blockmaster-restart1.88.stall', 'log': '/w/log/blockmaster-restart1.log',
+                 'dump_header': 'goroutine 1 [select]', 'dump_frames': self.FRAMES}
+        recs += [{'seq': n + 1, 'kind': 'invoke', 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'args': {'process': 'blockmaster'}, 'mono_ns': n + 1},
+                 {'seq': n + 2, 'kind': 'observe', 'client': 'runner', 'verb': 'stall', 'mono_ns': n + 2, 'result': stall},
+                 {'seq': n + 3, 'kind': 'complete', 'of': n + 1, 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'mono_ns': n + 3, 'outcome': 'unknown',
+                  'result': {'detail': 'stall: ...', 'name': 'blockmaster-restart1', 'pid': '88', 'pid_start': '800'}},
+                 {'seq': n + 4, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': n + 4, 'result': {'healthy': True, 'down': [], 'not_serving': []}},
+                 {'seq': n + 5, 'kind': 'end', 'mono_ns': n + 5}]
+        return recs
+
+    def test_state_t_with_the_harness_stop_recorded_is_harness(self):
+        v = hc.check(dump(self.recs('T', harness_stop=True)))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        f = [x for x in v['findings'] if 'stopped (state T) by the harness' in x]
+        self.assertTrue(f and 'the kill during start seq 2 stopped that pid and start; no product finding' in f[0], v)
+
+    def test_red_state_t_without_a_harness_stop_is_unknown_environment(self):
+        # The stall: unknown environment; the restart (SIGQUIT sent):
+        # harness-ended, coverage, so C0 FAILs (coverage) with both named.
+        v = hc.check(dump(self.recs('T')))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(any('harness-ended' in x for x in v['findings']), v)
+        self.assertTrue(any('something else stopped it (unknown environment, not a product finding)' in x for x in v['findings']), v)
+
+    def test_red_a_harness_stop_of_another_pid_does_not_make_it_harness(self):
+        recs = self.recs('T', harness_stop=True)
+        recs[2]['result']['attempts'][0]['start'] = '801'
+        v = hc.check(dump(recs))['C0']
+        self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), v)
+        # With the SIGQUIT not sent, the stall alone: UNKNOWN environment
+        # and the restart's unknown judged as before.
+        next(r for r in recs if r.get('verb') == 'stall')['result']['sigquit'] = 'not sent: the identity changed or is unreadable'
+        v = hc.check(dump(recs))['C0']
+        self.assertTrue(any('something else stopped it' in x for x in v['findings']), v)
+
+    def test_red_a_sleeping_stall_with_a_dump_is_a_product_candidate(self):
+        for state in ('S', 'R', 'D'):
+            v = hc.check(dump(self.recs(state, harness_stop=True)))['C0']
+            self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), (state, v))
+            f = [x for x in v['findings'] if 'product finding candidate' in x]
+            self.assertTrue(f and 'stall file /w/log/blockmaster-restart1.88.stall' in f[0] and 'goroutine dump in /w/log/blockmaster-restart1.log' in f[0]
+                            and 'goroutine 1 goroutine 1 [select]: main.main at /src/cmd/blockmaster/main.go:212' in f[0], (state, f))
+
+    # The architect's addition: the restart and the stall are two verdicts.
+    # Once the watch SENT its SIGQUIT the restart is harness-ended
+    # (coverage); the stall keeps its three-way class.
+    def test_red_sigquit_sent_and_state_s_two_verdicts(self):
+        v = hc.check(dump(self.recs('S')))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        ended = [x for x in v['findings'] if 'harness-ended: the stall watch sent SIGQUIT to pid 88 (start 800' in x]
+        cand = [x for x in v['findings'] if ': stall: product finding candidate' in x]
+        self.assertTrue(ended and hc.kind_of(ended[0]) == 'coverage', v)
+        self.assertTrue(cand and hc.kind_of(cand[0]) == 'violation', v)
+        self.assertFalse(any('outcome unknown' in x for x in v['findings']), v)
+
+    def test_state_t_harness_stop_and_sigquit_sent_is_coverage_only(self):
+        v = hc.check(dump(self.recs('T', harness_stop=True)))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(any('harness-ended' in x for x in v['findings']) and any('by the harness' in x for x in v['findings']), v)
+
+    def test_red_sigquit_not_sent_leaves_the_restart_unknown(self):
+        for q in ('not sent: the identity changed or is unreadable', 'pending', 'failed'):
+            recs = self.recs('S')
+            next(r for r in recs if r.get('verb') == 'stall')['result']['sigquit'] = q
+            v = hc.check(dump(recs))['C0']
+            self.assertFalse(any('harness-ended' in x for x in v['findings']), (q, v))
+            self.assertTrue(any(x.startswith('outcome unknown: restart') and '(unruled)' in x for x in v['findings']), (q, v))
+            self.assertTrue(any('product finding candidate' in x for x in v['findings']), (q, v))
+
+    # The 36 s suspicion's case: a catch left running that stopped the next
+    # process. Its pid is in no attempt record; the run's catch ledger read
+    # at the stall says which catch recorded the STOP.
+    def test_a_live_catch_that_recorded_the_stop_gives_harness(self):
+        recs = self.recs('T')
+        st = next(r for r in recs if r.get('verb') == 'stall')['result']
+        st['catches_alive'], st['catch_stop'] = '4321@555->88@800', '4321@555'
+        v = hc.check(dump(recs))['C0']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        f = [x for x in v['findings'] if 'by the harness' in x]
+        self.assertTrue(f and "the run's catch 4321@555 recorded a STOP of that pid and start (catches alive at the stall: 4321@555->88@800)" in f[0], v)
+
+    def test_red_a_live_catch_with_no_stop_of_it_stays_unknown_environment(self):
+        for catch in ('', 'unreadable'):
+            recs = self.recs('T')
+            st = next(r for r in recs if r.get('verb') == 'stall')['result']
+            st['catches_alive'], st['catch_stop'] = '4321@555->77@700', catch
+            v = hc.check(dump(recs))['C0']
+            self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), (catch, v))
+
+    # Review P1 (6102802374): only a positively read R, S or D with the
+    # identity and a dump is a product candidate; anything not known is
+    # UNKNOWN, never a violation.
+    def test_red_an_unknown_state_identity_or_dump_is_never_a_violation(self):
+        cases = {
+            'state missing': lambda r: r.pop('state'),
+            'state empty': lambda r: r.update(state=''),
+            'state unreadable': lambda r: r.update(state='unreadable'),
+            'stall file unreadable': lambda r: [r.clear(), r.update(unreadable='exit 1: permission denied', sigquit='')],
+            'identity missing': lambda r: r.pop('start'),
+            'dump missing': lambda r: r.pop('dump_frames'),
+            'dump failed': lambda r: r.update(dump_frames=[], dump_error='the log is unreadable'),
+        }
+        for name, edit in cases.items():
+            recs = self.recs('S')
+            st = next(r for r in recs if r.get('verb') == 'stall')['result']
+            edit(st)
+            st['sigquit'] = 'not sent: the identity changed or is unreadable'   # the restart's own verdict aside
+            v = hc.check(dump(recs))['C0']
+            self.assertFalse(any('product finding candidate' in x for x in v['findings']), (name, v))
+            self.assertTrue(any("the stall's state is not known" in x or 'its goroutine dump is not known' in x or 'not attributed' in x for x in v['findings']), (name, v))
+            stall_kinds = [hc.kind_of(x) for x in v['findings'] if '(stall seq' in x]
+            self.assertNotIn('violation', stall_kinds, (name, v))
+        # Alone (the restart harness-ended aside), an unknown stall keeps C0 UNKNOWN.
+        recs = self.recs('S')
+        st = next(r for r in recs if r.get('verb') == 'stall')['result']
+        st.pop('state')
+        v = hc.check(dump(recs))['C0']
+        self.assertEqual(v.get('fail_kind'), 'coverage', v)   # harness-ended (coverage) + the unknown stall as a note
+
+    # Review P2 (6102802374): an attempt that only aimed at the pid is no
+    # harness stop; a stall that does not name the restart's launch is not
+    # attributed (UNKNOWN, the restart not harness-ended).
+    def test_red_an_attempt_that_did_not_stop_it_is_no_harness_stop(self):
+        recs = self.recs('T', harness_stop=True)
+        recs[2]['result']['attempts'][0]['stopped'] = False
+        v = hc.check(dump(recs))['C0']
+        self.assertTrue(any('something else stopped it' in x for x in v['findings']) and not any('by the harness' in x for x in v['findings']), v)
+        recs[2]['result']['attempts'][0].pop('stopped')   # an older record: proves nothing
+        v = hc.check(dump(recs))['C0']
+        self.assertFalse(any('by the harness' in x for x in v['findings']), v)
+
+    def test_red_a_stall_of_another_launch_is_not_attributed(self):
+        for key, val in (('pid', '89'), ('start', '801'), ('name', 'blockmaster-restart2'), ('name', None)):
+            recs = self.recs('S')
+            st = next(r for r in recs if r.get('verb') == 'stall')['result']
+            if val is None:
+                st.pop(key)
+            else:
+                st[key] = val
+            v = hc.check(dump(recs))['C0']
+            self.assertFalse(any('harness-ended' in x or 'product finding candidate' in x for x in v['findings']), (key, val, v))
+            self.assertTrue(any("does not match the restart's launch: not attributed" in x for x in v['findings']), (key, val, v))
+            self.assertTrue(any(x.startswith('outcome unknown: restart') for x in v['findings']), (key, val, v))
+
+    def test_c6_never_resolves_the_restart(self):
+        for state in ('T', 'S'):
+            v = hc.check(dump(self.recs(state)))['C6']
+            self.assertIn('unknowns resolved: 0', ' '.join(v['findings']), v)
+
+
 class C0KillStartingNotExercised(unittest.TestCase):
     """T5 K1/K3: a kill during start whose every attempt missed is the cell
     not exercised (coverage), never an unresolved outcome. Red controls: the

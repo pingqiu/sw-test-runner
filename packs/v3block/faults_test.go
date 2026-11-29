@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -319,13 +322,14 @@ func TestRestartMasterThroughTheOwnershipScript(t *testing.T) {
 		on("/proc/77", ok("absent\n")).
 		on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
 		on("/own.sh spawn", ok("88\n")).
+		on("stall_absent", ok("stall_absent=1\n")).
 		on("/proc/88", ok("start 800\n")).
 		on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
 	out, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second)
 	if err != nil || out["value"] != tr.OutcomeOK {
 		t.Fatalf("%v %v", out, err)
 	}
-	if !f.issued("bash /own.sh spawn /w tok blockmaster-restart1 21003 -- " + strings.Join(quoteAll(masterArgv), " ")) {
+	if !f.issued("bash /own.sh spawn /w tok blockmaster-restart1 --stall 5 21003 -- " + strings.Join(quoteAll(masterArgv), " ")) {
 		t.Errorf("spawn: %v", f.calls)
 	}
 	var m faultProc
@@ -828,6 +832,7 @@ func TestHealthyAndMasterRestartSupervise(t *testing.T) {
 		{match: "/proc/77", answers: []fakeAnswer{ok("absent\n")}},
 		{match: "cat /w/owned", answers: []fakeAnswer{ok(masterLedger), ok(masterLedger + "88 800 blockmaster-restart1\n")}},
 		{match: "/own.sh spawn", answers: []fakeAnswer{ok("88\n")}},
+		{match: "stall_absent", answers: []fakeAnswer{ok("stall_absent=1\n")}},
 		{match: "/proc/88", answers: []fakeAnswer{ok("start 800\n")}},
 		{match: "v3ctl resolve", answers: []fakeAnswer{{out: resolveRefused, code: 1}}},
 	}, f.rules...)
@@ -1241,5 +1246,227 @@ func TestUnitPolicyIsReadFromTheBuildItStarts(t *testing.T) {
 	f := (&fakeNode{}).on("/w/bin/host/blockvolume | cut -c1-64", fakeAnswer{errOut: "no build lists sha256 ab", code: 4})
 	if _, err := loadUnitPolicy(context.Background(), actx, f, e); err == nil || !strings.Contains(err.Error(), "is not known") {
 		t.Errorf("a binary of no build: %v", err)
+	}
+}
+
+// The stall watch (r2.562): the restart runs spawn with --stall 5, and a
+// stall file spawn wrote makes the restart unknown with the stall named and
+// recorded as an observation (verb stall, its facts), whatever spawn
+// answered; a stopped process is named harness. Red controls: no stall
+// file is the restart as before (ok); an unreadable stall file is unknown.
+func TestMasterRestartNamesAStall(t *testing.T) {
+	stallFile := "pid=88\nstart=800\nstate=S\nwchan=futex_wait_queue\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	run := func(stall fakeAnswer, spawn fakeAnswer) (map[string]string, []tr.HistoryRecord) {
+		actx, p, e := faultSetup(t)
+		masterKilled(actx)
+		f := (&fakeNode{}).
+			on("/proc/77", ok("absent\n")).
+			on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
+			on("/own.sh spawn", spawn).
+			on("stall_absent", stall).
+			on("/proc/88", ok("start 800\n")).
+			on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
+		out, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !f.issued("blockmaster-restart1 --stall 5 21003 -- ") {
+			t.Errorf("spawn without the stall watch: %v", f.calls)
+		}
+		return out, closeRecords(t, actx, p)
+	}
+	find := func(recs []tr.HistoryRecord, verb string) *tr.HistoryRecord {
+		for i := range recs {
+			if recs[i].Verb == verb && (verb != "restart" || recs[i].Kind == tr.HistoryComplete) {
+				return &recs[i]
+			}
+		}
+		return nil
+	}
+	// A stall, the master then listening (spawn exit 0): unknown, named.
+	out, recs := run(ok(stallFile), ok("88\n"))
+	c, s := find(recs, "restart"), find(recs, "stall")
+	if out["value"] != tr.OutcomeUnknown || c == nil || c.Outcome != tr.OutcomeUnknown || s == nil {
+		t.Fatalf("a stall: %v %+v", out, recs)
+	}
+	if d := fmt.Sprint(c.Result["detail"]); !strings.Contains(d, `stall: blockmaster pid 88 logged "durable authority reload" and no "listen=" for 5012 ms (bound 5 s)`) ||
+		!strings.Contains(d, "SIGQUIT sent") || !strings.Contains(d, "/w/log/blockmaster-restart1.log") {
+		t.Errorf("detail %q", d)
+	}
+	if s.Result["pid"] != "88" || s.Result["start"] != "800" || s.Result["wchan"] != "futex_wait_queue" || s.Result["name"] != "blockmaster-restart1" {
+		t.Errorf("stall observation %+v", s.Result)
+	}
+	// A stall after which the master died of its SIGQUIT (spawn failed).
+	out, recs = run(ok(stallFile), fakeAnswer{code: 1, errOut: "m0-own: blockmaster-restart1 (pid 88) exited before it listened"})
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "stall: ") ||
+		!strings.Contains(fmt.Sprint(c.Result["detail"]), "spawn exit 1") {
+		t.Errorf("a stall, then the spawn failed: %v %+v", out, c)
+	}
+	// A stopped process at the stall is the harness's.
+	out, recs = run(ok(strings.Replace(strings.Replace(stallFile, "state=S", "state=T", 1), "harness=\n", "harness=stopped (state T)\ncatch_stop=4321@555\n", 1)), ok("88\n"))
+	if c := find(recs, "restart"); !strings.Contains(fmt.Sprint(c.Result["detail"]), "stopped (state T); a STOP of it recorded by this run's catch 4321@555") {
+		t.Errorf("a stopped process: %+v", c)
+	}
+	// Review P1 (6102529045): recorded before the signal. A stall file
+	// still pending (the update after the signal failed) is unknown and says
+	// the signal may have gone; a stall spawn could not record (no signal)
+	// is unknown, "stall not recorded".
+	out, recs = run(ok(strings.Replace(stallFile, "sigquit=sent", "sigquit=pending", 1)), ok("88\n"))
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "the SIGQUIT's result was not recorded") {
+		t.Errorf("a pending stall: %v %+v", out, c)
+	}
+	out, recs = run(ok("stall_absent=1\n"), fakeAnswer{code: 1, errOut: "m0-own: blockmaster-restart1 (pid 88): stall not recorded (/w/log/blockmaster-restart1.88.stall): no SIGQUIT sent"})
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.HasPrefix(fmt.Sprint(c.Result["detail"]), "stall not recorded: spawn exit 1") {
+		t.Errorf("a stall not recorded: %v %+v", out, c)
+	}
+	// Review P1 (6102529045): an inaccessible lookup (the log directory
+	// not listable, the file unreadable) is unknown, never "no stall".
+	out, recs = run(ok("stall_lookup=unreadable\n"), ok("88\n"))
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "the stall lookup is unreadable") {
+		t.Errorf("an inaccessible lookup: %v %+v", out, c)
+	}
+	// Red: no stall file: the restart as before.
+	if out, _ := run(ok("stall_absent=1\n"), ok("88\n")); out["value"] != tr.OutcomeOK {
+		t.Errorf("no stall: %v", out)
+	}
+	// Red: the stall file unreadable: unknown, never ok.
+	out, recs = run(fakeAnswer{code: 1, errOut: "cat: permission denied"}, ok("88\n"))
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "is unreadable") {
+		t.Errorf("an unreadable stall file: %v %+v", out, c)
+	}
+}
+
+// The stall lookup in a real shell: absent only when the directory lists
+// and the file is not in it; the file's content when it is; a directory
+// that cannot be listed (here: missing, as an unsearchable parent is) is
+// unreadable, never absent (a plain [ -e ] answered absent there).
+func TestStallLookupCertifiesAbsenceOnlyFromAListing(t *testing.T) {
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	dir := t.TempDir()
+	// Each lookup is bounded: a hung shell is killed at 30 s (and its pipes
+	// closed 5 s after), never hanging the test.
+	look := func(d, b string) map[string]string {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, sh, "-c", stallLookupCmd(filepath.ToSlash(d), b))
+		cmd.WaitDelay = 5 * time.Second
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("lookup: %v %s", err, out)
+		}
+		return killStartFacts(string(out))
+	}
+	if f := look(dir, "m.1.stall"); f["stall_absent"] != "1" || len(f) != 1 {
+		t.Errorf("absent: %v", f)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "m.1.stall"), []byte("pid=1\nsigquit=sent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f := look(dir, "m.1.stall"); f["pid"] != "1" || f["sigquit"] != "sent" {
+		t.Errorf("present: %v", f)
+	}
+	if f := look(filepath.Join(dir, "no-such-dir"), "m.1.stall"); f["stall_lookup"] != "unreadable" {
+		t.Errorf("an unlistable directory: %v", f)
+	}
+}
+
+// The stall observation carries goroutine 1's header and top frames from
+// the master's SIGQUIT dump (the architect's ruling: a product finding
+// candidate names them, so a reader starts from the stack). The dump block
+// is the LAST "goroutine 1 [" block of the log; the frames are "function
+// at file:line" without the +0x offsets.
+func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
+	dump := "SIGQUIT: quit\nPC=0x46e2a1 m=0 sigcode=0\n\ngoroutine 7 [running]:\nruntime.x()\n\t/go/src/runtime/x.go:1 +0x1\n\n" +
+		"goroutine 1 [select, 2 minutes]:\nmain.main()\n\t/src/cmd/blockmaster/main.go:212 +0x5a5\n" +
+		"github.com/x/core/host/master.(*Host).Start(0xc000123456)\n\t/src/core/host/master/host.go:380 +0x1f\n" +
+		"created by main.init\n\t/src/cmd/blockmaster/init.go:9 +0x2\n\ngoroutine 9 [IO wait]:\nnet.x()\n\t/go/src/net/x.go:2 +0x3\n"
+	header, frames := parseGoroutineOne("goroutine 1 [select, 2 minutes]:\nmain.main()\n\t/src/cmd/blockmaster/main.go:212 +0x5a5\n" +
+		"github.com/x/core/host/master.(*Host).Start(0xc000123456)\n\t/src/core/host/master/host.go:380 +0x1f\n" +
+		"created by main.init\n\t/src/cmd/blockmaster/init.go:9 +0x2\n\n")
+	want := []string{"main.main() at /src/cmd/blockmaster/main.go:212", "github.com/x/core/host/master.(*Host).Start(0xc000123456) at /src/core/host/master/host.go:380"}
+	if header != "goroutine 1 [select, 2 minutes]" || !slices.Equal(frames, want) {
+		t.Fatalf("parsed %q %q", header, frames)
+	}
+	if h, f := parseGoroutineOne("no dump here\n"); h != "" || len(f) != 0 {
+		t.Errorf("no dump: %q %q", h, f)
+	}
+	// Review P2 (6102802374): the runtime's system traceback header form.
+	if h, f := parseGoroutineOne("goroutine 1 gp=0xc000002380 m=nil [select]:\nmain.main()\n\t/src/cmd/blockmaster/main.go:212 +0x5a5\n\n"); h != "goroutine 1 gp=0xc000002380 m=nil [select]" || len(f) != 1 || f[0] != want[0] {
+		t.Errorf("the gp= header: %q %q", h, f)
+	}
+	// The block extracted from a real log by the shell: the last dump's.
+	if sh, err := exec.LookPath("bash"); err == nil {
+		lg := filepath.Join(t.TempDir(), "m.log")
+		if err := os.WriteFile(lg, []byte("durable authority reload: 1 records\n"+strings.Replace(dump, "select, 2 minutes", "select, 1 minutes", 1)+"later\n"+dump), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, sh, "-c", goroutineOneCmd(filepath.ToSlash(lg)))
+		cmd.WaitDelay = 5 * time.Second
+		out, err := cmd.Output()
+		if h, f := parseGoroutineOne(string(out)); err != nil || h != "goroutine 1 [select, 2 minutes]" || !slices.Equal(f, want) {
+			t.Errorf("from the log: %q %q (%v)\n%s", h, f, err, out)
+		}
+	}
+	// Through the restart: the stall observation holds them.
+	actx, p, e := faultSetup(t)
+	masterKilled(actx)
+	stall := "pid=88\nstart=800\nstate=S\nwchan=futex\nstack=unreadable\nsince_reload_ms=5012\nbound_s=5\nsigquit=sent\nharness=\nlog=/w/log/blockmaster-restart1.log\n"
+	f := (&fakeNode{}).
+		on("/proc/77", ok("absent\n")).
+		on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
+		on("/own.sh spawn", ok("88\n")).
+		on("stall_absent", ok(stall)).
+		on("goroutine 1", ok(dump[strings.Index(dump, "goroutine 1 ["):strings.Index(dump, "goroutine 9")])).
+		on("/proc/88", ok("start 800\n")).
+		on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
+	if out, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second); err != nil || out["value"] != tr.OutcomeUnknown {
+		t.Fatalf("%v %v", out, err)
+	}
+	var seen bool
+	for _, r := range closeRecords(t, actx, p) {
+		if r.Verb == "stall" {
+			got, _ := r.Result["dump_frames"].([]any)
+			if r.Result["dump_header"] != "goroutine 1 [select, 2 minutes]" || len(got) != 2 || got[0] != want[0] || r.Result["dump_error"] != nil {
+				t.Errorf("stall observation %+v", r.Result)
+			}
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatal("no stall observation")
+	}
+	// Review P2 (6102802374): a failed or cut extraction, and an unreadable
+	// log, are recorded as dump_error, never as an empty dump.
+	for name, c := range map[string]struct {
+		ans  fakeAnswer
+		want string
+	}{
+		"failed":     {fakeAnswer{code: 124, errOut: "timeout"}, "the extraction failed (exit 124)"},
+		"unreadable": {ok("dump_error=unreadable\n"), "is unreadable"},
+		"no dump":    {ok(""), "no goroutine 1 in the log"},
+	} {
+		actx, p, e := faultSetup(t)
+		masterKilled(actx)
+		f := (&fakeNode{}).
+			on("/proc/77", ok("absent\n")).
+			on("cat /w/owned", ok(masterLedger), ok(masterLedger+"88 800 blockmaster-restart1\n")).
+			on("/own.sh spawn", ok("88\n")).
+			on("stall_absent", ok(stall)).
+			on("goroutine 1", c.ans).
+			on("/proc/88", ok("start 800\n")).
+			on("v3ctl resolve", fakeAnswer{out: resolveRefused, code: 1})
+		if _, err := e.restart(context.Background(), actx, f, "blockmaster", 2*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range closeRecords(t, actx, p) {
+			if r.Verb == "stall" && !strings.Contains(fmt.Sprint(r.Result["dump_error"]), c.want) {
+				t.Errorf("%s: dump_error %v", name, r.Result["dump_error"])
+			}
+		}
 	}
 }

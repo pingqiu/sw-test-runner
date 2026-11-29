@@ -19,7 +19,7 @@
 #                                             carries this run's NQN prefix; the run's network
 #                                             namespace NETNS already exists. Prints the machine's
 #                                             totals (controllers, namespaces) as information, unjudged
-#   m0-own.sh spawn WORK TOKEN NAME [--log PATH] PORTS -- CMD...
+#   m0-own.sh spawn WORK TOKEN NAME [--log PATH] [--stall S] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
 #                                             and is held by that process (or it exits: fail); its
@@ -327,6 +327,9 @@ spawn)
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
   log="$w/log/$name.log"
   if [ "${1:-}" = --log ]; then log=$2; shift 2; fi
+  stall=""
+  if [ "${1:-}" = --stall ]; then stall=$2; shift 2; fi
+  case "$stall" in ''|*[!0-9]*) [ -z "$stall" ] || die "--stall $stall: whole seconds" ;; esac
   ports=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do ports+=("$1"); shift; done
   [ "${1:-}" = -- ] || die "spawn needs -- before the command"; shift
@@ -353,7 +356,7 @@ spawn)
     c=$!
     if [ "${OWN_TEST_FAIL:-}" != identity ] && cs=$(start_of "$c") && [ "${OWN_TEST_FAIL:-}" != append ] && echo "$c $cs $name" >> "$w/owned"; then
       [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"
-      echo "$c" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
+      echo "$c ${OWN_TEST_PUBLISH_START:-$cs}" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
     else
       kill -KILL "$c" 2>/dev/null
       wait "$c" 2>/dev/null
@@ -367,16 +370,42 @@ spawn)
   ) > /dev/null 2>&1 < /dev/null &
   for i in $(seq 1 200); do [ -s "$pidf" ] || [ -s "$pidf.fail" ] && break; sleep 0.05; done
   [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
-  pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
+  pub=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
+  # The launch's identity is the one the waiter recorded (pid and start
+  # time, the ledger's tuple), never a fresh read: a pid that exited and was
+  # reused before this point is another process, refused here.
+  pid=${pub%% *} st=${pub#* }
+  case "$pid:$st" in *[!0-9:]*|:*|*:) die "$name: the published identity $pub is malformed" ;; esac
   # exited WHY: the daemon is gone before it listened. When its log says the
   # address was in use, the lost bind is named by who holds the port
   # (lost_bind), whether it exited at once or later; otherwise the daemon
-  # failed. The log is where spawn wrote it ($log, set by --log).
+  # failed. The log is where spawn wrote it ($log, set by --log). A stall
+  # recorded before (WORK/log/NAME.PID.stall, written before its SIGQUIT)
+  # stays: the caller reads it whatever spawn answers.
   exited() {
     grep -qi 'address already in use' "$log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
     die "$name $1 (see $log)"
   }
-  st=$(start_of "$pid") || exited "exited at once"
+  [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || exited "(pid $pid, start $st) is not running as launched: it exited at once or its pid is another process now"
+  # The stall watch (--stall S, a blockmaster's start): once its own log
+  # (only this pid writes it) holds "durable authority reload" (the store
+  # loaded: core/host/bootstrap/bootstrap.go:134) and still no "listen="
+  # line (core/host/master/host.go:387, both at product 77bc0fd2) S seconds
+  # after that was first seen, write the stall's
+  # facts to WORK/log/NAME.PID.stall (whole, by a rename): the pid and start
+  # time, its state, wchan and kernel stack, the milliseconds since the
+  # reload line was first seen, and whether SIGQUIT went: sent only while
+  # the pid still has the recorded start time (nothing on a changed or
+  # unreadable identity), so a Go process writes every goroutine's stack
+  # into its log. The recorded launch identity (st, the waiter's tuple) is
+  # checked before /proc is read and again right before the signal. A
+  # stopped process (state T) is the harness's doing, named so. Once per
+  # launch. Test controls: OWN_TEST_STALL_IDENTITY replaces the start time
+  # read at the stall; OWN_TEST_PUBLISH_START replaces the start time the
+  # waiter publishes (a recorded identity the running pid does not have);
+  # OWN_TEST_STALL_WRITE_FAIL makes the stall's recording fail;
+  # OWN_TEST_STALL_FINAL_FAIL skips the update after the signal.
+  reload_at="" stalled=""
   for i in $(seq 1 240); do
     if [ "$(start_of "$pid" 2>/dev/null)" != "$st" ]; then
       exited "(pid $pid) exited before it listened"
@@ -384,6 +413,72 @@ spawn)
     all=1
     for p in "${ports[@]}"; do held=$(listening "$p") && printf '%s\n' "$held" | grep -qx "$pid" || all=0; done
     [ $all = 1 ] && { echo "$pid"; exit 0; }
+    if [ -n "$stall" ] && [ -z "$stalled" ] && grep -qF 'durable authority reload' "$log" 2>/dev/null && ! grep -qF 'listen=' "$log" 2>/dev/null; then
+      [ -n "$reload_at" ] || reload_at=$(date +%s%N)
+      since=$(( ($(date +%s%N) - reload_at) / 1000000 ))
+      if [ "$since" -ge $(( stall * 1000 )) ]; then
+        stalled=1
+        sf="$w/log/$name.$pid.stall"
+        [ -n "${OWN_TEST_STALL_WRITE_FAIL:-}" ] && sf="$w/no-such-dir/$name.$pid.stall"
+        stat=$(cat "$PROC/$pid/stat" 2>/dev/null) || stat=""
+        sstate="" sstart=""
+        if [ -n "$stat" ]; then rest=${stat##*) }; sstate=$(echo "$rest" | awk '{print $1}'); sstart=$(echo "$rest" | awk '{print $20}'); fi
+        [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && sstart=$OWN_TEST_STALL_IDENTITY
+        wchan="not read: the identity changed or is unreadable" kstack=$wchan
+        if [ -n "$sstart" ] && [ "$sstart" = "$st" ]; then
+          wchan=$(cat "$PROC/$pid/wchan" 2>/dev/null) || wchan=unreadable
+          kstack=$(cat "$PROC/$pid/stack" 2>/dev/null | tr '\n' '|')
+          [ -n "$kstack" ] || kstack=unreadable
+        fi
+        harness=""
+        [ "$sstate" = T ] && harness="stopped (state T)"
+        # This run's kill-start catches (their ledger WORK/log/catch-stops):
+        # the ones alive at the stall (catch pid@start -> target pid@start)
+        # and the ones that recorded a STOP of this pid at its start.
+        catches_alive="" catch_stop="" cf="$w/log/catch-stops"
+        if [ -e "$cf" ] && [ ! -r "$cf" ]; then
+          catches_alive=unreadable catch_stop=unreadable
+        elif [ -e "$cf" ]; then
+          # Read whole first: a failed read is unreadable, never partial
+          # evidence. A STOP counts only by its receipt ("stopped"), never
+          # by the intent written before the signal ("stop").
+          if ledger=$(cat "$cf" 2>/dev/null); then
+            while read -r kind c t _; do
+              case "$kind" in
+                begin) cp=${c#catch=}; cpid=${cp%@*}; cst=${cp#*@}
+                       [ "$(start_of "$cpid" 2>/dev/null)" = "$cst" ] && catches_alive="$catches_alive $cp->${t#target=}" ;;
+                stopped) [ "${t#target=}" = "$pid@$st" ] && catch_stop="$catch_stop ${c#catch=}" ;;
+              esac
+            done <<< "$ledger"
+          else
+            catches_alive=unreadable catch_stop=unreadable
+          fi
+        fi
+        # The stall is recorded BEFORE any signal: written, renamed into
+        # place and read back with sigquit=pending; a failed write, rename or
+        # read-back sends nothing and ends the spawn, "stall not recorded".
+        stall_facts() {
+          echo "pid=$pid"; echo "start=$st"; echo "state=$sstate"; echo "wchan=$wchan"; echo "stack=$kstack"
+          echo "since_reload_ms=$since"; echo "bound_s=$stall"; echo "sigquit=$1"; echo "harness=$harness"; echo "log=$log"
+          echo "catches_alive=${catches_alive# }"; echo "catch_stop=${catch_stop# }"
+        }
+        if ! { stall_facts pending > "$sf.tmp" && mv "$sf.tmp" "$sf" && grep -qx "pid=$pid" "$sf" && grep -qx "sigquit=pending" "$sf"; } 2>/dev/null; then
+          die "$name (pid $pid): stall not recorded ($sf): no SIGQUIT sent (see $log)"
+        fi
+        q="not sent: the identity changed or is unreadable"
+        # The recorded launch tuple, right before the signal.
+        now_start=$(start_of "$pid" 2>/dev/null) || now_start=""
+        [ -n "${OWN_TEST_STALL_IDENTITY:-}" ] && now_start=$OWN_TEST_STALL_IDENTITY
+        if [ -n "$sstart" ] && [ "$sstart" = "$st" ] && [ "$now_start" = "$st" ]; then
+          if kill -QUIT "$pid" 2>/dev/null; then q=sent; else q=failed; fi
+        fi
+        # The signal's result replaces pending; if that update fails the
+        # file still says pending (the signal may have gone), never absent.
+        if [ -z "${OWN_TEST_STALL_FINAL_FAIL:-}" ]; then
+          { stall_facts "$q" > "$sf.tmp" && mv "$sf.tmp" "$sf"; } 2>/dev/null
+        fi
+      fi
+    fi
     sleep 0.5
   done
   die "$name (pid $pid) did not hold ports ${ports[*]} within 120 s" ;;
