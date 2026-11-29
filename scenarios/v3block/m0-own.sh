@@ -244,6 +244,12 @@ link_id() {
   cat "/sys/class/net/$1/ifindex" 2> /dev/null || echo unreadable
 }
 
+# ns_recorded WORK NETNS: the identity recorded for NETNS (its "netns"
+# record in WORK/netns), or nothing.
+ns_recorded() {
+  awk -v n="$2" '$1 == "netns" && $2 == n { print $3 }' "$1/netns" 2> /dev/null | tail -1
+}
+
 # our_netns WORK NETNS: NETNS is one this run created (a "netns" record of
 # WORK/netns) and its name still has the identity recorded.
 our_netns() {
@@ -511,16 +517,31 @@ cut)
   # (its own pid, after the interpreter started and before its sleep): no
   # rule is added before that. OWN_TEST_FAILSAFE_FAIL (a control) makes the
   # helper exit before its receipt.
+  # The helper binds its delayed delete to the namespace this run ACQUIRED,
+  # never to the name: before its receipt it opens the namespace's file and
+  # checks the open object's device and inode against the identity
+  # recorded at netns-up (no receipt on a mismatch), then keeps that
+  # descriptor and, at its bound, enters THAT namespace through it
+  # (nsenter --net=/proc/self/fd/N). A namespace that later replaces the
+  # name is never touched; the held descriptor keeps the acquired one alive
+  # until the helper exits (the teardown stops the helper before it removes
+  # the namespace).
+  nsid=$(ns_recorded "$w" "$ns")
+  nsfile=${OWN_NETNS_DIR:-/var/run/netns}/$ns
   rcpt="$w/log/cut-failsafe.$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n').armed"
   fpid=$(setsid python3 -c 'import os,subprocess,sys,time
 if os.environ.get("OWN_TEST_FAILSAFE_FAIL"):
     sys.exit(1)
+fd = os.open(sys.argv[5], os.O_RDONLY)
+st = os.fstat(fd)
+if "%d:%d" % (st.st_dev, st.st_ino) != sys.argv[6]:
+    sys.exit(3)
 r = sys.argv[4]
 with open(r + ".tmp", "w") as f:
     f.write("%d\n" % os.getpid())
 os.rename(r + ".tmp", r)
 time.sleep(int(sys.argv[1]))
-subprocess.run(["ip","netns","exec",sys.argv[2],"nft","delete","table","inet",sys.argv[3]])' "$fsec" "$ns" "$table" "$rcpt" > /dev/null 2>&1 < /dev/null & echo $!)
+subprocess.run(["nsenter", "--net=/proc/self/fd/%d" % fd, "nft", "delete", "table", "inet", sys.argv[3]], pass_fds=(fd,))' "$fsec" "$ns" "$table" "$rcpt" "$nsfile" "$nsid" > /dev/null 2>&1 < /dev/null & echo $!)
   fst=$(start_of "$fpid") && echo "$fpid $fst cut-failsafe" >> "$w/owned" || {
     kill "$fpid" 2> /dev/null; fpid=0; cut_json refused "the fail-safe could not be armed and recorded: no cut added"; exit 2; }
   for i in $(seq 1 100); do [ -s "$rcpt" ] && break; [ "$(proc_state "$fpid" "$fst")" = running ] || break; sleep 0.05; done

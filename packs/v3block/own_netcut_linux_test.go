@@ -179,3 +179,79 @@ func TestOwnNetCutAndUncut(t *testing.T) {
 		t.Fatal("the fail-safe did not remove the table")
 	}
 }
+
+// The fail-safe's delayed delete is bound to the namespace the run
+// acquired, not to its name: the run's namespace is replaced under the
+// same name (by the test, which plants the replacement with a table of the
+// cut's name) while the fail-safe waits; at its bound the replacement's
+// table is untouched. The test removes only what it planted.
+func TestOwnNetCutFailsafeBindsTheAcquiredNamespace(t *testing.T) {
+	needNetns(t)
+	if _, err := exec.LookPath("nsenter"); err != nil {
+		t.Skip("no nsenter")
+	}
+	env, dir := claimEnv(t), t.TempDir()
+	nt := freeNet(t)
+	n := os.Getpid() % 100000
+	ns, vr, vn, table := fmt.Sprintf("cut-tsb%d", n), fmt.Sprintf("cvb%dr", n), fmt.Sprintf("cvb%dn", n), fmt.Sprintf("cut-tsb%d", n)
+	if nsExists(ns) || exec.Command("ip", "link", "show", vr).Run() == nil {
+		t.Skipf("%s or %s exists before the test: not this test's", ns, vr)
+	}
+	w := filepath.Join(dir, "run")
+	if out, code := own(t, env, "claim", w, "247", "false"); code != 0 {
+		t.Fatalf("claim: %d %s", code, out)
+	}
+	tok := strings.TrimSpace(readFile(t, filepath.Join(w, ".owner")))
+	planted := false
+	t.Cleanup(func() {
+		if planted {
+			exec.Command("ip", "netns", "del", ns).Run()
+		}
+		own(t, append(append([]string{}, env...), "NVME_SYSFS="+t.TempDir()), "teardown", w, tok, "nqn.x:t-")
+	})
+	if out, code := own(t, env, "netns-up", w, tok, ns, nt+".1", nt+".2", vr, vn); code != 0 {
+		t.Fatalf("netns-up: %d %s", code, out)
+	}
+	l, err := net.Listen("tcp", nt+".1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	port := fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
+	out, code := own(t, env, "cut", w, tok, ns, table, nt+".1", "12", "0", "1", port, port, "")
+	a := lastJSON(t, out)
+	if code != 0 || a.Outcome != "ok" {
+		t.Fatalf("cut: exit %d %s", code, out)
+	}
+	// Replace the namespace under the same name, with a table of the cut's
+	// name in the replacement.
+	if err := exec.Command("ip", "netns", "del", ns).Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("ip", "netns", "add", ns).Run(); err != nil {
+		t.Fatal(err)
+	}
+	planted = true
+	if b, err := exec.Command("ip", "netns", "exec", ns, "nft", "add", "table", "inet", table).CombinedOutput(); err != nil {
+		t.Fatalf("plant the replacement's table: %v %s", err, b)
+	}
+	// Past the bound: the fail-safe has acted (it exits after its delete).
+	for i := 0; i < 100 && exec.Command("kill", "-0", fmt.Sprint(a.FailsafePID)).Run() == nil; i++ {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if exec.Command("kill", "-0", fmt.Sprint(a.FailsafePID)).Run() == nil {
+		t.Fatal("the fail-safe did not act within its bound plus 8 s")
+	}
+	if exec.Command("ip", "netns", "exec", ns, "nft", "list", "table", "inet", table).Run() != nil {
+		t.Fatal("the fail-safe deleted the table of the namespace that replaced the run's")
+	}
+}
