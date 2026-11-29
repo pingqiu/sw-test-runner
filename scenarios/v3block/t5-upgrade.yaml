@@ -220,7 +220,9 @@ phases:
             ${LOOP:+--lifecycle-product-loop-interval "$LOOP"}
           # The stall watch (m0-own.sh spawn --stall): a stall at the first
           # start fails the step, its facts and the master's stacks in WORK/log.
-          if ls "$WORK"/log/blockmaster.*.stall >/dev/null 2>&1; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+          # A log directory that cannot be listed is not "no stall".
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
 
   # The row's setup, on the old build: v1 written; v2 with two snapshots;
   # v3 a restore of v2's first. Every ACKed block is in the history.

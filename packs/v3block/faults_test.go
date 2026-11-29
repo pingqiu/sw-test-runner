@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -1316,6 +1319,12 @@ func TestMasterRestartNamesAStall(t *testing.T) {
 	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.HasPrefix(fmt.Sprint(c.Result["detail"]), "stall not recorded: spawn exit 1") {
 		t.Errorf("a stall not recorded: %v %+v", out, c)
 	}
+	// Review P1 (6102529045): an inaccessible lookup (the log directory
+	// not listable, the file unreadable) is unknown, never "no stall".
+	out, recs = run(ok("stall_lookup=unreadable\n"), ok("88\n"))
+	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "the stall lookup is unreadable") {
+		t.Errorf("an inaccessible lookup: %v %+v", out, c)
+	}
 	// Red: no stall file: the restart as before.
 	if out, _ := run(ok("stall_absent=1\n"), ok("88\n")); out["value"] != tr.OutcomeOK {
 		t.Errorf("no stall: %v", out)
@@ -1324,5 +1333,36 @@ func TestMasterRestartNamesAStall(t *testing.T) {
 	out, recs = run(fakeAnswer{code: 1, errOut: "cat: permission denied"}, ok("88\n"))
 	if c := find(recs, "restart"); out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(c.Result["detail"]), "is unreadable") {
 		t.Errorf("an unreadable stall file: %v %+v", out, c)
+	}
+}
+
+// The stall lookup in a real shell: absent only when the directory lists
+// and the file is not in it; the file's content when it is; a directory
+// that cannot be listed (here: missing, as an unsearchable parent is) is
+// unreadable, never absent (a plain [ -e ] answered absent there).
+func TestStallLookupCertifiesAbsenceOnlyFromAListing(t *testing.T) {
+	sh, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	dir := t.TempDir()
+	look := func(d, b string) map[string]string {
+		out, err := exec.Command(sh, "-c", stallLookupCmd(filepath.ToSlash(d), b)).Output()
+		if err != nil {
+			t.Fatalf("lookup: %v %s", err, out)
+		}
+		return killStartFacts(string(out))
+	}
+	if f := look(dir, "m.1.stall"); f["stall_absent"] != "1" || len(f) != 1 {
+		t.Errorf("absent: %v", f)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "m.1.stall"), []byte("pid=1\nsigquit=sent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f := look(dir, "m.1.stall"); f["pid"] != "1" || f["sigquit"] != "sent" {
+		t.Errorf("present: %v", f)
+	}
+	if f := look(filepath.Join(dir, "no-such-dir"), "m.1.stall"); f["stall_lookup"] != "unreadable" {
+		t.Errorf("an unlistable directory: %v", f)
 	}
 }

@@ -355,12 +355,16 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 // stallSeen reads WORK/log/NAME.PID.stall, the stall spawn's watch wrote:
 // (outcome, why) unknown with the stall named and recorded as an
 // observation (verb stall: its facts and the launch name) when it exists or
-// cannot be read; ("", "") when spawn wrote none.
+// cannot be read; ("", "") only when spawn certainly wrote none: the log
+// directory listed and the file not in it. A lookup that cannot list the
+// directory or read the file (a permission error, an unsearchable parent)
+// is unknown, never "no stall".
 func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runner, name, pid string) (string, string) {
-	f := e.work + "/log/" + name + "." + pid + ".stall"
-	out, stderr, code, err := node.Run(ctx, fmt.Sprintf(`if [ -e %[1]s ]; then cat %[1]s; else echo stall_absent=1; fi`, shellQuote(f)))
+	dir, base := e.work+"/log", name+"."+pid+".stall"
+	f := dir + "/" + base
+	out, stderr, code, err := node.Run(ctx, stallLookupCmd(dir, base))
 	facts := killStartFacts(out)
-	if err == nil && code == 0 && facts["stall_absent"] == "1" {
+	if err == nil && code == 0 && facts["stall_absent"] == "1" && len(facts) == 1 {
 		return "", ""
 	}
 	rec := map[string]any{"name": name, "file": f}
@@ -378,11 +382,21 @@ func (e opEnv) stallSeen(ctx context.Context, actx *tr.ActionContext, node runne
 	if err != nil || code != 0 || facts["pid"] == "" {
 		rec["unreadable"] = fmt.Sprintf("exit %d: %s", code, firstLine(stderr))
 		why = fmt.Sprintf("stall: the stall file %s is unreadable (exit %d): %s", f, code, firstLine(stderr))
+		if facts["stall_lookup"] == "unreadable" {
+			why = fmt.Sprintf("stall: the stall lookup is unreadable (the log directory %s cannot be listed, or %s cannot be read): not known to be absent", dir, base)
+		}
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "stall", Result: rec}); err != nil {
 		return tr.OutcomeUnknown, why + "; the stall observation was not recorded: " + err.Error()
 	}
 	return tr.OutcomeUnknown, why
+}
+
+// stallLookupCmd prints the stall file dir/base, or stall_absent=1 only
+// when dir lists and base is not in it, else stall_lookup=unreadable.
+func stallLookupCmd(dir, base string) string {
+	return fmt.Sprintf(`if l=$(ls -1A -- %[1]s 2>/dev/null); then if printf '%%s\n' "$l" | grep -qxF -- %[2]s; then cat -- %[3]s 2>/dev/null || echo stall_lookup=unreadable; else echo stall_absent=1; fi; else echo stall_lookup=unreadable; fi`,
+		shellQuote(dir), shellQuote(base), shellQuote(dir+"/"+base))
 }
 
 func firstOf(s []string) string {
