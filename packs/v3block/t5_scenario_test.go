@@ -64,7 +64,7 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 // Red controls: the loop interval reaches the master's command line ON
 // and is absent OFF; no swap step names bin/old.
 func TestT5ScenarioOrderAndBinaries(t *testing.T) {
-	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}, {"", "in_place", "K3"}} {
+	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}, {"", "in_place", "K3"}, {"", "in_place", "K4"}, {"", "seal_return", "K4"}} {
 		loop, path, cell := c.loop, c.path, c.cell
 		t.Run("loop="+loop+",path="+path+",cell="+cell, func(t *testing.T) {
 			s, err := tr.ParseFile(t5Scenario)
@@ -190,8 +190,8 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					}
 				}
 			}
-			if starts != 4 {
-				t.Errorf("%s: %d holder starts on the new build, want 4", path, starts)
+			if want := map[string]int{"K4": 8}[cell]; starts != max(want, 4) {
+				t.Errorf("%s: %d holder starts on the new build, want %d", path, starts, max(want, 4))
 			}
 			// C1's wait: after the CLI and before the --orphans verify, each
 			// backlog volume's maintenance observed, two waits for a pass, then
@@ -219,6 +219,26 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				k := idx("v3_op_kill_starting blockvolume:0")
 				if kills != 1 || k <= idx("v3_op_install blockvolume") || k >= idx("v3_op_restart_holder blockvolume:0") {
 					t.Errorf("K3: the kill while the new holder starts is not once, between the rename and its restart (%d kills)", kills)
+				}
+			case "K4":
+				// Every holder of the host killed, mid-way: after v1's holder
+				// serves on the new build, before R1; then each restarted.
+				from := idxFrom("v3_op_read v1", idx("v3_op_install blockvolume"))
+				to := idxFrom("v3_op_restart_holder blockvolume:0", from)
+				var killed []string
+				for _, st := range steps[from:to] {
+					if strings.HasPrefix(st, "v3_op_kill blockvolume:") {
+						killed = append(killed, strings.TrimPrefix(st, "v3_op_kill "))
+					}
+				}
+				if strings.Join(killed, " ") != "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:4" {
+					t.Errorf("K4: killed %q between v1's read-back and the restarts", killed)
+				}
+				for i, want := range []string{"v3_op_restart_holder blockvolume:0", "v3_op_healthy", "v3_op_restart_holder blockvolume:1", "v3_op_healthy",
+					"v3_op_restart_holder blockvolume:2", "v3_op_healthy", "v3_op_restart_holder blockvolume:4", "v3_op_healthy"} {
+					if !strings.HasPrefix(steps[to+i], want) {
+						t.Errorf("K4: step %d is %q, want %q (each holder started again, healthy before the next)", to+i, steps[to+i], want)
+					}
 				}
 			case "":
 				if kills != 0 {

@@ -328,6 +328,25 @@ phases:
       # page "2. Each volume host" 3.2: check that it serves (the healthy point above), then observe.
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # K4 (page "If a step is interrupted": a whole host lost power
+      # mid-procedure; start its units again, then resume at the step it had
+      # not finished): mid-way through the host, after v1's holder serves on
+      # the new build and before the others are done, every holder process of
+      # the host SIGKILLed, then each started again (as the new build: the
+      # binary is already renamed in, page "2. Each volume host" step 2),
+      # healthy before the next; the procedure then resumes.
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: K4}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:1", when: {var: cell, equals: K4}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:2", when: {var: cell, equals: K4}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:4", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:1", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:2", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: K4}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:4", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: K4}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: K4}}
 
   # R1 (r2.489): after the host's swap, a second holder there restarts
   # unplanned (killed, then started again with its command line) and comes
@@ -433,7 +452,6 @@ phases:
     actions:
       # TODO K2: kill -9 a holder during its final cut on stop, triggered by the
       #          stop's observed admission-closed status, never timed (page "If a step is interrupted").
-      # TODO K4: SIGKILL every process on one host mid-procedure, then resume (page "If a step is interrupted").
       # TODO S1: a stop with a cut in flight: an old holder killed mid-cut, the
       #          new build starting dirty.
       # TODO D1: a mistaken downgrade of a volume of at most 256 GiB loses
@@ -442,7 +460,7 @@ phases:
       - action: exec
         node: host
         timeout: 10s
-        cmd: 'echo "T5 cells not yet built: K2 K4 S1 D1"'
+        cmd: 'echo "T5 cells not yet built: K2 S1 D1"'
 
   - name: teardown
     always: true
