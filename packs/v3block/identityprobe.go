@@ -14,8 +14,9 @@ package v3block
 // The probe never shares anything with host 0's holder: its data, ctrl,
 // status and NVMe listeners move to the given spare loopback ports, its
 // durable root and lock directory to a scratch directory under the run's
-// root, and it needs no external NVMe bind. It is stopped by its recorded
-// identity and the scratch directory removed before the action returns.
+// root, and it needs no external NVMe bind. It is started through the run's
+// ledger first (ownedLaunch), stopped by its recorded identity, and the
+// scratch directory removed before the action returns.
 // Params: volume (host 0's, served by host 0), ports (four spare ports:
 // data ctrl status nvme), wait_seconds (60). One observe "identity_probe":
 // {volume, server, from, pid, start, reason, detail, source}; the value is
@@ -115,20 +116,22 @@ func v3OpIdentityProbe(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	}
 	defer node.Run(context.WithoutCancel(ctx), "rm -rf -- "+shellQuote(scratch))
 	logPath := scratch + "/probe.log"
-	stdout, stderr, code, err := node.Run(ctx, holderLaunchCmd(pargv, logPath))
-	pid := strings.TrimSpace(stdout)
-	if err != nil || code != 0 || !digits.MatchString(pid) {
-		res["detail"] = fmt.Sprintf("the probe did not start (exit %d): %s", code, firstLine(stderr))
+	pid, start, state, _, why := e.ownedLaunch(node, "identity-probe-"+h.Server, pargv, logPath)
+	if pid == "" {
+		res["detail"] = "the probe did not start: " + why
 		return record(tr.OutcomeUnknown)
 	}
-	start, _ := procStart(ctx, node, pid)
 	res["pid"], res["start"] = pid, start
-	defer func() {
-		if start != "" {
+	if why != "" {
+		res["detail"] = why
+		return record(tr.OutcomeUnknown)
+	}
+	if state == procRunning {
+		defer func() {
 			node.Run(context.WithoutCancel(ctx), declared.SignalCmd("/proc", pid, start, "KILL"))
 			_ = declared.WaitGone(context.WithoutCancel(ctx), node, pid, start, 10*time.Second)
-		}
-	}()
+		}()
+	}
 	statusAddr := "127.0.0.1:" + ports[2]
 	for end := time.Now().Add(wait); ; {
 		if st := holderStatusAt(ctx, node, statusAddr, name); st["read"] == true {
@@ -147,7 +150,7 @@ func v3OpIdentityProbe(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 				return record(tr.OutcomeRefused)
 			}
 		}
-		if procState(ctx, node, pid, start) == procGone {
+		if state == procGone || procState(ctx, node, pid, start) == procGone {
 			out, _, _, _ := node.Run(ctx, "tail -n 200 "+shellQuote(logPath))
 			res["source"] = "log"
 			if strings.Contains(out, "wrong_host") {

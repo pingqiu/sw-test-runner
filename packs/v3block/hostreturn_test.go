@@ -36,6 +36,7 @@ func hostReturnRecords(t *testing.T, node *fakeNode, params map[string]string, v
 	t.Helper()
 	actx, p := deadlineCtx(t, node)
 	actx.Vars[cutSpecVar] = "v1"
+	actx.Vars["own_script"], actx.Vars["owner"] = "/w/m0-own.sh", "tok"
 	saveVolume(actx, v)
 	out, err := v3OpHostReturn(context.Background(), actx, tr.Action{Params: params})
 	_ = actx.History.Close()
@@ -53,13 +54,14 @@ func hostReturnRecords(t *testing.T, node *fakeNode, params map[string]string, v
 func TestHostReturnWatchesTheWaitingHolder(t *testing.T) {
 	node := (&fakeNode{}).
 		on("/proc/4242/stat", ok("start 999"), ok("start 999"), ok("absent")).
+		on("readlink /proc/4242/fd/1", ok("/w/root/a-v1.77.log\n")).
 		on("else echo none", ok("78 1700000000000000000\n1700000001000000000\n")).
-		on("/r/a-v1.1.log", ok(hostReturnLog))
+		on("/w/root/a-v1.77.log", ok(hostReturnLog))
 	out, err, obs := hostReturnRecords(t, node, map[string]string{"volume": "v1"}, movedVolume())
 	if err != nil || out["value"] != tr.OutcomeOK {
 		t.Fatalf("%v %v", out, err)
 	}
-	if node.issued("setsid") {
+	if node.issued("setsid") || node.issued(" spawn ") {
 		t.Fatal("a running holder was relaunched")
 	}
 	if len(obs) != 1 {
@@ -72,12 +74,13 @@ func TestHostReturnWatchesTheWaitingHolder(t *testing.T) {
 }
 
 // The kill draw: host 0's holder is gone; it is started again with its
-// recorded command line through the wrapper, and that process's exit is
-// the one recorded.
+// recorded command line through the run's ledger first (m0-own.sh spawn,
+// never a bare wrapper launch), and that process's exit (spawn's exit file)
+// and log are the ones recorded.
 func TestHostReturnRelaunchesAKilledHolder(t *testing.T) {
 	node := (&fakeNode{}).
 		on("/proc/4242/stat", ok("absent")).
-		on("setsid", ok("5151\n")).
+		on(" spawn ", ok("5151\n")).
 		on("/proc/5151/stat", ok("start 777"), ok("start 777"), ok("absent")).
 		on("else echo none", ok("78 1700000000000000000\n1700000001000000000\n")).
 		on("tail -n 200", ok(hostReturnLog))
@@ -85,8 +88,11 @@ func TestHostReturnRelaunchesAKilledHolder(t *testing.T) {
 	if err != nil || out["value"] != tr.OutcomeOK {
 		t.Fatalf("%v %v", out, err)
 	}
-	if !node.issued("'/bin/blockvolume' '--server-id' 'a-v1'") && !node.issued("/bin/blockvolume --server-id a-v1") {
-		t.Fatalf("not relaunched with the recorded command line: %v", node.calls)
+	if !node.issued("bash /w/m0-own.sh spawn /w tok blockvolume-a-v1 --log /w/root/a-v1.") || !node.issued("-- /bin/blockvolume --server-id a-v1") || node.issued("setsid") {
+		t.Fatalf("not relaunched through the ledger with the recorded command line: %v", node.calls)
+	}
+	if !node.issued("/w/log/blockvolume-a-v1.5151.exit") {
+		t.Fatalf("did not read spawn's exit file: %v", node.calls)
 	}
 	r := obs[0].Result
 	if len(obs) != 1 || r["pid"] != "5151" || r["start"] != "777" || r["launched"] != true || r["exit_status"] != float64(78) || r["reason"] != "moved" {
@@ -101,10 +107,81 @@ func TestHostReturnRelaunchesAKilledHolder(t *testing.T) {
 
 // Host 0's holder state unreadable: nothing is started and nothing recorded.
 func TestHostReturnUnreadableStartsNothing(t *testing.T) {
-	node := (&fakeNode{}).on("/proc/4242/stat", fakeAnswer{code: 3}).on("setsid", ok("5151\n"))
+	node := (&fakeNode{}).on("/proc/4242/stat", fakeAnswer{code: 3}).on(" spawn ", ok("5151\n"))
 	_, err, obs := hostReturnRecords(t, node, map[string]string{"volume": "v1"}, movedVolume())
-	if err == nil || !strings.Contains(err.Error(), "no relaunch") || node.issued("setsid") || len(obs) != 0 {
+	if err == nil || !strings.Contains(err.Error(), "no relaunch") || node.issued(" spawn ") || node.issued("setsid") || len(obs) != 0 {
 		t.Fatalf("%v %v %v", err, node.calls, obs)
+	}
+}
+
+// The relaunch's custody: a launch answer that fails or is lost starts no
+// other process (the launcher owned or reaped its child: nothing bare is
+// tried); a child whose identity cannot be read is recorded unknown, named
+// as ledger-owned; without the run's ledger nothing is started; a child
+// that exited before its identity was read has its exit file and log read
+// at once (no readiness, no wait).
+func TestHostReturnRelaunchCustody(t *testing.T) {
+	exit78 := ok("78 1700000000000000000\n1700000001000000000\n")
+	for _, c := range []struct {
+		name   string
+		spawn  fakeAnswer
+		proc   []fakeAnswer
+		ledger bool
+		err    string
+		value  string
+		detail string
+	}{
+		{"launch refused", fakeAnswer{errOut: "ledger append failed", code: 1}, nil, true, "ledger append failed", "", ""},
+		{"launch answer without a pid", ok(""), nil, true, "none is left unowned", "", ""},
+		{"identity unreadable", ok("5151\n"), []fakeAnswer{{code: 3}}, true, "", tr.OutcomeUnknown, "the teardown stops it"},
+		{"no ledger", ok("5151\n"), nil, false, "no run ledger", "", ""},
+		{"exited at once", ok("5151\n"), []fakeAnswer{ok("absent")}, true, "", tr.OutcomeOK, ""},
+	} {
+		node := (&fakeNode{}).on("/proc/4242/stat", ok("absent")).on(" spawn ", c.spawn).
+			on("else echo none", exit78).on("tail -n 200", ok(hostReturnLog))
+		if c.proc != nil {
+			node.on("/proc/5151/stat", c.proc...)
+		}
+		actx, p := deadlineCtx(t, node)
+		actx.Vars[cutSpecVar] = "v1"
+		if c.ledger {
+			actx.Vars["own_script"], actx.Vars["owner"] = "/w/m0-own.sh", "tok"
+		}
+		saveVolume(actx, movedVolume())
+		out, err := v3OpHostReturn(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "wait_seconds": "1"}})
+		_ = actx.History.Close()
+		var obs []tr.HistoryRecord
+		for _, r := range historyRecords(t, p) {
+			if r.Kind == tr.HistoryObserve && r.Verb == "holder_exit" {
+				obs = append(obs, r)
+			}
+		}
+		if node.issued("setsid") {
+			t.Errorf("%s: a bare wrapper launch was issued: %v", c.name, node.calls)
+		}
+		n := 0
+		for _, call := range node.calls {
+			if strings.Contains(call, " spawn ") {
+				n++
+			}
+		}
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) || len(obs) != 0 || n > 1 || (!c.ledger && n != 0) {
+				t.Errorf("%s: %v %v, %d launches, %v", c.name, out, err, n, obs)
+			}
+			continue
+		}
+		if err != nil || out["value"] != c.value || len(obs) != 1 || n != 1 {
+			t.Errorf("%s: %v %v, %d launches, %+v", c.name, out, err, n, obs)
+			continue
+		}
+		r := obs[0].Result
+		if d, _ := r["detail"].(string); c.detail != "" && !strings.Contains(d, c.detail) {
+			t.Errorf("%s: detail %q", c.name, d)
+		}
+		if c.value == tr.OutcomeOK && (r["exit_status"] != float64(78) || r["reason"] != "moved" || r["pid"] != "5151") {
+			t.Errorf("%s: record %+v", c.name, r)
+		}
 	}
 }
 

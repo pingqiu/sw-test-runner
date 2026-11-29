@@ -650,6 +650,38 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 // recordOwned records a started process with the run's ownership script
 // (m0-own.sh record), so the teardown may stop it by its identity. Without an
 // ownership script configured nothing is recorded.
+// ownedLaunch starts argv through the run's ledger first, as the declared
+// launcher does (product/actions.json v3_op_attach launcher; m0-own.sh
+// spawn: the waiter, the child's parent, records the child's pid and start
+// time in the run's ledger before it prints the pid, or kills and reaps it),
+// in a context of its own bounded by declared.OwnershipBound, never the
+// step's deadline: a lost or late answer leaves the child ledger-owned (the
+// teardown stops it) or reaped, never untracked. No readiness is required.
+// It answers the child's pid, its start time and state (procRunning, or
+// procGone when it already exited: its exit file and log are then final),
+// the exit file spawn writes (WORK/log/NAME.PID.exit), or why there is no
+// child the runner may use; without the run's ledger (no own_script) it
+// starts nothing.
+func (e opEnv) ownedLaunch(node runner, name string, argv []string, logPath string) (pid, start, state, exitFile, why string) {
+	if e.ownScript == "" || e.work == "" || e.owner == "" {
+		return "", "", "", "", "no run ledger (own_script, work, owner): nothing started"
+	}
+	octx, cancel := context.WithTimeout(context.Background(), declared.OwnershipBound)
+	defer cancel()
+	cmd := "bash " + strings.Join(quoteAll(append([]string{e.ownScript, "spawn", e.work, e.owner, name, "--log", logPath, "--"}, argv...)), " ")
+	stdout, stderr, code, err := declared.Call(octx, node.Run, cmd)
+	pid = lastLine(stdout)
+	if err != nil || code != 0 || !digits.MatchString(pid) {
+		return "", "", "", "", fmt.Sprintf("start (exit %d): %s (the launcher records a child in the run's ledger before it answers, or reaps it: none is left unowned)", code, firstLine(stderr))
+	}
+	exitFile = e.work + "/log/" + name + "." + pid + ".exit"
+	start, state = procStart(octx, node, pid)
+	if state != procRunning && state != procGone {
+		return pid, "", state, exitFile, "its identity could not be read (the launcher recorded it in the run's ledger: the teardown stops it)"
+	}
+	return pid, start, state, exitFile, ""
+}
+
 func (e opEnv) recordOwned(ctx context.Context, node runner, name, pid string) string {
 	if e.ownScript == "" {
 		return ""

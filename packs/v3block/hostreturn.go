@@ -10,7 +10,9 @@ package v3block
 // no-kill draw: the holder that fenced, exited 75 and was restarted by the
 // runner as its unit, waiting); otherwise (the kill draw) host 0's holder is
 // started again with that same recorded command line (its old binary and
-// state), through the unit wrapper, inside host 0's namespace. Either way it
+// state) inside host 0's namespace, through the run's ledger first
+// (ownedLaunch: owned before its pid is seen, never untracked; no readiness
+// required of a holder expected to refuse and exit). Either way it
 // waits until that process is certified gone (wait_seconds, default 120) and records
 // one observe "holder_exit" of the volume: {volume, host (FM's host label),
 // pid, start, launched, exit_status (the wrapper's file), reason (the
@@ -74,7 +76,7 @@ func v3OpHostReturn(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	from := *v
 	from.Cur = idx
 	label := hostLabel(actx, &from)
-	pid, start, exitFile := v.Extra["moved_from_pid"], v.Extra["moved_from_start"], v.Extra["moved_from_exit_file"]
+	pid, start, exitFile, logFile := v.Extra["moved_from_pid"], v.Extra["moved_from_start"], v.Extra["moved_from_exit_file"], ""
 	res := map[string]any{"volume": name, "host": label}
 	launched := false
 	state := procGone
@@ -90,19 +92,32 @@ func v3OpHostReturn(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 			return nil, fmt.Errorf("v3_op_host_return: host 0's command line was not recorded at the move")
 		}
 		logPath := fmt.Sprintf("%s/%s.%d.log", e.root, h.Server, time.Now().UnixNano())
-		stdout, stderr, code, err := hnode.Run(ctx, holderLaunchCmd(argv, logPath))
-		p := strings.TrimSpace(stdout)
-		if err != nil || code != 0 || !digits.MatchString(p) {
-			return nil, fmt.Errorf("v3_op_host_return: the relaunch of host 0's holder failed (exit %d): %s", code, firstLine(stderr))
+		p, st, pstate, xf, why := e.ownedLaunch(hnode, "blockvolume-"+h.Server, argv, logPath)
+		if why != "" && p == "" {
+			return nil, fmt.Errorf("v3_op_host_return: the relaunch of host 0's holder: %s", why)
 		}
-		st, _ := procStart(ctx, hnode, p)
-		pid, start, exitFile, launched = p, st, logPath+".exit", true
-		if why := e.recordOwned(ctx, hnode, "blockvolume-"+h.Server, pid); why != "" {
-			return nil, fmt.Errorf("v3_op_host_return: %s", why)
+		pid, start, exitFile, logFile, launched = p, st, xf, logPath, true
+		if why != "" {
+			res["pid"], res["launched"], res["detail"] = pid, true, why
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "holder_exit", Volume: name, Result: res}); err != nil {
+				return nil, err
+			}
+			return map[string]string{"value": tr.OutcomeUnknown}, nil
 		}
+		state = pstate
 	}
 	res["pid"], res["start"], res["launched"] = pid, start, launched
-	if why := declared.WaitGone(ctx, hnode, pid, start, wait); why != "" {
+	if !launched {
+		// The holder's log, while it still runs: its stdout (a holder the
+		// declared launcher started logs under the volume root, its exit
+		// file is in WORK/log, and its log path is not recorded).
+		if out, _, c, err := hnode.Run(ctx, "readlink /proc/"+pid+"/fd/1"); err == nil && c == 0 && strings.HasPrefix(strings.TrimSpace(out), "/") {
+			logFile = strings.TrimSpace(out)
+		}
+	}
+	if state == procGone && launched {
+		// it exited before its identity was read: its exit file and log are final
+	} else if why := declared.WaitGone(ctx, hnode, pid, start, wait); why != "" {
 		res["detail"] = "host 0's holder: " + why + ": no exit observed"
 		if procState(ctx, hnode, pid, start) == procRunning {
 			// Running at the bound with the master reachable again: a product
@@ -120,12 +135,24 @@ func v3OpHostReturn(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	}
 	if exitFile == "" {
 		res["detail"] = "no exit file recorded for host 0's holder"
-	} else if status, _, why := readExit(ctx, hnode, exitFile); why != "" {
-		res["detail"] = why
 	} else {
-		res["exit_status"] = status
+		// The waiter writes the exit file right after the child exits.
+		status, why := 0, ""
+		for end := time.Now().Add(5 * time.Second); ; {
+			if status, _, why = readExit(ctx, hnode, exitFile); why == "" || time.Now().After(end) || !declared.Pause(ctx, 250*time.Millisecond) {
+				break
+			}
+		}
+		if why != "" {
+			res["detail"] = why
+		} else {
+			res["exit_status"] = status
+		}
 	}
-	logOut, _, code, err := hnode.Run(ctx, "tail -n 200 "+shellQuote(strings.TrimSuffix(exitFile, ".exit")))
+	if logFile == "" {
+		logFile = strings.TrimSuffix(exitFile, ".exit")
+	}
+	logOut, _, code, err := hnode.Run(ctx, "tail -n 200 "+shellQuote(logFile))
 	if err == nil && code == 0 {
 		if st, reason, ok := lastExitingLine(logOut); ok {
 			res["reason"] = reason
