@@ -52,6 +52,9 @@ type opEnv struct {
 	bin, master, filer, chunkPath, root, client string
 	// The run's ownership (m0-own.sh): its script, work directory and token.
 	ownScript, work, owner string
+	// tlsDir holds the run's certificates for blockmaster's mutual TLS (the
+	// runner's client pair and the CA); "" for a plaintext master.
+	tlsDir string
 	// expect is the step's declared outcome ("refused"), recorded in its
 	// invocation so the checkers know which refusal the scenario expected.
 	// Per step, never per verb: any other refusal still fails the run.
@@ -72,6 +75,18 @@ type opEnv struct {
 
 func (e opEnv) cli() string   { return e.bin + "/sw-block" }
 func (e opEnv) v3ctl() string { return e.bin + "/v3ctl" }
+
+// cliEnv is the shell prefix that gives sw-block and v3ctl the runner's
+// client certificate for blockmaster's mutual TLS (SW_BLOCK_TLS_CERT, _KEY,
+// _CA: cmd/sw-block/failover.go:28, docs/operator-guide.md:95-96
+// at the pin; v3ctl dials as the CLI does), from tls_dir's runner.crt,
+// runner.key and ca.crt; "" when tls_dir is unset (a plaintext master).
+func (e opEnv) cliEnv() string {
+	if e.tlsDir == "" {
+		return ""
+	}
+	return "env " + strings.Join(quoteAll([]string{"SW_BLOCK_TLS_CERT=" + e.tlsDir + "/runner.crt", "SW_BLOCK_TLS_KEY=" + e.tlsDir + "/runner.key", "SW_BLOCK_TLS_CA=" + e.tlsDir + "/ca.crt"}), " ") + " "
+}
 
 // opVolume is the runner's own state of one volume between operations: where
 // it may be served and by which process. It is not a judgment of anything.
@@ -226,7 +241,8 @@ func opConfig(actx *tr.ActionContext, act tr.Action, name string) (runner, opEnv
 	e := opEnv{bin: opParam(act, actx, "bin_dir"), master: opParam(act, actx, "master"), filer: opParam(act, actx, "filer"),
 		chunkPath: opParam(act, actx, "chunk_path"), root: opParam(act, actx, "root"), client: opParam(act, actx, "client"),
 		lockDirs: opParam(act, actx, "lock_dirs_test_only") == "true", expect: optionalParam(act, "expect"),
-		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner")}
+		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner"),
+		tlsDir: opParam(act, actx, "tls_dir")}
 	if e.expect != "" && e.expect != tr.OutcomeRefused {
 		return nil, opEnv{}, fmt.Errorf("%s: expect %q; a step may declare only %q", name, e.expect, tr.OutcomeRefused)
 	}
@@ -377,6 +393,11 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
+	if off, err := cutRelayOff(optionalParam(act, "cut_relay")); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	} else if off && optionalParam(act, "cut_volumes") != "" {
+		registerByPeer(vs, optionalParam(act, "cut_master"))
+	}
 	if optionalParam(act, "cut_volumes") != "" {
 		actx.Vars[cutSpecVar] = optionalParam(act, "cut_netns")
 	}
@@ -451,6 +472,42 @@ func placeInNetns(vs []*opVolume, cut []string, ns, addr, master string) error {
 		h.Master, h.Peer = master, "127.0.0.1:"+portOf(h.Data)
 	}
 	return nil
+}
+
+// cutRelayOff reads v3_op_spec's cut_relay: "" or "true" (the relay, the
+// default), "false" (none); anything else is refused.
+func cutRelayOff(v string) (bool, error) {
+	switch v {
+	case "", "true":
+		return false, nil
+	case "false":
+		return true, nil
+	}
+	return false, fmt.Errorf("cut_relay %q: true (the default) or false", v)
+}
+
+// registerByPeer is the spec without the relay (cut_relay false: a
+// blockmaster under mutual TLS listens on the veth's root end, master): each
+// host is registered by the address its calls reach the master from, as the
+// holder-host identity check compares it (core/host/master/
+// server_host_identity.go:79-97, the host part of the call's peer against the
+// registered data, ctrl and plain addresses). Host 0, in the namespace, dials
+// from its own address (its data address): no plain address. A host in the
+// root namespace dials from the veth's root end: registered with addr there
+// (its listeners stay on loopback). Called after placeInNetns, which
+// checked master.
+func registerByPeer(vs []*opVolume, master string) {
+	root, _, _ := net.SplitHostPort(master)
+	for _, v := range vs {
+		for i := range v.Hosts {
+			h := &v.Hosts[i]
+			if h.Netns != "" {
+				h.Peer = ""
+			} else {
+				h.Peer = root + ":" + portOf(h.Data)
+			}
+		}
+	}
 }
 
 // specVolumes lays out the named volumes: volume i (from 0) gets two hosts on
@@ -593,6 +650,62 @@ func (e opEnv) launchHolder(ctx context.Context, node runner, v *opVolume, h vsH
 // recordOwned records a started process with the run's ownership script
 // (m0-own.sh record), so the teardown may stop it by its identity. Without an
 // ownership script configured nothing is recorded.
+// spawnNotRunning is m0-own.sh spawn's refusal of a child that exited before
+// it answered, naming the waiter's recorded tuple ("(pid P, start S) is not
+// running as launched").
+var spawnNotRunning = regexp.MustCompile(`\(pid ([0-9]+), start ([0-9]+)\) is not running as launched`)
+
+// ownedLaunch starts argv through the run's ledger first, as the declared
+// launcher does (product/actions.json v3_op_attach launcher; m0-own.sh
+// spawn: the waiter, the child's parent, records the child's pid and start
+// time in the run's ledger before it publishes the pid, or kills and reaps
+// it), in a context of its own bounded by declared.OwnershipBound, never the
+// step's deadline: a lost or late answer leaves the child ledger-owned (the
+// teardown stops it) or reaped, never untracked. No readiness is required.
+//
+// The child's identity is the waiter's recorded tuple, never a fresh read:
+// its start time is the ledger's line for that pid and name (or the one
+// spawn names when the child already exited), then checked against /proc.
+// It answers that pid and recorded start, the state (procRunning: /proc
+// shows that start; procGone: the pid is gone, or now has another start
+// time, a reused pid that is never adopted; its exit file and log are then
+// final), the exit file spawn writes (WORK/log/NAME.PID.exit), and why when
+// the runner may not use it: no child (pid ""), or a tuple or state that
+// cannot be read (pid set: ledger-owned, left to the teardown, never
+// signalled). Without the run's ledger (no own_script) it starts nothing.
+func (e opEnv) ownedLaunch(node runner, name string, argv []string, logPath string) (pid, start, state, exitFile, why string) {
+	if e.ownScript == "" || e.work == "" || e.owner == "" {
+		return "", "", "", "", "no run ledger (own_script, work, owner): nothing started"
+	}
+	octx, cancel := context.WithTimeout(context.Background(), declared.OwnershipBound)
+	defer cancel()
+	cmd := "bash " + strings.Join(quoteAll(append([]string{e.ownScript, "spawn", e.work, e.owner, name, "--log", logPath, "--"}, argv...)), " ")
+	stdout, stderr, code, err := declared.Call(octx, node.Run, cmd)
+	if m := spawnNotRunning.FindStringSubmatch(stderr); err == nil && code != 0 && m != nil {
+		return m[1], m[2], procGone, e.work + "/log/" + name + "." + m[1] + ".exit", ""
+	}
+	pid = lastLine(stdout)
+	if err != nil || code != 0 || !digits.MatchString(pid) {
+		return "", "", "", "", fmt.Sprintf("start (exit %d): %s (the launcher records a child in the run's ledger before it answers, or reaps it: none is left unowned)", code, firstLine(stderr))
+	}
+	exitFile = e.work + "/log/" + name + "." + pid + ".exit"
+	out, _, lcode, lerr := declared.Call(octx, node.Run, fmt.Sprintf("awk -v p=%s -v n=%s '$1 == p && $3 == n { s = $2 } END { print s }' %s",
+		pid, shellQuote(name), shellQuote(e.work+"/owned")))
+	start = strings.TrimSpace(out)
+	if lerr != nil || lcode != 0 || !digits.MatchString(start) {
+		return pid, "", procUnreadable, exitFile, "its recorded identity (the ledger's line) could not be read (the launcher recorded it: the teardown stops it)"
+	}
+	got, st := procStart(octx, node, pid)
+	switch {
+	case st == procRunning && got == start:
+		return pid, start, procRunning, exitFile, ""
+	case st == procGone || st == procRunning:
+		// gone, or the pid now names another process: never adopted
+		return pid, start, procGone, exitFile, ""
+	}
+	return pid, start, procUnreadable, exitFile, "its identity could not be read (the launcher recorded it in the run's ledger: the teardown stops it)"
+}
+
 func (e opEnv) recordOwned(ctx context.Context, node runner, name, pid string) string {
 	if e.ownScript == "" {
 		return ""
@@ -616,7 +729,7 @@ func contains(set []string, v string) bool {
 // workspace runs one `sw-block ops workspace` command of vol (the master's
 // workspace view: the settle step of faults.go reads its show).
 func (e opEnv) workspace(ctx context.Context, node runner, vol string, args ...string) (string, string, int, error) {
-	return node.Run(ctx, shellQuote(e.cli())+" ops workspace "+strings.Join(quoteAll(append(args, "--master", e.master, "--volume", vol)), " "))
+	return node.Run(ctx, e.cliEnv()+shellQuote(e.cli())+" ops workspace "+strings.Join(quoteAll(append(args, "--master", e.master, "--volume", vol)), " "))
 }
 
 // observeChunkShow records the answer of `ops chunk show`: HEAD's generation,

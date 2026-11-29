@@ -42,6 +42,10 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   process_of(inv)               the process a kill or restart names
   kill_scope(inv)               the volumes a kill reaches on the data path
   holder_identity(healthy_obs)  {volume: (pid, start)} of each holder, from a healthy record
+  observed_gen, observed_position, observed_epoch, observed_holder, observed_root(obs)
+                                HEAD's generation, Position, epoch, holder and Current an observation shows
+  attach_writes(obs, attach, census)
+                                the HEAD writes an observed holder counted under its attach causes
   not_serving(healthy_obs)      the volumes a healthy record shows not serving, or None
   LIFECYCLE                     verb -> the intended state (held, not_held) its ok answer sets
   NEEDS_SETTLED                 of those, the verbs whose unknown a settled record resolves
@@ -699,6 +703,60 @@ def observed_position(obs):
     (head_diag.position), or None."""
     hd = (obs.get('result') or {}).get('head_diag')
     return hd.get('position') if isinstance(hd, dict) and _int(hd.get('position')) is not None else None
+
+
+def observed_epoch(obs):
+    """The HEAD epoch an observation shows, or None."""
+    head = (obs.get('result') or {}).get('head')
+    return head.get('epoch') if isinstance(head, dict) and _int(head.get('epoch')) is not None else None
+
+
+def observed_holder(obs):
+    """The HEAD holder an observation shows (<server id>/<replica id>), or None."""
+    head = (obs.get('result') or {}).get('head')
+    return head.get('holder') if isinstance(head, dict) and isinstance(head.get('holder'), str) and head.get('holder') else None
+
+
+def observed_root(obs):
+    """(recorded, root): HEAD's Current (the image's root) an observation
+    shows in head_diag.current, None for an empty image; (False, None) when
+    it records none."""
+    hd = (obs.get('result') or {}).get('head_diag')
+    if isinstance(hd, dict) and 'current' in hd:
+        return True, hd['current']
+    return False, None
+
+
+def attach_writes(obs, attach, census):
+    """The HEAD writes an observed holder counted under its attach causes,
+    from the observation's holder field (/status/durable HeadWrites and
+    UnknownOutcome, since its catalog started; product #732). attach: the
+    causes of the holder's claim at attach; census: every cause the product
+    names (checks.json net_cut attach_causes, write_causes). Returns
+    ('counted', total, text) when the counters are recorded as non-negative
+    integers, every moved cause is a census cause and an attach cause, and
+    no unknown-outcome count moved; else ('unknown', why)."""
+    h = (obs.get('result') or {}).get('holder')
+    if not isinstance(h, dict):
+        return 'unknown', 'its HEAD-write counters are not recorded (observation seq %d)' % obs['seq']
+    for key in ('head_writes', 'unknown_outcome'):
+        cs = h.get(key)
+        if not isinstance(cs, dict):
+            return 'unknown', 'its %s counters are not recorded (observation seq %d)' % (key, obs['seq'])
+        bad = sorted(c for c, n in cs.items() if _int(n) is None or n < 0)
+        if bad:
+            return 'unknown', 'its %s counters %s are not non-negative integers (observation seq %d)' % (key, ', '.join('%s=%r' % (c, cs[c]) for c in bad), obs['seq'])
+        strange = sorted(c for c, n in cs.items() if n and c not in census)
+        if strange:
+            return 'unknown', 'its %s counters name a cause the census does not (%s; observation seq %d): not counted' % (key, ', '.join(strange), obs['seq'])
+    unknown = sorted(c for c, n in h['unknown_outcome'].items() if n)
+    if unknown:
+        return 'unknown', 'unknown-outcome HEAD writes counted (%s; observation seq %d): whether they persisted is not known' % (', '.join(unknown), obs['seq'])
+    writes = {c: n for c, n in h['head_writes'].items() if n}
+    other = sorted(c for c in writes if c not in attach)
+    if other:
+        return 'unknown', 'causes other than its attach moved (%s; observation seq %d)' % (', '.join('%s %d' % (c, writes[c]) for c in other), obs['seq'])
+    return 'counted', sum(writes.values()), ', '.join('%s %d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
 
 
 def observed_gen(obs):

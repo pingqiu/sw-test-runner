@@ -332,6 +332,9 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 		if err := defined(names)(r.Volume); err != nil {
 			return fmt.Errorf("io: after_ok: %w", err)
 		}
+		if err := defined(names)(r.Netns); err != nil {
+			return fmt.Errorf("io: after_ok: netns: %w", err)
+		}
 	}
 	return nil
 }

@@ -3,6 +3,8 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -14,8 +16,21 @@ var runHeaderFields = []string{"product_loop_interval"}
 // runHeaderOptional are the settings recorded only when a step gives them:
 // deviation, the scenario's declared departure from the product's normal
 // setup that a reader of the result must see (T8's single-host relay: the
-// holder-host identity check not exercised).
-var runHeaderOptional = []string{"deviation"}
+// holder-host identity check not exercised); variant and gen_seed, a T8
+// loss run's draw (loss_kill or loss_live) and the seed it came from;
+// tls_fingerprints, the sha256 fingerprints of a mutual-TLS run's
+// certificates (never a key).
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints"}
+
+// The master's clock against the runner's (the architect's ruling on a
+// forced move's lost range, whose end is a master-clock time compared with
+// acknowledgments the runner stamps): master_same_host, "true" when the
+// master runs on the runner's host (one clock: compared directly), "false"
+// when not; then master_clock_offset_ns (the master's clock minus the
+// runner's, measured) and master_clock_offset_err_ns (its uncertainty, at
+// least 0). Recorded typed (a bool, integers) when a step gives them; a
+// value that does not parse refuses the step.
+var runHeaderClock = []string{"master_same_host", "master_clock_offset_ns", "master_clock_offset_err_ns"}
 
 // v3RunHeader writes one observe record run_header: the run's settings a
 // checker reads from the history alone. product_loop_interval is the
@@ -40,6 +55,25 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		if v := act.Params[k]; v != "" {
 			res[k] = v
 		}
+	}
+	for _, k := range runHeaderClock {
+		v := strings.TrimSpace(act.Params[k])
+		if v == "" {
+			continue
+		}
+		if k == "master_same_host" {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return nil, fmt.Errorf("v3_run_header: %s %q is not true or false", k, v)
+			}
+			res[k] = b
+			continue
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || (k == "master_clock_offset_err_ns" && n < 0) {
+			return nil, fmt.Errorf("v3_run_header: %s %q is not an integer (ns; the uncertainty at least 0)", k, v)
+		}
+		res[k] = n
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: res}); err != nil {
 		return nil, err

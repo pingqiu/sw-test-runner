@@ -66,6 +66,9 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_op_kill_cut", tr.TierBlock, v3OpKillCut)
 	// The run's settings a checker reads (runheader.go): one run_header record.
 	r.RegisterFunc("v3_run_header", tr.TierBlock, v3RunHeader)
+	// FM's HEAD-write cause lists against the census of the product under test (census.go).
+	r.RegisterFunc("v3_census_check", tr.TierDevOps, v3CensusCheck)
+	r.AddScenarioCheck(netCutNeedsCensus)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
 		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),
@@ -73,7 +76,7 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_release": driven("v3_op_release"), "v3_op_stop": driven("v3_op_stop"), "v3_op_move": driven("v3_op_move"), "v3_op_move_same": driven("v3_op_move_same"), "v3_op_delete": driven("v3_op_delete"),
 		"v3_op_observe": driven("v3_op_observe"), "v3_op_cut": driven("v3_op_cut"), "v3_op_verify": driven("v3_op_verify"), "v3_op_verify_orphans": driven("v3_op_verify_orphans"), "v3_op_flush": driven("v3_op_flush"), "v3_op_maintenance": driven("v3_op_maintenance"),
 		// Process faults (faults.go): kill and restart by recorded identity, and the healthy observation.
-		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove,
+		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
 		// Store faults (actions.json): a pause of the store process and its continue.
 		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
 		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).

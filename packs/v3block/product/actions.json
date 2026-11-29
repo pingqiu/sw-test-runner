@@ -14,6 +14,7 @@
       {"name": "work"},
       {"name": "owner"},
       {"name": "lock_dirs_test_only"},
+      {"name": "tls_dir"},
       {"name": "netns_name"},
       {"name": "nft_table"},
       {"name": "cut_root_addr"},
@@ -159,7 +160,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"size_bytes": {"template": "{{size_bytes}}", "type": "int"}}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/v3ctl", "create", "--master", "{{config.master}}", "--volume", "{{volume.name}}", "--size", "{{size_bytes}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/v3ctl", "create", "--master", "{{config.master}}", "--volume", "{{volume.name}}", "--size", "{{size_bytes}}"],
         "runner_deadline_seconds": 90,
         "cite": "the runner's client of the master's CreateVolume (core/host/master/services.go:57): packs/v3block/v3ctl/main.go:120-124 (flags), :139-152 (the call), :166-181 (the answer and its exit: ok 0, refused 1, unknown 3); its --timeout is 60s (:124)",
         "decode": {
@@ -184,7 +185,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"name": "{{name}}", "request": "{{volume.name}}-{{name}}"}},
       "variants": [{
-        "netns": "{{volume.netns}}", "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--name", "{{name}}", "--request-id", "{{volume.name}}-{{name}}"],
+        "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--name", "{{name}}", "--request-id", "{{volume.name}}-{{name}}"],
         "runner_deadline_seconds": 90,
         "cite": "cmd/sw-block/chunk.go:81-82 (dispatch), :207-208, :216-219 (--volume, --status-addr, --name, --request-id), :226 (--timeout 60s)",
         "decode": {"kind": "error_body", "path": "ops chunk snapshot"}
@@ -211,7 +212,7 @@
         },
         {
           "name": "store",
-          "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot-delete", "--volume", "{{volume.name}}", "--name", "{{name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
+          "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "snapshot-delete", "--volume", "{{volume.name}}", "--name", "{{name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
           "runner_deadline_seconds": 60,
           "cite": "cmd/sw-block/chunk.go:87-88 (dispatch); cmd/sw-block/chunk_b.go:187-192 (--volume through bindVolume :87-89, --name), :117-122 (--chunk-filer, --chunk-path, --master; --timeout 30s from :188)",
           "decode": {"kind": "error_body", "path": "ops chunk snapshot-delete"}
@@ -228,7 +229,7 @@
       ],
       "record": {"volume": "{{target_volume}}", "args": {"source": "{{volume.name}}", "snapshot": "{{snapshot}}"}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "restore", "--source", "{{volume.name}}", "--snapshot", "{{snapshot}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--request-id", "restore-{{target_volume}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "restore", "--source", "{{volume.name}}", "--snapshot", "{{snapshot}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--request-id", "restore-{{target_volume}}"],
         "runner_deadline_seconds": 420,
         "cite": "cmd/sw-block/chunk.go:101-102 (dispatch); cmd/sw-block/chunk_b.go:253-259 (--source, --target, --snapshot, --request-id; --timeout 6m), :122 (--master)",
         "decode": {"kind": "error_body", "path": "ops chunk restore"}
@@ -242,7 +243,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"target": "{{target_volume}}"}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "release", "--source", "{{volume.name}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "release", "--source", "{{volume.name}}", "--target", "{{target_volume}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}"],
         "runner_deadline_seconds": 60,
         "cite": "cmd/sw-block/chunk.go:93-94 (dispatch); cmd/sw-block/chunk_b.go:305-309 (--source, --target through bindVolume; --timeout 30s), :117-122 (--chunk-filer, --chunk-path, --master)",
         "decode": {"kind": "error_body", "path": "ops chunk release"}
@@ -257,7 +258,7 @@
       ],
       "record": {"volume": "{{volume.name}}", "args": {"layout_id": "{{volume.layout_id}}", "request": "delete-{{volume.name}}"}},
       "variants": [{
-        "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "volume-delete", "--volume", "{{volume.name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--request-id", "delete-{{volume.name}}"],
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "volume-delete", "--volume", "{{volume.name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--request-id", "delete-{{volume.name}}"],
         "runner_deadline_seconds": 90,
         "cite": "cmd/sw-block/chunk.go:99-100 (dispatch); cmd/sw-block/chunk_volume_delete.go:19-32 (--volume, --request-id; rerun with the same id once the cause is cleared; --timeout 1m), cmd/sw-block/chunk_b.go:117-122 (--chunk-filer, --chunk-path, --master)",
         "decode": {"kind": "error_body", "path": "ops chunk volume-delete"}
@@ -288,10 +289,10 @@
       "record": {"volume": "{{volume.name}}", "args": {"server": "{{volume.server}}", "min_epoch": {"template": "{{volume.epoch}}", "type": "int"}, "guest_connect": "{{run.guest_connect}}", "chunk_capture_interval": "{{chunk_capture_interval}}", "chunk_snapshot_schedule": "{{chunk_snapshot_schedule}}", "chunk_maintenance_interval": "{{chunk_maintenance_interval}}", "swap_bin_dir": {"template": "{{swap_bin_dir}}", "optional": true}, "check_bin_dir": {"template": "{{check_bin_dir}}", "optional": true}}},
       "process": {
         "op": "start", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "declared/process.go:55-71 (SwapStep: a binary swap, an upgrade's: argv[0] from swap_bin_dir, or the binary renamed in place and checked against check_bin_dir), :715-777 (the running executable's sha256 against that directory's SHA256SUMS); scenarios/v3block/build-bins.sh:46-47 (the SHA256SUMS each build writes)"}, "build": {"dirs": "{{config.builds}}", "cite": "declared/process.go:73-83 (BuildStep: the build a launched process runs, by its executable's sha256 in each build directory's SHA256SUMS, named by that directory's commit file), :723-743 (ExeBuild); scenarios/v3block/build-bins.sh:45-46 (each build's commit file and SHA256SUMS)"}, "subject": "volume", "name": "blockvolume",
-        "cite": "cmd/blockvolume/main.go:186-198, :201, :214-215, :223-224, :229-231, :237 (the holder's flags as the command line uses them); launched by declared/process.go:235-246 (the wrapper that keeps its pid and writes its exit status)",
+        "cite": "cmd/blockvolume/main.go:186-198, :201, :214-215, :223-224, :229-231, :237 (the holder's flags as the command line uses them; with tls_dir, :188-190 --master-tls-cert, --master-tls-key, --master-ca: its own certificate, CN = --server-id, docs/operator-guide.md:94-95); launched by declared/process.go:235-246 (the wrapper that keeps its pid and writes its exit status)",
         "before": [
           {"name": "layout", "kind": "command", "when": {"field": "volume.layout_id", "equals": ""},
-           "command": ["{{config.bin_dir}}/v3ctl", "resolve", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/v3ctl", "resolve", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "decode": {"kind": "self_reported", "fields": {"outcome": "string", "volume": "string", "layout_id": "string", "store_ready": "bool", "call_ns": "int", "error": "string"},
              "outcome_field": "outcome", "exits": {"ok": 0, "refused": 1, "unknown": 3}, "match": {"volume": "{{volume.name}}"}, "ok_length": {"layout_id": 32}, "detail": "resolve: {{answer.error}}"},
            "on_ok_set": {"volume.layout_id": "{{answer.layout_id}}"},
@@ -311,6 +312,7 @@
           "--durable-blocks", "{{durable_blocks}}", "--durable-blocksize", "4096",
           "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--chunk-control-endpoint", "--workspace-lease",
           "--nvme-listen", "{{volume.nvme_addr}}", {"when": {"field": "volume.netns", "not_equals": ""}, "words": ["--allow-external-nvme-bind"]},
+          {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["--master-tls-cert", "{{config.tls_dir}}/{{volume.server}}.crt", "--master-tls-key", "{{config.tls_dir}}/{{volume.server}}.key", "--master-ca", "{{config.tls_dir}}/ca.crt"]},
           "--nvme-subsysnqn", "{{volume.nqn}}", "--chunk-capture-interval", "{{chunk_capture_interval}}", "--chunk-snapshot-schedule", "{{chunk_snapshot_schedule}}", "--chunk-maintenance-interval", "{{chunk_maintenance_interval}}"],
         "log": "{{config.root}}/{{volume.server}}.{{now_ns}}.log",
         "launcher": {"when": {"field": "config.own_script", "not_equals": ""}, "netns": "{{volume.netns}}", 
@@ -523,7 +525,7 @@
            "observe": {"verb": "disconnect", "subsystem": "nqn", "removed": "controllers"}, "failure": "{{why}}",
            "cite": "declared/resolver.go:346-388 (delete through sysfs, certified by a scan); cmd/sw-block/workspace.go:46-48 (the planned hand-over order)"},
           {"name": "detach", "kind": "command", "netns": "{{volume.netns}}", 
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "detach", "--plain", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "120s"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "detach", "--plain", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "120s"],
            "judge": {"kind": "error_body", "action": "detach", "path": "ops chunk detach"},
            "failure": "detach: {{detail}}", "not_run": "{{error}}", "result_failure": {"detach": "{{outcome}}"},
            "answer": {
@@ -539,7 +541,7 @@
            "result": {"sealed_gen": {"template": "{{step.detach.gen}}", "type": "int"}},
            "cite": "cmd/sw-block/chunk.go:83 (dispatch), :268 (--plain); cmd/sw-block/chunk_plain.go:29-35 (the JSON answer and 'sealed HEAD generation: G' on stderr)"},
           {"name": "revoke", "kind": "command",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "revoke", "--replica", "r1", "--epoch", "{{volume.epoch}}", "--sealed-gen", "{{step.detach.gen}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "revoke", "--replica", "r1", "--epoch", "{{volume.epoch}}", "--sealed-gen", "{{step.detach.gen}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "judge": {"kind": "exit_code", "path": "ops workspace revoke"},
            "failure": "revoke: {{output_first_line}}",
            "result_failure": {"revoke_exit": {"template": "{{exit}}", "type": "int"}}, "result_not_run": {"revoke_exit": {"template": "{{exit}}", "type": "int"}},
@@ -549,7 +551,7 @@
            "on_ok_set": {"volume.pid": "", "volume.pid_start": ""},
            "cite": "declared/process.go:175-206 (gone by its recorded pid and start time); cmd/sw-block/workspace.go:46-48 (the holder exits after the revoke)"},
           {"name": "ack", "kind": "poll",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "show", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "show", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "pattern": "(?m)^recorded ACK: r1@{{volume.epoch}} HEAD generation (\\d+)\\r?$", "every_ms": 500, "within_seconds": 30,
            "capture": {"gen": "1"},
            "result": {"ack_gen": "{{step.ack.gen}}"},
@@ -573,7 +575,7 @@
         "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
         "steps": [
           {"name": "move", "kind": "command",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
              "--target-host", "{{volume.next_server}}", "--target-data", "{{volume.next_data_addr}}", "--target-ctrl", "{{volume.next_ctrl_addr}}",
              "--request-id", "{{volume.name}}-move-{{volume.epoch}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "judge": {"kind": "exit_code", "path": "ops workspace move --clean"},
@@ -603,7 +605,7 @@
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--timeout", "30m"],
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2",
          "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
@@ -619,7 +621,7 @@
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--orphans", "--timeout", "30m"],
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--orphans", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2",
          "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
@@ -640,7 +642,7 @@
         "result": {"epoch": {"template": "{{volume.epoch}}", "type": "int"}},
         "steps": [
           {"name": "move", "kind": "command",
-           "command": ["{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
+           "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "workspace", "move", "--clean", "--replica", "r1", "--epoch", "{{volume.epoch}}",
              "--target-host", "{{volume.server}}", "--target-data", "{{volume.data_addr}}", "--target-ctrl", "{{volume.ctrl_addr}}",
              "--request-id", "{{volume.name}}-return-{{volume.epoch}}", "--master", "{{config.master}}", "--volume", "{{volume.name}}"],
            "judge": {"kind": "exit_code", "path": "ops workspace move --clean"},
@@ -697,6 +699,7 @@
           "volume": "{{volume.name}}",
           "result": "lsn_after",
           "before": "lsn_before",
+          "netns": "{{volume.netns}}",
           "runner_deadline_seconds": 10,
           "cite": "core/host/volume/status_server.go:378 (the holder's GET /status/durable), docs/status-schema.md:85, :88 (Volumes[].FrontierKnown, HeadLSN: the newest LSN written); read right after the acknowledged write: FM's net_cut.write_lsn (T8 G3b), recorded as lsn_after (an upper bound of the write's own LSN: a guest flush's barrier records, trims and batched writes count too) with the same read right before the write as lsn_before, so the write's LSN lies in (lsn_before, lsn_after] (FM's net_cut.write_lsn_before, write_lsn_after); each unreadable one recorded as <name>_unread with why, never changing the write's outcome"
         }
@@ -762,7 +765,7 @@
         {
           "name": "head",
           "command": [
-            "{{config.bin_dir}}/sw-block",
+            {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block",
             "ops",
             "chunk",
             "show",
@@ -872,7 +875,7 @@
         {
           "name": "workspace",
           "command": [
-            "{{config.bin_dir}}/sw-block",
+            {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block",
             "ops",
             "workspace",
             "show",
@@ -1005,7 +1008,7 @@
       "record": {"volume": "{{volume.name}}", "args": {"host": {"template": "{{volume.host}}", "optional": true}}},
       "variants": [
         {
-          "netns": "{{volume.netns}}", "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
+          "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
           "runner_deadline_seconds": 90,
           "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout 60s: POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON)",
           "decode": {"kind": "error_body", "path": "ops chunk cut"}
@@ -1050,7 +1053,10 @@
     {"action": "v3_op_restart", "why": "a fault's repair whose blockmaster case is not declared: the blockmaster relaunches through the ownership script's spawn, which records the new identity in the ledger and watches for a stall (--stall stall_seconds, 5: its own log holds the store reload and no listen= line that long; spawn records the stall's facts and SIGQUITs the owned pid, identity-checked, for its goroutine stacks; the restart then answers unknown, the stall recorded as an observation), the identity is read back from the ledger whatever spawn's exit, it is ready when a master call (a resolve of the first volume) answers ok or refused, and after it the unit's supervision relaunches holders that fenced while the master was down. A holder's restart is declared (v3_op_restart_holder): this handler hands every other process to it, unchanged", "declarable_with": "a process restart whose launcher is a declared command that records the identity itself (read back from a ledger subject), a readiness probe that is a self-reported answer of ok or refused, and a step after the operation that runs the unit's supervision", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
     {"action": "v3_op_stop_master", "why": "a graceful blockmaster stop (T5 upgrade step 1): SIGTERM to the ledger's blockmaster by its pid and start time (its command line read first, so v3_op_restart or v3_op_swap relaunches it), a wait until it is gone, and its exit status from the spawn's waiter (scenarios/v3block/m0-own.sh spawn: WORK/log/NAME.PID.exit, one per launch) as the answer: ok on status 0 (cmd/blockmaster/main.go:366-376: on SIGTERM it closes and returns 0, 1 on a failed close; :222 os.Exit), unknown on another status, on no exit within stop_seconds or with no status recorded, refused when nothing was sent; recorded as the kill it is (verb kill, Env.Kill, args signal TERM)", "declarable_with": "a process op that sends a declared signal and answers by the exit status the launcher's waiter recorded", "runner_deadline_seconds": 60, "plus_param": {"name": "stop_seconds", "default": 20}},
     {"action": "v3_op_install", "why": "an environment step of the in-place upgrade (T5, r2.489): one binary of the new build copied beside the path the processes run it from and renamed over it (an atomic rename), each side checked by its sha256 against the new build's SHA256SUMS (scenarios/v3block/build-bins.sh), and one observe record binary_install naming the binary, the directories and the new build's product.sha; no product call, so no operation record", "declarable_with": "an observation whose step is a declared command that writes a file, with the step's answer as its record", "runner_deadline_seconds": 60},
-    {"action": "v3_op_force_move", "why": "T8 G3b (F4): one sw-block ops workspace force-move of a volume to the other host, or its --dry-run preview, recorded in the FM checker's contract (checks.json net_cut): verb force_move, args target_host, dry_run (a JSON boolean), request, confirm; an issued move (exit 0, or 4 with its lost range not proven) ok with kept_gen and kept_lsn parsed from the issued line, which must name this volume and request; exit 1 refused, with reason barrier and admissible_at_ns when the admissible-at text is printed; 2 and 5 refused (nothing sent or done); 3 and any other unknown; a preview is judged by its verdict line, not its exit (it exits 0 whatever it says): not admitted is refused (the master would refuse the move now), admitted is ok (cmd/sw-block/workspace.go:15-22, :156-255)", "declarable_with": "a command op whose outcome is judged by its answer lines as well as its exit code, with per-answer captures into the result", "runner_deadline_seconds": 60},
+    {"action": "v3_op_guest_disconnect", "why": "T8 G3b: after a forced move the guest drops its kernel controller of the volume's subsystem to host 0 before host 1's attach connects the same NQN (the kernel refuses a second connect to a subsystem it holds a controller of; the documented connect keeps a lost controller for ctrl_loss_tmo); every controller of the volume's NQN deleted through sysfs and certified by a scan that finds none; one observe guest_disconnect {volume, nqn, deleted, detail}; ok only when certified (core/csi/linux_util.go:318, :554 at the pin: the product's connect and a subsystem's NQN in sysfs; declared/resolver.go: the declared resolver's disconnect)", "declarable_with": "a device op that runs the declared resolver's disconnect of one volume and records its count", "runner_deadline_seconds": 60},
+    {"action": "v3_op_identity_probe", "why": "T8 G3b on one machine without the relay: shows the holder-host identity check live. Host 0's recorded command line (its server id, node certificate and master) started in the ROOT namespace, its listeners on four spare loopback ports and its durable root and lock directory in a scratch directory, no external NVMe bind; the master must refuse it wrong_host, seen as its master wait (reason identity refused: wrong_host) or in its log; one observe identity_probe {volume, server, from, pid, start, reason, detail, source}; ok only on wrong_host. The probe is stopped by its identity and the scratch removed before the action returns (core/host/master/server_host_identity.go:79-97; core/host/volume/status_server.go:222-228)", "declarable_with": "a process op that starts a recorded command line with flags replaced, polls a JSON status field until a value or a bound, and stops the process by identity", "runner_deadline_seconds": 120},
+    {"action": "v3_op_host_return", "why": "T8 G3b (F4): host 0 after the forced move of its volume, FM's record of its exit: the holder the move left on host 0 when it still runs (the no-kill draw: fenced, exited 75, restarted by the runner as its unit, waiting), else that holder started again with its recorded command line (its old binary and state) through the unit wrapper inside host 0's namespace; it waits until the process is gone and records one observe holder_exit {volume, host, pid, start, launched, exit_status (the wrapper's file), reason (the final blockvolume: exiting status=N reason=R line)}; still running at the bound: recorded without an exit (docs/volume-lifecycle.md:157, :185-187, :221; cmd/blockvolume/process_exit.go:128-130)", "declarable_with": "a process op that starts a recorded command line in a namespace without waiting for readiness, waits for its exit, and records its exit status and its final log line's fields", "runner_deadline_seconds": 300},
+    {"action": "v3_op_force_move", "why": "T8 G3b (F4): one sw-block ops workspace force-move of a volume to the other host, or its --dry-run preview, recorded in the FM checker's contract (checks.json net_cut): verb force_move, args target_host, dry_run (a JSON boolean), request, confirm; an issued move (exit 0, or 4 with its lost range not proven) ok with kept_gen and kept_lsn parsed from the issued line, which must name this volume and request; the text answer records no lost range (its readout is never parsed) and its identity with identity_source text; typed_answer true sends --json on the move and records kept_gen, kept_lsn, the lost range (lost_range_typed) and, when the answer carries all three, new_epoch, new_host and new_replica (identity_source typed) from the typed answer (cmd/sw-block/workspace.go workspaceForceMoveAnswer, product #768); exit 1 refused, with reason barrier and admissible_at_ns when the admissible-at text is printed; 2 and 5 refused (nothing sent or done); 3 and any other unknown; a preview is judged by its verdict line, not its exit (it exits 0 whatever it says): not admitted is refused (the master would refuse the move now), admitted is ok (cmd/sw-block/workspace.go:15-22, :156-255)", "declarable_with": "a command op whose outcome is judged by its answer lines as well as its exit code, with per-answer captures into the result", "runner_deadline_seconds": 60},
     {"action": "v3_op_kill_starting", "why": "a crash cell of the upgrade (T5 K1, K3: the page's If a step is interrupted): the process the runner stopped is started again with its recorded command line through the ownership script's spawn as a shell that stops itself before its exec (only the way to catch the exec moment), let go and stopped at an observed point (the blockmaster at the first observation of its binary as /proc/PID/exe; a holder when its status answers FrontendPrimaryReady false while its NVMe/TCP port is not held), observed again (state, exe, the port, store files open and changed since the launch), then SIGKILLed; the cell counts only with the binary running, its start begun and the port free; any other attempt is a miss (stopped_before_exec, touched nothing, the port held, not shown starting), and every attempt a miss is unknown with not_exercised (coverage); recorded as the kill it is (verb kill, Env.Kill, args signal KILL, during start); refused when nothing started; the process stays the runner's killed one, so v3_op_swap or v3_op_restart_holder starts it again", "declarable_with": "a process op that starts a recorded command line stopped, lets it go and stops it at a declared observation, reads its state, and signals it, with a bounded number of attempts", "runner_deadline_seconds": 300, "plus_param": {"name": "catch_seconds", "default": 30}},
     {"action": "v3_op_await", "why": "an observation that waits (T5 M1): v3_op_observe repeated until a named field of its result changes (packs/v3block/await.go; a map key, or a key: value line of the recorded text, as the workspace show prints its lease expiry: cmd/sw-block/workspace_show.go:60), bounded by within_seconds; one observe record await {volume, field, from, to, tries, outcome}: ok when it changed, unknown at the bound", "declarable_with": "an observation step repeated until a declared field of the observation differs from its first value, within a bound", "runner_deadline_seconds": 600, "plus_param": {"name": "within_seconds", "default": 60}},
     {"action": "v3_op_swap", "why": "a binary swap (T5 upgrade): v3_op_restart with swap_bin_dir required, recorded as the restart it is (verb restart, Env.Restart); the blockmaster relaunched by v3_op_restart's spawn with argv[0] from the new directory, a holder by the declared v3_op_restart_holder's swap; the running executable is checked by its sha256 against the new directory's SHA256SUMS (declared.ExeHash)", "declarable_with": "v3_op_restart declared, with its swap", "runner_deadline_seconds": 120, "plus_param": {"name": "ready_seconds", "default": 60}},
