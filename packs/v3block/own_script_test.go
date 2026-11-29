@@ -3,6 +3,7 @@
 package v3block
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -249,5 +250,407 @@ func TestOwnTeardownRefusesAPrefixThatIsNotRunScoped(t *testing.T) {
 	tok, _ := own(t, nil, "claim", work)
 	if out, code := own(t, []string{"NVME_SYSFS=" + filepath.Join(dir, "sys")}, "teardown", work, strings.TrimSpace(tok), "nqn.2026-11.io.seaweedfs:op"); code == 0 {
 		t.Fatalf("a prefix without the run's trailing separator was accepted: %q", out)
+	}
+}
+
+// spawn keeps the process's exit status: the recorded pid is the process
+// itself (the waiter's child), and once it exits WORK/log/NAME.PID.exit holds
+// "<wait status> <ns>": 0 for a clean exit, 128+n for a signal. Red
+// controls: a SIGTERM'd process that exits 0 on it records 0; a SIGKILL'd
+// one records 137, never 0.
+func TestOwnSpawnRecordsTheExitStatus(t *testing.T) {
+	needLinux(t)
+	if _, err := exec.LookPath("ss"); err != nil {
+		t.Skip("ss not installed")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	// A listener that exits 0 on SIGTERM, as blockmaster does.
+	srv := `import signal, socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+signal.pause()`
+	for name, sig := range map[string]syscall.Signal{"term": syscall.SIGTERM, "kill": syscall.SIGKILL} {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		out, code := own(t, nil, "spawn", work, tok, name, port, "--", "python3", "-c", srv, port)
+		if code != 0 {
+			t.Fatalf("%s: spawn %d %q", name, code, out)
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace(out))
+		if m, _ := filepath.Glob(filepath.Join(work, "log", name+".*.pid")); len(m) != 1 {
+			t.Fatalf("%s: pid files %q, want one for the launch", name, m)
+		} else if b, _ := os.ReadFile(m[0]); strings.TrimSpace(string(b)) != strconv.Itoa(pid) {
+			t.Fatalf("%s: pid file %q, spawn answered %d", name, b, pid)
+		}
+		if !ownTestProc(t, pid).signal(sig) {
+			t.Fatalf("%s: pid %d not signalled", name, pid)
+		}
+		want := map[string]string{"term": "0", "kill": "137"}[name]
+		var got string
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if b, err := os.ReadFile(filepath.Join(work, "log", name+"."+strconv.Itoa(pid)+".exit")); err == nil {
+				got = strings.Fields(string(b))[0]
+				break
+			}
+		}
+		if got != want {
+			t.Fatalf("%s: exit status %q, want %s", name, got, want)
+		}
+	}
+}
+
+// Review P2-spawn: a name started again (the master upgrade's same-name
+// restart) uses its own exchange: with the new launch's pid publication
+// deliberately delayed, the spawn answers the NEW pid, never the earlier
+// launch's, and the earlier launch's exit status is never the new
+// process's (the new one has none while it runs). The waiter records the
+// new process in the ledger before it publishes, so the teardown owns it
+// whatever the exchange does.
+func TestOwnSpawnSameNameUsesItsOwnExchange(t *testing.T) {
+	needLinux(t)
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	// The first launch of "m": started, then killed, its exit recorded.
+	out, code := own(t, nil, "spawn", work, tok, "m", "--", "sleep", "60")
+	if code != 0 {
+		t.Fatalf("first spawn %d %q", code, out)
+	}
+	first, _ := strconv.Atoi(strings.TrimSpace(out))
+	firstProc := ownTestProc(t, first)
+	if !firstProc.signal(syscall.SIGKILL) {
+		t.Fatalf("the first launch (pid %d) was not signalled", first)
+	}
+	firstExit := filepath.Join(work, "log", "m."+strconv.Itoa(first)+".exit")
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(firstExit); err == nil {
+			break
+		}
+	}
+	if _, err := os.Stat(firstExit); err != nil {
+		t.Fatalf("the first launch's exit status was not recorded: %v", err)
+	}
+	if !firstProc.waitGone(5 * time.Second) {
+		t.Fatal("the first launch is still running")
+	}
+	// The second launch of "m", its publication delayed 1 s.
+	out, code = own(t, []string{"OWN_TEST_PUBLISH_DELAY=1"}, "spawn", work, tok, "m", "--", "sleep", "60")
+	if code != 0 {
+		t.Fatalf("second spawn %d %q", code, out)
+	}
+	second, _ := strconv.Atoi(strings.TrimSpace(out))
+	ownTestProc(t, second)
+	if second == first || second == 0 {
+		t.Fatalf("the same-name restart answered pid %d (the first launch was %d)", second, first)
+	}
+	if _, err := os.Stat(filepath.Join(work, "log", "m."+strconv.Itoa(second)+".exit")); err == nil {
+		t.Fatal("the running second launch has an exit status")
+	}
+	ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
+	if n := strings.Count(string(ledger), strconv.Itoa(second)+" "); n != 1 {
+		t.Fatalf("the second launch is in the ledger %d times: %q", n, ledger)
+	}
+}
+
+// Review P1 (re-read, m0-own.sh waiter): a child the spawn cannot own is
+// never left running. A failed identity read or a failed ledger append:
+// the waiter kills and reaps its own child, the spawn fails, the ledger has
+// no line for it and no such process runs. A failed exchange (the pid
+// published too late for the parent): the child is in the ledger, so the
+// teardown stops it and nothing is left.
+func TestOwnSpawnNeverLeavesAnUnownedChild(t *testing.T) {
+	needLinux(t)
+	running := func(tag string) bool {
+		return exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil
+	}
+	for _, fail := range []string{"identity", "append"} {
+		dir := t.TempDir()
+		work := filepath.Join(dir, "work")
+		tok, _ := own(t, nil, "claim", work)
+		tok = strings.TrimSpace(tok)
+		_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+		tag := "61" + strconv.Itoa(os.Getpid()) + map[string]string{"identity": "1", "append": "2"}[fail]
+		out, code := own(t, []string{"OWN_TEST_FAIL=" + fail}, "spawn", work, tok, "m", "--", "sleep", tag)
+		if code == 0 || !strings.Contains(out, "not started: not owned") {
+			t.Fatalf("%s: spawn %d %q", fail, code, out)
+		}
+		time.Sleep(200 * time.Millisecond)
+		if running(tag) {
+			t.Fatalf("%s: the unowned child still runs", fail)
+		}
+		if b, _ := os.ReadFile(filepath.Join(work, "owned")); strings.Contains(string(b), " m\n") {
+			t.Fatalf("%s: the ledger names the child: %q", fail, b)
+		}
+	}
+	// A failed exchange: the publication 12 s late, past the parent's 10 s.
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	tag := "62" + strconv.Itoa(os.Getpid())
+	out, code := own(t, []string{"OWN_TEST_PUBLISH_DELAY=12"}, "spawn", work, tok, "m", "--", "sleep", tag)
+	if code == 0 || !strings.Contains(out, "no pid published") {
+		t.Fatalf("exchange: spawn %d %q", code, out)
+	}
+	if !running(tag) {
+		t.Fatal("exchange: the child is not running (the control needs it to)")
+	}
+	// The ledgered process is the child itself: the pid that runs exactly
+	// "sleep TAG", with the start time the ledger names. (The waiter shell
+	// carries "-- sleep TAG" in its own command line until its publication
+	// delay ends; a loose match took it for the child, the run of
+	// 2026-11-28.)
+	pidOut, _ := exec.Command("pgrep", "-f", "^sleep "+tag+"$").Output()
+	pids := strings.Fields(string(pidOut))
+	ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
+	var line []string
+	for _, l := range strings.Split(string(ledger), "\n") {
+		if f := strings.Fields(l); len(f) == 3 && f[2] == "m" {
+			line = f
+		}
+	}
+	if len(pids) != 1 || line == nil || line[0] != pids[0] {
+		t.Fatalf("exchange: the child %v is not the ledgered process %v", pids, line)
+	}
+	if stat, err := os.ReadFile("/proc/" + pids[0] + "/stat"); err != nil || strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+2:]))[19] != line[1] {
+		t.Fatalf("exchange: the child's start time is not the ledger's %s: %v", line[1], err)
+	}
+	sys := filepath.Join(dir, "sys")
+	_ = os.MkdirAll(sys, 0o755)
+	if out, code := own(t, []string{"NVME_SYSFS=" + sys}, "teardown", work, tok, "nqn.2026-11.io.seaweedfs:op-run-1-"); code != 0 {
+		t.Fatalf("exchange: teardown %d %q", code, out)
+	}
+	if running(tag) {
+		t.Fatal("exchange: the teardown left the child running")
+	}
+	if _, err := os.Stat("/proc/" + line[0]); err == nil {
+		if stat, err := os.ReadFile("/proc/" + line[0] + "/stat"); err == nil && strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+2:]))[19] == line[1] {
+			t.Fatal("exchange: the ledgered child still exists after the teardown")
+		}
+	}
+}
+
+// K1/K3, real processes: the launch v3_op_kill_starting makes (the spawn of
+// a shell that stops itself before it execs the command line) is owned and
+// stopped before its exec; the catch script lets it go and stops it at the
+// first observation at which /proc/PID/exe is the binary, and reports what
+// it sees. Here the binary is sleep: the catch reports trigger exe, exe the
+// binary, state T with the ledger's start time, the port free, and no store
+// file open or changed, which v3_op_kill_starting rules a miss ("it touched
+// nothing"): a binary that did nothing of a start is never the cell. A
+// SIGKILL then ends it. Red control: the same launch without the stop runs
+// the command on its own (never stopped).
+func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
+	needLinux(t)
+	launch := func(stop bool) (string, string, string, string, *testProc) {
+		dir := t.TempDir()
+		work := filepath.Join(dir, "work")
+		tok, _ := own(t, nil, "claim", work)
+		tok = strings.TrimSpace(tok)
+		_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+		tag := "63" + strconv.Itoa(os.Getpid())
+		script := killStartStop
+		if !stop {
+			script = `exec "$@"`
+		}
+		out, code := own(t, nil, "spawn", work, tok, "ks", "--", "sh", "-c", script, "ks", "sleep", tag)
+		if code != 0 {
+			t.Fatalf("spawn %d %q", code, out)
+		}
+		pid := strings.TrimSpace(out)
+		n, err := strconv.Atoi(pid)
+		if err != nil {
+			t.Fatalf("spawn answered %q", pid)
+		}
+		proc := ownTestProc(t, n)
+		ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
+		return pid, tag, string(ledger), work, proc
+	}
+	stat := func(pid string) (string, string, string) {
+		b, err := os.ReadFile("/proc/" + pid + "/stat")
+		if err != nil {
+			return "", "", ""
+		}
+		f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+2:]))
+		cmd, _ := os.ReadFile("/proc/" + pid + "/cmdline")
+		return f[0], f[19], strings.ReplaceAll(string(cmd), "\x00", " ")
+	}
+	sleepBin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("no sleep")
+	}
+	resolved, err := filepath.EvalSymlinks(sleepBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, tag, ledger, work, proc := launch(true)
+	var state, start, cmdline string
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if state, start, cmdline = stat(pid); state == "T" {
+			break
+		}
+	}
+	if state != "T" || !strings.Contains(ledger, pid+" "+start+" ks") || !strings.HasPrefix(cmdline, "sh -c ") {
+		t.Fatalf("not stopped before its exec: state %q start %q cmdline %q ledger %q", state, start, cmdline, ledger)
+	}
+	store := filepath.Join(filepath.Dir(work), "store")
+	_ = os.MkdirAll(store, 0o755)
+	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", "", 10)).Output()
+	if err != nil {
+		t.Fatalf("catch: %v %s", err, out)
+	}
+	f := killStartFacts(string(out))
+	if f["trigger"] != "exe" || f["binary"] != resolved || f["exe"] != resolved || f["state"] != "T" || f["start"] != start ||
+		f["port_held"] != "false" || f["store_fds"] != "0" || f["store_changed"] != "0" {
+		t.Fatalf("the catch saw %v (binary %s, start %s)", f, resolved, start)
+	}
+	if _, _, c := stat(pid); !strings.HasPrefix(c, "sleep "+tag) {
+		t.Fatalf("stopped after its exec, the command line is %q", c)
+	}
+	// Review P1: a failed listener read is unreadable, never free. The same
+	// catch with an ss that fails reports port_held=unreadable (which
+	// v3_op_kill_starting never credits).
+	stub := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stub, "ss"), []byte("#!/bin/sh\necho 'ss: cannot open netlink socket' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", "", 10))
+	failing.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"))
+	out, err = failing.Output()
+	if f := killStartFacts(string(out)); err != nil || f["port_held"] != "unreadable" || f["state"] != "T" {
+		t.Fatalf("with a failing ss the catch saw %v (%v)", f, err)
+	}
+	if proc.start != start || !proc.signal(syscall.SIGKILL) {
+		t.Fatalf("the stopped process (start %s, owned %s) was not signalled", start, proc.start)
+	}
+	if !proc.waitGone(5 * time.Second) {
+		s, _, _ := stat(pid)
+		t.Fatalf("the stopped process survived SIGKILL: state %q", s)
+	}
+	// Review P1: the catch checks the expected start time before every
+	// signal and sends nothing on a changed identity.
+	identity := func(name, mode, want string, stubCat bool) (map[string]string, *testProc) {
+		p, _, _, w, pr := launch(true)
+		var st string
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if st, _, _ = stat(p); st == "T" {
+				break
+			}
+		}
+		if st != "T" {
+			t.Fatalf("%s: not stopped before its exec: %q", name, st)
+		}
+		if want == "" {
+			want = pr.start
+		}
+		cmd := exec.Command("bash", "-c", killStartCatchCmd(p, want, sleepBin, "1", store, filepath.Join(w, "log", name+".mark"), mode, "http://127.0.0.1:1/status?volume=v1", "1", 1))
+		if stubCat {
+			// cat answers the real stat once (the check before the SIGCONT),
+			// then a stat with another start time: the pid recycled mid-catch.
+			realCat, err := exec.LookPath("cat")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			stub := fmt.Sprintf("#!/bin/sh\nc=%s/n; n=0; [ -f \"$c\" ] && read n < \"$c\"; n=$((n+1)); echo $n > \"$c\"\nif [ \"$n\" -le 1 ]; then exec %s \"$@\"; fi\necho '1 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999 0 0'\n", dir, realCat)
+			if err := os.WriteFile(filepath.Join(dir, "cat"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: catch %v %s", name, err, out)
+		}
+		return killStartFacts(string(out)), pr
+	}
+	// At the boundary: a wrong expected start time, so no SIGCONT; the
+	// shell stays stopped before its exec.
+	f, pr := identity("boundary", "exe", "1", false)
+	extra := []*testProc{pr}
+	if st, _, c := stat(strconv.Itoa(pr.pid)); !strings.Contains(f["why"], "before the SIGCONT: nothing sent") || st != "T" || !strings.HasPrefix(c, "sh -c ") {
+		t.Fatalf("boundary: %v, state %q cmdline %q", f, st, c)
+	}
+	// Before the stop, and before the timeout signal: the identity changes
+	// after the SIGCONT, so no SIGSTOP is sent and the process runs on.
+	for _, c := range []struct{ name, mode string }{{"at-stop", "exe"}, {"at-bound", "status"}} {
+		f, pr := identity(c.name, c.mode, "", true)
+		extra = append(extra, pr)
+		time.Sleep(100 * time.Millisecond)
+		if st, _, _ := stat(strconv.Itoa(pr.pid)); f["trigger"] != "identity_changed" || st == "T" {
+			t.Fatalf("%s: %v, state %q (a SIGSTOP was sent)", c.name, f, st)
+		}
+	}
+	// Review P1: a foreign endpoint answering "starting" on the status
+	// port does not qualify: its listener is not the launched pid.
+	if py, err := exec.LookPath("python3"); err == nil {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sp := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
+		l.Close()
+		srv := exec.Command(py, "-c", `import http.server,sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b=b'{"FrontendPrimaryReady":false,"NotReadyReason":"lease_not_held"}'
+        self.send_response(200); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b)
+    def log_message(self,*a): pass
+http.server.HTTPServer(("127.0.0.1",int(sys.argv[1])),H).serve_forever()`, sp)
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		srvDone := make(chan struct{})
+		go func() { _ = srv.Wait(); close(srvDone) }()
+		defer func() { _ = srv.Process.Kill(); <-srvDone }()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if c, err := net.Dial("tcp", "127.0.0.1:"+sp); err == nil {
+				c.Close()
+				break
+			}
+		}
+		p, _, _, w, pr := launch(true)
+		extra = append(extra, pr)
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if st, _, _ := stat(p); st == "T" {
+				break
+			}
+		}
+		out, err := exec.Command("bash", "-c", killStartCatchCmd(p, pr.start, sleepBin, "1", store, filepath.Join(w, "log", "foreign.mark"), "status", "http://127.0.0.1:"+sp+"/status?volume=v1", sp, 5)).Output()
+		if f := killStartFacts(string(out)); err != nil || f["trigger"] != "status_foreign" {
+			t.Fatalf("a foreign status endpoint: %v (%v)", f, err)
+		}
+	}
+	// These ran "sleep TAG" too: stopped and gone before the red control
+	// looks for that command line.
+	for _, p := range extra {
+		_ = p.signal(syscall.SIGKILL)
+		if !p.waitGone(5 * time.Second) {
+			t.Fatalf("pid %d survived SIGKILL", p.pid)
+		}
+	}
+	// Red control: without the stop, the command runs on its own.
+	pid, tag, _, _, _ = launch(false)
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
+			break
+		}
+	}
+	if state, _, _ := stat(pid); state == "T" || exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() != nil {
+		t.Fatalf("red control: the launch without the stop did not run its command (state %q)", state)
 	}
 }

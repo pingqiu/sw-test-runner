@@ -353,7 +353,7 @@ func (e opEnv) restartFrozen(ctx context.Context, actx *tr.ActionContext, node r
 			p.save(actx)
 			return out, res
 		}
-		return e.restartMaster(ctx, actx, node, p, bound)
+		return e.restartMaster(ctx, actx, node, p, bound, "")
 	})
 	if err == nil && p != nil && p.vol == nil {
 		err = e.supervise(ctx, actx, node)

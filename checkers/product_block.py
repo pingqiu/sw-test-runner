@@ -26,12 +26,15 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   compared_note(counts)         C5's note of the pairs each rule compared
   bind_product_dir(dir)         reads the description's actions.json (the verbs and record args)
   followup_calls(followup)      the invocations a store pause's follow-up makes: [(verb, volume, {arg: value})]
+  VERIFY_VERBS                  the observations that hold a store verify's answer
+  verify_result(obs)            (clean | findings | unknown, why) of one, decoded as its typed result
   observation_findings(obs)     what one observation contradicts in itself
                                 (a lease printed expired while still valid)
   show_part(state, part)        one part, short, for a finding
   PLACED_BY_STATUS              verbs of an unknown placed by an observation
   NEEDS_BASELINE                of those, the verbs placed against the one before too
   NOTED                         of those, the verbs whose placement C6 names in a note
+  PLACED_RIGHT_AFTER            of those, the verbs placed by the observations right around them
   effect_state(part, to, after)   whether a part shows a refused_effect's state: (mismatches, cannot)
   place_by_status(inv, obs, base)   C6's per-verb placement rules
   after_delete_findings(vol, obs)   C7: the tombstone shape after an ok delete
@@ -276,18 +279,30 @@ def no_such_volume(res, vol):
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
 
-PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore')
-NEEDS_BASELINE = ('snapshot',)
-NOTED = ('snapshot',)   # the note names which rule (names or roots) judged it
+_PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore')
+_NEEDS_BASELINE = ('snapshot',)
+_NOTED = ('snapshot',)   # the note names which rule (names or roots) judged it
+# bind() adds each verb of a head_commit placement row (a cut) to the three,
+# and sets PLACED_RIGHT_AFTER to them: placed against the observation right
+# before it, from the next observations after it (history_check).
+PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER = _PLACED_BY_STATUS, _NEEDS_BASELINE, _NOTED, ()
 
 _master = None
 # checks.json placement: {verb: row}, how an unknown of the verb is placed by
 # a list of names (the one definition the driver's rerun reads too).
 _placement = {}
-PLACEMENT_BY = ('list_member',)
-PLACEMENT_CASES = ('present_before', 'others_lost', 'present', 'absent')
-PLACEMENT_OUTCOMES = {'took_effect': 'took effect', 'did_not': 'did not', 'third': 'third', 'not_placed': None}
-PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what'}
+# The ways to place and each way's cases (declared/placement.go holds the
+# same vocabulary for the driver).
+PLACEMENT_CASES_BY = {
+    'list_member': ('present_before', 'others_lost', 'present', 'absent'),
+    'head_commit': ('holder_moved', 'holder_changed_unasked', 'moved_back', 'current_lost', 'state_changed', 'superseded',
+                    'self_commit', 'committed', 'session_open', 'unchanged_idle'),
+}
+PLACEMENT_BY = tuple(PLACEMENT_CASES_BY)
+PLACEMENT_CASES = PLACEMENT_CASES_BY['list_member']
+PLACEMENT_OUTCOMES = {'took_effect': 'took effect', 'did_not': 'did not', 'third': 'third', 'not_placed': None,
+                      'superseded': 'superseded'}
+PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what', 'superseded_by', 'allowed_between'}
 # checks.json observation.across_master_restart: {fact: row}, a lease fact
 # compared while the lease does not renew: it may move later, never earlier,
 # within a ceiling (the row's ttl, slack, factor and skew, in ns).
@@ -304,6 +319,11 @@ RELEASE_KEYS = {'verb', 'outcomes', 'restored_by', 'restored_outcomes', 'source_
 # workspace fact derived from another fact and the clock, and the (earlier,
 # later) values time alone may step it through.
 _time_derived = {}
+# Of those, the fields whose row allows a step across a recorded master
+# outage by arithmetic (the row's across_master_outage, the architect's
+# C5 ruling on #200): {field: (lease ns, serving bound ns)}.
+_outage_derived = {}
+OUTAGE_KEYS = {'why', 'cite', 'lease_seconds', 'serving_bound_seconds', 'bound_cite'}
 
 
 def placement_rows(checks):
@@ -316,27 +336,52 @@ def placement_rows(checks):
         if extra:
             raise ValueError('placement row %r: keys %s outside the vocabulary' % (row.get('verb'), ', '.join(sorted(extra))))
         if row.get('by') not in PLACEMENT_BY:
-            raise ValueError('placement row %r: by %r; the one way to place is %s' % (row.get('verb'), row.get('by'), PLACEMENT_BY[0]))
+            raise ValueError('placement row %r: by %r; the ways to place are %s' % (row.get('verb'), row.get('by'), ', '.join(PLACEMENT_BY)))
+        cases = PLACEMENT_CASES_BY[row['by']]
         outcomes = row.get('outcomes') or {}
-        if set(outcomes) != set(PLACEMENT_CASES):
-            raise ValueError('placement row %r: cases %s, want %s' % (row.get('verb'), sorted(outcomes), list(PLACEMENT_CASES)))
+        if set(outcomes) != set(cases):
+            raise ValueError('placement row %r: cases %s, want %s' % (row.get('verb'), sorted(outcomes), list(cases)))
         bad = [o for o in outcomes.values() if o not in PLACEMENT_OUTCOMES]
         if bad:
             raise ValueError('placement row %r: outcomes %s outside %s' % (row.get('verb'), bad, sorted(PLACEMENT_OUTCOMES)))
-        if not row.get('field') or not row.get('arg') or row.get('verb') in out:
-            raise ValueError('placement row %r: its field and arg, one row per verb' % row.get('verb'))
+        if not row.get('field') or (row['by'] == 'list_member') != bool(row.get('arg')) or row.get('verb') in out:
+            raise ValueError('placement row %r: its field, an arg for list_member (none for head_commit), one row per verb' % row.get('verb'))
+        lists = [row.get(k) for k in ('superseded_by', 'allowed_between')]
+        if row['by'] == 'head_commit':
+            if not all(isinstance(x, list) and x and all(isinstance(v, str) for v in x) for x in lists):
+                raise ValueError('placement row %r: a head_commit row names superseded_by and allowed_between, lists of verbs' % row.get('verb'))
+        elif any(x is not None for x in lists):
+            raise ValueError('placement row %r: superseded_by and allowed_between belong to a head_commit row' % row.get('verb'))
         out[row['verb']] = row
     return out
 
 
 def bind(checks):
     """Take the product facts this module reads from checks.json."""
-    global _master, _time_derived, _placement, _restart_allow, _release
+    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
     masters = [t['name'] for t in checks.get('fault_targets', []) if t.get('role') == 'master']
     _master = masters[0] if masters else None
     _placement = placement_rows(checks)
+    # A verb with a head_commit row is placed by status, against the
+    # observation right before it, from the next observations after it.
+    heads = tuple(v for v, r in _placement.items() if r['by'] == 'head_commit')
+    PLACED_RIGHT_AFTER = heads
+    PLACED_BY_STATUS = _PLACED_BY_STATUS + heads
+    NEEDS_BASELINE = _NEEDS_BASELINE + heads
+    NOTED = _NOTED + heads
     rows = (checks.get('observation') or {}).get('time_derived') or []
     _time_derived = {r['field']: (r['fact'], r['validity'], frozenset(tuple(x) for x in r['steps'])) for r in rows}
+    _outage_derived = {}
+    for r in rows:
+        o = r.get('across_master_outage')
+        if o is None:
+            continue
+        ok = isinstance(o, dict) and set(o) == OUTAGE_KEYS and all(o[k] for k in ('why', 'cite', 'bound_cite'))
+        ints = ok and all(isinstance(o[k], int) and not isinstance(o[k], bool) and o[k] > 0 for k in ('lease_seconds', 'serving_bound_seconds'))
+        if not ints or o['serving_bound_seconds'] > o['lease_seconds']:
+            raise ValueError('time_derived row %r: across_master_outage is {%s}, the lease and the serving bound positive ints, the bound within the lease'
+                             % (r.get('field'), ', '.join(sorted(OUTAGE_KEYS))))
+        _outage_derived[r['field']] = (o['lease_seconds'] * 10**9, o['serving_bound_seconds'] * 10**9)
     _release = None
     rel = (checks.get('observation') or {}).get('release_on_delete')
     if rel is not None:
@@ -433,6 +478,52 @@ def followup_calls(fu):
                 want[k] = str(params[src])
         out.append((verb, fu.get('volume') or '', want))
     return out
+
+
+# The store verify (`sw-block ops chunk verify`, actions.json v3_op_verify
+# and v3_op_verify_orphans): its answer is one JSON object on stdout
+# (cmd/sw-block/chunk_verify.go verifyJSON; core/frontend/chunkstore/layout/
+# verify.go VerifyResult: Complete, Incomplete, Roots, Segments, Chunks,
+# ChunksZero, OrphansChecked, MasterIdentityChecked, Findings [{Class, Path,
+# Detail}]); exit 0 clean, 3 findings, 1 incomplete, 2 usage.
+VERIFY_VERBS = ('verify', 'verify_orphans')
+VERIFY_FIELDS = {'Complete': bool, 'Incomplete': str, 'Roots': int, 'Segments': int, 'Chunks': int, 'ChunksZero': int,
+                 'OrphansChecked': bool, 'Findings': list}
+VERIFY_FINDING = ('Class', 'Path', 'Detail')
+
+
+def verify_result(obs):
+    """(state, why) of a recorded verify: 'clean', 'findings' (each named) or
+    'unknown' (not evidence: incomplete, undecodable, or exit and result
+    disagreeing). The text is decoded as the command's typed result."""
+    v = (obs.get('result') or {}).get('verify')
+    if not isinstance(v, dict) or not isinstance(v.get('exit'), int) or isinstance(v.get('exit'), bool):
+        return 'unknown', 'no verify answer recorded'
+    text = v.get('text')
+    if isinstance(text, list):
+        text = '\n'.join(str(x) for x in text)
+    try:
+        res = json.loads(text or '')
+    except ValueError as e:
+        return 'unknown', 'the answer does not decode (exit %d): %s' % (v['exit'], e)
+    if not isinstance(res, dict):
+        return 'unknown', 'the answer is not an object'
+    for k, t in VERIFY_FIELDS.items():
+        if k not in res or not isinstance(res[k], t) or (t is int and isinstance(res[k], bool)):
+            return 'unknown', 'the answer has no %s of its type' % k
+    for f in res['Findings']:
+        if not isinstance(f, dict) or not all(isinstance(f.get(k), str) for k in VERIFY_FINDING):
+            return 'unknown', 'a finding is not {Class, Path, Detail}'
+    code, findings = v['exit'], res['Findings']
+    if code == 1 or not res['Complete']:
+        return 'unknown', 'the pass did not complete (exit %d): %s' % (code, res['Incomplete'] or v.get('stderr'))
+    if obs.get('verb') == 'verify_orphans' and not res['OrphansChecked']:
+        return 'unknown', 'orphans were asked but not checked'
+    if code == 0 and not findings:
+        return 'clean', ''
+    if code == 3 and findings:
+        return 'findings', '%d finding(s): %s' % (len(findings), '; '.join('%s %s %s' % (f['Class'], f['Path'], f['Detail']) for f in findings[:10]))
+    return 'unknown', 'exit %d disagrees with %d finding(s)' % (code, len(findings))
 
 
 # --- observation -----------------------------------------------------------
@@ -723,6 +814,44 @@ def time_explains(key, bv, av, before, after, fact_compared=False):
     return bc[validity] <= ac['at_ns'] - bc['from_ns']
 
 
+def outage_explains(key, bv, av, before, after, outage):
+    """Whether a recorded master outage steps a time_derived fact from bv
+    to av (the row's across_master_outage, the architect's corrected
+    ruling): a listed step, judged from the LATER observation. Its expiry is
+    the lease of the last renewal, so the last renewal is that expiry minus
+    the lease length; the step is explained only when the master's restart
+    completed (the latest one between, on the history's clock) later than
+    the last renewal + the serving bound, the restart's completion put on
+    the wall clock by the later observation's own relation of its wall and
+    monotonic times (its reading end in wall time minus its stamp). When the
+    two clocks cannot be related, only the sufficient form: the longest
+    outage at least the full serving bound. outage: (longest outage ns,
+    latest restart completion mono_ns, the starts that interrupt it), or
+    None (no allowance). An interrupted outage explains nothing: a start
+    that may have run the master may have renewed the lease inside it."""
+    if outage is None or key not in _outage_derived or outage[2]:
+        return False
+    fact, validity, steps = _time_derived[key]
+    if (bv, av) not in steps:
+        return False
+    lease, bound = _outage_derived[key]
+    longest, restarted = outage[0], outage[1]
+    ac = after.clock or {}
+    expiry, end, at = ac.get(fact), ac.get('end_wall_ns'), ac.get('at_ns')
+    if isinstance(expiry, int) and isinstance(end, int) and isinstance(at, int):
+        return restarted + (end - at) > expiry - lease + bound
+    return longest >= bound
+
+
+def changed_fields(part, before, after):
+    """The kept facts of a workspace answer that differ between two values
+    (the names a finding gives), or [] for any other part."""
+    if part != 'workspace' or not isinstance(before, Workspace) or not isinstance(after, Workspace):
+        return []
+    bf, af = dict(before[1]), dict(after[1])
+    return [k for k in list(bf) + [k for k in af if k not in bf] if bf.get(k) != af.get(k)]
+
+
 def releases(recs):
     """[(invoke seq, complete seq, source, target)] of each delete
     (release_on_delete verb, an outcome it lists) of a volume the history
@@ -765,7 +894,7 @@ def released_head(before, after, released):
     return before[2:] == after[2:] and isinstance(b, int) and isinstance(a, int) and b < a <= b + released * _release['per_release']
 
 
-def same_part(part, before, after, restart_wall_ns=None, released=0):
+def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None):
     """Whether the later value of a part shows the same state as the earlier
     one. Equal values are; so is a workspace answer whose only difference is
     one step of a time_derived fact that time alone explains (checks.json
@@ -775,7 +904,12 @@ def same_part(part, before, after, restart_wall_ns=None, released=0):
     While the lease is in a state that does not renew, its expiry IS
     compared (restart_expiry), step or no step. released: the restore
     targets of this volume released between the two (releases): its HEAD
-    generation may move later by that many (released_head), nothing else."""
+    generation may move later by that many (released_head), nothing else.
+    outage: the recorded master outages between the two (the history
+    reader's master_outage_between), or None: across them a listed lease
+    state step is explained by arithmetic (outage_explains); the time
+    fields are not kept facts, and every other kept fact (holder, epoch,
+    replica, host, moves, bindings, ACK) must still be equal."""
     if part == (_release or {}).get('part') and before != after:
         return released_head(before, after, released)
     across = restart_expiry(before, after, restart_wall_ns) if part == 'workspace' else None
@@ -792,7 +926,7 @@ def same_part(part, before, after, restart_wall_ns=None, released=0):
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and time_explains(bk, bv, av, before, after, across is True):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, across is True) or outage_explains(bk, bv, av, before, after, outage)):
             stepped = True
             continue
         return False
@@ -882,6 +1016,239 @@ def place_by_names(row, name, bnames, names, base):
     else:
         case, why = 'absent', 'by snapshot names: %r absent' % name
     return PLACEMENT_OUTCOMES[row['outcomes'][case]], why
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def head_case(base, obs, loop=None):
+    """The head_commit case HEAD shows for an unknown cut: the observation
+    `obs` after it against `base`, the one right before its invoke:
+    (case, why), case None when a field is not recorded (the row waits for
+    it). Reads head_diag's Position, Current and Activity, and head's
+    holder and state; NEVER HEAD's generation (a session's begin and its
+    rollback each raise it without a commit, layout/head.go:537), nor its
+    epoch (a restart's claim raises it, the image unchanged:
+    layout/claim.go:20-50). At v1.0.0 (bef007fd): a committing cut writes
+    Current (the new root) and Position (its LSN) in one update
+    (layout/commit.go:148-152), a Position never moves back (:121-123),
+    the commit lands only in the cut's snap session (:113-115), which an
+    unresolved CAS keeps open (core/storage/chunk_layer.go:1090-1092); a
+    start of the same holder rolls that session back (layout/start.go:95-106)
+    by Abort, which sets only Activity (layout/head.go:485-511); a cut
+    with nothing new commits nothing (chunk_layer.go:1033-1052)."""
+    bres, res = base.get('result') or {}, obs.get('result') or {}
+    bh, h, bd, d = bres.get('head'), res.get('head'), bres.get('head_diag'), res.get('head_diag')
+    if not isinstance(bh, dict) or not isinstance(h, dict):
+        return None, 'no HEAD before and after (observations seq %d, %d)' % (base['seq'], obs['seq'])
+    if not isinstance(bd, dict) or not isinstance(d, dict) or any(k not in x for x in (bd, d) for k in ('position', 'current', 'activity')):
+        return None, 'head_diag position, current and activity not recorded before and after (observations seq %d, %d): the row waits for them' % (base['seq'], obs['seq'])
+    bp, p, bc, c, act = bd['position'], d['position'], bd['current'], d['current'], d['activity']
+    if not _is_int(bp) or not _is_int(p) or not isinstance(act, dict):
+        return None, 'head_diag position %r, %r or activity %r not as the product records them' % (bp, p, act)
+    if act.get('kind') != 'idle':
+        return 'session_open', 'by HEAD: activity %s(%s) open at Position %d: the cut may still be in flight' % (
+            act.get('kind'), act.get('session', ''), p)
+    if h.get('holder') != bh.get('holder'):
+        # No operation of the history between moved it (a move, a forced
+        # move or a restore supersedes first). With the product loop on the
+        # product may move it itself: not placed; with it off, the product
+        # changed the holder unasked: a third state.
+        moved = 'another holder: %r, then %r' % (bh.get('holder'), h.get('holder'))
+        if loop is False:
+            return 'holder_changed_unasked', moved + ', with the product loop off and no operation of the history moving it'
+        if loop is True:
+            return 'holder_moved', moved + ', with the product loop on (it may move the volume itself)'
+        return 'holder_moved', moved + ', and the history does not record whether the product loop is on'
+    if p < bp:
+        return 'moved_back', 'HEAD Position moved back: %d -> %d' % (bp, p)
+    if bc is not None and c is None:
+        return 'current_lost', 'HEAD Current lost (a root, then null)'
+    if h.get('state') != bh.get('state'):
+        return 'state_changed', 'HEAD state %r -> %r: a cut keeps it' % (bh.get('state'), h.get('state'))
+    if p > bp or c != bc:
+        return 'committed', 'by HEAD: Position %d -> %d, Current %s' % (bp, p, 'moved' if c != bc else 'unchanged')
+    return 'unchanged_idle', 'by HEAD: Position %d and Current unchanged, activity idle (no commit)' % p
+
+
+def loop_on(recs):
+    """Whether the run's product loop is on (its master runs
+    --lifecycle-product-loop-interval), from the latest run header
+    (run_header, or a generated run's gen_header) that records
+    product_loop_interval: True when set, False when empty; None when no
+    header records it."""
+    for r in reversed(list(recs)):
+        if r.get('kind') == 'observe' and r.get('verb') in ('run_header', 'gen_header'):
+            res = r.get('result') or {}
+            if 'product_loop_interval' in res:
+                return bool(str(res['product_loop_interval']).strip())
+    return None
+
+
+def self_commit(recs, vol, before):
+    """Why the product itself may commit `vol`'s HEAD with no operation in
+    the history (a periodic cut or a scheduled snapshot), or None. The
+    latest attach of `vol` before seq `before` records its holder's
+    chunk_capture_interval (--chunk-capture-interval, off by default at
+    v1.0.0: cmd/blockvolume/main.go:229, cmd/blockvolume/chunk_remote.go:28)
+    and chunk_snapshot_schedule (--chunk-snapshot-schedule, daily:7 by
+    default: main.go:230-231, chunk_remote.go:121-129); a restart keeps its
+    command line. Both must be off ("0", "off"); no attach, or one that
+    does not record them, may let the product commit."""
+    last = None
+    for r in recs:
+        if r['seq'] >= before:
+            break
+        if r.get('kind') == 'invoke' and r.get('verb') == 'attach' and r.get('volume') == vol:
+            last = r
+    if last is None:
+        return 'no attach of %s in the history records its periodic cut and snapshot schedule' % vol
+    a = last.get('args') or {}
+    cap, sched = a.get('chunk_capture_interval'), a.get('chunk_snapshot_schedule')
+    if cap is None or sched is None:
+        return 'the attach seq %d records no %s' % (last['seq'], 'chunk_capture_interval' if cap is None else 'chunk_snapshot_schedule')
+    if str(cap) != '0':
+        return 'a periodic cut (chunk_capture_interval %s, the attach seq %d)' % (cap, last['seq'])
+    if str(sched) != 'off':
+        return 'a scheduled snapshot (chunk_snapshot_schedule %s, the attach seq %d)' % (sched, last['seq'])
+    return None
+
+
+# BL: the record that marks the upgrade (the first binary renamed over the
+# one the processes run), and the backlog an observation shows.
+UPGRADE_MARKS = ('binary_install',)
+
+
+def _hash_hex(root):
+    h = root.get('Hash') if isinstance(root, dict) else None
+    if not isinstance(h, list) or len(h) != 32 or not all(_is_int(b) and 0 <= b < 256 for b in h):
+        return None
+    return bytes(h).hex()
+
+
+def backlog(obs):
+    """The objects of one observation's volume directory by kind (the
+    listing, files: root/, seg/, pool/), and its unreachable roots: a root
+    object HEAD names neither as Current nor as a snapshot's Root
+    (layout.HeadRoots, core/frontend/chunkstore/layout/verify.go:182-200;
+    a root object is root/<hex of its hash>, layout.go:34-36). v1.0.0's
+    cleaning removes pool names only (core/frontend/chunkstore/clean_b.go:23-33),
+    so a root or segment an old cut superseded stays (docs/upgrade-v1.0.1.md
+    on main: "v1.0.0 left the roots and segments of old cuts in place").
+    Segments are counted, not attributed (a segment names no root).
+    (counts, why), counts None when the listing or HEAD is not recorded."""
+    res = obs.get('result') or {}
+    files, d = res.get('files'), res.get('head_diag')
+    if not isinstance(files, list):
+        return None, 'no listing (%s)' % res.get('listing_error', 'none recorded')
+    if not isinstance(d, dict) or 'current' not in d or 'snapshots' not in d:
+        return None, 'head_diag current and snapshots not recorded'
+    named = set()
+    if d.get('current') is not None:
+        named.add(_hash_hex(d['current']))
+    for snap in (d.get('snapshots') or {}).values():
+        if isinstance(snap, dict):
+            named.add(_hash_hex(snap.get('Root')))
+    if None in named:
+        return None, 'a root hash in head_diag is not 32 bytes'
+    roots = [f[len('root/'):] for f in files if f.startswith('root/')]
+    counts = {'root': len(roots), 'seg': sum(f.startswith('seg/') for f in files), 'pool': sum(f.startswith('pool/') for f in files)}
+    counts['unreachable'] = sum(r not in named for r in roots)
+    return counts, 'root %(root)d (unreachable %(unreachable)d), seg %(seg)d, pool %(pool)d' % counts
+
+
+# The observations of the holder's maintenance loop (v3_op_maintenance).
+MAINTENANCE_VERBS = ('maintenance',)
+
+
+def maintenance_pass(obs):
+    """One maintenance observation (the holder status's
+    Volumes[].Chunk.Maintenance, product PR #737): (state, why), state
+    'clean' (a completed pass, passesOk > 0, whose last pass removed nothing
+    and reported no error: the page's "After the upgrade" condition for the
+    --orphans check), 'removed' (the last pass removed objects), 'error'
+    (it failed), 'none' (no pass yet) or 'absent' (the status has no
+    maintenance loop, or it was not read)."""
+    m = (obs.get('result') or {}).get('maintenance')
+    if not isinstance(m, dict) or not m.get('present'):
+        return 'absent', 'no maintenance loop in the holder status'
+    last, n = m.get('lastPass'), m.get('passesOk')
+    if not _is_int(n) or not isinstance(last, dict):
+        return 'none', 'no pass ended yet (passesOk %r)' % (n,)
+    removed = last.get('removed')
+    totals = 'passesOk %d, last pass removed %r (roots %r, segments %r, chunks %r)' % (
+        n, removed, last.get('removedRoots'), last.get('removedSegments'), last.get('removedChunks'))
+    if last.get('error'):
+        return 'error', totals + ', error %r' % last['error']
+    if _is_int(removed) and removed > 0:
+        return 'removed', totals
+    if n > 0 and removed == 0:
+        return 'clean', totals
+    return 'none', totals
+
+
+def maintenance_count(obs):
+    """The completed pass count (passesOk) a maintenance observation shows,
+    or None when the status has no maintenance loop."""
+    m = (obs.get('result') or {}).get('maintenance')
+    if not isinstance(m, dict) or not m.get('present') or not _is_int(m.get('passesOk')):
+        return None
+    return m['passesOk']
+
+
+def maintenance_removed_meta(obs):
+    """The roots and segments the last pass removed (removedRoots +
+    removedSegments), or None when not recorded."""
+    m = (obs.get('result') or {}).get('maintenance')
+    last = m.get('lastPass') if isinstance(m, dict) else None
+    if not isinstance(last, dict) or not _is_int(last.get('removedRoots')) or not _is_int(last.get('removedSegments')):
+        return None
+    return last['removedRoots'] + last['removedSegments']
+
+
+# NB: the record that names a binary renamed in (its name and the build's
+# product.sha), and what a launch record starts.
+INSTALL_VERB = 'binary_install'
+
+
+def launch_key(inv):
+    """(process key, binary) a launch invocation starts, or None: an attach
+    starts the volume's holder (blockvolume); a restart starts the
+    blockmaster (args.process blockmaster) or a volume's holder
+    (args.volume)."""
+    args = inv.get('args') or {}
+    if inv.get('verb') == 'attach' and inv.get('volume'):
+        return inv['volume'], 'blockvolume'
+    if inv.get('verb') == 'restart':
+        if args.get('process') == 'blockmaster':
+            return 'blockmaster', 'blockmaster'
+        if args.get('volume'):
+            return args['volume'], 'blockvolume'
+    return None
+
+
+# The head_commit cases on which the checker reads the next observation.
+READ_ON = ('session_open',)
+
+
+def next_rule(verb):
+    """(superseded_by, allowed_between) of `verb`'s head_commit row."""
+    row = _placement[verb]
+    return tuple(row['superseded_by']), tuple(row['allowed_between'])
+
+
+def place_case(verb, case):
+    """The outcome `verb`'s row maps `case` to (None: not placed)."""
+    return PLACEMENT_OUTCOMES[_placement[verb]['outcomes'][case]]
+
+
+def place_by_next(verb, base, obs, recs=()):
+    """(case, outcome, why) of one observation after an unknown `verb` of
+    a head_commit row, against `base`; case and outcome None when a field
+    is not recorded. `recs`, the history, says whether the loop is on."""
+    case, why = head_case(base, obs, loop_on(recs))
+    return case, (None if case is None else place_case(verb, case)), why
 
 
 def place_by_status(inv, obs, base):

@@ -189,22 +189,80 @@ func readUnitPolicy(ctx context.Context, node runner, src, work string) (unitPol
 	return p, nil
 }
 
-// loadUnitPolicy returns the run's policy, reading it once (var
-// product_src, the run's work directory). An error refuses emulation.
+// unitVars are the run vars the unit is read from, as alternatives: the
+// one product checkout, or the two builds' directories and checkouts.
+var unitVars = [][]string{{"product_src"}, {"builds", "build_srcs"}}
+
+// unitHolderBinary is the file a holder runs, in the directory every
+// process runs from (bin_dir): the unit relaunches it.
+const unitHolderBinary = "blockvolume"
+
+// unitBuild is, in a run of two builds (config builds, and build_srcs the
+// checkout of each, in the same order), the build whose holder binary is
+// in bin_dir now: the one the unit would start. Its checkout and its
+// directory (whose product.sha names the commit) are returned; ok false
+// in a run of one build.
+func unitBuild(ctx context.Context, actx *tr.ActionContext, node runner) (src, dir string, ok bool, err error) {
+	builds := strings.Fields(opParamVars(actx, "builds"))
+	if len(builds) == 0 {
+		return "", "", false, nil
+	}
+	srcs := strings.Fields(opParamVars(actx, "build_srcs"))
+	if len(srcs) != len(builds) {
+		return "", "", true, fmt.Errorf("build_srcs names %d checkouts for the %d builds %v", len(srcs), len(builds), builds)
+	}
+	bin := strings.TrimRight(opParamVars(actx, "bin_dir"), "/")
+	if bin == "" || strings.Contains(bin, "{{") {
+		return "", "", true, fmt.Errorf("bin_dir is unset: the build the unit would start is not known")
+	}
+	q := make([]string, len(builds))
+	for i, d := range builds {
+		q[i] = shellQuote(strings.TrimRight(d, "/"))
+	}
+	cmd := fmt.Sprintf(`g=$(sha256sum < %[1]s | cut -c1-64) || exit 3; for d in %[2]s; do w=$(awk -v n=%[3]s '$2 == n || $2 == "*" n { print $1 }' "$d/SHA256SUMS" 2>/dev/null); if [ -n "$w" ] && [ "$w" = "$g" ]; then echo "$d"; exit 0; fi; done; echo "no build lists sha256 $g" >&2; exit 4`,
+		shellQuote(bin+"/"+unitHolderBinary), strings.Join(q, " "), shellQuote(unitHolderBinary))
+	out, stderr, code, rerr := node.Run(ctx, cmd)
+	if rerr != nil || code != 0 {
+		return "", "", true, fmt.Errorf("the build of %s/%s is not known: %s", bin, unitHolderBinary, firstLine(stderr))
+	}
+	dir = strings.TrimSpace(out)
+	for i, d := range builds {
+		if strings.TrimRight(d, "/") == dir {
+			return srcs[i], dir, true, nil
+		}
+	}
+	return "", "", true, fmt.Errorf("the build directory %q is not one of %v", dir, builds)
+}
+
+// loadUnitPolicy returns the policy of the unit the run plays: read once
+// per product commit, from the one product checkout (var product_src, the
+// commit in the run's work/product.sha) or, in a run of two builds, from
+// the checkout of the build whose holder binary bin_dir holds now (the
+// commit in that build's product.sha): the build a relaunch starts. An
+// error refuses emulation.
 func loadUnitPolicy(ctx context.Context, actx *tr.ActionContext, node runner, e opEnv) (unitPolicy, error) {
 	var p unitPolicy
-	if raw := actx.Vars[unitPolicyVar]; raw != "" {
+	key := unitPolicyVar
+	src, work := actx.Vars["product_src"], e.work
+	bsrc, bdir, two, err := unitBuild(ctx, actx, node)
+	if err != nil {
+		return p, fmt.Errorf("the runner refuses to emulate the holder's unit: %w", err)
+	}
+	if two {
+		key, src, work = unitPolicyVar+"@"+bdir, bsrc, bdir
+	}
+	if raw := actx.Vars[key]; raw != "" {
 		if err := json.Unmarshal([]byte(raw), &p); err != nil {
 			return p, fmt.Errorf("unit policy state: %w", err)
 		}
 		return p, nil
 	}
-	p, err := readUnitPolicy(ctx, node, actx.Vars["product_src"], e.work)
+	p, err = readUnitPolicy(ctx, node, src, work)
 	if err != nil {
 		return p, fmt.Errorf("the runner refuses to emulate the holder's unit: %w", err)
 	}
 	b, _ := json.Marshal(p)
-	actx.Vars[unitPolicyVar] = string(b)
+	actx.Vars[key] = string(b)
 	return p, nil
 }
 
@@ -240,7 +298,7 @@ func withUnit(base func(func(string) string) (map[string]any, error), p unitPoli
 // the product tree only when the run has not read it yet.
 func unitForRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (unitPolicy, error) {
 	var node runner
-	if actx.Vars[unitPolicyVar] == "" {
+	if actx.Vars[unitPolicyVar] == "" || opParamVars(actx, "builds") != "" {
 		n, err := actions.GetNode(actx, act.Node)
 		if err != nil {
 			return unitPolicy{}, err

@@ -3,8 +3,10 @@ package declared
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -45,7 +47,12 @@ const processDesc = head + `
 
 func processSetup(t *testing.T, n Runner, subs map[string]*subject) (*Executor, *tr.ActionContext, string) {
 	t.Helper()
-	x, actx, p := deviceSetupDesc(t, processDesc, n, nil)
+	return processSetupDesc(t, processDesc, n, subs)
+}
+
+func processSetupDesc(t *testing.T, desc string, n Runner, subs map[string]*subject) (*Executor, *tr.ActionContext, string) {
+	t.Helper()
+	x, actx, p := deviceSetupDesc(t, desc, n, nil)
 	x.Subject = func(_ *tr.ActionContext, name string) (Subject, error) {
 		s := subs[name]
 		s.f["name"] = name
@@ -202,5 +209,341 @@ func TestProcessParseRefusals(t *testing.T) {
 		if _, err := Parse([]byte(bad)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// swapDesc is processDesc with a binary swap on the restart (param
+// swap_bin_dir).
+var swapDesc = strings.Replace(strings.Replace(processDesc,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}],`,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}, {"name": "swap_bin_dir"}],`, 1),
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6",`,
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6", "swap": {"param": "swap_bin_dir", "cite": "x.go:7"},`, 1)
+
+// R2: a binary swap. A restart given swap_bin_dir relaunches the recorded
+// command line with argv[0]'s file name from that directory, and the
+// running process's executable must hash to that file's line in the
+// directory's SHA256SUMS: checked by its hash, not its path. Red controls:
+// a running binary whose hash is not the new one is unknown (not ok); a
+// directory with no line for it is unknown; a restart without the param
+// relaunches the old argv[0] and reads no hash.
+func TestProcessRestartSwapsTheBinaryCheckedByItsHash(t *testing.T) {
+	newHash := strings.Repeat("ab", 32)
+	run := func(hashes string, params map[string]string) (*ruleNode, map[string]string, *subject) {
+		n := (&ruleNode{}).on("sha256sum < /proc/6666/exe", answer{out: hashes}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+			on("/proc/6666", answer{out: "start 88\n"}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+		x, actx, p := processSetupDesc(t, swapDesc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx.History.Close()
+		for _, r := range readRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				out["detail"], _ = r.Result["detail"].(string)
+				out["exe_sha256"], _ = r.Result["exe_sha256"].(string)
+			}
+		}
+		return n, out, sub
+	}
+	// Green: relaunched from /new, the running executable is the new binary.
+	n, out, sub := run(newHash+" "+newHash+"\n", map[string]string{"proc": "s1", "swap_bin_dir": "/new/"})
+	if out["value"] != tr.OutcomeOK || out["exe_sha256"] != newHash || n.issued("' sh /new/svcd --x 'a b' >/dev/null") != 1 || n.issued(" /new/SHA256SUMS)") != 1 || sub.f["launch_argv"] != `["/new/svcd","--x","a b"]` {
+		t.Fatalf("swap: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
+	// Red: the running binary is not the new one (an old binary at the new path).
+	if _, out, _ := run(strings.Repeat("cd", 32)+" "+newHash+"\n", map[string]string{"proc": "s1", "swap_bin_dir": "/new"}); out["value"] != tr.OutcomeUnknown ||
+		!strings.Contains(out["detail"], "runs a binary of sha256 "+strings.Repeat("cd", 32)+", not /new/svcd") {
+		t.Fatalf("wrong binary: %v", out)
+	}
+	// P1 (review): the wrong binary's child is still recorded and owned
+	// before the answer: the subject names its pid, start time and argv, and
+	// the ownership probe ran with that pid, so the owned teardown finds it.
+	n, out, sub = runOwned(t, strings.Repeat("cd", 32)+" "+newHash+"\n")
+	if out["value"] != tr.OutcomeUnknown || sub.f["pid"] != "6666" || sub.f["pid_start"] != "88" || sub.f["launch_argv"] != `["/new/svcd","--x","a b"]` ||
+		n.issued("/own.sh record /w tok svcd 6666") != 1 {
+		t.Fatalf("a hash mismatch left the child unrecorded or unowned: %v subject %+v calls %q", out, sub.f, n.calls)
+	}
+	// Red: no line for it in the directory's SHA256SUMS.
+	if _, out, _ := run(newHash+"\n", map[string]string{"proc": "s1", "swap_bin_dir": "/new"}); out["value"] != tr.OutcomeUnknown || !strings.Contains(out["detail"], "has no line for svcd") {
+		t.Fatalf("no line: %v", out)
+	}
+	// Without the param: the old argv[0], no hash read.
+	n, out, _ = run("", map[string]string{"proc": "s1"})
+	if out["value"] != tr.OutcomeOK || n.issued("' sh /old/svcd --x 'a b' >/dev/null") != 1 || n.issued("sha256sum") != 0 {
+		t.Fatalf("no swap: %v %q", out, n.calls)
+	}
+	// A swap naming no declared string param does not load.
+	if _, err := Parse([]byte(strings.Replace(swapDesc, `"swap": {"param": "swap_bin_dir"`, `"swap": {"param": "nope"`, 1))); err == nil {
+		t.Fatal("a swap on an undeclared param loaded")
+	}
+}
+
+// A configuration key given as a step param overrides the run's var for
+// that step only: how a step names another binaries' directory (the CLI
+// after an upgrade's swap, a start from the new build) without a second
+// definition of the command.
+func TestAConfigKeyAsAStepParamOverridesItForThatStep(t *testing.T) {
+	n := (&ruleNode{}).on("ss -Hltnp", answer{}, answer{out: held}).on("setsid sh -c", answer{out: "5555\n"}).
+		on("/proc/5555", answer{out: "start 77\n"}).on("curl ", answer{out: `{"Name":"s1","Epoch":3}`})
+	sub := &subject{f: map[string]string{"addr": "127.0.0.1:9001", "epoch": "2"}}
+	x, actx, _ := processSetup(t, n, map[string]*subject{"s1": sub})
+	if out, err := x.Handler("p_start")(context.Background(), actx, tr.Action{Params: map[string]string{"svc": "s1", "bin": "/new"}}); err != nil || out["value"] != tr.OutcomeOK {
+		t.Fatalf("%v %v", out, err)
+	}
+	if sub.f["launch_argv"] != `["/new/svcd","--addr","127.0.0.1:9001"]` || actx.Vars["bin"] != "/b" {
+		t.Fatalf("argv %s, var bin %q", sub.f["launch_argv"], actx.Vars["bin"])
+	}
+}
+
+// buildDesc: the restart with a swap (relaunch from swap_bin_dir, or a
+// rename checked against check_bin_dir) and the build lookup over the
+// param builds.
+var buildDesc = strings.Replace(strings.Replace(processDesc,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}],`,
+	`"params": [{"name": "proc", "kind": "process"}, {"name": "ready_seconds", "kind": "int", "default": "1"}, {"name": "swap_bin_dir"}, {"name": "check_bin_dir"}, {"name": "builds"}],`, 1),
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6",`,
+	`"process": {"op": "restart", "subject": "proc", "name": "svcd", "cite": "x.go:6", "swap": {"param": "swap_bin_dir", "check_param": "check_bin_dir", "cite": "x.go:7"}, "build": {"dirs": "{{builds}}", "cite": "x.go:8"},`, 1)
+
+// R2 addition: a launched process's records carry the BUILD it runs, the
+// product.sha of the build directory its executable's hash matched, so a
+// checker can tell which build answered in a mixed window. Red controls: a
+// process swapped onto the new build carries the NEW sha (by its hash); a
+// binary renamed in place is checked against the new build's SHA256SUMS
+// with its argv unchanged, and a mismatch is unknown; an executable that
+// matches no build is recorded as build "unknown".
+func TestProcessRecordsCarryTheBuildItRuns(t *testing.T) {
+	oldSha, newSha := strings.Repeat("0", 40), strings.Repeat("1", 40)
+	hash := strings.Repeat("ab", 32)
+	run := func(build, check string, params map[string]string) (*ruleNode, map[string]any, *subject, string) {
+		n := (&ruleNode{}).on("for d in", answer{out: build}).on("sha256sum < /proc/6666/exe | cut -c1-64) || exit 3; w=", answer{out: check}).
+			on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+			on("/proc/6666", answer{out: "start 88\n"}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/host/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+		x, actx, p := processSetupDesc(t, buildDesc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: params})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx.History.Close()
+		var res map[string]any
+		for _, r := range readRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				res = r.Result
+			}
+		}
+		return n, res, sub, out["value"]
+	}
+	// The binary renamed in place: argv unchanged, its hash the new build's.
+	n, res, sub, v := run(hash+" "+newSha+" /new\n", hash+" "+hash+"\n", map[string]string{"proc": "s1", "check_bin_dir": "/new", "builds": "/old /new"})
+	if v != tr.OutcomeOK || res["build"] != newSha || res["build_dir"] != "/new" || sub.f["build"] != newSha || n.issued("' sh /host/svcd --x 'a b' >/dev/null") != 1 {
+		t.Fatalf("renamed in place: %v %v subject %+v calls %q", v, res, sub.f, n.calls)
+	}
+	// Red: the renamed binary is not the new build's bytes.
+	if _, res, _, v := run(hash+" "+oldSha+" /old\n", hash+" "+strings.Repeat("cd", 32)+"\n", map[string]string{"proc": "s1", "check_bin_dir": "/new", "builds": "/old /new"}); v != tr.OutcomeUnknown ||
+		!strings.Contains(fmt.Sprint(res["detail"]), "not /new/svcd") {
+		t.Fatalf("old bytes at the new path: %v %v", v, res)
+	}
+	// Without a swap: the build it runs is recorded (here the old one).
+	if _, res, sub, v := run(hash+" "+oldSha+" /old\n", "", map[string]string{"proc": "s1", "builds": "/old /new"}); v != tr.OutcomeOK || res["build"] != oldSha || sub.f["build"] != oldSha {
+		t.Fatalf("old build: %v %v %+v", v, res, sub.f)
+	}
+	// An executable no build names: recorded unknown, the subject's build cleared.
+	if _, res, sub, v := run(hash+"\n", "", map[string]string{"proc": "s1", "builds": "/old /new"}); v != tr.OutcomeOK || res["build"] != "unknown" || sub.f["build"] != "" {
+		t.Fatalf("no build: %v %v %+v", v, res, sub.f)
+	}
+}
+
+// stopDesc adds a graceful stop (op stop, SIGTERM) to processDesc.
+var stopDesc = strings.Replace(processDesc, `  {"action": "p_restart",`, `  {"action": "p_stop", "verb": "kill", "op": "Env.Kill", "kind": "process", "runs_on": "step_node",
+   "params": [{"name": "proc", "kind": "process"}, {"name": "stop_seconds", "kind": "int", "default": "1"}],
+   "runner_deadline_seconds": 30,
+   "record": {"volume": "", "args": {"proc": "{{proc}}", "signal": "TERM"}},
+   "process": {"op": "stop", "subject": "proc", "name": "svcd", "within_param": "stop_seconds", "signal": "TERM", "cite": "x.go:9"}},
+  {"action": "p_restart",`, 1)
+
+// The graceful stop: SIGTERM by the recorded identity, its command line kept
+// (killed_pid and killed_argv, so a restart relaunches it), a wait until it
+// is gone, and the exit status from its exit file as the answer: ok on 0.
+// Red controls: status 1 is unknown; no status recorded is unknown; a
+// process already gone (nothing sent) is refused; one with no exit file is
+// refused before any signal; a stop with no signal, or with KILL, does
+// not load.
+func TestProcessStopAnswersByTheExitStatus(t *testing.T) {
+	argv := base64.StdEncoding.EncodeToString([]byte("/b/svcd\x00--x\x00"))
+	run := func(term, exit answer, exitFile string) (*ruleNode, string, *subject) {
+		n := (&ruleNode{}).on("kill -TERM 5555", term).on("/proc/5555", answer{out: "absent\n"}).on("cat /logs/s.exit", exit)
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "exit_file": exitFile, "addr": "127.0.0.1:9001"}}
+		x, actx, _ := processSetupDesc(t, stopDesc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_stop")(context.Background(), actx, tr.Action{Params: map[string]string{"proc": "s1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n, out["value"], sub
+	}
+	n, v, sub := run(answer{out: "sent " + argv + "\n"}, answer{out: "0 1800000000000000000\n"}, "/logs/s.exit")
+	if v != tr.OutcomeOK || sub.f["killed_pid"] != "5555" || sub.f["killed_argv"] != `["/b/svcd","--x"]` || n.issued("kill -TERM 5555") != 1 || n.issued("kill -KILL") != 0 {
+		t.Fatalf("green: %v %+v %q", v, sub.f, n.calls)
+	}
+	if _, v, _ := run(answer{out: "sent " + argv + "\n"}, answer{out: "1 1\n"}, "/logs/s.exit"); v != tr.OutcomeUnknown {
+		t.Errorf("status 1: %v", v)
+	}
+	if _, v, _ := run(answer{out: "sent " + argv + "\n"}, answer{code: 1}, "/logs/s.exit"); v != tr.OutcomeUnknown {
+		t.Errorf("no status: %v", v)
+	}
+	if _, v, _ := run(answer{out: "gone\n"}, answer{out: "0 1\n"}, "/logs/s.exit"); v != tr.OutcomeRefused {
+		t.Errorf("already gone: %v", v)
+	}
+	if n, v, _ := run(answer{out: "sent " + argv + "\n"}, answer{out: "0 1\n"}, ""); v != tr.OutcomeRefused || n.issued("kill") != 0 {
+		t.Errorf("no exit file: %v %q", v, n.calls)
+	}
+	for _, sig := range []string{`"signal": "TERM", `, `"signal": "KILL", `} {
+		bad := strings.Replace(stopDesc, `"within_param": "stop_seconds", "signal": "TERM", `, `"within_param": "stop_seconds", `+strings.Replace(sig, "TERM", "", 1), 1)
+		if sig == `"signal": "KILL", ` {
+			bad = strings.Replace(stopDesc, `"signal": "TERM", "cite": "x.go:9"`, `"signal": "KILL", "cite": "x.go:9"`, 1)
+		}
+		if bad == stopDesc {
+			t.Fatalf("the seed %s did not apply", sig)
+		}
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("a stop with %s loaded", sig)
+		}
+	}
+}
+
+// runOwned is the swap restart with an ownership probe (the run's ledger,
+// as the block pack declares it) and the given hash answer.
+func runOwned(t *testing.T, hashes string) (*ruleNode, map[string]string, *subject) {
+	t.Helper()
+	desc := strings.Replace(swapDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	n := (&ruleNode{}).on("sha256sum < /proc/6666/exe", answer{out: hashes}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("/own.sh record", answer{}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+	sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+	x, actx, _ := processSetupDesc(t, desc, n, map[string]*subject{"s1": sub})
+	out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: map[string]string{"proc": "s1", "swap_bin_dir": "/new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n, out, sub
+}
+
+// ownedRun is the swap restart with an ownership probe, over node n, under
+// the step context ctx.
+func ownedRun(t *testing.T, ctx context.Context, n *ruleNode) (map[string]string, *subject) {
+	t.Helper()
+	desc := strings.Replace(swapDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+	x, actx, _ := processSetupDesc(t, desc, n, map[string]*subject{"s1": sub})
+	out, err := x.Handler("p_restart")(ctx, actx, tr.Action{Params: map[string]string{"proc": "s1", "swap_bin_dir": "/new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out, sub
+}
+
+// Review P1 (re-read): ownership is registered FIRST, right after the
+// identity, in a context of its own: a step deadline reached while the swap
+// is hashed leaves the child owned (the ledger record ran, before any hash),
+// and a failed registration stops and reaps the child and answers the
+// failure, never a live unowned child.
+func TestProcessOwnershipComesBeforeTheHash(t *testing.T) {
+	n := (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("/own.sh record", answer{}).stuck("sha256sum")
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	out, sub := ownedRun(t, ctx, n)
+	rec, hash := -1, -1
+	for i, c := range n.calls {
+		if strings.Contains(c, "/own.sh record /w tok svcd 6666") && rec < 0 {
+			rec = i
+		}
+		if strings.Contains(c, "sha256sum") && hash < 0 {
+			hash = i
+		}
+	}
+	if out["value"] != tr.OutcomeUnknown || rec < 0 || hash < 0 || rec > hash || sub.f["pid"] != "6666" || sub.f["pid_start"] != "88" {
+		t.Fatalf("the deadline during the hash: %v record at %d, hash at %d, subject %+v", out, rec, hash, sub.f)
+	}
+	// Red: the registration fails (a read-only ledger): the child is stopped
+	// by its identity and reaped, and the answer says so.
+	n = (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("kill -KILL", answer{out: "sent YQ==\n"}).on("/proc/6666", answer{out: "start 88\n"}, answer{out: "absent\n"}).
+		on("/own.sh record", answer{code: 1, errOut: "ledger: read-only file system"})
+	out, sub = ownedRun(t, context.Background(), n)
+	if out["value"] != tr.OutcomeUnknown || n.issued("kill -KILL 6666") != 1 || n.issued("sha256sum") != 0 || sub.f["pid"] != "" {
+		t.Fatalf("a failed registration: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
+}
+
+// cancelOn cancels the step's context as soon as a command containing match
+// is run (the step's deadline reached right after the launch).
+type cancelOn struct {
+	*ruleNode
+	match  string
+	cancel context.CancelFunc
+}
+
+func (c cancelOn) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	o, e, code, err := c.ruleNode.Run(ctx, cmd)
+	if strings.Contains(cmd, c.match) {
+		c.cancel()
+	}
+	return o, e, code, err
+}
+
+// The step's deadline reached right after the launch: the identity read and
+// the ledger record still run (their own context), so the child is owned;
+// the hash after them finds the step expired and answers unknown.
+func TestProcessOwnershipSurvivesTheStepDeadline(t *testing.T) {
+	n := (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("setsid sh -c", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("/own.sh record", answer{}).on("sha256sum", answer{out: "x x\n"})
+	ctx, cancel := context.WithCancel(context.Background())
+	desc := strings.Replace(swapDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+	x, actx, _ := processSetupDesc(t, desc, cancelOn{n, "setsid sh -c", cancel}, map[string]*subject{"s1": sub})
+	out, err := x.Handler("p_restart")(ctx, actx, tr.Action{Params: map[string]string{"proc": "s1", "swap_bin_dir": "/new"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out["value"] != tr.OutcomeUnknown || n.issued("/own.sh record /w tok svcd 6666") != 1 || sub.f["pid"] != "6666" || sub.f["pid_start"] != "88" {
+		t.Fatalf("the step expired after the launch: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
+}
+
+// The owning launcher (every host): with a launcher declared, the process
+// starts through it (argv after its words), its Owned probes are not run
+// (the launcher owned the child before it answered), and its exit file is
+// the launcher's. An identity read that fails after the launch kills
+// nothing by a bare pid: the answer is unknown and says the launcher's
+// ledger has the child.
+func TestProcessOwningLauncher(t *testing.T) {
+	desc := strings.Replace(processDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "launcher": {"command": ["/own.sh", "spawn", "/w", "tok", "svcd", "--log", "{{launched.log}}", "--"], "exit_file": "/w/log/svcd.{{launched.pid}}.exit", "cite": "x.go:9"}, "owned": [{"name": "ledger", "kind": "command", "command": ["/own.sh", "record", "/w", "tok", "svcd", "{{launched.pid}}"], "failure": "recording ownership: {{stderr_first_line}}", "cite": "x.go:9"}],`, 1)
+	run := func(n *ruleNode) (map[string]string, *subject) {
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x","a b"]`, "addr": "127.0.0.1:9001"}}
+		x, actx, _ := processSetupDesc(t, desc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: map[string]string{"proc": "s1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, sub
+	}
+	n := (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("/own.sh spawn", answer{out: "6666\n"}).
+		on("/proc/6666", answer{out: "start 88\n"}).on("ss -Hltnp", answer{out: strings.ReplaceAll(held, "5555", "6666")})
+	out, sub := run(n)
+	if out["value"] != tr.OutcomeOK || n.issued("/own.sh spawn /w tok svcd --log /logs/r.") != 1 || n.issued(" -- /old/svcd --x 'a b'") != 1 ||
+		n.issued("/own.sh record") != 0 || n.issued("setsid sh -c") != 0 || sub.f["exit_file"] != "/w/log/svcd.6666.exit" {
+		t.Fatalf("the owned launch: %v calls %q subject %+v", out, n.calls, sub.f)
+	}
+	// Red: the identity read fails after the launch: nothing killed.
+	n = (&ruleNode{}).on("/proc/5555", answer{out: "absent\n"}).on("/own.sh spawn", answer{out: "6666\n"}).
+		on("/proc/6666", answer{code: 3})
+	out, _ = run(n)
+	if out["value"] != tr.OutcomeUnknown || n.issued("kill -") != 0 {
+		t.Fatalf("a failed identity read: %v calls %q", out, n.calls)
 	}
 }

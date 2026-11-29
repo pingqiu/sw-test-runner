@@ -361,7 +361,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -759,7 +759,7 @@ class C5(unittest.TestCase):
         v = self.c5(('obs', 'v0', 1, FILES, tick(1)), ('obs', 'v0', 1, FILES, dict(tick(2), workspace={'exit': 0, 'text': ws_text(state='revoking')})),
                     ('obs', 'v1', 4, FILES, tick(3)), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES, tick(4)), base=False)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('baseline: v0 changed with no operation on it (workspace;', v['findings'][0])
+        self.assertIn('baseline: v0 changed with no operation on it (workspace (lease state);', v['findings'][0])
 
     def test_workspace_stderr_is_no_baseline_change(self):
         # The observation keeps the first lines of the show's stderr (why a
@@ -796,11 +796,11 @@ class C5(unittest.TestCase):
             # red control: a validity longer than the readings' window did not run out by time
             v = self.c5(*steps(a, 'expired', 3), base=False)
             self.assertEqual(v['verdict'], 'UNKNOWN', (a, v))
-            self.assertIn('baseline: v0 changed with no operation on it (workspace;', v['findings'][0])
+            self.assertIn('baseline: v0 changed with no operation on it (workspace (lease state);', v['findings'][0])
         # red control: the reverse is a change
         v = self.c5(*steps('expired', 'revoking'), base=False)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('baseline: v0 changed with no operation on it (workspace;', v['findings'][0])
+        self.assertIn('baseline: v0 changed with no operation on it (workspace (lease state);', v['findings'][0])
 
     def test_a_garbled_workspace_text_leaves_the_refusal_not_judged(self):
         bad = dict(WS, workspace={'exit': 0, 'text': ['lease state granted']})
@@ -2069,6 +2069,11 @@ class Judged(unittest.TestCase):
             'DUR kill': synth(w(0, A), w(0, B, flush=False), HKILL, rd(0, A)),
             'DUR no kill': synth(w(0, A, flush=False), rd(0, A)),
             'MO outage': mo_history(MO.GOOD),
+            'VF clean': vf_history(('verify', 0, VF_CLEAN)),
+            'TM start': tm_history(10),
+            'BL backlog': bl_corpus(),
+            'AW renewal': aw_history(AW_OK),
+            'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
         }
 
     def test_no_checker_passes_on_nothing(self):
@@ -2334,6 +2339,30 @@ class Attempts(unittest.TestCase):
 CONFLICT = 'head_conflict: storage: capture CAS not applied: storage: chunk HEAD precondition failed'
 
 
+class C0KillStartingNotExercised(unittest.TestCase):
+    """T5 K1/K3: a kill during start whose every attempt missed is the cell
+    not exercised (coverage), never an unresolved outcome. Red controls: the
+    same unknown without not_exercised, or not during a start, stays the
+    unruled violation it was."""
+    MISS = {'detail': 'no attempt of 5 caught blockmaster stopped before its exec with port 11203 free: the cell not exercised',
+            'misses': ['attempt 1: pid 9 already held port 11203'], 'not_exercised': True}
+
+    def c0(self, args, result):
+        return hc.check(dump(m2(('healthy', True), ('kill', '', args, 'unknown', result), ('healthy', True))))['C0']
+
+    def test_all_miss_is_coverage(self):
+        v = self.c0({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, self.MISS)
+        self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
+        self.assertIn('cell not exercised: kill  seq 2', v['findings'][0])
+
+    def test_red_without_the_mark_or_not_during_start(self):
+        for args, result in (({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, dict(self.MISS, not_exercised=False)),
+                             ({'process': 'blockmaster', 'signal': 'KILL'}, self.MISS)):
+            v = self.c0(args, result)
+            self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'violation'), v)
+            self.assertIn('outcome unknown', v['findings'][0])
+
+
 class C0Resolved(unittest.TestCase):
     """C0: no outcome stays UNRESOLVED. An unknown that C6's resolution
     (resolve_unknown, the one function both call) places passes C0; one
@@ -2388,6 +2417,537 @@ class C0Resolved(unittest.TestCase):
         self.assertEqual(v['C0']['verdict'], 'FAIL', v['C0'])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
 
+
+
+def cut_obs(position=9, current=0, kind='idle', holder='a-v1/r1', epoch=1, state='', gen=3, session='s-1'):
+    """A volume observation recording HEAD and head_diag (current None: no
+    image committed; kind the HEAD Activity, its session named when open)."""
+    d = head_diag(kind=kind, session='' if kind == 'idle' else session, position=position, current=current)
+    if current is None:
+        d['current'] = None
+    res = live(holder=holder, epoch=epoch, state=state)
+    res['head']['gen'] = gen
+    return dict(res, head_diag=d)
+
+
+CUT_UNKNOWN = ('cut', 'v1', {}, 'unknown', {'detail': 'ops chunk cut: no answer'})
+CUT_OK = ('cut', 'v1', {}, 'ok', {})
+ATTACH_OFF = ('attach', 'v1', {'chunk_capture_interval': '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {})
+STOP_TERM = ('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'pid': 42, 'signal': 'TERM'}, 'ok', {})
+RESTART_V1 = ('restart', '', {'process': 'blockvolume:0', 'volume': 'v1'}, 'ok', {})
+
+
+def with_header(recs, loop):
+    """recs with a run header recording product_loop_interval `loop` before
+    the end record (None: no header)."""
+    if loop is None:
+        return recs
+    end = recs.pop()
+    recs.append({'seq': end['seq'], 'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'volume': '', 'mono_ns': end['mono_ns'],
+                 'result': {'product_loop_interval': loop}})
+    end['seq'] += 1
+    end['mono_ns'] += 1
+    recs.append(end)
+    return recs
+
+
+class CutPlacement(unittest.TestCase):
+    """An unknown cut is placed by its checks.json head_commit row: HEAD's
+    Position, Current and Activity (head_diag) against the observation right
+    before its invoke, read at the observations of its volume after it until
+    the first idle one; never HEAD's generation. Three resolved answers
+    (took effect, did not, superseded) pass C0; not placed (coverage) or a
+    third state (violation) fails it."""
+
+    def check(self, before, afters, pre=(ATTACH_OFF,), mid=(), post=(), loop=''):
+        """afters: the observations after the cut, in order; post: steps
+        between the cut and the first of them; mid: between the observation
+        before it and it; loop: the run header's product_loop_interval
+        (None: no header)."""
+        steps = [('healthy', True)] + list(pre) + [('obs', 'v1', before)] + list(mid) + [CUT_UNKNOWN] + list(post)
+        steps += [('obs', 'v1', a) for a in afters]
+        return hc.check(dump(with_header(m2(*steps), loop)))
+
+    def assert_c0(self, v, want, contains=None):
+        self.assertEqual(v['C0']['verdict'], want, v['C0'])
+        if contains:
+            self.assertTrue(any(contains in x for x in v['C0']['findings'] + v['C6']['findings']), (v['C0'], v['C6']))
+        return v
+
+    # The controls of the ruling.
+    def test_control_committed_with_its_answer_dropped_took_effect(self):
+        v = self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7, gen=4)]), 'PASS',
+                           'cut v1 placed took effect: by HEAD: Position 9 -> 12, Current moved')
+        self.assertEqual(v['C0']['judged'], 2)   # the attach and the cut
+
+    def test_control_cancelled_before_its_commit_did_not_once_rolled_back(self):
+        # Its session began (generation up, snap open), then was rolled back
+        # (generation up again, idle), Position and Current as before.
+        v = self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, kind='snap', gen=4), cut_obs(9, 0, gen=5)])
+        self.assert_c0(v, 'PASS', 'cut v1 placed did not: by HEAD: Position 9 and Current unchanged, activity idle (no commit) (at observation seq 8')
+
+    def test_control_an_observation_while_the_session_is_open_leaves_it_unresolved(self):
+        v = self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, kind='snap', gen=4)])
+        self.assert_c0(v, 'FAIL', 'the history ends still in flight: by HEAD: activity snap(s-1) open at Position 9')
+        self.assertEqual(v['C0']['findings'], ['outcome unknown: cut v1 seq 5: ops chunk cut: no answer'], v['C0'])
+
+    def test_control_restart_then_an_idle_advanced_position_took_effect(self):
+        # The step after the unknown cut is its holder's stop and restart
+        # (T5); the late CAS landed: the first idle observation after the
+        # restart (a new epoch: the start's claim) shows Position advanced.
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0, gen=3)), CUT_UNKNOWN,
+                 ('obs', 'v1', cut_obs(9, 0, kind='snap', gen=4)), STOP_TERM, RESTART_V1, ('healthy', True),
+                 ('obs', 'v1', cut_obs(12, 7, gen=6, epoch=2))]
+        v = hc.check(dump(m2(*steps)))
+        self.assert_c0(v, 'PASS', 'cut v1 placed took effect: by HEAD: Position 9 -> 12, Current moved')
+
+    def test_control_restart_then_rolled_back_did_not(self):
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0, gen=3)), CUT_UNKNOWN,
+                 ('obs', 'v1', cut_obs(9, 0, kind='snap', gen=4)), STOP_TERM, RESTART_V1, ('healthy', True),
+                 ('obs', 'v1', cut_obs(9, 0, gen=5))]
+        self.assert_c0(hc.check(dump(m2(*steps))), 'PASS', 'cut v1 placed did not')
+
+    def test_control_a_later_ok_cut_supersedes_it(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[CUT_OK])
+        self.assert_c0(v, 'PASS', 'cut v1 placed superseded: superseded by seq 7 cut (ok) before observation seq 9')
+
+    def test_control_the_history_ends_with_the_session_open_is_coverage(self):
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0)), CUT_UNKNOWN,
+                 ('obs', 'v1', cut_obs(9, 0, kind='snap')), STOP_TERM]
+        self.assert_c0(hc.check(dump(m2(*steps))), 'FAIL', 'the history ends still in flight')
+
+    # Never the generation.
+    def test_red_a_generation_rise_alone_is_not_a_commit(self):
+        self.assert_c0(self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, gen=5)]), 'PASS', 'placed did not')
+        self.assert_c0(self.check(cut_obs(9, 0, gen=3), [cut_obs(9, 0, kind='snap', gen=9)]), 'FAIL', 'still in flight')
+
+    def test_a_first_image_took_effect(self):
+        self.assert_c0(self.check(cut_obs(0, None), [cut_obs(4, 7)]), 'PASS', 'placed took effect')
+
+    def test_the_root_alone_moving_took_effect(self):
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(9, 7)]), 'PASS', 'Position 9 -> 9, Current moved')
+
+    def test_a_moved_position_under_an_open_session_reads_on(self):
+        # Decided at the first idle observation, not before.
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, kind='snap'), cut_obs(12, 7)])
+        self.assert_c0(v, 'PASS', 'placed took effect: by HEAD: Position 9 -> 12, Current moved (at observation seq 8')
+
+    def test_writes_before_and_after_it_and_another_volume_do_not_unplace_it(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7)], mid=[w(0, A)], post=[w(1, A), ('snapshot', 'v2', {'name': 's'}, 'ok', {})])
+        self.assert_c0(v, 'PASS', 'placed took effect')
+
+    def test_a_refused_later_cut_is_no_cut(self):
+        refused = ('cut', 'v1', {'expect': 'refused'}, 'refused', {'detail': 'volume_not_served'})
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[refused]), 'PASS', 'placed took effect: by HEAD')
+
+    def test_a_later_snapshot_supersedes_it(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[('snapshot', 'v1', {'name': 's2'}, 'ok', {})])
+        self.assert_c0(v, 'PASS', 'placed superseded: superseded by seq 7 snapshot (ok)')
+
+    # Not placed (coverage), or a third state (violation).
+    def test_red_an_unknown_later_cut_explains_nothing(self):
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[CUT_UNKNOWN]), 'FAIL', 'answered unknown: it explains nothing')
+
+    def test_red_capture_on_or_not_named_is_not_placed(self):
+        for pre in ([('attach', 'v1', {'chunk_capture_interval': '5m', 'chunk_snapshot_schedule': 'off'}, 'ok', {})],
+                    [('attach', 'v1', {}, 'ok', {})], []):
+            self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], pre=pre), 'FAIL', 'may commit beside it')
+
+    def test_control_a_snapshot_schedule_not_off_is_not_placed(self):
+        # The product's own scheduled snapshot (daily:7 by default) commits
+        # HEAD with no operation in the history: the attach records the
+        # schedule, and a schedule other than off (or none recorded) is not
+        # placed.
+        for sched in ({'chunk_snapshot_schedule': 'daily:7'}, {}):
+            pre = [('attach', 'v1', dict({'chunk_capture_interval': '0'}, **sched), 'ok', {})]
+            self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], pre=pre), 'FAIL',
+                           'a scheduled snapshot (chunk_snapshot_schedule daily:7' if sched else 'records no chunk_snapshot_schedule')
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)]), 'PASS', 'placed took effect')
+
+    def test_control_another_holder_with_the_loop_on_is_not_placed(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], loop='30s')
+        self.assert_c0(v, 'FAIL', 'with the product loop on (it may move the volume itself)')
+        self.assertNotIn('(third)', ' '.join(v['C0']['findings']))
+
+    def test_control_another_holder_with_the_loop_off_is_a_violation(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], loop='')
+        self.assert_c0(v, 'FAIL', '(third)')
+        self.assert_c0(v, 'FAIL', 'with the product loop off and no operation of the history moving it')
+
+    def test_another_holder_after_a_move_is_superseded(self):
+        move = ('move', 'v1', {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1, 'request': 'v1-move-1'}, 'ok', {})
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], post=[move], loop=''), 'PASS', 'placed superseded')
+
+    def test_another_holder_without_a_loop_header_is_not_placed(self):
+        v = self.check(cut_obs(9, 0), [cut_obs(12, 7, holder='b-v1/r1', epoch=2)], loop=None)
+        self.assert_c0(v, 'FAIL', 'the history does not record whether the product loop is on')
+
+    def test_red_without_the_row_the_cut_has_no_rule(self):
+        with mock.patch.object(hc, 'PLACED_BY_OBSERVATION', tuple(x for x in hc.PLACED_BY_OBSERVATION if x != 'cut')):
+            v = self.check(cut_obs(9, 0), [cut_obs(12, 7)])
+        self.assert_c0(v, 'FAIL', '(unruled)')
+
+    def test_red_no_observation_after_it(self):
+        self.assert_c0(self.check(cut_obs(9, 0), []), 'FAIL', 'no observation of v1 after it')
+
+    def test_red_no_observation_before_it(self):
+        steps = [('healthy', True), ATTACH_OFF, CUT_UNKNOWN, ('obs', 'v1', cut_obs(12, 7))]
+        self.assert_c0(hc.check(dump(m2(*steps))), 'FAIL', 'no observation of v1 before it')
+
+    def test_red_an_operation_outside_the_row_between(self):
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], post=[ATTACH_OFF]),
+                       'FAIL', 'seq 7 attach ran between it and observation seq 9')
+        self.assert_c0(self.check(cut_obs(9, 0), [cut_obs(12, 7)], mid=[CUT_OK]), 'FAIL', 'no observation right before it')
+
+    def test_red_position_back_current_lost_state_changed_are_third_states(self):
+        for after in (cut_obs(5, 0), cut_obs(9, None), cut_obs(12, 7, state='detached')):
+            self.assert_c0(self.check(cut_obs(9, 0), [after]), 'FAIL', '(third)')
+
+
+    def test_red_head_diag_not_recorded_waits_for_the_field(self):
+        # No position recorded: the row waits; it never falls back to the
+        # generation, however far that moved.
+        before, after = cut_obs(9, 0), cut_obs(9, 0, gen=30)
+        for d in (before['head_diag'], after['head_diag']):
+            del d['position']
+        self.assert_c0(self.check(before, [after]), 'FAIL', 'the row waits for them')
+        self.assert_c0(self.check(live(), [live()]), 'FAIL', 'not recorded')
+
+
+class MainOnly(unittest.TestCase):
+    """The command line: --only writes and prints only the --checkers set
+    (a scenario whose pass line is exactly that set), and a required
+    checker that does not PASS is named on stderr too (a scenario's exec
+    step shows only stderr)."""
+
+    def run_main(self, recs, *flags):
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            hist, out = Path(d) / 'h.jsonl', Path(d) / 'v.json'
+            hist.write_text('\n'.join(dump(recs)) + '\n', encoding='utf-8')
+            err, std = io.StringIO(), io.StringIO()
+            with mock.patch('sys.stdout', std), mock.patch('sys.stderr', err):
+                code = hc.main([str(hist), '--json', str(out)] + list(flags))
+            self.stdout = std.getvalue()
+            return code, json.loads(out.read_text(encoding='utf-8')), err.getvalue()
+
+    def test_a_blocked_checker_decides_nothing_and_the_run_says_not_verified(self):
+        # VF has no verify to judge here (FAIL, not exercised): blocked, it
+        # still runs and is written, marked, and the summary says so.
+        why = 'verify misreads the production layout until product PR #709'
+        code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6,VF', '--only', '--blocked', 'VF=' + why)
+        self.assertEqual(code, 0, (v, err))
+        self.assertEqual((v['VF']['verdict'], v['VF']['blocked']), ('FAIL', why), v['VF'])
+        self.assertIn('VF BLOCKED: did not judge (%s); its own verdict FAIL' % why, self.stdout)
+        self.assertIn('NOT VERIFIED by VF: VF blocked (%s)' % why, self.stdout)
+        self.assertIn('NOT VERIFIED by VF', err)
+
+    def test_red_unblocked_the_same_run_fails(self):
+        code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6,VF', '--only')
+        self.assertEqual(code, 1)
+        self.assertNotIn('blocked', v['VF'])
+        self.assertIn('required checker(s) not PASS: VF FAIL', err)
+
+    def test_red_a_blocked_name_must_be_a_checker_with_a_reason(self):
+        for b in ('XX=why', 'VF=', 'VF'):
+            with self.assertRaises(SystemExit):
+                with mock.patch('sys.stderr'):
+                    self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0', '--blocked', b)
+
+    def recs(self, afters):
+        steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0)), CUT_UNKNOWN] + [('obs', 'v1', x) for x in afters]
+        return with_header(m2(*steps), '')
+
+    def test_only_marks_the_gating_set_and_drops_nothing(self):
+        # r2.527: every checker appears in checks.json and in the summary; the
+        # non-gating ones here hold coverage gaps only (not exercised), which
+        # do not fail the run.
+        code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6', '--only')
+        self.assertEqual(sorted(v), sorted(hc.CHECKERS))
+        self.assertEqual((v['AW']['verdict'], v['AW']['fail_kind']), ('FAIL', 'coverage'), v['AW'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertEqual(sorted(l.split()[0] for l in self.stdout.splitlines()), sorted(hc.CHECKERS))
+        self.assertIn('AW FAIL (coverage) (non-gating)', self.stdout)
+
+    def test_red_a_violation_outside_the_pass_line_fails_the_run(self):
+        # A planted violation in an unlisted checker: an await that requires a
+        # later expiry timed out (AW's violation).
+        recs = self.recs([cut_obs(12, 7)])
+        end = recs.pop()
+        recs.append({'seq': end['seq'], 'kind': 'observe', 'client': 'runner', 'verb': 'await', 'volume': 'v1', 'mono_ns': end['mono_ns'],
+                     'result': dict(AW_OK, outcome='unknown', why='workspace.lease expiry_ns stayed 100 for 1m0s', to='')})
+        end['seq'] += 1
+        end['mono_ns'] += 1
+        recs.append(end)
+        code, v, err = self.run_main(recs, '--checkers', 'C0,C6', '--only')
+        self.assertEqual(code, 1, (v['AW'], err))
+        self.assertEqual(v['AW']['fail_kind'], 'violation', v['AW'])
+        self.assertIn('AW FAIL (non-gating): a violation', err)
+        self.assertTrue(any(l.startswith('AW FAIL (non-gating)') for l in self.stdout.splitlines()), self.stdout)
+        # The same violation with AW blocked: the run does not fail, and the
+        # summary says NOT VERIFIED.
+        code, v, err = self.run_main(recs, '--checkers', 'C0,C6', '--only', '--blocked', 'AW=a known product defect')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(v['AW']['blocked'], 'a known product defect')
+        self.assertIn('NOT VERIFIED by AW', self.stdout)
+        self.assertIn('NOT VERIFIED by AW', err)
+
+    def test_red_a_required_failure_is_named_on_stderr(self):
+        code, v, err = self.run_main(self.recs([cut_obs(9, 0, kind='snap')]), '--checkers', 'C0,C6', '--only')
+        self.assertEqual(code, 1)
+        self.assertEqual(v['C0']['verdict'], 'FAIL', v['C0'])
+        self.assertIn('required checker(s) not PASS: C0 FAIL', err)
+
+    def test_red_only_without_checkers_is_refused(self):
+        with self.assertRaises(SystemExit):
+            with mock.patch('sys.stderr'):
+                self.run_main(self.recs([cut_obs(12, 7)]), '--only')
+
+
+def bl_obs(roots, current=1, snaps=(), pool=4, segs=None):
+    """An observation whose listing holds root/<hex> for each of roots (the
+    byte each 32-byte hash repeats), segs segments (default one per root)
+    and pool chunks, and whose head_diag names current and snaps."""
+    hexof = lambda b: bytes([b] * 32).hex()
+    files = ['HEAD', 'VOLUME'] + ['root/' + hexof(b) for b in roots] + ['seg/0-%d' % i for i in range(len(roots) if segs is None else segs)]
+    files += ['pool/0/%d-x' % i for i in range(pool)]
+    d = {'current': {'Hash': [current] * 32}, 'snapshots': {('s%d' % b): {'Root': {'Hash': [b] * 32}} for b in snaps} or None,
+         'position': 9, 'activity': {'kind': 'idle', 'session': ''}, 'claim_id': 'c'}
+    return dict(live(), files=files, head_diag=d)
+
+
+def reclock(recs):
+    """renumber, and each record's clock its new seq (records were added)."""
+    renumber(recs)
+    for r in recs:
+        r['mono_ns'] = r['seq']
+        if 'from_mono_ns' in r:
+            r['from_mono_ns'] = r['seq'] - 1
+    return recs
+
+
+def with_install(recs, at):
+    """recs with an observe binary_install record inserted before index at."""
+    recs.insert(at, {'seq': 0, 'kind': 'observe', 'client': 'runner', 'verb': 'binary_install', 'volume': '', 'mono_ns': 0,
+                     'result': {'name': 'blockmaster'}})
+    return reclock(recs)
+
+
+def bl_corpus():
+    recs = with_install(m2(('healthy', True), ('obs', 'v1', bl_obs([1, 2], current=2))), 2)
+    end = recs.pop()
+    recs += [{'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'maintenance', 'volume': 'v1', 'mono_ns': 0, 'result': maint(1, 2, roots=1)},
+             {'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'maintenance', 'volume': 'v1', 'mono_ns': 0, 'result': maint(2, 0)},
+             {'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'mono_ns': 0, 'result': bl_obs([2], current=2)}, end]
+    return reclock(recs)
+
+
+def maint(passes, removed, error='', present=True, roots=0):
+    """A maintenance observation's result (the holder status's maintenance
+    loop): passesOk passes, the last one removed removed objects."""
+    if not present:
+        return {'maintenance': {'present': False}}
+    last = None if passes == 0 else {'atNs': 1, 'planned': 9, 'removed': removed, 'removedRoots': roots, 'removedSegments': 0,
+                                     'removedChunks': removed - roots, 'error': error}
+    m = {'present': True, 'passesOk': passes, 'inProgress': False, 'currentStartNs': 0}
+    if last:
+        m['lastPass'] = last
+    return {'maintenance': m}
+
+
+class BL(unittest.TestCase):
+    """BL: the backlog the old build leaves (the last observation of each
+    volume before the first binary swap, its unreachable roots counted
+    against HEAD), and the first new-build cleaning: after a maintenance
+    observation of a completed pass that removed nothing, the volume's next
+    observation must hold fewer unreachable roots."""
+
+    def bl(self, before, after=(), install=True):
+        """before: (volume, observation) before the swap; after: (verb,
+        volume, result) records after it."""
+        steps = [('healthy', True)] + [('obs', v, o) for v, o in before]
+        recs = m2(*steps)
+        if install:
+            recs = with_install(recs, len(recs) - 1)
+        if after:
+            end = recs.pop()
+            for verb, v, o in after:
+                recs.append({'seq': 0, 'kind': 'observe', 'client': 'c1', 'verb': verb, 'volume': v, 'mono_ns': 0, 'result': o})
+            recs.append(end)
+            reclock(recs)
+        return hc.check(dump(recs))['BL']
+
+    BACKLOG = [('v1', bl_obs([1, 2, 3], current=3)), ('v2', bl_obs([5, 6, 7], current=7, snaps=[5]))]
+
+    def test_the_cleaning_removes_the_backlog_to_zero(self):
+        # The rc.1 bar: the first new-build pass (count 1) removes roots and
+        # segments, a later pass removes nothing, and no unreachable root
+        # is left.
+        after = [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([3], current=3)),
+                 ('maintenance', 'v2', maint(1, 3, roots=1)), ('maintenance', 'v2', maint(2, 0)), ('observe', 'v2', bl_obs([5, 7], current=7, snaps=[5]))]
+        v = self.bl(self.BACKLOG, after)
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
+        self.assertIn('v1 before the upgrade (observation seq 2): root 3 (unreachable 2), seg 3, pool 4', v['findings'])
+        self.assertTrue(any(x.startswith('v1: first pass (seq 5) removed 2 roots and segments; passesOk 2, last pass removed 0')
+                            and x.endswith('root 1 (unreachable 0), seg 1, pool 4') for x in v['findings']), v)
+
+    def test_red_a_backlog_left_after_a_clean_pass(self):
+        # Shrunk but not to zero: the bar is zero.
+        after = [('maintenance', 'v1', maint(1, 4, roots=1)), ('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([2, 3], current=3))]
+        v = self.bl(self.BACKLOG[:1], after)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v1: the backlog is not cleaned to zero: 2 unreachable before the upgrade, 1 after'), v)
+
+    def test_red_a_first_pass_that_removed_no_root_or_segment(self):
+        # Chunks only (main's cleaning before PR #705): the backlog's roots stay.
+        after = [('maintenance', 'v1', maint(1, 3, roots=0)), ('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([3], current=3))]
+        v = self.bl(self.BACKLOG[:1], after)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v1: the first new-build pass (seq 4) removed no root or segment of the backlog'), v)
+
+    def test_red_no_first_pass_or_no_clean_pass_is_not_judged(self):
+        cases = {
+            'status without the loop (main before PR #737)': [('maintenance', 'v1', maint(0, 0, present=False))],
+            'the first pass never observed': [('maintenance', 'v1', maint(2, 0)), ('observe', 'v1', bl_obs([3], current=3))],
+            'no later clean pass': [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(2, 1)), ('observe', 'v1', bl_obs([3], current=3))],
+            'a failed later pass': [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(1, 0, error='boom'))],
+        }
+        for name, after in cases.items():
+            v = self.bl(self.BACKLOG[:1], after)
+            self.assertEqual(v['verdict'], 'FAIL', (name, v))
+            self.assertTrue(v['findings'][0].startswith('v1: the cleaning not judged'), (name, v))
+
+    def test_red_no_observation_after_the_clean_pass(self):
+        v = self.bl(self.BACKLOG[:1], [('maintenance', 'v1', maint(1, 4, roots=2)), ('maintenance', 'v1', maint(2, 0))])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('v1: the cleaning not judged: after the clean pass (seq 5): no observation after it', v['findings'])
+
+    def test_red_no_unreachable_root_is_a_vacuous_cleaning(self):
+        # The first T5 run's store: every root is HEAD's current or a snapshot's.
+        v = self.bl([('v1', bl_obs([1, 2], current=2, snaps=[1]))])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no volume holds an unreachable object before the upgrade'), v)
+
+    def test_red_only_the_last_observation_before_the_upgrade_counts(self):
+        v = self.bl([('v1', bl_obs([1, 2], current=2)), ('v1', bl_obs([2], current=2))])
+        self.assertTrue(v['findings'][0].startswith('no volume holds an unreachable object'), v)
+        v = self.bl([('v1', bl_obs([2], current=2))], after=[('observe', 'v1', bl_obs([1, 2], current=2))])
+        self.assertTrue(v['findings'][0].startswith('no volume holds an unreachable object'), v)
+
+    def test_red_no_upgrade_is_not_exercised(self):
+        v = self.bl([('v1', bl_obs([1, 2], current=2))], install=False)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no upgrade in the history'), v)
+
+    def test_an_observation_without_head_diag_is_not_counted(self):
+        o = bl_obs([1, 2], current=2)
+        del o['head_diag']
+        v = self.bl([('v1', o)])
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('v1: not counted (observation seq 2): head_diag current and snapshots not recorded', v['findings'])
+
+
+def aw_history(*results):
+    """A history of await records (each result an await's), after one healthy
+    observation."""
+    recs = m2(('healthy', True))
+    end = recs.pop()
+    for res in results:
+        recs.append({'seq': 0, 'kind': 'observe', 'client': 'runner', 'verb': 'await', 'volume': 'v1', 'mono_ns': 0, 'result': res})
+    recs.append(end)
+    return reclock(recs)
+
+
+AW_OK = {'volume': 'v1', 'field': 'workspace.lease expiry_ns', 'from': '100', 'to': '250', 'tries': 3, 'outcome': 'ok', 'expect': 'later',
+         'hold': 'workspace.holder', 'hold_from': 'r1@1', 'hold_to': 'r1@1'}
+
+
+class AW(unittest.TestCase):
+    """AW: a required wait (an await that states expect or hold) answered ok;
+    M1's renewal of an old holder under the new master."""
+
+    def aw(self, *results):
+        return hc.check(dump(aw_history(*results)))['AW']
+
+    def test_a_renewal_passes(self):
+        v = self.aw(AW_OK)
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+
+    def test_red_timeout_unreadable_and_earlier_fail(self):
+        for why, outcome in (('workspace.lease expiry_ns stayed 100 for 1m0s', 'unknown'),
+                             ('the field could not be read from any observation', 'unknown'),
+                             ('workspace.lease expiry_ns moved from 100 to 90: not a later number', 'unknown')):
+            v = self.aw(dict(AW_OK, outcome=outcome, why=why, to='90'))
+            self.assertEqual(v['verdict'], 'FAIL', v)
+            self.assertTrue(v['findings'][0].startswith('seq 2 await v1 workspace.lease expiry_ns (expect later, hold workspace.holder): unknown: ' + why), v)
+
+    def test_an_await_requiring_nothing_is_not_judged_here(self):
+        # C1's waits for a maintenance pass state no requirement: BL judges them.
+        v = self.aw({'volume': 'v1', 'field': 'maintenance.passesOk', 'from': '0', 'tries': 2, 'outcome': 'unknown', 'why': 'stayed'})
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no await that requires a value'), v)
+
+
+OLD_SHA, NEW_SHA = 'o' * 40, 'n' * 40
+
+
+def nb_history(*steps):
+    """steps: ('install', name, sha) an install record, or a launch:
+    ('attach', vol, build) / ('restart', process, vol, build)."""
+    recs = []
+    for st in steps:
+        n = len(recs)
+        if st[0] == 'install':
+            recs.append({'seq': n + 1, 'kind': 'observe', 'client': 'runner', 'verb': 'binary_install', 'volume': '', 'mono_ns': n + 1,
+                         'result': {'name': st[1], 'product_sha': st[2]}})
+            continue
+        if st[0] == 'attach':
+            verb, vol, args, build = 'attach', st[1], {}, st[2]
+        else:
+            verb, vol, args, build = 'restart', '', {'process': st[1], **({'volume': st[2]} if st[2] else {})}, st[3]
+        recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args, 'mono_ns': n + 1})
+        recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': vol, 'mono_ns': n + 2, 'outcome': 'ok',
+                     'result': {'build': build}})
+    recs.append({'seq': len(recs) + 1, 'kind': 'end', 'mono_ns': len(recs) + 1})
+    return recs
+
+
+class NB(unittest.TestCase):
+    """NB: every process a renamed-in binary starts has its last launch on
+    that new build (the master, each volume's holder)."""
+
+    def nb(self, *steps):
+        return hc.check(dump(nb_history(*steps)))['NB']
+
+    def test_every_process_on_the_new_build(self):
+        v = self.nb(('attach', 'v1', OLD_SHA), ('attach', 'v2', OLD_SHA), ('install', 'blockmaster', NEW_SHA),
+                    ('restart', 'blockmaster', '', NEW_SHA), ('install', 'blockvolume', NEW_SHA),
+                    ('restart', 'blockvolume:0', 'v1', NEW_SHA), ('restart', 'blockvolume:1', 'v2', NEW_SHA))
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 3), v)
+
+    def test_red_a_holder_never_restarted_after_the_rename(self):
+        v = self.nb(('attach', 'v1', OLD_SHA), ('attach', 'v2', OLD_SHA), ('install', 'blockvolume', NEW_SHA),
+                    ('restart', 'blockvolume:0', 'v1', NEW_SHA))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v2: its last launch (seq 3) is before blockvolume was renamed in (seq 5): still the old build'), v)
+
+    def test_red_a_restart_on_another_build(self):
+        v = self.nb(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', OLD_SHA))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('v1: its last launch (seq 4) runs build ' + OLD_SHA + ', not the new ' + NEW_SHA), v)
+
+    def test_a_later_rename_to_another_build_ends_the_window(self):
+        # D1, the mistaken downgrade: the old binary renamed back; the holder's
+        # start on it is after the window and not the upgrade's.
+        v = self.nb(('attach', 'v5', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:4', 'v5', NEW_SHA),
+                    ('install', 'blockvolume', OLD_SHA), ('restart', 'blockvolume:4', 'v5', OLD_SHA))
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+
+    def test_red_no_rename_is_not_exercised(self):
+        v = self.nb(('attach', 'v1', OLD_SHA))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(v['findings'][0].startswith('no binary renamed in'), v)
 
 
 class KillTouches(unittest.TestCase):
@@ -2564,7 +3124,10 @@ class AcrossMasterRestart(unittest.TestCase):
             self.assertEqual(self.pair(self.W + 86400 * self.S, states, wall=False), (1, []), states)
             self.assertEqual(self.pair(self.E - self.S, states, wall=False), (1, []), states)
         self.assertEqual(self.pair(self.E, ('revoking', 'expired'), wall=False), (1, []))
-        self.assertTrue(self.changed(self.pair(self.W + 20 * self.S, ('revoking', 'expired'), wall=False)))
+        # The step with its expiry moved stays a change unless the recorded
+        # outage covers the validity left (the architect's ruling,
+        # AcrossMasterOutage): here 10 s left, an outage of a few ns.
+        self.assertTrue(self.changed(self.pair(self.W + 20 * self.S, ('revoking', 'expired'), wall=False, bvalid=10 * self.S)))
         # Across no restart rule 1 still applies in an old-format history.
         self.assertTrue(self.changed(self.pair(self.E - self.S, ('revoking', 'revoking'), restart=False, wall=False)))
         self.assertTrue(self.changed(self.pair(self.W + 86400 * self.S, ('revoking', 'revoking'), restart=False, wall=False)))
@@ -2757,6 +3320,258 @@ class ExpiryPairsNote(unittest.TestCase):
         self.assertEqual((v['verdict'], v['judged']), (w['verdict'], w['judged']))
 
 
+class AcrossMasterOutage(unittest.TestCase):
+    """The architect's C5 ruling on #200, corrected: field by field across a
+    RECORDED master outage (an ok kill of blockmaster and its next ok
+    restart between two observations of a volume with no operation on it),
+    the time fields may change; the lease state granted -> expired is
+    explained only from the LATER observation: its expiry is the lease of
+    the last renewal (last renewal = expiry - 30 s), and the master's
+    restart must have completed later than that renewal + the serving bound
+    (20 s), on one clock (the later observation's from_wall_ns -
+    from_mono_ns). With no relation of the clocks, only the sufficient
+    form: the outage at least 20 s. Any other kept fact changed is not
+    explained, and the finding names it. No recorded outage: unchanged.
+    The K1 run (gates4, seq 125 vs 138): the restart completed 16.44 s
+    after the last renewal + 20 s."""
+
+    E1, V1 = 1795935897549891921, 18151319461
+    OFF = 1795935914505986719 - 94617736668    # K1's later observation: wall - mono
+    OUTAGE = 93985679939 - 56096805928
+    GAP = 93985679939 + OFF - (1795935907435385730 - 30 * 10**9 + 20 * 10**9)   # K1: restart completion - (last renewal + 20 s)
+    S = 10**9
+
+    def text(self, state, expiry, validity, epoch=1):
+        return ['volume: v1 (query snapshot, not authority to serve)', 'replica: r1', 'epoch: %d' % epoch, 'lease state: %s' % state,
+                'holder: r1@1 (logical replica)', 'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity),
+                'recorded ACK: none', 'host: unknown (not recorded by the master); issued moves and bindings below are separate facts']
+
+    def pair(self, outage, gap=None, related=True, restart=True, astate='expired', bvalid=None, epoch=1, inside=(), edit=None):
+        """gap: the restart's completion in wall time minus (the last renewal
+        + 20 s), which sets the later observation's expiry. related False:
+        no from_wall_ns and no fit (the earlier validity clamped at the TTL)."""
+        bvalid = (self.V1 if related else 30 * self.S) if bvalid is None else bvalid
+        before = {'workspace': {'exit': 0, 'text': self.text('granted', self.E1, bvalid)}, 'dirs': WS['dirs'], 'snapshots': []}
+        after = {'workspace': {'exit': 0, 'text': self.text(astate, 0, 0 if astate == 'expired' else 5 * self.S, epoch)}, 'dirs': WS['dirs'], 'snapshots': []}
+        steps = [('obs', 'v1', 1, FILES, before)]
+        if restart:
+            steps += [('kill', '', {'process': 'blockmaster', 'signal': 'TERM'}, 'ok')] + list(inside) + [('restart', '', {'process': 'blockmaster'}, 'ok')]
+        steps += [('obs', 'v1', 1, FILES, after)]
+        recs = history(*steps)
+        if edit is not None:
+            recs = edit(recs)
+        # The history's clock: 1 s per record, the outage from the kill's
+        # completion to the restart's completion; readings of 0.5 s.
+        t, rc = 0, None
+        for r in recs:
+            if r['kind'] == 'complete' and r['verb'] == 'restart' and r['outcome'] == 'ok':
+                kc = next(x for x in recs if x['kind'] == 'complete' and x['verb'] == 'kill')
+                t = rc = kc['mono_ns'] + outage
+                r['result'] = {'started_wall_ns': rc + self.OFF - self.S}
+            else:
+                t += self.S
+            if r['kind'] == 'observe':
+                r['from_mono_ns'], r['mono_ns'] = t, t + self.S // 2
+                if related:
+                    r['from_wall_ns'] = t + self.OFF
+            else:
+                r['mono_ns'] = t
+        # The later observation's expiry: last renewal + 30 s, the last
+        # renewal = the restart's completion in wall time - 20 s - gap.
+        base = rc if rc is not None else recs[-2]['mono_ns']
+        expiry = base + self.OFF - 20 * self.S - (gap or 0) + 30 * self.S
+        recs[-2]['result']['workspace']['text'] = self.text(astate, expiry, 0 if astate == 'expired' else 5 * self.S, epoch)
+        return hc.baseline(hc.read_history(dump(recs)))
+
+    def lease_changed(self, got):
+        checked, f = got
+        return checked == 1 and bool(f) and 'changed with no operation on it (workspace (lease state)' in f[0]
+
+    def test_the_k1_pair_is_explained_from_its_later_observation(self):
+        self.assertEqual(self.pair(self.OUTAGE, self.GAP), (1, []))
+        self.assertEqual(self.pair(self.OUTAGE, 1), (1, []))   # 1 ns later than the bound
+        # Only the time fields changed (granted to granted, the expiry moved).
+        self.assertEqual(self.pair(5 * self.S, -10 * self.S, astate='granted'), (1, []))
+
+    def test_red_the_restart_at_or_before_the_last_renewal_plus_the_bound_is_unknown(self):
+        self.assertTrue(self.lease_changed(self.pair(self.OUTAGE, 0)))
+        self.assertTrue(self.lease_changed(self.pair(self.OUTAGE, -self.S)))
+
+    def test_red_a_renewal_between_the_observation_and_the_kill_is_unknown(self):
+        # 18 s left at the earlier observation, a renewal 9 s later, the
+        # kill 1 s after it, a 19 s outage: the earlier validity would
+        # "explain" it (19 >= 18), but the master was back 20 s after the
+        # last renewal, not later: the holder could still have been kept.
+        got = self.pair(19 * self.S, 0, bvalid=18 * self.S)
+        self.assertTrue(self.lease_changed(got), got)
+
+    def test_with_no_relation_of_the_clocks_only_the_full_serving_bound(self):
+        self.assertEqual(self.pair(20 * self.S, related=False), (1, []))
+        self.assertTrue(self.lease_changed(self.pair(20 * self.S - 1, related=False)))
+        self.assertTrue(self.lease_changed(self.pair(18 * self.S, related=False)))
+
+    def test_red_an_epoch_change_across_a_restart_is_unknown_naming_it(self):
+        checked, f = self.pair(self.OUTAGE, self.GAP, epoch=2)
+        self.assertTrue(f and 'workspace (epoch' in f[0], f)
+        checked, f = self.pair(self.OUTAGE, -10 * self.S, astate='granted', epoch=2)
+        self.assertTrue(f and 'workspace (epoch)' in f[0], f)
+
+    def test_red_an_expiry_change_with_no_recorded_restart_is_unknown(self):
+        self.assertTrue(self.lease_changed(self.pair(self.OUTAGE, self.GAP, restart=False)))
+
+    # Review P1 (6101997957): an outage another start of the master may have
+    # interrupted (the master back and renewing inside it) explains nothing.
+    def test_red_an_unknown_restart_inside_the_outage_explains_nothing(self):
+        checked, f = self.pair(self.OUTAGE, self.GAP, inside=[('restart', '', {'process': 'blockmaster'}, 'unknown')])
+        self.assertTrue(f and 'workspace (lease state)' in f[0] and 'outage interrupted: master start seq 4' in f[0], f)
+
+    def test_red_a_restart_with_no_completion_inside_the_outage_explains_nothing(self):
+        def drop(recs):
+            gone = next(r for r in recs if r['kind'] == 'complete' and r['verb'] == 'restart' and r['outcome'] == 'unknown')
+            return renumber([r for r in recs if r is not gone])
+        checked, f = self.pair(self.OUTAGE, self.GAP, inside=[('restart', '', {'process': 'blockmaster'}, 'unknown')], edit=drop)
+        self.assertTrue(f and 'outage interrupted' in f[0], f)
+
+    def test_a_kill_while_starting_inside_the_outage(self):
+        start = ('kill', '', {'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, 'unknown')
+        def facts(attempts):
+            def edit(recs):
+                c = [r for r in recs if r['kind'] == 'complete' and r['verb'] == 'kill'][1]
+                c['result'] = {} if attempts is None else {'attempts': attempts, 'not_exercised': True}
+                return recs
+            return edit
+        quiet = [{'attempt': 1, 'pid': '9', 'continued': True, 'port_held': 'false', 'killed': True},
+                 {'attempt': 2, 'pid': '10', 'continued': False, 'port_held': '', 'killed': True}]
+        # Every launch proven unable to renew (never let go, or its port
+        # never held at the kill): the outage still explains.
+        self.assertEqual(self.pair(self.OUTAGE, self.GAP, inside=[start], edit=facts(quiet)), (1, []))
+        # Red: no per-attempt facts (a record from before them), a launch
+        # that held its port, or a kill not certain: interrupted.
+        for name, att in (('no facts', None), ('port held', [dict(quiet[0], port_held='true')]),
+                          ('port unreadable', [dict(quiet[0], port_held='unreadable')]), ('kill uncertain', [dict(quiet[0], killed=False)]),
+                          # Review P1 (6102030002): a catch whose output is missing
+                          # or failed: continued unknown (null, or absent).
+                          ('continued unknown', [dict(quiet[1], continued=None)]),
+                          ('continued absent', [{k: v for k, v in quiet[1].items() if k != 'continued'}]),
+                          ('unknown with no port read', [dict(quiet[0], continued=None, port_held='')])):
+            checked, f = self.pair(self.OUTAGE, self.GAP, inside=[start], edit=facts(att))
+            self.assertTrue(f and 'outage interrupted' in f[0], (name, f))
+
+    def test_no_window_no_outage(self):
+        recs = hc.read_history(dump(history(('obs', 'v1', 1, FILES))))
+        self.assertIsNone(hc.master_outage_between(hc.master_outages(recs), 0, 99))
+
+
+class C6UnitRestartAfterMasterOutage(unittest.TestCase):
+    """The architect's C6 ruling, a VIOLATION in the page's own terms: a
+    holder the unit starts again after a master outage serves by max(its
+    exit + regrant 65 s, the master's restart completion + master_barrier
+    50 s) + start wait 30 s (checks.json recovery, docs/volume-lifecycle.md
+    :352-356, :368-370). Here the exit is at 20 s, the master's restart
+    completes at 41 s: the bound is max(85, 91) + 30 = 121 s. Reds: serving
+    1 s after the bound FAILS, 1 s before passes; a unit_restart with no
+    master outage is judged as before (the new rule adds nothing)."""
+
+    S = 10**9
+
+    def recs(self, served_at, outage=True):
+        S = self.S
+        r = [{'seq': 1, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': 1 * S,
+              'result': {'healthy': True, 'holders': {'v1': {'pid': 4, 'start': '1'}}, 'not_serving': [], 'down': []}}]
+        if outage:
+            r += [{'seq': 2, 'kind': 'invoke', 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'args': {'process': 'blockmaster', 'signal': 'TERM'}, 'mono_ns': 10 * S},
+                  {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'mono_ns': 11 * S, 'outcome': 'ok', 'result': {}}]
+        else:
+            r += [{'seq': 2, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 10 * S, 'result': {}},
+                  {'seq': 3, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 11 * S, 'result': {}}]
+        r += [{'seq': 4, 'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'mono_ns': 30 * S,
+               'result': {'volume': 'v1', 'exit_status': 75, 'exited_ms_before': 10000, 'new_pid': '5', 'new_start': '2', 'old_pid': '4', 'old_start': '1'}}]
+        if outage:
+            r += [{'seq': 5, 'kind': 'invoke', 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'args': {'process': 'blockmaster'}, 'mono_ns': 40 * S},
+                  {'seq': 6, 'kind': 'complete', 'of': 5, 'op': 'Env.Restart', 'verb': 'restart', 'volume': '', 'mono_ns': 41 * S, 'outcome': 'ok', 'result': {'started_wall_ns': 1}}]
+        else:
+            r += [{'seq': 5, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 40 * S, 'result': {}},
+                  {'seq': 6, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 41 * S, 'result': {}}]
+        r += [{'seq': 7, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': served_at,
+               'result': {'healthy': True, 'holders': {'v1': {'pid': 5, 'start': '2'}}, 'not_serving': [], 'down': []}},
+              {'seq': 8, 'kind': 'end', 'mono_ns': served_at + 1}]
+        return r
+
+    def unit(self, served_at, outage=True):
+        recs = hc.read_history(dump(self.recs(served_at, outage)))
+        return hc.unit_restart_findings(recs, [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'healthy'])
+
+    def test_serving_1_s_before_the_bound_passes(self):
+        f, notes, timed = self.unit(120 * self.S)
+        self.assertEqual((f, timed), ([], 1), notes)
+        v = hc.check(dump(self.recs(120 * self.S)))['C6']
+        self.assertFalse(any('unit restart' in x for x in v['findings']), v)
+
+    def test_red_serving_1_s_after_the_bound_fails(self):
+        f, notes, timed = self.unit(122 * self.S)
+        self.assertEqual(timed, 1)
+        self.assertTrue(f and 'unit restart seq 4 v1: serving at 102.000 s after its exit (healthy seq 7), past the bound 101.000 s' in f[0], f)
+        self.assertIn('master_barrier 50 s', f[0])
+        v = hc.check(dump(self.recs(122 * self.S)))['C6']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+
+    def test_red_the_bound_is_not_outage_end_plus_regrant(self):
+        # outage end + 65 s + 30 s would be 136 s: 125 s is past the page's
+        # bound (121 s) and must fail.
+        f, _, _ = self.unit(125 * self.S)
+        self.assertTrue(f, 'a holder serving at 125 s passed: the bound is looser than the page')
+
+    def test_red_an_unobserved_unit_recovery_never_passes(self):
+        # Review P1 (6102030002): the history's healthy records end before
+        # the bound with the holder not shown serving: a coverage finding,
+        # C6 FAIL (coverage). In a mixed history (another C6 obligation
+        # judged on time) C6 must still not PASS.
+        S = self.S
+        recs = self.recs(100 * S)
+        last = recs[-2]
+        last['result'] = {'healthy': False, 'holders': {'v1': {'error': 'status port held by []'}}, 'not_serving': ['v1'], 'down': ['blockvolume:0']}
+        f, notes, timed = hc.unit_restart_findings(hc.read_history(dump(recs)), [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'healthy'])
+        self.assertTrue(f and 'the recovery is not observed' in f[0] and hc.kind_of(f[0]) == 'coverage', (f, notes))
+        # Mixed: a holder kill and restart judged on time before it.
+        mixed = [dict(r) for r in recs[:1]]
+        mixed += [{'seq': 2, 'kind': 'invoke', 'op': 'Env.Kill', 'verb': 'kill', 'volume': 'v2', 'args': {'process': 'blockvolume:1', 'volume': 'v2', 'signal': 'KILL'}, 'mono_ns': 2 * S},
+                  {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': 'v2', 'mono_ns': 3 * S, 'outcome': 'ok', 'result': {}},
+                  {'seq': 4, 'kind': 'invoke', 'op': 'Env.Restart', 'verb': 'restart', 'volume': 'v2', 'args': {'process': 'blockvolume:1', 'volume': 'v2'}, 'mono_ns': 4 * S},
+                  {'seq': 5, 'kind': 'complete', 'of': 4, 'op': 'Env.Restart', 'verb': 'restart', 'volume': 'v2', 'mono_ns': 5 * S, 'outcome': 'ok', 'result': {}},
+                  {'seq': 6, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': 6 * S,
+                   'result': {'healthy': True, 'holders': {'v1': {'pid': 4, 'start': '1'}, 'v2': {'pid': 7, 'start': '3'}}, 'not_serving': [], 'down': []}}]
+        for r in recs[1:]:
+            r = dict(r, seq=r['seq'] + 5)
+            if r['kind'] == 'complete':
+                r['of'] += 5
+            mixed.append(r)
+        v = hc.check(dump(mixed))['C6']
+        self.assertGreater(v.get('judged', 0), 0, v)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('the recovery is not observed' in x for x in v['findings']), v)
+        # The late and the no-service-after-the-bound violations stay.
+        f, _, _ = self.unit(122 * S)
+        self.assertEqual(hc.kind_of(f[0]), 'violation')
+
+    def test_an_early_return_is_never_judged(self):
+        # The 50 s is an upper bound only: a holder serving 20 s after the
+        # master's restart (as in the K1 run), or right at it, passes.
+        for at in (61 * self.S, 41 * self.S + 1):
+            f, notes, timed = self.unit(at)
+            self.assertEqual((f, timed), ([], 1), (at, notes))
+            v = hc.check(dump(self.recs(at)))['C6']
+            self.assertFalse(any('unit restart' in x for x in v['findings']), (at, v))
+
+    def test_a_unit_restart_with_no_master_outage_is_judged_as_before(self):
+        f, notes, timed = self.unit(500 * self.S, outage=False)
+        self.assertEqual((f, notes, timed), ([], [], 0))
+        with_rule = hc.check(dump(self.recs(500 * self.S, outage=False)))['C6']
+        with mock.patch.dict(hc.RECOVERY):
+            del hc.RECOVERY['master_barrier']
+            without = hc.check(dump(self.recs(500 * self.S, outage=False)))['C6']
+        self.assertEqual(with_rule, without)
+
+
 class ExpiredLeaseObservation(unittest.TestCase):
     """C5's OBSERVATION rule: a lease printed in its expired state has no
     validity left, validity = expiry - skew/2 - now (checks.json
@@ -2805,6 +3620,100 @@ class ExpiredLeaseObservation(unittest.TestCase):
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(v['findings'][0].startswith('observation seq '), v)
         self.assertIn('lease state expired, but its printed expiry', v['findings'][0])
+
+
+VF_CLEAN = {'Complete': True, 'Incomplete': '', 'Roots': 3, 'Segments': 2, 'Chunks': 40, 'ChunksZero': 1, 'OrphansChecked': False,
+            'MasterIdentityChecked': False, 'Findings': []}
+
+
+def vf_history(*verifies):
+    """A history of verify observations: (verb, exit, result or raw text)."""
+    recs = []
+    for verb, code, res in verifies:
+        text = res if isinstance(res, str) else json.dumps(res)
+        recs.append({'seq': len(recs) + 1, 'kind': 'observe', 'verb': verb, 'volume': 'v1', 'mono_ns': len(recs) + 1,
+                     'result': {'verify': {'exit': code, 'text': text.split(chr(10)), 'stderr': ['x']}}})
+    recs.append({'seq': len(recs) + 1, 'kind': 'end', 'mono_ns': len(recs) + 1})
+    return recs
+
+
+def tm_history(gap_s, then='attach'):
+    """A move of v1 completed ok, then its attach invoked gap_s seconds later."""
+    s = 10**9
+    recs = [{'seq': 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': 'move', 'volume': 'v1', 'args': {}, 'mono_ns': 1},
+            {'seq': 2, 'kind': 'complete', 'of': 1, 'op': 'X.Y', 'verb': 'move', 'volume': 'v1', 'mono_ns': 2, 'outcome': 'ok', 'result': {}},
+            {'seq': 3, 'kind': 'invoke', 'op': 'X.Y', 'verb': then, 'volume': 'v1', 'args': {}, 'mono_ns': 2 + int(gap_s * s)},
+            {'seq': 4, 'kind': 'complete', 'of': 3, 'op': 'X.Y', 'verb': then, 'volume': 'v1', 'mono_ns': 3 + int(gap_s * s), 'outcome': 'ok', 'result': {}},
+            {'seq': 5, 'kind': 'end', 'mono_ns': 4 + int(gap_s * s)}]
+    return recs
+
+
+class TM(unittest.TestCase):
+    """The pages' timing rule for a start after a clean move (checks.json
+    start_after): within 30 s, or at least 65 s, after the move."""
+
+    def tm(self, gap, then='attach'):
+        return hc.tm(hc.read_history(dump(tm_history(gap, then))))
+
+    def test_within_30_or_after_65_passes(self):
+        for gap in (1, 29.9, 65, 120):
+            v = self.tm(gap)
+            self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), (gap, v))
+
+    def test_red_a_start_between_30_and_65_fails(self):
+        for gap in (30.5, 40, 64.9):
+            v = self.tm(gap)
+            self.assertEqual(v['verdict'], 'FAIL', (gap, v))
+            self.assertIn('within 30 s or after 65 s', v['findings'][0])
+
+    def test_no_start_after_a_move_is_not_exercised(self):
+        v = self.tm(40, then='write')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('not exercised', v['findings'][0])
+
+    def test_the_rule_is_data(self):
+        row = hc.CHECKS['start_after'][0]
+        self.assertEqual((row['after'], row['then'], row['within_seconds'], row['else_not_before_seconds']), ('move', 'attach', 30, 65))
+        self.assertIn('docs/volume-lifecycle.md:307-313', row['cite'])
+
+
+class VF(unittest.TestCase):
+    """Every recorded store verify is clean, judged on its typed answer."""
+
+    def vf(self, *verifies):
+        return hc.check(dump(vf_history(*verifies)))['VF']
+
+    def test_a_clean_pass_passes(self):
+        orphans = dict(VF_CLEAN, OrphansChecked=True)
+        v = self.vf(('verify', 0, VF_CLEAN), ('verify_orphans', 0, orphans))
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
+
+    def test_red_findings_fail_naming_each(self):
+        bad = dict(VF_CLEAN, Findings=[{'Class': 'CORRUPT', 'Path': 'v1-abc/pool/x', 'Detail': 'bytes do not hash to the name'}])
+        v = self.vf(('verify', 3, bad))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('CORRUPT v1-abc/pool/x', v['findings'][0])
+
+    def test_red_an_orphan_fails(self):
+        bad = dict(VF_CLEAN, OrphansChecked=True, Findings=[{'Class': 'ORPHAN', 'Path': 'v1-abc/seg/9', 'Detail': 'no reachable root names it'}])
+        v = self.vf(('verify_orphans', 3, bad))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('ORPHAN', v['findings'][0])
+
+    def test_red_what_is_not_evidence_is_unknown(self):
+        for name, ver in (('incomplete', ('verify', 1, dict(VF_CLEAN, Complete=False, Incomplete='filer down'))),
+                          ('orphans asked, not checked', ('verify_orphans', 0, VF_CLEAN)),
+                          ('not json', ('verify', 0, 'garbled')),
+                          ('a field of the wrong type', ('verify', 0, dict(VF_CLEAN, Chunks='40'))),
+                          ('exit 0 with a finding', ('verify', 0, dict(VF_CLEAN, Findings=[{'Class': 'MISSING', 'Path': 'p', 'Detail': 'd'}]))),
+                          ('exit 3 with none', ('verify', 3, VF_CLEAN))):
+            v = self.vf(ver)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (name, v))
+
+    def test_no_verify_is_not_exercised(self):
+        v = hc.check(dump(vf_history()))['VF']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('not exercised', v['findings'][0])
 
 
 class StoreFault(unittest.TestCase):

@@ -43,6 +43,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -50,6 +51,54 @@ import (
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
+
+// SwapStep is a process step's binary swap. A step that gives the param
+// named Param (a directory) launches argv[0]'s file name from that directory:
+// a restart relaunches the recorded command line with that argv[0], a start
+// its own argv with it. Then, right after the launch, the running process's
+// executable (/proc/PID/exe) must hash to that file's line in the
+// directory's SHA256SUMS: the swap is checked by the binary's hash, not by
+// its path. A mismatch, or a hash that cannot be read, is unknown (the
+// process runs, its binary is not the one asked for). A step without the
+// param launches as before, unchecked.
+type SwapStep struct {
+	Param string `json:"param,omitempty"`
+	// CheckParam names a param (a directory) the running executable must
+	// match by its hash, argv unchanged: a swap done by renaming the new
+	// binary over the path the process runs from (an in-place upgrade).
+	CheckParam string `json:"check_param,omitempty"`
+	Cite       string `json:"cite"`
+}
+
+// BuildStep names the build a launched process runs: Dirs (a template, the
+// run's build directories, space separated) each hold a SHA256SUMS and a
+// product.sha; the running executable's sha256 is looked up in them, and
+// the matching directory's product.sha is the process's build, recorded in
+// the launch's result ("build", "build_dir", "exe_sha256") and set on the
+// subject ("build"), so every later record can name the build that
+// answered. No match is recorded as build "unknown".
+type BuildStep struct {
+	Dirs string `json:"dirs"`
+	Cite string `json:"cite"`
+}
+
+// LaunchStep is a launcher that owns the child before it exposes it: it
+// starts argv (appended to Command, each word quoted) as its own child,
+// reads the child's identity and records it in the run's ledger, and only
+// then prints the child's pid (its last line of output); when it cannot
+// record it, it kills and reaps its own child (as its parent, the pid
+// cannot be reused before the wait) and fails. So whatever happens to the
+// answer (a launch call cut by its deadline, a later identity read that
+// fails), the child is either in the ledger, which the teardown reads, or
+// already reaped. ExitFile (a template; {{launched.pid}} is the child's
+// pid) is where the launcher writes the child's exit status. The Owned
+// probes are not run for such a launch: the launcher did that.
+type LaunchStep struct {
+	When     *Cond  `json:"when,omitempty"`
+	Command  []Word `json:"command"`
+	ExitFile string `json:"exit_file"`
+	Cite     string `json:"cite"`
+}
 
 // ProcessStep is a process action's step.
 type ProcessStep struct {
@@ -68,8 +117,20 @@ type ProcessStep struct {
 	ResultLaunched map[string]Value  `json:"result_launched,omitempty"`
 	ResultReady    map[string]Value  `json:"result_ready,omitempty"`
 	OnReadySet     map[string]string `json:"on_ready_set,omitempty"`
+	// Swap, when set, lets a step name the directory of the binary a start
+	// or restart launches (a binary swap, an upgrade's): see SwapStep.
+	Swap *SwapStep `json:"swap,omitempty"`
+	// Build, when set, names the build the launched process runs (BuildStep).
+	Build *BuildStep `json:"build,omitempty"`
+	// Launcher, when set (and its When holds), starts the process instead of
+	// WrapperLaunch: a launcher that OWNS the child before it exposes its pid
+	// (LaunchStep).
+	Launcher *LaunchStep `json:"launcher,omitempty"`
 	// kill
 	WithinParam string `json:"within_param,omitempty"`
+	// Signal is a "stop" op's signal (TERM): a graceful stop answered by the
+	// process's exit status.
+	Signal string `json:"signal,omitempty"`
 }
 
 // Ready is the readiness of a started process.
@@ -219,8 +280,11 @@ func WaitGone(ctx context.Context, node Runner, pid, start string, bound time.Du
 // such pid, or another process now holds it: nothing sent), "sent <base64
 // of /proc/PID/cmdline>", or exits 3 (its identity could not be read:
 // nothing sent) or 4 (the kill call failed).
-func KillCmd(proc, pid, start string) string {
-	return fmt.Sprintf(`if [ -e %[1]s/%[2]s ]; then s=$(cat %[1]s/%[2]s/stat) || exit 3; s=${s##*) }; set -- $s; [ -n "${20}" ] || exit 3; [ "${20}" = %[3]s ] || { echo gone; exit 0; }; a=$(base64 -w0 < %[1]s/%[2]s/cmdline) || exit 3; kill -KILL %[2]s || exit 4; echo "sent $a"; else echo gone; fi`, proc, pid, start)
+func KillCmd(proc, pid, start string) string { return SignalCmd(proc, pid, start, "KILL") }
+
+// SignalCmd is KillCmd with another signal (TERM: a graceful stop).
+func SignalCmd(proc, pid, start, sig string) string {
+	return fmt.Sprintf(`if [ -e %[1]s/%[2]s ]; then s=$(cat %[1]s/%[2]s/stat) || exit 3; s=${s##*) }; set -- $s; [ -n "${20}" ] || exit 3; [ "${20}" = %[3]s ] || { echo gone; exit 0; }; a=$(base64 -w0 < %[1]s/%[2]s/cmdline) || exit 3; kill -%[4]s %[2]s || exit 4; echo "sent $a"; else echo gone; fi`, proc, pid, start, sig)
 }
 
 // DecodeArgv reads a base64 /proc/PID/cmdline into its argv.
@@ -308,8 +372,13 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 	names := map[string]bool{"now_ns": true}
 	switch p.Op {
 	case "kill":
-		if !ints[p.WithinParam] || len(p.Argv) != 0 || p.Ready != nil || len(p.Before)+len(p.Owned)+len(p.After) != 0 {
+		if !ints[p.WithinParam] || len(p.Argv) != 0 || p.Ready != nil || len(p.Before)+len(p.Owned)+len(p.After) != 0 || p.Signal != "" {
 			return errors.New("kill: an int within_param, and nothing a start has")
+		}
+		return nil
+	case "stop":
+		if !ints[p.WithinParam] || len(p.Argv) != 0 || p.Ready != nil || len(p.Before)+len(p.Owned)+len(p.After) != 0 || (p.Signal != "TERM" && p.Signal != "INT") {
+			return errors.New("stop: an int within_param, a signal TERM or INT, and nothing a start has")
 		}
 		return nil
 	case "start":
@@ -325,6 +394,29 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 		}
 	default:
 		return fmt.Errorf("process op %q", p.Op)
+	}
+	if p.Swap != nil {
+		isStr := func(n string) bool {
+			for _, q := range a.Params {
+				if q.Name == n && q.Kind == "" {
+					return true
+				}
+			}
+			return false
+		}
+		ok := strings.TrimSpace(p.Swap.Cite) != "" && (p.Swap.Param != "" || p.Swap.CheckParam != "")
+		ok = ok && (p.Swap.Param == "" || isStr(p.Swap.Param)) && (p.Swap.CheckParam == "" || isStr(p.Swap.CheckParam))
+		if !ok {
+			return errors.New("swap: a declared string param (param, check_param or both) and a cite")
+		}
+	}
+	if p.Build != nil {
+		if strings.TrimSpace(p.Build.Cite) == "" || p.Build.Dirs == "" {
+			return errors.New("build: dirs and a cite")
+		}
+		if err := defined(names)(p.Build.Dirs); err != nil {
+			return fmt.Errorf("build: %w", err)
+		}
 	}
 	r := p.Ready
 	if p.Log == "" || r == nil || !ints[r.WithinParam] || r.EveryMs <= 0 || len(r.Probes) == 0 || r.NotReady == "" || r.NotReadyByDeadline == "" {
@@ -361,6 +453,22 @@ func (a *Action) checkProcess(defined func(map[string]bool) func(string) error, 
 		}
 	}
 	names["launched.pid"], names["launched.start"], names["launched.log"] = true, true, true
+	if l := p.Launcher; l != nil {
+		if strings.TrimSpace(l.Cite) == "" || len(l.Command) == 0 || l.ExitFile == "" {
+			return errors.New("launcher: its command, exit_file and cite are required")
+		}
+		if l.When != nil {
+			if err := defined(names)("{{" + l.When.Field + "}}"); err != nil {
+				return fmt.Errorf("launcher: %w", err)
+			}
+		}
+		if err := checkWords(l.Command, defined(names)); err != nil {
+			return fmt.Errorf("launcher: %w", err)
+		}
+		if err := defined(names)(l.ExitFile); err != nil {
+			return fmt.Errorf("launcher: %w", err)
+		}
+	}
 	if err := check("owned", p.Owned, false); err != nil {
 		return err
 	}
@@ -544,12 +652,20 @@ func (x *Executor) processStep(s *scope, actx *tr.ActionContext, act tr.Action, 
 		switch p.Op {
 		case "kill":
 			return x.kill(s, ctx, p, setp)
+		case "stop":
+			return x.stop(s, ctx, p, setp)
 		case "restart":
 			return x.restart(s, ctx, p, setp, set)
 		}
 		// The argv is expanded after the Before probes: one of them may set a
 		// field it names (the layout id a lookup resolved).
-		out, res, _ := x.start(s, ctx, p, func() ([]string, error) { return s.argv(p.Argv) }, setp, set)
+		out, res, _ := x.start(s, ctx, p, func() ([]string, error) {
+			argv, err := s.argv(p.Argv)
+			if err != nil {
+				return nil, err
+			}
+			return swapped(s, p, argv)
+		}, setp, set)
 		return out, res
 	})
 	if err != nil {
@@ -636,6 +752,155 @@ func (x *Executor) kill(s *scope, ctx context.Context, p *ProcessStep, set func(
 	return tr.OutcomeOK, res
 }
 
+// swapDir is the directory a step's swap names, or "" (no swap asked).
+func swapDir(s *scope, p *ProcessStep) string {
+	if p.Swap == nil {
+		return ""
+	}
+	return strings.TrimRight(s.params[p.Swap.Param], "/")
+}
+
+// checkDir is the directory a step's check_param names, or "".
+func checkDir(s *scope, p *ProcessStep) string {
+	if p.Swap == nil || p.Swap.CheckParam == "" {
+		return ""
+	}
+	return strings.TrimRight(s.params[p.Swap.CheckParam], "/")
+}
+
+// ExeBuild names the build a running process runs: the sha256 of
+// /proc/PID/exe looked up in each dir's SHA256SUMS line for exe's file name,
+// and the first matching dir's product.sha. build is "unknown" when no dir
+// matches or the hash cannot be read.
+func ExeBuild(ctx context.Context, node Runner, pid string, dirs []string, exe string) (got, build, dir string) {
+	q := make([]string, len(dirs))
+	for i, d := range dirs {
+		q[i] = ShellQuote(strings.TrimRight(d, "/"))
+	}
+	cmd := fmt.Sprintf(`g=$(sha256sum < /proc/%[1]s/exe | cut -c1-64) || exit 3; for d in %[2]s; do w=$(awk -v n=%[3]s '$2 == n || $2 == "*" n { print $1 }' "$d/SHA256SUMS" 2>/dev/null); if [ -n "$w" ] && [ "$w" = "$g" ]; then echo "$g $(cat "$d/product.sha") $d"; exit 0; fi; done; echo "$g"`,
+		pid, strings.Join(q, " "), ShellQuote(path.Base(exe)))
+	stdout, _, code, err := Call(ctx, node.Run, cmd)
+	f := strings.Fields(stdout)
+	switch {
+	case err != nil || code != 0 || len(f) == 0:
+		return "", "unknown", ""
+	case len(f) < 3:
+		return f[0], "unknown", ""
+	}
+	return f[0], f[1], f[2]
+}
+
+// swapped is argv with argv[0] taken from the step's swap directory (its
+// file name kept), or argv as it is.
+func swapped(s *scope, p *ProcessStep, argv []string) ([]string, error) {
+	dir := swapDir(s, p)
+	if dir == "" {
+		return argv, nil
+	}
+	if len(argv) == 0 {
+		return nil, errors.New("binary swap: no command line")
+	}
+	out := append([]string{dir + "/" + path.Base(argv[0])}, argv[1:]...)
+	return out, nil
+}
+
+// ExeHash reads the sha256 of the running process's executable
+// (/proc/PID/exe) and the line for exe's file name in dir/SHA256SUMS, in one
+// shell: why is "" only when both were read and are equal.
+func ExeHash(ctx context.Context, node Runner, pid, dir, exe string) (got, want, why string) {
+	name := path.Base(exe)
+	cmd := fmt.Sprintf(`g=$(sha256sum < /proc/%[1]s/exe | cut -c1-64) || exit 3; w=$(awk -v n=%[3]s '$2 == n || $2 == "*" n { print $1 }' %[2]s) || exit 4; echo "$g $w"`,
+		pid, ShellQuote(dir+"/SHA256SUMS"), ShellQuote(name))
+	stdout, stderr, code, err := Call(ctx, node.Run, cmd)
+	f := strings.Fields(stdout)
+	switch {
+	case err != nil || code != 0 || len(f) == 0:
+		return "", "", fmt.Sprintf("the executable of pid %s or %s/SHA256SUMS could not be read (exit %d): %s", pid, dir, code, FirstLine(stderr))
+	case len(f) < 2:
+		return f[0], "", fmt.Sprintf("%s/SHA256SUMS has no line for %s", dir, name)
+	case f[0] != f[1]:
+		return f[0], f[1], fmt.Sprintf("pid %s runs a binary of sha256 %s, not %s/%s (%s)", pid, f[0], dir, name, f[1])
+	}
+	return f[0], f[1], ""
+}
+
+// stop is the graceful stop: the step's signal to the recorded process by
+// its identity (SignalCmd, its command line read first, so a restart
+// relaunches it), a wait until it is gone within WithinParam, and the
+// process's exit status from its exit file (the subject's exit_file, which
+// the launch wrapper writes: "<wait status> <ns>") as the answer: ok on 0;
+// unknown on any other status, on an exit not seen within the bound, or
+// with no status recorded; refused when nothing was sent.
+func (x *Executor) stop(s *scope, ctx context.Context, p *ProcessStep, set func(f, val string) error) (string, map[string]any) {
+	name := s.vals[p.Subject]
+	if why := s.unresolved[p.Subject]; why != "" {
+		return tr.OutcomeRefused, map[string]any{"detail": why}
+	}
+	pid, start, exitf := s.field(p, "pid"), s.field(p, "pid_start"), s.field(p, "exit_file")
+	switch {
+	case pid == "":
+		return tr.OutcomeRefused, map[string]any{"detail": name + " is not running (no process recorded)"}
+	case !digitsRe.MatchString(pid) || !digitsRe.MatchString(start):
+		return tr.OutcomeRefused, map[string]any{"detail": "no identity recorded for " + name + ": nothing sent"}
+	case exitf == "":
+		return tr.OutcomeRefused, map[string]any{"detail": "no exit file recorded for " + name + ": its exit status could not be read: nothing sent"}
+	}
+	stdout, stderr, code, err := Call(ctx, s.node.Run, SignalCmd("/proc", pid, start, p.Signal))
+	out := strings.TrimSpace(stdout)
+	res := map[string]any{"pid": pid, "pid_start": start, "signal": p.Signal}
+	switch {
+	case err != nil:
+		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}
+	case code == 0 && out == "gone":
+		res["detail"] = name + " is not running: nothing sent"
+		return tr.OutcomeRefused, res
+	case code == 3:
+		res["detail"] = "identity unreadable: nothing sent"
+		return tr.OutcomeRefused, res
+	case code != 0 || !strings.HasPrefix(out, "sent "):
+		res["detail"] = fmt.Sprintf("SIG%s exit %d: %s %s", p.Signal, code, FirstLine(out), FirstLine(stderr))
+		return tr.OutcomeUnknown, res
+	}
+	argv := ""
+	if a, aerr := DecodeArgv(strings.TrimSpace(strings.TrimPrefix(out, "sent"))); aerr != nil {
+		res["argv_error"] = aerr.Error()
+	} else {
+		b, _ := json.Marshal(a)
+		argv = string(b)
+	}
+	if err := set("killed_pid", pid); err != nil {
+		res["detail"] = "recording the stop: " + err.Error()
+		return tr.OutcomeUnknown, res
+	}
+	if err := set("killed_argv", argv); err != nil {
+		res["detail"] = "recording the stop: " + err.Error()
+		return tr.OutcomeUnknown, res
+	}
+	bound := time.Duration(atoi(s.vals[p.WithinParam])) * time.Second
+	if why := WaitGone(ctx, s.node, pid, start, bound); why != "" {
+		res["detail"] = why
+		return tr.OutcomeUnknown, res
+	}
+	var status string
+	for end := time.Now().Add(5 * time.Second); ; {
+		o, _, c, err := Call(ctx, s.node.Run, "cat "+ShellQuote(exitf))
+		if f := strings.Fields(o); err == nil && c == 0 && len(f) == 2 {
+			status = f[0]
+			break
+		}
+		if time.Now().After(end) || !Pause(ctx, 100*time.Millisecond) {
+			res["detail"] = name + " is gone but no exit status was recorded in " + exitf
+			return tr.OutcomeUnknown, res
+		}
+	}
+	res["exit_status"] = atoi(status)
+	if status != "0" {
+		res["detail"] = fmt.Sprintf("%s exited with status %s on SIG%s", name, status, p.Signal)
+		return tr.OutcomeUnknown, res
+	}
+	return tr.OutcomeOK, res
+}
+
 func atoi(s string) int {
 	n, _ := strconv.Atoi(s)
 	return n
@@ -663,7 +928,7 @@ func (x *Executor) restart(s *scope, ctx context.Context, p *ProcessStep, set fu
 	case ProcUnreadable:
 		return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 	}
-	out, res, launched := x.start(s, ctx, p, func() ([]string, error) { return argv, nil }, set, setAny)
+	out, res, launched := x.start(s, ctx, p, func() ([]string, error) { return swapped(s, p, argv) }, set, setAny)
 	if launched {
 		// A new identity is recorded: the killed one is history.
 		if err := set("killed_pid", ""); err == nil {
@@ -690,12 +955,51 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": err.Error()}, false
 	}
-	stdout, stderr, code, err := Call(ctx, s.node.Run, WrapperLaunch(argv, logPath))
-	pid := strings.TrimSpace(stdout)
-	if err != nil || code != 0 || !digitsRe.MatchString(pid) {
-		return tr.OutcomeUnknown, map[string]any{"detail": "start: " + FirstLine(stderr)}, false
+	if err := ctx.Err(); err != nil {
+		return tr.OutcomeUnknown, map[string]any{"detail": "start: not run: " + err.Error()}, false
 	}
-	start, state := ProcStart(ctx, s.node, pid)
+	// The launch, the identity and the ownership run in a context of their
+	// own, not the step's deadline: a child once launched is always read and
+	// owned (a launch answered after the step's deadline would lose its pid).
+	octx, cancel := context.WithTimeout(context.Background(), OwnershipBound)
+	defer cancel()
+	launch, owning := WrapperLaunch(argv, logPath), false
+	if l := p.Launcher; l != nil {
+		hold := true
+		if l.When != nil {
+			if hold, err = s.holds(l.When); err != nil {
+				return tr.OutcomeUnknown, map[string]any{"detail": "launcher: " + err.Error()}, false
+			}
+		}
+		if hold {
+			s.vals["launched.log"] = logPath
+			words, err := s.words(l.Command)
+			if err != nil {
+				return tr.OutcomeUnknown, map[string]any{"detail": "launcher: " + err.Error()}, false
+			}
+			for _, a := range argv {
+				words = append(words, ShellQuote(a))
+			}
+			launch, owning = strings.Join(words, " "), true
+		}
+	}
+	stdout, stderr, code, err := Call(octx, s.node.Run, launch)
+	pid := lastLine(stdout)
+	if err != nil || code != 0 || !digitsRe.MatchString(pid) {
+		detail := "start: " + FirstLine(stderr)
+		if owning {
+			detail += " (the launcher records a child in the run's ledger before it answers, or reaps it: none is left unowned)"
+		}
+		return tr.OutcomeUnknown, map[string]any{"detail": detail}, false
+	}
+	exitFile := logPath + ".exit"
+	if owning {
+		s.vals["launched.pid"] = pid
+		if exitFile, err = s.expand(p.Launcher.ExitFile); err != nil {
+			return tr.OutcomeUnknown, map[string]any{"detail": "launcher exit_file: " + err.Error()}, false
+		}
+	}
+	start, state := ProcStart(octx, s.node, pid)
 	res := map[string]any{"pid": pid, "pid_start": start, "log": logPath}
 	if err := x.values(s, res, p.ResultLaunched); err != nil {
 		res["detail"] = err.Error()
@@ -703,20 +1007,59 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	}
 	if state != ProcRunning {
 		res["detail"] = p.Name + " exited at once, or its identity could not be read"
+		if owning {
+			res["detail"] = res["detail"].(string) + " (the launcher recorded it in the run's ledger: the teardown stops it)"
+		}
 		return tr.OutcomeUnknown, res, false
 	}
+	// Ownership FIRST, right after the identity is read: the process is
+	// recorded in the subject and run through the Owned probes (the run's
+	// ledger, which the teardown reads) in a context of its own, not the
+	// step's deadline, so a slow hash below can never leave a live child
+	// outside the teardown. If the ownership cannot be recorded, the child
+	// is stopped and reaped by its identity and the failure answered.
 	b, _ := json.Marshal(argv)
-	for _, kv := range [][2]string{{"pid", pid}, {"pid_start", start}, {"launch_argv", string(b)}, {"exit_file", logPath + ".exit"}} {
+	for _, kv := range [][2]string{{"pid", pid}, {"pid_start", start}, {"launch_argv", string(b)}, {"exit_file", exitFile}} {
 		if err := setp(kv[0], kv[1]); err != nil {
-			res["detail"] = "recording the process: " + err.Error()
+			res["detail"] = "recording the process: " + err.Error() + x.stopUnowned(s, pid, start)
 			return tr.OutcomeUnknown, res, false
 		}
 	}
 	s.vals["launched.pid"], s.vals["launched.start"], s.vals["launched.log"] = pid, start, logPath
 	for i := range p.Owned {
-		if _, detail, ok := x.probe(s, ctx, &p.Owned[i], nil, set); !ok {
-			res["detail"] = detail
+		if owning {
+			break // the launcher owned it before it answered
+		}
+		if _, detail, ok := x.probe(s, octx, &p.Owned[i], nil, set); !ok {
+			res["detail"] = detail + x.stopUnowned(s, pid, start)
+			_ = setp("pid", "")
+			_ = setp("pid_start", "")
+			return tr.OutcomeUnknown, res, false
+		}
+	}
+	cancel()
+	// Then the swap's hash and the build, within the step's deadline.
+	for _, dir := range []string{swapDir(s, p), checkDir(s, p)} {
+		if dir == "" {
+			continue
+		}
+		got, want, why := ExeHash(ctx, s.node, pid, dir, argv[0])
+		res["exe"], res["exe_sha256"], res["exe_want"] = argv[0], got, want
+		if why != "" {
+			res["detail"] = "binary swap: " + why
 			return tr.OutcomeUnknown, res, true
+		}
+	}
+	if p.Build != nil {
+		dirs, err := s.expand(p.Build.Dirs)
+		if err == nil && strings.TrimSpace(dirs) != "" {
+			got, build, dir := ExeBuild(ctx, s.node, pid, strings.Fields(dirs), argv[0])
+			res["exe_sha256"], res["build"], res["build_dir"] = got, build, dir
+			if build != "unknown" {
+				_ = setp("build", build)
+			} else {
+				_ = setp("build", "")
+			}
 		}
 	}
 	r := p.Ready
@@ -997,4 +1340,32 @@ func (s *scope) hold(h Hold, data map[string]any) bool {
 		return g > w
 	}
 	return g >= w
+}
+
+// OwnershipBound bounds the recording of a launched process's ownership
+// (the Owned probes) and, on its failure, the stop of the child: a context
+// of its own, not the step's deadline.
+var OwnershipBound = 30 * time.Second
+
+// stopUnowned stops and reaps a launched child whose ownership could not be
+// recorded, by its identity (pid and start time), in a bounded context of its
+// own; it returns what to add to the answer's detail.
+func (x *Executor) stopUnowned(s *scope, pid, start string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), OwnershipBound)
+	defer cancel()
+	out, _, code, err := Call(ctx, s.node.Run, KillCmd("/proc", pid, start))
+	o := strings.TrimSpace(out)
+	if err != nil || code != 0 || (o != "gone" && !strings.HasPrefix(o, "sent ")) {
+		return fmt.Sprintf("; the unowned child (pid %s) could not be stopped (exit %d): left running", pid, code)
+	}
+	if why := WaitGone(ctx, s.node, pid, start, OwnershipBound/2); why != "" {
+		return fmt.Sprintf("; the unowned child (pid %s) was signalled but not seen gone: %s", pid, why)
+	}
+	return fmt.Sprintf("; the unowned child (pid %s) was stopped", pid)
+}
+
+// lastLine is the last non-empty line of out, trimmed.
+func lastLine(out string) string {
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }

@@ -19,10 +19,11 @@
 #                                             carries this run's NQN prefix; the run's network
 #                                             namespace NETNS already exists. Prints the machine's
 #                                             totals (controllers, namespaces) as information, unjudged
-#   m0-own.sh spawn WORK TOKEN NAME PORTS -- CMD...
+#   m0-own.sh spawn WORK TOKEN NAME [--log PATH] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
-#                                             and is held by that process (or it exits: fail). When
+#                                             and is held by that process (or it exits: fail); its
+#                                             exit status, once it exits, in WORK/log/NAME.exit. When
 #                                             its log says the address was in use, the listener of
 #                                             each port (declared, or named in the log) is looked
 #                                             up: held by a process of this run's ledger, a fault
@@ -116,11 +117,11 @@ listening() { # PORT -> the pids holding a listener on it, or nothing; fails if 
 # for the controls.
 lost_bind() {
   local w=$1 name=$2 pid=$3 p q h own_pid own_st own_name outside="" gone="" ledger="" state
-  local PROC=${OWN_BIND_PROC:-$PROC} lf=${OWN_BIND_LEDGER:-$1/owned}
-  local na="attribution unavailable: $name (pid $pid) lost a bind (see $w/log/$name.log), and"
+  local PROC=${OWN_BIND_PROC:-$PROC} lf=${OWN_BIND_LEDGER:-$1/owned} lg=${log:-$1/log/$2.log}   # the daemon log (spawn --log)
+  local na="attribution unavailable: $name (pid $pid) lost a bind (see $lg), and"
   shift 3
   local ports=("$@")
-  for q in $(grep -io ':[0-9]*: bind: address already in use' "$w/log/$name.log" | cut -d: -f2); do ports+=("$q"); done
+  for q in $(grep -io ':[0-9]*: bind: address already in use' "$lg" | cut -d: -f2); do ports+=("$q"); done
   for p in $(printf '%s\n' "${ports[@]}" | sort -un); do
     h=$(listening "$p") || die "$na the listeners of port $p cannot be read: not filed as the environment"
     [ -n "$h" ] || { gone="$gone $p"; continue; }
@@ -131,7 +132,7 @@ lost_bind() {
         [ "$own_pid" = "$q" ] || continue
         state=$(proc_state "$own_pid" "$own_st")
         case "$state" in
-          running) die "$name (pid $pid) could not bind port $p: it is held by this run's own $own_name (pid $q): the run collided with itself, a runner or product fault, not the environment (see $w/log/$name.log)" ;;
+          running) die "$name (pid $pid) could not bind port $p: it is held by this run's own $own_name (pid $q): the run collided with itself, a runner or product fault, not the environment (see $lg)" ;;
           unreadable) die "$na the identity of pid $q (this run's $own_name in the ledger), which listens on port $p, cannot be read: not filed as the environment" ;;
           *) recycled=", a recycled pid of this run's $own_name" ;;
         esac
@@ -139,7 +140,7 @@ lost_bind() {
       outside="$outside $p (pid $q$recycled)"
     done
   done
-  echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: held outside the run:${outside:- none}; no longer held:${gone:- none} (see $w/log/$name.log); not a product failure" >&2
+  echo "m0-own: unknown_environment: $name (pid $pid) could not bind its port after the preflight passed: held outside the run:${outside:- none}; no longer held:${gone:- none} (see $lg); not a product failure" >&2
   exit 3
 }
 
@@ -324,6 +325,8 @@ except OSError as e: print(e); sys.exit(1)' "$2" "$3")
 spawn)
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
+  log="$w/log/$name.log"
+  if [ "${1:-}" = --log ]; then log=$2; shift 2; fi
   ports=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do ports+=("$1"); shift; done
   [ "${1:-}" = -- ] || die "spawn needs -- before the command"; shift
@@ -331,13 +334,44 @@ spawn)
     held=$(listening "$p") || die "cannot read the listeners of port $p: $name not started"
     [ -z "$held" ] || die "port $p already listens (pids $(echo $held)): $name not started"
   done
-  setsid "$@" > "$w/log/$name.log" 2>&1 < /dev/null &
-  pid=$!
+  # One exchange per launch, so a name started again never reads an earlier
+  # launch's files. The waiter records the process in the ledger itself, at
+  # once, and only then publishes its pid to WORK/log/NAME.NONCE.pid: the
+  # teardown owns every child whose pid was published, and one whose
+  # exchange fails after the record. If the identity cannot be read or the
+  # ledger append fails, the waiter kills and reaps its own child (it is its
+  # parent: the pid cannot be reused before the wait) and leaves
+  # NAME.NONCE.pid.fail instead: the spawn fails, nothing is left running.
+  # The exit status "<wait status> <unix ns>" goes to WORK/log/NAME.PID.exit
+  # (each file written whole, by a rename). Test controls:
+  # OWN_TEST_PUBLISH_DELAY (seconds) delays the publication;
+  # OWN_TEST_FAIL=identity|append fails that step.
+  nonce=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  pidf="$w/log/$name.$nonce.pid"
+  (
+    setsid "$@" > "$log" 2>&1 < /dev/null &
+    c=$!
+    if [ "${OWN_TEST_FAIL:-}" != identity ] && cs=$(start_of "$c") && [ "${OWN_TEST_FAIL:-}" != append ] && echo "$c $cs $name" >> "$w/owned"; then
+      [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"
+      echo "$c" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
+    else
+      kill -KILL "$c" 2>/dev/null
+      wait "$c" 2>/dev/null
+      echo "not owned: its identity could not be read or the ledger append failed; killed and reaped" > "$pidf.fail.tmp" && mv "$pidf.fail.tmp" "$pidf.fail"
+      exit 0
+    fi
+    wait "$c"
+    s=$?
+    exitf="$w/log/$name.$c.exit"
+    echo "$s $(date +%s%N)" > "$exitf.tmp" && mv "$exitf.tmp" "$exitf"
+  ) > /dev/null 2>&1 < /dev/null &
+  for i in $(seq 1 200); do [ -s "$pidf" ] || [ -s "$pidf.fail" ] && break; sleep 0.05; done
+  [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
+  pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
   st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
-  echo "$pid $st $name" >> "$w/owned"
   for i in $(seq 1 240); do
     if [ "$(start_of "$pid" 2>/dev/null)" != "$st" ]; then
-      grep -qi 'address already in use' "$w/log/$name.log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
+      grep -qi 'address already in use' "$log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
       die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
     fi
     all=1

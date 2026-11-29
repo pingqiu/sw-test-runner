@@ -222,9 +222,8 @@ func restartHolderNode(status string, ctrls string) *fakeNode {
 		on("/proc/4242", ok("absent\n")).
 		on("ss -Hltnp", ok(""), ok(own)).
 		on("mkdir -p", ok("")).
-		on("setsid", ok("5555\n")).
+		on("/own.sh spawn", ok("5555\n")).
 		on("/proc/5555", ok("start 200\n")).
-		on("/own.sh record", ok("")).
 		on("/status?volume=v1", ok(status)).
 		on("nvme-fabrics", ok("")).
 		on("subsysnqn", ok(ctrls))
@@ -252,8 +251,10 @@ func TestRestartHolderWithItsOwnCommandLine(t *testing.T) {
 			if f.issued("nvme-fabrics") != c.connect {
 				t.Errorf("connect issued %v, want %v", f.issued("nvme-fabrics"), c.connect)
 			}
-			if !f.issued("' sh "+strings.Join(quoteAll(holderArgv), " ")+" >/dev/null") || !f.issued("/own.sh record /w tok blockvolume-a-v1 5555") {
-				t.Errorf("not the killed command line, or not recorded as owned: %v", f.calls)
+			// Started by the owning launcher (m0-own.sh spawn: the child in the
+			// ledger before its pid is printed), with the killed command line.
+			if !f.issued("/own.sh spawn /w tok blockvolume-a-v1 --log ") || !f.issued(" -- "+strings.Join(quoteAll(holderArgv), " ")) || f.issued("/own.sh record") {
+				t.Errorf("not the owning launcher with the killed command line: %v", f.calls)
 			}
 			v := vol1(t, actx)
 			if v.PID != "5555" || v.PIDStart != "200" || v.Extra["killed_pid"] != "" || v.Extra["argv"] != "" {
@@ -1193,5 +1194,52 @@ func TestUnsettledIsPendingUntilTheRecoveryDeadline(t *testing.T) {
 	_, _ = lifecycle(v, intentNotHeld)(map[string]string{"value": tr.OutcomeUnknown}, nil)
 	if v.Extra["unsettled_at"] != strconv.FormatInt(now.UnixNano(), 10) {
 		t.Errorf("completion not recorded: %+v", v.Extra)
+	}
+}
+
+// In a run of two builds the unit is read from the build whose holder
+// binary bin_dir holds now: the one a relaunch starts. The old build
+// before its swap, the new one after, each policy once; never from the
+// unset product_src (the first T5 run's defect).
+func TestUnitPolicyIsReadFromTheBuildItStarts(t *testing.T) {
+	const newSHA = "4bcf29c28f093a0aeebe94f4e4ee32d9b86fbd8b"
+	for _, tc := range []struct{ build, src, sha string }{{"/w/bin/old", "/src/old", productSHA}, {"/w/bin/new", "/src/new", newSHA}} {
+		actx, _, e := faultSetup(t)
+		delete(actx.Vars, unitPolicyVar)
+		delete(actx.Vars, "product_src")
+		actx.Vars["builds"], actx.Vars["build_srcs"], actx.Vars["bin_dir"] = "/w/bin/old /w/bin/new", "/src/old /src/new", "/w/bin/host"
+		f := (&fakeNode{}).
+			on("/w/bin/host/blockvolume | cut -c1-64", ok(tc.build+"\n")).
+			on("cat "+tc.build+"/product.sha", ok(tc.sha+"\n")).
+			on("git -C "+tc.src+" show "+tc.sha+":deploy/systemd/sw-blockvolume.service", ok(testUnit))
+		p, err := loadUnitPolicy(context.Background(), actx, f, e)
+		if err != nil || p.Commit != tc.sha || actx.Vars[unitPolicyVar+"@"+tc.build] == "" {
+			t.Fatalf("%s: %+v %v", tc.build, p, err)
+		}
+		if f.issued("cat /w/product.sha") {
+			t.Errorf("%s: read the run's single commit file", tc.build)
+		}
+	}
+	// Red: a run of two builds whose checkouts are not named, or whose
+	// holder binary is no build's, is refused, never read from product_src.
+	for name, vars := range map[string]map[string]string{
+		"no build_srcs":      {"builds": "/w/bin/old /w/bin/new", "build_srcs": "", "bin_dir": "/w/bin/host", "product_src": "/src"},
+		"one checkout short": {"builds": "/w/bin/old /w/bin/new", "build_srcs": "/src/old", "bin_dir": "/w/bin/host"},
+	} {
+		actx, _, e := faultSetup(t)
+		delete(actx.Vars, unitPolicyVar)
+		for k, v := range vars {
+			actx.Vars[k] = v
+		}
+		if _, err := loadUnitPolicy(context.Background(), actx, &fakeNode{}, e); err == nil || !strings.Contains(err.Error(), "build_srcs") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	actx, _, e := faultSetup(t)
+	delete(actx.Vars, unitPolicyVar)
+	actx.Vars["builds"], actx.Vars["build_srcs"], actx.Vars["bin_dir"] = "/w/bin/old /w/bin/new", "/src/old /src/new", "/w/bin/host"
+	f := (&fakeNode{}).on("/w/bin/host/blockvolume | cut -c1-64", fakeAnswer{errOut: "no build lists sha256 ab", code: 4})
+	if _, err := loadUnitPolicy(context.Background(), actx, f, e); err == nil || !strings.Contains(err.Error(), "is not known") {
+		t.Errorf("a binary of no build: %v", err)
 	}
 }
