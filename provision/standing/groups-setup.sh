@@ -1,7 +1,7 @@
 #!/bin/bash
 # groups-setup.sh: make a standing box hold two parallel test groups (A and B).
 #
-# Run once over SSH as root after `seaweed-cloud standing apply`:
+# Run once over SSH as root after `seaweed-cloud standing apply`, with az1-disks.sh in the same directory:
 #   sudo bash groups-setup.sh GO_VERSION GO_SHA256
 # It is idempotent; running it again changes nothing that is already right.
 #
@@ -43,35 +43,36 @@ for g in a b; do
 	id "sw$g" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "sw$g"
 done
 
-# The boot unit: directories on the temp disk and the two namespaces.
+# The disk decision (a separate, tested script: az1-disks.sh next to this one).
+install -m 0755 "$(dirname "$0")/az1-disks.sh" /usr/local/sbin/az1-disks
+
+# The boot unit: the group roots on the disk az1-disks chooses, and the two namespaces. A refused decision fails
+# the unit, and az1-run refuses while the unit is not active.
 cat >/usr/local/sbin/az1-groups-boot <<'EOF'
 #!/bin/bash
 set -euo pipefail
-# With exactly two local NVMe disks (an L-series box), group a gets the first
-# and group b the second, each formatted at every boot (they come back blank
-# after a deallocate). Otherwise both groups live in directories on /mnt.
-mapfile -t disks < <(lsblk -dn -o NAME,MODEL | awk '/NVMe Direct Disk/ {print "/dev/" $1}' | sort)
-groups=(a b)
-if (( ${#disks[@]} == 1 )) && ! mountpoint -q /mnt/nvme; then
-	# One local NVMe disk (a one-group box such as Standard_L8as_v3): both group roots live on it.
+read -r kind d1 d2 < <(/usr/local/sbin/az1-disks) || { echo "az1-groups: disk decision refused" >&2; exit 1; }
+fmt() { blkid "$1" >/dev/null 2>&1 || mkfs.ext4 -q -F -L "$2" "$1"; }
+for g in a b; do install -d -m 0755 "/mnt/$g"; done
+case $kind in
+two) # each group on its own local NVMe disk, formatted at every boot (blank after a deallocate)
+	mountpoint -q /mnt/a || { fmt "$d1" az1-a; mount -o noatime "$d1" /mnt/a; }
+	mountpoint -q /mnt/b || { fmt "$d2" az1-b; mount -o noatime "$d2" /mnt/b; }
+	;;
+one) # both group roots on the one local NVMe disk
 	install -d -m 0755 /mnt/nvme
-	blkid "${disks[0]}" >/dev/null 2>&1 || mkfs.ext4 -q -F -L az1-nvme "${disks[0]}"
-	mount -o noatime "${disks[0]}" /mnt/nvme
-fi
-for i in 0 1; do
-	g=${groups[$i]}
-	install -d -m 0755 "/mnt/$g"
-	if (( ${#disks[@]} == 2 )); then
-		d=${disks[$i]}
-		if ! mountpoint -q "/mnt/$g"; then
-			blkid "$d" >/dev/null 2>&1 || mkfs.ext4 -q -F -L "az1-$g" "$d"
-			mount -o noatime "$d" "/mnt/$g"
-		fi
-	elif (( ${#disks[@]} == 1 )) && ! mountpoint -q "/mnt/$g"; then
+	mountpoint -q /mnt/nvme || { fmt "$d1" az1-nvme; mount -o noatime "$d1" /mnt/nvme; }
+	for g in a b; do
 		install -d -m 0755 "/mnt/nvme/$g"
-		mount --bind "/mnt/nvme/$g" "/mnt/$g"
-	fi
-done
+		mountpoint -q "/mnt/$g" || mount --bind "/mnt/nvme/$g" "/mnt/$g"
+	done
+	;;
+temp) ;; # directories on the temporary disk already mounted on /mnt
+*)
+	echo "az1-groups: unknown disk decision '$kind'" >&2
+	exit 1
+	;;
+esac
 for g in a b; do
 	install -d -o "sw$g" -g "sw$g" -m 0750 "/mnt/$g"
 	for d in run tmp gocache gopath; do install -d -o "sw$g" -g "sw$g" -m 0750 "/mnt/$g/$d"; done
@@ -102,6 +103,7 @@ set -euo pipefail
 g=\${1:?usage: az1-run a|b CMD...}; shift
 [[ \$g == a || \$g == b ]] || { echo "group must be a or b" >&2; exit 2; }
 (( \$# > 0 )) || { echo "usage: az1-run a|b CMD..." >&2; exit 2; }
+systemctl is-active --quiet az1-groups.service || { echo "az1-run: az1-groups.service is not active (the group roots are not ready); refusing" >&2; exit 1; }
 marker=/run/standing/job-\$g-\$\$
 touch "\$marker"
 trap 'rm -f -- "\$marker"' EXIT

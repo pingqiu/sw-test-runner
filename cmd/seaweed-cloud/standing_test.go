@@ -695,3 +695,98 @@ func TestStandingSharedRGTouchesOnlyTheBoxsTaggedResources(t *testing.T) {
 		}
 	}
 }
+
+// The --shared-rg flag must match the pinned identity on every action. With an RG name valid in either mode (the
+// dedicated pattern), the first parse check passes, so only the pinned-mode guard can refuse: a shared box asked
+// without the flag, and a dedicated box asked with it, are refused before any tool call.
+func TestStandingSharedRGFlagMustMatchThePinnedIdentity(t *testing.T) {
+	f, _ := setupStanding(t)
+	shared := writeVars(t, `,"create_resource_group":false`)
+	if r := standingRun(t, append(planArgs(shared), "--shared-rg")...); r.Code != "OK" {
+		t.Fatalf("shared plan on a dedicated-pattern RG: %+v", r)
+	}
+	if r := standingRun(t, append(tokArgs("apply"), "--shared-rg")...); r.Code != "OK" {
+		t.Fatalf("shared apply: %+v", r)
+	}
+	n := len(f.calls)
+	if r := standingRun(t, append([]string{"status"}, target(tRG)...)...); r.Code != "REFUSED" || !strings.Contains(r.Reason, "shared_rg=true") || len(f.calls) != n {
+		t.Fatalf("status without --shared-rg on a shared box: %+v (calls %d->%d)", r, n, len(f.calls))
+	}
+
+	g, vars := setupStanding(t) // a dedicated box
+	if r := standingRun(t, planArgs(vars)...); r.Code != "OK" {
+		t.Fatalf("plan: %+v", r)
+	}
+	if r := standingRun(t, tokArgs("apply")...); r.Code != "OK" {
+		t.Fatalf("apply: %+v", r)
+	}
+	n = len(g.calls)
+	if r := standingRun(t, append(append([]string{"status"}, target(tRG)...), "--shared-rg")...); r.Code != "REFUSED" || !strings.Contains(r.Reason, "shared_rg=false") || len(g.calls) != n {
+		t.Fatalf("status with --shared-rg on a dedicated box: %+v (calls %d->%d)", r, n, len(g.calls))
+	}
+}
+
+// Any valid Azure RG name, one character included, is accepted with --shared-rg; a name ending in a period, or one
+// over 90 characters, is not; without --shared-rg only the dedicated pattern is.
+func TestStandingSharedRGNameBoundaries(t *testing.T) {
+	for _, c := range []struct {
+		rg     string
+		shared bool
+		want   bool
+	}{
+		{"a", true, true}, {"seaweedfs-lab", true, true}, {"Lab_(1).x", true, true}, {strings.Repeat("a", 90), true, true},
+		{"a.", true, false}, {strings.Repeat("a", 91), true, false}, {"", true, false}, {"a b", true, false},
+		{"seaweedfs-lab", false, false}, {tRG, false, true}, {tRG, true, true},
+	} {
+		if got := standingRGAllowed(c.rg, c.shared); got != c.want {
+			t.Errorf("standingRGAllowed(%q, %v) = %v; want %v", c.rg, c.shared, got, c.want)
+		}
+	}
+}
+
+// az1-disks.sh decides where the test groups' roots go, and refuses rather than guess: a failed lsblk, more than
+// two local NVMe disks, or (with none) a /mnt that is not a mounted disk separate from the OS disk all refuse, so
+// the test store never lands on the OS disk. Stubs stand in for lsblk and findmnt; no disk is touched.
+func TestStandingGroupDiskDecision(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bash disk decision runs on Linux")
+	}
+	bin := t.TempDir()
+	_ = os.WriteFile(filepath.Join(bin, "lsblk"), []byte("#!/bin/bash\n[ -n \"$LSBLK_FAIL\" ] && exit 1\nprintf '%b' \"$LSBLK_OUT\"\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(bin, "findmnt"), []byte("#!/bin/bash\ncase \"$4\" in /mnt) [ -n \"$MNT_SRC\" ] || exit 1; echo \"$MNT_SRC\";; /) echo \"$ROOT_SRC\";; esac\n"), 0o755)
+	script := filepath.Join("..", "..", "provision", "standing", "az1-disks.sh")
+	nvme := func(names ...string) string {
+		var b strings.Builder
+		b.WriteString("sda Virtual Disk\n")
+		for _, n := range names {
+			b.WriteString(n + " Microsoft NVMe Direct Disk\n")
+		}
+		return b.String()
+	}
+	for _, c := range []struct {
+		name string
+		env  []string
+		ok   bool
+		want string
+	}{
+		{"two disks, sorted", []string{"LSBLK_OUT=" + nvme("nvme1n1", "nvme0n1")}, true, "two /dev/nvme0n1 /dev/nvme1n1"},
+		{"one disk", []string{"LSBLK_OUT=" + nvme("nvme0n1")}, true, "one /dev/nvme0n1"},
+		{"temp disk on /mnt", []string{"LSBLK_OUT=" + nvme(), "MNT_SRC=/dev/sdb1", "ROOT_SRC=/dev/sda1"}, true, "temp /dev/sdb1"},
+		{"lsblk fails", []string{"LSBLK_FAIL=1"}, false, "lsblk failed"},
+		{"three disks", []string{"LSBLK_OUT=" + nvme("nvme0n1", "nvme1n1", "nvme2n1")}, false, "expected at most 2"},
+		{"no disk, /mnt not mounted", []string{"LSBLK_OUT=" + nvme(), "ROOT_SRC=/dev/sda1"}, false, "not a mounted temporary disk"},
+		{"no disk, /mnt on the OS disk", []string{"LSBLK_OUT=" + nvme(), "MNT_SRC=/dev/sda1", "ROOT_SRC=/dev/sda1"}, false, "on the OS disk"},
+	} {
+		cmd := exec.Command("bash", script)
+		cmd.Env = append([]string{"PATH=" + bin + ":/usr/bin:/bin"}, c.env...)
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		err := cmd.Run()
+		switch {
+		case c.ok && (err != nil || strings.TrimSpace(out.String()) != c.want):
+			t.Errorf("%s: %v %q %q; want %q", c.name, err, out.String(), errb.String(), c.want)
+		case !c.ok && (err == nil || out.Len() != 0 || !strings.Contains(errb.String(), c.want)):
+			t.Errorf("%s: err %v out %q stderr %q; want a refusal naming %q and nothing on stdout", c.name, err, out.String(), errb.String(), c.want)
+		}
+	}
+}

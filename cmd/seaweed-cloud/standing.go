@@ -57,7 +57,7 @@ var (
 	standingName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,23}$`)
 	standingRG   = regexp.MustCompile(`^rg-[a-z0-9]+-standing-[0-9]{8}$`)
 	// azureRGName is any valid Azure RG name; it is accepted only with --shared-rg.
-	azureRGName   = regexp.MustCompile(`^[A-Za-z0-9._()-]{1,89}[A-Za-z0-9_()-]$`)
+	azureRGName   = regexp.MustCompile(`^[A-Za-z0-9._()-]{0,89}[A-Za-z0-9_()-]$`)
 	standingToken = regexp.MustCompile(`^[0-9a-f]{24}$`)
 	standingUUID  = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
 	standingGen   = regexp.MustCompile(`^g[0-9]{4}$`)
