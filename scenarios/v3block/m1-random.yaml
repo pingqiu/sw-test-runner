@@ -12,9 +12,10 @@
 # (weed master, volume, filer), its own blockmaster and holders, its own work
 # directory and its own NVMe NQN prefix. v3_run_plan derives all of them from
 # port_base and run_tag (default: the run id), and nothing here fixes a port
-# or a path. Give concurrent runs port_base values 1000 apart (20000, 21000,
+# or a path. Give concurrent runs port_base values 1000 apart (10000, 11000,
 # ...; the run uses port_base .. port_base+10*pool+7 and port_base+10000 ..
-# port_base+10002) and distinct run tags ([a-z0-9], no dash).
+# port_base+10002, all below the kernel's ephemeral range, 32768 by default,
+# which the preflight refuses) and distinct run tags ([a-z0-9], no dash).
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed -env port_base=21000 -env run_tag=n1 -env gen_seed=7 \
