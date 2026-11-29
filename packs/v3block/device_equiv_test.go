@@ -329,34 +329,43 @@ func TestDeviceEquivalenceRedControls(t *testing.T) {
 	}
 }
 
-// The declared write records the holder's HeadLSN right after the ack as
-// lsn (FM's net_cut.write_lsn), and an unknown frontier as lsn_unread, the
-// write still ok either way.
+// The declared write records the holder's HeadLSN right before its I/O as
+// lsn_before and right after the ack as lsn (FM's net_cut.write_lsn): the
+// write's own LSN lies in (lsn_before, lsn], since HeadLSN after the ack is
+// only an upper bound (a guest flush's barrier records count too). An
+// unreadable read is recorded as <name>_unread, the write still ok.
 func TestDeclaredWriteRecordsItsLSN(t *testing.T) {
 	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
 	dd := eqRule{"dd if=", []eqAnswer{{}}}
 	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
+	head := func(lsn int, known bool) eqAnswer {
+		return eqAnswer{out: fmt.Sprintf(`{"Volumes":[{"VolumeID":"v1","FrontierKnown":%v,"HeadLSN":%d}]}`, known, lsn)}
+	}
 	for _, c := range []struct {
-		answer string
-		lsn    any
-		unread bool
+		name                 string
+		answers              []eqAnswer
+		before, after        any
+		beforeUnread, unread bool
 	}{
-		{`{"Volumes":[{"VolumeID":"v1","FrontierKnown":true,"HeadLSN":4711}]}`, float64(4711), false},
-		{`{"Volumes":[{"VolumeID":"v1","FrontierKnown":false,"HeadLSN":4711}]}`, nil, true},
+		{"both read", []eqAnswer{head(4700, true), head(4711, true)}, float64(4700), float64(4711), false, false},
+		{"after unknown", []eqAnswer{head(4700, true), head(4711, false)}, float64(4700), nil, false, true},
+		{"before fails", []eqAnswer{{errOut: "connection refused", code: 7}, head(4711, true)}, nil, float64(4711), true, false},
 	} {
-		rules := append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: c.answer}}})
-		run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "lsn", params: one, rules: rules}})
+		rules := append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", c.answers})
+		run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: c.name, params: one, rules: rules}})
 		var done *tr.HistoryRecord
 		for i := range run.records {
 			if run.records[i].Kind == tr.HistoryComplete {
 				done = &run.records[i]
 			}
 		}
-		if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn"] != c.lsn {
-			t.Fatalf("%s: %+v", c.answer, done)
+		if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn"] != c.after || done.Result["lsn_before"] != c.before {
+			t.Fatalf("%s: %+v", c.name, done)
 		}
-		if _, ok := done.Result["lsn_unread"]; ok != c.unread {
-			t.Fatalf("%s: lsn_unread present %v, want %v (%v)", c.answer, ok, c.unread, done.Result)
+		_, bu := done.Result["lsn_before_unread"]
+		_, au := done.Result["lsn_unread"]
+		if bu != c.beforeUnread || au != c.unread {
+			t.Fatalf("%s: unread before %v after %v (%v)", c.name, bu, au, done.Result)
 		}
 	}
 }

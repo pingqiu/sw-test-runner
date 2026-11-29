@@ -79,12 +79,17 @@ type IO struct {
 // AfterRead is one command run after an ok I/O, and the fact it picks from
 // the answer. Pick durable_head_lsn: the answer is the holder's
 // /status/durable; the value is Volumes[VolumeID == volume].HeadLSN, taken
-// only while that entry's FrontierKnown is true.
+// only while that entry's FrontierKnown is true. With Before, the same read
+// also runs right before the I/O, recorded under that name: HeadLSN after
+// the ack is only an upper bound of the write's own LSN (barrier records of
+// a guest flush, trims, batched writes count too), so the write's LSN lies
+// in (before, after].
 type AfterRead struct {
 	Command               []Word `json:"command"`
 	Pick                  string `json:"pick"`
 	Volume                string `json:"volume"`
 	Result                string `json:"result"`
+	Before                string `json:"before,omitempty"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
 	Cite                  string `json:"cite"`
 }
@@ -227,8 +232,8 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 		if len(r.Command) == 0 || r.Pick != "durable_head_lsn" || r.Result == "" || r.Volume == "" || r.RunnerDeadlineSeconds <= 0 || strings.TrimSpace(r.Cite) == "" {
 			return errors.New("io: after_ok needs a command, pick durable_head_lsn, volume, result, runner_deadline_seconds and cite")
 		}
-		if io.Result[r.Result] != "" {
-			return fmt.Errorf("io: after_ok's result %q is already an io result", r.Result)
+		if io.Result[r.Result] != "" || (r.Before != "" && (io.Result[r.Before] != "" || r.Before == r.Result)) {
+			return fmt.Errorf("io: after_ok's result or before name collides with another result")
 		}
 		if err := checkWords(r.Command, defined(names)); err != nil {
 			return fmt.Errorf("io: after_ok: %w", err)
@@ -339,6 +344,11 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
+	var beforeV uint64
+	var beforeWhy string
+	if r := io.AfterOK; r != nil && r.Before != "" {
+		beforeV, beforeWhy = x.afterRead(s, ctx, r)
+	}
 	stdout, stderr, code, err := RunDetached(ctx, s.node, io.AsRoot, dir, cmd, deadline, x.poll())
 	if err != nil {
 		// No answer: its deadline ended it (what survived is abandoned and
@@ -373,6 +383,13 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 			res[r.Result+"_unread"] = why
 		} else {
 			res[r.Result] = v
+		}
+		if r.Before != "" {
+			if beforeWhy != "" {
+				res[r.Before+"_unread"] = beforeWhy
+			} else {
+				res[r.Before] = beforeV
+			}
 		}
 	}
 	return tr.OutcomeOK, res

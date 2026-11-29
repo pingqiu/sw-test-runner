@@ -146,6 +146,7 @@ func (e opEnv) writeBlockFrozen(ctx context.Context, node runner, v *opVolume, b
 	if why != "" {
 		return fail(why)
 	}
+	before, beforeWhy := headLSNFrozen(ctx, node, v)
 	_, stderr, code, res := e.runDeviceFrozen(ctx, node, writeCmdFrozen(blk, dev, lba, flush))
 	if res != nil {
 		return tr.OutcomeUnknown, res
@@ -153,7 +154,18 @@ func (e opEnv) writeBlockFrozen(ctx context.Context, node runner, v *opVolume, b
 	if code != 0 {
 		return fail(fmt.Sprintf("dd exit %d: %s", code, firstLine(stderr)))
 	}
-	return tr.OutcomeOK, nil
+	out := map[string]any{}
+	if after, why := headLSNFrozen(ctx, node, v); why != "" {
+		out["lsn_unread"] = why
+	} else {
+		out["lsn"] = after
+	}
+	if beforeWhy != "" {
+		out["lsn_before_unread"] = beforeWhy
+	} else {
+		out["lsn_before"] = before
+	}
+	return tr.OutcomeOK, out
 }
 
 func v3OpWriteFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -194,11 +206,7 @@ func v3OpWriteFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 		}
 		v.Written[strconv.FormatUint(lba, 10)] = true
 		last, err = recordBounded(ctx, actx, e, "write", v.Name, writeArgsFrozen(lba, want, round, flush), func(ctx context.Context) (string, map[string]any) {
-			out, res := e.writeBlockFrozen(ctx, node, v, blk, lba, flush)
-			if out == tr.OutcomeOK {
-				res = writeLSNFrozen(ctx, node, v, res)
-			}
-			return out, res
+			return e.writeBlockFrozen(ctx, node, v, blk, lba, flush)
 		})
 		if err != nil {
 			return nil, err
@@ -277,25 +285,21 @@ func v3OpReadFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	return last, nil
 }
 
-// writeLSNFrozen is the write's after_ok read (T8 G3b, FM's write_lsn): the
-// holder's /status/durable right after the acknowledged write, its
-// Volumes[VolumeID].HeadLSN while FrontierKnown, recorded as lsn, or
-// lsn_unread with why; it never changes the outcome.
-func writeLSNFrozen(ctx context.Context, node runner, v *opVolume, res map[string]any) map[string]any {
-	if res == nil {
-		res = map[string]any{}
-	}
+// headLSNFrozen is the write's after_ok read (T8 G3b, FM's write_lsn): the
+// holder's /status/durable, its Volumes[VolumeID].HeadLSN while
+// FrontierKnown, or why it read nothing. The write reads it right before
+// its I/O (lsn_before) and right after the ack (lsn): the write's own LSN
+// lies in (lsn_before, lsn].
+func headLSNFrozen(ctx context.Context, node runner, v *opVolume) (uint64, string) {
 	status := ""
 	if v.Cur >= 0 && v.Cur < len(v.Hosts) {
 		status = v.Hosts[v.Cur].Status
 	}
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := "curl -sS --max-time 5 " + shellQuote("http://"+status+"/status/durable?volume="+v.Name)
-	stdout, stderr, code, err := node.Run(rctx, cmd)
+	stdout, stderr, code, err := node.Run(rctx, "curl -sS --max-time 5 "+shellQuote("http://"+status+"/status/durable?volume="+v.Name))
 	if err != nil || code != 0 {
-		res["lsn_unread"] = fmt.Sprintf("the read did not answer (exit %d): %s %v", code, firstLine(stderr), err)
-		return res
+		return 0, fmt.Sprintf("the read did not answer (exit %d): %s %v", code, firstLine(stderr), err)
 	}
 	var st struct {
 		Volumes []struct {
@@ -305,8 +309,7 @@ func writeLSNFrozen(ctx context.Context, node runner, v *opVolume, res map[strin
 		}
 	}
 	if err := json.Unmarshal([]byte(stdout), &st); err != nil {
-		res["lsn_unread"] = "the status answer is not JSON: " + err.Error()
-		return res
+		return 0, "the status answer is not JSON: " + err.Error()
 	}
 	for _, x := range st.Volumes {
 		if x.VolumeID != v.Name {
@@ -314,14 +317,11 @@ func writeLSNFrozen(ctx context.Context, node runner, v *opVolume, res map[strin
 		}
 		switch {
 		case !x.FrontierKnown:
-			res["lsn_unread"] = "the store's frontier is not known"
+			return 0, "the store's frontier is not known"
 		case x.HeadLSN == nil:
-			res["lsn_unread"] = "the status names no HeadLSN"
-		default:
-			res["lsn"] = *x.HeadLSN
+			return 0, "the status names no HeadLSN"
 		}
-		return res
+		return *x.HeadLSN, ""
 	}
-	res["lsn_unread"] = "the status names no volume " + v.Name
-	return res
+	return 0, "the status names no volume " + v.Name
 }
