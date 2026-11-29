@@ -4633,6 +4633,25 @@ class FM(unittest.TestCase):
         self.assertTrue(self.has(v, 'acknowledged after cut seq', 'coverage'), v)
         self.assertNotEqual(v['verdict'], 'PASS', v)
 
+    def test_red_some_blocks_read_back_and_one_not_is_coverage_naming_it(self):
+        # #208 review: lba 5 written after the cut and never read back on
+        # host 1, while lba 0 and lba 1 are: coverage naming lba 5, not PASS.
+        v = self.fm(unread_after=True)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'blocks [5] acknowledged on host 0 before move seq', 'coverage'), v)
+        self.assertTrue(self.has(v, '(0 write(s) in cut seq', 'coverage'), v)
+        self.assertTrue(self.has(v, '1 acknowledged after cut seq', 'coverage'), v)
+        # the LSN mapping: lba 5 at LSN 4, above the kept LSN 3 (an uncounted
+        # loss), or below the kept LSN 4 (an unverified image block)
+        base = dict(timer_on=True, lsn=True, read1='b' * 64, unread_after=True)
+        v = self.fm(kept_lsn=3, last0=(7, 3), **base)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'blocks [5] acknowledged on host 0 before move seq', 'coverage'), v)
+        self.assertTrue(self.has(v, '(0 write(s) in the kept LSN 3 image unverified, 1 above it uncounted', 'coverage'), v)
+        v = self.fm(kept_lsn=4, last0=(7, 4), **base)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, '(1 write(s) in the kept LSN 4 image unverified, 0 above it uncounted', 'coverage'), v)
+
     # (4) two holders, with no kill drawn
     def test_red_host_0_acknowledges_after_host_1_serves(self):
         v = self.fm(ack0_after_serving=True)

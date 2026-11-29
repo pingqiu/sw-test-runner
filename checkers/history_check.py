@@ -2783,7 +2783,9 @@ def fm(recs):
     its in-cut value); the move's kept generation equals host 1's first
     observed one. (3) the writes acknowledged after the image's cut are an
     expected, COUNTED loss, reported (lost of acknowledged, unread), never
-    silently zero: unread ones are coverage; a loss before that cut is a
+    silently zero: every block written before the move must be read back on
+    host 1, each one not read back is coverage, named (its in-image value
+    unverified or its loss uncounted); a loss before that cut is a
     violation. (4) with no kill of host 0's holder between the cut and the
     move, host 0's last acknowledgement precedes host 1's first serving
     observation. (5) after the move, host 0 never serves the volume again,
@@ -2995,11 +2997,19 @@ def fm(recs):
                     f.append('%s: host 1\'s image after move seq %d is a mix: blocks %s read values written above the kept LSN %d' % (name, minv['seq'], sorted(newer), kept_lsn))
                 if ok:
                     lost = [i for i, got in out if got != i['args']['sha256']]
-                    unread = [i for lba, ws in writes.items() if lba not in reads for i, c in ws if lsn_of(c)[0] >= kept_lsn]
+                    unread = [i for lba, ws in writes.items() if lba not in reads for i, c in ws if lsn_of(c)[1] > kept_lsn and lsn_of(c)[0] >= kept_lsn]
                     notes.append('%s: host 1\'s image is the kept LSN %d (the product\'s answer); acknowledged above it, lost on host 1 (expected, counted): %d of %d read back, %d not read back; '
                                  'straddling it (either): %d' % (name, kept_lsn, len(lost), len(out), len(unread), len(eith)))
-                    if unread and not out:
-                        f.append(Coverage('%s: %d write(s) acknowledged above the kept LSN %d and none read back on host 1: the loss is not counted' % (name, len(unread), kept_lsn)))
+                    # Every block written before the move is an obligation:
+                    # one never read back on host 1 leaves its in-image value
+                    # unverified or its loss uncounted: coverage, named.
+                    gone = sorted(lba for lba in writes if lba not in reads)
+                    if gone:
+                        sides = [lsn_of(c) for lba in gone for _, c in writes[lba]]
+                        f.append(Coverage('%s: blocks %s acknowledged on host 0 before move seq %d never read back on host 1 (%d write(s) in the kept LSN %d image unverified, '
+                                          '%d above it uncounted, %d straddling it): the image and the loss not fully judged'
+                                          % (name, gone, minv['seq'], sum(a <= kept_lsn for b, a in sides), kept_lsn,
+                                             sum(a > kept_lsn and b >= kept_lsn for b, a in sides), sum(b < kept_lsn < a for b, a in sides))))
             elif not quiet:
                 f.append(Coverage('%s: %s, and host 0\'s cut timer and snapshot schedule not recorded off: host 0 may have cut by itself, '
                                   'host 1\'s image not judged' % (name, 'writes overlapped: the LSN mapping is not used' if overlapped else 'no write recorded with its LSN')))
@@ -3027,9 +3037,15 @@ def fm(recs):
                               for i, c in ws if i['mono_ns'] > cand[1]['mono_ns']]
                     notes.append('%s: host 1\'s image is cut seq %d (%s); acknowledged after it, lost on host 1 (expected, counted): %d of %d read back, %d not read back'
                                  % (name, cand[0]['seq'], cand[2], len(lost), len(acked), len(unread)))
-                    if unread and not acked:
-                        f.append(Coverage('%s: %d write(s) acknowledged after cut seq %d and none read back on host 1: the loss is not counted'
-                                          % (name, len(unread), cand[0]['seq'])))
+                    # Every block written before the move is an obligation:
+                    # one never read back on host 1 is coverage, named.
+                    gone = sorted(lba for lba in writes if lba not in reads)
+                    if gone:
+                        gw = [(i, c) for lba in gone for i, c in writes[lba]]
+                        f.append(Coverage('%s: blocks %s acknowledged on host 0 before move seq %d never read back on host 1 (%d write(s) in cut seq %d unverified, '
+                                          '%d acknowledged after cut seq %d uncounted): the image and the loss not fully judged'
+                                          % (name, gone, minv['seq'], sum(c['mono_ns'] < cand[0]['mono_ns'] for i, c in gw), cand[0]['seq'],
+                                             sum(i['mono_ns'] > cand[1]['mono_ns'] for i, c in gw), cand[0]['seq'])))
             # The kept generation against host 1's first observed one: each
             # side is required; a missing one is never a silent agreement.
             kept = (mcomp.get('result') or {}).get(nc['kept_gen'])
