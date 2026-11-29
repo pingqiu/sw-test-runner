@@ -584,9 +584,15 @@ def c0(recs):
     (args.expect == "refused", one step of the scenario), never by verb.
     An I/O expected NOT to answer ok (args.expect == "not_ok", a device
     step of the scenario: a read or write to a holder past its fence) is
-    judged by that declaration alone: an ok answer is the finding, an
-    unknown or a refusal is the declared outcome (not an unresolved one;
-    a write's unknown is still placed by C6 and its data judged by C1).
+    accepted only on a cut-off host: its args.host is the host of a
+    net_cut fault (fault_key "net_cut:<host>") and its invocation lies
+    inside that fault's proven window (after the ok fault_apply's
+    completion, before the fault_restore's invocation); anywhere else the
+    declaration is the finding ("not_ok declared outside a cut-off host's
+    fence"). Inside, it is judged by that declaration: an ok answer is the
+    finding, an unknown or a refusal is the declared outcome (not an
+    unresolved one; a write's unknown is still placed by C6 and its data
+    judged by C1; NH and FM judge an ok past the fence too).
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
@@ -595,6 +601,7 @@ def c0(recs):
     env = []   # a stalled master restart stopped by something the history does not name: unknown environment
     declared_not_ok = []   # (invoke, complete) of the steps declared expect not_ok
     ops_ = operations(recs)
+    cut_windows = net_cut_windows(ops_)
     if not ops_:
         return verdict([Coverage('no operation in the history: nothing was exercised')])
     earlier = superseded(recs)
@@ -626,6 +633,8 @@ def c0(recs):
             declared_not_ok.append((inv, comp))
         if comp is None:
             f.append('no completion: ' + name)
+        elif not_ok and not in_cut_window(inv, cut_windows):
+            f.append("not_ok declared outside a cut-off host's fence: %s (host %r)" % (name, (inv.get('args') or {}).get('host')))
         elif not_ok:
             if comp['outcome'] == 'ok':
                 f.append('declared not ok (expect not_ok) answered ok: ' + name)
@@ -696,6 +705,30 @@ def c0(recs):
     if not f and not env and notok_notes:
         return {'verdict': 'PASS', 'findings': notok_notes, 'judged': judged}   # notes only: the PASS shows what was excused
     return verdict(f + [Note(x) for x in env] + notok_notes, judged=judged)
+
+
+def net_cut_windows(ops_):
+    """The proven cut windows of the history: (host, start, end), start the
+    seq of an ok net_cut fault_apply's completion, end the seq of the
+    fault_restore's invocation of the same key (None while none came)."""
+    out, open_ = [], {}
+    for inv, comp in ops_:
+        key = str((inv.get('args') or {}).get('fault_key') or '')
+        if not key.startswith('net_cut:'):
+            continue
+        if inv['verb'] == 'fault_apply' and comp is not None and comp['outcome'] == 'ok':
+            open_[key] = len(out)
+            out.append([key[len('net_cut:'):], comp['seq'], None])
+        elif inv['verb'] == 'fault_restore' and key in open_:
+            out[open_.pop(key)][2] = inv['seq']
+    return [tuple(w) for w in out]
+
+
+def in_cut_window(inv, windows):
+    """Whether a not_ok step is on a cut-off host: its args.host is a cut's
+    host and its invocation lies inside that cut's proven window."""
+    host = (inv.get('args') or {}).get('host')
+    return any(host == h and s < inv['seq'] and (e is None or inv['seq'] < e) for h, s, e in windows)
 
 
 def stall_of(recs, inv, comp):

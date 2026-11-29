@@ -759,3 +759,30 @@ func TestExpectNotOKRefusedOffDeviceSteps(t *testing.T) {
 		}
 	}
 }
+
+// expect not_ok at run time: a read of host 0's volume (the cut host)
+// declaring it runs and records it; the same read of a volume on host 1,
+// or in a run without the topology, is refused before anything runs (the
+// action's not_ok_when: volume.host equals host0). C0 is the binding rule.
+func TestExpectNotOKOnlyOnTheCutHost(t *testing.T) {
+	sum := strings.Repeat("ab", 32)
+	rules := []eqRule{{"subsysnqn", []eqAnswer{{out: scanOne}}}, {"skip=", []eqAnswer{{out: sum + "\n"}}}}
+	read := func(netns string, topology bool) eqRun {
+		vs := eqVolumes()
+		vs[0].Hosts[0].Netns = netns
+		vars := map[string]string{}
+		if topology {
+			vars[cutSpecVar] = "cut-x"
+		}
+		return runEq(t, blockActions.Handler("v3_op_read"), eqCase{name: "read", vols: vs, vars: vars,
+			params: map[string]string{"volume": "v1", "lbas": "7", "expect": "not_ok"}, rules: rules}, true)
+	}
+	if r := read("cut-x", true); r.err != nil || r.records[0].Args["expect"] != "not_ok" || r.records[0].Args["host"] != "host0" {
+		t.Fatalf("host 0: %v %+v", r.err, r.records)
+	}
+	for name, r := range map[string]eqRun{"host 1": read("", true), "no topology": read("", false)} {
+		if r.err == nil || !strings.Contains(r.err.Error(), "not_ok_when does not hold") || len(r.calls) != 0 {
+			t.Errorf("%s: %v (calls %q)", name, r.err, r.calls)
+		}
+	}
+}

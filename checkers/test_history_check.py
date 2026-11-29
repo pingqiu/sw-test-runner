@@ -54,56 +54,88 @@ class Green(unittest.TestCase):
 
 class ExpectNotOK(unittest.TestCase):
     """C0 and a device step declared not to answer ok (args.expect
-    "not_ok"): its unknown is the declared outcome; an ok answer is the
-    finding; an undeclared unknown read stays unresolved (red control)."""
+    "not_ok"): accepted only on a cut-off host (args.host the net_cut
+    fault's host, the invocation inside its proven window); there its
+    unknown is the declared outcome and an ok answer the finding; anywhere
+    else the declaration is the finding; an undeclared unknown read stays
+    unresolved (red control)."""
 
-    def history(self, outcome, expect=True):
+    def history(self, outcome, expect=True, host='host0', where='inside'):
+        """The M0 fixture with, after seq 73: a proven net_cut of host0
+        (fault_apply ok ... fault_restore ok) and a read of v2 on `host`
+        placed inside the window, before it, or with no cut at all."""
         recs = load()
         at = next(i for i, r in enumerate(recs) if r['seq'] == 73)
-        args = {'lba': 4095}
+        args = {'lba': 4095, 'host': host}
         if expect:
             args['expect'] = 'not_ok'
         res = {'sha256': recs[at]['result']['sha256']} if outcome == 'ok' else {'detail': 'timeout after 15s'}
+        key = {'fault_key': 'net_cut:host0'}
+
+        def pair(n, op, verb, a, out, r, vol=''):
+            return [{'_id': n, 'kind': 'invoke', 'client': 'c1', 'op': op, 'verb': verb, 'volume': vol, 'args': a},
+                    {'_id': n + 'c', '_of': n, 'kind': 'complete', 'client': 'c1', 'op': op, 'verb': verb, 'volume': vol, 'outcome': out, 'result': r}]
+        cut = pair('cut', 'Env.NetCut', 'fault_apply', key, 'ok', {'probe': 'timeout'})
+        uncut = pair('uncut', 'Env.NetUncut', 'fault_restore', key, 'ok', {'probe': 'open'})
+        read = pair('read', 'Guest.Read', 'read', args, outcome, res, 'v2')
+        added = {'inside': cut + read + uncut, 'before': read + cut + uncut, 'nocut': read}[where]
         mono = recs[at]['mono_ns']
-        recs[at + 1:at + 1] = [
-            {'seq': 0, 'kind': 'invoke', 'client': 'c1', 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v2', 'args': args, 'mono_ns': mono + 1},
-            {'seq': 1, 'kind': 'complete', 'of': 0, 'client': 'c1', 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v2', 'mono_ns': mono + 2, 'outcome': outcome, 'result': res},
-        ]
-        # renumber: the inserted completion links to the inserted invocation
+        for i, r in enumerate(added, 1):
+            r['mono_ns'] = mono + i
+        recs[at + 1:at + 1] = added
+        old = {}
         for i, r in enumerate(recs, 1):
-            r['_old'] = r['seq']
+            if '_id' not in r:
+                old[r['seq']] = i
             r['seq'] = i
-        recs[at + 2]['of'] = recs[at + 1]['seq']
-        old = {r['_old']: r['seq'] for r in recs if r is not recs[at + 1] and r is not recs[at + 2]}
+        ids = {r['_id']: r['seq'] for r in recs if '_id' in r}
         for r in recs:
-            if r['kind'] == 'complete' and r is not recs[at + 2]:
-                r['of'] = old[r['of']]
-        for r in recs:
-            del r['_old']
+            if r['kind'] == 'complete':
+                r['of'] = ids[r.pop('_of')] if '_of' in r else old[r['of']]
+            r.pop('_id', None)
+        self.read_seq = ids['read']
         return recs
 
-    def test_declared_not_ok_unknown_passes(self):
-        v = hc.check(dump(self.history('unknown')))['C0']
+    def c0(self, *a, **kw):
+        return hc.check(dump(self.history(*a, **kw)))['C0']
+
+    def test_declared_not_ok_on_the_cut_host_inside_the_cut_passes(self):
+        v = self.c0('unknown')
         self.assertEqual(v['verdict'], 'PASS', v)
         # the PASS shows how many answers were excused, and where
         notes = [str(x) for x in v['findings'] if str(x).startswith('declared not ok: ')]
-        self.assertEqual(notes, ['declared not ok: 1 (seq 74 read v2); answers excused: 1'], v)
+        self.assertEqual(notes, ['declared not ok: 1 (seq %d read v2); answers excused: 1' % self.read_seq], v)
 
     def test_no_declaration_no_note(self):
         v = hc.check(dump(load()))['C0']
         self.assertFalse(any(str(x).startswith('declared not ok') for x in v['findings']), v)
 
     def test_answered_ok_is_counted_not_excused(self):
-        v = hc.check(dump(self.history('ok')))['C0']
-        self.assertIn('declared not ok: 1 (seq 74 read v2); answers excused: 0', [str(x) for x in v['findings']], v)
+        v = self.c0('ok')
+        self.assertIn('declared not ok: 1 (seq %d read v2); answers excused: 0' % self.read_seq, [str(x) for x in v['findings']], v)
 
     def test_red_declared_not_ok_answered_ok(self):
-        v = hc.check(dump(self.history('ok')))['C0']
+        v = self.c0('ok')
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(any(str(x).startswith('declared not ok (expect not_ok) answered ok: read v2') for x in v['findings']), v)
 
+    def test_red_declared_on_host1(self):
+        v = self.c0('unknown', host='host1')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith("not_ok declared outside a cut-off host's fence: read v2") for x in v['findings']), v)
+
+    def test_red_declared_before_the_cut(self):
+        v = self.c0('unknown', where='before')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith("not_ok declared outside a cut-off host's fence: read v2") for x in v['findings']), v)
+
+    def test_red_declared_with_no_cut(self):
+        v = self.c0('unknown', where='nocut')
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(str(x).startswith("not_ok declared outside a cut-off host's fence: read v2") for x in v['findings']), v)
+
     def test_red_undeclared_unknown_read_stays_unresolved(self):
-        v = hc.check(dump(self.history('unknown', expect=False)))['C0']
+        v = self.c0('unknown', expect=False)
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertTrue(any('outcome unknown: read v2' in str(x) for x in v['findings']), v)
 

@@ -184,7 +184,11 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 // ok (an I/O to a holder that has fenced: it hangs to its runner deadline
 // or fails): recorded as args.expect, judged by C0 (an ok answer is the
 // finding; an unknown or a refusal is the expected outcome, not an
-// unresolved one).
+// unresolved one). Its limits: a written scenario step's param only,
+// declared in the plan before the run, never generated (randomrun refuses
+// it at its execution boundary); a device action's only, and only where
+// the action's not_ok_when holds (the step's host is the cut one); C0
+// accepts it only inside a proven cut of that host.
 const ExpectNotOK = "not_ok"
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
@@ -337,6 +341,18 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 
 // device runs a device action: one bounded operation per item.
 func (x *Executor) device(s *scope, actx *tr.ActionContext, act tr.Action, a *Action, expect string) (map[string]string, error) {
+	if expect == ExpectNotOK {
+		if a.NotOKWhen == nil {
+			return nil, fmt.Errorf("expect %q: this action declares no not_ok_when (where an I/O may be expected not to answer ok)", ExpectNotOK)
+		}
+		hold, err := s.holds(a.NotOKWhen)
+		if err != nil {
+			return nil, fmt.Errorf("expect %q: not_ok_when: %w", ExpectNotOK, err)
+		}
+		if !hold {
+			return nil, fmt.Errorf("expect %q: not_ok_when does not hold (%s is not %q): a step may declare it only on a cut-off host", ExpectNotOK, a.NotOKWhen.Field, a.NotOKWhen.Equals)
+		}
+	}
 	items := []string{""}
 	if a.Each != "" {
 		items = strings.Fields(s.vals[a.Each])
