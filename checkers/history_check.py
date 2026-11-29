@@ -2845,7 +2845,11 @@ def fm(recs):
     silently zero: every block written before the move must be read back on
     host 1, each one not read back is coverage, named (its in-image value
     unverified or its loss uncounted); a loss before that cut is a
-    violation. (4) with no kill of host 0's holder between the cut and the
+    violation. After the move host 1 is an ordinary writer: a block it
+    wrote before its first read of it is judged against that write (the
+    latest completed, or one overlapping the read), not the image; one
+    written before the move and so rewritten is coverage (its image value
+    not verified), never counted as read back. (4) with no kill of host 0's holder between the cut and the
     move, host 0's last acknowledgement precedes host 1's first serving
     observation. (5) after the move, host 0 never serves the volume again,
     no write is answered by it, and its holder exits moved_exit with
@@ -3010,6 +3014,44 @@ def fm(recs):
                 if i['verb'] == 'read' and i.get('volume') == vol and i['seq'] > mcomp['seq'] and _fm_host(i, nc) == host1 \
                         and c is not None and c['outcome'] == 'ok':
                     reads.setdefault(i['args']['lba'], (c.get('result') or {}).get('sha256'))
+            # After the move host 1 is an ordinary writer (the architect's
+            # ruling): the value host 1's first read of a block may return is
+            # the latest of the image's value, host 1's own ok writes of it
+            # completed before the read, and its writes overlapping the read
+            # or of unknown outcome (either). A block with a host-1 write that
+            # explains the read leaves the image and loss rules (2, 3); a read
+            # that is neither that latest write nor an overlapping one FAILS.
+            # An overwrite is not a verification: a block written before the
+            # move and rewritten on host 1 before its read is coverage, named,
+            # never counted as read back.
+            w1 = [(i, c) for i, c in ops_ if i['verb'] == 'write' and i.get('volume') == vol and i['seq'] > mcomp['seq'] and _fm_host(i, nc) == host1
+                  and not (c is not None and c['outcome'] in REFUSALS)]
+            first1r = {}
+            for i, c in ops_:
+                if i['verb'] == 'read' and i.get('volume') == vol and i['seq'] > mcomp['seq'] and _fm_host(i, nc) == host1 \
+                        and c is not None and c['outcome'] == 'ok':
+                    first1r.setdefault(i['args']['lba'], (i, c))
+            overwritten = set()
+            for lba, (ri, rc) in sorted(first1r.items()):
+                mine = [(i, c) for i, c in w1 if (i.get('args') or {}).get('lba') == lba and i['seq'] < rc['seq']]
+                if not mine:
+                    continue
+                done = [(i, c) for i, c in mine if c is not None and c['outcome'] == 'ok' and c['seq'] < ri['seq']]
+                done.sort(key=lambda ic: ic[1]['seq'])
+                either = [(i, c) for i, c in mine if (i, c) not in done and (not done or c is None or c['seq'] > done[-1][0]['seq'])]
+                got = (rc.get('result') or {}).get('sha256')
+                allowed = {i['args'].get('sha256') for i, _ in either} | ({done[-1][0]['args'].get('sha256')} if done else set())
+                if done or got in allowed:
+                    reads.pop(lba, None)
+                    if lba in writes:
+                        overwritten.add(lba)
+                    if got not in allowed:
+                        f.append('%s: host 1\'s read seq %d of block %s returned %s, neither its latest write seq %d on host 1 nor one overlapping the read'
+                                 % (name, ri['seq'], lba, (got or '?')[:12], done[-1][0]['seq']))
+            if overwritten:
+                ow = sorted(overwritten)
+                f.append(Coverage('%s: image value of %s not verified: overwritten on host 1 before it was read (%d block(s))'
+                                  % (name, ('block %s' % ow[0]) if len(ow) == 1 else 'blocks %s' % ow, len(ow))))
             mres = mcomp.get('result') or {}
             kept_lsn = mres.get(nc['kept_lsn'])
             last0 = next((r for r in reversed(obs) if r.get('volume') == vol and r['seq'] < minv['seq'] and (r.get('result') or {}).get(hf) == host0), None)
@@ -3072,13 +3114,13 @@ def fm(recs):
                     f.append('%s: host 1\'s image after move seq %d is a mix: blocks %s read values written above the kept LSN %d' % (name, minv['seq'], sorted(newer), kept_lsn))
                 if ok:
                     lost = [i for i, got in out if got != i['args']['sha256']]
-                    unread = [i for lba, ws in writes.items() if lba not in reads for i, c in ws if lsn_of(c)[1] > kept_lsn and lsn_of(c)[0] >= kept_lsn]
+                    unread = [i for lba, ws in writes.items() if lba not in reads and lba not in overwritten for i, c in ws if lsn_of(c)[1] > kept_lsn and lsn_of(c)[0] >= kept_lsn]
                     notes.append('%s: host 1\'s image is the kept LSN %d (the product\'s answer); acknowledged above it, lost on host 1 (expected, counted): %d of %d read back, %d not read back; '
                                  'straddling it (either): %d' % (name, kept_lsn, len(lost), len(out), len(unread), len(eith)))
                     # Every block written before the move is an obligation:
                     # one never read back on host 1 leaves its in-image value
                     # unverified or its loss uncounted: coverage, named.
-                    gone = sorted(lba for lba in writes if lba not in reads)
+                    gone = sorted(lba for lba in writes if lba not in reads and lba not in overwritten)
                     if gone:
                         sides = [lsn_of(c) for lba in gone for _, c in writes[lba]]
                         f.append(Coverage('%s: blocks %s acknowledged on host 0 before move seq %d never read back on host 1 (%d write(s) in the kept LSN %d image unverified, '
@@ -3108,13 +3150,13 @@ def fm(recs):
                     cand, out = fit
                     acked = [i for i, _ in out]
                     lost = [i for i, got in out if got != i['args']['sha256']]
-                    unread = [i for lba, ws in writes.items() if lba not in reads
+                    unread = [i for lba, ws in writes.items() if lba not in reads and lba not in overwritten
                               for i, c in ws if i['mono_ns'] > cand[1]['mono_ns']]
                     notes.append('%s: host 1\'s image is cut seq %d (%s); acknowledged after it, lost on host 1 (expected, counted): %d of %d read back, %d not read back'
                                  % (name, cand[0]['seq'], cand[2], len(lost), len(acked), len(unread)))
                     # Every block written before the move is an obligation:
                     # one never read back on host 1 is coverage, named.
-                    gone = sorted(lba for lba in writes if lba not in reads)
+                    gone = sorted(lba for lba in writes if lba not in reads and lba not in overwritten)
                     if gone:
                         gw = [(i, c) for lba in gone for i, c in writes[lba]]
                         f.append(Coverage('%s: blocks %s acknowledged on host 0 before move seq %d never read back on host 1 (%d write(s) in cut seq %d unverified, '

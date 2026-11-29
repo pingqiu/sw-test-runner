@@ -4426,7 +4426,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                no_dry_run=False, kept=7, gen1=None, timer_on=False, lsn=False, kept_lsn=None, last0=None, master_restart_at=None,
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
-               no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False):
+               no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4509,6 +4509,9 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
         # a host-0 write answered after host 1 served: two holders
         inv = add({'kind': 'invoke', 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'args': {'lba': 2, 'sha256': A, 'host': 'host0'}}, 99)
         add({'kind': 'complete', 'of': inv['seq'], 'op': 'X.Y', 'verb': 'write', 'volume': 'v1', 'outcome': 'ok', 'result': {}}, 104)
+    if rewrite1 is not None:
+        # host 1 rewrites lba 1 after the move, before its read: (outcome, value)
+        op('write', 'v1', {'lba': 1, 'sha256': rewrite1[1], 'host': 'host1'}, rewrite1[0], w(5), 104, 104)
     op('read', 'v1', {'lba': 0, 'host': 'host1'}, 'ok', {'sha256': read0 or A}, 105, 105)
     op('read', 'v1', {'lba': 1, 'host': 'host1'}, 'ok', {'sha256': read1 or Z}, 106, 106)
     op('fault_restore', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 110, 110)
@@ -4820,6 +4823,44 @@ class FM(unittest.TestCase):
         v = self.fm(kept_lsn=4, last0=(7, 4), **base)
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertTrue(self.has(v, '(1 write(s) in the kept LSN 4 image unverified, 0 above it uncounted', 'coverage'), v)
+
+    # The architect's ruling: after the move host 1 is an ordinary writer.
+    def test_a_block_rewritten_on_host_1_is_no_false_loss(self):
+        # the smoke's case: by LSN, lba 1's image value is B (LSN 3 <= the
+        # kept 3); host 1 rewrote it (N) before reading it back N
+        N = 'n' * 64
+        base = dict(timer_on=True, lsn=True, kept_lsn=3, last0=(7, 3), read1=N)
+        self.assertTrue(self.has(self.fm(**base), 'blocks [1] lost BEFORE the kept image'), 'the red: without the rewrite it is a loss')
+        v = self.fm(rewrite1=('ok', N), **base)
+        self.assertFalse(any('lost BEFORE' in x or 'is a mix' in x for x in v['findings']), v)
+        self.assertTrue(self.has(v, 'image value of block 1 not verified: overwritten on host 1 before it was read (1 block(s))', 'coverage'), v)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertFalse(any('never read back on host 1' in x for x in v['findings']), v)
+        # the recorded-cut path: the same
+        v = self.fm(rewrite1=('ok', N), read1=N)
+        self.assertFalse(any('lost BEFORE' in x or 'is a mix' in x for x in v['findings']), v)
+        self.assertTrue(self.has(v, 'image value of block 1 not verified: overwritten on host 1 before it was read', 'coverage'), v)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+
+    def test_red_a_host_1_read_neither_the_image_nor_its_write_fails(self):
+        v = self.fm(rewrite1=('ok', 'n' * 64), read1='q' * 64)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(self.has(v, "host 1's read seq"), v)
+        self.assertTrue(self.has(v, 'of block 1 returned qqqqqqqqqqqq, neither its latest write seq'), v)
+        # the image value is no longer allowed once host 1's write completed
+        v = self.fm(rewrite1=('ok', 'n' * 64))
+        self.assertTrue(self.has(v, 'of block 1 returned zzzzzzzzzzzz, neither its latest write seq'), v)
+
+    def test_a_host_1_write_of_unknown_outcome_is_either(self):
+        N = 'n' * 64
+        # read back its value: explained by the write, the image not verified
+        v = self.fm(rewrite1=('unknown', N), read1=N)
+        self.assertFalse(any('lost BEFORE' in x or "host 1's read seq" in x for x in v['findings']), v)
+        self.assertTrue(self.has(v, 'image value of block 1 not verified', 'coverage'), v)
+        # read back the image's value: judged by the image rule, as before
+        v = self.fm(rewrite1=('unknown', N))
+        self.assertFalse(any('image value of block 1' in x or "host 1's read seq" in x for x in v['findings']), v)
+        self.assertEqual(v['verdict'], 'PASS', v)
 
     # (4) two holders, with no kill drawn
     def test_red_host_0_acknowledges_after_host_1_serves(self):
