@@ -16,9 +16,12 @@ package v3block
 // pid, start, launched, exit_status (the wrapper's file), reason (the
 // holder's final "blockvolume: exiting status=N reason=R" line,
 // cmd/blockvolume/process_exit.go:128-130)}. A holder still running at the
-// bound (or whose state cannot be read) is recorded as such, without an
-// exit (FM: not observed); an unreadable state before the relaunch decision
-// starts nothing (two holders on host 0 would be the runner's doing).
+// bound is recorded without an exit but with still_running and its /status
+// there (serving, not-ready reason, the master-wait reason and detail:
+// core/host/volume/status_server.go:193-238), a product candidate FM names;
+// one whose state cannot be read, with state_unreadable (coverage). An
+// unreadable state before the relaunch decision starts nothing (two
+// holders on host 0 would be the runner's doing).
 
 import (
 	"context"
@@ -101,6 +104,15 @@ func v3OpHostReturn(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	res["pid"], res["start"], res["launched"] = pid, start, launched
 	if why := declared.WaitGone(ctx, hnode, pid, start, wait); why != "" {
 		res["detail"] = "host 0's holder: " + why + ": no exit observed"
+		if procState(ctx, hnode, pid, start) == procRunning {
+			// Running at the bound with the master reachable again: a product
+			// candidate (it should have been refused moved), never "not
+			// observed". Its status there says what it is doing.
+			res["still_running"] = true
+			res["status"] = holderStatusAt(ctx, hnode, h.Status, name)
+		} else {
+			res["state_unreadable"] = true
+		}
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "holder_exit", Volume: name, Result: res}); err != nil {
 			return nil, err
 		}
@@ -127,4 +139,28 @@ func v3OpHostReturn(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	}
 	actx.Log("  host_return(%s): pid %s launched=%v exit %v reason %v", name, pid, launched, res["exit_status"], res["reason"])
 	return map[string]string{"value": tr.OutcomeOK}, nil
+}
+
+// holderStatusAt is a holder's /status of vol at one look: whether it
+// serves, why not (NotReadyReason), and its master wait (Reason, Detail,
+// SinceMs), or read false.
+func holderStatusAt(ctx context.Context, node runner, statusAddr, vol string) map[string]any {
+	stdout, _, code, err := node.Run(ctx, "curl -s -m 2 "+shellQuote("http://"+statusAddr+"/status?volume="+vol))
+	var st struct {
+		vsStatus
+		NotReadyReason string
+		MasterWait     *struct {
+			Reason  string
+			Detail  string
+			SinceMs int64
+		}
+	}
+	if err != nil || code != 0 || json.Unmarshal([]byte(stdout), &st) != nil {
+		return map[string]any{"read": false}
+	}
+	out := map[string]any{"read": true, "serving": st.serving(vol), "epoch": st.Epoch, "authority_role": st.AuthorityRole, "not_ready_reason": st.NotReadyReason}
+	if st.MasterWait != nil {
+		out["master_wait"] = map[string]any{"reason": st.MasterWait.Reason, "detail": st.MasterWait.Detail, "since_ms": st.MasterWait.SinceMs}
+	}
+	return out
 }

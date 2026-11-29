@@ -108,15 +108,27 @@ func TestHostReturnUnreadableStartsNothing(t *testing.T) {
 	}
 }
 
-// Still running at the bound: recorded without an exit, outcome unknown.
+// Still running at the bound: recorded without an exit, outcome unknown,
+// with still_running and its /status there (what FM names); a holder whose
+// state cannot be read is state_unreadable, with no status.
 func TestHostReturnStillRunningIsNoExit(t *testing.T) {
-	node := (&fakeNode{}).on("/proc/4242/stat", ok("start 999"))
+	node := (&fakeNode{}).on("/proc/4242/stat", ok("start 999")).
+		on("127.0.0.1:21012/status?volume=v1", ok(`{"VolumeID":"v1","Epoch":3,"Healthy":true,"AuthorityRole":"primary","FrontendPrimaryReady":false,"NotReadyReason":"lease_not_held","MasterWait":{"Reason":"unreachable","SinceMs":17}}`))
 	out, err, obs := hostReturnRecords(t, node, map[string]string{"volume": "v1", "wait_seconds": "1"}, movedVolume())
 	if err != nil || out["value"] != tr.OutcomeUnknown || len(obs) != 1 {
 		t.Fatalf("%v %v %+v", out, err, obs)
 	}
-	if _, has := obs[0].Result["exit_status"]; has || !strings.Contains(obs[0].Result["detail"].(string), "still running") {
-		t.Fatalf("record %+v", obs[0].Result)
+	r := obs[0].Result
+	st, _ := r["status"].(map[string]any)
+	mw, _ := st["master_wait"].(map[string]any)
+	if _, has := r["exit_status"]; has || r["still_running"] != true || !strings.Contains(r["detail"].(string), "still running") ||
+		st["read"] != true || st["serving"] != false || st["not_ready_reason"] != "lease_not_held" || mw["reason"] != "unreachable" || mw["since_ms"] != float64(17) {
+		t.Fatalf("record %+v", r)
+	}
+	node = (&fakeNode{}).on("/proc/4242/stat", ok("start 999"), fakeAnswer{code: 3})
+	_, _, obs = hostReturnRecords(t, node, map[string]string{"volume": "v1", "wait_seconds": "1"}, movedVolume())
+	if len(obs) != 1 || obs[0].Result["state_unreadable"] != true || obs[0].Result["status"] != nil || obs[0].Result["still_running"] != nil {
+		t.Fatalf("unreadable: %+v", obs)
 	}
 }
 
