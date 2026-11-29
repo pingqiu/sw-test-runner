@@ -208,14 +208,15 @@ cut_json() {
     "$1" "$table" "$(date +%s%N)" "${fpid:-0}" "${fsec:-0}" "${pstate:-}" "$(printf '%s' "$2" | tr -d '"\\')"
 }
 
-# table_state NETNS TABLE: yes (table inet TABLE is listed inside NETNS), no
-# (nft answers that it does not exist), or unreadable (any other failure:
-# never taken for absence).
+# table_state NETNS TABLE: yes or no from a listing of the namespace's inet
+# tables that SUCCEEDED (TABLE is in it or not); unreadable when the listing
+# itself fails (the namespace, ip or nft missing, or any other error): an
+# error text is never taken for the table's absence. OWN_NFT (a control)
+# replaces the nft command of this read.
 table_state() {
   local out
-  if out=$(ip netns exec "$1" nft list table inet "$2" 2>&1); then echo yes
-  elif printf '%s' "$out" | grep -q 'No such file or directory'; then echo no
-  else echo unreadable; fi
+  out=$(ip netns exec "$1" "${OWN_NFT:-nft}" list tables inet 2> /dev/null) || { echo unreadable; return 0; }
+  printf '%s\n' "$out" | grep -qxF -- "table inet $2" && echo yes || echo no
 }
 
 # armed_failsafes WORK: the pids of the run's cut fail-safes (ledger name
@@ -228,20 +229,39 @@ armed_failsafes() {
   return 0
 }
 
-# ns_id NETNS: the identity of network namespace NETNS (the device and
-# inode of the namespace its name is bound to), "absent" when no such name
-# exists, "unreadable" when it cannot be read.
-ns_id() {
-  local f=${OWN_NETNS_DIR:-/var/run/netns}/$1
-  [ -e "$f" ] || { echo absent; return 0; }
-  stat -L -c '%d:%i' "$f" 2> /dev/null || echo unreadable
+# in_listing DIR NAME: exit 0 when a listing of directory DIR succeeds and
+# holds NAME, 1 when it succeeds without it, 2 when DIR cannot be listed.
+in_listing() {
+  local names
+  [ -d "$1" ] || return 2
+  names=$(ls -A "$1" 2> /dev/null) || return 2
+  printf '%s\n' "$names" | grep -qxF -- "$2"
 }
 
-# link_id LINK: the ifindex of LINK in the root namespace, "absent" when no
-# such link exists, "unreadable" when it cannot be read.
+# ns_id NETNS: the identity of network namespace NETNS (the device and
+# inode of the namespace its name is bound to); "absent" only when a
+# listing that succeeded shows no such name (the namespace directory, or,
+# when that directory does not exist, its parent's); "unreadable" otherwise.
+ns_id() {
+  local d=${OWN_NETNS_DIR:-/var/run/netns}
+  if [ -e "$d/$1" ]; then stat -L -c '%d:%i' "$d/$1" 2> /dev/null || echo unreadable; return 0; fi
+  if [ -d "$d" ]; then in_listing "$d" "$1"; else in_listing "$(dirname "$d")" "$(basename "$d")"; fi
+  case $? in 1) echo absent ;; *) echo unreadable ;; esac
+}
+
+# link_id LINK: the ifindex of LINK in the root namespace; "absent" only
+# when a listing of /sys/class/net that succeeded shows no such link;
+# "unreadable" otherwise.
 link_id() {
-  [ -e "/sys/class/net/$1" ] || { echo absent; return 0; }
-  cat "/sys/class/net/$1/ifindex" 2> /dev/null || echo unreadable
+  if [ -e "/sys/class/net/$1" ]; then cat "/sys/class/net/$1/ifindex" 2> /dev/null || echo unreadable; return 0; fi
+  in_listing /sys/class/net "$1"
+  case $? in 1) echo absent ;; *) echo unreadable ;; esac
+}
+
+# ns_recorded WORK NETNS: the identity recorded for NETNS (its "netns"
+# record in WORK/netns), or nothing.
+ns_recorded() {
+  awk -v n="$2" '$1 == "netns" && $2 == n { print $3 }' "$1/netns" 2> /dev/null | tail -1
 }
 
 # our_netns WORK NETNS: NETNS is one this run created (a "netns" record of
@@ -462,23 +482,45 @@ netns-up)
     exit 2
   fi
   mkdir -p "$w/log"
-  # Acquire, then record: the create refuses an existing name; only what
-  # this run created is recorded, with its identity. A created object whose
-  # identity cannot be read is left in place unrecorded (never deleted by
-  # name) and named.
+  # Intent, acquire, then record. An "intent" line goes to WORK/netns
+  # BEFORE each create (no intent written, nothing created); the create
+  # refuses an existing name, and its failure writes "released" (this run
+  # created nothing under that name). After a create, the identity record
+  # ("netns"/"veth" with the identity) resolves the intent and is the only
+  # deletion authority. A created object whose identity cannot be read or
+  # recorded leaves its intent UNRESOLVED: never deleted by name, and the
+  # teardown neither certifies nor releases the claim while that name
+  # exists (unresolved custody). OWN_TEST_NS_ID_FAIL (a control) makes the
+  # identity read after the create fail. Custody is per ATTEMPT: each
+  # intent carries a fresh attempt id, and only a "released" or identity
+  # row naming that same attempt resolves it (an earlier attempt's release
+  # of the same name never discharges a later one). Rows:
+  #   intent ATTEMPT netns NAME NET     released ATTEMPT netns NAME
+  #   netns NAME IDENTITY NET ATTEMPT
+  #   intent ATTEMPT veth NAME NETNS    released ATTEMPT veth NAME
+  #   veth NAME IFINDEX NETNS ATTEMPT
+  att=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  [ -n "$att" ] || die "no attempt id could be drawn: nothing built"
+  echo "intent $att netns $ns $net" >> "$w/netns" || die "cannot record the intent for $ns in $w/netns: nothing built"
   if ! ip netns add "$ns" 2> "$w/log/netns-up.err"; then
-    echo "m0-own: netns-up refused: network namespace $ns could not be created: $(head -1 "$w/log/netns-up.err"); nothing built, nothing recorded" >&2
+    echo "released $att netns $ns" >> "$w/netns"
+    echo "m0-own: netns-up refused: network namespace $ns could not be created: $(head -1 "$w/log/netns-up.err"); nothing built" >&2
     exit 2
   fi
   nid=$(ns_id "$ns")
-  case "$nid" in absent|unreadable) die "created network namespace $ns, but its identity is $nid: not recorded, left in place for an operator" ;; esac
-  echo "netns $ns $nid $net" >> "$w/netns" || die "cannot record $ns in $w/netns: it is left in place for an operator (identity $nid)"
+  [ -n "${OWN_TEST_NS_ID_FAIL:-}" ] && nid=unreadable
+  case "$nid" in absent|unreadable) die "created network namespace $ns, but its identity is $nid: its custody stays unresolved (the teardown keeps the claim while it exists; it is never deleted by name)" ;; esac
+  echo "netns $ns $nid $net $att" >> "$w/netns" || die "cannot record $ns in $w/netns: its custody stays unresolved (identity $nid)"
+  vatt=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  [ -n "$vatt" ] || die "no attempt id could be drawn for link $vr: not created (network namespace $ns is recorded: the teardown removes it)"
+  echo "intent $vatt veth $vr $ns" >> "$w/netns" || die "cannot record the intent for link $vr in $w/netns: not created (network namespace $ns is recorded: the teardown removes it)"
   if ! ip link add "$vr" type veth peer name "$vn" netns "$ns" 2> "$w/log/netns-up.err"; then
+    echo "released $vatt veth $vr" >> "$w/netns"
     die "link $vr could not be created: $(head -1 "$w/log/netns-up.err") (network namespace $ns is recorded: the teardown removes it)"
   fi
   lid=$(link_id "$vr")
-  case "$lid" in absent|unreadable) die "created link $vr, but its identity is $lid: not recorded (its namespace $ns is: the teardown removes it, and the pair with it)" ;; esac
-  echo "veth $vr $lid $ns" >> "$w/netns" || die "cannot record link $vr in $w/netns (its namespace $ns is recorded: the teardown removes it, and the pair with it)"
+  case "$lid" in absent|unreadable) die "created link $vr, but its identity is $lid: its custody stays unresolved (its namespace $ns is recorded: the teardown removes it, and the pair with it)" ;; esac
+  echo "veth $vr $lid $ns $vatt" >> "$w/netns" || die "cannot record link $vr in $w/netns: its custody stays unresolved (its namespace $ns is recorded: the teardown removes it, and the pair with it)"
   ip addr add "$ra/24" dev "$vr" && ip link set "$vr" up \
     && ip netns exec "$ns" ip addr add "$na/24" dev "$vn" \
     && ip netns exec "$ns" ip link set "$vn" up \
@@ -511,16 +553,31 @@ cut)
   # (its own pid, after the interpreter started and before its sleep): no
   # rule is added before that. OWN_TEST_FAILSAFE_FAIL (a control) makes the
   # helper exit before its receipt.
+  # The helper binds its delayed delete to the namespace this run ACQUIRED,
+  # never to the name: before its receipt it opens the namespace's file and
+  # checks the open object's device and inode against the identity
+  # recorded at netns-up (no receipt on a mismatch), then keeps that
+  # descriptor and, at its bound, enters THAT namespace through it
+  # (nsenter --net=/proc/self/fd/N). A namespace that later replaces the
+  # name is never touched; the held descriptor keeps the acquired one alive
+  # until the helper exits (the teardown stops the helper before it removes
+  # the namespace).
+  nsid=$(ns_recorded "$w" "$ns")
+  nsfile=${OWN_NETNS_DIR:-/var/run/netns}/$ns
   rcpt="$w/log/cut-failsafe.$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n').armed"
   fpid=$(setsid python3 -c 'import os,subprocess,sys,time
 if os.environ.get("OWN_TEST_FAILSAFE_FAIL"):
     sys.exit(1)
+fd = os.open(sys.argv[5], os.O_RDONLY)
+st = os.fstat(fd)
+if "%d:%d" % (st.st_dev, st.st_ino) != sys.argv[6]:
+    sys.exit(3)
 r = sys.argv[4]
 with open(r + ".tmp", "w") as f:
     f.write("%d\n" % os.getpid())
 os.rename(r + ".tmp", r)
 time.sleep(int(sys.argv[1]))
-subprocess.run(["ip","netns","exec",sys.argv[2],"nft","delete","table","inet",sys.argv[3]])' "$fsec" "$ns" "$table" "$rcpt" > /dev/null 2>&1 < /dev/null & echo $!)
+subprocess.run(["nsenter", "--net=/proc/self/fd/%d" % fd, "nft", "delete", "table", "inet", sys.argv[3]], pass_fds=(fd,))' "$fsec" "$ns" "$table" "$rcpt" "$nsfile" "$nsid" > /dev/null 2>&1 < /dev/null & echo $!)
   fst=$(start_of "$fpid") && echo "$fpid $fst cut-failsafe" >> "$w/owned" || {
     kill "$fpid" 2> /dev/null; fpid=0; cut_json refused "the fail-safe could not be armed and recorded: no cut added"; exit 2; }
   for i in $(seq 1 100); do [ -s "$rcpt" ] && break; [ "$(proc_state "$fpid" "$fst")" = running ] || break; sleep 0.05; done
@@ -805,8 +862,15 @@ teardown)
   # claim is kept). A namespace a process still runs in is not removed (it
   # is not this run's to kill by name). Unreadable evidence (the pids, the
   # identities, the routes) is never taken for absence.
-  if [ -s "$w/netns" ]; then
-    recs=$(cat "$w/netns") || { echo "m0-own: cannot read $w/netns: not certified" >&2; rc=1; recs=""; }
+  # The record's absence counts only from a WORK listing that succeeded;
+  # a record the listing shows must then be read, or nothing is certified.
+  in_listing "$w" netns
+  case $? in
+    0) recs=$(cat "$w/netns") || { echo "m0-own: $w/netns exists but cannot be read: not certified" >&2; rc=1; recs=""; } ;;
+    1) recs="" ;;
+    *) echo "m0-own: $w cannot be listed: its network records not certified" >&2; rc=1; recs="" ;;
+  esac
+  if [ -n "$recs" ]; then
     # Links first, by their recorded ifindex.
     while read -r kind name id rest; do
       [ "$kind" = veth ] || continue
@@ -817,10 +881,10 @@ teardown)
         *) echo "m0-own: link $name is not this run's (ifindex $(link_id "$name"), recorded $id): untouched, not certified" >&2; rc=1 ;;
       esac
     done <<< "$recs"
-    while read -r kind name id net; do
+    while read -r kind name id net _; do
       [ -n "$kind" ] || continue
       case "$kind" in
-        veth) continue ;;
+        veth|intent|released) continue ;;
         netns) ;;
         *) echo "m0-own: unrecognized record in $w/netns ($kind $name): nothing touched, not certified" >&2; rc=1; continue ;;
       esac
@@ -850,6 +914,19 @@ teardown)
         2) echo "m0-own: the routes cannot be read: $net.0/24 not certified clear" >&2; gone=0 ;;
       esac
       [ "$gone" = 1 ] && echo "m0-own: removed network namespace $name" || rc=1
+    done <<< "$recs"
+    # Unresolved custody: an intent with neither its identity record nor a
+    # release. While its name exists the run may have created it: nothing
+    # is deleted by name, the run is not certified, the claim is kept.
+    while read -r kind att what name rest; do
+      [ "$kind" = intent ] || continue
+      # Resolved only by a row of its own attempt.
+      printf '%s\n' "$recs" | awk -v a="$att" -v k="$what" -v n="$name" '($1 == k && $2 == n && $5 == a) || ($1 == "released" && $2 == a && $3 == k && $4 == n) { f = 1 } END { exit !f }' && continue
+      case "$what" in netns) cur=$(ns_id "$name") ;; veth) cur=$(link_id "$name") ;; *) cur=unreadable ;; esac
+      case "$cur" in
+        absent) echo "m0-own: $what $name: created by this run without a recorded identity, and gone now" ;;
+        *) echo "m0-own: $what $name may have been created by this run, but its identity was not recorded (custody unresolved, now $cur): not touched, not certified; remove it by hand once it is confirmed this run's" >&2; rc=1 ;;
+      esac
     done <<< "$recs"
   fi
   for h in ${holders[@]+"${holders[@]}"}; do
