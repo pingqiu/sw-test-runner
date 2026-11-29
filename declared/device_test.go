@@ -296,3 +296,38 @@ func TestDeviceParseRefusals(t *testing.T) {
 		}
 	}
 }
+
+// io.within_param shortens the I/O's runner deadline for one step: the
+// param's value in 1..the declared deadline (its default is the declared
+// one); a longer value is refused before anything runs; the description
+// is refused when the param is not an int defaulting to that deadline.
+func TestDeviceIOWithinParam(t *testing.T) {
+	desc := strings.Replace(strings.Replace(deviceDesc,
+		`"params": [{"name": "volume", "kind": "subject", "vars": true}, {"name": "blocks", "kind": "list", "item_pattern": "^[0-9]+$", "aliases": {"all": "volume.all"}, "non_empty": true}],`,
+		`"params": [{"name": "volume", "kind": "subject", "vars": true}, {"name": "blocks", "kind": "list", "item_pattern": "^[0-9]+$", "aliases": {"all": "volume.all"}, "non_empty": true}, {"name": "io_s", "kind": "int", "default": "5"}],`, 1),
+		`"runner_deadline_seconds": 5, "cite": "x.go:12",`, `"runner_deadline_seconds": 5, "within_param": "io_s", "cite": "x.go:12",`, 1)
+	if !strings.Contains(desc, `"within_param": "io_s"`) || !strings.Contains(desc, `"name": "io_s"`) {
+		t.Fatal("the description was not rewritten")
+	}
+	read := func(params map[string]string) (time.Duration, error) {
+		n := (&ruleNode{}).on("subsysnqn", answer{out: oneNS}).on("rd ", answer{out: strings.Repeat("a", 64) + "\n"})
+		x, actx, _ := deviceSetupDesc(t, desc, &SimHost{Inner: n}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+		var got time.Duration
+		x.Deadline = func(d time.Duration) time.Duration { got = d; return d }
+		_, err := x.Handler("p_read")(context.Background(), actx, tr.Action{Params: params})
+		return got, err
+	}
+	if d, err := read(map[string]string{"volume": "v1", "blocks": "1"}); err != nil || d != 5*time.Second {
+		t.Fatalf("default: %v %v", d, err)
+	}
+	if d, err := read(map[string]string{"volume": "v1", "blocks": "1", "io_s": "2"}); err != nil || d != 2*time.Second {
+		t.Fatalf("io_s 2: %v %v", d, err)
+	}
+	if _, err := read(map[string]string{"volume": "v1", "blocks": "1", "io_s": "9"}); err == nil {
+		t.Fatal("io_s above the declared deadline accepted")
+	}
+	bad := strings.Replace(desc, `{"name": "io_s", "kind": "int", "default": "5"}`, `{"name": "io_s", "kind": "int", "default": "4"}`, 1)
+	if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "within_param") {
+		t.Fatalf("a within_param whose default is not the deadline: %v", err)
+	}
+}

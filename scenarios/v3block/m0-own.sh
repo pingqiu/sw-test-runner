@@ -538,14 +538,15 @@ cut)
   [ $# -gt 0 ] || { cut_json refused "no port to cut"; exit 2; }
   for port in "$@"; do [ "$port" != 22 ] || { cut_json refused "port 22 is never cut"; exit 2; }; done
   [ "$fsec" -gt $((maxcut + barrier)) ] || { cut_json refused "fail-safe ${fsec}s does not exceed the longest cut ${maxcut}s plus the barrier ${barrier}s"; exit 2; }
+  # First: a fail-safe of an earlier cut still armed (its uncut was not
+  # proven) would delete this cut's table at ITS bound: no new cut until it
+  # is gone, whether or not that cut's table is still there.
+  old=$(armed_failsafes "$w" | tr '\n' ' ')
+  [ -z "${old// /}" ] || { cut_json refused "a fail-safe of an earlier cut is still armed (pids $old): nothing cut"; exit 2; }
   case "$(table_state "$ns" "$table")" in
     yes) cut_json refused "table inet $table already exists in $ns"; exit 2 ;;
     unreadable) cut_json refused "the tables of $ns cannot be read: nothing cut"; exit 2 ;;
   esac
-  # A fail-safe of an earlier cut still armed (its uncut was not proven)
-  # would delete this cut's table at ITS bound: no new cut until it is gone.
-  old=$(armed_failsafes "$w" | tr '\n' ' ')
-  [ -z "${old// /}" ] || { cut_json refused "a fail-safe of an earlier cut is still armed (pids $old): nothing cut"; exit 2; }
   # The fail-safe BEFORE the add: one process (no shell left waiting), in
   # its own session, deletes the table after fsec seconds whatever happens
   # to this run; recorded in the ledger so the uncut and the teardown stop
