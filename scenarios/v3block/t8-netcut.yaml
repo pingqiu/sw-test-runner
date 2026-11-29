@@ -91,8 +91,12 @@ env:
   root: "{{ work }}/vol"
   client: "c1"
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
-  # NH: the heal kind's checker (checks.json net_cut).
-  checkers: "C0,C1,C5,NH"
+  # NH: the heal kind's checker (checks.json net_cut). C5 is computed but
+  # does not gate: a heal has no refused operation to judge.
+  checkers: "C0,C1,NH"
+  # The healthy look after the reconnect control's holder restart (C6's
+  # deadline, checks.json recovery: regrant 65 + start_wait 30).
+  healthy_wait: "95"
 
 topology:
   nodes:
@@ -275,6 +279,9 @@ phases:
       - {action: v3_op_kill_term, node: host, process: "blockvolume:0"}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0"}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # Healthy again after that restart, before the cut: C6 times the
+      # restart to this look, not to the one after the heal.
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       # The heal kind (plan r1 kind (a)), judged by NH: the cut, proven (the
       # table listed, a probe from host 0 to blockmaster timing out). A write
       # to host 0's volume right after it, before the fence (the cut-off

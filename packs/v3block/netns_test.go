@@ -509,3 +509,28 @@ func TestHost0HolderDialsTheRelayAndBindsNVMeOutside(t *testing.T) {
 		t.Errorf("a root holder: %s", c)
 	}
 }
+
+// The heal gates on C0, C1 and NH (C5 has no refusal to judge in a heal),
+// and a healthy look follows the reconnect control's holder restart before
+// the cut, so C6 times that restart to it.
+func TestT8ScenarioGatesAndHealthyAfterTheReconnect(t *testing.T) {
+	s, err := tr.ParseFile("../../scenarios/v3block/t8-netcut.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Env["checkers"] != "C0,C1,NH" {
+		t.Errorf("checkers %q", s.Env["checkers"])
+	}
+	var seq []string
+	for _, p := range s.Phases {
+		if p.Name == "sequence" {
+			for _, a := range p.Actions {
+				seq = append(seq, a.Action)
+			}
+		}
+	}
+	got := strings.Join(seq, " ")
+	if !strings.Contains(got, "v3_op_restart_holder v3_op_read v3_op_healthy v3_op_fault_apply_net") {
+		t.Fatalf("no healthy look between the reconnect control and the cut: %s", got)
+	}
+}
