@@ -29,7 +29,7 @@ func TestT5InterruptedCutCellsAreWired(t *testing.T) {
 		found := false
 		for _, p := range s.Phases {
 			for _, a := range p.Actions {
-				if a.Action == "v3_op_kill_cut" && a.When != nil && a.When.Equals == cell {
+				if a.Action == "v3_op_kill_cut" && a.When != nil && a.When.Equals == cell && a.When.Var == "cell" && a.Params["process"] == "blockvolume:0" && a.Params["trigger"] == map[string]string{"K2": "current", "S1": "counters"}[cell] {
 					found = true
 				}
 			}
@@ -90,7 +90,7 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 // Red controls: the loop interval reaches the master's command line ON
 // and is absent OFF; no swap step names bin/old.
 func TestT5ScenarioOrderAndBinaries(t *testing.T) {
-	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}, {"", "in_place", "K3"}, {"", "in_place", "K4"}, {"", "seal_return", "K4"}, {"", "in_place", "D1"}} {
+	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}, {"", "in_place", "K2"}, {"", "in_place", "S1"}, {"", "in_place", "K3"}, {"", "in_place", "K4"}, {"", "seal_return", "K4"}, {"", "in_place", "D1"}} {
 		loop, path, cell := c.loop, c.path, c.cell
 		t.Run("loop="+loop+",path="+path+",cell="+cell, func(t *testing.T) {
 			s, err := tr.ParseFile(t5Scenario)
@@ -120,6 +120,11 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 						}
 					}
 				}
+				if a.Action == "v3_op_kill_cut" {
+					if a.Params["process"] != "blockvolume:0" || a.Params["trigger"] != map[string]string{"K2": "current", "S1": "counters"}[cell] {
+						bad = append(bad, "wrong resolved interrupted-cut process/trigger")
+					}
+				}
 				if strings.HasPrefix(a.Action, "v3_op_") && a.Action != "v3_op_spec" {
 					if b := opParam(a, actx, "bin_dir"); b != "/w/bin/host" {
 						bad = append(bad, fmt.Sprintf("%s runs from %q, not bin/host", a.Action, b))
@@ -137,7 +142,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_delete", "v3_op_restart", "v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete", "v3_op_maintenance", "v3_op_kill_starting"} {
+				"v3_op_kill_cut", "v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete", "v3_op_maintenance", "v3_op_kill_starting"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -193,7 +198,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				if o[0] == o[1] {
 					continue
 				}
-				if a, b := idx(o[0]), idxFrom(o[1], swap); a >= b {
+				if a, b := idxFrom(o[0], swap), idxFrom(o[1], idxFrom(o[0], swap)); a > b {
 					t.Errorf("%s: %q (step %d) is not before %q (step %d)", path, o[0], a, o[1], b)
 				}
 			}
@@ -230,7 +235,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					}
 				}
 			}
-			if want := map[string]int{"K4": 8, "D1": 5}[cell]; starts != max(want, 4) {
+			if want := map[string]int{"K4": 8, "D1": 5, "K2": 5, "S1": 5}[cell]; starts != max(want, 4) {
 				t.Errorf("%s: %d holder starts on the new build, want %d", path, starts, max(want, 4))
 			}
 			// The first new-build pass of each backlog volume, waited for right
@@ -258,6 +263,28 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 				}
 			}
 			switch cell {
+			case "K2", "S1":
+				cut := idx("v3_op_kill_cut blockvolume:0")
+				if steps[cut-1] != "v3_op_observe v1" || steps[cut+1] != "v3_op_observe v1" {
+					t.Fatal("cut kill lacks adjacent observations")
+				}
+				if cut <= idx("v3_op_write v1 "+strings.ToLower(cell)) {
+					t.Fatal("cut kill did not follow its dirtying write")
+				}
+				restart := idxFrom("v3_op_restart_holder blockvolume:0 /w/bin/new", cut)
+				read := idxFrom("v3_op_read v1", restart)
+				if !(cut < restart && restart < read) {
+					t.Fatal("cut kill/restart/read order")
+				}
+				count := 0
+				for _, st := range steps {
+					if strings.HasPrefix(st, "v3_op_kill_cut") {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Fatalf("%s: %d cut kills", cell, count)
+				}
 			case "K1":
 				k := idx("v3_op_kill_starting blockmaster")
 				if kills != 1 || k <= idx("v3_op_install blockmaster") || k >= idx("v3_op_swap blockmaster") {
@@ -567,6 +594,9 @@ func TestT5PostUpgradeCoverage(t *testing.T) {
 			if a.When != nil {
 				continue
 			}
+			if a.Action == "v3_op_create" && a.Params["volume"] == "v6" && a.Params["expect"] != "refused" {
+				t.Error("deleted-name create must declare the refusal")
+			}
 			steps = append(steps, strings.Join([]string{a.Action, a.Params["volume"], a.Params["target_volume"], a.Params["round"], a.Params["process"], a.Params["look"]}, "|"))
 		}
 	}
@@ -596,7 +626,7 @@ func TestT5PostUpgradeCoverage(t *testing.T) {
 	for _, target := range []string{"v3", "v5", "v6"} {
 		ordered("v3_op_write|v2||isolation_source||", "v3_op_read|"+target+"||||", "v3_op_write|"+target+"||isolation_"+target+"||", "v3_op_read|v2||||")
 	}
-	ordered("v3_op_stop|v6||||", "v3_op_delete|v6||||", "v3_op_observe|v6||||")
+	ordered("v3_op_stop|v6||||", "v3_op_delete|v6||||", "v3_op_observe|v6||||", "v3_op_create|v6||||", "v3_op_observe|v6||||")
 	ordered("v3_op_kill||||blockmaster|", "v3_op_write|v1||master_outage||", "v3_op_healthy|||||single", "v3_op_restart||||blockmaster|")
 	for _, name := range []string{"C3", "C7", "MO"} {
 		if !slices.Contains(strings.Split(s.Env["checkers"], ","), name) {

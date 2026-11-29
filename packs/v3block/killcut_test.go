@@ -64,6 +64,7 @@ type cutCrashNode struct {
 	mu                            sync.Mutex
 	calls                         []string
 	status, after, signal         string
+	rawStatus, preHead, gone      string
 	statuses, heads               int
 	started                       <-chan struct{}
 	cutStarted, killed, cutExited chan struct{}
@@ -93,6 +94,9 @@ func (n *cutCrashNode) Run(ctx context.Context, cmd string) (string, string, int
 	switch {
 	case strings.Contains(cmd, "curl "):
 		n.statuses++
+		if n.rawStatus != "" {
+			return n.rawStatus, "", 0, nil
+		}
 		chunk := `{"Stats":{"StagedChunks":1,"CutSeq":7}}`
 		if n.statuses > 1 {
 			chunk = n.status
@@ -103,6 +107,9 @@ func (n *cutCrashNode) Run(ctx context.Context, cmd string) (string, string, int
 		if n.heads > 1 {
 			return n.after, "", 0, nil
 		}
+		if n.preHead != "" {
+			return n.preHead, "", 0, nil
+		}
 		return `{"head":{"Gen":9,"Position":42}}`, "", 0, nil
 	case strings.Contains(cmd, "kill -KILL"):
 		if n.killed != nil {
@@ -110,6 +117,9 @@ func (n *cutCrashNode) Run(ctx context.Context, cmd string) (string, string, int
 		}
 		return n.signal, "", 0, nil
 	case strings.Contains(cmd, "echo absent"):
+		if n.gone != "" {
+			return n.gone, "", 0, nil
+		}
 		return "absent", "", 0, nil
 	}
 	return "", "unexpected: " + cmd, 127, nil
@@ -184,6 +194,9 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 			if (out["value"] == tr.OutcomeOK) != tc.want || done.Result["not_exercised"] != !tc.want {
 				t.Fatalf("result=%v, completion=%+v", out, done)
 			}
+			if tc.name == "no trigger" && strings.Contains(strings.Join(n.calls, "\n"), "kill -KILL") {
+				t.Fatal("signal sent without trigger")
+			}
 			if tc.want {
 				if done.Result["pre_kill_head"] == nil || done.Result["last_status"] == nil || done.Result["before_first_start_head"] == nil {
 					t.Fatal("raw typed evidence lost")
@@ -201,7 +214,8 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 				order := strings.Join(n.calls, "\n")
 				firstHead, kill, post := strings.Index(order, "ops chunk show"), strings.Index(order, "kill -KILL"), strings.LastIndex(order, "ops chunk show")
 				lastStatus := firstHead + strings.Index(order[firstHead:], "curl ")
-				if !(firstHead < lastStatus && lastStatus < kill && kill < post) {
+				gone := strings.Index(order, "echo absent")
+				if !(firstHead < lastStatus && lastStatus < kill && kill < gone && gone < post) {
 					t.Fatal("read/kill/read order", order)
 				}
 				v, err := loadVolume(a, "v1")
@@ -251,5 +265,50 @@ func TestKillCutRealUnknownHandlerKeepsCoverage(t *testing.T) {
 	}
 	if !unknown || !hit {
 		t.Fatalf("unknown cut=%v exercised kill=%v", unknown, hit)
+	}
+}
+
+func TestKillCutNegativeReadsNeverAuthorizeSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, pre, gone string
+		signal               bool
+	}{
+		{"null first duplicate", `{"Volumes":[{"VolumeID":"v1","Chunk":null},{"VolumeID":"v1","Chunk":{"CurrentCut":{"phase":"upload"}}}]}`, "", "", false},
+		{"duplicate", `{"Volumes":[{"VolumeID":"v1","Chunk":{}},{"VolumeID":"v1","Chunk":{}}]}`, "", "", false},
+		{"missing status", `{"Volumes":[]}`, "", "", false},
+		{"corrupt status", `{`, "", "", false},
+		{"corrupt pre-head", "", `{`, "", false},
+		{"uncertified death", "", "", "alive", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			n := &cutCrashNode{rawStatus: tc.raw, preHead: tc.pre, gone: tc.gone, status: `{"CurrentCut":{"phase":"upload"}}`, after: `{"head":{"Gen":9,"Position":42}}`, signal: "sent " + cmdline(holderArgv), started: started}
+			oldNode, oldRun := opNode, cutCrashRun
+			defer func() { opNode, cutCrashRun = oldNode, oldRun }()
+			opNode = func(*tr.ActionContext, string) (runner, error) { return n, nil }
+			cutCrashRun = func(ctx context.Context, _ *tr.ActionContext, _ tr.Action) error {
+				close(started)
+				<-ctx.Done()
+				return nil
+			}
+			a, path, _ := faultSetup(t)
+			for k, v := range eqBaseVars() {
+				a.Vars[k] = v
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			out, err := v3OpKillCut(ctx, a, tr.Action{Params: map[string]string{"process": "blockvolume:0", "trigger": "current"}})
+			if err != nil || out["value"] == tr.OutcomeOK {
+				t.Fatalf("negative credited: %v %v", out, err)
+			}
+			closeRecords(t, a, path)
+			cmds := strings.Join(n.calls, "\n")
+			if strings.Contains(cmds, "kill -KILL") != tc.signal {
+				t.Fatalf("unexpected signal: %s", cmds)
+			}
+			if tc.gone != "" && n.heads != 1 {
+				t.Fatalf("post-kill HEAD read before death was certified: %d", n.heads)
+			}
+		})
 	}
 }

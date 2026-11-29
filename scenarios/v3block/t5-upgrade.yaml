@@ -539,6 +539,8 @@ phases:
       - {action: v3_op_stop, node: host, volume: v6}
       - {action: v3_op_delete, node: host, volume: v6}
       - {action: v3_op_observe, node: host, volume: v6}
+      - {action: v3_op_create, node: host, volume: v6, expect: refused}
+      - {action: v3_op_observe, node: host, volume: v6}
       # A new-build master outage with a real guest write inside the recorded
       # kill/restart window. MO checks the observed duration, not a sleep.
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}

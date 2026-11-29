@@ -105,9 +105,11 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 				return nil, raw, err
 			}
 			var found *cutCrashStatus
+			matches := 0
 			for _, st := range d.Volumes {
 				if st.VolumeID == v.Name {
-					if found != nil {
+					matches++
+					if matches > 1 {
 						return nil, raw, fmt.Errorf("duplicate volume")
 					}
 					found = st.Chunk
