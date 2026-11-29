@@ -114,6 +114,29 @@ func hostNode(node runner, h vsHost) runner {
 	return n
 }
 
+// cutSpecVar is set by v3_op_spec when it placed host 0 in a namespace:
+// the run has the T8 topology, and every holder has a host label.
+const cutSpecVar = "v3op_cut_netns"
+
+// hostLabel is the ONE name of the host a volume's current holder runs on,
+// in a run with the T8 topology (checks.json net_cut): "host0" for a holder
+// in the namespace, "host1" for one in the root namespace; "" in a run
+// without the topology. Writes, reads, snapshots, cuts and observations
+// record it (args.host, result.host): it names the HOLDER's host, never the
+// guest's (the guest stays in the root namespace).
+func hostLabel(actx *tr.ActionContext, v *opVolume) string {
+	if v.Cur < 0 || v.Cur >= len(v.Hosts) {
+		return ""
+	}
+	if v.Hosts[v.Cur].Netns != "" {
+		return "host0"
+	}
+	if actx != nil && actx.Vars[cutSpecVar] != "" {
+		return "host1"
+	}
+	return ""
+}
+
 func volVar(name string) string { return "v3op_vol_" + name }
 
 func loadVolume(actx *tr.ActionContext, name string) (*opVolume, error) {
@@ -341,6 +364,9 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	if optionalParam(act, "cut_volumes") != "" {
+		actx.Vars[cutSpecVar] = optionalParam(act, "cut_netns")
 	}
 	var nodes, vols strings.Builder
 	for _, v := range vs {

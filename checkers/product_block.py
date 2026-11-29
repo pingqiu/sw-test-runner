@@ -287,19 +287,6 @@ def account_head_writes(before, after, d, retired, alone):
     return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
 
 
-def on_host(recs, vol, servers, upto_seq):
-    """Whether vol's latest start (an attach invocation) before upto_seq named
-    one of servers (args.server): the volume is served from that host then.
-    A restart keeps its host; a move ends with a start on another one."""
-    srv = None
-    for r in recs:
-        if r['seq'] >= upto_seq:
-            break
-        if r['kind'] == 'invoke' and r.get('verb') == 'attach' and r.get('volume') == vol:
-            srv = (r.get('args') or {}).get('server')
-    return srv in servers
-
-
 def no_such_volume(res, vol):
     """The show answered that the master has no record of vol."""
     se = res.get('show_error')

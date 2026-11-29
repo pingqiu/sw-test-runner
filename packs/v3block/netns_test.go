@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -220,7 +221,7 @@ func TestT8ScenarioCutBounds(t *testing.T) {
 
 // The cut and the uncut decode their own answers: ok only on exit 0 with
 // outcome ok and this run's table; refused on exit 2 with outcome refused;
-// anything else unknown. The record names the fault (net_cut:<netns>) for C0's
+// anything else unknown. The record names the fault (net_cut:host0) for C0's
 // restore rule, and the cut's proof is in the result.
 func TestNetCutDecodesItsAnswer(t *testing.T) {
 	vars := map[string]string{"netns_name": "cut-t8a", "nft_table": "cut-t8a", "cut_root_addr": "10.88.21.1", "cut_probe_port": "21003",
@@ -253,13 +254,78 @@ func TestNetCutDecodesItsAnswer(t *testing.T) {
 			t.Errorf("%s: command %q", c.name, r.calls)
 		}
 		inv := r.records[0]
-		if inv.Verb != "fault_apply" || inv.Op != "Env.NetCut" || inv.Args["fault_key"] != "net_cut:cut-t8a" {
+		if inv.Verb != "fault_apply" || inv.Op != "Env.NetCut" || inv.Args["fault_key"] != "net_cut:host0" {
 			t.Errorf("%s: invocation %+v", c.name, inv)
 		}
 	}
 	r := runEq(t, blockActions.Handler("v3_op_fault_restore_net"), eqCase{name: "uncut", vars: vars,
 		rules: []eqRule{{" uncut ", []eqAnswer{ans("ok", "cut-t8a", 0)}}}}, true)
-	if r.err != nil || r.ret["value"] != tr.OutcomeOK || r.records[0].Verb != "fault_restore" || r.records[0].Args["fault_key"] != "net_cut:cut-t8a" {
+	if r.err != nil || r.ret["value"] != tr.OutcomeOK || r.records[0].Verb != "fault_restore" || r.records[0].Args["fault_key"] != "net_cut:host0" {
 		t.Fatalf("uncut: %v %v %+v", r.ret, r.err, r.records)
+	}
+}
+
+// The ONE host label (checks.json net_cut): host0 for a holder in the
+// namespace, host1 for one in the root, in a run with the T8 topology;
+// nothing in a run without it. A write and a read of a host volume carry it
+// (args.host), an observation names it with its identity-checked serving
+// answer (result.host, serving, pid, start); a run without the topology runs
+// no serving step and records no host.
+func TestHostLabelAndServingObservation(t *testing.T) {
+	vs := eqVolumes()
+	if hostLabel(&tr.ActionContext{Vars: map[string]string{}}, vs[0]) != "" {
+		t.Fatal("a host label without the topology")
+	}
+	topo := &tr.ActionContext{Vars: map[string]string{cutSpecVar: "cut-x"}}
+	vs[0].Hosts[0].Netns = "cut-x"
+	if hostLabel(topo, vs[0]) != "host0" || hostLabel(topo, vs[1]) != "host1" {
+		t.Fatalf("labels %q %q", hostLabel(topo, vs[0]), hostLabel(topo, vs[1]))
+	}
+	vs[0].Cur = 1 // moved to its second host, in the root namespace
+	if hostLabel(topo, vs[0]) != "host1" {
+		t.Fatal("a moved volume keeps host0")
+	}
+
+	sum := strings.Repeat("ab", 32)
+	serving := eqAnswer{out: `{"host":"host0","serving":true,"pid":42,"start":"777"}` + "\n"}
+	run := func(action string, params map[string]string, topology bool, rules []eqRule) eqRun {
+		vs := eqVolumes()
+		vars := map[string]string{}
+		if topology {
+			vs[0].Hosts[0].Netns = "cut-x"
+			vars[cutSpecVar] = "cut-x"
+		}
+		r := runEq(t, blockActions.Handler(action), eqCase{name: action, params: params, vols: vs, vars: vars, rules: rules}, true)
+		if r.err != nil {
+			t.Fatalf("%s: %v", action, r.err)
+		}
+		return r
+	}
+	readRules := []eqRule{{"subsysnqn", []eqAnswer{{out: scanOne}}}, {"skip=", []eqAnswer{{out: sum + "\n"}}}}
+	if r := run("v3_op_read", map[string]string{"volume": "v1", "lbas": "7"}, true, readRules); r.records[0].Args["host"] != "host0" {
+		t.Errorf("read of host 0's volume: args %v", r.records[0].Args)
+	}
+	if r := run("v3_op_read", map[string]string{"volume": "v1", "lbas": "7"}, false, readRules); r.records[0].Args["host"] != nil {
+		t.Errorf("read without the topology records a host: %v", r.records[0].Args)
+	}
+	obsRules := []eqRule{{"holder_serving", nil}, {"/status/durable", []eqAnswer{{out: "{}"}}}, {"namePattern", []eqAnswer{{out: "[]"}}}, {"python3", []eqAnswer{{out: "[]"}}}}
+	obsRules[0] = eqRule{"FrontendPrimaryReady", []eqAnswer{serving}} // a token of the serving script's text
+	r := run("v3_op_observe", map[string]string{"volume": "v1"}, true, obsRules)
+	res := r.records[0].Result
+	if res["host"] != "host0" || res["serving"] != true || fmt.Sprint(res["pid"]) != "42" || res["start"] != "777" {
+		t.Fatalf("the serving observation: %v", res)
+	}
+	var inside bool
+	for _, c := range r.calls {
+		if strings.Contains(c, "FrontendPrimaryReady") {
+			inside = strings.Contains(c, "ip netns exec cut-x sh -c")
+		}
+	}
+	if !inside {
+		t.Error("host 0's serving read ran outside its namespace")
+	}
+	r = run("v3_op_observe", map[string]string{"volume": "v1"}, false, obsRules)
+	if _, ok := r.records[0].Result["serving"]; ok {
+		t.Errorf("an observation without the topology ran the serving step: %v", r.records[0].Result)
 	}
 }

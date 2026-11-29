@@ -92,6 +92,9 @@ func (s *volumeSubject) Field(ctx context.Context, node declared.Runner, f strin
 		}
 		h := v.Hosts[to]
 		return map[string]string{"next_cur": strconv.Itoa(to), "next_server": h.Server, "next_data_addr": h.Data, "next_ctrl_addr": h.Ctrl}[f], nil
+	case "host":
+		// host0 / host1 in a run with the T8 topology, else empty (hostLabel)
+		return hostLabel(s.actx, v), nil
 	case "epoch":
 		return strconv.FormatUint(v.Epoch, 10), nil
 	case "build", "exit_file":

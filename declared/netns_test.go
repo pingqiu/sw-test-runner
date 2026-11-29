@@ -46,3 +46,17 @@ func TestNetnsRunnerWrapsEachCommand(t *testing.T) {
 		}
 	}
 }
+
+// The simulated host reads a NetnsCommand back exactly (a test sees which
+// command ran inside which namespace).
+func TestUnwrapNetnsInvertsNetnsCommand(t *testing.T) {
+	for _, cmd := range []string{`echo hi`, `curl -s 'http://127.0.0.1:1/x?y=z'`, `a 'b'\''c' "d"`, `: runner-io launch /d YWJj; true`} {
+		ns, inner, ok := unwrapNetns(NetnsCommand("cut-x", cmd))
+		if !ok || ns != "cut-x" || inner != cmd {
+			t.Errorf("%q: %v %q %q", cmd, ok, ns, inner)
+		}
+	}
+	if _, _, ok := unwrapNetns("echo hi"); ok {
+		t.Error("a plain command unwrapped")
+	}
+}

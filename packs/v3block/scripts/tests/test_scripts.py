@@ -332,5 +332,65 @@ class HolderMaintenance(unittest.TestCase):
         self.assertNotEqual(code, 0)
 
 
+class HolderServing(unittest.TestCase):
+    """holder_serving.py ADDR VOLUME HOST: serving only when the holder's
+    /status names VOLUME with FrontendPrimaryReady AND one process holds the
+    status port (its pid and start time printed); HOST echoed."""
+
+    def setUp(self):
+        import shutil
+        if not os.path.exists("/proc/self/stat") or shutil.which("ss") is None:
+            self.skipTest("needs /proc and ss (Linux)")
+
+    def status(self, body):
+        f = FakeStatusPath(body)
+        self.addCleanup(f.close)
+        return f
+
+    def test_serving_names_the_listener(self):
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": True})
+        code, out, err = run("holder_serving.py", f.addr, "v1", "host0")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual((got["host"], got["serving"], got["pid"]), ("host0", True, os.getpid()))
+        self.assertTrue(got["start"])
+
+    def test_red_not_ready_or_another_volume_is_not_serving(self):
+        for body in ({"VolumeID": "v1", "FrontendPrimaryReady": False}, {"VolumeID": "v2", "FrontendPrimaryReady": True}):
+            f = self.status(body)
+            code, out, err = run("holder_serving.py", f.addr, "v1", "host1")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["serving"], False, body)
+
+    def test_red_nothing_listening_is_not_serving_and_names_no_pid(self):
+        code, out, err = run("holder_serving.py", "127.0.0.1:9", "v1", "host1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"host": "host1", "serving": False, "pid": None, "start": None})
+
+
+class FakeStatusPath:
+    """GET /status?volume=... answering body, on a port of this process."""
+
+    def __init__(self, body):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                b = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = "127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

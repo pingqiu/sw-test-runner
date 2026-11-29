@@ -67,7 +67,8 @@ env:
   root: "{{ work }}/vol"
   client: "c1"
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
-  checkers: "C0,C1,C5,NC"
+  # NH: the heal kind's checker (checks.json net_cut).
+  checkers: "C0,C1,C5,NH"
 
 topology:
   nodes:
@@ -238,12 +239,12 @@ phases:
       - {action: v3_op_kill_term, node: host, process: "blockvolume:0"}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0"}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
-      # The heal kind (plan r1 kind (a)), judged by NC: the cut, proven (the
+      # The heal kind (plan r1 kind (a)), judged by NH: the cut, proven (the
       # table listed, a probe from host 0 to blockmaster timing out). A write
       # to host 0's volume right after it, before the fence (the cut-off
       # holder serves until 20 s after its last renewal): an ACK there is
       # legal and must survive. Then past the fence: a write to it must not
-      # be acknowledged (an ok there is NC's violation). v2, in the root
+      # be acknowledged (an ok there is NH's violation). v2, in the root
       # namespace, keeps serving through it. The uncut, proven in reverse;
       # the healthy point relaunches host 0's holder that fenced (exit 75),
       # as its unit would, and shows it re-granted within the bound; every
@@ -257,6 +258,8 @@ phases:
         cmd: sleep {{ past_fence_seconds }}
       - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: c2}
       - {action: v3_op_observe, node: host, volume: v1}
+      # host 1 (v2, the root namespace) observed serving during the cut
+      - {action: v3_op_observe, node: host, volume: v2}
       - {action: v3_op_fault_restore_net, node: host}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ heal_wait_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v1}

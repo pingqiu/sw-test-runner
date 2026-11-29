@@ -405,7 +405,7 @@
         {"name": "max_cut_seconds", "kind": "int", "required": true},
         {"name": "barrier_seconds", "kind": "int", "required": true}
       ],
-      "record": {"volume": "", "args": {"fault_key": "net_cut:{{config.netns_name}}", "process": "{{config.netns_name}}", "volumes": "{{config.cut_volumes}}", "servers": "{{config.cut_servers}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"}}},
+      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}", "volumes": "{{config.cut_volumes}}", "servers": "{{config.cut_servers}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"}}},
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
           "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{config.cut_probe_port}}", "{{config.cut_server_ports}}", "{{config.cut_host_ports}}"],
@@ -420,7 +420,7 @@
     {
       "action": "v3_op_fault_restore_net", "verb": "fault_restore", "op": "Env.NetUncut", "runs_on": "step_node",
       "params": [],
-      "record": {"volume": "", "args": {"fault_key": "net_cut:{{config.netns_name}}", "process": "{{config.netns_name}}"}},
+      "record": {"volume": "", "args": {"fault_key": "net_cut:host0", "process": "{{config.netns_name}}"}},
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{config.cut_probe_port}}"],
         "runner_deadline_seconds": 30,
@@ -678,7 +678,7 @@
         "cite": "declared/device.go:87-94 (the runner's sha256 of the repeated tag, recorded before the invoke)"
       },
       "on_invoke_set": {"volume.written": "{{item}}"},
-      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "sha256": "{{input.sha256}}", "round": "{{round}}", "flush": {"template": "{{derived.flush_arg}}", "type": "bool", "optional": true}}},
+      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "sha256": "{{input.sha256}}", "round": "{{round}}", "host": {"template": "{{volume.host}}", "optional": true}, "flush": {"template": "{{derived.flush_arg}}", "type": "bool", "optional": true}}},
       "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
       "io": {
         "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
@@ -696,7 +696,7 @@
       ],
       "runner_deadline_seconds": 150,
       "each": "lbas",
-      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}}},
+      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "host": {"template": "{{volume.host}}", "optional": true}}},
       "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
       "io": {
         "command": ["bash", "-c", "set -o pipefail; dd if={{device}} bs=4096 skip={{item}} count=1 iflag=direct status=none | sha256sum | cut -c1-64"], "as_root": true,
@@ -916,6 +916,24 @@
           }
         },
         {
+          "name": "serving",
+          "netns": "{{volume.netns}}",
+          "when": {"field": "volume.host", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_serving.py"}, "{{volume.status_addr}}", "{{volume.name}}", "{{volume.host}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:113, :193-196, :376 (GET /status: volumeID and FrontendPrimaryReady); the status port's listener read with ss and the start time from /proc (the identity, as declared/process.go:252-281 reads a holder's): the T8 rules' serving observation {host, serving, pid, start}, in a run with the T8 topology only (volume.host set)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"host": "string", "serving": "bool", "pid": "int", "start": "string"},
+            "require": "host",
+            "fields": {"host": {"value": "host"}, "serving": {"value": "serving"}, "pid": {"value": "pid"}, "start": {"value": "start"}},
+            "on_unreadable": {"serving_error": "serving: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"serving_error": "serving: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"serving_error": "serving: {{error}}"}
+          }
+        },
+        {
           "name": "holder",
           "netns": "{{volume.netns}}",
           "when": {
@@ -967,7 +985,7 @@
       "params": [
         {"name": "volume", "kind": "subject", "vars": true}
       ],
-      "record": {"volume": "{{volume.name}}", "args": {}},
+      "record": {"volume": "{{volume.name}}", "args": {"host": {"template": "{{volume.host}}", "optional": true}}},
       "variants": [
         {
           "netns": "{{volume.netns}}", "command": ["{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],

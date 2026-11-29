@@ -361,7 +361,7 @@ class Evidence(unittest.TestCase):
         only_end = synth()
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'NC': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -2077,89 +2077,6 @@ class MO(unittest.TestCase):
 
 
 
-def nc_history(*steps):
-    """A network cut of host 0: an attach of v1 on its server a-v1, then the
-    steps at their times (seconds): ('cut', t) the cut proven (an ok
-    fault_apply of net_cut:cut-x naming v1 and a-v1), ('uncut', t), ('write',
-    t, outcome) a write of v1, ('healthy', t, not_serving), ('attach', t,
-    server) a start of v1. Closed by the end record."""
-    recs, s = [], 10**9
-
-    def add(r):
-        r['seq'] = len(recs) + 1
-        recs.append(r)
-
-    def op(t, verb, vol, args, outcome):
-        add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args, 'mono_ns': int(t * s)})
-        add({'kind': 'complete', 'of': recs[-1]['seq'], 'op': 'X.Y', 'verb': verb, 'volume': vol, 'mono_ns': int(t * s) + 1000, 'outcome': outcome, 'result': {}})
-
-    op(0, 'attach', 'v1', {'server': 'a-v1'}, 'ok')
-    for st in steps:
-        kind, t = st[0], st[1]
-        if kind == 'cut':
-            op(t, 'fault_apply', '', {'fault_key': 'net_cut:cut-x', 'process': 'cut-x', 'volumes': 'v1', 'servers': 'a-v1'}, st[2] if len(st) > 2 else 'ok')
-        elif kind == 'uncut':
-            op(t, 'fault_restore', '', {'fault_key': 'net_cut:cut-x', 'process': 'cut-x'}, 'ok')
-        elif kind == 'write':
-            op(t, 'write', 'v1', {'lba': 0, 'sha256': A}, st[2])
-        elif kind == 'attach':
-            op(t, 'attach', 'v1', {'server': st[2]}, 'ok')
-        elif kind == 'healthy':
-            add({'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'volume': '', 'mono_ns': int(t * s),
-                 'result': {'healthy': not st[2], 'down': [], 'not_serving': list(st[2]), 'holders': {}}})
-    add({'kind': 'end', 'mono_ns': recs[-1]['mono_ns'] + 1})
-    return recs
-
-
-class NC(unittest.TestCase):
-    """The heal kind of a network cut (checks.json partition: serve 20 s;
-    recovery regrant 65 s, start_wait 30 s)."""
-
-    def nc(self, *steps):
-        return hc.check(dump(nc_history(*steps)))['NC']
-
-    def test_an_ack_before_the_fence_and_a_regrant_in_bound_pass(self):
-        v = self.nc(('cut', 10), ('write', 15, 'ok'), ('write', 40, 'unknown'), ('uncut', 60), ('healthy', 70, ['v1']), ('healthy', 100, []))
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertIn('network cuts judged: 1', v['findings'])
-
-    def test_red_a_planted_ack_after_the_fence_fails(self):
-        v = self.nc(('cut', 10), ('write', 31, 'ok'), ('uncut', 60), ('healthy', 100, []))
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        self.assertIn('an ACK after the fence', v['findings'][0])
-        # the same write before the fence (cut + 20 s) passes
-        self.assertEqual(self.nc(('cut', 10), ('write', 29, 'ok'), ('uncut', 60), ('healthy', 100, []))['verdict'], 'PASS')
-
-    def test_after_the_uncut_or_on_another_host_a_write_is_not_judged_by_the_fence(self):
-        # after the uncut: re-granted, serving again
-        self.assertEqual(self.nc(('cut', 10), ('uncut', 40), ('write', 45, 'ok'), ('healthy', 50, []))['verdict'], 'PASS')
-        # moved to host 1 before the cut: not the cut host's write
-        v = self.nc(('attach', 5, 'b-v1'), ('cut', 10), ('write', 50, 'ok'), ('uncut', 60), ('healthy', 70, []))
-        self.assertEqual(v['verdict'], 'PASS', v)
-
-    def test_red_a_regrant_past_its_bound_fails(self):
-        # bound: max(uncut 60, cut 10 + 20 + 65 = 95) + 30 = 125 s
-        v = self.nc(('cut', 10), ('uncut', 60), ('healthy', 126, []))
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        self.assertIn('past its re-grant bound', v['findings'][0])
-        v = self.nc(('cut', 10), ('uncut', 60), ('healthy', 130, ['v1']))
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        self.assertIn('still not serving', v['findings'][0])
-        self.assertEqual(self.nc(('cut', 10), ('uncut', 60), ('healthy', 124, []))['verdict'], 'PASS')
-
-    def test_no_healthy_point_after_the_uncut_is_unknown(self):
-        v = self.nc(('cut', 10), ('healthy', 50, []), ('uncut', 60))
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('no healthy point after the uncut', v['findings'][0])
-
-    def test_no_cut_is_not_exercised(self):
-        v = self.nc(('write', 5, 'ok'))
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        self.assertIn('NC not exercised', v['findings'][0])
-        # a cut answered unknown is no proven cut
-        self.assertEqual(self.nc(('cut', 10, 'unknown'), ('write', 40, 'ok'))['verdict'], 'FAIL')
-
-
 class Judged(unittest.TestCase):
     """Every checker reports its own count, "judged": the items it actually
     judged. A PASS with judged 0 is impossible: such a checker says "not
@@ -2190,7 +2107,6 @@ class Judged(unittest.TestCase):
             'BL backlog': bl_corpus(),
             'AW renewal': aw_history(AW_OK),
             'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
-            'NC cut healed': nc_history(('cut', 10), ('write', 15, 'ok'), ('uncut', 60), ('healthy', 100, [])),
         }
 
     def test_no_checker_passes_on_nothing(self):

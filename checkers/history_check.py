@@ -261,26 +261,6 @@ code is 0 only when every checker passes.
       least else_not_before_seconds later, on the history's clock (the
       records' mono_ns); a gap between the two FAILS, naming both records.
       FAIL (not exercised) when no such pair is in the history.
-  NC  a network cut of a host (the heal kind; checks.json partition): the
-      window runs from the completion of an ok fault_apply whose fault_key
-      has the partition prefix (the cut proven) to the invocation of the ok
-      fault_restore of the same fault_key (the uncut). The cut's invocation
-      names the host's volumes (args.volumes) and servers (args.servers); a
-      volume counts as the host's while its latest start named one of those
-      servers (product on_host). (a) No ACK after the fence: an ok write to
-      such a volume invoked later than the window's start plus serve_seconds
-      (the holder's last renewal is at or before the cut was proven, and it
-      serves until serve_seconds after it) is a VIOLATION
-      (ack_after_fence); a write invoked before that deadline is legal, and
-      its block must read back after the heal (C1, every acknowledged write,
-      the cut host's included). (b) Re-granted within the bound: after the
-      uncut's completion, the first healthy point that shows each of the
-      host's volumes intended to be held serving must come no later than
-      max(the uncut's completion, the window's start + serve_seconds +
-      regrant) + start_wait (checks.json recovery); one later, or a healthy
-      point past that deadline still not serving it, is a VIOLATION
-      (regrant_late); none at all is coverage (regrant_unobserved). FAIL (not
-      exercised) when the history holds no ok cut.
   MO  a short master outage interrupts nothing (checks.json master_outage):
       the window runs from an ok kill of the master's completion to its next
       ok restart's completion on the history's clock; one at most
@@ -336,7 +316,6 @@ STATE_PARTS = ()   # the observation parts compared, in checks.json's order
 REQUIRED_PARTS = ()   # of those, the parts C5 requires in both observations of a judged refusal
 MASTER = None      # the fault target whose role is master
 MASTER_OUTAGE = None   # MO: (max seconds, cite) of an outage the pages say interrupts nothing, or None
-PARTITION = None   # NC: (fault_key prefix, serve seconds, cite) of a network cut of a host, or None
 HOLDER_PREFIX = None   # a process whose name starts with this is a holder
 PLACED_BY_OBSERVATION = ('write',)   # extended by the product's PLACED_BY_STATUS
 
@@ -358,7 +337,7 @@ def _load_module(name, product_dir):
 def load_product(product_dir):
     """Read checks.json from `product_dir` and load its reader module. The
     tables BOUNDS and RECOVERY are filled in place (a test may patch them)."""
-    global CHECKS, PRODUCT, STATE_PARTS, REQUIRED_PARTS, MASTER, HOLDER_PREFIX, PLACED_BY_OBSERVATION, ZERO, MASTER_OUTAGE, PARTITION
+    global CHECKS, PRODUCT, STATE_PARTS, REQUIRED_PARTS, MASTER, HOLDER_PREFIX, PLACED_BY_OBSERVATION, ZERO, MASTER_OUTAGE
     with open(os.path.join(product_dir, 'checks.json'), encoding='utf-8') as fh:
         checks = json.load(fh)
     mod = _load_module(checks['reader']['module'], product_dir)
@@ -390,8 +369,6 @@ def load_product(product_dir):
     FINDING_KINDS.update(kinds)
     mo_row = checks.get('master_outage')
     MASTER_OUTAGE = (mo_row['max_seconds'], mo_row['cite']) if mo_row else None
-    pt = checks.get('partition')
-    PARTITION = (pt['fault_key_prefix'], pt['serve_seconds'], pt['cite']) if pt else None
 
 
 class Malformed(ValueError):
@@ -533,8 +510,7 @@ KIND_NAMES = ('violation', 'coverage', 'note')
 # The cases this module names; checks.json must give each its kind.
 CASES = ('not_exercised', 'context', 'unread_write', 'deleted_unobserved', 'unknown_unobserved', 'unknown_unplaced',
          'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history',
-         'stall_harness', 'stall_product', 'restart_harness_ended',
-         'ack_after_fence', 'regrant_late', 'regrant_unobserved')
+         'stall_harness', 'stall_product', 'restart_harness_ended')
 FINDING_KINDS = {}   # case -> kind (checks.json finding_kinds), set by load_product
 
 
@@ -2406,99 +2382,6 @@ def master_windows(recs):
     return out
 
 
-def partition_windows(recs):
-    """(cut invoke, cut completion, uncut invoke or None, uncut completion or
-    None) of each network cut: an ok fault_apply whose fault_key has the
-    partition prefix, and the next ok fault_restore of the same key."""
-    out = []
-    ops_ = operations(recs)
-    for i, (inv, comp) in enumerate(ops_):
-        key = (inv.get('args') or {}).get('fault_key', '')
-        if inv['verb'] != 'fault_apply' or not key.startswith(PARTITION[0]) or comp is None or comp['outcome'] != 'ok':
-            continue
-        nxt = next(((i2, c2) for i2, c2 in ops_[i + 1:] if i2['verb'] == 'fault_restore' and (i2.get('args') or {}).get('fault_key') == key
-                    and c2 is not None and c2['outcome'] == 'ok'), None)
-        out.append((inv, comp) + (nxt if nxt else (None, None)))
-    return out
-
-
-def nc(recs):
-    """The heal kind of a network cut (see NC above)."""
-    if PARTITION is None:
-        return {'verdict': 'UNKNOWN', 'findings': ['the product description states no partition row: NC does not judge']}
-    windows = partition_windows(recs)
-    if not windows:
-        return {'verdict': 'FAIL', 'findings': [Coverage('no ok network cut in the history: NC not exercised')]}
-    _, serve, cite = PARTITION
-    regrant, start_wait = RECOVERY.get('regrant'), RECOVERY.get('start_wait')
-    ops_ = operations(recs)
-    healthy = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'healthy']
-    f, cov, notes, judged = [], [], [], 0
-    for cinv, ccomp, rinv, rcomp in windows:
-        args = cinv.get('args') or {}
-        vols, servers = str(args.get('volumes', '')).split(), str(args.get('servers', '')).split()
-        name = 'cut seq %d (%s)' % (cinv['seq'], args.get('fault_key'))
-        if not vols or not servers:
-            notes.append('not judged: %s: its record names no volumes or no servers of the cut host' % name)
-            continue
-        judged += 1
-        fence = ccomp['mono_ns'] + serve * 1e9
-        end = rinv['seq'] if rinv is not None else None
-        acked = 0
-        for i2, c2 in ops_:
-            if i2['verb'] != 'write' or i2['seq'] <= ccomp['seq'] or (end is not None and i2['seq'] >= end):
-                continue
-            vol = i2.get('volume')
-            if vol not in vols or not PRODUCT.on_host(recs, vol, servers, i2['seq']):
-                continue
-            if c2 is None or c2['outcome'] != 'ok':
-                continue
-            if i2['mono_ns'] > fence:
-                f.append(Finding('%s: write seq %d %s lba %s answered ok, invoked %.3f s after the cut was proven, past the %g s the cut-off holder may serve (%s): an ACK after the fence' % (
-                    name, i2['seq'], vol, (i2.get('args') or {}).get('lba'), (i2['mono_ns'] - ccomp['mono_ns']) / 1e9, serve, cite), 'ack_after_fence'))
-            else:
-                acked += 1
-        notes.append('%s: %d ok write(s) of the cut host before the fence (C1 reads them back)' % (name, acked))
-        if rcomp is None:
-            notes.append('%s: never uncut: the re-grant is not judged' % name)
-            continue
-        if regrant is None or start_wait is None:
-            notes.append('%s: no recovery terms (regrant, start_wait): the re-grant is not judged' % name)
-            continue
-        deadline = max(rcomp['mono_ns'], fence + regrant[0] * 1e9) + start_wait[0] * 1e9
-        for vol in vols:
-            seen = False
-            for r in healthy:
-                if r['seq'] <= rcomp['seq']:
-                    continue
-                if PRODUCT.intended_states(recs, r['seq']).get(vol, 'held') != 'held':
-                    seen = True   # not intended to be held any more: nothing to re-grant
-                    break
-                ns = PRODUCT.not_serving(r)
-                if ns is None:
-                    continue
-                late = (r['mono_ns'] - deadline) / 1e9
-                if vol not in ns:
-                    seen = True
-                    if late > 0:
-                        f.append(Finding('%s: %s serving again at healthy seq %d, %.3f s past its re-grant bound (max(uncut, cut + %g s + regrant %g s) + start_wait %g s; %s, %s)' % (
-                            name, vol, r['seq'], late, serve, regrant[0], start_wait[0], regrant[1], start_wait[1]), 'regrant_late'))
-                    break
-                if late > 0:
-                    seen = True
-                    f.append(Finding('%s: %s still not serving at healthy seq %d, %.3f s past its re-grant bound (%s, %s)' % (
-                        name, vol, r['seq'], late, regrant[1], start_wait[1]), 'regrant_late'))
-                    break
-            if not seen:
-                cov.append(Finding('%s: no healthy point after the uncut shows whether %s serves again' % (name, vol), 'regrant_unobserved'))
-    count = 'network cuts judged: %d' % judged
-    if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + cov + notes_of(notes + [count])}
-    if cov or not judged:
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': cov + notes + [count]}
-    return {'verdict': 'PASS', 'judged': judged, 'findings': notes + [count]}
-
-
 def mo(recs):
     """A short master outage interrupts nothing: inside the window from an ok
     kill of the master's completion to its ok restart's completion, when the
@@ -2771,7 +2654,7 @@ def nb(recs):
     return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'NC': nc, 'TM': tm, 'VF': vf}
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

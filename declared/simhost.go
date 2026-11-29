@@ -47,7 +47,56 @@ func (h *SimHost) RunRoot(ctx context.Context, cmd string) (string, string, int,
 }
 
 func (h *SimHost) do(ctx context.Context, cmd string, root bool) (string, string, int, error) {
+	return h.doIn(ctx, cmd, root, "")
+}
+
+// unwrapNetns reads a NetnsCommand back: the namespace and the command run
+// inside it.
+func unwrapNetns(cmd string) (ns, inner string, ok bool) {
+	rest, found := strings.CutPrefix(cmd, "ip netns exec ")
+	if !found {
+		return "", "", false
+	}
+	ns, rest, found = strings.Cut(rest, " sh -c ")
+	if !found || strings.ContainsAny(ns, " '") {
+		return "", "", false
+	}
+	var b strings.Builder
+	for len(rest) > 0 {
+		switch {
+		case strings.HasPrefix(rest, `\'`):
+			b.WriteByte('\'')
+			rest = rest[2:]
+		case rest[0] == '\'':
+			end := strings.IndexByte(rest[1:], '\'')
+			if end < 0 {
+				return "", "", false
+			}
+			b.WriteString(rest[1 : 1+end])
+			rest = rest[end+2:]
+		default:
+			end := strings.IndexAny(rest, `'\`)
+			if end < 0 {
+				end = len(rest)
+			}
+			b.WriteString(rest[:end])
+			rest = rest[end:]
+		}
+	}
+	return ns, b.String(), true
+}
+
+// doIn runs cmd, inside namespace ns when it is set: a detached launch's
+// command reaches the scripted runner as the NetnsCommand it would run, so
+// a test sees where each command ran.
+func (h *SimHost) doIn(ctx context.Context, cmd string, root bool, ns string) (string, string, int, error) {
+	if n, inner, ok := unwrapNetns(cmd); ok && strings.HasPrefix(inner, ": runner-io ") {
+		return h.doIn(ctx, inner, root, n)
+	}
 	if !strings.HasPrefix(cmd, ": runner-io ") {
+		if ns != "" {
+			cmd = NetnsCommand(ns, cmd)
+		}
 		if root {
 			return h.Inner.RunRoot(ctx, cmd)
 		}
@@ -79,6 +128,9 @@ func (h *SimHost) do(ctx context.Context, cmd string, root bool) (string, string
 		h.jobs[dir] = j
 		h.mu.Unlock()
 		inner := string(b)
+		if ns != "" {
+			inner = NetnsCommand(ns, inner)
+		}
 		go func() {
 			run := h.Inner.Run
 			if root {
