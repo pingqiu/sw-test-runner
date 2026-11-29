@@ -102,10 +102,26 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
 	end := nowFn().Add(within)
 	for {
-		if _, err := observe(ctx, actx, tr.Action{Action: action, Node: act.Node, Params: map[string]string{"volume": vol}}); err != nil {
+		// The bound holds the observation too: it runs with the time left,
+		// and an answer that comes after the bound is not counted.
+		left := end.Sub(nowFn())
+		if left <= 0 && tries > 0 {
+			break
+		}
+		octx, cancel := context.WithTimeout(ctx, max(left, time.Millisecond))
+		_, err := observe(octx, actx, tr.Action{Action: action, Node: act.Node, Params: map[string]string{"volume": vol}})
+		cut := octx.Err() != nil && ctx.Err() == nil
+		cancel()
+		if err != nil && !cut {
 			return nil, fmt.Errorf("v3_op_await: %w", err)
 		}
 		tries++
+		if cut || nowFn().After(end) {
+			if why == "" {
+				why = fmt.Sprintf("the observation of try %d ended after the bound of %s: not counted", tries, within)
+			}
+			break
+		}
 		res, err := randomrun.LastObserved(actx.History, verb, vol)
 		if err != nil {
 			return nil, fmt.Errorf("v3_op_await: %w", err)
@@ -131,7 +147,8 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 				break
 			}
 		}
-		if !nowFn().Before(end) || !declared.Pause(ctx, every) {
+		left = end.Sub(nowFn())
+		if left <= 0 || !declared.Pause(ctx, min(every, left)) {
 			break
 		}
 	}

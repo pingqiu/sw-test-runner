@@ -190,3 +190,54 @@ func TestAwaitARequiredRenewal(t *testing.T) {
 		}
 	}
 }
+
+// Review P2 (await bound): the bound holds. within=1s, every=2s: the sleep
+// is cut to the time left and no try starts after the bound (one try,
+// about a second, unknown). A change first seen in an observation that
+// ended after the bound is not counted (unknown, named).
+func TestAwaitHoldsItsBound(t *testing.T) {
+	run := func(values []int64, slow time.Duration, within, every string) (map[string]string, tr.HistoryRecord, time.Duration) {
+		defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
+		i := 0
+		awaitObserve = func(string) tr.ActionHandlerFunc {
+			return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				e := values[min(i, len(values)-1)]
+				if i > 0 {
+					time.Sleep(slow)
+				}
+				i++
+				text := []any{"lease expiry_ns: " + strconv.FormatInt(e, 10) + "; host validity_ns at query: 5"}
+				return map[string]string{"value": "observed"}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"],
+					Result: map[string]any{"workspace": map[string]any{"exit": 0, "text": text}}})
+			}
+		}
+		p := filepath.Join(t.TempDir(), "h.jsonl")
+		h, err := tr.OpenHistory(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+		start := time.Now()
+		out, err := v3OpAwait(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "field": "workspace.lease expiry_ns", "within_seconds": within, "every_seconds": every}})
+		took := time.Since(start)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Close()
+		var rec tr.HistoryRecord
+		for _, r := range records(t, p) {
+			if r.Verb == "await" {
+				rec = r
+			}
+		}
+		return out, rec, took
+	}
+	out, rec, took := run([]int64{100, 250}, 0, "1", "2")
+	if out["value"] != tr.OutcomeUnknown || rec.Result["tries"] != float64(1) || took < 900*time.Millisecond || took > 1600*time.Millisecond {
+		t.Fatalf("within 1s, every 2s: %v %+v after %v", out, rec.Result, took)
+	}
+	out, rec, _ = run([]int64{100, 250}, 1300*time.Millisecond, "1", "0")
+	if out["value"] != tr.OutcomeUnknown || !strings.Contains(fmt.Sprint(rec.Result["why"]), "ended after the bound") {
+		t.Fatalf("a change seen after the bound: %v %+v", out, rec.Result)
+	}
+}
