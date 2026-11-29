@@ -2,16 +2,21 @@ package v3block
 
 // v3_op_kill_starting (T5 K1, K3): a process the runner stopped is started
 // again with its recorded command line and SIGKILLed while it starts,
-// before it can answer. "While it starts" is observed, never timed: right
-// after the start, the port it serves on (the blockmaster's listen port, a
-// holder's NVMe/TCP port: the frontend it serves the guest on) is read; the process is killed only while it runs
-// and that port is not yet held, so it cannot have answered a call. A start
-// that already holds its port is a miss: it is killed too and started
-// again, up to attempts times. Recorded as the kill it is (verb kill,
-// Env.Kill, args signal KILL, during start): ok when one attempt hit, with
-// the pid, its start time, the port and the attempt; unknown when every
-// attempt missed (the cell not exercised), refused when nothing was
-// started. Afterwards the process is the runner's killed one, so
+// before it can answer. It lands by construction, not by a race: the
+// process is launched (through the ownership script's spawn, its pid owned)
+// as a shell that stops itself (SIGSTOP) before it execs the recorded
+// command line, so the kill falls inside the start: the unit has started the
+// process and it has not run the binary, so it cannot have bound its port
+// or answered a call. Before the kill both are observed, never timed: the
+// pid is stopped (state T) with the start time the spawn owns, and the port
+// it serves on (the blockmaster's listen port, a holder's NVMe/TCP port) is
+// not held. A start that fails either check is a miss: it is killed too and
+// started again, up to attempts times. Recorded as the kill it is (verb
+// kill, Env.Kill, args signal KILL, during start): ok when one attempt hit,
+// with the pid, its start time, the port, the attempt and
+// stopped_before_exec; unknown with not_exercised when every attempt missed
+// (the cell not exercised: C0 reads it as coverage, not as an unresolved
+// outcome), refused when nothing was started. Afterwards the process is the runner's killed one, so
 // v3_op_swap / v3_op_restart_holder start it again (the page's "If a step
 // is interrupted": start it again).
 //
@@ -47,6 +52,44 @@ func portHeld(ctx context.Context, node runner, port string) (bool, string) {
 		return false, fmt.Sprintf("the listeners of port %s are unreadable (exit %d): %s", port, code, firstLine(stderr))
 	}
 	return strings.TrimSpace(out) != "", ""
+}
+
+// killStartStop is the launched shell: it stops itself, and only a SIGCONT
+// (never sent) would let it exec the command line ($0 is the launch name).
+const killStartStop = `kill -STOP $$; exec "$@"`
+
+// killStartStopBound bounds the wait to see the launched shell stopped (a
+// test shortens it).
+var killStartStopBound = 10 * time.Second
+
+// waitStopped waits until the process (pid, start) is stopped (state T),
+// observed from its /proc stat, within bound: the state it last read, and
+// why when the stat was unreadable or the pid another process.
+func waitStopped(ctx context.Context, node runner, pid, start string, bound time.Duration) (string, string) {
+	cmd := fmt.Sprintf(`state_at_start=$(cat /proc/%s/stat 2>/dev/null) || { echo absent; exit 0; }; s=${state_at_start##*) }; set -- $s; echo "$1 ${20}"`, pid)
+	state, why := "", ""
+	for end := time.Now().Add(bound); ; {
+		out, stderr, code, err := node.Run(ctx, cmd)
+		f := strings.Fields(strings.TrimSpace(out))
+		switch {
+		case err != nil || code != 0:
+			state, why = "", fmt.Sprintf("stat unreadable (exit %d): %s", code, firstLine(stderr))
+		case len(f) == 1 && f[0] == "absent":
+			return "", "the pid is gone"
+		case len(f) != 2:
+			state, why = "", fmt.Sprintf("stat unparsed: %q", out)
+		case f[1] != start:
+			return "", "the pid is another process now"
+		default:
+			state, why = f[0], ""
+			if state == "T" {
+				return state, ""
+			}
+		}
+		if time.Now().After(end) || !pause(ctx, 50*time.Millisecond) {
+			return state, why
+		}
+	}
 }
 
 func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -93,8 +136,9 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			}
 			name := fmt.Sprintf("%s-killstart%d", base, n)
 			// No port after --: the spawn returns as soon as the process runs.
-			stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s spawn %s %s %s -- %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner),
-				name, strings.Join(quoteAll(p.Argv), " ")))
+			// The process stops itself before it execs the command line.
+			stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s spawn %s %s %s -- sh -c %s %s %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner),
+				name, shellQuote(killStartStop), name, strings.Join(quoteAll(p.Argv), " ")))
 			pid := strings.TrimSpace(stdout)
 			if err != nil || code != 0 || !digits.MatchString(pid) {
 				res["detail"] = fmt.Sprintf("spawn exit %d: %s", code, firstLine(stderr))
@@ -105,6 +149,10 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				return tr.OutcomeUnknown, res
 			}
 			start, st := procStart(ctx, node, pid)
+			stopped, swhy := "", ""
+			if st == procRunning {
+				stopped, swhy = waitStopped(ctx, node, pid, start, killStartStopBound)
+			}
 			held, hwhy := portHeld(ctx, node, port)
 			running := st == procRunning && alive(ctx, node, pid, start)
 			out, _, kcode, kerr := node.Run(ctx, killCmd("/proc", pid, start))
@@ -122,15 +170,17 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				misses = append(misses, fmt.Sprintf("attempt %d: state unreadable: %s (pid %s: %s)", n, hwhy, pid, st))
 			case !running:
 				misses = append(misses, fmt.Sprintf("attempt %d: pid %s had exited before the kill", n, pid))
+			case stopped != "T":
+				misses = append(misses, fmt.Sprintf("attempt %d: pid %s was not seen stopped before its exec (state %q) %s", n, pid, stopped, swhy))
 			case held:
 				misses = append(misses, fmt.Sprintf("attempt %d: pid %s already held port %s", n, pid, port))
 			default:
-				res["port_held"], res["misses"] = false, misses
+				res["port_held"], res["stopped_before_exec"], res["misses"] = false, true, misses
 				return tr.OutcomeOK, res
 			}
 		}
-		res["detail"] = fmt.Sprintf("no attempt of %d caught %s before it held port %s", attempts, process, port)
-		res["misses"] = misses
+		res["detail"] = fmt.Sprintf("no attempt of %d caught %s stopped before its exec with port %s free: the cell not exercised", attempts, process, port)
+		res["misses"], res["not_exercised"] = misses, true
 		return tr.OutcomeUnknown, res
 	})
 }

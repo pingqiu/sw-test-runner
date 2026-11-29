@@ -2089,6 +2089,30 @@ class Attempts(unittest.TestCase):
 CONFLICT = 'head_conflict: storage: capture CAS not applied: storage: chunk HEAD precondition failed'
 
 
+class C0KillStartingNotExercised(unittest.TestCase):
+    """T5 K1/K3: a kill during start whose every attempt missed is the cell
+    not exercised (coverage), never an unresolved outcome. Red controls: the
+    same unknown without not_exercised, or not during a start, stays the
+    unruled violation it was."""
+    MISS = {'detail': 'no attempt of 5 caught blockmaster stopped before its exec with port 11203 free: the cell not exercised',
+            'misses': ['attempt 1: pid 9 already held port 11203'], 'not_exercised': True}
+
+    def c0(self, args, result):
+        return hc.check(dump(m2(('healthy', True), ('kill', '', args, 'unknown', result), ('healthy', True))))['C0']
+
+    def test_all_miss_is_coverage(self):
+        v = self.c0({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, self.MISS)
+        self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'coverage'), v)
+        self.assertIn('cell not exercised: kill  seq 2', v['findings'][0])
+
+    def test_red_without_the_mark_or_not_during_start(self):
+        for args, result in (({'process': 'blockmaster', 'signal': 'KILL', 'during': 'start'}, dict(self.MISS, not_exercised=False)),
+                             ({'process': 'blockmaster', 'signal': 'KILL'}, self.MISS)):
+            v = self.c0(args, result)
+            self.assertEqual((v['verdict'], v['fail_kind']), ('FAIL', 'violation'), v)
+            self.assertIn('outcome unknown', v['findings'][0])
+
+
 class C0Resolved(unittest.TestCase):
     """C0: no outcome stays UNRESOLVED. An unknown that C6's resolution
     (resolve_unknown, the one function both call) places passes C0; one

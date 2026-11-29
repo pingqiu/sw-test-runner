@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -43,6 +44,7 @@ func killStartComplete(t *testing.T, r eqRun) tr.HistoryRecord {
 func TestKillStartingCatchesAStartBeforeItsPort(t *testing.T) {
 	held := eqAnswer{out: "LISTEN 0 4096 127.0.0.1:21003 0.0.0.0:*\n"}
 	hit := []eqRule{
+		{"state_at_start", []eqAnswer{{out: "T 800\n"}}},
 		{"ss -Hltn", []eqAnswer{{}, {}}},
 		{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
 		{"kill -KILL", []eqAnswer{{out: "sent YQ==\n"}}},
@@ -50,8 +52,19 @@ func TestKillStartingCatchesAStartBeforeItsPort(t *testing.T) {
 	}
 	r := killStartCase(t, true, "5", hit)
 	c := killStartComplete(t, r)
-	if c.Outcome != tr.OutcomeOK || c.Result["pid"] != "88" || c.Result["port"] != "21003" || c.Result["port_held"] != false || c.Result["attempt"] != float64(1) {
+	if c.Outcome != tr.OutcomeOK || c.Result["pid"] != "88" || c.Result["port"] != "21003" || c.Result["port_held"] != false || c.Result["stopped_before_exec"] != true || c.Result["attempt"] != float64(1) {
 		t.Fatalf("hit: %+v", c)
+	}
+	// Launched as a shell that stops itself before it execs the recorded
+	// command line, under the spawn's ownership.
+	var spawn string
+	for _, call := range r.calls {
+		if strings.Contains(call, "/own.sh spawn") {
+			spawn = call
+		}
+	}
+	if !strings.Contains(spawn, `blockmaster-killstart1 -- sh -c 'kill -STOP $$; exec "$@"' blockmaster-killstart1 `) || !strings.Contains(spawn, masterArgv[0]) {
+		t.Errorf("the launch does not stop itself before its exec: %q", spawn)
 	}
 	var inv tr.HistoryRecord
 	for _, rec := range r.records {
@@ -68,6 +81,7 @@ func TestKillStartingCatchesAStartBeforeItsPort(t *testing.T) {
 	}
 	// A miss, then a hit.
 	missThenHit := []eqRule{
+		{"state_at_start", []eqAnswer{{out: "T 800\n"}, {out: "T 900\n"}}},
 		{"ss -Hltn", []eqAnswer{{}, held, {}, {}}},
 		{"/own.sh spawn", []eqAnswer{{out: "88\n"}, {out: "89\n"}}},
 		{"kill -KILL", []eqAnswer{{out: "sent YQ==\n"}}},
@@ -80,13 +94,27 @@ func TestKillStartingCatchesAStartBeforeItsPort(t *testing.T) {
 	}
 	// Red: every attempt a miss.
 	allMiss := []eqRule{
+		{"state_at_start", []eqAnswer{{out: "T 800\n"}}},
 		{"ss -Hltn", []eqAnswer{{}, held}},
 		{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
 		{"kill -KILL", []eqAnswer{{out: "sent YQ==\n"}}},
 		{"/proc/88", []eqAnswer{{out: "start 800\n"}, {out: "start 800\n"}, {out: "absent\n"}}},
 	}
-	if c := killStartComplete(t, killStartCase(t, true, "1", allMiss)); c.Outcome != tr.OutcomeUnknown || !strings.Contains(c.Result["detail"].(string), "no attempt of 1 caught") {
+	if c := killStartComplete(t, killStartCase(t, true, "1", allMiss)); c.Outcome != tr.OutcomeUnknown || !strings.Contains(c.Result["detail"].(string), "no attempt of 1 caught") || c.Result["not_exercised"] != true {
 		t.Fatalf("all miss: %+v", c)
+	}
+	// Red: a launch never seen stopped (state S: it went on to run the
+	// binary) is a miss, never a hit, whatever the port shows.
+	defer func(b time.Duration) { killStartStopBound = b }(killStartStopBound)
+	killStartStopBound = 0
+	running := append([]eqRule{{"state_at_start", []eqAnswer{{out: "S 800\n"}}}}, hit[1:]...)
+	if c := killStartComplete(t, killStartCase(t, true, "1", running)); c.Outcome != tr.OutcomeUnknown || c.Result["not_exercised"] != true || !strings.Contains(c.Result["misses"].([]any)[0].(string), "not seen stopped before its exec") {
+		t.Fatalf("not stopped: %+v", c)
+	}
+	// Red: the pid now another process (another start time) is a miss.
+	other := append([]eqRule{{"state_at_start", []eqAnswer{{out: "T 801\n"}}}}, hit[1:]...)
+	if c := killStartComplete(t, killStartCase(t, true, "1", other)); c.Outcome != tr.OutcomeUnknown || !strings.Contains(c.Result["misses"].([]any)[0].(string), "another process") {
+		t.Fatalf("another process: %+v", c)
 	}
 	// Red: not stopped by the runner; a port held before the start.
 	if c := killStartComplete(t, killStartCase(t, false, "5", hit)); c.Outcome != tr.OutcomeRefused {
@@ -106,6 +134,7 @@ func TestKillStartingAHolderByItsNVMePort(t *testing.T) {
 	vols := faultVols(true)
 	nvme := portOf(vols[0].Hosts[vols[0].Cur].NVMe)
 	rules := []eqRule{
+		{"state_at_start", []eqAnswer{{out: "T 600\n"}}},
 		{"ss -Hltn", []eqAnswer{{}, {}}},
 		{"/own.sh spawn", []eqAnswer{{out: "5151\n"}}},
 		{"kill -KILL", []eqAnswer{{out: "sent YQ==\n"}}},

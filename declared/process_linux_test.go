@@ -85,9 +85,9 @@ func TestProcessRealLaunchOwnedBeforeTheHash(t *testing.T) {
 	if b, err := td.CombinedOutput(); err != nil {
 		t.Fatalf("teardown: %v %s", err, b)
 	}
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && exec.Command("pgrep", "-f", "sleep "+tag).Run() == nil; time.Sleep(100 * time.Millisecond) {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil; time.Sleep(100 * time.Millisecond) {
 	}
-	if exec.Command("pgrep", "-f", "sleep "+tag).Run() == nil {
+	if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
 		t.Fatal("the owned teardown left the child running")
 	}
 }

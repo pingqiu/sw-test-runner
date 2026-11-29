@@ -584,6 +584,12 @@ def c0(recs):
         expected = (inv.get('args') or {}).get('expect') == 'refused'
         if comp is None:
             f.append('no completion: ' + name)
+        elif comp['outcome'] == 'unknown' and inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') == 'start' \
+                and (comp.get('result') or {}).get('not_exercised') is True:
+            # v3_op_kill_starting whose every attempt missed (T5 K1, K3):
+            # each attempt's process was killed, none during its start. The
+            # cell was not exercised: coverage, not an unresolved outcome.
+            f.append(Coverage('cell not exercised: %s: %s' % (name, (comp.get('result') or {}).get('detail', ''))))
         elif comp['outcome'] == 'unknown':
             state, why = 'not placed: C6 does not judge this history', []
             if placing:

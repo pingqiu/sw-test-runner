@@ -91,11 +91,17 @@ func launcherRun(t *testing.T, node func(shell) Runner, bound time.Duration) (ma
 // and that the owned teardown stops it.
 func ownedAndStopped(t *testing.T, name, work, tok, tag, own string) {
 	t.Helper()
-	pid, err := exec.Command("pgrep", "-f", "sleep "+tag).Output()
+	pid, err := exec.Command("pgrep", "-f", "^sleep "+tag+"$").Output()
 	if err != nil {
 		t.Fatalf("%s: the launched child is not running (the control needs it to)", name)
 	}
-	p := strings.Fields(string(pid))[0]
+	// The child's own command line, exactly: the launcher's shells carry
+	// "sleep TAG" inside theirs and are not the child.
+	pids := strings.Fields(string(pid))
+	if len(pids) != 1 {
+		t.Fatalf("%s: %d processes run the child's command line: %v", name, len(pids), pids)
+	}
+	p := pids[0]
 	ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
 	if !strings.Contains(string(ledger), p+" ") {
 		t.Fatalf("%s: the child %s is not in the ledger: %q", name, p, ledger)
@@ -107,9 +113,9 @@ func ownedAndStopped(t *testing.T, name, work, tok, tag, own string) {
 	if b, err := td.CombinedOutput(); err != nil {
 		t.Fatalf("%s: teardown: %v %s", name, err, b)
 	}
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && exec.Command("pgrep", "-f", "sleep "+tag).Run() == nil; time.Sleep(100 * time.Millisecond) {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil; time.Sleep(100 * time.Millisecond) {
 	}
-	if exec.Command("pgrep", "-f", "sleep "+tag).Run() == nil {
+	if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
 		t.Fatalf("%s: the owned teardown left the child running", name)
 	}
 }

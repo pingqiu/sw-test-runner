@@ -367,7 +367,7 @@ func TestOwnSpawnSameNameUsesItsOwnExchange(t *testing.T) {
 func TestOwnSpawnNeverLeavesAnUnownedChild(t *testing.T) {
 	needLinux(t)
 	running := func(tag string) bool {
-		return exec.Command("pgrep", "-f", "sleep "+tag).Run() == nil
+		return exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil
 	}
 	for _, fail := range []string{"identity", "append"} {
 		dir := t.TempDir()
@@ -402,6 +402,26 @@ func TestOwnSpawnNeverLeavesAnUnownedChild(t *testing.T) {
 	if !running(tag) {
 		t.Fatal("exchange: the child is not running (the control needs it to)")
 	}
+	// The ledgered process is the child itself: the pid that runs exactly
+	// "sleep TAG", with the start time the ledger names. (The waiter shell
+	// carries "-- sleep TAG" in its own command line until its publication
+	// delay ends; a loose match took it for the child, the run of
+	// 2026-11-28.)
+	pidOut, _ := exec.Command("pgrep", "-f", "^sleep "+tag+"$").Output()
+	pids := strings.Fields(string(pidOut))
+	ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
+	var line []string
+	for _, l := range strings.Split(string(ledger), "\n") {
+		if f := strings.Fields(l); len(f) == 3 && f[2] == "m" {
+			line = f
+		}
+	}
+	if len(pids) != 1 || line == nil || line[0] != pids[0] {
+		t.Fatalf("exchange: the child %v is not the ledgered process %v", pids, line)
+	}
+	if stat, err := os.ReadFile("/proc/" + pids[0] + "/stat"); err != nil || strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+2:]))[19] != line[1] {
+		t.Fatalf("exchange: the child's start time is not the ledger's %s: %v", line[1], err)
+	}
 	sys := filepath.Join(dir, "sys")
 	_ = os.MkdirAll(sys, 0o755)
 	if out, code := own(t, []string{"NVME_SYSFS=" + sys}, "teardown", work, tok, "nqn.2026-11.io.seaweedfs:op-run-1-"); code != 0 {
@@ -409,5 +429,89 @@ func TestOwnSpawnNeverLeavesAnUnownedChild(t *testing.T) {
 	}
 	if running(tag) {
 		t.Fatal("exchange: the teardown left the child running")
+	}
+	if _, err := os.Stat("/proc/" + line[0]); err == nil {
+		if stat, err := os.ReadFile("/proc/" + line[0] + "/stat"); err == nil && strings.Fields(string(stat[strings.LastIndexByte(string(stat), ')')+2:]))[19] == line[1] {
+			t.Fatal("exchange: the ledgered child still exists after the teardown")
+		}
+	}
+}
+
+// K1/K3 by construction, real processes: the launch v3_op_kill_starting
+// makes (the spawn of a shell that stops itself before it execs the command
+// line) is owned and stopped, its command never run: /proc shows it
+// stopped (T) with the ledger's start time, still the shell (the command
+// line not exec'd), and a SIGKILL ends it; the teardown then has nothing
+// left. Red control: the same launch without the stop runs the command
+// (state not T, the command exec'd).
+func TestKillStartingLaunchIsStoppedBeforeItsExec(t *testing.T) {
+	needLinux(t)
+	launch := func(stop bool) (string, string, string) {
+		dir := t.TempDir()
+		work := filepath.Join(dir, "work")
+		tok, _ := own(t, nil, "claim", work)
+		tok = strings.TrimSpace(tok)
+		_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+		tag := "63" + strconv.Itoa(os.Getpid())
+		script := killStartStop
+		if !stop {
+			script = `exec "$@"`
+		}
+		out, code := own(t, nil, "spawn", work, tok, "ks", "--", "sh", "-c", script, "ks", "sleep", tag)
+		if code != 0 {
+			t.Fatalf("spawn %d %q", code, out)
+		}
+		pid := strings.TrimSpace(out)
+		t.Cleanup(func() {
+			if n, err := strconv.Atoi(pid); err == nil {
+				_ = syscall.Kill(n, syscall.SIGKILL)
+			}
+		})
+		ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
+		return pid, tag, string(ledger)
+	}
+	stat := func(pid string) (string, string, string) {
+		b, err := os.ReadFile("/proc/" + pid + "/stat")
+		if err != nil {
+			return "", "", ""
+		}
+		f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+2:]))
+		cmd, _ := os.ReadFile("/proc/" + pid + "/cmdline")
+		return f[0], f[19], strings.ReplaceAll(string(cmd), "\x00", " ")
+	}
+	pid, tag, ledger := launch(true)
+	var state, start, cmdline string
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if state, start, cmdline = stat(pid); state == "T" {
+			break
+		}
+	}
+	if state != "T" || !strings.Contains(ledger, pid+" "+start+" ks") || !strings.HasPrefix(cmdline, "sh -c ") {
+		t.Fatalf("not stopped before its exec: state %q start %q cmdline %q ledger %q", state, start, cmdline, ledger)
+	}
+	n, _ := strconv.Atoi(pid)
+	if err := syscall.Kill(n, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if s, st, _ := stat(pid); s == "" || s == "Z" || st != start {
+			break
+		}
+	}
+	if s, st, _ := stat(pid); s != "" && s != "Z" && st == start {
+		t.Fatalf("the stopped launch survived SIGKILL: state %q", s)
+	}
+	if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
+		t.Fatal("the command ran: it was exec'd")
+	}
+	// Red control: without the stop, the command runs.
+	pid, tag, _ = launch(false)
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() == nil {
+			break
+		}
+	}
+	if state, _, _ := stat(pid); state == "T" || exec.Command("pgrep", "-f", "^sleep "+tag+"$").Run() != nil {
+		t.Fatalf("red control: the launch without the stop did not run its command (state %q)", state)
 	}
 }
