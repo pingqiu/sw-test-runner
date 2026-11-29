@@ -6,6 +6,24 @@
   "module": "product_block",
   "about": "The product's code for reading an observation and placing an operation from it: checkers/product_block.py, loaded by file (the checkers run under python -I)."
  },
+ "c3_exemption": {"name": "release probe", "direction": "target_to_source", "verb": "release", "answer": "refused", "forced": "probe", "per_run": 1,
+   "cite": "docs/standalone-deployment.md:696 (the release of a live restore target is refused: the probe's declared answer); per_run is the runner's own bound, one probe per run",
+   "why": "one restore pair per run (only in a run with two or more pairs) is set aside by the generator for the release probe: the negative release of a live restore target on a stopped or reserved source (SD:696). Its source -> target direction is still required. Its target -> source direction cannot be judged with the probe: it needs the target written and read back on a serving source, and the probe needs the target unwritten with its source stopped or reserved (no attach after a stop). C3 exempts that one direction only when the release is DECLARED (its gen_step, written when the step is issued, before the answer, carries forced probe) AND the history shows the release answered refused, with no write to the target before it, the source stopped or reserved at it and never serving again after it, an attach answered unknown counting as serving (checkers/history_check.py release_probe_exempts). The declaration only narrows: a declared probe whose history fails these is not exempt, an undeclared release never is. More than per_run DECLARED probes in one run, or a probe mark recorded after its release completed, breaks this rule and is a violation. The verdict counts exempt_directions."},
+ "finding_kinds": {
+  "about": "The kind of each case a checker names on a finding (checkers/history_check.py Finding): violation when the history holds the evidence and the product broke a rule on it; coverage when the history lacks what is needed to judge; note for context, which decides nothing. A finding that names no case is a violation. A FAIL whose findings hold coverage and no violation is a coverage FAIL, printed FAIL (coverage); it is never PASS, and judged 0 stays FAIL. A night counts only with no violation and no coverage FAIL.",
+  "rows": [
+   {"case": "not_exercised", "kind": "coverage", "checkers": "every checker", "why": "the run exercised nothing the rule judges there: not exercised, judges nothing"},
+   {"case": "context", "kind": "note", "checkers": "every checker", "why": "a count, a scope or a reason something was not judged: it decides nothing"},
+   {"case": "unread_write", "kind": "coverage", "checkers": "C1, DUR", "why": "written, never read afterwards: the history holds no read that could show the block wrong"},
+   {"case": "deleted_unobserved", "kind": "coverage", "checkers": "C7", "why": "deleted but never observed afterwards: the history holds no observation of the tombstone"},
+   {"case": "unknown_unobserved", "kind": "coverage", "checkers": "C6, C0 (the same resolution)", "why": "an unknown with no observation (or read) after it where it is due: the history lacks what places it"},
+   {"case": "unknown_unplaced", "kind": "violation", "checkers": "C6, C0 (the same resolution)", "why": "an unknown that an observation after it exists for and cannot place: the product's state answers neither outcome"},
+   {"case": "kill_restart_unhealthy", "kind": "violation", "checkers": "C6", "why": "a kill whose restart was issued and whose healthy wait then ran out inside the history: the product did not come back in its bound"},
+   {"case": "kill_restart_failed", "kind": "violation", "checkers": "C6", "why": "a kill with no healthy point after it whose restart was issued and answered other than ok (refused, unknown, or never answered): the product was asked to come back and did not, whether or not a healthy record followed"},
+   {"case": "kill_unrecovered_in_history", "kind": "coverage", "checkers": "C6", "why": "a kill with no healthy point after it where the history ends before the restart, or after a restart answered ok but before a healthy record after it: no evidence of the recovery either way"},
+   {"case": "incomplete_history", "kind": "coverage", "checkers": "every checker", "why": "an empty history, or one without its end record: an unfinished history judges nothing, so every checker answers FAIL (coverage) with that one reason; never a product violation"}
+  ]
+ },
  "bounds": [],
  "bounds_note": "C6 latency bounds, rows of {verb, seconds, cite}. The operator pages state no bound on the duration of any operation, so there is no row and every verb is listed as not judged. Only a bound a page states goes here, never an invented number.",
  "recovery": [

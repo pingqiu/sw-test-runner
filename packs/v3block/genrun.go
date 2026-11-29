@@ -183,7 +183,8 @@ func (m *blockModel) AfterStorePause(o GenOp) []GenOp {
 	if len(v.snaps) < MaxSnapshots-1 {
 		out = append(out, op("v3_op_snapshot", o.Volume, "name", fmt.Sprintf("%s-after%d", o.Volume, o.No)))
 	}
-	if m.pending(v) && !oldPairs {
+	if m.held(v) && !oldPairs {
+		m.hold.faults++ // the store pause's detach, deflected
 		return out
 	}
 	stop := op("v3_op_stop", o.Volume)
@@ -203,7 +204,11 @@ var (
 func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 	for _, n := range m.order {
 		v := m.vols[n]
-		if v.state != stServing || v.fenced || v.killed || m.pending(v) {
+		if v.state != stServing || v.fenced || v.killed {
+			continue
+		}
+		if m.held(v) {
+			m.hold.targets++ // an in-operation fault's target, deflected
 			continue
 		}
 		switch action {

@@ -300,6 +300,12 @@ def load_product(product_dir):
     MASTER = roles['master']['name'] if 'master' in roles else None
     HOLDER_PREFIX = roles['holder'].get('prefix') if 'holder' in roles else None
     PLACED_BY_OBSERVATION = ('write',) + tuple(mod.PLACED_BY_STATUS)
+    rows = checks['finding_kinds']['rows']
+    kinds = {r['case']: r['kind'] for r in rows}
+    if len(kinds) != len(rows) or set(kinds.values()) - set(KIND_NAMES) or set(CASES) - set(kinds):
+        raise ValueError('finding_kinds: each case once, a kind of %s, every case of %s' % (', '.join(KIND_NAMES), ', '.join(CASES)))
+    FINDING_KINDS.clear()
+    FINDING_KINDS.update(kinds)
     mo_row = checks.get('master_outage')
     MASTER_OUTAGE = (mo_row['max_seconds'], mo_row['cite']) if mo_row else None
 
@@ -424,6 +430,67 @@ def unknown_environment(recs):
     return None
 
 
+# --- the kind of a finding --------------------------------------------------
+#
+# Every finding is of one kind, and the rule is DATA: checks.json
+# "finding_kinds" maps each CASE a checker names to its kind. A VIOLATION is
+# the history holding the evidence and the product breaking a rule on it;
+# COVERAGE is the history lacking what is needed to judge; a NOTE is context
+# and decides nothing. A checker names the case where it makes the finding
+# (Finding(text, case), and the Coverage and Note shorthands), never its
+# kind; a plain string names no case and is a violation. There is no fourth
+# verdict: a FAIL whose findings hold coverage and no violation is a coverage
+# FAIL ("fail_kind": "coverage", printed "FAIL (coverage)"); any violation
+# makes it a violation FAIL. A coverage FAIL is never PASS, and judged 0
+# stays FAIL. check() writes each verdict's "kinds" (one per finding) and,
+# for a FAIL, its "fail_kind"; the findings' text is unchanged.
+
+KIND_NAMES = ('violation', 'coverage', 'note')
+# The cases this module names; checks.json must give each its kind.
+CASES = ('not_exercised', 'context', 'unread_write', 'deleted_unobserved', 'unknown_unobserved', 'unknown_unplaced',
+         'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history')
+FINDING_KINDS = {}   # case -> kind (checks.json finding_kinds), set by load_product
+
+
+class Finding(str):
+    """A finding that names its case (checks.json finding_kinds)."""
+
+    def __new__(cls, text, case):
+        s = str.__new__(cls, text)
+        s.case = case
+        return s
+
+
+def Coverage(text, case='not_exercised'):
+    """A finding of a case the run did not exercise (not_exercised by default)."""
+    return Finding(text, case)
+
+
+def Note(text):
+    """A finding that is context (case context)."""
+    return Finding(text, 'context')
+
+
+def notes_of(items):
+    """Each item as a Note, keeping one that already names its case (a list
+    of context lines)."""
+    return [x if hasattr(x, 'case') else Note(x) for x in items]
+
+
+def kind_of(finding):
+    """A finding's kind: its case's in checks.json; a plain string a
+    violation."""
+    case = getattr(finding, 'case', None)
+    return 'violation' if case is None else FINDING_KINDS[case]
+
+
+def fail_kind(findings):
+    """A FAIL's kind: coverage when its findings hold coverage and no
+    violation; otherwise violation."""
+    kinds = {kind_of(x) for x in findings}
+    return 'coverage' if 'coverage' in kinds and 'violation' not in kinds else 'violation'
+
+
 def verdict(findings, unknown=False, judged=0):
     """A checker's verdict object. `judged` is the number of items the
     checker actually judged (its own count, machine-readable in --json)."""
@@ -442,7 +509,7 @@ def c0(recs):
     f, judged = [], 0   # judged: operations (requests, by their last attempt) with a known or resolved outcome checked
     ops_ = operations(recs)
     if not ops_:
-        return verdict(['no operation in the history: nothing was exercised'])
+        return verdict([Coverage('no operation in the history: nothing was exercised')])
     earlier = superseded(recs)
     points = healthy_points(recs)
     # C6 places nothing where it does not judge (an unknown environment, or
@@ -470,12 +537,16 @@ def c0(recs):
         if comp is None:
             f.append('no completion: ' + name)
         elif comp['outcome'] == 'unknown':
-            state = resolve_unknown(recs, ops_, inv, comp, points, earlier)[1] if placing else 'not placed: C6 does not judge this history'
+            state, why = 'not placed: C6 does not judge this history', []
+            if placing:
+                _, state, why, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
             if state == 'resolved':
                 judged += 1   # placed (took effect or did not) or settled: resolved, not unknown
             else:
-                f.append('outcome unknown: %s: %s' % (name, (comp.get('result') or {}).get('detail', ''))
-                         + ('' if state == 'unresolved' else ' (%s)' % state))
+                text = 'outcome unknown: %s: %s' % (name, (comp.get('result') or {}).get('detail', '')) + ('' if state == 'unresolved' else ' (%s)' % state)
+                # The same unknown has the same kind here as in C6: the case
+                # its resolution named.
+                f.append(Finding(text, why[0].case) if state == 'unresolved' and why and hasattr(why[0], 'case') else text)
         elif comp['outcome'] in REFUSALS and not expected:
             f.append('refusal not expected: %s: %s' % (name, (comp.get('result') or {}).get('detail', '')))
         elif comp['outcome'] == 'ok' and expected:
@@ -630,11 +701,11 @@ def c1(recs):
     # Every written block is read after its last write: a volume deleted at
     # the end must be read before its delete, so a delete excuses nothing.
     if not last_write:
-        f.append('no write in the history: C1 judges nothing')
+        f.append(Coverage('no write in the history: C1 judges nothing'))
     # No read with writes present already fails below (written, never read).
     unread = sorted(k for k, w in last_write.items() if last_read.get(k, -1) < w)
     if unread:
-        f.append('written, never read afterwards: %d (%s)' % (len(unread), ', '.join('%s lba %d' % k for k in unread[:8])))
+        f.append(Finding('written, never read afterwards: %d (%s)' % (len(unread), ', '.join('%s lba %d' % k for k in unread[:8])), 'unread_write'))
     return verdict(f, judged=judged)
 
 
@@ -653,7 +724,7 @@ def c2(recs):
     _, events, images = replay(recs)
     f, judged = [], 0   # judged: restored blocks compared
     if not restores(recs):
-        return verdict(['no restore in the history: C2 judges nothing'])
+        return verdict([Coverage('no restore in the history: C2 judges nothing')])
     for target, source, snap, at in restores(recs):
         image = images.get(at)
         if image is None:
@@ -672,7 +743,7 @@ def c2(recs):
             elif ev[0] == 'read' and lba not in written:
                 first.setdefault(lba, ev)
         if not first:
-            f.append('%s: no restored block was read (each was written first, or none was read): C2 judges nothing' % target)
+            f.append(Coverage('%s: no restored block was read (each was written first, or none was read): C2 judges nothing' % target))
             continue
         for lba, ev in sorted(first.items()):
             judged += 1
@@ -697,7 +768,8 @@ def c3(recs):
     _, events, images = replay(recs)
     f, judged = [], 0   # judged: cross reads compared (a read of a block the other side wrote after the restore)
     if not restores(recs):
-        return verdict(['no restore in the history: C3 judges nothing'])
+        return verdict([Coverage('no restore in the history: C3 judges nothing')])
+    exempted = []   # the target -> source directions the release probe exempts (checks.json c3_exemption)
     for target, source, snap, at in restores(recs):
         image = images.get(at) or {}
         written = {source: {}, target: {}}   # volume -> lba -> {sha: completion seq} after the restore (ok or unknown)
@@ -737,10 +809,103 @@ def c3(recs):
         if shared:
             return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': f + ['%s and %s were written the same content at %s: the directions cannot be told apart' % (source, target, ', '.join(shared[:4]))]}
         if not exercised[source]:
-            f.append('%s -> %s not exercised: no write to the source read back on the target at the same block' % (source, target))
+            f.append(Coverage('%s -> %s not exercised: no write to the source read back on the target at the same block' % (source, target)))
         if not exercised[target]:
-            f.append('%s -> %s not exercised: no write to the target read back on the source at the same block' % (target, source))
-    return verdict(f, judged=judged)
+            rel = release_probe_exempts(recs, source, target, at)
+            if rel is not None:
+                exempted.append('%s -> %s exempt: the release probe, release seq %d' % (target, source, rel))
+            else:
+                f.append(Coverage('%s -> %s not exercised: no write to the target read back on the source at the same block' % (target, source)))
+    rule = CHECKS['c3_exemption']
+    declared, late = probe_declarations(recs)
+    if len(declared) > rule['per_run']:
+        f.append('C3 rule broken: %d %s steps declared (gen_step forced %r), at most %d per run' % (len(declared), rule['name'], rule['forced'], rule['per_run']))
+    for d in late:
+        f.append('C3 rule broken: gen_step seq %d declares a %s after its release completed (seq %d): a declaration is made at issue' % (d[0], rule['name'], d[1]))
+    v = verdict(f, judged=judged)
+    v['exempt_directions'] = len(exempted)
+    v['findings'] = v['findings'] + notes_of(exempted)
+    return v
+
+
+def probe_declarations(recs):
+    """The release probe's declarations (checks.json c3_exemption): each
+    gen_step of a release forced as the probe ('forced'), made when the step
+    was ISSUED: (step seq, release invoke seq) for a declaration followed by
+    its release's invocation, and, apart, (step seq, completion seq) for a
+    mark recorded after its release completed (refused: a declaration
+    cannot be added after the answer is known)."""
+    forced = CHECKS['c3_exemption']['forced']
+    ops_ = operations(recs)
+    declared, late = [], []
+    for r in recs:
+        res = r.get('result') or {}
+        if r['kind'] != 'observe' or r.get('verb') != 'gen_step' or res.get('forced') != forced or res.get('action') != 'v3_op_release':
+            continue
+        vol, tgt = r.get('volume'), (res.get('params') or {}).get('target_volume')
+        nxt = next((i for i, _ in ops_ if i['verb'] == 'release' and i['seq'] > r['seq'] and i.get('volume') == vol
+                    and (i.get('args') or {}).get('target') == tgt), None)
+        done = [c['seq'] for i, c in ops_ if i['verb'] == 'release' and c is not None and c['seq'] < r['seq'] and i.get('volume') == vol
+                and (i.get('args') or {}).get('target') == tgt]
+        if nxt is not None and not any(g['seq'] > r['seq'] for g in recs if g['seq'] < nxt['seq'] and g.get('verb') == 'gen_step'):
+            declared.append((r['seq'], nxt['seq']))
+        elif done:
+            late.append((r['seq'], done[-1]))
+        else:
+            declared.append((r['seq'], None))   # a declared probe whose release never came: still counted
+    return declared, late
+
+
+def release_probe_exempts(recs, source, target, at):
+    """The release probe's exemption of target -> source for the pair
+    (source, target) restored at completion seq `at`: the seq of the release
+    that exempts it, or None (the direction is owed). checks.json
+    c3_exemption declares it. A release of the target, by the source, after
+    the restore exempts the direction only when it is DECLARED and ALL three
+    history conditions hold:
+      the declaration: its gen_step, issued before it (probe_declarations),
+          is forced as the probe; an undeclared release never exempts;
+      (a) it answered the exemption's answer (refused: the negative release
+          of a live restore target, its declared answer);
+      (b) no write (ok or unknown) to the target came before it, after the
+          restore: the target still names the source's chunk, so it cannot
+          have been written and judged;
+      (c) the source was stopped or reserved at it (an ok stop of the source
+          after its last ok attach, before the release) and does not serve
+          again after it (no ok or unknown attach, no ok read or write of
+          the source; an unknown attach may have brought it back): while
+          the source serves, the target can still be written and the
+          direction judged.
+    The declaration only narrows: a declared probe whose history conditions
+    fail is not exempt. A release never issued, undeclared, answered
+    otherwise, preceded by a target write, or followed by the source
+    serving leaves the direction owed."""
+    answer = CHECKS['c3_exemption']['answer']
+    issued = {rel for _, rel in probe_declarations(recs)[0] if rel is not None}
+    ops_ = operations(recs)
+    for inv, comp in ops_:
+        if inv['verb'] != 'release' or inv.get('volume') != source or (inv.get('args') or {}).get('target') != target or inv['seq'] <= at:
+            continue
+        if inv['seq'] not in issued:   # undeclared
+            continue
+        if comp is None or comp['outcome'] != answer:   # (a)
+            continue
+        rel = inv['seq']
+        before = [(i, c) for i, c in ops_ if i['seq'] < rel and c is not None and c['outcome'] == 'ok']
+        if any(i['verb'] == 'write' and i.get('volume') == target and i['seq'] > at
+               for i, c in ops_ if i['seq'] < rel and c is not None and c['outcome'] in ('ok', 'unknown')):   # (b)
+            continue
+        attached = max((i['seq'] for i, _ in before if i['verb'] == 'attach' and i.get('volume') == source), default=0)
+        stopped = any(i['verb'] == 'stop' and i.get('volume') == source and i['seq'] > attached for i, _ in before)
+        # An attach answered unknown may have brought the source back: it
+        # counts as serving, as an unknown target write counts in (b).
+        serves = any(i.get('volume') == source and i['seq'] > rel and c is not None and
+                     (i['verb'] in ('attach', 'read', 'write') and c['outcome'] == 'ok' or i['verb'] == 'attach' and c['outcome'] == 'unknown')
+                     for i, c in ops_)
+        if stopped and not serves:   # (c)
+            return comp['seq']
+    return None
+
 
 def c7(recs):
     f = []
@@ -753,7 +918,7 @@ def c7(recs):
         elif inv['verb'] == 'create' and inv['seq'] not in earlier:   # a request's answer is its last attempt's
             creates.append((inv['volume'], inv['seq'], comp))
     if not deleted:
-        return verdict(['no delete with outcome ok in the history: C7 judges nothing'])
+        return verdict([Coverage('no delete with outcome ok in the history: C7 judges nothing')])
     seen = set()
     for r in recs:
         vol = r.get('volume')
@@ -775,10 +940,10 @@ def c7(recs):
         if bad:
             f.append(bad)
     if not recreated:
-        f.append('no create of a deleted name was attempted: the reservation rule was not exercised')
+        f.append(Coverage('no create of a deleted name was attempted: the reservation rule was not exercised'))
     never = sorted(set(deleted) - seen)
     if never:
-        f.append('deleted but never observed afterwards: %s' % ', '.join(never))
+        f.append(Finding('deleted but never observed afterwards: %s' % ', '.join(never), 'deleted_unobserved'))
     return verdict(f, judged=len(seen))   # judged: deleted volumes observed
 
 
@@ -965,7 +1130,7 @@ def c5(recs):
     # still valid) is a product result, whatever the refusals show.
     of = [x for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' for x in PRODUCT.observation_findings(r)]
     if not refusals:
-        return {'verdict': 'FAIL', 'findings': of + ['no refused operation in the history: C5 not exercised']}
+        return {'verdict': 'FAIL', 'findings': of + [Coverage('no refused operation in the history: C5 not exercised')]}
     inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}   # a completion carries no args
     limit = limits_of(recs)
     f, notes, gaps = [], [], set()
@@ -1067,11 +1232,11 @@ def c5(recs):
     if counts:   # the row had leases to look at: the line is printed, a zero as zero
         notes.append(PRODUCT.compared_note(counts))
     if of:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': of + bf + f + report + notes}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': of + bf + f + notes_of(report + notes)}
     if bf or not checked:   # a change at a refusal may be the background work: not laid to the refusal
         return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes}
     if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + report + notes}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(report + notes)}
     unjudged = [lim for lim, (n, j) in sorted(per.items()) if not j]
     if unjudged or guarded:
         first = ['limit(s) with no judged refusal: %s' % ', '.join(unjudged)] if unjudged else []
@@ -1170,7 +1335,7 @@ def dur(recs):
     unscoped = []   # seqs of kills applied to every volume
     nunflushed = sum(1 for inv, _ in ops_ if inv['verb'] == 'write' and not flushed(inv.get('args') or {}))
     if not nkills and not nunflushed:
-        return verdict(['no kill of a holder and no unflushed write in the history: DUR not exercised'])
+        return verdict([Coverage('no kill of a holder and no unflushed write in the history: DUR not exercised')])
     _, _, images = replay(recs)
     base = {}    # volume -> {lba: set}, a restore target's initial content
     st = {}      # (volume, lba) -> block state
@@ -1332,12 +1497,12 @@ def dur(recs):
     nkills += len(restarted)   # a holder restarted with no recorded kill is a kill
     if nkills:
         if not judged_after_kill:
-            f.append('%d kill(s), no block read after any of them: the durability rule judged nothing' % nkills)
+            f.append(Coverage('%d kill(s), no block read after any of them: the durability rule judged nothing' % nkills))
     else:
         # C1's rule without a kill: every written block is read after its last write.
         unread = sorted(key for key, w in last_write.items() if last_read.get(key, -1) < w)
         if unread:
-            f.append('written, never read afterwards: %d (%s)' % (len(unread), ', '.join('%s lba %d' % key for key in unread[:8])))
+            f.append(Finding('written, never read afterwards: %d (%s)' % (len(unread), ', '.join('%s lba %d' % key for key in unread[:8])), 'unread_write'))
     notes = ['acknowledged, not flushed, lost: %d' % lost, 'unknown write landed after a later durable write: %d' % landed] + restarted
     notes.append("scope: same holder, same store, one replica (M2); replicated volumes are M3's and not judged here")
     if unscoped:
@@ -1348,8 +1513,8 @@ def dur(recs):
     # the reads judged by C1's rule (its unflushed writes are what it tests).
     judged = judged_after_kill if nkills else reads_judged
     if not f and not judged:
-        f.append('no read judged: DUR not exercised')
-    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + notes}
+        f.append(Coverage('no read judged: DUR not exercised'))
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + notes_of(notes)}
 
 
 
@@ -1638,13 +1803,15 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     due = None if replaced else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
     after = done if due is None else due
     at = ('its re-issue' if replaced else 'the end') if due is None else 'healthy point seq %d' % due
+    unseen = False   # no observation (or read) followed it: the history lacks what places it
     if inv['verb'] == 'write':
         how, why = _place_write(recs, inv, done, after)
+        unseen = how is None and why.startswith('no ok read of ')
     else:
         obs = _observation(recs, inv['volume'], after)
         base = _baseline(recs, inv['volume'], inv['seq']) if inv['verb'] in PRODUCT.NEEDS_BASELINE else None
         if obs is None:
-            how, why = None, 'no observation of %s after %s' % (inv['volume'], at)
+            how, why, unseen = None, 'no observation of %s after %s' % (inv['volume'], at), True
         elif inv['verb'] in PRODUCT.NEEDS_BASELINE and base is None:
             how, why = None, 'no clean observation of %s before it' % inv['volume']
         elif _volume_changed(recs, inv['volume'], done, obs['seq']) is not None:
@@ -1655,7 +1822,8 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     if how is None:
         if settled_ok:   # the settled record already resolved it
             return name, 'resolved', [], notes, 1
-        return name, 'unresolved', ['unknown not resolved: %s (due at %s): %s' % (name, at, why)], notes, 0
+        return name, 'unresolved', [Finding('unknown not resolved: %s (due at %s): %s' % (name, at, why),
+                                            'unknown_unobserved' if unseen else 'unknown_unplaced')], notes, 0
     if how == 'third':
         return name, 'third', ['unknown in a third state: %s (due at %s): %s' % (name, at, why)], notes, (1 if settled_ok else 0)
     if not settled_ok and inv['verb'] in PRODUCT.NOTED:
@@ -1677,7 +1845,7 @@ def c6(recs):
     unknowns = [(inv, comp) for inv, comp in ops_ if inv['verb'] not in RUNNER_VERBS and inv['verb'] != 'read'
                 and (comp is None or comp['outcome'] == 'unknown')]
     if not unknowns and not healthy:
-        return {'verdict': 'FAIL', 'findings': ['no unknown outcome and no healthy point in the history: C6 not exercised']}
+        return {'verdict': 'FAIL', 'findings': [Coverage('no unknown outcome and no healthy point in the history: C6 not exercised')]}
     # Latency, only against a stated bound and never under a fault.
     down = []   # (kill invoke seq, seq of the first healthy point after it or None)
     points = healthy_points(recs)
@@ -1703,7 +1871,18 @@ def c6(recs):
     # Health: every kill is followed by a healthy point; the run ends healthy.
     for k, p in down:
         if p is None:
-            f.append('kill seq %d: no healthy point after it (never shown healthy again)' % k)
+            # A restart of the killed process whose healthy wait then ran out
+            # (a healthy record after it, none healthy) is the product not
+            # coming back; a history that ends before the restart or before
+            # a healthy record after it lacks the evidence.
+            proc = next((i.get('args') or {}).get('process') for i, _ in ops_ if i['seq'] == k)
+            # A restart answered other than ok is the product asked to come
+            # back and not coming back, healthy record or not.
+            rs, rc = next(((i['seq'], c) for i, c in ops_ if i['verb'] == 'restart' and i['seq'] > k and (i.get('args') or {}).get('process') == proc), (None, None))
+            waited = rs is not None and any(r['seq'] > rs for r in healthy)
+            failed = rs is not None and (rc is None or rc['outcome'] != 'ok')
+            f.append(Finding('kill seq %d: no healthy point after it (never shown healthy again)' % k,
+                             'kill_restart_failed' if failed else 'kill_restart_unhealthy' if waited else 'kill_unrecovered_in_history'))
     if healthy and (healthy[-1].get('result') or {}).get('healthy') is not True:
         res = healthy[-1].get('result') or {}
         f.append('the run ended unhealthy: last healthy record seq %d: down %s, not serving %s' % (healthy[-1]['seq'], res.get('down'), res.get('not_serving')))
@@ -1730,13 +1909,13 @@ def c6(recs):
     count = 'unknowns resolved: %d' % resolved
     judged = resolved + timed   # judged: unknowns resolved plus recoveries timed
     if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes + [count]}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(notes + [count])}
     if unruled:
         return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': ['no resolution rule for an unknown: %s' % ', '.join(unruled)] + notes + [count]}
     if not judged:
         # Healthy points alone, with no unknown to resolve and no recovery
         # to time: nothing was judged, so no PASS.
-        return {'verdict': 'FAIL', 'judged': 0, 'findings': ['no unknown resolved and no recovery timed: C6 not exercised'] + notes + [count]}
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no unknown resolved and no recovery timed: C6 not exercised')] + notes_of(notes + [count])}
     return {'verdict': 'PASS', 'judged': judged, 'findings': notes + [count]}
 
 
@@ -1771,7 +1950,7 @@ def mo(recs):
         return {'verdict': 'UNKNOWN', 'findings': ['the product description states no master or no short-outage bound: MO does not judge']}
     windows = master_windows(recs)
     if not windows:
-        return {'verdict': 'FAIL', 'findings': ['no ok kill of %s in the history: MO not exercised' % MASTER]}
+        return {'verdict': 'FAIL', 'findings': [Coverage('no ok kill of %s in the history: MO not exercised' % MASTER)]}
     limit, cite = MASTER_OUTAGE
     ops_ = operations(recs)
     healthy = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'healthy']
@@ -1820,7 +1999,7 @@ def mo(recs):
                 elif ident != before[vol]:
                     f.append('%s: look seq %d: holder of %s is %r, was %r before the kill' % (name, r['seq'], vol, ident, before[vol]))
         if not writes or not looks:
-            unexercised.append('short master outage not exercised in window: %s (%d write(s), %d look(s))' % (name, len(writes), len(looks)))
+            unexercised.append(Coverage('short master outage not exercised in window: %s (%d write(s), %d look(s))' % (name, len(writes), len(looks))))
             continue
         judged += 1
         unwritten = sorted(set(before) - {i2.get('volume') for i2, _ in writes})
@@ -1828,7 +2007,7 @@ def mo(recs):
             notes.append('%s: no write in the window on %s' % (name, ', '.join(unwritten)))
     count = 'short master outages judged: %d' % judged
     if f:
-        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + unexercised + notes + [count]}
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + unexercised + notes_of(notes + [count])}
     if unexercised or not judged:
         return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexercised + notes + [count]}
     return {'verdict': 'PASS', 'judged': judged, 'findings': notes + [count]}   # judged: outages judged
@@ -1843,14 +2022,14 @@ def check(lines):
     try:
         recs = read_history(lines)
     except Malformed as e:
-        return {name: {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['history unreadable: %s' % e]} for name in CHECKERS}
+        return {name: mark({'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['history unreadable: %s' % e]}) for name in CHECKERS}
     # Positive evidence first: an empty history, or one that does not end with
     # the writer's end record (a crashed runner, a truncated copy), is not a
     # run; every checker fails it rather than pass on what it never saw.
     if not recs:
-        return {name: {'verdict': 'FAIL', 'judged': 0, 'findings': ['empty history: no evidence']} for name in CHECKERS}
+        return {name: mark({'verdict': 'FAIL', 'judged': 0, 'findings': [Finding('empty history: no evidence', 'incomplete_history')]}) for name in CHECKERS}
     if recs[-1]['kind'] != 'end':
-        return {name: {'verdict': 'FAIL', 'judged': 0, 'findings': ['the history has no end record: incomplete evidence (seq %d is the last)' % recs[-1]['seq']]} for name in CHECKERS}
+        return {name: mark({'verdict': 'FAIL', 'judged': 0, 'findings': [Finding('the history has no end record: incomplete evidence (seq %d is the last)' % recs[-1]['seq'], 'incomplete_history')]}) for name in CHECKERS}
     out = {}
     for name, fn in CHECKERS.items():
         try:
@@ -1865,8 +2044,19 @@ def check(lines):
             # itself, and a test holds every checker to it); kept so a new
             # checker cannot PASS on nothing.
             out[name] = {'verdict': 'FAIL', 'judged': 0,
-                         'findings': ['PASS with nothing judged: %s not exercised' % name] + out[name]['findings']}
+                         'findings': [Coverage('PASS with nothing judged: %s not exercised' % name)] + notes_of(out[name]['findings'])}
+    for v in out.values():
+        mark(v)
     return out
+
+
+def mark(v):
+    """Write a verdict's kinds: one per finding, and a FAIL's fail_kind."""
+    # A PASS breaks no rule: its findings are context.
+    v['kinds'] = ['note' if v['verdict'] == 'PASS' else kind_of(x) for x in v['findings']]
+    if v['verdict'] == 'FAIL':
+        v['fail_kind'] = fail_kind(v['findings'])
+    return v
 
 
 def main(argv):
@@ -1893,7 +2083,8 @@ def main(argv):
         with open(a.json, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
     for name, v in sorted(result.items()):
-        print('%s %s%s%s' % (name, v['verdict'], '' if name in required else ' (not required)',
+        shown = v['verdict'] + (' (coverage)' if v.get('fail_kind') == 'coverage' else '')
+        print('%s %s%s%s' % (name, shown, '' if name in required else ' (not required)',
                              (': ' + '; '.join(v['findings'][:3])) if v['findings'] else ''))
     return 0 if all(result[name]['verdict'] == 'PASS' for name in required) else 1
 
