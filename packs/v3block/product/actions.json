@@ -20,6 +20,8 @@
       {"name": "cut_server_ports"},
       {"name": "cut_host_ports"},
       {"name": "cut_probe_port"},
+      {"name": "cut_volumes"},
+      {"name": "cut_servers"},
     {"name": "builds"},
       {"name": "chunk_listing", "computed": "the chunk path in the filer's HTTP listing: http://<filer host>:<filer port - 10000><chunk path without its trailing slashes> (the filer's HTTP port is its gRPC port minus 10000, SeaweedFS's convention); a filer with no such port cannot have one (packs/v3block/declared.go chunkListing)"}
     ],
@@ -403,7 +405,7 @@
         {"name": "max_cut_seconds", "kind": "int", "required": true},
         {"name": "barrier_seconds", "kind": "int", "required": true}
       ],
-      "record": {"volume": "", "args": {"fault_key": "net_cut:{{config.netns_name}}", "process": "{{config.netns_name}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"}}},
+      "record": {"volume": "", "args": {"fault_key": "net_cut:{{config.netns_name}}", "process": "{{config.netns_name}}", "volumes": "{{config.cut_volumes}}", "servers": "{{config.cut_servers}}", "failsafe_seconds": {"template": "{{failsafe_seconds}}", "type": "int"}}},
       "variants": [{
         "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
           "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{config.cut_probe_port}}", "{{config.cut_server_ports}}", "{{config.cut_host_ports}}"],

@@ -49,6 +49,11 @@ env:
   cut_max_seconds: "120"
   regrant_seconds: "65"
   cut_failsafe_seconds: "300"
+  # Past the fence: the serve bound (checks.json partition serve_seconds 20)
+  # plus a margin. How long the healthy point after the uncut keeps looking:
+  # the re-grant bound (regrant 65 + start_wait 30, checks.json recovery).
+  past_fence_seconds: "30"
+  heal_wait_seconds: "95"
   chunk_path: "/t8"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
@@ -58,7 +63,7 @@ env:
   root: "{{ work }}/vol"
   client: "c1"
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
-  checkers: "C0,C1,C5"
+  checkers: "C0,C1,C5,NC"
 
 topology:
   nodes:
@@ -223,14 +228,29 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
       - {action: v3_op_read, node: host, volume: v2, lbas: written}
-      # The cut, proven (the table listed, a probe from host 0 to blockmaster
-      # timing out), and the uncut, proven in reverse; v2, in the root
-      # namespace, keeps serving through it.
+      # The heal kind (plan r1 kind (a)), judged by NC: the cut, proven (the
+      # table listed, a probe from host 0 to blockmaster timing out). A write
+      # to host 0's volume right after it, before the fence (the cut-off
+      # holder serves until 20 s after its last renewal): an ACK there is
+      # legal and must survive. Then past the fence: a write to it must not
+      # be acknowledged (an ok there is NC's violation). v2, in the root
+      # namespace, keeps serving through it. The uncut, proven in reverse;
+      # the healthy point relaunches host 0's holder that fenced (exit 75),
+      # as its unit would, and shows it re-granted within the bound; every
+      # acknowledged write is read back (C1).
       - {action: v3_op_fault_apply_net, node: host, failsafe_seconds: "{{ cut_failsafe_seconds }}", max_cut_seconds: "{{ cut_max_seconds }}", barrier_seconds: "{{ regrant_seconds }}"}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: c1}
       - {action: v3_op_write, node: host, volume: v2, lbas: "{{ lbas }}", round: c1}
+      - action: exec
+        node: host
+        timeout: 2m
+        cmd: sleep {{ past_fence_seconds }}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: c2}
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_fault_restore_net, node: host}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ heal_wait_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
       - {action: v3_op_read, node: host, volume: v2, lbas: written}
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_stop, node: host, volume: v2}

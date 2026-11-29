@@ -197,6 +197,13 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 	vars["cut_root_addr"], vars["cut_ns_addr"] = root, ns
 	vars["veth_root"], vars["veth_ns"] = fmt.Sprintf("cv%dr", slot), fmt.Sprintf("cv%dn", slot)
 	vars["cut_volumes"] = strings.Join(cut, " ")
+	// host 0's server of each cut volume (specVolumes: a-<name>), for the
+	// cut's record: the checkers place a write on host 0 by its volume's start.
+	servers := make([]string, len(cut))
+	for i, n := range cut {
+		servers[i] = "a-" + n
+	}
+	vars["cut_servers"] = strings.Join(servers, " ")
 	return nil
 }
 
