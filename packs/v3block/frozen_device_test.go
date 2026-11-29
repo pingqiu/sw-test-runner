@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -193,7 +194,11 @@ func v3OpWriteFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 		}
 		v.Written[strconv.FormatUint(lba, 10)] = true
 		last, err = recordBounded(ctx, actx, e, "write", v.Name, writeArgsFrozen(lba, want, round, flush), func(ctx context.Context) (string, map[string]any) {
-			return e.writeBlockFrozen(ctx, node, v, blk, lba, flush)
+			out, res := e.writeBlockFrozen(ctx, node, v, blk, lba, flush)
+			if out == tr.OutcomeOK {
+				res = writeLSNFrozen(ctx, node, v, res)
+			}
+			return out, res
 		})
 		if err != nil {
 			return nil, err
@@ -270,4 +275,53 @@ func v3OpReadFrozen(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		}
 	}
 	return last, nil
+}
+
+// writeLSNFrozen is the write's after_ok read (T8 G3b, FM's write_lsn): the
+// holder's /status/durable right after the acknowledged write, its
+// Volumes[VolumeID].HeadLSN while FrontierKnown, recorded as lsn, or
+// lsn_unread with why; it never changes the outcome.
+func writeLSNFrozen(ctx context.Context, node runner, v *opVolume, res map[string]any) map[string]any {
+	if res == nil {
+		res = map[string]any{}
+	}
+	status := ""
+	if v.Cur >= 0 && v.Cur < len(v.Hosts) {
+		status = v.Hosts[v.Cur].Status
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := "curl -sS --max-time 5 " + shellQuote("http://"+status+"/status/durable?volume="+v.Name)
+	stdout, stderr, code, err := node.Run(rctx, cmd)
+	if err != nil || code != 0 {
+		res["lsn_unread"] = fmt.Sprintf("the read did not answer (exit %d): %s %v", code, firstLine(stderr), err)
+		return res
+	}
+	var st struct {
+		Volumes []struct {
+			VolumeID      string
+			FrontierKnown bool
+			HeadLSN       *uint64
+		}
+	}
+	if err := json.Unmarshal([]byte(stdout), &st); err != nil {
+		res["lsn_unread"] = "the status answer is not JSON: " + err.Error()
+		return res
+	}
+	for _, x := range st.Volumes {
+		if x.VolumeID != v.Name {
+			continue
+		}
+		switch {
+		case !x.FrontierKnown:
+			res["lsn_unread"] = "the store's frontier is not known"
+		case x.HeadLSN == nil:
+			res["lsn_unread"] = "the status names no HeadLSN"
+		default:
+			res["lsn"] = *x.HeadLSN
+		}
+		return res
+	}
+	res["lsn_unread"] = "the status names no volume " + v.Name
+	return res
 }

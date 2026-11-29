@@ -30,6 +30,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -69,6 +70,50 @@ type IO struct {
 	// an I/O that gave no answer (its deadline ended it, or it could not run).
 	Result           map[string]string `json:"result,omitempty"`
 	ResultUnanswered map[string]string `json:"result_unanswered,omitempty"`
+	// AfterOK reads one fact right after an ok I/O (the holder's newest LSN
+	// once the write is acknowledged) into the result. It never changes the
+	// outcome: an unreadable fact is recorded as <result>_unread with why.
+	AfterOK *AfterRead `json:"after_ok,omitempty"`
+}
+
+// AfterRead is one command run after an ok I/O, and the fact it picks from
+// the answer. Pick durable_head_lsn: the answer is the holder's
+// /status/durable; the value is Volumes[VolumeID == volume].HeadLSN, taken
+// only while that entry's FrontierKnown is true.
+type AfterRead struct {
+	Command               []Word `json:"command"`
+	Pick                  string `json:"pick"`
+	Volume                string `json:"volume"`
+	Result                string `json:"result"`
+	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
+	Cite                  string `json:"cite"`
+}
+
+// pickDurableHeadLSN is pick durable_head_lsn on one /status/durable answer.
+func pickDurableHeadLSN(answer, volume string) (uint64, string) {
+	var st struct {
+		Volumes []struct {
+			VolumeID      string
+			FrontierKnown bool
+			HeadLSN       *uint64
+		}
+	}
+	if err := json.Unmarshal([]byte(answer), &st); err != nil {
+		return 0, "the status answer is not JSON: " + err.Error()
+	}
+	for _, v := range st.Volumes {
+		if v.VolumeID != volume {
+			continue
+		}
+		switch {
+		case !v.FrontierKnown:
+			return 0, "the store's frontier is not known"
+		case v.HeadLSN == nil:
+			return 0, "the status names no HeadLSN"
+		}
+		return *v.HeadLSN, ""
+	}
+	return 0, "the status names no volume " + volume
 }
 
 // Pause waits d, or less when ctx ends; false when ctx has ended.
@@ -176,6 +221,20 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 	for _, t := range io.Result {
 		if err := defined(answer)(t); err != nil {
 			return fmt.Errorf("io: %w", err)
+		}
+	}
+	if r := io.AfterOK; r != nil {
+		if len(r.Command) == 0 || r.Pick != "durable_head_lsn" || r.Result == "" || r.Volume == "" || r.RunnerDeadlineSeconds <= 0 || strings.TrimSpace(r.Cite) == "" {
+			return errors.New("io: after_ok needs a command, pick durable_head_lsn, volume, result, runner_deadline_seconds and cite")
+		}
+		if io.Result[r.Result] != "" {
+			return fmt.Errorf("io: after_ok's result %q is already an io result", r.Result)
+		}
+		if err := checkWords(r.Command, defined(names)); err != nil {
+			return fmt.Errorf("io: after_ok: %w", err)
+		}
+		if err := defined(names)(r.Volume); err != nil {
+			return fmt.Errorf("io: after_ok: %w", err)
 		}
 	}
 	return nil
@@ -301,7 +360,7 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		return tr.OutcomeUnknown, map[string]any{"detail": msg}
 	}
 	s.vals["io.stdout"] = out
-	if len(io.Result) == 0 {
+	if len(io.Result) == 0 && io.AfterOK == nil {
 		return tr.OutcomeOK, nil
 	}
 	res := map[string]any{}
@@ -309,5 +368,31 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		v, _ := s.expand(tpl)
 		res[k] = v
 	}
+	if r := io.AfterOK; r != nil {
+		if v, why := x.afterRead(s, ctx, r); why != "" {
+			res[r.Result+"_unread"] = why
+		} else {
+			res[r.Result] = v
+		}
+	}
 	return tr.OutcomeOK, res
+}
+
+// afterRead runs an ok I/O's after_ok read under its own deadline.
+func (x *Executor) afterRead(s *scope, ctx context.Context, r *AfterRead) (uint64, string) {
+	cmd, err := s.command(r.Command)
+	if err != nil {
+		return 0, err.Error()
+	}
+	vol, err := s.expand(r.Volume)
+	if err != nil {
+		return 0, err.Error()
+	}
+	rctx, cancel := context.WithTimeout(ctx, time.Duration(r.RunnerDeadlineSeconds)*time.Second)
+	defer cancel()
+	stdout, stderr, code, err := Call(rctx, s.node.Run, cmd)
+	if err != nil || code != 0 {
+		return 0, fmt.Sprintf("the read did not answer (exit %d): %s %v", code, FirstLine(stderr), err)
+	}
+	return pickDurableHeadLSN(stdout, vol)
 }

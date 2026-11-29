@@ -206,6 +206,14 @@ func TestDeclaredWriteEquivalent(t *testing.T) {
 		{name: "scan garbage", params: one, rules: append(genOK("v1", "r1", 7), eqRule{"subsysnqn", []eqAnswer{{out: "x\nend\n"}}}, dd)},
 		{name: "bad guest connect", params: one, rules: ok, vars: map[string]string{"guest_connect_variant": "nope"}},
 		{name: "expected refusal recorded", params: with("expect", "refused"), rules: ok},
+		// The write's after_ok read (FM's write_lsn): the holder's HeadLSN
+		// recorded as lsn; an unknown frontier, another volume or a failed
+		// read recorded as lsn_unread, the write still ok.
+		{name: "lsn read", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","FrontierKnown":true,"HeadLSN":4711}]}`}}})},
+		{name: "lsn zero", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","FrontierKnown":true,"HeadLSN":0}]}`}}})},
+		{name: "lsn frontier unknown", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","FrontierKnown":false,"HeadLSN":9}]}`}}})},
+		{name: "lsn of another volume", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v2","FrontierKnown":true,"HeadLSN":9}]}`}}})},
+		{name: "lsn read fails", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{errOut: "connection refused", code: 7}}})},
 	})
 	cases = append(cases, devCases(commonErrorCases(one, ok))...)
 	checkDevEquivalent(t, "v3_op_write", v3OpWriteFrozen, cases)
@@ -318,5 +326,37 @@ func TestDeviceEquivalenceRedControls(t *testing.T) {
 	checkDevEquivalentTo(t, rep, "v3_op_read", v3OpReadFrozen, c)
 	if rep.n != 0 {
 		t.Errorf("green twin: %d reports", rep.n)
+	}
+}
+
+// The declared write records the holder's HeadLSN right after the ack as
+// lsn (FM's net_cut.write_lsn), and an unknown frontier as lsn_unread, the
+// write still ok either way.
+func TestDeclaredWriteRecordsItsLSN(t *testing.T) {
+	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
+	dd := eqRule{"dd if=", []eqAnswer{{}}}
+	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
+	for _, c := range []struct {
+		answer string
+		lsn    any
+		unread bool
+	}{
+		{`{"Volumes":[{"VolumeID":"v1","FrontierKnown":true,"HeadLSN":4711}]}`, float64(4711), false},
+		{`{"Volumes":[{"VolumeID":"v1","FrontierKnown":false,"HeadLSN":4711}]}`, nil, true},
+	} {
+		rules := append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{out: c.answer}}})
+		run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "lsn", params: one, rules: rules}})
+		var done *tr.HistoryRecord
+		for i := range run.records {
+			if run.records[i].Kind == tr.HistoryComplete {
+				done = &run.records[i]
+			}
+		}
+		if done == nil || done.Outcome != tr.OutcomeOK || done.Result["lsn"] != c.lsn {
+			t.Fatalf("%s: %+v", c.answer, done)
+		}
+		if _, ok := done.Result["lsn_unread"]; ok != c.unread {
+			t.Fatalf("%s: lsn_unread present %v, want %v (%v)", c.answer, ok, c.unread, done.Result)
+		}
 	}
 }
