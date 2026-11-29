@@ -463,3 +463,50 @@ func TestNetCutWithNothingToProbeIsSkipped(t *testing.T) {
 		t.Fatalf("the cut cell is not named never reached: %v", missed)
 	}
 }
+
+// An uncut that is never proven stops the whole run: the random run returns
+// the unresolved cut, and after the uncut's last attempt nothing runs (no
+// operation, no healthy point, no later cut, no sweep, no coverage) and
+// nothing more is recorded after the net_cut_uncut_unproven record but the
+// history's end.
+func TestUnprovenUncutStopsTheRun(t *testing.T) {
+	p := &netCutProduct{refuse: "v3_op_fault_restore_net"}
+	p.install(t, time.Duration(genNetCut.servingSeconds)*time.Second)
+	actx, hist := genRunCtx(t)
+	actx.Vars[cutSpecVar] = "cut-x"
+	act := tr.Action{Action: "v3_gen_run", Node: "host", Params: map[string]string{"seed": "3", "ops": "60", "blocks": "8",
+		"pool": "g1 g2 g3", "fault_net_cut": "0.2", "fault_net_cut_host": "host0", "cut_volumes": "g1", "fault_restart_within": "3"}}
+	_, err := v3GenRun(context.Background(), actx, act)
+	if err == nil || !strings.Contains(err.Error(), "network cut not proven uncut") {
+		t.Fatalf("the run did not stop on the unproven uncut: %v", err)
+	}
+	_ = actx.History.Close()
+	last := -1
+	for i, c := range p.calls {
+		if c.action == "v3_op_fault_restore_net" {
+			last = i
+		}
+	}
+	if last < 0 {
+		t.Fatal("no uncut ran")
+	}
+	if after := p.calls[last+1:]; len(after) != 0 {
+		t.Fatalf("%d call(s) after the unproven uncut, the first %s %v", len(after), after[0].action, after[0].params)
+	}
+	cuts := 0
+	for _, c := range p.calls {
+		if c.action == "v3_op_fault_apply_net" {
+			cuts++
+		}
+	}
+	rs := records(t, hist)
+	at := slices.IndexFunc(rs, func(r tr.HistoryRecord) bool { return r.Verb == "net_cut_uncut_unproven" })
+	// After it only the history's own end record (its close).
+	if cuts != 1 || at < 0 || at != len(rs)-2 || rs[len(rs)-1].Kind != tr.HistoryEnd {
+		var tail []string
+		for _, r := range rs[max(at, 0):] {
+			tail = append(tail, r.Kind+" "+r.Verb)
+		}
+		t.Fatalf("cuts %d; the unproven record at %d of %d records (want the last before the end): %v", cuts, at, len(rs), tail)
+	}
+}

@@ -297,11 +297,11 @@ func TestDeviceParseRefusals(t *testing.T) {
 	}
 }
 
-// io.within_param shortens the I/O's runner deadline for one step: the
-// param's value in 1..the declared deadline (its default is the declared
-// one); a longer value is refused before anything runs; the description
-// is refused when the param is not an int defaulting to that deadline.
-func TestDeviceIOWithinParam(t *testing.T) {
+// ioWithinDesc is the device description whose read's I/O deadline (5 s)
+// an int param io_s may shorten (io.within_param); the action's own
+// runner deadline is 30 s.
+func ioWithinDesc(t *testing.T) string {
+	t.Helper()
 	desc := strings.Replace(strings.Replace(deviceDesc,
 		`"params": [{"name": "volume", "kind": "subject", "vars": true}, {"name": "blocks", "kind": "list", "item_pattern": "^[0-9]+$", "aliases": {"all": "volume.all"}, "non_empty": true}],`,
 		`"params": [{"name": "volume", "kind": "subject", "vars": true}, {"name": "blocks", "kind": "list", "item_pattern": "^[0-9]+$", "aliases": {"all": "volume.all"}, "non_empty": true}, {"name": "io_s", "kind": "int", "default": "5"}],`, 1),
@@ -309,6 +309,15 @@ func TestDeviceIOWithinParam(t *testing.T) {
 	if !strings.Contains(desc, `"within_param": "io_s"`) || !strings.Contains(desc, `"name": "io_s"`) {
 		t.Fatal("the description was not rewritten")
 	}
+	return desc
+}
+
+// io.within_param shortens the I/O's runner deadline for one step: the
+// param's value in 1..the declared deadline (its default is the declared
+// one); a longer value is refused before anything runs; the description
+// is refused when the param is not an int defaulting to that deadline.
+func TestDeviceIOWithinParam(t *testing.T) {
+	desc := ioWithinDesc(t)
 	read := func(params map[string]string) (time.Duration, error) {
 		n := (&ruleNode{}).on("subsysnqn", answer{out: oneNS}).on("rd ", answer{out: strings.Repeat("a", 64) + "\n"})
 		x, actx, _ := deviceSetupDesc(t, desc, &SimHost{Inner: n}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
@@ -388,5 +397,38 @@ func TestDeviceExpectNotOK(t *testing.T) {
 	bad := strings.Replace(desc, `"not_ok_when": {"field": "volume.host", "equals": "h0"}`, `"not_ok_when": {"field": "host", "equals": "h0"}`, 1)
 	if _, err := Parse([]byte(bad)); err == nil || !strings.Contains(err.Error(), "not_ok_when") {
 		t.Errorf("a not_ok_when not on a subject's field: %v", err)
+	}
+}
+
+// The executor's own operation deadline (the bound it puts on the step's
+// context, as the OpDeadline hook sees it before any replacement) shrinks
+// with io.within_param by as much as the I/O's: the action's 30 s less the
+// 3 s io_s 2 takes off the I/O's 5 s, 27 s; without the param 30 s; a
+// value of the full I/O deadline shortens nothing. The I/O itself runs
+// under the shortened deadline.
+func TestDeviceIOWithinParamShrinksTheOperationDeadline(t *testing.T) {
+	desc := ioWithinDesc(t)
+	run := func(params map[string]string) (op, io time.Duration) {
+		t.Helper()
+		n := (&ruleNode{}).on("subsysnqn", answer{out: oneNS}).on("rd ", answer{out: strings.Repeat("a", 64) + "\n"})
+		x, actx, _ := deviceSetupDesc(t, desc, &SimHost{Inner: n}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+		x.OpDeadline = func(d time.Duration) time.Duration { op = d; return d }
+		x.Deadline = func(d time.Duration) time.Duration { io = d; return d }
+		if out, err := x.Handler("p_read")(context.Background(), actx, tr.Action{Params: params}); err != nil || out["value"] != tr.OutcomeOK {
+			t.Fatalf("%v: %v %v", params, out, err)
+		}
+		return op, io
+	}
+	for _, c := range []struct {
+		ioS     string
+		op, dev time.Duration
+	}{{"", 30 * time.Second, 5 * time.Second}, {"2", 27 * time.Second, 2 * time.Second}, {"1", 26 * time.Second, time.Second}, {"5", 30 * time.Second, 5 * time.Second}} {
+		params := map[string]string{"volume": "v1", "blocks": "1"}
+		if c.ioS != "" {
+			params["io_s"] = c.ioS
+		}
+		if op, dev := run(params); op != c.op || dev != c.dev {
+			t.Errorf("io_s %q: the operation's deadline %v (want %v), the I/O's %v (want %v)", c.ioS, op, c.op, dev, c.dev)
+		}
 	}
 }

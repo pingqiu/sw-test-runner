@@ -409,7 +409,8 @@ func TestReplayFollowsTheRecordedForcedUncut(t *testing.T) {
 // cut stays open for every purpose (custody kept, no healthy point, no next
 // fault: the run ends, the cut left to its fail-safe, recorded as
 // net_cut_uncut_unproven), on the scheduled path, the forced one and at
-// the finish.
+// the finish. The run-level stop (nothing runs after it: no operation, no
+// sweep, no coverage) is the block pack's TestUnprovenUncutStopsTheRun.
 func TestUnprovenUncutKeepsTheCut(t *testing.T) {
 	ctx := context.Background()
 	for _, out := range []string{tr.OutcomeUnknown, tr.OutcomeRefused} {

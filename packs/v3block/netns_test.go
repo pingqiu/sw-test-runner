@@ -627,7 +627,9 @@ func TestCutSpanCheck(t *testing.T) {
 	}
 	// Malformed cuts fail wherever they fall: after a valid pair, a cut or
 	// an uncut without its at_ns (or with one that is not a whole positive
-	// time); a cut while another is open; an uncut with no cut open.
+	// time); a cut while another is open; an uncut with no cut open; an
+	// uncut earlier than its cut, or at its very time (a span that is not
+	// positive measures nothing).
 	pair := func(cut, uncut string) string {
 		return `{"seq":4,"kind":"complete","verb":"fault_apply","op":"Env.NetCut","outcome":"ok","result":{` + cut + `}}` + "\n" +
 			`{"seq":5,"kind":"complete","verb":"fault_restore","op":"Env.NetUncut","outcome":"ok","result":{` + uncut + `}}` + "\n"
@@ -639,6 +641,8 @@ func TestCutSpanCheck(t *testing.T) {
 		"an uncut at_ns not whole":    pair(`"at_ns":200000000000`, `"at_ns":3.5`),
 		"a cut while another is open": `{"seq":4,"kind":"complete","verb":"fault_apply","op":"Env.NetCut","outcome":"ok","result":{"at_ns":200000000000}}` + "\n" + pair(`"at_ns":210000000000`, `"at_ns":220000000000`),
 		"an uncut with no cut open":   `{"seq":4,"kind":"complete","verb":"fault_restore","op":"Env.NetUncut","outcome":"ok","result":{"at_ns":200000000000}}` + "\n",
+		"an uncut before its cut":     pair(`"at_ns":300000000000`, `"at_ns":250000000000`),
+		"an uncut at its cut's time":  pair(`"at_ns":300000000000`, `"at_ns":300000000000`),
 	} {
 		p := hist("180", 100*s, 150*s)
 		b, _ := os.ReadFile(p)

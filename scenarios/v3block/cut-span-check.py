@@ -18,7 +18,8 @@ before host 0 serves again). Exit 1, naming why, when a span is longer,
 or when any of the values is missing (the check cannot be made: no
 connect read back, no ok cut, a cut with no ok uncut), or when the
 history's cuts are malformed: an ok cut or uncut without a whole at_ns,
-a cut while another is open, an uncut with no cut open.
+a cut while another is open, an uncut with no cut open, an uncut whose
+at_ns is not after its cut's.
 """
 
 import json
@@ -55,7 +56,10 @@ def main(argv):
                 elif r.get("verb") == "fault_restore" and r.get("op") == "Env.NetUncut":
                     if cut is None:
                         raise ValueError("seq %s: an uncut with no cut open" % r.get("seq"))
-                    spans.append((at_ns(r) - cut) / 1e9)
+                    uncut = at_ns(r)
+                    if uncut <= cut:
+                        raise ValueError("seq %s: the uncut at %d ns is not after its cut at %d ns" % (r.get("seq"), uncut, cut))
+                    spans.append((uncut - cut) / 1e9)
                     cut = None
             except ValueError as e:
                 sys.stderr.write("cut span check FAILED: malformed cuts: %s\n" % e)
