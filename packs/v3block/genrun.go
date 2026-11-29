@@ -34,6 +34,13 @@ var genHandlers = map[string]tr.ActionHandlerFunc{
 	"v3_op_release": blockActions.Handler("v3_op_release"),
 }
 
+// genNow and genSleep are the random run's clock (nil: the wall clock); a
+// test replaces them.
+var (
+	genNow   func() time.Time
+	genSleep func(ctx context.Context, d time.Duration) error
+)
+
 // The block Driver's rerun is the declaration's (product/actions.json,
 // "retry"): the driver re-issues the action, the action never loops.
 func (m *blockModel) RequestArg(action string) string { return blockActions.RequestArg(action) }
@@ -82,7 +89,7 @@ func driven(name string) tr.ActionHandlerFunc {
 // genRunner executes through the block handlers (read when called, so a
 // test's installed handlers count).
 func genRunner(name, node string, m *blockModel) randomrun.Runner {
-	return randomrun.Runner{Name: name, Node: node, Driver: m, Handlers: genHandlers, Header: guestHeader}
+	return randomrun.Runner{Name: name, Node: node, Driver: m, Handlers: genHandlers, Header: guestHeader, Now: genNow, Sleep: genSleep}
 }
 
 // genExec runs one proposal through its handler (a write one lba per call);

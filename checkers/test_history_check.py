@@ -4865,6 +4865,28 @@ class NH(unittest.TestCase):
     def has(self, v, text, kind='violation'):
         return any(text in x and hc.kind_of(x) == kind for x in v['findings'])
 
+    # A random run's cuts skipped for nothing to probe never pass silently:
+    # all skipped is coverage, naming how many; some skipped is a note.
+    def test_skipped_cuts_are_coverage_never_a_pass(self):
+        recs = [r for r in nh_history() if r.get('verb') not in ('fault_apply', 'fault_restore')]
+        end = recs.pop()
+        for _ in range(2):
+            recs.append({'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_skipped', 'volume': '', 'mono_ns': end['mono_ns'],
+                         'result': {'after_op': 3, 'host': 'host0', 'why': 'nothing to probe on the cut host'}})
+        recs.append(end)
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(self.has(v, 'net cut not exercised: 2 cut(s) skipped (no serving cut volume)', 'coverage'), v)
+        # beside a proven cut, a skipped one is a note; the run still judged
+        recs = nh_history()
+        end = recs.pop()
+        recs.append({'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_skipped', 'volume': '', 'mono_ns': end['mono_ns'],
+                     'result': {'after_op': 9, 'host': 'host0'}})
+        recs.append(end)
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('1 cut(s) skipped (no serving cut volume)' in str(x) for x in v['findings']), v)
+
     def test_green_the_heal(self):
         v = self.nh()
         self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)

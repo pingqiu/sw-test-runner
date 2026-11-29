@@ -81,8 +81,10 @@ type Script struct {
 	Kills []KillDecision
 	// ForcedUncuts are the operations after which the night's cut-span
 	// bound uncut a network cut early (net_cut_forced_uncut, by after_op):
-	// a replay uncuts there, never by its own clock.
+	// a replay uncuts there. SkippedCuts: the cuts the night skipped for
+	// nothing to probe (net_cut_skipped, by after_op).
 	ForcedUncuts map[int]bool
+	SkippedCuts  map[int]bool
 	// InOp are the recorded in-operation faults that fired, by operation
 	// number (inop.go).
 	InOp map[int]inOpRecord
@@ -166,7 +168,7 @@ func ReadScript(name, path string, d Driver) (Script, error) {
 	var steps []ReplayStep
 	var events, sweep = []FaultEvent(nil), []Op(nil)
 	outages, outageSkips := map[int][]Op{}, map[int]bool{}
-	forced := map[int]bool{}
+	forced, skippedCuts := map[int]bool{}, map[int]bool{}
 	var kills []KillDecision
 	faulty, needSchedule := false, false
 	cur := -1 // the index of the step whose records are being read; -1 for none
@@ -268,6 +270,13 @@ func ReadScript(name, path string, d Driver) (Script, error) {
 					rec.Hit = r.Result["hit"] == true
 					inOp[rec.OpNo] = rec
 				}
+			case "net_cut_skipped":
+				k, ok := r.Result["after_op"].(float64)
+				if !ok || k != float64(int(k)) {
+					return Script{}, fmt.Errorf("%s: %s line %d: net_cut_skipped %v", name, path, line, r.Result["after_op"])
+				}
+				skippedCuts[int(k)] = true
+				cur = -1
 			case "net_cut_forced_uncut":
 				k, ok := r.Result["after_op"].(float64)
 				if !ok || k != float64(int(k)) || forced[int(k)] {
@@ -352,7 +361,7 @@ func ReadScript(name, path string, d Driver) (Script, error) {
 			return Script{}, fmt.Errorf("%s: %s: the master outage after operation %d has no master_outage record", name, path, e.AfterOp)
 		}
 	}
-	return Script{Header: header, Steps: steps, Events: events, Sweep: sweep, Outages: outages, OutageSkips: outageSkips, Kills: kills, InOp: inOp, ForcedUncuts: forced}, nil
+	return Script{Header: header, Steps: steps, Events: events, Sweep: sweep, Outages: outages, OutageSkips: outageSkips, Kills: kills, InOp: inOp, ForcedUncuts: forced, SkippedCuts: skippedCuts}, nil
 }
 
 // requestKey is the request an attempt record belongs to: its verb, volume
@@ -520,6 +529,7 @@ func (r Runner) Replay(ctx context.Context, actx *tr.ActionContext, src string) 
 		fr.kills = sc.Kills
 		fr.outageSkips = sc.OutageSkips
 		fr.forcedUncuts = sc.ForcedUncuts
+		fr.skippedCuts = sc.SkippedCuts
 		fr.inOpRecs = sc.InOp
 		fr.stopOnUnhealthy = true
 	}

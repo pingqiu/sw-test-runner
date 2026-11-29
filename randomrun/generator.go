@@ -226,7 +226,11 @@ func schedule(cfg Config, m Model) (FaultSchedule, error) {
 		if within == 0 {
 			within = DefaultRestartWithin
 		}
-		if s, err = AddNetCuts(s, cfg.Ops, cfg.NetCutHost, cfg.NetCut, within); err != nil {
+		from := 0
+		if o, ok := m.(NetCutOpener); ok {
+			from = o.NetCutOpening(cfg.Pool)
+		}
+		if s, err = AddNetCuts(s, cfg.Ops, cfg.NetCutHost, cfg.NetCut, within, from); err != nil {
 			return s, err
 		}
 	}
@@ -451,6 +455,11 @@ func (g *Generator) Coverage() map[string]any {
 		}
 		if master, _, ok := g.m.MasterOutage(); ok && g.cfg.MasterOutage != 0 {
 			want = append(want, FaultMasterOutage+"|"+master)
+		}
+		// A run with net cuts reaches its cut cell only by a cut that ran (a
+		// cut skipped for nothing to probe never counts).
+		if g.cfg.NetCut != 0 {
+			want = append(want, FaultNetCut+"|"+g.cfg.NetCutHost)
 		}
 		// An in-operation fault is reached only by a HIT (a MISSED one is
 		// counted apart and never in its place).

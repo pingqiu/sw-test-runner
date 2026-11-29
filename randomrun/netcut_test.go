@@ -91,14 +91,14 @@ func TestAddNetCutsKeepsTheRules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := AddNetCuts(base, 60, "host0", 0.1, 3)
+		s, err := AddNetCuts(base, 60, "host0", 0.1, 3, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := CheckFaultSchedule(s.Events, 60, 3, testProcess); err != nil {
 			t.Fatalf("seed %d: %v\n%+v", seed, err, s.Events)
 		}
-		again, _ := AddNetCuts(base, 60, "host0", 0.1, 3)
+		again, _ := AddNetCuts(base, 60, "host0", 0.1, 3, 0)
 		if !reflect.DeepEqual(s, again) {
 			t.Fatalf("seed %d: not deterministic", seed)
 		}
@@ -110,15 +110,44 @@ func TestAddNetCutsKeepsTheRules(t *testing.T) {
 				}
 			}
 		}
-		if same, _ := AddNetCuts(base, 60, "host0", 0, 3); !reflect.DeepEqual(same, base) {
+		if same, _ := AddNetCuts(base, 60, "host0", 0, 3, 0); !reflect.DeepEqual(same, base) {
 			t.Fatalf("seed %d: a rate of 0 changed the schedule", seed)
 		}
 	}
 	if cuts == 0 {
 		t.Fatal("no cut over 30 seeds")
 	}
-	if _, err := AddNetCuts(FaultSchedule{}, 60, "", 0.1, 3); err == nil {
+	if _, err := AddNetCuts(FaultSchedule{}, 60, "", 0.1, 3, 0); err == nil {
 		t.Fatal("cuts with no host accepted")
+	}
+}
+
+// No cut is placed after an operation before the model's opening (from);
+// without one, some seed places a cut that early.
+func TestAddNetCutsWaitsForTheOpening(t *testing.T) {
+	early := 0
+	for seed := uint64(1); seed <= 30; seed++ {
+		base := FaultSchedule{Seed: seed, Events: []FaultEvent{}}
+		for _, from := range []int{0, 12} {
+			s, err := AddNetCuts(base, 60, "host0", 0.2, 3, from)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckFaultSchedule(s.Events, 60, 3, testProcess); err != nil {
+				t.Fatalf("seed %d: %v", seed, err)
+			}
+			for _, e := range s.Events {
+				if e.Action == FaultNetCut && e.AfterOp < 12 {
+					if from == 12 {
+						t.Fatalf("seed %d: a cut after operation %d, the opening takes 12", seed, e.AfterOp)
+					}
+					early++
+				}
+			}
+		}
+	}
+	if early == 0 {
+		t.Fatal("no early cut over 30 seeds without an opening: the control proves nothing")
 	}
 }
 
@@ -584,5 +613,38 @@ func TestReplayKeepsTheElapsedTimeProtection(t *testing.T) {
 	}
 	if !diverged || !recordedLate {
 		t.Fatalf("divergence records: forced early %v, the recorded one noted %v", diverged, recordedLate)
+	}
+}
+
+// A replay skips the cuts the night skipped for nothing to probe
+// (net_cut_skipped by after_op), runs nothing for their uncut, and
+// ReadScript reads the record back.
+func TestReplaySkipsTheRecordedSkippedCut(t *testing.T) {
+	ctx := context.Background()
+	f, actx, calls, _ := netCutRun(t, bounded85(), []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0")})
+	f.skippedCuts = map[int]bool{1: true}
+	for op := 1; op <= 4; op++ {
+		if err := f.afterOp(ctx, actx, op); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(*calls, " "); got != "" {
+		t.Fatalf("a skipped cut ran: %q", got)
+	}
+	p := filepath.Join(t.TempDir(), "history.jsonl")
+	h, err := tr.OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: map[string]any{"generator": "toy-f/1", "seed": "1", "ops": 4, "fault_restart_within": 3}})
+	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "fault_schedule", Result: FaultSchedule{Seed: 1, Events: []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0")}}.Record()})
+	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_step", Result: map[string]any{"opno": 1, "action": "write", "params": map[string]any{}}})
+	seq, _ := h.Invoke(tr.HistoryRecord{Op: "X.write", Verb: "write"})
+	_ = h.Complete(seq, tr.OutcomeOK, nil)
+	_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_skipped", Result: map[string]any{"after_op": 1, "host": "host0"}})
+	_ = h.Close()
+	sc, err := ReadScript("toy", p, toyDriver{})
+	if err != nil || !reflect.DeepEqual(sc.SkippedCuts, map[int]bool{1: true}) {
+		t.Fatalf("%v %v", sc.SkippedCuts, err)
 	}
 }

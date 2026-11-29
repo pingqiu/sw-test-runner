@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,7 +80,8 @@ func TestBlockScheduleWithNetCuts(t *testing.T) {
 
 // runWithCuts drives a generator with net cuts the way the run does: each
 // scheduled cut and uncut is told to the model (FaultRan) after its
-// operation, and returns, per proposal, whether a cut was open at it.
+// operation (a cut with nothing to probe skipped, with its uncut, as the
+// run skips it), and returns, per proposal, whether a cut was open at it.
 func runWithCuts(t *testing.T, cfg GenConfig) ([]GenOp, []bool) {
 	t.Helper()
 	g, err := NewGenerator(cfg)
@@ -89,7 +91,7 @@ func runWithCuts(t *testing.T, cfg GenConfig) ([]GenOp, []bool) {
 	events := g.Schedule().Events
 	var ops []GenOp
 	var during []bool
-	open, next := false, 0
+	open, skipping, next := false, false, 0
 	for {
 		o, ok := g.Next()
 		if !ok {
@@ -102,11 +104,15 @@ func runWithCuts(t *testing.T, cfg GenConfig) ([]GenOp, []bool) {
 		}
 		for next < len(events) && events[next].AfterOp <= o.No {
 			e := events[next]
-			switch e.Action {
-			case randomrun.FaultNetCut:
+			switch {
+			case e.Action == randomrun.FaultNetCut && !g.m.CanProbe():
+				skipping = true // the run skips a cut with nothing to probe, and its uncut
+			case e.Action == randomrun.FaultNetCut:
 				open = true
 				g.m.FaultRan(e.Action, e.Target, tr.OutcomeOK)
-			case randomrun.FaultNetUncut:
+			case e.Action == randomrun.FaultNetUncut && skipping:
+				skipping = false
+			case e.Action == randomrun.FaultNetUncut:
 				open = false
 				g.m.FaultRan(e.Action, e.Target, tr.OutcomeOK)
 			}
@@ -119,11 +125,12 @@ func runWithCuts(t *testing.T, cfg GenConfig) ([]GenOp, []bool) {
 // While a cut is open the cut host's volumes (cut_volumes) are fenced to
 // the generator: no read and no other non-write operation is proposed on
 // them (a read past the fence has nothing to resolve it, and not_ok is
-// never generated); writes are still proposed as fence probes; the other
-// host's volumes are unaffected; reads of the cut volumes resume after.
+// never generated); writes are still proposed as fence probes, and they
+// are all that runs: the other host's volumes wait for the uncut too;
+// reads of the cut volumes resume after.
 func TestCutVolumesTakeOnlyWritesDuringACut(t *testing.T) {
 	cutVol := map[string]bool{"g1": true}
-	writes, otherReads, cutReadsAfter, cuts := 0, 0, 0, 0
+	writes, otherOps, cutReadsAfter, cuts := 0, 0, 0, 0
 	for seed := uint64(1); seed <= 25; seed++ {
 		ops, during := runWithCuts(t, GenConfig{Seed: seed, Ops: 150, Pool: pool(4), Blocks: 8, Negative: 0.1,
 			RestartWithin: 6, NetCut: 0.08, NetCutHost: "host0", NetCutVolumes: []string{"g1"}})
@@ -137,8 +144,9 @@ func TestCutVolumesTakeOnlyWritesDuringACut(t *testing.T) {
 					t.Fatalf("seed %d op %d: a fence probe without the short I/O bound: %v", seed, o.No, o.Params)
 				}
 				writes++
-			case during[i] && o.Action == "v3_op_read":
-				otherReads++
+			case during[i]:
+				otherOps++
+				t.Errorf("seed %d op %d: %s %s (forced %q) proposed during the cut: only fence probes run inside it", seed, o.No, o.Action, o.Volume, o.Forced)
 			case !during[i] && involves && o.Action == "v3_op_read" && i > 0 && slices.Contains(during[:i], true):
 				cutReadsAfter++
 			}
@@ -147,9 +155,9 @@ func TestCutVolumesTakeOnlyWritesDuringACut(t *testing.T) {
 			}
 		}
 	}
-	if cuts == 0 || writes == 0 || otherReads == 0 || cutReadsAfter == 0 {
-		t.Fatalf("cuts %d, writes on cut volumes during cuts %d, reads of other volumes during cuts %d, reads of cut volumes after a cut %d",
-			cuts, writes, otherReads, cutReadsAfter)
+	if cuts == 0 || writes == 0 || otherOps != 0 || cutReadsAfter == 0 {
+		t.Fatalf("cuts %d, writes on cut volumes during cuts %d, other operations during cuts %d, reads of cut volumes after a cut %d",
+			cuts, writes, otherOps, cutReadsAfter)
 	}
 	// Net cuts need the cut volumes, each in the pool.
 	for _, vs := range [][]string{nil, {"g9"}} {
@@ -241,5 +249,217 @@ func TestGenRunFaultPathHasEveryHandler(t *testing.T) {
 		if _, err := r.Exec(t.Context(), actx, o); err != nil && strings.Contains(err.Error(), "no handler") {
 			t.Errorf("%s through the real runner: %v", o.Action, err)
 		}
+	}
+}
+
+// netCutProduct is the gen run's product with a fake clock: every call
+// takes a second; a cut and an uncut are the net actions; a fence probe (a
+// write on a cut volume with the probe's io_seconds) answers ok before the
+// fence (the cut + the serving bound) and, past it, hangs to its I/O bound
+// and answers unknown; a healthy point is healthy. It records every call
+// with its time and whether a cut was open.
+type netCutProduct struct {
+	now   time.Time
+	cutAt time.Time
+	cut   bool
+	calls []netCall
+	// refuse: an action answered refused (the cut volume's attach, to leave
+	// a run nothing to probe).
+	refuse string
+}
+
+type netCall struct {
+	action string
+	params map[string]string
+	at     time.Duration // since the cut, while one is open
+	cut    bool
+	out    string
+}
+
+func (p *netCutProduct) install(t *testing.T, fence time.Duration) {
+	old, oldNow, oldSleep := genHandlers, genNow, genSleep
+	t.Cleanup(func() { genHandlers, genNow, genSleep = old, oldNow, oldSleep })
+	p.now = time.Unix(1000, 0)
+	genNow = func() time.Time { return p.now }
+	genSleep = func(_ context.Context, d time.Duration) error { p.now = p.now.Add(d); return nil }
+	genHandlers = map[string]tr.ActionHandlerFunc{}
+	for name := range old {
+		name := name
+		genHandlers[name] = func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			p.now = p.now.Add(time.Second)
+			out := tr.OutcomeOK
+			if act.Params["expect"] == tr.OutcomeRefused || name == p.refuse {
+				out = tr.OutcomeRefused
+			}
+			switch name {
+			case "v3_op_fault_apply_net":
+				p.cut, p.cutAt = true, p.now
+			case "v3_op_fault_restore_net":
+				p.cut = false
+			case "v3_op_write":
+				if p.cut && act.Params["io_seconds"] != "" && p.now.Sub(p.cutAt) >= fence {
+					n, _ := strconv.Atoi(act.Params["io_seconds"])
+					p.now = p.now.Add(time.Duration(n) * time.Second)
+					out = tr.OutcomeUnknown
+				}
+			case "v3_op_healthy":
+				_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "healthy", Result: map[string]any{"healthy": true}})
+				return map[string]string{"value": "observed", randomrun.HealthyKey: randomrun.HealthyTrue}, nil
+			case "v3_op_observe":
+				_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"],
+					Result: map[string]any{"workspace": map[string]any{"exit": 0, "text": []any{"lease state: expired"}}}})
+				p.calls = append(p.calls, netCall{action: name, params: act.Params, at: p.now.Sub(p.cutAt), cut: p.cut})
+				return map[string]string{"value": "observed"}, nil
+			}
+			p.calls = append(p.calls, netCall{action: name, params: act.Params, at: p.now.Sub(p.cutAt), cut: p.cut, out: out})
+			seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X." + name, Verb: strings.TrimPrefix(name, "v3_op_"), Volume: act.Params["volume"]})
+			_ = actx.History.Complete(seq, out, nil)
+			return map[string]string{"value": out}, nil
+		}
+	}
+}
+
+// Every random cut exercises NH: while a cut is open only fence probes on
+// the cut volumes run (reads and other operations on them, and other
+// volumes' operations, wait), the first probe held until the cut + the
+// serving bound (20 s, checks.json net_cut); so over the seeds each cut
+// that ran has at least one probe invoked past the fence, and none of
+// those answers ok on this product. A cut with nothing to probe would be
+// skipped (recorded), not run; the run's opening brings a cut volume to
+// serve before the first cut and the last one serving is kept serving, so
+// on this product no cut is skipped.
+func TestEveryNetCutProbesPastTheFence(t *testing.T) {
+	fence := time.Duration(genNetCut.servingSeconds) * time.Second
+	if fence != 20*time.Second {
+		t.Fatalf("the serving bound %v, checks.json net_cut says 20 s", fence)
+	}
+	cuts, skipped := 0, 0
+	for seed := 1; seed <= 12; seed++ {
+		p := &netCutProduct{}
+		p.install(t, fence)
+		actx, hist := genRunCtx(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		act := tr.Action{Action: "v3_gen_run", Node: "host", Params: map[string]string{"seed": strconv.Itoa(seed), "ops": "80", "blocks": "8",
+			"pool": "g1 g2 g3 g4 g5 g6", "fault_net_cut": "0.05", "fault_net_cut_host": "host0", "cut_volumes": "g1", "fault_restart_within": "4"}}
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		_ = actx.History.Close()
+		for _, r := range records(t, hist) {
+			if r.Verb == "net_cut_skipped" {
+				skipped++
+			}
+		}
+		late := -1 // -1: no cut open
+		for _, c := range p.calls {
+			switch {
+			case c.action == "v3_op_fault_apply_net":
+				cuts++
+				late = 0
+			case c.action == "v3_op_fault_restore_net":
+				if late == 0 {
+					t.Fatalf("seed %d: a cut without a fence probe past the fence", seed)
+				}
+				late = -1
+			case c.cut && c.action == "v3_op_write" && c.params["volume"] == "g1" && c.params["io_seconds"] != "":
+				if c.at >= fence+time.Second { // invoked at or past the fence (the call's own second counted)
+					late++
+					if c.out == tr.OutcomeOK {
+						t.Fatalf("seed %d: a fence probe past the fence answered ok", seed)
+					}
+				}
+			case c.cut && c.action != "v3_op_healthy":
+				t.Fatalf("seed %d: %s %v during a cut (only fence probes run inside it)", seed, c.action, c.params)
+			}
+		}
+	}
+	if cuts == 0 || skipped != 0 {
+		t.Fatalf("%d cuts ran over the seeds, %d skipped (nothing to probe)", cuts, skipped)
+	}
+	t.Logf("%d cuts ran, %d skipped (nothing to probe)", cuts, skipped)
+}
+
+// A net-cut run opens by bringing a cut volume to serve (the creates up to
+// the pool's first cut volume, then its attach; nothing else, no negative),
+// and its schedule places no cut before that opening; then the last
+// serving cut volume is never stopped, moved or deleted, so every cut
+// finds a volume to probe. Outcomes all ok.
+func TestNetCutRunOpensOnTheCutVolume(t *testing.T) {
+	for _, cv := range []string{"g1", "g2"} {
+		for seed := uint64(1); seed <= 8; seed++ {
+			g, err := NewGenerator(GenConfig{Seed: seed, Ops: 80, Pool: pool(6), Blocks: 8, NetCut: 0.1, NetCutHost: "host0", NetCutVolumes: []string{cv}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			opening := g.m.NetCutOpening(pool(6))
+			if want := slices.Index(pool(6), cv) + 2; opening != want {
+				t.Fatalf("%s: opening %d, want %d", cv, opening, want)
+			}
+			for _, e := range g.Schedule().Events {
+				if e.Action == randomrun.FaultNetCut && e.AfterOp < opening {
+					t.Fatalf("%s seed %d: a cut after operation %d, before the opening (%d)", cv, seed, e.AfterOp, opening)
+				}
+			}
+			for i := 1; ; i++ {
+				o, ok := g.Next()
+				if !ok {
+					break
+				}
+				switch {
+				case i < opening && (o.Action != "v3_op_create" || o.Negative != ""):
+					t.Fatalf("%s seed %d: opening operation %d is %s %s (%q)", cv, seed, i, o.Action, o.Volume, o.Negative)
+				case i == opening && (o.Action != "v3_op_attach" || o.Volume != cv):
+					t.Fatalf("%s seed %d: the opening ends with %s %s, want the attach of %s", cv, seed, o.Action, o.Volume, cv)
+				case i > opening && o.Volume == cv && o.Negative == "" && (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && o.Forced != "tail":
+					t.Fatalf("%s seed %d: operation %d %s of the only cut volume", cv, seed, i, o.Action)
+				}
+				g.Learn(o, tr.OutcomeOK)
+			}
+		}
+	}
+}
+
+// A cut with nothing to probe is skipped, live: the cut volume's attach
+// refused (the opening over, the volume never serving), every scheduled cut
+// is recorded net_cut_skipped, neither it nor its uncut runs, and the run's
+// coverage names the cut cell never reached.
+func TestNetCutWithNothingToProbeIsSkipped(t *testing.T) {
+	p := &netCutProduct{refuse: "v3_op_attach"}
+	p.install(t, time.Duration(genNetCut.servingSeconds)*time.Second)
+	actx, hist := genRunCtx(t)
+	actx.Vars[cutSpecVar] = "cut-x"
+	act := tr.Action{Action: "v3_gen_run", Node: "host", Params: map[string]string{"seed": "3", "ops": "40", "blocks": "8",
+		"pool": "g1 g2 g3", "fault_net_cut": "0.2", "fault_net_cut_host": "host0", "cut_volumes": "g1", "fault_restart_within": "3"}}
+	if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	scheduled, skipped := 0, 0
+	var cov map[string]any
+	for _, r := range records(t, hist) {
+		switch r.Verb {
+		case "fault_schedule":
+			for _, e := range r.Result["events"].([]any) {
+				if e.(map[string]any)["action"] == randomrun.FaultNetCut {
+					scheduled++
+				}
+			}
+		case "net_cut_skipped":
+			skipped++
+		case "gen_coverage":
+			cov = r.Result
+		}
+	}
+	if scheduled == 0 || skipped != scheduled {
+		t.Fatalf("%d cuts scheduled, %d skipped", scheduled, skipped)
+	}
+	for _, c := range p.calls {
+		if c.action == "v3_op_fault_apply_net" || c.action == "v3_op_fault_restore_net" {
+			t.Fatalf("%s ran in a run with nothing to probe", c.action)
+		}
+	}
+	missed, _ := cov["cells_never_reached"].([]any)
+	if !slices.Contains(missed, any(randomrun.FaultNetCut+"|host0")) {
+		t.Fatalf("the cut cell is not named never reached: %v", missed)
 	}
 }

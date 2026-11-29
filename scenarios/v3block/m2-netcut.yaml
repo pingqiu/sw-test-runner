@@ -8,8 +8,14 @@
 # uncut followed by a healthy point (the heal). The cut and the uncut are
 # the same typed actions t8-netcut drives (v3_op_fault_apply_net and
 # v3_op_fault_restore_net). While a cut is open the generator proposes only
-# writes on the cut host's volumes (cut_volumes), as fence probes with a
-# short I/O bound; reads of them resume after the heal.
+# fence probes: one-block writes on the cut host's volumes (cut_volumes)
+# with a short I/O bound, the first held until the fence (checks.json
+# net_cut serving_bound_seconds) has passed; everything else waits for the
+# uncut, and reads of the cut volumes resume after the heal. The run opens
+# by bringing a cut volume to serve (no cut is placed before that) and
+# keeps the last serving one serving; a cut with nothing to probe is
+# skipped and recorded (net_cut_skipped), and a run whose cuts were all
+# skipped is NH coverage, never a pass.
 #
 # Host 0 is the run's network namespace; the first host of each volume in
 # cut_volumes lives there, its NVMe on the namespace's address

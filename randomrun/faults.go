@@ -373,9 +373,10 @@ func CheckFaultSchedule(events []FaultEvent, ops, within int, valid func(string)
 // chance rate, a cut whose uncut comes 1..within operations later, placed
 // only where nothing else is scheduled (outside every kill-to-restart
 // interval, every in-operation fault's window and every master outage), so
-// the schedule keeps CheckFaultSchedule's rules. A rate of 0 returns the
-// schedule as it was.
-func AddNetCuts(s FaultSchedule, ops int, host string, rate float64, within int) (FaultSchedule, error) {
+// the schedule keeps CheckFaultSchedule's rules, and none after an
+// operation before from (the model's opening: NetCutOpener). A rate of 0
+// returns the schedule as it was.
+func AddNetCuts(s FaultSchedule, ops int, host string, rate float64, within, from int) (FaultSchedule, error) {
 	if rate < 0 || rate > 1 {
 		return s, fmt.Errorf("fault schedule: net cut rate %v outside 0..1", rate)
 	}
@@ -409,7 +410,7 @@ func AddNetCuts(s FaultSchedule, ops int, host string, rate float64, within int)
 	rng := rand.New(rand.NewPCG(s.Seed^0x6e65745f63757400, s.Seed+0x2545f4914f6cdd1d))
 	events := slices.Clone(s.Events)
 	for k := 1; k < ops; k++ {
-		if rng.Float64() >= rate {
+		if rng.Float64() >= rate || k < from {
 			continue
 		}
 		w := 1 + rng.IntN(within)

@@ -63,6 +63,11 @@ type Runner struct {
 	Judge JudgeFunc
 	// Unjudged says why a Runner has no Judge (a replay's answer names it).
 	Unjudged string
+	// Now and Sleep are the fault run's clock (a cut's span, the fence
+	// hold); nil: the wall clock and a context-bounded sleep. A test gives
+	// a fake one.
+	Now   func() time.Time
+	Sleep func(ctx context.Context, d time.Duration) error
 }
 
 // outcomeRank orders outcomes for aggregation: the worst wins.
@@ -645,6 +650,12 @@ type faultRun struct {
 	// protection); replayDiverged: the replay's own time uncut first.
 	forcedUncuts   map[int]bool
 	replayDiverged bool
+	// sleep is the clock's wait (the fence hold); pastFence: a fence probe
+	// ran past the fence in the open cut; skippedCuts: a replay's recorded
+	// cuts skipped for nothing to probe, by after_op.
+	sleep       func(ctx context.Context, d time.Duration) error
+	pastFence   bool
+	skippedCuts map[int]bool
 }
 
 // stepOp runs one proposed operation: with the in-operation fault it fires
@@ -765,7 +776,23 @@ func newFaultRun(r Runner, events []FaultEvent, g *Generator, header map[string]
 	if within == 0 {
 		within = DefaultRestartWithin
 	}
-	return &faultRun{r: r, events: events, gen: g, wait: w, outages: outages, duringOf: map[string]bool{}, fired: map[string]bool{}, storeBound: bound, within: within, now: time.Now}
+	now, sleep := r.Now, r.Sleep
+	if now == nil {
+		now = time.Now
+	}
+	if sleep == nil {
+		sleep = func(ctx context.Context, d time.Duration) error {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	return &faultRun{r: r, events: events, gen: g, wait: w, outages: outages, duringOf: map[string]bool{}, fired: map[string]bool{}, storeBound: bound, within: within, now: now, sleep: sleep}
 }
 
 // note takes an operation's outcome: an unknown is pending resolution,
@@ -906,6 +933,20 @@ func (f *faultRun) run(ctx context.Context, actx *tr.ActionContext, e FaultEvent
 // refused changed nothing: its scheduled uncut then runs nothing. Any other
 // answer leaves the host cut (an unknown cut is uncut as if it held).
 func (f *faultRun) netCut(ctx context.Context, actx *tr.ActionContext, e FaultEvent) error {
+	// A cut with nothing to probe on the cut host (the model's Prober) is
+	// skipped, recorded; a replay skips where the night did.
+	skip := f.skippedCuts[e.AfterOp]
+	if f.skippedCuts == nil && f.gen != nil {
+		if p, ok := f.gen.m.(Prober); ok && !p.CanProbe() {
+			skip = true
+		}
+	}
+	if skip {
+		f.cutDone = true
+		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_skipped", Result: map[string]any{
+			"after_op": e.AfterOp, "host": e.Target, "why": "nothing to probe on the cut host"}})
+	}
+	f.pastFence = false
 	got, err := f.r.Exec(ctx, actx, f.r.Driver.Fault(e))
 	if err != nil {
 		return fmt.Errorf("%s %s after operation %d: %w", e.Action, e.Target, e.AfterOp, err)
@@ -1079,6 +1120,25 @@ func (f *faultRun) opGuard(ctx context.Context, actx *tr.ActionContext, o Op) er
 	}
 	d, stated := f.stepBound(o)
 	elapsed := f.now().Sub(f.cutAt)
+	// The fence hold: the first fence probe of the cut runs only once the
+	// fence has passed (the cut + the driver's fence seconds), when it still
+	// fits the bound from there.
+	if fp, isF := f.r.Driver.(FenceProber); isF && fp.FenceProbe(o) && !f.pastFence {
+		fence := time.Duration(fp.FenceSeconds()) * time.Second
+		if wait := fence - elapsed; wait > 0 && stated && reserveOK && fence+d+reserve < bound {
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_fence_wait", Result: map[string]any{
+				"before_op": o.No, "host": f.cut, "waited_seconds": wait.Seconds(), "fence_seconds": fp.FenceSeconds()}}); err != nil {
+				return err
+			}
+			if err := f.sleep(ctx, wait); err != nil {
+				return err
+			}
+			elapsed = f.now().Sub(f.cutAt)
+		}
+		if elapsed >= fence {
+			f.pastFence = true
+		}
+	}
 	if stated && reserveOK && elapsed+d+reserve < bound {
 		return nil
 	}

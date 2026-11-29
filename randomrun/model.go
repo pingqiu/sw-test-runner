@@ -127,6 +127,27 @@ type Unrefusable interface {
 	NeverRefused(action string) bool
 }
 
+// FenceProber is an optional part of a Driver: the operations that probe
+// a cut host's fence (FenceProbe), and the fence's seconds after a cut (the
+// serving bound): a cut's first probe is held until it has passed.
+type FenceProber interface {
+	FenceProbe(o Op) bool
+	FenceSeconds() int
+}
+
+// Prober is an optional part of a Model: whether the cut host has
+// anything to probe now; a cut without is skipped (recorded).
+type Prober interface {
+	CanProbe() bool
+}
+
+// NetCutOpener is an optional part of a Model: the operations a net-cut
+// run of pool opens with, which bring a cut host's volume to serve; the
+// schedule places no network cut before them (AddNetCuts' from).
+type NetCutOpener interface {
+	NetCutOpening(pool []string) int
+}
+
 // SubjectNamer is an optional part of a Driver: the subjects an operation
 // names, observed around a negative or a refusal (default: its Volume).
 // An operation on a pair (a restore into a target) names both, so the
