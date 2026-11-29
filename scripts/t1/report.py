@@ -44,23 +44,34 @@ def summarize(results):
     groups=collections.defaultdict(list)
     revisions={(r.get('product_revision'),r.get('runner_revision')) for r in results}
     if len(revisions)>1:raise ValueError('cannot combine different source revisions')
-    counted=bool(results) and all(r.get('counted') is True for r in results)
+    comparators=[r for r in results if r.get('kind')!='raw-readonly' and r.get('label')!=h.LABELS['raw-readonly']]
+    raw=[r for r in results if r not in comparators]
+    h.require(len(raw)<=1 and all(r.get('counted') is not True for r in raw),'raw is a single non-gating diagnostic')
+    counted=bool(comparators) and all(r.get('counted') is True for r in comparators)
     if counted:
-        for r in results:validate(r)
-        h.require(len(results)==4 and {r['kind'] for r in results}==set(h.LABELS),'complete comparator suite required')
-        h.require(len({(r['physical']['serial'],r['physical']['model'],r['physical']['filesystem_uuid']) for r in results})==1,'baseline/product durable roots must share physical disk and filesystem')
-        h.require(len({r['execution_scope'] for r in results})==1,'mixed host/guest execution refused')
-        input_sets=[r.get('workload_inputs') for r in results if r['kind']!='raw-readonly']
+        for r in comparators:validate(r)
+        h.require(len(comparators)==3 and {r['kind'] for r in comparators}==set(h.LABELS)-{'raw-readonly'},'complete comparator suite required')
+        h.require(len({(r['physical']['serial'],r['physical']['model'],r['physical']['filesystem_uuid']) for r in comparators})==1,'baseline/product durable roots must share physical disk and filesystem')
+        h.require(len({r['execution_scope'] for r in comparators})==1,'mixed host/guest execution refused')
+        input_sets=[r.get('workload_inputs') for r in comparators]
         h.require(all(isinstance(v,dict) and set(v)==h.WORKLOADS for v in input_sets) and all(v==input_sets[0] for v in input_sets),'workload input sets differ/incomplete')
     for r in results:
-        if r.get('status')!='PASS':raise ValueError('failed/incomplete participant result')
+        if r.get('status')!='PASS':
+            if r in raw:continue
+            raise ValueError('failed/incomplete participant result')
         label=r['label']
         for cell in r.get('fio',[]):
             for metric in h.metric_names(cell['name']):groups[(label,cell['name'],metric)].append(cell[metric])
         for cell in r.get('workloads',[]):
             for metric in ('operation_seconds','final_flush_seconds','total_seconds'):groups[(label,cell['name'],metric)].append(cell[metric])
     rows=[dict(label=k[0],workload=k[1],metric=k[2],n=len(v),median=statistics.median(v),minimum=min(v),maximum=max(v)) for k,v in sorted(groups.items())]
-    return dict(schema='t1-summary/v1',counted=counted,rows=rows,raw_write='NOT RUN: raw NVMe cells are read-only',unsupported=['ublk'],not_measured=['snapshot cost','restore time'],labels=sorted({r['label'] for r in results}))
+    for row in rows:
+        participant=next(r for r in results if r['label']==row['label'])
+        row['physical_medium']=participant.get('physical',{})
+        row['execution_scope']=participant.get('execution_scope','not recorded')
+    raw_rows=[r for r in rows if r['label']==h.LABELS['raw-readonly']]
+    rows=[r for r in rows if r['label']!=h.LABELS['raw-readonly']]
+    return dict(schema='t1-summary/v1',counted=counted,rows=rows,raw_rows=raw_rows,raw_diagnostic_status=[dict(status=r['status'],error=r.get('error',''),physical=r.get('physical',{})) for r in raw],raw_write='NOT RUN: raw NVMe cells are read-only',unsupported=['ublk'],not_measured=['snapshot cost','restore time'],labels=sorted({r['label'] for r in results}))
 
 
 def main():

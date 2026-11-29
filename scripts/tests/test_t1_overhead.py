@@ -184,7 +184,7 @@ class CustodyControls(unittest.TestCase):
         report=importlib.util.module_from_spec(spec);spec.loader.exec_module(report)
         rs=[]
         for kind,label in self.m.LABELS.items():
-            r=dict(status='PASS',counted=True,kind=kind,label=label,product_revision='a',runner_revision='b',physical=dict(serial='one',model='disk',filesystem_uuid='fs'),execution_scope='host',filled_bytes=4096,cuts_observed=1,fio=[],workloads=[])
+            r=dict(status='PASS',counted=kind!='raw-readonly',kind=kind,label=label,product_revision='a',runner_revision='b',physical=dict(serial='one',model='disk',filesystem_uuid='fs'),execution_scope='host',filled_bytes=4096,cuts_observed=1,fio=[],workloads=[])
             names=['random-read-qd32','sequential-read']
             if kind!='raw-readonly':names=['write-fsync-qd1',*names,'random-write-qd32','sequential-write']
             for name in names:
@@ -195,6 +195,12 @@ class CustodyControls(unittest.TestCase):
                 r['workloads']=[dict(name=n,repeat=i,operation_seconds=1,final_flush_seconds=1,total_seconds=2,receipt=dict(name=n,verified=True,items=1)) for n in self.m.WORKLOADS for i in (1,2,3)]
             rs.append(r)
         self.assertTrue(report.summarize(rs)['counted'])
+        self.assertTrue(report.summarize(rs[1:])['counted'])
+        summary=report.summarize(rs)
+        self.assertTrue(summary['raw_rows'])
+        self.assertFalse(any(row['label']==self.m.LABELS['raw-readonly'] for row in summary['rows']))
+        failed_raw=copy.deepcopy(rs);failed_raw[0]['status']='FAILED'
+        self.assertTrue(report.summarize(failed_raw)['counted'])
         for mutation in ('delete_job','delete_metric','duplicate_repeat','different_disk','different_fs','different_scope'):
             broken=copy.deepcopy(rs)
             if mutation=='delete_job':broken[1]['fio'].pop()
@@ -209,11 +215,18 @@ class ObservationControls(unittest.TestCase):
     setUpClass=T1Tests.__dict__['setUpClass']
     manifest=T1Tests.manifest
 
-    def test_raw_execution_refuses_before_fio(self):
-        with tempfile.TemporaryDirectory() as d,patch.object(self.m,'preflight'),patch.object(self.m,'execute') as execute:
-            with self.assertRaisesRegex(ValueError,'raw seeded range'):
-                self.m.run(self.manifest(),pathlib.Path(d)/'result',False)
-            execute.assert_not_called()
+    def test_raw_execution_never_fills_or_counts(self):
+        raw={'jobs':[dict(error=0,read=dict(iops=1,bw_bytes=4096,clat_ns=dict(percentile={'50':1,'99':2,'99.9':3})))]}
+        def execute(argv,*args,**kwargs):
+            if argv[0]=='lsblk':return json.dumps(dict(blockdevices=[dict(model='disk',serial='one')]))
+            if '--version' in argv:return 'fio fixture'
+            self.assertIn('--readonly',argv)
+            return json.dumps(raw)
+        with tempfile.TemporaryDirectory() as d,patch.object(self.m,'preflight'),patch.object(self.m,'execute',side_effect=execute),patch.object(self.m,'fill_plan') as fill:
+            m=self.manifest();m['mode']='diagnostic'
+            result=self.m.run(m,pathlib.Path(d)/'result',False)
+            self.assertFalse(result['counted']);self.assertEqual(result['status'],'PASS')
+            fill.assert_not_called()
 
     def test_flush_uses_deadlined_separate_worker(self):
         with patch.object(self.m,'execute') as execute:

@@ -35,10 +35,11 @@ def require(ok, reason):
 
 def plan(m):
     require(m.get('schema')=='t1/v1','manifest schema must be t1/v1')
-    require(m.get('mode') in ('rehearsal','counted'),'explicit mode required')
+    require(m.get('mode') in ('rehearsal','counted','diagnostic'),'explicit mode required')
     for field in ('product_revision','runner_revision'):
         require(re.fullmatch('[0-9a-f]{40}',m.get(field,'')),field+' needs a full commit')
     kind=m.get('kind');require(kind in LABELS,'unsupported frontend (ublk is unsupported)')
+    require(m['mode']!='diagnostic' or kind=='raw-readonly','diagnostic mode is raw-readonly only')
     target=m.get('target','');require(target.startswith('/') and '\n' not in target,'absolute target required')
     size=m.get('size_bytes');offset=m.get('offset_bytes',0)
     require(type(size) is int and size>=4096 and size%4096==0,'aligned positive size required')
@@ -298,7 +299,7 @@ def preflight(m,allow_mutating):
     for w in m.get('workloads',[]):
         for repeat in range(1,m.get('repetitions',3)+1):bind_workload(m,w,repeat)
     if m['mode']=='counted':
-        require(m['kind']!='raw-readonly','raw seeded-range qualification pending: NOT QUALIFIED')
+        require(m['kind']!='raw-readonly','raw is a separate non-gating diagnostic, not a counted comparator')
         require(m.get('execution_scope') in ('host','private-guest'),'record execution scope')
         if m['execution_scope']=='host':
             require(m.get('durable_root') and pathlib.Path(m['durable_root']).is_dir(),'existing durable root required')
@@ -325,12 +326,17 @@ def run(m,output,allow_mutating):
         result['workload_inputs']={w['name']:bind_workload(m,w,1) for w in m.get('workloads',[])}
         result['execution_scope']=m.get('execution_scope','host')
         if m['mode']=='counted':result['physical']=physical_identity(m)
-        if m['kind']=='raw-readonly':raise ValueError('raw seeded range not qualified; plan-only supported')
-        progress('FILL')
-        fill=execute(fill_plan(m),m.get('fill_timeout_seconds',1800))
-        rawfill=json.loads(fill);require(len(rawfill.get('jobs',[]))==1 and rawfill['jobs'][0].get('error')==0 and rawfill['jobs'][0].get('write',{}).get('io_bytes')==m['size_bytes'],'incomplete range fill')
-        (output/'fill.json').write_text(fill)
-        result['filled_bytes']=m['size_bytes']
+        if m['kind']=='raw-readonly':
+            result['range_preparation']='NOT MODIFIED: existing raw contents; diagnostic only'
+            media=json.loads(execute(['lsblk','-d','-J','-o','MODEL,SERIAL',m['target']],10))['blockdevices']
+            require(len(media)==1 and media[0].get('model') and media[0].get('serial'),'physical raw model/serial required')
+            result['physical']=dict(model=media[0]['model'].strip(),serial=media[0]['serial'].strip())
+        else:
+            progress('FILL')
+            fill=execute(fill_plan(m),m.get('fill_timeout_seconds',1800))
+            rawfill=json.loads(fill);require(len(rawfill.get('jobs',[]))==1 and rawfill['jobs'][0].get('error')==0 and rawfill['jobs'][0].get('write',{}).get('io_bytes')==m['size_bytes'],'incomplete range fill')
+            (output/'fill.json').write_text(fill)
+            result['filled_bytes']=m['size_bytes']
         (output/'manifest.json').write_text(json.dumps(m,indent=2)+'\n')
         (output/'plan.json').write_text(json.dumps(jobs,indent=2)+'\n')
         (output/'fio-version.txt').write_text(execute([m.get('fio','fio'),'--version'],10))

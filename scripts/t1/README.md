@@ -18,7 +18,7 @@ management or global cache clearing is hidden in this harness.
   Tar inputs contain exactly 5,000 or 100,000 regular files. The local Git bundle
   and expected cloned revision are pinned in the asset manifest.
 - `report.py`: per-label, per-metric median/min/max/sample count. A suite is
-  counted only with all four comparator labels, matching source revisions,
+  counted only with the three file/product comparator labels, matching source revisions,
   the exact job/metric matrix and repeat IDs {1,2,3}, and individually counted participant results. The mixed job has one sample, not three.
 - `rehearse.py`: a 16 MiB ext4-file, 1-second-window rehearsal, with the actual
   fio binary and a 2,000 create/write/fsync workload. It only plans raw reads;
@@ -33,7 +33,7 @@ management or global cache clearing is hidden in this harness.
 
 ## Manifest
 
-`schema: t1/v1`; `mode: rehearsal|counted`; full 40-hex `product_revision` and
+`schema: t1/v1`; `mode: rehearsal|counted|diagnostic`; full 40-hex `product_revision` and
 `runner_revision`; `kind: raw-readonly|file-ext4-direct|nvme-tcp|iscsi`;
 absolute `target`, aligned `offset_bytes`/`size_bytes`, absolute `fio` binary;
 `repetitions`, `runtime_seconds`, `ramp_seconds`; `pins` containing absolute
@@ -118,10 +118,13 @@ Before any timed read or write, the owned file or released frontend range is
 filled in full with fio sequential writes, refreshed random nonzero buffers
 and a final flush. The fill JSON must report exactly size_bytes written without
 an error; it is retained separately and is not a timing result. Raw NVMe remains
-read-only: this revision supports its plan, but refuses execution/counting until
-a separately reviewed seeded-range proof is available. It never fills the OS
-NVMe. Consequently a complete counted suite is currently blocked on that raw
-range decision; partial rehearsal results cannot answer the full comparison.
+read-only and is a separate non-gating diagnostic table (`mode: diagnostic`).
+Its existing contents are not modified or represented as a prepared thin-volume
+comparison. It runs only random and sequential reads, records physical model
+and serial, and never fills, writes or contributes to the G4 counted flag.
+The three complete file/product participants qualify G4 independently; omitted
+or failed raw diagnostics cannot qualify or disqualify that write comparison.
+
 
 Every fio direction, including QD32, reports completion p50/p99/p99.9 in ms.
 The fsync job additionally reports sync latency at all three percentiles. One
@@ -149,8 +152,13 @@ baseline_path, same_filesystem=true, physical={model,serial,filesystem_uuid}.
 The fixture must collect that mapping from the host and bind the named guest to
 its backing disk; this harness validates the pinned receipt but does not discover
 or prove a hypervisor mapping itself. An absent mapping refuses qualification.
-Raw read results belong in their own table; the write baseline label remains
-file on ext4, O_DIRECT, not raw.
+Raw read results are emitted under raw_rows, separate from the G4 rows; every
+row includes physical_medium and execution_scope. The write baseline label
+remains file on ext4, O_DIRECT, not raw. This is the like-for-like write baseline:
+the product also stores per-volume files under durable_root and syncs those
+files. Both sides therefore use the same ext4 filesystem and journal. Raw reads
+answer a separate device-overhead question; true raw writes require a later
+scratch-device booking and never repartition M01.
 
 Every command streams complete stdout/stderr to commands/ID/ before checking
 its result. command.json records argv, cwd, PID, deadline, exit status and
