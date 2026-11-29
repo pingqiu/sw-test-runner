@@ -129,29 +129,37 @@ func argvFlag(argv []string, flag string) string {
 // observation (or at the bound), then prints what it observes of it,
 // key=value per line: trigger, binary, state, start, exe, port_held (true,
 // false, or unreadable when ss fails: never read as free),
-// store_fds, store_changed. It never kills.
-func killStartCatchCmd(pid, argv0, port, store, mark, mode, url string, bound int) string {
-	return fmt.Sprintf(`pid=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; bound=%d
+// store_fds, store_changed. It never kills. Every signal it sends (the
+// SIGCONT, each SIGSTOP, the one at the bound) goes only after the pid is
+// checked to still have the expected start time want; on a changed or
+// unreadable identity it sends nothing (trigger identity_changed, or why
+// before the SIGCONT). The SIGCONT goes to a stopped process, which cannot
+// exit before it; a SIGSTOP goes right after the check.
+func killStartCatchCmd(pid, want, argv0, port, store, mark, mode, url string, bound int) string {
+	return fmt.Sprintf(`pid=%s; want=%s; port=%s; store=%s; mark=%s; mode=%s; url=%s; bound=%d
+same() { st=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1; st=${st##*) }; set -- $st; [ -n "$want" ] && [ "${20:-}" = "$want" ]; }
+stop_as() { if same; then kill -STOP "$pid"; trig=$1; else trig=identity_changed; fi; }
 bin=$(readlink -f %s) || { echo "why=the binary path does not resolve"; exit 0; }
 port_state() { o=$(ss -Hltn "sport = :$port") || { echo unreadable; return 0; }; if [ -n "$o" ]; then echo true; else echo false; fi; }
 : > "$mark" || { echo "why=the launch marker was not written"; exit 0; }
+same || { echo "why=the identity changed or is unreadable before the SIGCONT: nothing sent"; exit 0; }
 kill -CONT "$pid" || { echo "why=SIGCONT failed"; exit 0; }
 end=$(( $(date +%%s) + bound )); trig=none
 while :; do
   e=$(readlink "/proc/$pid/exe" 2>/dev/null) || { trig=gone; break; }
   if [ "$e" = "$bin" ]; then
-    if [ "$mode" = exe ]; then kill -STOP "$pid"; trig=exe; break; fi
+    if [ "$mode" = exe ]; then stop_as exe; break; fi
     case $(port_state) in
-      true) kill -STOP "$pid"; trig=port_held_first; break ;;
-      unreadable) kill -STOP "$pid"; trig=port_unreadable; break ;;
+      true) stop_as port_held_first; break ;;
+      unreadable) stop_as port_unreadable; break ;;
     esac
     r=$(curl -s -m 1 "$url" 2>/dev/null | grep -o '"FrontendPrimaryReady": *[a-z]*' | grep -o '[a-z]*$')
     case "$r" in
-      false) kill -STOP "$pid"; trig=status; break ;;
-      true) kill -STOP "$pid"; trig=ready_first; break ;;
+      false) stop_as status; break ;;
+      true) stop_as ready_first; break ;;
     esac
   fi
-  if [ "$(date +%%s)" -ge "$end" ]; then kill -STOP "$pid" 2>/dev/null; trig=bound; break; fi
+  if [ "$(date +%%s)" -ge "$end" ]; then stop_as bound; break; fi
 done
 echo "trigger=$trig"
 echo "binary=$bin"
@@ -160,7 +168,7 @@ echo "exe=$(readlink "/proc/$pid/exe" 2>/dev/null)"
 echo "port_held=$(port_state)"
 echo "store_fds=$(ls -l "/proc/$pid/fd" 2>/dev/null | grep -cF -- "-> $store/")"
 echo "store_changed=$(find "$store" -newer "$mark" 2>/dev/null | wc -l)"
-`, shellQuote(pid), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), bound, shellQuote(argv0))
+`, shellQuote(pid), shellQuote(want), shellQuote(port), shellQuote(store), shellQuote(mark), mode, shellQuote(url), bound, shellQuote(argv0))
 }
 
 // killStartFacts parses the catch script's key=value lines.
@@ -247,7 +255,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				miss = fmt.Sprintf("pid %s was not seen stopped before its exec (state %q) %s", pid, stopped, swhy)
 			default:
 				mark := e.work + "/log/" + name + ".mark"
-				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, p.Argv[0], port, store, mark, mode, url, catch))
+				out, cerr, ccode, err := node.Run(ctx, killStartCatchCmd(pid, start, p.Argv[0], port, store, mark, mode, url, catch))
 				facts = killStartFacts(out)
 				if err != nil || ccode != 0 || facts["why"] != "" {
 					miss = fmt.Sprintf("pid %s: the observation failed (exit %d): %s %s", pid, ccode, facts["why"], firstLine(cerr))
@@ -269,6 +277,8 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			seen := fmt.Sprintf("trigger %s, state %s, exe %s, port held %s, store fds %d, store files changed %d", facts["trigger"], facts["state"], facts["exe"], facts["port_held"], fds, changed)
 			if miss == "" {
 				switch {
+				case facts["trigger"] == "identity_changed":
+					miss = "its identity changed or became unreadable at a signal: nothing sent"
 				case facts["trigger"] == "gone" || facts["start"] != start:
 					miss = "it exited, or the pid is another process"
 				case facts["state"] != "T":

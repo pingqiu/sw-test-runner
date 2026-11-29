@@ -3,6 +3,7 @@
 package v3block
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -508,7 +509,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	}
 	store := filepath.Join(filepath.Dir(work), "store")
 	_ = os.MkdirAll(store, 0o755)
-	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", 10)).Output()
+	out, err := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks.mark"), "exe", "", 10)).Output()
 	if err != nil {
 		t.Fatalf("catch: %v %s", err, out)
 	}
@@ -527,7 +528,7 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stub, "ss"), []byte("#!/bin/sh\necho 'ss: cannot open netlink socket' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", 10))
+	failing := exec.Command("bash", "-c", killStartCatchCmd(pid, start, sleepBin, "1", store, filepath.Join(work, "log", "ks2.mark"), "exe", "", 10))
 	failing.Env = append(os.Environ(), "PATH="+stub+":"+os.Getenv("PATH"))
 	out, err = failing.Output()
 	if f := killStartFacts(string(out)); err != nil || f["port_held"] != "unreadable" || f["state"] != "T" {
@@ -539,6 +540,68 @@ func TestKillStartingCatchSeesTheBinaryRealProcesses(t *testing.T) {
 	if !proc.waitGone(5 * time.Second) {
 		s, _, _ := stat(pid)
 		t.Fatalf("the stopped process survived SIGKILL: state %q", s)
+	}
+	// Review P1: the catch checks the expected start time before every
+	// signal and sends nothing on a changed identity.
+	identity := func(name, mode, want string, stubCat bool) (map[string]string, *testProc) {
+		p, _, _, w, pr := launch(true)
+		var st string
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if st, _, _ = stat(p); st == "T" {
+				break
+			}
+		}
+		if st != "T" {
+			t.Fatalf("%s: not stopped before its exec: %q", name, st)
+		}
+		if want == "" {
+			want = pr.start
+		}
+		cmd := exec.Command("bash", "-c", killStartCatchCmd(p, want, sleepBin, "1", store, filepath.Join(w, "log", name+".mark"), mode, "http://127.0.0.1:1/status?volume=v1", 1))
+		if stubCat {
+			// cat answers the real stat once (the check before the SIGCONT),
+			// then a stat with another start time: the pid recycled mid-catch.
+			realCat, err := exec.LookPath("cat")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			stub := fmt.Sprintf("#!/bin/sh\nc=%s/n; n=0; [ -f \"$c\" ] && read n < \"$c\"; n=$((n+1)); echo $n > \"$c\"\nif [ \"$n\" -le 1 ]; then exec %s \"$@\"; fi\necho '1 (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999999 0 0'\n", dir, realCat)
+			if err := os.WriteFile(filepath.Join(dir, "cat"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: catch %v %s", name, err, out)
+		}
+		return killStartFacts(string(out)), pr
+	}
+	// At the boundary: a wrong expected start time, so no SIGCONT; the
+	// shell stays stopped before its exec.
+	f, pr := identity("boundary", "exe", "1", false)
+	extra := []*testProc{pr}
+	if st, _, c := stat(strconv.Itoa(pr.pid)); !strings.Contains(f["why"], "before the SIGCONT: nothing sent") || st != "T" || !strings.HasPrefix(c, "sh -c ") {
+		t.Fatalf("boundary: %v, state %q cmdline %q", f, st, c)
+	}
+	// Before the stop, and before the timeout signal: the identity changes
+	// after the SIGCONT, so no SIGSTOP is sent and the process runs on.
+	for _, c := range []struct{ name, mode string }{{"at-stop", "exe"}, {"at-bound", "status"}} {
+		f, pr := identity(c.name, c.mode, "", true)
+		extra = append(extra, pr)
+		time.Sleep(100 * time.Millisecond)
+		if st, _, _ := stat(strconv.Itoa(pr.pid)); f["trigger"] != "identity_changed" || st == "T" {
+			t.Fatalf("%s: %v, state %q (a SIGSTOP was sent)", c.name, f, st)
+		}
+	}
+	// These ran "sleep TAG" too: stopped and gone before the red control
+	// looks for that command line.
+	for _, p := range extra {
+		_ = p.signal(syscall.SIGKILL)
+		if !p.waitGone(5 * time.Second) {
+			t.Fatalf("pid %d survived SIGKILL", p.pid)
+		}
 	}
 	// Red control: without the stop, the command runs on its own.
 	pid, tag, _, _, _ = launch(false)
