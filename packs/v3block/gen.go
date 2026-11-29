@@ -1428,6 +1428,28 @@ func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
 	return total, total > 0
 }
 
+// MaxAttempts is a declared rerun's most attempts (randomrun.AttemptCounter);
+// 1 for an action without one.
+func (m *blockModel) MaxAttempts(action string) int {
+	for _, a := range blockActions.File.Actions {
+		if a.Action == action && a.Retry != nil {
+			return max(a.Retry.MaxAttempts, 1)
+		}
+	}
+	return 1
+}
+
+// NeverRefused (randomrun.Unrefusable): a device action (a guest read,
+// write or flush) answers ok or unknown, never refused (declared/device.go).
+func (m *blockModel) NeverRefused(action string) bool {
+	for _, a := range blockActions.File.Actions {
+		if a.Action == action {
+			return a.Kind == "device"
+		}
+	}
+	return false
+}
+
 // cutBlocks says whether o may not be proposed now because it touches a
 // volume on the cut host (its volume, or a restore's target) while the cut
 // is open: everything but an ordinary write. A read past the fence answers

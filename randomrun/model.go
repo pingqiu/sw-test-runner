@@ -113,6 +113,20 @@ type OpBounder interface {
 	OpBound(o Op) (time.Duration, bool)
 }
 
+// AttemptCounter is an optional part of a Driver: the most attempts a step
+// of action may make (a declared rerun's), so a cut's bound counts the
+// observations between them; 1 without it.
+type AttemptCounter interface {
+	MaxAttempts(action string) int
+}
+
+// Unrefusable is an optional part of a Driver: an action whose answers are
+// never refused (an I/O answers ok or unknown), so no observation follows
+// its step unless it is a negative.
+type Unrefusable interface {
+	NeverRefused(action string) bool
+}
+
 // SubjectNamer is an optional part of a Driver: the subjects an operation
 // names, observed around a negative or a refusal (default: its Volume).
 // An operation on a pair (a restore into a target) names both, so the

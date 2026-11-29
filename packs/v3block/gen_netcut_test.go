@@ -201,6 +201,10 @@ func TestBlockOpBound(t *testing.T) {
 			t.Errorf("%s %v: %v %v, want %v %v", c.o.Action, c.o.Params, d, ok, c.want, c.ok)
 		}
 	}
+	if !m.NeverRefused("v3_op_write") || m.NeverRefused("v3_op_create") || m.MaxAttempts("v3_op_write") != 1 || m.MaxAttempts("v3_op_delete") < 2 {
+		t.Fatalf("never refused: write %v create %v; attempts: write %d delete %d", m.NeverRefused("v3_op_write"), m.NeverRefused("v3_op_create"),
+			m.MaxAttempts("v3_op_write"), m.MaxAttempts("v3_op_delete"))
+	}
 	span, _ := m.NetCutSpan()
 	probe, _ := m.OpBound(op("v3_op_write", "g1", "lbas", "3", "round", "r", "io_seconds", strconv.Itoa(cutProbeIOSeconds)))
 	reserve, _ := m.OpBound(m.Fault(randomrun.FaultEvent{Action: randomrun.FaultNetUncut, Target: "host0"}))

@@ -181,7 +181,7 @@ func netCutRunAnswering(t *testing.T, d Driver, events []FaultEvent, outcome map
 // driver's Fault, the same actions a scenario drives), and the uncut is
 // followed by a healthy point (the heal).
 func TestNetCutRunsThroughTheDriverAndHeals(t *testing.T) {
-	f, actx, calls, _ := netCutRun(t, spanDriver{span: 85}, []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0")})
+	f, actx, calls, _ := netCutRun(t, bounded85(), []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0")})
 	for op := 1; op <= 4; op++ {
 		if err := f.afterOp(context.Background(), actx, op); err != nil {
 			t.Fatal(err)
@@ -204,7 +204,7 @@ func TestNetCutRunsThroughTheDriverAndHeals(t *testing.T) {
 // nothing is forced. A cut still open at the end is uncut, then healed.
 func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 	events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}
-	d := spanDriver{span: 85, bounds: map[string]time.Duration{"write": 20 * time.Second, "slow": 70 * time.Second, FaultNetUncut: 10 * time.Second}}
+	d := spanDriver{span: 85, bounds: map[string]time.Duration{"write": 20 * time.Second, "slow": 70 * time.Second, "observe": time.Second, FaultNetUncut: 10 * time.Second}}
 	ctx := context.Background()
 	step := func(f *faultRun, actx *tr.ActionContext, no int, action string) {
 		t.Helper()
@@ -234,7 +234,7 @@ func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 		if r.Verb == "net_cut_forced_uncut" {
 			forced++
 			if r.Result["bound_seconds"] != float64(85) || r.Result["host"] != "host0" || r.Result["after_op"] != float64(1) ||
-				r.Result["next_op"] != "slow" || r.Result["next_op_seconds"] != float64(70) || r.Result["reserve_seconds"] != float64(10) {
+				r.Result["next_op"] != "slow" || r.Result["next_op_seconds"] != float64(71) || r.Result["reserve_seconds"] != float64(10) {
 				t.Fatalf("forced record %+v", r.Result)
 			}
 		}
@@ -242,8 +242,8 @@ func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 	if forced != 1 {
 		t.Fatalf("%d forced uncut records", forced)
 	}
-	// One that fits (10 + 20 + 10 < 85) runs inside the cut; at 60 s the
-	// next write (60 + 20 + 10) does not.
+	// One that fits (10 + 20 + its observation 1 + 10 < 85) runs inside the
+	// cut; at 60 s the next write (60 + 21 + 10) does not.
 	f, actx, calls, clock = netCutRun(t, d, events)
 	_ = f.afterOp(ctx, actx, 1)
 	*clock = clock.Add(10 * time.Second)
@@ -256,8 +256,8 @@ func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 	// An operation with no stated deadline never runs inside a cut.
 	f, actx, calls, _ = netCutRun(t, d, events)
 	_ = f.afterOp(ctx, actx, 1)
-	step(f, actx, 2, "observe")
-	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy observe" {
+	step(f, actx, 2, "healthy")
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy healthy" {
 		t.Fatalf("no deadline: calls %q", got)
 	}
 	// After an operation: the time alone reaching the bound less the
@@ -287,7 +287,7 @@ func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 	}
 
 	// Still cut at the end: finish uncuts, then heals.
-	f, actx, calls, _ = netCutRun(t, spanDriver{span: 85}, events)
+	f, actx, calls, _ = netCutRun(t, bounded85(), events)
 	_ = f.afterOp(ctx, actx, 1)
 	if err := f.finish(ctx, actx); err != nil {
 		t.Fatal(err)
@@ -297,24 +297,25 @@ func TestNetCutSpanBoundForcesTheUncut(t *testing.T) {
 	}
 }
 
-// A replay follows the night's forced uncuts by after_op, never its own
-// clock: the recorded op forces the uncut though the replay's clock shows
-// no time gone, and no other op forces it though its clock shows hours;
-// ReadScript reads the record back.
+// A replay follows the night's forced uncuts by after_op: the recorded op
+// forces the uncut though the replay's clock shows no time gone, and an
+// earlier op with time to spare does not (a replay whose own time reaches
+// the bound first: TestReplayKeepsTheElapsedTimeProtection); ReadScript
+// reads the record back.
 func TestReplayFollowsTheRecordedForcedUncut(t *testing.T) {
 	events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}
 	ctx := context.Background()
-	f, actx, calls, clock := netCutRun(t, spanDriver{span: 85}, events)
+	f, actx, calls, clock := netCutRun(t, bounded85(), events)
 	f.forcedUncuts = map[int]bool{3: true}
 	_ = f.afterOp(ctx, actx, 1)
-	*clock = clock.Add(10 * time.Hour) // the replay's clock: no bearing
+	*clock = clock.Add(30 * time.Second) // time to spare: 30 + 10 < 85
 	if err := f.afterOp(ctx, actx, 2); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(*calls, " "); got != "net_cut" {
-		t.Fatalf("forced by the replay's clock: %q", got)
+		t.Fatalf("forced before the recorded op with time to spare: %q", got)
 	}
-	*clock = clock.Add(-10 * time.Hour)
+	*clock = clock.Add(-30 * time.Second)
 	for op := 3; op <= 6; op++ {
 		if err := f.afterOp(ctx, actx, op); err != nil {
 			t.Fatal(err)
@@ -384,7 +385,7 @@ func TestUnprovenUncutKeepsTheCut(t *testing.T) {
 	ctx := context.Background()
 	for _, out := range []string{tr.OutcomeUnknown, tr.OutcomeRefused} {
 		events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0"), {AfterOp: 4, Action: FaultKill, Process: "p1"}, {AfterOp: 5, Action: FaultRestart, Process: "p1"}}
-		f, actx, calls, _ := netCutRunAnswering(t, spanDriver{span: 85}, events, map[string]string{FaultNetUncut: out})
+		f, actx, calls, _ := netCutRunAnswering(t, bounded85(), events, map[string]string{FaultNetUncut: out})
 		_ = f.afterOp(ctx, actx, 1)
 		_ = f.afterOp(ctx, actx, 2)
 		err := f.afterOp(ctx, actx, 3)
@@ -407,20 +408,20 @@ func TestUnprovenUncutKeepsTheCut(t *testing.T) {
 		}
 	}
 	// The forced path and the finish keep it too.
-	f, actx, _, clock := netCutRunAnswering(t, spanDriver{span: 85}, []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}, map[string]string{FaultNetUncut: tr.OutcomeUnknown})
+	f, actx, _, clock := netCutRunAnswering(t, bounded85(), []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}, map[string]string{FaultNetUncut: tr.OutcomeUnknown})
 	_ = f.afterOp(ctx, actx, 1)
 	*clock = clock.Add(time.Hour)
 	if err := f.afterOp(ctx, actx, 2); !errors.Is(err, errCutUnresolved) || f.cut == "" {
 		t.Fatalf("forced: %v, cut %q", err, f.cut)
 	}
-	f, actx, _, _ = netCutRunAnswering(t, spanDriver{span: 85}, []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}, map[string]string{FaultNetUncut: tr.OutcomeUnknown})
+	f, actx, _, _ = netCutRunAnswering(t, bounded85(), []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}, map[string]string{FaultNetUncut: tr.OutcomeUnknown})
 	_ = f.afterOp(ctx, actx, 1)
 	if err := f.finish(ctx, actx); !errors.Is(err, errCutUnresolved) || f.cut == "" {
 		t.Fatalf("finish: %v, cut %q", err, f.cut)
 	}
 	// A retry that answers ok ends it as proven.
 	n := 0
-	f, actx, calls, _ := netCutRunAnswering(t, spanDriver{span: 85}, []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(2, "host0")}, nil)
+	f, actx, calls, _ := netCutRunAnswering(t, bounded85(), []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(2, "host0")}, nil)
 	f.r.Handlers[FaultNetUncut] = func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		n++
 		*calls = append(*calls, FaultNetUncut)
@@ -433,5 +434,155 @@ func TestUnprovenUncutKeepsTheCut(t *testing.T) {
 	_ = f.afterOp(ctx, actx, 1)
 	if err := f.afterOp(ctx, actx, 2); err != nil || f.cut != "" || strings.Join(*calls, " ") != "net_cut net_uncut net_uncut healthy" {
 		t.Fatalf("a retry answering ok: %v, cut %q, calls %q", err, f.cut, *calls)
+	}
+}
+
+// bounded85 is the toy product with an 85 s span bound whose uncut states
+// its own deadline (10 s).
+func bounded85() spanDriver {
+	return spanDriver{span: 85, bounds: map[string]time.Duration{FaultNetUncut: 10 * time.Second}}
+}
+
+// stepDriver is spanDriver with a declared rerun's attempts.
+type stepDriver struct {
+	spanDriver
+	attempts map[string]int
+}
+
+func (d stepDriver) MaxAttempts(action string) int { return max(d.attempts[action], 1) }
+
+func (d stepDriver) NeverRefused(action string) bool { return action == "probe" }
+
+// The bound covers the whole step inside a cut, not the action alone: a
+// negative's two observations before and one after, a refusal's
+// observation after, and a rerun's observations between its attempts;
+// an observation with no stated deadline bounds nothing. The uncut's
+// reserve is its stated deadline, never zero when it states none (then no
+// operation runs inside a cut); its retries run only while one more
+// attempt still fits the bound.
+func TestNetCutBoundCoversTheWholeStepAndTheUncutPolicy(t *testing.T) {
+	ctx := context.Background()
+	events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(5, "host0")}
+	d := stepDriver{spanDriver: spanDriver{span: 85, bounds: map[string]time.Duration{"write": 20 * time.Second, "slow": 10 * time.Second,
+		"observe": 30 * time.Second, FaultNetUncut: 10 * time.Second}}, attempts: map[string]int{"slow": 3}}
+	run := func(o Op) string {
+		t.Helper()
+		f, actx, calls, clock := netCutRun(t, d, events)
+		_ = f.afterOp(ctx, actx, 1)
+		*clock = clock.Add(5 * time.Second)
+		if _, err := f.stepOp(ctx, actx, f.r, o); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(*calls, " ")
+	}
+	w := Op{No: 2, Action: "write", Volume: "v1", Params: map[string]string{"volume": "v1"}}
+	// An ordinary write: 20 s + one observation (30 s) after a refusal: 5 +
+	// 50 + 10 < 85, inside the cut.
+	if got := run(w); got != "net_cut write" {
+		t.Fatalf("an ordinary write: %q", got)
+	}
+	// A negative write: 20 + three observations (90): not inside.
+	neg := w
+	neg.Negative = "a limit"
+	if got := run(neg); !strings.HasPrefix(got, "net_cut net_uncut healthy") {
+		t.Fatalf("a negative write with its observations: %q", got)
+	}
+	// A rerun of three attempts: 10 s each counted by OpBound, plus one
+	// observation after and two between each re-issue (5 x 30): not inside.
+	if got := run(Op{No: 2, Action: "slow", Volume: "v1", Params: map[string]string{"volume": "v1"}}); !strings.HasPrefix(got, "net_cut net_uncut healthy") {
+		t.Fatalf("a rerun with its observations: %q", got)
+	}
+	// An action that never answers refused has no observation after it:
+	// 20 s alone, even from 50 s in (50 + 20 + 10 < 85).
+	d.bounds["probe"] = 20 * time.Second
+	f, actx, calls, clock := netCutRun(t, d, events)
+	_ = f.afterOp(ctx, actx, 1)
+	*clock = clock.Add(50 * time.Second)
+	f.r.Handlers["probe"] = f.r.Handlers["write"]
+	if _, err := f.stepOp(ctx, actx, f.r, Op{No: 2, Action: "probe", Volume: "v1", Params: map[string]string{"volume": "v1"}}); err != nil || strings.Join(*calls, " ") != "net_cut write" {
+		t.Fatalf("an unrefusable action: %v %q", err, *calls)
+	}
+	// An observation with no stated deadline: nothing runs inside the cut.
+	d2 := d
+	d2.bounds = map[string]time.Duration{"write": 20 * time.Second, FaultNetUncut: 10 * time.Second}
+	f, actx, calls, _ = netCutRun(t, d2, events)
+	_ = f.afterOp(ctx, actx, 1)
+	_, _ = f.stepOp(ctx, actx, f.r, w)
+	if got := strings.Join(*calls, " "); !strings.HasPrefix(got, "net_cut net_uncut") {
+		t.Fatalf("an unbounded observation: %q", got)
+	}
+	// An uncut that states no deadline: no zero reserve; nothing runs inside.
+	f, actx, calls, _ = netCutRun(t, spanDriver{span: 85, bounds: map[string]time.Duration{"write": 1 * time.Second, "observe": time.Second}}, events)
+	_ = f.afterOp(ctx, actx, 1)
+	_, _ = f.stepOp(ctx, actx, f.r, w)
+	if got := strings.Join(*calls, " "); !strings.HasPrefix(got, "net_cut net_uncut") {
+		t.Fatalf("an unbounded uncut: %q", got)
+	}
+
+	// The uncut's retries: each attempt takes its whole 10 s; the first two
+	// answer unknown, the third ok. From 40 s in, all three fit: the cut ends.
+	retry := func(at time.Duration) (*faultRun, error, []string) {
+		f, actx, calls, clock := netCutRun(t, bounded85(), events)
+		_ = f.afterOp(ctx, actx, 1)
+		*clock = clock.Add(at)
+		n := 0
+		f.r.Handlers[FaultNetUncut] = func(context.Context, *tr.ActionContext, tr.Action) (map[string]string, error) {
+			n++
+			*calls = append(*calls, FaultNetUncut)
+			*clock = clock.Add(10 * time.Second)
+			if n == 3 {
+				return map[string]string{"value": tr.OutcomeOK}, nil
+			}
+			return map[string]string{"value": tr.OutcomeUnknown}, nil
+		}
+		err := f.netUncut(ctx, actx, uncutEv(3, "host0"))
+		return f, err, *calls
+	}
+	if f, err, calls := retry(40 * time.Second); err != nil || f.cut != "" || strings.Join(calls, " ") != "net_cut net_uncut net_uncut net_uncut healthy" {
+		t.Fatalf("three attempts that fit: %v, cut %q, calls %q", err, f.cut, calls)
+	}
+	// From 66 s in, only the first fits (76 + 10 >= 85): no retry past the
+	// bound; the cut stays, left to its fail-safe.
+	if f, err, calls := retry(66 * time.Second); !errors.Is(err, errCutUnresolved) || f.cut == "" || strings.Join(calls, " ") != "net_cut net_uncut" {
+		t.Fatalf("a retry past the bound: %v, cut %q, calls %q", err, f.cut, calls)
+	}
+}
+
+// A replay keeps the physical protection: it follows the recorded forced
+// uncut, AND still uncuts early when its own elapsed time reaches the
+// bound, recording the divergence; the recorded uncut then finds the cut
+// already ended and says so instead of failing.
+func TestReplayKeepsTheElapsedTimeProtection(t *testing.T) {
+	ctx := context.Background()
+	f, actx, calls, clock := netCutRun(t, bounded85(), []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(6, "host0")})
+	f.forcedUncuts = map[int]bool{4: true}
+	_ = f.afterOp(ctx, actx, 1)
+	*clock = clock.Add(80 * time.Second) // a slower replay: 80 + 10 >= 85 before op 4
+	if err := f.afterOp(ctx, actx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy" {
+		t.Fatalf("the slower replay did not uncut by its own time: %q", got)
+	}
+	for op := 3; op <= 7; op++ {
+		if err := f.afterOp(ctx, actx, op); err != nil {
+			t.Fatalf("after op %d: %v", op, err)
+		}
+	}
+	if got := strings.Join(*calls, " "); got != "net_cut net_uncut healthy" {
+		t.Fatalf("calls %q", got)
+	}
+	_ = actx.History.Close()
+	var diverged, recordedLate bool
+	for _, r := range readRecs(t, actx.History.Path()) {
+		if r.Verb == "net_cut_forced_uncut" && r.Result["replay_divergence"] == true && r.Result["after_op"] == float64(2) {
+			diverged = true
+		}
+		if r.Verb == "net_cut_replay_divergence" && r.Result["recorded_after_op"] == float64(4) {
+			recordedLate = true
+		}
+	}
+	if !diverged || !recordedLate {
+		t.Fatalf("divergence records: forced early %v, the recorded one noted %v", diverged, recordedLate)
 	}
 }
