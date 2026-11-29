@@ -4427,7 +4427,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                refuse_at=90, refuse_detail='admissible at 2026-11-29T05:00:00Z, master clock', overlap_writes=False,
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
                no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
-               lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None, text_move=False, typed_no_id=False):
+               lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None, text_move=False, typed_no_id=False,
+               host0_read1=None, b_unflushed=False):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4472,7 +4473,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', w(1), 2, 2)
     op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
     op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
-    op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', {'lsn_before': b_interval[0], 'lsn_after': b_interval[1]} if b_interval else w(3), 6, 6)
+    op('write', 'v1', dict({'lba': 1, 'sha256': B, 'host': 'host0'}, **({'flush': False} if b_unflushed else {})), 'ok',
+       {'lsn_before': b_interval[0], 'lsn_after': b_interval[1]} if b_interval else w(3), 6, 6)
     if overlap_writes:
         # a write to lba 4 in flight across the one above (invoked before its completion)
         op('write', 'v1', {'lba': 4, 'sha256': A, 'host': 'host0'}, 'ok', w(3), 5.5, 6.5)
@@ -4485,6 +4487,9 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
     if host0_read is not None:
         op('read', 'v1', {'lba': 0, 'host': 'host0'}, host0_read[1], {'sha256': A} if host0_read[1] == 'ok' else {}, host0_read[0], host0_read[0])
+    if host0_read1 is not None:
+        # host 0 reads lba 1 BEFORE the move: (time, value returned)
+        op('read', 'v1', {'lba': 1, 'host': 'host0'}, 'ok', {'sha256': host0_read1[1]}, host0_read1[0], host0_read1[0])
     if not no_dry_run:
         op('force_move', 'v1', {'target_host': 'host1', 'dry_run': True}, 'refused',
            dry_refusal or {'reason': 'barrier', 'detail': 'admissible at 2026-11-29T05:00:00Z, master clock'}, 25, 25)
@@ -4959,6 +4964,86 @@ class FM(unittest.TestCase):
             self.assertEqual(c1['verdict'], 'UNKNOWN', (kw, c1))
             self.assertTrue(any(text in x and 'write seq' in x for x in c1['findings']), (kw, c1))
             self.assertFalse(any("counted by FM as the forced move's loss" in x for x in c1['findings']), (kw, c1))
+
+    # The second review (P1): a declared loss permits the rollback only after
+    # its move; the obligations before the move stand, end to end.
+    def test_red_a_read_before_the_move_still_owes_the_lost_write_c1(self):
+        # host 0 reads lba 1 at 8 s, after B was acknowledged, and gets Z:
+        # a loss before any move; the later move's declared loss excuses nothing
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        c1, _, _ = self.cd(host0_read1=(8, 'z' * 64), **base)
+        self.assertEqual(c1['verdict'], 'FAIL', c1)
+        self.assertTrue(any('read v1 lba 1' in x and 'not one of' in x for x in c1['findings']), c1)
+        # green: host 0 reads B before the move, host 1 reads Z after it
+        c1, _, _ = self.cd(host0_read1=(8, 'b' * 64), **base)
+        self.assertEqual(c1['verdict'], 'PASS', c1)
+        self.assertTrue(any("counted by FM as the forced move's loss" in x for x in c1['findings']), c1)
+
+    def test_red_a_read_before_the_move_still_owes_the_lost_write_dur(self):
+        base = dict(timer_on=True, lsn=True, kept_lsn=2, last0=(7, 2))
+        # unflushed B (DUR exercised by C1's rule): read back Z before the move
+        _, dur, _ = self.cd(host0_read1=(8, 'z' * 64), b_unflushed=True, **base)
+        self.assertEqual(dur['verdict'], 'FAIL', dur)
+        self.assertTrue(any('read v1 lba 1' in x and 'not one of' in x for x in dur['findings']), dur)
+        _, dur, _ = self.cd(host0_read1=(8, 'b' * 64), b_unflushed=True, **base)
+        self.assertEqual(dur['verdict'], 'PASS', dur)
+        # the durable prefix: B flushed and acknowledged, host 0 killed before
+        # the move and read back Z: the durable B lost before any move
+        _, dur, _ = self.cd(kill=True, host0_read1=(27, 'z' * 64), **base)
+        self.assertEqual(dur['verdict'], 'FAIL', dur)
+        self.assertTrue(any('after the kill at seq' in x and 'an older value than the last durable one' in x for x in dur['findings']), dur)
+        # green: read back B after the kill; host 1 then reads Z, the declared loss
+        _, dur, _ = self.cd(kill=True, host0_read1=(27, 'b' * 64), **base)
+        self.assertEqual(dur['verdict'], 'PASS', dur)
+        self.assertTrue(any("counted by FM as the forced move's loss" in x for x in dur['findings']), dur)
+
+    def two_moves(self, between):
+        """v1 and v2, each written Z (LSN 1) then B (LSN 2, unflushed: DUR
+        exercised) on host 0; v1
+        moved at 10 s keeping LSN 1, v2 at 20 s; v2 read on host 0 at 15 s
+        (`between`), then each read on host 1 after its own move (Z)."""
+        S, Z, B = FM_S, 'z' * 64, 'b' * 64
+        recs = []
+
+        def add(r, at):
+            r['seq'] = len(recs) + 1
+            r['mono_ns'] = int(at * S)
+            recs.append(r)
+
+        def op(verb, vol, args, result, at):
+            add({'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+            add({'kind': 'complete', 'of': len(recs), 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': 'ok', 'result': result}, at)
+
+        move = {'kept_gen': 7, 'kept_lsn': 1, 'lost_range_typed': True, 'lost_range_proven': True, 'lost_until_ns': FM_W0 + 1000 * S, 'exit': 0}
+        add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': {'master_same_host': True}}, 0.1)
+        add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'from_mono_ns': S // 2, 'from_wall_ns': S // 2 + FM_W0,
+             'result': {'host': 'host0'}}, 1)
+        for n, vol in enumerate(('v1', 'v2')):
+            op('write', vol, {'lba': 0, 'sha256': Z, 'host': 'host0'}, {'lsn': 1}, 2 + 2 * n)
+            op('write', vol, {'lba': 0, 'sha256': B, 'host': 'host0', 'flush': False}, {'lsn': 2}, 3 + 2 * n)
+        op('force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, move, 10)
+        op('read', 'v1', {'lba': 0, 'host': 'host1'}, {'sha256': Z}, 12)
+        op('read', 'v2', {'lba': 0, 'host': 'host0'}, {'sha256': between}, 15)
+        op('force_move', 'v2', {'target_host': 'host1', 'dry_run': False}, move, 20)
+        op('read', 'v2', {'lba': 0, 'host': 'host1'}, {'sha256': Z}, 22)
+        add({'kind': 'end'}, 30)
+        return hc.check(dump(recs))
+
+    def test_red_two_moves_each_loss_from_its_own_move(self):
+        # v2 read Z between the moves: v1's move does not excuse v2, and v2's
+        # own move has not happened yet
+        out = self.two_moves('z' * 64)
+        for n in ('C1', 'DUR'):
+            v = out[n]
+            self.assertEqual(v['verdict'], 'FAIL', (n, v))
+            self.assertTrue(any('read v2 lba 0' in x and 'not one of' in x for x in v['findings']), (n, v))
+            self.assertFalse(any('read v1 lba 0' in x and 'not one of' in x for x in v['findings']), (n, v))
+        # green: v2 read B between the moves; both losses after their moves
+        out = self.two_moves('b' * 64)
+        for n in ('C1', 'DUR'):
+            v = out[n]
+            self.assertEqual(v['verdict'], 'PASS', (n, v))
+            self.assertEqual(sum("counted by FM as the forced move's loss" in x for x in v['findings']), 2, (n, v))
 
     # The architect's interim: the range only typed; a text identity flagged.
     def test_a_text_only_move_gives_unknown_losses_and_a_flagged_identity(self):

@@ -867,24 +867,46 @@ def overlaps(recs):
 
 
 def unknown_on_overlap(fn):
-    def wrapped(recs):
+    def wrapped(recs, **kw):
         u = unknown_environment(recs)
         if u is not None:
             return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the environment is not known from seq %d (a fault operation without a known outcome): this checker does not judge' % u]}
         o = overlaps(recs)
         if o:
             return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['operations overlap on %s: this checker judges only one-at-a-time histories' % ', '.join(sorted(o))]}
-        return fn(recs)
+        return fn(recs, **kw)
     wrapped.__name__, wrapped.__doc__ = fn.__name__, fn.__doc__
     return wrapped
 
 
-def replay(recs):
+def lost_suffix_values(writes, lifted):
+    """What a block may hold besides its current values once its declared
+    loss applies (with_declared_loss): `writes` the block's writes in
+    completion order, each (completion seq, values before it, values after
+    it); `lifted` the completion seqs the move may have lost. Only the
+    trailing run of lifted writes may be lost (a later write that is not
+    lifted stands): the values before the first of them and after each.
+    An empty set when the latest write is not lifted."""
+    k = len(writes)
+    while k and writes[k - 1][0] in lifted:
+        k -= 1
+    if k == len(writes):
+        return set()
+    out = set(writes[k][1])
+    for w in writes[k:]:
+        out |= w[2]
+    return out
+
+
+def replay(recs, losses=None):
     """Walk the history once and hand each event to the checkers that need it.
 
     Writes and reads are applied at their completion (M0 issues them one at a
     time); a snapshot freezes, per block, the values allowed at its invoke
-    plus those of any write that completed during it.
+    plus those of any write that completed during it. `losses`, from
+    with_declared_loss: [(move completion seq, volume, lifted write
+    completion seqs)]; at that completion, and not before, each block of the
+    volume may also hold what lost_suffix_values gives.
     """
     sh = Shadow()
     events = []
@@ -892,7 +914,17 @@ def replay(recs):
     snap_open = {}       # invocation seq -> (volume, {lba: set}) of an open snapshot
     frozen = {}          # (volume, snapshot) -> {lba: set}, the latest of that name
     images = {}          # restore completion seq -> the snapshot image it restored (None: none existed)
+    at_move = {}         # move completion seq -> [(volume, lifted)]
+    for done, lvol, lifted in losses or []:
+        at_move.setdefault(done, []).append((lvol, lifted))
+    hist = {}            # (volume, lba) -> [(completion seq, before, after)] of its writes, for a declared loss
     for r in recs:
+        if r['kind'] == 'complete' and r['seq'] in at_move:
+            for lvol, lifted in at_move[r['seq']]:
+                for (v, lba), ws in hist.items():
+                    extra = lost_suffix_values(ws, lifted) if v == lvol else set()
+                    if extra:
+                        sh.allowed[(v, lba)] = sh.may_hold(v, lba) | extra
         if r['kind'] == 'invoke' and r['verb'] == 'snapshot':
             vol = r['volume']
             snap_open[r['seq']] = (vol, {lba: sh.may_hold(vol, lba) for lba in sh.lbas(vol)})
@@ -916,7 +948,10 @@ def replay(recs):
                     if svol == vol:
                         s.setdefault(lba, sh.may_hold(vol, lba))
                         s[lba] = s[lba] | {args['sha256']}
+            before = sh.may_hold(vol, lba)
             sh.write(vol, lba, args['sha256'], out)
+            if at_move and out in ('ok', 'unknown'):
+                hist.setdefault((vol, lba), []).append((r['seq'], before, sh.may_hold(vol, lba)))
             events.append(('write', inv, r))
         elif verb == 'read':
             if out == 'ok':
@@ -934,6 +969,8 @@ def replay(recs):
                 images[r['seq']] = None if snap is None else {k: set(v) for k, v in snap.items()}
                 if snap is not None:
                     sh.base[vol] = images[r['seq']]
+                for key in [k for k in hist if k[0] == vol]:
+                    del hist[key]   # the restored image replaces the block's writes
             events.append(('restore', inv, r))
         else:
             events.append((verb, inv, r))
@@ -942,8 +979,8 @@ def replay(recs):
 
 
 @unknown_on_overlap
-def c1(recs):
-    sh, events, _ = replay(recs)
+def c1(recs, losses=None):
+    sh, events, _ = replay(recs, losses)
     f, judged = [], 0   # judged: reads compared
     last_write = {}   # (vol, lba) -> index of the last write event
     last_read = {}    # (vol, lba) -> index of the last ok read event
@@ -1629,7 +1666,7 @@ def kill_scope(inv):
 
 
 @unknown_on_overlap
-def dur(recs):
+def dur(recs, losses=None):
     """Durability with flush.
     Scope (M2): one holder at a time on the same store, one replica: a
     volume's data path is its holder and that holder's store, nothing else.
@@ -1687,8 +1724,15 @@ def dur(recs):
     durable write explains ("unknown write landed after a later durable
     write: n"). Without a kill this is C1's rule, judged the same way here,
     and every written block is read after its last write. No kill and no
-    unflushed write: FAIL, not exercised."""
+    unflushed write: FAIL, not exercised.
+    `losses` (with_declared_loss): at each listed move's completion, and not
+    before, a block of the moved volume whose latest writes the move may
+    have lost may also hold, and keep durable, what it held before the
+    first of them (lost_suffix_values)."""
     ops_ = operations(recs)
+    at_move = {}   # move completion seq -> [(volume, lifted write completion seqs)]
+    for done, lvol, lifted in losses or []:
+        at_move.setdefault(done, []).append((lvol, lifted))
     comp_of = {inv['seq']: comp for inv, comp in ops_}
     # Kills that reach a holder; a master kill reaches none.
     nkills = sum(1 for inv, comp in ops_ if killed(inv, comp) and kill_scope(inv) != set())
@@ -1709,8 +1753,9 @@ def dur(recs):
             init = set(base.get(vol, {}).get(lba, {ZERO}))
             # kill: (kill seq, durable, volatile, early unknowns, open unknowns) until the
             # first read after the kill; settled: the value that read fixed.
+            # writes: (completion seq, cur before, cur after) of each, for a declared loss.
             b = st[(vol, lba)] = {'durable': init, 'volatile': [], 'cur': set(init), 'open': set(),
-                                  'produced': set(init), 'kill': None, 'settled': None}
+                                  'produced': set(init), 'kill': None, 'settled': None, 'writes': []}
         return b
 
     kinds = {}   # kill seq -> what the findings say about it
@@ -1775,11 +1820,21 @@ def dur(recs):
             continue
         if r['kind'] != 'complete':
             continue
+        for lvol, lifted in at_move.get(r['seq'], []):
+            # The move's declared loss, from its completion on: the block may
+            # hold, and keep through a later kill, what it held before the
+            # lost writes; the obligations before the move stand.
+            for (v, _), b in st.items():
+                extra = lost_suffix_values(b['writes'], lifted) if v == lvol else set()
+                if extra:
+                    b['cur'] |= extra
+                    b['durable'] |= extra
         inv = inv_of[r['of']]
         verb, out, vol, args = inv['verb'], r['outcome'], inv.get('volume'), inv.get('args') or {}
         if verb == 'write' and out in ('ok', 'unknown'):
             sha, fl = args['sha256'], flushed(args)
             b = block(vol, args['lba'])
+            before = set(b['cur'])
             drop_kill(b)
             b['settled'] = None
             b['produced'].add(sha)
@@ -1792,6 +1847,7 @@ def dur(recs):
                 b['durable'], b['volatile'] = {sha}, []
             else:
                 b['volatile'].append((sha, out == 'ok'))   # ok here is acknowledged and NOT flushed
+            b['writes'].append((r['seq'], before, set(b['cur'])))
             last_write[(vol, args['lba'])] = i
         elif verb == 'flush' and out == 'ok':
             for (v, _), b in st.items():
@@ -2763,8 +2819,10 @@ def forced_move_losses(recs):
     answered ok) declares, as the product states it (the architect's ruling
     on C1 and DUR after a forced move). Its candidates are the old host's
     acknowledged writes to the moved volume completed before the move's
-    invocation whose LSN interval lies wholly above the move's kept LSN or
-    straddles it (FM counts them as the move's loss). The range is read only
+    invocation (and after the same volume's previous admitted move: an
+    earlier write was that move's to declare) whose LSN interval lies wholly
+    above the move's kept LSN or straddles it (FM counts them as the move's
+    loss). The range is read only
     from the move's typed answer (net_cut.lost_typed true; net_cut.typed_why),
     never from its readout text: a move with no typed range leaves every
     candidate unplaced, named. A candidate is
@@ -2782,8 +2840,9 @@ def forced_move_losses(recs):
     offset, or no same-host field at all, leave every candidate unplaced:
     never a direct comparison. Unplaced too: the range unproven, its end not
     recorded, no wall reading.
-    [{volume, move, kept, cands, declared, late, unplaced, why}], each
-    candidate (invocation, completion, (before, after))."""
+    [{volume, move, done (the move's completion seq), kept, cands, declared,
+    late, unplaced, why}], each candidate (invocation, completion, (before,
+    after))."""
     nc = NET_CUT
     if not nc:
         return []
@@ -2802,15 +2861,16 @@ def forced_move_losses(recs):
         clock_why = 'the master runs on another host and the run header records no measured offset (%s, %s)' % (nc['offset_field'], nc['offset_err_field'])
     elif same:
         moff, merr = 0, 0
-    out = []
+    out, prev = [], {}   # prev: volume -> the completion seq of its previous admitted move
     for mi, mc in ops_:
         if mi['verb'] != nc['move_verb'] or (mi.get('args') or {}).get(nc['dry_run_arg']) is True or mc is None or mc['outcome'] != 'ok':
             continue
         res = mc.get('result') or {}
         kept, vol = res.get(nc['kept_lsn']), mi.get('volume')
+        after, prev[vol] = prev.get(vol, 0), mc['seq']
         cands = []
         for i, c in ops_:
-            if i['verb'] == 'write' and i.get('volume') == vol and c is not None and c['outcome'] == 'ok' and c['seq'] < mi['seq'] \
+            if i['verb'] == 'write' and i.get('volume') == vol and c is not None and c['outcome'] == 'ok' and after < c['seq'] < mi['seq'] \
                     and _fm_host(i, nc) in (nc['host0'], None):
                 lsn = _write_lsn(c, nc)
                 if lsn is not None and isinstance(kept, int) and lsn[1] > kept:
@@ -2845,25 +2905,32 @@ def forced_move_losses(recs):
                 unplaced.append(x)
         if unplaced and why is None:
             why = ('acknowledged within the offset\'s uncertainty %d ns of the lost range\'s end' % merr) if merr else 'acknowledged across the lost range\'s end'
-        out.append({'volume': vol, 'move': mi, 'kept': kept, 'cands': cands, 'declared': declared, 'late': late, 'unplaced': unplaced, 'why': why})
+        out.append({'volume': vol, 'move': mi, 'done': mc['seq'], 'kept': kept, 'cands': cands, 'declared': declared, 'late': late, 'unplaced': unplaced, 'why': why})
     return out
 
 
 def with_declared_loss(name, core):
     """C1 or DUR with the product's declared loss after an admitted forced
-    move excluded (forced_move_losses): each declared or unplaced candidate
-    is judged as a write of unknown outcome (it may or may not have
-    survived), each declared one is named "counted by FM as the forced
-    move's loss" with the count beside FM's; unplaced ones, or counts that
-    differ (a late write is not excluded), make the verdict UNKNOWN unless
-    the checker FAILS on its own. Everything else is judged as before: a
-    write at or below the kept LSN read back old is still a violation."""
+    move excluded (forced_move_losses). The loss is a transition at the
+    move's completion, never before it: every write keeps its obligation
+    until the move completes (a read before the move still owes it, and so
+    does a durable or flushed prefix at a kill before the move). At the
+    move's completion, each block of the moved volume whose latest writes
+    are declared or unplaced candidates may also hold what it held before
+    the first of them (they may or may not have survived on the new
+    holder); a later write is judged as before. Each move applies its own
+    loss at its own completion (core's `losses`). Each declared one is named
+    "counted by FM as the forced move's loss" with the count beside FM's;
+    unplaced ones, or counts that differ (a late write is not excluded),
+    make the verdict UNKNOWN unless the checker FAILS on its own. Everything
+    else is judged as before: a write at or below the kept LSN read back old
+    is still a violation."""
     def judged(recs):
         losses = forced_move_losses(recs)
         if not losses:
             return core(recs)
-        lift = {c['seq'] for L in losses for _, c, _ in L['declared'] + L['unplaced']}
-        out = core([dict(r, outcome='unknown') if r['kind'] == 'complete' and r['seq'] in lift else r for r in recs])
+        spec = [(L['done'], L['volume'], {c['seq'] for _, c, _ in L['declared'] + L['unplaced']}) for L in losses]
+        out = core(recs, losses=spec)
         notes, unknown = [], []
         for L in losses:
             ms = L['move']['seq']
