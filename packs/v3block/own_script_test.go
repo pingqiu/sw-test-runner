@@ -734,10 +734,19 @@ time.sleep(60)`
 	if f := killStartFacts(stall); !strings.HasPrefix(f["sigquit"], "not sent") || strings.Contains(logText, "most recent call first") {
 		t.Errorf("red control: a changed identity at the stall: %q, log %q", stall, logText)
 	}
+	// Review P2 (6102529045): a Go-faithful SIGQUIT (the stack dump, then
+	// exit 2): the stall is recorded with the SIGQUIT sent, the stack is in
+	// the log, and spawn fails "exited before it listened": the diagnostic
+	// signal ended it (the restart answers unknown, the stall named).
+	out, stall, logText, rc := run("dies", "dies", nil)
+	if f := killStartFacts(stall); rc == 0 || !strings.Contains(out, "exited before it listened") || f["sigquit"] != "sent" ||
+		!strings.Contains(logText, "most recent call first (dump)") {
+		t.Errorf("a terminal SIGQUIT: rc %d %q stall %q log %q", rc, out, stall, logText)
+	}
 	// Review P1 (6102529045): the stall is recorded before the signal. A
 	// failed recording sends nothing and ends the spawn ("stall not
 	// recorded"); a failed update after the signal leaves sigquit=pending.
-	out, stall, logText, rc := run("unrecorded", "stalls", []string{"OWN_TEST_STALL_WRITE_FAIL=1"})
+	out, stall, logText, rc = run("unrecorded", "stalls", []string{"OWN_TEST_STALL_WRITE_FAIL=1"})
 	if rc == 0 || !strings.Contains(out, "stall not recorded") || stall != "" || strings.Contains(logText, "most recent call first") {
 		t.Errorf("a stall not recorded: rc %d %q stall %q log %q", rc, out, stall, logText)
 	}
