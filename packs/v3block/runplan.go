@@ -29,6 +29,24 @@ package v3block
 //
 // It refuses a var it would set that is already set to another value: those
 // come from port_base and the tag only, never from a fixed value.
+//
+// Concurrency (DAG F5): everything another run on the same host could
+// collide with is derived here, from port_base and the tag alone, and set
+// as a var:
+//   listeners   every listener the run opens, "NAMESPACE/ADDRESS/PORT"
+//               space separated, NAMESPACE "-" for the root namespace (a
+//               later topology adds rows in a network namespace); the
+//               claim phase bind-tests each before any daemon starts
+//               (m0-own.sh preflight)
+//   slots       the 1000-port slots the run's ports touch (its block and its
+//               gRPC ports), space separated: the claim phase holds an
+//               exclusive claim on each for the run's life (m0-own.sh
+//               claim), so two runs whose ports overlap never both start
+//   subnet      10.88.S.0/24, S = the first slot mod 256: the address space
+//               a namespace of this run may use
+//   netns_name  "cut-" + tag, and nft_table the same: refused if present
+// The NQN prefix, the work directory and the NVMe devices (resolved from
+// the subsystem NQN at each use, never kept by index) are the run's too.
 
 import (
 	"context"
@@ -59,7 +77,13 @@ func runPlan(portBase, volumes int, tag, workPrefix, nqnBase string) (map[string
 		return nil, fmt.Errorf("work_prefix %q must be absolute and nqn_base %q an NQN", workPrefix, nqnBase)
 	}
 	p := func(k int) string { return strconv.Itoa(portBase + k) }
+	slots, listeners := runSlots(portBase, block), runListeners(portBase, volumes)
 	return map[string]string{
+		"listeners":        strings.Join(listeners, " "),
+		"slots":            strings.Join(slots, " "),
+		"subnet":           fmt.Sprintf("10.88.%d.0/24", (portBase/slotPorts)%256),
+		"netns_name":       "cut-" + tag,
+		"nft_table":        "cut-" + tag,
 		"run_tag":          tag,
 		"work":             workPrefix + tag,
 		"nqn_prefix":       nqnBase + tag + "-",
@@ -100,4 +124,39 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	actx.Log("  v3_run_plan: tag %s, work %s, ports %s..%d and %s..%s", tag, vars["work"], vars["weed_master_port"],
 		pb+10*len(strings.Fields(act.Params["volumes"]))+7, vars["weed_master_grpc_port"], vars["weed_filer_grpc_port"])
 	return map[string]string{"value": tag}, nil
+}
+
+// slotPorts is the size of the slot a run claims: runs are given port_base
+// values at least this far apart (scenarios/v3block/m2-faults.yaml).
+const slotPorts = 1000
+
+// runSlots lists the slots the run's ports touch: its block [P, P+block) and
+// its gRPC ports [P+10000, P+10002].
+func runSlots(portBase, block int) []string {
+	seen, out := map[int]bool{}, []string{}
+	for _, r := range [][2]int{{portBase, portBase + block - 1}, {portBase + 10000, portBase + 10002}} {
+		for s := r[0] / slotPorts; s <= r[1]/slotPorts; s++ {
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, strconv.Itoa(s))
+			}
+		}
+	}
+	return out
+}
+
+// runListeners lists every listener of the run as NAMESPACE/ADDRESS/PORT
+// (namespace "-": the root): weed master, volume and filer and their gRPC
+// ports, blockmaster, and for each volume its two hosts' data, ctrl,
+// status and NVMe listeners (the layout of specVolumes).
+func runListeners(portBase, volumes int) []string {
+	l := func(port int) string { return "-/127.0.0.1/" + strconv.Itoa(port) }
+	out := []string{l(portBase), l(portBase + 1), l(portBase + 2), l(portBase + 3),
+		l(portBase + 10000), l(portBase + 10001), l(portBase + 10002)}
+	for i := 0; i < volumes; i++ {
+		for k := 0; k < 8; k++ {
+			out = append(out, l(portBase+(i+1)*10+k))
+		}
+	}
+	return out
 }
