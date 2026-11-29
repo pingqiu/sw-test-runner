@@ -103,7 +103,12 @@ var vocabulary = map[string][]string{
 		"result_unanswered"},
 	".actions[].io.command[]": word,
 	".actions[].process": {"op", "subject", "name", "cite", "argv", "log", "before", "owned", "ready", "after",
-		"result_launched", "result_ready", "on_ready_set", "within_param"},
+		"result_launched", "result_ready", "on_ready_set", "within_param", "swap", "build", "signal", "launcher"},
+	".actions[].process.swap":                     {"param", "check_param", "cite"},
+	".actions[].process.build":                    {"dirs", "cite"},
+	".actions[].process.launcher":                 {"when", "command", "exit_file", "cite"},
+	".actions[].process.launcher.when":            {"field", "equals", "not_equals"},
+	".actions[].process.launcher.command[]":       word,
 	".actions[].process.argv[]":                   word,
 	".actions[].process.argv[].when":              when,
 	".actions[].process.before[]":                 probe,
@@ -281,22 +286,22 @@ func mustJSON(t *testing.T, s string) any {
 // rows (declared.Placement): the key "placement", each row's keys, the one
 // "by", the four cases and the four outcomes.
 var placementVocabulary = map[string][]string{
-	".placement[]":          {"verb", "by", "field", "arg", "outcomes", "cite", "what"},
-	".placement[].by":       {declared.PlaceByListMember},
-	".placement[].outcomes": {"present_before", "others_lost", "present", "absent"},
+	".placement[]":          {"verb", "by", "field", "arg", "outcomes", "cite", "what", "superseded_by", "allowed_between"},
+	".placement[].by":       {declared.PlaceByListMember, declared.PlaceByHeadCommit},
+	".placement[].outcomes": {"present_before", "others_lost", "present", "absent", "holder_moved", "holder_changed_unasked", "moved_back", "current_lost", "state_changed", "superseded", "self_commit", "committed", "session_open", "unchanged_idle"},
 	".placement[].outcome":  declared.PlacementOutcomes,
 }
 
-// The placement table loads (one row: the snapshot, by list_member), its
-// keys are the vocabulary's, and a row outside it does not load (red
-// controls: another by, another outcome, a case missing or added, another
-// key).
+// The placement table loads (two rows: the snapshot by list_member, the
+// cut by head_commit), its keys are the vocabulary's, and a row outside it
+// does not load (red controls: another by, another outcome, a case missing
+// or added, another key, a head_commit row with an arg).
 func TestPlacementVocabulary(t *testing.T) {
 	rows, err := declared.ParsePlacements(checksJSON)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || rows["snapshot"] == nil || rows["snapshot"].By != declared.PlaceByListMember {
+	if len(rows) != 2 || rows["snapshot"] == nil || rows["snapshot"].By != declared.PlaceByListMember || rows["cut"] == nil || rows["cut"].By != declared.PlaceByHeadCommit {
 		t.Fatalf("placement rows %+v", rows)
 	}
 	var d struct {
@@ -321,11 +326,13 @@ func TestPlacementVocabulary(t *testing.T) {
 		}
 	}
 	for name, c := range map[string][2]string{
-		"another by":      {`"by": "list_member"`, `"by": "snapshot_names"`},
-		"another outcome": {`"absent": "did_not"`, `"absent": "maybe"`},
-		"a case missing":  {`, "absent": "did_not"`, ``},
-		"a case added":    {`"absent": "did_not"`, `"absent": "did_not", "gone": "third"`},
-		"another key":     {`"arg": "name",`, `"arg": "name", "when": "always",`},
+		"another by":        {`"by": "list_member"`, `"by": "snapshot_names"`},
+		"another outcome":   {`"absent": "did_not"`, `"absent": "maybe"`},
+		"a case missing":    {`, "absent": "did_not"`, ``},
+		"a case added":      {`"absent": "did_not"`, `"absent": "did_not", "gone": "third"`},
+		"another key":       {`"arg": "name",`, `"arg": "name", "when": "always",`},
+		"a cut with an arg": {`"by": "head_commit", "field": "head_diag",`, `"by": "head_commit", "field": "head_diag", "arg": "name",`},
+		"a cut case gone":   {`"session_open": "not_placed", `, ``},
 	} {
 		seeded := strings.Replace(string(checksJSON), c[0], c[1], 1)
 		if seeded == string(checksJSON) {

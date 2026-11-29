@@ -315,7 +315,11 @@ class ProductFlag(unittest.TestCase):
         a = self.run_checker()
         b = self.run_checker('--product', str(PRODUCT))
         self.assertEqual(a, b)
-        self.assertEqual(a[2], '', a)
+        # Nothing else on stderr (no import or load warning): the one line a
+        # run with a required checker not PASS writes there is its reason.
+        other = [l for l in a[2].splitlines() if not l.startswith('required checker(s) not PASS: ')]
+        self.assertEqual(other, [], a)
+        self.assertEqual(a[0] != 0, a[2] != '', a)
 
     def test_red_a_missing_product_directory_is_an_error(self):
         rc, _, err = self.run_checker('--product', str(HERE / 'testdata' / 'no-such-product'))
@@ -336,7 +340,8 @@ class PlacementRow(unittest.TestCase):
     def test_the_row_loads_and_places_the_names_branch(self):
         import product_block as pb
         rows = pb.placement_rows(self.rows())
-        self.assertEqual(set(rows), {'snapshot'})
+        self.assertEqual(set(rows), {'snapshot', 'cut'})
+        self.assertEqual(rows['cut']['by'], 'head_commit')
         row = rows['snapshot']
         base = {'seq': 1}
         self.assertEqual(pb.place_by_names(row, 's1', [], ['s1'], base)[0], 'took effect')
@@ -357,6 +362,27 @@ class PlacementRow(unittest.TestCase):
         }.items():
             checks = copy.deepcopy(good)
             seed(checks['placement'][0])
+            with self.assertRaises(ValueError, msg=name):
+                pb.placement_rows(checks)
+
+    def test_red_a_head_commit_row_outside_its_vocabulary_does_not_load(self):
+        # A head_commit row: its own eight cases, no arg; no case of the
+        # generation (the placement never reads it).
+        import copy
+        import product_block as pb
+        good = self.rows()
+        at = next(i for i, r in enumerate(good['placement']) if r['by'] == 'head_commit')
+        for name, seed in {
+            'an arg': lambda r: r.update(arg='name'),
+            'a list_member case': lambda r: r['outcomes'].update(present='took_effect'),
+            'a generation case': lambda r: r['outcomes'].update(gen_moved='took_effect'),
+            'a case missing': lambda r: r['outcomes'].pop('session_open'),
+            'another outcome': lambda r: r['outcomes'].update(committed='maybe'),
+            'no superseded_by': lambda r: r.pop('superseded_by'),
+            'an empty allowed_between': lambda r: r.update(allowed_between=[]),
+        }.items():
+            checks = copy.deepcopy(good)
+            seed(checks['placement'][at])
             with self.assertRaises(ValueError, msg=name):
                 pb.placement_rows(checks)
 

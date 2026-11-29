@@ -160,7 +160,13 @@ code is 0 only when every checker passes.
       the re-grant 65 s, the restart's completion) + the start wait 30 s
       (RECOVERY); a blockmaster restart, for which the pages
       state no bound, and a holder restart a master fault overlaps, are NOT
-      JUDGED and listed. Unknowns: a resolution point is a `healthy`
+      JUDGED and listed. A holder the unit starts again after a master
+      outage (a unit_restart record whose exit lies before the master's ok
+      restart completed) is shown serving by max(its exit + regrant, that
+      restart's completion + master_barrier 50 s) + start wait, or it is a
+      violation (unit_restart_findings). An UPPER bound only: returning
+      earlier is never judged (a lease the master still holds is renewed at
+      once). Unknowns: a resolution point is a `healthy`
       observation with healthy true and no operation in flight, or the end
       record. Every operation whose outcome is unknown (or that never
       completed) is due at the first point after it, and must be RESOLVED by
@@ -172,7 +178,14 @@ code is 0 only when every checker passes.
       third state), or, only when neither observation records the names,
       by the volume's root/ objects (a new root: took effect; the same
       roots: did not), the note saying which rule judged it; a delete, move
-      or restore by the status (HEAD) and the listing. FAIL on a third state,
+      or restore by the status (HEAD) and the listing; a verb the product
+      places so (product PLACED_RIGHT_AFTER, a head_commit placement
+      row: a cut) by the next observation of its volume after it, against
+      the one right before its invoke, reading on while the product says it
+      may still be in flight, not by a healthy point: took effect, did not,
+      or superseded by a later committing operation (the row's
+      superseded_by) answered ok; another operation between outside the
+      row's allowed_between leaves it unplaced. FAIL on a third state,
       on an unknown no clean observation places (none after the point, or the
       volume or block changed in between), on a run whose last healthy
       record is not healthy, and on a kill with no healthy point after it.
@@ -200,6 +213,47 @@ code is 0 only when every checker passes.
       record's followups: a later snapshot and a detach); every one it names
       must run and answer ok, and at least one must run, or C6 FAILS: the
       store fault must leave the volume usable.
+  VF  every read-only store verify the run recorded is clean: an observation
+      the product reader names (VERIFY_VERBS; v3block: v3_op_verify and
+      v3_op_verify_orphans) holds the verify's own answer, decoded as its
+      typed result (the product reader's verify_result, never a text
+      search): exit 0, the pass complete and no finding is clean; a
+      finding, or exit 3, FAILS, naming each; with orphans asked, the pass
+      must say it checked them and an ORPHAN finding (a name no reachable
+      root names) FAILS too. An incomplete pass (exit 1), an answer that
+      does not decode, or one whose exit and result disagree is UNKNOWN:
+      not evidence. FAIL (not exercised) when the history holds none.
+  AW  a required wait answered: every await record that states what it
+      requires (expect "later": the field a number that moved later; hold:
+      a field that keeps its first value, the intended holder) answered ok;
+      a timeout, an unreadable field, a number that moved earlier or a held
+      field that changed FAILS, naming the record. FAIL (not exercised)
+      without one.
+  NB  every intended process started the NEW build: for each binary the
+      run renamed in (the product's INSTALL_VERB record: its name and the
+      build's product.sha), each process it starts (the product's
+      launch_key) that the history launched has its last ok launch, before
+      any later rename of that binary to another build, after the rename
+      and naming that build; FAIL naming each other one.
+  BL  the backlog the old build leaves for the first new-build cleaning: the
+      last observation of each volume before the upgrade (the first record
+      the product reader names in UPGRADE_MARKS), counted by its backlog
+      (objects by kind; the unreachable ones HEAD no longer names). FAIL
+      when no volume holds an unreachable object there (the cleaning would
+      pass with nothing to remove), or when the history has no upgrade.
+      Then each such volume after the swap (the rc.1 bar): the maintenance
+      observation (product MAINTENANCE_VERBS) of the first new-build pass
+      (a completed pass count of 1) must show roots and segments removed
+      (> 0); a later completed pass that removed nothing with no error, and
+      the volume's next observation: zero unreachable roots, or FAIL. No
+      such pass or observation: FAIL, not judged (a holder status without
+      its maintenance loop, or a run that did not wait).
+  TM  the pages' timing rules for a start (checks.json start_after): after
+      a completion (ok) of the row's verb on a volume, the next invocation
+      of its then verb on that volume comes within within_seconds, or at
+      least else_not_before_seconds later, on the history's clock (the
+      records' mono_ns); a gap between the two FAILS, naming both records.
+      FAIL (not exercised) when no such pair is in the history.
   MO  a short master outage interrupts nothing (checks.json master_outage):
       the window runs from an ok kill of the master's completion to its next
       ok restart's completion on the history's clock; one at most
@@ -536,6 +590,12 @@ def c0(recs):
         expected = (inv.get('args') or {}).get('expect') == 'refused'
         if comp is None:
             f.append('no completion: ' + name)
+        elif comp['outcome'] == 'unknown' and inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') == 'start' \
+                and (comp.get('result') or {}).get('not_exercised') is True:
+            # v3_op_kill_starting whose every attempt missed (T5 K1, K3):
+            # each attempt's process was killed, none during its start. The
+            # cell was not exercised: coverage, not an unresolved outcome.
+            f.append(Coverage('cell not exercised: %s: %s' % (name, (comp.get('result') or {}).get('detail', ''))))
         elif comp['outcome'] == 'unknown':
             state, why = 'not placed: C6 does not judge this history', []
             if placing:
@@ -1009,6 +1069,88 @@ def master_restart_between(restarts, lo, hi):
     return max(walls)
 
 
+def start_without_effect(comp):
+    """Whether a kill during start of the master (v3_op_kill_starting)
+    proves that none of its launches ran as a master that could renew a
+    lease: refused (nothing started), or every attempt recorded with its
+    process never let go (continued false, an authoritative record) or let
+    go with its listen port not held at the kill (continued true, port_held
+    "false": it never listened, so it answered no renewal), each SIGKILL
+    certain. continued unknown (null or absent: the catch's output missing
+    or failed) proves nothing; nor does a record without per-attempt
+    facts."""
+    if comp is None:
+        return False
+    if comp['outcome'] == 'refused':
+        return True
+    att = (comp.get('result') or {}).get('attempts')
+    if not isinstance(att, list) or not att:
+        return False
+    # continued: true (the SIGCONT sent), false (an authoritative record it
+    # was not), or null/absent (unknown: the catch's output missing or
+    # failed). Only false, or true with the port read free at the kill,
+    # proves the launch could not renew; unknown interrupts.
+    return all(isinstance(a, dict) and a.get('killed') is True
+               and (a.get('continued') is False or (a.get('continued') is True and a.get('port_held') == 'false')) for a in att)
+
+
+def master_outages(recs):
+    """master_windows with what interrupts each: [(kill invoke, kill
+    completion, restart invoke, restart completion or None, [seq])], the
+    seqs of the starts of the master between the kill's completion and the
+    ok restart's invoke that may have run it and renewed leases inside the
+    window: a restart of it answered other than ok or never completed, or a
+    kill during its start that does not prove its launches without effect
+    (start_without_effect)."""
+    ops_ = operations(recs)
+    out = []
+    for kinv, kcomp, rinv, rcomp in master_windows(recs):
+        hi = rinv['seq'] if rinv is not None else float('inf')
+        cut = []
+        for inv, comp in ops_:
+            if not (kcomp['seq'] < inv['seq'] < hi) or PRODUCT.process_of(inv) != MASTER:
+                continue
+            if inv['verb'] == 'restart' and (comp is None or comp['outcome'] != 'ok'):
+                cut.append(inv['seq'])
+            elif inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') == 'start' and not start_without_effect(comp):
+                cut.append(inv['seq'])
+        out.append((kinv, kcomp, rinv, rcomp, cut))
+    return out
+
+
+def master_outage_between(outages, lo, hi):
+    """The recorded master outages lying between seqs lo and hi, on the
+    history's clock: an ok kill of the master invoked after lo and the next
+    ok restart of it completed before hi (master_outages). (the longest
+    outage, from a kill's completion to its restart's completion, in ns;
+    the latest restart's completion, mono_ns; the seqs of the starts that
+    interrupt one of them), or None when there is none. An interrupted
+    outage explains nothing (product outage_explains)."""
+    longest = latest = None
+    cut = []
+    for kinv, kcomp, rinv, rcomp, interrupts in outages:
+        if rcomp is None or kinv['seq'] <= lo or rcomp['seq'] >= hi:
+            continue
+        d = rcomp['mono_ns'] - kcomp['mono_ns']
+        longest = d if longest is None else max(longest, d)
+        latest = rcomp['mono_ns'] if latest is None else max(latest, rcomp['mono_ns'])
+        cut += interrupts
+    return None if longest is None else (longest, latest, cut)
+
+
+def named_parts(diff, a, b, outage=None):
+    """The changed parts, a workspace part with the facts that changed; and
+    "outage interrupted" with the starts that interrupted a master outage
+    between the two (which then explains nothing)."""
+    out = []
+    for p in diff:
+        fields = PRODUCT.changed_fields(p, a[0].get(p), b[0].get(p)) if hasattr(PRODUCT, 'changed_fields') else []
+        out.append('%s (%s)' % (p, ', '.join(fields)) if fields else p)
+    if out and outage is not None and outage[2]:
+        out.append('outage interrupted: master start seq %s' % ', '.join(str(x) for x in outage[2]))
+    return out
+
+
 def released_between(rel, vol, lo, hi):
     """How many deletes of restore targets of `vol` the product reader's
     releases (rel) show invoked and completed between seqs lo and hi: the
@@ -1017,7 +1159,7 @@ def released_between(rel, vol, lo, hi):
     return sum(1 for i, c, s, t in rel if s == vol and lo < i and c < hi)
 
 
-def state_diff(a, b, restart_wall_ns=None, released=0):
+def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
     """The parts in which two comparable states differ, and the parts not
     compared because neither records them, or (None, why) when they cannot be
     compared."""
@@ -1029,7 +1171,7 @@ def state_diff(a, b, restart_wall_ns=None, released=0):
         return None, 'records %s in one observation only' % ', '.join(one)
     # `a` is the earlier observation: the product reader decides whether the
     # later value is the same state (it may allow a step that time alone makes).
-    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released)], [p for p in STATE_PARTS if p not in sa]
+    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage=outage)], [p for p in STATE_PARTS if p not in sa]
 
 
 def show_part(state, part):
@@ -1068,6 +1210,7 @@ def baseline(recs, compared=None):
     filled as note_compared does."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
+    windows = master_outages(recs)
     fit = history_wall_fit(recs)
     rel = PRODUCT.releases(recs)
     for r in recs:
@@ -1079,14 +1222,15 @@ def baseline(recs, compared=None):
             vol = r['volume']
             if vol in last:
                 sa, sb, rw = observed_state(last[vol], fit), observed_state(r, fit), master_restart_between(restarts, last[vol]['seq'], r['seq'])
-                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']))
+                outage = master_outage_between(windows, last[vol]['seq'], r['seq'])
+                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), outage)
                 if diff is not None:
                     note_compared(compared, last[vol], r, sa, sb, rw)
                 if diff is not None:
                     checked += 1
                     if diff:
                         f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal'
-                                 % (vol, ', '.join(diff), last[vol]['seq'], r['seq']))
+                                 % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq']))
             last[vol] = r
     return checked, f
 
@@ -1124,6 +1268,7 @@ def c5(recs):
     earlier = superseded(recs)
     refusals = [(inv, comp) for inv, comp in ops_ if comp is not None and comp['outcome'] in REFUSALS]
     restarts = master_restarts(recs)
+    windows = master_outages(recs)
     fit = history_wall_fit(recs)
     rel = PRODUCT.releases(recs)
     # An observation that contradicts itself (a lease printed expired while
@@ -1177,7 +1322,7 @@ def c5(recs):
             continue
         b, a = observed_state(before, fit), observed_state(after, fit)
         rw = master_restart_between(restarts, before['seq'], after['seq'])
-        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']))
+        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']), master_outage_between(windows, before['seq'], after['seq']))
         if diff is not None:
             note_compared(compared, before, after, b, a, rw)
         if diff is None:
@@ -1585,6 +1730,83 @@ def _observation(recs, vol, after):
     return None
 
 
+def _observation_before(recs, vol, before):
+    """The latest observation of `vol` before seq `before`, or None."""
+    best = None
+    for r in recs:
+        if r['seq'] >= before:
+            break
+        if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol:
+            best = r
+    return best
+
+
+def _of_volume(inv, vol):
+    """Whether an operation may touch `vol`: one of `vol`, or one naming no
+    volume (a process's kill or restart) that does not name another."""
+    if inv.get('volume'):
+        return inv['volume'] == vol
+    named = (inv.get('args') or {}).get('volume')
+    return not named or named == vol
+
+
+def _place_by_next(recs, inv, done):
+    """An unknown verb of a next-observation row (product next_rule: a
+    cut), placed by the product's place_by_next against the observation
+    right before its invoke: the latest observation of its volume with a
+    lower seq, with nothing of the volume between but the row's
+    allowed_between verbs. Then the observations of the volume after its
+    completion, in order, until the first the product places (an open
+    session: the operation may still be in flight, read on). Between it
+    and that observation, a verb of the row's superseded_by with an ok
+    outcome resolves it as superseded (that operation explains the state;
+    a refused one changed nothing; an unknown one, or one never answered,
+    explains nothing: not placed); any other verb outside allowed_between
+    leaves it not placed. A holder the product may commit beside the
+    history (product self_commit: a periodic cut, a scheduled snapshot) is
+    not placed. Returns (how, why, at); how None: not
+    placed, a coverage case (the history lacks what places it)."""
+    vol, verb = inv['volume'], inv['verb']
+    superseded_by, allowed = PRODUCT.next_rule(verb)
+    comps = {i['seq']: c for i, c in operations(recs)}
+    ops_ = [i for i, c in operations(recs) if i['seq'] != inv['seq'] and _of_volume(i, vol)
+            and not (c is not None and c['outcome'] == 'refused')]
+    base = _observation_before(recs, vol, inv['seq'])
+    if base is None:
+        return None, 'no observation of %s before it' % vol, 'the next observation'
+    pre = next((i for i in ops_ if base['seq'] < i['seq'] < inv['seq'] and i['verb'] not in allowed), None)
+    if pre is not None:
+        return None, 'seq %d %s ran between the observation seq %d and it: no observation right before it' % (pre['seq'], pre['verb'], base['seq']), 'the next observation'
+    sched = PRODUCT.self_commit(recs, vol, inv['seq'])
+    if sched is not None:
+        return PRODUCT.place_case(verb, 'self_commit'), 'not placed: %s may commit beside it' % sched, 'the next observation'
+    last = None
+    for r in recs:
+        if r['seq'] <= done or r['kind'] != 'observe' or r.get('verb') != 'observe' or r.get('volume') != vol:
+            continue
+        at = 'observation seq %d' % r['seq']
+        between = [i for i in ops_ if done < i['seq'] < r['seq']]
+        later = [i for i in between if i['verb'] in superseded_by]
+        if later:
+            open_ = [i for i in later if comps.get(i['seq']) is None or comps[i['seq']]['outcome'] != 'ok']
+            if open_:
+                return None, 'seq %d %s between it and %s answered %s: it explains nothing' % (
+                    open_[0]['seq'], open_[0]['verb'], at, 'nothing' if comps.get(open_[0]['seq']) is None else comps[open_[0]['seq']]['outcome']), at
+            return PRODUCT.place_case(verb, 'superseded'), 'superseded by seq %d %s (ok) before %s' % (later[0]['seq'], later[0]['verb'], at), at
+        other = next((i for i in between if i['verb'] not in allowed), None)
+        if other is not None:
+            return None, 'seq %d %s ran between it and %s' % (other['seq'], other['verb'], at), at
+        case, how, why = PRODUCT.place_by_next(verb, base, r, recs)
+        if how is not None:
+            return how, why + ' (at %s, against the observation seq %d)' % (at, base['seq']), at
+        if case not in PRODUCT.READ_ON:
+            return None, why, at
+        last = (why, at)
+    if last is not None:
+        return None, 'the history ends still in flight: %s (the last, %s)' % last, last[1]
+    return None, 'no observation of %s after it' % vol, 'the next observation'
+
+
 def _baseline(recs, vol, before):
     """The latest observation of `vol` before seq `before` with nothing that may
     change it in between (C5's rule, writes aside)."""
@@ -1650,6 +1872,80 @@ def recovery_findings(recs, ops_, healthy):
             f.append('%s: healthy at %.3f s after the stop (healthy seq %d), past the deadline %.3f s = max(re-grant: stop + %g s = %.3f s, '
                      'restart completion %.3f s) + start wait %g s (%s; %s)'
                      % (name, s(h['mono_ns']), h['seq'], s(deadline), regrant, s(regranted), s(comp['mono_ns']), wait, rwhere, wwhere))
+    return f, notes, timed
+
+
+def unit_restart_findings(recs, healthy):
+    """A holder the unit started again after a master outage, on the
+    history's one clock, in the page's own terms: a re-grant comes at most
+    regrant after the holder's process stopped and, if blockmaster
+    restarted meanwhile, at most master_barrier after that restart (its
+    start deadline start + TTL plus the skew: core/authority/authority.go
+    :321, core/authority/workspace.go:477-490), whichever is later; then the
+    start wait. An UPPER bound only: a holder serving earlier is never
+    judged, and this rule has no lower-bound check. A unit restart with no
+    healthy record showing it serving and none past the bound is a
+    coverage finding (kill_unrecovered_in_history): the recovery is not
+    observed, so C6 FAILs (coverage), never PASS. For each unit_restart record
+    after a recorded master outage (an ok kill of the master invoked before
+    the record, and its next ok restart completed after the holder's exit),
+    the bound is max(the exit + regrant, that restart's completion +
+    master_barrier) + start_wait, and the first healthy record after the
+    unit restart showing the volume served by a holder (in holders with a
+    pid, not in not_serving) must come by it: later is a violation. The
+    exit is the record's stamp minus exited_ms_before (an upper bound on
+    the exit: the bound is never tighter than the page's). A unit_restart
+    with no master outage around its exit is left to the rules as they
+    were. Returns (findings, notes, timed)."""
+    f, notes, timed = [], [], 0
+    if 'master_barrier' not in RECOVERY:
+        return f, notes, timed
+    regrant, rwhere = RECOVERY['regrant']
+    wait, wwhere = RECOVERY['start_wait']
+    barrier, bwhere = RECOVERY['master_barrier']
+    s = 10**9
+    windows = master_windows(recs)
+    for r in recs:
+        if r['kind'] != 'observe' or r.get('verb') != 'unit_restart':
+            continue
+        res = r.get('result') or {}
+        vol, ago = res.get('volume'), res.get('exited_ms_before')
+        if not vol or not isinstance(ago, int) or isinstance(ago, bool) or ago < 0:
+            continue
+        exited = r['mono_ns'] - ago * 10**6
+        rest = [rc for ki, kc, ri, rc in windows if rc is not None and ki['seq'] < r['seq'] and rc['mono_ns'] > exited]
+        if not rest:
+            continue
+        restarted = max(rc['mono_ns'] for rc in rest)
+        deadline = max(exited + regrant * s, restarted + barrier * s) + wait * s
+        name = 'unit restart seq %d %s' % (r['seq'], vol)
+        served = None
+        for h in healthy:
+            if h['seq'] <= r['seq']:
+                continue
+            hr = h.get('result') or {}
+            held = (hr.get('holders') or {}).get(vol)
+            if isinstance(held, dict) and 'pid' in held and vol not in (hr.get('not_serving') or []):
+                served = h
+                break
+        late = lambda ns: (ns - exited) / 1e9
+        terms = 'max(exit + regrant %g s = %.3f s, master restart seq %d completion + master_barrier %g s = %.3f s) + start wait %g s (%s; %s; %s)' % (
+            regrant, late(exited + regrant * s), max(rest, key=lambda rc: rc['mono_ns'])['seq'], barrier, late(restarted + barrier * s), wait, rwhere, bwhere, wwhere)
+        if served is None:
+            if any(h['seq'] > r['seq'] and h['mono_ns'] > deadline for h in healthy):
+                f.append('%s: not shown serving by the bound %.3f s after its exit = %s' % (name, late(deadline), terms))
+                timed += 1
+            else:
+                # No evidence of the recovery either way: the history ends
+                # (or its healthy records stop) before the bound. Coverage,
+                # as C6 treats a kill the history never shows recovered: the
+                # run FAILs (coverage), never PASS on it.
+                f.append(Finding('%s: no healthy record after it shows it serving, and none lies past the bound %.3f s after its exit = %s: the recovery is not observed'
+                                 % (name, late(deadline), terms), 'kill_unrecovered_in_history'))
+            continue
+        timed += 1
+        if served['mono_ns'] > deadline:
+            f.append('%s: serving at %.3f s after its exit (healthy seq %d), past the bound %.3f s = %s' % (name, late(served['mono_ns']), served['seq'], late(deadline), terms))
     return f, notes, timed
 
 
@@ -1800,25 +2096,32 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     if inv['verb'] not in PLACED_BY_OBSERVATION:
         return name, 'unruled', [], notes, 0
     done = inv['seq'] if comp is None else comp['seq']
-    due = None if replaced else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
-    after = done if due is None else due
-    at = ('its re-issue' if replaced else 'the end') if due is None else 'healthy point seq %d' % due
-    unseen = False   # no observation (or read) followed it: the history lacks what places it
-    if inv['verb'] == 'write':
-        how, why = _place_write(recs, inv, done, after)
-        unseen = how is None and why.startswith('no ok read of ')
+    unseen = False   # no observation (or read) placed it: the history lacks what places it
+    if inv['verb'] in getattr(PRODUCT, 'PLACED_RIGHT_AFTER', ()):
+        how, why, at = _place_by_next(recs, inv, done)
+        # A cut not placed (in flight at the end, no observation, another
+        # operation between, a holder that may commit beside it) is a gap of
+        # the history (coverage); a third state stays a violation.
+        unseen = how is None
     else:
-        obs = _observation(recs, inv['volume'], after)
-        base = _baseline(recs, inv['volume'], inv['seq']) if inv['verb'] in PRODUCT.NEEDS_BASELINE else None
-        if obs is None:
-            how, why, unseen = None, 'no observation of %s after %s' % (inv['volume'], at), True
-        elif inv['verb'] in PRODUCT.NEEDS_BASELINE and base is None:
-            how, why = None, 'no clean observation of %s before it' % inv['volume']
-        elif _volume_changed(recs, inv['volume'], done, obs['seq']) is not None:
-            ch = _volume_changed(recs, inv['volume'], done, obs['seq'])
-            how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
+        due = None if replaced else next((p for p in points if p > done), None)   # a replaced attempt: the observation right after it
+        after = done if due is None else due
+        at = ('its re-issue' if replaced else 'the end') if due is None else 'healthy point seq %d' % due
+        if inv['verb'] == 'write':
+            how, why = _place_write(recs, inv, done, after)
+            unseen = how is None and why.startswith('no ok read of ')
         else:
-            how, why = PRODUCT.place_by_status(inv, obs, base)
+            obs = _observation(recs, inv['volume'], after)
+            base = _baseline(recs, inv['volume'], inv['seq']) if inv['verb'] in PRODUCT.NEEDS_BASELINE else None
+            if obs is None:
+                how, why, unseen = None, 'no observation of %s after %s' % (inv['volume'], at), True
+            elif inv['verb'] in PRODUCT.NEEDS_BASELINE and base is None:
+                how, why = None, 'no clean observation of %s before it' % inv['volume']
+            elif _volume_changed(recs, inv['volume'], done, obs['seq']) is not None:
+                ch = _volume_changed(recs, inv['volume'], done, obs['seq'])
+                how, why = None, 'seq %d %s changed %s before the observation seq %d' % (ch['seq'], ch['verb'], inv['volume'], obs['seq'])
+            else:
+                how, why = PRODUCT.place_by_status(inv, obs, base)
     if how is None:
         if settled_ok:   # the settled record already resolved it
             return name, 'resolved', [], notes, 1
@@ -1892,6 +2195,10 @@ def c6(recs):
     f_rec, n_rec, timed = recovery_findings(recs, ops_, healthy)
     f += f_rec
     notes += n_rec
+    f_unit, n_unit, t_unit = unit_restart_findings(recs, healthy)
+    f += f_unit
+    notes += n_unit
+    timed += t_unit
     # A volume in neither consistent state, as the healthy record shows it.
     for r in healthy:
         for vol, why in PRODUCT.third_state(r):
@@ -2013,7 +2320,200 @@ def mo(recs):
     return {'verdict': 'PASS', 'judged': judged, 'findings': notes + [count]}   # judged: outages judged
 
 
-CHECKERS = {'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo}
+def tm(recs):
+    """The start_after rows (see TM above)."""
+    rows = CHECKS.get('start_after') or []
+    inv = {r['seq']: r for r in recs if r['kind'] == 'invoke'}
+    f, judged, report = [], 0, []
+    for row in rows:
+        n = 0
+        for i, r in enumerate(recs):
+            if r['kind'] != 'complete' or r.get('outcome') != 'ok' or inv.get(r['of'], {}).get('verb') != row['after']:
+                continue
+            vol = r.get('volume')
+            nxt = next((x for x in recs[i + 1:] if x['kind'] == 'invoke' and x.get('verb') == row['then'] and x.get('volume') == vol), None)
+            if nxt is None:
+                continue
+            gap = (nxt['mono_ns'] - r['mono_ns']) / 1e9
+            n += 1
+            if row['within_seconds'] < gap < row['else_not_before_seconds']:
+                f.append('%s: %s %s completed at seq %d, then %s invoked at seq %d, %.1f s later: within %d s or after %d s (%s)'
+                         % (row['name'], row['after'], vol, r['seq'], row['then'], nxt['seq'], gap, row['within_seconds'], row['else_not_before_seconds'], row['cite']))
+        judged += n
+        report.append(Note('%s: %d judged' % (row['name'], n)))
+    if not judged:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no start after a timed step in the history: TM not exercised')] + report}
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
+
+
+def vf(recs):
+    """Every recorded store verify is clean (see VF above)."""
+    verbs = getattr(PRODUCT, 'VERIFY_VERBS', ())
+    f, unknown, judged = [], [], 0
+    for r in recs:
+        if r['kind'] != 'observe' or r.get('verb') not in verbs:
+            continue
+        state, why = PRODUCT.verify_result(r)
+        name = 'seq %d %s %s' % (r['seq'], r['verb'], r.get('volume', ''))
+        if state == 'unknown':
+            unknown.append(Coverage('%s: not judged: %s' % (name, why), 'unknown_unobserved'))
+            continue
+        judged += 1
+        if state == 'findings':
+            f.append('%s: %s' % (name, why))
+    if not judged and not unknown:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no store verify in the history: VF not exercised')]}
+    report = [Note('store verifies judged: %d' % judged)]
+    if f:
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': f + unknown + report}
+    if unknown:
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unknown + report}
+    return {'verdict': 'PASS', 'judged': judged, 'findings': report}
+
+
+def bl(recs):
+    """BL, the backlog the old build leaves and the first new-build cleaning
+    (the T5 C1 cell). Before the first record of the product's
+    UPGRADE_MARKS (the first binary swap), the last observation of each
+    volume, counted by the product reader's backlog (objects by kind, and
+    the unreachable ones HEAD names no longer): FAIL when no volume holds an
+    unreachable object there (the cleaning would pass with nothing to
+    remove). Then, for each volume that held a backlog, after the swap: the
+    maintenance observation (product MAINTENANCE_VERBS) of the first
+    new-build pass (count 1) must show roots and segments removed (> 0);
+    then a later completed pass that removed nothing with no error, and the
+    volume's next observation: its unreachable count must be ZERO (the rc.1
+    bar), a FAIL naming the counts otherwise. No such pass or observation: FAIL,
+    not judged (the holder status lacks the maintenance loop, or the run
+    did not wait for a pass)."""
+    marks = getattr(PRODUCT, 'UPGRADE_MARKS', ())
+    if not marks or not hasattr(PRODUCT, 'backlog'):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no upgrade mark or backlog reader: BL not judged']}
+    upgrade = next((r['seq'] for r in recs if r['kind'] == 'observe' and r.get('verb') in marks), None)
+    if upgrade is None:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no upgrade in the history (%s): BL not exercised' % ', '.join(marks))]}
+    last = {}
+    for r in recs:
+        if r['seq'] >= upgrade:
+            break
+        if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
+            last[r['volume']] = r
+    f, report, before = [], [], {}
+    for vol in sorted(last):
+        counts, why = PRODUCT.backlog(last[vol])
+        if counts is None:
+            report.append(Note('%s: not counted (observation seq %d): %s' % (vol, last[vol]['seq'], why)))
+            continue
+        report.append(Note('%s before the upgrade (observation seq %d): %s' % (vol, last[vol]['seq'], why)))
+        if counts.get('unreachable', 0) > 0:
+            before[vol] = counts['unreachable']
+    if not before:
+        f.append(Coverage('no volume holds an unreachable object before the upgrade (seq %d): the first new-build cleaning has nothing to remove' % upgrade))
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': f + report}
+    mverbs = getattr(PRODUCT, 'MAINTENANCE_VERBS', ())
+    judged = 0
+    for vol in sorted(before):
+        mrecs = [r for r in recs if r['seq'] > upgrade and r['kind'] == 'observe' and r.get('verb') in mverbs and r.get('volume') == vol]
+        first = next((r for r in mrecs if PRODUCT.maintenance_count(r) == 1), None)
+        if first is None:
+            f.append(Coverage('%s: the cleaning not judged: no maintenance observation of the first new-build pass (a completed pass count of 1) after the'
+                              ' upgrade (seq %d): the holder status lacks its maintenance loop, or the run did not wait for that pass' % (vol, upgrade)))
+            continue
+        meta = PRODUCT.maintenance_removed_meta(first)
+        clean = next(((r, why) for r in mrecs if r['seq'] > first['seq'] for state, why in [PRODUCT.maintenance_pass(r)] if state == 'clean'), None)
+        if clean is None:
+            f.append(Coverage('%s: the cleaning not judged: no later completed pass that removed nothing after the first (seq %d)' % (vol, first['seq'])))
+            continue
+        after = next((r for r in recs if r['seq'] > clean[0]['seq'] and r['kind'] == 'observe' and r.get('verb') == 'observe'
+                      and r.get('volume') == vol), None)
+        counts, why = PRODUCT.backlog(after) if after else (None, 'no observation after it')
+        if counts is None:
+            f.append(Coverage('%s: the cleaning not judged: after the clean pass (seq %d): %s' % (vol, clean[0]['seq'], why)))
+            continue
+        judged += 1
+        report.append(Note('%s: first pass (seq %d) removed %s roots and segments; %s (seq %d); after it (observation seq %d): %s' % (
+            vol, first['seq'], meta, clean[1], clean[0]['seq'], after['seq'], why)))
+        if not meta or meta <= 0:
+            f.append('%s: the first new-build pass (seq %d) removed no root or segment of the backlog (%d unreachable before the upgrade)'
+                     % (vol, first['seq'], before[vol]))
+        if counts['unreachable'] != 0:
+            f.append('%s: the backlog is not cleaned to zero: %d unreachable before the upgrade, %d after a completed pass that removed'
+                     ' nothing (seq %d, observation seq %d)' % (vol, before[vol], counts['unreachable'], clean[0]['seq'], after['seq']))
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
+
+
+def aw(recs):
+    """AW, a required wait answered: every await record (observe verb
+    await) that states what it requires (expect: a later number; hold: a
+    field that keeps its first value) answered ok. An await that timed out,
+    could not read its field, saw the number move earlier, or saw the held
+    field change FAILS, naming its record. FAIL (not exercised) when the
+    history holds no such await."""
+    awaits = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'await'
+              and ((r.get('result') or {}).get('expect') or (r.get('result') or {}).get('hold'))]
+    if not awaits:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no await that requires a value: AW not exercised')]}
+    f = []
+    for r in awaits:
+        res = r.get('result') or {}
+        if res.get('outcome') != 'ok':
+            text = 'seq %d await %s %s (expect %s, hold %s): %s: %s' % (
+                r['seq'], r.get('volume', ''), res.get('field'), res.get('expect') or '-', res.get('hold') or '-',
+                res.get('outcome'), res.get('why', ''))
+            # A field never read is a gap of the history; a timeout, an
+            # earlier number or another holder is the product's answer.
+            f.append(Coverage(text, 'unknown_unobserved') if 'could not be read' in str(res.get('why', '')) else text)
+    report = [Note('required awaits judged: %d' % len(awaits))]
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': len(awaits), 'findings': f + report}
+
+
+def nb(recs):
+    """NB, every intended process started the NEW build: for each binary the
+    run renamed in (the product's INSTALL_VERB records: its name and the
+    build's product.sha), every process key that binary starts (the
+    product's launch_key: the blockmaster, each volume's holder) and that
+    the history launched at all must have its last ok launch, before any
+    later rename of that binary to another build, AFTER the rename and
+    naming that build (the launch's recorded build). FAIL naming each that
+    still runs another build; FAIL (not exercised) with no rename."""
+    iverb = getattr(PRODUCT, 'INSTALL_VERB', None)
+    if not iverb or not hasattr(PRODUCT, 'launch_key'):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no install record or launch key: NB not judged']}
+    first, end = {}, {}
+    for r in recs:
+        if r['kind'] != 'observe' or r.get('verb') != iverb:
+            continue
+        res = r.get('result') or {}
+        name, sha = res.get('name'), res.get('product_sha')
+        if name not in first:
+            first[name] = (r['seq'], sha)
+        elif sha != first[name][1] and name not in end:
+            end[name] = r['seq']
+    if not first:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no binary renamed in: NB not exercised')]}
+    last = {}
+    for inv, comp in operations(recs):
+        key = PRODUCT.launch_key(inv)
+        if key is None or key[1] not in first or comp is None or comp['outcome'] != 'ok':
+            continue
+        if inv['seq'] < end.get(key[1], float('inf')):
+            last[key] = (inv, comp)
+    if not last:
+        return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no process a renamed-in binary starts was launched: NB not exercised')]}
+    f, judged = [], 0
+    for (proc, binary), (inv, comp) in sorted(last.items()):
+        seq, sha = first[binary]
+        build = (comp.get('result') or {}).get('build')
+        judged += 1
+        if inv['seq'] < seq:
+            f.append('%s: its last launch (seq %d) is before %s was renamed in (seq %d): still the old build %s' % (proc, inv['seq'], binary, seq, build))
+        elif build != sha:
+            f.append('%s: its last launch (seq %d) runs build %s, not the new %s (renamed in at seq %d)' % (proc, inv['seq'], build, sha, seq))
+    report = [Note('processes judged on the new build: %d (%s)' % (judged, ', '.join('%s %s' % (b, first[b][1]) for b in sorted(first))))]
+    return {'verdict': 'FAIL' if f else 'PASS', 'judged': judged, 'findings': f + report}
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': dur, 'MO': mo, 'TM': tm, 'VF': vf}
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 
@@ -2068,6 +2568,14 @@ def main(argv):
     p.add_argument('--checkers',
                    help='comma-separated checkers whose verdicts decide the exit code (default: all); '
                         'every checker is still run and written to --json')
+    p.add_argument('--only', action='store_true',
+                   help='the --checkers set GATES the run (r2.527); every checker still runs, is written and printed; '
+                        'a violation in a non-gating checker prints FAIL (non-gating) and fails the run unless that '
+                        'checker is --blocked; a coverage-only result there does not')
+    p.add_argument('--blocked', action='append', default=[], metavar='NAME=WHY',
+                   help='a checker that cannot judge this run (a product defect it would only report again): it '
+                        'still runs and is written, marked blocked with WHY, decides nothing, and the summary says '
+                        'the run is NOT verified by it (repeatable)')
     a = p.parse_args(argv)
     load_product(a.product)
     required = sorted(CHECKERS)
@@ -2076,17 +2584,51 @@ def main(argv):
         bad = [c for c in required if c not in CHECKERS]
         if bad or not required:
             p.error('unknown checker(s) %s; known: %s' % (', '.join(bad) or '(none given)', ', '.join(sorted(CHECKERS))))
+    if a.only and not a.checkers:
+        p.error('--only needs --checkers')
+    blocked = {}
+    for b in a.blocked:
+        name, _, why = b.partition('=')
+        if name not in CHECKERS or not why.strip():
+            p.error('--blocked %r: NAME=WHY with a known checker and a reason' % b)
+        blocked[name] = why.strip()
     with open(a.history, encoding='utf-8') as fh:
         result = check(fh.read().splitlines())
+    # r2.527: --only marks which checkers GATE the run; it never drops a
+    # result. Every checker runs and is written and printed; a violation in a
+    # non-gating checker prints "FAIL (non-gating)" and fails the run unless
+    # that checker is blocked; a coverage-only result there does not.
+    unlisted_violations = []
+    if a.only:
+        unlisted_violations = [name for name, v in sorted(result.items())
+                               if name not in required and name not in blocked and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
+    for name, why in blocked.items():
+        result[name] = dict(result[name], blocked=why)
     text = json.dumps(result, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
     for name, v in sorted(result.items()):
+        if name in blocked:
+            print('%s BLOCKED: did not judge (%s); its own verdict %s' % (name, blocked[name], v['verdict']))
+            continue
         shown = v['verdict'] + (' (coverage)' if v.get('fail_kind') == 'coverage' else '')
-        print('%s %s%s%s' % (name, shown, '' if name in required else ' (not required)',
+        print('%s %s%s%s' % (name, shown, '' if name in required else (' (non-gating)' if a.only else ' (not required)'),
                              (': ' + '; '.join(v['findings'][:3])) if v['findings'] else ''))
-    return 0 if all(result[name]['verdict'] == 'PASS' for name in required) else 1
+    if blocked:
+        # Said on stdout and stderr both: a green run is not verified by a
+        # blocked checker, whatever the exit status.
+        line = 'NOT VERIFIED by %s: %s' % (', '.join(sorted(blocked)), '; '.join('%s blocked (%s)' % (n, blocked[n]) for n in sorted(blocked)))
+        print(line)
+        print(line, file=sys.stderr)
+    failed = ['%s %s' % (name, result[name]['verdict']) for name in required
+              if name not in blocked and result[name]['verdict'] != 'PASS']
+    failed += ['%s FAIL (non-gating): a violation' % name for name in unlisted_violations]
+    if failed:
+        # On stderr too: a caller that shows only stderr (a scenario's exec
+        # step) then names why the exit status is 1.
+        print('required checker(s) not PASS: ' + ', '.join(failed), file=sys.stderr)
+    return 0 if not failed else 1
 
 
 if __name__ == '__main__':

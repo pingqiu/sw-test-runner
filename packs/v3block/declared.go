@@ -93,6 +93,8 @@ func (s *volumeSubject) Field(ctx context.Context, node declared.Runner, f strin
 		return map[string]string{"next_cur": strconv.Itoa(to), "next_server": h.Server, "next_data_addr": h.Data, "next_ctrl_addr": h.Ctrl}[f], nil
 	case "epoch":
 		return strconv.FormatUint(v.Epoch, 10), nil
+	case "build", "exit_file":
+		return v.Extra[f], nil
 	case "pid":
 		return v.PID, nil
 	case "pid_start":
@@ -145,9 +147,10 @@ func (s *volumeSubject) Set(f, val string) error {
 		s.v.PID = val
 	case "pid_start":
 		s.v.PIDStart = val
-	case "launch_argv", "exit_file":
+	case "launch_argv", "exit_file", "build":
 		// The running holder's command line and exit-status file (the unit
-		// relaunches from them).
+		// relaunches from them), and the build it runs (product.sha of the
+		// build directory its executable's hash matched).
 		if s.v.Extra == nil {
 			s.v.Extra = map[string]string{}
 		}
@@ -230,6 +233,12 @@ func (s *processSubject) Set(f, val string) error {
 				s.vol.v.Extra = map[string]string{}
 			}
 			s.vol.v.Extra["killed_at"] = strconv.FormatInt(nowFn().UnixNano(), 10)
+		}
+		return nil
+	case "build":
+		s.p.Build = val
+		if s.vol != nil {
+			return s.vol.Set(f, val)
 		}
 		return nil
 	case "killed_argv":

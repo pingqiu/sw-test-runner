@@ -21,6 +21,10 @@ type Scenario struct {
 	Targets       map[string]TargetSpec `yaml:"targets"`
 	Phases        []Phase               `yaml:"phases"`
 	Artifacts     ArtifactSpec          `yaml:"artifacts"`
+
+	// EnvEnums names the values an env entry may take; ValidateVars refuses
+	// any other at load, after the -env overrides.
+	EnvEnums map[string][]string `yaml:"env_enums,omitempty"`
 }
 
 // ClusterSpec declares what cluster the scenario needs.
@@ -144,15 +148,25 @@ type Phase struct {
 
 // Action is a single step within a phase.
 type Action struct {
-	Action      string            `yaml:"action" json:"action"`
-	Target      string            `yaml:"target" json:"target,omitempty"`
-	Replica     string            `yaml:"replica" json:"replica,omitempty"`
-	Node        string            `yaml:"node" json:"node,omitempty"`
-	SaveAs      string            `yaml:"save_as" json:"save_as,omitempty"`
-	IgnoreError bool              `yaml:"ignore_error" json:"ignore_error,omitempty"`
-	Retry       int               `yaml:"retry" json:"retry,omitempty"`
-	Timeout     string            `yaml:"timeout" json:"timeout,omitempty"`
-	Params      map[string]string `yaml:"params,inline" json:"params,omitempty"`
+	Action      string `yaml:"action" json:"action"`
+	Target      string `yaml:"target" json:"target,omitempty"`
+	Replica     string `yaml:"replica" json:"replica,omitempty"`
+	Node        string `yaml:"node" json:"node,omitempty"`
+	SaveAs      string `yaml:"save_as" json:"save_as,omitempty"`
+	IgnoreError bool   `yaml:"ignore_error" json:"ignore_error,omitempty"`
+	Retry       int    `yaml:"retry" json:"retry,omitempty"`
+	Timeout     string `yaml:"timeout" json:"timeout,omitempty"`
+	// When, when set, runs the step only if a run var holds a value: a
+	// variant chosen by a run var. A step it skips is recorded as skipped.
+	When   *StepWhen         `yaml:"when,omitempty" json:"when,omitempty"`
+	Params map[string]string `yaml:"params,inline" json:"params,omitempty"`
+}
+
+// StepWhen is a step's condition: the run var Var (declared in the
+// scenario's env) equals Equals.
+type StepWhen struct {
+	Var    string `yaml:"var" json:"var"`
+	Equals string `yaml:"equals" json:"equals"`
 }
 
 // ArtifactSpec configures what to collect on failure.

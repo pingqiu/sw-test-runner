@@ -199,5 +199,77 @@ class FilerFiles(unittest.TestCase):
         self.assertNotEqual(code, 0)
 
 
+class FakeStatus:
+    """A holder status listener answering GET /status/durable?volume=V with
+    body (a dict), or code 404 for any other volume."""
+
+    def __init__(self, vol, body):
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                u = urllib.parse.urlparse(self.path)
+                q = urllib.parse.parse_qs(u.query)
+                if u.path != "/status/durable" or q.get("volume") != [vol]:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = "127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class HolderMaintenance(unittest.TestCase):
+    """holder_maintenance.py ADDR VOLUME: the holder's maintenance loop from
+    GET /status/durable (Volumes[].Chunk.Maintenance of that volume), as
+    {"maintenance": {...the fields..., "present": true}}; a status without
+    it is {"maintenance": {"present": false}}; an unreachable or 404 status
+    fails."""
+
+    PASS = {"passesOk": 2, "inProgress": False, "currentStartNs": 0,
+            "lastPass": {"atNs": 7, "planned": 9, "removed": 0, "removedRoots": 0, "removedSegments": 0, "error": ""}}
+
+    def status(self, vol, entries):
+        f = FakeStatus(vol, {"VolumeID": vol, "VolumeCount": len(entries), "Volumes": entries})
+        self.addCleanup(f.close)
+        return f
+
+    def test_reads_the_volumes_maintenance(self):
+        f = self.status("v1", [{"VolumeID": "v1", "Chunk": {"Maintenance": self.PASS}}])
+        code, out, err = run("holder_maintenance.py", f.addr, "v1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"maintenance": dict(self.PASS, present=True)})
+
+    def test_a_status_without_the_field_is_not_present(self):
+        # Product main before the maintenance status: no Chunk.Maintenance.
+        f = self.status("v1", [{"VolumeID": "v1", "Chunk": {}}])
+        code, out, err = run("holder_maintenance.py", f.addr, "v1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"maintenance": {"present": False}})
+
+    def test_red_another_volumes_entry_is_not_read(self):
+        f = self.status("v1", [{"VolumeID": "v2", "Chunk": {"Maintenance": self.PASS}}])
+        code, out, _ = run("holder_maintenance.py", f.addr, "v1")
+        self.assertEqual(json.loads(out), {"maintenance": {"present": False}})
+
+    def test_red_a_volume_the_host_does_not_serve_fails(self):
+        f = self.status("v1", [{"VolumeID": "v1", "Chunk": {"Maintenance": self.PASS}}])
+        code, _, _ = run("holder_maintenance.py", f.addr, "v9")
+        self.assertNotEqual(code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

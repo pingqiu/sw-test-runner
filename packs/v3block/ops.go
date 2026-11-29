@@ -43,6 +43,7 @@ var opIDs = map[string]string{
 	"stop":            "HolderInterface.StopCommit",
 	"move":            "MoveAdmission.IssueClean",
 	"delete":          "MoveAdmission.DelMark",
+	"cut":             "HolderInterface.Commit", // a holder's cut (.github/model-code-trace.tsv: core/storage/chunk_layer.go)
 }
 
 // opEnv is the configuration every operation shares, from params or vars.

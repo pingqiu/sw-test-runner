@@ -2,10 +2,11 @@
 # m0-own.sh: what one M0 run owns, and the only things its teardown touches.
 #
 #   m0-own.sh claim WORK                      create WORK exclusively; print this run's owner token
-#   m0-own.sh spawn WORK TOKEN NAME PORTS -- CMD...
+#   m0-own.sh spawn WORK TOKEN NAME [--log PATH] PORTS -- CMD...
 #                                             refuse if a PORT already listens; start CMD; record
 #                                             "pid starttime NAME"; wait until every PORT listens
-#                                             and is held by that process (or it exits: fail)
+#                                             and is held by that process (or it exits: fail); its
+#                                             exit status, once it exits, in WORK/log/NAME.exit
 #   m0-own.sh record WORK TOKEN NAME PID      record a process started elsewhere, with its start time
 #   m0-own.sh pause WORK TOKEN NAME BOUND     pause the recorded process NAME, found by its pid and
 #                                             start time in WORK/owned only, through ONE detached
@@ -153,6 +154,8 @@ claim)
 spawn)
   w=$2 tok=$3 name=$4; shift 4
   owned "$w" "$tok" || die "not this run's WORK: nothing started"
+  log="$w/log/$name.log"
+  if [ "${1:-}" = --log ]; then log=$2; shift 2; fi
   ports=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do ports+=("$1"); shift; done
   [ "${1:-}" = -- ] || die "spawn needs -- before the command"; shift
@@ -160,10 +163,41 @@ spawn)
     held=$(listening "$p") || die "cannot read the listeners of port $p: $name not started"
     [ -z "$held" ] || die "port $p already listens (pids $(echo $held)): $name not started"
   done
-  setsid "$@" > "$w/log/$name.log" 2>&1 < /dev/null &
-  pid=$!
+  # One exchange per launch, so a name started again never reads an earlier
+  # launch's files. The waiter records the process in the ledger itself, at
+  # once, and only then publishes its pid to WORK/log/NAME.NONCE.pid: the
+  # teardown owns every child whose pid was published, and one whose
+  # exchange fails after the record. If the identity cannot be read or the
+  # ledger append fails, the waiter kills and reaps its own child (it is its
+  # parent: the pid cannot be reused before the wait) and leaves
+  # NAME.NONCE.pid.fail instead: the spawn fails, nothing is left running.
+  # The exit status "<wait status> <unix ns>" goes to WORK/log/NAME.PID.exit
+  # (each file written whole, by a rename). Test controls:
+  # OWN_TEST_PUBLISH_DELAY (seconds) delays the publication;
+  # OWN_TEST_FAIL=identity|append fails that step.
+  nonce=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+  pidf="$w/log/$name.$nonce.pid"
+  (
+    setsid "$@" > "$log" 2>&1 < /dev/null &
+    c=$!
+    if [ "${OWN_TEST_FAIL:-}" != identity ] && cs=$(start_of "$c") && [ "${OWN_TEST_FAIL:-}" != append ] && echo "$c $cs $name" >> "$w/owned"; then
+      [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"
+      echo "$c" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
+    else
+      kill -KILL "$c" 2>/dev/null
+      wait "$c" 2>/dev/null
+      echo "not owned: its identity could not be read or the ledger append failed; killed and reaped" > "$pidf.fail.tmp" && mv "$pidf.fail.tmp" "$pidf.fail"
+      exit 0
+    fi
+    wait "$c"
+    s=$?
+    exitf="$w/log/$name.$c.exit"
+    echo "$s $(date +%s%N)" > "$exitf.tmp" && mv "$exitf.tmp" "$exitf"
+  ) > /dev/null 2>&1 < /dev/null &
+  for i in $(seq 1 200); do [ -s "$pidf" ] || [ -s "$pidf.fail" ] && break; sleep 0.05; done
+  [ -s "$pidf.fail" ] && die "$name not started: $(cat "$pidf.fail") (see $w/log/$name.log)"
+  pid=$(cat "$pidf" 2>/dev/null) || die "$name: no pid published in $pidf (a child recorded in the ledger is the teardown's; see $w/log/$name.log)"
   st=$(start_of "$pid") || die "$name exited at once (see $w/log/$name.log)"
-  echo "$pid $st $name" >> "$w/owned"
   for i in $(seq 1 240); do
     [ "$(start_of "$pid" 2>/dev/null)" = "$st" ] || die "$name (pid $pid) exited before it listened (see $w/log/$name.log)"
     all=1

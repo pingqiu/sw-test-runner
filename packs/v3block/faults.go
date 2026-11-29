@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -60,6 +61,7 @@ type faultProc struct {
 	Start     string   `json:"start,omitempty"`
 	KilledPID string   `json:"killed_pid,omitempty"` // the pid the runner killed, while it is still the recorded one
 	Argv      []string `json:"argv,omitempty"`       // that process's command line, read before the kill
+	Build     string   `json:"build,omitempty"`      // the build it runs: product.sha of the build directory its executable matched
 	vol       *opVolume
 }
 
@@ -188,9 +190,18 @@ func decodeArgv(b64 string) ([]string, error) { return declared.DecodeArgv(b64) 
 // holds its port) and then a master call that answers; then the unit:
 // holders that fenced while it was down. A holder's restart is the declared
 // v3_op_restart_holder (v3OpRestart hands it there).
-func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node runner, process string, bound time.Duration) (map[string]string, error) {
+func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node runner, process string, bound time.Duration, swapDir string, checkDir ...string) (map[string]string, error) {
 	p, why := resolveProc(ctx, actx, node, e, process)
-	out, err := recordBounded(ctx, actx, e, "restart", "", p.args(process), func(ctx context.Context) (string, map[string]any) {
+	args := p.args(process)
+	if swapDir != "" {
+		args["swap_bin_dir"] = swapDir
+	}
+	check := ""
+	if len(checkDir) > 0 && checkDir[0] != "" {
+		check = checkDir[0]
+		args["check_bin_dir"] = check
+	}
+	out, err := recordBounded(ctx, actx, e, "restart", "", args, func(ctx context.Context) (string, map[string]any) {
 		switch {
 		case why != "":
 			return tr.OutcomeRefused, map[string]any{"detail": why}
@@ -207,7 +218,7 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 		case procUnreadable:
 			return tr.OutcomeRefused, map[string]any{"detail": "state of the killed process unreadable: nothing started"}
 		}
-		return e.restartMaster(ctx, actx, node, p, bound)
+		return e.restartMaster(ctx, actx, node, p, bound, swapDir, check)
 	})
 	if err == nil && p != nil && p.vol == nil {
 		err = e.supervise(ctx, actx, node)
@@ -215,7 +226,12 @@ func (e opEnv) restartMasterOp(ctx context.Context, actx *tr.ActionContext, node
 	return out, err
 }
 
-func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration) (string, map[string]any) {
+// restartMaster relaunches p's recorded command line. With swapDir (a
+// binary swap, an upgrade's) argv[0]'s file name comes from that directory,
+// and the running executable must hash to that file's SHA256SUMS line
+// (declared.ExeHash), else the restart is unknown: the swap is checked by
+// the binary's hash, not its path.
+func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node runner, p *faultProc, bound time.Duration, swapDir string, checkDir ...string) (string, map[string]any) {
 	if e.ownScript == "" || e.work == "" || e.owner == "" {
 		return tr.OutcomeRefused, map[string]any{"detail": "no ownership script, work directory or owner configured: nothing started"}
 	}
@@ -230,8 +246,12 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 		}
 	}
 	name := fmt.Sprintf("blockmaster-restart%d", n) // its own log: the killed one's stays
+	argv := p.Argv
+	if swapDir != "" {
+		argv = append([]string{strings.TrimRight(swapDir, "/") + "/" + path.Base(p.Argv[0])}, p.Argv[1:]...)
+	}
 	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s spawn %s %s %s %s -- %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner),
-		name, portOf(e.master), strings.Join(quoteAll(p.Argv), " ")))
+		name, portOf(e.master), strings.Join(quoteAll(argv), " ")))
 	// The wall clock just after the spawn: the restarted master holds its
 	// port, so its start (when it re-arms every lease: core/authority/
 	// authority.go:316-322) is at or before this; the checkers bound a
@@ -260,6 +280,31 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	if !found {
 		res["detail"] = "spawn succeeded but the ledger names no " + name + " " + lwhy
 		return tr.OutcomeUnknown, res
+	}
+	dirs := []string{swapDir}
+	if len(checkDir) > 0 {
+		dirs = append(dirs, checkDir[0])
+	}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		got, want, why := declared.ExeHash(ctx, node, p.PID, strings.TrimRight(dir, "/"), argv[0])
+		res["exe"], res["exe_sha256"], res["exe_want"] = argv[0], got, want
+		if why != "" {
+			res["detail"] = "binary swap: " + why
+			return tr.OutcomeUnknown, res
+		}
+	}
+	if builds := strings.Fields(opParamVars(actx, "builds")); len(builds) > 0 {
+		got, build, dir := declared.ExeBuild(ctx, node, p.PID, builds, argv[0])
+		res["exe_sha256"], res["build"], res["build_dir"] = got, build, dir
+		if build != "unknown" {
+			p.Build = build
+		} else {
+			p.Build = ""
+		}
+		p.save(actx)
 	}
 	vol := firstOf(strings.Fields(actx.Vars[specOrderVar]))
 	end := time.Now().Add(bound)
@@ -699,7 +744,156 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if err != nil {
 		return nil, err
 	}
-	return e.restartMasterOp(ctx, actx, node, optionalParam(act, "process"), time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 60))*time.Second)
+	return e.restartMasterOp(ctx, actx, node, optionalParam(act, "process"), time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 60))*time.Second, optionalParam(act, "swap_bin_dir"), optionalParam(act, "check_bin_dir"))
+}
+
+// v3OpStopMaster stops the blockmaster gracefully (T5 R3): SIGTERM to the
+// recorded process by its pid and start time (declared.SignalCmd, its
+// command line read first, so a later restart or swap relaunches it), a
+// wait until it is gone, and its exit status (the spawn's waiter writes
+// WORK/log/<ledger name>.<pid>.exit, one per launch) as the answer: ok on status 0 (blockmaster
+// closes and returns 0 on SIGTERM: cmd/blockmaster/main.go:366-376, :222),
+// unknown on any other status, on an exit not seen within stop_seconds, or
+// with no status recorded; refused when nothing was sent (not running, or
+// another process holds the pid). It is recorded as the kill it is (verb
+// kill, Env.Kill, args signal TERM): to every checker the master is down.
+func v3OpStopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, err := opConfig(actx, act, "v3_op_stop_master")
+	if err != nil {
+		return nil, err
+	}
+	bound := time.Duration(actions.ParseInt(optionalParam(act, "stop_seconds"), 20)) * time.Second
+	p, why := resolveProc(ctx, actx, node, e, "blockmaster")
+	args := map[string]any{"process": "blockmaster", "signal": "TERM"}
+	return recordBounded(ctx, actx, e, "kill", "", args, func(ctx context.Context) (string, map[string]any) {
+		switch {
+		case why != "":
+			return tr.OutcomeRefused, map[string]any{"detail": why}
+		case p.PID == "" || !digits.MatchString(p.PID) || !digits.MatchString(p.Start):
+			return tr.OutcomeRefused, map[string]any{"detail": "no blockmaster identity recorded: nothing sent"}
+		case p.KilledPID == p.PID:
+			return tr.OutcomeRefused, map[string]any{"detail": "the blockmaster was already stopped by the runner: nothing sent"}
+		}
+		entries, lwhy := ledger(ctx, node, e.work)
+		var name string
+		for _, x := range entries {
+			if x.pid == p.PID && x.start == p.Start && isMasterEntry(x.name) {
+				name = x.name
+			}
+		}
+		if lwhy != "" || name == "" {
+			return tr.OutcomeRefused, map[string]any{"detail": "the blockmaster (pid " + p.PID + ") is not in the ledger: nothing sent " + lwhy}
+		}
+		res := map[string]any{"pid": p.PID, "pid_start": p.Start}
+		stdout, stderr, code, err := node.Run(ctx, declared.SignalCmd("/proc", p.PID, p.Start, "TERM"))
+		out := strings.TrimSpace(stdout)
+		switch {
+		case err == nil && code == 0 && out == "gone":
+			res["detail"] = "the blockmaster (pid " + p.PID + ") is not running: nothing sent"
+			return tr.OutcomeRefused, res
+		case err != nil || code != 0 || !strings.HasPrefix(out, "sent "):
+			res["detail"] = fmt.Sprintf("SIGTERM not known sent (exit %d): %s", code, firstLine(stderr))
+			if code == 3 {
+				return tr.OutcomeRefused, res // its identity could not be read: nothing sent
+			}
+			return tr.OutcomeUnknown, res
+		}
+		argv, aerr := declared.DecodeArgv(strings.TrimPrefix(out, "sent "))
+		if aerr != nil {
+			res["detail"] = "SIGTERM sent, but its command line is unreadable: " + aerr.Error()
+			return tr.OutcomeUnknown, res
+		}
+		p.KilledPID, p.Argv = p.PID, argv
+		p.save(actx)
+		if why := waitGone(ctx, node, p.PID, p.Start, bound); why != "" {
+			res["detail"] = why
+			return tr.OutcomeUnknown, res
+		}
+		exitf := e.work + "/log/" + name + "." + p.PID + ".exit"
+		var status string
+		for end := time.Now().Add(5 * time.Second); ; {
+			o, _, c, err := node.Run(ctx, "cat "+shellQuote(exitf))
+			if f := strings.Fields(o); err == nil && c == 0 && len(f) == 2 {
+				status = f[0]
+				break
+			}
+			if time.Now().After(end) || !declared.Pause(ctx, 100*time.Millisecond) {
+				res["detail"] = "the blockmaster is gone but no exit status was recorded in " + exitf
+				return tr.OutcomeUnknown, res
+			}
+		}
+		res["exit_status"] = actions.ParseInt(status, -1)
+		if status != "0" {
+			res["detail"] = "the blockmaster exited with status " + status + " on SIGTERM"
+			return tr.OutcomeUnknown, res
+		}
+		return tr.OutcomeOK, res
+	})
+}
+
+// installNames are the binaries v3_op_install replaces.
+var installNames = map[string]bool{"blockmaster": true, "blockvolume": true, "sw-block": true, "v3ctl": true}
+
+// v3OpInstall replaces one binary where the processes run it from (T5 R2,
+// the in-place upgrade's swap, r2.489): from/NAME must match its line in
+// from/SHA256SUMS; it is copied beside to/NAME and renamed over it (one
+// atomic rename, so a process starting meanwhile runs the old bytes or the
+// new, never a mix); then to/NAME must hash to that line. Params: name,
+// from (the new build's directory), to (default the run's bin_dir). It
+// writes one observe record "binary_install" {name, from, to, product_sha
+// (from's product.sha), sha256}: the record a mixed window is read by. A
+// process already running keeps its old bytes until it is started again
+// (and then its launch names its build). Anything that fails is the
+// runner's error: the environment is not the one asked for.
+func v3OpInstall(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, err := opConfig(actx, act, "v3_op_install")
+	if err != nil {
+		return nil, err
+	}
+	_ = e
+	name, from := optionalParam(act, "name"), strings.TrimRight(opParam(act, actx, "from"), "/")
+	to := strings.TrimRight(optionalParam(act, "to"), "/")
+	if to == "" {
+		to = strings.TrimRight(opParam(tr.Action{Params: map[string]string{}}, actx, "bin_dir"), "/")
+	}
+	if !installNames[name] || from == "" || to == "" || from == to {
+		return nil, fmt.Errorf("v3_op_install: name (blockmaster, blockvolume, sw-block or v3ctl), from and to (two directories) are required; got %q %q %q", name, from, to)
+	}
+	src, dst := from+"/"+name, to+"/"+name
+	tmp := fmt.Sprintf("%s/.%s.install.%d", to, name, nowFn().UnixNano())
+	cmd := fmt.Sprintf(`set -e; w=$(awk -v n=%[1]s '$2 == n || $2 == "*" n { print $1 }' %[2]s); [ -n "$w" ] || { echo "no SHA256SUMS line for %[1]s" >&2; exit 3; }; g=$(sha256sum < %[3]s | cut -c1-64); [ "$g" = "$w" ] || { echo "%[3]s is $g, its SHA256SUMS says $w" >&2; exit 3; }; cp %[3]s %[4]s; chmod 0755 %[4]s; mv -f %[4]s %[5]s; h=$(sha256sum < %[5]s | cut -c1-64); [ "$h" = "$w" ] || { echo "%[5]s is $h after the rename, not $w" >&2; exit 4; }; echo "$h $(cat %[6]s)"`,
+		shellQuote(name), shellQuote(from+"/SHA256SUMS"), shellQuote(src), shellQuote(tmp), shellQuote(dst), shellQuote(from+"/product.sha"))
+	stdout, stderr, code, rerr := node.Run(ctx, cmd)
+	f := strings.Fields(stdout)
+	if rerr != nil || code != 0 || len(f) != 2 {
+		return nil, fmt.Errorf("v3_op_install %s from %s to %s: exit %d: %s", name, from, to, code, firstLine(stderr))
+	}
+	res := map[string]any{"name": name, "from": from, "to": to, "sha256": f[0], "product_sha": f[1]}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "binary_install", Result: res}); err != nil {
+		return nil, err
+	}
+	actx.Log("  v3_op_install %s: %s -> %s (build %s)", name, from, dst, f[1])
+	return map[string]string{"value": "installed", "build": f[1]}, nil
+}
+
+// opParamVars is a run var, its {{var}} references expanded.
+func opParamVars(actx *tr.ActionContext, k string) string {
+	return opParam(tr.Action{Params: map[string]string{}}, actx, k)
+}
+
+// v3OpSwap switches a process from its old binary to a new one (T5 R2):
+// the restart of a process the runner stopped or killed, with argv[0]'s file
+// name from swap_bin_dir (required), the running executable checked by its
+// hash against that directory's SHA256SUMS. It records the restart's verb
+// and op (Env.Restart): to every checker a swap is the restart it is. The
+// blockmaster goes through restartMasterOp, a holder through the declared
+// v3_op_restart_holder, both with the same swap.
+func v3OpSwap(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	if optionalParam(act, "swap_bin_dir") == "" && optionalParam(act, "check_bin_dir") == "" {
+		return nil, fmt.Errorf("v3_op_swap: swap_bin_dir (relaunch from the new binaries' directory) or check_bin_dir (the binary renamed in place, checked against the new build) is required")
+	}
+	act.Action = "v3_op_swap"
+	return v3OpRestart(ctx, actx, act)
 }
 
 // singleLook writes one healthy observation of exactly one look, with no

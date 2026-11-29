@@ -30,6 +30,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -204,6 +205,16 @@ func runCmd(args []string) {
 		}
 		for k, v := range envOverrides.values {
 			scenario.Env[k] = v
+		}
+	}
+
+	// A step that reads a run var none of whose alternatives is set fails
+	// the scenario here, at load, before a bundle or any step.
+	{
+		vreg := tr.NewRegistry()
+		pkgRegister(vreg)
+		if problems := tr.ValidateVars(scenario, vreg); len(problems) > 0 {
+			logger.Fatalf("scenario refused at load: %v", errors.Join(problems...))
 		}
 	}
 
