@@ -751,7 +751,7 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 // recorded process by its pid and start time (declared.SignalCmd, its
 // command line read first, so a later restart or swap relaunches it), a
 // wait until it is gone, and its exit status (the spawn's waiter writes
-// WORK/log/<ledger name>.exit) as the answer: ok on status 0 (blockmaster
+// WORK/log/<ledger name>.<pid>.exit, one per launch) as the answer: ok on status 0 (blockmaster
 // closes and returns 0 on SIGTERM: cmd/blockmaster/main.go:366-376, :222),
 // unknown on any other status, on an exit not seen within stop_seconds, or
 // with no status recorded; refused when nothing was sent (not running, or
@@ -809,7 +809,7 @@ func v3OpStopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 			res["detail"] = why
 			return tr.OutcomeUnknown, res
 		}
-		exitf := e.work + "/log/" + name + ".exit"
+		exitf := e.work + "/log/" + name + "." + p.PID + ".exit"
 		var status string
 		for end := time.Now().Add(5 * time.Second); ; {
 			o, _, c, err := node.Run(ctx, "cat "+shellQuote(exitf))

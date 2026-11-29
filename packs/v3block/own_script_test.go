@@ -253,7 +253,7 @@ func TestOwnTeardownRefusesAPrefixThatIsNotRunScoped(t *testing.T) {
 }
 
 // spawn keeps the process's exit status: the recorded pid is the process
-// itself (the waiter's child), and once it exits WORK/log/NAME.exit holds
+// itself (the waiter's child), and once it exits WORK/log/NAME.PID.exit holds
 // "<wait status> <ns>": 0 for a clean exit, 128+n for a signal. Red
 // controls: a SIGTERM'd process that exits 0 on it records 0; a SIGKILL'd
 // one records 137, never 0.
@@ -287,7 +287,9 @@ signal.pause()`
 			t.Fatalf("%s: spawn %d %q", name, code, out)
 		}
 		pid, _ := strconv.Atoi(strings.TrimSpace(out))
-		if b, _ := os.ReadFile(filepath.Join(work, "log", name+".pid")); strings.TrimSpace(string(b)) != strconv.Itoa(pid) {
+		if m, _ := filepath.Glob(filepath.Join(work, "log", name+".*.pid")); len(m) != 1 {
+			t.Fatalf("%s: pid files %q, want one for the launch", name, m)
+		} else if b, _ := os.ReadFile(m[0]); strings.TrimSpace(string(b)) != strconv.Itoa(pid) {
 			t.Fatalf("%s: pid file %q, spawn answered %d", name, b, pid)
 		}
 		if err := syscall.Kill(pid, sig); err != nil {
@@ -296,7 +298,7 @@ signal.pause()`
 		want := map[string]string{"term": "0", "kill": "137"}[name]
 		var got string
 		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			if b, err := os.ReadFile(filepath.Join(work, "log", name+".exit")); err == nil {
+			if b, err := os.ReadFile(filepath.Join(work, "log", name+"."+strconv.Itoa(pid)+".exit")); err == nil {
 				got = strings.Fields(string(b))[0]
 				break
 			}
@@ -304,5 +306,54 @@ signal.pause()`
 		if got != want {
 			t.Fatalf("%s: exit status %q, want %s", name, got, want)
 		}
+	}
+}
+
+// Review P2-spawn: a name started again (the master upgrade's same-name
+// restart) uses its own exchange: with the new launch's pid publication
+// deliberately delayed, the spawn answers the NEW pid, never the earlier
+// launch's, and the earlier launch's exit status is never the new
+// process's (the new one has none while it runs). The waiter records the
+// new process in the ledger before it publishes, so the teardown owns it
+// whatever the exchange does.
+func TestOwnSpawnSameNameUsesItsOwnExchange(t *testing.T) {
+	needLinux(t)
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	// The first launch of "m": started, then killed, its exit recorded.
+	out, code := own(t, nil, "spawn", work, tok, "m", "--", "sleep", "60")
+	if code != 0 {
+		t.Fatalf("first spawn %d %q", code, out)
+	}
+	first, _ := strconv.Atoi(strings.TrimSpace(out))
+	_ = syscall.Kill(first, syscall.SIGKILL)
+	firstExit := filepath.Join(work, "log", "m."+strconv.Itoa(first)+".exit")
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if _, err := os.Stat(firstExit); err == nil {
+			break
+		}
+	}
+	if _, err := os.Stat(firstExit); err != nil {
+		t.Fatalf("the first launch's exit status was not recorded: %v", err)
+	}
+	// The second launch of "m", its publication delayed 1 s.
+	out, code = own(t, []string{"OWN_TEST_PUBLISH_DELAY=1"}, "spawn", work, tok, "m", "--", "sleep", "60")
+	if code != 0 {
+		t.Fatalf("second spawn %d %q", code, out)
+	}
+	second, _ := strconv.Atoi(strings.TrimSpace(out))
+	t.Cleanup(func() { _ = syscall.Kill(second, syscall.SIGKILL) })
+	if second == first || second == 0 {
+		t.Fatalf("the same-name restart answered pid %d (the first launch was %d)", second, first)
+	}
+	if _, err := os.Stat(filepath.Join(work, "log", "m."+strconv.Itoa(second)+".exit")); err == nil {
+		t.Fatal("the running second launch has an exit status")
+	}
+	ledger, _ := os.ReadFile(filepath.Join(work, "owned"))
+	if n := strings.Count(string(ledger), strconv.Itoa(second)+" "); n != 1 {
+		t.Fatalf("the second launch is in the ledger %d times: %q", n, ledger)
 	}
 }

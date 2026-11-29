@@ -577,7 +577,7 @@ func TestGracefulMasterStopAnswersByTheExitStatus(t *testing.T) {
 				{"kill -TERM 77", []eqAnswer{term}},
 				{"/proc/77", []eqAnswer{{out: "absent\n"}}},
 				{"cat /w/owned", []eqAnswer{{out: masterLedger}}},
-				{"cat /w/log/blockmaster.exit", exitAns},
+				{"cat /w/log/blockmaster.77.exit", exitAns},
 			}}
 		r := runEq(t, v3OpStopMaster, c, false)
 		for _, rec := range r.records {
