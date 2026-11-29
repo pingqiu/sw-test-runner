@@ -2385,12 +2385,31 @@ class MainOnly(unittest.TestCase):
         steps = [('healthy', True), ATTACH_OFF, ('obs', 'v1', cut_obs(9, 0)), CUT_UNKNOWN] + [('obs', 'v1', x) for x in afters]
         return with_header(m2(*steps), '')
 
-    def test_only_writes_exactly_the_named_checkers(self):
+    def test_only_narrows_what_it_requires_not_what_it_reports(self):
+        # Every checker is still written; only the set (and any violation)
+        # is printed. Outside the set here: C5, C7, AW... all coverage gaps
+        # (not exercised), which do not fail the run.
         code, v, err = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6', '--only')
-        self.assertEqual(sorted(v), ['C0', 'C6'])
+        self.assertIn('C5', v)
+        self.assertEqual((v['AW']['verdict'], v['AW']['fail_kind']), ('FAIL', 'coverage'), v['AW'])
         self.assertEqual((code, err), (0, ''))
-        code, v, _ = self.run_main(self.recs([cut_obs(12, 7)]), '--checkers', 'C0,C6')
-        self.assertIn('C5', v)   # without --only every checker is still written
+        self.assertEqual(sorted(l.split()[0] for l in self.stdout.splitlines()), ['C0', 'C6'])
+
+    def test_red_a_violation_outside_the_pass_line_fails_the_run(self):
+        # A planted violation in an unlisted checker: an await that requires a
+        # later expiry timed out (AW's violation).
+        recs = self.recs([cut_obs(12, 7)])
+        end = recs.pop()
+        recs.append({'seq': end['seq'], 'kind': 'observe', 'client': 'runner', 'verb': 'await', 'volume': 'v1', 'mono_ns': end['mono_ns'],
+                     'result': dict(AW_OK, outcome='unknown', why='workspace.lease expiry_ns stayed 100 for 1m0s', to='')})
+        end['seq'] += 1
+        end['mono_ns'] += 1
+        recs.append(end)
+        code, v, err = self.run_main(recs, '--checkers', 'C0,C6', '--only')
+        self.assertEqual(code, 1, (v['AW'], err))
+        self.assertEqual(v['AW']['fail_kind'], 'violation', v['AW'])
+        self.assertIn('AW FAIL (a violation, outside the pass line)', err)
+        self.assertTrue(any(l.startswith('AW FAIL') for l in self.stdout.splitlines()), self.stdout)
 
     def test_red_a_required_failure_is_named_on_stderr(self):
         code, v, err = self.run_main(self.recs([cut_obs(9, 0, kind='snap')]), '--checkers', 'C0,C6', '--only')

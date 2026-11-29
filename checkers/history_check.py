@@ -2394,7 +2394,9 @@ def main(argv):
                    help='comma-separated checkers whose verdicts decide the exit code (default: all); '
                         'every checker is still run and written to --json')
     p.add_argument('--only', action='store_true',
-                   help='write and print only the --checkers set (a scenario whose pass line is exactly that set)')
+                   help='a scenario whose pass line is exactly the --checkers set: every checker still runs and is '
+                        'written; one outside the set decides the exit status only by a violation (a FAIL whose '
+                        'kind is violation); its coverage gaps do not')
     p.add_argument('--blocked', action='append', default=[], metavar='NAME=WHY',
                    help='a checker that cannot judge this run (a product defect it would only report again): it '
                         'still runs and is written, marked blocked with WHY, decides nothing, and the summary says '
@@ -2417,8 +2419,13 @@ def main(argv):
         blocked[name] = why.strip()
     with open(a.history, encoding='utf-8') as fh:
         result = check(fh.read().splitlines())
+    # A scenario may narrow what it REQUIRES, never what it REPORTS: with
+    # --only every result is still written, and a checker outside the set
+    # fails the run by a violation (its coverage gaps alone do not).
+    unlisted_violations = []
     if a.only:
-        result = {name: v for name, v in result.items() if name in required or name in blocked}
+        unlisted_violations = [name for name, v in sorted(result.items())
+                               if name not in required and name not in blocked and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
     for name, why in blocked.items():
         result[name] = dict(result[name], blocked=why)
     text = json.dumps(result, indent=1, sort_keys=True)
@@ -2426,6 +2433,8 @@ def main(argv):
         with open(a.json, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
     for name, v in sorted(result.items()):
+        if a.only and name not in required and name not in blocked and name not in unlisted_violations:
+            continue   # written, not printed: outside the pass line and no violation
         if name in blocked:
             print('%s BLOCKED: did not judge (%s); its own verdict %s' % (name, blocked[name], v['verdict']))
             continue
@@ -2440,6 +2449,7 @@ def main(argv):
         print(line, file=sys.stderr)
     failed = ['%s %s' % (name, result[name]['verdict']) for name in required
               if name not in blocked and result[name]['verdict'] != 'PASS']
+    failed += ['%s FAIL (a violation, outside the pass line)' % name for name in unlisted_violations]
     if failed:
         # On stderr too: a caller that shows only stderr (a scenario's exec
         # step) then names why the exit status is 1.
