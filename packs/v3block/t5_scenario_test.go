@@ -20,6 +20,26 @@ import (
 
 const t5Scenario = "../../scenarios/v3block/t5-upgrade.yaml"
 
+func TestT5InterruptedCutCellsAreWired(t *testing.T) {
+	s, err := tr.ParseFile(t5Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cell := range []string{"K2", "S1"} {
+		found := false
+		for _, p := range s.Phases {
+			for _, a := range p.Actions {
+				if a.Action == "v3_op_kill_cut" && a.When != nil && a.When.Equals == cell {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s has no interrupted-cut action", cell)
+		}
+	}
+}
+
 // T5 R9: the upgrade row's skeleton is registered and phased as the row's
 // steps and cells (page #717's order: the master, M1, the holders with R1,
 // the CLI, C1), the procedures, the cells still to build, then teardown and
@@ -39,7 +59,7 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 			}
 		}
 	}
-	want := []string{"build", "store", "master", "setup", "master-upgrade", "M1", "holders", "R1", "holders-rest", "cli", "C1", "procedures", "D1", "TODO-cells", "teardown", "judge"}
+	want := []string{"build", "store", "master", "setup", "master-upgrade", "M1", "S1", "holders", "R1", "holders-rest", "K2", "cli", "C1", "procedures", "D1", "teardown", "judge"}
 	var got []string
 	for _, p := range s.Phases {
 		got = append(got, p.Name)
