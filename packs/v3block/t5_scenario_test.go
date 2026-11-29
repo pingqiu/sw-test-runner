@@ -64,15 +64,15 @@ func TestT5ScenarioActionsRegisteredAndPhases(t *testing.T) {
 // Red controls: the loop interval reaches the master's command line ON
 // and is absent OFF; no swap step names bin/old.
 func TestT5ScenarioOrderAndBinaries(t *testing.T) {
-	for _, c := range []struct{ loop, path string }{{"", "in_place"}, {"30s", "in_place"}, {"", "seal_return"}} {
-		loop, path := c.loop, c.path
-		t.Run("loop="+loop+",path="+path, func(t *testing.T) {
+	for _, c := range []struct{ loop, path, cell string }{{"", "in_place", ""}, {"30s", "in_place", ""}, {"", "seal_return", ""}, {"", "in_place", "K1"}} {
+		loop, path, cell := c.loop, c.path, c.cell
+		t.Run("loop="+loop+",path="+path+",cell="+cell, func(t *testing.T) {
 			s, err := tr.ParseFile(t5Scenario)
 			if err != nil {
 				t.Fatal(err)
 			}
 			s.Env["product_src_old"], s.Env["product_src_new"], s.Env["runner_src"], s.Env["weed"] = "/old", "/new", "/runner", "/bin/weed"
-			s.Env["product_loop_interval"], s.Env["holder_path"] = loop, path
+			s.Env["product_loop_interval"], s.Env["holder_path"], s.Env["cell"] = loop, path, cell
 			s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
 			var mu sync.Mutex
 			var steps, bad []string
@@ -105,7 +105,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_op_spec", "v3_op_create", "v3_op_attach", "v3_op_write", "v3_op_read",
 				"v3_op_snapshot", "v3_op_restore", "v3_op_move", "v3_op_observe", "v3_op_stop", "v3_op_stop_master", "v3_op_swap", "v3_op_install", "v3_op_healthy",
-				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete", "v3_op_maintenance"} {
+				"v3_op_kill", "v3_op_restart_holder", "v3_op_verify", "v3_op_verify_orphans", "v3_op_kill_term", "v3_op_move_same", "v3_op_await", "v3_op_cut", "v3_run_header", "v3_op_release", "v3_op_snapshot_delete", "v3_op_maintenance", "v3_op_kill_starting"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -202,6 +202,24 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					t.Errorf("%s: C1's wait for %s is not maintenance, await, await, observe before the --orphans verify: %q", path, v, steps[m:m+4])
 				}
 			}
+			// The crash cells: each only in its own run, at its point.
+			kills := 0
+			for _, st := range steps {
+				if strings.HasPrefix(st, "v3_op_kill_starting ") {
+					kills++
+				}
+			}
+			switch cell {
+			case "K1":
+				k := idx("v3_op_kill_starting blockmaster")
+				if kills != 1 || k <= idx("v3_op_install blockmaster") || k >= idx("v3_op_swap blockmaster") {
+					t.Errorf("K1: the kill while the new master starts is not once, between its install and its start (%d kills)", kills)
+				}
+			case "":
+				if kills != 0 {
+					t.Errorf("no cell: %d kills while starting ran", kills)
+				}
+			}
 			if !strings.Contains(strings.Join(steps, "\n"), "v3_op_release v2 v3") {
 				t.Errorf("%s: no release of the live restore target (C5's refusal)", path)
 			}
@@ -260,7 +278,7 @@ func TestT5ScenarioRefusesAnUnsetVarAtLoad(t *testing.T) {
 			t.Errorf("%s: loaded", name)
 			continue
 		}
-		if !strings.Contains(fmt.Sprint(errs), `phase "master-upgrade", action 2 (v3_op_swap): a run var it reads is unset or empty`) {
+		if !strings.Contains(fmt.Sprint(errs), `(v3_op_swap): a run var it reads is unset or empty`) {
 			t.Errorf("%s: %v", name, errs)
 		}
 	}

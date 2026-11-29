@@ -61,6 +61,10 @@ env:
   # revoke and the ACK, the binary renamed, the move back to its own host,
   # the holder started at the new epoch).
   holder_path: "in_place"
+  # One crash cell per run (the row: one run per cell; page "If a step is
+  # interrupted"): "" (none), K1, K3, ... Each cell's steps run only in its
+  # run (when: cell).
+  cell: ""
   # The row's pass line, exactly (the judge writes only these, --only):
   # C1 and C2 read back exact (the row's "C0: every ACKed block reads back
   # exact"), C0 every outcome resolved, DUR 0 acknowledged writes lost, C5
@@ -262,6 +266,11 @@ phases:
       - {action: v3_op_stop_master, node: host}
       # page "1. blockmaster" 2: replace the binary (renamed over bin/host/blockmaster).
       - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/new"}
+      # K1 (page "If a step is interrupted": blockmaster killed while it
+      # starts): the new blockmaster started and SIGKILLed while its listen
+      # port is not yet held, so before it answers (observed); the start
+      # below is then "start it again".
+      - {action: v3_op_kill_starting, node: host, process: blockmaster, when: {var: cell, equals: K1}}
       # page "1. blockmaster" 3: start it with the same flags and stores: the same command
       # line, its running executable the new build's (by its hash).
       - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new"}
@@ -416,7 +425,6 @@ phases:
   # The cells still to build, by their names (T5 row r1).
   - name: TODO-cells
     actions:
-      # TODO K1: kill -9 blockmaster during its restart, before it answers (page "If a step is interrupted").
       # TODO K2: kill -9 a holder during its final cut on stop, triggered by the
       #          stop's observed admission-closed status, never timed (page "If a step is interrupted").
       # TODO K3: kill -9 the NEW holder during its start, after the swap (page "If a step is interrupted").
@@ -429,7 +437,7 @@ phases:
       - action: exec
         node: host
         timeout: 10s
-        cmd: 'echo "T5 cells not yet built: K1 K2 K3 K4 S1 D1"'
+        cmd: 'echo "T5 cells not yet built: K2 K3 K4 S1 D1"'
 
   - name: teardown
     always: true
