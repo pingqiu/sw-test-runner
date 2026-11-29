@@ -87,3 +87,40 @@ func TestSequentialPlanIsFiveRunsOneSeedEach(t *testing.T) {
 		}
 	}
 }
+
+// A plan whose ports can lie in the kernel's ephemeral range is refused
+// before any run starts (each run's preflight would refuse it): the default
+// night (port base 20000, five runs 1000 apart) puts runs 3 and 4's gRPC
+// ports (33000, 34000) inside Linux's default range 32768-60999; a port
+// base of 10000 keeps every run outside it.
+func TestPlanRefusesPortsInTheEphemeralRange(t *testing.T) {
+	runs := plan(20261127, 4, 300, 300, 20000, 1000)
+	bad := ephemeralOverlap(runs, 32768, 60999)
+	if len(bad) != 2 || !strings.Contains(bad[0], "run 3 ports 33000-33002") || !strings.Contains(bad[1], "run 4 ports 34000-34002") {
+		t.Fatalf("the default night: %v", bad)
+	}
+	if bad := ephemeralOverlap(plan(20261127, 4, 300, 300, 10000, 1000), 32768, 60999); len(bad) != 0 {
+		t.Fatalf("port base 10000: %v", bad)
+	}
+	// The flag's default is that port base, and the scenarios' own defaults
+	// keep their gRPC ports below 32768 too.
+	if bad := ephemeralOverlap(plan(20261127, 4, 300, 300, defaultPortBase, 1000), 32768, 60999); len(bad) != 0 {
+		t.Fatalf("-port-base default %d: %v", defaultPortBase, bad)
+	}
+	for _, sc := range []string{"m1-random", "m2-faults", "soak", "connect-settings"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "scenarios", "v3block", sc+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(`(?m)^  port_base: "(\d+)"`).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("%s: no port_base default", sc)
+		}
+		if pb, _ := strconv.Atoi(string(m[1])); pb+10002 >= 32768 {
+			t.Errorf("%s: port_base %d puts its gRPC ports at %d..%d, inside the default ephemeral range", sc, pb, pb+10000, pb+10002)
+		}
+	}
+	if bad := ephemeralOverlap(planSequential(20261127, 5, 300, 32000, 1000), 32768, 60999); len(bad) == 0 {
+		t.Fatal("a slot crossing into the range passed")
+	}
+}

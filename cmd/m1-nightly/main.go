@@ -73,6 +73,29 @@ func plan(nightly uint64, parallel, shortOps, longOps, portBase, portStep int) [
 	return runs
 }
 
+// defaultPortBase is -port-base's default: every run's ports and its gRPC
+// ports (+10000) stay below the kernel's ephemeral range (Linux default
+// 32768-60999). The old default, 20000, put runs 3 and 4's gRPC ports
+// (33000, 34000) inside it.
+const defaultPortBase = 10000
+
+// ephemeralOverlap lists the runs whose ports can lie inside the kernel's
+// ephemeral range [lo, hi] (ip_local_port_range): each run's slot
+// [port_base, port_base+999] and its gRPC ports [port_base+10000,
+// port_base+10002]. A run's preflight refuses such ports (m0-own.sh
+// preflight); the driver refuses the plan before launching any run.
+func ephemeralOverlap(runs []randomrun.NightRun, lo, hi int) []string {
+	var out []string
+	for _, r := range runs {
+		for _, rg := range [][2]int{{r.PortBase, r.PortBase + 999}, {r.PortBase + 10000, r.PortBase + 10002}} {
+			if rg[0] <= hi && rg[1] >= lo {
+				out = append(out, fmt.Sprintf("run %d ports %d-%d", r.Index, rg[0], rg[1]))
+			}
+		}
+	}
+	return out
+}
+
 // argv is one run's swblock command line.
 func argv(swblock, scenario, results string, nightly uint64, r randomrun.NightRun, env []string) []string {
 	a := []string{swblock, "run", "-results-dir", filepath.Join(results, fmt.Sprintf("run-%d", r.Index))}
@@ -111,7 +134,7 @@ func main() {
 	parallel := flag.Int("parallel", 4, "short runs at the same time (the long run is always added)")
 	shortOps := flag.Int("short-ops", 2500, "operations per short run")
 	longOps := flag.Int("long-ops", 10000, "operations of the long run")
-	portBase := flag.Int("port-base", 20000, "first run's port base")
+	portBase := flag.Int("port-base", defaultPortBase, "first run's port base (every run's ports and gRPC ports, +10000, must lie outside the kernel's ephemeral range)")
 	portStep := flag.Int("port-step", 1000, "port distance between runs (a run spans port_base..+10*names+7 and +10000..+10002)")
 	dry := flag.Bool("dry-run", false, "print the plan and the command lines, run nothing")
 	seqRuns := flag.Int("runs", 0, "a sequential night: this many runs one after another, each of -long-ops operations, no parallel runs (requires -parallel 0)")
@@ -133,6 +156,17 @@ func main() {
 	runs := plan(nightly, *parallel, *shortOps, *longOps, *portBase, *portStep)
 	if *seqRuns > 0 {
 		runs = planSequential(nightly, *seqRuns, *longOps, *portBase, *portStep)
+	}
+	// The kernel's ephemeral range, where this host has one: a run whose
+	// ports lie inside it would be refused by its own preflight.
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		var lo, hi int
+		if _, err := fmt.Sscan(string(b), &lo, &hi); err == nil {
+			if bad := ephemeralOverlap(runs, lo, hi); len(bad) > 0 {
+				fmt.Fprintf(os.Stderr, "m1-nightly: the plan's ports lie in the kernel's ephemeral range %d-%d (%s): choose -port-base so that every run's ports and gRPC ports (+10000) lie outside it, e.g. -port-base 10000\n", lo, hi, strings.Join(bad, "; "))
+				os.Exit(2)
+			}
+		}
 	}
 	if *dry {
 		for _, r := range runs {

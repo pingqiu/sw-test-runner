@@ -41,7 +41,9 @@ func nvmeConfirmGoneFrozen(ctx context.Context, node runner, nqn string) string 
 }
 
 func nvmeDisconnectCountFrozen(ctx context.Context, node runner, nqn string) (int, string) {
-	cmd := fmt.Sprintf(`n=0; for d in /sys/class/nvme/nvme*; do [ -e "$d" ] || continue; q=$(cat "$d/subsysnqn") || exit 3; [ "$q" = %s ] || continue; echo 1 > "$d/delete_controller" || exit 4; n=$((n+1)); done; echo "deleted $n"`, shellQuote(nqn))
+	// Kept equal to the declared scan by one deliberate change: a controller whose
+	// subsysnqn read fails with ENOENT (another run's disconnect during the scan) is skipped.
+	cmd := fmt.Sprintf(`n=0; for d in /sys/class/nvme/nvme*; do [ -e "$d" ] || continue; q=$(LC_ALL=C cat "$d/subsysnqn" 2>&1) || { case "$q" in *"No such file or directory"*) continue ;; esac; echo "$q" >&2; exit 3; }; [ "$q" = %s ] || continue; echo 1 > "$d/delete_controller" || exit 4; n=$((n+1)); done; echo "deleted $n"`, shellQuote(nqn))
 	stdout, stderr, code, err := node.RunRoot(ctx, cmd)
 	if err != nil || code != 0 {
 		return -1, fmt.Sprintf("nvme disconnect: exit %d: %s", code, firstLine(stderr))
