@@ -14,8 +14,9 @@ var runHeaderFields = []string{"product_loop_interval"}
 // runHeaderOptional are the settings recorded only when a step gives them:
 // deviation, the scenario's declared departure from the product's normal
 // setup that a reader of the result must see (T8's single-host relay: the
-// holder-host identity check not exercised).
-var runHeaderOptional = []string{"deviation"}
+// holder-host identity check not exercised); variant and gen_seed, a T8
+// loss run's draw (loss_kill or loss_live) and the seed it came from.
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed"}
 
 // v3RunHeader writes one observe record run_header: the run's settings a
 // checker reads from the history alone. product_loop_interval is the
