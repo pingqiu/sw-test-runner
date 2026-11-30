@@ -1,0 +1,690 @@
+"""Controls of the V0 baseline table writer (scenarios/v3block/v0-table.py):
+it reads the history alone, one row per operation, every value from a typed
+record; a source the history lacks reads "not reported", never 0; only a
+proved window is one operation's; a projection is a power fit of completed
+ok work in one cohort, its exponent printed, labelled projected."""
+import contextlib
+import importlib.util
+import io
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+import history_check as hc
+
+TABLE = Path(__file__).resolve().parent.parent / 'scenarios' / 'v3block' / 'v0-table.py'
+_spec = importlib.util.spec_from_file_location('v0_table', TABLE)
+vt = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(vt)
+
+NR = 'not reported'
+MIB = 1048576
+STORE = 'SeaweedFS_filerStore_request_total{store="leveldb2",type="%s"}'
+HTTP = 'SeaweedFS_filer_request_total{code="200",type="GET"}'
+
+
+class Hist:
+    """A synthetic V0 history, as the executor writes it. Each operation adds
+    `finds` filer finds (and one insert when it has any); each observation
+    reads the counters first and last (its own listing adds 2 HTTP GETs in
+    between), and reads the owned holder's and master's peaks (reset or
+    read). Processes are launched inside operations (during), so their start
+    (clock ticks of 10 ms) is later than the observation before's now_ticks."""
+
+    def __init__(self):
+        self.recs, self.t = [], 0
+        self.finds, self.inserts, self.gets = 100, 10, 5
+        self.holders = {}   # volume -> {pid, start, process_id, passes, last_pass}
+        self.master = {'pid': 1000, 'start': '0'}
+
+    def ticks(self):
+        return self.t // 10000000
+
+    def _add(self, r, dt=1000000):
+        self.t += dt
+        r['seq'] = len(self.recs) + 1
+        r['mono_ns'] = self.t
+        self.recs.append(r)
+        return r['seq']
+
+    def header(self, pattern='perchunk', tags='swblock_lab_bigvol'):
+        self._add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header',
+                   'result': {'product_loop_interval': '', 'scale_pattern': pattern, 'build_tags': tags}})
+
+    def launch(self, vol, pid, process_id):
+        self.holders[vol] = {'pid': pid, 'start': str(self.ticks()), 'process_id': process_id, 'passes': 0, 'last_pass': None}
+
+    def op(self, verb, vol, args=None, outcome='ok', result=None, ms=5, finds=0, during=None, complete=True):
+        s = self._add({'kind': 'invoke', 'client': 'c1', 'op': 'M.A', 'verb': verb, 'volume': vol, 'args': args or {}})
+        self.t += ms * 1000000
+        if during:
+            during()
+        self.finds += finds
+        self.inserts += 1 if finds else 0
+        if complete:
+            self._add({'kind': 'complete', 'of': s, 'client': 'c1', 'op': 'M.A', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result or {}}, dt=0)
+
+    def counters(self):
+        return {STORE % 'find': self.finds, STORE % 'insert': self.inserts, HTTP: self.gets}
+
+    def proc(self, p, hwm, peaks):
+        if p is None:
+            return {'pid': None, 'start': None, 'VmHWMBytes': None, 'VmRSSBytes': None, 'reset': False, 'now_ticks': self.ticks(), 'why': 'port held by no process'}
+        return {'pid': p['pid'], 'start': p['start'], 'VmHWMBytes': hwm, 'VmRSSBytes': hwm // 2, 'reset': peaks == 'reset', 'now_ticks': self.ticks(), 'why': ''}
+
+    def observe(self, vol, cut_seq=None, last_cut=None, head=None, heap=None, rss=None, dirty=0, snaps=(),
+                hwm=64 * MIB, mhwm=52 * MIB, filer=True, peaks='reset', extra=None):
+        res = {'head': {'gen': 1}, 'snapshots': list(snaps)}
+        if filer:
+            res['filer_counters_start'] = self.counters()
+        h = self.holders.get(vol)
+        if h:
+            res['holder'] = {'process_id': h['process_id'], 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': h['last_pass'], 'passes_ok': h['passes']}
+        res['chunk_stats'] = None if cut_seq is None else {'CutSeq': cut_seq, 'LastCut': last_cut, 'DirtyChunks': dirty}
+        res['memory'] = None if heap is None else {'HeapAllocBytes': heap, 'RSSBytes': rss}
+        res['head_bytes'] = head
+        if peaks:
+            res['holder_proc'] = self.proc(h, hwm, peaks)
+            res['master_proc'] = self.proc(self.master, mhwm, peaks)
+        if filer:
+            self.gets += 2   # the observation's own listing reads
+            res['filer_counters_end'] = self.counters()
+        res.update(extra or {})
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'from_mono_ns': self.t + 1, 'result': res})
+
+    def verify(self, vol, depth='bindings', ms=40, code=0):
+        self.t += ms * 1000000
+        self.recs.append({'seq': len(self.recs) + 1, 'kind': 'observe', 'client': 'c1', 'verb': 'verify', 'volume': vol,
+                          'from_mono_ns': self.t - ms * 1000000, 'mono_ns': self.t,
+                          'result': {'verify': {'exit': code, 'text': ['{"Complete":true}']}, 'verify_depth': depth}})
+
+    def await_pass(self, vol, outcome='ok'):
+        self._add({'kind': 'observe', 'client': 'runner', 'verb': 'await', 'volume': vol,
+                   'result': {'volume': vol, 'field': 'holder.passes_ok', 'from': '0', 'to': '1', 'tries': 2, 'outcome': outcome, 'start': 'last'}}, dt=30 * 1000000)
+
+    def end(self):
+        self._add({'kind': 'end', 'result': {'open_invocations': 0}})
+
+    def write(self, d):
+        p = Path(d) / 'history.jsonl'
+        p.write_text(''.join(json.dumps(r) + '\n' for r in self.recs), encoding='utf-8')
+        return str(p)
+
+
+LC = {'CandidateChunks': 7, 'UploadedChunks': 6, 'BarrierPauseNs': 2500000}
+PASS = {'atNs': 9, 'planned': 4, 'plannedChunks': 2, 'plannedRoots': 1, 'plannedSegments': 1}
+
+
+def v0_history(size=1 << 40, pattern='perchunk', wall=1.0, tags='swblock_lab_bigvol'):
+    """The scenario's ruled operations, each between observations."""
+    h = Hist()
+    h.header(pattern, tags)
+    chunks = size // (4 * MIB)
+    h.observe('v1')
+    h.op('create', 'v1', {'size_bytes': size}, ms=int(3 * wall))
+    h.observe('v1')
+    h.op('attach', 'v1', {'server': 'a-v1'}, ms=int(100 * wall), during=lambda: h.launch('v1', 42, 'p1'))
+    h.observe('v1', cut_seq=0, head=40, heap=10 * MIB, rss=50 * MIB, hwm=60 * MIB)
+    if pattern == 'perchunk':
+        h.op('fill', 'v1', {'round': 'p2', 'chunks': chunks}, ms=int(1000 * wall))
+        h.observe('v1', cut_seq=0, head=40, heap=11 * MIB, rss=60 * MIB, dirty=chunks, hwm=70 * MIB)
+    h.op('cut', 'v1', {'timeout_seconds': 300}, ms=int(2000 * wall), finds=int(30 * wall),
+         result={'stats': {'candidateChunks': chunks, 'uploadedChunks': chunks, 'barrierPauseNs': 1500000}, 'noop': False})
+    h.observe('v1', cut_seq=1, last_cut=LC, head=300, heap=200 * MIB, rss=400 * MIB, hwm=int(512 * MIB * wall))
+    h.op('write', 'v1', {'lba': 0, 'round': 'c1'})
+    h.observe('v1', cut_seq=1, last_cut=LC, head=300, heap=200 * MIB, rss=400 * MIB, dirty=1, hwm=400 * MIB)
+    h.op('cut', 'v1', {'timeout_seconds': 300}, ms=int(50 * wall), finds=3,
+         result={'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 900000}})
+    h.observe('v1', cut_seq=2, last_cut=LC, head=310, heap=200 * MIB, rss=400 * MIB, hwm=401 * MIB)
+    h.verify('v1', ms=int(900 * wall))
+    h.observe('v1', cut_seq=2, last_cut=LC, head=310, heap=200 * MIB, rss=400 * MIB, hwm=401 * MIB)
+    # A snapshot cuts: its stats come from LastCut, CutSeq 2 -> 3.
+    h.op('snapshot', 'v1', {'name': 's1'}, ms=int(60 * wall), finds=2)
+    h.observe('v1', cut_seq=3, last_cut={'CandidateChunks': 0, 'UploadedChunks': 0, 'BarrierPauseNs': 400000}, head=420,
+              heap=201 * MIB, rss=401 * MIB, snaps=['s1'], hwm=402 * MIB)
+    h.op('kill', '', {'process': 'blockvolume:0', 'volume': 'v1', 'signal': 'TERM'}, ms=200, during=lambda: h.holders.pop('v1'))
+    h.observe('v1', snaps=['s1'])
+    h.op('restart', '', {'process': 'blockvolume:0', 'volume': 'v1'}, ms=int(400 * wall), during=lambda: h.launch('v1', 43, 'p2'))
+    h.observe('v1', cut_seq=0, head=420, heap=90 * MIB, rss=300 * MIB, snaps=['s1'], hwm=310 * MIB)
+    h.op('cut', 'v1', {'timeout_seconds': 300}, ms=int(70 * wall), result={'stats': {'candidateChunks': 1, 'uploadedChunks': 0, 'barrierPauseNs': 0}})
+    h.observe('v1', cut_seq=1, last_cut=LC, head=420, heap=95 * MIB, rss=310 * MIB, snaps=['s1'], hwm=320 * MIB)
+    # Cleaning at N = 1: the snapshot delete, then the await of the pass.
+    h.op('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, ms=20, finds=1)
+    h.observe('v1', cut_seq=1, last_cut=LC, head=330, hwm=330 * MIB, peaks='read')
+    h.holders['v1'].update(passes=1, last_pass=PASS)
+    h.observe('v1', cut_seq=1, last_cut=LC, head=330, hwm=350 * MIB, peaks='read')
+    h.await_pass('v1')
+    h.observe('v1', cut_seq=1, last_cut=LC, head=330, hwm=350 * MIB)
+    h.observe('v2')
+    h.op('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, ms=int(300 * wall))
+    h.observe('v2')
+    h.op('attach', 'v2', {'server': 'a-v2'}, ms=int(500 * wall), during=lambda: h.launch('v2', 44, 'p3'))
+    h.observe('v2', cut_seq=0, head=50, heap=30 * MIB, rss=80 * MIB, hwm=90 * MIB)
+    h.observe('v1', cut_seq=1, last_cut=LC, head=420, heap=95 * MIB, rss=310 * MIB, hwm=320 * MIB)
+    h.op('kill', '', {'process': 'blockmaster', 'signal': 'TERM'}, ms=100, during=lambda: setattr(h, 'master', None))
+    h.observe('v1', cut_seq=1, last_cut=LC, head=420, heap=95 * MIB, rss=310 * MIB, hwm=320 * MIB)
+    h.op('restart', '', {'process': 'blockmaster'}, ms=int(800 * wall), during=lambda: setattr(h, 'master', {'pid': 1001, 'start': str(h.ticks())}))
+    h.observe('v1', cut_seq=1, last_cut=LC, head=420, heap=95 * MIB, rss=310 * MIB, hwm=320 * MIB, mhwm=int(80 * MIB * wall))
+    h.observe('v2', cut_seq=0, head=50, hwm=90 * MIB)
+    h.op('stop', 'v2', {'server': 'a-v2', 'epoch': 1}, ms=300, during=lambda: h.holders.pop('v2'))
+    h.observe('v2')
+    h.op('delete', 'v2', {'layout_id': 'x', 'request': 'delete-v2', 'attempt': 1}, ms=int(600 * wall))
+    h.observe('v2')
+    return h
+
+
+def rows_by_op(rows):
+    return {(r['volume'], r['op']): r for r in rows}
+
+
+class Rows(unittest.TestCase):
+    def setUp(self):
+        self.rows = vt.rows_of(v0_history().recs, 'r1')
+        self.by = rows_by_op(self.rows)
+
+    def test_one_row_per_operation_verify_and_cleaning(self):
+        ops = [(r['volume'], r['op'], r['after']) for r in self.rows]
+        self.assertEqual(ops, [
+            ('v1', 'create#1', '-'), ('v1', 'attach#1', 'create'), ('v1', 'fill#1', 'attach'), ('v1', 'cut#1', 'fill'),
+            ('v1', 'write#1', 'cut'), ('v1', 'cut#2', 'write'), ('v1', 'verify(bindings)#1', 'cut'), ('v1', 'snapshot#1', 'verify(bindings)'),
+            ('v1', 'kill#1', 'snapshot'), ('v1', 'restart#1', 'kill'), ('v1', 'cut#3', 'restart'), ('v1', 'snapshot_delete#1', 'cut'),
+            ('v1', 'clean#1', 'snapshot_delete'), ('v2', 'restore#1', '-'), ('v2', 'attach#1', 'restore'),
+            ('v1', 'kill#2', 'clean'), ('v1', 'restart#2', 'kill'), ('v2', 'stop#1', 'attach'), ('v2', 'delete#1', 'stop')])
+        # Every window is proved but the snapshot delete's: the await of the
+        # pass it kicked starts in it (its first try is that window's end).
+        self.assertEqual([(r['op'], r['window']) for r in self.rows if r['window'] != 'proved'], [('snapshot_delete#1', 'combined with await')])
+
+    def test_s_pattern_measures_and_tags(self):
+        for r in self.rows:
+            self.assertEqual((r['S'], r['pattern'], r['build_tags']), (1 << 40, 'perchunk', 'swblock_lab_bigvol'), r)
+            self.assertTrue(r['measures'].startswith('workload pattern perchunk'), r['measures'])
+            self.assertIn('not an observed state', r['measures'])
+        z = vt.rows_of(v0_history(pattern='zero').recs, 'r1')
+        self.assertTrue(all(r['measures'].startswith('workload pattern zero') for r in z))
+        self.assertTrue(all('not a stand-in for perchunk' in r['measures'] for r in z))
+
+    def test_c_n_v(self):
+        self.assertEqual((self.by[('v1', 'cut#1')]['C'], self.by[('v1', 'cut#2')]['C']), (262144, 1))
+        self.assertEqual((self.by[('v1', 'verify(bindings)#1')]['N'], self.by[('v1', 'cut#3')]['N'], self.by[('v1', 'clean#1')]['N']), (0, 1, 1))
+        self.assertEqual((self.by[('v1', 'create#1')]['V'], self.by[('v1', 'attach#1')]['V'], self.by[('v2', 'attach#1')]['V'], self.by[('v2', 'delete#1')]['V']), (0, 1, 2, 2))
+        # No holder status before the create or the restart: C not reported.
+        self.assertEqual((self.by[('v1', 'create#1')]['C'], self.by[('v1', 'restart#1')]['C']), (NR, NR))
+
+    def test_a_cut_from_its_answer(self):
+        r = self.by[('v1', 'cut#1')]
+        self.assertEqual((r['candidates'], r['uploaded'], r['pause_ms'], r['cut_source'], r['wall_ms']), (262144, 262144, 1.5, 'answer', 2000.0))
+        self.assertEqual((r['head_bytes'], r['heap_mib'], r['rss_mib'], r['holder_peak_mib']), (300, 200.0, 400.0, 512.0))
+        # A 0 the product reported is a 0.
+        r = self.by[('v1', 'cut#3')]
+        self.assertEqual((r['uploaded'], r['pause_ms']), (0, 0.0))
+
+    def test_another_operation_from_last_cut_when_cut_seq_rose(self):
+        r = self.by[('v1', 'snapshot#1')]
+        self.assertEqual((r['candidates'], r['uploaded'], r['pause_ms'], r['cut_source']), (0, 0, 0.4, 'LastCut'))
+        r = self.by[('v1', 'write#1')]
+        # The same holder counted no new pass: "no pass", a fact.
+        self.assertEqual((r['candidates'], r['cut_source'], r['cleaning']), ('no cut', 'CutSeq unchanged', 'no pass'))
+
+    def test_the_filer_requests_of_the_window(self):
+        r = self.by[('v1', 'cut#1')]
+        self.assertEqual((r['filer_store'], r['filer_store_total'], r['filer_http_total']), ({'find': 30, 'insert': 1}, 31, 0))
+        r = self.by[('v1', 'write#1')]
+        self.assertEqual((r['filer_store'], r['filer_store_total']), ({'find': 0, 'insert': 0}, 0))
+
+    def test_the_cleaning_row(self):
+        r = self.by[('v1', 'clean#1')]
+        self.assertEqual(r['cleaning'], {'planned': 4, 'chunks': 2, 'roots': 1, 'segments': 1})
+        self.assertEqual((r['outcome'], r['wall_ms'], r['holder_peak_mib']), ('ok', 52.0, 350.0))
+        # The polling observations' own listing reads are inside the window.
+        self.assertEqual((r['filer_store_total'], r['filer_http_total']), (2, 2))
+
+    def test_peaks(self):
+        # Launched inside the operation (start after the reading before).
+        self.assertEqual(self.by[('v1', 'attach#1')]['holder_peak_mib'], 60.0)
+        self.assertEqual(self.by[('v1', 'restart#1')]['holder_peak_mib'], 310.0)
+        self.assertEqual(self.by[('v1', 'restart#2')]['master_peak_mib'], 80.0)
+        # The same owned identity, reset by the observation before.
+        self.assertEqual(self.by[('v1', 'create#1')]['master_peak_mib'], 52.0)
+
+    def test_the_master_restart_and_the_verify(self):
+        r = self.by[('v1', 'restart#2')]
+        self.assertEqual((r['wall_ms'], r['outcome']), (800.0, 'ok'))
+        r = self.by[('v1', 'verify(bindings)#1')]
+        self.assertEqual((r['wall_ms'], r['outcome'], r['S']), (900.0, 'exit 0', 1 << 40))
+
+    def test_the_restore_target_takes_its_sources_size(self):
+        self.assertEqual(self.by[('v2', 'attach#1')]['S'], 1 << 40)
+
+    def test_segment_and_manifest_counts_are_never_reported(self):
+        for r in self.rows:
+            for k in ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes'):
+                self.assertEqual(r[k], NR, (r['op'], k))
+
+
+class NotReportedNeverZero(unittest.TestCase):
+    """Red controls: every absent source reads "not reported", never 0."""
+
+    def test_absent_sources(self):
+        h = Hist()
+        h.header()
+        h.op('create', 'v1', {'size_bytes': 1 << 30})
+        h.observe('v1', filer=False, peaks=None)   # no chunk_stats, memory, head_bytes, holder, peaks, filer
+        # A cut whose answer carries no stats (an unknown), between
+        # observations that hold none: nothing to take its numbers from.
+        h.op('cut', 'v1', {}, outcome='unknown', result={'detail': 'timeout after 330s'})
+        h.observe('v1', filer=False, peaks=None)
+        r = rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'cut#1')]
+        for k in ('C', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib', 'holder_peak_mib', 'master_peak_mib',
+                  'cleaning', 'cut_source', 'filer_store', 'filer_store_total', 'filer_http_total'):
+            self.assertEqual(r[k], NR, k)
+        for k, v in r.items():
+            if k in ('N', 'V'):
+                continue
+            self.assertFalse(v == 0 and not isinstance(v, bool), '%s reads 0 with no source' % k)
+
+    def test_no_header_no_create_no_observation(self):
+        h = Hist()
+        h.op('cut', 'v1', {}, result={})
+        r = vt.rows_of(h.recs, 'r1')[0]
+        for k in ('S', 'C', 'N', 'pattern', 'measures', 'build_tags', 'candidates', 'head_bytes', 'heap_mib', 'rss_mib', 'cleaning', 'filer_store_total'):
+            self.assertEqual(r[k], NR, k)
+        self.assertEqual(r['window'], 'no boundary observation')
+
+    def test_cut_seq_across_a_restart_is_not_compared(self):
+        # CutSeq counts in one holder process: another process after the
+        # operation makes the two readings incomparable.
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', cut_seq=5, last_cut={'CandidateChunks': 1})
+        h.op('restart', '', {'process': 'blockvolume:0', 'volume': 'v1'}, during=lambda: h.launch('v1', 43, 'p2'))
+        h.observe('v1', cut_seq=1, last_cut={'CandidateChunks': 9})
+        r = vt.rows_of(h.recs, 'r1')[0]
+        self.assertEqual((r['candidates'], r['cut_source']), (NR, NR))
+
+    def test_last_cut_without_its_fields(self):
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', cut_seq=1, last_cut={}, head=10, heap=1, rss=1)
+        h.op('snapshot', 'v1', {'name': 's'})
+        h.observe('v1', cut_seq=2, last_cut={'CandidateChunks': None}, head=None, heap=1, rss=None)
+        r = vt.rows_of(h.recs, 'r1')[0]
+        self.assertEqual((r['candidates'], r['uploaded'], r['pause_ms'], r['head_bytes'], r['rss_mib']), (NR, NR, NR, NR, NR))
+
+    def test_red_a_writer_that_defaults_to_zero_is_caught(self):
+        # The seeded defect: a finish() that writes 0 for an absent value.
+        # The same assertion as above fails on it.
+        bad = lambda row: {k: (0 if row.get(k) is None else row[k]) for k in vt.COLUMNS}
+        h = Hist()
+        h.op('cut', 'v1', {}, result={})
+        good = vt.rows_of(h.recs, 'r1')[0]
+        orig = vt.finish
+        try:
+            vt.finish = bad
+            seeded = vt.rows_of(h.recs, 'r1')[0]
+        finally:
+            vt.finish = orig
+        self.assertEqual(good['candidates'], NR)
+        self.assertEqual(seeded['candidates'], 0, 'the seeded defect did not take')
+        self.assertNotEqual(seeded['candidates'], NR)
+
+
+class FilerCounters(unittest.TestCase):
+    """P1-2: a delta exists only where both readings report the series."""
+
+    def window(self, before, after):
+        h = Hist()
+        h.observe('v1', extra={'filer_counters_end': before})
+        h.op('cut', 'v1', {}, result={})
+        h.observe('v1', extra={'filer_counters_start': after})
+        r = vt.rows_of(h.recs, 'r1')[0]
+        return r['filer_store'], r['filer_store_total'], r['filer_http_total']
+
+    def test_both_readings_report_every_series(self):
+        self.assertEqual(self.window({STORE % 'find': 3, HTTP: 1}, {STORE % 'find': 5, HTTP: 4}), ({'find': 2}, 2, 3))
+
+    def test_red_empty_readings_are_not_zero(self):
+        self.assertEqual(self.window({}, {}), (NR, NR, NR))
+
+    def test_red_http_only_readings_make_no_store_requests(self):
+        self.assertEqual(self.window({HTTP: 1}, {HTTP: 4}), (NR, NR, 3))
+
+    def test_red_partial_readings(self):
+        # The store family in the reading before only, HTTP in the one after only.
+        self.assertEqual(self.window({STORE % 'find': 3}, {HTTP: 4}), ({'not comparable (one reading only)': 'find'}, NR, NR))
+
+    def test_red_a_newly_appearing_series_is_not_a_baseline_zero(self):
+        store, total, http = self.window({STORE % 'find': 3, HTTP: 1}, {STORE % 'find': 5, STORE % 'delete': 2, HTTP: 1})
+        self.assertEqual(total, NR)
+        self.assertEqual(store, {'find': 2, 'not comparable (one reading only)': 'delete'})
+        self.assertEqual(http, 0)
+
+    def test_red_a_counter_that_went_back(self):
+        self.assertEqual(self.window({STORE % 'find': 9, HTTP: 1}, {STORE % 'find': 3, HTTP: 1}), (NR, NR, 0))
+
+
+class Windows(unittest.TestCase):
+    """P2-4: only a proved window is one operation's."""
+
+    def test_red_an_intervening_operation_combines_the_window(self):
+        # The scenario's old release, then stop, with no observation between.
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', cut_seq=1, last_cut=LC)
+        h.op('release', 'v1', {'target': 'v2'}, finds=4)
+        h.op('stop', 'v1', {}, finds=6)
+        h.observe('v1', cut_seq=2, last_cut=LC)
+        rows = rows_by_op(vt.rows_of(h.recs, 'r1'))
+        for op, other in (('release#1', 'stop'), ('stop#1', 'release')):
+            r = rows[('v1', op)]
+            self.assertEqual(r['window'], 'combined with ' + other, op)
+            for k in ('filer_store', 'filer_store_total', 'filer_http_total', 'holder_peak_mib', 'master_peak_mib', 'cleaning', 'candidates', 'cut_source'):
+                self.assertEqual(r[k], NR, (op, k))
+
+    def test_red_cleaning_needs_a_prior_reading_of_the_same_holder(self):
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', peaks=None, filer=False, extra={'holder': None})   # no holder reading before
+        h.op('snapshot_delete', 'v1', {'name': 's1'})
+        h.holders['v1'].update(passes=1, last_pass=PASS)
+        h.observe('v1')
+        h.await_pass('v1')
+        self.assertEqual(rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'clean#1')]['cleaning'], NR)
+
+    def test_red_cleaning_in_another_holder_is_not_a_pass(self):
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1')
+        h.op('snapshot_delete', 'v1', {'name': 's1'})
+        h.launch('v1', 43, 'p2')
+        h.holders['v1'].update(passes=1, last_pass=PASS)
+        h.observe('v1')
+        h.await_pass('v1')
+        self.assertEqual(rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'clean#1')]['cleaning'], NR)
+
+    def test_an_unchanged_holder_count_is_no_pass(self):
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.holders['v1'].update(passes=3, last_pass=PASS)
+        h.observe('v1')
+        h.op('snapshot_delete', 'v1', {'name': 's1'})
+        h.observe('v1')
+        h.await_pass('v1', outcome='unknown')
+        self.assertEqual(rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'clean#1')]['cleaning'], 'no pass')
+
+
+class Overlaps(unittest.TestCase):
+    """P2 (second round): a window is checked against every other
+    operation's WORK INTERVAL, not its invocation's position."""
+
+    def recs(self, events):
+        # events: ('inv', name) | ('comp', name, outcome) | ('obs',) |
+        # ('verify', from_offset_ms); one millisecond apart.
+        h, seqs = Hist(), {}
+        h.launch('v1', 42, 'p1')
+        for e in events:
+            if e[0] == 'inv':
+                seqs[e[1]] = h._add({'kind': 'invoke', 'client': 'c1', 'op': 'M.A', 'verb': e[1], 'volume': 'v1', 'args': {}})
+            elif e[0] == 'comp':
+                h._add({'kind': 'complete', 'of': seqs[e[1]], 'client': 'c1', 'op': 'M.A', 'verb': e[1], 'volume': 'v1', 'outcome': e[2], 'result': {}})
+            elif e[0] == 'obs':
+                h.observe('v1', cut_seq=1, last_cut=LC)
+            else:
+                h.t += 1000000
+                h.recs.append({'seq': len(h.recs) + 1, 'kind': 'observe', 'client': 'c1', 'verb': 'verify', 'volume': 'v1',
+                               'from_mono_ns': h.t - e[1] * 1000000, 'mono_ns': h.t, 'result': {'verify': {'exit': 0, 'text': []}}})
+        return rows_by_op(vt.rows_of(h.recs, 'r1'))
+
+    def test_red_an_overlapping_earlier_operation(self):
+        # invoke A, the observation before, invoke B, complete A, complete B,
+        # the observation after: the work of A overlaps the window of B.
+        rows = self.recs([('obs',), ('inv', 'snapshot'), ('obs',), ('inv', 'cut'), ('comp', 'snapshot', 'ok'), ('comp', 'cut', 'ok'), ('obs',)])
+        r = rows[('v1', 'cut#1')]
+        self.assertEqual(r['window'], 'combined with snapshot')
+        for k in ('filer_store_total', 'holder_peak_mib', 'cleaning', 'candidates'):
+            self.assertEqual(r[k], NR, k)
+
+    def test_red_an_open_or_unknown_earlier_operation(self):
+        for name, ev in (('open', []), ('unknown', [('comp', 'snapshot', 'unknown')])):
+            rows = self.recs([('obs',), ('inv', 'snapshot')] + ev + [('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('obs',)])
+            self.assertEqual(rows[('v1', 'cut#1')]['window'], 'combined with snapshot', name)
+
+    def test_red_a_timed_observation_that_starts_early(self):
+        # A verify recorded after the cut, its reading started before the
+        # observation before: it overlaps the window of the cut.
+        rows = self.recs([('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('verify', 10), ('obs',)])
+        self.assertEqual(rows[('v1', 'cut#1')]['window'], 'combined with verify')
+
+    def test_sequential_operations_are_proved(self):
+        rows = self.recs([('obs',), ('inv', 'snapshot'), ('comp', 'snapshot', 'ok'), ('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('obs',)])
+        self.assertEqual((rows[('v1', 'snapshot#1')]['window'], rows[('v1', 'cut#1')]['window']), ('proved', 'proved'))
+        # The sequential combined control: two operations, no observation between.
+        rows = self.recs([('obs',), ('inv', 'release'), ('comp', 'release', 'ok'), ('inv', 'stop'), ('comp', 'stop', 'ok'), ('obs',)])
+        self.assertEqual((rows[('v1', 'release#1')]['window'], rows[('v1', 'stop#1')]['window']), ('combined with stop', 'combined with release'))
+
+
+class Peaks(unittest.TestCase):
+    """P2-5: a peak needs a reset of the SAME identity, or a launch inside
+    the window; an unknown or changed identity alone proves nothing."""
+
+    def peak(self, before, after):
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', extra={'holder_proc': before})
+        h.op('cut', 'v1', {}, result={})
+        h.observe('v1', extra={'holder_proc': after})
+        return vt.rows_of(h.recs, 'r1')[0]['holder_peak_mib']
+
+    A = {'pid': 42, 'start': '700', 'VmHWMBytes': 900 * MIB, 'VmRSSBytes': 1, 'reset': True, 'now_ticks': 800, 'why': ''}
+
+    def test_a_reset_of_the_same_identity(self):
+        self.assertEqual(self.peak(dict(self.A), dict(self.A, reset=True)), 900.0)
+
+    def test_red_a_read_without_a_reset(self):
+        self.assertEqual(self.peak(dict(self.A, reset=False), dict(self.A)), NR)
+
+    def test_red_an_unreadable_baseline(self):
+        unread = {'pid': None, 'start': None, 'VmHWMBytes': None, 'VmRSSBytes': None, 'reset': False, 'now_ticks': None, 'why': 'listener read exit 1'}
+        self.assertEqual(self.peak(unread, dict(self.A)), NR)
+
+    def test_red_a_replaced_process_that_predates_the_reading(self):
+        # Another identity after, started (tick 700) before the reading
+        # before (tick 800): it may predate the operation.
+        self.assertEqual(self.peak(dict(self.A, pid=41, start='100'), dict(self.A)), NR)
+
+    def test_a_process_launched_after_the_reading(self):
+        self.assertEqual(self.peak(dict(self.A, pid=41, start='100'), dict(self.A, start='801')), 900.0)
+
+
+def small(size, cut_outcome='ok', cut_ms=2000, verify_exit=0, n=0, tags='t1', complete=True, v=1):
+    """A short history: create, attach, one cut (its outcome), one verify."""
+    h = Hist()
+    h.header('perchunk', tags)
+    for i in range(1, v):
+        h.op('create', 'x%d' % i, {'size_bytes': size})
+    h.observe('v1')
+    h.op('create', 'v1', {'size_bytes': size})
+    h.observe('v1')
+    h.op('attach', 'v1', {}, during=lambda: h.launch('v1', 42, 'p1'))
+    snaps = ['s%d' % i for i in range(n)]
+    h.observe('v1', cut_seq=0, dirty=size // (4 * MIB), snaps=snaps)
+    h.op('cut', 'v1', {}, outcome=cut_outcome, ms=cut_ms, complete=complete,
+         result={'stats': {'candidateChunks': size // (4 * MIB), 'uploadedChunks': 1, 'barrierPauseNs': 1000}} if cut_outcome == 'ok' else {'detail': 'x'})
+    h.observe('v1', cut_seq=1, last_cut=LC, snaps=snaps)
+    h.verify('v1', ms=cut_ms // 2, code=verify_exit)
+    h.observe('v1', cut_seq=1, last_cut=LC, snaps=snaps)
+    return h
+
+
+SIZES = (64 << 30, 256 << 30, 1 << 40)
+
+
+class Projection(unittest.TestCase):
+    def rows(self, walls):
+        rows = []
+        for i, (s, w) in enumerate(zip(SIZES, walls)):
+            rows += vt.rows_of(v0_history(s, wall=w).recs, 'r%d' % (i + 1))
+        return rows
+
+    def test_a_linear_measure_projects_linearly_with_its_exponent_and_ratios(self):
+        proj, fits = vt.project(self.rows((1.0, 4.0, 16.0)), 10 << 40, 'perchunk')
+        r = {x['op']: x for x in proj}['cut#1']
+        self.assertEqual((r['S'], r['outcome'], r['run'], r['C'], r['N'], r['V']), (10 << 40, 'projected', 'projected', (10 << 40) // (4 * MIB), 0, 1))
+        self.assertTrue(r['basis'].startswith('projected: power fit over sizes 68719476736, 274877906944, 1099511627776'), r['basis'])
+        # 2000 ms at 64 GiB, x4 per x4 in S: S^1, so 10 TiB (160 x 64 GiB) is 320000 ms.
+        self.assertAlmostEqual(r['wall_ms'], 320000.0, places=0)
+        self.assertIn('wall_ms ~ S^1.00 (r2 1.000, 3 sizes; x4: x4.00, x4: x4.00)', r['fit'])
+        f = [f for f in fits if f['op'] == 'cut#1' and f['measure'] == 'wall_ms'][0]
+        self.assertAlmostEqual(f['exponent'], 1.0, places=6)
+        self.assertFalse(f['weak'])
+        self.assertEqual((r['segment_reads'], r['cleaning']), (NR, NR))
+
+    def test_red_a_quadratic_measure_shows_as_quadratic_never_linear(self):
+        proj, _ = vt.project(self.rows((1.0, 16.0, 256.0)), 10 << 40, 'perchunk')
+        r = {x['op']: x for x in proj}['cut#1']
+        self.assertIn('wall_ms ~ S^2.00', r['fit'])
+        self.assertIn('x4: x16.00, x4: x16.00', r['fit'])
+        self.assertAlmostEqual(r['wall_ms'], 2000.0 * 160 ** 2, delta=1.0)
+        xs = [s / float(64 << 30) for s in SIZES]
+        ys = [2000.0, 32000.0, 512000.0]
+        mx, my = sum(xs) / 3, sum(ys) / 3
+        slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+        self.assertGreater(abs(r['wall_ms'] - (my + slope * (160 - mx))), 0.5 * r['wall_ms'], 'the projection is the linear one')
+
+    def test_a_weak_fit_is_marked(self):
+        rows = []
+        for i, (s, w) in enumerate(zip(SIZES, (1.0, 9.0, 3.0))):
+            rows += vt.rows_of(v0_history(s, wall=w).recs, 'r%d' % (i + 1))
+        proj, fits = vt.project(rows, 10 << 40, 'perchunk')
+        f = [f for f in fits if f['op'] == 'cut#1' and f['measure'] == 'wall_ms'][0]
+        self.assertTrue(f['weak'])
+        self.assertIn('WEAK', {x['op']: x for x in proj}['cut#1']['fit'])
+
+    def test_red_no_projection_from_one_size_over_a_measured_size_or_of_zeros(self):
+        rows = vt.rows_of(v0_history(64 << 30).recs, 'r1')
+        self.assertEqual(vt.project(rows, 10 << 40, 'perchunk'), ([], []))
+        rows += vt.rows_of(v0_history(256 << 30).recs, 'r2')
+        self.assertEqual(vt.project(rows, 256 << 30, 'perchunk'), ([], []))
+        self.assertEqual(vt.project(rows, 10 << 40, 'zero'), ([], []))
+        proj, _ = vt.project(rows, 10 << 40, 'perchunk')
+        r = {x['op']: x for x in proj}['cut#3']
+        self.assertEqual(r['uploaded'], NR)
+        self.assertIn('uploaded not fitted (a value of 0 or less)', r['fit'])
+
+    def test_red_failed_or_incomplete_work_never_enters_a_fit(self):
+        # P1-1, through the real row builder and projector: ok cuts at 64 and
+        # 256 GiB (S^1); at 1 TiB a refusal, an unknown, an open invocation, or
+        # a verify that exited 3: each stays a diagnostic row, none is fitted.
+        for name, bad in (('refused', dict(cut_outcome='refused', cut_ms=1)), ('unknown', dict(cut_outcome='unknown', cut_ms=330000)),
+                          ('open', dict(complete=False, cut_ms=1)), ('verify exit 3', dict(verify_exit=3, cut_ms=1))):
+            rows = vt.rows_of(small(SIZES[0]).recs, 'r1') + vt.rows_of(small(SIZES[1], cut_ms=8000).recs, 'r2') + vt.rows_of(small(SIZES[2], **bad).recs, 'r3')
+            diag = rows_by_op([r for r in rows if r['run'] == 'r3'])
+            self.assertIn(('v1', 'cut#1'), diag, name)
+            proj, fits = vt.project(rows, 10 << 40, 'perchunk')
+            by = {x['op']: x for x in proj}
+            if name == 'verify exit 3':
+                v = by['verify(bindings)#1']
+                self.assertIn('2 sizes', v['fit'], name)
+                self.assertEqual(diag[('v1', 'verify(bindings)#1')]['outcome'], 'exit 3')
+            else:
+                c = by['cut#1']
+                self.assertIn('wall_ms ~ S^1.00 (r2 1.000, 2 sizes', c['fit'], name)
+                self.assertAlmostEqual(c['wall_ms'], 2000.0 * 160, delta=1.0, msg=name)
+                self.assertEqual([f['sizes'] for f in fits if f['op'] == 'cut#1' and f['measure'] == 'wall_ms'], [[SIZES[0], SIZES[1]]], name)
+
+    def test_a_proven_cleaning_is_projected(self):
+        proj, _ = vt.project(self.rows((1.0, 4.0, 16.0)), 10 << 40, 'perchunk')
+        self.assertIn('clean#1', {x['op'] for x in proj})
+
+    def test_red_an_unproven_cleaning_never_enters_a_fit(self):
+        # P1 (second round), through rows_of and project: the await answered
+        # ok, but no new pass of the same holder is proved (the holder was
+        # replaced, or there was no reading before): diagnostic rows only.
+        def unproven(size, how):
+            h = Hist()
+            h.header('perchunk', 't1')
+            h.observe('v1')
+            h.op('create', 'v1', {'size_bytes': size})
+            h.observe('v1')
+            h.op('attach', 'v1', {}, during=lambda: h.launch('v1', 42, 'p1'))
+            if how == 'no reading before':
+                h.observe('v1', extra={'holder': None})
+            else:
+                h.observe('v1')
+            h.op('snapshot_delete', 'v1', {'name': 's1'}, ms=int(size >> 30))
+            if how == 'replaced':
+                h.launch('v1', 43, 'p2')
+            h.holders['v1'].update(passes=1, last_pass=PASS)
+            h.observe('v1')
+            h.await_pass('v1', outcome='ok')
+            return h
+        for how in ('replaced', 'no reading before'):
+            rows = vt.rows_of(unproven(SIZES[0], how).recs, 'r1') + vt.rows_of(unproven(SIZES[1], how).recs, 'r2')
+            cleans = [r for r in rows if r['op'] == 'clean#1']
+            self.assertEqual([(r['outcome'], r['cleaning']) for r in cleans], [('ok', NR), ('ok', NR)], how)
+            proj, fits = vt.project(rows, 10 << 40, 'perchunk')
+            self.assertNotIn('clean#1', {x['op'] for x in proj}, how)
+            self.assertFalse([f for f in fits if f['op'] == 'clean#1'], how)
+
+    def test_red_cohorts_never_mix_n_v_or_builds(self):
+        # P2-3: the same cut at different N, V or build is not one S slope.
+        for name, kw in (('N', dict(n=10)), ('V', dict(v=2)), ('tags', dict(tags='t2'))):
+            rows = vt.rows_of(small(SIZES[0]).recs, 'r1') + vt.rows_of(small(SIZES[1], cut_ms=8000, **kw).recs, 'r2')
+            proj, _ = vt.project(rows, 10 << 40, 'perchunk')
+            self.assertNotIn('cut#1', {x['op'] for x in proj}, name)
+        # Same cohort: projected, its labels the cohort's, whatever the order.
+        a, b = vt.rows_of(small(SIZES[0], n=10).recs, 'r1'), vt.rows_of(small(SIZES[1], cut_ms=8000, n=10).recs, 'r2')
+        p1, f1 = vt.project(a + b, 10 << 40, 'perchunk')
+        p2, f2 = vt.project(b + a, 10 << 40, 'perchunk')
+        self.assertEqual((p1, f1), (p2, f2))
+        c = {x['op']: x for x in p1}['cut#1']
+        self.assertEqual((c['N'], c['V'], c['build_tags'], c['C']), (10, 1, 't1', (10 << 40) // (4 * MIB)))
+
+    def test_power_fit(self):
+        b, k, r2 = vt.power_fit([(1, 3.0), (2, 12.0), (4, 48.0)])
+        self.assertAlmostEqual(b, 2.0)
+        self.assertAlmostEqual(k, 3.0)
+        self.assertAlmostEqual(r2, 1.0)
+        self.assertIsNone(vt.power_fit([(1, 3.0), (1, 4.0)]))
+        self.assertIsNone(vt.power_fit([(1, 0.0), (2, 4.0)]))
+        self.assertTrue(math.isfinite(vt.power_fit([(1, 2.0), (2, 2.0)])[0]))
+        self.assertEqual(vt.ratios([(1, 2.0), (4, 8.0), (16, 64.0)]), ['x4: x4.00', 'x4: x8.00'])
+
+
+class Main(unittest.TestCase):
+    def test_writes_json_and_markdown_from_the_history_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            hs = []
+            for i, s in enumerate((64 << 30, 256 << 30)):
+                sub = Path(d, str(i))
+                sub.mkdir()
+                hs.append(v0_history(s).write(sub))
+            out_j, out_m = str(Path(d) / 't.json'), str(Path(d) / 't.md')
+            self.assertEqual(vt.main(hs + ['--json', out_j, '--md', out_m, '--project-size', str(10 << 40)]), 0)
+            j = json.loads(Path(out_j).read_text(encoding='utf-8'))
+            self.assertEqual(j['columns'], list(vt.COLUMNS))
+            self.assertEqual(len([r for r in j['rows'] if r['basis'] == 'measured']), 38)
+            self.assertTrue(j['fits'])
+            md = Path(out_m).read_text(encoding='utf-8')
+            self.assertTrue(md.startswith('Pattern perchunk: workload pattern perchunk'), md[:80])
+            self.assertIn('| r1 | 68719476736 |', md)
+            self.assertIn('| projected | 10995116277760 |', md)
+            self.assertIn('Fits (projected values are labelled projected; r2 below 0.99 is WEAK):', md)
+            self.assertIn(NR, md)
+
+
+class Checkers(unittest.TestCase):
+    """The scenario's checkers read a V0 history (its fill verb too)."""
+
+    def test_c0_passes_a_v0_history(self):
+        h = v0_history()
+        h.end()
+        lines = [json.dumps(r) for r in h.recs]
+        with contextlib.redirect_stdout(io.StringIO()):
+            v = hc.check(lines)
+        self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+
+
+if __name__ == '__main__':
+    unittest.main()

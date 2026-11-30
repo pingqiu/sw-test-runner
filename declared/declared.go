@@ -369,17 +369,41 @@ type Variant struct {
 	// RunnerDeadlineSeconds is the runner's bound on the command, not a
 	// product bound: at it the command's session is killed (what survives
 	// is abandoned and recorded) and the operation is unknown.
-	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
-	Decode                Decode `json:"decode"`
+	RunnerDeadlineSeconds int `json:"runner_deadline_seconds"`
+	// PlusParam, when set, grows the runner deadline by that int param's
+	// seconds (its default when absent): a command whose own bound is a
+	// step param (the product's --timeout) keeps the runner's deadline above
+	// it, so the deadline still ends only a call that does not answer.
+	PlusParam *PlusParam `json:"plus_param,omitempty"`
+	Decode    Decode     `json:"decode"`
 	// Cite is where the product states the command and its flags.
 	Cite string `json:"cite"`
+}
+
+// Deadline is the variant's runner deadline for a step whose int params
+// have the values vals: its declared seconds plus PlusParam's.
+func (v *Variant) Deadline(vals map[string]string) time.Duration {
+	d := time.Duration(v.RunnerDeadlineSeconds) * time.Second
+	if p := v.PlusParam; p != nil {
+		n, err := strconv.Atoi(vals[p.Name])
+		if err != nil {
+			n = p.Default
+		}
+		d += time.Duration(max(n, 0)) * time.Second
+	}
+	return d
 }
 
 // Decode turns the command's answer into an outcome and result fields.
 //
 // Kind "error_body": exit 0 is ok; otherwise stdout is the product's JSON
 // error body {code, message} and the outcome table decides (action, path,
-// code, message); no body is unknown. The detail is "code: message".
+// code, message); no body is unknown. The detail is "code: message". On ok,
+// ResultOK maps a result field to a dotted path in stdout's JSON body (the
+// product's typed ok answer): the value there is recorded as it is; a path
+// the body does not hold is left out (never recorded as zero), and a body
+// that is not a JSON object records ok_body_unread with why. The outcome
+// stays ok either way: exit 0 decided it.
 // Answer "http_status_last_line": stdout's last line is an HTTP status (200
 // counts as exit 0, any other as 1) and the body precedes it; a command
 // that fails or exits non-zero is TransportFailure (template over {{exit}}).
@@ -815,6 +839,9 @@ func (a *Action) check(keys, run map[string]bool) error {
 		if len(v.Command) == 0 || strings.TrimSpace(v.Cite) == "" || v.RunnerDeadlineSeconds <= 0 {
 			return fmt.Errorf("%s: command, cite and a positive runner_deadline_seconds are required", at)
 		}
+		if p := v.PlusParam; p != nil && (!ints[p.Name] || p.Default < 0) {
+			return fmt.Errorf("%s: plus_param %q must name an int param, with a default of 0 or more", at, p.Name)
+		}
 		if err := base(v.Netns); err != nil {
 			return fmt.Errorf("%s: netns: %w", at, err)
 		}
@@ -826,6 +853,14 @@ func (a *Action) check(keys, run map[string]bool) error {
 		case "error_body":
 			if d.Path == "" {
 				return fmt.Errorf("%s: error_body needs the path the outcome table names", at)
+			}
+			if len(d.Result) != 0 {
+				return fmt.Errorf("%s: an error body records only result_ok (paths in the ok answer)", at)
+			}
+			for k, path := range d.ResultOK {
+				if k == "" || k == "detail" || k == "effect" || k == okBodyUnread || strings.TrimSpace(path) == "" || strings.Contains(path, "..") || strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") {
+					return fmt.Errorf("%s: result_ok %q -> %q: a field (not detail, effect or %s) and a dotted path", at, k, path, okBodyUnread)
+				}
 			}
 			switch d.Answer {
 			case "":
@@ -1613,7 +1648,7 @@ func (a *Action) boolParam(name string, params map[string]string) bool {
 // once runs the command and decodes its answer; transport is true when the
 // command could not be run (or, for an HTTP answer, did not answer).
 func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, map[string]any, bool) {
-	deadline := time.Duration(v.RunnerDeadlineSeconds) * time.Second
+	deadline := v.Deadline(s.vals)
 	if x.Deadline != nil {
 		deadline = x.Deadline(deadline)
 	}
@@ -1663,6 +1698,9 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		if effect != nil {
 			res["effect"] = effect
 		}
+		if out == tr.OutcomeOK && len(d.ResultOK) > 0 {
+			okBody(res, d.ResultOK, stdout)
+		}
 		return out, res, false
 	case "self_reported":
 		if err != nil {
@@ -1707,6 +1745,44 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		return out, res, false
 	}
 	return tr.OutcomeUnknown, map[string]any{"detail": "decode kind " + d.Kind}, false
+}
+
+// okBodyUnread is the result field of an ok error_body answer whose body
+// is not a JSON object: why its result_ok fields are not recorded.
+const okBodyUnread = "ok_body_unread"
+
+// okBody records, from an ok answer's JSON body, the value at each
+// result_ok path (numbers kept exact); a path the body does not hold is
+// left out, and a body that is not a JSON object records okBodyUnread.
+func okBody(res map[string]any, fields map[string]string, stdout string) {
+	d := json.NewDecoder(strings.NewReader(strings.TrimSpace(stdout)))
+	d.UseNumber()
+	var body map[string]any
+	if err := d.Decode(&body); err != nil || body == nil {
+		why := "the ok answer is not a JSON object"
+		if err != nil {
+			why += ": " + err.Error()
+		}
+		res[okBodyUnread] = why
+		return
+	}
+	for k, path := range fields {
+		var cur any = body
+		for _, p := range strings.Split(path, ".") {
+			o, ok := cur.(map[string]any)
+			if !ok {
+				cur = nil
+				break
+			}
+			if cur, ok = o[p]; !ok {
+				cur = nil
+				break
+			}
+		}
+		if cur != nil {
+			res[k] = cur
+		}
+	}
 }
 
 // decodeSelf decodes a self-reported answer as encoding/json decodes a flat

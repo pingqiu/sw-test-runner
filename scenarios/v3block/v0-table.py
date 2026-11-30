@@ -1,0 +1,591 @@
+"""V0's baseline table, from run histories alone.
+
+    v0-table.py HISTORY [HISTORY ...] [--json OUT] [--md OUT]
+                [--project-size BYTES] [--project-pattern PATTERN]
+
+One row per operation of each history (an invoke and its complete), one per
+verify (an observation timed from its start to its record) and one per
+cleaning (a snapshot delete through the holder and the await of the pass it
+kicks). Every value comes from a typed record of that history, never from a
+log. The observations are the scenario's v3_op_observe of the row's volume
+right before and right after the operation; an operation with no volume (a
+master restart) takes the first observation after it, of any volume, and the
+last before it of that volume.
+
+  S, C, N, V    the formula's variables: S the create's args.size_bytes of the
+                row's volume (a restore target: its source's); C the dirty
+                chunks when the operation starts (Chunk.Stats.DirtyChunks of
+                the observation before); N the snapshots present then (the
+                observation before: HEAD's snapshot names); V the volumes
+                that exist then (ok creates and restores, less ok deletes)
+  pattern, measures
+                the run header's scale_pattern, the WORKLOAD pattern (not an
+                observed state; the after column keeps the operation's
+                phase), and what it measures: zero (nothing written before
+                the first cut) exercises only the loops over chunk indices;
+                perchunk (one block in every chunk) also the manifests,
+                commit checks and HEAD's chunk map. One never stands in for
+                the other.
+  window        proved when no other operation's work interval (an
+                operation's invoke to its completion, open or unknown: to the
+                end; a verify's or an await's start to its record) overlaps
+                the window from the observation before's start to the end of
+                the one after;
+                otherwise "combined with ...", and every measure of the
+                window (filer requests, peaks, cleaning, a LastCut) is not
+                reported for the row: it is not this operation's alone
+  wall_ms       the complete's mono_ns minus the invoke's (a verify: its
+                record's mono_ns minus its from_mono_ns; a cleaning: from the
+                snapshot delete's invoke to the await's record, polled)
+  candidates, uploaded, pause_ms
+                a cut: the ok answer's stats (candidateChunks,
+                uploadedChunks, barrierPauseNs); any operation (a cut without
+                them too): the holder's Chunk.Stats.LastCut in the
+                observation after it, when its CutSeq rose from the
+                observation before it in the same holder process; "no cut"
+                when CutSeq did not move
+  head_bytes    the observation after: HEAD's FileSize in the filer listing
+  heap_mib, rss_mib
+                the observation after: the holder's /status Memory
+                (HeapAllocBytes, RSSBytes), at that point in time
+  holder_peak_mib, master_peak_mib
+                the peak resident memory during the operation: VmHWM of the
+                observation after, when the observation before reset it for
+                the SAME owned identity (pid and start), or the process was
+                launched after the observation before (its start later than
+                that reading's now_ticks); an unknown or changed identity
+                alone proves nothing
+  cleaning      the observation after: Maintenance.lastPass planned (chunks,
+                roots, segments), when the SAME holder process counted a new
+                completed pass (passes_ok rose); "no pass" when it did not
+  filer_store, filer_store_total, filer_http_total
+                filer requests: the filer's own counters
+                (SeaweedFS_filerStore_request_total by type: find, insert,
+                update, delete, list; SeaweedFS_filer_request_total), read
+                last by the observation before and first by the one after;
+                their difference is the operation's (plus a cleaning's
+                polling observations). A series counts only when both
+                readings report it, a total only when every series of its
+                family is in both. These are the filer's counts, not the
+                product's segment or manifest counts.
+  segment_reads, segment_writes, manifest_reads, manifest_writes
+                not reported by the product: always "not reported"
+
+A value the history does not hold reads "not reported", never 0 (a 0 in the
+table is a 0 the product reported).
+
+--project-size adds, for --project-pattern (default perchunk), one row per
+cohort measured at two or more sizes and not at BYTES. A cohort is one
+operation (op, after) at one N, V, build and C relationship to S; only
+completed ok work with a timing enters it (a refusal, an unknown, an open
+invocation or a verify that did not exit 0 stays a diagnostic row). Each
+numeric measure is fitted as a power of S (least squares on log S, log
+value), its exponent printed in the fit column (1 linear, 2 quadratic, 0
+constant) with the successive ratios over increasing S (so curvature
+shows) and WEAK when r2 is below 0.99, and evaluated at BYTES; the row's
+basis says "projected" and the sizes it came from. A measure with a value
+of 0 or less is not fitted. A projected row never replaces a measured one.
+"""
+
+import argparse
+import json
+import math
+import re
+import sys
+
+NR = 'not reported'
+NO_CUT = 'no cut'
+NO_PASS = 'no pass'
+MEASURES = {
+    'zero': 'workload pattern zero (the run writes no data before its first cut: chunks absent), not an observed state: exercises the loops over chunk indices (scans, per-chunk slice, presence file, maps sized by S); not a stand-in for perchunk',
+    'perchunk': 'workload pattern perchunk (one block written in every chunk by the fill), not an observed state: present chunks, so manifests, commit checks and HEAD chunk map grow with S, plus the index loops',
+}
+COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
+           'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
+           'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
+           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'basis', 'fit')
+NUMERIC = ('wall_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib',
+           'holder_peak_mib', 'master_peak_mib', 'filer_store_total', 'filer_http_total')
+NEVER_REPORTED = ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes')
+STORE = 'SeaweedFS_filerStore_request_total'
+HTTP = 'SeaweedFS_filer_request_total'
+CHUNK = 4 << 20
+WEAK_R2 = 0.99
+PROVED = 'proved'
+
+
+def _int(v):
+    """v as an int when it is one (a JSON integer, never a bool), else None."""
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v
+
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def load(path):
+    recs = []
+    with open(path, encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                recs.append(json.loads(line))
+    return recs
+
+
+def _res(obs):
+    return (obs or {}).get('result') or {}
+
+
+def _volume_of(inv):
+    if inv.get('volume'):
+        return inv['volume']
+    v = (inv.get('args') or {}).get('volume')
+    return v if isinstance(v, str) and v else ''
+
+
+def _cut_seq(obs):
+    st = _res(obs).get('chunk_stats')
+    return _int(st.get('CutSeq')) if isinstance(st, dict) else None
+
+
+def _process(obs):
+    h = _res(obs).get('holder')
+    p = h.get('process_id') if isinstance(h, dict) else None
+    return p if isinstance(p, str) and p else None
+
+
+def _ms(ns):
+    n = _num(ns)
+    return None if n is None else round(n / 1e6, 3)
+
+
+def _mib(b):
+    n = _int(b)
+    return None if n is None else round(n / 1048576.0, 1)
+
+
+def _cut_columns(verb, comp, before, after):
+    """(candidates, uploaded, pause_ms, source)."""
+    stats = ((comp or {}).get('result') or {}).get('stats') if verb == 'cut' else None
+    if isinstance(stats, dict):
+        return (_int(stats.get('candidateChunks')), _int(stats.get('uploadedChunks')),
+                _ms(stats.get('barrierPauseNs')), 'answer')
+    sb, sa = _cut_seq(before), _cut_seq(after)
+    if sb is None or sa is None or _process(before) is None or _process(before) != _process(after):
+        return None, None, None, NR
+    if sa == sb:
+        return NO_CUT, NO_CUT, NO_CUT, 'CutSeq unchanged'
+    last = _res(after)['chunk_stats'].get('LastCut')
+    if sa < sb or not isinstance(last, dict):
+        return None, None, None, NR
+    return (_int(last.get('CandidateChunks')), _int(last.get('UploadedChunks')),
+            _ms(last.get('BarrierPauseNs')), 'LastCut')
+
+
+def _cleaning(before, after):
+    """A pass in the window, proved: the SAME holder process before and
+    after, and its completed passes counted up; "no pass" when they did not
+    move; None otherwise (no before reading, another holder, a count that
+    went back, or a last pass without its fields)."""
+    ha, hb = _res(after).get('holder'), _res(before).get('holder')
+    if not isinstance(ha, dict) or not isinstance(hb, dict):
+        return None
+    pa, pb = ha.get('process_id'), hb.get('process_id')
+    na, nb = _int(ha.get('passes_ok')), _int(hb.get('passes_ok'))
+    if not isinstance(pa, str) or not pa or pa != pb or na is None or nb is None or na < nb:
+        return None
+    if na == nb:
+        return NO_PASS
+    last = ha.get('last_pass')
+    if not isinstance(last, dict):
+        return None
+    parts = [_int(last.get(k)) for k in ('planned', 'plannedChunks', 'plannedRoots', 'plannedSegments')]
+    if any(p is None for p in parts):
+        return None
+    return {'planned': parts[0], 'chunks': parts[1], 'roots': parts[2], 'segments': parts[3]}
+
+
+def _peak(before, after, key):
+    """The peak resident memory (MiB) during the window, or None. Proved
+    only by the SAME owned identity (pid and start) reset by the observation
+    before, or by a process launched after that observation's reading (its
+    start, in clock ticks since boot, later than the reading's now_ticks).
+    An unknown or changed identity alone proves nothing."""
+    pa, pb = _res(after).get(key), _res(before).get(key)
+    if not isinstance(pa, dict) or not isinstance(pb, dict) or _int(pa.get('VmHWMBytes')) is None or _int(pa.get('pid')) is None:
+        return None
+    if _int(pb.get('pid')) is not None and (pa.get('pid'), pa.get('start')) == (pb.get('pid'), pb.get('start')):
+        return _mib(pa['VmHWMBytes']) if pb.get('reset') is True else None
+    try:
+        launched = int(pa.get('start'))
+    except (TypeError, ValueError):
+        return None
+    since = _int(pb.get('now_ticks'))
+    if since is None or launched <= since:
+        return None
+    return _mib(pa['VmHWMBytes'])
+
+
+def _family(fb, fa, name):
+    """(total, by type, incomparable types) of one counter family over the
+    window: a series counts only when both readings report it; the total
+    only when every series of the family that either reports is in both.
+    (None, ...) when neither reports the family, or a series went back."""
+    keys = sorted(k for k in set(fb) | set(fa) if k.split('{', 1)[0] == name)
+    if not keys:
+        return None, None, None
+    total, by, incomparable, ok = 0, {}, [], True
+    for k in keys:
+        t = re.search(r'type="([^"]*)"', k)
+        t = t.group(1) if t else '?'
+        a, b = _num(fa.get(k)), _num(fb.get(k))
+        if a is None or b is None:
+            incomparable.append(t)
+            ok = False
+            continue
+        if a < b:
+            return None, None, None   # the filer restarted: its counters began again
+        by[t] = by.get(t, 0) + (a - b)
+        total += a - b
+    return (total if ok else None), by, sorted(set(incomparable))
+
+
+def _filer(before, after):
+    """(store by type, store total, http total) of the window; each None
+    when not reported by both readings."""
+    fb, fa = _res(before).get('filer_counters_end'), _res(after).get('filer_counters_start')
+    if not isinstance(fb, dict) or not isinstance(fa, dict):
+        return None, None, None
+    store, by, inc = _family(fb, fa, STORE)
+    http, _, _ = _family(fb, fa, HTTP)
+    if by is not None and inc:
+        by = dict(by, **{'not comparable (one reading only)': ', '.join(inc)})
+    return (dict(sorted(by.items())) if by is not None else None), store, http
+
+
+def _n(obs):
+    s = _res(obs).get('snapshots')
+    return len(s) if isinstance(s, list) else None
+
+
+def _c(obs):
+    st = _res(obs).get('chunk_stats')
+    return _int(st.get('DirtyChunks')) if isinstance(st, dict) else None
+
+
+INF = float('inf')
+
+
+def intervals(recs):
+    """(seq, label, start, end) of every operation and timed observation of
+    the history, in its runner clock (mono_ns): an operation from its invoke
+    to its completion, its end open (infinite) when it never completed or
+    completed unknown (the work may go on); a verify from its from_mono_ns to
+    its record; an await from the start of its first try (the observations
+    of its volume right before it) to its record."""
+    comps = {r['of']: r for r in recs if r.get('kind') == 'complete'}
+    out = []
+    for i, r in enumerate(recs):
+        if r.get('kind') == 'invoke':
+            c = comps.get(r['seq'])
+            end = INF if c is None or c.get('outcome') == 'unknown' else c.get('mono_ns', INF)
+            out.append((r['seq'], r.get('verb') or '?', r.get('mono_ns', 0), end))
+        elif r.get('kind') == 'observe' and r.get('verb') == 'verify':
+            frm = _int(r.get('from_mono_ns'))
+            out.append((r['seq'], 'verify', r.get('mono_ns', 0) if frm is None else frm, r.get('mono_ns', 0)))
+        elif r.get('kind') == 'observe' and r.get('verb') == 'await':
+            start, j = r.get('mono_ns', 0), i - 1
+            while j >= 0 and recs[j].get('kind') == 'observe' and recs[j].get('verb') == 'observe' and recs[j].get('volume') == r.get('volume'):
+                t = recs[j]
+                start = _int(t.get('from_mono_ns')) or t.get('mono_ns', start)
+                j -= 1
+            out.append((r['seq'], 'await', start, r.get('mono_ns', 0)))
+    return out
+
+
+def rows_of(recs, run):
+    header = next((_res(r) for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'run_header'), {})
+    pattern = header.get('scale_pattern') or None
+    tags = header.get('build_tags')
+    comps = {r['of']: r for r in recs if r.get('kind') == 'complete'}
+    observes = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'observe']
+    spans = intervals(recs)
+    sizes = {}
+    for r in recs:
+        if r.get('kind') != 'invoke':
+            continue
+        c = comps.get(r['seq'])
+        if not c or c.get('outcome') != 'ok':
+            continue
+        a = r.get('args') or {}
+        if r.get('verb') == 'create' and _int(a.get('size_bytes')) is not None:
+            sizes[r['volume']] = a['size_bytes']
+        elif r.get('verb') == 'restore' and a.get('source') in sizes:
+            sizes[r['volume']] = sizes[a['source']]
+
+    def volumes_at(seq):
+        n = set()
+        for r in recs:
+            if r['seq'] >= seq:
+                break
+            if r.get('kind') != 'complete' or r.get('outcome') != 'ok':
+                continue
+            if r.get('verb') in ('create', 'restore'):
+                n.add(r.get('volume'))
+            elif r.get('verb') == 'delete':
+                n.discard(r.get('volume'))
+        return len(n)
+
+    def before_of(vol, seq):
+        b = [o for o in observes if o.get('volume') == vol and o['seq'] < seq]
+        return b[-1] if b else None
+
+    def after_of(vol, seq):
+        a = [o for o in observes if (o.get('volume') == vol or not vol) and o['seq'] > seq]
+        return a[0] if a else None
+
+    def window(before, after, own):
+        # The window is the observation before's reading start to the
+        # observation after's end; any other operation's work interval that
+        # overlaps it (an open or unknown one never ends) combines it.
+        if before is None or after is None:
+            return 'no boundary observation'
+        ws = _int(before.get('from_mono_ns'))
+        ws = before.get('mono_ns', 0) if ws is None else ws
+        we = after.get('mono_ns', 0)
+        overlap = [v for q, v, a, b in spans if q not in own and a < we and b > ws]
+        return PROVED if not overlap else 'combined with ' + ', '.join(overlap)
+
+    out, count, last_verb = [], {}, {}
+    for r in recs:
+        start = r['seq']
+        if r.get('kind') == 'invoke':
+            comp = comps.get(r['seq'])
+            vol = _volume_of(r)
+            end = comp['seq'] if comp else r['seq']
+            after = after_of(vol, end)
+            if not vol and after:
+                vol = after.get('volume') or ''
+            before = before_of(vol, r['seq'])
+            verb = r.get('verb') or '?'
+            wall = None if not comp else _ms(comp.get('mono_ns', 0) - r.get('mono_ns', 0))
+            outcome = comp.get('outcome') if comp else 'open'
+            cand, upl, pause, src = _cut_columns(verb, comp, before, after)
+            own = {r['seq']}
+        elif r.get('kind') == 'observe' and r.get('verb') == 'verify':
+            vol, verb = r.get('volume') or '', 'verify'
+            v = _res(r).get('verify')
+            ex = _int(v.get('exit')) if isinstance(v, dict) else None
+            outcome = NR if ex is None else 'exit %d' % ex
+            depth = _res(r).get('verify_depth')
+            if isinstance(depth, str) and depth:
+                verb = 'verify(%s)' % depth
+            frm = _int(r.get('from_mono_ns'))
+            wall = None if frm is None else _ms(r.get('mono_ns', 0) - frm)
+            before, after = before_of(vol, r['seq']), after_of(vol, r['seq'])
+            cand, upl, pause, src = _cut_columns('verify', None, before, after)
+            own = {r['seq']}
+        elif r.get('kind') == 'observe' and r.get('verb') == 'await' and _res(r).get('field') == 'holder.passes_ok':
+            # A cleaning: the snapshot delete that kicked the pass, then its wait.
+            vol, verb = r.get('volume') or '', 'clean'
+            sd = [i for i in recs if i.get('kind') == 'invoke' and i.get('verb') == 'snapshot_delete' and i.get('volume') == vol and i['seq'] < r['seq']]
+            if not sd:
+                continue
+            start = sd[-1]['seq']
+            outcome = _res(r).get('outcome') or NR
+            wall = _ms(r.get('mono_ns', 0) - sd[-1].get('mono_ns', 0))
+            before = before_of(vol, start)
+            tries = [o for o in observes if o.get('volume') == vol and start < o['seq'] < r['seq']]
+            after = tries[-1] if tries else None
+            cand, upl, pause, src = _cut_columns('clean', None, before, after)
+            own = {start, r['seq']}
+        else:
+            continue
+        win = window(before, after, own)
+        key = (vol, verb.split('(')[0])
+        count[key] = count.get(key, 0) + 1
+        ra = _res(after)
+        mem = ra.get('memory') if isinstance(ra.get('memory'), dict) else {}
+        store_by, store, http = _filer(before, after)
+        hpeak, mpeak, clean = _peak(before, after, 'holder_proc'), _peak(before, after, 'master_proc'), _cleaning(before, after)
+        if win != PROVED:
+            # Only a proved window is one operation's: what spans others is not its.
+            store_by = store = http = hpeak = mpeak = clean = None
+            if src != 'answer':
+                cand = upl = pause = None
+                src = NR
+        row = {
+            'run': run, 'S': sizes.get(vol), 'C': _c(before), 'N': _n(before), 'V': volumes_at(start),
+            'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags,
+            'op': '%s#%d' % (verb, count[key]), 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
+            'outcome': outcome, 'window': win, 'wall_ms': wall, 'candidates': cand, 'uploaded': upl, 'pause_ms': pause,
+            'cut_source': src, 'head_bytes': _int(ra.get('head_bytes')),
+            'heap_mib': _mib(mem.get('HeapAllocBytes')), 'rss_mib': _mib(mem.get('RSSBytes')),
+            'holder_peak_mib': hpeak, 'master_peak_mib': mpeak,
+            'cleaning': clean, 'filer_store': store_by, 'filer_store_total': store, 'filer_http_total': http,
+            'basis': 'measured', 'fit': None,
+        }
+        out.append(finish(row))
+        last_verb[vol] = verb
+    return out
+
+
+def finish(row):
+    """Every absent value as NR: a missing source never reads 0."""
+    return {k: (NR if row.get(k) is None else row[k]) for k in COLUMNS}
+
+
+def power_fit(pts):
+    """(exponent, coefficient, r2) of y = c * x^b by least squares on the
+    logs; None when fewer than two distinct x or a value is not positive."""
+    if len({x for x, _ in pts}) < 2 or any(x <= 0 or y <= 0 for x, y in pts):
+        return None
+    lx = [math.log(x) for x, _ in pts]
+    ly = [math.log(y) for _, y in pts]
+    n = float(len(pts))
+    mx, my = sum(lx) / n, sum(ly) / n
+    sxx = sum((x - mx) ** 2 for x in lx)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(lx, ly))
+    syy = sum((y - my) ** 2 for y in ly)
+    b = sxy / sxx
+    a = my - b * mx
+    r2 = 1.0 if syy == 0 else (sxy * sxy) / (sxx * syy)
+    return b, math.exp(a), r2
+
+
+def ratios(pts):
+    """Successive ratios over increasing S, of the per-size mean values:
+    ["x<size ratio>: x<value ratio>", ...], so curvature shows."""
+    by = {}
+    for x, y in pts:
+        by.setdefault(x, []).append(y)
+    xs = sorted(by)
+    ys = [sum(by[x]) / len(by[x]) for x in xs]
+    return ['x%g: x%.2f' % (round(xs[i + 1] / float(xs[i]), 2), ys[i + 1] / ys[i]) for i in range(len(xs) - 1)]
+
+
+def eligible(r):
+    """A row a successful-work projection may use: measured, completed ok
+    (a verify: exit 0), with a timing; a cleaning only with its new pass
+    proved (the same holder counted one) in a proved window. Any other row
+    stays a diagnostic row."""
+    if r['basis'] != 'measured' or r['outcome'] not in ('ok', 'exit 0') or _num(r['wall_ms']) is None:
+        return False
+    if str(r['op']).startswith('clean#'):
+        return isinstance(r['cleaning'], dict) and r['window'] == PROVED
+    return True
+
+
+def c_relation(r):
+    """How a row's C relates to S: the workload's declared relationship,
+    kept in the cohort rather than erased."""
+    c, s = r['C'], r['S']
+    if _int(c) is None:
+        return 'C not reported'
+    if _int(s) is not None and s >= 2 * CHUNK and c == s // CHUNK:
+        return 'C = S/4MiB'
+    return 'C = %d' % c
+
+
+def project(rows, size, pattern):
+    """Projected rows at size, and the fits they came from. A cohort is one
+    operation (op, after) at one N, V, build and C relationship: rows that
+    differ in any of them are not one S slope."""
+    groups = {}
+    for r in rows:
+        if not eligible(r) or r['pattern'] != pattern or _int(r['S']) is None:
+            continue
+        key = (r['op'], r['after'], r['N'], r['V'], r['build_tags'], c_relation(r))
+        groups.setdefault(key, []).append(r)
+    out, fits = [], []
+    for key in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
+        op, after, n, v, tags, crel = key
+        rs = sorted(groups[key], key=lambda r: (r['S'], r['run']))
+        sizes = sorted({r['S'] for r in rs})
+        if size in sizes or len(sizes) < 2:
+            continue
+        c = size // CHUNK if crel == 'C = S/4MiB' else (int(crel.split('= ')[1]) if crel.startswith('C = ') else None)
+        row = {'run': 'projected', 'S': size, 'C': c, 'N': n, 'V': v, 'pattern': pattern,
+               'measures': MEASURES.get(pattern), 'build_tags': tags, 'op': op, 'after': after,
+               'volume': rs[0]['volume'], 'outcome': 'projected', 'window': 'projected', 'cut_source': 'projected'}
+        notes = []
+        for col in NUMERIC:
+            pts = [(r['S'], r[col]) for r in rs if _num(r[col]) is not None]
+            f = power_fit(pts)
+            if f is None:
+                row[col] = None
+                if pts:
+                    notes.append('%s not fitted (%s)' % (col, 'a value of 0 or less' if any(y <= 0 for _, y in pts) else 'one size'))
+                continue
+            b, k, r2 = f
+            row[col] = round(k * size ** b, 3)
+            rat = ratios(pts)
+            weak = r2 < WEAK_R2
+            notes.append('%s ~ S^%.2f (r2 %.3f%s, %d sizes; %s)' % (col, b, r2, ', WEAK' if weak else '', len({x for x, _ in pts}), ', '.join(rat)))
+            fits.append({'pattern': pattern, 'op': op, 'after': after, 'N': n, 'V': v, 'build_tags': tags, 'C': crel,
+                         'measure': col, 'exponent': round(b, 4), 'r2': round(r2, 4), 'weak': weak, 'ratios': rat,
+                         'sizes': sorted({x for x, _ in pts}), 'projected_at': size, 'projected': row[col]})
+        row['basis'] = 'projected: power fit over sizes %s' % ', '.join(str(s) for s in sizes)
+        row['fit'] = '; '.join(notes) or None
+        out.append(finish(row))
+    return out, fits
+
+
+def _cell(v):
+    if isinstance(v, dict):
+        return ', '.join('%s %s' % (k, v[k]) for k in v)
+    return str(v)
+
+
+def markdown(rows, fits):
+    lines = []
+    for p in sorted({r['pattern'] for r in rows if isinstance(r['pattern'], str) and r['pattern'] in MEASURES}):
+        lines.append('Pattern %s: %s.' % (p, MEASURES[p]))
+    if lines:
+        lines.append('')
+    lines += ['| ' + ' | '.join(COLUMNS) + ' |', '|' + '---|' * len(COLUMNS)]
+    for r in rows:
+        lines.append('| ' + ' | '.join(_cell(r[c]).replace('|', '/') for c in COLUMNS) + ' |')
+    if fits:
+        lines += ['', 'Fits (projected values are labelled projected; r2 below %.2f is WEAK):' % WEAK_R2, '',
+                  '| pattern | op | after | N | V | build_tags | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+        for f in fits:
+            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s |' % (
+                f['pattern'], f['op'], f['after'], f['N'], f['V'], f['build_tags'], f['C'], f['measure'], f['exponent'], f['r2'],
+                ' WEAK' if f['weak'] else '', ', '.join(f['ratios']), ', '.join(map(str, f['sizes'])), f['projected_at'], f['projected']))
+    return '\n'.join(lines) + '\n'
+
+
+def main(argv):
+    p = argparse.ArgumentParser(description='V0 baseline table from run histories')
+    p.add_argument('histories', nargs='+')
+    p.add_argument('--json')
+    p.add_argument('--md')
+    p.add_argument('--project-size', type=int)
+    p.add_argument('--project-pattern', default='perchunk')
+    a = p.parse_args(argv)
+    rows = []
+    for i, h in enumerate(a.histories):
+        rows += rows_of(load(h), 'r%d' % (i + 1))
+    fits = []
+    if a.project_size:
+        proj, fits = project(rows, a.project_size, a.project_pattern)
+        rows += proj
+    md = markdown(rows, fits)
+    if a.json:
+        with open(a.json, 'w', encoding='utf-8') as f:
+            json.dump({'columns': list(COLUMNS), 'measures': MEASURES, 'rows': rows, 'fits': fits}, f, indent=1)
+    if a.md:
+        with open(a.md, 'w', encoding='utf-8') as f:
+            f.write(md)
+    if not a.json and not a.md:
+        sys.stdout.write(md)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

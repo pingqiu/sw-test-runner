@@ -287,3 +287,71 @@ func TestAwaitHoldsItsBound(t *testing.T) {
 		t.Fatalf("a change seen after the bound: %v %+v", out, rec.Result)
 	}
 }
+
+// start last (V0's cleaning): the start value is the field in the
+// observation recorded before the step, so a pass that completed before the
+// first try still counts; observe_<name> params reach every try. Red
+// controls: without start last the same history waits out the bound
+// (unknown); no observation before the step answers unknown at once; an
+// unknown start value is the runner's error.
+func TestAwaitStartLast(t *testing.T) {
+	run := func(before []int, tries []int, params map[string]string) (map[string]string, error, []map[string]string, []tr.HistoryRecord) {
+		t.Helper()
+		defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
+		var seen []map[string]string
+		i := 0
+		obs := func(actx *tr.ActionContext, n int) error {
+			return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: "v1",
+				Result: map[string]any{"holder": map[string]any{"passes_ok": n}}})
+		}
+		awaitObserve = func(string) tr.ActionHandlerFunc {
+			return func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				seen = append(seen, act.Params)
+				n := tries[min(i, len(tries)-1)]
+				i++
+				return map[string]string{"value": "observed"}, obs(actx, n)
+			}
+		}
+		p := filepath.Join(t.TempDir(), "h.jsonl")
+		h, err := tr.OpenHistory(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+		for _, n := range before {
+			if err := obs(actx, n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ps := map[string]string{"volume": "v1", "field": "holder.passes_ok", "within_seconds": "1", "every_seconds": "0"}
+		for k, v := range params {
+			ps[k] = v
+		}
+		out, rerr := v3OpAwait(context.Background(), actx, tr.Action{Params: ps})
+		h.Close()
+		return out, rerr, seen, records(t, p)
+	}
+	// The pass completed before the first try: 2 before, 3 at every try.
+	out, err, seen, recs := run([]int{1, 2}, []int{3}, map[string]string{"start": "last", "observe_files": "skipped", "observe_peaks": "read"})
+	if err != nil || out["value"] != tr.OutcomeOK || out["from"] != "2" || out["to"] != "3" || len(seen) != 1 {
+		t.Fatalf("start last: %v %v %d tries", out, err, len(seen))
+	}
+	if seen[0]["files"] != "skipped" || seen[0]["peaks"] != "read" || seen[0]["volume"] != "v1" || len(seen[0]) != 3 {
+		t.Fatalf("the try's params %v", seen[0])
+	}
+	if last := recs[len(recs)-2]; last.Verb != "await" || last.Result["start"] != "last" || last.Result["tries"] != float64(1) {
+		t.Fatalf("record %+v", last.Result)
+	}
+	// Red: from the first try, the same history never sees the change.
+	if out, err, _, _ := run([]int{1, 2}, []int{3}, nil); err != nil || out["value"] != tr.OutcomeUnknown {
+		t.Fatalf("without start last: %v %v", out, err)
+	}
+	// Red: nothing observed before the step.
+	out, err, seen, _ = run(nil, []int{3}, map[string]string{"start": "last"})
+	if err != nil || out["value"] != tr.OutcomeUnknown || len(seen) != 0 {
+		t.Fatalf("no observation before: %v %v %d tries", out, err, len(seen))
+	}
+	if _, err, _, _ := run([]int{1}, []int{2}, map[string]string{"start": "first"}); err == nil {
+		t.Fatal("start first was taken")
+	}
+}

@@ -97,7 +97,9 @@ class FakeFiler:
     [(name, is_dir)]; page is the listing's page size."""
 
     def __init__(self, tree, page=2, fail=None):
-        self.tree, self.page, self.fail, self.queries = tree, page, fail, []
+        # An entry is (name, is_dir) or (name, is_dir, {more listing fields}).
+        self.tree = {d: [e if len(e) == 3 else (e[0], e[1], {}) for e in es] for d, es in tree.items()}
+        self.page, self.fail, self.queries = page, fail, []
         filer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -126,7 +128,7 @@ class FakeFiler:
                     ents = [e for e in ents if e[0] > last]
                 more = len(ents) > filer.page
                 ents = ents[:filer.page]
-                body = {"Entries": [{"FullPath": d.rstrip("/") + "/" + n, "Mode": (0o20000000000 | 0o755) if isdir else 0o644} for n, isdir in ents] or None,
+                body = {"Entries": [dict({"FullPath": d.rstrip("/") + "/" + e[0], "Mode": (0o20000000000 | 0o755) if e[1] else 0o644}, **e[2]) for e in ents] or None,
                         "ShouldDisplayLoadMore": more}
                 b = json.dumps(body).encode()
                 self.send_response(200)
@@ -407,6 +409,422 @@ class FakeStatusPath:
     def close(self):
         self.srv.shutdown()
         self.srv.server_close()
+
+
+BS = 4096
+
+
+def fill_block(vol, rnd, lba):
+    """The block chunk_fill.py (and v3_op_write) puts at lba in a round."""
+    t = ("%s|%s|%d|" % (vol, rnd, lba)).encode()
+    return (t * (BS // len(t) + 1))[:BS]
+
+
+def fill_findings(data, chunks, cb, vol, rnd):
+    """What is wrong with data as the fill of chunks chunks of cb blocks:
+    each chunk's first block must be its own block, every other byte zero,
+    and nothing past the chunks. The test's checker of the fill."""
+    f = []
+    if len(data) != chunks * cb * BS:
+        f.append("size %d, want %d" % (len(data), chunks * cb * BS))
+    written = []
+    for i in range(len(data) // BS):
+        blk = data[i * BS:(i + 1) * BS]
+        if blk.count(0) != BS:
+            written.append(i)
+    want = [k * cb for k in range(chunks)]
+    if written != want:
+        f.append("blocks written at lbas %s, want %s" % (written[:8], want[:8]))
+    for k in range(chunks):
+        lba = k * cb
+        if data[lba * BS:(lba + 1) * BS] != fill_block(vol, rnd, lba):
+            f.append("chunk %d (lba %d) does not hold its block" % (k, lba))
+    return f
+
+
+def fill_digest(chunks, cb, vol, rnd):
+    return hashlib.sha256("".join(hashlib.sha256(fill_block(vol, rnd, k * cb)).hexdigest() + "\n"
+                                  for k in range(chunks)).encode()).hexdigest()
+
+
+class ChunkFill(unittest.TestCase):
+    """chunk_fill.py DEV CHUNKS CHUNK_BLOCKS VOLUME ROUND: one distinct block
+    at the start of every chunk, nothing else, in one process; the device
+    must be exactly CHUNKS chunks; stdout the digest of the blocks."""
+
+    def device(self, d, nbytes):
+        path = os.path.join(d, "dev")
+        with open(path, "wb") as f:
+            f.truncate(nbytes)
+        return path
+
+    def test_exactly_one_block_per_chunk(self):
+        for chunks, cb in ((8, 4), (3, 1024)):
+            with tempfile.TemporaryDirectory() as d:
+                dev = self.device(d, chunks * cb * BS)
+                code, out, err = run("chunk_fill.py", dev, str(chunks), str(cb), "v1", "p2")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(fill_findings(rd(dev), chunks, cb, "v1", "p2"), [])
+                self.assertEqual(out.strip(), fill_digest(chunks, cb, "v1", "p2"))
+
+    def test_each_block_is_distinct_and_v3_op_writes_content(self):
+        blocks = {fill_block("v1", "p2", k * 1024) for k in range(64)}
+        self.assertEqual(len(blocks), 64)
+        # The tag v3_op_write repeats for that lba and round (actions.json input.text).
+        self.assertEqual(fill_block("v1", "p2", 2048), (b"v1|p2|2048|" * 400)[:BS])
+
+    def test_red_control_a_missing_chunk_is_caught(self):
+        # The count off: the last chunk's block not written.
+        with tempfile.TemporaryDirectory() as d:
+            dev = self.device(d, 8 * 4 * BS)
+            run("chunk_fill.py", dev, "8", "4", "v1", "p2")
+            data = bytearray(rd(dev))
+            data[7 * 4 * BS:(7 * 4 + 1) * BS] = bytes(BS)
+            self.assertNotEqual(fill_findings(bytes(data), 8, 4, "v1", "p2"), [])
+
+    def test_red_control_an_offset_off_by_one_block_is_caught(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self.device(d, 8 * 4 * BS)
+            run("chunk_fill.py", dev, "8", "4", "v1", "p2")
+            data = bytearray(rd(dev))
+            blk = bytes(data[2 * 4 * BS:(2 * 4 + 1) * BS])
+            data[2 * 4 * BS:(2 * 4 + 1) * BS] = bytes(BS)
+            data[(2 * 4 + 1) * BS:(2 * 4 + 2) * BS] = blk
+            self.assertNotEqual(fill_findings(bytes(data), 8, 4, "v1", "p2"), [])
+
+    def test_red_control_an_extra_block_is_caught(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self.device(d, 8 * 4 * BS)
+            run("chunk_fill.py", dev, "8", "4", "v1", "p2")
+            data = bytearray(rd(dev))
+            data[3 * BS:4 * BS] = fill_block("v1", "p2", 3)
+            self.assertNotEqual(fill_findings(bytes(data), 8, 4, "v1", "p2"), [])
+
+    def test_red_control_a_device_of_another_size_is_not_written(self):
+        for nbytes in (8 * 4 * BS + BS, 8 * 4 * BS - BS):
+            with tempfile.TemporaryDirectory() as d:
+                dev = self.device(d, nbytes)
+                code, out, err = run("chunk_fill.py", dev, "8", "4", "v1", "p2")
+                self.assertEqual(code, 2, err)
+                self.assertEqual(out.strip(), "")
+                self.assertEqual(rd(dev).count(0), nbytes, "written although the size is wrong")
+
+    def test_red_control_no_chunks_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            dev = self.device(d, 4 * BS)
+            code, _, _ = run("chunk_fill.py", dev, "0", "4", "v1", "p2")
+            self.assertEqual(code, 2)
+            self.assertEqual(rd(dev).count(0), 4 * BS)
+
+
+class FakeRoutes:
+    """A holder answering each GET path in routes (a dict: path -> body, or
+    an int HTTP status), 404 for any other; it records the queries."""
+
+    def __init__(self, routes):
+        outer = self
+        self.queries = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                outer.queries.append(self.path)
+                u = urllib.parse.urlparse(self.path)
+                body = routes.get(u.path, 404)
+                if isinstance(body, int):
+                    self.send_response(body)
+                    self.end_headers()
+                    return
+                b = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = "127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class HolderMetrics(unittest.TestCase):
+    """holder_metrics.py ADDR VOLUME: /status Memory and /status/durable
+    Chunk.Stats of the volume, each null with why in Unread when the holder
+    did not answer or did not send it (never zero); always one JSON object."""
+
+    MEM = {"HeapAllocBytes": 10, "HeapInuseBytes": 11, "HeapSysBytes": 12, "HeapReleasedBytes": 0, "SoftLimitBytes": -1, "RSSBytes": 20, "AnonymousRSSBytes": 15}
+    STATS = {"CutSeq": 3, "DirtyChunks": 0, "KnownZeroChunks": 4, "LastCut": {"CandidateChunks": 2, "UploadedChunks": 1, "BarrierPauseNs": 99}}
+
+    def holder(self, routes):
+        h = FakeRoutes(routes)
+        self.addCleanup(h.close)
+        return h
+
+    def test_both_sources(self):
+        h = self.holder({"/status": {"Memory": self.MEM}, "/status/durable": {"Volumes": [{"VolumeID": "v2"}, {"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
+        code, out, err = run("holder_metrics.py", h.addr, "v1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"Memory": self.MEM, "ChunkStats": self.STATS, "Unread": {}})
+        self.assertEqual(sorted(h.queries), ["/status/durable?volume=v1", "/status?volume=v1"])
+
+    def test_red_control_a_status_without_memory_is_null_not_zero(self):
+        h = self.holder({"/status": {"VolumeID": "v1"}, "/status/durable": {"Volumes": [{"VolumeID": "v1", "Chunk": {}}]}})
+        code, out, err = run("holder_metrics.py", h.addr, "v1")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertIsNone(got["Memory"])
+        self.assertIsNone(got["ChunkStats"])
+        self.assertEqual(sorted(got["Unread"]), ["ChunkStats", "Memory"])
+
+    def test_red_control_one_failing_route_keeps_the_other(self):
+        h = self.holder({"/status": 500, "/status/durable": {"Volumes": [{"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
+        code, out, err = run("holder_metrics.py", h.addr, "v1")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual((got["Memory"], got["ChunkStats"]), (None, self.STATS))
+        self.assertIn("/status", got["Unread"]["Memory"])
+
+    def test_red_control_not_one_entry_of_the_volume_is_not_read(self):
+        for vols in ([], [{"VolumeID": "v2", "Chunk": {"Stats": self.STATS}}], [{"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}] * 2):
+            h = self.holder({"/status": {"Memory": self.MEM}, "/status/durable": {"Volumes": vols}})
+            code, out, err = run("holder_metrics.py", h.addr, "v1")
+            self.assertEqual(code, 0, err)
+            got = json.loads(out)
+            self.assertIsNone(got["ChunkStats"], vols)
+            self.assertIn("entries for v1", got["Unread"]["ChunkStats"])
+
+    def test_red_control_nothing_listening(self):
+        code, out, err = run("holder_metrics.py", "127.0.0.1:9", "v1")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)
+        self.assertEqual((got["Memory"], got["ChunkStats"]), (None, None))
+
+
+class FilerHeadSize(unittest.TestCase):
+    """filer_head_size.py DIR: HEAD's FileSize in the filer listing of the
+    volume's store directory; no directory or no HEAD: entry null; an entry
+    without a FileSize: no bytes (never zero); a failing filer fails."""
+
+    def filer(self, tree, **kw):
+        f = FakeFiler(tree, **kw)
+        self.addCleanup(f.close)
+        return f
+
+    def test_the_head_entrys_size(self):
+        f = self.filer({"/v0/v1-0123abcd": [("HEAD", False, {"FileSize": 321}), ("VOLUME", False, {"FileSize": 90}), ("pool", True)]}, page=1000)
+        code, out, err = run("filer_head_size.py", f.url + "/v0/v1-0123abcd")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"entry": {"bytes": 321}})
+        self.assertEqual(f.queries[0][1].get("namePattern"), ["HEAD"])
+
+    def test_no_directory_or_no_head(self):
+        f = self.filer({"/v0/v1-0123abcd": [("VOLUME", False, {"FileSize": 90})]})
+        for d in ("/v0/v1-0123abcd", "/v0/v9-00000000"):
+            code, out, err = run("filer_head_size.py", f.url + d)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"entry": None}, d)
+
+    def test_red_control_a_head_without_a_size_is_not_zero(self):
+        for extra in ({}, {"FileSize": None}, {"FileSize": "321"}, {"FileSize": True}):
+            f = self.filer({"/v0/d": [("HEAD", False, extra)]})
+            code, out, err = run("filer_head_size.py", f.url + "/v0/d")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"entry": {}}, extra)
+
+    def test_red_control_a_failing_filer_fails(self):
+        f = self.filer({"/v0/d": [("HEAD", False, {"FileSize": 1})]}, fail="/v0/d")
+        code, out, err = run("filer_head_size.py", f.url + "/v0/d")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out.strip(), "")
+        self.assertIn("listing", err)
+
+
+def run_env(script, env, *args):
+    e = dict(os.environ)
+    e.update(env)
+    p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, script), *args],
+                       capture_output=True, text=True, timeout=30, env=e)
+    return p.returncode, p.stdout, p.stderr
+
+
+class ProcPeak(unittest.TestCase):
+    """proc_peak.py LEDGER NAME ADDR MODE: VmHWM and VmRSS of this run's OWNED
+    process NAME (its last ledger record), only when it is the listener on
+    ADDR's port and its start time matches; reset writes 5 to its clear_refs,
+    its start checked right before and after; anything else is refused
+    before any write, and a value not read is null with why, never zero."""
+
+    STAT = "%d (block volume) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 %s 20 21\n"
+    SS = "import os,sys\nl=os.environ.get('FAKE_SS_PIDS','')\nprint(' '.join('users:((\"p\",pid=%s,fd=3))' % p for p in l.split()), end='')\n"
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        self.root = os.path.join(self.d, "proc")
+        os.makedirs(self.root)
+        wr(os.path.join(self.root, "uptime"), b"1234.56 99.0\n")
+        self.ledger = os.path.join(self.d, "owned")
+        wr(self.ledger, b"100 5 weed-master\n4000 600 blockvolume-a-v1\n4242 777 blockvolume-a-v1\n")
+        ss = os.path.join(self.d, "ss.py")
+        wr(ss, self.SS.encode())
+        self.ss = '"%s" "%s"' % (sys.executable, ss)
+
+    def proc(self, pid, start, status):
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        wr(os.path.join(d, "status"), status.encode())
+        wr(os.path.join(d, "stat"), (self.STAT % (pid, start)).encode())
+        wr(os.path.join(d, "clear_refs"), b"")
+        return d
+
+    def peak(self, mode, listeners="4242", name="blockvolume-a-v1"):
+        code, out, err = run_env("proc_peak.py", {"V0_PROC_ROOT": self.root, "V0_SS": self.ss, "FAKE_SS_PIDS": listeners},
+                                 self.ledger, name, "127.0.0.1:20012", mode)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)["proc"]
+
+    def test_read_names_the_owned_process_and_its_peak(self):
+        d = self.proc(4242, "777", "Name:\tblockvolume\nVmHWM:\t  204800 kB\nVmRSS:\t  102400 kB\n")
+        got = self.peak("read")
+        self.assertEqual({k: got[k] for k in ("pid", "start", "VmHWMBytes", "VmRSSBytes", "reset", "why")},
+                         {"pid": 4242, "start": "777", "VmHWMBytes": 204800 * 1024, "VmRSSBytes": 102400 * 1024, "reset": False, "why": ""})
+        self.assertIsInstance(got["now_ticks"], int)
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"", "a read reset the peak")
+
+    def test_reset_writes_5_to_the_owned_clear_refs(self):
+        d = self.proc(4242, "777", "VmHWM:\t 10 kB\nVmRSS:\t 5 kB\n")
+        got = self.peak("reset")
+        self.assertTrue(got["reset"], got)
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"5")
+
+    def test_red_control_a_foreign_listener_is_never_written(self):
+        # Another process holds the port: refused before any write, and its
+        # clear_refs (and the owned one's) stay untouched.
+        own = self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        foreign = self.proc(5555, "900", "VmHWM:\t 10 kB\n")
+        for listeners in ("5555", "4242 5555", ""):
+            got = self.peak("reset", listeners=listeners)
+            self.assertEqual((got["pid"], got["VmHWMBytes"], got["reset"]), (None, None, False), listeners)
+            self.assertIn("not the owned", got["why"])
+        self.assertEqual((rd(os.path.join(foreign, "clear_refs")), rd(os.path.join(own, "clear_refs"))), (b"", b""))
+
+    def test_red_control_a_replaced_or_reused_pid_is_never_written(self):
+        # The pid listens, but its start time is not the owned one's.
+        d = self.proc(4242, "999", "VmHWM:\t 10 kB\n")
+        got = self.peak("reset")
+        self.assertEqual((got["pid"], got["VmHWMBytes"], got["reset"]), (None, None, False))
+        self.assertIn("replaced", got["why"])
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"")
+
+    def test_red_control_unreadable_or_unowned_identity(self):
+        d = self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        got = self.peak("reset", name="blockmaster")   # not in the ledger
+        self.assertEqual((got["pid"], got["reset"]), (None, False))
+        self.assertIn("not in the ownership ledger", got["why"])
+        os.remove(os.path.join(d, "stat"))
+        got = self.peak("reset")
+        self.assertEqual((got["pid"], got["reset"]), (None, False))
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"")
+
+    def test_red_control_no_peak_line_is_null_not_zero(self):
+        d = self.proc(4242, "777", "Name:\tx\nVmRSS:\t 5 kB\n")
+        got = self.peak("reset")
+        self.assertEqual((got["VmHWMBytes"], got["reset"]), (None, False))
+        self.assertIn("no VmHWM", got["why"])
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"", "reset without a reading")
+
+    def test_red_control_an_unknown_mode(self):
+        self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        got = self.peak("clear")
+        self.assertEqual((got["pid"], got["reset"]), (None, False))
+        self.assertIn("mode", got["why"])
+
+    def test_the_listener_on_linux(self):
+        import shutil
+        if not os.path.exists("/proc/self/stat") or shutil.which("ss") is None:
+            self.skipTest("needs /proc and ss (Linux)")
+        f = FakeStatusPath({})
+        self.addCleanup(f.close)
+        st = open("/proc/self/stat").read()
+        wr(self.ledger, ("%d %s blockvolume-a-v1\n" % (os.getpid(), st[st.rindex(")") + 2:].split()[19])).encode())
+        code, out, err = run("proc_peak.py", self.ledger, "blockvolume-a-v1", f.addr, "read")
+        self.assertEqual(code, 0, err)
+        got = json.loads(out)["proc"]
+        self.assertEqual(got["pid"], os.getpid(), got)
+        self.assertGreater(got["VmHWMBytes"], 0)
+        code, out, err = run("proc_peak.py", self.ledger, "blockvolume-a-v1", "127.0.0.1:9", "read")
+        self.assertEqual(json.loads(out)["proc"]["pid"], None)
+
+
+class FakeText:
+    """GET /metrics answering text (or the HTTP status code when an int)."""
+
+    def __init__(self, text):
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if isinstance(text, int) or self.path != "/metrics":
+                    self.send_response(text if isinstance(text, int) else 404)
+                    self.end_headers()
+                    return
+                b = text.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = "http://127.0.0.1:%d/metrics" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class FilerMetrics(unittest.TestCase):
+    """filer_metrics.py URL: the filer's request counters (SeaweedFS_filer*
+    _total samples) by name and labels; nothing else; a failing endpoint
+    fails."""
+
+    TEXT = "\n".join([
+        "# HELP SeaweedFS_filerStore_request_total Counter of filer store requests.",
+        "# TYPE SeaweedFS_filerStore_request_total counter",
+        'SeaweedFS_filerStore_request_seconds_bucket{store="leveldb2",type="find",le="0.0001"} 3',
+        'SeaweedFS_filerStore_request_seconds_count{store="leveldb2",type="find"} 4',
+        'SeaweedFS_filerStore_request_total{store="leveldb2",type="find"} 4',
+        'SeaweedFS_filerStore_request_total{store="leveldb2",type="insert"} 2',
+        'SeaweedFS_filer_handler_total{type="dirList"} 1',
+        'SeaweedFS_filer_request_total{code="200",type="GET"} 1.0',
+        'SeaweedFS_filer_in_flight_requests{type="GET"} 0',
+        'SeaweedFS_volumeServer_request_total{type="GET"} 9',
+        "go_goroutines 40", ""])
+
+    def test_the_counters_only(self):
+        f = FakeText(self.TEXT)
+        self.addCleanup(f.close)
+        code, out, err = run("filer_metrics.py", f.url)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"counters": {
+            'SeaweedFS_filerStore_request_total{store="leveldb2",type="find"}': 4,
+            'SeaweedFS_filerStore_request_total{store="leveldb2",type="insert"}': 2,
+            'SeaweedFS_filer_handler_total{type="dirList"}': 1,
+            'SeaweedFS_filer_request_total{code="200",type="GET"}': 1}})
+
+    def test_red_control_a_failing_endpoint_fails(self):
+        f = FakeText(500)
+        self.addCleanup(f.close)
+        code, out, err = run("filer_metrics.py", f.url)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out.strip(), "")
+        self.assertIn("metrics", err)
 
 
 if __name__ == "__main__":
