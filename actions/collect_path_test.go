@@ -194,3 +194,15 @@ func TestCollectPathCountsASparseFileAtItsLogicalSize(t *testing.T) {
 		t.Fatalf("an archive was written for a refused directory: %v", err)
 	}
 }
+
+// The size answer is exactly one non-negative integer that fits an int64; anything else refuses.
+func TestParseCollectSize(t *testing.T) {
+	if v, err := parseCollectSize("4096\n"); err != nil || v != 4096 {
+		t.Fatalf("%d %v", v, err)
+	}
+	for _, bad := range []string{"", "\n", "-5", "12 34", "99999999999999999999", "1.5", "x"} {
+		if _, err := parseCollectSize(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
