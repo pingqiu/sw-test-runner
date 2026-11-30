@@ -100,12 +100,13 @@ func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, 
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
-	done := make(chan struct{})
-	stopGroupOnCancel(c, done)
+	g := guardGroup(c)
 
 	err := c.Run()
-	close(done)
 	if ctx.Err() != nil {
+		if gerr := g.finish(); gerr != nil {
+			return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w; %v", ctx.Err(), gerr)
+		}
 		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
 	}
 	if err != nil {
@@ -127,12 +128,13 @@ func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, e
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
-	done := make(chan struct{})
-	stopGroupOnCancel(c, done)
+	g := guardGroup(c)
 
 	err := c.Run()
-	close(done)
 	if ctx.Err() != nil {
+		if gerr := g.finish(); gerr != nil {
+			return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w; %v", ctx.Err(), gerr)
+		}
 		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
 	}
 	if err != nil {
