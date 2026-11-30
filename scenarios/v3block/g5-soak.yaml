@@ -1,30 +1,17 @@
 # G5 twelve-hour single-replica soak. Derived from the reviewed soak scenario.
 # Judge the completed bundle with scripts/g5-judge.py; no conflict or empty coverage may pass.
-# Block soak on the tier-1 declared workload loop (no model): M2's setup and
-# teardown, with the random run replaced by one v3_loop_run of the loop
-# "soak" in packs/v3block/product/loops.json. Setup creates and attaches every
-# volume of the pool; each iteration writes 4 random lbas per volume and reads
-# them back, every 10th takes a snapshot and deletes the one taken three
-# snapshots earlier; then every written lba is read back and every volume
-# observed; last each volume is stopped. The seeded fault schedule (the same
-# derivation as M2's) kills and restarts processes between cycle operations,
-# each restart followed by a healthy point and the resolution of unknown
-# outcomes. Each operation is recorded into the run's history; the checkers
-# judge that file after the run, with no model-dependent checker. No step
-# here decides a result.
-#
-# One host, run as root (kernel NVMe/TCP). Inputs: product_src (a checkout of
-# the product under test), runner_src (this checkout), weed (the pinned
-# SeaweedFS binary). Concurrent runs: as M2 (distinct port_base and run_tag).
-#
-#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD #     -env weed=/path/weed -env port_base=22000 -env run_tag=s1 -env loop_seed=7 #     scenarios/v3block/soak.yaml
+# Four 512 MiB volumes: writes/read-back, snapshots and snapshot deletion.
+# Exclusive root run with kernel NVMe/TCP. Supply product_src, runner_src and
+# the pinned weed executable. The completed runner bundle is judged separately.
 
 name: v3block-g5-soak
-timeout: 13h
+timeout: 14h
 always_timeout: 5m
 
 env:
   product_src: ""
+  size_bytes: "536870912"
+  durable_blocks: "131072"
   runner_src: ""
   weed: ""
   # Every listening port of the run is computed from port_base (v3_run_plan).
@@ -34,9 +21,7 @@ env:
   run_tag: ""
   # An exclusive scenario has the host alone: its claim is refused while any
   # other run holds one, and refuses other runs while it runs (m0-own.sh claim).
-  # True by default here: the pass line has timing rules (C6 judges against
-  # seconds from checks.json), which another run's load on the host would
-  # bend. A run that sets it false gives up those timings' meaning.
+  # Exclusive ownership isolates the twelve-hour gate workload.
   exclusive: "true"
   work_prefix: "/root/soak-run-"
   # The loop. loop_seed seeds the lbas each iteration draws and the fault
@@ -45,7 +30,9 @@ env:
   loop: "soak"
   loop_seed: "1"
   loop_iterations: "1000000000"
-  loop_duration: "12h"
+  # The loop duration includes setup; a thirty-minute margin is reserved.
+  # The final judge still requires twelve measured hours in the cycle.
+  loop_duration: "12h30m"
   loop_blocks: "64"
   # The fault schedule: after each cycle operation, while nothing is down, a
   # kill with chance faults; its restart 1..fault_restart_within cycle
@@ -231,7 +218,7 @@ phases:
         name: "volume-logs"
       - action: exec
         node: host
-        timeout: 2m
+        timeout: 15m
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"

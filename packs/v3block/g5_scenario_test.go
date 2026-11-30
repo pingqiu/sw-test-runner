@@ -10,7 +10,7 @@ func TestG5SoakCountedInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for key, want := range map[string]string{"loop_duration": "12h", "faults": "0", "checkers": "C0,C1", "exclusive": "true", "port_base": "20000", "loop_iterations": "1000000000"} {
+	for key, want := range map[string]string{"size_bytes": "536870912", "durable_blocks": "131072", "loop_duration": "12h30m", "faults": "0", "checkers": "C0,C1", "exclusive": "true", "port_base": "20000", "loop_iterations": "1000000000"} {
 		if s.Env[key] != want {
 			t.Fatalf("%s=%q want %q", key, s.Env[key], want)
 		}
