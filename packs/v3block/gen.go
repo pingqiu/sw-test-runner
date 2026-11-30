@@ -1294,14 +1294,16 @@ func (m *blockModel) Look() GenOp {
 }
 
 // cutLookSeconds bounds the look inside a cut's fence hold (CutLook): a
-// status read (2 s) and a listener read per held volume the cut leaves;
-// under the fence (checks.json net_cut serving_bound_seconds, 20 s), so
-// the hold still waits for it.
+// status read (2 s) and a listener read per held volume the cut leaves,
+// and per cut-off held volume per host the cut leaves; under the fence
+// (checks.json net_cut serving_bound_seconds, 20 s), so the hold still
+// waits for it.
 const cutLookSeconds = 10
 
 // CutLook (randomrun.CutLooker) is v3_op_cut_look of the hosts a cut of
 // host leaves: their held volumes' serving observations, so host 1's
-// continuity through the cut is observed (NH V2).
+// continuity through the cut is observed (NH V2), and the cut-off
+// volumes asked of those hosts, so a second holder is observed (NH V3).
 func (m *blockModel) CutLook(host string) (GenOp, time.Duration) {
 	return GenOp{Action: "v3_op_cut_look", Params: map[string]string{"cut_host": host}}, cutLookSeconds * time.Second
 }

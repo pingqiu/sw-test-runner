@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -581,57 +582,127 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 // (verb observe: HEAD, files, workspace) never take it for one.
 const servingVerb = "serving"
 
+// The serving look's typed result (result.look), so no reader takes the
+// error text for evidence: lookNamed, a bracketed identity (one process on
+// the status listener, the same pid and start before and after the status
+// read, and the status read answered); lookNothingListening, both owner
+// reads succeeded and found NO process on the status port, before and
+// after the status read (a real observation: nothing serves the volume
+// there); lookCouldNotLook, anything else (an owner read failed, a
+// listener with more than one or an unnamed owner, the owner changed
+// across the status read, an owner present but the status read failed):
+// it says nothing either way. product/actions.json documents the same
+// three values for the observe part's serving read.
+//
+// A could_not_look answer also names its cause (result.look_reason, set
+// only beside could_not_look), so a reader can tell the product's doing
+// from the runner's blindness: reasonOwnerChanged, the owner changed
+// across the read (a different process, an owner appearing or vanishing,
+// or the listed owner gone before its start time was read);
+// reasonStatusFailed, the status read failed under a named owner;
+// reasonOwnerReadFailed, an owner read itself failed (the listener
+// listing, or the owner's /proc entry unreadable); reasonOwnerUnnamed, a
+// listener ss lists with no pid (an owner it cannot name);
+// reasonOwnerMultiple, two or more NAMED processes on the status port (the
+// runner saw them: the product's). NH's V2 keeps the strict failure for
+// owner_changed, status_failed and owner_multiple (the product's) and
+// takes owner_read_failed and owner_unnamed as coverage (the runner could
+// not look): checks.json net_cut look_reason_field and look_runner_blind.
+const (
+	servingLookField     = "look"
+	lookNamed            = "named"
+	lookNothingListening = "nothing_listening"
+	lookCouldNotLook     = "could_not_look"
+
+	servingLookReasonField = "look_reason"
+	reasonOwnerChanged     = "owner_changed"
+	reasonStatusFailed     = "status_failed"
+	reasonOwnerReadFailed  = "owner_read_failed"
+	reasonOwnerUnnamed     = "owner_unnamed"
+	reasonOwnerMultiple    = "owner_multiple"
+)
+
 // servingObservation is the T8 rules' serving observation of one volume,
 // the shape v3_op_observe's serving part records (product/actions.json,
-// scripts/holder_serving.py): {host, serving, pid, start}, host the
+// scripts/holder_serving.py): {host, serving, pid, start, look}, host the
 // volume's current host's label (host0 / host1, checks.json net_cut
 // host0/host1 under host_field), serving its status answer's serving
 // (vsStatus.serving) AND one process named on its status listener
-// (liveHolder), pid and start that process's; with no single nameable
-// process, serving false and pid and start null (NH takes no such record
-// as serving). servingLook brackets the identity it is given.
+// (liveHolder), pid and start that process's, look lookNamed; with no
+// single nameable process, serving false, pid and start null and look
+// lookCouldNotLook (NH takes no such record as serving). servingLook
+// brackets the identity it is given.
 func servingObservation(host string, serving bool, live map[string]any) map[string]any {
 	pid, start := live["pid"], live["start"]
 	if pid == nil || start == nil {
-		return map[string]any{"host": host, "serving": false, "pid": nil, "start": nil}
+		return map[string]any{"host": host, "serving": false, "pid": nil, "start": nil, servingLookField: lookCouldNotLook}
 	}
-	return map[string]any{"host": host, "serving": serving, "pid": pid, "start": start}
+	return map[string]any{"host": host, "serving": serving, "pid": pid, "start": start, servingLookField: lookNamed}
 }
 
 // servingLook reads one volume's serving observation with its identity
-// bracketed: the process on its status listener (liveHolder) read BEFORE
-// and AFTER the status read. The status answer names no process, so only
-// the same pid and start on both sides of it tie its serving to that
-// process; a holder replaced between the reads, or a listener with no
-// single process on either side, gives serving false with no identity and
-// serving_error naming why (the observe part's error field). It answers
-// the status read, the owner after it, and the observation.
+// bracketed: the process on its status listener (listenerOwner) read
+// BEFORE and AFTER the status read. The status answer names no process, so
+// only the same pid and start on both sides of it tie its serving to that
+// process. No process on the port on either side (both reads succeeding):
+// look nothing_listening, serving false, no identity. A holder replaced
+// between the reads, an owner read that failed or named no single process,
+// or a status read that failed under a named owner: look could_not_look
+// with its look_reason (the typed cause), serving false with no identity
+// and serving_error naming why (the observe part's error field; a human's
+// text, never a reader's evidence). It
+// answers the status read, the owner after it, and the observation.
 func servingLook(ctx context.Context, h runner, statusAddr, vol, label string) (vsStatus, bool, map[string]any, map[string]any) {
-	before := liveHolder(ctx, h, statusAddr)
+	before, kb := listenerOwner(ctx, h, statusAddr)
 	st, ok := readStatus(ctx, h, statusAddr, vol)
-	after := liveHolder(ctx, h, statusAddr)
-	unnamed := func(why string) map[string]any {
-		return map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, "serving_error": why}
+	after, ka := listenerOwner(ctx, h, statusAddr)
+	couldNot := func(reason, why string) map[string]any {
+		return map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, servingLookField: lookCouldNotLook,
+			servingLookReasonField: reason, "serving_error": why}
+	}
+	// The reason a side's owner read gives (the other side named one).
+	reason := func(k ownerKind) string {
+		switch k {
+		case ownerReadFailed:
+			return reasonOwnerReadFailed
+		case ownerUnnamed:
+			return reasonOwnerUnnamed
+		case ownerMultiple:
+			return reasonOwnerMultiple
+		}
+		return reasonOwnerChanged // none on one side only, or the owner gone
 	}
 	switch {
-	case before["pid"] == nil:
-		return st, ok, after, unnamed(fmt.Sprintf("the status listener's owner before the status read: %v", before["error"]))
-	case after["pid"] == nil:
-		return st, ok, after, unnamed(fmt.Sprintf("the status listener's owner after the status read: %v", after["error"]))
+	case kb == ownerNone && ka == ownerNone:
+		return st, ok, after, map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, servingLookField: lookNothingListening}
+	case kb != ownerOne:
+		return st, ok, after, couldNot(reason(kb), fmt.Sprintf("the status listener's owner before the status read: %v", before["error"]))
+	case ka != ownerOne:
+		return st, ok, after, couldNot(reason(ka), fmt.Sprintf("the status listener's owner after the status read: %v", after["error"]))
 	case before["pid"] != after["pid"] || before["start"] != after["start"]:
-		return st, ok, after, unnamed(fmt.Sprintf("the status listener changed owner across the status read: pid %v start %v before, pid %v start %v after",
+		return st, ok, after, couldNot(reasonOwnerChanged, fmt.Sprintf("the status listener changed owner across the status read: pid %v start %v before, pid %v start %v after",
 			before["pid"], before["start"], after["pid"], after["start"]))
+	case !ok:
+		return st, ok, after, couldNot(reasonStatusFailed, fmt.Sprintf("the status read failed under pid %v start %v", after["pid"], after["start"]))
 	}
-	return st, ok, after, servingObservation(label, ok && st.serving(vol), after)
+	return st, ok, after, servingObservation(label, st.serving(vol), after)
 }
 
 // v3OpCutLook is the look inside a network cut's fence hold (the random
 // run's CutLook): for each HELD volume whose current host is one the cut
 // leaves (its label set and not cut_host), its status answer and the
 // process on its status listener, recorded as its serving observation
-// (servingObservation). Nothing else: no supervision, no healthy look, no
-// restart, nothing on the cut host. It answers "observed"; the context
-// bounds it (a volume not reached by then is not recorded).
+// (servingObservation); and for each held volume whose holder is cut off
+// (its current host is cut_host), the same bracketed look asked of each
+// host the cut leaves at the volume's status address there, recorded in
+// the same shape with host the ASKED host (NH's V3, the one-holder rule:
+// a second holder serving a cut-off volume). A volume with no status
+// address on a host the cut leaves records nothing for that pair but a
+// note (cutLookNoteVerb) naming why; an unsettled volume on the cut host
+// (its holder not known) is not asked, a note says so. Nothing else: no supervision, no
+// healthy look, no restart, nothing sent to the cut host. It answers
+// "observed"; the context bounds it (a volume not reached by then is not
+// recorded).
 func v3OpCutLook(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	cut := optionalParam(act, "cut_host")
 	if cut == "" {
@@ -647,24 +718,84 @@ func v3OpCutLook(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	return map[string]string{"value": "observed"}, nil
 }
 
-// cutLook records the serving observations of v3OpCutLook.
+// cutLookNoteVerb is the verb of the cut look's note on what it did not
+// ask: a cut-off volume with no status address on a host the cut leaves
+// (result {asked_host, holder_host, why}), or an UNSETTLED volume on the
+// cut host (result {holder_host, intent: unsettled, why}: its holder is
+// not known, so it is not asked). Never a serving observation (no
+// host_field, no serving_field), so no checker counts it as one; NH counts
+// them in its notes.
+const cutLookNoteVerb = "cut_look_note"
+
+// cutLook records the serving observations of v3OpCutLook, per volume in
+// the spec's order: a held volume on a host the cut leaves, read on its
+// current host; a held volume on the cut host, asked of every host the
+// cut leaves (each of its addresses there), or a note per such host where
+// it has none; an unsettled volume on the cut host, a note only.
 func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut string) error {
-	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
-		if ctx.Err() != nil {
-			break
+	var left []string // the hosts the cut leaves: the topology's hosts (hostLabelOf) but cut
+	if actx.Vars[cutSpecVar] != "" {
+		for _, l := range []string{"host0", "host1"} {
+			if l != cut {
+				left = append(left, l)
+			}
 		}
+	}
+	order := strings.Fields(actx.Vars[specOrderVar])
+	vols := make([]*opVolume, 0, len(order))
+	for _, n := range order {
 		v, err := loadVolume(actx, n)
 		if err != nil {
 			return err
 		}
+		vols = append(vols, v)
+	}
+	look := func(v *opVolume, h vsHost, label string) error {
+		from := actx.History.Now()
+		_, _, _, res := servingLook(ctx, hostNode(node, h), h.Status, v.Name, label)
+		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: v.Name, FromNs: from, Result: res})
+	}
+	for _, v := range vols {
+		if ctx.Err() != nil {
+			break
+		}
 		label := hostLabel(actx, v)
-		if label == "" || label == cut || v.Extra["intent"] != intentHeld {
+		if label != "" && label == cut && v.Extra["intent"] == intentUnsettled {
+			note := map[string]any{"holder_host": label, "intent": intentUnsettled,
+				"why": fmt.Sprintf("%s is unsettled on the cut host %s: not asked", v.Name, label)}
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: cutLookNoteVerb, Volume: v.Name, Result: note}); err != nil {
+				return err
+			}
 			continue
 		}
-		from := actx.History.Now()
-		_, _, _, res := servingLook(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
-		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from, Result: res}); err != nil {
-			return err
+		if label == "" || v.Extra["intent"] != intentHeld {
+			continue
+		}
+		if label != cut {
+			if err := look(v, v.Hosts[v.Cur], label); err != nil {
+				return err
+			}
+			continue
+		}
+		// Its holder is cut off: ask each host the cut leaves.
+		for _, l := range left {
+			asked := false
+			for i, h := range v.Hosts {
+				if i == v.Cur || hostLabelOf(actx, h) != l || h.Status == "" || ctx.Err() != nil {
+					continue
+				}
+				asked = true
+				if err := look(v, h, l); err != nil {
+					return err
+				}
+			}
+			if !asked && ctx.Err() == nil {
+				note := map[string]any{"asked_host": l, "holder_host": label,
+					"why": fmt.Sprintf("%s has no status address on %s: not asked", v.Name, l)}
+				if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: cutLookNoteVerb, Volume: v.Name, Result: note}); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -687,10 +818,31 @@ func recordLooks(actx *tr.ActionContext, looks []tr.HistoryRecord) error {
 // single process can be named. A holder restarted behind the runner's back
 // shows its own pid and start time here.
 func liveHolder(ctx context.Context, node runner, statusAddr string) map[string]any {
+	live, _ := listenerOwner(ctx, node, statusAddr)
+	return live
+}
+
+// ownerKind is what one read of a status listener's owner found.
+type ownerKind int
+
+const (
+	ownerOne        ownerKind = iota // one process, named with its start time
+	ownerNone                        // the listing succeeded: no process on the port
+	ownerUnnamed                     // a listener ss lists with no pid (an owner it cannot name)
+	ownerMultiple                    // two or more named processes on the port
+	ownerReadFailed                  // the listing, or the owner's /proc entry, unreadable
+	ownerGone                        // the listed owner was gone when its start time was read
+)
+
+// listenerOwner is liveHolder, also answering what the read found
+// (ownerKind): nothing listening is a fact (the listing succeeded with no
+// process on the port), never a failure to look; a listener ss lists
+// without a nameable process is an owner it cannot name, never nothing.
+func listenerOwner(ctx context.Context, node runner, statusAddr string) (map[string]any, ownerKind) {
 	port := portOf(statusAddr)
 	owners, err := listenerPIDs(ctx, node, []string{port})
 	if err != nil {
-		return map[string]any{"error": "listeners: " + err.Error()}
+		return map[string]any{"error": "listeners: " + err.Error()}, ownerReadFailed
 	}
 	var pids []string // one process may list its listener twice (IPv4 and IPv6)
 	for _, p := range owners[port] {
@@ -699,14 +851,25 @@ func liveHolder(ctx context.Context, node runner, statusAddr string) map[string]
 		}
 	}
 	if len(pids) != 1 || !digits.MatchString(pids[0]) {
-		return map[string]any{"error": fmt.Sprintf("status port :%s held by %v", port, pids)}
+		k := ownerMultiple
+		switch {
+		case len(pids) == 0:
+			k = ownerNone
+		case slices.ContainsFunc(pids, func(p string) bool { return !digits.MatchString(p) }):
+			k = ownerUnnamed
+		}
+		return map[string]any{"error": fmt.Sprintf("status port :%s held by %v", port, pids)}, k
 	}
 	start, state := procStart(ctx, node, pids[0])
-	if state != procRunning {
-		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}
+	switch state {
+	case procRunning:
+	case procGone:
+		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}, ownerGone
+	default:
+		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}, ownerReadFailed
 	}
 	n, _ := strconv.Atoi(pids[0])
-	return map[string]any{"pid": n, "start": start}
+	return map[string]any{"pid": n, "start": start}, ownerOne
 }
 
 // healthy writes one healthy observation: the first healthy look within wait,
