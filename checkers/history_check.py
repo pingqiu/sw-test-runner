@@ -3643,6 +3643,11 @@ def nh(recs):
     serving throughout: every observation of a host-1 volume between the
     cut and the uncut that says serving false FAILS; no such observation
     stating serving at all is coverage (continuity not exercised). A
+    serving-false answer the runner could not look for (look could_not_look
+    with look_reason one of net_cut look_runner_blind: owner_read_failed,
+    owner_unnamed) is coverage, not judged ("the runner could not look");
+    one whose cause is the product's (owner_changed, status_failed), or
+    with no cause recorded, still FAILS. serving_error is never read. A
     host-1 volume here is one not cut off: host 1's answer for a cut-off
     volume read inside its V3 span, "not serving" included, is V3's
     evidence (the cut look asks host 1 about the cut host's volumes; host 1
@@ -3890,15 +3895,27 @@ def nh(recs):
             vol = r.get('volume', (r.get('result') or {}).get('volume'))
             return vol in not_known or (vol in spans and (spans[vol] is None or r.get('from_mono_ns', r['mono_ns']) < spans[vol]))
 
+        # A could_not_look answer whose typed cause (net_cut
+        # look_reason_field) is one of look_runner_blind says the runner did
+        # not see: coverage, not judged, and not counted as seen; any other
+        # cause (owner_changed, status_failed: the product's), or none, keeps
+        # the strict failure. serving_error is never read.
+        lf, rf = nc.get('look_field'), nc.get('look_reason_field')
+        blind = set(nc.get('look_runner_blind') or ())
         if uncut is not None:
             seen1 = 0
             for r in recs:
                 res = r.get('result') or {}
                 if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and isinstance(res.get(sf), bool) \
                         and not v3s(r):
+                    vol1 = r.get('volume') or res.get('volume')
+                    if res.get(sf) is False and lf and rf and res.get(lf) == nc.get('look_could_not') and res.get(rf) in blind:
+                        f.append(Coverage('cut seq %d: V2: host 1\'s answer for %s not judged, the runner could not look (%s %s; observation seq %d)'
+                                          % (cinv['seq'], vol1, rf, res.get(rf), r['seq'])))
+                        continue
                     seen1 += 1
                     if res.get(sf) is False:
-                        f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], r.get('volume') or res.get('volume'), r['seq']))
+                        f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], vol1, r['seq']))
             if not seen1:
                 f.append(Coverage('cut seq %d: V2: no observation of host 1 stating serving between the cut and the uncut: its continuity not exercised' % cinv['seq']))
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}

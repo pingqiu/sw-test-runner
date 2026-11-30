@@ -6,21 +6,24 @@ import json,re,subprocess,sys,urllib.request,urllib.parse
 # printed. Runs where the holder's listener is seen (its network namespace).
 # look is typed (product/actions.json, the serving part): named (that bracketed
 # identity, the status read answered); nothing_listening (both listener reads
-# succeeded and found no process on the port); could_not_look (a listener read
-# failed, more than one or an unnamed owner, the owner changed across the read,
-# or the status read failed under an owner). Not answering, another volume, no
-# single listener: serving false; pid and start null unless named. HOST is
-# echoed (the label).
+# succeeded and found no process on the port); could_not_look, with its cause
+# in look_reason: owner_changed (the owner changed across the read: another
+# process, one appearing or vanishing, or the listed owner gone before its
+# start time was read), status_failed (the status read failed under a named
+# owner), owner_read_failed (a listener read, or the owner's /proc entry,
+# unreadable), owner_unnamed (an owner ss cannot name, or more than one).
+# Not answering, another volume, no single listener: serving false; pid and
+# start null unless named. HOST is echoed (the label).
 addr,vol,host=sys.argv[1],sys.argv[2],sys.argv[3]
 port=addr.rsplit(":",1)[1]
 def owner():
-    # ("one", (pid, start)) | ("none", None) | ("unknown", None)
+    # ("one", (pid, start)) | ("none" | "unnamed" | "failed" | "gone", None)
     try:
         p=subprocess.run(["ss","-Hltnp","sport = :"+port],capture_output=True,text=True)
     except OSError:
-        return "unknown",None
+        return "failed",None
     if p.returncode!=0:
-        return "unknown",None
+        return "failed",None
     lines=[l for l in p.stdout.splitlines() if l.strip()]
     if not lines:
         return "none",None
@@ -28,16 +31,20 @@ def owner():
     for l in lines:
         found=re.findall(r"pid=([0-9]+)",l)
         if not found:
-            return "unknown",None   # a listener ss cannot name
+            return "unnamed",None   # a listener ss cannot name
         pids.update(found)
     if len(pids)!=1:
-        return "unknown",None
+        return "unnamed",None
     pid=pids.pop()
     try:
         st=open("/proc/%s/stat"%pid).read()
         return "one",(int(pid),st[st.rindex(")")+2:].split()[19])
+    except FileNotFoundError:
+        return "gone",None
     except (OSError,ValueError,IndexError):
-        return "unknown",None
+        return "failed",None
+def reason(k):
+    return {"failed":"owner_read_failed","unnamed":"owner_unnamed"}.get(k,"owner_changed")
 before=owner()
 answered,ready=False,False
 try:
@@ -50,6 +57,14 @@ after=owner()
 out={"host":host,"serving":False,"pid":None,"start":None,"look":"could_not_look"}
 if before[0]=="none" and after[0]=="none":
     out["look"]="nothing_listening"
-elif before[0]=="one" and after[0]=="one" and before[1]==after[1] and answered:
+elif before[0]!="one":
+    out["look_reason"]=reason(before[0])
+elif after[0]!="one":
+    out["look_reason"]=reason(after[0])
+elif before[1]!=after[1]:
+    out["look_reason"]="owner_changed"
+elif not answered:
+    out["look_reason"]="status_failed"
+else:
     out.update(serving=bool(ready),pid=after[1][0],start=after[1][1],look="named")
 print(json.dumps(out))

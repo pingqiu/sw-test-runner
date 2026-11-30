@@ -592,11 +592,30 @@ const servingVerb = "serving"
 // across the status read, an owner present but the status read failed):
 // it says nothing either way. product/actions.json documents the same
 // three values for the observe part's serving read.
+//
+// A could_not_look answer also names its cause (result.look_reason, set
+// only beside could_not_look), so a reader can tell the product's doing
+// from the runner's blindness: reasonOwnerChanged, the owner changed
+// across the read (a different process, an owner appearing or vanishing,
+// or the listed owner gone before its start time was read);
+// reasonStatusFailed, the status read failed under a named owner;
+// reasonOwnerReadFailed, an owner read itself failed (the listener
+// listing, or the owner's /proc entry unreadable); reasonOwnerUnnamed, an
+// owner ss cannot name, or more than one owner. NH's V2 keeps the strict
+// failure for the first two (the product's) and takes the last two as
+// coverage (the runner could not look): checks.json net_cut
+// look_reason_field and look_runner_blind.
 const (
 	servingLookField     = "look"
 	lookNamed            = "named"
 	lookNothingListening = "nothing_listening"
 	lookCouldNotLook     = "could_not_look"
+
+	servingLookReasonField = "look_reason"
+	reasonOwnerChanged     = "owner_changed"
+	reasonStatusFailed     = "status_failed"
+	reasonOwnerReadFailed  = "owner_read_failed"
+	reasonOwnerUnnamed     = "owner_unnamed"
 )
 
 // servingObservation is the T8 rules' serving observation of one volume,
@@ -624,29 +643,41 @@ func servingObservation(host string, serving bool, live map[string]any) map[stri
 // process. No process on the port on either side (both reads succeeding):
 // look nothing_listening, serving false, no identity. A holder replaced
 // between the reads, an owner read that failed or named no single process,
-// or a status read that failed under a named owner: look could_not_look,
-// serving false with no identity and serving_error naming why (the observe
-// part's error field; a human's text, never a reader's evidence). It
+// or a status read that failed under a named owner: look could_not_look
+// with its look_reason (the typed cause), serving false with no identity
+// and serving_error naming why (the observe part's error field; a human's
+// text, never a reader's evidence). It
 // answers the status read, the owner after it, and the observation.
 func servingLook(ctx context.Context, h runner, statusAddr, vol, label string) (vsStatus, bool, map[string]any, map[string]any) {
-	before, noneBefore := listenerOwner(ctx, h, statusAddr)
+	before, kb := listenerOwner(ctx, h, statusAddr)
 	st, ok := readStatus(ctx, h, statusAddr, vol)
-	after, noneAfter := listenerOwner(ctx, h, statusAddr)
-	couldNot := func(why string) map[string]any {
-		return map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, servingLookField: lookCouldNotLook, "serving_error": why}
+	after, ka := listenerOwner(ctx, h, statusAddr)
+	couldNot := func(reason, why string) map[string]any {
+		return map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, servingLookField: lookCouldNotLook,
+			servingLookReasonField: reason, "serving_error": why}
+	}
+	// The reason a side's owner read gives (the other side named one).
+	reason := func(k ownerKind) string {
+		switch k {
+		case ownerReadFailed:
+			return reasonOwnerReadFailed
+		case ownerUnnamed:
+			return reasonOwnerUnnamed
+		}
+		return reasonOwnerChanged // none on one side only, or the owner gone
 	}
 	switch {
-	case noneBefore && noneAfter:
+	case kb == ownerNone && ka == ownerNone:
 		return st, ok, after, map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, servingLookField: lookNothingListening}
-	case before["pid"] == nil:
-		return st, ok, after, couldNot(fmt.Sprintf("the status listener's owner before the status read: %v", before["error"]))
-	case after["pid"] == nil:
-		return st, ok, after, couldNot(fmt.Sprintf("the status listener's owner after the status read: %v", after["error"]))
+	case kb != ownerOne:
+		return st, ok, after, couldNot(reason(kb), fmt.Sprintf("the status listener's owner before the status read: %v", before["error"]))
+	case ka != ownerOne:
+		return st, ok, after, couldNot(reason(ka), fmt.Sprintf("the status listener's owner after the status read: %v", after["error"]))
 	case before["pid"] != after["pid"] || before["start"] != after["start"]:
-		return st, ok, after, couldNot(fmt.Sprintf("the status listener changed owner across the status read: pid %v start %v before, pid %v start %v after",
+		return st, ok, after, couldNot(reasonOwnerChanged, fmt.Sprintf("the status listener changed owner across the status read: pid %v start %v before, pid %v start %v after",
 			before["pid"], before["start"], after["pid"], after["start"]))
 	case !ok:
-		return st, ok, after, couldNot(fmt.Sprintf("the status read failed under pid %v start %v", after["pid"], after["start"]))
+		return st, ok, after, couldNot(reasonStatusFailed, fmt.Sprintf("the status read failed under pid %v start %v", after["pid"], after["start"]))
 	}
 	return st, ok, after, servingObservation(label, st.serving(vol), after)
 }
@@ -785,15 +816,26 @@ func liveHolder(ctx context.Context, node runner, statusAddr string) map[string]
 	return live
 }
 
-// listenerOwner is liveHolder, also answering whether the listener read
-// SUCCEEDED and found no process at all on the status port (nothing
-// listening: a fact, not a failure to look). A listener ss lists without
-// a nameable process is an owner it cannot name, never nothing.
-func listenerOwner(ctx context.Context, node runner, statusAddr string) (map[string]any, bool) {
+// ownerKind is what one read of a status listener's owner found.
+type ownerKind int
+
+const (
+	ownerOne        ownerKind = iota // one process, named with its start time
+	ownerNone                        // the listing succeeded: no process on the port
+	ownerUnnamed                     // more than one owner, or one ss cannot name
+	ownerReadFailed                  // the listing, or the owner's /proc entry, unreadable
+	ownerGone                        // the listed owner was gone when its start time was read
+)
+
+// listenerOwner is liveHolder, also answering what the read found
+// (ownerKind): nothing listening is a fact (the listing succeeded with no
+// process on the port), never a failure to look; a listener ss lists
+// without a nameable process is an owner it cannot name, never nothing.
+func listenerOwner(ctx context.Context, node runner, statusAddr string) (map[string]any, ownerKind) {
 	port := portOf(statusAddr)
 	owners, err := listenerPIDs(ctx, node, []string{port})
 	if err != nil {
-		return map[string]any{"error": "listeners: " + err.Error()}, false
+		return map[string]any{"error": "listeners: " + err.Error()}, ownerReadFailed
 	}
 	var pids []string // one process may list its listener twice (IPv4 and IPv6)
 	for _, p := range owners[port] {
@@ -802,14 +844,22 @@ func listenerOwner(ctx context.Context, node runner, statusAddr string) (map[str
 		}
 	}
 	if len(pids) != 1 || !digits.MatchString(pids[0]) {
-		return map[string]any{"error": fmt.Sprintf("status port :%s held by %v", port, pids)}, len(pids) == 0
+		k := ownerUnnamed
+		if len(pids) == 0 {
+			k = ownerNone
+		}
+		return map[string]any{"error": fmt.Sprintf("status port :%s held by %v", port, pids)}, k
 	}
 	start, state := procStart(ctx, node, pids[0])
-	if state != procRunning {
-		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}, false
+	switch state {
+	case procRunning:
+	case procGone:
+		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}, ownerGone
+	default:
+		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}, ownerReadFailed
 	}
 	n, _ := strconv.Atoi(pids[0])
-	return map[string]any{"pid": n, "start": start}, false
+	return map[string]any{"pid": n, "start": start}, ownerOne
 }
 
 // healthy writes one healthy observation: the first healthy look within wait,

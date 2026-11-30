@@ -5735,6 +5735,33 @@ class NH(unittest.TestCase):
         self.assertTrue(any('V3: answers of another host inside the span: 1 placed could_not_look, 1 placed named, 1 placed nothing_listening; 1 not placed' in x
                             for x in v['findings']), v)
 
+    # The architect's ruling on V2: a could_not_look answer of host 1's
+    # volume (v2) inside the cut is split by its typed cause (look_reason,
+    # never serving_error). owner_changed and status_failed are the
+    # product's: the strict V2 failure. owner_read_failed and owner_unnamed
+    # mean the runner did not see: coverage ("not judged, the runner could
+    # not look"), no violation. A could_not_look with no cause recorded
+    # keeps the strict failure. V3's counting is unchanged.
+    def test_v2_could_not_look_split_by_its_typed_cause(self):
+        def answer(reason, text='the product is fine'):
+            res = {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'look': 'could_not_look', 'serving_error': text}
+            if reason is not None:
+                res['look_reason'] = reason
+            return self.nh(v3=(('obs', 'v2', 50.5, 50.6, res),))
+        for reason in ('owner_changed', 'status_failed', None):
+            v = answer(reason, 'held by []: the runner could not look')   # the text never decides
+            self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), (reason, v))
+            self.assertTrue(self.has(v, 'V2: host 1 not serving v2 during the cut'), (reason, v))
+            self.assertFalse(any('the runner could not look' in x and hc.kind_of(x) == 'coverage' for x in v['findings']), (reason, v))
+        for reason in ('owner_read_failed', 'owner_unnamed'):
+            v = answer(reason)
+            self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), (reason, v))
+            self.assertTrue(self.has(v, "V2: host 1's answer for v2 not judged, the runner could not look (look_reason %s; observation seq" % reason, 'coverage'), (reason, v))
+            self.assertFalse(any('V2: host 1 not serving' in x for x in v['findings']), (reason, v))
+        # a serving-true answer is untouched; V3 still counts only named or
+        # nothing_listening (the cut look's nothing_listening answer here)
+        self.assertEqual(self.nh()['verdict'], 'PASS')
+
     # The architect's last ruling: the look is typed, and only a named or a
     # nothing_listening answer exercises V3 (serving_error is never read).
     # Only could_not_look answers (whatever their error text: here the
