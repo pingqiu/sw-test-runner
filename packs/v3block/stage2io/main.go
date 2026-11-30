@@ -188,7 +188,7 @@ func main() {
 	case "zero":
 		os.Exit(doZero(c, *lbas, *opTimeout))
 	case "pace":
-		os.Exit(doPace(c, *paceLog, *seed, *lbas, *interval, *stopFile, *maxDur, *opTimeout))
+		os.Exit(doPace(c, *paceLog, *journal, *seed, *lbas, *interval, *stopFile, *maxDur, *opTimeout))
 	default:
 		usage()
 	}
@@ -473,7 +473,7 @@ func (c *conn) cmd(op uint8, lba uint64, blocks int) nvme.CapsuleCommand {
 	return cmd
 }
 
-func doPace(c dev, logPath string, seed uint64, spec string, interval time.Duration, stopFile string, maxDur, opTimeout time.Duration) int {
+func doPace(c dev, logPath, journal string, seed uint64, spec string, interval time.Duration, stopFile string, maxDur, opTimeout time.Duration) int {
 	var bs busyStats
 	lbas, err := parseLBAs(spec)
 	if err != nil || len(lbas) == 0 || logPath == "" || interval <= 0 {
@@ -487,7 +487,16 @@ func doPace(c dev, logPath string, seed uint64, spec string, interval time.Durat
 	}
 	defer f.Close()
 	lw := bufio.NewWriter(f)
-	defer lw.Flush()
+	var jf *os.File
+	var jw *bufio.Writer
+	if journal != "" {
+		if jf, err = os.OpenFile(journal, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, "stage2io pace:", err)
+			return 2
+		}
+		jw = bufio.NewWriter(jf)
+	}
+	var recErr error // a log or journal write that failed: the record of the load is incomplete
 	end := time.Now().Add(maxDur)
 	next := time.Now()
 	ops, failed := 0, 0
@@ -519,12 +528,38 @@ func doPace(c dev, logPath string, seed uint64, spec string, interval time.Durat
 		}
 		ops++
 		lat = append(lat, t2.Sub(t0))
-		fmt.Fprintf(lw, "%d %d %d %d %s\n", t0.UnixNano(), t1.Sub(t0).Nanoseconds(), t2.Sub(t1).Nanoseconds(), l, res)
+		if _, err := fmt.Fprintf(lw, "%d %d %d %d %s\n", t0.UnixNano(), t1.Sub(t0).Nanoseconds(), t2.Sub(t1).Nanoseconds(), l, res); err != nil && recErr == nil {
+			recErr = err
+		}
+		if ferr == nil && jw != nil {
+			sum := sha256.Sum256(data)
+			if err := appendEntries(jw, []entry{{LBA: l, SHA: hex.EncodeToString(sum[:]), Gen: uint64(i/len(lbas)) + 1}}); err != nil && recErr == nil {
+				recErr = err
+			}
+		}
 		if i%20 == 0 {
-			lw.Flush()
+			if err := lw.Flush(); err != nil && recErr == nil {
+				recErr = err
+			}
+		}
+		if recErr != nil {
+			break
 		}
 	}
-	lw.Flush()
+	if err := lw.Flush(); err != nil && recErr == nil {
+		recErr = err
+	}
+	if jw != nil {
+		if err := jw.Flush(); err != nil && recErr == nil {
+			recErr = err
+		}
+		if err := jf.Sync(); err != nil && recErr == nil {
+			recErr = err
+		}
+		if err := jf.Close(); err != nil && recErr == nil {
+			recErr = err
+		}
+	}
 	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
 	p := func(q float64) float64 {
 		if len(lat) == 0 {
@@ -534,6 +569,10 @@ func doPace(c dev, logPath string, seed uint64, spec string, interval time.Durat
 	}
 	fmt.Printf("BUSY op=pace refusals=%d max_consecutive=%d exhausted=%d\n", bs.refusals, bs.maxConsecutive, bs.exhausted)
 	fmt.Printf("PACE ops=%d failed=%d op_p50_ms=%.2f op_p99_ms=%.2f op_max_ms=%.2f\n", ops, failed, p(0.5), p(0.99), p(1))
+	if recErr != nil {
+		fmt.Printf("JOURNAL error=%q\n", recErr.Error())
+		return 2
+	}
 	if failed > 0 {
 		return 1
 	}

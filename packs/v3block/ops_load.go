@@ -439,11 +439,40 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	})
 }
 
+var paceSummary = regexp.MustCompile(`(?m)^PACE ops=([0-9]+) failed=([0-9]+) `)
+
+// paceReceipt is the joined guest load's result: its exit file must say 0 and its own summary must show writes and
+// no failure; it answers the acknowledged writes (ops - failed).
+func paceReceipt(ctx context.Context, node runner, logPath string) (int, string) {
+	exit, _, c1, _ := node.Run(ctx, "cat "+shellQuote(logPath+".exit"))
+	out, _, c2, _ := node.Run(ctx, "cat "+shellQuote(logPath+".out"))
+	if c1 != 0 || strings.TrimSpace(exit) == "" {
+		return 0, "no exit status from the guest load (it did not finish)"
+	}
+	if c2 != 0 {
+		return 0, "no output from the guest load"
+	}
+	m := paceSummary.FindStringSubmatch(out)
+	if m == nil {
+		return 0, "no PACE summary from the guest load"
+	}
+	ops, _ := strconv.Atoi(m[1])
+	failed, _ := strconv.Atoi(m[2])
+	switch {
+	case strings.TrimSpace(exit) != "0":
+		return 0, fmt.Sprintf("the guest load exited %s (%d of %d writes failed)", strings.TrimSpace(exit), failed, ops)
+	case ops == 0 || failed != 0:
+		return 0, fmt.Sprintf("the guest load made %d writes, %d failed", ops, failed)
+	}
+	return ops - failed, ""
+}
+
 // v3Pace starts or stops a light guest write load on the volume's kernel block device while another step runs
 // (stage2io pace: one block written and flushed every interval, cycling over lbas, until its stop file). It is not
-// journaled: its lbas must lie outside every journaled load. Launched owned and joined like the sampler; the stop
-// answers the number of operations it logged. Params: mode (start|stop), lbas, log (an absolute path),
-// interval_ms (default 50), max_seconds (default 14400).
+// journaled with the bulk load: its lbas must lie outside it, and it keeps its own journal (journal) for its own
+// read-back. Launched owned and joined like the sampler; the stop requires its exit status 0 and its summary to show
+// writes and no failure (paceReceipt), and answers the acknowledged writes. Params: mode (start|stop), lbas, log and
+// journal (absolute paths), interval_ms (default 50), max_seconds (default 14400).
 func v3Pace(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, _, v, err := opBegin(actx, act, "v3_pace")
 	if err != nil {
@@ -458,13 +487,16 @@ func v3Pace(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[str
 	switch requireParam(act, actx, "mode") {
 	case "stop":
 		pid, start, _ := strings.Cut(actx.Vars[key], " ")
-		ops, why := stopSampler(ctx, node, logPath, pid, start, 60*time.Second)
-		if why != "" {
+		if _, why := stopSampler(ctx, node, logPath, pid, start, 60*time.Second); why != "" {
 			return nil, fmt.Errorf("v3_pace: stop: %s", why)
 		}
 		delete(actx.Vars, key)
-		actx.Log("  v3_pace(%s): stopped and joined, %d operations in %s", v.Name, ops, logPath)
-		return map[string]string{"value": strconv.Itoa(ops)}, nil
+		acked, why := paceReceipt(ctx, node, logPath)
+		if why != "" {
+			return nil, fmt.Errorf("v3_pace: %s (log kept: %s)", why, logPath)
+		}
+		actx.Log("  v3_pace(%s): stopped and joined, %d acknowledged writes in %s", v.Name, acked, logPath)
+		return map[string]string{"value": strconv.Itoa(acked)}, nil
 	case "start":
 		if actx.Vars[key] != "" {
 			return nil, fmt.Errorf("v3_pace: a load on %s already runs", v.Name)
@@ -485,9 +517,15 @@ func v3Pace(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[str
 	if why != "" {
 		return nil, fmt.Errorf("v3_pace: %s", why)
 	}
-	cmd := fmt.Sprintf("%s pace -dev %s -lbas %s -log %s -interval %dms -stop-file %s -max-duration %ds", shellQuote(e.stage2io()),
-		shellQuote(dev), shellQuote(lbas), shellQuote(logPath), every, shellQuote(logPath+".stop"), maxS)
-	pid, start, why := startSampler(ctx, node, e, "pace-"+v.Name, "rm -f "+shellQuote(logPath+".stop")+"; exec "+cmd, logPath+".out")
+	journal := opParam(act, actx, "journal")
+	if !absPathRe.MatchString(journal) {
+		return nil, errors.New("v3_pace: journal (an absolute path) is required: the paced writes need their own read-back")
+	}
+	cmd := fmt.Sprintf("%s pace -dev %s -lbas %s -log %s -journal %s -interval %dms -stop-file %s -max-duration %ds", shellQuote(e.stage2io()),
+		shellQuote(dev), shellQuote(lbas), shellQuote(logPath), shellQuote(journal), every, shellQuote(logPath+".stop"), maxS)
+	// not exec'd: the owned shell keeps the tool's exit status for the stop's receipt
+	loop := "rm -f " + shellQuote(logPath+".stop") + " " + shellQuote(logPath+".exit") + "; " + cmd + "; echo $? > " + shellQuote(logPath+".exit")
+	pid, start, why := startSampler(ctx, node, e, "pace-"+v.Name, loop, logPath+".out")
 	if why != "" {
 		return nil, fmt.Errorf("v3_pace: start: %s", why)
 	}

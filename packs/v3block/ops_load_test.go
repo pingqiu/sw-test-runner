@@ -2,6 +2,10 @@ package v3block
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -160,7 +164,7 @@ func TestCutTimeoutAndProgress(t *testing.T) {
 	}
 	e := opEnv{cutTimeout: "120m", progress: "/w/v1.detach.progress"}
 	got := e.withProgress("cmd")
-	for _, want := range []string{"cmd 2> >(", `echo "$(date +%s.%N) $l" >> /w/v1.detach.progress`, `printf '%s\n' "$l" >&2`} {
+	for _, want := range []string{"( cmd ) 2>&1 1>&3 3>&- | while", `echo "$(date +%s.%N) $l" >> /w/v1.detach.progress`, `printf '%s\n' "$l" >&2`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("%q lacks %q", got, want)
 		}
@@ -274,5 +278,37 @@ func TestStartOwnedAdoptsOnlyThePublishedIdentity(t *testing.T) {
 				t.Fatal("a signal was sent while starting")
 			}
 		})
+	}
+}
+
+// The bracket, run by a real bash: BEGIN first, every stderr line timestamped in order, END with the command's
+// own status last; the status is the step's and stdout is untouched.
+func TestWithProgressBracketsARealCommand(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	p := filepath.ToSlash(filepath.Join(t.TempDir(), "x.progress"))
+	cmd := opEnv{progress: p}.withProgress("echo out; echo err1 >&2; echo err2 >&2; exit 3")
+	c := exec.Command(bash, "-c", cmd)
+	var so, se strings.Builder
+	c.Stdout, c.Stderr = &so, &se
+	err = c.Run()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 3 || strings.TrimSpace(so.String()) != "out" || !strings.Contains(se.String(), "err2") {
+		t.Fatalf("exit %v stdout %q stderr %q", err, so.String(), se.String())
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	var words []string
+	for _, l := range lines {
+		_, rest, _ := strings.Cut(l, " ")
+		words = append(words, rest)
+	}
+	if strings.Join(words, "|") != "BEGIN|err1|err2|END exit=3" {
+		t.Fatalf("progress %q", lines)
 	}
 }

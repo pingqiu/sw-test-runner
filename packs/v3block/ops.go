@@ -72,12 +72,17 @@ func (e opEnv) cutTimeoutOr(d string) string {
 	return d
 }
 
-// withProgress copies the command's stderr, timestamped, to e.progress, and keeps it on stderr for the caller.
+// withProgress brackets the command in e.progress: "<unix s> BEGIN" before it runs, its stderr copied line by line
+// with a timestamp (and kept on stderr for the caller), then "<unix s> END exit=<status>" once it and the copier
+// have finished. The pair is the cut's window and its completion: a one-request success writes no request line,
+// and its END is its evidence. The command's exit status is the step's.
 func (e opEnv) withProgress(cmd string) string {
 	if e.progress == "" {
 		return cmd
 	}
-	return fmt.Sprintf(`%s 2> >(while IFS= read -r l; do echo "$(date +%%s.%%N) $l" >> %s; printf '%%s\n' "$l" >&2; done)`, cmd, shellQuote(e.progress))
+	p := shellQuote(e.progress)
+	// a pipeline waits for both sides, so END follows the copier's last line; stdout goes on through fd 3
+	return fmt.Sprintf(`echo "$(date +%%s.%%N) BEGIN" >> %[2]s; { ( %[1]s ) 2>&1 1>&3 3>&- | while IFS= read -r l; do echo "$(date +%%s.%%N) $l" >> %[2]s; printf '%%s\n' "$l" >&2; done; rc=${PIPESTATUS[0]}; } 3>&1; echo "$(date +%%s.%%N) END exit=$rc" >> %[2]s; exit $rc`, cmd, p)
 }
 
 func (e opEnv) cli() string   { return e.bin + "/sw-block" }
