@@ -564,5 +564,45 @@ class C3(unittest.TestCase):
         self.assertTrue(any('not exercised' in x for x in v['C3']['findings']))
 
 
+class Selected(unittest.TestCase):
+    """--checkers: the named checkers run; every other is NOT_RUN, never PASS, and leaves the exit code."""
+
+    def test_only_the_named_checkers_run(self):
+        out = hc.check(dump(load()), only=['C0'])
+        self.assertEqual(out['C0'], hc.check(dump(load()))['C0'])
+        for name in ('C1', 'C2', 'C3', 'C7'):
+            self.assertEqual(out[name]['verdict'], 'NOT_RUN', name)
+            self.assertIn('--checkers C0', out[name]['findings'][0])
+
+    def test_a_named_checker_still_fails(self):
+        recs = load()
+        inv, _ = ops(recs, 'write')[0]
+        recs = renumber([r for r in recs if not (r['kind'] == 'complete' and r['of'] == inv['seq'])])
+        self.assertEqual(verdicts(recs, only=['C0'])['C0'], 'FAIL')
+
+    def test_unreadable_and_incomplete_reach_only_the_named(self):
+        out = hc.check(['{'], only=['C0', 'C7'])
+        self.assertEqual({k: v['verdict'] for k, v in out.items()},
+                         {'C0': 'UNKNOWN', 'C7': 'UNKNOWN', 'C1': 'NOT_RUN', 'C2': 'NOT_RUN', 'C3': 'NOT_RUN'})
+        self.assertEqual(verdicts(load()[:-1], only=['C0'])['C0'], 'FAIL')
+
+    def test_exit_code_and_usage(self):
+        import io
+        import os
+        import tempfile
+        from contextlib import redirect_stderr, redirect_stdout
+        with tempfile.TemporaryDirectory() as d:
+            h = os.path.join(d, 'h.jsonl')
+            with open(h, 'w', encoding='utf-8') as fh:
+                fh.write(''.join(line + chr(10) for line in dump(load())))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(hc.main([h, '--checkers', 'C0']), 0)
+                self.assertEqual(hc.main([h]), 0)
+            for bad in ('', 'C9', 'C0,C5', ','):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
+                    hc.main([h, '--checkers', bad])
+                self.assertEqual(e.exception.code, 2, bad)
+
+
 if __name__ == '__main__':
     unittest.main()

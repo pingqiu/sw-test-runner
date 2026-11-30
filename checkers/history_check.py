@@ -1,6 +1,12 @@
 """Checkers of a run's history file (runner spec S4), judging the history alone.
 
-python3 -I history_check.py HISTORY.jsonl [--json OUT]
+python3 -I history_check.py HISTORY.jsonl [--json OUT] [--checkers C0,C7]
+
+--checkers runs only the named checkers, for a scenario whose evidence some
+checkers cannot judge (its writes are verified by its own load steps, not
+recorded block by block in the history). Every other checker is reported
+'NOT_RUN' with the reason, never PASS, and is left out of the exit code; an
+unknown name, or an empty list, is a usage error.
 
 Each checker returns PASS, FAIL or UNKNOWN with its findings. A history that
 does not parse, or breaks the writer's own rules, is UNKNOWN for every
@@ -481,20 +487,30 @@ def c7(recs):
 CHECKERS = {'C0': c0, 'C1': c1, 'C2': c2, 'C3': c3, 'C7': c7}
 
 
-def check(lines):
+def check(lines, only=None):
+    names = list(CHECKERS) if only is None else [n for n in CHECKERS if n in only]
+    out = check_named(lines, names)
+    for name in CHECKERS:
+        if name not in names:
+            out[name] = {'verdict': 'NOT_RUN', 'findings': ['not run: this scenario named --checkers %s' % ','.join(names)]}
+    return out
+
+
+def check_named(lines, names):
     try:
         recs = read_history(lines)
     except Malformed as e:
-        return {name: {'verdict': 'UNKNOWN', 'findings': ['history unreadable: %s' % e]} for name in CHECKERS}
+        return {name: {'verdict': 'UNKNOWN', 'findings': ['history unreadable: %s' % e]} for name in names}
     # Positive evidence first: an empty history, or one that does not end with
     # the writer's end record (a crashed runner, a truncated copy), is not a
     # run; every checker fails it rather than pass on what it never saw.
     if not recs:
-        return {name: {'verdict': 'FAIL', 'findings': ['empty history: no evidence']} for name in CHECKERS}
+        return {name: {'verdict': 'FAIL', 'findings': ['empty history: no evidence']} for name in names}
     if recs[-1]['kind'] != 'end':
-        return {name: {'verdict': 'FAIL', 'findings': ['the history has no end record: incomplete evidence (seq %d is the last)' % recs[-1]['seq']]} for name in CHECKERS}
+        return {name: {'verdict': 'FAIL', 'findings': ['the history has no end record: incomplete evidence (seq %d is the last)' % recs[-1]['seq']]} for name in names}
     out = {}
-    for name, fn in CHECKERS.items():
+    for name in names:
+        fn = CHECKERS[name]
         try:
             out[name] = fn(recs)
         except (KeyError, TypeError) as e:
@@ -506,16 +522,24 @@ def main(argv):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('history')
     p.add_argument('--json')
+    p.add_argument('--checkers', help='comma-separated: run only these (the rest are NOT_RUN)')
     a = p.parse_args(argv)
+    only = None
+    if a.checkers is not None:
+        only = [n.strip() for n in a.checkers.split(',') if n.strip()]
+        bad = [n for n in only if n not in CHECKERS]
+        if not only or bad:
+            p.error('--checkers needs names from %s (got %r)' % (','.join(CHECKERS), a.checkers))
     with open(a.history, encoding='utf-8') as fh:
-        result = check(fh.read().splitlines())
+        result = check(fh.read().splitlines(), only)
     text = json.dumps(result, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
     for name, v in sorted(result.items()):
         print('%s %s%s' % (name, v['verdict'], (': ' + '; '.join(v['findings'][:3])) if v['findings'] else ''))
-    return 0 if all(v['verdict'] == 'PASS' for v in result.values()) else 1
+    ran = [v for v in result.values() if v['verdict'] != 'NOT_RUN']
+    return 0 if ran and all(v['verdict'] == 'PASS' for v in ran) else 1
 
 
 if __name__ == '__main__':
