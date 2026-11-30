@@ -1299,42 +1299,65 @@ sys.exit(1 if pids or nqns else 0)
 
 // hostSampler samples the host CPU and this run's blockvolume RSS/fds each
 // second. Matching the executable follows replacement PIDs after restarts/moves:
-// the matching PIDs are found by a full /proc scan every 5th tick, or at once
-// when a cached one has gone, so a tick otherwise reads only the holders.
-// It raises its own priority (nice -5; recorded, or why not) so a saturated
-// host delays it less, and records every tick gap above 1.5 s with its wall
-// time (gaps, the first 200) and its longest own read (scan_max_s): a gap can
-// then be placed in the run's phases, and told apart from the sampler's cost.
+// the matching holders are found by a full /proc scan every 5th tick, each
+// cached with its start time (field 22 of /proc/PID/stat). A tick reads only the
+// cached holders, crediting a measurement only when the start time read before
+// and after it is the cached one; a replaced, vanished or unreadable holder
+// makes the tick rescan and resample on the fresh list (counted: rescans), and
+// a tick that finds no holder is counted (empty_ticks), never a silent zero.
+// It sets its priority to nice -5 (absolute; recorded, or why not) so a
+// saturated host delays it less, and records every tick gap above 1.5 s with
+// its wall time (gaps, the first 200) and its longest own read (scan_max_s): a
+// gap can then be placed in the run's phases, and told apart from the
+// sampler's own cost.
 const hostSampler = `import sys,time,os,json
 binary,out,stop=sys.argv[1:]
 def cpu():
     f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
     return sum(f),f[3]+f[4]
+def ident(p):
+    try:
+        s=open("/proc/"+p+"/stat").read()
+        return s[s.rindex(")")+2:].split()[19]
+    except (OSError,ValueError,IndexError):
+        return None
 def scan():
-    found=[]
+    found={}
     for p in os.listdir("/proc"):
         if not p.isdigit(): continue
         try:
-            if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()==binary: found.append(p)
-        except (OSError,UnicodeError): pass
+            if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()!=binary: continue
+        except (OSError,UnicodeError): continue
+        st=ident(p)
+        if st: found[p]=st
     return found
-pids=[]; tick=0
+def measure(cache):
+    rss=fds=0; stale=False
+    for p,st in cache.items():
+        if ident(p)!=st: stale=True; continue
+        try:
+            r=0
+            for line in open("/proc/"+p+"/status"):
+                if line.startswith("VmRSS:"): r=int(line.split()[1])
+            f=len(os.listdir("/proc/"+p+"/fd"))
+        except (OSError,UnicodeError): stale=True; continue
+        if ident(p)!=st: stale=True; continue
+        rss+=r; fds+=f
+    return rss,fds,stale
+pids={}; tick=0
 def processes():
     global pids
     if tick%5==0: pids=scan()
-    rss=fds=0; gone=False
-    for p in pids:
-        try:
-            for line in open("/proc/"+p+"/status"):
-                if line.startswith("VmRSS:"): rss+=int(line.split()[1])
-            fds+=len(os.listdir("/proc/"+p+"/fd"))
-        except (OSError,UnicodeError): gone=True
-    if gone: pids=scan()
+    rss,fds,stale=measure(pids)
+    if stale:
+        peak["rescans"]+=1
+        pids=scan(); rss,fds,_=measure(pids)
+    if not pids: peak["empty_ticks"]+=1
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0)
 try:
-    os.nice(-5); peak["nice"]=os.nice(0)
+    os.nice(-5-os.nice(0)); peak["nice"]=os.nice(0)
 except (OSError,AttributeError) as e:
     peak["nice_error"]=str(e)
 t0,i0=cpu()
