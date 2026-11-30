@@ -1,0 +1,211 @@
+# A chunk volume's lifecycle at a full size, on one host: create, a journaled load of every block, a holder restart
+# BEFORE the first cut (the restart loses what only the process knew, e.g. the known-zero set), the first snapshot
+# as that cut (sampled every 2 s, judged per attempt by checkers/cut_attempts.py), the read-back, a restore and its
+# read-back against the same journal, then the documented stop + delete of the target and the source. The size is a
+# parameter (size_bytes, blocks, last_lba agree: blocks = size_bytes / 4096, last_lba = blocks - 1).
+#
+# Validate: go run ./cmd/swblock validate scenarios/public/chunk-lifecycle.yaml
+# Run:      swblock run -results-dir <bundle-root> -env product_src=<checkout> -env runner_src=<this checkout> \
+#             -env weed=<stock weed binary> [-env size_bytes=... -env blocks=... -env last_lba=...] scenarios/public/chunk-lifecycle.yaml
+name: chunk-lifecycle
+timeout: 600m
+always_timeout: 10m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  work: "/root/chunk-lifecycle"
+  size_bytes: "274877906944"   # 256 GiB
+  blocks: "67108864"           # size_bytes / 4096
+  last_lba: "67108863"         # blocks - 1
+  load_seconds: "14400"
+  cut_timeout: "180m"          # the CLI's --timeout of the snapshot and of each detach (request loop above 5 min)
+  sample_seconds: "2"
+  base_port: "21000"
+  weed_master_port: "19533"
+  weed_volume_port: "19580"
+  weed_filer_port: "19588"
+  weed_filer_grpc_port: "29588"   # the filer port + 10000, SeaweedFS's convention
+  weed_max_volumes: "600"
+  master_port: "19600"
+  chunk_path: "/chunks"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        cmd: bash "$OWN" claim "$WORK"
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.PACK: "{{ runner_src }}/packs/v3block"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$PACK/v3ctl/main.go" ] && [ -f "$PACK/stage2io/main.go" ] || { echo "runner_src is not this checkout: $PACK" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log" "$WORK/io" "$WORK/journal"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          for t in v3ctl stage2io; do
+            d="$SRC/.runner-$t-$$"; mkdir "$d"; tail -n +2 "$PACK/$t/main.go" > "$d/main.go"
+            (cd "$SRC" && go build -o "$WORK/bin/$t" "./$(basename "$d")"); rm -r "$d"
+          done
+          cat "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.MAXV: "{{ weed_max_volumes }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP -- "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=1024 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP -- "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$MAXV
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "src tgt"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ base_port }}"
+        nqn_prefix: "nqn.2026-11.io.seaweedfs:op-{{ run_id }}-"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+
+  - name: load
+    actions:
+      - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_attach, node: host, volume: src, blocks: "{{ blocks }}", ready_seconds: "300"}
+      - {action: v3_op_load, node: host, volume: src, mode: write, lbas: "0-{{ last_lba }}", journal: "{{ work }}/journal/src.jsonl",
+         seed: "7", gen: "1", flush_every: "256", timeout_seconds: "{{ load_seconds }}"}
+      # the restart before the first cut: refused (a runner failure) if a cut has published by now
+      - {action: v3_op_restart_before_cut, node: host, volume: src, blocks: "{{ blocks }}", ready_seconds: "300"}
+
+  - name: first-cut
+    actions:
+      - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.cut.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_snapshot, node: host, volume: src, name: s1, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.snap.progress"}
+      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.cut.jsonl"}
+      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.jsonl", timeout_seconds: "{{ load_seconds }}"}
+
+  - name: restore
+    actions:
+      - {action: v3_op_restore, node: host, volume: src, snapshot: s1, target_volume: tgt}
+      - {action: v3_op_attach, node: host, volume: tgt, blocks: "{{ blocks }}", ready_seconds: "300"}
+      # the target reads back the source's journal: every block as the snapshot holds it (a full read-fill)
+      - {action: v3_op_load, node: host, volume: tgt, mode: verify, journal: "{{ work }}/journal/src.jsonl", timeout_seconds: "{{ load_seconds }}"}
+
+  - name: delete
+    actions:
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.cut.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_stop, node: host, volume: tgt, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/tgt.detach.progress"}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.cut.jsonl"}
+      - {action: v3_op_delete, node: host, volume: tgt}
+      - {action: v3_op_observe, node: host, volume: tgt}
+      - {action: v3_op_release, node: host, volume: src, target_volume: tgt}
+      - {action: v3_op_snapshot_delete, node: host, volume: src, name: s1}
+      - {action: v3_op_stop, node: host, volume: src, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.detach.progress"}
+      - {action: v3_op_delete, node: host, volume: src}
+      - {action: v3_op_observe, node: host, volume: src}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "nqn.2026-11.io.seaweedfs:op-{{ run_id }}-"
+        cmd: |
+          for f in "$WORK"/io/*.cut.jsonl; do [ -e "$f" ] && touch "$f.stop"; done
+          bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/io"
+        name: "cut-samples"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
+      # the first cut after the restart, and the target's cut at its stop: one table and three checks each
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        env.ART: "{{ artifacts_dir }}"
+        env.CHECK: "{{ runner_src }}/checkers/cut_attempts.py"
+        cmd: |
+          set -u; rc=0
+          for c in "src snap" "tgt detach"; do
+            set -- $c
+            cat "$WORK"/vol/*"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
+            python3 -I "$CHECK" "$WORK/io/$1.cut.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" \
+              --table "$ART/$1.cut-attempts.md" --json "$ART/$1.cut-attempts.json" || rc=1
+          done
+          exit $rc

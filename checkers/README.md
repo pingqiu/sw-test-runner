@@ -314,3 +314,19 @@ producer/adapter writers remain unwired here and must prove sequential issuance
 before writing this declaration; a synthetic fixture declaration does not
 qualify a real run. Missing/false/truthy-impostor controls and a guard-removal
 mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
+
+## cut_attempts.py
+
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--table OUT.md] [--json OUT.json]` judges one chunk volume's cut attempt
+by attempt, from the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of
+`/status/durable`), the cut command's stderr with each line timestamped (`progress` of `v3_op_snapshot` or of a
+stop's detach) and the holder's `storage: cut phases` lines. The table has one row per attempt: its request and that
+request's end, its phase starts, its stage time (attempt start to the last StagedChunks increase in it), the chunks it
+staged, whether its request ended while staging was still rising, and how it ended. An attempt its request's bound
+ended logs `candidates=0`: the table marks that 0 as not measured.
+
+Checks: CA1, no commit is refused for naming an object "not written yet" (a cut's own upload from an earlier attempt
+must be adopted); CA2, no chunk is staged twice for one cut (the counter's change over the cut stays within the dirty
+set the first attempt started with); CA3, the cut published. An input that does not parse, or no sampled attempt, is
+UNKNOWN for all three. Controls: `python -m unittest discover -s checkers -p 'test_cut_attempts.py'` on a real 1 TiB
+restore target's first cut after a restart (`testdata/cut-attempts`), a clean variant of it, and unreadable inputs.
