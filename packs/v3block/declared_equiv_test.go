@@ -525,8 +525,14 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	// /status/durable): one answer for every case; the frozen handler has
 	// no such step.
 	holderAns := eqAnswer{out: `{"ProcessID":"p1","HeadWrites":{"clean-begin":2,"claim":1},"UnknownOutcome":{},"LastPass":{"atNs":5,"removed":1},"PassesOk":3}`}
+	// The holder's memory and chunk-layer counters (the "metrics" step) and
+	// HEAD's size in the filer listing (the "head_bytes" step), V0: one
+	// answer each for every case; the frozen handler has neither step.
+	metricsAns := eqAnswer{out: `{"Memory":{"HeapAllocBytes":1,"RSSBytes":2},"ChunkStats":{"CutSeq":3},"Unread":{}}`}
+	headAns := eqAnswer{out: `{"entry":{"bytes":321}}`}
 	obs := func(show, wsA, dirs, files eqAnswer) []eqRule {
-		return []eqRule{{"ops chunk show", []eqAnswer{show}}, {"ops workspace show", []eqAnswer{wsA}},
+		return []eqRule{{"ChunkStats", []eqAnswer{metricsAns}}, {"FileSize", []eqAnswer{headAns}},
+			{"ops chunk show", []eqAnswer{show}}, {"ops workspace show", []eqAnswer{wsA}},
 			{"/status/durable", []eqAnswer{holderAns}}, {"namePattern", []eqAnswer{dirs}}, {"python3", []eqAnswer{files}}}
 	}
 	okDirs, okFiles := eqAnswer{out: `["v1-01234567"]` + "\n"}, eqAnswer{out: `["root/x","pool/1"]`}
@@ -567,21 +573,43 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	// tells a volume the master does not know from another bad request by
 	// it), and a volume with a layout id also records its holder's process
 	// identity, HEAD-write counters by cause and last maintenance pass
-	// (holder: C5 explains a HEAD generation change by them); every other
-	// field, and the head the frozen handler records, is unchanged.
-	holderScript, err := os.ReadFile("scripts/holder_counters.py")
-	if err != nil {
-		t.Fatal(err)
+	// (holder: C5 explains a HEAD generation change by them), and (V0) its
+	// holder's memory and chunk-layer counters (memory, chunk_stats,
+	// metrics_unread) and HEAD's size in the filer listing (head_bytes; a
+	// filer whose listing address cannot be computed: head_bytes_error, as
+	// the file listing's error); every other field, and the head the frozen
+	// handler records, is unchanged.
+	script := func(name string) string {
+		b, err := os.ReadFile("scripts/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return shellQuote(strings.TrimRight(string(b), "\n"))
 	}
+	holderScript, metricsScript, headScript := script("holder_counters.py"), script("holder_metrics.py"), script("filer_head_size.py")
 	checkEquivalentAs(t, "v3_op_observe", v3OpObserveFrozen, cases, func(c eqCase, r *eqRun) {
-		if c.params["volume"] == "v1" && r.err == nil { // the holder step runs for a volume with a layout id
-			r.calls = append(r.calls, "python3 -I -c "+shellQuote(strings.TrimRight(string(holderScript), "\n"))+" 127.0.0.1:20012 v1")
+		noListing := c.vars["filer"] != ""              // the cases whose filer has no listing address
+		if c.params["volume"] == "v1" && r.err == nil { // the holder steps run for a volume with a layout id
+			r.calls = append(r.calls, "python3 -I -c "+holderScript+" 127.0.0.1:20012 v1", "python3 -I -c "+metricsScript+" 127.0.0.1:20012 v1")
+			if !noListing {
+				r.calls = append(r.calls, "python3 -I -c "+headScript+" http://127.0.0.1:8888/chunks/v1-01234567")
+			}
 		}
 		for _, rec := range r.records {
 			if c.params["volume"] == "v1" && rec.Kind == tr.HistoryObserve {
 				var want map[string]any
 				_ = json.Unmarshal([]byte(`{"process_id":"p1","head_writes":{"clean-begin":2,"claim":1},"unknown_outcome":{},"last_pass":{"atNs":5,"removed":1},"passes_ok":3}`), &want)
 				rec.Result["holder"] = want
+				var m map[string]any
+				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"metrics_unread":{}}`), &m)
+				for k, v := range m {
+					rec.Result[k] = v
+				}
+				if noListing {
+					rec.Result["head_bytes_error"] = rec.Result["listing_error"]
+				} else {
+					rec.Result["head_bytes"] = float64(321)
+				}
 			}
 			if se, ok := rec.Result["show_error"].(map[string]any); ok {
 				for _, rule := range c.rules {
@@ -617,7 +645,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	if len(r.records) != 2 {
 		t.Fatalf("records %v", r.records)
 	}
-	for _, k := range []string{"head", "head_diag", "snapshots", "workspace", "dirs", "files"} {
+	for _, k := range []string{"head", "head_diag", "snapshots", "workspace", "dirs", "files", "holder", "memory", "chunk_stats", "head_bytes"} {
 		if _, ok := r.records[0].Result[k]; !ok {
 			t.Errorf("no %s in %v", k, r.records[0].Result)
 		}

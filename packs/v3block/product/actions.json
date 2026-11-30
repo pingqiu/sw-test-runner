@@ -24,6 +24,7 @@
       {"name": "cut_volumes"},
       {"name": "cut_servers"},
     {"name": "builds"},
+      {"name": "filer_metrics"},
       {"name": "chunk_listing", "computed": "the chunk path in the filer's HTTP listing: http://<filer host>:<filer port - 10000><chunk path without its trailing slashes> (the filer's HTTP port is its gRPC port minus 10000, SeaweedFS's convention); a filer with no such port cannot have one (packs/v3block/declared.go chunkListing)"}
     ],
     "client": "client"
@@ -600,18 +601,19 @@
     {
       "action": "v3_op_verify", "verb": "verify", "kind": "observe", "runs_on": "step_node",
       "params": [
-        {"name": "volume", "kind": "subject", "vars": true}
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "depth", "kind": "enum", "values": ["data", "bindings", "meta"], "default": "data"}
       ],
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "data", "--timeout", "30m"],
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "{{depth}}", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
-         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
-         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; --depth meta or bindings: every named object exists, no chunk read (cmd/sw-block/chunk_verify.go:41, :64 at product main c4b7c0c4); no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
+         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8, "fields": {"verify_depth": "{{depth}}"},
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
-      "note": "the read-only verify of the volume's store, without --orphans, right after the upgrade, before the new build's first cleaning pass (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709, merged in product main 77bc0fd2: core/frontend/chunkstore/layout/verify.go:185 (the VOLUME's name and id must match the store directory), so the explicit store directory <name>-<layout8> given here is the canonical one. An observation: a checker judges the recorded exit and text"
+      "note": "depth is the pass's --depth: data (the default, every chunk read and hashed) or bindings / meta (every named object exists, no chunk read: a scale run's verify of a store too large to read whole, V0); recorded as verify_depth. The read-only verify of the volume's store, without --orphans, right after the upgrade, before the new build's first cleaning pass (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709, merged in product main 77bc0fd2: core/frontend/chunkstore/layout/verify.go:185 (the VOLUME's name and id must match the store directory), so the explicit store directory <name>-<layout8> given here is the canonical one. An observation: a checker judges the recorded exit and text"
     },
     {
       "action": "v3_op_verify_orphans", "verb": "verify_orphans", "kind": "observe", "runs_on": "step_node",
@@ -707,6 +709,29 @@
       "note": "one operation per lba (lbas: a list, or written: every lba a write was attempted on); ok on dd's exit 0, unknown otherwise. flush=false issues the write without the fsync and records flush: false, so it is durable only after a later acknowledged flush. The I/O runner deadline lies above fast_io_fail_tmo of every guest connect variant and below the kernel's default ctrl_loss_tmo (600 s), under which I/O to a dead controller stays blocked"
     },
     {
+      "action": "v3_op_fill", "verb": "fill", "op": "HolderInterface.Write", "kind": "device", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "round", "vars": true, "pattern": "^[A-Za-z0-9_-]{1,16}$"},
+        {"name": "chunks", "kind": "int", "default": "0", "vars": true},
+        {"name": "io_seconds", "kind": "int", "default": "7200"}
+      ],
+      "runner_deadline_seconds": 7260,
+      "record": {"volume": "{{volume.name}}", "args": {"round": "{{round}}", "chunks": {"template": "{{chunks}}", "type": "int"}, "lba_stride": {"template": "1024", "type": "int"}, "block_bytes": {"template": "4096", "type": "int"},
+        "content": "the tag {{volume.name}}|{{round}}|<lba>| repeated to 4096 bytes at lba = k*lba_stride for k in 0..chunks-1, nothing else written; digest: sha256 of each block's sha256 hex and a newline, in lba order",
+        "host": {"template": "{{volume.host}}", "optional": true}}},
+      "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:215 (--nvme-subsysnqn)"},
+      "io": {
+        "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/chunk_fill.py"}, "{{device}}", "{{chunks}}", "1024", "{{volume.name}}", "{{round}}"], "as_root": true,
+        "runner_deadline_seconds": 7200, "within_param": "io_seconds",
+        "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); the chunk is 1024 blocks of 4096 bytes: core/frontend/durable/provider.go:75 (DefaultChunkBlocks), cmd/blockvolume/main.go:724 (the holder's), at product main c4b7c0c4; packs/v3block/scripts/chunk_fill.py (one process: the device's size checked first, one write per chunk, one fsync(2) last)",
+        "ok_stdout": "^[0-9a-f]{64}$",
+        "failure": "fill exit {{exit}}: {{stderr_first_line}}",
+        "result": {"digest": "{{io.stdout}}"}
+      },
+      "note": "V0 pattern 2: ONE operation writes one distinct 4 KiB block in each 4 MiB chunk of the volume (chunks of them; the device must be exactly chunks x 4 MiB, else nothing is written), in one guest process, not one dd per lba; ok on its exit 0 after the fsync, unknown otherwise (a device I/O has no refusal). The record names the volume, the chunk count and the content scheme, so a checker computes the block any lba k*lba_stride must read back (the content v3_op_write writes at that lba in that round) and samples it with v3_op_read"
+    },
+    {
       "action": "v3_op_read", "verb": "read", "op": "Guest.Read", "kind": "device", "runs_on": "step_node",
       "not_ok_when": {"field": "volume.host", "equals": "host0"},
       "params": [
@@ -756,12 +781,31 @@
           "name": "volume",
           "kind": "subject",
           "vars": true
-        }
+        },
+        {"name": "files", "kind": "enum", "values": ["listed", "skipped"], "default": "listed"},
+        {"name": "peaks", "kind": "enum", "values": ["off", "read", "reset"], "default": "off"}
       ],
       "record": {
         "volume": "{{volume.name}}"
       },
       "steps": [
+        {
+          "name": "filer_requests_start",
+          "when": {"field": "config.filer_metrics", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_metrics.py"}, "http://{{config.filer_metrics}}/metrics"],
+          "runner_deadline_seconds": 30,
+          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:228-232 at product main c4b7c0c4), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
+          "read": {
+            "kind": "json_object",
+            "schema": {"counters": "object"},
+            "require": "counters",
+            "fields": {"filer_counters_start": {"value": "counters"}},
+            "on_unreadable": {"filer_counters_start_error": "filer metrics: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"filer_counters_start_error": "filer metrics: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"filer_counters_start_error": "filer metrics: {{error}}"}
+          }
+        },
         {
           "name": "head",
           "command": [
@@ -919,6 +963,7 @@
             "field": "volume.layout_id",
             "not_equals": ""
           },
+          "when_all": [{"field": "files", "equals": "listed"}],
           "command": [
             "python3",
             "-I",
@@ -996,25 +1041,116 @@
             "on_not_run": {"holder_error": "holder status: {{error}}"},
             "error_into": "holder_error"
           }
+        },
+        {
+          "name": "metrics",
+          "netns": "{{volume.netns}}",
+          "when": {"field": "volume.layout_id", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_metrics.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/host/volume/status_server.go:195-197 (GET /status: Memory, the process's memory at the time of the request), core/host/volume/memory_status.go:13-21 (ProcessMemoryStatus: HeapAllocBytes, HeapInuseBytes, HeapSysBytes, HeapReleasedBytes, SoftLimitBytes, RSSBytes, AnonymousRSSBytes); core/frontend/durable/provider.go:392-407 (GET /status/durable: Volumes[].Chunk.Stats), core/storage/chunk_seam.go:478-506 (the layer's counters: DirtyChunks, StagedChunks, KnownZeroChunks, ReconcileDone, ReconcileTotal, LastCut, CutSeq, AbsentChunks); all at product main c4b7c0c4",
+          "read": {
+            "kind": "json_object",
+            "schema": {"Memory": "object", "ChunkStats": "object", "Unread": "object"},
+            "fields": {"memory": {"value": "Memory"}, "chunk_stats": {"value": "ChunkStats"}, "metrics_unread": {"value": "Unread"}},
+            "on_unreadable": {"metrics_error": "holder metrics: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"metrics_error": "holder metrics: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"metrics_error": "holder metrics: {{error}}"},
+            "error_into": "metrics_error"
+          }
+        },
+        {
+          "name": "head_bytes",
+          "when": {"field": "volume.layout_id", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_head_size.py"}, "{{config.chunk_listing}}/{{volume.name}}-{{volume.layout8}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "core/frontend/chunkstore/layout/volume.go:55-61 (the store directory <name>-<first 8 hex of its id>), core/frontend/chunkstore/layout/head.go:71-73 (HEAD, inline, at most 64 KiB), core/frontend/chunkstore/layout_store.go:357 (the entry is written with FileSize = len(raw)), all at product main c4b7c0c4; read through the SeaweedFS filer's HTTP listing of that directory, its entry HEAD only",
+          "read": {
+            "kind": "json_object",
+            "schema": {"entry": "object"},
+            "fields": {"head_bytes": {"value": "entry.bytes"}},
+            "on_unreadable": {"head_bytes_error": "head bytes: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"head_bytes_error": "head bytes: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"head_bytes_error": "head bytes: {{error}}"},
+            "error_into": "head_bytes_error"
+          }
+        },
+        {
+          "name": "holder_proc",
+          "netns": "{{volume.netns}}",
+          "when": {"field": "volume.layout_id", "not_equals": ""},
+          "when_all": [{"field": "peaks", "not_equals": "off"}],
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{volume.status_addr}}", "{{peaks}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is the one listening on the holder's status address (cmd/blockvolume/main.go:201, --status-addr), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proc": "object"},
+            "require": "proc",
+            "fields": {"holder_proc": {"value": "proc"}},
+            "on_unreadable": {"holder_proc_error": "holder peak: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_proc_error": "holder peak: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_proc_error": "holder peak: {{error}}"}
+          }
+        },
+        {
+          "name": "master_proc",
+          "when": {"field": "peaks", "not_equals": "off"},
+          "when_all": [{"field": "peaks", "not_equals": "off"}],
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{config.master}}", "{{peaks}}"],
+          "runner_deadline_seconds": 30,
+          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is the one listening on the master's address (config master, blockmaster --listen), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
+          "read": {
+            "kind": "json_object",
+            "schema": {"proc": "object"},
+            "require": "proc",
+            "fields": {"master_proc": {"value": "proc"}},
+            "on_unreadable": {"master_proc_error": "master peak: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"master_proc_error": "master peak: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"master_proc_error": "master peak: {{error}}"}
+          }
+        },
+        {
+          "name": "filer_requests_end",
+          "when": {"field": "config.filer_metrics", "not_equals": ""},
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_metrics.py"}, "http://{{config.filer_metrics}}/metrics"],
+          "runner_deadline_seconds": 30,
+          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:228-232 at product main c4b7c0c4), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
+          "read": {
+            "kind": "json_object",
+            "schema": {"counters": "object"},
+            "require": "counters",
+            "fields": {"filer_counters_end": {"value": "counters"}},
+            "on_unreadable": {"filer_counters_end_error": "filer metrics: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"filer_counters_end_error": "filer metrics: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"filer_counters_end_error": "filer metrics: {{error}}"}
+          }
         }
       ],
-      "note": "an observation, not an operation: one observe record of the fields below, no outcome; checkers/product_block.py reads this shape"
+      "note": "an observation, not an operation: one observe record of the fields below, no outcome; checkers/product_block.py reads this shape. files skipped leaves out the recursive listing of the volume's store (no files key: the step did not run, it is not an empty store): a scale run's store holds one object per written chunk. memory is the holder's /status Memory and chunk_stats its /status/durable Chunk.Stats, each null (with why in metrics_unread) when the holder did not send it; head_bytes is HEAD's FileSize in the filer listing, null when there is no HEAD or no size: absent, never zero. With config filer_metrics, the filer's request counters are read first (filer_counters_start) and last (filer_counters_end): an operation between two observations made filer_counters_start of the one after minus filer_counters_end of the one before. peaks read (or reset: read, then reset) the peak resident memory of the holder and of the master (holder_proc, master_proc: VmHWM, VmRSS, pid, start), last but the filer's counters: after a reset, the next observation's VmHWM is the peak since it"
     },
     {
       "action": "v3_op_cut", "verb": "cut", "op": "HolderInterface.Commit", "runs_on": "step_node",
       "params": [
-        {"name": "volume", "kind": "subject", "vars": true}
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_seconds", "kind": "int", "default": "60"}
       ],
-      "record": {"volume": "{{volume.name}}", "args": {"host": {"template": "{{volume.host}}", "optional": true}}},
+      "record": {"volume": "{{volume.name}}", "args": {"host": {"template": "{{volume.host}}", "optional": true}, "timeout_seconds": {"template": "{{timeout_seconds}}", "type": "int"}}},
       "variants": [
         {
-          "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}"],
-          "runner_deadline_seconds": 90,
-          "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout 60s: POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON)",
-          "decode": {"kind": "error_body", "path": "ops chunk cut"}
+          "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "{{timeout_seconds}}s"],
+          "runner_deadline_seconds": 30, "plus_param": {"name": "timeout_seconds", "default": 60},
+          "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout (default 60s): POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON), :44-100 (the ok body ChunkCutResponse: headGen, cutLSN, noop, fullHash and stats, ChunkCutStatsBody: candidateChunks, uploadedChunks, uploadedBytes, barrierPauseNs, totalNs and the rest), all at product main c4b7c0c4; cmd/sw-block/chunk_loop.go:84-91 (the CLI relays the holder's body to stdout)",
+          "decode": {"kind": "error_body", "path": "ops chunk cut",
+            "result_ok": {"stats": "stats", "noop": "noop", "full_hash": "fullHash", "head_gen": "headGen", "cut_lsn": "cutLSN"}}
         }
       ],
-      "note": "one cut of the volume's local image to the store (T5 in_place, r2.496: the cut before the holder's SIGTERM stop, so the stop leaves a recent recovery point); exit 0 is ok; a failed answer is decided by the outcome table, and every answer without a row is unknown (the cut may have committed). An upgrade step does not stop on a retryable or unknown cut: the stop and the restart follow anyway"
+      "note": "one cut of the volume's local image to the store (T5 in_place, r2.496: the cut before the holder's SIGTERM stop, so the stop leaves a recent recovery point); exit 0 is ok; a failed answer is decided by the outcome table, and every answer without a row is unknown (the cut may have committed). An upgrade step does not stop on a retryable or unknown cut: the stop and the restart follow anyway. timeout_seconds is the CLI's --timeout (60 s, the product's default, unless a step sets it: a large first cut, V0) and the runner deadline lies 30 s above it. An ok answer records the body's typed fields (stats, noop, full_hash, head_gen, cut_lsn) as the product sent them; a field the body lacks is left out, never zero"
     },
     {
       "action": "v3_op_maintenance", "verb": "maintenance", "kind": "observe", "runs_on": "step_node",

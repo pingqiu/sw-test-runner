@@ -24,6 +24,14 @@ package v3block
 // another holder is no renewal of this one). An observation whose part of
 // field answers present: false ends the step at once, unknown, "field not
 // present": waiting out the bound cannot make the product answer it.
+//
+// start "last" (V0: the cleaning pass a snapshot delete kicks): the start
+// value is the field in the latest observation of the volume recorded
+// BEFORE the step (the one before the operation awaited), not the first
+// try's, so a change that lands before the first try still counts; no such
+// observation, or no field in it, ends the step unknown. A param
+// observe_<name> is passed to every try's observation as <name> (files:
+// skipped, peaks: read).
 
 import (
 	"context"
@@ -112,11 +120,35 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	if hold != "" && !strings.Contains(hold, ".") {
 		return nil, fmt.Errorf("v3_op_await: hold %q is not <part>.<key>", hold)
 	}
+	start := optionalParam(act, "start")
+	if start != "" && start != "last" {
+		return nil, fmt.Errorf("v3_op_await: start %q is not last", start)
+	}
+	tryParams := map[string]string{"volume": vol}
+	for k, v := range act.Params {
+		if name, ok := strings.CutPrefix(k, "observe_"); ok && name != "" && name != "volume" {
+			tryParams[name] = v
+		}
+	}
 	observe := awaitObserve(action)
 	var from, to, holdFrom, holdTo, why, late string
 	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
+	if start == "last" {
+		res, err := randomrun.LastObserved(actx.History, verb, vol)
+		if err != nil {
+			return nil, fmt.Errorf("v3_op_await: %w", err)
+		}
+		if v, ok := awaitField(res, field); ok {
+			from, known = v, true
+			if hold != "" {
+				holdFrom, holdKnown = awaitField(res, hold)
+			}
+		} else {
+			why = fmt.Sprintf("start last: no %s in an observation of %s before the step", field, vol)
+		}
+	}
 	end := nowFn().Add(within)
-	for {
+	for why == "" {
 		// The bound holds the observation too: it runs with the time left,
 		// and an answer that comes after the bound is not counted.
 		left := end.Sub(nowFn())
@@ -124,7 +156,11 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			break
 		}
 		octx, cancel := context.WithTimeout(ctx, max(left, time.Millisecond))
-		_, err := observe(octx, actx, tr.Action{Action: action, Node: act.Node, Params: map[string]string{"volume": vol}})
+		params := map[string]string{}
+		for k, v := range tryParams {
+			params[k] = v
+		}
+		_, err := observe(octx, actx, tr.Action{Action: action, Node: act.Node, Params: params})
 		cut := octx.Err() != nil && ctx.Err() == nil
 		cancel()
 		if err != nil && !cut {
@@ -172,6 +208,9 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 	}
 	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries, "outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action}
+	if start != "" {
+		rec["start"] = start
+	}
 	if expect != "" {
 		rec["expect"] = expect
 	}

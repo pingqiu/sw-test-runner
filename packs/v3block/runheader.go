@@ -19,8 +19,10 @@ var runHeaderFields = []string{"product_loop_interval"}
 // holder-host identity check not exercised); variant and gen_seed, a T8
 // loss run's draw (loss_kill or loss_live) and the seed it came from;
 // tls_fingerprints, the sha256 fingerprints of a mutual-TLS run's
-// certificates (never a key).
-var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints"}
+// certificates (never a key); scale_pattern and build_tags, a V0 scale run's
+// data pattern (zero or perchunk) and the go build tags its product
+// binaries were built with (a lab-only tag lifts product limits).
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags"}
 
 // The master's clock against the runner's (the architect's ruling on a
 // forced move's lost range, whose end is a master-clock time compared with

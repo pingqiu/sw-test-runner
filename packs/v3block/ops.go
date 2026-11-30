@@ -35,8 +35,9 @@ var opIDs = map[string]string{
 	"create":          "VolumeCreate.MarkReady",
 	"attach":          "HolderInterface.Start",
 	"write":           "HolderInterface.Write",
-	"read":            "Guest.Read",  // a read changes no state; no model has an action for it
-	"flush":           "Guest.Flush", // the guest's fsync of the device; no model has an action for it yet
+	"fill":            "HolderInterface.Write", // V0's bulk write: one block per chunk in one guest call (actions.json v3_op_fill)
+	"read":            "Guest.Read",            // a read changes no state; no model has an action for it
+	"flush":           "Guest.Flush",           // the guest's fsync of the device; no model has an action for it yet
 	"snapshot":        "SnapshotRemoval.Commit",
 	"snapshot_delete": "SnapshotRemoval.DeleteSnap",
 	"restore":         "RestoreTarget.CreateHead",
