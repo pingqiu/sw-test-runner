@@ -314,3 +314,65 @@ producer/adapter writers remain unwired here and must prove sequential issuance
 before writing this declaration; a synthetic fixture declaration does not
 qualify a real run. Missing/false/truthy-impostor controls and a guard-removal
 mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
+
+## cut_attempts.py
+
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--table OUT.md] [--json OUT.json]` judges one chunk
+volume's cut attempt by attempt, inside the cut's own window. Its inputs:
+- the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`);
+- the cut command's bracket (`progress` of `v3_op_snapshot` or a stop's detach: `BEGIN`, the timestamped stderr,
+  `END exit=N`);
+- the holder's `storage: cut phases` lines;
+- when a guest load ran during the cut, its pace log;
+- for a stop (`--stop`), the run's history: the volume's one stop and the HEAD read on each side of it.
+
+**Validation.** Every input is validated whole; what does not parse makes all checks UNKNOWN:
+- the bracket needs exactly one BEGIN and one later END;
+- StagedChunks and DirtyChunks must be present and never decrease;
+- CLI lines need timestamps, and request numbers have no gap;
+- every cut-phases line of the volume needs its time, candidates and a terminated `err="..."`;
+- pace lines must have their five fields.
+
+**Matching.** Only lines and samples inside [BEGIN, END] count: another cut's evidence is never borrowed. Attempts and
+lines match one to one by interval. A second line in an interval, or one before the first sampled attempt, is its own
+unsampled row and still counts.
+
+**Checks.**
+- **CA1:** no commit is refused for naming an object "not written yet". It is FAIL on any such line; UNKNOWN while a
+  sampled attempt has no line; otherwise PASS.
+- **CA2:** no chunk is staged twice. StagedChunks from the baseline (the last sample at or before BEGIN, no cut in
+  progress) to the terminal sample (the first at or after END, no cut in progress) stays within the baseline's dirty
+  set plus the guest load's acknowledged writes from the baseline to END. It is UNKNOWN without either sample.
+  A stop's holder fences and exits after its commit, so a stop has no terminal sample: with `--stop` the staged count
+  is the holder's own (the sum of `staged=N` over its cut-phases lines in the window). It needs positive evidence: at
+  least one line, the last one the publication. It is UNKNOWN with no line, when a sampled attempt has no line, or
+  when a line has no count.
+- **CA3:** the cut completed. PASS needs END exit=0 and a publication line in the window, or no line and no attempt at
+  all (a no-op cut). It is FAIL on a non-zero END, and UNKNOWN when exit 0 has no line but an attempt ran.
+  With `--stop`, PASS is the typed, independent fact read after the stop, the product's own detached proof
+  (`DetachedBy`): the first HEAD read after the stop's completion is detached and idle, at the stop's sealed
+  generation (which the CLI's `sealed HEAD generation: N` line must name), with the epoch, holder and claim id of the
+  live HEAD read just before the stop. Every generation and epoch involved must be a positive integer: absent, zero or
+  a boolean is no evidence (UNKNOWN). The stop's record must name this bracket (`bracket_begin`, the BEGIN time
+  v3_op_stop read from its own progress file), and exactly one `sealed HEAD generation` line must lie inside
+  [BEGIN, END]. A HEAD read that contradicts the proof is FAIL. With no HEAD read on either side the verdict is
+  UNKNOWN and says "stop judged without HEAD". The holder's own `head_write=commit` line is detail only.
+
+**Controls.** `python -m unittest discover -s checkers -p 'test_cut_attempts.py'` runs on:
+- a real 1 TiB restore target's first cut after a restart (`testdata/cut-attempts`; its bracket lines were added from
+  that run's own detach timing);
+- small synthetic cuts, one defect each;
+- a real stop on product main at 64 MiB (`testdata/cut-attempts-stop`: its holder's lines and its stop record, trimmed
+  from the run). That run read no HEAD around the stop, so its CA3 is UNKNOWN by design.
+
+**Limits.**
+- Candidates are sampled DirtyChunks, not a census of the set the cut captured.
+- A stop has no terminal sample: an attempt that neither a sample nor a holder line saw is not detectable there.
+- Phase times, attempt boundaries and stage times are sampled (every `interval_seconds`).
+- A request's "time left" comes from the CLI's line; the actual per-request invocation and deadline are not recorded.
+- The identity check before a signal (`killOwned`) shares one shell command with the signal. That narrows the gap; it
+  does not close it (it is not a pidfd operation).
+- The paced range's read-back checks the source's final image (its own journal), not which paced writes the
+  restored snapshot holds: the snapshot's position inside the guest load is not verified at size.
+- At a full 256 GiB volume, stage2io's verify holds the journal in memory: about 67 million entries, several GB on the
+  host. The runner-side count of a load's LBAs needs no per-LBA memory.

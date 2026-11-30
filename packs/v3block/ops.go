@@ -39,6 +39,12 @@ var opIDs = map[string]string{
 	"stop":            "HolderInterface.StopCommit",
 	"move":            "MoveAdmission.IssueClean",
 	"delete":          "MoveAdmission.DelMark",
+	// a bulk load writes blocks like write; its read-back and zero check read like read
+	"load":               "HolderInterface.Write",
+	"load_verify":        "Guest.Read",
+	"load_zero":          "Guest.Read",
+	"restart_before_cut": "HolderInterface.Start",
+	"restart":            "HolderInterface.Start",
 }
 
 // opEnv is the configuration every operation shares, from params or vars.
@@ -49,8 +55,34 @@ type opEnv struct {
 	// expect is the step's declared outcome ("refused"), recorded in its
 	// invocation so the checkers know which refusal the scenario expected.
 	// Per step, never per verb: any other refusal still fails the run.
-	expect string
-	lockDirs                                   bool
+	expect   string
+	lockDirs bool
+	// cutTimeout is the CLI's --timeout of a snapshot or a stop's detach (param cut_timeout, e.g. 120m): above
+	// the server's 5-minute bound on one request the CLI sends further requests until one answers. progress (an
+	// absolute path) collects the CLI's stderr, one "<unix seconds> <line>" per line, for checkers/cut_attempts.py.
+	cutTimeout, progress string
+}
+
+var cutTimeoutRe = regexp.MustCompile(`^[1-9][0-9]{0,4}[smh]$`)
+
+func (e opEnv) cutTimeoutOr(d string) string {
+	if e.cutTimeout != "" {
+		return e.cutTimeout
+	}
+	return d
+}
+
+// withProgress brackets the command in e.progress: "<unix s> BEGIN" before it runs, its stderr copied line by line
+// with a timestamp (and kept on stderr for the caller), then "<unix s> END exit=<status>" once it and the copier
+// have finished. The pair is the cut's window and its completion: a one-request success writes no request line,
+// and its END is its evidence. The command's exit status is the step's.
+func (e opEnv) withProgress(cmd string) string {
+	if e.progress == "" {
+		return cmd
+	}
+	p := shellQuote(e.progress)
+	// a pipeline waits for both sides, so END follows the copier's last line; stdout goes on through fd 3
+	return fmt.Sprintf(`echo "$(date +%%s.%%N) BEGIN" >> %[2]s; { ( %[1]s ) 2>&1 1>&3 3>&- | while IFS= read -r l; do echo "$(date +%%s.%%N) $l" >> %[2]s; printf '%%s\n' "$l" >&2; done; rc=${PIPESTATUS[0]}; } 3>&1; echo "$(date +%%s.%%N) END exit=$rc" >> %[2]s; exit $rc`, cmd, p)
 }
 
 func (e opEnv) cli() string   { return e.bin + "/sw-block" }
@@ -59,16 +91,19 @@ func (e opEnv) v3ctl() string { return e.bin + "/v3ctl" }
 // opVolume is the runner's own state of one volume between operations: where
 // it may be served and by which process. It is not a judgment of anything.
 type opVolume struct {
-	Name     string            `json:"name"`
-	NQN      string            `json:"nqn"`
-	LayoutID string            `json:"layout_id,omitempty"`
-	Hosts    []vsHost          `json:"hosts"`
-	Cur      int               `json:"cur"`
-	PID      string            `json:"pid,omitempty"`
-	PIDStart string            `json:"pid_start,omitempty"` // with PID, the holder's identity
-	Epoch    uint64            `json:"epoch,omitempty"`
-	Written  map[string]bool   `json:"written,omitempty"` // lbas a write was attempted on
-	Extra    map[string]string `json:"extra,omitempty"`
+	Name     string   `json:"name"`
+	NQN      string   `json:"nqn"`
+	LayoutID string   `json:"layout_id,omitempty"`
+	Hosts    []vsHost `json:"hosts"`
+	Cur      int      `json:"cur"`
+	PID      string   `json:"pid,omitempty"`
+	PIDStart string   `json:"pid_start,omitempty"` // with PID, the holder's identity
+	// GonePID and GoneStart: the identity of the holder the last stop proved gone (cleared when a holder starts)
+	GonePID   string            `json:"gone_pid,omitempty"`
+	GoneStart string            `json:"gone_pid_start,omitempty"`
+	Epoch     uint64            `json:"epoch,omitempty"`
+	Written   map[string]bool   `json:"written,omitempty"` // lbas a write was attempted on
+	Extra     map[string]string `json:"extra,omitempty"`
 }
 
 // vsHost is one simulated host of a volume: its server id and endpoints.
@@ -131,6 +166,13 @@ func opBegin(actx *tr.ActionContext, act tr.Action, name string) (runner, opEnv,
 		chunkPath: opParam(act, actx, "chunk_path"), root: opParam(act, actx, "root"), client: opParam(act, actx, "client"),
 		lockDirs: opParam(act, actx, "lock_dirs_test_only") == "true", expect: optionalParam(act, "expect"),
 		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner")}
+	e.cutTimeout, e.progress = optionalParam(act, "cut_timeout"), opParam(act, actx, "progress")
+	if e.cutTimeout != "" && !cutTimeoutRe.MatchString(e.cutTimeout) {
+		return nil, opEnv{}, nil, fmt.Errorf("%s: cut_timeout %q (N s, m or h)", name, e.cutTimeout)
+	}
+	if e.progress != "" && !absPathRe.MatchString(e.progress) {
+		return nil, opEnv{}, nil, fmt.Errorf("%s: progress %q is not an absolute path", name, e.progress)
+	}
 	if e.expect != "" && e.expect != tr.OutcomeRefused {
 		return nil, opEnv{}, nil, fmt.Errorf("%s: expect %q; a step may declare only %q", name, e.expect, tr.OutcomeRefused)
 	}
@@ -345,6 +387,18 @@ func portOf(addr string) string { return addr[strings.LastIndex(addr, ":")+1:] }
 //     recorded epoch, AND the status and NVMe listeners are held by it;
 //   - only then is the kernel host connected, to this run's NQN.
 func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHost, blocks uint64, bound time.Duration) (string, map[string]any) {
+	return e.startHolderAt(ctx, node, v, h, blocks, bound, false)
+}
+
+// epochAdmits: a fresh start must serve above the recorded epoch; a restart on the same host may serve at it.
+func epochAdmits(serving, recorded uint64, sameEpoch bool) bool {
+	return serving > recorded || sameEpoch && serving == recorded
+}
+
+// startHolderAt is startHolder; sameEpoch admits a holder serving at the recorded epoch (a restart on the same host:
+// the master re-issues the same epoch with a new assignment version, and the launched process's own published
+// identity and its own listeners are what prove it is the new holder).
+func (e opEnv) startHolderAt(ctx context.Context, node runner, v *opVolume, h vsHost, blocks uint64, bound time.Duration, sameEpoch bool) (string, map[string]any) {
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {
@@ -363,22 +417,15 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 		return fail("mkdir")
 	}
 	logPath := fmt.Sprintf("%s/%s.%d.log", e.root, h.Server, time.Now().UnixNano())
-	stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(e.bin+"/blockvolume"), strings.Join(quoteAll(e.volumeArgs(v, h, blocks)), " "), shellQuote(logPath)))
-	pid := strings.TrimSpace(stdout)
-	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
-		return fail("start: " + firstLine(stderr))
-	}
-	start, state := procStart(ctx, node, pid)
+	pid, start, why := e.startOwned(ctx, node, "blockvolume-"+h.Server,
+		shellQuote(e.bin+"/blockvolume")+" "+strings.Join(quoteAll(e.volumeArgs(v, h, blocks)), " "), logPath)
 	res := map[string]any{"pid": pid, "pid_start": start, "log": logPath, "layout_id": v.LayoutID}
-	if state != procRunning {
-		res["detail"] = "blockvolume exited at once, or its identity could not be read"
+	if why != "" {
+		res["detail"] = "start: " + why
 		return tr.OutcomeUnknown, res
 	}
 	v.PID, v.PIDStart = pid, start
-	if why := e.recordOwned(ctx, node, "blockvolume-"+h.Server, pid); why != "" {
-		res["detail"] = why
-		return tr.OutcomeUnknown, res
-	}
+	v.GonePID, v.GoneStart = "", ""
 	end := time.Now().Add(bound)
 	for {
 		switch procState(ctx, node, pid, start) {
@@ -386,7 +433,7 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 			res["detail"] = "blockvolume exited before serving"
 			return tr.OutcomeUnknown, res
 		case procRunning:
-			if st, ok := readStatus(ctx, node, h.Status, v.Name); ok && st.serving(v.Name) && st.Epoch > v.Epoch {
+			if st, ok := readStatus(ctx, node, h.Status, v.Name); ok && st.serving(v.Name) && epochAdmits(st.Epoch, v.Epoch, sameEpoch) {
 				owners, err := listenerPIDs(ctx, node, []string{portOf(h.Status), portOf(h.NVMe)})
 				if err == nil && contains(owners[portOf(h.Status)], pid) && contains(owners[portOf(h.NVMe)], pid) {
 					v.Epoch, res["epoch"] = st.Epoch, st.Epoch
@@ -406,25 +453,104 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 			}
 		}
 		if time.Now().After(end) {
-			res["detail"] = fmt.Sprintf("not serving above epoch %d from its own listeners within %s", v.Epoch, bound)
+			res["detail"] = fmt.Sprintf("not serving at epoch %s%d from its own listeners within %s", map[bool]string{true: ">= ", false: "> "}[sameEpoch], v.Epoch, bound)
 			return tr.OutcomeUnknown, res
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 }
 
-// recordOwned records a started process with the run's ownership script
-// (m0-own.sh record), so the teardown may stop it by its identity. Without an
-// ownership script configured nothing is recorded.
-func (e opEnv) recordOwned(ctx context.Context, node runner, name, pid string) string {
-	if e.ownScript == "" {
+// launchOwned is the shell command that starts cmd in its own session (it leads its process group) with output to
+// logPath. The started shell first records ITSELF (its pid and start time) as name with the ownership script, when
+// one is configured; only after that succeeds does it write that same (pid, start) to idFile, and then it execs cmd.
+// exec keeps the pid and the start time, so the tuple in idFile is cmd's, and a failed record exits (97) before cmd
+// runs and before any tuple exists. The caller adopts the tuple from idFile and nothing else (startOwned).
+func (e opEnv) launchOwned(name, cmd, logPath, idFile string) string {
+	return fmt.Sprintf("rm -f %s; setsid bash -c %s >%s 2>&1 </dev/null & echo $!", shellQuote(idFile), shellQuote(e.ownedExec(name, cmd, idFile)), shellQuote(logPath))
+}
+
+// ownedExec is the script of a process that secures its own custody before it runs cmd: it records itself with the
+// ownership script (when one is configured), then publishes its own (pid, start) to idFile, then execs cmd. A failed
+// record (97) or publication (98) exits before cmd runs: no cmd process exists without its record and its tuple.
+func (e opEnv) ownedExec(name, cmd, idFile string) string {
+	record := ""
+	if e.ownScript != "" {
+		record = fmt.Sprintf("bash %s record %s %s %s $$ || exit 97; ", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner), shellQuote(name))
+	}
+	return fmt.Sprintf(`%ss=$(cat /proc/$$/stat) || exit 98; s=${s##*) }; set -- $s; echo "$$ ${20}" > %s.tmp && mv %s.tmp %s || exit 98; exec %s`,
+		record, shellQuote(idFile), shellQuote(idFile), shellQuote(idFile), cmd)
+}
+
+// startOwned launches cmd (launchOwned) and adopts the identity its launcher recorded and published, never one read
+// later: it waits (5 s) for the id file, requires its pid to be the launched one, and requires that (pid, start)
+// still runs. A launch that published nothing (its record failed, or it exited) is not started.
+func (e opEnv) startOwned(ctx context.Context, node runner, name, cmd, logPath string) (string, string, string) {
+	idFile := logPath + ".id"
+	stdout, stderr, code, err := node.Run(ctx, e.launchOwned(name, cmd, logPath, idFile))
+	launched := strings.TrimSpace(stdout)
+	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(launched) {
+		return "", "", "launch: " + firstLine(stderr)
+	}
+	return adoptPublished(ctx, node, idFile, launched)
+}
+
+// adoptPublished waits (5 s) for the tuple a process published about itself (ownedExec), requires its pid to be want
+// when want is known, and requires that (pid, start) still runs; nothing else is ever adopted.
+func adoptPublished(ctx context.Context, node runner, idFile, want string) (string, string, string) {
+	idRe := regexp.MustCompile(`^([0-9]+) ([0-9]+)$`)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		out, _, c, _ := node.Run(ctx, "cat "+shellQuote(idFile)+" 2>/dev/null")
+		if m := idRe.FindStringSubmatch(strings.TrimSpace(out)); c == 0 && m != nil {
+			if want != "" && m[1] != want {
+				return "", "", fmt.Sprintf("the id file names pid %s, the launch was pid %s", m[1], want)
+			}
+			if procState(ctx, node, m[1], m[2]) != procRunning {
+				return "", "", "the recorded process (pid " + m[1] + ") is not running"
+			}
+			return m[1], m[2], ""
+		}
+		if time.Now().After(end) {
+			return "", "", "no identity published within 5 s (its ownership record failed, or it exited)"
+		}
+	}
+}
+
+// killOwned sends sig to (pid, start) only while the pid still names that process: the start time is read and
+// compared in the same command that signals (signalOwned). It answers "" when signalled, else why not.
+func killOwned(ctx context.Context, node runner, pid, start, sig string) string {
+	return signalOwned(ctx, node, pid, start, sig, false)
+}
+
+// killOwnedGroup is killOwned for the whole process group a launchOwned process leads (a loop and its children).
+func killOwnedGroup(ctx context.Context, node runner, pid, start, sig string) string {
+	return signalOwned(ctx, node, pid, start, sig, true)
+}
+
+// signalOwned checks the start time and signals in one shell command. That narrows the gap between the check and
+// the signal; it does not close it (it is not a pidfd operation).
+func signalOwned(ctx context.Context, node runner, pid, start, sig string, group bool) string {
+	if !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) || !regexp.MustCompile(`^[0-9]+$`).MatchString(start) {
+		return "no recorded identity (pid and start time)"
+	}
+	if sig != "KILL" && sig != "TERM" {
+		return "signal " + sig
+	}
+	target := pid
+	if group {
+		target = "-- -" + pid
+	}
+	cmd := fmt.Sprintf(`s=$(cat /proc/%[1]s/stat 2>/dev/null) || { echo absent; exit 0; }; s=${s##*) }; set -- $s; [ "${20}" = %[2]s ] || { echo other; exit 0; }; kill -%[3]s %[4]s && echo signalled`, pid, start, sig, target)
+	stdout, stderr, code, err := node.Run(ctx, cmd)
+	switch out := strings.TrimSpace(stdout); {
+	case err != nil || code != 0:
+		return "signal: " + firstLine(stderr)
+	case out == "signalled":
 		return ""
+	case out == "absent", out == "other":
+		return "the recorded process is gone (" + out + "): nothing signalled"
+	default:
+		return "signal: unexpected answer " + firstLine(out)
 	}
-	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s record %s %s %s %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner), shellQuote(name), pid))
-	if err != nil || code != 0 {
-		return "recording ownership: " + firstLine(stderr)
-	}
-	return ""
 }
 
 func contains(set []string, v string) bool {
@@ -568,8 +694,12 @@ func v3OpSnapshot(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 		return nil, errors.New("v3_op_snapshot: name is required")
 	}
 	return record(actx, e, "snapshot", v.Name, map[string]any{"name": name}, func() (string, map[string]any) {
-		stdout, _, code, err := node.Run(ctx, fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(e.cli()),
-			shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status), shellQuote(name), shellQuote(v.Name+"-"+name)))
+		cmd := fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(e.cli()),
+			shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status), shellQuote(name), shellQuote(v.Name+"-"+name))
+		if e.cutTimeout != "" {
+			cmd += " --timeout " + e.cutTimeout
+		}
+		stdout, _, code, err := node.Run(ctx, e.withProgress(cmd))
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -675,7 +805,8 @@ func (e opEnv) handOver(ctx context.Context, node runner, v *opVolume) (map[stri
 	if why := nvmeDisconnect(ctx, node, v.NQN); why != "" {
 		return res, why
 	}
-	stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf("%s ops chunk detach --plain --volume %s --status-addr %s --timeout 120s", shellQuote(e.cli()), shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status)))
+	stdout, stderr, code, err := node.Run(ctx, e.withProgress(fmt.Sprintf("%s ops chunk detach --plain --volume %s --status-addr %s --timeout %s",
+		shellQuote(e.cli()), shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status), e.cutTimeoutOr("120s"))))
 	if err != nil {
 		return res, err.Error()
 	}
@@ -688,6 +819,13 @@ func (e opEnv) handOver(ctx context.Context, node runner, v *opVolume) (map[stri
 		return res, perr.Error()
 	}
 	res["sealed_gen"] = gen
+	if e.progress != "" {
+		// the bracket this stop wrote: its BEGIN time binds the stop's record to that window (cut_attempts --stop)
+		out, _, c, err := node.Run(ctx, "grep -E '^[0-9]+\\.[0-9]+ BEGIN$' "+shellQuote(e.progress)+" | tail -n 1 | cut -d' ' -f1")
+		if t := strings.TrimSpace(out); err == nil && c == 0 && regexp.MustCompile(`^[0-9]+\.[0-9]+$`).MatchString(t) {
+			res["bracket_begin"] = t
+		}
+	}
 	out, errOut, code, err := e.workspace(ctx, node, v.Name, "revoke", "--replica", "r1", "--epoch", strconv.FormatUint(v.Epoch, 10), "--sealed-gen", strconv.FormatUint(gen, 10))
 	if err != nil || wsOutcome(code) != tr.OutcomeOK {
 		res["revoke_exit"] = code
@@ -696,6 +834,7 @@ func (e opEnv) handOver(ctx context.Context, node runner, v *opVolume) (map[stri
 	if why := waitGone(ctx, node, v.PID, v.PIDStart, 40*time.Second); why != "" {
 		return res, "the holder did not exit by itself after the revoke: " + why
 	}
+	v.GonePID, v.GoneStart = v.PID, v.PIDStart
 	v.PID, v.PIDStart = "", ""
 	ack := regexp.MustCompile(fmt.Sprintf(`(?m)^recorded ACK: r1@%d HEAD generation (\d+)\r?$`, v.Epoch))
 	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
@@ -830,14 +969,25 @@ func v3OpObserve(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if err == nil && code == 0 {
 		var body struct {
 			Head *struct {
-				Gen    uint64
-				Epoch  uint64
-				Holder string
-				State  string
+				Gen      *uint64 // absent is not zero: an absent field is recorded absent
+				Epoch    *uint64
+				Holder   string
+				ClaimID  string
+				State    string
+				Activity struct {
+					Kind string `json:"kind"`
+				}
 			} `json:"head"`
 		}
 		if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &body) == nil && body.Head != nil {
-			res["head"] = map[string]any{"gen": body.Head.Gen, "epoch": body.Head.Epoch, "holder": body.Head.Holder, "state": body.Head.State}
+			h := map[string]any{"holder": body.Head.Holder, "claim_id": body.Head.ClaimID, "state": body.Head.State, "activity": body.Head.Activity.Kind}
+			if body.Head.Gen != nil {
+				h["gen"] = *body.Head.Gen
+			}
+			if body.Head.Epoch != nil {
+				h["epoch"] = *body.Head.Epoch
+			}
+			res["head"] = h
 		} else {
 			res["head"] = "unreadable"
 		}

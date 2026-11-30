@@ -1,0 +1,3 @@
+{"seq":29,"kind":"invoke","client":"c1","op":"HolderInterface.StopCommit","verb":"stop","volume":"tgt","args":{"epoch":1,"server":"a-tgt"},"mono_ns":79330661002}
+{"seq":30,"kind":"complete","of":29,"client":"c1","op":"HolderInterface.StopCommit","verb":"stop","volume":"tgt","mono_ns":84866777855,"outcome":"ok","result":{"ack_gen":"9","epoch":1,"sealed_gen":9}}
+{"seq":31,"kind":"end","mono_ns":112528384871,"result":{"open_invocations":0}}

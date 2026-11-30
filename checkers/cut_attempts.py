@@ -1,0 +1,500 @@
+"""Checker of one chunk volume's cut, attempt by attempt, inside the cut's own window.
+
+python3 -I cut_attempts.py SAMPLES.jsonl CLI.progress HOLDER.log VOLUME [--pace-log LOG] [--stop HISTORY.jsonl]
+                           [--table OUT.md] [--json OUT.json]
+
+Inputs, each validated whole; anything that does not parse makes every check UNKNOWN:
+  CLI.progress   the cut command's bracket (v3block withProgress): exactly one "<unix s> BEGIN", the command's stderr
+                 lines each "<unix s> <text>", and exactly one "<unix s> END exit=<status>" after it. [BEGIN, END] is
+                 the cut's window, END's status its completion. "request N ended: CODE" lines number 1, 2, ... with
+                 no gap (a cut that answers in its first request has none).
+  SAMPLES.jsonl  the sampler's lines (v3_sample_cut): {"t": <unix s>, "CurrentCut": null | {"attempt", "phase",
+                 "attempt_started_at", "started_at"}, "StagedChunks": n, "DirtyChunks": n, ...}. StagedChunks and
+                 DirtyChunks must be present, non-negative integers on every line, and StagedChunks never decreases (a
+                 decrease is a reset). The window needs a BASELINE (the last sample at or before BEGIN, with no cut in
+                 progress) and a TERMINAL sample (the first at or after END, with no cut in progress).
+  HOLDER.log     the holder's log(s). Only "storage: cut phases" lines of VOLUME inside the window count; each must
+                 carry its time, its candidates and a terminated err="...".
+  --pace-log     the guest load's log (stage2io pace: "start_ns write_ns flush_ns lba result" per write), when one
+                 ran during the cut: its acknowledged writes (result ok) from the baseline to END are CA2's allowance.
+  --stop         the cut was a stop (v3_op_stop: the plain detach); HISTORY.jsonl is the run's history. A stop's holder
+                 fences and exits after its commit, so a stop has no terminal sample, and its completion is the typed,
+                 independent fact read after it: the volume's exactly one stop (complete, ok, result sealed_gen G),
+                 the last observation of the volume before that stop's invoke (HEAD live: epoch E, holder H, claim
+                 C) and the first after its complete, whose HEAD must be the product's detached proof (DetachedBy):
+                 state detached, activity idle, gen G, epoch E, holder H, claim C. Every generation and epoch must be
+                 a positive integer (absent, zero or a boolean is no evidence). The stop's record must name this
+                 bracket (result bracket_begin = BEGIN's time), and the CLI's own "sealed HEAD generation: N" lines
+                 inside [BEGIN, END] must be exactly one, naming G. The holder's "head_write=commit" line in the
+                 window is detail only.
+
+Attempts and lines are matched one to one inside the window. A sampled attempt's interval runs from its start (the
+holder's own attempt_started_at) to the next sampled attempt's start, the last one to END; a line belongs to the
+attempt whose interval holds its time. A second line in an interval, or one before the first sampled attempt, is an
+attempt no sample saw: its own row ("unsampled"), still counted. A sampled attempt with no line is "no line".
+
+Per row: the request it ran in (the first request that ended after its start, or the final answer at END) and that
+request's end with the time it had left; the attempt's start (holder time) and its phases' first sightings (sampled);
+the dirty set at its first sample (the candidates: sampled DirtyChunks, not a census of the captured set; the line's
+own count is shown beside it); stage time (sampled) and chunks staged in it; whether its request ended while staging
+still rose; how it ended.
+
+Checks, each PASS, FAIL or UNKNOWN:
+  CA1  no commit is refused for naming an object "not written yet" (a cut's own earlier upload must be adopted):
+       FAIL on any such line in the window; otherwise UNKNOWN while a sampled attempt has no line, else PASS
+  CA2  no chunk is staged twice: StagedChunks from the BASELINE to the TERMINAL sample <= the BASELINE's dirty set
+       + the acknowledged guest writes from the baseline to END (each can make one chunk dirty again)
+  CA3  the cut completed: END exit=0 with a publication line in the window, or a no-op the holder itself counted (no
+       line, no attempt, and from the baseline to the terminal sample CutsNoop rose, CutsOK did not, nothing staged);
+       FAIL when END's status is not 0; UNKNOWN otherwise (quiet counters are not a proven no-op). With --stop:
+       PASS on the detached proof above with exit 0; FAIL when an observation read after the stop contradicts it;
+       UNKNOWN when HEAD was not read on either side ("stop judged without HEAD")
+       With --stop, CA2 has no terminal sample (the holder exits): the chunks staged are the holder's own count, the
+       sum of "staged=N" over its cut-phases lines in the window, bounded as above. It needs positive evidence: at
+       least one line, the last one the publication; UNKNOWN when there is none, when a sampled attempt has no line,
+       or when a line carries no staged count. An attempt that neither a sample nor a line saw is not detectable
+       without a terminal counter (a limit, README)
+  CA4  (with --pace-log) the guest load acknowledged at least one write inside [BEGIN, END]
+The exit code is 0 only when every check passes.
+"""
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+
+NOT_WRITTEN = "commit names an object not written yet"
+CUT_LINE = "cut phases phase_scope=publication"
+CHECKS = ("CA1", "CA2", "CA3")
+
+
+class Unreadable(ValueError):
+    pass
+
+
+def utc(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%H:%M:%S") if t is not None else "-"
+
+
+def parse_iso(s, where):
+    if not isinstance(s, str) or not s:
+        raise Unreadable("%s: no time" % where)
+    head, _, frac = s.rstrip("Z").partition(".")
+    try:
+        t = dt.datetime.strptime(head, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp()
+    except ValueError:
+        raise Unreadable("%s: time %r" % (where, s))
+    return t + (float("0." + frac[:6]) if frac else 0.0)
+
+
+def count(r, k, where):
+    v = r.get(k)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        raise Unreadable("%s: %s is %r, not a non-negative integer" % (where, k, v))
+    return v
+
+
+def optional_count(r, k):
+    v = r.get(k)
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def read_samples(text):
+    rows = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        where = "samples line %d" % n
+        try:
+            r = json.loads(line)
+        except ValueError:
+            raise Unreadable("%s: not JSON" % where)
+        if not isinstance(r, dict) or not isinstance(r.get("t"), (int, float)):
+            raise Unreadable("%s: no time" % where)
+        if "CurrentCut" not in r:
+            raise Unreadable("%s: no CurrentCut (absent is not inactive)" % where)
+        c = r["CurrentCut"]
+        att = None
+        if c is not None:
+            if not isinstance(c, dict) or not isinstance(c.get("attempt"), int) or not isinstance(c.get("phase"), str):
+                raise Unreadable("%s: CurrentCut without attempt and phase" % where)
+            att = {"attempt": c["attempt"], "phase": c["phase"], "start": parse_iso(c.get("attempt_started_at"), where),
+                   "phase_start": parse_iso(c.get("started_at"), where)}
+        rows.append({"t": float(r["t"]), "staged": count(r, "StagedChunks", where), "dirty": count(r, "DirtyChunks", where), "cut": att,
+                     # the product's own cut counters, when sampled: the evidence a no-op needs
+                     "noop": optional_count(r, "CutsNoop"), "ok": optional_count(r, "CutsOK")})
+    if not rows:
+        raise Unreadable("no samples")
+    for a, b in zip(rows, rows[1:]):
+        if b["t"] < a["t"]:
+            raise Unreadable("samples out of time order at %s" % utc(b["t"]))
+        if b["staged"] < a["staged"]:
+            raise Unreadable("StagedChunks decreased %d -> %d at %s: a counter reset" % (a["staged"], b["staged"], utc(b["t"])))
+    return rows
+
+
+def read_cli(text):
+    lines = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        m = re.match(r"(\d+(?:\.\d+)?) (.*)$", line)
+        if not m:
+            raise Unreadable("CLI line %d: no timestamp" % n)
+        lines.append((float(m.group(1)), m.group(2)))
+    begins = [t for t, x in lines if x == "BEGIN"]
+    ends = [(t, x) for t, x in lines if re.fullmatch(r"END exit=\d+", x)]
+    if len(begins) != 1 or len(ends) != 1 or ends[0][0] < begins[0]:
+        raise Unreadable("the CLI bracket needs one BEGIN and one later END exit=N (found %d and %d)" % (len(begins), len(ends)))
+    window = {"begin": begins[0], "end": ends[0][0], "exit": int(ends[0][1].split("=")[1])}
+    reqs = []
+    for i, (t, x) in enumerate(lines):
+        r = re.search(r"request (\d+) ended: ([a-z_]+)", x)
+        if r:
+            rest = x if ", " in x and " left" in x else x + " " + (lines[i + 1][1] if i + 1 < len(lines) else "")
+            left = re.search(r", ([0-9hms.]+) left", rest)
+            reqs.append({"t": t, "n": int(r.group(1)), "code": r.group(2), "left": left.group(1) if left else None})
+    for i, r in enumerate(reqs, 1):
+        if r["n"] != i:
+            raise Unreadable("CLI: request %d ended where request %d was due" % (r["n"], i))
+        if not window["begin"] <= r["t"] <= window["end"] or (i > 1 and r["t"] < reqs[i - 2]["t"]):
+            raise Unreadable("CLI: request %d ended outside the bracket or out of order" % r["n"])
+    # the final answer is the last request; it ends at END
+    reqs.append({"t": window["end"], "n": len(reqs) + 1, "code": "exit=%d" % window["exit"], "left": None})
+    return window, reqs
+
+
+ERR = re.compile(r' err="((?:[^"\\]|\\.)*)"\s*$')
+
+
+def read_cuts(text, volume, window):
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if CUT_LINE not in line or ('volume="%s"' % volume) not in line:
+            continue
+        m = re.match(r"(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+)", line)
+        c = re.search(r"\bcandidates=(\d+)", line)
+        s = re.search(r"\bstaged=(\d+)", line)
+        e = ERR.search(line)
+        if not (m and c and e):
+            raise Unreadable("holder line %d: a cut-phases line without its time, candidates or a terminated err" % n)
+        t = dt.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=dt.timezone.utc).timestamp()
+        if window["begin"] <= t <= window["end"]:  # another cut's line, even an adjacent one, is not this cut's evidence
+            out.append({"t": t, "candidates": int(c.group(1)), "staged": int(s.group(1)) if s else None, "err": e.group(1)})
+    return out
+
+
+def read_pace(text):
+    """The guest load's acknowledged writes, each by the time its flush returned (start + write + flush). Records must
+    start in order and never repeat (a duplicated record is no second mutation)."""
+    acks, seen, last = [], set(), -1
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        f = line.split(" ")
+        if len(f) != 5 or not all(x.isdigit() for x in f[:4]) or not f[4]:
+            raise Unreadable("pace log line %d: not start_ns write_ns flush_ns lba result" % n)
+        start, wr, fl, lba = (int(x) for x in f[:4])
+        if start < last:
+            raise Unreadable("pace log line %d: out of order" % n)
+        if (start, lba) in seen:
+            raise Unreadable("pace log line %d: a duplicated record" % n)
+        seen.add((start, lba))
+        last = start
+        if f[4] == "ok":
+            acks.append((start + wr + fl) / 1e9)
+    return acks
+
+
+def ending(err):
+    if not err:
+        return "published"
+    if "context canceled" in err:
+        return "request bound"
+    return "refused: " + err
+
+
+def attempts(samples, reqs, cuts, window):
+    sampled = {}
+    for s in samples:
+        a = s["cut"]
+        if a is None or not (window["begin"] <= s["t"] <= window["end"]):
+            continue
+        e = sampled.setdefault(a["attempt"], {"attempt": a["attempt"], "start": a["start"], "phases": {}, "samples": []})
+        e["phases"].setdefault(a["phase"], a["phase_start"])
+        e["samples"].append(s)
+    order = sorted(sampled.values(), key=lambda e: e["start"])
+    rows, lines, li = [], sorted(cuts, key=lambda c: c["t"]), 0
+    first = order[0]["start"] if order else float("inf")
+    while li < len(lines) and lines[li]["t"] < first:
+        rows.append(unsampled(lines[li], reqs))
+        li += 1
+    for k, e in enumerate(order):
+        end = order[k + 1]["start"] if k + 1 < len(order) else float("inf")
+        mine = []
+        while li < len(lines) and lines[li]["t"] < end:
+            mine.append(lines[li])
+            li += 1
+        ss = e["samples"]
+        last_inc, prev = e["start"], ss[0]["staged"]
+        for s in ss:
+            if s["staged"] > prev:
+                last_inc = s["t"]
+            prev = s["staged"]
+        req = next((r for r in reqs if r["t"] >= e["start"]), None)
+        line = mine[0] if mine else None
+        end_text = ending(line["err"]) if line else "no line"
+        rising = len(ss) > 1 and ss[-1]["staged"] > ss[-2]["staged"]
+        rows.append({
+            "attempt": str(e["attempt"]), "start": e["start"], "phases": sorted(e["phases"].items(), key=lambda kv: kv[1]),
+            "request": req["n"], "request_end": req["t"], "request_code": req["code"], "request_left": req["left"],
+            "candidates": ss[0]["dirty"], "line_candidates": line["candidates"] if line else None,
+            "stage_s": round(last_inc - e["start"], 1), "staged": ss[-1]["staged"] - ss[0]["staged"],
+            "staging_cut_off": bool(rising and end_text == "request bound"), "end": end_text, "err": line["err"] if line else None,
+        })
+        rows.extend(unsampled(x, reqs) for x in mine[1:])
+    rows.extend(unsampled(x, reqs) for x in lines[li:])
+    return rows
+
+
+def unsampled(line, reqs):
+    req = next((r for r in reqs if r["t"] >= line["t"]), reqs[-1])
+    return {"attempt": "unsampled", "start": None, "phases": [], "request": req["n"], "request_end": req["t"],
+            "request_code": req["code"], "request_left": req["left"], "candidates": None, "line_candidates": line["candidates"],
+            "stage_s": None, "staged": None, "staging_cut_off": False, "end": ending(line["err"]), "err": line["err"], "line_t": line["t"]}
+
+
+SEALED = re.compile(r"sealed HEAD generation: (\d+)$")
+COMMIT = re.compile(r"gen=(\d+)->(\d+) head_write=commit\b")
+
+
+def read_stop(history_text, volume):
+    """The volume's one stop and the HEAD read on each side of it (by sequence), from the run's history."""
+    recs = []
+    for n, line in enumerate(history_text.splitlines(), 1):
+        if line.strip():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                raise Unreadable("history line %d: not JSON" % n)
+            if not isinstance(r, dict) or not posint(r.get("seq")) or not isinstance(r.get("kind"), str):
+                raise Unreadable("history line %d: a record without its seq and kind" % n)
+            recs.append(r)
+    stops = [r for r in recs if r.get("kind") == "invoke" and r.get("verb") == "stop" and r.get("volume") == volume]
+    if len(stops) != 1:
+        raise Unreadable("history: %d stops of %s (exactly one is judged)" % (len(stops), volume))
+    inv = stops[0]
+    done = [r for r in recs if r.get("kind") == "complete" and r.get("of") == inv.get("seq")]
+    if len(done) != 1:
+        raise Unreadable("history: the stop of %s has %d completions" % (volume, len(done)))
+    obs = [r for r in recs if r.get("kind") == "observe" and r.get("volume") == volume]
+    before = [r for r in obs if r["seq"] < inv["seq"]]
+    after = [r for r in obs if r["seq"] > done[0]["seq"]]
+    head = lambda r: ((r or {}).get("result") or {}).get("head")
+    return {"stop": inv, "done": done[0], "before": head(before[-1]) if before else None, "after": head(after[0]) if after else None}
+
+
+def posint(x):
+    return isinstance(x, int) and not isinstance(x, bool) and x > 0
+
+
+def stop_proof(stop, window, sealed_lines):
+    """CA3 of a stop: (verdict, findings) from the stop's record and the HEAD read on each side."""
+    done = stop["done"]
+    if done.get("outcome") != "ok":
+        return "FAIL", ["the stop answered %s" % done.get("outcome")]
+    res = done.get("result") if isinstance(done.get("result"), dict) else {}
+    g = res.get("sealed_gen")
+    if not posint(g):
+        return "UNKNOWN", ["the stop's record holds no sealed generation (a positive integer): %r" % (g,)]
+    try:
+        bound = float(res["bracket_begin"]) == window["begin"]
+    except (KeyError, TypeError, ValueError):
+        return "UNKNOWN", ["the stop's record names no bracket: it is not bound to this window"]
+    if not bound:
+        return "UNKNOWN", ["the stop's record names the bracket begun at %s, not this one (%s): another window's stop" % (res["bracket_begin"], window["begin"])]
+    stop_epoch = (stop["stop"].get("args") or {}).get("epoch") if isinstance(stop["stop"].get("args"), dict) else None
+    if not posint(stop_epoch):
+        return "UNKNOWN", ["the stop's record holds no epoch (a positive integer): %r" % (stop_epoch,)]
+    if sealed_lines != [g]:
+        return "FAIL", ["the CLI's sealed generation lines %s do not name the stop's sealed_gen %d" % (sealed_lines, g)]
+    pre, post = stop["before"], stop["after"]
+    if not isinstance(pre, dict) or not isinstance(post, dict):
+        return "UNKNOWN", ["stop judged without HEAD: %s" % ", ".join(
+            w for w, h in (("no HEAD read before the stop", pre), ("no HEAD read after it", post)) if not isinstance(h, dict))]
+    if pre.get("state") != "" or not isinstance(pre.get("holder"), str) or not pre.get("holder") or \
+            not isinstance(pre.get("claim_id"), str) or not pre.get("claim_id") or not posint(pre.get("epoch")):
+        return "UNKNOWN", ["the HEAD read before the stop is not a live HEAD naming its holder, claim and epoch: %s" % json.dumps(pre, sort_keys=True)]
+    malformed = [k for k in ("gen", "epoch") if not posint(post.get(k))]
+    if malformed:
+        return "UNKNOWN", ["the HEAD read after the stop has no %s (a positive integer): %s" % (" or ".join(malformed), json.dumps(post, sort_keys=True))]
+    want = {"state": "detached", "activity": "idle", "gen": g, "epoch": pre.get("epoch"), "holder": pre["holder"], "claim_id": pre["claim_id"]}
+    off = ["%s %r (want %r)" % (k, post.get(k), w) for k, w in want.items() if post.get(k) != w]
+    if stop_epoch != pre["epoch"]:
+        off.append("the stop ran at epoch %r, HEAD was at %r" % (stop_epoch, pre["epoch"]))
+    if off:
+        return "FAIL", ["the HEAD read after the stop is not its detach: " + "; ".join(off)]
+    return "PASS", ["HEAD read after the stop: detached, idle, gen %d = the sealed generation, epoch %s, holder %s, claim %s; exit 0"
+                    % (g, pre.get("epoch"), pre["holder"], pre["claim_id"][:8])]
+
+
+def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_commits=None, sealed_lines=None):
+    v = {}
+    since = baseline["t"] if baseline else window["begin"]
+    acked = sum(1 for t in acks if since <= t <= window["end"]) if acks is not None else 0
+    refused = [r for r in rows if r["err"] and NOT_WRITTEN in r["err"]]
+    lineless = [r for r in rows if r["end"] == "no line"]
+    if refused:
+        v["CA1"] = ("FAIL", ["attempt %s: %s" % (r["attempt"], r["err"][:160]) for r in refused])
+    elif lineless:
+        v["CA1"] = ("UNKNOWN", ["attempt %s has no line: whether its commit was refused is unknown" % r["attempt"] for r in lineless])
+    else:
+        v["CA1"] = ("PASS", [])
+    if baseline is None:
+        v["CA2"] = ("UNKNOWN", ["no baseline: no sample at or before BEGIN with no cut in progress"])
+    elif stop is not None:
+        lineless_rows = [r for r in rows if r["end"] == "no line"]
+        counts = [c["staged"] for c in cuts or []]
+        if not counts or cuts[-1]["err"] != "":
+            v["CA2"] = ("UNKNOWN", ["the stop has no terminal sample and no staging evidence: %s" % (
+                "no cut-phases line of the volume in the window" if not counts else "its last line in the window is not the publication")])
+        elif lineless_rows or None in counts:
+            v["CA2"] = ("UNKNOWN", ["the stop has no terminal sample and its holder's staged count is incomplete: %s" % (
+                "%d sampled attempts without a line" % len(lineless_rows) if lineless_rows else "a cut-phases line without staged=")])
+        else:
+            staged, bound = sum(counts), baseline["dirty"] + acked
+            note = "%d staged by the holder's own count over %d lines (no terminal sample: the holder exits), bound %d (dirty %d%s)" % (
+                staged, len(counts), bound, baseline["dirty"], (" + %d acknowledged guest writes" % acked) if acked else "")
+            v["CA2"] = ("FAIL", [note + ": %d staged again" % (staged - bound)]) if staged > bound else ("PASS", [note])
+    elif terminal is None:
+        v["CA2"] = ("UNKNOWN", ["no terminal sample: none at or after END with no cut in progress (the final staging is not covered)"])
+    else:
+        staged = terminal["staged"] - baseline["staged"]
+        bound = baseline["dirty"] + acked
+        note = "%d staged from the baseline to the terminal sample, bound %d (dirty %d%s)" % (
+            staged, bound, baseline["dirty"], (" + %d acknowledged guest writes" % acked) if acked else "")
+        v["CA2"] = ("FAIL", [note + ": %d staged again" % (staged - bound)]) if staged > bound else ("PASS", [note])
+    pub = [r for r in rows if r["err"] == ""]
+    if window["exit"] != 0:
+        v["CA3"] = ("FAIL", ["the command exited %d" % window["exit"]])
+    elif stop is not None:
+        verdict, findings = stop_proof(stop, window, sealed_lines)
+        commits = holder_commits or []
+        findings.append("detail: the holder logged %s" % (", ".join("commit gen %d->%d" % c for c in commits) if commits
+                                                          else "no head_write=commit line in the window"))
+        v["CA3"] = (verdict, findings)
+    elif pub:
+        v["CA3"] = ("PASS", ["attempt %s published; exit 0" % pub[0]["attempt"]])
+    elif not rows and noop_proven(baseline, terminal):
+        v["CA3"] = ("PASS", ["exit 0, no attempt and no line; the holder counted a no-op cut (CutsNoop %d -> %d, CutsOK unchanged)"
+                             % (baseline["noop"], terminal["noop"])])
+    elif not rows:
+        v["CA3"] = ("UNKNOWN", ["exit 0 with no line, and no no-op counted by the holder: work may have run without its evidence"])
+    else:
+        v["CA3"] = ("UNKNOWN", ["exit 0, an attempt ran, but no publication line is in the window"])
+    if acks is not None:
+        during = sum(1 for t in acks if window["begin"] <= t <= window["end"])
+        v["CA4"] = (("PASS", ["%d guest writes acknowledged during the cut" % during]) if during
+                    else ("FAIL", ["the guest load acknowledged no write during the cut: the under-load row was not exercised"]))
+    return v
+
+
+def noop_proven(baseline, terminal):
+    """A no-op is the holder's own count, never an inference from quiet counters: from the baseline to the terminal
+    sample CutsNoop rose, CutsOK did not, and nothing was staged."""
+    if baseline is None or terminal is None or None in (baseline["noop"], terminal["noop"], baseline["ok"], terminal["ok"]):
+        return False
+    return terminal["noop"] > baseline["noop"] and terminal["ok"] == baseline["ok"] and terminal["staged"] == baseline["staged"]
+
+
+def table(rows):
+    lines = ["| attempt | request (end, left) | start | phases (sampled) | candidates (samples / line) | stage s | staged | staging cut off | end |",
+             "|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        req = "%d (%s, %s, %s left)" % (r["request"], utc(r["request_end"]), r["request_code"], r["request_left"] or "?")
+        cand = "%s / %s" % ("-" if r["candidates"] is None else r["candidates"], "-" if r["line_candidates"] is None else r["line_candidates"])
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["attempt"], req, utc(r["start"]) if r["start"] else ("line " + utc(r.get("line_t"))),
+            ", ".join("%s %s" % (p, utc(t)) for p, t in r["phases"]), cand,
+            "-" if r["stage_s"] is None else "%.0f" % r["stage_s"], "-" if r["staged"] is None else r["staged"],
+            "yes" if r["staging_cut_off"] else "no", r["end"][:120]))
+    return "\n".join(lines) + "\n"
+
+
+def read_holder_commits(text, volume, window):
+    """The holder's own HEAD commit lines of VOLUME (its directory "VOLUME-<layout>") inside the window: detail only."""
+    out = []
+    for line in text.splitlines():
+        if 'volume="%s-' % volume not in line:
+            continue
+        m = re.match(r"(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+)", line)
+        c = COMMIT.search(line)
+        if m and c:
+            t = dt.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=dt.timezone.utc).timestamp()
+            if window["begin"] <= t <= window["end"]:
+                out.append((int(c.group(1)), int(c.group(2))))
+    return out
+
+
+def run(samples_text, cli_text, holder_text, volume, pace_text=None, history_text=None):
+    try:
+        samples = read_samples(samples_text)
+        window, reqs = read_cli(cli_text)
+        before = [s for s in samples if s["t"] <= window["begin"]]
+        after = [s for s in samples if s["t"] >= window["end"]]
+        # the baseline and the terminal sample bound CA2 only: their absence leaves CA2 UNKNOWN, never CA1 or CA3
+        baseline = before[-1] if before and before[-1]["cut"] is None else None
+        terminal = after[0] if after and after[0]["cut"] is None else None
+        cuts = read_cuts(holder_text, volume, window)
+        acks = read_pace(pace_text) if pace_text is not None else None
+        stop = read_stop(history_text, volume) if history_text is not None else None
+        # the CLI's sealed generation, from the bracket's own timestamped lines inside [BEGIN, END] only
+        sealed = []
+        for line in cli_text.splitlines():
+            m = re.match(r"(\d+(?:\.\d+)?) (.*)$", line)
+            s = SEALED.search(m.group(2)) if m else None
+            if s and window["begin"] <= float(m.group(1)) <= window["end"]:
+                sealed.append(int(s.group(1)))
+    except Unreadable as e:
+        return [], {k: ("UNKNOWN", ["input: %s" % e]) for k in CHECKS + (("CA4",) if pace_text is not None else ())}
+    rows = attempts(samples, reqs, cuts, window)
+    if stop is None:
+        return rows, judge(rows, baseline, terminal, window, acks)
+    return rows, judge(rows, baseline, terminal, window, acks, stop=stop, cuts=cuts,
+                       holder_commits=read_holder_commits(holder_text, volume, window), sealed_lines=sealed)
+
+
+def main(argv):
+    p = argparse.ArgumentParser(description="per-attempt table and checks of one chunk volume's cut")
+    p.add_argument("samples")
+    p.add_argument("cli")
+    p.add_argument("holder")
+    p.add_argument("volume")
+    p.add_argument("--pace-log")
+    p.add_argument("--stop", metavar="HISTORY", help="the cut was a stop: judge its completion from the HEAD read after it")
+    p.add_argument("--table")
+    p.add_argument("--json")
+    a = p.parse_args(argv)
+    texts = []
+    for f in [a.samples, a.cli, a.holder] + ([a.pace_log] if a.pace_log else []) + ([a.stop] if a.stop else []):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                texts.append(fh.read())
+        except (OSError, UnicodeDecodeError) as e:
+            print("%s UNKNOWN: input %s: %s" % ("/".join(CHECKS), f, e))
+            return 1
+    rows, verdicts = run(texts[0], texts[1], texts[2], a.volume, texts[3] if a.pace_log else None, texts[-1] if a.stop else None)
+    if a.table:
+        with open(a.table, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(table(rows))
+    if a.json:
+        with open(a.json, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"attempts": rows, "verdicts": {k: {"verdict": x, "findings": f} for k, (x, f) in verdicts.items()}}, fh, indent=1)
+    for k in sorted(verdicts):
+        x, f = verdicts[k]
+        print("%s %s%s" % (k, x, (": " + "; ".join(f)) if f else ""))
+    return 0 if all(x == "PASS" for x, _ in verdicts.values()) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

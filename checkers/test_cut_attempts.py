@@ -1,0 +1,461 @@
+"""Controls of cut_attempts.
+
+- A real 1 TiB restore target's first cut after a restart (testdata/cut-attempts): 16 attempts over 16 requests, two
+  commits refused for naming the cut's own earlier upload, and a second whole-volume staging pass for one candidate.
+  The run predates the BEGIN/END bracket: its two bracket lines were added from that run's own detach timing (it
+  ended at 20:26:10Z after 4210.6 s). Its sampler stopped before the detach ended, so it has no terminal sample.
+- Small synthetic cuts, one defect each, and unreadable inputs of every kind.
+Each check must catch its defect, pass when the defect is absent, and answer UNKNOWN on evidence it cannot read."""
+import datetime as dt
+import json
+import unittest
+from pathlib import Path
+
+import cut_attempts as ca
+
+DATA = Path(__file__).resolve().parent / "testdata" / "cut-attempts"
+T0 = 1800000000.0  # a fixed instant for the synthetic cuts
+
+
+def inputs():
+    return [(DATA / n).read_text(encoding="utf-8") for n in ("samples.jsonl", "cli.progress", "holder-lines.txt")]
+
+
+def iso(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def logt(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y/%m/%d %H:%M:%S.%f")
+
+
+def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None, cuts_ok=None):
+    cut = None if attempt is None else {"attempt": attempt, "phase": phase, "attempt_started_at": iso(start), "started_at": iso(start)}
+    r = {"t": t, "CurrentCut": cut, "StagedChunks": staged, "DirtyChunks": dirty}
+    if noop is not None:
+        r["CutsNoop"], r["CutsOK"] = noop, cuts_ok
+    return json.dumps(r)
+
+
+def line(t, candidates, err, volume="v"):
+    return '%s level=INFO storage: cut phases phase_scope=publication volume="%s" candidates=%d uploaded=0 total_ms=1 err="%s"' % (
+        logt(t), volume, candidates, err)
+
+
+def bracket(begin, end, exit_=0, middle=()):
+    return ["%f BEGIN" % begin] + list(middle) + ["%f END exit=%d" % (end, exit_)]
+
+
+def pace(*ops):
+    return "\n".join("%d 1000 1000 %d %s" % (int(t * 1e9), lba, res) for t, lba, res in ops)
+
+
+REFUSED = "storage: capture CAS not applied: layout: commit names an object not written yet: pool/0/0-ab (absent)"
+
+
+def run(samples, cli, holder=(), pace_log=None):
+    return ca.run("\n".join(samples), "\n".join(cli), "\n".join(holder), "v", pace_log)
+
+
+def verdicts(v):
+    return {k: x[0] for k, x in v.items()}
+
+
+# a clean cut: baseline at T0, one attempt from T0+1.5, publication at T0+3, END at T0+3.5, terminal at T0+4
+CLEAN = [sample(T0, 0, 8), sample(T0 + 2, 4, 8, 1, T0 + 1.5), sample(T0 + 4, 8, 0)]
+CLEAN_CLI = bracket(T0 + 1, T0 + 3.5)
+CLEAN_LINE = [line(T0 + 3, 8, "")]
+
+
+class RealCut(unittest.TestCase):
+    def setUp(self):
+        self.rows, self.v = ca.run(*inputs(), "vol1")
+
+    def test_one_row_per_attempt(self):
+        self.assertEqual([r["attempt"] for r in self.rows], [str(i) for i in range(1, 17)])
+
+    def test_candidates_come_from_the_samples(self):
+        r1 = self.rows[0]
+        self.assertEqual((r1["end"], r1["candidates"], r1["line_candidates"]), ("request bound", 262144, 0))
+        self.assertTrue(r1["staging_cut_off"])
+
+    def test_a_wrapped_request_line_keeps_its_time_left(self):
+        self.assertEqual(self.rows[0]["request_left"], "1h55m4s")
+
+    def test_the_final_answer_is_a_request(self):
+        self.assertEqual((self.rows[-1]["request"], self.rows[-1]["request_code"]), (16, "exit=0"))
+
+    def test_ca1_catches_both_refusals_without_a_terminal_sample(self):
+        verdict, findings = self.v["CA1"]
+        self.assertEqual(verdict, "FAIL")
+        self.assertEqual([f.split(":")[0] for f in findings], ["attempt 7", "attempt 15"])
+
+    def test_ca2_is_unknown_without_a_terminal_sample(self):
+        self.assertEqual(self.v["CA2"][0], "UNKNOWN")
+        self.assertIn("no terminal sample", self.v["CA2"][1][0])
+
+    def test_ca3_sees_the_publish_and_exit_0(self):
+        self.assertEqual(self.v["CA3"][0], "PASS")
+
+    def test_with_a_terminal_sample_ca2_catches_the_second_pass(self):
+        samples, cli, holder = inputs()
+        last = json.loads(samples.strip().splitlines()[-1])
+        tail = json.dumps({"t": 1795983975.0, "CurrentCut": None, "StagedChunks": 524288, "DirtyChunks": 0})
+        assert last["t"] < 1795983975.0
+        _, v = ca.run(samples.rstrip("\n") + "\n" + tail + "\n", cli, holder, "vol1")
+        self.assertEqual(v["CA2"][0], "FAIL")
+        self.assertIn("524288 staged from the baseline", v["CA2"][1][0])
+
+
+class Window(unittest.TestCase):
+    def test_the_clean_cut_passes(self):
+        self.assertEqual(verdicts(run(CLEAN, CLEAN_CLI, CLEAN_LINE)[1]), {"CA1": "PASS", "CA2": "PASS", "CA3": "PASS"})
+
+    def test_a_one_request_success_needs_no_request_line(self):
+        # a fast cut: no sample saw its attempt, no request line; END exit=0 and its line are the evidence
+        s = [sample(T0, 0, 4), sample(T0 + 3, 4, 0)]
+        rows, v = run(s, bracket(T0 + 1, T0 + 2), [line(T0 + 1.5, 4, "")])
+        self.assertEqual([(r["attempt"], r["request_code"]) for r in rows], [("unsampled", "exit=0")])
+        self.assertEqual(verdicts(v), {"CA1": "PASS", "CA2": "PASS", "CA3": "PASS"})
+
+    def test_a_no_op_cut_is_the_holders_own_count(self):
+        counted = [sample(T0, 0, 0, noop=3, cuts_ok=5), sample(T0 + 3, 0, 0, noop=4, cuts_ok=5)]
+        self.assertEqual(run(counted, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "PASS")
+        # quiet counters alone, without the holder's no-op count, prove nothing
+        self.assertEqual(run([sample(T0, 0, 0), sample(T0 + 3, 0, 0)], bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+        uncounted = [sample(T0, 0, 0, noop=3, cuts_ok=5), sample(T0 + 3, 0, 0, noop=3, cuts_ok=5)]
+        self.assertEqual(run(uncounted, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+        # a publication counted beside the no-op, or staging beside it, is work without its evidence
+        also_ok = [sample(T0, 0, 0, noop=3, cuts_ok=5), sample(T0 + 3, 0, 0, noop=4, cuts_ok=6)]
+        self.assertEqual(run(also_ok, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+        staged = [sample(T0, 0, 8, noop=3, cuts_ok=5), sample(T0 + 3, 8, 0, noop=4, cuts_ok=5)]
+        self.assertEqual(run(staged, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+
+    def test_retained_staged_work_is_not_a_no_op(self):
+        # staged 8 before and after, dirty 8 -> 0, no line, no no-op counted: work completed without its evidence
+        s = [sample(T0, 8, 8, noop=3, cuts_ok=5), sample(T0 + 3, 8, 0, noop=3, cuts_ok=6)]
+        _, v = run(s, bracket(T0 + 1, T0 + 2), [], pace((T0 + 1.5, 1000, "ok")))
+        self.assertEqual(v["CA3"][0], "UNKNOWN")
+        self.assertEqual(v["CA4"][0], "PASS")
+
+    def test_a_failed_command(self):
+        self.assertEqual(run(CLEAN, bracket(T0 + 1, T0 + 3.5, 1), CLEAN_LINE)[1]["CA3"][0], "FAIL")
+
+    def test_another_cuts_earlier_publication_is_not_borrowed(self):
+        # an earlier snapshot published before BEGIN; this cut's attempt ran and has no line of its own
+        _, v = run(CLEAN, CLEAN_CLI, [line(T0 - 60, 8, "")])
+        self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"))
+
+    def test_a_later_unrelated_publication_is_not_borrowed(self):
+        _, v = run(CLEAN, CLEAN_CLI, [line(T0 + 60, 8, "")])
+        self.assertEqual(v["CA3"][0], "UNKNOWN")
+
+    def test_a_missing_line_then_a_publication_is_not_ca1_pass(self):
+        s = [sample(T0, 0, 8), sample(T0 + 1.2, 2, 8, 1, T0 + 1.1), sample(T0 + 2.2, 6, 8, 2, T0 + 2.1), sample(T0 + 5, 8, 0)]
+        _, v = run(s, bracket(T0 + 1, T0 + 4), [line(T0 + 3, 8, "")])
+        self.assertEqual(verdicts(v), {"CA1": "UNKNOWN", "CA2": "PASS", "CA3": "PASS"})
+
+    def test_a_refusal_fails_ca1_even_with_a_missing_line(self):
+        s = [sample(T0, 0, 8), sample(T0 + 1.2, 2, 8, 1, T0 + 1.1), sample(T0 + 2.2, 6, 8, 2, T0 + 2.1), sample(T0 + 5, 8, 0)]
+        _, v = run(s, bracket(T0 + 1, T0 + 4), [line(T0 + 3, 8, REFUSED)])
+        self.assertEqual(v["CA1"][0], "FAIL")
+
+
+class Matching(unittest.TestCase):
+    def test_a_sub_second_refusal_then_a_publication_keep_their_own_lines(self):
+        s = [sample(T0, 0, 8), sample(T0 + 1.1, 1, 8, 1, T0 + 1.05), sample(T0 + 1.7, 5, 8, 2, T0 + 1.6), sample(T0 + 4, 8, 0)]
+        rows, v = run(s, bracket(T0 + 1, T0 + 3.5), [line(T0 + 1.5, 8, REFUSED), line(T0 + 3, 8, "")])
+        self.assertEqual([(r["attempt"], r["end"][:7]) for r in rows], [("1", "refused"), ("2", "publish")])
+        self.assertEqual(v["CA1"][0], "FAIL")
+
+    def test_an_unsampled_refusal_still_fails_ca1(self):
+        s = [sample(T0, 0, 8), sample(T0 + 5, 6, 8, 2, T0 + 4), sample(T0 + 9, 8, 0)]
+        rows, v = run(s, bracket(T0 + 1, T0 + 8.5), [line(T0 + 3, 8, REFUSED), line(T0 + 8, 8, "")])
+        self.assertEqual([r["attempt"] for r in rows], ["unsampled", "2"])
+        self.assertEqual(v["CA1"][0], "FAIL")
+
+    def test_an_extra_line_is_not_given_to_the_next_attempt(self):
+        s = [sample(T0, 0, 8), sample(T0 + 1.2, 2, 8, 1, T0 + 1.1), sample(T0 + 5, 6, 8, 2, T0 + 4), sample(T0 + 9, 8, 0)]
+        rows, _ = run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 2, 8, "context canceled"), line(T0 + 3, 8, REFUSED), line(T0 + 6, 8, "")])
+        self.assertEqual([(r["attempt"], r["end"][:7]) for r in rows], [("1", "request"), ("unsampled", "refused"), ("2", "publish")])
+
+
+class Staging(unittest.TestCase):
+    def test_a_lost_tail_is_unknown(self):
+        s = [sample(T0, 0, 100), sample(T0 + 2, 50, 100, 1, T0 + 1.5)]
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 3), [line(T0 + 2.5, 100, "")])[1]["CA2"][0], "UNKNOWN")
+
+    def test_no_baseline_is_unknown(self):
+        s = [sample(T0 + 2, 50, 100, 1, T0 + 1.5), sample(T0 + 4, 100, 0)]
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 3), [line(T0 + 2.5, 100, "")])[1]["CA2"][0], "UNKNOWN")
+
+    def test_a_duplicate_pass_behind_an_active_first_sample_fails(self):
+        s = [sample(T0, 0, 100), sample(T0 + 2, 100, 100, 1, T0 + 1.5), sample(T0 + 9, 200, 0)]
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 7, 100, "")])[1]["CA2"][0], "FAIL")
+
+    def test_early_concurrent_writes_are_not_counted_twice(self):
+        # baseline dirty 100; 20 acknowledged guest writes; staged 140: the bound is 120, not 140
+        s = [sample(T0, 0, 100), sample(T0 + 2, 50, 120, 1, T0 + 1.5), sample(T0 + 9, 140, 0)]
+        writes = pace(*[(T0 + 0.5 + i * 0.1, 1000 + i, "ok") for i in range(20)])
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 7, 120, "")], writes)[1]["CA2"][0], "FAIL")
+
+    def test_repeated_writes_to_the_same_chunks_are_allowed(self):
+        s = [sample(T0, 0, 100), sample(T0 + 2, 50, 100, 1, T0 + 1.5), sample(T0 + 9, 130, 0)]
+        writes = pace(*[(T0 + 1.2 + i * 0.1, 1000 + i % 4, "ok") for i in range(40)])
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 7, 100, "")], writes)[1]["CA2"][0], "PASS")
+
+    def test_failed_or_outside_writes_are_no_allowance(self):
+        s = [sample(T0, 0, 100), sample(T0 + 2, 50, 100, 1, T0 + 1.5), sample(T0 + 9, 110, 0)]
+        writes = pace(*([(T0 + 2 + i * 0.1, 1000, "io_error") for i in range(10)] + [(T0 + 20 + i, 1000, "ok") for i in range(10)]))
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 7, 100, "")], writes)[1]["CA2"][0], "FAIL")
+
+
+class Round3(unittest.TestCase):
+    def test_adjacent_cuts_on_both_edges_are_not_borrowed(self):
+        # this cut's attempt ran and has no line; another cut published 0.25 s outside each edge
+        for t in (T0 + 1 - 0.25, T0 + 3.5 + 0.25):
+            _, v = run(CLEAN, CLEAN_CLI, [line(t, 8, "")])
+            self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"), t)
+
+    def test_staging_without_its_line_is_not_a_no_op(self):
+        # no sampled attempt and the log lost, but the counter moved: work happened, its completion is unknown
+        _, v = run([sample(T0, 0, 8), sample(T0 + 3, 8, 0)], bracket(T0 + 1, T0 + 2))
+        self.assertEqual(v["CA3"][0], "UNKNOWN")
+
+    def test_a_missing_current_cut_key_is_unreadable(self):
+        _, v = run([json.dumps({"t": T0, "StagedChunks": 0, "DirtyChunks": 8})] + CLEAN[1:], CLEAN_CLI, CLEAN_LINE)
+        self.assertEqual(set(verdicts(v).values()), {"UNKNOWN"})
+
+    def test_a_request_outside_the_bracket_is_unreadable(self):
+        cli = ["%f x: request 1 ended: unavailable (y) after 5m" % (T0 + 0.5)] + CLEAN_CLI
+        self.assertEqual(set(verdicts(run(CLEAN, cli, CLEAN_LINE)[1]).values()), {"UNKNOWN"})
+
+    def test_an_acknowledgement_after_end_is_no_allowance(self):
+        s = [sample(T0, 0, 100), sample(T0 + 2, 50, 100, 1, T0 + 1.5), sample(T0 + 9, 101, 0)]
+        # starts 0.1 s before END, its flush returns 0.3 s after it
+        late = "%d 100000000 300000000 1000 ok" % int((T0 + 8 - 0.1) * 1e9)
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 7, 100, "")], late)[1]["CA2"][0], "FAIL")
+
+    def test_a_duplicated_pace_record_is_unreadable(self):
+        rec = "%d 1000 1000 1000 ok" % int((T0 + 2) * 1e9)
+        _, v = run(CLEAN, CLEAN_CLI, CLEAN_LINE, "\n".join([rec, rec]))
+        self.assertEqual(set(verdicts(v).values()), {"UNKNOWN"})
+
+    def test_out_of_order_pace_records_are_unreadable(self):
+        a, z = "%d 1000 1000 1000 ok" % int((T0 + 3) * 1e9), "%d 1000 1000 1001 ok" % int((T0 + 2) * 1e9)
+        self.assertEqual(set(verdicts(run(CLEAN, CLEAN_CLI, CLEAN_LINE, "\n".join([a, z]))[1]).values()), {"UNKNOWN"})
+
+    def test_a_guest_load_entirely_before_the_cut_fails_ca4(self):
+        writes = pace(*[(T0 - 30 + i, 1000 + i, "ok") for i in range(10)])
+        _, v = run(CLEAN, CLEAN_CLI, CLEAN_LINE, writes)
+        self.assertEqual(v["CA4"][0], "FAIL")
+        self.assertEqual(run(CLEAN, CLEAN_CLI, CLEAN_LINE, pace((T0 + 2, 1000, "ok")))[1]["CA4"][0], "PASS")
+
+
+class Unreadable(unittest.TestCase):
+    def assert_unknown(self, samples, cli, holder=(), pace_log=None):
+        _, v = run(samples, cli, holder, pace_log)
+        self.assertEqual(set(verdicts(v).values()), {"UNKNOWN"}, v)
+
+    def test_no_bracket(self):
+        self.assert_unknown(CLEAN, [], CLEAN_LINE)
+
+    def test_timestamped_garbage_without_a_bracket(self):
+        self.assert_unknown(CLEAN, ["%f something else" % (T0 + 1)], CLEAN_LINE)
+
+    def test_two_begins(self):
+        self.assert_unknown(CLEAN, ["%f BEGIN" % T0] + CLEAN_CLI, CLEAN_LINE)
+
+    def test_end_before_begin(self):
+        self.assert_unknown(CLEAN, ["%f END exit=0" % T0, "%f BEGIN" % (T0 + 1)], CLEAN_LINE)
+
+    def test_untimestamped_cli_line(self):
+        self.assert_unknown(CLEAN, CLEAN_CLI[:1] + ["no timestamp"] + CLEAN_CLI[1:], CLEAN_LINE)
+
+    def test_a_gap_in_the_requests(self):
+        self.assert_unknown(CLEAN, bracket(T0 + 1, T0 + 3.5, 0, ["%f x: request 2 ended: unavailable (y) after 5m" % (T0 + 2)]), CLEAN_LINE)
+
+    def test_a_counter_reset(self):
+        s = [sample(T0, 0, 8), sample(T0 + 1.6, 150, 8, 1, T0 + 1.5), sample(T0 + 2, 0, 8, 1, T0 + 1.5), sample(T0 + 4, 50, 0)]
+        self.assert_unknown(s, CLEAN_CLI, CLEAN_LINE)
+
+    def test_a_missing_counter(self):
+        self.assert_unknown([sample(T0, 0, 8), json.dumps({"t": T0 + 1, "CurrentCut": None, "DirtyChunks": 8})], CLEAN_CLI, CLEAN_LINE)
+
+    def test_a_negative_counter(self):
+        self.assert_unknown([sample(T0, 0, 8), sample(T0 + 1, -1, 8)], CLEAN_CLI, CLEAN_LINE)
+
+    def test_a_broken_sample_line(self):
+        self.assert_unknown(CLEAN + ["{not json"], CLEAN_CLI, CLEAN_LINE)
+
+    def test_an_attempt_without_its_start(self):
+        bad = json.dumps({"t": T0 + 2, "CurrentCut": {"attempt": 1, "phase": "upload"}, "StagedChunks": 2, "DirtyChunks": 8})
+        self.assert_unknown([CLEAN[0], bad, CLEAN[2]], CLEAN_CLI, CLEAN_LINE)
+
+    def test_an_unterminated_err(self):
+        self.assert_unknown(CLEAN, CLEAN_CLI, [CLEAN_LINE[0][:-1]])
+
+    def test_a_line_without_candidates(self):
+        self.assert_unknown(CLEAN, CLEAN_CLI, [CLEAN_LINE[0].replace("candidates=8 ", "")])
+
+    def test_no_samples(self):
+        self.assert_unknown([], CLEAN_CLI, CLEAN_LINE)
+
+    def test_a_malformed_pace_log(self):
+        self.assert_unknown(CLEAN, CLEAN_CLI, CLEAN_LINE, "not a pace line")
+
+
+# a stop: baseline at T0 (8 dirty), the holder's one attempt and its commit inside [T0+1, T0+1.2], no terminal sample
+STOP_SAMPLES = [sample(T0, 0, 8)]
+STOP_CLI = bracket(T0 + 1, T0 + 1.2, middle=["%f sealed HEAD generation: 9" % (T0 + 1.15)])
+
+
+def stop_line(t, staged, err=""):
+    return '%s level=INFO storage: cut phases phase_scope=publication volume="v" candidates=%d staged=%d uploaded=0 err="%s"' % (
+        logt(t), staged, staged, err)
+
+
+STOP_HOLDER = [stop_line(T0 + 1.05, 8), '%s layout: HEAD write level=INFO volume="v-1234abcd" gen=8->9 head_write=commit epoch=1' % logt(T0 + 1.1)]
+LIVE = {"gen": 8, "epoch": 1, "holder": "a-v/r1", "claim_id": "cd9cd995aa", "state": "", "activity": "upload"}
+DETACHED = {"gen": 9, "epoch": 1, "holder": "a-v/r1", "claim_id": "cd9cd995aa", "state": "detached", "activity": "idle"}
+
+
+BRACKET = "%f" % (T0 + 1)  # STOP_CLI's BEGIN, as v3_op_stop records it
+ABSENT = object()
+
+
+def history(pre=LIVE, post=DETACHED, outcome="ok", sealed=9, stops=1, epoch=1, bracket=BRACKET):
+    recs, seq = [], 0
+    def add(r):
+        nonlocal seq
+        seq += 1
+        r["seq"] = seq
+        recs.append(r)
+        return seq
+    if pre is not None:
+        add({"kind": "observe", "verb": "observe", "volume": "v", "result": {"head": pre}})
+    for _ in range(stops):
+        args = {"server": "a-v"} if epoch is ABSENT else {"server": "a-v", "epoch": epoch}
+        result = {"sealed_gen": sealed} if bracket is ABSENT else {"sealed_gen": sealed, "bracket_begin": bracket}
+        i = add({"kind": "invoke", "verb": "stop", "volume": "v", "args": args})
+        add({"kind": "complete", "of": i, "verb": "stop", "volume": "v", "outcome": outcome, "result": result})
+    if post is not None:
+        add({"kind": "observe", "verb": "observe", "volume": "v", "result": {"head": post}})
+    add({"kind": "end"})
+    return "\n".join(json.dumps(r) for r in recs)
+
+
+def run_stop(hist, samples=STOP_SAMPLES, cli=STOP_CLI, holder=STOP_HOLDER):
+    return ca.run("\n".join(samples), "\n".join(cli), "\n".join(holder), "v", None, hist)
+
+
+class Stop(unittest.TestCase):
+    """A stop has no terminal sample: CA3 is the HEAD read after it (the product's detached proof), CA2 the holder's own
+    staged count; the holder's commit line is detail only."""
+
+    def test_a_proven_detach_passes(self):
+        rows, v = run_stop(history())
+        self.assertEqual(verdicts(v), {"CA1": "PASS", "CA2": "PASS", "CA3": "PASS"}, v)
+        self.assertIn("gen 9 = the sealed generation", v["CA3"][1][0])
+        self.assertIn("detail: the holder logged commit gen 8->9", v["CA3"][1][-1])
+
+    def test_each_field_of_the_detach_proof_is_required(self):
+        for k, bad in (("state", ""), ("activity", "upload"), ("gen", 8), ("epoch", 2), ("holder", "b-v/r1"), ("claim_id", "ffff")):
+            _, v = run_stop(history(post=dict(DETACHED, **{k: bad})))
+            self.assertEqual(v["CA3"][0], "FAIL", k)
+            self.assertIn(k, v["CA3"][1][0])
+
+    def test_without_head_it_is_unknown_and_says_so(self):
+        for pre, post in ((None, DETACHED), (LIVE, None), (None, None), ("unreadable", DETACHED)):
+            _, v = run_stop(history(pre=pre, post=post))
+            self.assertEqual(v["CA3"][0], "UNKNOWN", (pre, post))
+            self.assertIn("stop judged without HEAD", v["CA3"][1][0])
+
+    def test_a_pre_stop_head_that_is_not_live_is_unknown(self):
+        for pre in (dict(LIVE, state="detached"), dict(LIVE, claim_id=""), dict(LIVE, holder="")):
+            self.assertEqual(run_stop(history(pre=pre))[1]["CA3"][0], "UNKNOWN", pre)
+
+    def test_the_stop_record_and_the_cli_must_agree(self):
+        self.assertEqual(run_stop(history(outcome="unknown"))[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(sealed=7))[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(epoch=2))[1]["CA3"][0], "FAIL")
+        cli = bracket(T0 + 1, T0 + 1.2)
+        self.assertEqual(run_stop(history(), cli=cli)[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(), cli=bracket(T0 + 1, T0 + 1.2, exit_=1))[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(sealed="9"))[1]["CA3"][0], "UNKNOWN")
+
+    def test_exactly_one_stop_is_judged(self):
+        for stops in (0, 2):
+            self.assertEqual(verdicts(run_stop(history(stops=stops))[1]), {"CA1": "UNKNOWN", "CA2": "UNKNOWN", "CA3": "UNKNOWN"})
+        self.assertEqual(verdicts(run_stop("{")[1]), {"CA1": "UNKNOWN", "CA2": "UNKNOWN", "CA3": "UNKNOWN"})
+
+    def test_ca2_is_the_holders_own_count(self):
+        self.assertEqual(run_stop(history(), holder=[stop_line(T0 + 1.05, 9)])[1]["CA2"][0], "FAIL")
+        no_count = [line(T0 + 1.05, 8, "")]
+        self.assertEqual(run_stop(history(), holder=no_count)[1]["CA2"][0], "UNKNOWN")
+        lineless = STOP_SAMPLES + [sample(T0 + 1.1, 0, 8, 1, T0 + 1.02)]
+        self.assertEqual(run_stop(history(), samples=lineless, holder=[])[1]["CA2"][0], "UNKNOWN")
+
+    def test_the_commit_line_is_detail_only(self):
+        _, v = run_stop(history(), holder=[stop_line(T0 + 1.05, 8)])
+        self.assertEqual(v["CA3"][0], "PASS")
+        self.assertIn("no head_write=commit line in the window", v["CA3"][1][-1])
+
+    def test_ca2_needs_positive_staging_evidence(self):
+        # no line at all (a stop between sample ticks, the log empty or cut short) is not zero staged
+        _, v = run_stop(history(), holder=[])
+        self.assertEqual(v["CA2"][0], "UNKNOWN")
+        self.assertIn("no staging evidence", v["CA2"][1][0])
+        # the last line must be the publication
+        _, v = run_stop(history(), holder=[stop_line(T0 + 1.05, 0, "storage: transient")])
+        self.assertEqual(v["CA2"][0], "UNKNOWN")
+        # an attempt no sample saw still counts by its own line
+        fast = [stop_line(T0 + 1.02, 5, "storage: transient"), stop_line(T0 + 1.05, 4)]
+        _, v = run_stop(history(), holder=fast)
+        self.assertEqual(v["CA2"][0], "FAIL", v["CA2"])
+        self.assertIn("9 staged by the holder's own count over 2 lines", v["CA2"][1][0])
+
+    def test_every_epoch_and_generation_must_be_a_positive_integer(self):
+        for bad in (ABSENT, 0, True, "1", None):
+            for where, h in (("pre", dict(LIVE, epoch=bad)), ("post", dict(DETACHED, epoch=bad)), ("post gen", dict(DETACHED, gen=bad))):
+                if bad is ABSENT:
+                    h = {k: x for k, x in h.items() if x is not ABSENT}
+                kw = {"pre": h} if where == "pre" else {"post": h}
+                self.assertEqual(run_stop(history(**kw))[1]["CA3"][0], "UNKNOWN", (where, bad))
+            self.assertEqual(run_stop(history(epoch=bad))[1]["CA3"][0], "UNKNOWN", ("stop", bad))
+        # all three epochs absent together still do not agree
+        pre = {k: x for k, x in LIVE.items() if k != "epoch"}
+        post = {k: x for k, x in DETACHED.items() if k != "epoch"}
+        self.assertEqual(run_stop(history(pre=pre, post=post, epoch=ABSENT))[1]["CA3"][0], "UNKNOWN")
+        self.assertEqual(run_stop(history(sealed=0))[1]["CA3"][0], "UNKNOWN")
+        self.assertEqual(run_stop(history(sealed=True))[1]["CA3"][0], "UNKNOWN")
+
+    def test_the_sealed_line_must_be_inside_the_bracket(self):
+        for t in (T0 + 0.5, T0 + 1.5):
+            sealed = ["%f sealed HEAD generation: 9" % t]
+            cli = sealed + bracket(T0 + 1, T0 + 1.2) if t < T0 + 1 else bracket(T0 + 1, T0 + 1.2) + sealed
+            self.assertEqual(run_stop(history(), cli=cli)[1]["CA3"][0], "FAIL", t)
+        two = bracket(T0 + 1, T0 + 1.2, middle=["%f sealed HEAD generation: 9" % (T0 + 1.1), "%f sealed HEAD generation: 9" % (T0 + 1.15)])
+        self.assertEqual(run_stop(history(), cli=two)[1]["CA3"][0], "FAIL")
+
+    def test_the_stop_record_is_bound_to_this_bracket(self):
+        for bad in (ABSENT, None, "x", "%f" % (T0 + 50)):
+            _, v = run_stop(history(bracket=bad))
+            self.assertEqual(v["CA3"][0], "UNKNOWN", bad)
+
+    def test_malformed_history_records_are_unknown(self):
+        for text in ('{"kind":"invoke"}', '[1]', '{"seq":true,"kind":"end"}'):
+            self.assertEqual(verdicts(run_stop(text)[1]), {"CA1": "UNKNOWN", "CA2": "UNKNOWN", "CA3": "UNKNOWN"}, text)
+
+    def test_the_real_stop_without_head_reads(self):
+        """The smoke's tgt stop (product main, 64 MiB): one attempt with staged=0, commit gen 8->9, sealed 9; that run
+        read no HEAD around the stop, so CA3 is UNKNOWN by its own words."""
+        d = DATA.parent / "cut-attempts-stop"
+        rows, v = ca.run(*[(d / n).read_text(encoding="utf-8") for n in ("samples.jsonl", "cli.progress", "holder-lines.txt")],
+                         "tgt", None, (d / "history.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(verdicts(v), {"CA1": "PASS", "CA2": "PASS", "CA3": "UNKNOWN"}, v)
+        self.assertIn("commit gen 8->9", v["CA3"][1][-1])
+
+
+if __name__ == "__main__":
+    unittest.main()
