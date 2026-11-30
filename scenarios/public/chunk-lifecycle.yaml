@@ -2,7 +2,8 @@
 #   - first cut after a restart: the journaled load of the volume (all but a small sub-range), a holder restart
 #     BEFORE any cut (the restart loses what only the process knew), then the first snapshot as that cut while a light
 #     guest load writes the sub-range: a write during staging leaves its chunk a candidate (CA2's bound is the
-#     starting dirty set + the chunks written during the cut);
+#     baseline's dirty set + the guest load's acknowledged writes in the cut's window); the paced range is read back
+#     from its own journal;
 #   - cut of a freshly restored volume before anything is read: a snapshot of the target right after its attach (the
 #     candidate scan over absent chunks, inside the write pause);
 #   - restart of a restored volume that was only read: after the target's read-back, a restart and a second
@@ -192,11 +193,20 @@ phases:
     actions:
       - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_pace, node: host, volume: src, mode: start, lbas: "{{ pace_first_lba }}-{{ last_lba }}", log: "{{ work }}/io/src.pace.log",
-         interval_ms: "{{ pace_interval_ms }}"}
+         journal: "{{ work }}/journal/src.pace.jsonl", interval_ms: "{{ pace_interval_ms }}"}
       - {action: v3_op_snapshot, node: host, volume: src, name: s1, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.first.progress"}
-      - {action: v3_pace, node: host, volume: src, mode: stop, log: "{{ work }}/io/src.pace.log"}
+      - {action: v3_pace, node: host, volume: src, mode: stop, log: "{{ work }}/io/src.pace.log", journal: "{{ work }}/journal/src.pace.jsonl", save_as: pace_acked}
       - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.first.jsonl"}
       - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ load_blocks }}", timeout_seconds: "{{ load_seconds }}"}
+      # the paced range's own read-back: pace cycles over its range in order, so it covered min(acknowledged, pace_blocks)
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: pace_expect
+        env.A: "{{ pace_acked }}"
+        env.B: "{{ pace_blocks }}"
+        cmd: 'set -eu; [ "$A" -gt 0 ]; echo $(( A < B ? A : B ))'
+      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.pace.jsonl", expect_blocks: "{{ pace_expect }}", timeout_seconds: "600"}
 
   - name: restore
     actions:
@@ -265,20 +275,21 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
-      # every cut, attempt by attempt; the first cut ran beside the guest load over pace_chunks chunks
+      # every cut, attempt by attempt, inside its own BEGIN/END window; the first cut ran beside the guest load, whose
+      # acknowledged writes are CA2's allowance
       - action: exec
         node: host
         timeout: 3m
         env.WORK: "{{ work }}"
         env.ART: "{{ artifacts_dir }}"
         env.CHECK: "{{ runner_src }}/checkers/cut_attempts.py"
-        env.PC: "{{ pace_chunks }}"
         cmd: |
           set -u; rc=0
-          for c in "src first $PC" "tgt first 0" "tgt detach 0" "src detach 0"; do
+          for c in "src first" "tgt first" "tgt detach" "src detach"; do
             set -- $c
             cat "$WORK"/vol/a-"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
-            python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" --written-chunks "$3" \
+            pace=""; [ "$1 $2" = "src first" ] && pace="--pace-log $WORK/io/src.pace.log"
+            python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" $pace \
               --table "$ART/$1.$2.cut-attempts.md" --json "$ART/$1.$2.cut-attempts.json" || rc=1
           done
           exit $rc

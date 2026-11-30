@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,9 +35,11 @@ var (
 )
 
 // countLBAs is the number of distinct LBAs of a stage2io SPEC (N, A-B inclusive, stride:FROM:STEP:COUNT, comma
-// separated), or an error for a spec stage2io would refuse; a load is bound to it.
+// separated), or an error for a spec stage2io would refuse; a load is bound to it. Ranges and single LBAs are counted
+// as merged intervals (no per-LBA memory at a full volume's size); strides are expanded (each bounded to 2^28).
 func countLBAs(spec string) (int, error) {
-	seen := map[uint64]bool{}
+	type span struct{ lo, hi uint64 }
+	var spans []span
 	for _, part := range strings.Split(spec, ",") {
 		switch {
 		case strings.HasPrefix(part, "stride:"):
@@ -51,27 +54,36 @@ func countLBAs(spec string) (int, error) {
 				return 0, fmt.Errorf("lbas %q", part)
 			}
 			for i := uint64(0); i < n; i++ {
-				seen[from+i*step] = true
+				spans = append(spans, span{from + i*step, from + i*step})
 			}
 		case strings.Contains(part, "-"):
 			a, bs, _ := strings.Cut(part, "-")
 			lo, e1 := strconv.ParseUint(a, 10, 64)
 			hi, e2 := strconv.ParseUint(bs, 10, 64)
-			if e1 != nil || e2 != nil || hi < lo || hi-lo >= 1<<28 {
+			if e1 != nil || e2 != nil || hi < lo || hi-lo >= 1<<32 {
 				return 0, fmt.Errorf("lbas %q", part)
 			}
-			for l := lo; l <= hi; l++ {
-				seen[l] = true
-			}
+			spans = append(spans, span{lo, hi})
 		default:
 			l, err := strconv.ParseUint(part, 10, 64)
 			if err != nil {
 				return 0, fmt.Errorf("lbas %q", part)
 			}
-			seen[l] = true
+			spans = append(spans, span{l, l})
 		}
 	}
-	return len(seen), nil
+	sort.Slice(spans, func(i, j int) bool { return spans[i].lo < spans[j].lo })
+	total, cur := uint64(0), spans[0]
+	for _, s := range spans[1:] {
+		if s.lo <= cur.hi+1 {
+			cur.hi = max(cur.hi, s.hi)
+			continue
+		}
+		total += cur.hi - cur.lo + 1
+		cur = s
+	}
+	total += cur.hi - cur.lo + 1
+	return int(total), nil
 }
 
 type loadSpec struct {

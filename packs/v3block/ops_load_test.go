@@ -312,3 +312,42 @@ func TestWithProgressBracketsARealCommand(t *testing.T) {
 		t.Fatalf("progress %q", lines)
 	}
 }
+
+// A guest load qualifies only with its exit status 0 and its own summary showing writes and no failure.
+func TestPaceReceipt(t *testing.T) {
+	nl := string(rune(10))
+	sum := func(ops, failed int) string {
+		return "BUSY op=pace refusals=0" + nl + "PACE ops=" + strconv.Itoa(ops) + " failed=" + strconv.Itoa(failed) + " op_p50_ms=1.00" + nl
+	}
+	for name, c := range map[string]struct {
+		exit   fakeAnswer
+		out    string
+		acked  int
+		reason string
+	}{
+		"all acknowledged":  {ok("0" + nl), sum(40, 0), 40, ""},
+		"every write fails": {ok("1" + nl), sum(40, 40), 0, "exited 1"},
+		"some writes fail":  {ok("0" + nl), sum(40, 3), 0, "3 failed"},
+		"no writes":         {ok("0" + nl), sum(0, 0), 0, "made 0 writes"},
+		"no exit status":    {fakeAnswer{code: 1}, sum(40, 0), 0, "no exit status"},
+		"no summary":        {ok("0" + nl), "done" + nl, 0, "no PACE summary"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := (&fakeNode{}).on("p.log.exit", c.exit).on("p.log.out", ok(c.out))
+			acked, why := paceReceipt(context.Background(), n, "/w/p.log")
+			if acked != c.acked || (c.reason == "") != (why == "") || !strings.Contains(why, c.reason) {
+				t.Fatalf("%d %q", acked, why)
+			}
+		})
+	}
+}
+
+// A full volume's range is counted without per-LBA memory, and overlapping parts count once.
+func TestCountLBAsAtFullSize(t *testing.T) {
+	if n, err := countLBAs("0-67104767"); err != nil || n != 67104768 {
+		t.Fatalf("%d %v", n, err)
+	}
+	if n, err := countLBAs("10-20,0-15,20,30"); err != nil || n != 22 {
+		t.Fatalf("%d %v", n, err)
+	}
+}
