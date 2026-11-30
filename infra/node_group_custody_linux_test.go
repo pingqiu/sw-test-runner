@@ -3,6 +3,7 @@
 package infra
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -99,7 +100,10 @@ func failOnce(t *testing.T, pid func() int) {
 // startGuarded starts script under guardGroup (as Run does) and reaps it as soon as it exits.
 func startGuarded(t *testing.T, script string) (*exec.Cmd, *groupGuard, chan struct{}) {
 	t.Helper()
-	c := exec.Command("bash", "-c", script)
+	// as Run does: a command with a Cancel func must come from CommandContext; the test calls Cancel itself
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	c := exec.CommandContext(ctx, "bash", "-c", script)
 	g := guardGroup(c)
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
