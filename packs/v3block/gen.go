@@ -252,6 +252,10 @@ type blockModel struct {
 	// operation, no negative (cutBlocks).
 	cutVols map[string]bool
 	cutOpen bool
+	// cutProbed: the blocks the open cut's fence probes wrote, by volume
+	// (reset when a cut opens): each probe of a cut writes another block,
+	// so every unknown probe stays resolvable by a read after the heal.
+	cutProbed map[string]map[int]bool
 	// cutOpened: a cut volume's attach was answered (the opening is over).
 	cutOpened bool
 	vols      map[string]*genVol
@@ -452,13 +456,19 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				} else {
 					w := op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next))
 					if m.cutOpen && m.cutVols[n] {
-						// A fence probe: one lba, and a short I/O bound, as
-						// past the fence it does not answer; its operation's
-						// deadline then fits the cut's span (OpBound).
-						w.Params["lbas"] = strings.Fields(w.Params["lbas"])[0]
-						w.Params["io_seconds"] = strconv.Itoa(cutProbeIOSeconds)
+						// A fence probe: one lba no earlier probe of this cut
+						// wrote, and a short I/O bound, as past the fence it
+						// does not answer; its operation's deadline then fits
+						// the cut's span (OpBound). With every block probed,
+						// the volume takes no further probe in this cut.
+						if b, ok := m.freshProbeLBA(n, strings.Fields(w.Params["lbas"])[0]); ok {
+							w.Params["lbas"] = strconv.Itoa(b)
+							w.Params["io_seconds"] = strconv.Itoa(cutProbeIOSeconds)
+							add(w)
+						}
+					} else {
+						add(w)
 					}
-					add(w)
 				}
 				add(op("v3_op_read", n, "lbas", m.readLBAs(r, v)))
 			}
@@ -673,6 +683,20 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		for _, f := range strings.Fields(o.Params["lbas"]) {
 			if b, err := strconv.Atoi(f); err == nil {
 				delete(v.dirty, b)
+			}
+		}
+	}
+	if o.Action == "v3_op_write" && m.cutOpen && m.cutVols[o.Volume] && o.Params["io_seconds"] != "" {
+		// A fence probe ran, whatever its outcome: its block is this cut's.
+		if m.cutProbed == nil {
+			m.cutProbed = map[string]map[int]bool{}
+		}
+		if m.cutProbed[o.Volume] == nil {
+			m.cutProbed[o.Volume] = map[int]bool{}
+		}
+		for _, f := range strings.Fields(o.Params["lbas"]) {
+			if b, err := strconv.Atoi(f); err == nil {
+				m.cutProbed[o.Volume][b] = true
 			}
 		}
 	}
@@ -1321,6 +1345,7 @@ func (m *blockModel) FaultRan(action, process, outcome string) {
 	switch action {
 	case randomrun.FaultNetCut:
 		m.cutOpen = outcome != tr.OutcomeRefused // a refused cut cut nothing
+		m.cutProbed = nil                        // a new cut: no block probed yet
 		return
 	case randomrun.FaultNetUncut:
 		// Only a proven uncut ends the cut; the uncut's healthy point says
@@ -1533,6 +1558,20 @@ func (m *blockModel) endsLastCutVolume(o GenOp) bool {
 
 // probesOnly: a cut is open and the cut host has a volume to probe: only
 // fence probes are proposed (every other operation waits for the uncut).
+// freshProbeLBA is the block a fence probe of volume n writes: drawn (its
+// first proposed lba), else the next one up (mod blocks) that no probe of
+// the open cut wrote; false when every block was probed in this cut.
+func (m *blockModel) freshProbeLBA(n, drawn string) (int, bool) {
+	start, _ := strconv.Atoi(drawn)
+	for i := 0; i < m.blocks; i++ {
+		b := (start + i) % m.blocks
+		if !m.cutProbed[n][b] {
+			return b, true
+		}
+	}
+	return start, false
+}
+
 func (m *blockModel) probesOnly() bool { return m.cutOpen && m.CanProbe() }
 
 // CanProbe (randomrun.Prober): a cut volume serves now, writable (not

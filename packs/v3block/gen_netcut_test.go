@@ -535,3 +535,52 @@ func TestUnprovenUncutStopsTheRun(t *testing.T) {
 		t.Fatalf("cuts %d; the unproven record at %d of %d records (want the last before the end): %v", cuts, at, len(rs), tail)
 	}
 }
+
+// Within one cut, every fence probe writes a block no earlier probe of the
+// same cut wrote: two unknown probes of one block cannot both be resolved
+// after the heal (a read sees only the later one; G9, netcut-a run-10:
+// probes g21 and g22 both wrote v01 lba 5, and C0 failed the first). Red
+// control: over the same schedule as TestEveryNetCutProbesPastTheFence (12
+// seeds), no cut's probes write one block twice.
+func TestNetCutProbesWriteDistinctBlocks(t *testing.T) {
+	fence := time.Duration(genNetCut.servingSeconds) * time.Second
+	cuts, multi := 0, 0
+	for seed := 1; seed <= 12; seed++ {
+		p := &netCutProduct{}
+		p.install(t, fence)
+		actx, _ := genRunCtx(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		act := tr.Action{Action: "v3_gen_run", Node: "host", Params: map[string]string{"seed": strconv.Itoa(seed), "ops": "80", "blocks": "8",
+			"pool": "g1 g2 g3 g4 g5 g6", "fault_net_cut": "0.05", "fault_net_cut_host": "host0", "cut_volumes": "g1", "fault_restart_within": "4"}}
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		_ = actx.History.Close()
+		var seen map[string]bool
+		for _, c := range p.calls {
+			switch {
+			case c.action == "v3_op_fault_apply_net":
+				cuts++
+				seen = map[string]bool{}
+			case c.action == "v3_op_fault_restore_net":
+				if len(seen) > 1 {
+					multi++
+				}
+				seen = nil
+			case seen != nil && c.cut && c.action == "v3_op_write" && c.params["io_seconds"] != "":
+				lbas := strings.Fields(c.params["lbas"])
+				if len(lbas) != 1 {
+					t.Fatalf("seed %d: a fence probe of %d blocks: %v", seed, len(lbas), c.params)
+				}
+				k := c.params["volume"] + " " + lbas[0]
+				if seen[k] {
+					t.Fatalf("seed %d: two fence probes of %s in one cut", seed, k)
+				}
+				seen[k] = true
+			}
+		}
+	}
+	if cuts == 0 || multi == 0 {
+		t.Fatalf("%d cuts, %d with more than one probe: the schedule does not exercise the rule", cuts, multi)
+	}
+}
