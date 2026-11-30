@@ -521,7 +521,12 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 		}
 	}
 	if m.probesOnly() {
-		// Inside a cut, only the fence probes: every other operation waits.
+		// Inside a cut, only the fence probes: every other operation waits,
+		// also when no probe is left (every block of the cut volumes probed
+		// in this cut). The empty list draws nothing: a drawn operation is
+		// dispatched at once (only queued ones are withheld), so falling
+		// back to every candidate would run other operations in the cut.
+		// The run then ends (pool exhausted), and its finish uncuts.
 		var probes []GenOp
 		for _, o := range cs {
 			if m.FenceProbe(o) {
@@ -530,9 +535,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				withheld++
 			}
 		}
-		if len(probes) > 0 {
-			return probes
-		}
+		return probes
 	}
 	return cs
 }

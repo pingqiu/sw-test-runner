@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"context"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
@@ -582,5 +583,59 @@ func TestNetCutProbesWriteDistinctBlocks(t *testing.T) {
 	}
 	if cuts == 0 || multi == 0 {
 		t.Fatalf("%d cuts, %d with more than one probe: the schedule does not exercise the rule", cuts, multi)
+	}
+}
+
+// With every block of the cut volume probed in a cut, the cut still runs
+// only fence probes: the model's ordinary candidates are the probes-only
+// list even when it is empty, so nothing else is drawn and dispatched
+// before the uncut (a fresh draw is dispatched directly; only queued
+// operations are withheld). Red control: before the fix the empty probe
+// list fell through to every candidate, other volumes' operations among
+// them. Over the schedule (one block), every cut also runs nothing else.
+func TestNetCutExhaustedProbesRunNothingElse(t *testing.T) {
+	g, err := NewGenerator(GenConfig{Seed: 1, Ops: 10, Pool: pool(3), Blocks: 1, NetCut: 0.1, NetCutHost: "host0", NetCutVolumes: []string{"g1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := g.m
+	for _, n := range []string{"g1", "g2"} {
+		v := m.vols[n]
+		v.state, v.attached, v.held = stServing, true, [2]bool{true, false}
+	}
+	m.cutOpened = true
+	m.FaultRan(randomrun.FaultNetCut, "host0", tr.OutcomeOK)
+	r := rand.New(rand.NewPCG(1, 2))
+	cs := m.Ordinary(r, 1)
+	if len(cs) != 1 || !m.FenceProbe(cs[0]) || cs[0].Params["lbas"] != "0" {
+		t.Fatalf("the cut's first candidates %v: want the one probe of g1's one block", cs)
+	}
+	m.Learn(cs[0], tr.OutcomeUnknown)
+	if cs := m.Ordinary(r, 2); len(cs) != 0 {
+		t.Fatalf("every block probed: candidates %v inside the cut, want none", cs)
+	}
+	// After the proven uncut, the ordinary candidates are back.
+	m.FaultRan(randomrun.FaultNetUncut, "host0", tr.OutcomeOK)
+	if cs := m.Ordinary(r, 3); len(cs) == 0 {
+		t.Fatal("no candidates after the uncut")
+	}
+	// The schedule with one block: every cut runs only its probe.
+	fence := time.Duration(genNetCut.servingSeconds) * time.Second
+	for seed := 1; seed <= 12; seed++ {
+		p := &netCutProduct{}
+		p.install(t, fence)
+		actx, _ := genRunCtx(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		act := tr.Action{Action: "v3_gen_run", Node: "host", Params: map[string]string{"seed": strconv.Itoa(seed), "ops": "80", "blocks": "1",
+			"pool": "g1 g2 g3 g4 g5 g6", "fault_net_cut": "0.05", "fault_net_cut_host": "host0", "cut_volumes": "g1", "fault_restart_within": "4"}}
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		_ = actx.History.Close()
+		for _, c := range p.calls {
+			if c.cut && c.action != "v3_op_healthy" && c.action != "v3_op_cut_look" && !strings.HasPrefix(c.action, "v3_op_fault_") && !(c.action == "v3_op_write" && c.params["io_seconds"] != "") {
+				t.Fatalf("seed %d: %s %v ran during a cut", seed, c.action, c.params)
+			}
+		}
 	}
 }

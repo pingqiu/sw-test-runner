@@ -336,16 +336,46 @@ def before_raced(before):
     return _raced(before, head_gen=True)
 
 
+def _untyped_counters(h):
+    """Why the holder counter read h is not typed evidence, or None: an
+    object with a process identity (a non-empty string) and its head_writes
+    and unknown_outcome maps of non-negative integers (never a bool or a
+    float)."""
+    if not isinstance(h, dict):
+        return 'not recorded' if h is None else 'not an object'
+    if not isinstance(h.get('process_id'), str) or not h.get('process_id'):
+        return 'no process identity'
+    for key in ('head_writes', 'unknown_outcome'):
+        cs = h.get(key)
+        if not isinstance(cs, dict):
+            return 'no %s map' % key
+        bad = sorted(c for c, n in cs.items() if isinstance(n, bool) or not isinstance(n, int) or n < 0)
+        if bad:
+            return '%s %s not non-negative integers' % (key, ', '.join('%s=%r' % (c, cs[c]) for c in bad))
+    return None
+
+
 def _raced(obs, head_gen):
     """Why the observation obs may have raced its own HEAD read, or None
     (before_raced, after_raced)."""
     before = obs
     res = before.get('result') or {}
     pre, post = res.get('holder_pre'), res.get('holder')
-    if isinstance(pre, dict) and isinstance(post, dict) and (
-            pre.get('process_id') != post.get('process_id') or pre.get('head_writes') != post.get('head_writes')
-            or pre.get('unknown_outcome') != post.get('unknown_outcome')):
-        return 'its counters moved across its HEAD read'
+    # The bracket: the counters read before HEAD must be recorded and typed
+    # on the observation before (an absent, failed or malformed read cannot
+    # show that nothing moved); on the observation after, a recorded one
+    # must be typed. Equality is of typed values only (a bool or a float is
+    # not a typed counter, though Python compares True == 1 and 1.0 == 1).
+    if head_gen or pre is not None or 'holder_pre_error' in res:
+        bad = _untyped_counters(pre) or ('its read before HEAD failed: %s' % res['holder_pre_error'] if 'holder_pre_error' in res else None)
+        if bad:
+            return 'its counters before HEAD are not typed evidence (%s)' % bad
+        bad = _untyped_counters(post)
+        if bad:
+            return 'its counters after HEAD are not typed evidence (%s)' % bad
+        if (pre.get('process_id') != post.get('process_id') or pre.get('head_writes') != post.get('head_writes')
+                or pre.get('unknown_outcome') != post.get('unknown_outcome')):
+            return 'its counters moved across its HEAD read'
     last = post.get('last_pass') if isinstance(post, dict) else None
     if not isinstance(last, dict):
         return None
