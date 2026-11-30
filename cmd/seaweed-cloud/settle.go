@@ -89,6 +89,15 @@ func settleScope(id, rg, sub string) bool {
 type settleActivity struct {
 	Category, OperationName, Status         struct{ Value string }
 	OperationID, ResourceID, EventTimestamp string
+	CorrelationID                           string
+}
+
+func terminalStatus(status string) bool {
+	switch strings.ToLower(status) {
+	case "succeeded", "failed", "canceled", "cancelled":
+		return true
+	}
+	return false
 }
 
 func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, string) {
@@ -116,6 +125,10 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 		conflicting bool
 	}
 	latest := map[string]observed{}
+	// An asynchronous operation logs its completion under another operation
+	// ID with the request's correlation ID: the latest terminal time per
+	// correlation, resource and operation.
+	completed := map[string]time.Time{}
 	var deleted, written time.Time
 	for _, event := range events {
 		if !strings.EqualFold(event.Category.Value, "Administrative") {
@@ -139,6 +152,12 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 			old.conflicting = true
 			latest[key] = old
 		}
+		if event.CorrelationID != "" && terminalStatus(event.Status.Value) {
+			ckey := strings.ToLower(event.CorrelationID + "|" + event.ResourceID + "|" + op)
+			if at.After(completed[ckey]) {
+				completed[ckey] = at
+			}
+		}
 		if strings.HasSuffix(strings.ToLower(event.ResourceID), "/providers/microsoft.compute/virtualmachines/"+strings.ToLower(vm)) {
 			if op == "microsoft.compute/virtualmachines/delete" && strings.EqualFold(event.Status.Value, "Succeeded") && at.After(deleted) {
 				deleted = at
@@ -152,9 +171,12 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 		if operation.conflicting {
 			return unknown("conflicting latest activity statuses")
 		}
-		switch strings.ToLower(operation.event.Status.Value) {
-		case "succeeded", "failed", "canceled", "cancelled":
-		default:
+		if terminalStatus(operation.event.Status.Value) {
+			continue
+		}
+		e := operation.event
+		ckey := strings.ToLower(e.CorrelationID + "|" + e.ResourceID + "|" + e.OperationName.Value)
+		if done, ok := completed[ckey]; e.CorrelationID == "" || !ok || !done.After(operation.at) {
 			return unknown("mutation has no terminal activity status")
 		}
 	}
