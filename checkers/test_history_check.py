@@ -5274,13 +5274,18 @@ class FM(unittest.TestCase):
 
 
 def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_down=False, overlap=None, no_back=False, write_unknown=False, down_obs_at=None,
-               uncut_at=60, read_at=None):
+               uncut_at=60, read_at=None, cross=True, v3=()):
     """A T8 partition-heal history (1 s steps): v1 on host 0, v2 on host 1;
     lba 0 (A) and lba 1 (B) written on host 0 before the cut (proven at 20
     s: the fence at 40 s); lba 2 (C) written at 35 s, before the fence; host
     1 serves v2 during the cut; the uncut at 60 s; host 0 serves v1 again at
     `back_at` (the deadline max(20 + 65, 60) + 30 = 115 s); reads on host 0
-    of lba 0, 1, 2. Each keyword plants one red, or the overlap green."""
+    of lba 0, 1, 2. Each keyword plants one red, or the overlap green.
+    cross: the cut look's one-holder ask of host 1 for the cut-off v1 (V3),
+    read 20.5 to 20.6 s, unnamed (nothing listens there: serving false, no
+    identity). v3: more records, each ('op', verb, vol, args, outcome, at)
+    or ('obs', vol, from_s or None, at, result), a serving observation (verb
+    serving) read from from_s (None: the record carries mono_ns alone)."""
     S = FM_S
     recs = []
 
@@ -5302,6 +5307,18 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
     op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', {}, 5)
     op('write', 'v1', {'lba': 1, 'sha256': B, 'host': 'host0'}, 'ok', {}, 10)
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
+    if cross:
+        add({'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': 'v1', 'from_mono_ns': int(20.5 * S),
+             'result': {'host': 'host1', 'serving': False, 'pid': None, 'start': None,
+                        'serving_error': "the status listener's owner before the status read: status port :21016 held by []"}}, 20.6)
+    for x in v3:
+        if x[0] == 'op':
+            op(x[1], x[2], x[3], x[4], {}, x[5])
+        else:
+            r = {'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': x[1], 'result': x[4]}
+            if x[2] is not None:
+                r['from_mono_ns'] = int(x[2] * S)
+            add(r, x[3])
     op('write', 'v1', {'lba': 2, 'sha256': C, 'host': 'host0'}, 'ok', {}, 35)
     if ack_after_fence:
         op('write', 'v1', {'lba': 3, 'sha256': C, 'host': 'host0'}, 'ok', {}, 45)
@@ -5331,7 +5348,7 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
     return recs
 
 
-def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True):
+def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True, cross=True):
     """A random run's heal, the shape of a real m2-netcut run (1 s steps):
     v01 on host 0 (lba 6 = A, lba 4 = B written before the cut), v02 on
     host 1; the cut proven at 50 s (the fence at 70 s), the runner's fence
@@ -5341,7 +5358,8 @@ def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True):
     observations (verb serving: host, serving, pid, start, the new holder's
     identity); then reads and a write on host 0. host1_during adds a
     serving observation of host 1 inside the cut (the cut look's), saying
-    serving host1_serving."""
+    serving host1_serving. cross: the cut look's one-holder ask of host 1
+    for the cut-off v01 (V3), unnamed (nothing listens there)."""
     S = FM_S
     recs = []
 
@@ -5368,6 +5386,8 @@ def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True):
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'volumes': 'v01'}, 'ok', {}, 47, 50)
     if host1_during:
         serving('v02', 50.05, 'host1', 1370082, '79399208', host1_serving)
+    if cross:
+        serving('v01', 50.07, 'host1', None, None, False)
     add({'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_fence_wait', 'result': {'before_op': 21, 'host': 'host0', 'waited_seconds': 20}}, 50.1)
     op('write', 'v01', {'lba': 6, 'sha256': P, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 70.2, 81.3)
     op('write', 'v01', {'lba': 4, 'sha256': Q, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 81.6, 92.8)
@@ -5542,3 +5562,119 @@ class NH(unittest.TestCase):
         recs = [r for r in nh_history() if (r.get('args') or {}).get('fault_key') is None]
         v = hc.check(dump(renumber([r for r in recs if not (r['kind'] == 'complete' and r['verb'] in ('fault_apply', 'fault_restore'))])))['NH']
         self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+
+    # V3, the one-holder rule (the architect's ruling, direct form): no
+    # identity-named serving of a cut-off volume on another host while its
+    # holder on host 0 is cut off and not observed stopped or moved.
+    SECOND = {'host': 'host1', 'serving': True, 'pid': 5151, 'start': '800'}
+
+    def v3(self, *records, **kw):
+        return self.nh(v3=records, **kw)
+
+    def v3_bad(self, v):
+        # a PASS's findings are its notes, as plain text
+        return [] if v['verdict'] == 'PASS' else [x for x in v['findings'] if 'V3:' in x and hc.kind_of(x) == 'violation']
+
+    # Red: a second holder made to serve the cut volume (v1 on host 1,
+    # bracketed: pid and start, read 30 to 30.1 s, 10 s into the cut) while
+    # its holder host 0 is cut off and never stopped or moved: FAILS, and
+    # it is the only finding. Greens: the same answer serving false (named
+    # or unnamed), or serving true with no identity: not evidence, PASS.
+    def test_v3_red_a_second_holder_serving_the_cut_volume(self):
+        v = self.v3(('obs', 'v1', 30, 30.1, self.SECOND))
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        bad = self.v3_bad(v)
+        self.assertEqual(len(bad), 1, v)
+        self.assertIn('cut seq', bad[0])
+        self.assertIn('v1: V3: host1 serves it (pid 5151, start 800;', bad[0])
+        self.assertIn('read 10.000 to 10.100 s after the cut) while its holder on host0 is cut off and not observed stopped or moved: two holders', bad[0])
+        self.assertEqual([x for x in v['findings'] if hc.kind_of(x) == 'violation'], bad, v)
+        for green in (dict(self.SECOND, serving=False), dict(self.SECOND, pid=None, start=None),
+                      {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'serving_error': 'status port :21016 held by []'}):
+            v = self.v3(('obs', 'v1', 30, 30.1, green))
+            self.assertEqual(v['verdict'], 'PASS', (green, v))
+        self.assertEqual(self.nh()['verdict'], 'PASS')   # the cut look's unnamed answer alone
+
+    # Serving true on host 1 AFTER an observed stop or move of v1 is not
+    # V3's; a stop or move answered refused, or a dry run, changes nothing:
+    # the same answer after it still FAILS. An unknown stop may have taken
+    # effect: it ends the span too (the answer after it is not evidence).
+    def test_v3_green_after_an_observed_stop_or_move(self):
+        after = ('obs', 'v1', 30, 30.1, self.SECOND)
+        stop = lambda outcome: ('op', 'stop', 'v1', {'host': 'host0'}, outcome, 25)
+        move = lambda outcome, dry=False: ('op', 'force_move', 'v1', {'target_host': 'host1', 'dry_run': dry}, outcome, 25)
+        for ended in (stop('ok'), stop('unknown'), move('ok'), ('op', 'move', 'v1', {'target_host': 'host1'}, 'ok', 25)):
+            v = self.v3(ended, after)
+            self.assertEqual(self.v3_bad(v), [], (ended, v))
+        for nothing in (stop('refused'), move('refused'), move('ok', dry=True)):
+            v = self.v3(nothing, after)
+            self.assertEqual(len(self.v3_bad(v)), 1, (nothing, v))
+        # The forced-move kind: host 1 serves v1 after the move (fm_history,
+        # its serving observation at 103 s): not V3's. A second holder on
+        # host 1 inside the cut, before the move: FAILS there too.
+        v = hc.check(dump(fm_history()))['NH']
+        self.assertEqual(self.v3_bad(v), [], v)
+        recs = fm_history()
+        recs.insert(-1, {'seq': 0, 'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': 'v1',
+                         'from_mono_ns': 50 * FM_S, 'mono_ns': 50 * FM_S + FM_S // 10, 'result': dict(self.SECOND)})
+        recs.sort(key=lambda r: (r['mono_ns'], r['kind'] == 'end'))
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertEqual(len(self.v3_bad(v)), 1, v)
+
+    # Each answer is placed by its own time against the span (the cut
+    # proven at 20 s; a stop at 25 s), never by where its record sits:
+    # read 24.5 to 25.5 s, across the stop: not placed (a note), not a
+    # failure; read across the cut (19.5 to 20.2 s): not placed; wholly
+    # before the cut: not V3's. A record carrying one time (no
+    # from_mono_ns) is placed at it: 24.9 s FAILS, 25.1 s is after the stop.
+    def test_v3_each_answer_placed_by_its_own_time(self):
+        stop = ('op', 'stop', 'v1', {'host': 'host0'}, 'ok', 25)
+        v = self.v3(stop, ('obs', 'v1', 24.5, 25.5, self.SECOND))
+        self.assertEqual(self.v3_bad(v), [], v)
+        self.assertTrue(any('V3: host1 serving it' in x and 'read across the first stop or move of it: not placed' in x for x in v['findings']), v)
+        v = self.v3(('obs', 'v1', 19.5, 20.2, self.SECOND))
+        self.assertEqual(self.v3_bad(v), [], v)
+        self.assertTrue(any('read across the cut: not placed' in x for x in v['findings']), v)
+        v = self.v3(('obs', 'v1', 17, 18, self.SECOND))
+        self.assertEqual(self.v3_bad(v), [], v)
+        v = self.v3(stop, ('obs', 'v1', None, 24.9, self.SECOND))
+        self.assertEqual(len(self.v3_bad(v)), 1, v)
+        self.assertIn('read 4.900 to 4.900 s after the cut', self.v3_bad(v)[0])
+        v = self.v3(stop, ('obs', 'v1', None, 25.1, self.SECOND))
+        self.assertEqual(self.v3_bad(v), [], v)
+        # After the uncut, still before any stop or move: the span runs on.
+        v = self.v3(('obs', 'v1', 65, 65.1, self.SECOND))
+        self.assertEqual(len(self.v3_bad(v)), 1, v)
+
+    # Only a cut-off volume: v2's holder is host 1 at the cut, so host 1
+    # serving it is its continuity, never V3's; a volume moved to host 1
+    # before the cut is not cut off either.
+    def test_v3_only_a_volume_whose_holder_is_cut_off(self):
+        v = self.v3(('obs', 'v2', 30, 30.1, {'host': 'host1', 'serving': True, 'pid': 4343, 'start': '300'}))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        v = self.v3(('op', 'force_move', 'v1', {'target_host': 'host1', 'dry_run': False}, 'ok', 15), ('obs', 'v1', 30, 30.1, self.SECOND))
+        self.assertEqual(self.v3_bad(v), [], v)
+        self.assertFalse(any('V3:' in x for x in v['findings'] if hc.kind_of(x) == 'coverage'), v)
+
+    # No answer of another host for the cut-off volume inside its span
+    # (the cut look's ask missing): coverage, never a silent PASS. The cut
+    # look's answers for a cut-off volume are not host 1's continuity: the
+    # unnamed one alone is no V2 failure, and is no V2 coverage either way.
+    def test_v3_not_exercised_is_coverage_and_not_host_1s_continuity(self):
+        v = self.nh(cross=False)
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(self.has(v, 'v1: V3: no observation of another host stating serving it while its holder on host0 is cut off', 'coverage'), v)
+        self.assertEqual(self.nh()['verdict'], 'PASS')
+        self.assertFalse(any('V2: host 1 not serving v1' in x for x in self.nh()['findings']))
+        recs = [r for r in nh_history() if not (r['kind'] == 'observe' and r.get('volume') == 'v2')]
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertTrue(self.has(v, 'V2: no observation of host 1 stating serving between the cut and the uncut', 'coverage'), v)
+        # The random run's shape: its unnamed ask, and the other checkers
+        # judge the same with and without it.
+        with_, without = hc.check(dump(nh_random_heal(host1_during=True))), hc.check(dump(nh_random_heal(host1_during=True, cross=False)))
+        self.assertEqual(with_['NH']['verdict'], 'PASS', with_['NH'])
+        self.assertTrue(any('V3: no observation of another host' in x for x in without['NH']['findings']), without['NH'])
+        for name in with_:
+            if name != 'NH':
+                self.assertEqual((with_[name]['verdict'], with_[name].get('judged'), len(with_[name]['findings'])),
+                                 (without[name]['verdict'], without[name].get('judged'), len(without[name]['findings'])), (name, with_[name], without[name]))
