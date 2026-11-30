@@ -569,8 +569,12 @@ func v3VsWrite(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	return report(actx, act, "v3_vs_write", outs)
 }
 
-// writeRound writes one round of v's blocks (lbas) through its kernel block device. A block whose write failed is
-// unknown (it may hold the new value or the old), and later blocks are not written.
+// writeRound writes one round of v's blocks (lbas) through its kernel block device in ONE process (vsblocks: each
+// block written with O_DIRECT, fsynced, and its sha256 printed from the bytes written), instead of a shell pipeline per
+// block: at 200 volumes those pipelines (an interpreter, tee, sha256sum and dd per block) saturated the host and
+// blurred what the run measured. The answer is judged per block, in order: a block with its sum is written (the sum
+// must be the expected one); the first block without one is unknown (the writer may have written it before failing or
+// being stopped), and the blocks after it were not attempted, so they keep what they held.
 func (s *vsSet) writeRound(ctx context.Context, node setRunner, v *vsVolume, round string) outcome {
 	dev, why := setDeviceOf(ctx, node, v.NQN, 5*time.Second)
 	if why != "" {
@@ -579,22 +583,48 @@ func (s *vsSet) writeRound(ctx context.Context, node setRunner, v *vsVolume, rou
 	if v.Expect == nil {
 		v.Expect = map[string][]string{}
 	}
-	for _, lba := range lbas(s.Blocks) {
-		tag := setBlockTag(v.Name, round, lba)
-		gen := fmt.Sprintf(`python3 -c 'import sys;t=sys.argv[1].encode();sys.stdout.buffer.write((t*(4096//len(t)+1))[:4096])' %s`, shellQuote(tag))
-		cmd := fmt.Sprintf("set -o pipefail; %s | tee >(sha256sum | cut -c1-64 >&2) | dd of=%s bs=4096 seek=%d count=1 oflag=direct conv=fsync,notrunc iflag=fullblock status=none", gen, dev, lba)
-		_, stderr, code, err := node.RunRoot(ctx, "bash -c "+shellQuote(cmd))
-		key := strconv.FormatUint(lba, 10)
-		want := setBlockSHA(tag)
-		if err != nil || code != 0 {
-			v.Expect[key] = unknownWrite(v.Expect[key], want)
-			return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: code %d %s", lba, code, setFirstLine(stderr))}
+	ls := lbas(s.Blocks)
+	args := []string{shellQuote(s.Bin + "/vsblocks"), "-dev", shellQuote(dev)}
+	for _, lba := range ls {
+		args = append(args, shellQuote(fmt.Sprintf("%d=%s", lba, setBlockTag(v.Name, round, lba))))
+	}
+	stdout, stderr, code, err := node.RunRoot(ctx, strings.Join(args, " "))
+	sums, failed := map[uint64]string{}, map[uint64]string{}
+	for _, line := range strings.Split(stdout, "\n") {
+		f := strings.SplitN(strings.TrimSpace(line), " ", 2)
+		if len(f) != 2 {
+			continue
 		}
-		if sum := strings.TrimSpace(stderr); sum != want {
+		lba, perr := strconv.ParseUint(f[0], 10, 64)
+		if perr != nil {
+			continue
+		}
+		if strings.HasPrefix(f[1], "ERROR") {
+			failed[lba] = f[1]
+		} else {
+			sums[lba] = f[1]
+		}
+	}
+	for _, lba := range ls {
+		key := strconv.FormatUint(lba, 10)
+		want := setBlockSHA(setBlockTag(v.Name, round, lba))
+		sum, ok := sums[lba]
+		if !ok {
 			v.Expect[key] = unknownWrite(v.Expect[key], want)
-			return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: the generator wrote %s, not %s", lba, setFirstLine(sum), want)}
+			why := failed[lba]
+			if why == "" {
+				why = fmt.Sprintf("no answer (exit %d %v %s)", code, err, setFirstLine(stderr))
+			}
+			return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: %s", lba, why)}
+		}
+		if sum != want {
+			v.Expect[key] = unknownWrite(v.Expect[key], want)
+			return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: the writer wrote %s, not %s", lba, setFirstLine(sum), want)}
 		}
 		v.Expect[key] = []string{want}
+	}
+	if err != nil || code != 0 {
+		return outcome{Result: "unknown", Detail: fmt.Sprintf("the writer answered every block, then exited %d: %v %s", code, err, setFirstLine(stderr))}
 	}
 	return outcome{Result: "ok"}
 }
