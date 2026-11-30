@@ -1646,8 +1646,11 @@ func TestServingObservationIsTheObservePartsShape(t *testing.T) {
 // The look inside a cut's fence hold records the serving observation of
 // each held volume on a host the cut leaves (host 1, the root namespace)
 // from its status answer and its listener alone: no supervision (the
-// owned ledger, the master), no healthy look, no restart; a volume on the
-// cut host (host 0, the namespace) is never read.
+// owned ledger, the master), no healthy look, no restart; nothing is ever
+// sent to the cut host (host 0, the namespace). A held volume whose holder
+// is cut off is asked of host 1 at its status address there (NH V3, the
+// one-holder rule), recorded with host host1; with no address there,
+// nothing is asked and a note says why.
 func TestCutLookReadsOnlyTheHostsTheCutLeaves(t *testing.T) {
 	look := func(netns string, rules ...fakeRule) ([]tr.HistoryRecord, []string) {
 		t.Helper()
@@ -1676,13 +1679,74 @@ func TestCutLookReadsOnlyTheHostsTheCutLeaves(t *testing.T) {
 			t.Errorf("the cut look ran %q (only the status answer and the listener)", c)
 		}
 	}
-	if recs, calls := look("cut-x"); len(recs) != 0 || len(calls) != 0 {
-		t.Fatalf("a volume on the cut host was read: %+v %q", recs, calls)
+	// A volume on the cut host with no address on host 1 (one host only):
+	// nothing is read anywhere, a note names the pair not asked. (Before
+	// the one-holder rule this case recorded nothing at all.)
+	recs, calls = look("cut-x")
+	if len(calls) != 0 || len(recs) != 1 || recs[0].Verb != cutLookNoteVerb || recs[0].Volume != "v1" ||
+		recs[0].Result["asked_host"] != "host1" || recs[0].Result["holder_host"] != "host0" || recs[0].Result["host"] != nil ||
+		!strings.Contains(fmt.Sprint(recs[0].Result["why"]), "no status address on host1") {
+		t.Fatalf("a cut-off volume with no address on host 1: %+v %q", recs, calls)
 	}
 	// Its identity is bracketed too (servingLook): replaced across the
 	// status read, serving false and no pid.
 	recs, _ = look("", fakeRule{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("4242")), ok(statusListener("6000"))}},
 		fakeRule{match: "/proc/6000", answers: []fakeAnswer{ok("start 900\n")}})
+	if len(recs) != 1 || recs[0].Result["serving"] != false || recs[0].Result["pid"] != nil || recs[0].Result["serving_error"] == nil {
+		t.Fatalf("replaced across the status read: %+v", recs)
+	}
+}
+
+// The one-holder look (NH V3): a held volume whose holder is cut off (its
+// current host 0, in the namespace) is asked of host 1 at its own status
+// address there (its move target's, 127.0.0.1:21016) through the same
+// bracketed serving look, recorded with host host1; every command runs on
+// host 1 (none in the namespace, none on host 0's status address). With
+// no process on that listener the answer is unnamed: serving false, no
+// identity, serving_error. A second holder there serving v1 is recorded
+// as host 1 serving, with its pid and start: the record V3 FAILS.
+func TestCutLookAsksTheHostsTheCutLeavesOfACutOffVolume(t *testing.T) {
+	look := func(rules ...fakeRule) ([]tr.HistoryRecord, []string) {
+		t.Helper()
+		actx, p, _ := faultSetup(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		v := vol1(t, actx)
+		v.Hosts[0].Netns = "cut-x"
+		v.Hosts = append(v.Hosts, vsHost{Server: "b-v1", Data: "127.0.0.1:21014", Ctrl: "127.0.0.1:21015", Status: "127.0.0.1:21016", NVMe: "127.0.0.1:21017"})
+		saveVolume(actx, v)
+		f := healthNode()
+		f.rules = append(rules, f.rules...)
+		if err := cutLook(context.Background(), actx, f, "host0"); err != nil {
+			t.Fatal(err)
+		}
+		return closeRecords(t, actx, p), f.calls
+	}
+	recs, calls := look()
+	if len(recs) != 1 || recs[0].Verb != servingVerb || recs[0].Volume != "v1" || recs[0].Result["host"] != "host1" ||
+		recs[0].Result["serving"] != false || recs[0].Result["pid"] != nil || recs[0].Result["serving_error"] == nil {
+		t.Fatalf("host 1 asked of the cut-off v1, no process there: %+v", recs)
+	}
+	asked := false
+	for _, c := range calls {
+		if strings.Contains(c, "cut-x") || strings.Contains(c, "netns") || strings.Contains(c, "21012") {
+			t.Errorf("the cut look reached the cut host: %q", c)
+		}
+		if strings.Contains(c, "/w/owned") || strings.Contains(c, "v3ctl") || strings.Contains(c, "spawn") {
+			t.Errorf("the cut look ran %q (only the status answer and the listener)", c)
+		}
+		asked = asked || strings.Contains(c, "127.0.0.1:21016/status?volume=v1")
+	}
+	if !asked {
+		t.Fatalf("host 1's status address for v1 not read: %q", calls)
+	}
+	second := "LISTEN 0 4096 127.0.0.1:21016 0.0.0.0:* users:((\"blockvolume\",pid=5151,fd=9))"
+	start800 := fakeRule{match: "/proc/5151", answers: []fakeAnswer{ok("start 800\n")}}
+	recs, _ = look(fakeRule{match: "ss -Hltnp", answers: []fakeAnswer{ok(second)}}, start800)
+	if len(recs) != 1 || recs[0].Result["host"] != "host1" || recs[0].Result["serving"] != true || recs[0].Result["pid"] != float64(5151) || recs[0].Result["start"] != "800" {
+		t.Fatalf("a second holder on host 1 serving v1: %+v", recs)
+	}
+	// Bracketed: replaced across the status read, unnamed.
+	recs, _ = look(fakeRule{match: "ss -Hltnp", answers: []fakeAnswer{ok(second), ok(statusListener("6000"))}}, start800)
 	if len(recs) != 1 || recs[0].Result["serving"] != false || recs[0].Result["pid"] != nil || recs[0].Result["serving_error"] == nil {
 		t.Fatalf("replaced across the status read: %+v", recs)
 	}

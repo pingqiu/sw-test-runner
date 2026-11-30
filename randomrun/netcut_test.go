@@ -649,3 +649,141 @@ func TestReplaySkipsTheRecordedSkippedCut(t *testing.T) {
 		t.Fatalf("%v %v", sc.SkippedCuts, err)
 	}
 }
+
+// lookDriver is the toy product with a fence (FenceProber: a write of v1
+// probes it, 20 s) and a cut look (CutLooker) bounded by look.
+type lookDriver struct {
+	spanDriver
+	look time.Duration
+}
+
+func (lookDriver) FenceProbe(o Op) bool { return o.Action == "write" && o.Volume == "v1" }
+func (lookDriver) FenceSeconds() int    { return 20 }
+func (d lookDriver) CutLook(host string) (Op, time.Duration) {
+	return Op{Action: "look", Params: map[string]string{"cut_host": host}}, d.look
+}
+
+// The CutLooker hook, driven by a toy driver: the look runs once per cut
+// that runs, inside the fence hold (after the cut, before the cut's first
+// fence probe), never again in the same cut (a second probe), and again in
+// the next cut; the hold's wait is recomputed after it, so the first probe
+// is invoked exactly at the cut + the fence (not later by the look's
+// time, never earlier), and the hold's record says what the look took and
+// what was left. A look whose bound does not fit the wait left is not run;
+// the probe still waits for the fence.
+func TestCutLookerRunsOncePerCutInsideTheHold(t *testing.T) {
+	ctx := context.Background()
+	fence := 20 * time.Second
+	type call struct {
+		name string
+		at   time.Duration // since the open cut
+		cut  string
+	}
+	run := func(lookBound, before time.Duration) ([]call, []tr.HistoryRecord) {
+		t.Helper()
+		d := lookDriver{spanDriver: spanDriver{span: 85, bounds: map[string]time.Duration{"write": 20 * time.Second, "observe": time.Second, FaultNetUncut: 10 * time.Second}}, look: lookBound}
+		events := []FaultEvent{cutEv(1, "host0", NetCutHeal), uncutEv(3, "host0"), cutEv(4, "host0", NetCutHeal), uncutEv(6, "host0")}
+		f, actx, _, clock := netCutRun(t, d, events)
+		f.sleep = func(_ context.Context, d time.Duration) error { *clock = clock.Add(d); return nil }
+		var calls []call
+		var cutAt time.Time
+		rec := func(name string) {
+			calls = append(calls, call{name: name, at: clock.Sub(cutAt), cut: f.cut})
+		}
+		inner := f.r.Handlers
+		h := map[string]tr.ActionHandlerFunc{}
+		for name, fn := range inner {
+			name, fn := name, fn
+			h[name] = func(c context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+				if name == FaultNetCut {
+					cutAt = *clock
+				}
+				rec(name)
+				return fn(c, actx, act)
+			}
+		}
+		h["look"] = func(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			if act.Params["cut_host"] != "host0" {
+				t.Errorf("the look of %q", act.Params["cut_host"])
+			}
+			rec("look")
+			*clock = clock.Add(3 * time.Second) // the look takes 3 s
+			return map[string]string{"value": "observed"}, nil
+		}
+		f.r.Handlers = h
+		w := func(no int) Op {
+			return Op{No: no, Action: "write", Volume: "v1", Params: map[string]string{"volume": "v1"}}
+		}
+		for _, cut := range []int{1, 4} {
+			if err := f.afterOp(ctx, actx, cut); err != nil {
+				t.Fatal(err)
+			}
+			*clock = clock.Add(before)
+			for no := cut + 1; no <= cut+2; no++ { // two probes in the cut
+				if _, err := f.stepOp(ctx, actx, f.r, w(no)); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.afterOp(ctx, actx, no); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		_ = actx.History.Close()
+		return calls, readRecs(t, actx.History.Path())
+	}
+	calls, recs := run(10*time.Second, 2*time.Second)
+	var names []string
+	for _, c := range calls {
+		names = append(names, c.name)
+	}
+	if got := strings.Join(names, " "); got != "net_cut look write write net_uncut healthy net_cut look write write net_uncut healthy" {
+		t.Fatalf("calls %q", got)
+	}
+	probes := 0
+	for i, c := range calls {
+		switch c.name {
+		case "look":
+			if c.cut != "host0" || c.at != 2*time.Second {
+				t.Fatalf("the look at %v into the cut (cut %q), want 2 s, inside it", c.at, c.cut)
+			}
+		case "write":
+			if calls[i-1].name == "look" { // the cut's first probe
+				probes++
+				if c.at != fence {
+					t.Fatalf("the first probe at %v into the cut, want the fence %v (the wait recomputed after the 3 s look)", c.at, fence)
+				}
+			}
+		}
+	}
+	if probes != 2 {
+		t.Fatalf("%d first probes after a look, want one per cut", probes)
+	}
+	waits := 0
+	for _, r := range recs {
+		if r.Verb == "net_cut_fence_wait" {
+			waits++
+			if r.Result["looked_seconds"] != float64(3) || r.Result["waited_seconds"] != float64(15) || r.Result["host"] != "host0" {
+				t.Fatalf("the hold's record %+v: want the look's 3 s and 20 - 2 - 3 = 15 s waited", r.Result)
+			}
+		}
+	}
+	if waits != 2 {
+		t.Fatalf("%d fence waits, want one per cut", waits)
+	}
+	// A look whose bound does not fit what is left of the wait (12 s in:
+	// 8 s left, the bound 10 s) is not run; the probe still waits.
+	calls, recs = run(10*time.Second, 12*time.Second)
+	for _, c := range calls {
+		if c.name == "look" {
+			t.Fatalf("a look past its fit ran: %+v", calls)
+		}
+		if c.name == "write" && c.at < fence {
+			t.Fatalf("a probe at %v into the cut, before the fence", c.at)
+		}
+	}
+	for _, r := range recs {
+		if r.Verb == "net_cut_fence_wait" && (r.Result["looked_seconds"] != nil || r.Result["waited_seconds"] != float64(8)) {
+			t.Fatalf("the hold's record without a look %+v", r.Result)
+		}
+	}
+}

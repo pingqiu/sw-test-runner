@@ -629,9 +629,16 @@ func servingLook(ctx context.Context, h runner, statusAddr, vol, label string) (
 // run's CutLook): for each HELD volume whose current host is one the cut
 // leaves (its label set and not cut_host), its status answer and the
 // process on its status listener, recorded as its serving observation
-// (servingObservation). Nothing else: no supervision, no healthy look, no
-// restart, nothing on the cut host. It answers "observed"; the context
-// bounds it (a volume not reached by then is not recorded).
+// (servingObservation); and for each held volume whose holder is cut off
+// (its current host is cut_host), the same bracketed look asked of each
+// host the cut leaves at the volume's status address there, recorded in
+// the same shape with host the ASKED host (NH's V3, the one-holder rule:
+// a second holder serving a cut-off volume). A volume with no status
+// address on a host the cut leaves records nothing for that pair but a
+// note (cutLookNoteVerb) naming why. Nothing else: no supervision, no
+// healthy look, no restart, nothing sent to the cut host. It answers
+// "observed"; the context bounds it (a volume not reached by then is not
+// recorded).
 func v3OpCutLook(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	cut := optionalParam(act, "cut_host")
 	if cut == "" {
@@ -647,24 +654,74 @@ func v3OpCutLook(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	return map[string]string{"value": "observed"}, nil
 }
 
-// cutLook records the serving observations of v3OpCutLook.
+// cutLookNoteVerb is the verb of the cut look's note on a pair it could
+// not ask (a cut-off volume with no status address on a host the cut
+// leaves): result {asked_host, holder_host, why}; never a serving
+// observation (no host_field, no serving_field), so no checker counts it
+// as one.
+const cutLookNoteVerb = "cut_look_note"
+
+// cutLook records the serving observations of v3OpCutLook, per volume in
+// the spec's order: a held volume on a host the cut leaves, read on its
+// current host; a held volume on the cut host, asked of every host the
+// cut leaves (each of its addresses there), or a note per such host where
+// it has none.
 func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut string) error {
-	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
-		if ctx.Err() != nil {
-			break
+	var left []string // the hosts the cut leaves: the topology's hosts (hostLabelOf) but cut
+	if actx.Vars[cutSpecVar] != "" {
+		for _, l := range []string{"host0", "host1"} {
+			if l != cut {
+				left = append(left, l)
+			}
 		}
+	}
+	order := strings.Fields(actx.Vars[specOrderVar])
+	vols := make([]*opVolume, 0, len(order))
+	for _, n := range order {
 		v, err := loadVolume(actx, n)
 		if err != nil {
 			return err
 		}
+		vols = append(vols, v)
+	}
+	look := func(v *opVolume, h vsHost, label string) error {
+		from := actx.History.Now()
+		_, _, _, res := servingLook(ctx, hostNode(node, h), h.Status, v.Name, label)
+		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: v.Name, FromNs: from, Result: res})
+	}
+	for _, v := range vols {
+		if ctx.Err() != nil {
+			break
+		}
 		label := hostLabel(actx, v)
-		if label == "" || label == cut || v.Extra["intent"] != intentHeld {
+		if label == "" || v.Extra["intent"] != intentHeld {
 			continue
 		}
-		from := actx.History.Now()
-		_, _, _, res := servingLook(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
-		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from, Result: res}); err != nil {
-			return err
+		if label != cut {
+			if err := look(v, v.Hosts[v.Cur], label); err != nil {
+				return err
+			}
+			continue
+		}
+		// Its holder is cut off: ask each host the cut leaves.
+		for _, l := range left {
+			asked := false
+			for i, h := range v.Hosts {
+				if i == v.Cur || hostLabelOf(actx, h) != l || h.Status == "" || ctx.Err() != nil {
+					continue
+				}
+				asked = true
+				if err := look(v, h, l); err != nil {
+					return err
+				}
+			}
+			if !asked && ctx.Err() == nil {
+				note := map[string]any{"asked_host": l, "holder_host": label,
+					"why": fmt.Sprintf("%s has no status address on %s: not asked", v.Name, l)}
+				if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: cutLookNoteVerb, Volume: v.Name, Result: note}); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
