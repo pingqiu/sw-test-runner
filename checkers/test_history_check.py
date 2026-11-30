@@ -782,7 +782,7 @@ class C5RacedObservation(unittest.TestCase):
         self.assertEqual(seeded['verdict'], 'FAIL', seeded)
         self.assertIn('a VIOLATION', seeded['findings'][0])
 
-    def pair(self, pre_before, post_before, post_after, gen_before=4, gen_after=6, last_pass=None, pre_after=None, pass_after_in_reading=False, mutate_before=None):
+    def pair(self, pre_before, post_before, post_after, gen_before=4, gen_after=6, last_pass=None, pre_after=None, pass_after_in_reading=False, mutate_before=None, mutate_after=None):
         recs = history(*(BASE + (('obs', 'v1', gen_before, FILES), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', gen_after, FILES))))
         obs = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == 'v1']
         for r in recs:
@@ -795,6 +795,8 @@ class C5RacedObservation(unittest.TestCase):
             obs[1]['result']['holder_pre'] = dict(ZERO_COUNTERS, head_writes=dict(pre_after))
         if mutate_before:
             mutate_before(obs[0]['result'])
+        if mutate_after:
+            mutate_after(obs[1]['result'])
         if pass_after_in_reading:
             obs[1]['from_wall_ns'] = 10 ** 18
             obs[1]['result']['holder']['last_pass'] = {'atNs': 10 ** 18, 'headGen': gen_after}
@@ -864,28 +866,24 @@ class C5RacedObservation(unittest.TestCase):
         v = self.pair({'clean-end': 1}, {'clean-end': 1}, {'clean-end': 1})
         self.assertEqual(v['verdict'], 'FAIL', v)
 
-    def test_red_an_after_observation_without_its_pre_read_in_a_bracketed_history(self):
-        # The history records holder_pre (the observation before carries it),
-        # the observation after does not: its 'explained' is not proven.
-        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5)
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        found = ' '.join(v['findings'])
-        self.assertIn('HEAD generation +1 NOT explained', found)
-        self.assertIn('raced its own HEAD read (its counters before HEAD are not typed evidence (not recorded), though this history records that read elsewhere)', found)
-        # A failed read before HEAD (holder_pre_error) marks the history too.
-        def failed(r):
-            del r['holder_pre']
-            r['holder_pre_error'] = 'holder status before HEAD: exit 1: refused'
-        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, mutate_before=failed)
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
-
-    def test_an_old_history_with_no_pre_read_anywhere_keeps_the_old_rule(self):
-        # Recorded before the runner bracketed HEAD reads: no holder_pre in
-        # any observation. The pair counted 1 for +1 reads explained, as it
-        # did before (the after side's absent read is not judged a race).
+    def test_red_an_after_observation_without_a_typed_bracket_is_not_explained(self):
+        # The pair counts 1 write for +1. Explained only with the observation
+        # after's read before HEAD present, typed and equal to its read after
+        # it: absent (as in a history recorded before the runner bracketed
+        # HEAD reads: no waiver) or null, it is UNKNOWN.
         def drop(r):
             del r['holder_pre']
-        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, mutate_before=drop)
+        for name, kw in (('absent on the after observation', {}),
+                         ('absent everywhere (an older history)', {'mutate_before': drop})):
+            v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, **kw)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (name, v))
+            found = ' '.join(v['findings'])
+            self.assertIn('HEAD generation +1 NOT explained', found, name)
+            self.assertIn('its counters before HEAD are not typed evidence (not recorded)', found, name)
+        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, mutate_after=lambda r: r.update(holder_pre=None))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        # Green: the typed, equal bracket on the after side: explained.
+        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, pre_after={'clean-end': 1})
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertIn('HEAD generation +1 explained', ' '.join(v['findings']))
 
