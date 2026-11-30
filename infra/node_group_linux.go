@@ -129,13 +129,15 @@ func extend(record map[int]string, t map[int]proc, pgid int) {
 }
 
 // custody reads every recorded process: alive (same start time), or unknown (its read failed). One proven gone, or
-// whose pid now names another process, is settled.
+// whose pid now names another process, is settled. A process recorded without an identity (start "": its first
+// read failed) settles only when proven gone: a later read cannot prove it was replaced.
 func custody(record map[int]string) (alive, unknown []int) {
 	for pid, start := range record {
 		switch p, st := procState(pid); {
-		case st == procUnknown:
+		case st == procAbsent:
+		case start == "" || st == procUnknown:
 			unknown = append(unknown, pid)
-		case st == procPresent && p.start == start:
+		case p.start == start:
 			alive = append(alive, pid)
 		}
 	}
@@ -160,13 +162,14 @@ type groupGuard struct {
 	cancelled bool
 	pgid      int
 	record    map[int]string // the command's processes by identity, from cancel on
-	listErr   error          // the last /proc listing failed: processes outside the record cannot be found
+	unsure    map[int]bool   // pids whose record could not be read during a scan: latched until proven gone
+	listErr   error          // the first failed /proc listing: latched, a later listing cannot undo what it missed
 }
 
 // guardGroup runs c in its own process group. On cancel it records the command's tree and sends each process
 // SIGTERM: sudo relays it to its command, and a command in its own session gets it directly. finish then waits.
 func guardGroup(c *exec.Cmd) *groupGuard {
-	g := &groupGuard{c: c, record: map[int]string{}}
+	g := &groupGuard{c: c, record: map[int]string{}, unsure: map[int]bool{}}
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error {
 		pid := c.Process.Pid
@@ -188,10 +191,25 @@ func guardGroup(c *exec.Cmd) *groupGuard {
 	return g
 }
 
-// scan adds the command's processes found in /proc to the record (g.mu held).
+// scan adds the command's processes found in /proc to the record (g.mu held). Uncertainty latches: a pid that could
+// not be read stays unsure until it reads absent (it may be the command's, unseen), and a failed listing stays
+// reported for the guard's life.
 func (g *groupGuard) scan() {
-	t, _, err := procTable()
-	g.listErr = err
+	if g.unsure == nil {
+		g.unsure = map[int]bool{}
+	}
+	t, unknown, err := procTable()
+	if err != nil && g.listErr == nil {
+		g.listErr = err
+	}
+	for pid := range unknown {
+		g.unsure[pid] = true
+	}
+	for pid := range g.unsure {
+		if _, st := procState(pid); st == procAbsent {
+			delete(g.unsure, pid)
+		}
+	}
 	extend(g.record, t, g.pgid)
 }
 
@@ -208,8 +226,16 @@ func (g *groupGuard) status() (alive, unknown []int, listErr error) {
 	g.mu.Lock()
 	g.scan()
 	record, listErr := copyRecord(g.record), g.listErr
+	var unsure []int
+	for pid := range g.unsure {
+		if _, in := record[pid]; !in {
+			unsure = append(unsure, pid)
+		}
+	}
 	g.mu.Unlock()
 	alive, unknown = custody(record)
+	unknown = append(unknown, unsure...)
+	sort.Ints(unknown)
 	return alive, unknown, listErr
 }
 
