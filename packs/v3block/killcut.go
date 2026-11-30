@@ -87,6 +87,11 @@ func cutCrashRead(ctx context.Context, node runner, cmd string, out any) (any, e
 	return raw, nil
 }
 
+// cutCrashNow is the clock of the status cadence (the time of each status
+// read). A test replaces it: two reads in a row can share a timestamp on a
+// coarse or loaded clock.
+var cutCrashNow = time.Now
+
 func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, e, err := opConfig(actx, act, "v3_op_kill_cut")
 	if err != nil {
@@ -125,7 +130,7 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 				}
 			}
 			raw, err := cutCrashRead(ctx, node, statusCmd, &d)
-			now := time.Now()
+			now := cutCrashNow()
 			if !lastSample.IsZero() {
 				gap := now.Sub(lastSample).Nanoseconds()
 				maxGap = max(maxGap, gap)
