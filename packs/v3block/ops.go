@@ -819,6 +819,13 @@ func (e opEnv) handOver(ctx context.Context, node runner, v *opVolume) (map[stri
 		return res, perr.Error()
 	}
 	res["sealed_gen"] = gen
+	if e.progress != "" {
+		// the bracket this stop wrote: its BEGIN time binds the stop's record to that window (cut_attempts --stop)
+		out, _, c, err := node.Run(ctx, "grep -E '^[0-9]+\\.[0-9]+ BEGIN$' "+shellQuote(e.progress)+" | tail -n 1 | cut -d' ' -f1")
+		if t := strings.TrimSpace(out); err == nil && c == 0 && regexp.MustCompile(`^[0-9]+\.[0-9]+$`).MatchString(t) {
+			res["bracket_begin"] = t
+		}
+	}
 	out, errOut, code, err := e.workspace(ctx, node, v.Name, "revoke", "--replica", "r1", "--epoch", strconv.FormatUint(v.Epoch, 10), "--sealed-gen", strconv.FormatUint(gen, 10))
 	if err != nil || wsOutcome(code) != tr.OutcomeOK {
 		res["revoke_exit"] = code
@@ -962,8 +969,8 @@ func v3OpObserve(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if err == nil && code == 0 {
 		var body struct {
 			Head *struct {
-				Gen      uint64
-				Epoch    uint64
+				Gen      *uint64 // absent is not zero: an absent field is recorded absent
+				Epoch    *uint64
 				Holder   string
 				ClaimID  string
 				State    string
@@ -973,8 +980,14 @@ func v3OpObserve(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 			} `json:"head"`
 		}
 		if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &body) == nil && body.Head != nil {
-			res["head"] = map[string]any{"gen": body.Head.Gen, "epoch": body.Head.Epoch, "holder": body.Head.Holder,
-				"claim_id": body.Head.ClaimID, "state": body.Head.State, "activity": body.Head.Activity.Kind}
+			h := map[string]any{"holder": body.Head.Holder, "claim_id": body.Head.ClaimID, "state": body.Head.State, "activity": body.Head.Activity.Kind}
+			if body.Head.Gen != nil {
+				h["gen"] = *body.Head.Gen
+			}
+			if body.Head.Epoch != nil {
+				h["epoch"] = *body.Head.Epoch
+			}
+			res["head"] = h
 		} else {
 			res["head"] = "unreadable"
 		}

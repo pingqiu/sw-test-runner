@@ -22,9 +22,11 @@ Inputs, each validated whole; anything that does not parse makes every check UNK
                  independent fact read after it: the volume's exactly one stop (complete, ok, result sealed_gen G),
                  the last observation of the volume before that stop's invoke (HEAD live: epoch E, holder H, claim
                  C) and the first after its complete, whose HEAD must be the product's detached proof (DetachedBy):
-                 state detached, activity idle, gen G, epoch E, holder H, claim C. The CLI's own "sealed HEAD
-                 generation: N" line in the window must name G. The holder's "head_write=commit" line in the window
-                 is detail only.
+                 state detached, activity idle, gen G, epoch E, holder H, claim C. Every generation and epoch must be
+                 a positive integer (absent, zero or a boolean is no evidence). The stop's record must name this
+                 bracket (result bracket_begin = BEGIN's time), and the CLI's own "sealed HEAD generation: N" lines
+                 inside [BEGIN, END] must be exactly one, naming G. The holder's "head_write=commit" line in the
+                 window is detail only.
 
 Attempts and lines are matched one to one inside the window. A sampled attempt's interval runs from its start (the
 holder's own attempt_started_at) to the next sampled attempt's start, the last one to END; a line belongs to the
@@ -48,8 +50,10 @@ Checks, each PASS, FAIL or UNKNOWN:
        PASS on the detached proof above with exit 0; FAIL when an observation read after the stop contradicts it;
        UNKNOWN when HEAD was not read on either side ("stop judged without HEAD")
        With --stop, CA2 has no terminal sample (the holder exits): the chunks staged are the holder's own count, the
-       sum of "staged=N" over its cut-phases lines in the window, bounded as above; UNKNOWN when a sampled attempt has
-       no line or a line carries no staged count
+       sum of "staged=N" over its cut-phases lines in the window, bounded as above. It needs positive evidence: at
+       least one line, the last one the publication; UNKNOWN when there is none, when a sampled attempt has no line,
+       or when a line carries no staged count. An attempt that neither a sample nor a line saw is not detectable
+       without a terminal counter (a limit, README)
   CA4  (with --pace-log) the guest load acknowledged at least one write inside [BEGIN, END]
 The exit code is 0 only when every check passes.
 """
@@ -270,9 +274,12 @@ def read_stop(history_text, volume):
     for n, line in enumerate(history_text.splitlines(), 1):
         if line.strip():
             try:
-                recs.append(json.loads(line))
+                r = json.loads(line)
             except ValueError:
                 raise Unreadable("history line %d: not JSON" % n)
+            if not isinstance(r, dict) or not posint(r.get("seq")) or not isinstance(r.get("kind"), str):
+                raise Unreadable("history line %d: a record without its seq and kind" % n)
+            recs.append(r)
     stops = [r for r in recs if r.get("kind") == "invoke" and r.get("verb") == "stop" and r.get("volume") == volume]
     if len(stops) != 1:
         raise Unreadable("history: %d stops of %s (exactly one is judged)" % (len(stops), volume))
@@ -287,26 +294,44 @@ def read_stop(history_text, volume):
     return {"stop": inv, "done": done[0], "before": head(before[-1]) if before else None, "after": head(after[0]) if after else None}
 
 
+def posint(x):
+    return isinstance(x, int) and not isinstance(x, bool) and x > 0
+
+
 def stop_proof(stop, window, sealed_lines):
     """CA3 of a stop: (verdict, findings) from the stop's record and the HEAD read on each side."""
     done = stop["done"]
     if done.get("outcome") != "ok":
         return "FAIL", ["the stop answered %s" % done.get("outcome")]
-    g = (done.get("result") or {}).get("sealed_gen")
-    if not isinstance(g, int) or isinstance(g, bool):
-        return "UNKNOWN", ["the stop's record holds no sealed generation"]
+    res = done.get("result") if isinstance(done.get("result"), dict) else {}
+    g = res.get("sealed_gen")
+    if not posint(g):
+        return "UNKNOWN", ["the stop's record holds no sealed generation (a positive integer): %r" % (g,)]
+    try:
+        bound = float(res["bracket_begin"]) == window["begin"]
+    except (KeyError, TypeError, ValueError):
+        return "UNKNOWN", ["the stop's record names no bracket: it is not bound to this window"]
+    if not bound:
+        return "UNKNOWN", ["the stop's record names the bracket begun at %s, not this one (%s): another window's stop" % (res["bracket_begin"], window["begin"])]
+    stop_epoch = (stop["stop"].get("args") or {}).get("epoch") if isinstance(stop["stop"].get("args"), dict) else None
+    if not posint(stop_epoch):
+        return "UNKNOWN", ["the stop's record holds no epoch (a positive integer): %r" % (stop_epoch,)]
     if sealed_lines != [g]:
         return "FAIL", ["the CLI's sealed generation lines %s do not name the stop's sealed_gen %d" % (sealed_lines, g)]
     pre, post = stop["before"], stop["after"]
     if not isinstance(pre, dict) or not isinstance(post, dict):
         return "UNKNOWN", ["stop judged without HEAD: %s" % ", ".join(
             w for w, h in (("no HEAD read before the stop", pre), ("no HEAD read after it", post)) if not isinstance(h, dict))]
-    if pre.get("state") != "" or not pre.get("holder") or not pre.get("claim_id"):
-        return "UNKNOWN", ["the HEAD read before the stop is not a live HEAD naming its holder and claim: %s" % json.dumps(pre, sort_keys=True)]
+    if pre.get("state") != "" or not isinstance(pre.get("holder"), str) or not pre.get("holder") or \
+            not isinstance(pre.get("claim_id"), str) or not pre.get("claim_id") or not posint(pre.get("epoch")):
+        return "UNKNOWN", ["the HEAD read before the stop is not a live HEAD naming its holder, claim and epoch: %s" % json.dumps(pre, sort_keys=True)]
+    malformed = [k for k in ("gen", "epoch") if not posint(post.get(k))]
+    if malformed:
+        return "UNKNOWN", ["the HEAD read after the stop has no %s (a positive integer): %s" % (" or ".join(malformed), json.dumps(post, sort_keys=True))]
     want = {"state": "detached", "activity": "idle", "gen": g, "epoch": pre.get("epoch"), "holder": pre["holder"], "claim_id": pre["claim_id"]}
     off = ["%s %r (want %r)" % (k, post.get(k), w) for k, w in want.items() if post.get(k) != w]
-    if (stop["stop"].get("args") or {}).get("epoch") != pre.get("epoch"):
-        off.append("the stop ran at epoch %r, HEAD was at %r" % ((stop["stop"].get("args") or {}).get("epoch"), pre.get("epoch")))
+    if stop_epoch != pre["epoch"]:
+        off.append("the stop ran at epoch %r, HEAD was at %r" % (stop_epoch, pre["epoch"]))
     if off:
         return "FAIL", ["the HEAD read after the stop is not its detach: " + "; ".join(off)]
     return "PASS", ["HEAD read after the stop: detached, idle, gen %d = the sealed generation, epoch %s, holder %s, claim %s; exit 0"
@@ -330,7 +355,10 @@ def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_c
     elif stop is not None:
         lineless_rows = [r for r in rows if r["end"] == "no line"]
         counts = [c["staged"] for c in cuts or []]
-        if lineless_rows or None in counts:
+        if not counts or cuts[-1]["err"] != "":
+            v["CA2"] = ("UNKNOWN", ["the stop has no terminal sample and no staging evidence: %s" % (
+                "no cut-phases line of the volume in the window" if not counts else "its last line in the window is not the publication")])
+        elif lineless_rows or None in counts:
             v["CA2"] = ("UNKNOWN", ["the stop has no terminal sample and its holder's staged count is incomplete: %s" % (
                 "%d sampled attempts without a line" % len(lineless_rows) if lineless_rows else "a cut-phases line without staged=")])
         else:
@@ -420,12 +448,18 @@ def run(samples_text, cli_text, holder_text, volume, pace_text=None, history_tex
         cuts = read_cuts(holder_text, volume, window)
         acks = read_pace(pace_text) if pace_text is not None else None
         stop = read_stop(history_text, volume) if history_text is not None else None
+        # the CLI's sealed generation, from the bracket's own timestamped lines inside [BEGIN, END] only
+        sealed = []
+        for line in cli_text.splitlines():
+            m = re.match(r"(\d+(?:\.\d+)?) (.*)$", line)
+            s = SEALED.search(m.group(2)) if m else None
+            if s and window["begin"] <= float(m.group(1)) <= window["end"]:
+                sealed.append(int(s.group(1)))
     except Unreadable as e:
         return [], {k: ("UNKNOWN", ["input: %s" % e]) for k in CHECKS + (("CA4",) if pace_text is not None else ())}
     rows = attempts(samples, reqs, cuts, window)
     if stop is None:
         return rows, judge(rows, baseline, terminal, window, acks)
-    sealed = [int(m.group(1)) for m in (SEALED.search(x) for x in cli_text.splitlines()) if m]
     return rows, judge(rows, baseline, terminal, window, acks, stop=stop, cuts=cuts,
                        holder_commits=read_holder_commits(holder_text, volume, window), sealed_lines=sealed)
 

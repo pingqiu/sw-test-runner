@@ -320,7 +320,11 @@ LIVE = {"gen": 8, "epoch": 1, "holder": "a-v/r1", "claim_id": "cd9cd995aa", "sta
 DETACHED = {"gen": 9, "epoch": 1, "holder": "a-v/r1", "claim_id": "cd9cd995aa", "state": "detached", "activity": "idle"}
 
 
-def history(pre=LIVE, post=DETACHED, outcome="ok", sealed=9, stops=1, epoch=1):
+BRACKET = "%f" % (T0 + 1)  # STOP_CLI's BEGIN, as v3_op_stop records it
+ABSENT = object()
+
+
+def history(pre=LIVE, post=DETACHED, outcome="ok", sealed=9, stops=1, epoch=1, bracket=BRACKET):
     recs, seq = [], 0
     def add(r):
         nonlocal seq
@@ -331,8 +335,10 @@ def history(pre=LIVE, post=DETACHED, outcome="ok", sealed=9, stops=1, epoch=1):
     if pre is not None:
         add({"kind": "observe", "verb": "observe", "volume": "v", "result": {"head": pre}})
     for _ in range(stops):
-        i = add({"kind": "invoke", "verb": "stop", "volume": "v", "args": {"server": "a-v", "epoch": epoch}})
-        add({"kind": "complete", "of": i, "verb": "stop", "volume": "v", "outcome": outcome, "result": {"sealed_gen": sealed}})
+        args = {"server": "a-v"} if epoch is ABSENT else {"server": "a-v", "epoch": epoch}
+        result = {"sealed_gen": sealed} if bracket is ABSENT else {"sealed_gen": sealed, "bracket_begin": bracket}
+        i = add({"kind": "invoke", "verb": "stop", "volume": "v", "args": args})
+        add({"kind": "complete", "of": i, "verb": "stop", "volume": "v", "outcome": outcome, "result": result})
     if post is not None:
         add({"kind": "observe", "verb": "observe", "volume": "v", "result": {"head": post}})
     add({"kind": "end"})
@@ -394,6 +400,52 @@ class Stop(unittest.TestCase):
         _, v = run_stop(history(), holder=[stop_line(T0 + 1.05, 8)])
         self.assertEqual(v["CA3"][0], "PASS")
         self.assertIn("no head_write=commit line in the window", v["CA3"][1][-1])
+
+    def test_ca2_needs_positive_staging_evidence(self):
+        # no line at all (a stop between sample ticks, the log empty or cut short) is not zero staged
+        _, v = run_stop(history(), holder=[])
+        self.assertEqual(v["CA2"][0], "UNKNOWN")
+        self.assertIn("no staging evidence", v["CA2"][1][0])
+        # the last line must be the publication
+        _, v = run_stop(history(), holder=[stop_line(T0 + 1.05, 0, "storage: transient")])
+        self.assertEqual(v["CA2"][0], "UNKNOWN")
+        # an attempt no sample saw still counts by its own line
+        fast = [stop_line(T0 + 1.02, 5, "storage: transient"), stop_line(T0 + 1.05, 4)]
+        _, v = run_stop(history(), holder=fast)
+        self.assertEqual(v["CA2"][0], "FAIL", v["CA2"])
+        self.assertIn("9 staged by the holder's own count over 2 lines", v["CA2"][1][0])
+
+    def test_every_epoch_and_generation_must_be_a_positive_integer(self):
+        for bad in (ABSENT, 0, True, "1", None):
+            for where, h in (("pre", dict(LIVE, epoch=bad)), ("post", dict(DETACHED, epoch=bad)), ("post gen", dict(DETACHED, gen=bad))):
+                if bad is ABSENT:
+                    h = {k: x for k, x in h.items() if x is not ABSENT}
+                kw = {"pre": h} if where == "pre" else {"post": h}
+                self.assertEqual(run_stop(history(**kw))[1]["CA3"][0], "UNKNOWN", (where, bad))
+            self.assertEqual(run_stop(history(epoch=bad))[1]["CA3"][0], "UNKNOWN", ("stop", bad))
+        # all three epochs absent together still do not agree
+        pre = {k: x for k, x in LIVE.items() if k != "epoch"}
+        post = {k: x for k, x in DETACHED.items() if k != "epoch"}
+        self.assertEqual(run_stop(history(pre=pre, post=post, epoch=ABSENT))[1]["CA3"][0], "UNKNOWN")
+        self.assertEqual(run_stop(history(sealed=0))[1]["CA3"][0], "UNKNOWN")
+        self.assertEqual(run_stop(history(sealed=True))[1]["CA3"][0], "UNKNOWN")
+
+    def test_the_sealed_line_must_be_inside_the_bracket(self):
+        for t in (T0 + 0.5, T0 + 1.5):
+            sealed = ["%f sealed HEAD generation: 9" % t]
+            cli = sealed + bracket(T0 + 1, T0 + 1.2) if t < T0 + 1 else bracket(T0 + 1, T0 + 1.2) + sealed
+            self.assertEqual(run_stop(history(), cli=cli)[1]["CA3"][0], "FAIL", t)
+        two = bracket(T0 + 1, T0 + 1.2, middle=["%f sealed HEAD generation: 9" % (T0 + 1.1), "%f sealed HEAD generation: 9" % (T0 + 1.15)])
+        self.assertEqual(run_stop(history(), cli=two)[1]["CA3"][0], "FAIL")
+
+    def test_the_stop_record_is_bound_to_this_bracket(self):
+        for bad in (ABSENT, None, "x", "%f" % (T0 + 50)):
+            _, v = run_stop(history(bracket=bad))
+            self.assertEqual(v["CA3"][0], "UNKNOWN", bad)
+
+    def test_malformed_history_records_are_unknown(self):
+        for text in ('{"kind":"invoke"}', '[1]', '{"seq":true,"kind":"end"}'):
+            self.assertEqual(verdicts(run_stop(text)[1]), {"CA1": "UNKNOWN", "CA2": "UNKNOWN", "CA3": "UNKNOWN"}, text)
 
     def test_the_real_stop_without_head_reads(self):
         """The smoke's tgt stop (product main, 64 MiB): one attempt with staged=0, commit gen 8->9, sealed 9; that run

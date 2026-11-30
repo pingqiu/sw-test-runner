@@ -344,15 +344,19 @@ unsampled row and still counts.
   progress) to the terminal sample (the first at or after END, no cut in progress) stays within the baseline's dirty
   set plus the guest load's acknowledged writes from the baseline to END. It is UNKNOWN without either sample.
   A stop's holder fences and exits after its commit, so a stop has no terminal sample: with `--stop` the staged count
-  is the holder's own (the sum of `staged=N` over its cut-phases lines in the window), UNKNOWN when a sampled attempt
-  has no line or a line has no count.
+  is the holder's own (the sum of `staged=N` over its cut-phases lines in the window). It needs positive evidence: at
+  least one line, the last one the publication. It is UNKNOWN with no line, when a sampled attempt has no line, or
+  when a line has no count.
 - **CA3:** the cut completed. PASS needs END exit=0 and a publication line in the window, or no line and no attempt at
   all (a no-op cut). It is FAIL on a non-zero END, and UNKNOWN when exit 0 has no line but an attempt ran.
   With `--stop`, PASS is the typed, independent fact read after the stop, the product's own detached proof
   (`DetachedBy`): the first HEAD read after the stop's completion is detached and idle, at the stop's sealed
   generation (which the CLI's `sealed HEAD generation: N` line must name), with the epoch, holder and claim id of the
-  live HEAD read just before the stop. A HEAD read that contradicts it is FAIL. With no HEAD read on either side the
-  verdict is UNKNOWN and says "stop judged without HEAD". The holder's own `head_write=commit` line is detail only.
+  live HEAD read just before the stop. Every generation and epoch involved must be a positive integer: absent, zero or
+  a boolean is no evidence (UNKNOWN). The stop's record must name this bracket (`bracket_begin`, the BEGIN time
+  v3_op_stop read from its own progress file), and exactly one `sealed HEAD generation` line must lie inside
+  [BEGIN, END]. A HEAD read that contradicts the proof is FAIL. With no HEAD read on either side the verdict is
+  UNKNOWN and says "stop judged without HEAD". The holder's own `head_write=commit` line is detail only.
 
 **Controls.** `python -m unittest discover -s checkers -p 'test_cut_attempts.py'` runs on:
 - a real 1 TiB restore target's first cut after a restart (`testdata/cut-attempts`; its bracket lines were added from
@@ -363,6 +367,7 @@ unsampled row and still counts.
 
 **Limits.**
 - Candidates are sampled DirtyChunks, not a census of the set the cut captured.
+- A stop has no terminal sample: an attempt that neither a sample nor a holder line saw is not detectable there.
 - Phase times, attempt boundaries and stage times are sampled (every `interval_seconds`).
 - A request's "time left" comes from the CLI's line; the actual per-request invocation and deadline are not recorded.
 - The identity check before a signal (`killOwned`) shares one shell command with the signal. That narrows the gap; it
