@@ -190,6 +190,48 @@ class Staging(unittest.TestCase):
         self.assertEqual(run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 7, 100, "")], writes)[1]["CA2"][0], "FAIL")
 
 
+class Round3(unittest.TestCase):
+    def test_adjacent_cuts_on_both_edges_are_not_borrowed(self):
+        # this cut's attempt ran and has no line; another cut published 0.25 s outside each edge
+        for t in (T0 + 1 - 0.25, T0 + 3.5 + 0.25):
+            _, v = run(CLEAN, CLEAN_CLI, [line(t, 8, "")])
+            self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"), t)
+
+    def test_staging_without_its_line_is_not_a_no_op(self):
+        # no sampled attempt and the log lost, but the counter moved: work happened, its completion is unknown
+        _, v = run([sample(T0, 0, 8), sample(T0 + 3, 8, 0)], bracket(T0 + 1, T0 + 2))
+        self.assertEqual(v["CA3"][0], "UNKNOWN")
+
+    def test_a_missing_current_cut_key_is_unreadable(self):
+        _, v = run([json.dumps({"t": T0, "StagedChunks": 0, "DirtyChunks": 8})] + CLEAN[1:], CLEAN_CLI, CLEAN_LINE)
+        self.assertEqual(set(verdicts(v).values()), {"UNKNOWN"})
+
+    def test_a_request_outside_the_bracket_is_unreadable(self):
+        cli = ["%f x: request 1 ended: unavailable (y) after 5m" % (T0 + 0.5)] + CLEAN_CLI
+        self.assertEqual(set(verdicts(run(CLEAN, cli, CLEAN_LINE)[1]).values()), {"UNKNOWN"})
+
+    def test_an_acknowledgement_after_end_is_no_allowance(self):
+        s = [sample(T0, 0, 100), sample(T0 + 2, 50, 100, 1, T0 + 1.5), sample(T0 + 9, 101, 0)]
+        # starts 0.1 s before END, its flush returns 0.3 s after it
+        late = "%d 100000000 300000000 1000 ok" % int((T0 + 8 - 0.1) * 1e9)
+        self.assertEqual(run(s, bracket(T0 + 1, T0 + 8), [line(T0 + 7, 100, "")], late)[1]["CA2"][0], "FAIL")
+
+    def test_a_duplicated_pace_record_is_unreadable(self):
+        rec = "%d 1000 1000 1000 ok" % int((T0 + 2) * 1e9)
+        _, v = run(CLEAN, CLEAN_CLI, CLEAN_LINE, "\n".join([rec, rec]))
+        self.assertEqual(set(verdicts(v).values()), {"UNKNOWN"})
+
+    def test_out_of_order_pace_records_are_unreadable(self):
+        a, z = "%d 1000 1000 1000 ok" % int((T0 + 3) * 1e9), "%d 1000 1000 1001 ok" % int((T0 + 2) * 1e9)
+        self.assertEqual(set(verdicts(run(CLEAN, CLEAN_CLI, CLEAN_LINE, "\n".join([a, z]))[1]).values()), {"UNKNOWN"})
+
+    def test_a_guest_load_entirely_before_the_cut_fails_ca4(self):
+        writes = pace(*[(T0 - 30 + i, 1000 + i, "ok") for i in range(10)])
+        _, v = run(CLEAN, CLEAN_CLI, CLEAN_LINE, writes)
+        self.assertEqual(v["CA4"][0], "FAIL")
+        self.assertEqual(run(CLEAN, CLEAN_CLI, CLEAN_LINE, pace((T0 + 2, 1000, "ok")))[1]["CA4"][0], "PASS")
+
+
 class Unreadable(unittest.TestCase):
     def assert_unknown(self, samples, cli, holder=(), pace_log=None):
         _, v = run(samples, cli, holder, pace_log)

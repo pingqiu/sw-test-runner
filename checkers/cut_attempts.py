@@ -86,7 +86,9 @@ def read_samples(text):
             raise Unreadable("%s: not JSON" % where)
         if not isinstance(r, dict) or not isinstance(r.get("t"), (int, float)):
             raise Unreadable("%s: no time" % where)
-        c = r.get("CurrentCut")
+        if "CurrentCut" not in r:
+            raise Unreadable("%s: no CurrentCut (absent is not inactive)" % where)
+        c = r["CurrentCut"]
         att = None
         if c is not None:
             if not isinstance(c, dict) or not isinstance(c.get("attempt"), int) or not isinstance(c.get("phase"), str):
@@ -128,6 +130,8 @@ def read_cli(text):
     for i, r in enumerate(reqs, 1):
         if r["n"] != i:
             raise Unreadable("CLI: request %d ended where request %d was due" % (r["n"], i))
+        if not window["begin"] <= r["t"] <= window["end"] or (i > 1 and r["t"] < reqs[i - 2]["t"]):
+            raise Unreadable("CLI: request %d ended outside the bracket or out of order" % r["n"])
     # the final answer is the last request; it ends at END
     reqs.append({"t": window["end"], "n": len(reqs) + 1, "code": "exit=%d" % window["exit"], "left": None})
     return window, reqs
@@ -147,23 +151,31 @@ def read_cuts(text, volume, window):
         if not (m and c and e):
             raise Unreadable("holder line %d: a cut-phases line without its time, candidates or a terminated err" % n)
         t = dt.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=dt.timezone.utc).timestamp()
-        if window["begin"] - 0.5 <= t <= window["end"] + 1.0:  # another cut's line is not this cut's evidence
+        if window["begin"] <= t <= window["end"]:  # another cut's line, even an adjacent one, is not this cut's evidence
             out.append({"t": t, "candidates": int(c.group(1)), "err": e.group(1)})
     return out
 
 
-def read_pace(text, since, until):
-    acked = 0
+def read_pace(text):
+    """The guest load's acknowledged writes, each by the time its flush returned (start + write + flush). Records must
+    start in order and never repeat (a duplicated record is no second mutation)."""
+    acks, seen, last = [], set(), -1
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         f = line.split(" ")
-        if len(f) != 5 or not all(x.isdigit() for x in f[:4]):
+        if len(f) != 5 or not all(x.isdigit() for x in f[:4]) or not f[4]:
             raise Unreadable("pace log line %d: not start_ns write_ns flush_ns lba result" % n)
-        t = int(f[0]) / 1e9
-        if f[4] == "ok" and since <= t <= until:
-            acked += 1
-    return acked
+        start, wr, fl, lba = (int(x) for x in f[:4])
+        if start < last:
+            raise Unreadable("pace log line %d: out of order" % n)
+        if (start, lba) in seen:
+            raise Unreadable("pace log line %d: a duplicated record" % n)
+        seen.add((start, lba))
+        last = start
+        if f[4] == "ok":
+            acks.append((start + wr + fl) / 1e9)
+    return acks
 
 
 def ending(err):
@@ -178,19 +190,19 @@ def attempts(samples, reqs, cuts, window):
     sampled = {}
     for s in samples:
         a = s["cut"]
-        if a is None or not (window["begin"] - 0.5 <= s["t"] <= window["end"] + 1.0):
+        if a is None or not (window["begin"] <= s["t"] <= window["end"]):
             continue
         e = sampled.setdefault(a["attempt"], {"attempt": a["attempt"], "start": a["start"], "phases": {}, "samples": []})
         e["phases"].setdefault(a["phase"], a["phase_start"])
         e["samples"].append(s)
     order = sorted(sampled.values(), key=lambda e: e["start"])
     rows, lines, li = [], sorted(cuts, key=lambda c: c["t"]), 0
-    first = order[0]["start"] if order else window["end"] + 1.0
+    first = order[0]["start"] if order else float("inf")
     while li < len(lines) and lines[li]["t"] < first:
         rows.append(unsampled(lines[li], reqs))
         li += 1
     for k, e in enumerate(order):
-        end = order[k + 1]["start"] if k + 1 < len(order) else window["end"] + 1.0
+        end = order[k + 1]["start"] if k + 1 < len(order) else float("inf")
         mine = []
         while li < len(lines) and lines[li]["t"] < end:
             mine.append(lines[li])
@@ -224,8 +236,10 @@ def unsampled(line, reqs):
             "stage_s": None, "staged": None, "staging_cut_off": False, "end": ending(line["err"]), "err": line["err"], "line_t": line["t"]}
 
 
-def judge(rows, baseline, terminal, window, acked):
+def judge(rows, baseline, terminal, window, acks):
     v = {}
+    since = baseline["t"] if baseline else window["begin"]
+    acked = sum(1 for t in acks if since <= t <= window["end"]) if acks is not None else 0
     refused = [r for r in rows if r["err"] and NOT_WRITTEN in r["err"]]
     lineless = [r for r in rows if r["end"] == "no line"]
     if refused:
@@ -249,10 +263,16 @@ def judge(rows, baseline, terminal, window, acked):
         v["CA3"] = ("FAIL", ["the command exited %d" % window["exit"]])
     elif pub:
         v["CA3"] = ("PASS", ["attempt %s published; exit 0" % pub[0]["attempt"]])
+    elif not rows and baseline is not None and terminal is not None and terminal["staged"] == baseline["staged"]:
+        v["CA3"] = ("PASS", ["exit 0, no attempt, no line and nothing staged in the window: a no-op cut"])
     elif not rows:
-        v["CA3"] = ("PASS", ["exit 0 with no attempt and no line in the window: a no-op cut"])
+        v["CA3"] = ("UNKNOWN", ["exit 0 with no line, but the staging is unbounded or moved: not proven a no-op"])
     else:
         v["CA3"] = ("UNKNOWN", ["exit 0, an attempt ran, but no publication line is in the window"])
+    if acks is not None:
+        during = sum(1 for t in acks if window["begin"] <= t <= window["end"])
+        v["CA4"] = (("PASS", ["%d guest writes acknowledged during the cut" % during]) if during
+                    else ("FAIL", ["the guest load acknowledged no write during the cut: the under-load row was not exercised"]))
     return v
 
 
@@ -280,12 +300,11 @@ def run(samples_text, cli_text, holder_text, volume, pace_text=None):
         baseline = before[-1] if before and before[-1]["cut"] is None else None
         terminal = after[0] if after and after[0]["cut"] is None else None
         cuts = read_cuts(holder_text, volume, window)
-        since = baseline["t"] if baseline else window["begin"]
-        acked = read_pace(pace_text, since, window["end"]) if pace_text is not None else 0
+        acks = read_pace(pace_text) if pace_text is not None else None
     except Unreadable as e:
-        return [], {k: ("UNKNOWN", ["input: %s" % e]) for k in CHECKS}
+        return [], {k: ("UNKNOWN", ["input: %s" % e]) for k in CHECKS + (("CA4",) if pace_text is not None else ())}
     rows = attempts(samples, reqs, cuts, window)
-    return rows, judge(rows, baseline, terminal, window, acked)
+    return rows, judge(rows, baseline, terminal, window, acks)
 
 
 def main(argv):
@@ -313,10 +332,10 @@ def main(argv):
     if a.json:
         with open(a.json, "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"attempts": rows, "verdicts": {k: {"verdict": x, "findings": f} for k, (x, f) in verdicts.items()}}, fh, indent=1)
-    for k in CHECKS:
+    for k in sorted(verdicts):
         x, f = verdicts[k]
         print("%s %s%s" % (k, x, (": " + "; ".join(f)) if f else ""))
-    return 0 if all(verdicts[k][0] == "PASS" for k in CHECKS) else 1
+    return 0 if all(x == "PASS" for x, _ in verdicts.values()) else 1
 
 
 if __name__ == "__main__":
