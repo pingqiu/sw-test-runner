@@ -1340,13 +1340,19 @@ open(out+".done","x").close()
 `
 
 type hostPeak struct {
-	Samples  int     `json:"samples"`
-	RSS      float64 `json:"rss_mib"`
-	FDs      int     `json:"open_fds"`
-	CPU      float64 `json:"cpu_busy_pct"`
-	MaxGap   float64 `json:"max_gap_s"`
-	Elapsed  float64 `json:"elapsed_s"`
-	Complete bool    `json:"complete"`
+	Samples int     `json:"samples"`
+	RSS     float64 `json:"rss_mib"`
+	FDs     int     `json:"open_fds"`
+	CPU     float64 `json:"cpu_busy_pct"`
+	MaxGap  float64 `json:"max_gap_s"`
+	// Gaps are the tick gaps above 1.5 s, each [wall unix time, seconds]; ScanMax is
+	// the sampler's longest own read; Nice is its priority (NiceError why not).
+	Gaps      [][2]float64 `json:"gaps"`
+	ScanMax   float64      `json:"scan_max_s"`
+	Nice      *int         `json:"nice"`
+	NiceError string       `json:"nice_error"`
+	Elapsed   float64      `json:"elapsed_s"`
+	Complete  bool         `json:"complete"`
 }
 
 func (p hostPeak) valid() bool {

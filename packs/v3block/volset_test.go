@@ -414,3 +414,70 @@ func TestSnapshotDeleteRetriesHeadConflict(t *testing.T) {
 		t.Fatalf("a first ok: %+v calls=%d", o, calls(n))
 	}
 }
+
+// The sampler records each tick gap above 1.5 s with its wall time (so a gap can be placed in the run's phases), scans
+// /proc for the holders only every 5th tick or when a cached one has gone, and records its priority or why not.
+func TestHostSamplerRecordsGapsAndCachesPids(t *testing.T) {
+	py, err := exec.LookPath("python")
+	if err != nil {
+		py, err = exec.LookPath("python3")
+	}
+	if err != nil {
+		t.Skip("Python unavailable")
+	}
+	dir := t.TempDir()
+	out := filepath.Join(dir, "samples.json")
+	harness := `import atexit,builtins,io,os,sys,time
+realopen=builtins.open; reallist=os.listdir; realexists=os.path.exists
+step=0; scans=[0]
+clock=[0.0,1.0,4.0,5.0,6.0,7.0,8.0]
+def fakeopen(path,*args,**kw):
+    if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
+    if path=="/proc/1/cmdline": return io.BytesIO(b"/owned/blockvolume\0")
+    if path=="/proc/1/status":
+        if step==3: raise OSError("vanished")
+        return io.StringIO("VmRSS: 1024 kB\n")
+    return realopen(path,*args,**kw)
+def listing(path):
+    if path=="/proc":
+        scans[0]+=1; return ["1"]
+    if path=="/proc/1/fd": return [0,1,2]
+    return reallist(path)
+def sleep(n):
+    global step
+    step+=1
+builtins.open=fakeopen; os.listdir=listing; time.sleep=sleep
+time.monotonic=lambda: clock[step]
+time.time=lambda: 1000.0+clock[step]
+os.path.exists=lambda p: step>=5 if p==sys.argv[3] else realexists(p)
+atexit.register(lambda: realopen(sys.argv[2]+".scans","w").write(str(scans[0])))
+`
+	path := filepath.Join(dir, "sampler.py")
+	if err := os.WriteFile(path, []byte(harness+hostSampler), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := exec.Command(py, path, "/owned/blockvolume", out, out+".stop").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got hostPeak
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Gaps) != 1 || got.Gaps[0][1] != 3 || got.Gaps[0][0] != 1004 || got.MaxGap != 3 {
+		t.Fatalf("gaps: %s", b)
+	}
+	if got.Nice == nil && got.NiceError == "" {
+		t.Fatalf("neither the priority nor why not was recorded: %s", b)
+	}
+	scans, err := os.ReadFile(out + ".scans")
+	if err != nil || strings.TrimSpace(string(scans)) != "2" {
+		t.Fatalf("/proc scans over 5 ticks: %q (want 2: the first tick, then the vanished holder) %v", scans, err)
+	}
+	if got.valid() {
+		t.Fatal("a 3 s gap was accepted")
+	}
+}
