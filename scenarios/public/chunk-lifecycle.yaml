@@ -227,16 +227,24 @@ phases:
   - name: delete
     actions:
       - {action: v3_op_snapshot_delete, node: host, volume: tgt, name: t0}
+      # HEAD read on each side of the stop: the stop's completion is the read after it (cut_attempts --stop)
+      - {action: v3_op_observe, node: host, volume: tgt}
       - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.detach.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_op_stop, node: host, volume: tgt, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/tgt.detach.progress"}
-      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.detach.jsonl"}
+      # the stopped holder exits, so no terminal sample exists: the sampler ends once that holder is proven gone
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.detach.jsonl", after: stop}
+      - {action: v3_op_observe, node: host, volume: tgt}
       - {action: v3_op_delete, node: host, volume: tgt}
       - {action: v3_op_observe, node: host, volume: tgt}
       - {action: v3_op_release, node: host, volume: src, target_volume: tgt}
       - {action: v3_op_snapshot_delete, node: host, volume: src, name: s1}
+      # HEAD read on each side of the stop: the stop's completion is the read after it (cut_attempts --stop)
+      - {action: v3_op_observe, node: host, volume: src}
       - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.detach.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_op_stop, node: host, volume: src, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.detach.progress"}
-      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.detach.jsonl"}
+      # the stopped holder exits, so no terminal sample exists: the sampler ends once that holder is proven gone
+      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.detach.jsonl", after: stop}
+      - {action: v3_op_observe, node: host, volume: src}
       - {action: v3_op_delete, node: host, volume: src}
       - {action: v3_op_observe, node: host, volume: src}
 
@@ -279,14 +287,17 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
+        # content correctness here is the load ops' VERIFY (each block's journaled content): this row's writes are
+        # not block-by-block history records, so C1-C3 are reported NOT_RUN, never PASS
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --checkers C0,C7
       # every cut, attempt by attempt, inside its own BEGIN/END window; the first cut ran beside the guest load, whose
-      # acknowledged writes are CA2's allowance
+      # acknowledged writes are CA2's allowance; a stop's completion is the HEAD read after it (--stop)
       - action: exec
         node: host
         timeout: 3m
         env.WORK: "{{ work }}"
         env.ART: "{{ artifacts_dir }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.CHECK: "{{ runner_src }}/checkers/cut_attempts.py"
         cmd: |
           set -u; rc=0
@@ -294,6 +305,7 @@ phases:
             set -- $c
             cat "$WORK"/vol/a-"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
             pace=""; [ "$1 $2" = "src first" ] && pace="--pace-log $WORK/io/src.pace.log"
+            [ "$2" = detach ] && pace="--stop $HIST"
             python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" $pace \
               --table "$ART/$1.$2.cut-attempts.md" --json "$ART/$1.$2.cut-attempts.json" || rc=1
           done

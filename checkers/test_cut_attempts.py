@@ -305,5 +305,105 @@ class Unreadable(unittest.TestCase):
         self.assert_unknown(CLEAN, CLEAN_CLI, CLEAN_LINE, "not a pace line")
 
 
+# a stop: baseline at T0 (8 dirty), the holder's one attempt and its commit inside [T0+1, T0+1.2], no terminal sample
+STOP_SAMPLES = [sample(T0, 0, 8)]
+STOP_CLI = bracket(T0 + 1, T0 + 1.2, middle=["%f sealed HEAD generation: 9" % (T0 + 1.15)])
+
+
+def stop_line(t, staged, err=""):
+    return '%s level=INFO storage: cut phases phase_scope=publication volume="v" candidates=%d staged=%d uploaded=0 err="%s"' % (
+        logt(t), staged, staged, err)
+
+
+STOP_HOLDER = [stop_line(T0 + 1.05, 8), '%s layout: HEAD write level=INFO volume="v-1234abcd" gen=8->9 head_write=commit epoch=1' % logt(T0 + 1.1)]
+LIVE = {"gen": 8, "epoch": 1, "holder": "a-v/r1", "claim_id": "cd9cd995aa", "state": "", "activity": "upload"}
+DETACHED = {"gen": 9, "epoch": 1, "holder": "a-v/r1", "claim_id": "cd9cd995aa", "state": "detached", "activity": "idle"}
+
+
+def history(pre=LIVE, post=DETACHED, outcome="ok", sealed=9, stops=1, epoch=1):
+    recs, seq = [], 0
+    def add(r):
+        nonlocal seq
+        seq += 1
+        r["seq"] = seq
+        recs.append(r)
+        return seq
+    if pre is not None:
+        add({"kind": "observe", "verb": "observe", "volume": "v", "result": {"head": pre}})
+    for _ in range(stops):
+        i = add({"kind": "invoke", "verb": "stop", "volume": "v", "args": {"server": "a-v", "epoch": epoch}})
+        add({"kind": "complete", "of": i, "verb": "stop", "volume": "v", "outcome": outcome, "result": {"sealed_gen": sealed}})
+    if post is not None:
+        add({"kind": "observe", "verb": "observe", "volume": "v", "result": {"head": post}})
+    add({"kind": "end"})
+    return "\n".join(json.dumps(r) for r in recs)
+
+
+def run_stop(hist, samples=STOP_SAMPLES, cli=STOP_CLI, holder=STOP_HOLDER):
+    return ca.run("\n".join(samples), "\n".join(cli), "\n".join(holder), "v", None, hist)
+
+
+class Stop(unittest.TestCase):
+    """A stop has no terminal sample: CA3 is the HEAD read after it (the product's detached proof), CA2 the holder's own
+    staged count; the holder's commit line is detail only."""
+
+    def test_a_proven_detach_passes(self):
+        rows, v = run_stop(history())
+        self.assertEqual(verdicts(v), {"CA1": "PASS", "CA2": "PASS", "CA3": "PASS"}, v)
+        self.assertIn("gen 9 = the sealed generation", v["CA3"][1][0])
+        self.assertIn("detail: the holder logged commit gen 8->9", v["CA3"][1][-1])
+
+    def test_each_field_of_the_detach_proof_is_required(self):
+        for k, bad in (("state", ""), ("activity", "upload"), ("gen", 8), ("epoch", 2), ("holder", "b-v/r1"), ("claim_id", "ffff")):
+            _, v = run_stop(history(post=dict(DETACHED, **{k: bad})))
+            self.assertEqual(v["CA3"][0], "FAIL", k)
+            self.assertIn(k, v["CA3"][1][0])
+
+    def test_without_head_it_is_unknown_and_says_so(self):
+        for pre, post in ((None, DETACHED), (LIVE, None), (None, None), ("unreadable", DETACHED)):
+            _, v = run_stop(history(pre=pre, post=post))
+            self.assertEqual(v["CA3"][0], "UNKNOWN", (pre, post))
+            self.assertIn("stop judged without HEAD", v["CA3"][1][0])
+
+    def test_a_pre_stop_head_that_is_not_live_is_unknown(self):
+        for pre in (dict(LIVE, state="detached"), dict(LIVE, claim_id=""), dict(LIVE, holder="")):
+            self.assertEqual(run_stop(history(pre=pre))[1]["CA3"][0], "UNKNOWN", pre)
+
+    def test_the_stop_record_and_the_cli_must_agree(self):
+        self.assertEqual(run_stop(history(outcome="unknown"))[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(sealed=7))[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(epoch=2))[1]["CA3"][0], "FAIL")
+        cli = bracket(T0 + 1, T0 + 1.2)
+        self.assertEqual(run_stop(history(), cli=cli)[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(), cli=bracket(T0 + 1, T0 + 1.2, exit_=1))[1]["CA3"][0], "FAIL")
+        self.assertEqual(run_stop(history(sealed="9"))[1]["CA3"][0], "UNKNOWN")
+
+    def test_exactly_one_stop_is_judged(self):
+        for stops in (0, 2):
+            self.assertEqual(verdicts(run_stop(history(stops=stops))[1]), {"CA1": "UNKNOWN", "CA2": "UNKNOWN", "CA3": "UNKNOWN"})
+        self.assertEqual(verdicts(run_stop("{")[1]), {"CA1": "UNKNOWN", "CA2": "UNKNOWN", "CA3": "UNKNOWN"})
+
+    def test_ca2_is_the_holders_own_count(self):
+        self.assertEqual(run_stop(history(), holder=[stop_line(T0 + 1.05, 9)])[1]["CA2"][0], "FAIL")
+        no_count = [line(T0 + 1.05, 8, "")]
+        self.assertEqual(run_stop(history(), holder=no_count)[1]["CA2"][0], "UNKNOWN")
+        lineless = STOP_SAMPLES + [sample(T0 + 1.1, 0, 8, 1, T0 + 1.02)]
+        self.assertEqual(run_stop(history(), samples=lineless, holder=[])[1]["CA2"][0], "UNKNOWN")
+
+    def test_the_commit_line_is_detail_only(self):
+        _, v = run_stop(history(), holder=[stop_line(T0 + 1.05, 8)])
+        self.assertEqual(v["CA3"][0], "PASS")
+        self.assertIn("no head_write=commit line in the window", v["CA3"][1][-1])
+
+    def test_the_real_stop_without_head_reads(self):
+        """The smoke's tgt stop (product main, 64 MiB): one attempt with staged=0, commit gen 8->9, sealed 9; that run
+        read no HEAD around the stop, so CA3 is UNKNOWN by its own words."""
+        d = DATA.parent / "cut-attempts-stop"
+        rows, v = ca.run(*[(d / n).read_text(encoding="utf-8") for n in ("samples.jsonl", "cli.progress", "holder-lines.txt")],
+                         "tgt", None, (d / "history.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual(verdicts(v), {"CA1": "PASS", "CA2": "PASS", "CA3": "UNKNOWN"}, v)
+        self.assertIn("commit gen 8->9", v["CA3"][1][-1])
+
+
 if __name__ == "__main__":
     unittest.main()

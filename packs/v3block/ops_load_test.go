@@ -530,3 +530,30 @@ func TestRestartOutcomeFailsTheStep(t *testing.T) {
 		t.Fatalf("the record's own error is not kept: %v", err)
 	}
 }
+
+// After a stop the sampler ends only when the holder the stop recorded is proven gone: a recorded holder, no recorded
+// stop, an identity still running, and an unreadable check all refuse; gone or replaced is proven.
+func TestHolderProvenGone(t *testing.T) {
+	ctx := context.Background()
+	nl := string(rune(10))
+	for name, c := range map[string]struct {
+		v    opVolume
+		node *fakeNode
+		ok   bool
+	}{
+		"gone":                {opVolume{GonePID: "50", GoneStart: "500"}, (&fakeNode{}).on("/proc/50/stat", ok("absent"+nl)), true},
+		"replaced":            {opVolume{GonePID: "50", GoneStart: "500"}, (&fakeNode{}).on("/proc/50/stat", ok("start 999"+nl)), true},
+		"still running":       {opVolume{GonePID: "50", GoneStart: "500"}, (&fakeNode{}).on("/proc/50/stat", ok("start 500"+nl)), false},
+		"unreadable":          {opVolume{GonePID: "50", GoneStart: "500"}, (&fakeNode{}).on("/proc/50/stat", fakeAnswer{code: 3}), false},
+		"a holder recorded":   {opVolume{PID: "60", PIDStart: "600", GonePID: "50", GoneStart: "500"}, &fakeNode{}, false},
+		"no stop recorded":    {opVolume{}, &fakeNode{}, false},
+		"no start time known": {opVolume{GonePID: "50"}, &fakeNode{}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := c.v
+			if why := holderProvenGone(ctx, c.node, &v); (why == "") != c.ok {
+				t.Fatalf("ok=%v: %q", why == "", why)
+			}
+		})
+	}
+}

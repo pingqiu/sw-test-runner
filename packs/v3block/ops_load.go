@@ -357,7 +357,10 @@ func restartOutcome(out map[string]string, err error, verb, vol string) (map[str
 // interval_seconds (default 2) of Chunk.CurrentCut and the Chunk.Stats cut counters, appended to out (an absolute
 // path), the input of checkers/cut_attempts.py. It is not a product operation (no history record). The sampler
 // bounds itself (sampleLoop), so a run that dies leaves no sampler behind.
-// Params: mode (start|stop), out, interval_seconds, max_seconds (default 14400).
+// Params: mode (start|stop), out, interval_seconds, max_seconds (default 14400); with mode stop, after: stop when
+// the cut was a stop: its holder exits, so no terminal sample can exist, and the sampler is stopped only once the
+// holder the stop recorded is proven gone (by its identity; an unreadable check is not gone). The stop's terminal
+// evidence is then the HEAD read after it (checkers/cut_attempts.py --stop).
 func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, _, v, err := opBegin(actx, act, "v3_sample_cut")
 	if err != nil {
@@ -373,9 +376,20 @@ func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	case "stop":
 		pid, start, _ := strings.Cut(actx.Vars[key], " ")
 		every := actions.ParseInt(optionalParam(act, "interval_seconds"), 2)
-		if why := awaitSample(ctx, node, out, float64(time.Now().UnixNano())/1e9, time.Duration(3*every+10)*time.Second); why != "" {
-			_ = killOwnedGroup(ctx, node, pid, start, "KILL")
-			return nil, fmt.Errorf("v3_sample_cut: stop: no terminal sample: %s", why)
+		switch after := optionalParam(act, "after"); after {
+		case "stop":
+			if why := holderProvenGone(ctx, node, v); why != "" {
+				_ = killOwnedGroup(ctx, node, pid, start, "KILL")
+				return nil, fmt.Errorf("v3_sample_cut: stop after a stop: %s", why)
+			}
+			actx.Log("  v3_sample_cut(%s): the stopped holder %s is proven gone: no terminal sample is awaited", v.Name, v.GonePID)
+		case "":
+			if why := awaitSample(ctx, node, out, float64(time.Now().UnixNano())/1e9, time.Duration(3*every+10)*time.Second); why != "" {
+				_ = killOwnedGroup(ctx, node, pid, start, "KILL")
+				return nil, fmt.Errorf("v3_sample_cut: stop: no terminal sample: %s", why)
+			}
+		default:
+			return nil, fmt.Errorf("v3_sample_cut: after %q: only after: stop is known", after)
 		}
 		lines, why := stopSampler(ctx, node, out, pid, start, 60*time.Second)
 		if why != "" {
@@ -409,6 +423,22 @@ func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	actx.Vars[key] = pid + " " + start
 	actx.Log("  v3_sample_cut(%s): pid %s sampling every %d s into %s (bounded %d s)", v.Name, pid, every, out, maxS)
 	return map[string]string{"value": pid}, nil
+}
+
+// holderProvenGone: the volume's holder was stopped by v3_op_stop (no holder recorded, the stopped one's identity
+// kept) and that identity is gone now, from a check that read /proc successfully: a failed or unreadable check, or
+// no recorded stop, is never "gone".
+func holderProvenGone(ctx context.Context, node runner, v *opVolume) string {
+	if v.PID != "" {
+		return "a holder (pid " + v.PID + ") is recorded: the volume was not stopped"
+	}
+	if v.GonePID == "" || v.GoneStart == "" {
+		return "no stopped holder is recorded: nothing proves the holder gone"
+	}
+	if s := procState(ctx, node, v.GonePID, v.GoneStart); s != procGone {
+		return "the stopped holder pid " + v.GonePID + " is " + s + ", not proven gone"
+	}
+	return ""
 }
 
 // startSampler launches the loop owned and adopts the identity its launcher published (startOwned).

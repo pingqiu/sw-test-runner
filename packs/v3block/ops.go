@@ -91,16 +91,19 @@ func (e opEnv) v3ctl() string { return e.bin + "/v3ctl" }
 // opVolume is the runner's own state of one volume between operations: where
 // it may be served and by which process. It is not a judgment of anything.
 type opVolume struct {
-	Name     string            `json:"name"`
-	NQN      string            `json:"nqn"`
-	LayoutID string            `json:"layout_id,omitempty"`
-	Hosts    []vsHost          `json:"hosts"`
-	Cur      int               `json:"cur"`
-	PID      string            `json:"pid,omitempty"`
-	PIDStart string            `json:"pid_start,omitempty"` // with PID, the holder's identity
-	Epoch    uint64            `json:"epoch,omitempty"`
-	Written  map[string]bool   `json:"written,omitempty"` // lbas a write was attempted on
-	Extra    map[string]string `json:"extra,omitempty"`
+	Name     string   `json:"name"`
+	NQN      string   `json:"nqn"`
+	LayoutID string   `json:"layout_id,omitempty"`
+	Hosts    []vsHost `json:"hosts"`
+	Cur      int      `json:"cur"`
+	PID      string   `json:"pid,omitempty"`
+	PIDStart string   `json:"pid_start,omitempty"` // with PID, the holder's identity
+	// GonePID and GoneStart: the identity of the holder the last stop proved gone (cleared when a holder starts)
+	GonePID   string            `json:"gone_pid,omitempty"`
+	GoneStart string            `json:"gone_pid_start,omitempty"`
+	Epoch     uint64            `json:"epoch,omitempty"`
+	Written   map[string]bool   `json:"written,omitempty"` // lbas a write was attempted on
+	Extra     map[string]string `json:"extra,omitempty"`
 }
 
 // vsHost is one simulated host of a volume: its server id and endpoints.
@@ -422,6 +425,7 @@ func (e opEnv) startHolderAt(ctx context.Context, node runner, v *opVolume, h vs
 		return tr.OutcomeUnknown, res
 	}
 	v.PID, v.PIDStart = pid, start
+	v.GonePID, v.GoneStart = "", ""
 	end := time.Now().Add(bound)
 	for {
 		switch procState(ctx, node, pid, start) {
@@ -823,6 +827,7 @@ func (e opEnv) handOver(ctx context.Context, node runner, v *opVolume) (map[stri
 	if why := waitGone(ctx, node, v.PID, v.PIDStart, 40*time.Second); why != "" {
 		return res, "the holder did not exit by itself after the revoke: " + why
 	}
+	v.GonePID, v.GoneStart = v.PID, v.PIDStart
 	v.PID, v.PIDStart = "", ""
 	ack := regexp.MustCompile(fmt.Sprintf(`(?m)^recorded ACK: r1@%d HEAD generation (\d+)\r?$`, v.Epoch))
 	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(500 * time.Millisecond) {
@@ -957,14 +962,19 @@ func v3OpObserve(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if err == nil && code == 0 {
 		var body struct {
 			Head *struct {
-				Gen    uint64
-				Epoch  uint64
-				Holder string
-				State  string
+				Gen      uint64
+				Epoch    uint64
+				Holder   string
+				ClaimID  string
+				State    string
+				Activity struct {
+					Kind string `json:"kind"`
+				}
 			} `json:"head"`
 		}
 		if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &body) == nil && body.Head != nil {
-			res["head"] = map[string]any{"gen": body.Head.Gen, "epoch": body.Head.Epoch, "holder": body.Head.Holder, "state": body.Head.State}
+			res["head"] = map[string]any{"gen": body.Head.Gen, "epoch": body.Head.Epoch, "holder": body.Head.Holder,
+				"claim_id": body.Head.ClaimID, "state": body.Head.State, "activity": body.Head.Activity.Kind}
 		} else {
 			res["head"] = "unreadable"
 		}
