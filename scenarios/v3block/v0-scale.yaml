@@ -73,6 +73,10 @@ env:
   attach_ready_seconds: "600"
   fill_io_seconds: "7200"
   verify_depth: "bindings"
+  # The verify's --timeout in minutes (1..600; the runner deadline stays
+  # 100 s above it). 30 is the action's default; a large perchunk volume's
+  # verify needs more.
+  verify_timeout_minutes: "30"
   healthy_wait: "95"
   # A cleaning pass's wait: the holder's completed passes, polled every second.
   cleaning_wait: "1800"
@@ -251,7 +255,7 @@ phases:
       - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       # verify at N = 0 (an observation: its own record is timed from and to)
-      - {action: v3_op_verify, node: host, volume: v1, depth: "{{ verify_depth }}"}
+      - {action: v3_op_verify, node: host, volume: v1, depth: "{{ verify_depth }}", timeout_minutes: "{{ verify_timeout_minutes }}"}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       # snapshot (N 0 -> 1)
       - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
@@ -314,7 +318,7 @@ phases:
       - {action: v3_op_snapshot, node: host, volume: v1, name: s11}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       # verify at N = 10
-      - {action: v3_op_verify, node: host, volume: v1, depth: "{{ verify_depth }}"}
+      - {action: v3_op_verify, node: host, volume: v1, depth: "{{ verify_depth }}", timeout_minutes: "{{ verify_timeout_minutes }}"}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       # restore into a new volume, and its attach
       - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}

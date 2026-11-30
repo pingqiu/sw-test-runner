@@ -236,6 +236,11 @@ type Param struct {
 	ItemPattern string            `json:"item_pattern,omitempty"`
 	Aliases     map[string]string `json:"aliases,omitempty"`
 	NonEmpty    bool              `json:"non_empty,omitempty"`
+	// int: Min and Max, when set, bound a value the step gives; one that
+	// is not an int or lies outside is the runner's error before any
+	// command (absent: the default, which must lie inside).
+	Min *int `json:"min,omitempty"`
+	Max *int `json:"max,omitempty"`
 }
 
 // Record is what the invocation records: the subject's name and the args.
@@ -716,9 +721,16 @@ func (a *Action) check(keys, run map[string]bool) error {
 		case "int":
 			ints[p.Name] = true
 			if p.Default != "" {
-				if _, err := strconv.Atoi(p.Default); err != nil {
+				d, err := strconv.Atoi(p.Default)
+				if err != nil {
 					return fmt.Errorf("param %s: default %q is not an int", p.Name, p.Default)
 				}
+				if (p.Min != nil && d < *p.Min) || (p.Max != nil && d > *p.Max) {
+					return fmt.Errorf("param %s: default %d outside its bounds", p.Name, d)
+				}
+			}
+			if p.Min != nil && p.Max != nil && *p.Min > *p.Max {
+				return fmt.Errorf("param %s: min above max", p.Name)
 			}
 		case "enum":
 			if len(p.Values) == 0 || (p.Default != "" && !contains(p.Values, p.Default)) {
@@ -743,6 +755,9 @@ func (a *Action) check(keys, run map[string]bool) error {
 		}
 		if p.Kind != "" && p.Pattern != "" {
 			return fmt.Errorf("param %s: a pattern is for a string param", p.Name)
+		}
+		if p.Kind != "int" && (p.Min != nil || p.Max != nil) {
+			return fmt.Errorf("param %s: min and max are for an int param", p.Name)
 		}
 		plain[p.Name] = true
 	}
@@ -965,6 +980,18 @@ func (a *Action) check(keys, run map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// bounds says an int param's bounds, as "min..max".
+func bounds(p Param) string {
+	lo, hi := "", ""
+	if p.Min != nil {
+		lo = strconv.Itoa(*p.Min)
+	}
+	if p.Max != nil {
+		hi = strconv.Itoa(*p.Max)
+	}
+	return lo + ".." + hi
 }
 
 func contains(set []string, v string) bool {
@@ -1320,9 +1347,16 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 			s.vals[p.Name] = strconv.FormatBool(b)
 		case "int":
 			def, _ := strconv.Atoi(p.Default)
-			n, err := strconv.Atoi(paramValue(act, actx, p))
+			given := paramValue(act, actx, p)
+			n, err := strconv.Atoi(given)
 			if err != nil {
+				if given != "" && (p.Min != nil || p.Max != nil) {
+					return nil, fmt.Errorf("%s: %s %q is not an int", name, p.Name, given)
+				}
 				n = def
+			}
+			if (p.Min != nil && n < *p.Min) || (p.Max != nil && n > *p.Max) {
+				return nil, fmt.Errorf("%s: %s %d is outside %s", name, p.Name, n, bounds(p))
 			}
 			s.vals[p.Name] = strconv.Itoa(n)
 		case "process":

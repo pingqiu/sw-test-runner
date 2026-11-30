@@ -386,7 +386,7 @@ func runnerDeadline(name string, params map[string]string) (time.Duration, error
 				d = max(d, v.Deadline(params))
 			}
 			for _, st := range a.Steps {
-				d += time.Duration(st.RunnerDeadlineSeconds) * time.Second
+				d += st.Deadline(params)
 			}
 			return d, nil
 		}

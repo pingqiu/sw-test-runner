@@ -223,3 +223,32 @@ func TestV0ObserveFilerCountersAndPeaks(t *testing.T) {
 		}
 	}
 }
+
+// v3_op_verify and v3_op_verify_orphans take timeout_minutes (1..600): the
+// default is today's command (--timeout 30m) and runner deadline (1900 s),
+// byte-identical; a larger value grows both, the deadline 100 s above the
+// command's own bound; out of range is the runner's error, no command run.
+func TestV0VerifyTimeout(t *testing.T) {
+	for _, action := range []string{"v3_op_verify", "v3_op_verify_orphans"} {
+		run := func(params map[string]string) eqRun {
+			return runEq(t, blockActions.Handler(action), eqCase{name: "verify", params: params, rules: []eqRule{{"ops chunk verify", []eqAnswer{{out: `{"Complete":true}`}}}}}, true)
+		}
+		r := run(map[string]string{"volume": "v1"})
+		if r.err != nil || len(r.calls) != 1 || !strings.HasSuffix(r.calls[0], " --timeout 30m") || r.records[0].Result["verify_timeout_minutes"] != "30" {
+			t.Fatalf("%s default: %v %q %+v", action, r.err, r.calls, r.records)
+		}
+		if d, err := runnerDeadline(action, map[string]string{"volume": "v1"}); err != nil || d != 1900*time.Second {
+			t.Fatalf("%s default deadline %s %v", action, d, err)
+		}
+		r = run(map[string]string{"volume": "v1", "timeout_minutes": "90"})
+		d, _ := runnerDeadline(action, map[string]string{"volume": "v1", "timeout_minutes": "90"})
+		if r.err != nil || !strings.HasSuffix(r.calls[0], " --timeout 90m") || d != 5500*time.Second || d <= 90*time.Minute {
+			t.Fatalf("%s 90 minutes: %v %q deadline %s", action, r.err, r.calls, d)
+		}
+		for _, m := range []string{"0", "601", "x"} {
+			if r := run(map[string]string{"volume": "v1", "timeout_minutes": m}); r.err == nil || len(r.calls) != 0 {
+				t.Errorf("%s timeout_minutes %q: %v %q", action, m, r.err, r.calls)
+			}
+		}
+	}
+}

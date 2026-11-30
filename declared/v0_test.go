@@ -215,3 +215,100 @@ func TestParseV0RedControls(t *testing.T) {
 		}
 	}
 }
+
+// An observation step's plus_param grows its runner deadline by an int
+// param in units (minutes here), so its command's own --timeout stays below
+// the deadline; an int param's min and max refuse an out-of-range or
+// non-int value before any command runs.
+const verifyDesc = head + `
+ "actions": [
+  {"action": "p_verify", "verb": "verify", "kind": "observe", "runs_on": "step_node",
+   "params": [{"name": "volume", "kind": "subject", "vars": true}, {"name": "m", "kind": "int", "default": "30", "min": 1, "max": 600}],
+   "record": {"volume": "{{volume.name}}"},
+   "steps": [{"name": "verify", "command": ["verify", "--timeout", "{{m}}m"], "runner_deadline_seconds": 100,
+     "plus_param": {"name": "m", "default": 30, "unit_seconds": 60}, "cite": "x.go:1",
+     "read": {"kind": "lines", "into": "verify", "lines": 5}}]}
+ ],
+ "exceptions": []}`
+
+func TestStepPlusParamAndIntBounds(t *testing.T) {
+	f, err := Parse([]byte(verifyDesc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(m string) (time.Duration, []string, error) {
+		var got time.Duration
+		n := &node{answers: []answer{{out: "{}"}}}
+		h, err := tr.OpenHistory(filepath.Join(t.TempDir(), "h.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		sub := &subject{f: map[string]string{}}
+		x := &Executor{File: f, Lookup: lookup, Deadline: func(d time.Duration) time.Duration { got = d; return d },
+			Node:    func(*tr.ActionContext, string) (Runner, error) { return &SimHost{Inner: n}, nil },
+			Subject: func(_ *tr.ActionContext, name string) (Subject, error) { sub.f["name"] = name; return sub, nil }}
+		p := map[string]string{"volume": "v1"}
+		if m != "" {
+			p["m"] = m
+		}
+		_, rerr := x.Handler("p_verify")(context.Background(), &tr.ActionContext{History: h, Vars: map[string]string{"bin": "/b"}, Log: func(string, ...interface{}) {}}, tr.Action{Params: p})
+		return got, n.calls, rerr
+	}
+	for m, want := range map[string]struct {
+		d   time.Duration
+		cmd string
+	}{"": {1900 * time.Second, "verify --timeout 30m"}, "60": {3700 * time.Second, "verify --timeout 60m"}, "600": {36100 * time.Second, "verify --timeout 600m"}, "1": {160 * time.Second, "verify --timeout 1m"}} {
+		d, calls, err := run(m)
+		if err != nil || len(calls) != 1 || calls[0] != want.cmd || d != want.d {
+			t.Errorf("m=%q: %v %q deadline %s, want %q %s", m, err, calls, d, want.cmd, want.d)
+		}
+	}
+	if d := f.Actions[0].Steps[0].Deadline(map[string]string{"m": "90"}); d != 5500*time.Second {
+		t.Errorf("Deadline: %s", d)
+	}
+	// The declared default and the computed default deadline agree: base
+	// 100 s plus the param's default of 30 minutes.
+	if d := f.Actions[0].Steps[0].Deadline(map[string]string{}); d != (100+30*60)*time.Second {
+		t.Errorf("default deadline %s", d)
+	}
+	// Red, at run time: a value whose deadline overflows (a description the
+	// parser never accepted, built here) is refused with no command run.
+	big, max0, unit0 := 1000000000000, f.Actions[0].Params[1].Max, f.Actions[0].Steps[0].PlusParam.UnitSeconds
+	f.Actions[0].Params[1].Max = &big
+	f.Actions[0].Steps[0].PlusParam.UnitSeconds = 1000000000
+	if _, err := f.Actions[0].Steps[0].DeadlineChecked(map[string]string{"m": "10"}); err == nil {
+		t.Error("10 x 1e9 s did not overflow")
+	}
+	if _, calls, err := run("10"); err == nil || !strings.Contains(err.Error(), "overflows") || len(calls) != 0 {
+		t.Errorf("an overflowing deadline: %v, %d commands", err, len(calls))
+	}
+	f.Actions[0].Params[1].Max, f.Actions[0].Steps[0].PlusParam.UnitSeconds = max0, unit0
+	// Red: out of range, or not an int, is the runner's error before any command.
+	for _, m := range []string{"0", "601", "-5", "x", "30.5"} {
+		if _, calls, err := run(m); err == nil || len(calls) != 0 {
+			t.Errorf("m=%q: %v, %d commands", m, err, len(calls))
+		}
+	}
+	// Red controls of the declarations.
+	for name, bad := range map[string][2]string{
+		"plus_param on no param":       {`"plus_param": {"name": "m"`, `"plus_param": {"name": "n"`},
+		"plus_param without its unit":  {`, "unit_seconds": 60}`, `}`},
+		"a default outside its bounds": {`"default": "30", "min": 1`, `"default": "0", "min": 1`},
+		"min above max":                {`"min": 1, "max": 600`, `"min": 601, "max": 600`},
+		"bounds on a string param":     {`{"name": "volume", "kind": "subject", "vars": true}`, `{"name": "volume", "kind": "subject", "vars": true, "min": 1}`},
+		// Checked arithmetic: every value the bounds allow must fit a
+		// time.Duration (10 units of 1e9 s overflow), the param is bounded,
+		// and the declared default is the param's own.
+		"max x unit overflows (10 x 1e9 s)":    {`"default": 30, "unit_seconds": 60}`, `"default": 30, "unit_seconds": 1000000000}`},
+		"an unbounded plus_param":              {`"min": 1, "max": 600`, `"min": 1`},
+		"a plus_param default not the param's": {`"plus_param": {"name": "m", "default": 30`, `"plus_param": {"name": "m", "default": 31`},
+	} {
+		if !strings.Contains(verifyDesc, bad[0]) {
+			t.Fatalf("%s: seed not in the green twin", name)
+		}
+		if _, err := Parse([]byte(strings.Replace(verifyDesc, bad[0], bad[1], 1))); err == nil {
+			t.Errorf("%s: not refused", name)
+		}
+	}
+}
