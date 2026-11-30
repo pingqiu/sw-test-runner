@@ -544,15 +544,17 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 			if v.PID != "" && !alive(ctx, node, v.PID, v.PIDStart) {
 				down = append(down, fmt.Sprintf("blockvolume:%d", i))
 			}
-			from := actx.History.Now()
-			st, ok := readStatus(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n)
-			if !ok || !st.serving(n) {
-				notServing = append(notServing, n)
-			}
 			if label := hostLabel(actx, v); label != "" {
-				live = liveHolder(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
-				looks = append(looks, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from,
-					Result: servingObservation(label, ok && st.serving(n), live)})
+				// The status read bracketed by its listener's owner (servingLook).
+				from := actx.History.Now()
+				st, ok, after, res := servingLook(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
+				if !ok || !st.serving(n) {
+					notServing = append(notServing, n)
+				}
+				live = after
+				looks = append(looks, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from, Result: res})
+			} else if st, ok := readStatus(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
+				notServing = append(notServing, n)
 			}
 		case intentNotHeld:
 			for _, h := range v.Hosts {
@@ -587,13 +589,40 @@ const servingVerb = "serving"
 // (vsStatus.serving) AND one process named on its status listener
 // (liveHolder), pid and start that process's; with no single nameable
 // process, serving false and pid and start null (NH takes no such record
-// as serving).
+// as serving). servingLook brackets the identity it is given.
 func servingObservation(host string, serving bool, live map[string]any) map[string]any {
 	pid, start := live["pid"], live["start"]
 	if pid == nil || start == nil {
 		return map[string]any{"host": host, "serving": false, "pid": nil, "start": nil}
 	}
 	return map[string]any{"host": host, "serving": serving, "pid": pid, "start": start}
+}
+
+// servingLook reads one volume's serving observation with its identity
+// bracketed: the process on its status listener (liveHolder) read BEFORE
+// and AFTER the status read. The status answer names no process, so only
+// the same pid and start on both sides of it tie its serving to that
+// process; a holder replaced between the reads, or a listener with no
+// single process on either side, gives serving false with no identity and
+// serving_error naming why (the observe part's error field). It answers
+// the status read, the owner after it, and the observation.
+func servingLook(ctx context.Context, h runner, statusAddr, vol, label string) (vsStatus, bool, map[string]any, map[string]any) {
+	before := liveHolder(ctx, h, statusAddr)
+	st, ok := readStatus(ctx, h, statusAddr, vol)
+	after := liveHolder(ctx, h, statusAddr)
+	unnamed := func(why string) map[string]any {
+		return map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, "serving_error": why}
+	}
+	switch {
+	case before["pid"] == nil:
+		return st, ok, after, unnamed(fmt.Sprintf("the status listener's owner before the status read: %v", before["error"]))
+	case after["pid"] == nil:
+		return st, ok, after, unnamed(fmt.Sprintf("the status listener's owner after the status read: %v", after["error"]))
+	case before["pid"] != after["pid"] || before["start"] != after["start"]:
+		return st, ok, after, unnamed(fmt.Sprintf("the status listener changed owner across the status read: pid %v start %v before, pid %v start %v after",
+			before["pid"], before["start"], after["pid"], after["start"]))
+	}
+	return st, ok, after, servingObservation(label, ok && st.serving(vol), after)
 }
 
 // v3OpCutLook is the look inside a network cut's fence hold (the random
@@ -632,12 +661,9 @@ func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut strin
 		if label == "" || label == cut || v.Extra["intent"] != intentHeld {
 			continue
 		}
-		h := hostNode(node, v.Hosts[v.Cur])
 		from := actx.History.Now()
-		st, ok := readStatus(ctx, h, v.Hosts[v.Cur].Status, n)
-		live := liveHolder(ctx, h, v.Hosts[v.Cur].Status)
-		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from,
-			Result: servingObservation(label, ok && st.serving(n), live)}); err != nil {
+		_, _, _, res := servingLook(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n, label)
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from, Result: res}); err != nil {
 			return err
 		}
 	}
