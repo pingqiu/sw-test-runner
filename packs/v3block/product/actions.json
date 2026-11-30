@@ -602,15 +602,16 @@
       "action": "v3_op_verify", "verb": "verify", "kind": "observe", "runs_on": "step_node",
       "params": [
         {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_minutes", "kind": "int", "default": "30", "min": 1, "max": 600},
         {"name": "depth", "kind": "enum", "values": ["data", "bindings", "meta"], "default": "data"}
       ],
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "{{depth}}", "--timeout", "30m"],
-         "runner_deadline_seconds": 1900,
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "{{depth}}", "--timeout", "{{timeout_minutes}}m"],
+         "runner_deadline_seconds": 100, "plus_param": {"name": "timeout_minutes", "default": 30, "unit_seconds": 60},
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; --depth meta or bindings: every named object exists, no chunk read (cmd/sw-block/chunk_verify.go:39 the flag, :56 meta and bindings are names only, at the pin); no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
-         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8, "fields": {"verify_depth": "{{depth}}"},
+         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8, "fields": {"verify_depth": "{{depth}}", "verify_timeout_minutes": "{{timeout_minutes}}"},
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
       "note": "depth is the pass's --depth: data (the default, every chunk read and hashed) or bindings / meta (every named object exists, no chunk read: a scale run's verify of a store too large to read whole, V0); recorded as verify_depth. The read-only verify of the volume's store, without --orphans, right after the upgrade, before the new build's first cleaning pass (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709, merged in product main 77bc0fd2: core/frontend/chunkstore/layout/verify.go:185 (the VOLUME's name and id must match the store directory), so the explicit store directory <name>-<layout8> given here is the canonical one. An observation: a checker judges the recorded exit and text"
@@ -618,15 +619,16 @@
     {
       "action": "v3_op_verify_orphans", "verb": "verify_orphans", "kind": "observe", "runs_on": "step_node",
       "params": [
-        {"name": "volume", "kind": "subject", "vars": true}
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_minutes", "kind": "int", "default": "30", "min": 1, "max": 600}
       ],
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "data", "--orphans", "--timeout", "30m"],
-         "runner_deadline_seconds": 1900,
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "data", "--orphans", "--timeout", "{{timeout_minutes}}m"],
+         "runner_deadline_seconds": 100, "plus_param": {"name": "timeout_minutes", "default": 30, "unit_seconds": 60},
          "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
-         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
+         "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8, "fields": {"verify_timeout_minutes": "{{timeout_minutes}}"},
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
       "note": "the read-only verify of the volume's store, and the names no reachable root names (--orphans, report only), only after the first cleaning pass of the new build has finished (the T5 row r1, cell C1); exit 0 is clean (docs/upgrade-v1.0.1.md of product PR #717, After the upgrade). The fixed verify is product PR #709, merged in product main 77bc0fd2: core/frontend/chunkstore/layout/verify.go:185 (the VOLUME's name and id must match the store directory), so the explicit store directory <name>-<layout8> given here is the canonical one. An observation: a checker judges the recorded exit and text"

@@ -50,8 +50,35 @@ type Step struct {
 	WhenAll               []Cond `json:"when_all,omitempty"`
 	Command               []Word `json:"command"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
-	Cite                  string `json:"cite"`
-	Read                  Read   `json:"read"`
+	// PlusParam, when set, grows the step's runner deadline by an int step
+	// param in units of UnitSeconds (its default when absent): a command
+	// whose own bound is that param (a --timeout in minutes) keeps the
+	// runner's deadline above it.
+	PlusParam *StepPlus `json:"plus_param,omitempty"`
+	Cite      string    `json:"cite"`
+	Read      Read      `json:"read"`
+}
+
+// StepPlus is an int step param added to an observation step's runner
+// deadline, UnitSeconds seconds per unit (Default when absent).
+type StepPlus struct {
+	Name        string `json:"name"`
+	Default     int    `json:"default"`
+	UnitSeconds int    `json:"unit_seconds"`
+}
+
+// Deadline is the step's runner deadline for a step whose params have the
+// values vals: its declared seconds plus PlusParam's.
+func (st *Step) Deadline(vals map[string]string) time.Duration {
+	d := time.Duration(st.RunnerDeadlineSeconds) * time.Second
+	if p := st.PlusParam; p != nil {
+		n, err := strconv.Atoi(vals[p.Name])
+		if err != nil {
+			n = p.Default
+		}
+		d += time.Duration(max(n, 0)*p.UnitSeconds) * time.Second
+	}
+	return d
 }
 
 // Read turns one step's answer into result fields.
@@ -315,7 +342,7 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 			}
 			return nil, fmt.Errorf("%s: %w", a.Action, err)
 		}
-		deadline := time.Duration(st.RunnerDeadlineSeconds) * time.Second
+		deadline := st.Deadline(s.vals)
 		if x.Deadline != nil {
 			deadline = x.Deadline(deadline)
 		}
@@ -451,6 +478,15 @@ func (a *Action) checkObserve(defined func(map[string]bool) func(string) error) 
 		at := fmt.Sprintf("step %d (%s)", i, st.Name)
 		if len(st.Command) == 0 || strings.TrimSpace(st.Cite) == "" || st.RunnerDeadlineSeconds <= 0 {
 			return fmt.Errorf("%s: command, cite and a positive runner_deadline_seconds are required", at)
+		}
+		if p := st.PlusParam; p != nil {
+			isInt := false
+			for _, q := range a.Params {
+				isInt = isInt || (q.Name == p.Name && q.Kind == "int")
+			}
+			if !isInt || p.Default < 0 || p.UnitSeconds < 1 {
+				return fmt.Errorf("%s: plus_param %q must name an int param, with a default of 0 or more and unit_seconds of 1 or more", at, p.Name)
+			}
 		}
 		if st.When != nil {
 			if err := base("{{" + st.When.Field + "}}"); err != nil {
