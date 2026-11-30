@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -48,6 +49,7 @@ func TestVolumeSetChunkOutcome(t *testing.T) {
 		// Refused only where the product states nothing was applied.
 		{"detach aborted, retryable, applied nothing", `{"code":"detach_aborted","message":"x","retryable":true}`, 1, "refused"},
 		{"usage, before the request", `{"code":"bad_request","message":"x","retryable":false}`, 2, "refused"},
+		{"a HEAD write that lost its condition changed nothing", `{"code":"head_conflict","message":"layout: HEAD generation moved","retryable":true}`, 1, "refused"},
 		// The product's own unknown stays unknown whatever its flag says.
 		{"outcome unknown, retryable", `{"code":"outcome_unknown","message":"x","retryable":true}`, 1, "unknown"},
 		{"outcome unknown, not retryable", `{"code":"outcome_unknown","message":"x","retryable":false}`, 1, "unknown"},
@@ -361,5 +363,54 @@ builtins.open=fakeopen
 				t.Fatalf("clean=%v result=%v %s", c.clean, e, b)
 			}
 		})
+	}
+}
+
+// A snapshot delete through the holder that answers head_conflict (its HEAD write lost to the volume's own writer;
+// nothing was written) is sent again, each attempt recorded: a later ok is ok; head_conflict on every one of the
+// 1 + headConflictRetries attempts is refused (FAIL), never unknown or ok; any other answer ends the retries.
+func TestSnapshotDeleteRetriesHeadConflict(t *testing.T) {
+	nl := string(rune(10))
+	conflict := fakeAnswer{out: `{"code":"head_conflict","message":"layout: HEAD generation moved","retryable":true}` + nl + "409"}
+	deleted := fakeAnswer{out: `{"volumeID":"v1","name":"s1","state":"deleted"}` + nl + "200"}
+	unknown := fakeAnswer{out: `{"code":"outcome_unknown","message":"x","retryable":true}` + nl + "503"}
+	vol := func() *vsVolume { return &vsVolume{Name: "v1", Hosts: [2]setVsHost{{Status: "127.0.0.1:1"}}} }
+	calls := func(n *fakeNode) int {
+		c := 0
+		for _, x := range n.calls {
+			if strings.Contains(x, "/chunk/snapshot/delete") {
+				c++
+			}
+		}
+		return c
+	}
+	s := &vsSet{}
+	ctx := context.Background()
+
+	n := (&fakeNode{}).on("/chunk/snapshot/delete", conflict, deleted)
+	v := vol()
+	o := s.deleteRetrying(ctx, n, v, "s1", time.Millisecond)
+	if o.Result != "ok" || !v.Deleted["s1"] || calls(n) != 2 || !strings.Contains(o.Detail, "attempts: head_conflict, ok") {
+		t.Fatalf("head_conflict then ok: %+v deleted=%v calls=%d", o, v.Deleted["s1"], calls(n))
+	}
+
+	n = (&fakeNode{}).on("/chunk/snapshot/delete", conflict)
+	v = vol()
+	o = s.deleteRetrying(ctx, n, v, "s1", time.Millisecond)
+	if o.Result != "refused" || v.Deleted["s1"] || calls(n) != 6 || !strings.Contains(o.Detail, "head_conflict on all 6 attempts") {
+		t.Fatalf("head_conflict x6: %+v deleted=%v calls=%d", o, v.Deleted["s1"], calls(n))
+	}
+
+	n = (&fakeNode{}).on("/chunk/snapshot/delete", conflict, unknown)
+	v = vol()
+	o = s.deleteRetrying(ctx, n, v, "s1", time.Millisecond)
+	if o.Result != "unknown" || calls(n) != 2 || !strings.Contains(o.Detail, "attempts: head_conflict, outcome_unknown") {
+		t.Fatalf("head_conflict then outcome_unknown: %+v calls=%d", o, calls(n))
+	}
+
+	n = (&fakeNode{}).on("/chunk/snapshot/delete", deleted)
+	v = vol()
+	if o = s.deleteRetrying(ctx, n, v, "s1", time.Millisecond); o.Result != "ok" || calls(n) != 1 || strings.Contains(o.Detail, "attempts:") {
+		t.Fatalf("a first ok: %+v calls=%d", o, calls(n))
 	}
 }
