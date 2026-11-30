@@ -1,0 +1,350 @@
+package v3block
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+const v0Scenario = "../../scenarios/v3block/v0-scale.yaml"
+
+// The V0 scale scenario through the real engine with recording handlers,
+// for each pattern: it loads, every parameter resolves, its typed
+// operations are the ruled list in order (the fill only in pattern
+// perchunk), each ruled operation lies between an observation of its volume
+// right before and right after it, the observations skip the store's file
+// listing (except after a delete, which C7 reads), and the judge runs the
+// checkers and then the table writer on the history, collecting no store.
+func TestV0ScenarioIsTheRuledList(t *testing.T) {
+	for _, pattern := range []string{"zero", "perchunk"} {
+		t.Run(pattern, func(t *testing.T) {
+			s, err := tr.ParseFile(v0Scenario)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
+			s.Env["pattern"], s.Env["build_tags"] = pattern, "swblock_lab_bigvol"
+			s.Env["size_bytes"], s.Env["durable_blocks"], s.Env["chunks"] = "1099511627776", "268435456", "262144"
+			s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
+			var mu sync.Mutex
+			type step struct {
+				action string
+				params map[string]string
+			}
+			var steps []step
+			var bad []string
+			handler := func(_ context.Context, actx *tr.ActionContext, a tr.Action) (map[string]string, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				for k, v := range a.Params {
+					if strings.Contains(v, "{{") {
+						bad = append(bad, fmt.Sprintf("%s %s=%q", a.Action, k, v))
+					}
+				}
+				if strings.HasPrefix(a.Action, "v3_op_") && a.Action != "v3_op_spec" {
+					for k, w := range map[string]string{"bin_dir": "/w/bin", "master": "127.0.0.1:1", "filer": "127.0.0.1:2", "root": "/w/vol", "own_script": "/runner/scenarios/v3block/m0-own.sh"} {
+						if got := opParam(a, actx, k); got != w {
+							bad = append(bad, fmt.Sprintf("%s %s resolved to %q, want %q", a.Action, k, got, w))
+						}
+					}
+				}
+				p := map[string]string{}
+				for k, v := range a.Params {
+					p[k] = v
+				}
+				steps = append(steps, step{a.Action, p})
+				if a.Action == "exec" && strings.Contains(a.Params["cmd"], "PB + 5") {
+					return map[string]string{"value": "22005"}, nil
+				}
+				if a.Action == "v3_op_observe" && opParam(a, actx, "filer_metrics") != "127.0.0.1:22005" {
+					bad = append(bad, "the observation's filer_metrics is "+opParam(a, actx, "filer_metrics"))
+				}
+				return map[string]string{"value": "ok"}, nil
+			}
+			r := tr.NewRegistry()
+			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_run_header", "v3_op_spec", "v3_op_create", "v3_op_attach",
+				"v3_op_fill", "v3_op_write", "v3_op_cut", "v3_op_snapshot", "v3_op_kill_term", "v3_op_restart_holder", "v3_op_restore", "v3_op_verify",
+				"v3_op_stop_master", "v3_op_restart", "v3_op_healthy", "v3_op_stop", "v3_op_delete", "v3_op_release", "v3_op_snapshot_delete", "v3_op_observe", "v3_op_await"} {
+				r.RegisterFunc(name, tr.TierCore, handler)
+			}
+			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
+				"weed_master_port": "4", "weed_master_grpc_port": "5", "weed_volume_port": "6", "weed_volume_grpc_port": "7", "weed_filer_port": "8",
+				"slots": "21 31", "listeners": "-/127.0.0.1/1", "netns_name": "v0-x"}, Log: func(string, ...interface{}) {}}
+			res := tr.NewEngine(r, nil).Run(context.Background(), s, actx)
+			if res.Status != tr.StatusPass {
+				t.Fatalf("status %s error %q", res.Status, res.Error)
+			}
+			for _, b := range bad {
+				t.Error(b)
+			}
+
+			// The typed operations, in order: the ruled list and the steps it needs.
+			name := func(st step) string {
+				return strings.Join(strings.Fields(st.action+" "+st.params["volume"]+" "+st.params["process"]+" "+st.params["target_volume"]), " ")
+			}
+			var ops []string
+			for _, st := range steps {
+				if strings.HasPrefix(st.action, "v3_op_") && st.action != "v3_op_spec" && st.action != "v3_op_observe" && st.action != "v3_op_healthy" {
+					ops = append(ops, name(st))
+				}
+			}
+			// create, attach, [fill], first cut, one-chunk cut, verify at N 0,
+			// snapshot, restart then cut, cleaning at N 1, snapshots to N 10,
+			// verify at N 10, restore and its attach, cleaning at N 10 and a
+			// snapshot back to 10, master restart, delete at N 0 and N 10.
+			want := []string{"v3_op_create v1", "v3_op_attach v1"}
+			if pattern == "perchunk" {
+				want = append(want, "v3_op_fill v1")
+			}
+			want = append(want, "v3_op_cut v1", "v3_op_write v1", "v3_op_cut v1", "v3_op_verify v1", "v3_op_snapshot v1",
+				"v3_op_kill_term blockvolume:0", "v3_op_restart_holder blockvolume:0", "v3_op_cut v1",
+				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1")
+			for k := 2; k <= 11; k++ {
+				want = append(want, "v3_op_write v1", "v3_op_snapshot v1")
+			}
+			want = append(want, "v3_op_verify v1", "v3_op_restore v1 v2", "v3_op_attach v2",
+				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
+				"v3_op_stop_master", "v3_op_restart blockmaster", "v3_op_stop v2", "v3_op_delete v2", "v3_op_release v1 v2", "v3_op_stop v1", "v3_op_delete v1")
+			if strings.Join(ops, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("operations:\n%s\nwant:\n%s", strings.Join(ops, "\n"), strings.Join(want, "\n"))
+			}
+
+			// Each ruled operation between an observation before and after it
+			// (of its volume; the master restart's stop and start as one).
+			observes := func(i int, vol string) bool {
+				return i >= 0 && i < len(steps) && steps[i].action == "v3_op_observe" && steps[i].params["volume"] == vol
+			}
+			ruled := map[string]string{"v3_op_create": "v1", "v3_op_attach": "", "v3_op_fill": "v1", "v3_op_cut": "v1", "v3_op_snapshot": "v1",
+				"v3_op_restart_holder": "v1", "v3_op_restore": "v2", "v3_op_verify": "v1", "v3_op_delete": "", "v3_op_await": "v1"}
+			n := 0
+			for i, st := range steps {
+				vol, ok := ruled[st.action]
+				if !ok {
+					continue
+				}
+				if vol == "" {
+					vol = st.params["volume"]
+				}
+				if st.action == "v3_op_restore" {
+					vol = st.params["target_volume"]
+				}
+				n++
+				before := i - 1
+				if st.action == "v3_op_await" {
+					// A cleaning: the snapshot delete that kicks the pass, then its wait.
+					if steps[i-1].action != "v3_op_snapshot_delete" || steps[i-1].params["volume"] != vol {
+						t.Errorf("await %d does not follow a snapshot delete of %s", i, vol)
+					}
+					before = i - 2
+				}
+				if !observes(before, vol) || !observes(i+1, vol) {
+					t.Errorf("%s is not between observations of %s", name(st), vol)
+				}
+			}
+			// create, attach x2, [fill], cut x5, snapshot x12, restart, restore,
+			// verify x2, delete x2, cleaning x2.
+			if wantN := map[string]int{"zero": 28, "perchunk": 29}[pattern]; n != wantN {
+				t.Errorf("%d ruled operations, want %d", n, wantN)
+			}
+			stop := -1
+			for i, st := range steps {
+				if st.action == "v3_op_stop_master" {
+					stop = i
+				}
+			}
+			if !observes(stop-1, "v1") || steps[stop+2].action != "v3_op_restart" || !observes(stop+3, "v1") {
+				t.Errorf("the master restart is not between observations")
+			}
+
+			// Parameters: the sizes, the bounds, the listing skipped.
+			for i, st := range steps {
+				switch st.action {
+				case "v3_op_create":
+					if st.params["size_bytes"] != "1099511627776" {
+						t.Errorf("create size %q", st.params["size_bytes"])
+					}
+				case "v3_op_attach", "v3_op_restart_holder":
+					if st.params["ready_seconds"] != "600" || (st.action == "v3_op_attach" && st.params["durable_blocks"] != "268435456") {
+						t.Errorf("%s params %v", st.action, st.params)
+					}
+				case "v3_op_fill":
+					if st.params["chunks"] != "262144" || st.params["round"] != "p2" || st.params["io_seconds"] != "7200" {
+						t.Errorf("fill params %v", st.params)
+					}
+				case "v3_op_cut":
+					if st.params["timeout_seconds"] != "300" {
+						t.Errorf("cut params %v", st.params)
+					}
+				case "v3_op_verify":
+					if st.params["depth"] != "bindings" {
+						t.Errorf("verify params %v", st.params)
+					}
+				case "v3_run_header":
+					if st.params["scale_pattern"] != pattern || st.params["build_tags"] != "swblock_lab_bigvol" || st.params["product_loop_interval"] != "" {
+						t.Errorf("run header %v", st.params)
+					}
+				case "v3_op_observe":
+					afterDelete := i > 0 && steps[i-1].action == "v3_op_delete"
+					if (st.params["files"] == "skipped") == afterDelete || st.params["peaks"] != "reset" {
+						t.Errorf("observe %d of %s: files %q, peaks %q (after a delete: %v)", i, st.params["volume"], st.params["files"], st.params["peaks"], afterDelete)
+					}
+				case "v3_op_await":
+					if st.params["field"] != "holder.passes_ok" || st.params["start"] != "last" || st.params["observe_files"] != "skipped" || st.params["observe_peaks"] != "read" || st.params["every_seconds"] != "1" {
+						t.Errorf("await params %v", st.params)
+					}
+				case "v3_op_snapshot_delete":
+					if st.params["name"] != "s1" && st.params["name"] != "s11" {
+						t.Errorf("snapshot delete %v", st.params)
+					}
+				case "exec":
+					if c := st.params["cmd"]; strings.Contains(c, " weed-filer ") && !strings.Contains(c, "weed-filer $FP $FG $FM -- ") || strings.Contains(c, " weed-filer ") && !strings.Contains(c, "-metricsPort=$FM") {
+						t.Errorf("the filer is not started with its metrics port: %s", c)
+					}
+					if c := st.params["cmd"]; strings.Contains(c, " preflight ") && (!strings.HasSuffix(strings.TrimSpace(c), "-/127.0.0.1/$FM") || st.params["env.FM"] != "22005") {
+						t.Errorf("preflight does not test the metrics port: %s %v", c, st.params)
+					}
+				case "collect_path":
+					if p := st.params["path"]; p != "/w/log" {
+						t.Errorf("collects %q: only the logs, never a store", p)
+					}
+				}
+			}
+			// The build passes the run's tags; the judge ends with the
+			// checkers, then the table writer, on the history.
+			var build, check, table string
+			for _, st := range steps {
+				if st.action != "exec" {
+					continue
+				}
+				switch {
+				case strings.Contains(st.params["cmd"], `bash "$BINS"`):
+					build = st.params["env.TAGS"]
+				case strings.Contains(st.params["cmd"], `"$CHECK"`):
+					check = st.params["env.HIST"]
+				case strings.Contains(st.params["cmd"], `"$TABLE"`):
+					table = st.params["env.HIST"] + " " + st.params["env.TABLE"]
+				}
+			}
+			if build != "swblock_lab_bigvol" || check != "/bundle/history.jsonl" || table != "/bundle/history.jsonl /runner/scenarios/v3block/v0-table.py" {
+				t.Errorf("build tags %q, checkers on %q, table %q", build, check, table)
+			}
+			if last := steps[len(steps)-1]; last.action != "exec" || !strings.Contains(last.params["cmd"], `"$TABLE"`) {
+				t.Errorf("the run does not end with the table: %v", last)
+			}
+		})
+	}
+}
+
+// The scenario validates at load against the pack's registry (its env
+// values and the run vars its actions read); red controls: a pattern or a
+// verify depth it does not know, and no product checkout (the master
+// restart's unit is read from it), are each refused.
+func TestV0ScenarioValidatesAtLoad(t *testing.T) {
+	reg := tr.NewRegistry()
+	RegisterPack(reg)
+	load := func(k, v string) []error {
+		s, err := tr.ParseFile(v0Scenario)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
+		if k != "" {
+			s.Env[k] = v
+		}
+		return tr.ValidateVars(s, reg)
+	}
+	if p := load("", ""); len(p) != 0 {
+		t.Fatalf("green: %v", p)
+	}
+	for k, v := range map[string]string{"pattern": "random", "verify_depth": "full", "product_src": ""} {
+		if p := load(k, v); len(p) == 0 {
+			t.Errorf("%s=%q: not refused", k, v)
+		}
+	}
+}
+
+// build-bins.sh TAGS (V0's lab build): the run's go build tags travel with
+// the binaries as OUT/build.tags, and a prebuilt directory is taken only
+// with the run's tags. Red controls: tags the prebuilt directory does not
+// carry, a tagged directory for an untagged run, and tags that are not a
+// tag list are each refused, nothing published.
+func TestV0BuildTags(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	for _, tool := range []string{"git", "sha256sum"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("no " + tool)
+		}
+	}
+	t.Setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+	src := filepath.Join(t.TempDir(), "src")
+	head := fixtureCheckout(t, src, "module x\n")
+	runner := filepath.Join(t.TempDir(), "runner")
+	b, err := os.ReadFile(filepath.Join("..", "..", "scenarios", "v3block", "build-bins.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(runner, "scenarios", "v3block", "build-bins.sh")
+	v := filepath.Join(runner, "packs", "v3block", "v3ctl")
+	for _, d := range []string{filepath.Dir(script), v} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(script, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v, "main.go"), []byte("//\npackage main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(preTags, tags string) (string, string, error) {
+		pre := prebuiltDir(t, head, "")
+		if preTags != "" {
+			if err := os.WriteFile(filepath.Join(pre, "build.tags"), []byte(preTags+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out := filepath.Join(t.TempDir(), "bin")
+		o, err := exec.Command(bash, script, src, runner, out, pre, tags).CombinedOutput()
+		return out, string(o), err
+	}
+	const lab = "swblock_lab_bigvol"
+	out, o, err := run(lab, lab)
+	if err != nil {
+		t.Fatalf("green, tagged: %v %s", err, o)
+	}
+	if got, err := os.ReadFile(filepath.Join(out, "build.tags")); err != nil || strings.TrimSpace(string(got)) != lab {
+		t.Fatalf("build.tags %q %v", got, err)
+	}
+	out, o, err = run("", "")
+	if err != nil {
+		t.Fatalf("green, untagged: %v %s", err, o)
+	}
+	if _, err := os.Stat(filepath.Join(out, "build.tags")); err == nil {
+		t.Fatal("an untagged build wrote build.tags")
+	}
+	for name, c := range map[string][2]string{
+		"the prebuilt directory has no tags":     {"", lab},
+		"a tagged directory for an untagged run": {lab, ""},
+		"other tags":                             {"kzhold", lab},
+		"not a tag list":                         {"", "a b;rm"},
+	} {
+		out, o, err := run(c[0], c[1])
+		if err == nil {
+			t.Errorf("%s: not refused: %s", name, o)
+		}
+		if _, err := os.Stat(filepath.Join(out, "product.sha")); err == nil {
+			t.Errorf("%s: published", name)
+		}
+	}
+}

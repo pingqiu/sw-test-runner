@@ -1,0 +1,398 @@
+# V0: the scale rehearsal's baseline, one run per (size, pattern).
+#
+# Which operations cost in proportion to S (the volume's size), C (changed
+# chunks), N (snapshots present) and V (volumes). One volume v1 of size_bytes
+# in one of two data patterns (pattern). The two patterns measure DIFFERENT
+# things:
+#   zero      an all-zero sparse volume: every chunk is absent (no reference;
+#             a shard without a segment reads as zeros), so it exercises only
+#             the loops over chunk INDICES (scans, the per-chunk slice, the
+#             presence file, maps sized by S). It does not stand in for
+#             perchunk at any size.
+#   perchunk  one distinct 4 KiB block in every 4 MiB chunk (v3_op_fill: one
+#             guest process writes them all, then one fsync): every chunk is
+#             PRESENT, so manifests, commit checks and HEAD's chunk map grow
+#             with S as well.
+# The ruled operations, each between an observation of its volume before and
+# after it (v3_op_observe: files skipped, the recursive listing of a store
+# with one object per chunk is not read; peaks reset, the holder's and the
+# master's peak resident memory read and reset; the filer's request counters
+# read first and last):
+#   create, attach, [fill], first cut, one-chunk cut (one block written, then
+#   a cut), verify at N = 0, snapshot, restart then cut (the holder stopped by
+#   SIGTERM, started again, then a cut), cleaning at N = 1 (a snapshot delete
+#   through the holder, which kicks one maintenance pass, awaited by its
+#   completed passes: the pass runs at N = 0), snapshots up to N = 10 (the
+#   product's limit, core/frontend/chunkstore/layout/head.go:25 MaxSnapshots),
+#   verify at N = 10, restore into a new volume v2 and its attach, cleaning at
+#   N = 10 (the pass runs at N = 9) and a snapshot back to N = 10, master
+#   restart (a graceful stop, then the start), delete at N = 0 (v2) and at
+#   N = 10 (v1, released from v2 first).
+# Nothing here decides a result: C0 (every outcome resolved) and C7 (the
+# deletes) judge the history, and scenarios/v3block/v0-table.py turns the
+# same history into the baseline table (one row per operation, typed sources
+# only; a source the history lacks reads "not reported").
+#
+# Sizes beyond the product's create cap (256 GiB) and the holder's create
+# headroom refusal need the product build with the lab-only build tag
+# swblock_lab_bigvol (product PR #826): build_tags is passed to go build as
+# -tags, and recorded in the run header and in the build's build.tags. One
+# host, run as root (kernel NVMe/TCP).
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env port_base=22000 -env build_tags=swblock_lab_bigvol \
+#     -env size_bytes=68719476736 -env durable_blocks=16777216 -env chunks=16384 \
+#     -env pattern=perchunk scenarios/v3block/v0-scale.yaml
+name: v3block-v0-scale
+timeout: 12h
+always_timeout: 10m
+
+env:
+  product_src: ""
+  prebuilt_bin: ""
+  runner_src: ""
+  weed: ""
+  port_base: "22000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/v0-run-"
+  # The volume: size_bytes = durable_blocks x 4096 = chunks x 4 MiB (checked
+  # before anything starts: the engine has no arithmetic). The default is
+  # small, for one host and the fake.
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  chunks: "4"
+  pattern: "zero"
+  # go build tags of the product binaries ("": none; the lab build lifts the
+  # create cap and the headroom guard).
+  build_tags: ""
+  # Bounds a large volume needs, each the runner's or the CLI's, never a
+  # checker's: the cut's --timeout, the holder's start wait, the fill's I/O.
+  cut_timeout: "300"
+  attach_ready_seconds: "600"
+  fill_io_seconds: "7200"
+  verify_depth: "bindings"
+  healthy_wait: "95"
+  # A cleaning pass's wait: the holder's completed passes, polled every second.
+  cleaning_wait: "1800"
+  # The store: one weed volume server with room for a perchunk fill (one 4
+  # MiB object per chunk): volumes of weed_volume_size_mb, weed_volume_max
+  # of them (0: as many as the disk holds).
+  weed_volume_size_mb: "1024"
+  weed_volume_max: "0"
+  chunk_path: "/v0"
+  lock_dirs_test_only: "true"
+  checkers: "C0,C7"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  # The filer's Prometheus endpoint (weed filer -metricsPort): its request
+  # counters around each operation. Its port is port_base + 5 (a port of the
+  # run's block v3_run_plan leaves unused), set below.
+  filer_metrics: "127.0.0.1:{{ weed_filer_metrics_port }}"
+
+env_enums:
+  pattern: ["zero", "perchunk"]
+  verify_depth: ["data", "bindings", "meta"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "v1 v2"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        scale_pattern: "{{ pattern }}"
+        build_tags: "{{ build_tags }}"
+      # The volume's three sizes agree, before anything is claimed or built.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.S: "{{ size_bytes }}"
+        env.B: "{{ durable_blocks }}"
+        env.C: "{{ chunks }}"
+        cmd: |
+          set -eu
+          for v in "$S" "$B" "$C"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and chunks are whole numbers: $S $B $C" >&2; exit 2 ;; esac; done
+          [ "$((B * 4096))" -eq "$S" ] && [ "$((C * 4194304))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096 and chunks $C x 4194304" >&2; exit 2; }
+      # The filer's metrics port: port_base + 5, inside the run's claimed block.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: weed_filer_metrics_port
+        env.PB: "{{ port_base }}"
+        cmd: echo $((PB + 5))
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS -/127.0.0.1/$FM
+      # One build, with the run's build tags (build-bins.sh TAGS).
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        env.TAGS: "{{ build_tags }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE" "$TAGS"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        env.VMAX: "{{ weed_volume_max }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$VMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG $FM -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" -metricsIp=127.0.0.1 -metricsPort=$FM
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/v0-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "v1 v2"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+
+  # The ruled operations, each between an observation before and after.
+  - name: operations
+    actions:
+      # create
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # attach
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # pattern perchunk: one block in every chunk, one guest process
+      - {action: v3_op_fill, node: host, volume: v1, chunks: "{{ chunks }}", round: p2, io_seconds: "{{ fill_io_seconds }}", when: {var: pattern, equals: perchunk}}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset, when: {var: pattern, equals: perchunk}}
+      # first cut
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # one-chunk cut: one block written, then the cut
+      - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: c1}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # verify at N = 0 (an observation: its own record is timed from and to)
+      - {action: v3_op_verify, node: host, volume: v1, depth: "{{ verify_depth }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot (N 0 -> 1)
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # restart then cut
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:0"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", ready_seconds: "{{ attach_ready_seconds }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # cleaning at N = 1: s1's root left behind by a newer cut, then s1 deleted
+      # through the holder (it kicks one pass), the pass awaited (it runs at N = 0)
+      - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: c2}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot_delete, node: host, volume: v1, name: s1}
+      - {action: v3_op_await, node: host, volume: v1, field: holder.passes_ok, start: last, every_seconds: "1", within_seconds: "{{ cleaning_wait }}", observe_files: skipped, observe_peaks: read}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshots up to N = 10, the product's limit: one block written before each
+      - {action: v3_op_write, node: host, volume: v1, lbas: "2", round: n2}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s2}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "3", round: n3}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s3}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "4", round: n4}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s4}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "5", round: n5}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s5}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "6", round: n6}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s6}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "7", round: n7}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s7}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "8", round: n8}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s8}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "9", round: n9}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s9}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "10", round: n10}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s10}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "11", round: n11}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s11}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # verify at N = 10
+      - {action: v3_op_verify, node: host, volume: v1, depth: "{{ verify_depth }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # restore into a new volume, and its attach
+      - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
+      - {action: v3_op_restore, node: host, volume: v1, snapshot: s2, target_volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}"}
+      - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
+      # cleaning at N = 10 (the pass runs at N = 9), then a snapshot back to N = 10
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "12", round: c3}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot_delete, node: host, volume: v1, name: s11}
+      - {action: v3_op_await, node: host, volume: v1, field: holder.passes_ok, start: last, every_seconds: "1", within_seconds: "{{ cleaning_wait }}", observe_files: skipped, observe_peaks: read}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "13", round: n12}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s12}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # master restart: a graceful stop, then the start; the holders serve again
+      - {action: v3_op_stop_master, node: host}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_restart, node: host, process: blockmaster}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      # delete at N = 0: v2 (stopped first; its listing read after, for C7)
+      - {action: v3_op_stop, node: host, volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
+      - {action: v3_op_delete, node: host, volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2, peaks: reset}
+      # delete at N = 10: v1, released from v2 first, stopped
+      - {action: v3_op_release, node: host, volume: v1, target_volume: v2}
+      - {action: v3_op_stop, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_delete, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1, peaks: reset}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      # The holders' logs only: the durable root holds each volume's store
+      # file, sparse and as large as the volume.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.TABLE: "{{ runner_src }}/scenarios/v3block/v0-table.py"
+        env.OUT: "{{ artifacts_dir }}"
+        cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/v0-table.json" --md "$OUT/v0-table.md"
