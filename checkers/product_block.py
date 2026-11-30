@@ -249,7 +249,14 @@ def account_head_writes(before, after, d, retired, alone):
                    can come from the read order (the counters are read after
                    HEAD in the observation, so a background write between the
                    two reads is counted and not seen): it errs toward saying
-                   less, never toward a pass or a violation."""
+                   less, never toward a pass or a violation.
+    A violation also needs the observation before not to have raced its own
+    HEAD read (before_raced): its counters read before HEAD (holder_pre)
+    equal to those read after it, so the count from either read is the
+    same, and no maintenance pass in its reading; otherwise 'unknown'. (The
+    count runs from its read after HEAD, so a write between its HEAD read and
+    that read is never counted as one HEAD shows: 'explained' never says more
+    than happened.)"""
     span = 'observations seq %d, %d' % (before['seq'], after['seq'])
     hb, ha = (before.get('result') or {}).get('holder'), (after.get('result') or {}).get('holder')
     if not isinstance(hb, dict) or not isinstance(ha, dict):
@@ -288,15 +295,47 @@ def account_head_writes(before, after, d, retired, alone):
         return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
     if total > d:
         return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
+    raced = before_raced(before)
     if total < d:
         why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
+        if alone and raced:
+            return 'unknown', why + ', but the observation seq %d raced its own HEAD read (%s)' % (before['seq'], raced)
         if alone:
             return 'violation', why + ': another writer wrote HEAD, and the refused operation is the only operation on the volume between them'
         return 'unknown', why + ', and another operation on the volume ran between them'
     if writes.get(RETIRE_CAUSE, 0) < retired:
         why = '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        if alone and raced:
+            return 'unknown', why + ', but the observation seq %d raced its own HEAD read (%s)' % (before['seq'], raced)
         return ('violation', why + ': another writer removed them') if alone else ('unknown', why + ', with another operation between')
     return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+
+
+def before_raced(before):
+    """Why the observation before may have raced its own HEAD read (a
+    background HEAD write between its HEAD read and its counters' read, so
+    its counters count a write its HEAD does not show), or None: its
+    counters moved across the HEAD read (holder_pre against holder), its
+    maintenance lastPass ended (atNs, wall clock) inside its reading's span
+    (from_wall_ns to its end), or that pass saw a later HEAD generation
+    (lastPass.headGen above head.gen)."""
+    res = before.get('result') or {}
+    pre, post = res.get('holder_pre'), res.get('holder')
+    if isinstance(pre, dict) and isinstance(post, dict) and (
+            pre.get('process_id') != post.get('process_id') or pre.get('head_writes') != post.get('head_writes')
+            or pre.get('unknown_outcome') != post.get('unknown_outcome')):
+        return 'its counters moved across its HEAD read'
+    last = post.get('last_pass') if isinstance(post, dict) else None
+    if not isinstance(last, dict):
+        return None
+    at, frm, fm, mono = last.get('atNs'), before.get('from_wall_ns'), before.get('from_mono_ns'), before.get('mono_ns')
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in (at, frm, fm, mono)) and frm <= at <= frm + (mono - fm):
+        return 'its last maintenance pass ended inside its reading'
+    hg, head = last.get('headGen'), res.get('head')
+    g = head.get('gen') if isinstance(head, dict) else None
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in (hg, g)) and hg > g:
+        return 'its last maintenance pass saw HEAD generation %d, above the %d it read' % (hg, g)
+    return None
 
 
 # --- the old build's cleaning pass (checks.json observation.cleaning_pass) ---

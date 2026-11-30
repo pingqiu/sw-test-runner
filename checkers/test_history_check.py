@@ -733,6 +733,81 @@ BASE = (('obs', 'v0', 1, FILES), ('obs', 'v0', 1, FILES))   # a baseline pair on
 WS = {'workspace': {'exit': 0, 'text': ws_text()}, 'dirs': ['v1-0123abcd'], 'snapshots': []}
 
 
+RACED = Path(__file__).resolve().parent / 'testdata' / 'c5-raced-before-observation.jsonl'
+
+
+def renumbered(recs):
+    """recs renumbered from 1 (completions follow), with an end record."""
+    recs = copy.deepcopy(recs)
+    new = {r['seq']: i + 1 for i, r in enumerate(recs)}
+    for r in recs:
+        r['seq'] = new[r['seq']]
+        if r['kind'] == 'complete':
+            r['of'] = new[r['of']]
+    recs.append({'seq': len(recs) + 1, 'kind': 'end', 'mono_ns': recs[-1]['mono_ns'] + 1})
+    return recs
+
+
+class C5RacedObservation(unittest.TestCase):
+    """C5's rule (b) when the observation BEFORE raced its own HEAD read: a
+    background HEAD write between its HEAD read and its counters' read is
+    counted there but not seen in its HEAD, so the pair counts fewer writes
+    than the generation moved. The red is the real pair (G9, faults-a-run-2,
+    observations seq 1807, 1808 and 1811 of v13 around a refused delete, the
+    records as recorded): 1808 read HEAD at generation 22, then its counters
+    with a pass that had already written generation 23 (lastPass.headGen 23,
+    ended inside its reading); 1811 read 24 with the same counters."""
+
+    def real(self):
+        return [json.loads(l) for l in RACED.read_text(encoding='utf-8').splitlines() if l.strip()]
+
+    def test_red_the_real_pair_is_unknown_not_a_violation(self):
+        v = hc.check(dump(renumbered(self.real())))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('HEAD generation +2 NOT explained', v['findings'][0])
+        self.assertIn('raced its own HEAD read', v['findings'][0])
+        # The seeded defect (no race check) gives the false VIOLATION G9 saw.
+        p = hc.PRODUCT
+        orig = p.before_raced
+        try:
+            p.before_raced = lambda before: None
+            seeded = hc.check(dump(renumbered(self.real())))['C5']
+        finally:
+            p.before_raced = orig
+        self.assertEqual(seeded['verdict'], 'FAIL', seeded)
+        self.assertIn('a VIOLATION', seeded['findings'][0])
+
+    def pair(self, pre_before, post_before, post_after, gen_before=4, gen_after=6, last_pass=None):
+        recs = history(*(BASE + (('obs', 'v1', gen_before, FILES), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', gen_after, FILES))))
+        obs = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == 'v1']
+        for r in recs:
+            if r['kind'] == 'observe' and r.get('verb') == 'observe':
+                r['result']['holder'] = dict(ZERO_COUNTERS)
+        obs[0]['result']['holder_pre'] = dict(ZERO_COUNTERS, head_writes=dict(pre_before))
+        obs[0]['result']['holder'] = dict(ZERO_COUNTERS, head_writes=dict(post_before), last_pass=last_pass)
+        obs[1]['result']['holder'] = dict(ZERO_COUNTERS, head_writes=dict(post_after))
+        return hc.check(dump(recs))['C5']
+
+    def test_red_gen_plus_2_with_equal_bracketed_counters_is_still_a_violation(self):
+        v = self.pair({'clean-end': 1}, {'clean-end': 1}, {'clean-end': 1})
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('HEAD generation +2 a VIOLATION: the holder process p1 counted 0 HEAD write(s)', v['findings'][0])
+
+    def test_counters_that_moved_across_the_head_read_are_unknown(self):
+        # The before observation's counters moved between its reads before
+        # and after HEAD (a background write in between, on either side of
+        # the HEAD read): counted from its read after HEAD the pair has +1 for
+        # a +2 change, and that is never a violation.
+        v = self.pair({'clean-end': 1}, {'clean-end': 2}, {'clean-end': 3})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('its counters moved across its HEAD read', v['findings'][0])
+
+    def test_a_pass_that_saw_a_later_generation_is_unknown(self):
+        v = self.pair({}, {}, {}, last_pass={'atNs': 1, 'headGen': 5})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('saw HEAD generation 5, above the 4 it read', v['findings'][0])
+
+
 class C5(unittest.TestCase):
     def c5(self, *steps, base=True):
         return hc.check(dump(history(*((BASE if base else ()) + steps))))['C5']
