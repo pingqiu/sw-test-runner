@@ -250,7 +250,8 @@ func readCutCounters(ctx context.Context, node runner, statusAddr, vol string) (
 	}
 	var d struct {
 		Volumes []struct {
-			Chunk *struct {
+			VolumeID string `json:"VolumeID"`
+			Chunk    *struct {
 				Stats cutCounters `json:"Stats"`
 			} `json:"Chunk"`
 		} `json:"Volumes"`
@@ -258,7 +259,10 @@ func readCutCounters(ctx context.Context, node runner, statusAddr, vol string) (
 	if err := json.Unmarshal([]byte(stdout), &d); err != nil {
 		return cutCounters{}, fmt.Errorf("status/durable: %v", err)
 	}
-	if len(d.Volumes) != 1 || d.Volumes[0].Chunk == nil || d.Volumes[0].Chunk.Stats.CutsOK == nil || d.Volumes[0].Chunk.Stats.CutSeq == nil {
+	if len(d.Volumes) != 1 || d.Volumes[0].VolumeID != vol {
+		return cutCounters{}, fmt.Errorf("status/durable: the answer is not for volume %s", vol)
+	}
+	if d.Volumes[0].Chunk == nil || d.Volumes[0].Chunk.Stats.CutsOK == nil || d.Volumes[0].Chunk.Stats.CutSeq == nil {
 		return cutCounters{}, errors.New("status/durable: no chunk counters for the volume")
 	}
 	return d.Volumes[0].Chunk.Stats, nil
@@ -303,15 +307,25 @@ func v3OpRestartBeforeCut(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	})
 }
 
-// killAndStart disconnects the kernel host, SIGKILLs the recorded holder and starts it again (startHolder).
+// killAndStart disconnects the kernel host, SIGKILLs the recorded holder by its identity (pid and start time,
+// compared in the signalling command: killOwned), waits by that identity until it is gone, and starts it again
+// (startHolder, whose launch records itself before it becomes the holder). A recorded holder that is not running is
+// not restarted: the step's state is not the one it names.
 func (e opEnv) killAndStart(ctx context.Context, node runner, v *opVolume, h vsHost, blocks uint64, bound time.Duration) (string, map[string]any) {
+	if procState(ctx, node, v.PID, v.PIDStart) != procRunning {
+		return fail("the recorded holder (pid " + v.PID + ") is not running: nothing to restart")
+	}
 	if why := nvmeDisconnect(ctx, node, v.NQN); why != "" {
 		return fail("disconnect: " + why)
 	}
 	t0 := time.Now()
-	if why := stopPID(ctx, node, v.PID, "KILL", 30*time.Second); why != "" {
+	if why := killOwned(ctx, node, v.PID, v.PIDStart, "KILL"); why != "" {
 		return fail("kill: " + why)
 	}
+	if why := waitGone(ctx, node, v.PID, v.PIDStart, 30*time.Second); why != "" {
+		return fail("kill: " + why)
+	}
+	v.PID, v.PIDStart = "", ""
 	r, res := e.startHolder(ctx, node, v, h, blocks, bound)
 	res["restart_seconds"] = time.Since(t0).Seconds()
 	return r, res
@@ -331,14 +345,22 @@ func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if !absPathRe.MatchString(out) {
 		return nil, errors.New("v3_sample_cut: out (an absolute path) is required")
 	}
+	e := opEnv{ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner")}
+	key := "v3sample_" + v.Name
 	switch requireParam(act, actx, "mode") {
 	case "stop":
-		_, _, code, err := node.Run(ctx, "touch "+shellQuote(out+".stop"))
-		if err != nil || code != 0 {
-			return nil, fmt.Errorf("v3_sample_cut: stop: exit %d %v", code, err)
+		pid, start, _ := strings.Cut(actx.Vars[key], " ")
+		lines, why := stopSampler(ctx, node, out, pid, start, 60*time.Second)
+		if why != "" {
+			return nil, fmt.Errorf("v3_sample_cut: stop: %s", why)
 		}
-		return map[string]string{"value": "stopped"}, nil
+		delete(actx.Vars, key)
+		actx.Log("  v3_sample_cut(%s): stopped and joined, %d samples in %s", v.Name, lines, out)
+		return map[string]string{"value": strconv.Itoa(lines)}, nil
 	case "start":
+		if actx.Vars[key] != "" {
+			return nil, fmt.Errorf("v3_sample_cut: a sampler of %s already runs", v.Name)
+		}
 	default:
 		return nil, errors.New("v3_sample_cut: mode start or stop")
 	}
@@ -348,12 +370,51 @@ func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		return nil, errors.New("v3_sample_cut: interval_seconds >= 1 and max_seconds >= interval_seconds")
 	}
 	loop := sampleLoop(out, "http://"+v.Hosts[v.Cur].Status+"/status/durable?volume="+v.Name, every, maxS)
-	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("setsid bash -c %s >/dev/null 2>&1 </dev/null & echo $!", shellQuote(loop)))
-	if err != nil || code != 0 {
-		return nil, fmt.Errorf("v3_sample_cut: start: exit %d %v %s", code, err, firstLine(stderr))
+	pid, start, why := startSampler(ctx, node, e, "sampler-"+v.Name, loop, out+".log")
+	if why != "" {
+		return nil, fmt.Errorf("v3_sample_cut: start: %s", why)
 	}
-	actx.Log("  v3_sample_cut(%s): sampling every %d s into %s (bounded %d s)", v.Name, every, out, maxS)
-	return map[string]string{"value": "started"}, nil
+	actx.Vars[key] = pid + " " + start
+	actx.Log("  v3_sample_cut(%s): pid %s sampling every %d s into %s (bounded %d s)", v.Name, pid, every, out, maxS)
+	return map[string]string{"value": pid}, nil
+}
+
+// startSampler launches the loop owned (launchOwned: recorded before it runs) and answers its identity once it
+// runs; a launch whose record failed exits before the loop, and is answered as not started.
+func startSampler(ctx context.Context, node runner, e opEnv, name, loop, logPath string) (string, string, string) {
+	stdout, stderr, code, err := node.Run(ctx, e.launchOwned(name, "bash -c "+shellQuote(loop), logPath))
+	pid := strings.TrimSpace(stdout)
+	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
+		return "", "", "launch: " + firstLine(stderr)
+	}
+	time.Sleep(500 * time.Millisecond) // past the ownership record: a failed record has exited by now
+	start, state := procStart(ctx, node, pid)
+	if state != procRunning {
+		return "", "", "the sampler is not running (its ownership record failed, or it exited at once)"
+	}
+	return pid, start, ""
+}
+
+// stopSampler stops the sampler by its stop file and joins it by its identity within bound; the receipt is the
+// number of complete sample lines. A sampler still running at the bound is signalled by identity and the stop fails:
+// its output is not complete.
+func stopSampler(ctx context.Context, node runner, out, pid, start string, bound time.Duration) (int, string) {
+	if pid == "" || start == "" {
+		return 0, "no sampler of this run was started"
+	}
+	if _, _, code, err := node.Run(ctx, "touch "+shellQuote(out+".stop")); err != nil || code != 0 {
+		return 0, "the stop file could not be written"
+	}
+	if why := waitGone(ctx, node, pid, start, bound); why != "" {
+		_ = killOwned(ctx, node, pid, start, "KILL")
+		return 0, "the sampler did not stop within " + bound.String() + ": " + why
+	}
+	stdout, _, code, err := node.Run(ctx, "wc -l < "+shellQuote(out))
+	n, perr := strconv.Atoi(strings.TrimSpace(stdout))
+	if err != nil || code != 0 || perr != nil || n < 1 {
+		return 0, "no sample lines in " + out
+	}
+	return n, ""
 }
 
 // samplePy reads one /status/durable answer and prints the sample line the checker reads.

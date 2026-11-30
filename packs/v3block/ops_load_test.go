@@ -174,3 +174,89 @@ func TestCutTimeoutAndProgress(t *testing.T) {
 		}
 	}
 }
+
+// The launch records itself before it becomes the command; a failed record exits before the command runs.
+func TestLaunchOwnedRecordsBeforeItRuns(t *testing.T) {
+	e := opEnv{ownScript: "/o/own.sh", work: "/w", owner: "tok"}
+	got := e.launchOwned("blockvolume-a-v1", "/b/blockvolume --x", "/r/a.log")
+	inner := "bash /o/own.sh record /w tok blockvolume-a-v1 $$ || exit 97; exec /b/blockvolume --x"
+	if !strings.Contains(got, shellQuote(inner)) || !strings.HasPrefix(got, "setsid bash -c ") {
+		t.Fatalf("%s", got)
+	}
+	if plain := (opEnv{}).launchOwned("x", "/b/cmd", "/r/x.log"); plain != "setsid /b/cmd >/r/x.log 2>&1 </dev/null & echo $!" {
+		t.Fatalf("%s", plain)
+	}
+}
+
+// A signal reaches only the recorded process: a pid now naming another process, or gone, is not signalled.
+func TestKillOwnedSignalsOnlyTheRecordedProcess(t *testing.T) {
+	for answer, want := range map[string]string{"signalled": "", "other": "gone (other)", "absent": "gone (absent)"} {
+		n := (&fakeNode{}).on("/proc/123/stat", ok(answer+"\n"))
+		why := killOwned(context.Background(), n, "123", "456", "KILL")
+		if (want == "" && why != "") || (want != "" && !strings.Contains(why, want)) {
+			t.Errorf("%s: %q", answer, why)
+		}
+		if !n.issued(`[ "${20}" = 456 ] || { echo other; exit 0; }; kill -KILL 123`) {
+			t.Errorf("%s: the start time is not compared in the signalling command: %v", answer, n.calls)
+		}
+	}
+	if why := killOwned(context.Background(), &fakeNode{}, "123", "", "KILL"); why == "" {
+		t.Fatal("a pid without its start time was signalled")
+	}
+}
+
+// A replaced holder gets no signal: when the recorded identity no longer runs, nothing is disconnected or killed.
+func TestRestartDoesNotSignalAReplacedHolder(t *testing.T) {
+	v, h, e := testVolume()
+	v.PID, v.PIDStart = "123", "456"
+	n := (&fakeNode{}).on("/proc/123/stat", ok("start 999\n"))
+	r, res := e.killAndStart(context.Background(), n, v, h, 4096, time.Second)
+	if r != tr.OutcomeUnknown || !strings.Contains(res["detail"].(string), "not running") {
+		t.Fatalf("%s %v", r, res)
+	}
+	if n.issued("kill -") || n.issued("delete_controller") {
+		t.Fatalf("signalled or disconnected: %v", n.calls)
+	}
+}
+
+// The counters must be the requested volume's.
+func TestCountersAreTheRequestedVolumes(t *testing.T) {
+	v, _, _ := testVolume()
+	other := strings.Replace(durable(0, 0), `"VolumeID":"v1"`, `"VolumeID":"v9"`, 1)
+	if _, err := beforeFirstCut(context.Background(), (&fakeNode{}).on("status/durable", ok(other)), v); err == nil {
+		t.Fatal("another volume's counters were accepted")
+	}
+}
+
+// The sampler's stop joins it by identity, and answers its line count; one that does not stop fails the stop.
+func TestStopSamplerJoinsOrFails(t *testing.T) {
+	ctx := context.Background()
+	if _, why := stopSampler(ctx, &fakeNode{}, "/w/s.jsonl", "", "", time.Second); why == "" {
+		t.Fatal("a stop without a started sampler succeeded")
+	}
+	done := (&fakeNode{}).on("touch", ok("")).on("/proc/77/stat", ok("absent\n")).on("wc -l", ok("42\n"))
+	if n, why := stopSampler(ctx, done, "/w/s.jsonl", "77", "88", time.Second); why != "" || n != 42 {
+		t.Fatalf("%d %q", n, why)
+	}
+	stuck := (&fakeNode{}).on("touch", ok("")).on("kill -KILL", ok("signalled\n")).on("/proc/77/stat", ok("start 88\n"))
+	if _, why := stopSampler(ctx, stuck, "/w/s.jsonl", "77", "88", 600*time.Millisecond); !strings.Contains(why, "did not stop") {
+		t.Fatalf("%q", why)
+	}
+	empty := (&fakeNode{}).on("touch", ok("")).on("/proc/77/stat", ok("absent\n")).on("wc -l", ok("0\n"))
+	if _, why := stopSampler(ctx, empty, "/w/s.jsonl", "77", "88", time.Second); why == "" {
+		t.Fatal("an empty sample file was a receipt")
+	}
+}
+
+// A sampler whose ownership record failed has exited: it is not reported as started.
+func TestStartSamplerNeedsARunningSampler(t *testing.T) {
+	e := opEnv{ownScript: "/o/own.sh", work: "/w", owner: "tok"}
+	n := (&fakeNode{}).on("setsid", ok("77\n")).on("/proc/77/stat", ok("absent\n"))
+	if _, _, why := startSampler(context.Background(), n, e, "sampler-v1", "true", "/w/s.log"); why == "" {
+		t.Fatal("a sampler that exited was reported started")
+	}
+	m := (&fakeNode{}).on("setsid", ok("77\n")).on("/proc/77/stat", ok("start 88\n"))
+	if pid, start, why := startSampler(context.Background(), m, e, "sampler-v1", "true", "/w/s.log"); why != "" || pid != "77" || start != "88" {
+		t.Fatalf("%s %s %q", pid, start, why)
+	}
+}

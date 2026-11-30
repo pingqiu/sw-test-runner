@@ -396,7 +396,8 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 		return fail("mkdir")
 	}
 	logPath := fmt.Sprintf("%s/%s.%d.log", e.root, h.Server, time.Now().UnixNano())
-	stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(e.bin+"/blockvolume"), strings.Join(quoteAll(e.volumeArgs(v, h, blocks)), " "), shellQuote(logPath)))
+	stdout, stderr, code, err := node.Run(ctx, e.launchOwned("blockvolume-"+h.Server,
+		shellQuote(e.bin+"/blockvolume")+" "+strings.Join(quoteAll(e.volumeArgs(v, h, blocks)), " "), logPath))
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
 		return fail("start: " + firstLine(stderr))
@@ -408,10 +409,7 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 		return tr.OutcomeUnknown, res
 	}
 	v.PID, v.PIDStart = pid, start
-	if why := e.recordOwned(ctx, node, "blockvolume-"+h.Server, pid); why != "" {
-		res["detail"] = why
-		return tr.OutcomeUnknown, res
-	}
+	// with an ownership script the launch recorded itself before it became blockvolume (launchOwned)
 	end := time.Now().Add(bound)
 	for {
 		switch procState(ctx, node, pid, start) {
@@ -446,18 +444,40 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 	}
 }
 
-// recordOwned records a started process with the run's ownership script
-// (m0-own.sh record), so the teardown may stop it by its identity. Without an
-// ownership script configured nothing is recorded.
-func (e opEnv) recordOwned(ctx context.Context, node runner, name, pid string) string {
+// launchOwned is the shell command that starts cmd in its own session with output to logPath, and prints its pid.
+// With an ownership script, the started shell first records ITSELF (its pid and start time) as name and only then
+// execs cmd: exec keeps the pid and the start time, so the recorded identity is cmd's, and a failed record exits
+// (97) before cmd ever runs. No child exists that the run does not own. Without one, cmd starts directly.
+func (e opEnv) launchOwned(name, cmd, logPath string) string {
 	if e.ownScript == "" {
+		return fmt.Sprintf("setsid %s >%s 2>&1 </dev/null & echo $!", cmd, shellQuote(logPath))
+	}
+	inner := fmt.Sprintf("bash %s record %s %s %s $$ || exit 97; exec %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner), shellQuote(name), cmd)
+	return fmt.Sprintf("setsid bash -c %s >%s 2>&1 </dev/null & echo $!", shellQuote(inner), shellQuote(logPath))
+}
+
+// killOwned sends sig to (pid, start) only while the pid still names that process: the start time is read and
+// compared in the same command that signals, so a recycled pid is never signalled. It answers "" when signalled,
+// else why not.
+func killOwned(ctx context.Context, node runner, pid, start, sig string) string {
+	if !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) || !regexp.MustCompile(`^[0-9]+$`).MatchString(start) {
+		return "no recorded identity (pid and start time)"
+	}
+	if sig != "KILL" && sig != "TERM" {
+		return "signal " + sig
+	}
+	cmd := fmt.Sprintf(`s=$(cat /proc/%[1]s/stat 2>/dev/null) || { echo absent; exit 0; }; s=${s##*) }; set -- $s; [ "${20}" = %[2]s ] || { echo other; exit 0; }; kill -%[3]s %[1]s && echo signalled`, pid, start, sig)
+	stdout, stderr, code, err := node.Run(ctx, cmd)
+	switch out := strings.TrimSpace(stdout); {
+	case err != nil || code != 0:
+		return "signal: " + firstLine(stderr)
+	case out == "signalled":
 		return ""
+	case out == "absent", out == "other":
+		return "the recorded process is gone (" + out + "): nothing signalled"
+	default:
+		return "signal: unexpected answer " + firstLine(out)
 	}
-	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("bash %s record %s %s %s %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner), shellQuote(name), pid))
-	if err != nil || code != 0 {
-		return "recording ownership: " + firstLine(stderr)
-	}
-	return ""
 }
 
 func contains(set []string, v string) bool {
