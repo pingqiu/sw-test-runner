@@ -8,8 +8,9 @@
 // Each LBA=TAG is one 4096-byte block whose content is TAG repeated and cut to 4096 bytes (the content the
 // scenario's sha256 expectation names), written at LBA x 4096 and made durable by fsync before the next. For each it
 // prints "LBA SHA256" of the bytes written, in argument order. The first failure prints "LBA ERROR <reason>" and
-// exits 1; later blocks are not written. Exit 2 on usage. -direct=false opens without O_DIRECT (a regular file, in
-// tests).
+// exits 1; later blocks are not written. A receipt that cannot be printed stops the writer (exit 3, later blocks not
+// written): the caller then has no receipt for that block and judges it unknown. Exit 2 on usage, or with -direct on an
+// architecture whose O_DIRECT value is not known here. -direct=false opens without O_DIRECT (a regular file, in tests).
 package main
 
 import (
@@ -26,13 +27,24 @@ import (
 const blockSize = 4096
 
 // oDirect is Linux's O_DIRECT: 0x4000 on x86, 0x10000 on arm and arm64. The file is built alone (copied as main.go),
-// so the value is chosen here rather than by build-tagged files.
-func oDirect() int {
+// so the value is chosen here rather than by build-tagged files; any other architecture is refused, not guessed (the
+// same bit means another flag there).
+func oDirect() (int, bool) {
 	switch runtime.GOARCH {
+	case "386", "amd64":
+		return 0x4000, true
 	case "arm", "arm64":
-		return 0x10000
+		return 0x10000, true
 	}
-	return 0x4000
+	return 0, false
+}
+
+// receipt prints one answer line; if it cannot be printed the writer stops, so no block is written after a lost one.
+func receipt(format string, a ...any) {
+	if _, err := fmt.Printf(format, a...); err != nil {
+		fmt.Fprintf(os.Stderr, "vsblocks: receipt not printed, stopping: %v\n", err)
+		os.Exit(3)
+	}
 }
 
 // aligned returns a block-size buffer aligned to the block size, as O_DIRECT needs.
@@ -76,11 +88,16 @@ func main() {
 	}
 	flags := os.O_WRONLY
 	if *direct {
-		flags |= oDirect()
+		od, known := oDirect()
+		if !known {
+			fmt.Fprintf(os.Stderr, "vsblocks: O_DIRECT unknown on %s\n", runtime.GOARCH)
+			os.Exit(2)
+		}
+		flags |= od
 	}
 	f, err := os.OpenFile(*dev, flags, 0)
 	if err != nil {
-		fmt.Printf("%d ERROR open: %v\n", blocks[0].lba, err)
+		receipt("%d ERROR open: %v\n", blocks[0].lba, err)
 		os.Exit(1)
 	}
 	defer f.Close()
@@ -88,13 +105,13 @@ func main() {
 	for _, b := range blocks {
 		fill(buf, b.tag)
 		if _, err := f.WriteAt(buf, int64(b.lba)*blockSize); err != nil {
-			fmt.Printf("%d ERROR write: %v\n", b.lba, err)
+			receipt("%d ERROR write: %v\n", b.lba, err)
 			os.Exit(1)
 		}
 		if err := f.Sync(); err != nil {
-			fmt.Printf("%d ERROR fsync: %v\n", b.lba, err)
+			receipt("%d ERROR fsync: %v\n", b.lba, err)
 			os.Exit(1)
 		}
-		fmt.Printf("%d %x\n", b.lba, sha256.Sum256(buf))
+		receipt("%d %x\n", b.lba, sha256.Sum256(buf))
 	}
 }
