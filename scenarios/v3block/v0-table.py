@@ -19,11 +19,18 @@ last before it of that volume.
                 observation before: HEAD's snapshot names); V the volumes
                 that exist then (ok creates and restores, less ok deletes)
   pattern, measures
-                the run header's scale_pattern, and what it measures: zero
-                (every chunk absent) exercises only the loops over chunk
-                indices; perchunk (every chunk present) also the manifests,
+                the run header's scale_pattern, the WORKLOAD pattern (not an
+                observed state; the after column keeps the operation's
+                phase), and what it measures: zero (nothing written before
+                the first cut) exercises only the loops over chunk indices;
+                perchunk (one block in every chunk) also the manifests,
                 commit checks and HEAD's chunk map. One never stands in for
                 the other.
+  window        proved when no other operation (an invoke, a verify, an
+                await) lies between the observation before and the one after;
+                otherwise "combined with ...", and every measure of the
+                window (filer requests, peaks, cleaning, a LastCut) is not
+                reported for the row: it is not this operation's alone
   wall_ms       the complete's mono_ns minus the invoke's (a verify: its
                 record's mono_ns minus its from_mono_ns; a cleaning: from the
                 snapshot delete's invoke to the await's record, polled)
@@ -40,19 +47,23 @@ last before it of that volume.
                 (HeapAllocBytes, RSSBytes), at that point in time
   holder_peak_mib, master_peak_mib
                 the peak resident memory during the operation: VmHWM of the
-                observation after, when the observation before reset it in
-                the same process, or the process is another one (started
-                since: its whole life is in the window)
+                observation after, when the observation before reset it for
+                the SAME owned identity (pid and start), or the process was
+                launched after the observation before (its start later than
+                that reading's now_ticks); an unknown or changed identity
+                alone proves nothing
   cleaning      the observation after: Maintenance.lastPass planned (chunks,
-                roots, segments), when its atNs moved from the observation
-                before; "no pass" when it did not
+                roots, segments), when the SAME holder process counted a new
+                completed pass (passes_ok rose); "no pass" when it did not
   filer_store, filer_store_total, filer_http_total
                 filer requests: the filer's own counters
                 (SeaweedFS_filerStore_request_total by type: find, insert,
                 update, delete, list; SeaweedFS_filer_request_total), read
                 last by the observation before and first by the one after;
                 their difference is the operation's (plus a cleaning's
-                polling observations). These are the filer's counts, not the
+                polling observations). A series counts only when both
+                readings report it, a total only when every series of its
+                family is in both. These are the filer's counts, not the
                 product's segment or manifest counts.
   segment_reads, segment_writes, manifest_reads, manifest_writes
                 not reported by the product: always "not reported"
@@ -61,12 +72,16 @@ A value the history does not hold reads "not reported", never 0 (a 0 in the
 table is a 0 the product reported).
 
 --project-size adds, for --project-pattern (default perchunk), one row per
-operation measured at two or more sizes and not at BYTES: each numeric
-measure fitted as a power of S (least squares on log S, log value), its
-exponent printed in the fit column (1 linear, 2 quadratic, 0 constant), and
-evaluated at BYTES; the row's basis says "projected" and the sizes it came
-from. A measure with a value of 0 or less is not fitted. A projected row
-never replaces a measured one.
+cohort measured at two or more sizes and not at BYTES. A cohort is one
+operation (op, after) at one N, V, build and C relationship to S; only
+completed ok work with a timing enters it (a refusal, an unknown, an open
+invocation or a verify that did not exit 0 stays a diagnostic row). Each
+numeric measure is fitted as a power of S (least squares on log S, log
+value), its exponent printed in the fit column (1 linear, 2 quadratic, 0
+constant) with the successive ratios over increasing S (so curvature
+shows) and WEAK when r2 is below 0.99, and evaluated at BYTES; the row's
+basis says "projected" and the sizes it came from. A measure with a value
+of 0 or less is not fitted. A projected row never replaces a measured one.
 """
 
 import argparse
@@ -79,10 +94,10 @@ NR = 'not reported'
 NO_CUT = 'no cut'
 NO_PASS = 'no pass'
 MEASURES = {
-    'zero': 'chunk indices only: every chunk absent (scans, per-chunk slice, presence file, maps sized by S); not a stand-in for perchunk',
-    'perchunk': 'present chunks: manifests, commit checks and HEAD chunk map grow with S, plus the index loops',
+    'zero': 'workload pattern zero (the run writes no data before its first cut: chunks absent), not an observed state: exercises the loops over chunk indices (scans, per-chunk slice, presence file, maps sized by S); not a stand-in for perchunk',
+    'perchunk': 'workload pattern perchunk (one block written in every chunk by the fill), not an observed state: present chunks, so manifests, commit checks and HEAD chunk map grow with S, plus the index loops',
 }
-COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'op', 'after', 'volume', 'outcome', 'wall_ms',
+COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
            'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
            'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'basis', 'fit')
@@ -91,6 +106,9 @@ NUMERIC = ('wall_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_
 NEVER_REPORTED = ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes')
 STORE = 'SeaweedFS_filerStore_request_total'
 HTTP = 'SeaweedFS_filer_request_total'
+CHUNK = 4 << 20
+WEAK_R2 = 0.99
+PROVED = 'proved'
 
 
 def _int(v):
@@ -165,58 +183,84 @@ def _cut_columns(verb, comp, before, after):
 
 
 def _cleaning(before, after):
-    ha = _res(after).get('holder')
-    if not isinstance(ha, dict) or 'last_pass' not in ha:
+    """A pass in the window, proved: the SAME holder process before and
+    after, and its completed passes counted up; "no pass" when they did not
+    move; None otherwise (no before reading, another holder, a count that
+    went back, or a last pass without its fields)."""
+    ha, hb = _res(after).get('holder'), _res(before).get('holder')
+    if not isinstance(ha, dict) or not isinstance(hb, dict):
         return None
-    pa = ha.get('last_pass')
-    if pa is None:
-        return NO_PASS
-    if not isinstance(pa, dict):
+    pa, pb = ha.get('process_id'), hb.get('process_id')
+    na, nb = _int(ha.get('passes_ok')), _int(hb.get('passes_ok'))
+    if not isinstance(pa, str) or not pa or pa != pb or na is None or nb is None or na < nb:
         return None
-    hb = _res(before).get('holder')
-    pb = hb.get('last_pass') if isinstance(hb, dict) else None
-    if isinstance(pb, dict) and pb.get('atNs') == pa.get('atNs'):
+    if na == nb:
         return NO_PASS
-    parts = [_int(pa.get(k)) for k in ('planned', 'plannedChunks', 'plannedRoots', 'plannedSegments')]
+    last = ha.get('last_pass')
+    if not isinstance(last, dict):
+        return None
+    parts = [_int(last.get(k)) for k in ('planned', 'plannedChunks', 'plannedRoots', 'plannedSegments')]
     if any(p is None for p in parts):
         return None
     return {'planned': parts[0], 'chunks': parts[1], 'roots': parts[2], 'segments': parts[3]}
 
 
 def _peak(before, after, key):
-    """The peak resident memory (MiB) during the window, or None."""
+    """The peak resident memory (MiB) during the window, or None. Proved
+    only by the SAME owned identity (pid and start) reset by the observation
+    before, or by a process launched after that observation's reading (its
+    start, in clock ticks since boot, later than the reading's now_ticks).
+    An unknown or changed identity alone proves nothing."""
     pa, pb = _res(after).get(key), _res(before).get(key)
     if not isinstance(pa, dict) or not isinstance(pb, dict) or _int(pa.get('VmHWMBytes')) is None or _int(pa.get('pid')) is None:
         return None
-    same = (pa.get('pid'), pa.get('start')) == (pb.get('pid'), pb.get('start'))
-    if same and pb.get('reset') is not True:
-        return None   # not reset in the window: the peak may be older
+    if _int(pb.get('pid')) is not None and (pa.get('pid'), pa.get('start')) == (pb.get('pid'), pb.get('start')):
+        return _mib(pa['VmHWMBytes']) if pb.get('reset') is True else None
+    try:
+        launched = int(pa.get('start'))
+    except (TypeError, ValueError):
+        return None
+    since = _int(pb.get('now_ticks'))
+    if since is None or launched <= since:
+        return None
     return _mib(pa['VmHWMBytes'])
 
 
+def _family(fb, fa, name):
+    """(total, by type, incomparable types) of one counter family over the
+    window: a series counts only when both readings report it; the total
+    only when every series of the family that either reports is in both.
+    (None, ...) when neither reports the family, or a series went back."""
+    keys = sorted(k for k in set(fb) | set(fa) if k.split('{', 1)[0] == name)
+    if not keys:
+        return None, None, None
+    total, by, incomparable, ok = 0, {}, [], True
+    for k in keys:
+        t = re.search(r'type="([^"]*)"', k)
+        t = t.group(1) if t else '?'
+        a, b = _num(fa.get(k)), _num(fb.get(k))
+        if a is None or b is None:
+            incomparable.append(t)
+            ok = False
+            continue
+        if a < b:
+            return None, None, None   # the filer restarted: its counters began again
+        by[t] = by.get(t, 0) + (a - b)
+        total += a - b
+    return (total if ok else None), by, sorted(set(incomparable))
+
+
 def _filer(before, after):
-    """(by store type, store total, http total) of the window, or Nones."""
+    """(store by type, store total, http total) of the window; each None
+    when not reported by both readings."""
     fb, fa = _res(before).get('filer_counters_end'), _res(after).get('filer_counters_start')
     if not isinstance(fb, dict) or not isinstance(fa, dict):
         return None, None, None
-    by, store, http = {}, 0, 0
-    for k, v in fa.items():
-        a, b = _num(v), _num(fb.get(k, 0))
-        if a is None or b is None or a < b:
-            return None, None, None   # a counter went back: the filer restarted
-        d = a - b
-        name = k.split('{', 1)[0]
-        if name == STORE:
-            t = re.search(r'type="([^"]*)"', k)
-            t = t.group(1) if t else '?'
-            by[t] = by.get(t, 0) + d
-            store += d
-        elif name == HTTP:
-            http += d
-    for k in fb:
-        if k not in fa:
-            return None, None, None   # a counter vanished: not one filer's run
-    return dict(sorted(by.items())), store, http
+    store, by, inc = _family(fb, fa, STORE)
+    http, _, _ = _family(fb, fa, HTTP)
+    if by is not None and inc:
+        by = dict(by, **{'not comparable (one reading only)': ', '.join(inc)})
+    return (dict(sorted(by.items())) if by is not None else None), store, http
 
 
 def _n(obs):
@@ -229,13 +273,24 @@ def _c(obs):
     return _int(st.get('DirtyChunks')) if isinstance(st, dict) else None
 
 
+def _is_op(r):
+    """An operation or a timed observation of the scenario's: what a window
+    between two observations must not hold besides the row's own."""
+    if r.get('kind') == 'invoke':
+        return r.get('verb') or '?'
+    if r.get('kind') == 'observe' and r.get('verb') in ('verify', 'await'):
+        return r['verb']
+    return None
+
+
 def rows_of(recs, run):
     header = next((_res(r) for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'run_header'), {})
     pattern = header.get('scale_pattern') or None
     tags = header.get('build_tags')
     comps = {r['of']: r for r in recs if r.get('kind') == 'complete'}
     observes = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'observe']
-    sizes, alive = {}, {}   # volume -> size; volume -> seq it came to exist (or None when deleted)
+    ops = [(r['seq'], _is_op(r)) for r in recs if _is_op(r)]
+    sizes = {}
     for r in recs:
         if r.get('kind') != 'invoke':
             continue
@@ -269,6 +324,12 @@ def rows_of(recs, run):
         a = [o for o in observes if (o.get('volume') == vol or not vol) and o['seq'] > seq]
         return a[0] if a else None
 
+    def window(before, after, own):
+        if before is None or after is None:
+            return 'no boundary observation'
+        between = [v for s, v in ops if before['seq'] < s < after['seq'] and s not in own]
+        return PROVED if not between else 'combined with ' + ', '.join(between)
+
     out, count, last_verb = [], {}, {}
     for r in recs:
         start = r['seq']
@@ -284,6 +345,7 @@ def rows_of(recs, run):
             wall = None if not comp else _ms(comp.get('mono_ns', 0) - r.get('mono_ns', 0))
             outcome = comp.get('outcome') if comp else 'open'
             cand, upl, pause, src = _cut_columns(verb, comp, before, after)
+            own = {r['seq']}
         elif r.get('kind') == 'observe' and r.get('verb') == 'verify':
             vol, verb = r.get('volume') or '', 'verify'
             v = _res(r).get('verify')
@@ -296,6 +358,7 @@ def rows_of(recs, run):
             wall = None if frm is None else _ms(r.get('mono_ns', 0) - frm)
             before, after = before_of(vol, r['seq']), after_of(vol, r['seq'])
             cand, upl, pause, src = _cut_columns('verify', None, before, after)
+            own = {r['seq']}
         elif r.get('kind') == 'observe' and r.get('verb') == 'await' and _res(r).get('field') == 'holder.passes_ok':
             # A cleaning: the snapshot delete that kicked the pass, then its wait.
             vol, verb = r.get('volume') or '', 'clean'
@@ -309,22 +372,31 @@ def rows_of(recs, run):
             tries = [o for o in observes if o.get('volume') == vol and start < o['seq'] < r['seq']]
             after = tries[-1] if tries else None
             cand, upl, pause, src = _cut_columns('clean', None, before, after)
+            own = {start, r['seq']}
         else:
             continue
+        win = window(before, after, own)
         key = (vol, verb.split('(')[0])
         count[key] = count.get(key, 0) + 1
         ra = _res(after)
         mem = ra.get('memory') if isinstance(ra.get('memory'), dict) else {}
         store_by, store, http = _filer(before, after)
+        hpeak, mpeak, clean = _peak(before, after, 'holder_proc'), _peak(before, after, 'master_proc'), _cleaning(before, after)
+        if win != PROVED:
+            # Only a proved window is one operation's: what spans others is not its.
+            store_by = store = http = hpeak = mpeak = clean = None
+            if src != 'answer':
+                cand = upl = pause = None
+                src = NR
         row = {
             'run': run, 'S': sizes.get(vol), 'C': _c(before), 'N': _n(before), 'V': volumes_at(start),
             'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags,
             'op': '%s#%d' % (verb, count[key]), 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
-            'outcome': outcome, 'wall_ms': wall, 'candidates': cand, 'uploaded': upl, 'pause_ms': pause,
+            'outcome': outcome, 'window': win, 'wall_ms': wall, 'candidates': cand, 'uploaded': upl, 'pause_ms': pause,
             'cut_source': src, 'head_bytes': _int(ra.get('head_bytes')),
             'heap_mib': _mib(mem.get('HeapAllocBytes')), 'rss_mib': _mib(mem.get('RSSBytes')),
-            'holder_peak_mib': _peak(before, after, 'holder_proc'), 'master_peak_mib': _peak(before, after, 'master_proc'),
-            'cleaning': _cleaning(before, after), 'filer_store': store_by, 'filer_store_total': store, 'filer_http_total': http,
+            'holder_peak_mib': hpeak, 'master_peak_mib': mpeak,
+            'cleaning': clean, 'filer_store': store_by, 'filer_store_total': store, 'filer_http_total': http,
             'basis': 'measured', 'fit': None,
         }
         out.append(finish(row))
@@ -355,36 +427,72 @@ def power_fit(pts):
     return b, math.exp(a), r2
 
 
+def ratios(pts):
+    """Successive ratios over increasing S, of the per-size mean values:
+    ["x<size ratio>: x<value ratio>", ...], so curvature shows."""
+    by = {}
+    for x, y in pts:
+        by.setdefault(x, []).append(y)
+    xs = sorted(by)
+    ys = [sum(by[x]) / len(by[x]) for x in xs]
+    return ['x%g: x%.2f' % (round(xs[i + 1] / float(xs[i]), 2), ys[i + 1] / ys[i]) for i in range(len(xs) - 1)]
+
+
+def eligible(r):
+    """A row a successful-work projection may use: measured, completed ok
+    (a verify: exit 0, a cleaning: its pass seen), with a timing."""
+    return r['basis'] == 'measured' and r['outcome'] in ('ok', 'exit 0') and _num(r['wall_ms']) is not None
+
+
+def c_relation(r):
+    """How a row's C relates to S: the workload's declared relationship,
+    kept in the cohort rather than erased."""
+    c, s = r['C'], r['S']
+    if _int(c) is None:
+        return 'C not reported'
+    if _int(s) is not None and s >= 2 * CHUNK and c == s // CHUNK:
+        return 'C = S/4MiB'
+    return 'C = %d' % c
+
+
 def project(rows, size, pattern):
-    """Projected rows at size, and the fits they came from."""
+    """Projected rows at size, and the fits they came from. A cohort is one
+    operation (op, after) at one N, V, build and C relationship: rows that
+    differ in any of them are not one S slope."""
     groups = {}
     for r in rows:
-        if r['basis'] != 'measured' or r['pattern'] != pattern or not isinstance(r['S'], int):
+        if not eligible(r) or r['pattern'] != pattern or _int(r['S']) is None:
             continue
-        groups.setdefault((r['op'], r['after']), []).append(r)
+        key = (r['op'], r['after'], r['N'], r['V'], r['build_tags'], c_relation(r))
+        groups.setdefault(key, []).append(r)
     out, fits = [], []
-    for (op, after), rs in sorted(groups.items()):
+    for key in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
+        op, after, n, v, tags, crel = key
+        rs = sorted(groups[key], key=lambda r: (r['S'], r['run']))
         sizes = sorted({r['S'] for r in rs})
         if size in sizes or len(sizes) < 2:
             continue
-        last = rs[-1]
-        row = {'run': 'projected', 'S': size, 'C': None, 'N': last['N'], 'V': last['V'], 'pattern': pattern,
-               'measures': last['measures'], 'build_tags': last['build_tags'], 'op': op, 'after': after,
-               'volume': last['volume'], 'outcome': 'projected', 'cut_source': 'projected'}
+        c = size // CHUNK if crel == 'C = S/4MiB' else (int(crel.split('= ')[1]) if crel.startswith('C = ') else None)
+        row = {'run': 'projected', 'S': size, 'C': c, 'N': n, 'V': v, 'pattern': pattern,
+               'measures': MEASURES.get(pattern), 'build_tags': tags, 'op': op, 'after': after,
+               'volume': rs[0]['volume'], 'outcome': 'projected', 'window': 'projected', 'cut_source': 'projected'}
         notes = []
-        for c in NUMERIC:
-            pts = [(r['S'], r[c]) for r in rs if _num(r[c]) is not None]
+        for col in NUMERIC:
+            pts = [(r['S'], r[col]) for r in rs if _num(r[col]) is not None]
             f = power_fit(pts)
             if f is None:
-                row[c] = None
+                row[col] = None
                 if pts:
-                    notes.append('%s not fitted (%s)' % (c, 'a value of 0 or less' if any(y <= 0 for _, y in pts) else 'one size'))
+                    notes.append('%s not fitted (%s)' % (col, 'a value of 0 or less' if any(y <= 0 for _, y in pts) else 'one size'))
                 continue
             b, k, r2 = f
-            row[c] = round(k * size ** b, 3)
-            notes.append('%s ~ S^%.2f (r2 %.3f, %d sizes)' % (c, b, r2, len({x for x, _ in pts})))
-            fits.append({'pattern': pattern, 'op': op, 'after': after, 'measure': c, 'exponent': round(b, 4),
-                         'r2': round(r2, 4), 'sizes': sorted({x for x, _ in pts}), 'projected_at': size, 'projected': row[c]})
+            row[col] = round(k * size ** b, 3)
+            rat = ratios(pts)
+            weak = r2 < WEAK_R2
+            notes.append('%s ~ S^%.2f (r2 %.3f%s, %d sizes; %s)' % (col, b, r2, ', WEAK' if weak else '', len({x for x, _ in pts}), ', '.join(rat)))
+            fits.append({'pattern': pattern, 'op': op, 'after': after, 'N': n, 'V': v, 'build_tags': tags, 'C': crel,
+                         'measure': col, 'exponent': round(b, 4), 'r2': round(r2, 4), 'weak': weak, 'ratios': rat,
+                         'sizes': sorted({x for x, _ in pts}), 'projected_at': size, 'projected': row[col]})
         row['basis'] = 'projected: power fit over sizes %s' % ', '.join(str(s) for s in sizes)
         row['fit'] = '; '.join(notes) or None
         out.append(finish(row))
@@ -400,18 +508,20 @@ def _cell(v):
 def markdown(rows, fits):
     lines = []
     for p in sorted({r['pattern'] for r in rows if isinstance(r['pattern'], str) and r['pattern'] in MEASURES}):
-        lines.append('Pattern %s measures: %s.' % (p, MEASURES[p]))
+        lines.append('Pattern %s: %s.' % (p, MEASURES[p]))
     if lines:
         lines.append('')
     lines += ['| ' + ' | '.join(COLUMNS) + ' |', '|' + '---|' * len(COLUMNS)]
     for r in rows:
         lines.append('| ' + ' | '.join(_cell(r[c]).replace('|', '/') for c in COLUMNS) + ' |')
     if fits:
-        lines += ['', 'Fits (projected values are labelled projected):', '',
-                  '| pattern | op | after | measure | exponent | r2 | sizes | projected at | projected |', '|---|---|---|---|---|---|---|---|---|']
+        lines += ['', 'Fits (projected values are labelled projected; r2 below %.2f is WEAK):' % WEAK_R2, '',
+                  '| pattern | op | after | N | V | build_tags | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         for f in fits:
-            lines.append('| %s | %s | %s | %s | %.2f | %.3f | %s | %d | %s |' % (
-                f['pattern'], f['op'], f['after'], f['measure'], f['exponent'], f['r2'], ', '.join(map(str, f['sizes'])), f['projected_at'], f['projected']))
+            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s |' % (
+                f['pattern'], f['op'], f['after'], f['N'], f['V'], f['build_tags'], f['C'], f['measure'], f['exponent'], f['r2'],
+                ' WEAK' if f['weak'] else '', ', '.join(f['ratios']), ', '.join(map(str, f['sizes'])), f['projected_at'], f['projected']))
     return '\n'.join(lines) + '\n'
 
 

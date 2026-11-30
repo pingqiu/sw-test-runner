@@ -341,12 +341,15 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       # delete at N = 0: v2 (stopped first; its listing read after, for C7)
+      - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
       - {action: v3_op_stop, node: host, volume: v2}
       - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
       - {action: v3_op_delete, node: host, volume: v2}
       - {action: v3_op_observe, node: host, volume: v2, peaks: reset}
       # delete at N = 10: v1, released from v2 first, stopped
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_release, node: host, volume: v1, target_volume: v2}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_delete, node: host, volume: v1}

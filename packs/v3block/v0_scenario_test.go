@@ -153,14 +153,31 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			if wantN := map[string]int{"zero": 28, "perchunk": 29}[pattern]; n != wantN {
 				t.Errorf("%d ruled operations, want %d", n, wantN)
 			}
-			stop := -1
+			// EVERY operation (and verify) lies between observations of its
+			// own volume, right before and right after it, so the table's
+			// window of each holds that operation alone; a cleaning's
+			// snapshot delete is followed by its await instead.
 			for i, st := range steps {
-				if st.action == "v3_op_stop_master" {
-					stop = i
+				if !strings.HasPrefix(st.action, "v3_op_") || st.action == "v3_op_spec" || st.action == "v3_op_observe" || st.action == "v3_op_healthy" || st.action == "v3_op_await" {
+					continue
 				}
-			}
-			if !observes(stop-1, "v1") || steps[stop+2].action != "v3_op_restart" || !observes(stop+3, "v1") {
-				t.Errorf("the master restart is not between observations")
+				vol := st.params["volume"]
+				switch {
+				case st.action == "v3_op_restore":
+					vol = st.params["target_volume"]
+				case vol == "":
+					vol = "v1" // blockvolume:0 is v1's holder; a master step is observed through v1
+				}
+				after := i + 1
+				if st.action == "v3_op_snapshot_delete" {
+					if steps[i+1].action != "v3_op_await" {
+						t.Errorf("snapshot delete %d is not followed by its await", i)
+					}
+					after = i + 2
+				}
+				if !observes(i-1, vol) || !observes(after, vol) {
+					t.Errorf("%s (step %d) is not between observations of %s", name(st), i, vol)
+				}
 			}
 
 			// Parameters: the sizes, the bounds, the listing skipped.
