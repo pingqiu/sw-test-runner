@@ -6,7 +6,7 @@
 
 name: v3block-g5-soak
 timeout: 14h
-always_timeout: 5m
+always_timeout: 25m
 
 env:
   product_src: ""

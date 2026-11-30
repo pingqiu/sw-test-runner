@@ -3,6 +3,7 @@ package v3block
 import (
 	tr "github.com/pingqiu/sw-test-runner"
 	"testing"
+	"time"
 )
 
 func TestG5SoakCountedInputs(t *testing.T) {
@@ -14,6 +15,9 @@ func TestG5SoakCountedInputs(t *testing.T) {
 		if s.Env[key] != want {
 			t.Fatalf("%s=%q want %q", key, s.Env[key], want)
 		}
+	}
+	if s.Timeout.Duration != 14*time.Hour || s.AlwaysTimeout.Duration < 25*time.Minute {
+		t.Fatal("G5 work/cleanup budgets are too short")
 	}
 	found := false
 	for _, p := range s.Phases {
