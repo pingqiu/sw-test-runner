@@ -129,6 +129,23 @@ func TestSettleImplicitOSDiskWriteOfASucceededVMCreate(t *testing.T) {
 		{"the delete came before the write", join(vmCreate, []testEvent{{d, "Succeeded", "op-dd", "corr-del", osDisk, "2026-11-30T05:56:00Z"}, diskWrite}), "UNKNOWN"},
 		{"another disk was deleted", join(vmCreate, []testEvent{diskWrite, {d, "Succeeded", "op-dd", "corr-del", osDisk + "-other", "2026-11-30T05:57:57Z"}}), "UNKNOWN"},
 		{"no succeeded VM write in the disk write's correlation", join([]testEvent{diskWrite}, diskDelete), "UNKNOWN"},
+		{"the succeeded VM write is another VM's", join([]testEvent{
+			{"Microsoft.Compute/virtualMachines/write", "Succeeded", "op-vw2", "corr-create", "/providers/Microsoft.Compute/virtualMachines/node2", "2026-11-30T05:56:47Z"},
+		}, []testEvent{diskWrite}, diskDelete), "UNKNOWN"},
+		{"a data disk, not the VM's OS disk", join(vmCreate, []testEvent{
+			{w, "Accepted", "op-dw", "corr-create", "/providers/Microsoft.Compute/disks/node1-data", "2026-11-30T05:56:34Z"},
+			{d, "Succeeded", "op-dd2", "corr-del", "/providers/Microsoft.Compute/disks/node1-data", "2026-11-30T05:57:57Z"},
+		}), "UNKNOWN"},
+		{"the VM write succeeded before the disk write's last pending event", join([]testEvent{
+			{w, "Started", "op-dw", "corr-create", osDisk, "2026-11-30T05:56:30Z"},
+			{"Microsoft.Compute/virtualMachines/write", "Succeeded", "op-vw2", "corr-create", vmRes, "2026-11-30T05:56:31Z"},
+			{w, "Accepted", "op-dw", "corr-create", osDisk, "2026-11-30T05:56:32Z"},
+		}, diskDelete), "UNKNOWN"},
+		{"the disk delete came before the VM write succeeded", join([]testEvent{
+			diskWrite,
+			{d, "Succeeded", "op-dd2", "corr-del", osDisk, "2026-11-30T05:56:40Z"},
+			{"Microsoft.Compute/virtualMachines/write", "Succeeded", "op-vw2", "corr-create", vmRes, "2026-11-30T05:56:47Z"},
+		}), "UNKNOWN"},
 		{"a pending write of another kind, deleted later", []testEvent{
 			{"Microsoft.Network/networkInterfaces/write", "Accepted", "op-nw", "corr-create", nic, "2026-11-30T05:56:30Z"},
 			{"Microsoft.Network/networkInterfaces/delete", "Succeeded", "op-nd", "corr-del", nic, "2026-11-30T05:57:54Z"},
