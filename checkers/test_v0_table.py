@@ -81,7 +81,8 @@ class Hist:
             res['filer_counters_start'] = self.counters()
         h = self.holders.get(vol)
         if h:
-            res['holder'] = {'process_id': h['process_id'], 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': h['last_pass'], 'passes_ok': h['passes']}
+            res['holder'] = {'process_id': h['process_id'], 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': h['last_pass'], 'passes_ok': h['passes'],
+                             'running': h.get('running')}
         res['chunk_stats'] = None if cut_seq is None else {'CutSeq': cut_seq, 'LastCut': last_cut, 'DirtyChunks': dirty}
         res['memory'] = None if heap is None else {'HeapAllocBytes': heap, 'RSSBytes': rss}
         res['head_bytes'] = head
@@ -194,7 +195,7 @@ class Rows(unittest.TestCase):
             ('v1', 'kill#2', 'clean'), ('v1', 'restart#2', 'kill'), ('v2', 'stop#1', 'attach'), ('v2', 'delete#1', 'stop')])
         # Every window is proved but the snapshot delete's: the await of the
         # pass it kicked starts in it (its first try is that window's end).
-        self.assertEqual([(r['op'], r['window']) for r in self.rows if r['window'] != 'proved'], [('snapshot_delete#1', 'combined with await')])
+        self.assertEqual([(r['op'], r['window']) for r in self.rows if r['window'] != 'proved'], [('snapshot_delete#1', 'shared with: await')])
 
     def test_s_pattern_measures_and_tags(self):
         for r in self.rows:
@@ -378,7 +379,7 @@ class Windows(unittest.TestCase):
         rows = rows_by_op(vt.rows_of(h.recs, 'r1'))
         for op, other in (('release#1', 'stop'), ('stop#1', 'release')):
             r = rows[('v1', op)]
-            self.assertEqual(r['window'], 'combined with ' + other, op)
+            self.assertEqual(r['window'], 'shared with: ' + other, op)
             for k in ('filer_store', 'filer_store_total', 'filer_http_total', 'holder_peak_mib', 'master_peak_mib', 'cleaning', 'candidates', 'cut_source'):
                 self.assertEqual(r[k], NR, (op, k))
 
@@ -441,27 +442,27 @@ class Overlaps(unittest.TestCase):
         # the observation after: the work of A overlaps the window of B.
         rows = self.recs([('obs',), ('inv', 'snapshot'), ('obs',), ('inv', 'cut'), ('comp', 'snapshot', 'ok'), ('comp', 'cut', 'ok'), ('obs',)])
         r = rows[('v1', 'cut#1')]
-        self.assertEqual(r['window'], 'combined with snapshot')
+        self.assertEqual(r['window'], 'shared with: snapshot')
         for k in ('filer_store_total', 'holder_peak_mib', 'cleaning', 'candidates'):
             self.assertEqual(r[k], NR, k)
 
     def test_red_an_open_or_unknown_earlier_operation(self):
         for name, ev in (('open', []), ('unknown', [('comp', 'snapshot', 'unknown')])):
             rows = self.recs([('obs',), ('inv', 'snapshot')] + ev + [('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('obs',)])
-            self.assertEqual(rows[('v1', 'cut#1')]['window'], 'combined with snapshot', name)
+            self.assertEqual(rows[('v1', 'cut#1')]['window'], 'shared with: snapshot', name)
 
     def test_red_a_timed_observation_that_starts_early(self):
         # A verify recorded after the cut, its reading started before the
         # observation before: it overlaps the window of the cut.
         rows = self.recs([('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('verify', 10), ('obs',)])
-        self.assertEqual(rows[('v1', 'cut#1')]['window'], 'combined with verify')
+        self.assertEqual(rows[('v1', 'cut#1')]['window'], 'shared with: verify')
 
     def test_sequential_operations_are_proved(self):
         rows = self.recs([('obs',), ('inv', 'snapshot'), ('comp', 'snapshot', 'ok'), ('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('obs',)])
         self.assertEqual((rows[('v1', 'snapshot#1')]['window'], rows[('v1', 'cut#1')]['window']), ('proved', 'proved'))
         # The sequential combined control: two operations, no observation between.
         rows = self.recs([('obs',), ('inv', 'release'), ('comp', 'release', 'ok'), ('inv', 'stop'), ('comp', 'stop', 'ok'), ('obs',)])
-        self.assertEqual((rows[('v1', 'release#1')]['window'], rows[('v1', 'stop#1')]['window']), ('combined with stop', 'combined with release'))
+        self.assertEqual((rows[('v1', 'release#1')]['window'], rows[('v1', 'stop#1')]['window']), ('shared with: stop', 'shared with: release'))
 
 
 class Peaks(unittest.TestCase):
@@ -650,6 +651,138 @@ class Projection(unittest.TestCase):
         self.assertIsNone(vt.power_fit([(1, 0.0), (2, 4.0)]))
         self.assertTrue(math.isfinite(vt.power_fit([(1, 2.0), (2, 2.0)])[0]))
         self.assertEqual(vt.ratios([(1, 2.0), (4, 8.0), (16, 64.0)]), ['x4: x4.00', 'x4: x8.00'])
+
+
+LAB = Path(__file__).resolve().parent / 'testdata' / 'v0-snapshot-shared-window.jsonl'
+
+
+class SharedWithACleaningPass(unittest.TestCase):
+    """A background cleaning pass of the holder (product-internal, no runner
+    operation) inside an operation's window: the window is shared, its
+    window measures are not the operation's, and the row is out of the fits.
+    The red is a real lab history: perchunk 256 GiB, the snapshots at N 0,
+    1 and 2 with their bracketing observations (the records the table reads,
+    unchanged; an observation keeps only the fields the table reads). The
+    snapshot at N 1 cost 8087 filer requests because the holder's pass
+    (planned 21011) ran in its window; its neighbours cost 65."""
+
+    def setUp(self):
+        self.recs = vt.load(str(LAB))
+        self.rows = vt.rows_of(self.recs, 'r1')
+        self.by = {r['op']: r for r in self.rows}
+
+    def test_the_lab_snapshot_is_shared_with_the_cleaning_pass(self):
+        r = self.by['snapshot#2']
+        self.assertEqual((r['N'], r['window']), (1, 'shared with: cleaning pass'))
+        for k in ('filer_store', 'filer_store_total', 'filer_http_total', 'holder_peak_mib', 'master_peak_mib', 'cleaning', 'candidates', 'cut_source'):
+            self.assertEqual(r[k], NR, k)
+        self.assertFalse(vt.eligible(r))
+        # Its neighbours stay proved, each its own 65 requests.
+        for op, n in (('snapshot#1', 0), ('snapshot#3', 2)):
+            r = self.by[op]
+            self.assertEqual((r['N'], r['window'], r['filer_store_total']), (n, 'proved', 65), op)
+            self.assertTrue(vt.eligible(r), op)
+
+    def test_the_shared_row_is_out_of_the_fits(self):
+        # The same history again at four times the size: the neighbours'
+        # cohorts are fitted, the shared snapshot's is not.
+        big = json.loads(json.dumps(self.recs))
+        for r in big:
+            if r.get('kind') == 'invoke' and r.get('verb') == 'create':
+                r['args']['size_bytes'] *= 4
+        rows = self.rows + vt.rows_of(big, 'r2')
+        proj, fits = vt.project(rows, 10 << 40, 'perchunk')
+        ops = {x['op'] for x in proj}
+        self.assertIn('snapshot#1', ops)
+        self.assertIn('snapshot#3', ops)
+        self.assertNotIn('snapshot#2', ops)
+        self.assertFalse([f for f in fits if f['op'] == 'snapshot#2'])
+
+    def test_a_cuts_own_answer_is_kept_in_a_shared_window(self):
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', cut_seq=1, last_cut=LC)
+        h.op('cut', 'v1', {}, finds=8000, result={'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 7}},
+             during=lambda: h.holders['v1'].update(passes=1, last_pass=PASS))
+        h.observe('v1', cut_seq=2, last_cut=LC)
+        r = vt.rows_of(h.recs, 'r1')[0]
+        self.assertEqual(r['window'], 'shared with: cleaning pass')
+        self.assertEqual((r['candidates'], r['uploaded'], r['pause_ms'], r['cut_source']), (1, 1, 0.0, 'answer'))
+        self.assertEqual((r['filer_store_total'], r['cleaning']), (NR, NR))
+        # A snapshot (no answer stats) in a shared window: its LastCut is not its own.
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', cut_seq=1, last_cut=LC)
+        h.op('snapshot', 'v1', {'name': 's'}, during=lambda: h.holders['v1'].update(passes=1, last_pass=PASS))
+        h.observe('v1', cut_seq=2, last_cut=LC)
+        r = vt.rows_of(h.recs, 'r1')[0]
+        self.assertEqual((r['window'], r['candidates'], r['pause_ms'], r['cut_source']), ('shared with: cleaning pass', NR, NR, NR))
+        self.assertFalse(vt.eligible(r))
+
+    def test_a_pass_that_ended_in_the_window_by_its_wall_clock(self):
+        # Another holder process after (passes_ok not comparable), but its
+        # lastPass ended inside the window's wall-clock span.
+        def run(at_offset_ms):
+            h = Hist()
+            h.launch('v1', 42, 'p1')
+            h.observe('v1', cut_seq=1, last_cut=LC)
+            h.recs[-1]['from_wall_ns'] = 10 ** 18
+            h.op('restart', '', {'process': 'blockvolume:0', 'volume': 'v1'}, during=lambda: h.launch('v1', 43, 'p2'))
+            h.holders['v1'].update(last_pass=dict(PASS, atNs=10 ** 18 + at_offset_ms * 1000000))
+            h.observe('v1', cut_seq=0)
+            h.recs[-1]['from_wall_ns'] = 10 ** 18 + 7 * 1000000
+            return vt.rows_of(h.recs, 'r1')[0]['window']
+        self.assertEqual(run(5), 'shared with: cleaning pass')
+        # A pass that ended before the window began is not in it.
+        self.assertEqual(run(-5), 'proved')
+
+    def test_red_a_pass_running_at_either_observation(self):
+        # A pass still running at the observation after (or spanning the
+        # whole window) moves neither passes_ok nor lastPass.
+        def run(at, running):
+            h = Hist()
+            h.launch('v1', 42, 'p1')
+            if at == 'before':
+                h.holders['v1']['running'] = running
+            h.observe('v1', cut_seq=1, last_cut=LC)
+            h.recs[-1]['from_wall_ns'] = 10 ** 18
+            h.op('snapshot', 'v1', {'name': 's'}, finds=8000, during=lambda: h.holders['v1'].update(running=running if at == 'after' else None))
+            h.observe('v1', cut_seq=2, last_cut=LC)
+            h.recs[-1]['from_wall_ns'] = 10 ** 18 + 9 * 1000000
+            return vt.rows_of(h.recs, 'r1')[0]
+        for at in ('before', 'after'):
+            for running in ({'inProgress': True, 'currentStartNs': 10 ** 18 + 1}, {'inProgress': True}, {'inProgress': False, 'currentStartNs': 10 ** 18 + 1}):
+                r = run(at, running)
+                self.assertEqual((r['window'], r['filer_store_total']), ('shared with: cleaning pass', NR), (at, running))
+                self.assertFalse(vt.eligible(r))
+        # Not running: inProgress false and no start (0), or a start after the window's end.
+        for running in ({'inProgress': False, 'currentStartNs': 0}, {'inProgress': False, 'currentStartNs': 10 ** 18 + 10 ** 12}, None):
+            self.assertEqual(run('after', running)['window'], 'proved', running)
+
+    def test_red_a_cleaning_window_with_a_second_pass_is_shared(self):
+        # The cleaning row owns ONE pass, the one it awaited: two new passes,
+        # or another running at its observation after, share its window.
+        def clean(passes, running=None):
+            h = Hist()
+            h.launch('v1', 42, 'p1')
+            h.observe('v1')
+            h.op('snapshot_delete', 'v1', {'name': 's1'}, finds=1)
+            h.holders['v1'].update(passes=passes, last_pass=PASS, running=running)
+            h.observe('v1')
+            h.await_pass('v1')
+            return rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'clean#1')]
+        r = clean(1)
+        self.assertEqual((r['window'], r['cleaning']), ('proved', {'planned': 4, 'chunks': 2, 'roots': 1, 'segments': 1}))
+        self.assertTrue(vt.eligible(r))
+        for passes, running in ((2, None), (3, None), (1, {'inProgress': True, 'currentStartNs': 5})):
+            r = clean(passes, running)
+            self.assertEqual(r['window'], 'shared with: cleaning pass', (passes, running))
+            self.assertEqual(r['filer_store_total'], NR)
+            self.assertFalse(vt.eligible(r), (passes, running))
+
+    def test_the_cleaning_rows_own_pass_does_not_share_it(self):
+        r = rows_by_op(vt.rows_of(v0_history().recs, 'r1'))[('v1', 'clean#1')]
+        self.assertEqual(r['window'], 'proved')
 
 
 class Main(unittest.TestCase):

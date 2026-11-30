@@ -1024,7 +1024,8 @@
               "HeadWrites": "object",
               "UnknownOutcome": "object",
               "LastPass": "object",
-              "PassesOk": "int"
+              "PassesOk": "int",
+              "Running": "object"
             },
             "fields": {
               "holder": {
@@ -1033,7 +1034,8 @@
                   "head_writes": {"value": "HeadWrites"},
                   "unknown_outcome": {"value": "UnknownOutcome"},
                   "last_pass": {"value": "LastPass"},
-                  "passes_ok": {"value": "PassesOk"}
+                  "passes_ok": {"value": "PassesOk"},
+                  "running": {"value": "Running"}
                 }
               }
             },

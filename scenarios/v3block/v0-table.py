@@ -30,10 +30,19 @@ last before it of that volume.
                 operation's invoke to its completion, open or unknown: to the
                 end; a verify's or an await's start to its record) overlaps
                 the window from the observation before's start to the end of
-                the one after;
-                otherwise "combined with ...", and every measure of the
-                window (filer requests, peaks, cleaning, a LastCut) is not
-                reported for the row: it is not this operation's alone
+                the one after, and no background cleaning pass of the holder
+                ran in it (typed evidence: either observation shows a pass
+                running, maintenance inProgress or currentStartNs; the same
+                holder's passes_ok rose between the two observations, by
+                more than the one pass a cleaning row awaited; or its
+                lastPass ended, atNs, inside the window's wall-clock span);
+                otherwise "shared
+                with: ..." naming the overlapping work ("cleaning pass", or
+                the operations), every measure of the window (filer
+                requests, peaks, cleaning, a LastCut) is not reported for
+                the row, it is not this operation's alone, and the row is
+                left out of the fits. Values from the operation's own answer
+                (a cut's stats) are kept
   wall_ms       the complete's mono_ns minus the invoke's (a verify: its
                 record's mono_ns minus its from_mono_ns; a cleaning: from the
                 snapshot delete's invoke to the await's record, polled)
@@ -73,6 +82,12 @@ last before it of that volume.
 
 A value the history does not hold reads "not reported", never 0 (a 0 in the
 table is a 0 the product reported).
+
+V0 runs with the holder's scheduled cuts and scheduled snapshots off (the
+attach's chunk_capture_interval 0 and chunk_snapshot_schedule off); its
+maintenance loop stays on (its 1 h interval, and the snapshot probe that
+re-runs a pass a delete kicked), so a background pass can land in any
+window: the window check above finds it.
 
 --project-size adds, for --project-pattern (default perchunk), one row per
 cohort measured at two or more sizes and not at BYTES. A cohort is one
@@ -206,6 +221,61 @@ def _cleaning(before, after):
     if any(p is None for p in parts):
         return None
     return {'planned': parts[0], 'chunks': parts[1], 'roots': parts[2], 'segments': parts[3]}
+
+
+def _wall_span(before, after):
+    """The window's wall-clock span: the observation before's reading start
+    to the observation after's end; (None, None) when not recorded."""
+    ws, as_ = _int((before or {}).get('from_wall_ns')), _int((after or {}).get('from_wall_ns'))
+    af, am = _int((after or {}).get('from_mono_ns')), _int((after or {}).get('mono_ns'))
+    if ws is None or as_ is None or af is None or am is None:
+        return None, None
+    return ws, as_ + (am - af)
+
+
+def _running(obs, end):
+    """Whether an observation shows a holder pass running: inProgress true,
+    or a currentStartNs set (not 0) before the window's end."""
+    h = _res(obs).get('holder')
+    run = h.get('running') if isinstance(h, dict) else None
+    if not isinstance(run, dict):
+        return False
+    if run.get('inProgress') is True:
+        return True
+    cs = _int(run.get('currentStartNs'))
+    return cs is not None and cs != 0 and (end is None or cs < end)
+
+
+def _background_pass(before, after, own=0):
+    """Whether a holder cleaning pass besides the row's own ran in the
+    window, by typed evidence: either observation shows a pass running (one
+    still running at the observation after, or spanning the whole window,
+    moves neither passes_ok nor lastPass); the same holder process's
+    completed passes (passes_ok) rose by more than own (a cleaning row's one
+    awaited pass); or, for a row with no pass of its own, the observation
+    after's lastPass ended (atNs, wall clock) inside the window's wall-clock
+    span and is not the pass the observation before already showed."""
+    ws, we = _wall_span(before, after)
+    if _running(before, we) or _running(after, we):
+        return True
+    ha, hb = _res(after).get('holder'), _res(before).get('holder')
+    if not isinstance(ha, dict):
+        return False
+    pa = ha.get('process_id')
+    if isinstance(hb, dict) and isinstance(pa, str) and pa and pa == hb.get('process_id'):
+        na, nb = _int(ha.get('passes_ok')), _int(hb.get('passes_ok'))
+        if na is not None and nb is not None and na - nb > own:
+            return True
+    if own:
+        return False
+    last = ha.get('last_pass')
+    at = _int(last.get('atNs')) if isinstance(last, dict) else None
+    if at is None or ws is None:
+        return False
+    lb = hb.get('last_pass') if isinstance(hb, dict) else None
+    if isinstance(lb, dict) and _int(lb.get('atNs')) == at:
+        return False
+    return ws < at <= we
 
 
 def _peak(before, after, key):
@@ -347,7 +417,7 @@ def rows_of(recs, run):
         a = [o for o in observes if (o.get('volume') == vol or not vol) and o['seq'] > seq]
         return a[0] if a else None
 
-    def window(before, after, own):
+    def window(before, after, own, cleaning_own=False):
         # The window is the observation before's reading start to the
         # observation after's end; any other operation's work interval that
         # overlaps it (an open or unknown one never ends) combines it.
@@ -357,7 +427,9 @@ def rows_of(recs, run):
         ws = before.get('mono_ns', 0) if ws is None else ws
         we = after.get('mono_ns', 0)
         overlap = [v for q, v, a, b in spans if q not in own and a < we and b > ws]
-        return PROVED if not overlap else 'combined with ' + ', '.join(overlap)
+        if _background_pass(before, after, own=1 if cleaning_own else 0):
+            overlap.append('cleaning pass')
+        return PROVED if not overlap else 'shared with: ' + ', '.join(overlap)
 
     out, count, last_verb = [], {}, {}
     for r in recs:
@@ -404,7 +476,7 @@ def rows_of(recs, run):
             own = {start, r['seq']}
         else:
             continue
-        win = window(before, after, own)
+        win = window(before, after, own, cleaning_own=(verb == 'clean'))
         key = (vol, verb.split('(')[0])
         count[key] = count.get(key, 0) + 1
         ra = _res(after)
@@ -469,13 +541,14 @@ def ratios(pts):
 
 def eligible(r):
     """A row a successful-work projection may use: measured, completed ok
-    (a verify: exit 0), with a timing; a cleaning only with its new pass
-    proved (the same holder counted one) in a proved window. Any other row
-    stays a diagnostic row."""
-    if r['basis'] != 'measured' or r['outcome'] not in ('ok', 'exit 0') or _num(r['wall_ms']) is None:
+    (a verify: exit 0), with a timing, in a proved window (a shared one,
+    overlapped by other work or a background cleaning pass, is not this
+    operation's alone); a cleaning only with its new pass proved (the same
+    holder counted one). Any other row stays a diagnostic row."""
+    if r['basis'] != 'measured' or r['outcome'] not in ('ok', 'exit 0') or _num(r['wall_ms']) is None or r['window'] != PROVED:
         return False
     if str(r['op']).startswith('clean#'):
-        return isinstance(r['cleaning'], dict) and r['window'] == PROVED
+        return isinstance(r['cleaning'], dict)
     return True
 
 

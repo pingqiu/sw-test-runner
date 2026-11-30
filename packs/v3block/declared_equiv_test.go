@@ -598,7 +598,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 		for _, rec := range r.records {
 			if c.params["volume"] == "v1" && rec.Kind == tr.HistoryObserve {
 				var want map[string]any
-				_ = json.Unmarshal([]byte(`{"process_id":"p1","head_writes":{"clean-begin":2,"claim":1},"unknown_outcome":{},"last_pass":{"atNs":5,"removed":1},"passes_ok":3}`), &want)
+				_ = json.Unmarshal([]byte(`{"process_id":"p1","head_writes":{"clean-begin":2,"claim":1},"unknown_outcome":{},"last_pass":{"atNs":5,"removed":1},"passes_ok":3,"running":null}`), &want)
 				rec.Result["holder"] = want
 				var m map[string]any
 				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"metrics_unread":{}}`), &m)
