@@ -502,3 +502,31 @@ func TestReapDirsAtTheShellBoundary(t *testing.T) {
 		t.Fatalf("a record holding absent read as %s %q", kind, body)
 	}
 }
+
+// A restart on the same host is admitted at the recorded epoch (the master re-issues it with a new assignment
+// version); a fresh start must serve above it; nobody is admitted below.
+func TestEpochAdmits(t *testing.T) {
+	for _, c := range []struct {
+		serving, recorded uint64
+		same, want        bool
+	}{{2, 1, false, true}, {1, 1, false, false}, {1, 1, true, true}, {2, 1, true, true}, {0, 1, true, false}} {
+		if got := epochAdmits(c.serving, c.recorded, c.same); got != c.want {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+}
+
+// A restart that did not answer ok fails its step: nothing after it runs on a holder that may not be serving.
+func TestRestartOutcomeFailsTheStep(t *testing.T) {
+	if _, err := restartOutcome(map[string]string{"value": tr.OutcomeOK}, nil, "restart", "v1"); err != nil {
+		t.Fatalf("ok failed: %v", err)
+	}
+	for _, v := range []string{tr.OutcomeUnknown, tr.OutcomeRefused} {
+		if _, err := restartOutcome(map[string]string{"value": v}, nil, "restart", "v1"); err == nil || !strings.Contains(err.Error(), v) {
+			t.Errorf("%s: %v", v, err)
+		}
+	}
+	if _, err := restartOutcome(nil, context.Canceled, "restart", "v1"); err != context.Canceled {
+		t.Fatalf("the record's own error is not kept: %v", err)
+	}
+}

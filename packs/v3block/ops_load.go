@@ -314,9 +314,10 @@ func v3OpRestartBeforeCut(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	defer saveVolume(actx, v)
 	args := map[string]any{"server": h.Server, "min_epoch": v.Epoch, "known_zero_chunks": c.KnownZeroChunks,
 		"dirty_chunks": c.DirtyChunks, "staged_chunks": c.StagedChunks}
-	return record(actx, e, "restart_before_cut", v.Name, args, func() (string, map[string]any) {
+	out, err := record(actx, e, "restart_before_cut", v.Name, args, func() (string, map[string]any) {
 		return e.killAndStart(ctx, node, v, h, blocks, bound)
 	})
+	return restartOutcome(out, err, "restart_before_cut", v.Name)
 }
 
 // killAndStart disconnects the kernel host, SIGKILLs the recorded holder by its identity (pid and start time,
@@ -338,9 +339,18 @@ func (e opEnv) killAndStart(ctx context.Context, node runner, v *opVolume, h vsH
 		return fail("kill: " + why)
 	}
 	v.PID, v.PIDStart = "", ""
-	r, res := e.startHolder(ctx, node, v, h, blocks, bound)
+	r, res := e.startHolderAt(ctx, node, v, h, blocks, bound, true)
 	res["restart_seconds"] = time.Since(t0).Seconds()
 	return r, res
+}
+
+// restartOutcome fails the step unless the recorded restart answered ok: the steps after a restart need the holder
+// serving and the kernel host connected, so a restart that did not complete is not continued from.
+func restartOutcome(out map[string]string, err error, verb, vol string) (map[string]string, error) {
+	if err == nil && out["value"] != tr.OutcomeOK {
+		return out, fmt.Errorf("v3_op_%s %s: the restart answered %s (its history record holds why)", verb, vol, out["value"])
+	}
+	return out, err
 }
 
 // v3SampleCut starts or stops a sampler of the volume's GET /status/durable on its node: one JSON line every
@@ -472,9 +482,10 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	blocks := uint64(actions.ParseInt(optionalParam(act, "blocks"), 4096))
 	bound := time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 120)) * time.Second
 	defer saveVolume(actx, v)
-	return record(actx, e, "restart", v.Name, map[string]any{"server": h.Server, "min_epoch": v.Epoch}, func() (string, map[string]any) {
+	out, err := record(actx, e, "restart", v.Name, map[string]any{"server": h.Server, "min_epoch": v.Epoch}, func() (string, map[string]any) {
 		return e.killAndStart(ctx, node, v, h, blocks, bound)
 	})
+	return restartOutcome(out, err, "restart", v.Name)
 }
 
 // reapTuples stops every process an id file names (a launcher's "pid start", or a recorded child's), by identity:

@@ -384,6 +384,18 @@ func portOf(addr string) string { return addr[strings.LastIndex(addr, ":")+1:] }
 //     recorded epoch, AND the status and NVMe listeners are held by it;
 //   - only then is the kernel host connected, to this run's NQN.
 func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHost, blocks uint64, bound time.Duration) (string, map[string]any) {
+	return e.startHolderAt(ctx, node, v, h, blocks, bound, false)
+}
+
+// epochAdmits: a fresh start must serve above the recorded epoch; a restart on the same host may serve at it.
+func epochAdmits(serving, recorded uint64, sameEpoch bool) bool {
+	return serving > recorded || sameEpoch && serving == recorded
+}
+
+// startHolderAt is startHolder; sameEpoch admits a holder serving at the recorded epoch (a restart on the same host:
+// the master re-issues the same epoch with a new assignment version, and the launched process's own published
+// identity and its own listeners are what prove it is the new holder).
+func (e opEnv) startHolderAt(ctx context.Context, node runner, v *opVolume, h vsHost, blocks uint64, bound time.Duration, sameEpoch bool) (string, map[string]any) {
 	ports := []string{portOf(h.Data), portOf(h.Ctrl), portOf(h.Status), portOf(h.NVMe)}
 	held, err := listenerPIDs(ctx, node, ports)
 	if err != nil {
@@ -417,7 +429,7 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 			res["detail"] = "blockvolume exited before serving"
 			return tr.OutcomeUnknown, res
 		case procRunning:
-			if st, ok := readStatus(ctx, node, h.Status, v.Name); ok && st.serving(v.Name) && st.Epoch > v.Epoch {
+			if st, ok := readStatus(ctx, node, h.Status, v.Name); ok && st.serving(v.Name) && epochAdmits(st.Epoch, v.Epoch, sameEpoch) {
 				owners, err := listenerPIDs(ctx, node, []string{portOf(h.Status), portOf(h.NVMe)})
 				if err == nil && contains(owners[portOf(h.Status)], pid) && contains(owners[portOf(h.NVMe)], pid) {
 					v.Epoch, res["epoch"] = st.Epoch, st.Epoch
@@ -437,7 +449,7 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 			}
 		}
 		if time.Now().After(end) {
-			res["detail"] = fmt.Sprintf("not serving above epoch %d from its own listeners within %s", v.Epoch, bound)
+			res["detail"] = fmt.Sprintf("not serving at epoch %s%d from its own listeners within %s", map[bool]string{true: ">= ", false: "> "}[sameEpoch], v.Epoch, bound)
 			return tr.OutcomeUnknown, res
 		}
 		time.Sleep(250 * time.Millisecond)
