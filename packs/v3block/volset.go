@@ -661,6 +661,10 @@ var setChunkRefusals = map[string]bool{
 	// cmd/sw-block/chunk.go: bad usage or a local start check, answered
 	// before the operation is sent (chunkFail with VolumeStatusExitInvalid).
 	"bad_request": true,
+	// core/host/volume/chunk_control.go: a HEAD write that lost its condition
+	// (the generation moved under it): nothing was written, and a retry may
+	// complete (invariant INV-CATALOG-HEAD-CONFLICT-001).
+	"head_conflict": true,
 }
 
 // chunkOutcome maps an `sw-block ops chunk` exit and its JSON error body to
@@ -668,8 +672,15 @@ var setChunkRefusals = map[string]bool{
 // outcome_unknown included whatever its flag says, unknown, for a read of the
 // state to decide.
 func setChunkOutcome(stdout string, code int) (string, string) {
+	r, _, d := setChunkAnswer(stdout, code)
+	return r, d
+}
+
+// setChunkAnswer is setChunkOutcome with the answer's error code ("" for exit 0
+// or an answer without a code).
+func setChunkAnswer(stdout string, code int) (string, string, string) {
 	if code == 0 {
-		return "ok", ""
+		return "ok", "", ""
 	}
 	var e struct {
 		Code      string `json:"code"`
@@ -677,12 +688,12 @@ func setChunkOutcome(stdout string, code int) (string, string) {
 		Retryable bool   `json:"retryable"`
 	}
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &e) != nil || e.Code == "" {
-		return "unknown", fmt.Sprintf("exit %d without an error body", code)
+		return "unknown", "", fmt.Sprintf("exit %d without an error body", code)
 	}
 	if setChunkRefusals[e.Code] {
-		return "refused", e.Code + ": " + e.Message
+		return "refused", e.Code, e.Code + ": " + e.Message
 	}
-	return "unknown", e.Code + ": " + e.Message
+	return "unknown", e.Code, e.Code + ": " + e.Message
 }
 
 // v3VsSnapshot takes a named snapshot of every volume. Required: name.
@@ -722,11 +733,54 @@ func v3VsSnapshotDelete(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		if v.Deleted[name] {
 			return outcome{Result: "ok", Detail: "deleted by an earlier step"}
 		}
-		r, d := s.snapshotDelete(ctx, node, v, name, true)
-		return outcome{Result: r, Detail: d}
+		o := s.deleteRetrying(ctx, node, v, name, headConflictBackoff)
+		if strings.Contains(o.Detail, "attempts:") {
+			actx.Log("  v3_vs_snapshot_delete(%s): %s", v.Name, o.Detail)
+		}
+		return o
 	})
 	s.save(actx)
 	return report(actx, act, "v3_vs_snapshot_delete", outs)
+}
+
+// headConflictRetries and headConflictBackoff: a snapshot delete that loses
+// its HEAD write to the volume's own concurrent writer (its cleaning, a cut)
+// answers head_conflict, which changed nothing; the delete is sent again, as
+// an operator's script would, up to headConflictRetries more times, the n-th
+// retry after n x headConflictBackoff.
+const headConflictRetries = 5
+
+var headConflictBackoff = 200 * time.Millisecond
+
+// deleteRetrying deletes one snapshot through the serving holder, retrying a
+// head_conflict. Every attempt's answer is recorded in the outcome's detail
+// when there was more than one. A delete that still answers head_conflict
+// after the retries is refused (FAIL), never unknown and never ok.
+func (s *vsSet) deleteRetrying(ctx context.Context, node setRunner, v *vsVolume, name string, backoff time.Duration) outcome {
+	var answers []string
+	for n := 0; ; n++ {
+		r, code, d := s.snapshotDelete(ctx, node, v, name, true)
+		if code != "" {
+			answers = append(answers, code)
+		} else {
+			answers = append(answers, r)
+		}
+		if code != "head_conflict" || n == headConflictRetries {
+			detail := d
+			if len(answers) > 1 {
+				detail = strings.TrimSpace(fmt.Sprintf("attempts: %s; %s", strings.Join(answers, ", "), d))
+			}
+			if code == "head_conflict" {
+				return outcome{Result: "refused", Detail: fmt.Sprintf("head_conflict on all %d attempts: %s", len(answers), detail)}
+			}
+			return outcome{Result: r, Detail: detail}
+		}
+		select {
+		case <-ctx.Done():
+			return outcome{Result: "unknown", Detail: fmt.Sprintf("attempts: %s; cancelled before a retry: %v", strings.Join(answers, ", "), ctx.Err())}
+		case <-time.After(time.Duration(n+1) * backoff):
+		}
+	}
 }
 
 // snapshotDelete deletes one snapshot: an operator write of HEAD
@@ -736,7 +790,7 @@ func v3VsSnapshotDelete(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 // chunk` (store direct) is cleaned only at the next periodic pass, hourly by
 // default. Only the move probe permits store-direct deletion while stopped;
 // holderOnly never falls back if the serving holder becomes unavailable.
-func (s *vsSet) snapshotDelete(ctx context.Context, node setRunner, v *vsVolume, name string, holderOnly bool) (string, string) {
+func (s *vsSet) snapshotDelete(ctx context.Context, node setRunner, v *vsVolume, name string, holderOnly bool) (string, string, string) {
 	var stdout string
 	var code int
 	var err error
@@ -747,7 +801,7 @@ func (s *vsSet) snapshotDelete(ctx context.Context, node setRunner, v *vsVolume,
 		out, _, code, err = node.Run(ctx, fmt.Sprintf("curl -s -m 60 -X POST -H 'Content-Type: application/json' --data %s -w '\\n%%{http_code}' %s",
 			shellQuote(string(body)), shellQuote("http://"+v.host().Status+"/chunk/snapshot/delete")))
 		if err != nil || code != 0 {
-			return "unknown", fmt.Sprintf("holder not answering (curl exit %d)", code)
+			return "unknown", "", fmt.Sprintf("holder not answering (curl exit %d)", code)
 		}
 		i := strings.LastIndex(strings.TrimRight(out, "\n"), "\n")
 		stdout, code = out[:max(i, 0)], 1
@@ -759,17 +813,17 @@ func (s *vsSet) snapshotDelete(ctx context.Context, node setRunner, v *vsVolume,
 			shellQuote(v.Name), shellQuote(name), shellQuote(s.Master), shellQuote(s.Filer), shellQuote(s.ChunkPath))
 		stdout, _, code, err = node.Run(ctx, cmd)
 		if err != nil {
-			return "unknown", err.Error()
+			return "unknown", "", err.Error()
 		}
 	}
-	r, d := setChunkOutcome(stdout, code)
+	r, ecode, d := setChunkAnswer(stdout, code)
 	if r == "ok" {
 		if v.Deleted == nil {
 			v.Deleted = map[string]bool{}
 		}
 		v.Deleted[name] = true
 	}
-	return r, d
+	return r, ecode, d
 }
 
 // layoutVolumeDir is the volume's directory in the filer: <name>-<id8>.
@@ -1150,7 +1204,7 @@ func v3VsMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		// An operator write of HEAD between the stop and the move: the clean
 		// move must still be admitted (MoveAdmission.WitCleanAfterOpWrite).
 		if opWrite != "" && v.Name == s.Volumes[sel[0]].Name {
-			if r, d := s.snapshotDelete(ctx, node, v, opWrite, false); r != "ok" {
+			if r, _, d := s.snapshotDelete(ctx, node, v, opWrite, false); r != "ok" {
 				return outcome{Result: r, Detail: "snapshot delete between the stop and the move: " + d}
 			}
 		}
