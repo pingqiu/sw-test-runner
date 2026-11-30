@@ -159,3 +159,38 @@ func TestCollectPathRefusesADirectoryAboveItsBound(t *testing.T) {
 		t.Fatalf("within the default bound: %v %v", out, err)
 	}
 }
+
+// A sparse file is counted at its logical size, what tar would read: a 3 GiB sparse file with almost nothing
+// allocated is refused under the default 2 GiB bound, and no archive is written.
+func TestCollectPathCountsASparseFileAtItsLogicalSize(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "vol")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(srcDir, "volume.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(3 << 30); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	dest := filepath.Join(tmp, "artifacts")
+	node := &infra.Node{IsNative: true}
+	actionPath := srcDir
+	if runtime.GOOS == "windows" {
+		node = &infra.Node{IsLocal: true}
+		actionPath = infra.ToWSLPath(srcDir)
+	}
+	actx := &tr.ActionContext{Nodes: map[string]tr.NodeRunner{"local": node}, Vars: map[string]string{"artifacts_dir": dest},
+		Log: func(string, ...interface{}) {}}
+	_, err = collectPath(context.Background(), actx, tr.Action{Action: "collect_path", Node: "local",
+		Params: map[string]string{"path": actionPath, "name": "vol"}})
+	if err == nil || !strings.Contains(err.Error(), "refusing to archive") {
+		t.Fatalf("a 3 GiB sparse file under the 2 GiB default: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "vol.tgz")); !os.IsNotExist(err) {
+		t.Fatalf("an archive was written for a refused directory: %v", err)
+	}
+}
