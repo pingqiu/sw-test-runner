@@ -661,6 +661,10 @@ var setChunkRefusals = map[string]bool{
 	// cmd/sw-block/chunk.go: bad usage or a local start check, answered
 	// before the operation is sent (chunkFail with VolumeStatusExitInvalid).
 	"bad_request": true,
+	// core/host/volume/chunk_control.go: a HEAD write that lost its condition
+	// (the generation moved under it): nothing was written, and a retry may
+	// complete (invariant INV-CATALOG-HEAD-CONFLICT-001).
+	"head_conflict": true,
 }
 
 // chunkOutcome maps an `sw-block ops chunk` exit and its JSON error body to
@@ -753,9 +757,6 @@ var headConflictBackoff = 200 * time.Millisecond
 // when there was more than one. A delete that still answers head_conflict
 // after the retries is refused (FAIL), never unknown and never ok.
 func (s *vsSet) deleteRetrying(ctx context.Context, node setRunner, v *vsVolume, name string, backoff time.Duration) outcome {
-	if r, _, d := s.snapshotDelete(ctx, node, v, name, true); true { // the previous behaviour: one attempt, its answer as is
-		return outcome{Result: r, Detail: d}
-	}
 	var answers []string
 	for n := 0; ; n++ {
 		r, code, d := s.snapshotDelete(ctx, node, v, name, true)
