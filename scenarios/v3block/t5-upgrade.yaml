@@ -510,7 +510,8 @@ phases:
       - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
       - {action: v3_op_await, node: host, volume: v2, observe: v3_op_maintenance, field: maintenance.passesOk, within_seconds: "{{ maintenance_wait }}"}
       - {action: v3_op_observe, node: host, volume: v2}
-      # Then verify WITH --orphans and --all-snapshots (page "After the upgrade").
+      # Then verify WITH --orphans (page "After the upgrade"); verify checks every
+      # named snapshot itself (the product refuses --all-snapshots since #779).
       - {action: v3_op_verify_orphans, node: host, volume: v1}
       - {action: v3_op_verify_orphans, node: host, volume: v2}
       - {action: v3_op_verify_orphans, node: host, volume: v3}
