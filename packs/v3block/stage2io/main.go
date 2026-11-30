@@ -26,7 +26,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -44,11 +43,7 @@ import (
 
 const blockSize = 4096
 
-type entry struct {
-	LBA uint64 `json:"lba"`
-	SHA string `json:"sha"`
-	Gen uint64 `json:"gen"`
-}
+// entry, appendEntries and readJournal are in journal.go (copied beside this file at build).
 
 // statusErr is a completed command with a non-zero NVMe status. DNR clear (bit 15) means retryable, as for
 // the backend's busy / not-ready refusals; a Linux guest retries those (a measured guest made 6 tries in all).
@@ -163,6 +158,7 @@ func main() {
 	stopFile := fs.String("stop-file", "", "pace: stop once this file exists")
 	maxDur := fs.Duration("max-duration", 2*time.Hour, "pace: stop after this long")
 	devPath := fs.String("dev", "", "a local block device instead of -addr/-nqn")
+	expect := fs.Int("expect", -1, "verify: the number of distinct LBAs the journal must hold (exit 2 otherwise)")
 	_ = fs.Parse(os.Args[2:])
 	var c dev
 	switch {
@@ -188,7 +184,7 @@ func main() {
 	case "write":
 		os.Exit(doWrite(c, *journal, *seed, *gen, *lbas, *flushEvery, *opTimeout))
 	case "verify":
-		os.Exit(doVerify(c, *journal, *opTimeout))
+		os.Exit(doVerify(c, *journal, *expect, *opTimeout))
 	case "zero":
 		os.Exit(doZero(c, *lbas, *opTimeout))
 	case "pace":
@@ -269,11 +265,11 @@ func doWrite(c dev, journal string, seed, gen uint64, spec string, flushEvery in
 		fmt.Fprintln(os.Stderr, "stage2io write:", err)
 		return 2
 	}
-	defer f.Close()
 	jw := bufio.NewWriter(f)
 	start := time.Now()
 	var pending []entry
 	acked, failed := 0, 0
+	var journalErr error
 	var lat []time.Duration
 	for i, l := range lbas {
 		data := block(seed, gen, l)
@@ -291,16 +287,24 @@ func doWrite(c dev, journal string, seed, gen uint64, spec string, flushEvery in
 				failed += len(pending)
 				break
 			}
-			for _, e := range pending {
-				b, _ := json.Marshal(e)
-				jw.Write(append(b, '\n'))
+			if journalErr = appendEntries(jw, pending); journalErr != nil {
+				fmt.Fprintf(os.Stderr, "stage2io write: journal: %v\n", journalErr)
+				break
 			}
 			acked += len(pending)
 			pending = pending[:0]
 			lat = append(lat, time.Since(t0))
 		}
 	}
-	jw.Flush()
+	if journalErr == nil {
+		journalErr = jw.Flush()
+	}
+	if journalErr == nil {
+		journalErr = f.Sync()
+	}
+	if err := f.Close(); journalErr == nil {
+		journalErr = err
+	}
 	el := time.Since(start).Seconds()
 	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
 	p := func(q float64) float64 {
@@ -312,30 +316,31 @@ func doWrite(c dev, journal string, seed, gen uint64, spec string, flushEvery in
 	fmt.Printf("BUSY op=write refusals=%d max_consecutive=%d exhausted=%d\n", bs.refusals, bs.maxConsecutive, bs.exhausted)
 	fmt.Printf("WRITE acked=%d failed=%d seconds=%.1f MBps=%.1f flush_p50_ms=%.1f flush_p99_ms=%.1f\n",
 		acked, failed, el, float64(acked)*blockSize/1e6/el, p(0.5), p(0.99))
+	if journalErr != nil {
+		// the device took the blocks, but the journal that proves them is incomplete: not evidence
+		fmt.Printf("JOURNAL error=%q\n", journalErr.Error())
+		return 2
+	}
 	if failed > 0 {
 		return 1
 	}
 	return 0
 }
 
-func doVerify(c dev, journal string, opTimeout time.Duration) int {
+func doVerify(c dev, journal string, expect int, opTimeout time.Duration) int {
 	var bs busyStats
 	f, err := os.Open(journal)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "stage2io verify:", err)
 		return 2
 	}
-	last := map[uint64]entry{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		var e entry
-		if json.Unmarshal(sc.Bytes(), &e) == nil {
-			if p, ok := last[e.LBA]; !ok || e.Gen >= p.Gen {
-				last[e.LBA] = e
-			}
-		}
-	}
+	last, err := readJournal(f, expect)
 	f.Close()
+	if err != nil {
+		// a journal that is not whole, or does not cover the load, is not evidence: nothing in it is verified
+		fmt.Printf("JOURNAL error=%q\n", err.Error())
+		return 2
+	}
 	if len(last) == 0 {
 		fmt.Println("VERIFY journaled=0 (nothing to verify is a failure)")
 		return 1

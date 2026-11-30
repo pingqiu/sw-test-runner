@@ -21,17 +21,65 @@ import (
 func (e opEnv) stage2io() string { return e.bin + "/stage2io" }
 
 var (
-	loadModes  = map[string]string{"write": "load", "verify": "load_verify", "zero": "load_zero"}
-	lbaSpecRe  = regexp.MustCompile(`^[0-9:,-]{1,256}$`)
-	absPathRe  = regexp.MustCompile(`^/[A-Za-z0-9_./-]{1,255}$`)
-	loadCounts = regexp.MustCompile(`\b(written|verified|mismatched|read_errors|zero|nonzero|journaled|ok)=([0-9]+)`)
+	loadModes = map[string]string{"write": "load", "verify": "load_verify", "zero": "load_zero"}
+	lbaSpecRe = regexp.MustCompile(`^[0-9:,-]{1,256}$`)
+	absPathRe = regexp.MustCompile(`^/[A-Za-z0-9_./-]{1,255}$`)
+	// the tool's own summary lines: WRITE acked=N failed=N ..., VERIFY journaled=N ok=N mismatched=N read_errors=N,
+	// ZERO checked=N zero=N nonzero_or_error=N
+	loadSummary = map[string]*regexp.Regexp{
+		"write":  regexp.MustCompile(`(?m)^WRITE acked=([0-9]+) failed=([0-9]+) `),
+		"verify": regexp.MustCompile(`(?m)^VERIFY journaled=([0-9]+) ok=([0-9]+) mismatched=([0-9]+) read_errors=([0-9]+)$`),
+		"zero":   regexp.MustCompile(`(?m)^ZERO checked=([0-9]+) zero=([0-9]+) nonzero_or_error=([0-9]+)$`),
+	}
 )
+
+// countLBAs is the number of distinct LBAs of a stage2io SPEC (N, A-B inclusive, stride:FROM:STEP:COUNT, comma
+// separated), or an error for a spec stage2io would refuse; a load is bound to it.
+func countLBAs(spec string) (int, error) {
+	seen := map[uint64]bool{}
+	for _, part := range strings.Split(spec, ",") {
+		switch {
+		case strings.HasPrefix(part, "stride:"):
+			f := strings.Split(part, ":")
+			if len(f) != 4 {
+				return 0, fmt.Errorf("lbas %q", part)
+			}
+			from, e1 := strconv.ParseUint(f[1], 10, 64)
+			step, e2 := strconv.ParseUint(f[2], 10, 64)
+			n, e3 := strconv.ParseUint(f[3], 10, 64)
+			if e1 != nil || e2 != nil || e3 != nil || step == 0 || n == 0 || n > 1<<28 {
+				return 0, fmt.Errorf("lbas %q", part)
+			}
+			for i := uint64(0); i < n; i++ {
+				seen[from+i*step] = true
+			}
+		case strings.Contains(part, "-"):
+			a, bs, _ := strings.Cut(part, "-")
+			lo, e1 := strconv.ParseUint(a, 10, 64)
+			hi, e2 := strconv.ParseUint(bs, 10, 64)
+			if e1 != nil || e2 != nil || hi < lo || hi-lo >= 1<<28 {
+				return 0, fmt.Errorf("lbas %q", part)
+			}
+			for l := lo; l <= hi; l++ {
+				seen[l] = true
+			}
+		default:
+			l, err := strconv.ParseUint(part, 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("lbas %q", part)
+			}
+			seen[l] = true
+		}
+	}
+	return len(seen), nil
+}
 
 type loadSpec struct {
 	mode, lbas, journal string
 	seed, gen           uint64
 	flush               int
 	bound               time.Duration
+	expect              int // the blocks the load covers: write and zero from lbas, verify from expect_blocks
 }
 
 // v3OpLoad writes, verifies or zero-checks a range of the volume's blocks through its kernel block device with
@@ -75,6 +123,18 @@ func parseLoad(act tr.Action, actx *tr.ActionContext) (loadSpec, map[string]any,
 	if s.mode != "zero" && !absPathRe.MatchString(s.journal) {
 		return s, nil, errors.New("v3_op_load: journal (an absolute path) is required for write and verify")
 	}
+	if s.mode == "verify" {
+		s.expect = actions.ParseInt(optionalParam(act, "expect_blocks"), 0)
+		if s.expect < 1 {
+			return s, nil, errors.New("v3_op_load: expect_blocks (the blocks the journal must cover) is required for verify")
+		}
+	} else {
+		n, err := countLBAs(s.lbas)
+		if err != nil {
+			return s, nil, fmt.Errorf("v3_op_load: %w", err)
+		}
+		s.expect = n
+	}
 	s.seed = uint64(actions.ParseInt(optionalParam(act, "seed"), 7))
 	s.gen = uint64(actions.ParseInt(optionalParam(act, "gen"), 1))
 	s.flush = actions.ParseInt(optionalParam(act, "flush_every"), 64)
@@ -82,7 +142,7 @@ func parseLoad(act tr.Action, actx *tr.ActionContext) (loadSpec, map[string]any,
 	if s.flush < 1 || s.bound <= 0 {
 		return s, nil, errors.New("v3_op_load: flush_every and timeout_seconds must be positive")
 	}
-	args := map[string]any{"mode": s.mode}
+	args := map[string]any{"mode": s.mode, "blocks": s.expect}
 	switch s.mode {
 	case "write":
 		args["lbas"], args["journal"], args["seed"], args["gen"], args["flush_every"] = s.lbas, s.journal, s.seed, s.gen, s.flush
@@ -102,7 +162,7 @@ func (e opEnv) loadCommand(s loadSpec, dev string) string {
 		cmd = append(cmd, "-journal", shellQuote(s.journal), "-seed", strconv.FormatUint(s.seed, 10),
 			"-gen", strconv.FormatUint(s.gen, 10), "-lbas", shellQuote(s.lbas), "-flush-every", strconv.Itoa(s.flush))
 	case "verify":
-		cmd = append(cmd, "-journal", shellQuote(s.journal))
+		cmd = append(cmd, "-journal", shellQuote(s.journal), "-expect", strconv.Itoa(s.expect))
 	case "zero":
 		cmd = append(cmd, "-lbas", shellQuote(s.lbas))
 	}
@@ -122,11 +182,8 @@ func (e opEnv) runLoad(ctx context.Context, node runner, v *opVolume, s loadSpec
 	defer cancel()
 	t0 := time.Now()
 	stdout, stderr, code, err := node.RunRoot(lctx, e.loadCommand(s, dev))
-	res := map[string]any{"device": dev, "exit": code, "seconds": time.Since(t0).Seconds()}
-	for _, m := range loadCounts.FindAllStringSubmatch(stdout, -1) {
-		n, _ := strconv.Atoi(m[2])
-		res[m[1]] = n
-	}
+	res := map[string]any{"device": dev, "exit": code, "seconds": time.Since(t0).Seconds(), "summary": firstLines(stdout, 3)}
+	covered, summaryWhy := summaryCovers(s, stdout)
 	if s.mode != "zero" {
 		if sum, _, c, _ := node.Run(ctx, "sha256sum "+shellQuote(s.journal)+" | cut -c1-64"); c == 0 {
 			res["journal_sha256"] = strings.TrimSpace(sum)
@@ -136,8 +193,12 @@ func (e opEnv) runLoad(ctx context.Context, node runner, v *opVolume, s loadSpec
 	case err != nil:
 		res["detail"] = err.Error()
 		return tr.OutcomeUnknown, res, ""
-	case code == 0:
+	case code == 0 && covered:
 		return tr.OutcomeOK, res, ""
+	case code == 0:
+		// exit 0 without a summary that covers the whole load is not a load of the volume
+		res["detail"] = summaryWhy
+		return tr.OutcomeUnknown, res, ""
 	case code == 1:
 		res["detail"] = firstLine(stdout)
 		return tr.OutcomeOK, res, firstLine(stdout)
@@ -145,6 +206,32 @@ func (e opEnv) runLoad(ctx context.Context, node runner, v *opVolume, s loadSpec
 		res["detail"] = firstLine(stderr + " " + stdout)
 		return tr.OutcomeUnknown, res, ""
 	}
+}
+
+// summaryCovers checks the tool's own summary against the load: every block acked (write), journaled, read back
+// equal and none unread (verify), checked and zero (zero).
+func summaryCovers(s loadSpec, stdout string) (bool, string) {
+	m := loadSummary[s.mode].FindStringSubmatch(stdout)
+	if m == nil {
+		return false, "no " + strings.ToUpper(s.mode) + " summary from stage2io"
+	}
+	n := make([]int, len(m)-1)
+	for i := range n {
+		n[i], _ = strconv.Atoi(m[i+1])
+	}
+	ok := false
+	switch s.mode {
+	case "write":
+		ok = n[0] == s.expect && n[1] == 0
+	case "verify":
+		ok = n[0] == s.expect && n[1] == s.expect && n[2] == 0 && n[3] == 0
+	case "zero":
+		ok = n[0] == s.expect && n[1] == s.expect && n[2] == 0
+	}
+	if !ok {
+		return false, fmt.Sprintf("summary %q does not cover the load of %d blocks", m[0], s.expect)
+	}
+	return true, ""
 }
 
 // cutCounters is Chunk.Stats of GET /status/durable: whether any cut of this holder process has published.

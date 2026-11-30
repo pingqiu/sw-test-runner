@@ -20,10 +20,10 @@ func durable(cutsOK, cutSeq int) string {
 // The load runs stage2io on the kernel's device of the volume, never over a second NVMe/TCP connection.
 func TestLoadRunsOnTheKernelDevice(t *testing.T) {
 	v, _, e := testVolume()
-	n := (&fakeNode{}).on("/sys/class/nvme", ok(oneDevice)).on("stage2io", ok("written=4096 journaled=4096\n")).on("sha256sum", ok("ab\n"))
-	s := loadSpec{mode: "write", lbas: "0-4095", journal: "/w/j.jsonl", seed: 7, gen: 1, flush: 64, bound: time.Minute}
+	n := (&fakeNode{}).on("/sys/class/nvme", ok(oneDevice)).on("stage2io", ok(writeOK)).on("sha256sum", ok("ab\n"))
+	s := loadSpec{mode: "write", lbas: "0-4095", journal: "/w/j.jsonl", seed: 7, gen: 1, flush: 64, bound: time.Minute, expect: 4096}
 	r, res, failed := e.runLoad(context.Background(), n, v, s)
-	if r != tr.OutcomeOK || failed != "" || res["written"] != 4096 || res["journal_sha256"] != "ab" {
+	if r != tr.OutcomeOK || failed != "" || res["journal_sha256"] != "ab" {
 		t.Fatalf("%s %v %q", r, res, failed)
 	}
 	if !n.issued("/b/stage2io write -dev /dev/nvme3n1 -journal /w/j.jsonl -seed 7 -gen 1 -lbas 0-4095 -flush-every 64") {
@@ -37,10 +37,54 @@ func TestLoadRunsOnTheKernelDevice(t *testing.T) {
 // A read-back that differs is the device's answer: recorded ok with the counts, and the step fails on it.
 func TestLoadMismatchIsRecordedAndFailsTheStep(t *testing.T) {
 	v, _, e := testVolume()
-	n := (&fakeNode{}).on("/sys/class/nvme", ok(oneDevice)).on("stage2io", fakeAnswer{out: "verified=4095 mismatched=1\n", code: 1}).on("sha256sum", ok("ab\n"))
-	r, res, failed := e.runLoad(context.Background(), n, v, loadSpec{mode: "verify", journal: "/w/j.jsonl", bound: time.Minute})
-	if r != tr.OutcomeOK || failed == "" || res["mismatched"] != 1 {
+	n := (&fakeNode{}).on("/sys/class/nvme", ok(oneDevice)).on("stage2io", fakeAnswer{out: "VERIFY journaled=4096 ok=4095 mismatched=1 read_errors=0\n", code: 1}).on("sha256sum", ok("ab\n"))
+	r, res, failed := e.runLoad(context.Background(), n, v, loadSpec{mode: "verify", journal: "/w/j.jsonl", bound: time.Minute, expect: 4096})
+	if r != tr.OutcomeOK || failed == "" {
 		t.Fatalf("%s %v %q", r, res, failed)
+	}
+	if !n.issued("-journal /w/j.jsonl -expect 4096") {
+		t.Fatalf("the read-back is not bound to the load's size: %v", n.calls)
+	}
+}
+
+const writeOK = "BUSY op=write refusals=0 max_consecutive=0 exhausted=0\nWRITE acked=4096 failed=0 seconds=1.0 MBps=16.0 flush_p50_ms=1.0 flush_p99_ms=2.0\n"
+
+// Exit 0 alone is not a load: the tool's own summary must cover every block the step asked for.
+func TestLoadNeedsASummaryCoveringTheLoad(t *testing.T) {
+	v, _, e := testVolume()
+	for name, c := range map[string]struct {
+		mode, out string
+		expect    int
+		want      string
+	}{
+		"write, all acked":          {"write", writeOK, 4096, tr.OutcomeOK},
+		"write, fewer acked":        {"write", "WRITE acked=4000 failed=0 seconds=1\n", 4096, tr.OutcomeUnknown},
+		"write, no summary":         {"write", "done\n", 4096, tr.OutcomeUnknown},
+		"verify, all equal":         {"verify", "VERIFY journaled=4096 ok=4096 mismatched=0 read_errors=0\n", 4096, tr.OutcomeOK},
+		"verify, a smaller journal": {"verify", "VERIFY journaled=100 ok=100 mismatched=0 read_errors=0\n", 4096, tr.OutcomeUnknown},
+		"zero, all zero":            {"zero", "ZERO checked=8 zero=8 nonzero_or_error=0\n", 8, tr.OutcomeOK},
+		"zero, fewer checked":       {"zero", "ZERO checked=4 zero=4 nonzero_or_error=0\n", 8, tr.OutcomeUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := (&fakeNode{}).on("/sys/class/nvme", ok(oneDevice)).on("stage2io", ok(c.out)).on("sha256sum", ok("ab\n"))
+			s := loadSpec{mode: c.mode, lbas: "0-7", journal: "/w/j.jsonl", bound: time.Minute, expect: c.expect}
+			if r, res, _ := e.runLoad(context.Background(), n, v, s); r != c.want {
+				t.Fatalf("%s %v", r, res)
+			}
+		})
+	}
+}
+
+func TestCountLBAs(t *testing.T) {
+	for spec, want := range map[string]int{"0-4095": 4096, "5": 1, "0-9,5-14": 15, "stride:0:8:4": 4, "0-3,stride:0:2:4": 6} {
+		if n, err := countLBAs(spec); err != nil || n != want {
+			t.Errorf("%s: %d %v, want %d", spec, n, err, want)
+		}
+	}
+	for _, bad := range []string{"", "9-1", "a", "stride:0:0:4", "stride:1:2", "0-"} {
+		if _, err := countLBAs(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }
 

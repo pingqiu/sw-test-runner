@@ -46,6 +46,18 @@ topology:
 phases:
   - name: build
     actions:
+      # the size parameters must agree: a load of fewer blocks than the volume is not a load of the volume
+      - action: exec
+        node: host
+        timeout: 10s
+        env.SIZE: "{{ size_bytes }}"
+        env.BLOCKS: "{{ blocks }}"
+        env.LAST: "{{ last_lba }}"
+        cmd: |
+          set -eu
+          [ "$SIZE" -gt 0 ] && [ "$BLOCKS" -gt 0 ] || { echo "size_bytes and blocks must be positive" >&2; exit 2; }
+          [ "$SIZE" -eq $(( BLOCKS * 4096 )) ] || { echo "size_bytes $SIZE is not blocks $BLOCKS x 4096" >&2; exit 2; }
+          [ "$LAST" -eq $(( BLOCKS - 1 )) ] || { echo "last_lba $LAST is not blocks - 1" >&2; exit 2; }
       - action: exec
         node: host
         timeout: 30s
@@ -68,6 +80,8 @@ phases:
           for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
           for t in v3ctl stage2io; do
             d="$SRC/.runner-$t-$$"; mkdir "$d"; tail -n +2 "$PACK/$t/main.go" > "$d/main.go"
+            # stage2io's journal is a package of the runner (tested there); it builds here as package main
+            [ "$t" = stage2io ] && sed 's/^package stage2io$/package main/' "$PACK/$t/journal.go" > "$d/journal.go"
             (cd "$SRC" && go build -o "$WORK/bin/$t" "./$(basename "$d")"); rm -r "$d"
           done
           cat "$WORK/product.sha"
@@ -137,14 +151,14 @@ phases:
       - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.cut.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_op_snapshot, node: host, volume: src, name: s1, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.snap.progress"}
       - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.cut.jsonl"}
-      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.jsonl", timeout_seconds: "{{ load_seconds }}"}
+      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ blocks }}", timeout_seconds: "{{ load_seconds }}"}
 
   - name: restore
     actions:
       - {action: v3_op_restore, node: host, volume: src, snapshot: s1, target_volume: tgt}
       - {action: v3_op_attach, node: host, volume: tgt, blocks: "{{ blocks }}", ready_seconds: "300"}
       # the target reads back the source's journal: every block as the snapshot holds it (a full read-fill)
-      - {action: v3_op_load, node: host, volume: tgt, mode: verify, journal: "{{ work }}/journal/src.jsonl", timeout_seconds: "{{ load_seconds }}"}
+      - {action: v3_op_load, node: host, volume: tgt, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ blocks }}", timeout_seconds: "{{ load_seconds }}"}
 
   - name: delete
     actions:
