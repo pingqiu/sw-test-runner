@@ -397,20 +397,14 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 		return fail("mkdir")
 	}
 	logPath := fmt.Sprintf("%s/%s.%d.log", e.root, h.Server, time.Now().UnixNano())
-	stdout, stderr, code, err := node.Run(ctx, e.launchOwned("blockvolume-"+h.Server,
-		shellQuote(e.bin+"/blockvolume")+" "+strings.Join(quoteAll(e.volumeArgs(v, h, blocks)), " "), logPath))
-	pid := strings.TrimSpace(stdout)
-	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
-		return fail("start: " + firstLine(stderr))
-	}
-	start, state := procStart(ctx, node, pid)
+	pid, start, why := e.startOwned(ctx, node, "blockvolume-"+h.Server,
+		shellQuote(e.bin+"/blockvolume")+" "+strings.Join(quoteAll(e.volumeArgs(v, h, blocks)), " "), logPath)
 	res := map[string]any{"pid": pid, "pid_start": start, "log": logPath, "layout_id": v.LayoutID}
-	if state != procRunning {
-		res["detail"] = "blockvolume exited at once, or its identity could not be read"
+	if why != "" {
+		res["detail"] = "start: " + why
 		return tr.OutcomeUnknown, res
 	}
 	v.PID, v.PIDStart = pid, start
-	// with an ownership script the launch recorded itself before it became blockvolume (launchOwned)
 	end := time.Now().Add(bound)
 	for {
 		switch procState(ctx, node, pid, start) {
@@ -445,29 +439,74 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 	}
 }
 
-// launchOwned is the shell command that starts cmd in its own session with output to logPath, and prints its pid.
-// With an ownership script, the started shell first records ITSELF (its pid and start time) as name and only then
-// execs cmd: exec keeps the pid and the start time, so the recorded identity is cmd's, and a failed record exits
-// (97) before cmd ever runs. No child exists that the run does not own. Without one, cmd starts directly.
-func (e opEnv) launchOwned(name, cmd, logPath string) string {
-	if e.ownScript == "" {
-		return fmt.Sprintf("setsid %s >%s 2>&1 </dev/null & echo $!", cmd, shellQuote(logPath))
+// launchOwned is the shell command that starts cmd in its own session (it leads its process group) with output to
+// logPath. The started shell first records ITSELF (its pid and start time) as name with the ownership script, when
+// one is configured; only after that succeeds does it write that same (pid, start) to idFile, and then it execs cmd.
+// exec keeps the pid and the start time, so the tuple in idFile is cmd's, and a failed record exits (97) before cmd
+// runs and before any tuple exists. The caller adopts the tuple from idFile and nothing else (startOwned).
+func (e opEnv) launchOwned(name, cmd, logPath, idFile string) string {
+	record := ""
+	if e.ownScript != "" {
+		record = fmt.Sprintf("bash %s record %s %s %s $$ || exit 97; ", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner), shellQuote(name))
 	}
-	inner := fmt.Sprintf("bash %s record %s %s %s $$ || exit 97; exec %s", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner), shellQuote(name), cmd)
-	return fmt.Sprintf("setsid bash -c %s >%s 2>&1 </dev/null & echo $!", shellQuote(inner), shellQuote(logPath))
+	inner := fmt.Sprintf(`%ss=$(cat /proc/$$/stat) || exit 98; s=${s##*) }; set -- $s; echo "$$ ${20}" > %s.tmp && mv %s.tmp %s || exit 98; exec %s`,
+		record, shellQuote(idFile), shellQuote(idFile), shellQuote(idFile), cmd)
+	return fmt.Sprintf("rm -f %s; setsid bash -c %s >%s 2>&1 </dev/null & echo $!", shellQuote(idFile), shellQuote(inner), shellQuote(logPath))
+}
+
+// startOwned launches cmd (launchOwned) and adopts the identity its launcher recorded and published, never one read
+// later: it waits (5 s) for the id file, requires its pid to be the launched one, and requires that (pid, start)
+// still runs. A launch that published nothing (its record failed, or it exited) is not started.
+func (e opEnv) startOwned(ctx context.Context, node runner, name, cmd, logPath string) (string, string, string) {
+	idFile := logPath + ".id"
+	stdout, stderr, code, err := node.Run(ctx, e.launchOwned(name, cmd, logPath, idFile))
+	launched := strings.TrimSpace(stdout)
+	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(launched) {
+		return "", "", "launch: " + firstLine(stderr)
+	}
+	idRe := regexp.MustCompile(`^([0-9]+) ([0-9]+)$`)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		out, _, c, _ := node.Run(ctx, "cat "+shellQuote(idFile)+" 2>/dev/null")
+		if m := idRe.FindStringSubmatch(strings.TrimSpace(out)); c == 0 && m != nil {
+			if m[1] != launched {
+				return "", "", fmt.Sprintf("the id file names pid %s, the launch was pid %s", m[1], launched)
+			}
+			if procState(ctx, node, m[1], m[2]) != procRunning {
+				return "", "", "the recorded process (pid " + m[1] + ") is not running"
+			}
+			return m[1], m[2], ""
+		}
+		if time.Now().After(end) {
+			return "", "", "no identity published within 5 s (its ownership record failed, or it exited)"
+		}
+	}
 }
 
 // killOwned sends sig to (pid, start) only while the pid still names that process: the start time is read and
-// compared in the same command that signals, so a recycled pid is never signalled. It answers "" when signalled,
-// else why not.
+// compared in the same command that signals (signalOwned). It answers "" when signalled, else why not.
 func killOwned(ctx context.Context, node runner, pid, start, sig string) string {
+	return signalOwned(ctx, node, pid, start, sig, false)
+}
+
+// killOwnedGroup is killOwned for the whole process group a launchOwned process leads (a loop and its children).
+func killOwnedGroup(ctx context.Context, node runner, pid, start, sig string) string {
+	return signalOwned(ctx, node, pid, start, sig, true)
+}
+
+// signalOwned checks the start time and signals in one shell command. That narrows the gap between the check and
+// the signal; it does not close it (it is not a pidfd operation).
+func signalOwned(ctx context.Context, node runner, pid, start, sig string, group bool) string {
 	if !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) || !regexp.MustCompile(`^[0-9]+$`).MatchString(start) {
 		return "no recorded identity (pid and start time)"
 	}
 	if sig != "KILL" && sig != "TERM" {
 		return "signal " + sig
 	}
-	cmd := fmt.Sprintf(`s=$(cat /proc/%[1]s/stat 2>/dev/null) || { echo absent; exit 0; }; s=${s##*) }; set -- $s; [ "${20}" = %[2]s ] || { echo other; exit 0; }; kill -%[3]s %[1]s && echo signalled`, pid, start, sig)
+	target := pid
+	if group {
+		target = "-- -" + pid
+	}
+	cmd := fmt.Sprintf(`s=$(cat /proc/%[1]s/stat 2>/dev/null) || { echo absent; exit 0; }; s=${s##*) }; set -- $s; [ "${20}" = %[2]s ] || { echo other; exit 0; }; kill -%[3]s %[4]s && echo signalled`, pid, start, sig, target)
 	stdout, stderr, code, err := node.Run(ctx, cmd)
 	switch out := strings.TrimSpace(stdout); {
 	case err != nil || code != 0:

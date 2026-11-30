@@ -175,16 +175,16 @@ func TestCutTimeoutAndProgress(t *testing.T) {
 	}
 }
 
-// The launch records itself before it becomes the command; a failed record exits before the command runs.
-func TestLaunchOwnedRecordsBeforeItRuns(t *testing.T) {
+// The launch records itself, and only then publishes its own (pid, start) and becomes the command; a failed record
+// exits before the command runs and before any identity exists.
+func TestLaunchOwnedRecordsThenPublishesThenRuns(t *testing.T) {
 	e := opEnv{ownScript: "/o/own.sh", work: "/w", owner: "tok"}
-	got := e.launchOwned("blockvolume-a-v1", "/b/blockvolume --x", "/r/a.log")
-	inner := "bash /o/own.sh record /w tok blockvolume-a-v1 $$ || exit 97; exec /b/blockvolume --x"
-	if !strings.Contains(got, shellQuote(inner)) || !strings.HasPrefix(got, "setsid bash -c ") {
+	got := e.launchOwned("blockvolume-a-v1", "/b/blockvolume --x", "/r/a.log", "/r/a.log.id")
+	rec := strings.Index(got, "record /w tok blockvolume-a-v1 $$ || exit 97")
+	pub := strings.Index(got, `echo "$$ ${20}" > /r/a.log.id.tmp`)
+	run := strings.Index(got, "exec /b/blockvolume --x")
+	if rec < 0 || pub < rec || run < pub || !strings.HasPrefix(got, "rm -f /r/a.log.id; setsid bash -c ") {
 		t.Fatalf("%s", got)
-	}
-	if plain := (opEnv{}).launchOwned("x", "/b/cmd", "/r/x.log"); plain != "setsid /b/cmd >/r/x.log 2>&1 </dev/null & echo $!" {
-		t.Fatalf("%s", plain)
 	}
 }
 
@@ -248,15 +248,31 @@ func TestStopSamplerJoinsOrFails(t *testing.T) {
 	}
 }
 
-// A sampler whose ownership record failed has exited: it is not reported as started.
-func TestStartSamplerNeedsARunningSampler(t *testing.T) {
+// The caller adopts the identity the launcher published, never a later lookup: a pid now naming another process,
+// an id file naming another pid, or no id file at all is not a started process, and nothing is signalled.
+func TestStartOwnedAdoptsOnlyThePublishedIdentity(t *testing.T) {
 	e := opEnv{ownScript: "/o/own.sh", work: "/w", owner: "tok"}
-	n := (&fakeNode{}).on("setsid", ok("77\n")).on("/proc/77/stat", ok("absent\n"))
-	if _, _, why := startSampler(context.Background(), n, e, "sampler-v1", "true", "/w/s.log"); why == "" {
-		t.Fatal("a sampler that exited was reported started")
-	}
-	m := (&fakeNode{}).on("setsid", ok("77\n")).on("/proc/77/stat", ok("start 88\n"))
-	if pid, start, why := startSampler(context.Background(), m, e, "sampler-v1", "true", "/w/s.log"); why != "" || pid != "77" || start != "88" {
-		t.Fatalf("%s %s %q", pid, start, why)
+	ctx := context.Background()
+	nl := string(rune(10))
+	for name, c := range map[string]struct {
+		id   fakeAnswer
+		proc string
+		want string
+	}{
+		"published and running":         {ok("77 88" + nl), "start 88" + nl, ""},
+		"the pid now names another":     {ok("77 88" + nl), "start 99" + nl, "not running"},
+		"the id file names another pid": {ok("78 88" + nl), "start 88" + nl, "the launch was pid 77"},
+		"nothing published":             {fakeAnswer{code: 1}, "start 88" + nl, "no identity published"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := (&fakeNode{}).on("setsid", ok("77"+nl)).on("s.log.id 2>", c.id).on("/proc/77/stat", ok(c.proc))
+			pid, start, why := e.startOwned(ctx, n, "sampler-v1", "true", "/w/s.log")
+			if c.want == "" && (why != "" || pid != "77" || start != "88") || c.want != "" && !strings.Contains(why, c.want) {
+				t.Fatalf("%s %s %q", pid, start, why)
+			}
+			if n.issued("kill ") {
+				t.Fatal("a signal was sent while starting")
+			}
+		})
 	}
 }

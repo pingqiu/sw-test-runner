@@ -379,20 +379,9 @@ func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	return map[string]string{"value": pid}, nil
 }
 
-// startSampler launches the loop owned (launchOwned: recorded before it runs) and answers its identity once it
-// runs; a launch whose record failed exits before the loop, and is answered as not started.
+// startSampler launches the loop owned and adopts the identity its launcher published (startOwned).
 func startSampler(ctx context.Context, node runner, e opEnv, name, loop, logPath string) (string, string, string) {
-	stdout, stderr, code, err := node.Run(ctx, e.launchOwned(name, "bash -c "+shellQuote(loop), logPath))
-	pid := strings.TrimSpace(stdout)
-	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
-		return "", "", "launch: " + firstLine(stderr)
-	}
-	time.Sleep(500 * time.Millisecond) // past the ownership record: a failed record has exited by now
-	start, state := procStart(ctx, node, pid)
-	if state != procRunning {
-		return "", "", "the sampler is not running (its ownership record failed, or it exited at once)"
-	}
-	return pid, start, ""
+	return e.startOwned(ctx, node, name, "bash -c "+shellQuote(loop), logPath)
 }
 
 // stopSampler stops the sampler by its stop file and joins it by its identity within bound; the receipt is the
@@ -406,7 +395,7 @@ func stopSampler(ctx context.Context, node runner, out, pid, start string, bound
 		return 0, "the stop file could not be written"
 	}
 	if why := waitGone(ctx, node, pid, start, bound); why != "" {
-		_ = killOwned(ctx, node, pid, start, "KILL")
+		_ = killOwnedGroup(ctx, node, pid, start, "KILL")
 		return 0, "the sampler did not stop within " + bound.String() + ": " + why
 	}
 	stdout, _, code, err := node.Run(ctx, "wc -l < "+shellQuote(out))

@@ -98,6 +98,7 @@ func TestStartHolderDoesNotCreditAnotherServiceWhenItsChildDied(t *testing.T) {
 		on("ss -Hltnp", ok(""), ok("LISTEN 0 4096 127.0.0.1:21012 0.0.0.0:* users:((\"blockvolume\",pid=777,fd=9))")).
 		on("mkdir -p", ok("")).
 		on("setsid", ok("4242\n")).
+		on(".log.id 2>", ok("4242 100\n")).
 		on("/proc/4242", ok("start 100\n"), ok("absent\n")).
 		on("/status?volume=v1", ok(servingV1))
 	out, res := e.startHolder(context.Background(), f, v, h, 64, 2*time.Second)
@@ -117,6 +118,7 @@ func TestStartHolderRequiresTheChildToHoldItsListeners(t *testing.T) {
 		on("ss -Hltnp", ok(""), ok("LISTEN 0 4096 127.0.0.1:21012 0.0.0.0:* users:((\"other\",pid=777,fd=9))\nLISTEN 0 4096 127.0.0.1:21013 0.0.0.0:* users:((\"other\",pid=777,fd=10))")).
 		on("mkdir -p", ok("")).
 		on("setsid", ok("4242\n")).
+		on(".log.id 2>", ok("4242 100\n")).
 		on("/proc/4242", ok("start 100\n")).
 		on("/status?volume=v1", ok(servingV1))
 	out, res := e.startHolder(context.Background(), f, v, h, 64, 600*time.Millisecond)
@@ -137,6 +139,7 @@ func TestStartHolderReadyFromItsOwnListeners(t *testing.T) {
 		on("ss -Hltnp", ok(""), ok(own)).
 		on("mkdir -p", ok("")).
 		on("setsid", ok("4242\n")).
+		on(".log.id 2>", ok("4242 100\n")).
 		on("/proc/4242", ok("start 100\n")).
 		on("/status?volume=v1", ok(servingV1)).
 		on("nvme-fabrics", ok("")).
