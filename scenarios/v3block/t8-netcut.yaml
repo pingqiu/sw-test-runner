@@ -330,6 +330,11 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1}
       # host 1 (v2, the root namespace) observed serving during the cut
       - {action: v3_op_observe, node: host, volume: v2}
+      # NH V3, the one-holder rule: inside the cut, ask each host the cut
+      # leaves about each volume whose holder is cut off (v1 on host 1), and
+      # host 1 about its own (v2), through the bracketed serving look
+      # (v3_op_cut_look: status reads only, nothing sent to host 0).
+      - {action: v3_op_cut_look, node: host, cut_host: host0}
       - {action: v3_op_fault_restore_net, node: host}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ heal_wait_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v1}
