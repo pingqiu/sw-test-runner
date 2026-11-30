@@ -258,7 +258,12 @@ share a 30-second deadline. It prints one JSON result:
   the event limit reached, or empty lists without the required delete evidence.
 
 Operation events are matched by operation ID, resource ID and operation name;
-their timestamps, not list order, determine the latest status. See the
+their timestamps, not list order, determine the latest status. A non-terminal
+latest status (Started, Accepted) is settled only by a later terminal event with
+the same correlation ID, resource ID and operation name (an asynchronous
+operation logs its completion under another operation ID), or, for a write, by a
+later successful delete of the same resource (a VM create writes its OS disk
+implicitly, with no completion of that write). See the
 [Azure activity schema](https://learn.microsoft.com/en-us/azure/azure-monitor/platform/activity-log-schema)
 and [CLI query](https://learn.microsoft.com/en-us/cli/azure/monitor/activity-log#az-monitor-activity-log-list).
 

@@ -129,6 +129,10 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 	// ID with the request's correlation ID: the latest terminal time per
 	// correlation, resource and operation.
 	completed := map[string]time.Time{}
+	// A VM create writes its OS disk implicitly, with no completion of that
+	// disk write: the latest successful delete per resource settles a write
+	// pending before it.
+	removed := map[string]time.Time{}
 	var deleted, written time.Time
 	for _, event := range events {
 		if !strings.EqualFold(event.Category.Value, "Administrative") {
@@ -158,6 +162,11 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 				completed[ckey] = at
 			}
 		}
+		if strings.HasSuffix(op, "/delete") && strings.EqualFold(event.Status.Value, "Succeeded") {
+			if res := strings.ToLower(event.ResourceID); at.After(removed[res]) {
+				removed[res] = at
+			}
+		}
 		if strings.HasSuffix(strings.ToLower(event.ResourceID), "/providers/microsoft.compute/virtualmachines/"+strings.ToLower(vm)) {
 			if op == "microsoft.compute/virtualmachines/delete" && strings.EqualFold(event.Status.Value, "Succeeded") && at.After(deleted) {
 				deleted = at
@@ -176,9 +185,13 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 		}
 		e := operation.event
 		ckey := strings.ToLower(e.CorrelationID + "|" + e.ResourceID + "|" + e.OperationName.Value)
-		if done, ok := completed[ckey]; e.CorrelationID == "" || !ok || !done.After(operation.at) {
-			return unknown("mutation has no terminal activity status")
+		if done, ok := completed[ckey]; e.CorrelationID != "" && ok && done.After(operation.at) {
+			continue
 		}
+		if strings.HasSuffix(strings.ToLower(e.OperationName.Value), "/write") && removed[strings.ToLower(e.ResourceID)].After(operation.at) {
+			continue
+		}
+		return unknown("mutation has no terminal activity status")
 	}
 	remaining := make([]string, 0, len(ids))
 	for _, id := range ids {
