@@ -89,6 +89,15 @@ func settleScope(id, rg, sub string) bool {
 type settleActivity struct {
 	Category, OperationName, Status         struct{ Value string }
 	OperationID, ResourceID, EventTimestamp string
+	CorrelationID                           string
+}
+
+func terminalStatus(status string) bool {
+	switch strings.ToLower(status) {
+	case "succeeded", "failed", "canceled", "cancelled":
+		return true
+	}
+	return false
 }
 
 func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, string) {
@@ -116,6 +125,13 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 		conflicting bool
 	}
 	latest := map[string]observed{}
+	// Per operation chain (operation ID, resource, operation): its first event
+	// and whether any of its events is non-terminal. An asynchronous operation
+	// logs Started/Accepted under the request's operation ID and its
+	// completion as a chain of terminal events only, under another operation
+	// ID with the same correlation ID.
+	first := map[string]time.Time{}
+	nonTerminal := map[string]bool{}
 	var deleted, written time.Time
 	for _, event := range events {
 		if !strings.EqualFold(event.Category.Value, "Administrative") {
@@ -139,6 +155,12 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 			old.conflicting = true
 			latest[key] = old
 		}
+		if f, ok := first[key]; !ok || at.Before(f) {
+			first[key] = at
+		}
+		if !terminalStatus(event.Status.Value) {
+			nonTerminal[key] = true
+		}
 		if strings.HasSuffix(strings.ToLower(event.ResourceID), "/providers/microsoft.compute/virtualmachines/"+strings.ToLower(vm)) {
 			if op == "microsoft.compute/virtualmachines/delete" && strings.EqualFold(event.Status.Value, "Succeeded") && at.After(deleted) {
 				deleted = at
@@ -148,13 +170,44 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 			}
 		}
 	}
-	for _, operation := range latest {
+	// Pending requests and completion chains per (correlation, resource,
+	// operation). Each request needs a completion of its own: sorted by
+	// time, they must alternate (each completion after its request's last
+	// event, before the next request's first), or the pairing is ambiguous.
+	type span struct{ from, to time.Time }
+	requests := map[string][]span{}
+	completions := map[string][]time.Time{}
+	for key, operation := range latest {
 		if operation.conflicting {
 			return unknown("conflicting latest activity statuses")
 		}
-		switch strings.ToLower(operation.event.Status.Value) {
-		case "succeeded", "failed", "canceled", "cancelled":
-		default:
+		e := operation.event
+		if e.CorrelationID == "" {
+			if !terminalStatus(e.Status.Value) {
+				return unknown("mutation has no terminal activity status")
+			}
+			continue
+		}
+		tuple := strings.ToLower(e.CorrelationID + "|" + e.ResourceID + "|" + e.OperationName.Value)
+		switch {
+		case !terminalStatus(e.Status.Value):
+			requests[tuple] = append(requests[tuple], span{first[key], operation.at})
+		case !nonTerminal[key]:
+			completions[tuple] = append(completions[tuple], first[key])
+		}
+	}
+	for tuple, reqs := range requests {
+		done := completions[tuple]
+		sort.Slice(reqs, func(i, j int) bool { return reqs[i].from.Before(reqs[j].from) })
+		sort.Slice(done, func(i, j int) bool { return done[i].Before(done[j]) })
+		paired := len(done) == len(reqs)
+		for i := 0; paired && i < len(reqs); i++ {
+			paired = done[i].After(reqs[i].to) && (i+1 == len(reqs) || done[i].Before(reqs[i+1].from))
+		}
+		if !paired {
+			// A request without a completion of its own (for example the OS
+			// disk a VM create writes implicitly, which logs none) stays
+			// UNKNOWN: an operator settles it.
 			return unknown("mutation has no terminal activity status")
 		}
 	}

@@ -258,7 +258,19 @@ share a 30-second deadline. It prints one JSON result:
   the event limit reached, or empty lists without the required delete evidence.
 
 Operation events are matched by operation ID, resource ID and operation name;
-their timestamps, not list order, determine the latest status. See the
+their timestamps, not list order, determine the latest status. A request whose
+latest status is non-terminal (Started, Accepted) is settled only by a completion
+of its own. An asynchronous operation logs its completion as a chain of terminal
+events under another operation ID, with the same correlation ID, resource ID and
+operation name. A correlation ID names an umbrella action and can hold several
+requests, so per correlation, resource and operation the requests and completions
+must alternate in time: each completion after its request, before the next
+request. Otherwise the pairing is ambiguous and the result is `UNKNOWN`. A
+request with no completion of its own stays `UNKNOWN` whatever follows it. The
+OS disk a VM create writes implicitly is such a request: it logs no completion,
+so a run that created a VM within the hour reads `UNKNOWN`, and an operator
+settles it from the evidence.
+See the
 [Azure activity schema](https://learn.microsoft.com/en-us/azure/azure-monitor/platform/activity-log-schema)
 and [CLI query](https://learn.microsoft.com/en-us/cli/azure/monitor/activity-log#az-monitor-activity-log-list).
 
