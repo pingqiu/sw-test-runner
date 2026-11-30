@@ -265,15 +265,11 @@ events under another operation ID, with the same correlation ID, resource ID and
 operation name. A correlation ID names an umbrella action and can hold several
 requests, so per correlation, resource and operation the requests and completions
 must alternate in time: each completion after its request, before the next
-request. Otherwise the pairing is ambiguous and the result is `UNKNOWN`. One
-exception is observed, not documented by the provider: the OS disk a VM create
-writes implicitly logs no completion of its own. That disk write is settled only
-when the disk is the target VM's OS disk (the runner's modules name it
-`<vm>-os`: `provision/standing/main.tf`, `provision/terraform/azure/main.tf`),
-the target VM's write of the same correlation succeeded after the disk write's
-last pending event, and the disk was deleted successfully after that success. No
-other pending write is settled by a delete; a VM created outside these modules
-stays `UNKNOWN` for an operator.
+request. Otherwise the pairing is ambiguous and the result is `UNKNOWN`. A
+request with no completion of its own stays `UNKNOWN` whatever follows it. The
+OS disk a VM create writes implicitly is such a request: it logs no completion,
+so a run that created a VM within the hour reads `UNKNOWN`, and an operator
+settles it from the evidence.
 See the
 [Azure activity schema](https://learn.microsoft.com/en-us/azure/azure-monitor/platform/activity-log-schema)
 and [CLI query](https://learn.microsoft.com/en-us/cli/azure/monitor/activity-log#az-monitor-activity-log-list).

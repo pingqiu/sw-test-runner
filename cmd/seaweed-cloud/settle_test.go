@@ -93,12 +93,12 @@ const osDisk = "/providers/Microsoft.Compute/disks/node1-os"
 
 // A VM create writes its OS disk implicitly: the activity log shows that disk
 // write Started and Accepted with no completion of its own, while the VM
-// write of the same correlation completes (observed on a destroyed run). The
-// VM's success shows its OS disk was written, and a later successful delete
-// of that disk settles the pending write. A disk write whose correlation has
-// no succeeded VM write, any other kind of pending write, a failed or earlier
-// delete, or a delete of another disk does not.
-func TestSettleImplicitOSDiskWriteOfASucceededVMCreate(t *testing.T) {
+// write of the same correlation completes (observed on a destroyed run).
+// settle cannot bind that disk to that VM from its input, so the pending
+// write stays UNKNOWN in every shape, the observed one included, and an
+// operator settles it; no later VM success or disk delete stands in for a
+// completion.
+func TestSettlePendingOSDiskWriteStaysUnknown(t *testing.T) {
 	const w, d = "Microsoft.Compute/disks/write", "Microsoft.Compute/disks/delete"
 	const vmRes = "/providers/Microsoft.Compute/virtualMachines/node1"
 	vmCreate := []testEvent{
@@ -123,7 +123,7 @@ func TestSettleImplicitOSDiskWriteOfASucceededVMCreate(t *testing.T) {
 		tail []testEvent
 		want string
 	}{
-		{"VM create succeeded, the disk deleted later", join(vmCreate, []testEvent{diskWrite}, diskDelete), "SETTLED-CLEAN"},
+		{"VM create succeeded, the disk deleted later: still no completion of its own", join(vmCreate, []testEvent{diskWrite}, diskDelete), "UNKNOWN"},
 		{"no later delete", join(vmCreate, []testEvent{diskWrite}), "UNKNOWN"},
 		{"the later delete failed", join(vmCreate, []testEvent{diskWrite, {d, "Failed", "op-dd", "corr-del", osDisk, "2026-11-30T05:57:57Z"}}), "UNKNOWN"},
 		{"the delete came before the write", join(vmCreate, []testEvent{{d, "Succeeded", "op-dd", "corr-del", osDisk, "2026-11-30T05:56:00Z"}, diskWrite}), "UNKNOWN"},
