@@ -88,3 +88,43 @@ func TestSettleAsyncOperationCompletesUnderAnotherOperationID(t *testing.T) {
 		})
 	}
 }
+
+const osDisk = "/providers/Microsoft.Compute/disks/node1-os"
+
+// A VM create writes its OS disk implicitly: the activity log shows that
+// disk write Accepted with no completion of its own (observed on a
+// destroyed run). A later successful delete of the same disk settles that
+// write; a pending write with no later delete, a failed delete, or a delete
+// before the write does not.
+func TestSettlePendingWriteSupersededByLaterDelete(t *testing.T) {
+	const w, d = "Microsoft.Compute/disks/write", "Microsoft.Compute/disks/delete"
+	write := testEvent{w, "Accepted", "op-dw", "corr-vm", osDisk, "2026-11-30T05:56:34Z"}
+	for _, c := range []struct {
+		name string
+		tail []testEvent
+		want string
+	}{
+		{"later successful delete of the disk", []testEvent{write,
+			{d, "Accepted", "op-dd", "corr-del", osDisk, "2026-11-30T05:57:41Z"},
+			{d, "Succeeded", "op-dd2", "corr-del", osDisk, "2026-11-30T05:57:57Z"},
+		}, "SETTLED-CLEAN"},
+		{"no later delete", []testEvent{write}, "UNKNOWN"},
+		{"the later delete failed", []testEvent{write,
+			{d, "Failed", "op-dd", "corr-del", osDisk, "2026-11-30T05:57:57Z"},
+		}, "UNKNOWN"},
+		{"the delete came before the write", []testEvent{
+			{d, "Succeeded", "op-dd", "corr-del", osDisk, "2026-11-30T05:56:00Z"}, write,
+		}, "UNKNOWN"},
+		{"another disk was deleted", []testEvent{write,
+			{d, "Succeeded", "op-dd", "corr-del", osDisk + "-other", "2026-11-30T05:57:57Z"},
+		}, "UNKNOWN"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw := [3][]byte{activityLog(t, append(append([]testEvent{}, vmLifecycle...), c.tail...)...), []byte("[]"), []byte("[]")}
+			code, _, reason := classifySettlement(raw, "rg-test", "node1", "")
+			if code != c.want {
+				t.Fatalf("code %s (%s), want %s", code, reason, c.want)
+			}
+		})
+	}
+}
