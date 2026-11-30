@@ -365,35 +365,52 @@ func TestAwaitSample(t *testing.T) {
 	}
 }
 
+// The writer secures its own custody before it runs: recorded, then its own tuple published, then exec; the pace
+// shell starts nothing else.
+func TestThePaceWriterRecordsBeforeItRuns(t *testing.T) {
+	e := opEnv{ownScript: "/o/own.sh", work: "/w", owner: "tok"}
+	got := e.ownedExec("pace-writer-v1", "/b/stage2io pace -dev /dev/x", "/w/p.log.child.id")
+	rec := strings.Index(got, "record /w tok pace-writer-v1 $$ || exit 97")
+	pub := strings.Index(got, "> /w/p.log.child.id.tmp && mv /w/p.log.child.id.tmp /w/p.log.child.id || exit 98")
+	run := strings.Index(got, "exec /b/stage2io pace")
+	if rec < 0 || pub < rec || run < pub {
+		t.Fatalf("%s", got)
+	}
+}
+
 // The reaper settles only what is proven: a held child after its leader died is stopped (the absent leader is not
-// signalled); a replaced pid is never signalled; an absent record is no process. A listing that fails, a record that
-// exists but cannot be read or holds no tuple, an identity that cannot be read with the child still alive, and a
-// process that survives KILL all leave custody unresolved: never success.
+// signalled); a replaced pid is not signalled; a proven-absent directory or record is no process. A failed listing,
+// an unexpected type, a record that cannot be read, holds no tuple or holds the very text "absent", an unreadable
+// identity with the child alive, and a survivor of KILL all leave custody unresolved: never success.
 func TestReapDirsSettlesOnlyWhatIsProven(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	nl := string(rune(10))
-	listing := func(names ...string) fakeAnswer { return ok(strings.Join(names, nl) + nl) }
+	list := func(names ...string) fakeAnswer { return ok("LIST:" + strings.Join(names, nl)) }
+	content := func(s string) fakeAnswer { return ok("CONTENT:" + s) }
 	for name, c := range map[string]struct {
 		node    *fakeNode
 		ok      bool
 		signals []string
 		never   []string
 	}{
-		"held child stopped": {(&fakeNode{}).on("ls -1A", listing("p.log.out.id", "p.log.child.id", "s.jsonl")).
-			on("p.log.out.id", ok("50 500"+nl)).on("p.log.child.id", ok("60 600"+nl)).
+		"held child stopped": {(&fakeNode{}).on("ls -1A", list("p.log.out.id", "p.log.child.id", "s.jsonl")).
+			on("p.log.out.id", content("50 500")).on("p.log.child.id", content("60 600")).
 			on("kill -TERM 60", ok("signalled"+nl)).on("/proc/50/stat", ok("absent"+nl)).
 			on("/proc/60/stat", ok("start 600"+nl), ok("start 600"+nl), ok("absent"+nl)), true, []string{"kill -TERM 60"}, []string{"kill -TERM 50", "kill -KILL"}},
-		"replaced pid not signalled": {(&fakeNode{}).on("ls -1A", listing("x.id")).on("x.id", ok("70 700"+nl)).
+		"replaced pid not signalled": {(&fakeNode{}).on("ls -1A", list("x.id")).on("x.id", content("70 700")).
 			on("/proc/70/stat", ok("start 999"+nl)), true, nil, []string{"kill -"}},
-		"no directory":        {(&fakeNode{}).on("ls -1A", listing("<absent>")), true, nil, nil},
-		"an absent record":    {(&fakeNode{}).on("ls -1A", listing("z.id")).on("z.id", ok("absent"+nl)), true, nil, nil},
-		"the listing fails":   {(&fakeNode{}).on("ls -1A", fakeAnswer{code: 3}), false, nil, []string{"kill -"}},
-		"a record unreadable": {(&fakeNode{}).on("ls -1A", listing("u.id")).on("u.id", fakeAnswer{code: 3}), false, nil, nil},
-		"a record malformed":  {(&fakeNode{}).on("ls -1A", listing("m.id")).on("m.id", ok("garbage"+nl)), false, nil, nil},
-		"an identity unreadable, child alive": {(&fakeNode{}).on("ls -1A", listing("q.child.id")).on("q.child.id", ok("90 900"+nl)).
+		"a proven-absent directory": {(&fakeNode{}).on("ls -1A", ok("ABSENT:")), true, nil, nil},
+		"a proven-absent record":    {(&fakeNode{}).on("ls -1A", list("z.id")).on("z.id", ok("ABSENT:")), true, nil, nil},
+		"the listing fails":         {(&fakeNode{}).on("ls -1A", ok("ERROR:Permission denied")), false, nil, []string{"kill -"}},
+		"the run fails":             {(&fakeNode{}).on("ls -1A", fakeAnswer{code: 3}), false, nil, nil},
+		"an untagged answer":        {(&fakeNode{}).on("ls -1A", ok("p.log.out.id")), false, nil, nil},
+		"a record unreadable":       {(&fakeNode{}).on("ls -1A", list("u.id")).on("u.id", ok("ERROR:Permission denied")), false, nil, nil},
+		"a record malformed":        {(&fakeNode{}).on("ls -1A", list("m.id")).on("m.id", content("garbage")), false, nil, nil},
+		"a record holding absent":   {(&fakeNode{}).on("ls -1A", list("a.id")).on("a.id", content("absent")), false, nil, nil},
+		"an identity unreadable, child alive": {(&fakeNode{}).on("ls -1A", list("q.child.id")).on("q.child.id", content("90 900")).
 			on("/proc/90/stat", fakeAnswer{code: 3}), false, nil, []string{"kill -"}},
-		"survives KILL": {(&fakeNode{}).on("ls -1A", listing("k.id")).on("k.id", ok("80 800"+nl)).
+		"survives KILL": {(&fakeNode{}).on("ls -1A", list("k.id")).on("k.id", content("80 800")).
 			on("kill -", ok("signalled"+nl)).on("/proc/80/stat", ok("start 800"+nl)), false, []string{"kill -TERM 80", "kill -KILL 80"}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -415,15 +432,73 @@ func TestReapDirsSettlesOnlyWhatIsProven(t *testing.T) {
 	}
 }
 
-// The writer secures its own custody before it runs: recorded, then its own tuple published, then exec; the pace
-// shell starts nothing else.
-func TestThePaceWriterRecordsBeforeItRuns(t *testing.T) {
-	e := opEnv{ownScript: "/o/own.sh", work: "/w", owner: "tok"}
-	got := e.ownedExec("pace-writer-v1", "/b/stage2io pace -dev /dev/x", "/w/p.log.child.id")
-	rec := strings.Index(got, "record /w tok pace-writer-v1 $$ || exit 97")
-	pub := strings.Index(got, "> /w/p.log.child.id.tmp && mv /w/p.log.child.id.tmp /w/p.log.child.id || exit 98")
-	run := strings.Index(got, "exec /b/stage2io pace")
-	if rec < 0 || pub < rec || run < pub {
-		t.Fatalf("%s", got)
+// bashNode runs commands with a real bash: the shell boundary itself, not a fake's answer.
+type bashNode struct{ bash string }
+
+func (b bashNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	c := exec.CommandContext(ctx, b.bash, "-c", cmd)
+	var so, se strings.Builder
+	c.Stdout, c.Stderr = &so, &se
+	err := c.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return so.String(), se.String(), ee.ExitCode(), nil
+	}
+	return so.String(), se.String(), 0, err
+}
+func (b bashNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return b.Run(ctx, cmd)
+}
+
+// Through a real shell: only a proven ENOENT is absence. A listed record holding the text "absent", a directory path
+// that is a file, and a path through a regular file (not a directory) are unresolved, never "absent".
+func TestReapDirsAtTheShellBoundary(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	n, ctx := bashNode{bash}, context.Background()
+	root := filepath.ToSlash(t.TempDir())
+	if len(root) > 1 && root[1] == ':' { // a Windows path, as Git Bash names it: D:/x is /d/x
+		root = "/" + strings.ToLower(root[:1]) + root[2:]
+	}
+	native := func(p string) string { // the same path for os calls
+		if len(p) > 2 && p[0] == '/' && p[2] == '/' && filepath.Separator != '/' {
+			return strings.ToUpper(p[1:2]) + ":" + p[2:]
+		}
+		return p
+	}
+	write := func(p, s string) {
+		if err := os.WriteFile(filepath.FromSlash(native(p)), []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.FromSlash(native(root+"/io")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(root+"/io/a.id", "absent")
+	write(root+"/plainfile", "x")
+	for name, c := range map[string]struct {
+		dirs []string
+		ok   bool
+	}{
+		"a missing directory":             {[]string{root + "/nothere"}, true},
+		"a listed record holding absent":  {[]string{root + "/io"}, false},
+		"a directory path that is a file": {[]string{root + "/plainfile"}, false},
+		"a path through a regular file":   {[]string{root + "/plainfile/sub"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, why := reapDirs(ctx, n, c.dirs)
+			if (why == "") != c.ok || strings.Contains(why, "not absolute") {
+				t.Fatalf("ok=%v: %q", why == "", why)
+			}
+			t.Logf("%q", why)
+		})
+	}
+	if kind, _ := observe(ctx, n, readFileCmd(root+"/io/missing.id")); kind != "ABSENT" {
+		t.Fatalf("a missing record read as %s", kind)
+	}
+	if kind, body := observe(ctx, n, readFileCmd(root+"/io/a.id")); kind != "CONTENT" || body != "absent" {
+		t.Fatalf("a record holding absent read as %s %q", kind, body)
 	}
 }

@@ -486,14 +486,13 @@ func reapTuples(ctx context.Context, node runner, idFiles []string) string {
 	idRe := regexp.MustCompile(`^([0-9]+) ([0-9]+)$`)
 	var left []string
 	for _, f := range idFiles {
-		out, _, code, err := node.Run(ctx, fmt.Sprintf("if [ -e %[1]s ]; then cat %[1]s || exit 3; else echo absent; fi", shellQuote(f)))
-		body := strings.TrimSpace(out)
-		if err == nil && code == 0 && body == "absent" {
+		kind, body := observe(ctx, node, readFileCmd(f))
+		if kind == "ABSENT" {
 			continue
 		}
-		m := idRe.FindStringSubmatch(body)
-		if err != nil || code != 0 || m == nil {
-			left = append(left, f+": its record cannot be read")
+		m := idRe.FindStringSubmatch(strings.TrimSpace(body))
+		if kind != "CONTENT" || m == nil {
+			left = append(left, f+": its record cannot be read ("+strings.ToLower(kind)+")")
 			continue
 		}
 		if why := settle(ctx, node, m[1], m[2]); why != "" {
@@ -504,6 +503,38 @@ func reapTuples(ctx context.Context, node runner, idFiles []string) string {
 		return "custody unresolved: " + strings.Join(left, "; ")
 	}
 	return ""
+}
+
+// readFileCmd reads a file with its outcome tagged, keeping what the file holds apart from what the filesystem said:
+// "CONTENT:" and the bytes; "ABSENT:" only for a proven ENOENT ("No such file or directory" under LC_ALL=C);
+// "ERROR:" and the reason for every other failure (a component that is not a directory, no permission, I/O).
+func readFileCmd(f string) string {
+	return fmt.Sprintf(`out=$(LC_ALL=C cat -- %[1]s 2>&1); rc=$?; if [ $rc -eq 0 ]; then printf 'CONTENT:%%s' "$out"; `+
+		`elif [ "${out##*: }" = "No such file or directory" ]; then printf 'ABSENT:'; else printf 'ERROR:%%s' "$out"; fi`, shellQuote(f))
+}
+
+// listDirCmd lists a directory with its outcome tagged: "LIST:" and one name per line, only after the path is proven
+// a directory; "ABSENT:" only for a proven ENOENT; "ERROR:" for an unexpected type or any other failure.
+func listDirCmd(d string) string {
+	return fmt.Sprintf(`t=$(LC_ALL=C stat -c %%F -- %[1]s 2>&1); rc=$?; `+
+		`if [ $rc -ne 0 ]; then if [ "${t##*: }" = "No such file or directory" ]; then printf 'ABSENT:'; else printf 'ERROR:%%s' "$t"; fi; `+
+		`elif [ "$t" != directory ]; then printf 'ERROR:not a directory: %%s' "$t"; `+
+		`else l=$(LC_ALL=C ls -1A -- %[1]s 2>&1) && printf 'LIST:%%s' "$l" || printf 'ERROR:%%s' "$l"; fi`, shellQuote(d))
+}
+
+// observe runs a tagged command and splits its tag from its body; a run that fails, or answers no known tag, is
+// "ERROR".
+func observe(ctx context.Context, node runner, cmd string) (string, string) {
+	out, _, code, err := node.Run(ctx, cmd)
+	if err != nil || code != 0 {
+		return "ERROR", out
+	}
+	for _, tag := range []string{"CONTENT", "ABSENT", "LIST", "ERROR"} {
+		if rest, ok := strings.CutPrefix(out, tag+":"); ok {
+			return tag, rest
+		}
+	}
+	return "ERROR", out
 }
 
 // settle ends (pid, start): "" once it is proven gone (absent, or the pid names another process).
@@ -533,12 +564,16 @@ func reapDirs(ctx context.Context, node runner, dirs []string) (int, string) {
 		if !absPathRe.MatchString(d) {
 			return 0, fmt.Sprintf("dir %q is not absolute", d)
 		}
-		out, _, code, err := node.Run(ctx, fmt.Sprintf("if [ -d %[1]s ]; then ls -1A %[1]s || exit 3; else echo '<absent>'; fi", shellQuote(d)))
-		if err != nil || code != 0 {
-			return 0, "the directory " + d + " cannot be listed: custody unresolved"
+		kind, body := observe(ctx, node, listDirCmd(d))
+		switch kind {
+		case "ABSENT":
+			continue
+		case "LIST":
+		default:
+			return 0, "the directory " + d + " cannot be listed (" + strings.TrimSpace(body) + "): custody unresolved"
 		}
-		for _, n := range strings.Split(strings.TrimSpace(out), "\n") {
-			if n = strings.TrimSpace(n); n != "<absent>" && strings.HasSuffix(n, ".id") {
+		for _, n := range strings.Split(body, "\n") {
+			if n = strings.TrimSpace(n); strings.HasSuffix(n, ".id") {
 				files = append(files, d+"/"+n)
 			}
 		}
