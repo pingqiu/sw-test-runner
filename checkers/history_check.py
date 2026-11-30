@@ -3540,6 +3540,87 @@ def fm(recs):
     return verdict(f + [Note(x) for x in env] + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
+def _nh_holder_at(ops_, recs, nc, vol, before):
+    """The host holding volume `vol` at the cut (seq `before`, the cut's
+    proof), from settled evidence available AT the cut only: operations on
+    it COMPLETED before it, in completion order, each placing it only by an
+    answer ok (a host argument is the attempted destination, never
+    ownership evidence by itself): a move (net_cut move_verb, or move;
+    never a dry run) on its target_host; a stop held by none; an attach
+    (net_cut attach_verb) on its host (args[host_field]); any other
+    operation naming a host (write, read, cut, snapshot) answered ok shows
+    it held there. A refused one changes nothing. A move, stop or attach
+    answered unknown, or a move ok naming no target_host, leaves the holder
+    NOT KNOWN until an ok one completed later places it again; one invoked
+    before the cut and not completed by it (in flight, whatever its later
+    answer: an ok completion after the cut is no pre-cut fact) leaves it
+    not known at the cut. An unknown or in-flight read or write places
+    nothing (it moves no holder). With no such operation, the host of its
+    latest identity-named serving observation before the cut (serving true,
+    pid and start). Answers (holder, unknown_seq): unknown_seq the seq of
+    the invocation that left the holder not known (holder then None), else
+    None; holder None with unknown_seq None: held by none, or nothing
+    says."""
+    hf, moves, attach = nc['host_field'], ('move', nc['move_verb']), nc.get('attach_verb', 'attach')
+    lifecycle = moves + ('stop', attach)
+    holder, unknown, said = None, None, False
+    done, flight = [], []
+    for i, c in ops_:
+        if i['seq'] >= before or i.get('volume') != vol:
+            continue
+        if i['verb'] in moves and (i.get('args') or {}).get(nc['dry_run_arg']) is True:
+            continue   # a dry run changes nothing, whatever its answer
+        if c is not None and c['seq'] < before:
+            done.append((c['seq'], i, c))
+        elif i['verb'] in lifecycle:
+            flight.append(i)
+    for _, i, c in sorted(done, key=lambda x: x[0]):
+        args, out = i.get('args') or {}, c['outcome']
+        if out == 'refused':
+            continue
+        if i['verb'] in moves:
+            placed = args.get('target_host') if out == 'ok' else None
+        elif i['verb'] == 'stop':
+            if out == 'ok':
+                holder, unknown, said = None, None, True
+                continue
+            placed = None
+        elif i['verb'] == attach:
+            placed = args.get(hf) if out == 'ok' else None
+        elif args.get(hf) and out == 'ok':
+            placed = args[hf]
+        else:
+            continue
+        if placed:
+            holder, unknown = placed, None
+        else:
+            holder, unknown = None, i['seq']
+        said = True
+    if flight:
+        return None, flight[-1]['seq']
+    if said:
+        return holder, unknown
+    for r in recs:
+        res = r.get('result') or {}
+        if r['seq'] < before and r['kind'] == 'observe' and r.get('volume', res.get('volume')) == vol \
+                and res.get(nc['serving_field']) is True and res.get('pid') and res.get('start') and res.get(hf):
+            holder = res[hf]
+    return holder, None
+
+
+def _nh_span_end(ops_, nc, vol, after):
+    """V3's span end for volume `vol` after seq `after`: its first stop or
+    move (net_cut move_verb, or move) invoked after it that may have taken
+    effect (not answered refused; a dry run never does), as (its
+    invocation's mono_ns, invocation, completion or None), or None (the
+    span runs to the history's end)."""
+    for i, c in ops_:
+        if i['seq'] > after and i.get('volume') == vol and i['verb'] in ('stop', 'move', nc['move_verb']) \
+                and (i.get('args') or {}).get(nc['dry_run_arg']) is not True and (c is None or c['outcome'] != 'refused'):
+            return i['mono_ns'], i, c
+    return None
+
+
 def nh(recs):
     """NH, T8's partition-heal kind after a network cut of host 0 (checks.json
     net_cut, the same field row as FM), on the history's one clock:
@@ -3561,7 +3642,55 @@ def nh(recs):
     (it may or may not have landed); another value FAILS. Host 1 keeps
     serving throughout: every observation of a host-1 volume between the
     cut and the uncut that says serving false FAILS; no such observation
-    stating serving at all is coverage (continuity not exercised).
+    stating serving at all is coverage (continuity not exercised). A
+    serving-false answer the runner could not look for (look could_not_look
+    with look_reason one of net_cut look_runner_blind: owner_read_failed,
+    owner_unnamed, a listener ss lists with no pid) is coverage, not judged
+    ("the runner could not look"); one whose cause is the product's
+    (owner_changed, status_failed, owner_multiple: two or more named
+    processes on the port), or with no cause recorded, still FAILS. serving_error is never read. A
+    host-1 volume here is one not cut off: host 1's answer for a cut-off
+    volume read inside its V3 span, "not serving" included, is V3's
+    evidence (the cut look asks host 1 about the cut host's volumes; host 1
+    correctly not serving them is what the one-holder rule wants), never a
+    break of host 1's continuity (from its move on, a moved volume is host
+    1's), nor is an answer for a volume whose holder is not known at the
+    cut (V3's coverage names it).
+    V3 (the one-holder rule, direct form; every kind): a volume is CUT OFF
+    by a cut when its holder at the cut proven is host 0 (_nh_holder_at:
+    placed only by evidence settled AT the cut, the operations on it
+    completed ok before the cut proven; a host argument alone is never
+    ownership). A volume whose holder an attach, stop or move left NOT
+    KNOWN at the cut (answered unknown, or in flight at the cut: invoked
+    before it, answered after it or never) is not judged by V3: coverage,
+    naming that operation. From the cut
+    proven until its holder is observed stopped or moved (_nh_span_end: the
+    invocation of its first stop or move that may have taken effect; none:
+    the history's end; a span ended by one not answered ok, unknown or
+    unanswered, is a note naming it), an identity-named serving observation
+    of it (serving true, pid and start: the runner's look brackets them) on
+    any host other than host 0 FAILS: two holders. An answer without an
+    identity serving it is no second holder. Each observation is placed by its own time, never its
+    record's position: the reading lies between from_mono_ns and mono_ns;
+    a record carrying only one time (no from_mono_ns) is placed at mono_ns
+    alone. Wholly before the cut or wholly at or after the span's end: not
+    V3's; straddling either end: not placed (a note when it says serving;
+    never a violation). Only an answer PLACED inside the span whose TYPED
+    look (net_cut look_field, the serving look's result; serving_error is
+    never read) is one of net_cut look_exercises exercises the rule: named
+    (a bracketed identity) or nothing_listening (the look reached the host
+    and found no process on the volume's status port: a real observation);
+    could_not_look, or an answer with no look recorded, says nothing either
+    way. A cut-off volume with no such answer (none at all, only answers
+    that could not look, or only answers not placed) is coverage ("V3 not
+    exercised: no answer from another host inside the cut"; NH gates the
+    net-cut scenario, so such a run fails), each cut-off volume on its own
+    (a cut look cut short leaves the volumes it did not reach coverage).
+    Each cut-off volume's note counts its placed answers by look, and those
+    not placed. The cut look's notes
+    (cut_look_note) are counted in NH's notes: a cut-off volume with no
+    status address on a host the cut leaves, and the unsettled volumes on
+    the cut host, not asked.
     FAIL (not exercised) without a proven cut. The record shapes are FM's
     (its docstring's history contract). The cut proven and every read and
     write invocation are stamped on one clock, the runner's (_one_clock); a
@@ -3591,6 +3720,7 @@ def nh(recs):
             return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('net cut not exercised: %d cut(s) skipped (no serving cut volume)' % skipped)]}
         return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no proven network cut (%s): NH not exercised' % nc['fault_key'])]}
     f, notes, judged = [], [], 0
+    v3_failed = set()   # V3: an observation failed once, though in more than one cut's span
     if skipped:
         notes.append('%d cut(s) skipped (no serving cut volume)' % skipped)
     S = 10**9
@@ -3681,17 +3811,112 @@ def nh(recs):
                 f.append(Coverage('%s: V2: no read on host 0 after it serves again of a block acknowledged before: nothing-lost not judged' % name))
             else:
                 notes.append('%s: V2: %d read(s) on host 0 after it served again (observation seq %d) checked against the acknowledged writes' % (name, checked, back['seq']))
+        # V3: the one-holder rule. A cut-off volume served by another host,
+        # identity-named, before its holder is observed stopped or moved.
+        spans, not_known = {}, set()
+        for vol in vols0:
+            holder, unknown_seq = _nh_holder_at(ops_, recs, nc, vol, ccomp['seq'])
+            if unknown_seq is not None:
+                not_known.add(vol)
+                u, uc = next((i, c) for i, c in ops_ if i['seq'] == unknown_seq)
+                how = ('not answered by the cut (in flight%s)' % ('; answered %s after it' % uc['outcome'] if uc is not None else '')
+                       if uc is None or uc['seq'] >= ccomp['seq'] else 'answered %s' % uc['outcome'])
+                f.append(Coverage('cut seq %d, %s: V3: holder not known at the cut: %s seq %d %s, and no operation answered ok before the cut places it after: not judged'
+                                  % (cinv['seq'], vol, u['verb'], unknown_seq, how)))
+            elif holder == host0:
+                e = _nh_span_end(ops_, nc, vol, ccomp['seq'])
+                spans[vol] = e[0] if e is not None else None
+                if e is not None and (e[2] is None or e[2]['outcome'] != 'ok'):
+                    notes.append('cut seq %d, %s: V3: its span ended at %s seq %d answered %s (it may have taken effect): an answer read after it is not judged'
+                                 % (cinv['seq'], vol, e[1]['verb'], e[1]['seq'], e[2]['outcome'] if e[2] is not None else 'never'))
+        for vol, end in spans.items():
+            name = 'cut seq %d, %s' % (cinv['seq'], vol)
+            # The answers read inside the span, kept apart by the look's
+            # TYPED result (net_cut look_field; never serving_error): placed
+            # named, placed nothing_listening (the look reached the host and
+            # found nothing on the volume's listener: a real observation),
+            # placed could_not_look or untyped (it says nothing), and not
+            # placed (straddling the cut or the span's end). Only a placed
+            # answer whose look is one of net_cut look_exercises exercises
+            # the rule.
+            lf, exercises = nc.get('look_field'), nc.get('look_exercises') or ()
+            counts, unplaced = {}, 0
+            for r in recs:
+                res = r.get('result') or {}
+                other = res.get(hf)
+                if r['kind'] != 'observe' or r.get('volume', res.get('volume')) != vol or other in (None, host0) or not isinstance(res.get(sf), bool):
+                    continue
+                lo, hi = r.get('from_mono_ns', r['mono_ns']), r['mono_ns']
+                if hi < t_cut or (end is not None and lo >= end):
+                    continue   # before the cut, or after its holder was stopped or moved: not V3's
+                if lo < t_cut or (end is not None and hi >= end):
+                    unplaced += 1
+                    if serving_obs(r, other):
+                        notes.append('%s: V3: %s serving it (observation seq %d) read across the %s: not placed'
+                                     % (name, other, r['seq'], 'cut' if lo < t_cut else 'first stop or move of it'))
+                    continue
+                look = res.get(lf) if lf else None
+                look = look if isinstance(look, str) and look else 'untyped'
+                counts[look] = counts.get(look, 0) + 1
+                if not serving_obs(r, other) or r['seq'] in v3_failed:
+                    continue   # no identity serving it: not a second holder
+                v3_failed.add(r['seq'])
+                f.append('%s: V3: %s serves it (pid %s, start %s; observation seq %d, read %.3f to %.3f s after the cut) while its holder on %s is cut off '
+                         'and not observed stopped or moved: two holders' % (name, other, res.get('pid'), res.get('start'), r['seq'], (lo - t_cut) / 1e9, (hi - t_cut) / 1e9, host0))
+            notes.append('%s: V3: answers of another host inside the span: %s; %d not placed (across the cut or the span\'s end)'
+                         % (name, ', '.join('%d placed %s' % (counts[k], k) for k in sorted(counts)) or 'none placed', unplaced))
+            exercised = sum(n for k, n in counts.items() if k in exercises)
+            if not exercised:
+                why = []
+                if counts:
+                    why.append('%d placed answer(s) that could not look' % sum(counts.values()))
+                if unplaced:
+                    why.append('%d answer(s) not placed' % unplaced)
+                f.append(Coverage('%s: V3 not exercised: no answer from another host inside the cut (its holder on %s cut off%s)'
+                                  % (name, host0, ''.join('; ' + w for w in why))))
+        # The cut look's notes in this cut: the pairs it could not ask, and
+        # the unsettled volumes on the cut host it did not ask.
+        last = uncut[1]['seq'] if uncut is not None else recs[-1]['seq'] + 1
+        looked = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'cut_look_note' and ccomp['seq'] < r['seq'] < last]
+        unsettled = sorted({r.get('volume') or '?' for r in looked if (r.get('result') or {}).get('intent') == 'unsettled'})
+        if unsettled:
+            notes.append('cut seq %d: V3: %d unsettled volume(s) on the cut host not asked (%s)' % (cinv['seq'], len(unsettled), ', '.join(unsettled)))
+        for r in looked:
+            if (r.get('result') or {}).get('intent') != 'unsettled':
+                notes.append('cut seq %d, %s: V3: not asked: %s' % (cinv['seq'], r.get('volume') or '?', (r.get('result') or {}).get('why')))
         # V2: host 1 keeps serving through the cut.
         # It needs at least one observation of host 1 stating serving
-        # during the cut: with none, the obligation is not exercised.
+        # during the cut: with none, the obligation is not exercised. An
+        # observation of a cut-off volume inside its V3 span (read before
+        # its first stop or move) is V3's, not host 1's: a volume moved to
+        # host 1 is host 1's from its move on. Nor is one of a volume whose
+        # holder is not known at the cut (its V3 coverage names it): it is
+        # not known to be host 1's.
+        def v3s(r):
+            vol = r.get('volume', (r.get('result') or {}).get('volume'))
+            return vol in not_known or (vol in spans and (spans[vol] is None or r.get('from_mono_ns', r['mono_ns']) < spans[vol]))
+
+        # A could_not_look answer whose typed cause (net_cut
+        # look_reason_field) is one of look_runner_blind says the runner did
+        # not see: coverage, not judged, and not counted as seen; any other
+        # cause (owner_changed, status_failed, owner_multiple: the product's), or none, keeps
+        # the strict failure. serving_error is never read.
+        lf, rf = nc.get('look_field'), nc.get('look_reason_field')
+        blind = set(nc.get('look_runner_blind') or ())
         if uncut is not None:
             seen1 = 0
             for r in recs:
                 res = r.get('result') or {}
-                if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and isinstance(res.get(sf), bool):
+                if r['kind'] == 'observe' and ccomp['seq'] < r['seq'] < uncut[1]['seq'] and res.get(hf) == host1 and isinstance(res.get(sf), bool) \
+                        and not v3s(r):
+                    vol1 = r.get('volume') or res.get('volume')
+                    if res.get(sf) is False and lf and rf and res.get(lf) == nc.get('look_could_not') and res.get(rf) in blind:
+                        f.append(Coverage('cut seq %d: V2: host 1\'s answer for %s not judged, the runner could not look (%s %s; observation seq %d)'
+                                          % (cinv['seq'], vol1, rf, res.get(rf), r['seq'])))
+                        continue
                     seen1 += 1
                     if res.get(sf) is False:
-                        f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], r.get('volume') or res.get('volume'), r['seq']))
+                        f.append('cut seq %d: V2: host 1 not serving %s during the cut (observation seq %d)' % (cinv['seq'], vol1, r['seq']))
             if not seen1:
                 f.append(Coverage('cut seq %d: V2: no observation of host 1 stating serving between the cut and the uncut: its continuity not exercised' % cinv['seq']))
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}

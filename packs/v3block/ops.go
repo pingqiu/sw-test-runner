@@ -155,7 +155,14 @@ func hostLabel(actx *tr.ActionContext, v *opVolume) string {
 	if v.Cur < 0 || v.Cur >= len(v.Hosts) {
 		return ""
 	}
-	if v.Hosts[v.Cur].Netns != "" {
+	return hostLabelOf(actx, v.Hosts[v.Cur])
+}
+
+// hostLabelOf is the name of the host h lives on, as hostLabel names the
+// current holder's: "host0" in the namespace, "host1" in the root
+// namespace, "" in a run without the T8 topology.
+func hostLabelOf(actx *tr.ActionContext, h vsHost) string {
+	if h.Netns != "" {
 		return "host0"
 	}
 	if actx != nil && actx.Vars[cutSpecVar] != "" {
