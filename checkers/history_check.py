@@ -87,7 +87,19 @@ code is 0 only when every checker passes.
       touching it invoked between them must show the same state; the product
       works in the background (checkpoint publishing, cleaning), and a
       difference there makes C5 UNKNOWN for the run, and so does a history
-      with refusals but no such pair. A LEASE THAT DOES NOT RENEW (checks.json
+      with refusals but no such pair. CLEANING PASS (checks.json
+      observation.cleaning_pass, the architect's ruling): a pair whose
+      holder ran, by the launch records, a build the row lists as reporting
+      no maintenance (and neither observation carries the holder's typed
+      record) may differ by its cleaning pass alone: HEAD's generation
+      risen, even with activity idle at both (odd only with a cleaning
+      session open at the later one), every other HEAD field equal (epoch,
+      holder, state, claim id, position, current root, each snapshot's
+      fields), and the listing unchanged or less names under the row's
+      prefix; reported per volume as "explained by cleaning pass (old
+      build): n". C5 does not check that the removed names were
+      unreachable: that rests on the read checkers (C0, C1, DUR).
+      A LEASE THAT DOES NOT RENEW (checks.json
       observation.across_master_restart: its state at both observations is
       one with renews false) has an expiry that is compared, and MONOTONE:
       equal or later, never earlier. ACROSS A MASTER RESTART (a blockmaster
@@ -1462,15 +1474,20 @@ def limits_of(recs):
     return out
 
 
-def baseline(recs, compared=None):
+def baseline(recs, compared=None, cleaned=None):
     """(pairs checked, findings): every two consecutive observations of a
     volume with no operation touching it invoked between them. compared:
-    filled as note_compared does."""
+    filled as note_compared does. A changed pair the product reader explains
+    as a holder's cleaning pass on a build that reports no maintenance
+    (cleaning_pass, the architect's ruling) is no finding: it is counted in
+    `cleaned` {volume: [line]}, which C5 reports per volume, never
+    silently."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
     windows = master_outages(recs)
     fit = history_wall_fit(recs)
     rel = PRODUCT.releases(recs)
+    builds = PRODUCT.holder_builds(recs) if hasattr(PRODUCT, 'holder_builds') else {}
     for r in recs:
         if r['kind'] == 'invoke':
             for vol in list(last):
@@ -1486,7 +1503,11 @@ def baseline(recs, compared=None):
                     note_compared(compared, last[vol], r, sa, sb, rw)
                 if diff is not None:
                     checked += 1
-                    if diff:
+                    line = PRODUCT.cleaning_pass(last[vol], r, sa[0], sb[0], diff, builds)[0] if diff and hasattr(PRODUCT, 'cleaning_pass') else None
+                    if line is not None:
+                        if cleaned is not None:
+                            cleaned.setdefault(vol, []).append(line)
+                    elif diff:
                         f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal'
                                  % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq']))
             last[vol] = r
@@ -1641,7 +1662,9 @@ def c5(recs):
     judged = sum(j for _, j in per.values())   # judged: refused attempts judged
     guarded = guard_trips(recs, limit)
     report += [guarded[lim] for lim in sorted(guarded)]
-    checked, bf = baseline(recs, compared)
+    cleaned = {}
+    checked, bf = baseline(recs, compared, cleaned)
+    notes += [PRODUCT.cleaning_note(vol, cleaned[vol]) for vol in sorted(cleaned)]
     counts = {}
     for rule in compared.values():
         counts[rule] = counts.get(rule, 0) + 1
