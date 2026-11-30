@@ -247,6 +247,10 @@ phases:
       - {action: v3_op_observe, node: host, volume: src}
       - {action: v3_op_delete, node: host, volume: src}
       - {action: v3_op_observe, node: host, volume: src}
+      # the same name again after its delete is refused (the master keeps the name's deletion reservation): declared
+      # here, at this step only (C7)
+      - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}", expect: refused}
+      - {action: v3_op_observe, node: host, volume: src}
 
   - name: teardown
     always: true
