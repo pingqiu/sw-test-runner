@@ -115,3 +115,47 @@ func TestCollectPathDirectoryArchives(t *testing.T) {
 		t.Fatalf("archive is empty")
 	}
 }
+
+// A directory above max_bytes is refused before any archive is written (a run directory can hold a volume's data,
+// which must never be archived into the node's /tmp); one within the bound is still collected, and a bad bound is a
+// usage error.
+func TestCollectPathRefusesADirectoryAboveItsBound(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "vol")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "data"), make([]byte, 256<<10), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(tmp, "artifacts")
+	node := &infra.Node{IsNative: true}
+	actionPath := srcDir
+	if runtime.GOOS == "windows" {
+		node = &infra.Node{IsLocal: true}
+		actionPath = infra.ToWSLPath(srcDir)
+	}
+	actx := &tr.ActionContext{Nodes: map[string]tr.NodeRunner{"local": node}, Vars: map[string]string{"artifacts_dir": dest},
+		Log: func(string, ...interface{}) {}}
+	run := func(max string) (map[string]string, error) {
+		p := map[string]string{"path": actionPath, "name": "vol"}
+		if max != "" {
+			p["max_bytes"] = max
+		}
+		return collectPath(context.Background(), actx, tr.Action{Action: "collect_path", Node: "local", Params: p})
+	}
+	if _, err := run("65536"); err == nil || !strings.Contains(err.Error(), "refusing to archive") {
+		t.Fatalf("a 256 KiB directory under a 64 KiB bound: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "vol.tgz")); !os.IsNotExist(err) {
+		t.Fatalf("an archive was written for a refused directory: %v", err)
+	}
+	for _, bad := range []string{"0", "-1", "x", "1.5"} {
+		if _, err := run(bad); err == nil || !strings.Contains(err.Error(), "max_bytes") {
+			t.Fatalf("max_bytes %q: %v", bad, err)
+		}
+	}
+	if out, err := run(""); err != nil || out["value"] != filepath.Join(dest, "vol.tgz") {
+		t.Fatalf("within the default bound: %v %v", out, err)
+	}
+}
