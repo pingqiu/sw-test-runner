@@ -571,34 +571,77 @@ func v3VsWrite(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		return nil, errors.New("v3_vs_write: round (1-16 of [A-Za-z0-9_-]) is required")
 	}
 	outs := s.forEach(ctx, s.selectVolumes(act), func(ctx context.Context, v *vsVolume) outcome {
-		dev, why := setDeviceOf(ctx, node, v.NQN, 5*time.Second)
-		if why != "" {
-			return outcome{Result: "unknown", Detail: why}
-		}
-		if v.Expect == nil {
-			v.Expect = map[string][]string{}
-		}
-		for _, lba := range lbas(s.Blocks) {
-			tag := setBlockTag(v.Name, round, lba)
-			gen := fmt.Sprintf(`python3 -c 'import sys;t=sys.argv[1].encode();sys.stdout.buffer.write((t*(4096//len(t)+1))[:4096])' %s`, shellQuote(tag))
-			cmd := fmt.Sprintf("set -o pipefail; %s | tee >(sha256sum | cut -c1-64 >&2) | dd of=%s bs=4096 seek=%d count=1 oflag=direct conv=fsync,notrunc iflag=fullblock status=none", gen, dev, lba)
-			_, stderr, code, err := node.RunRoot(ctx, "bash -c "+shellQuote(cmd))
-			key := strconv.FormatUint(lba, 10)
-			want := setBlockSHA(tag)
-			if err != nil || code != 0 {
-				v.Expect[key] = unknownWrite(v.Expect[key], want)
-				return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: code %d %s", lba, code, setFirstLine(stderr))}
-			}
-			if sum := strings.TrimSpace(stderr); sum != want {
-				v.Expect[key] = unknownWrite(v.Expect[key], want)
-				return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: the generator wrote %s, not %s", lba, setFirstLine(sum), want)}
-			}
-			v.Expect[key] = []string{want}
-		}
-		return outcome{Result: "ok"}
+		return s.writeRound(ctx, node, v, round)
 	})
 	s.save(actx)
 	return report(actx, act, "v3_vs_write", outs)
+}
+
+// writeRound writes one round of v's blocks (lbas) through its kernel block device in ONE process (vsblocks: each
+// block written with O_DIRECT, fsynced, and its sha256 printed from the bytes written), instead of a shell pipeline per
+// block: at 200 volumes those pipelines (an interpreter, tee, sha256sum and dd per block) saturated the host and
+// blurred what the run measured. One process writes the whole round, so a missing or cut answer proves nothing about
+// the blocks after it (the writer may have written them before its answer was lost). Each block is judged on its own
+// receipt: its sum credits it; a wrong sum or no receipt makes it unknown (it may hold the old value or the new); only
+// an explicit "LBA ERROR" line proves the blocks after it were not attempted, so only then do they keep what they held.
+func (s *vsSet) writeRound(ctx context.Context, node setRunner, v *vsVolume, round string) outcome {
+	dev, why := setDeviceOf(ctx, node, v.NQN, 5*time.Second)
+	if why != "" {
+		return outcome{Result: "unknown", Detail: why}
+	}
+	if v.Expect == nil {
+		v.Expect = map[string][]string{}
+	}
+	ls := lbas(s.Blocks)
+	args := []string{shellQuote(s.Bin + "/vsblocks"), "-dev", shellQuote(dev)}
+	for _, lba := range ls {
+		args = append(args, shellQuote(fmt.Sprintf("%d=%s", lba, setBlockTag(v.Name, round, lba))))
+	}
+	stdout, stderr, code, err := node.RunRoot(ctx, strings.Join(args, " "))
+	sums, failed := map[uint64]string{}, map[uint64]string{}
+	for _, line := range strings.Split(stdout, "\n") {
+		f := strings.SplitN(strings.TrimSpace(line), " ", 2)
+		if len(f) != 2 {
+			continue
+		}
+		lba, perr := strconv.ParseUint(f[0], 10, 64)
+		if perr != nil {
+			continue
+		}
+		if strings.HasPrefix(f[1], "ERROR") {
+			failed[lba] = f[1]
+		} else {
+			sums[lba] = f[1]
+		}
+	}
+	var unsure []string
+	for _, lba := range ls {
+		key := strconv.FormatUint(lba, 10)
+		want := setBlockSHA(setBlockTag(v.Name, round, lba))
+		if why, stopped := failed[lba]; stopped {
+			// the writer said it stopped here: this block is unknown, the ones after it were never attempted
+			v.Expect[key] = unknownWrite(v.Expect[key], want)
+			unsure = append(unsure, fmt.Sprintf("lba %d: %s (the writer stopped here)", lba, why))
+			break
+		}
+		switch sum, ok := sums[lba]; {
+		case !ok:
+			v.Expect[key] = unknownWrite(v.Expect[key], want)
+			unsure = append(unsure, fmt.Sprintf("lba %d: no receipt", lba))
+		case sum != want:
+			v.Expect[key] = unknownWrite(v.Expect[key], want)
+			unsure = append(unsure, fmt.Sprintf("lba %d: the writer wrote %s, not %s", lba, setFirstLine(sum), want))
+		default:
+			v.Expect[key] = []string{want}
+		}
+	}
+	if len(unsure) > 0 {
+		return outcome{Result: "unknown", Detail: fmt.Sprintf("write %s (exit %d %v %s)", strings.Join(unsure, "; "), code, err, setFirstLine(stderr))}
+	}
+	if err != nil || code != 0 {
+		return outcome{Result: "unknown", Detail: fmt.Sprintf("the writer answered every block, then exited %d: %v %s", code, err, setFirstLine(stderr))}
+	}
+	return outcome{Result: "ok"}
 }
 
 // v3VsVerify reads every expected block of every volume and compares its
