@@ -39,6 +39,11 @@ var opIDs = map[string]string{
 	"stop":            "HolderInterface.StopCommit",
 	"move":            "MoveAdmission.IssueClean",
 	"delete":          "MoveAdmission.DelMark",
+	// a bulk load writes blocks like write; its read-back and zero check read like read
+	"load":               "HolderInterface.Write",
+	"load_verify":        "Guest.Read",
+	"load_zero":          "Guest.Read",
+	"restart_before_cut": "HolderInterface.Start",
 }
 
 // opEnv is the configuration every operation shares, from params or vars.
@@ -49,8 +54,8 @@ type opEnv struct {
 	// expect is the step's declared outcome ("refused"), recorded in its
 	// invocation so the checkers know which refusal the scenario expected.
 	// Per step, never per verb: any other refusal still fails the run.
-	expect string
-	lockDirs                                   bool
+	expect   string
+	lockDirs bool
 }
 
 func (e opEnv) cli() string   { return e.bin + "/sw-block" }

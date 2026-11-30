@@ -1,0 +1,286 @@
+package v3block
+
+// Operations for a volume at its full size: a journaled bulk load and its read-back, a holder restart before the
+// volume's first cut, and a status sampler for a cut's attempts. The bulk load uses stage2io (built against the
+// product tree from packs/v3block/stage2io, like v3ctl) on the kernel's block device of the volume.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/actions"
+)
+
+func (e opEnv) stage2io() string { return e.bin + "/stage2io" }
+
+var (
+	loadModes  = map[string]string{"write": "load", "verify": "load_verify", "zero": "load_zero"}
+	lbaSpecRe  = regexp.MustCompile(`^[0-9:,-]{1,256}$`)
+	absPathRe  = regexp.MustCompile(`^/[A-Za-z0-9_./-]{1,255}$`)
+	loadCounts = regexp.MustCompile(`\b(written|verified|mismatched|read_errors|zero|nonzero|journaled|ok)=([0-9]+)`)
+)
+
+type loadSpec struct {
+	mode, lbas, journal string
+	seed, gen           uint64
+	flush               int
+	bound               time.Duration
+}
+
+// v3OpLoad writes, verifies or zero-checks a range of the volume's blocks through its kernel block device with
+// stage2io, one operation in the history (verbs load, load_verify, load_zero). A block is journaled only after
+// the flush that covers it; the journal is the load's read-back evidence: load_verify reads every journaled
+// block and compares its sha256. Params: mode (write|verify|zero), lbas (stage2io's SPEC; write and zero),
+// journal (an absolute path on the node; write and verify), seed, gen, flush_every, timeout_seconds (default 7200).
+// A read-back that differs is recorded as the device answered (outcome ok, with the counts) and fails the step.
+func v3OpLoad(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, v, err := opBegin(actx, act, "v3_op_load")
+	if err != nil {
+		return nil, err
+	}
+	s, args, err := parseLoad(act, actx)
+	if err != nil {
+		return nil, err
+	}
+	checkFailed := ""
+	out, err := record(actx, e, loadModes[s.mode], v.Name, args, func() (string, map[string]any) {
+		r, res, failed := e.runLoad(ctx, node, v, s)
+		checkFailed = failed
+		return r, res
+	})
+	if err == nil && checkFailed != "" {
+		return out, fmt.Errorf("v3_op_load %s %s: %s", s.mode, v.Name, checkFailed)
+	}
+	return out, err
+}
+
+func parseLoad(act tr.Action, actx *tr.ActionContext) (loadSpec, map[string]any, error) {
+	s := loadSpec{mode: requireParam(act, actx, "mode"), lbas: optionalParam(act, "lbas")}
+	if _, ok := loadModes[s.mode]; !ok {
+		return s, nil, errors.New("v3_op_load: mode write, verify or zero")
+	}
+	if s.mode != "zero" {
+		s.journal = opParam(act, actx, "journal")
+	}
+	if s.mode != "verify" && !lbaSpecRe.MatchString(s.lbas) {
+		return s, nil, errors.New("v3_op_load: lbas (N, A-B, stride:FROM:STEP:COUNT, comma separated) is required for write and zero")
+	}
+	if s.mode != "zero" && !absPathRe.MatchString(s.journal) {
+		return s, nil, errors.New("v3_op_load: journal (an absolute path) is required for write and verify")
+	}
+	s.seed = uint64(actions.ParseInt(optionalParam(act, "seed"), 7))
+	s.gen = uint64(actions.ParseInt(optionalParam(act, "gen"), 1))
+	s.flush = actions.ParseInt(optionalParam(act, "flush_every"), 64)
+	s.bound = time.Duration(actions.ParseInt(optionalParam(act, "timeout_seconds"), 7200)) * time.Second
+	if s.flush < 1 || s.bound <= 0 {
+		return s, nil, errors.New("v3_op_load: flush_every and timeout_seconds must be positive")
+	}
+	args := map[string]any{"mode": s.mode}
+	switch s.mode {
+	case "write":
+		args["lbas"], args["journal"], args["seed"], args["gen"], args["flush_every"] = s.lbas, s.journal, s.seed, s.gen, s.flush
+	case "verify":
+		args["journal"] = s.journal
+	case "zero":
+		args["lbas"] = s.lbas
+	}
+	return s, args, nil
+}
+
+// loadCommand is stage2io's command line on the device dev.
+func (e opEnv) loadCommand(s loadSpec, dev string) string {
+	cmd := []string{shellQuote(e.stage2io()), s.mode, "-dev", shellQuote(dev)}
+	switch s.mode {
+	case "write":
+		cmd = append(cmd, "-journal", shellQuote(s.journal), "-seed", strconv.FormatUint(s.seed, 10),
+			"-gen", strconv.FormatUint(s.gen, 10), "-lbas", shellQuote(s.lbas), "-flush-every", strconv.Itoa(s.flush))
+	case "verify":
+		cmd = append(cmd, "-journal", shellQuote(s.journal))
+	case "zero":
+		cmd = append(cmd, "-lbas", shellQuote(s.lbas))
+	}
+	return strings.Join(cmd, " ")
+}
+
+// runLoad runs stage2io on the volume's kernel block device. Its outcome: ok when stage2io exits 0; ok with the
+// check's finding (third value) when it exits 1 (the device answered, and its data is not the journaled data, or
+// not zero); unknown for every other exit (usage, the device, the bound): the runner's environment, not the product.
+func (e opEnv) runLoad(ctx context.Context, node runner, v *opVolume, s loadSpec) (string, map[string]any, string) {
+	dev, why := deviceOf(ctx, node, v.NQN, 5*time.Second)
+	if why != "" {
+		r, res := fail(why)
+		return r, res, ""
+	}
+	lctx, cancel := context.WithTimeout(ctx, s.bound)
+	defer cancel()
+	t0 := time.Now()
+	stdout, stderr, code, err := node.RunRoot(lctx, e.loadCommand(s, dev))
+	res := map[string]any{"device": dev, "exit": code, "seconds": time.Since(t0).Seconds()}
+	for _, m := range loadCounts.FindAllStringSubmatch(stdout, -1) {
+		n, _ := strconv.Atoi(m[2])
+		res[m[1]] = n
+	}
+	if s.mode != "zero" {
+		if sum, _, c, _ := node.Run(ctx, "sha256sum "+shellQuote(s.journal)+" | cut -c1-64"); c == 0 {
+			res["journal_sha256"] = strings.TrimSpace(sum)
+		}
+	}
+	switch {
+	case err != nil:
+		res["detail"] = err.Error()
+		return tr.OutcomeUnknown, res, ""
+	case code == 0:
+		return tr.OutcomeOK, res, ""
+	case code == 1:
+		res["detail"] = firstLine(stdout)
+		return tr.OutcomeOK, res, firstLine(stdout)
+	default:
+		res["detail"] = firstLine(stderr + " " + stdout)
+		return tr.OutcomeUnknown, res, ""
+	}
+}
+
+// cutCounters is Chunk.Stats of GET /status/durable: whether any cut of this holder process has published.
+type cutCounters struct {
+	CutsOK          *uint64 `json:"CutsOK"`
+	CutSeq          *uint64 `json:"CutSeq"`
+	KnownZeroChunks uint64  `json:"KnownZeroChunks"`
+	DirtyChunks     int     `json:"DirtyChunks"`
+	StagedChunks    uint64  `json:"StagedChunks"`
+}
+
+func readCutCounters(ctx context.Context, node runner, statusAddr, vol string) (cutCounters, error) {
+	stdout, _, code, err := node.Run(ctx, fmt.Sprintf("curl -s -m 3 %s", shellQuote("http://"+statusAddr+"/status/durable?volume="+vol)))
+	if err != nil || code != 0 {
+		return cutCounters{}, fmt.Errorf("status/durable: exit %d %v", code, err)
+	}
+	var d struct {
+		Volumes []struct {
+			Chunk *struct {
+				Stats cutCounters `json:"Stats"`
+			} `json:"Chunk"`
+		} `json:"Volumes"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &d); err != nil {
+		return cutCounters{}, fmt.Errorf("status/durable: %v", err)
+	}
+	if len(d.Volumes) != 1 || d.Volumes[0].Chunk == nil || d.Volumes[0].Chunk.Stats.CutsOK == nil || d.Volumes[0].Chunk.Stats.CutSeq == nil {
+		return cutCounters{}, errors.New("status/durable: no chunk counters for the volume")
+	}
+	return d.Volumes[0].Chunk.Stats, nil
+}
+
+// beforeFirstCut reads the holder's cut counters and refuses unless no cut of it has published.
+func beforeFirstCut(ctx context.Context, node runner, v *opVolume) (cutCounters, error) {
+	c, err := readCutCounters(ctx, node, v.Hosts[v.Cur].Status, v.Name)
+	if err != nil {
+		return c, err
+	}
+	if *c.CutsOK != 0 || *c.CutSeq != 0 {
+		return c, fmt.Errorf("%s has published a cut (CutsOK=%d CutSeq=%d): not a restart before the first cut", v.Name, *c.CutsOK, *c.CutSeq)
+	}
+	return c, nil
+}
+
+// v3OpRestartBeforeCut kills the volume's holder (SIGKILL) and starts it again on the same host BEFORE the volume's
+// first cut has published, recorded as one operation (verb restart_before_cut, HolderInterface.Start). Its
+// precondition is read from the holder before the kill: Chunk.Stats CutsOK = 0 and CutSeq = 0. A holder that has
+// published a cut refuses the step as a RUNNER failure (the scenario did not reach the state it names): nothing is
+// killed. The counters before the kill are recorded (KnownZeroChunks, DirtyChunks, StagedChunks); the start is the
+// attach's (startHolder: its own listeners, an epoch above the recorded one, the kernel host reconnected).
+// Params: blocks, ready_seconds (default 120).
+func v3OpRestartBeforeCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, v, err := opBegin(actx, act, "v3_op_restart_before_cut")
+	if err != nil {
+		return nil, err
+	}
+	c, err := beforeFirstCut(ctx, node, v)
+	if err != nil {
+		return nil, fmt.Errorf("v3_op_restart_before_cut: %w", err)
+	}
+	h := v.Hosts[v.Cur]
+	blocks := uint64(actions.ParseInt(optionalParam(act, "blocks"), 4096))
+	bound := time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 120)) * time.Second
+	defer saveVolume(actx, v)
+	args := map[string]any{"server": h.Server, "min_epoch": v.Epoch, "known_zero_chunks": c.KnownZeroChunks,
+		"dirty_chunks": c.DirtyChunks, "staged_chunks": c.StagedChunks}
+	return record(actx, e, "restart_before_cut", v.Name, args, func() (string, map[string]any) {
+		return e.killAndStart(ctx, node, v, h, blocks, bound)
+	})
+}
+
+// killAndStart disconnects the kernel host, SIGKILLs the recorded holder and starts it again (startHolder).
+func (e opEnv) killAndStart(ctx context.Context, node runner, v *opVolume, h vsHost, blocks uint64, bound time.Duration) (string, map[string]any) {
+	if why := nvmeDisconnect(ctx, node, v.NQN); why != "" {
+		return fail("disconnect: " + why)
+	}
+	t0 := time.Now()
+	if why := stopPID(ctx, node, v.PID, "KILL", 30*time.Second); why != "" {
+		return fail("kill: " + why)
+	}
+	r, res := e.startHolder(ctx, node, v, h, blocks, bound)
+	res["restart_seconds"] = time.Since(t0).Seconds()
+	return r, res
+}
+
+// v3SampleCut starts or stops a sampler of the volume's GET /status/durable on its node: one JSON line every
+// interval_seconds (default 2) of Chunk.CurrentCut and the Chunk.Stats cut counters, appended to out (an absolute
+// path), the input of checkers/cut_attempts.py. It is not a product operation (no history record). The sampler
+// bounds itself (sampleLoop), so a run that dies leaves no sampler behind.
+// Params: mode (start|stop), out, interval_seconds, max_seconds (default 14400).
+func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, _, v, err := opBegin(actx, act, "v3_sample_cut")
+	if err != nil {
+		return nil, err
+	}
+	out := opParam(act, actx, "out")
+	if !absPathRe.MatchString(out) {
+		return nil, errors.New("v3_sample_cut: out (an absolute path) is required")
+	}
+	switch requireParam(act, actx, "mode") {
+	case "stop":
+		_, _, code, err := node.Run(ctx, "touch "+shellQuote(out+".stop"))
+		if err != nil || code != 0 {
+			return nil, fmt.Errorf("v3_sample_cut: stop: exit %d %v", code, err)
+		}
+		return map[string]string{"value": "stopped"}, nil
+	case "start":
+	default:
+		return nil, errors.New("v3_sample_cut: mode start or stop")
+	}
+	every := actions.ParseInt(optionalParam(act, "interval_seconds"), 2)
+	maxS := actions.ParseInt(optionalParam(act, "max_seconds"), 14400)
+	if every < 1 || maxS < every {
+		return nil, errors.New("v3_sample_cut: interval_seconds >= 1 and max_seconds >= interval_seconds")
+	}
+	loop := sampleLoop(out, "http://"+v.Hosts[v.Cur].Status+"/status/durable?volume="+v.Name, every, maxS)
+	_, stderr, code, err := node.Run(ctx, fmt.Sprintf("setsid bash -c %s >/dev/null 2>&1 </dev/null & echo $!", shellQuote(loop)))
+	if err != nil || code != 0 {
+		return nil, fmt.Errorf("v3_sample_cut: start: exit %d %v %s", code, err, firstLine(stderr))
+	}
+	actx.Log("  v3_sample_cut(%s): sampling every %d s into %s (bounded %d s)", v.Name, every, out, maxS)
+	return map[string]string{"value": "started"}, nil
+}
+
+// samplePy reads one /status/durable answer and prints the sample line the checker reads.
+const samplePy = `import json,sys,time,urllib.request
+d=json.load(urllib.request.urlopen(sys.argv[1],timeout=3))
+c=((d.get("Volumes") or [{}])[0].get("Chunk") or {});s=c.get("Stats") or {}
+k=("DirtyChunks","StagedChunks","AbsentChunks","KnownZeroChunks","CutsOK","CutsNoop","CutsFailed","CutsAborted","CutsRefused","CutSeq","PendingUnresolved","Reconciling","ReconcileDone","ReconcileTotal")
+r={"t":time.time(),"CurrentCut":c.get("CurrentCut")};r.update({x:s.get(x) for x in k});print(json.dumps(r,separators=(",",":")))`
+
+// sampleLoop is the sampler's shell loop: it ends at out+".stop", after maxS seconds, or after 30 failed reads in
+// a row (the holder gone).
+func sampleLoop(out, url string, every, maxS int) string {
+	return fmt.Sprintf(`rm -f %[2]s; end=$(( $(date +%%s) + %[4]d )); miss=0
+while [ ! -e %[2]s ] && [ "$(date +%%s)" -lt "$end" ] && [ "$miss" -lt 30 ]; do
+  python3 -c %[5]s %[3]s >> %[1]s 2>/dev/null && miss=0 || miss=$((miss + 1)); sleep %[6]d; done`,
+		shellQuote(out), shellQuote(out+".stop"), shellQuote(url), maxS, shellQuote(samplePy), every)
+}
