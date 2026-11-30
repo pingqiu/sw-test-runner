@@ -605,9 +605,9 @@
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--timeout", "30m"],
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "data", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
-         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2",
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
          "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
@@ -621,9 +621,9 @@
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {"name": "verify",
-         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--all-snapshots", "--depth", "data", "--orphans", "--timeout", "30m"],
+         "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "data", "--orphans", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
-         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2",
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
          "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8,
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
