@@ -26,8 +26,11 @@ last before it of that volume.
                 perchunk (one block in every chunk) also the manifests,
                 commit checks and HEAD's chunk map. One never stands in for
                 the other.
-  window        proved when no other operation (an invoke, a verify, an
-                await) lies between the observation before and the one after;
+  window        proved when no other operation's work interval (an
+                operation's invoke to its completion, open or unknown: to the
+                end; a verify's or an await's start to its record) overlaps
+                the window from the observation before's start to the end of
+                the one after;
                 otherwise "combined with ...", and every measure of the
                 window (filer requests, peaks, cleaning, a LastCut) is not
                 reported for the row: it is not this operation's alone
@@ -273,14 +276,34 @@ def _c(obs):
     return _int(st.get('DirtyChunks')) if isinstance(st, dict) else None
 
 
-def _is_op(r):
-    """An operation or a timed observation of the scenario's: what a window
-    between two observations must not hold besides the row's own."""
-    if r.get('kind') == 'invoke':
-        return r.get('verb') or '?'
-    if r.get('kind') == 'observe' and r.get('verb') in ('verify', 'await'):
-        return r['verb']
-    return None
+INF = float('inf')
+
+
+def intervals(recs):
+    """(seq, label, start, end) of every operation and timed observation of
+    the history, in its runner clock (mono_ns): an operation from its invoke
+    to its completion, its end open (infinite) when it never completed or
+    completed unknown (the work may go on); a verify from its from_mono_ns to
+    its record; an await from the start of its first try (the observations
+    of its volume right before it) to its record."""
+    comps = {r['of']: r for r in recs if r.get('kind') == 'complete'}
+    out = []
+    for i, r in enumerate(recs):
+        if r.get('kind') == 'invoke':
+            c = comps.get(r['seq'])
+            end = INF if c is None or c.get('outcome') == 'unknown' else c.get('mono_ns', INF)
+            out.append((r['seq'], r.get('verb') or '?', r.get('mono_ns', 0), end))
+        elif r.get('kind') == 'observe' and r.get('verb') == 'verify':
+            frm = _int(r.get('from_mono_ns'))
+            out.append((r['seq'], 'verify', r.get('mono_ns', 0) if frm is None else frm, r.get('mono_ns', 0)))
+        elif r.get('kind') == 'observe' and r.get('verb') == 'await':
+            start, j = r.get('mono_ns', 0), i - 1
+            while j >= 0 and recs[j].get('kind') == 'observe' and recs[j].get('verb') == 'observe' and recs[j].get('volume') == r.get('volume'):
+                t = recs[j]
+                start = _int(t.get('from_mono_ns')) or t.get('mono_ns', start)
+                j -= 1
+            out.append((r['seq'], 'await', start, r.get('mono_ns', 0)))
+    return out
 
 
 def rows_of(recs, run):
@@ -289,7 +312,7 @@ def rows_of(recs, run):
     tags = header.get('build_tags')
     comps = {r['of']: r for r in recs if r.get('kind') == 'complete'}
     observes = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'observe']
-    ops = [(r['seq'], _is_op(r)) for r in recs if _is_op(r)]
+    spans = intervals(recs)
     sizes = {}
     for r in recs:
         if r.get('kind') != 'invoke':
@@ -325,10 +348,16 @@ def rows_of(recs, run):
         return a[0] if a else None
 
     def window(before, after, own):
+        # The window is the observation before's reading start to the
+        # observation after's end; any other operation's work interval that
+        # overlaps it (an open or unknown one never ends) combines it.
         if before is None or after is None:
             return 'no boundary observation'
-        between = [v for s, v in ops if before['seq'] < s < after['seq'] and s not in own]
-        return PROVED if not between else 'combined with ' + ', '.join(between)
+        ws = _int(before.get('from_mono_ns'))
+        ws = before.get('mono_ns', 0) if ws is None else ws
+        we = after.get('mono_ns', 0)
+        overlap = [v for q, v, a, b in spans if q not in own and a < we and b > ws]
+        return PROVED if not overlap else 'combined with ' + ', '.join(overlap)
 
     out, count, last_verb = [], {}, {}
     for r in recs:
@@ -440,8 +469,14 @@ def ratios(pts):
 
 def eligible(r):
     """A row a successful-work projection may use: measured, completed ok
-    (a verify: exit 0, a cleaning: its pass seen), with a timing."""
-    return r['basis'] == 'measured' and r['outcome'] in ('ok', 'exit 0') and _num(r['wall_ms']) is not None
+    (a verify: exit 0), with a timing; a cleaning only with its new pass
+    proved (the same holder counted one) in a proved window. Any other row
+    stays a diagnostic row."""
+    if r['basis'] != 'measured' or r['outcome'] not in ('ok', 'exit 0') or _num(r['wall_ms']) is None:
+        return False
+    if str(r['op']).startswith('clean#'):
+        return isinstance(r['cleaning'], dict) and r['window'] == PROVED
+    return True
 
 
 def c_relation(r):

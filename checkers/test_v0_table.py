@@ -192,7 +192,9 @@ class Rows(unittest.TestCase):
             ('v1', 'kill#1', 'snapshot'), ('v1', 'restart#1', 'kill'), ('v1', 'cut#3', 'restart'), ('v1', 'snapshot_delete#1', 'cut'),
             ('v1', 'clean#1', 'snapshot_delete'), ('v2', 'restore#1', '-'), ('v2', 'attach#1', 'restore'),
             ('v1', 'kill#2', 'clean'), ('v1', 'restart#2', 'kill'), ('v2', 'stop#1', 'attach'), ('v2', 'delete#1', 'stop')])
-        self.assertTrue(all(r['window'] == 'proved' for r in self.rows), [(r['op'], r['window']) for r in self.rows if r['window'] != 'proved'])
+        # Every window is proved but the snapshot delete's: the await of the
+        # pass it kicked starts in it (its first try is that window's end).
+        self.assertEqual([(r['op'], r['window']) for r in self.rows if r['window'] != 'proved'], [('snapshot_delete#1', 'combined with await')])
 
     def test_s_pattern_measures_and_tags(self):
         for r in self.rows:
@@ -412,6 +414,56 @@ class Windows(unittest.TestCase):
         self.assertEqual(rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'clean#1')]['cleaning'], 'no pass')
 
 
+class Overlaps(unittest.TestCase):
+    """P2 (second round): a window is checked against every other
+    operation's WORK INTERVAL, not its invocation's position."""
+
+    def recs(self, events):
+        # events: ('inv', name) | ('comp', name, outcome) | ('obs',) |
+        # ('verify', from_offset_ms); one millisecond apart.
+        h, seqs = Hist(), {}
+        h.launch('v1', 42, 'p1')
+        for e in events:
+            if e[0] == 'inv':
+                seqs[e[1]] = h._add({'kind': 'invoke', 'client': 'c1', 'op': 'M.A', 'verb': e[1], 'volume': 'v1', 'args': {}})
+            elif e[0] == 'comp':
+                h._add({'kind': 'complete', 'of': seqs[e[1]], 'client': 'c1', 'op': 'M.A', 'verb': e[1], 'volume': 'v1', 'outcome': e[2], 'result': {}})
+            elif e[0] == 'obs':
+                h.observe('v1', cut_seq=1, last_cut=LC)
+            else:
+                h.t += 1000000
+                h.recs.append({'seq': len(h.recs) + 1, 'kind': 'observe', 'client': 'c1', 'verb': 'verify', 'volume': 'v1',
+                               'from_mono_ns': h.t - e[1] * 1000000, 'mono_ns': h.t, 'result': {'verify': {'exit': 0, 'text': []}}})
+        return rows_by_op(vt.rows_of(h.recs, 'r1'))
+
+    def test_red_an_overlapping_earlier_operation(self):
+        # invoke A, the observation before, invoke B, complete A, complete B,
+        # the observation after: the work of A overlaps the window of B.
+        rows = self.recs([('obs',), ('inv', 'snapshot'), ('obs',), ('inv', 'cut'), ('comp', 'snapshot', 'ok'), ('comp', 'cut', 'ok'), ('obs',)])
+        r = rows[('v1', 'cut#1')]
+        self.assertEqual(r['window'], 'combined with snapshot')
+        for k in ('filer_store_total', 'holder_peak_mib', 'cleaning', 'candidates'):
+            self.assertEqual(r[k], NR, k)
+
+    def test_red_an_open_or_unknown_earlier_operation(self):
+        for name, ev in (('open', []), ('unknown', [('comp', 'snapshot', 'unknown')])):
+            rows = self.recs([('obs',), ('inv', 'snapshot')] + ev + [('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('obs',)])
+            self.assertEqual(rows[('v1', 'cut#1')]['window'], 'combined with snapshot', name)
+
+    def test_red_a_timed_observation_that_starts_early(self):
+        # A verify recorded after the cut, its reading started before the
+        # observation before: it overlaps the window of the cut.
+        rows = self.recs([('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('verify', 10), ('obs',)])
+        self.assertEqual(rows[('v1', 'cut#1')]['window'], 'combined with verify')
+
+    def test_sequential_operations_are_proved(self):
+        rows = self.recs([('obs',), ('inv', 'snapshot'), ('comp', 'snapshot', 'ok'), ('obs',), ('inv', 'cut'), ('comp', 'cut', 'ok'), ('obs',)])
+        self.assertEqual((rows[('v1', 'snapshot#1')]['window'], rows[('v1', 'cut#1')]['window']), ('proved', 'proved'))
+        # The sequential combined control: two operations, no observation between.
+        rows = self.recs([('obs',), ('inv', 'release'), ('comp', 'release', 'ok'), ('inv', 'stop'), ('comp', 'stop', 'ok'), ('obs',)])
+        self.assertEqual((rows[('v1', 'release#1')]['window'], rows[('v1', 'stop#1')]['window']), ('combined with stop', 'combined with release'))
+
+
 class Peaks(unittest.TestCase):
     """P2-5: a peak needs a reset of the SAME identity, or a launch inside
     the window; an unknown or changed identity alone proves nothing."""
@@ -540,6 +592,40 @@ class Projection(unittest.TestCase):
                 self.assertIn('wall_ms ~ S^1.00 (r2 1.000, 2 sizes', c['fit'], name)
                 self.assertAlmostEqual(c['wall_ms'], 2000.0 * 160, delta=1.0, msg=name)
                 self.assertEqual([f['sizes'] for f in fits if f['op'] == 'cut#1' and f['measure'] == 'wall_ms'], [[SIZES[0], SIZES[1]]], name)
+
+    def test_a_proven_cleaning_is_projected(self):
+        proj, _ = vt.project(self.rows((1.0, 4.0, 16.0)), 10 << 40, 'perchunk')
+        self.assertIn('clean#1', {x['op'] for x in proj})
+
+    def test_red_an_unproven_cleaning_never_enters_a_fit(self):
+        # P1 (second round), through rows_of and project: the await answered
+        # ok, but no new pass of the same holder is proved (the holder was
+        # replaced, or there was no reading before): diagnostic rows only.
+        def unproven(size, how):
+            h = Hist()
+            h.header('perchunk', 't1')
+            h.observe('v1')
+            h.op('create', 'v1', {'size_bytes': size})
+            h.observe('v1')
+            h.op('attach', 'v1', {}, during=lambda: h.launch('v1', 42, 'p1'))
+            if how == 'no reading before':
+                h.observe('v1', extra={'holder': None})
+            else:
+                h.observe('v1')
+            h.op('snapshot_delete', 'v1', {'name': 's1'}, ms=int(size >> 30))
+            if how == 'replaced':
+                h.launch('v1', 43, 'p2')
+            h.holders['v1'].update(passes=1, last_pass=PASS)
+            h.observe('v1')
+            h.await_pass('v1', outcome='ok')
+            return h
+        for how in ('replaced', 'no reading before'):
+            rows = vt.rows_of(unproven(SIZES[0], how).recs, 'r1') + vt.rows_of(unproven(SIZES[1], how).recs, 'r2')
+            cleans = [r for r in rows if r['op'] == 'clean#1']
+            self.assertEqual([(r['outcome'], r['cleaning']) for r in cleans], [('ok', NR), ('ok', NR)], how)
+            proj, fits = vt.project(rows, 10 << 40, 'perchunk')
+            self.assertNotIn('clean#1', {x['op'] for x in proj}, how)
+            self.assertFalse([f for f in fits if f['op'] == 'clean#1'], how)
 
     def test_red_cohorts_never_mix_n_v_or_builds(self):
         # P2-3: the same cut at different N, V or build is not one S slope.
