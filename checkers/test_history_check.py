@@ -864,6 +864,31 @@ class C5RacedObservation(unittest.TestCase):
         v = self.pair({'clean-end': 1}, {'clean-end': 1}, {'clean-end': 1})
         self.assertEqual(v['verdict'], 'FAIL', v)
 
+    def test_red_an_after_observation_without_its_pre_read_in_a_bracketed_history(self):
+        # The history records holder_pre (the observation before carries it),
+        # the observation after does not: its 'explained' is not proven.
+        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        found = ' '.join(v['findings'])
+        self.assertIn('HEAD generation +1 NOT explained', found)
+        self.assertIn('raced its own HEAD read (its counters before HEAD are not typed evidence (not recorded), though this history records that read elsewhere)', found)
+        # A failed read before HEAD (holder_pre_error) marks the history too.
+        def failed(r):
+            del r['holder_pre']
+            r['holder_pre_error'] = 'holder status before HEAD: exit 1: refused'
+        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, mutate_before=failed)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_an_old_history_with_no_pre_read_anywhere_keeps_the_old_rule(self):
+        # Recorded before the runner bracketed HEAD reads: no holder_pre in
+        # any observation. The pair counted 1 for +1 reads explained, as it
+        # did before (the after side's absent read is not judged a race).
+        def drop(r):
+            del r['holder_pre']
+        v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, mutate_before=drop)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('HEAD generation +1 explained', ' '.join(v['findings']))
+
     def test_a_pass_that_saw_a_later_generation_is_unknown(self):
         v = self.pair({}, {}, {}, last_pass={'atNs': 1, 'headGen': 5})
         self.assertEqual(v['verdict'], 'UNKNOWN', v)

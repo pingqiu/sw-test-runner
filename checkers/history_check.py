@@ -82,7 +82,11 @@ code is 0 only when every checker passes.
       holder process's HEAD-write counters in its background causes, exactly;
       fewer counted writes than the change, with the counters present and no
       other operation between, is a violation; anything it cannot count is
-      UNKNOWN, named, never a pass).
+      UNKNOWN, named, never a pass; the reader is given the whole history,
+      so a rule may depend on what the runner of that history recorded: the
+      block product brackets each HEAD read with the holder's counters from
+      runner d308ec8 on, and a history that records that bracket anywhere
+      needs it in both observations).
       BASELINE: two consecutive observations of a volume with no operation
       touching it invoked between them must show the same state; the product
       works in the background (checkpoint publishing, cleaning), and a
@@ -1632,7 +1636,7 @@ def c5(recs):
         if hasattr(PRODUCT, 'explain_background'):
             # alone: no operation but this one touched the volume between the two observations
             alone = not any(r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs)
-            diff, done, open_, bad = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None, alone)
+            diff, done, open_, bad = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None, alone, recs)
             notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in done]
             unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
             violations = ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]

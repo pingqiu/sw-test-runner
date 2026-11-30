@@ -141,13 +141,14 @@ def head_gen_step(hb, ha):
     return d if d > 0 else None
 
 
-def explain_background(before, after, sa, sb, diff, effect_part, alone):
+def explain_background(before, after, sa, sb, diff, effect_part, alone, recs=()):
     """C5's hook, rule (b) (the architect's rulings on #201): a HEAD that
     changed in its generation alone (epoch, holder and state equal), with
     or without snapshots removed, is judged by the holder's HEAD-write
     counters (account_head_writes). alone: no other operation on the volume
-    between the two observations. Returns (diff without the judged parts,
-    explained, not explained, violations), one line each."""
+    between the two observations. recs: the whole history (whether its
+    runner bracketed HEAD reads: bracketed). Returns (diff without the judged
+    parts, explained, not explained, violations), one line each."""
     d = head_gen_step(sa.get('head'), sb.get('head')) if 'head' in diff and effect_part != 'head' else None
     if d is None:
         return diff, [], [], []   # no generation-only change: the parts are compared as before
@@ -180,7 +181,7 @@ def explain_background(before, after, sa, sb, diff, effect_part, alone):
                 return rest, [], [line + 'NOT explained: whether a retention policy is set is not observable (no file listing in both observations): removal of %s not judged' % which], []
             return rest, [], [], [line + 'a VIOLATION: removed snapshot(s) not of the scheduled class (%s); with no RETENTION entry the default policy keeps the newest %d unpinned snapshots of a HEAD that holds at most %d, so retention removes only scheduled ones'
                                   % (which, DEFAULT_KEEP_NEWEST, MAX_SNAPSHOTS)]
-    kind, why = account_head_writes(before, after, d, len(removed), alone)
+    kind, why = account_head_writes(before, after, d, len(removed), alone, bracketed(recs))
     out = {'explained': ([], [], []), 'unknown': ([], [], []), 'violation': ([], [], [])}
     out[kind][('explained', 'unknown', 'violation').index(kind)].append(
         line + {'explained': 'explained', 'unknown': 'NOT explained', 'violation': 'a VIOLATION'}[kind] + ': ' + why)
@@ -224,7 +225,16 @@ def snapshot_classes(obs):
     return {n: (((s if isinstance(s, dict) else {}).get('Meta') or {}).get('Class')) for n, s in snaps.items()}
 
 
-def account_head_writes(before, after, d, retired, alone):
+def bracketed(recs):
+    """Whether the history's runner bracketed each HEAD read with the
+    holder's counters (runner d308ec8 on): any observation records the read
+    before HEAD (holder_pre) or its failure (holder_pre_error). A history
+    recorded before it (no such field anywhere) keeps the older rule."""
+    return any(r.get('kind') == 'observe' and r.get('verb') == 'observe' and
+               ('holder_pre' in (r.get('result') or {}) or 'holder_pre_error' in (r.get('result') or {})) for r in recs)
+
+
+def account_head_writes(before, after, d, retired, alone, bracket=False):
     """Rule (b)'s accounting of a HEAD generation change of d (retired: the
     scheduled snapshots it removed) by the holder's counters, the
     observation's holder field (/status/durable HeadWrites and
@@ -250,6 +260,10 @@ def account_head_writes(before, after, d, retired, alone):
                    HEAD in the observation, so a background write between the
                    two reads is counted and not seen): it errs toward saying
                    less, never toward a pass or a violation.
+    bracket: the history records the read before HEAD (bracketed): then an
+    'explained' also needs the observation after to carry it, typed; a
+    history recorded before that runner (no such field anywhere) keeps the
+    older rule, an absent read on the after side not judged a race.
     A violation also needs the observation before not to have raced its own
     HEAD read (before_raced): its counters read before HEAD (holder_pre)
     equal to those read after it, so the count from either read is the
@@ -308,7 +322,7 @@ def account_head_writes(before, after, d, retired, alone):
         if alone and raced:
             return 'unknown', why + ', but the observation seq %d raced its own HEAD read (%s)' % (before['seq'], raced)
         return ('violation', why + ': another writer removed them') if alone else ('unknown', why + ', with another operation between')
-    raced_after = after_raced(after)
+    raced_after = after_raced(after, bracket)
     if raced_after:
         # A write counted after the after observation's HEAD read could make
         # up for a foreign write the count misses: equal counts prove nothing.
@@ -317,12 +331,18 @@ def account_head_writes(before, after, d, retired, alone):
     return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
 
 
-def after_raced(after):
+def after_raced(after, bracket=False):
     """Why the observation after may have raced its own HEAD read (a write
     counted by its counters that its HEAD does not show), or None: its
     counters moved across its HEAD read (holder_pre against holder), or its
-    maintenance lastPass ended inside its reading."""
-    return _raced(after, head_gen=False)
+    maintenance lastPass ended inside its reading. bracket: the history's
+    runner records the read before HEAD, so an absent one is not proof
+    either (UNKNOWN); without it (a history recorded before runner d308ec8)
+    an absent one is not judged."""
+    why = _raced(after, head_gen=False, require_pre=bracket)
+    if why and bracket and (after.get('result') or {}).get('holder_pre') is None:
+        why += ', though this history records that read elsewhere'
+    return why
 
 
 def before_raced(before):
@@ -333,7 +353,7 @@ def before_raced(before):
     maintenance lastPass ended (atNs, wall clock) inside its reading's span
     (from_wall_ns to its end), or that pass saw a later HEAD generation
     (lastPass.headGen above head.gen)."""
-    return _raced(before, head_gen=True)
+    return _raced(before, head_gen=True, require_pre=True)
 
 
 def _untyped_counters(h):
@@ -355,7 +375,7 @@ def _untyped_counters(h):
     return None
 
 
-def _raced(obs, head_gen):
+def _raced(obs, head_gen, require_pre):
     """Why the observation obs may have raced its own HEAD read, or None
     (before_raced, after_raced)."""
     before = obs
@@ -366,7 +386,7 @@ def _raced(obs, head_gen):
     # show that nothing moved); on the observation after, a recorded one
     # must be typed. Equality is of typed values only (a bool or a float is
     # not a typed counter, though Python compares True == 1 and 1.0 == 1).
-    if head_gen or pre is not None or 'holder_pre_error' in res:
+    if require_pre or pre is not None or 'holder_pre_error' in res:
         bad = _untyped_counters(pre) or ('its read before HEAD failed: %s' % res['holder_pre_error'] if 'holder_pre_error' in res else None)
         if bad:
             return 'its counters before HEAD are not typed evidence (%s)' % bad
