@@ -81,7 +81,8 @@ class Hist:
             res['filer_counters_start'] = self.counters()
         h = self.holders.get(vol)
         if h:
-            res['holder'] = {'process_id': h['process_id'], 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': h['last_pass'], 'passes_ok': h['passes']}
+            res['holder'] = {'process_id': h['process_id'], 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': h['last_pass'], 'passes_ok': h['passes'],
+                             'running': h.get('running')}
         res['chunk_stats'] = None if cut_seq is None else {'CutSeq': cut_seq, 'LastCut': last_cut, 'DirtyChunks': dirty}
         res['memory'] = None if heap is None else {'HeapAllocBytes': heap, 'RSSBytes': rss}
         res['head_bytes'] = head
@@ -706,8 +707,16 @@ class SharedWithACleaningPass(unittest.TestCase):
         h.observe('v1', cut_seq=2, last_cut=LC)
         r = vt.rows_of(h.recs, 'r1')[0]
         self.assertEqual(r['window'], 'shared with: cleaning pass')
-        self.assertEqual((r['candidates'], r['uploaded'], r['cut_source']), (1, 1, 'answer'))
+        self.assertEqual((r['candidates'], r['uploaded'], r['pause_ms'], r['cut_source']), (1, 1, 0.0, 'answer'))
         self.assertEqual((r['filer_store_total'], r['cleaning']), (NR, NR))
+        # A snapshot (no answer stats) in a shared window: its LastCut is not its own.
+        h = Hist()
+        h.launch('v1', 42, 'p1')
+        h.observe('v1', cut_seq=1, last_cut=LC)
+        h.op('snapshot', 'v1', {'name': 's'}, during=lambda: h.holders['v1'].update(passes=1, last_pass=PASS))
+        h.observe('v1', cut_seq=2, last_cut=LC)
+        r = vt.rows_of(h.recs, 'r1')[0]
+        self.assertEqual((r['window'], r['candidates'], r['pause_ms'], r['cut_source']), ('shared with: cleaning pass', NR, NR, NR))
         self.assertFalse(vt.eligible(r))
 
     def test_a_pass_that_ended_in_the_window_by_its_wall_clock(self):
@@ -726,6 +735,50 @@ class SharedWithACleaningPass(unittest.TestCase):
         self.assertEqual(run(5), 'shared with: cleaning pass')
         # A pass that ended before the window began is not in it.
         self.assertEqual(run(-5), 'proved')
+
+    def test_red_a_pass_running_at_either_observation(self):
+        # A pass still running at the observation after (or spanning the
+        # whole window) moves neither passes_ok nor lastPass.
+        def run(at, running):
+            h = Hist()
+            h.launch('v1', 42, 'p1')
+            if at == 'before':
+                h.holders['v1']['running'] = running
+            h.observe('v1', cut_seq=1, last_cut=LC)
+            h.recs[-1]['from_wall_ns'] = 10 ** 18
+            h.op('snapshot', 'v1', {'name': 's'}, finds=8000, during=lambda: h.holders['v1'].update(running=running if at == 'after' else None))
+            h.observe('v1', cut_seq=2, last_cut=LC)
+            h.recs[-1]['from_wall_ns'] = 10 ** 18 + 9 * 1000000
+            return vt.rows_of(h.recs, 'r1')[0]
+        for at in ('before', 'after'):
+            for running in ({'inProgress': True, 'currentStartNs': 10 ** 18 + 1}, {'inProgress': True}, {'inProgress': False, 'currentStartNs': 10 ** 18 + 1}):
+                r = run(at, running)
+                self.assertEqual((r['window'], r['filer_store_total']), ('shared with: cleaning pass', NR), (at, running))
+                self.assertFalse(vt.eligible(r))
+        # Not running: inProgress false and no start (0), or a start after the window's end.
+        for running in ({'inProgress': False, 'currentStartNs': 0}, {'inProgress': False, 'currentStartNs': 10 ** 18 + 10 ** 12}, None):
+            self.assertEqual(run('after', running)['window'], 'proved', running)
+
+    def test_red_a_cleaning_window_with_a_second_pass_is_shared(self):
+        # The cleaning row owns ONE pass, the one it awaited: two new passes,
+        # or another running at its observation after, share its window.
+        def clean(passes, running=None):
+            h = Hist()
+            h.launch('v1', 42, 'p1')
+            h.observe('v1')
+            h.op('snapshot_delete', 'v1', {'name': 's1'}, finds=1)
+            h.holders['v1'].update(passes=passes, last_pass=PASS, running=running)
+            h.observe('v1')
+            h.await_pass('v1')
+            return rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'clean#1')]
+        r = clean(1)
+        self.assertEqual((r['window'], r['cleaning']), ('proved', {'planned': 4, 'chunks': 2, 'roots': 1, 'segments': 1}))
+        self.assertTrue(vt.eligible(r))
+        for passes, running in ((2, None), (3, None), (1, {'inProgress': True, 'currentStartNs': 5})):
+            r = clean(passes, running)
+            self.assertEqual(r['window'], 'shared with: cleaning pass', (passes, running))
+            self.assertEqual(r['filer_store_total'], NR)
+            self.assertFalse(vt.eligible(r), (passes, running))
 
     def test_the_cleaning_rows_own_pass_does_not_share_it(self):
         r = rows_by_op(vt.rows_of(v0_history().recs, 'r1'))[('v1', 'clean#1')]

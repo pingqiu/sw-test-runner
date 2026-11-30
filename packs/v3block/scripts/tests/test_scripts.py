@@ -245,14 +245,20 @@ class HolderCounters(unittest.TestCase):
         code, out, err = run("holder_counters.py", h.addr, "v1")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out), {"ProcessID": "p1", "HeadWrites": {"clean-begin": 2}, "UnknownOutcome": {},
-                                           "LastPass": {"atNs": 5}, "PassesOk": 3})
+                                           "LastPass": {"atNs": 5}, "PassesOk": 3, "Running": None})
         self.assertEqual(h.queries, ["/status/durable?volume=v1"])
 
     def test_red_control_counters_not_sent_are_null_not_zero(self):
         h = self.holder({"Volumes": [{"VolumeID": "v1"}]})
         code, out, err = run("holder_counters.py", h.addr, "v1")
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out), {"ProcessID": None, "HeadWrites": None, "UnknownOutcome": None, "LastPass": None, "PassesOk": None})
+        self.assertEqual(json.loads(out), {"ProcessID": None, "HeadWrites": None, "UnknownOutcome": None, "LastPass": None, "PassesOk": None, "Running": None})
+
+    def test_a_running_pass(self):
+        h = self.holder({"ProcessID": "p1", "Volumes": [{"VolumeID": "v1", "Chunk": {"Maintenance": {"passesOk": 3, "inProgress": True, "currentStartNs": 77}}}]})
+        code, out, err = run("holder_counters.py", h.addr, "v1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["Running"], {"inProgress": True, "currentStartNs": 77})
 
     def test_red_control_not_one_entry_of_the_volume_fails(self):
         for vols in ([], [{"VolumeID": "v2"}], [{"VolumeID": "v1"}, {"VolumeID": "v1"}]):
