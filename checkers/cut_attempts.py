@@ -33,8 +33,10 @@ Checks, each PASS, FAIL or UNKNOWN:
        FAIL on any such line in the window; otherwise UNKNOWN while a sampled attempt has no line, else PASS
   CA2  no chunk is staged twice: StagedChunks from the BASELINE to the TERMINAL sample <= the BASELINE's dirty set
        + the acknowledged guest writes from the baseline to END (each can make one chunk dirty again)
-  CA3  the cut completed: END exit=0 with a publication line in the window, or with no line and no sampled attempt
-       at all (a no-op cut); FAIL when END's status is not 0, UNKNOWN when exit 0 has no line but an attempt ran
+  CA3  the cut completed: END exit=0 with a publication line in the window, or a no-op the holder itself counted (no
+       line, no attempt, and from the baseline to the terminal sample CutsNoop rose, CutsOK did not, nothing staged);
+       FAIL when END's status is not 0; UNKNOWN otherwise (quiet counters are not a proven no-op)
+  CA4  (with --pace-log) the guest load acknowledged at least one write inside [BEGIN, END]
 The exit code is 0 only when every check passes.
 """
 import argparse
@@ -74,6 +76,11 @@ def count(r, k, where):
     return v
 
 
+def optional_count(r, k):
+    v = r.get(k)
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
 def read_samples(text):
     rows = []
     for n, line in enumerate(text.splitlines(), 1):
@@ -95,7 +102,9 @@ def read_samples(text):
                 raise Unreadable("%s: CurrentCut without attempt and phase" % where)
             att = {"attempt": c["attempt"], "phase": c["phase"], "start": parse_iso(c.get("attempt_started_at"), where),
                    "phase_start": parse_iso(c.get("started_at"), where)}
-        rows.append({"t": float(r["t"]), "staged": count(r, "StagedChunks", where), "dirty": count(r, "DirtyChunks", where), "cut": att})
+        rows.append({"t": float(r["t"]), "staged": count(r, "StagedChunks", where), "dirty": count(r, "DirtyChunks", where), "cut": att,
+                     # the product's own cut counters, when sampled: the evidence a no-op needs
+                     "noop": optional_count(r, "CutsNoop"), "ok": optional_count(r, "CutsOK")})
     if not rows:
         raise Unreadable("no samples")
     for a, b in zip(rows, rows[1:]):
@@ -263,10 +272,11 @@ def judge(rows, baseline, terminal, window, acks):
         v["CA3"] = ("FAIL", ["the command exited %d" % window["exit"]])
     elif pub:
         v["CA3"] = ("PASS", ["attempt %s published; exit 0" % pub[0]["attempt"]])
-    elif not rows and baseline is not None and terminal is not None and terminal["staged"] == baseline["staged"]:
-        v["CA3"] = ("PASS", ["exit 0, no attempt, no line and nothing staged in the window: a no-op cut"])
+    elif not rows and noop_proven(baseline, terminal):
+        v["CA3"] = ("PASS", ["exit 0, no attempt and no line; the holder counted a no-op cut (CutsNoop %d -> %d, CutsOK unchanged)"
+                             % (baseline["noop"], terminal["noop"])])
     elif not rows:
-        v["CA3"] = ("UNKNOWN", ["exit 0 with no line, but the staging is unbounded or moved: not proven a no-op"])
+        v["CA3"] = ("UNKNOWN", ["exit 0 with no line, and no no-op counted by the holder: work may have run without its evidence"])
     else:
         v["CA3"] = ("UNKNOWN", ["exit 0, an attempt ran, but no publication line is in the window"])
     if acks is not None:
@@ -274,6 +284,14 @@ def judge(rows, baseline, terminal, window, acks):
         v["CA4"] = (("PASS", ["%d guest writes acknowledged during the cut" % during]) if during
                     else ("FAIL", ["the guest load acknowledged no write during the cut: the under-load row was not exercised"]))
     return v
+
+
+def noop_proven(baseline, terminal):
+    """A no-op is the holder's own count, never an inference from quiet counters: from the baseline to the terminal
+    sample CutsNoop rose, CutsOK did not, and nothing was staged."""
+    if baseline is None or terminal is None or None in (baseline["noop"], terminal["noop"], baseline["ok"], terminal["ok"]):
+        return False
+    return terminal["noop"] > baseline["noop"] and terminal["ok"] == baseline["ok"] and terminal["staged"] == baseline["staged"]
 
 
 def table(rows):

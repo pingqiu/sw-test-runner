@@ -478,63 +478,89 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 }
 
 // reapTuples stops every process an id file names (a launcher's "pid start", or a recorded child's), by identity:
-// TERM, a bounded wait, then KILL and a second wait. A pid that now names another process (another start time) is
-// never signalled. A missing id file is no process to stop. It answers "" when every named process is gone, else
-// which remain.
+// TERM, a bounded wait, then KILL and a second wait. Only a proven settlement counts: an id file that does not exist
+// names no process; a process proven absent, or a pid proven to name another process (another start time), is
+// settled. An id file that exists but cannot be read or does not hold a tuple, an identity that cannot be read, and a
+// process still running after KILL all keep custody unresolved: it answers what is unresolved, "" only when nothing is.
 func reapTuples(ctx context.Context, node runner, idFiles []string) string {
 	idRe := regexp.MustCompile(`^([0-9]+) ([0-9]+)$`)
 	var left []string
 	for _, f := range idFiles {
-		out, _, code, _ := node.Run(ctx, "cat "+shellQuote(f)+" 2>/dev/null")
-		m := idRe.FindStringSubmatch(strings.TrimSpace(out))
-		if code != 0 || m == nil {
+		out, _, code, err := node.Run(ctx, fmt.Sprintf("if [ -e %[1]s ]; then cat %[1]s || exit 3; else echo absent; fi", shellQuote(f)))
+		body := strings.TrimSpace(out)
+		if err == nil && code == 0 && body == "absent" {
 			continue
 		}
-		pid, start := m[1], m[2]
-		if procState(ctx, node, pid, start) != procRunning {
+		m := idRe.FindStringSubmatch(body)
+		if err != nil || code != 0 || m == nil {
+			left = append(left, f+": its record cannot be read")
 			continue
 		}
-		_ = killOwned(ctx, node, pid, start, "TERM")
-		if waitGone(ctx, node, pid, start, 10*time.Second) == "" {
-			continue
-		}
-		_ = killOwned(ctx, node, pid, start, "KILL")
-		if why := waitGone(ctx, node, pid, start, 10*time.Second); why != "" {
+		if why := settle(ctx, node, m[1], m[2]); why != "" {
 			left = append(left, f+": "+why)
 		}
 	}
 	if len(left) > 0 {
-		return "still running after TERM and KILL: " + strings.Join(left, "; ")
+		return "custody unresolved: " + strings.Join(left, "; ")
 	}
 	return ""
 }
 
-// v3ReapOwned is the teardown's reaper of what this run's launches recorded: every *.id (a launcher's tuple) and
-// *.child.id (a recorded child's) under the given directories, stopped by identity (reapTuples). It runs on every
-// path, the failed and cancelled ones included, and fails while any recorded process remains: custody is not given
-// up because a leader disappeared. Params: dirs (space separated absolute directories).
+// settle ends (pid, start): "" once it is proven gone (absent, or the pid names another process).
+func settle(ctx context.Context, node runner, pid, start string) string {
+	for _, sig := range []string{"", "TERM", "KILL"} {
+		switch procState(ctx, node, pid, start) {
+		case procGone:
+			return ""
+		case procUnreadable:
+			return "its identity cannot be read"
+		}
+		if sig != "" {
+			_ = killOwned(ctx, node, pid, start, sig)
+			if waitGone(ctx, node, pid, start, 10*time.Second) == "" {
+				return ""
+			}
+		}
+	}
+	return "still running after TERM and KILL"
+}
+
+// reapDirs settles every *.id and *.child.id under dirs. A directory that does not exist holds no records; one that
+// exists but cannot be listed leaves custody unresolved.
+func reapDirs(ctx context.Context, node runner, dirs []string) (int, string) {
+	var files []string
+	for _, d := range dirs {
+		if !absPathRe.MatchString(d) {
+			return 0, fmt.Sprintf("dir %q is not absolute", d)
+		}
+		out, _, code, err := node.Run(ctx, fmt.Sprintf("if [ -d %[1]s ]; then ls -1A %[1]s || exit 3; else echo '<absent>'; fi", shellQuote(d)))
+		if err != nil || code != 0 {
+			return 0, "the directory " + d + " cannot be listed: custody unresolved"
+		}
+		for _, n := range strings.Split(strings.TrimSpace(out), "\n") {
+			if n = strings.TrimSpace(n); n != "<absent>" && strings.HasSuffix(n, ".id") {
+				files = append(files, d+"/"+n)
+			}
+		}
+	}
+	return len(files), reapTuples(ctx, node, files)
+}
+
+// v3ReapOwned is the teardown's reaper of what this run's launches recorded (reapDirs): every *.id (a launcher's
+// tuple) and *.child.id (a recorded child's) under dirs, stopped by identity. It runs on every path, the failed and
+// cancelled ones included, and fails while any custody is unresolved: a disappeared leader, an unreadable record or
+// an unreadable identity is never certified as gone. Params: dirs (space separated absolute directories).
 func v3ReapOwned(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := actions.GetNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("v3_reap_owned: %w", err)
 	}
-	var files []string
-	for _, d := range strings.Fields(opParam(act, actx, "dirs")) {
-		if !absPathRe.MatchString(d) {
-			return nil, fmt.Errorf("v3_reap_owned: dir %q is not absolute", d)
-		}
-		out, _, _, _ := node.Run(ctx, "ls -1 "+shellQuote(d)+" 2>/dev/null")
-		for _, n := range strings.Fields(out) {
-			if strings.HasSuffix(n, ".id") {
-				files = append(files, d+"/"+n)
-			}
-		}
-	}
-	if why := reapTuples(ctx, node, files); why != "" {
+	n, why := reapDirs(ctx, node, strings.Fields(opParam(act, actx, "dirs")))
+	if why != "" {
 		return nil, fmt.Errorf("v3_reap_owned: %s", why)
 	}
-	actx.Log("  v3_reap_owned: %d recorded identities, none running", len(files))
-	return map[string]string{"value": strconv.Itoa(len(files))}, nil
+	actx.Log("  v3_reap_owned: %d recorded identities, every one proven gone", n)
+	return map[string]string{"value": strconv.Itoa(n)}, nil
 }
 
 var paceSummary = regexp.MustCompile(`(?m)^PACE ops=([0-9]+) failed=([0-9]+) `)
@@ -626,13 +652,19 @@ func v3Pace(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[str
 		shellQuote(dev), shellQuote(lbas), shellQuote(logPath), shellQuote(journal), every, shellQuote(logPath+".stop"), maxS)
 	// not exec'd: the owned shell keeps the tool's exit status for the stop's receipt, and records the writer child's
 	// own (pid, start) so a teardown can reach it by identity even after the shell is gone (v3_reap_owned)
-	child := shellQuote(logPath + ".child.id")
-	loop := "rm -f " + shellQuote(logPath+".stop") + " " + shellQuote(logPath+".exit") + " " + child + "; " + cmd + " & c=$!; " +
-		`s=$(cat /proc/$c/stat) || exit 98; s=${s##*) }; set -- $s; echo "$c ${20}" > ` + child + "; " +
-		"wait $c; echo $? > " + shellQuote(logPath+".exit")
+	// the writer secures its own custody before it runs (ownedExec: recorded, then its own tuple published, then
+	// exec), so no writer exists without its record; the shell waits for it and keeps its exit status
+	childID := logPath + ".child.id"
+	writer := "bash -c " + shellQuote(e.ownedExec("pace-writer-"+v.Name, cmd, childID))
+	loop := "rm -f " + shellQuote(logPath+".stop") + " " + shellQuote(logPath+".exit") + " " + shellQuote(childID) + "; " +
+		writer + " & c=$!; wait $c; echo $? > " + shellQuote(logPath+".exit")
 	pid, start, why := startSampler(ctx, node, e, "pace-"+v.Name, loop, logPath+".out")
 	if why != "" {
 		return nil, fmt.Errorf("v3_pace: start: %s", why)
+	}
+	if _, _, why := adoptPublished(ctx, node, childID, ""); why != "" {
+		_ = killOwnedGroup(ctx, node, pid, start, "KILL")
+		return nil, fmt.Errorf("v3_pace: start: the writer: %s", why)
 	}
 	actx.Vars[key] = pid + " " + start
 	actx.Log("  v3_pace(%s): pid %s writing %s every %d ms", v.Name, pid, lbas, every)

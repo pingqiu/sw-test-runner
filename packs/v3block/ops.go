@@ -450,13 +450,19 @@ func (e opEnv) startHolder(ctx context.Context, node runner, v *opVolume, h vsHo
 // exec keeps the pid and the start time, so the tuple in idFile is cmd's, and a failed record exits (97) before cmd
 // runs and before any tuple exists. The caller adopts the tuple from idFile and nothing else (startOwned).
 func (e opEnv) launchOwned(name, cmd, logPath, idFile string) string {
+	return fmt.Sprintf("rm -f %s; setsid bash -c %s >%s 2>&1 </dev/null & echo $!", shellQuote(idFile), shellQuote(e.ownedExec(name, cmd, idFile)), shellQuote(logPath))
+}
+
+// ownedExec is the script of a process that secures its own custody before it runs cmd: it records itself with the
+// ownership script (when one is configured), then publishes its own (pid, start) to idFile, then execs cmd. A failed
+// record (97) or publication (98) exits before cmd runs: no cmd process exists without its record and its tuple.
+func (e opEnv) ownedExec(name, cmd, idFile string) string {
 	record := ""
 	if e.ownScript != "" {
 		record = fmt.Sprintf("bash %s record %s %s %s $$ || exit 97; ", shellQuote(e.ownScript), shellQuote(e.work), shellQuote(e.owner), shellQuote(name))
 	}
-	inner := fmt.Sprintf(`%ss=$(cat /proc/$$/stat) || exit 98; s=${s##*) }; set -- $s; echo "$$ ${20}" > %s.tmp && mv %s.tmp %s || exit 98; exec %s`,
+	return fmt.Sprintf(`%ss=$(cat /proc/$$/stat) || exit 98; s=${s##*) }; set -- $s; echo "$$ ${20}" > %s.tmp && mv %s.tmp %s || exit 98; exec %s`,
 		record, shellQuote(idFile), shellQuote(idFile), shellQuote(idFile), cmd)
-	return fmt.Sprintf("rm -f %s; setsid bash -c %s >%s 2>&1 </dev/null & echo $!", shellQuote(idFile), shellQuote(inner), shellQuote(logPath))
 }
 
 // startOwned launches cmd (launchOwned) and adopts the identity its launcher recorded and published, never one read
@@ -469,12 +475,18 @@ func (e opEnv) startOwned(ctx context.Context, node runner, name, cmd, logPath s
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(launched) {
 		return "", "", "launch: " + firstLine(stderr)
 	}
+	return adoptPublished(ctx, node, idFile, launched)
+}
+
+// adoptPublished waits (5 s) for the tuple a process published about itself (ownedExec), requires its pid to be want
+// when want is known, and requires that (pid, start) still runs; nothing else is ever adopted.
+func adoptPublished(ctx context.Context, node runner, idFile, want string) (string, string, string) {
 	idRe := regexp.MustCompile(`^([0-9]+) ([0-9]+)$`)
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 		out, _, c, _ := node.Run(ctx, "cat "+shellQuote(idFile)+" 2>/dev/null")
 		if m := idRe.FindStringSubmatch(strings.TrimSpace(out)); c == 0 && m != nil {
-			if m[1] != launched {
-				return "", "", fmt.Sprintf("the id file names pid %s, the launch was pid %s", m[1], launched)
+			if want != "" && m[1] != want {
+				return "", "", fmt.Sprintf("the id file names pid %s, the launch was pid %s", m[1], want)
 			}
 			if procState(ctx, node, m[1], m[2]) != procRunning {
 				return "", "", "the recorded process (pid " + m[1] + ") is not running"

@@ -29,9 +29,12 @@ def logt(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y/%m/%d %H:%M:%S.%f")
 
 
-def sample(t, staged, dirty, attempt=None, start=None, phase="upload"):
+def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None, cuts_ok=None):
     cut = None if attempt is None else {"attempt": attempt, "phase": phase, "attempt_started_at": iso(start), "started_at": iso(start)}
-    return json.dumps({"t": t, "CurrentCut": cut, "StagedChunks": staged, "DirtyChunks": dirty})
+    r = {"t": t, "CurrentCut": cut, "StagedChunks": staged, "DirtyChunks": dirty}
+    if noop is not None:
+        r["CutsNoop"], r["CutsOK"] = noop, cuts_ok
+    return json.dumps(r)
 
 
 def line(t, candidates, err, volume="v"):
@@ -115,8 +118,25 @@ class Window(unittest.TestCase):
         self.assertEqual([(r["attempt"], r["request_code"]) for r in rows], [("unsampled", "exit=0")])
         self.assertEqual(verdicts(v), {"CA1": "PASS", "CA2": "PASS", "CA3": "PASS"})
 
-    def test_a_no_op_cut(self):
-        self.assertEqual(run([sample(T0, 0, 0), sample(T0 + 3, 0, 0)], bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "PASS")
+    def test_a_no_op_cut_is_the_holders_own_count(self):
+        counted = [sample(T0, 0, 0, noop=3, cuts_ok=5), sample(T0 + 3, 0, 0, noop=4, cuts_ok=5)]
+        self.assertEqual(run(counted, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "PASS")
+        # quiet counters alone, without the holder's no-op count, prove nothing
+        self.assertEqual(run([sample(T0, 0, 0), sample(T0 + 3, 0, 0)], bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+        uncounted = [sample(T0, 0, 0, noop=3, cuts_ok=5), sample(T0 + 3, 0, 0, noop=3, cuts_ok=5)]
+        self.assertEqual(run(uncounted, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+        # a publication counted beside the no-op, or staging beside it, is work without its evidence
+        also_ok = [sample(T0, 0, 0, noop=3, cuts_ok=5), sample(T0 + 3, 0, 0, noop=4, cuts_ok=6)]
+        self.assertEqual(run(also_ok, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+        staged = [sample(T0, 0, 8, noop=3, cuts_ok=5), sample(T0 + 3, 8, 0, noop=4, cuts_ok=5)]
+        self.assertEqual(run(staged, bracket(T0 + 1, T0 + 2))[1]["CA3"][0], "UNKNOWN")
+
+    def test_retained_staged_work_is_not_a_no_op(self):
+        # staged 8 before and after, dirty 8 -> 0, no line, no no-op counted: work completed without its evidence
+        s = [sample(T0, 8, 8, noop=3, cuts_ok=5), sample(T0 + 3, 8, 0, noop=3, cuts_ok=6)]
+        _, v = run(s, bracket(T0 + 1, T0 + 2), [], pace((T0 + 1.5, 1000, "ok")))
+        self.assertEqual(v["CA3"][0], "UNKNOWN")
+        self.assertEqual(v["CA4"][0], "PASS")
 
     def test_a_failed_command(self):
         self.assertEqual(run(CLEAN, bracket(T0 + 1, T0 + 3.5, 1), CLEAN_LINE)[1]["CA3"][0], "FAIL")

@@ -352,39 +352,6 @@ func TestCountLBAsAtFullSize(t *testing.T) {
 	}
 }
 
-// The reaper stops what the run recorded, by identity, on any path: a child still held after its leader died is
-// stopped; one that ignores TERM is killed; a pid that now names another process is never signalled; a survivor
-// fails the reap.
-func TestReapTuples(t *testing.T) {
-	ctx := context.Background()
-	nl := string(rune(10))
-	held := (&fakeNode{}).
-		on("cat '/w/p.log.out.id'", ok("50 500"+nl)).on("cat /w/p.log.out.id", ok("50 500"+nl)).
-		on("p.log.child.id", ok("60 600"+nl)).
-		on("kill -TERM 60", ok("signalled"+nl)).
-		on("/proc/50/stat", ok("absent"+nl)).
-		on("/proc/60/stat", ok("start 600"+nl), ok("absent"+nl))
-	if why := reapTuples(ctx, held, []string{"/w/p.log.out.id", "/w/p.log.child.id"}); why != "" {
-		t.Fatalf("held child: %q", why)
-	}
-	if !held.issued("kill -TERM 60") || held.issued("kill -TERM 50") {
-		t.Fatalf("held child: %v", held.calls)
-	}
-	foreign := (&fakeNode{}).on("x.id", ok("70 700"+nl)).on("/proc/70/stat", ok("start 999"+nl))
-	if why := reapTuples(ctx, foreign, []string{"/w/x.id"}); why != "" || foreign.issued("kill -") {
-		t.Fatalf("foreign: %q %v", why, foreign.calls)
-	}
-	stuck := (&fakeNode{}).on("y.id", ok("80 800"+nl)).on("kill -", ok("signalled"+nl)).on("/proc/80/stat", ok("start 800"+nl))
-	stuckCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if why := reapTuples(stuckCtx, stuck, []string{"/w/y.id"}); !strings.Contains(why, "still running") {
-		t.Fatalf("stuck: %q", why)
-	}
-	if !stuck.issued("kill -KILL 80") {
-		t.Fatal("stuck: no KILL after TERM")
-	}
-}
-
 // A sample counts as first or terminal only if it was taken after the moment asked.
 func TestAwaitSample(t *testing.T) {
 	ctx := context.Background()
@@ -395,5 +362,68 @@ func TestAwaitSample(t *testing.T) {
 	stale := (&fakeNode{}).on("tail -n 1", ok(`{"t":1999999999,"CurrentCut":null}`))
 	if why := awaitSample(ctx, stale, "/w/s.jsonl", 2000000000, 600*time.Millisecond); why == "" {
 		t.Fatal("a stale sample counted")
+	}
+}
+
+// The reaper settles only what is proven: a held child after its leader died is stopped (the absent leader is not
+// signalled); a replaced pid is never signalled; an absent record is no process. A listing that fails, a record that
+// exists but cannot be read or holds no tuple, an identity that cannot be read with the child still alive, and a
+// process that survives KILL all leave custody unresolved: never success.
+func TestReapDirsSettlesOnlyWhatIsProven(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	nl := string(rune(10))
+	listing := func(names ...string) fakeAnswer { return ok(strings.Join(names, nl) + nl) }
+	for name, c := range map[string]struct {
+		node    *fakeNode
+		ok      bool
+		signals []string
+		never   []string
+	}{
+		"held child stopped": {(&fakeNode{}).on("ls -1A", listing("p.log.out.id", "p.log.child.id", "s.jsonl")).
+			on("p.log.out.id", ok("50 500"+nl)).on("p.log.child.id", ok("60 600"+nl)).
+			on("kill -TERM 60", ok("signalled"+nl)).on("/proc/50/stat", ok("absent"+nl)).
+			on("/proc/60/stat", ok("start 600"+nl), ok("start 600"+nl), ok("absent"+nl)), true, []string{"kill -TERM 60"}, []string{"kill -TERM 50", "kill -KILL"}},
+		"replaced pid not signalled": {(&fakeNode{}).on("ls -1A", listing("x.id")).on("x.id", ok("70 700"+nl)).
+			on("/proc/70/stat", ok("start 999"+nl)), true, nil, []string{"kill -"}},
+		"no directory":        {(&fakeNode{}).on("ls -1A", listing("<absent>")), true, nil, nil},
+		"an absent record":    {(&fakeNode{}).on("ls -1A", listing("z.id")).on("z.id", ok("absent"+nl)), true, nil, nil},
+		"the listing fails":   {(&fakeNode{}).on("ls -1A", fakeAnswer{code: 3}), false, nil, []string{"kill -"}},
+		"a record unreadable": {(&fakeNode{}).on("ls -1A", listing("u.id")).on("u.id", fakeAnswer{code: 3}), false, nil, nil},
+		"a record malformed":  {(&fakeNode{}).on("ls -1A", listing("m.id")).on("m.id", ok("garbage"+nl)), false, nil, nil},
+		"an identity unreadable, child alive": {(&fakeNode{}).on("ls -1A", listing("q.child.id")).on("q.child.id", ok("90 900"+nl)).
+			on("/proc/90/stat", fakeAnswer{code: 3}), false, nil, []string{"kill -"}},
+		"survives KILL": {(&fakeNode{}).on("ls -1A", listing("k.id")).on("k.id", ok("80 800"+nl)).
+			on("kill -", ok("signalled"+nl)).on("/proc/80/stat", ok("start 800"+nl)), false, []string{"kill -TERM 80", "kill -KILL 80"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, why := reapDirs(ctx, c.node, []string{"/w/io"})
+			if (why == "") != c.ok {
+				t.Fatalf("ok=%v: %q", why == "", why)
+			}
+			for _, s := range c.signals {
+				if !c.node.issued(s) {
+					t.Errorf("not issued: %s", s)
+				}
+			}
+			for _, s := range c.never {
+				if c.node.issued(s) {
+					t.Errorf("issued: %s", s)
+				}
+			}
+		})
+	}
+}
+
+// The writer secures its own custody before it runs: recorded, then its own tuple published, then exec; the pace
+// shell starts nothing else.
+func TestThePaceWriterRecordsBeforeItRuns(t *testing.T) {
+	e := opEnv{ownScript: "/o/own.sh", work: "/w", owner: "tok"}
+	got := e.ownedExec("pace-writer-v1", "/b/stage2io pace -dev /dev/x", "/w/p.log.child.id")
+	rec := strings.Index(got, "record /w tok pace-writer-v1 $$ || exit 97")
+	pub := strings.Index(got, "> /w/p.log.child.id.tmp && mv /w/p.log.child.id.tmp /w/p.log.child.id || exit 98")
+	run := strings.Index(got, "exec /b/stage2io pace")
+	if rec < 0 || pub < rec || run < pub {
+		t.Fatalf("%s", got)
 	}
 }
