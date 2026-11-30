@@ -1496,3 +1496,128 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 		}
 	}
 }
+
+// In a run with the T8 topology the healthy look also records, after its
+// healthy record, one serving observation per held volume from the same
+// look: verb serving on the volume, {host, serving, pid, start} (the shape
+// of v3_op_observe's serving part), host the current host's label (host0
+// in the cut namespace, host1 in the root one), pid and start the process
+// on its status listener. A holder restarted behind the runner's back is
+// named by its new identity; with no single process on the listener,
+// serving false and no pid; a status that does not serve, serving false
+// with the pid. A single look records them too. Without the topology
+// nothing but the healthy record is written (the tests above).
+func TestHealthyLookRecordsTheServingObservations(t *testing.T) {
+	look := func(f *fakeNode, netns string, single bool) map[string]any {
+		t.Helper()
+		actx, p, e := faultSetup(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		v, err := loadVolume(actx, "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Hosts[v.Cur].Netns = netns
+		saveVolume(actx, v)
+		if single {
+			_, err = e.singleLook(context.Background(), actx, f)
+		} else {
+			_, err = e.healthy(context.Background(), actx, f, 0)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs := closeRecords(t, actx, p)
+		if len(recs) != 2 || recs[0].Verb != "healthy" || recs[1].Kind != tr.HistoryObserve || recs[1].Verb != servingVerb ||
+			recs[1].Volume != "v1" || recs[1].Client != "runner" || recs[1].FromNs > recs[1].MonoNs {
+			t.Fatalf("records %+v", recs)
+		}
+		if len(recs[1].Result) != 4 {
+			t.Fatalf("the serving observation's fields %v (host, serving, pid, start)", recs[1].Result)
+		}
+		return recs[1].Result
+	}
+	want := func(name string, got map[string]any, host string, serving bool, pid any, start any) {
+		t.Helper()
+		if got["host"] != host || got["serving"] != serving || got["pid"] != pid || got["start"] != start {
+			t.Errorf("%s: %v, want host %s serving %v pid %v start %v", name, got, host, serving, pid, start)
+		}
+	}
+	want("root namespace", look(healthNode(), "", false), "host1", true, float64(4242), "100")
+	want("cut namespace", look(healthNode(), "cut-x", false), "host0", true, float64(4242), "100")
+	want("single look", look(healthNode(), "cut-x", true), "host0", true, float64(4242), "100")
+	f := healthNode()
+	f.rules = append([]fakeRule{
+		{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("6000"))}},
+		{match: "/proc/6000", answers: []fakeAnswer{ok("start 900\n")}},
+	}, f.rules...)
+	want("restarted holder", look(f, "cut-x", false), "host0", true, float64(6000), "900")
+	f = healthNode()
+	f.rules = append([]fakeRule{{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("6000") + "\n" + statusListener("6001"))}}}, f.rules...)
+	want("two processes on the listener", look(f, "cut-x", false), "host0", false, nil, nil)
+	f = healthNode()
+	f.rules = append([]fakeRule{{match: "/status?volume=v1", answers: []fakeAnswer{ok(statusAt(3, false))}}}, f.rules...)
+	want("not serving", look(f, "cut-x", false), "host0", false, float64(4242), "100")
+}
+
+// The serving observation is the shape v3_op_observe's serving part
+// declares (product/actions.json: its read's schema and fields), under
+// the names checks.json net_cut gives NH (host_field, serving_field): one
+// shape for the scenario's look and the healthy look's.
+func TestServingObservationIsTheObservePartsShape(t *testing.T) {
+	var d struct {
+		Actions []struct {
+			Action string `json:"action"`
+			Steps  []struct {
+				Name string `json:"name"`
+				Read struct {
+					Schema map[string]any `json:"schema"`
+				} `json:"read"`
+			} `json:"steps"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal(actionsJSON, &d); err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	for _, a := range d.Actions {
+		for _, s := range a.Steps {
+			if a.Action == "v3_op_observe" && s.Name == "serving" {
+				schema = s.Read.Schema
+			}
+		}
+	}
+	if schema == nil {
+		t.Fatal("v3_op_observe declares no serving part")
+	}
+	var c struct {
+		NetCut struct {
+			Host0        string `json:"host0"`
+			Host1        string `json:"host1"`
+			HostField    string `json:"host_field"`
+			ServingField string `json:"serving_field"`
+		} `json:"net_cut"`
+	}
+	if err := json.Unmarshal(checksJSON, &c); err != nil {
+		t.Fatal(err)
+	}
+	got := servingObservation("host0", true, map[string]any{"pid": 7, "start": "9"})
+	keys := []string{}
+	for k := range got {
+		keys = append(keys, k)
+		if _, ok := schema[k]; !ok {
+			t.Errorf("field %q is not in the observe part's schema %v", k, schema)
+		}
+	}
+	if len(keys) != len(schema) {
+		t.Errorf("fields %v, the observe part's %v", keys, schema)
+	}
+	if _, ok := got[c.NetCut.HostField]; !ok || c.NetCut.HostField != "host" {
+		t.Errorf("checks.json host_field %q", c.NetCut.HostField)
+	}
+	if _, ok := got[c.NetCut.ServingField]; !ok || c.NetCut.ServingField != "serving" {
+		t.Errorf("checks.json serving_field %q", c.NetCut.ServingField)
+	}
+	if c.NetCut.Host0 != "host0" || c.NetCut.Host1 != "host1" {
+		t.Errorf("checks.json hosts %q %q: hostLabel's names", c.NetCut.Host0, c.NetCut.Host1)
+	}
+}

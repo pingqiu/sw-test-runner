@@ -495,9 +495,13 @@ func masterAnswers(ctx context.Context, node runner, e opEnv, vol string) bool {
 // the blockmaster runs and answers; every HELD volume serves from a live
 // holder (down names processes, not_serving volumes); no holder serves a
 // NOT HELD volume (served_not_held); and no volume is in the third state
-// (third_state: an UNSETTLED volume observation cannot place).
-func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node runner) (map[string]any, bool, error) {
+// (third_state: an UNSETTLED volume observation cannot place). In a run
+// with the T8 topology it also answers, per HELD volume, that volume's
+// serving observation from the same look (servingObservation), for the
+// caller to record with the look.
+func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node runner) (map[string]any, []tr.HistoryRecord, bool, error) {
 	down, notServing, holders := []string{}, []string{}, map[string]any{}
+	var looks []tr.HistoryRecord
 	thirdState, pending, servedNotHeld := []map[string]any{}, []map[string]any{}, []string{}
 	names := strings.Fields(actx.Vars[specOrderVar])
 	if p, why := resolveProc(ctx, actx, node, e, "blockmaster"); why != "" || !alive(ctx, node, p.PID, p.Start) {
@@ -507,7 +511,7 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 	for i, n := range names {
 		v, err := loadVolume(actx, n)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		if v.Extra["intent"] == intentUnsettled {
 			state, ev, why := e.settle(ctx, node, v)
@@ -516,7 +520,7 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 				// deadline, the third state after it.
 				left, err := settleDeadline(v)
 				if err != nil {
-					return nil, false, err
+					return nil, nil, false, err
 				}
 				if left > 0 {
 					pending = append(pending, map[string]any{"volume": n, "why": why, "deadline_in_s": left.Seconds()})
@@ -530,17 +534,25 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 				}
 				saveVolume(actx, v)
 				if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "settled", Result: map[string]any{"volume": n, "state": state, "evidence": ev}}); err != nil {
-					return nil, false, err
+					return nil, nil, false, err
 				}
 			}
 		}
+		var live map[string]any // the holder named by this look, when read
 		switch v.Extra["intent"] {
 		case intentHeld:
 			if v.PID != "" && !alive(ctx, node, v.PID, v.PIDStart) {
 				down = append(down, fmt.Sprintf("blockvolume:%d", i))
 			}
-			if st, ok := readStatus(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n); !ok || !st.serving(n) {
+			from := actx.History.Now()
+			st, ok := readStatus(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status, n)
+			if !ok || !st.serving(n) {
 				notServing = append(notServing, n)
+			}
+			if label := hostLabel(actx, v); label != "" {
+				live = liveHolder(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
+				looks = append(looks, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from,
+					Result: servingObservation(label, ok && st.serving(n), live)})
 			}
 		case intentNotHeld:
 			for _, h := range v.Hosts {
@@ -551,12 +563,48 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 			}
 		}
 		if v.PID != "" {
-			holders[n] = liveHolder(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
+			if live == nil {
+				live = liveHolder(ctx, hostNode(node, v.Hosts[v.Cur]), v.Hosts[v.Cur].Status)
+			}
+			holders[n] = live
 		}
 	}
 	healthy := len(down) == 0 && answers && len(notServing) == 0 && len(thirdState) == 0 && len(pending) == 0 && len(servedNotHeld) == 0
 	return map[string]any{"healthy": healthy, "down": down, "not_serving": notServing, "master_answers": answers, "holders": holders,
-		"third_state": thirdState, "unsettled_pending": pending, "served_not_held": servedNotHeld}, healthy, nil
+		"third_state": thirdState, "unsettled_pending": pending, "served_not_held": servedNotHeld}, looks, healthy, nil
+}
+
+// servingVerb is the verb of a healthy look's per-volume serving
+// observation: its own verb, so the readers of the full observation
+// (verb observe: HEAD, files, workspace) never take it for one.
+const servingVerb = "serving"
+
+// servingObservation is the T8 rules' serving observation of one volume,
+// the shape v3_op_observe's serving part records (product/actions.json,
+// scripts/holder_serving.py): {host, serving, pid, start}, host the
+// volume's current host's label (host0 / host1, checks.json net_cut
+// host0/host1 under host_field), serving its status answer's serving
+// (vsStatus.serving) AND one process named on its status listener
+// (liveHolder), pid and start that process's; with no single nameable
+// process, serving false and pid and start null (NH takes no such record
+// as serving).
+func servingObservation(host string, serving bool, live map[string]any) map[string]any {
+	pid, start := live["pid"], live["start"]
+	if pid == nil || start == nil {
+		return map[string]any{"host": host, "serving": false, "pid": nil, "start": nil}
+	}
+	return map[string]any{"host": host, "serving": serving, "pid": pid, "start": start}
+}
+
+// recordLooks records a look's serving observations, after its healthy
+// record.
+func recordLooks(actx *tr.ActionContext, looks []tr.HistoryRecord) error {
+	for _, r := range looks {
+		if err := actx.History.Observe(tr.HistoryObserve, r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // liveHolder is the process that holds the volume's status listener now, read
@@ -592,13 +640,14 @@ func liveHolder(ctx context.Context, node runner, statusAddr string) map[string]
 func (e opEnv) healthy(ctx context.Context, actx *tr.ActionContext, node runner, wait time.Duration) (map[string]string, error) {
 	start := time.Now()
 	var res map[string]any
+	var looks []tr.HistoryRecord
 	var ok bool
 	var err error
 	for attempts := 1; ; attempts++ {
 		if err = e.supervise(ctx, actx, node); err != nil {
 			return nil, err
 		}
-		if res, ok, err = e.healthCheck(ctx, actx, node); err != nil {
+		if res, looks, ok, err = e.healthCheck(ctx, actx, node); err != nil {
 			return nil, err
 		}
 		res["attempts"] = attempts
@@ -608,6 +657,9 @@ func (e opEnv) healthy(ctx context.Context, actx *tr.ActionContext, node runner,
 	}
 	res["elapsed_ms"] = time.Since(start).Milliseconds()
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: res}); err != nil {
+		return nil, err
+	}
+	if err := recordLooks(actx, looks); err != nil {
 		return nil, err
 	}
 	actx.Log("  v3_op_healthy: %v", res)
@@ -1045,12 +1097,15 @@ func (e opEnv) singleLook(ctx context.Context, actx *tr.ActionContext, node runn
 	if err := e.supervise(ctx, actx, node); err != nil {
 		return nil, err
 	}
-	res, ok, err := e.healthCheck(ctx, actx, node)
+	res, looks, ok, err := e.healthCheck(ctx, actx, node)
 	if err != nil {
 		return nil, err
 	}
 	res["look"], res["attempts"], res["elapsed_ms"] = "single", 1, time.Since(start).Milliseconds()
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "healthy", Result: res}); err != nil {
+		return nil, err
+	}
+	if err := recordLooks(actx, looks); err != nil {
 		return nil, err
 	}
 	actx.Log("  v3_op_healthy look=single: %v", res)
