@@ -111,7 +111,8 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			}
 			want = append(want, "v3_op_verify v1", "v3_op_restore v1 v2", "v3_op_attach v2",
 				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
-				"v3_op_stop_master", "v3_op_restart blockmaster", "v3_op_stop v2", "v3_op_delete v2", "v3_op_release v1 v2", "v3_op_stop v1", "v3_op_delete v1")
+				"v3_op_stop_master", "v3_op_restart blockmaster", "v3_op_stop v2", "v3_op_delete v2", "v3_op_create v2",
+				"v3_op_release v1 v2", "v3_op_stop v1", "v3_op_delete v1", "v3_op_create v1")
 			if strings.Join(ops, "\n") != strings.Join(want, "\n") {
 				t.Fatalf("operations:\n%s\nwant:\n%s", strings.Join(ops, "\n"), strings.Join(want, "\n"))
 			}
@@ -121,7 +122,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			observes := func(i int, vol string) bool {
 				return i >= 0 && i < len(steps) && steps[i].action == "v3_op_observe" && steps[i].params["volume"] == vol
 			}
-			ruled := map[string]string{"v3_op_create": "v1", "v3_op_attach": "", "v3_op_fill": "v1", "v3_op_cut": "v1", "v3_op_snapshot": "v1",
+			ruled := map[string]string{"v3_op_create": "", "v3_op_attach": "", "v3_op_fill": "v1", "v3_op_cut": "v1", "v3_op_snapshot": "v1",
 				"v3_op_restart_holder": "v1", "v3_op_restore": "v2", "v3_op_verify": "v1", "v3_op_delete": "", "v3_op_await": "v1"}
 			n := 0
 			for i, st := range steps {
@@ -148,9 +149,9 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 					t.Errorf("%s is not between observations of %s", name(st), vol)
 				}
 			}
-			// create, attach x2, [fill], cut x5, snapshot x12, restart, restore,
+			// create x3 (two refused re-creates), attach x2, [fill], cut x5, snapshot x12, restart, restore,
 			// verify x2, delete x2, cleaning x2.
-			if wantN := map[string]int{"zero": 28, "perchunk": 29}[pattern]; n != wantN {
+			if wantN := map[string]int{"zero": 30, "perchunk": 31}[pattern]; n != wantN {
 				t.Errorf("%d ruled operations, want %d", n, wantN)
 			}
 			// EVERY operation (and verify) lies between observations of its
@@ -181,11 +182,24 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			}
 
 			// Parameters: the sizes, the bounds, the listing skipped.
+			recreated := 0
 			for i, st := range steps {
 				switch st.action {
 				case "v3_op_create":
 					if st.params["size_bytes"] != "1099511627776" {
 						t.Errorf("create size %q", st.params["size_bytes"])
+					}
+					// C7: a create of a deleted name, declared refused at that
+					// step only; the first create is not.
+					afterDelete := false
+					for _, p := range steps[:i] {
+						afterDelete = afterDelete || (p.action == "v3_op_delete" && p.params["volume"] == st.params["volume"])
+					}
+					if (st.params["expect"] == "refused") != afterDelete {
+						t.Errorf("create %d of %s: expect %q, after its delete %v", i, st.params["volume"], st.params["expect"], afterDelete)
+					}
+					if afterDelete {
+						recreated++
 					}
 				case "v3_op_attach", "v3_op_restart_holder":
 					if st.params["ready_seconds"] != "600" || (st.action == "v3_op_attach" && st.params["durable_blocks"] != "268435456") {
@@ -232,6 +246,12 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 						t.Errorf("collects %q: only the logs, never a store", p)
 					}
 				}
+			}
+			if recreated != 2 {
+				t.Errorf("%d creates of a deleted name, want 2 (C7's reservation rule, gated)", recreated)
+			}
+			if !strings.Contains(s.Env["checkers"], "C7") {
+				t.Errorf("checkers %q: C7 is not gated", s.Env["checkers"])
 			}
 			// The build passes the run's tags; the judge ends with the
 			// checkers, then the table writer, on the history.

@@ -27,7 +27,8 @@
 #   verify at N = 10, restore into a new volume v2 and its attach, cleaning at
 #   N = 10 (the pass runs at N = 9) and a snapshot back to N = 10, master
 #   restart (a graceful stop, then the start), delete at N = 0 (v2) and at
-#   N = 10 (v1, released from v2 first).
+#   N = 10 (v1, released from v2 first), each followed by a create of the
+#   deleted name, declared refused (the master keeps the name's reservation).
 # Nothing here decides a result: C0 (every outcome resolved) and C7 (the
 # deletes) judge the history, and scenarios/v3block/v0-table.py turns the
 # same history into the baseline table (one row per operation, typed sources
@@ -346,6 +347,12 @@ phases:
       - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
       - {action: v3_op_delete, node: host, volume: v2}
       - {action: v3_op_observe, node: host, volume: v2, peaks: reset}
+      # The deleted name again: v1 of the product keeps a deleted name's
+      # reservation, so this create is REFUSED (declared at this step, C0); C7
+      # judges the refusal and requires one such create. Its row measures the
+      # refused create's cost.
+      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}", expect: refused}
+      - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
       # delete at N = 10: v1, released from v2 first, stopped
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_release, node: host, volume: v1, target_volume: v2}
@@ -354,6 +361,8 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_delete, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1, peaks: reset}
+      - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}", expect: refused}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
 
   - name: teardown
     always: true
