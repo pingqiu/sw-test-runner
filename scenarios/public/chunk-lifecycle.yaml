@@ -243,6 +243,11 @@ phases:
   - name: teardown
     always: true
     actions:
+      # every process this run's launches recorded (samplers, the guest load and its writer child, holders), stopped
+      # by identity on every path; it fails while any remains, before the ownership script's own teardown
+      - action: v3_reap_owned
+        node: host
+        dirs: "{{ work }}/io {{ work }}/vol"
       - action: exec
         node: host
         timeout: 3m

@@ -57,6 +57,7 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_history_end", tr.TierBlock, v3HistoryEnd)
 	r.RegisterFunc("v3_sample_cut", tr.TierBlock, v3SampleCut)
 	r.RegisterFunc("v3_pace", tr.TierBlock, v3Pace)
+	r.RegisterFunc("v3_reap_owned", tr.TierBlock, v3ReapOwned)
 	for name, f := range map[string]tr.ActionHandlerFunc{
 		"v3_op_create": v3OpCreate, "v3_op_attach": v3OpAttach, "v3_op_write": v3OpWrite, "v3_op_read": v3OpRead,
 		"v3_op_snapshot": v3OpSnapshot, "v3_op_snapshot_delete": v3OpSnapshotDelete, "v3_op_restore": v3OpRestore,

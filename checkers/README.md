@@ -356,5 +356,7 @@ unsampled row and still counts.
 - A request's "time left" comes from the CLI's line; the actual per-request invocation and deadline are not recorded.
 - The identity check before a signal (`killOwned`) shares one shell command with the signal. That narrows the gap; it
   does not close it (it is not a pidfd operation).
+- The paced range's read-back checks the source's final image (its own journal), not which paced writes the
+  restored snapshot holds: the snapshot's position inside the guest load is not verified at size.
 - At a full 256 GiB volume, stage2io's verify holds the journal in memory: about 67 million entries, several GB on the
   host. The runner-side count of a load's LBAs needs no per-LBA memory.

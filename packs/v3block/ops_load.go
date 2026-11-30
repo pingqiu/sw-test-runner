@@ -362,6 +362,11 @@ func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	switch requireParam(act, actx, "mode") {
 	case "stop":
 		pid, start, _ := strings.Cut(actx.Vars[key], " ")
+		every := actions.ParseInt(optionalParam(act, "interval_seconds"), 2)
+		if why := awaitSample(ctx, node, out, float64(time.Now().UnixNano())/1e9, time.Duration(3*every+10)*time.Second); why != "" {
+			_ = killOwnedGroup(ctx, node, pid, start, "KILL")
+			return nil, fmt.Errorf("v3_sample_cut: stop: no terminal sample: %s", why)
+		}
 		lines, why := stopSampler(ctx, node, out, pid, start, 60*time.Second)
 		if why != "" {
 			return nil, fmt.Errorf("v3_sample_cut: stop: %s", why)
@@ -382,9 +387,14 @@ func v3SampleCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		return nil, errors.New("v3_sample_cut: interval_seconds >= 1 and max_seconds >= interval_seconds")
 	}
 	loop := sampleLoop(out, "http://"+v.Hosts[v.Cur].Status+"/status/durable?volume="+v.Name, every, maxS)
+	asked := float64(time.Now().UnixNano()) / 1e9
 	pid, start, why := startSampler(ctx, node, e, "sampler-"+v.Name, loop, out+".log")
 	if why != "" {
 		return nil, fmt.Errorf("v3_sample_cut: start: %s", why)
+	}
+	if why := awaitSample(ctx, node, out, asked, time.Duration(3*every+10)*time.Second); why != "" {
+		_ = killOwnedGroup(ctx, node, pid, start, "KILL")
+		return nil, fmt.Errorf("v3_sample_cut: start: no first sample: %s", why)
 	}
 	actx.Vars[key] = pid + " " + start
 	actx.Log("  v3_sample_cut(%s): pid %s sampling every %d s into %s (bounded %d s)", v.Name, pid, every, out, maxS)
@@ -418,6 +428,22 @@ func stopSampler(ctx context.Context, node runner, out, pid, start string, bound
 	return n, ""
 }
 
+// awaitSample waits until the sample file's last line was taken after since (its "t"), within bound.
+func awaitSample(ctx context.Context, node runner, out string, since float64, bound time.Duration) string {
+	for end := time.Now().Add(bound); ; time.Sleep(250 * time.Millisecond) {
+		stdout, _, code, _ := node.Run(ctx, "tail -n 1 "+shellQuote(out)+" 2>/dev/null")
+		var r struct {
+			T *float64 `json:"t"`
+		}
+		if code == 0 && json.Unmarshal([]byte(strings.TrimSpace(stdout)), &r) == nil && r.T != nil && *r.T > since {
+			return ""
+		}
+		if time.Now().After(end) {
+			return fmt.Sprintf("no sample after %.1f within %s", since, bound)
+		}
+	}
+}
+
 // samplePy reads one /status/durable answer and prints the sample line the checker reads.
 const samplePy = `import json,sys,time,urllib.request
 d=json.load(urllib.request.urlopen(sys.argv[1],timeout=3))
@@ -449,6 +475,66 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	return record(actx, e, "restart", v.Name, map[string]any{"server": h.Server, "min_epoch": v.Epoch}, func() (string, map[string]any) {
 		return e.killAndStart(ctx, node, v, h, blocks, bound)
 	})
+}
+
+// reapTuples stops every process an id file names (a launcher's "pid start", or a recorded child's), by identity:
+// TERM, a bounded wait, then KILL and a second wait. A pid that now names another process (another start time) is
+// never signalled. A missing id file is no process to stop. It answers "" when every named process is gone, else
+// which remain.
+func reapTuples(ctx context.Context, node runner, idFiles []string) string {
+	idRe := regexp.MustCompile(`^([0-9]+) ([0-9]+)$`)
+	var left []string
+	for _, f := range idFiles {
+		out, _, code, _ := node.Run(ctx, "cat "+shellQuote(f)+" 2>/dev/null")
+		m := idRe.FindStringSubmatch(strings.TrimSpace(out))
+		if code != 0 || m == nil {
+			continue
+		}
+		pid, start := m[1], m[2]
+		if procState(ctx, node, pid, start) != procRunning {
+			continue
+		}
+		_ = killOwned(ctx, node, pid, start, "TERM")
+		if waitGone(ctx, node, pid, start, 10*time.Second) == "" {
+			continue
+		}
+		_ = killOwned(ctx, node, pid, start, "KILL")
+		if why := waitGone(ctx, node, pid, start, 10*time.Second); why != "" {
+			left = append(left, f+": "+why)
+		}
+	}
+	if len(left) > 0 {
+		return "still running after TERM and KILL: " + strings.Join(left, "; ")
+	}
+	return ""
+}
+
+// v3ReapOwned is the teardown's reaper of what this run's launches recorded: every *.id (a launcher's tuple) and
+// *.child.id (a recorded child's) under the given directories, stopped by identity (reapTuples). It runs on every
+// path, the failed and cancelled ones included, and fails while any recorded process remains: custody is not given
+// up because a leader disappeared. Params: dirs (space separated absolute directories).
+func v3ReapOwned(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, err := actions.GetNode(actx, act.Node)
+	if err != nil {
+		return nil, fmt.Errorf("v3_reap_owned: %w", err)
+	}
+	var files []string
+	for _, d := range strings.Fields(opParam(act, actx, "dirs")) {
+		if !absPathRe.MatchString(d) {
+			return nil, fmt.Errorf("v3_reap_owned: dir %q is not absolute", d)
+		}
+		out, _, _, _ := node.Run(ctx, "ls -1 "+shellQuote(d)+" 2>/dev/null")
+		for _, n := range strings.Fields(out) {
+			if strings.HasSuffix(n, ".id") {
+				files = append(files, d+"/"+n)
+			}
+		}
+	}
+	if why := reapTuples(ctx, node, files); why != "" {
+		return nil, fmt.Errorf("v3_reap_owned: %s", why)
+	}
+	actx.Log("  v3_reap_owned: %d recorded identities, none running", len(files))
+	return map[string]string{"value": strconv.Itoa(len(files))}, nil
 }
 
 var paceSummary = regexp.MustCompile(`(?m)^PACE ops=([0-9]+) failed=([0-9]+) `)
@@ -502,6 +588,9 @@ func v3Pace(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[str
 		if _, why := stopSampler(ctx, node, logPath, pid, start, 60*time.Second); why != "" {
 			return nil, fmt.Errorf("v3_pace: stop: %s", why)
 		}
+		if why := reapTuples(ctx, node, []string{logPath + ".out.id", logPath + ".child.id"}); why != "" {
+			return nil, fmt.Errorf("v3_pace: stop: %s", why)
+		}
 		delete(actx.Vars, key)
 		acked, why := paceReceipt(ctx, node, logPath)
 		if why != "" {
@@ -535,8 +624,12 @@ func v3Pace(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[str
 	}
 	cmd := fmt.Sprintf("%s pace -dev %s -lbas %s -log %s -journal %s -interval %dms -stop-file %s -max-duration %ds", shellQuote(e.stage2io()),
 		shellQuote(dev), shellQuote(lbas), shellQuote(logPath), shellQuote(journal), every, shellQuote(logPath+".stop"), maxS)
-	// not exec'd: the owned shell keeps the tool's exit status for the stop's receipt
-	loop := "rm -f " + shellQuote(logPath+".stop") + " " + shellQuote(logPath+".exit") + "; " + cmd + "; echo $? > " + shellQuote(logPath+".exit")
+	// not exec'd: the owned shell keeps the tool's exit status for the stop's receipt, and records the writer child's
+	// own (pid, start) so a teardown can reach it by identity even after the shell is gone (v3_reap_owned)
+	child := shellQuote(logPath + ".child.id")
+	loop := "rm -f " + shellQuote(logPath+".stop") + " " + shellQuote(logPath+".exit") + " " + child + "; " + cmd + " & c=$!; " +
+		`s=$(cat /proc/$c/stat) || exit 98; s=${s##*) }; set -- $s; echo "$c ${20}" > ` + child + "; " +
+		"wait $c; echo $? > " + shellQuote(logPath+".exit")
 	pid, start, why := startSampler(ctx, node, e, "pace-"+v.Name, loop, logPath+".out")
 	if why != "" {
 		return nil, fmt.Errorf("v3_pace: start: %s", why)

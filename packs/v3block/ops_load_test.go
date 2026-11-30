@@ -351,3 +351,49 @@ func TestCountLBAsAtFullSize(t *testing.T) {
 		t.Fatalf("%d %v", n, err)
 	}
 }
+
+// The reaper stops what the run recorded, by identity, on any path: a child still held after its leader died is
+// stopped; one that ignores TERM is killed; a pid that now names another process is never signalled; a survivor
+// fails the reap.
+func TestReapTuples(t *testing.T) {
+	ctx := context.Background()
+	nl := string(rune(10))
+	held := (&fakeNode{}).
+		on("cat '/w/p.log.out.id'", ok("50 500"+nl)).on("cat /w/p.log.out.id", ok("50 500"+nl)).
+		on("p.log.child.id", ok("60 600"+nl)).
+		on("kill -TERM 60", ok("signalled"+nl)).
+		on("/proc/50/stat", ok("absent"+nl)).
+		on("/proc/60/stat", ok("start 600"+nl), ok("absent"+nl))
+	if why := reapTuples(ctx, held, []string{"/w/p.log.out.id", "/w/p.log.child.id"}); why != "" {
+		t.Fatalf("held child: %q", why)
+	}
+	if !held.issued("kill -TERM 60") || held.issued("kill -TERM 50") {
+		t.Fatalf("held child: %v", held.calls)
+	}
+	foreign := (&fakeNode{}).on("x.id", ok("70 700"+nl)).on("/proc/70/stat", ok("start 999"+nl))
+	if why := reapTuples(ctx, foreign, []string{"/w/x.id"}); why != "" || foreign.issued("kill -") {
+		t.Fatalf("foreign: %q %v", why, foreign.calls)
+	}
+	stuck := (&fakeNode{}).on("y.id", ok("80 800"+nl)).on("kill -", ok("signalled"+nl)).on("/proc/80/stat", ok("start 800"+nl))
+	stuckCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if why := reapTuples(stuckCtx, stuck, []string{"/w/y.id"}); !strings.Contains(why, "still running") {
+		t.Fatalf("stuck: %q", why)
+	}
+	if !stuck.issued("kill -KILL 80") {
+		t.Fatal("stuck: no KILL after TERM")
+	}
+}
+
+// A sample counts as first or terminal only if it was taken after the moment asked.
+func TestAwaitSample(t *testing.T) {
+	ctx := context.Background()
+	fresh := (&fakeNode{}).on("tail -n 1", ok(`{"t":2000000000.5,"CurrentCut":null}`))
+	if why := awaitSample(ctx, fresh, "/w/s.jsonl", 2000000000, time.Second); why != "" {
+		t.Fatalf("%q", why)
+	}
+	stale := (&fakeNode{}).on("tail -n 1", ok(`{"t":1999999999,"CurrentCut":null}`))
+	if why := awaitSample(ctx, stale, "/w/s.jsonl", 2000000000, 600*time.Millisecond); why == "" {
+		t.Fatal("a stale sample counted")
+	}
+}
