@@ -100,8 +100,11 @@ func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, 
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
+	done := make(chan struct{})
+	stopGroupOnCancel(c, done)
 
 	err := c.Run()
+	close(done)
 	if ctx.Err() != nil {
 		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
 	}
@@ -124,8 +127,11 @@ func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, e
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
+	done := make(chan struct{})
+	stopGroupOnCancel(c, done)
 
 	err := c.Run()
+	close(done)
 	if ctx.Err() != nil {
 		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
 	}
