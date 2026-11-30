@@ -12,7 +12,7 @@ DATA = Path(__file__).resolve().parent / "testdata" / "cut-attempts"
 
 
 def inputs():
-    return [(DATA / n).read_text(encoding="utf-8") for n in ("samples.jsonl", "cli.progress", "holder.log")]
+    return [(DATA / n).read_text(encoding="utf-8") for n in ("samples.jsonl", "cli.progress", "holder-lines.txt")]
 
 
 def clean_variant():
