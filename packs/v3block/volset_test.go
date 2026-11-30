@@ -268,6 +268,7 @@ cpurows=iter(["cpu 50 0 0 50 0", "cpu 140 0 0 60 0", "cpu 160 0 0 140 0"])
 def fakeopen(path,*args,**kw):
     if path=="/proc/stat": return io.StringIO(next(cpurows))
     if path=="/proc/1/cmdline": return io.BytesIO(b"/owned/blockvolume\0")
+    if path=="/proc/1/stat": return io.StringIO("1 (blockvolume) S "+" ".join(["0"]*18)+" 777 0")
     if path=="/proc/1/status": return io.StringIO("VmRSS: %d kB\n"%(2048 if step==1 else 1024))
     return realopen(path,*args,**kw)
 def listing(path):
@@ -286,7 +287,7 @@ os.path.exists=lambda p: step>=2 if p==sys.argv[3] else realexists(p)
 	if err := os.WriteFile(path, []byte(harness+hostSampler), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := exec.Command(py, path, "/owned/blockvolume", out, out+".stop").CombinedOutput(); err != nil {
+	if b, err := samplerRun(t, py, path, out); err != nil {
 		t.Fatalf("%v: %s", err, b)
 	}
 	b, err := os.ReadFile(out)
@@ -434,6 +435,9 @@ clock=[0.0,1.0,4.0,5.0,6.0,7.0,8.0]
 def fakeopen(path,*args,**kw):
     if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
     if path=="/proc/1/cmdline": return io.BytesIO(b"/owned/blockvolume\0")
+    if path=="/proc/1/stat":
+        if step==3: raise OSError("vanished")
+        return io.StringIO("1 (blockvolume) S "+" ".join(["0"]*18)+" 777 0")
     if path=="/proc/1/status":
         if step==3: raise OSError("vanished")
         return io.StringIO("VmRSS: 1024 kB\n")
@@ -456,7 +460,7 @@ atexit.register(lambda: realopen(sys.argv[2]+".scans","w").write(str(scans[0])))
 	if err := os.WriteFile(path, []byte(harness+hostSampler), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := exec.Command(py, path, "/owned/blockvolume", out, out+".stop").CombinedOutput(); err != nil {
+	if b, err := samplerRun(t, py, path, out); err != nil {
 		t.Fatalf("%v: %s", err, b)
 	}
 	b, err := os.ReadFile(out)
@@ -479,5 +483,109 @@ atexit.register(lambda: realopen(sys.argv[2]+".scans","w").write(str(scans[0])))
 	}
 	if got.valid() {
 		t.Fatal("a 3 s gap was accepted")
+	}
+}
+
+// samplerRun runs a sampler harness with a deadline, so a sampler regression cannot consume the package timeout.
+func samplerRun(t *testing.T, py, path, out string, env ...string) ([]byte, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, py, path, "/owned/blockvolume", out, out+".stop")
+	c.Env = append(os.Environ(), env...)
+	return c.CombinedOutput()
+}
+
+// samplerHarness runs the sampler over a faked /proc and clock (harness code before the sampler) and returns its
+// peak report.
+func samplerHarness(t *testing.T, harness string, env ...string) hostPeak {
+	t.Helper()
+	py, err := exec.LookPath("python")
+	if err != nil {
+		py, err = exec.LookPath("python3")
+	}
+	if err != nil {
+		t.Skip("Python unavailable")
+	}
+	dir := t.TempDir()
+	out := filepath.Join(dir, "samples.json")
+	path := filepath.Join(dir, "sampler.py")
+	if err := os.WriteFile(path, []byte(harness+hostSampler), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := samplerRun(t, py, path, out, env...); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got hostPeak
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	return got
+}
+
+// A cached holder whose pid now names another process (another start time and command) while its status and fd stay
+// readable is never credited: its measurements are dropped, the tick rescans, and a tick that finds no holder is
+// counted, not a silent zero.
+func TestHostSamplerCreditsOnlyTheCachedHolder(t *testing.T) {
+	got := samplerHarness(t, `import builtins,io,os,sys,time
+realopen=builtins.open; reallist=os.listdir; realexists=os.path.exists
+step=0
+def fakeopen(path,*args,**kw):
+    if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
+    replaced=step>=3
+    if path=="/proc/1/cmdline": return io.BytesIO(b"/other/process\0" if replaced else b"/owned/blockvolume\0")
+    if path=="/proc/1/stat": return io.StringIO("1 (x) S "+" ".join(["0"]*18)+(" 999 0" if replaced else " 777 0"))
+    if path=="/proc/1/status": return io.StringIO("VmRSS: %d kB\n"%(9999999 if replaced else 1024))
+    return realopen(path,*args,**kw)
+def listing(path):
+    if path=="/proc": return ["1"]
+    if path=="/proc/1/fd": return list(range(900 if step>=3 else 3))
+    return reallist(path)
+def sleep(n):
+    global step
+    step+=1
+builtins.open=fakeopen; os.listdir=listing; time.sleep=sleep
+time.monotonic=lambda: float(step)
+os.path.exists=lambda p: step>=5 if p==sys.argv[3] else realexists(p)
+`)
+	if got.RSS != 1 || got.FDs != 3 {
+		t.Fatalf("a replaced pid's measurements were credited: rss %v MiB, fds %d", got.RSS, got.FDs)
+	}
+	if got.Rescans < 1 || got.EmptyTicks < 1 {
+		t.Fatalf("the replacement was not rescanned or the empty ticks not counted: %+v", got)
+	}
+}
+
+// The priority is set to nice -5 absolute, whatever the sampler inherited (10 or -5), and read back.
+func TestHostSamplerSetsAnAbsolutePriority(t *testing.T) {
+	harness := `import builtins,io,os,sys,time
+realopen=builtins.open; realexists=os.path.exists
+step=0
+level=[int(os.environ["START_NICE"])]
+def nice(inc):
+    level[0]+=inc
+    return level[0]
+os.nice=nice
+def fakeopen(path,*args,**kw):
+    if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
+    return realopen(path,*args,**kw)
+def listing(path):
+    return []
+def sleep(n):
+    global step
+    step+=1
+builtins.open=fakeopen; os.listdir=listing; time.sleep=sleep
+time.monotonic=lambda: float(step)
+os.path.exists=lambda p: step>=2 if p==sys.argv[3] else realexists(p)
+`
+	for _, start := range []string{"10", "-5", "0"} {
+		got := samplerHarness(t, harness, "START_NICE="+start)
+		if got.Nice == nil || *got.Nice != -5 {
+			t.Fatalf("inherited nice %s: recorded %v (%s), want -5", start, got.Nice, got.NiceError)
+		}
 	}
 }

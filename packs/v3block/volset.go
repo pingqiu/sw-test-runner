@@ -1374,8 +1374,12 @@ type hostPeak struct {
 	ScanMax   float64      `json:"scan_max_s"`
 	Nice      *int         `json:"nice"`
 	NiceError string       `json:"nice_error"`
-	Elapsed   float64      `json:"elapsed_s"`
-	Complete  bool         `json:"complete"`
+	// Rescans counts ticks whose cached holders were replaced, gone or unreadable
+	// (resampled on a fresh scan); EmptyTicks counts ticks that found no holder.
+	Rescans    int     `json:"rescans"`
+	EmptyTicks int     `json:"empty_ticks"`
+	Elapsed    float64 `json:"elapsed_s"`
+	Complete   bool    `json:"complete"`
 }
 
 func (p hostPeak) valid() bool {
