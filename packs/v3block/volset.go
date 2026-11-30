@@ -86,9 +86,12 @@ func (s *vsSet) save(actx *tr.ActionContext) {
 	actx.Vars[volSetVar] = string(b)
 }
 
-func (s *vsSet) cli() string        { return s.Bin + "/sw-block" }
-func (s *vsSet) v3ctl() string      { return s.Bin + "/v3ctl" }
-func (v *vsVolume) host() setVsHost { return v.Hosts[v.Cur] }
+func (s *vsSet) cli() string { return s.Bin + "/sw-block" }
+
+// holdersFile lists, one pid per line, every holder this set started (the host sampler's holders).
+func (s *vsSet) holdersFile() string { return s.Root + "/holders.pids" }
+func (s *vsSet) v3ctl() string       { return s.Bin + "/v3ctl" }
+func (v *vsVolume) host() setVsHost  { return v.Hosts[v.Cur] }
 
 // vsSpecHosts lays out the endpoints of volume i (1-based): ten ports each
 // from base, the first four for host 0 and the next four for host 1.
@@ -436,6 +439,11 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 		return outcome{Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
 	}
 	v.PID = pid
+	// the host sampler reads its holders from this list (it never scans /proc): a holder it cannot list is not
+	// sampled, so a failed registration fails the start rather than leave the sampling silently short
+	if _, _, code, err := node.Run(ctx, fmt.Sprintf("echo %s >> %s", pid, shellQuote(s.holdersFile()))); err != nil || code != 0 {
+		return outcome{Result: "unknown", Detail: "the started holder " + pid + " could not be registered for the host sampler"}
+	}
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
@@ -1299,9 +1307,12 @@ sys.exit(1 if pids or nqns else 0)
 
 // hostSampler samples the host CPU and this run's blockvolume RSS/fds each
 // second. Matching the executable follows replacement PIDs after restarts/moves:
-// the matching holders are found by a full /proc scan every 5th tick, each
+// the holders are the pids the runner registered when it started them (one per
+// line in the holders file, read every 5th tick; /proc is never listed), each
 // cached with its start time (field 22 of /proc/PID/stat), admitted only when
-// the start time read before and after its command matched is the same. A tick reads only the
+// the start time read before and after its command matched is the same: a
+// listed pid that has exited, or now names another process, is not a holder.
+// An unreadable holders file is counted (list_errors) and the last list kept. A tick reads only the
 // cached holders, crediting a measurement only when the start time read before
 // and after it is the cached one; a replaced, vanished or unreadable holder
 // makes the tick rescan and resample on the fresh list (counted: rescans); a
@@ -1314,7 +1325,7 @@ sys.exit(1 if pids or nqns else 0)
 // gap can then be placed in the run's phases, and told apart from the
 // sampler's own cost.
 const hostSampler = `import sys,time,os,json
-binary,out,stop=sys.argv[1:]
+binary,out,stop,holders=sys.argv[1:5]
 def cpu():
     f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
     return sum(f),f[3]+f[4]
@@ -1325,9 +1336,14 @@ def ident(p):
     except (OSError,ValueError,IndexError):
         return None
 def scan():
+    global pids
+    try:
+        listed=[l.strip() for l in open(holders) if l.strip().isdigit()]
+    except OSError:
+        peak["list_errors"]+=1
+        return pids
     found={}
-    for p in os.listdir("/proc"):
-        if not p.isdigit(): continue
+    for p in listed:
         st=ident(p)
         if not st: continue
         try:
@@ -1360,7 +1376,7 @@ def processes():
     if not pids: peak["empty_ticks"]+=1
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0)
 try:
     os.nice(-5-os.nice(0)); peak["nice"]=os.nice(0)
 except (OSError,AttributeError) as e:
@@ -1429,7 +1445,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	var cmd string
 	switch mode {
 	case "start":
-		cmd = fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(path+".log"))
+		cmd = fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(path+".log"))
 		cmd += fmt.Sprintf("for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1", shellQuote(path+".ready"))
 	case "stop", "cleanup":
 		cmd = fmt.Sprintf("[ -e %s ] || exit 0\ntouch %s\nfor i in $(seq 1 50); do [ -e %s ] && { cat %s; exit 0; }; sleep 0.1; done\necho 'sampler did not stop' >&2; exit 1", shellQuote(path+".py"), shellQuote(stop), shellQuote(path+".done"), shellQuote(path))
