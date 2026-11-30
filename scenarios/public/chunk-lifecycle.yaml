@@ -120,8 +120,13 @@ phases:
           for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
           for t in v3ctl stage2io; do
             d="$SRC/.runner-$t-$$"; mkdir "$d"; tail -n +2 "$PACK/$t/main.go" > "$d/main.go"
-            # stage2io's journal is a package of the runner (tested there); it builds here as package main
-            [ "$t" = stage2io ] && sed 's/^package stage2io$/package main/' "$PACK/$t/journal.go" > "$d/journal.go"
+            # stage2io's helpers (its journal and extents) are a package of the runner, tested there; every non-test
+            # file beside main.go builds here as package main
+            if [ "$t" = stage2io ]; then
+              for g in "$PACK/$t"/*.go; do
+                case "$g" in */main.go|*_test.go) ;; *) sed 's/^package stage2io$/package main/' "$g" > "$d/$(basename "$g")" ;; esac
+              done
+            fi
             (cd "$SRC" && go build -o "$WORK/bin/$t" "./$(basename "$d")"); rm -r "$d"
           done
           { echo "product $(git -C "$SRC" rev-parse HEAD) dirty=$(git -C "$SRC" status --porcelain | wc -l)"
@@ -281,9 +286,20 @@ phases:
         node: host
         path: "{{ work }}/io"
         name: "cut-samples"
+      # the holders' and services' logs only: work/vol also holds every volume's data (hundreds of GiB at size), which
+      # is never archived
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/vol-logs"
+          find "$WORK/vol" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.id' \) -exec cp -t "$WORK/vol-logs/" {} +
+          du -sh "$WORK/vol-logs"
       - action: collect_path
         node: host
-        path: "{{ work }}/vol"
+        path: "{{ work }}/vol-logs"
         name: "volume-logs"
       - action: exec
         node: host
