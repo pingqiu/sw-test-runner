@@ -56,6 +56,27 @@ type opEnv struct {
 	// Per step, never per verb: any other refusal still fails the run.
 	expect   string
 	lockDirs bool
+	// cutTimeout is the CLI's --timeout of a snapshot or a stop's detach (param cut_timeout, e.g. 120m): above
+	// the server's 5-minute bound on one request the CLI sends further requests until one answers. progress (an
+	// absolute path) collects the CLI's stderr, one "<unix seconds> <line>" per line, for checkers/cut_attempts.py.
+	cutTimeout, progress string
+}
+
+var cutTimeoutRe = regexp.MustCompile(`^[1-9][0-9]{0,4}[smh]$`)
+
+func (e opEnv) cutTimeoutOr(d string) string {
+	if e.cutTimeout != "" {
+		return e.cutTimeout
+	}
+	return d
+}
+
+// withProgress copies the command's stderr, timestamped, to e.progress, and keeps it on stderr for the caller.
+func (e opEnv) withProgress(cmd string) string {
+	if e.progress == "" {
+		return cmd
+	}
+	return fmt.Sprintf(`%s 2> >(while IFS= read -r l; do echo "$(date +%%s.%%N) $l" >> %s; printf '%%s\n' "$l" >&2; done)`, cmd, shellQuote(e.progress))
 }
 
 func (e opEnv) cli() string   { return e.bin + "/sw-block" }
@@ -136,6 +157,13 @@ func opBegin(actx *tr.ActionContext, act tr.Action, name string) (runner, opEnv,
 		chunkPath: opParam(act, actx, "chunk_path"), root: opParam(act, actx, "root"), client: opParam(act, actx, "client"),
 		lockDirs: opParam(act, actx, "lock_dirs_test_only") == "true", expect: optionalParam(act, "expect"),
 		ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner")}
+	e.cutTimeout, e.progress = optionalParam(act, "cut_timeout"), opParam(act, actx, "progress")
+	if e.cutTimeout != "" && !cutTimeoutRe.MatchString(e.cutTimeout) {
+		return nil, opEnv{}, nil, fmt.Errorf("%s: cut_timeout %q (N s, m or h)", name, e.cutTimeout)
+	}
+	if e.progress != "" && !absPathRe.MatchString(e.progress) {
+		return nil, opEnv{}, nil, fmt.Errorf("%s: progress %q is not an absolute path", name, e.progress)
+	}
 	if e.expect != "" && e.expect != tr.OutcomeRefused {
 		return nil, opEnv{}, nil, fmt.Errorf("%s: expect %q; a step may declare only %q", name, e.expect, tr.OutcomeRefused)
 	}
@@ -573,8 +601,12 @@ func v3OpSnapshot(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 		return nil, errors.New("v3_op_snapshot: name is required")
 	}
 	return record(actx, e, "snapshot", v.Name, map[string]any{"name": name}, func() (string, map[string]any) {
-		stdout, _, code, err := node.Run(ctx, fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(e.cli()),
-			shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status), shellQuote(name), shellQuote(v.Name+"-"+name)))
+		cmd := fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(e.cli()),
+			shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status), shellQuote(name), shellQuote(v.Name+"-"+name))
+		if e.cutTimeout != "" {
+			cmd += " --timeout " + e.cutTimeout
+		}
+		stdout, _, code, err := node.Run(ctx, e.withProgress(cmd))
 		if err != nil {
 			return fail(err.Error())
 		}
@@ -680,7 +712,8 @@ func (e opEnv) handOver(ctx context.Context, node runner, v *opVolume) (map[stri
 	if why := nvmeDisconnect(ctx, node, v.NQN); why != "" {
 		return res, why
 	}
-	stdout, stderr, code, err := node.Run(ctx, fmt.Sprintf("%s ops chunk detach --plain --volume %s --status-addr %s --timeout 120s", shellQuote(e.cli()), shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status)))
+	stdout, stderr, code, err := node.Run(ctx, e.withProgress(fmt.Sprintf("%s ops chunk detach --plain --volume %s --status-addr %s --timeout %s",
+		shellQuote(e.cli()), shellQuote(v.Name), shellQuote(v.Hosts[v.Cur].Status), e.cutTimeoutOr("120s"))))
 	if err != nil {
 		return res, err.Error()
 	}

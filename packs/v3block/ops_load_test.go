@@ -106,3 +106,27 @@ func TestSampleLoopIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// A long cut keeps the CLI's own request loop: its --timeout is the step's, and its stderr is copied, timestamped,
+// to the progress file while the caller still sees it. Without the params the commands are unchanged.
+func TestCutTimeoutAndProgress(t *testing.T) {
+	plain := opEnv{}
+	if got := plain.withProgress("x"); got != "x" || plain.cutTimeoutOr("120s") != "120s" {
+		t.Fatalf("unchanged without params: %q", got)
+	}
+	e := opEnv{cutTimeout: "120m", progress: "/w/v1.detach.progress"}
+	got := e.withProgress("cmd")
+	for _, want := range []string{"cmd 2> >(", `echo "$(date +%s.%N) $l" >> /w/v1.detach.progress`, `printf '%s\n' "$l" >&2`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("%q lacks %q", got, want)
+		}
+	}
+	if e.cutTimeoutOr("120s") != "120m" {
+		t.Fatal("the step's timeout is not used")
+	}
+	for _, bad := range []string{"0m", "120", "2d", "1h30m", "-5s"} {
+		if cutTimeoutRe.MatchString(bad) {
+			t.Errorf("cut_timeout %q accepted", bad)
+		}
+	}
+}
