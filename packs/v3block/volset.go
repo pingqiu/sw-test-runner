@@ -1298,32 +1298,83 @@ sys.exit(1 if pids or nqns else 0)
 `
 
 // hostSampler samples the host CPU and this run's blockvolume RSS/fds each
-// second. Matching the executable follows replacement PIDs after restarts/moves.
+// second. Matching the executable follows replacement PIDs after restarts/moves:
+// the matching holders are found by a full /proc scan every 5th tick, each
+// cached with its start time (field 22 of /proc/PID/stat), admitted only when
+// the start time read before and after its command matched is the same. A tick reads only the
+// cached holders, crediting a measurement only when the start time read before
+// and after it is the cached one; a replaced, vanished or unreadable holder
+// makes the tick rescan and resample on the fresh list (counted: rescans); a
+// resample that fails again is counted (incomplete_ticks) and a tick that finds
+// no holder is counted (empty_ticks), never a silent zero. The RSS/fd maxima are
+// complete only when no tick was incomplete (holder_maxima_complete).
+// It sets its priority to nice -5 (absolute; recorded, or why not) so a
+// saturated host delays it less, and records every tick gap above 1.5 s with
+// its wall time (gaps, the first 200) and its longest own read (scan_max_s): a
+// gap can then be placed in the run's phases, and told apart from the
+// sampler's own cost.
 const hostSampler = `import sys,time,os,json
 binary,out,stop=sys.argv[1:]
 def cpu():
     f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
     return sum(f),f[3]+f[4]
-def processes():
-    rss=fds=0
+def ident(p):
+    try:
+        s=open("/proc/"+p+"/stat").read()
+        return s[s.rindex(")")+2:].split()[19]
+    except (OSError,ValueError,IndexError):
+        return None
+def scan():
+    found={}
     for p in os.listdir("/proc"):
         if not p.isdigit(): continue
+        st=ident(p)
+        if not st: continue
         try:
             if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()!=binary: continue
+        except (OSError,UnicodeError): continue
+        if ident(p)==st: found[p]=st
+    return found
+def measure(cache):
+    rss=fds=0; stale=False
+    for p,st in cache.items():
+        if ident(p)!=st: stale=True; continue
+        try:
+            r=0
             for line in open("/proc/"+p+"/status"):
-                if line.startswith("VmRSS:"): rss+=int(line.split()[1])
-            fds+=len(os.listdir("/proc/"+p+"/fd"))
-        except (OSError,UnicodeError): pass
+                if line.startswith("VmRSS:"): r=int(line.split()[1])
+            f=len(os.listdir("/proc/"+p+"/fd"))
+        except (OSError,UnicodeError): stale=True; continue
+        if ident(p)!=st: stale=True; continue
+        rss+=r; fds+=f
+    return rss,fds,stale
+pids={}; tick=0
+def processes():
+    global pids
+    if tick%5==0: pids=scan()
+    rss,fds,stale=measure(pids)
+    if stale:
+        peak["rescans"]+=1
+        pids=scan(); rss,fds,stale=measure(pids)
+        if stale: peak["incomplete_ticks"]+=1
+    if not pids: peak["empty_ticks"]+=1
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0)
+try:
+    os.nice(-5-os.nice(0)); peak["nice"]=os.nice(0)
+except (OSError,AttributeError) as e:
+    peak["nice_error"]=str(e)
 t0,i0=cpu()
 open(out+".ready","x").close()
 end=start+7200
 while True:
     time.sleep(max(0,next_tick-time.monotonic()))
+    s0=time.monotonic()
     t1,i1=cpu();rss,fds=processes()
-    now=time.monotonic(); next_tick+=1
+    now=time.monotonic(); next_tick+=1; tick+=1
+    peak["scan_max_s"]=max(peak["scan_max_s"],now-s0)
+    if now-last>1.5 and len(peak["gaps"])<200: peak["gaps"].append([round(time.time(),3),round(now-last,3)])
     peak["max_gap_s"]=max(peak["max_gap_s"],now-last);last=now
     peak["elapsed_s"]=now-start
     peak["stopped_unix"]=time.time()
@@ -1340,13 +1391,24 @@ open(out+".done","x").close()
 `
 
 type hostPeak struct {
-	Samples  int     `json:"samples"`
-	RSS      float64 `json:"rss_mib"`
-	FDs      int     `json:"open_fds"`
-	CPU      float64 `json:"cpu_busy_pct"`
-	MaxGap   float64 `json:"max_gap_s"`
-	Elapsed  float64 `json:"elapsed_s"`
-	Complete bool    `json:"complete"`
+	Samples int     `json:"samples"`
+	RSS     float64 `json:"rss_mib"`
+	FDs     int     `json:"open_fds"`
+	CPU     float64 `json:"cpu_busy_pct"`
+	MaxGap  float64 `json:"max_gap_s"`
+	// Gaps are the tick gaps above 1.5 s, each [wall unix time, seconds]; ScanMax is
+	// the sampler's longest own read; Nice is its priority (NiceError why not).
+	Gaps      [][2]float64 `json:"gaps"`
+	ScanMax   float64      `json:"scan_max_s"`
+	Nice      *int         `json:"nice"`
+	NiceError string       `json:"nice_error"`
+	// Rescans counts ticks whose cached holders were replaced, gone or unreadable
+	// (resampled on a fresh scan); EmptyTicks counts ticks that found no holder.
+	Rescans         int     `json:"rescans"`
+	EmptyTicks      int     `json:"empty_ticks"`
+	IncompleteTicks int     `json:"incomplete_ticks"`
+	Elapsed         float64 `json:"elapsed_s"`
+	Complete        bool    `json:"complete"`
 }
 
 func (p hostPeak) valid() bool {
@@ -1384,7 +1446,9 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err := json.Unmarshal([]byte(stdout), &peak); err != nil || !peak.valid() {
 		return nil, fmt.Errorf("v3_vs_host: missing/invalid samples: %s", setFirstLine(stdout))
 	}
-	res := map[string]string{"value": strconv.Itoa(peak.Samples), "samples": strconv.Itoa(peak.Samples), "max_gap_s": fmt.Sprintf("%.3f", peak.MaxGap), "rss_mib": fmt.Sprintf("%.1f", peak.RSS), "open_fds": strconv.Itoa(peak.FDs), "cpu_busy_pct": fmt.Sprintf("%.1f", peak.CPU)}
+	res := map[string]string{"value": strconv.Itoa(peak.Samples), "samples": strconv.Itoa(peak.Samples), "max_gap_s": fmt.Sprintf("%.3f", peak.MaxGap), "rss_mib": fmt.Sprintf("%.1f", peak.RSS), "open_fds": strconv.Itoa(peak.FDs), "cpu_busy_pct": fmt.Sprintf("%.1f", peak.CPU),
+		"rescans": strconv.Itoa(peak.Rescans), "empty_ticks": strconv.Itoa(peak.EmptyTicks), "incomplete_ticks": strconv.Itoa(peak.IncompleteTicks),
+		"holder_maxima_complete": strconv.FormatBool(peak.IncompleteTicks == 0)}
 	if act.SaveAs != "" {
 		for k, v := range res {
 			if k != "value" {
@@ -1392,6 +1456,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 			}
 		}
 	}
-	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%%", res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"])
+	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
+		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["empty_ticks"], res["rescans"], peak.Gaps)
 	return res, nil
 }
