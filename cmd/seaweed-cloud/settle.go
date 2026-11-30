@@ -133,9 +133,13 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 	first := map[string]time.Time{}
 	nonTerminal := map[string]bool{}
 	// A VM create writes its OS disk implicitly, with no completion of that
-	// disk write: the succeeded VM writes per correlation, and the latest
-	// successful delete per resource.
+	// disk write: the target VM's succeeded writes per correlation, and the
+	// latest successful delete per resource. The runner's modules name a VM's
+	// OS disk "<vm>-os" (provision/standing/main.tf, provision/terraform/azure
+	// main.tf), which binds the disk to the VM.
 	vmCreated := map[string]time.Time{}
+	vmID := "/providers/microsoft.compute/virtualmachines/" + strings.ToLower(vm)
+	osDiskID := "/providers/microsoft.compute/disks/" + strings.ToLower(vm) + "-os"
 	removed := map[string]time.Time{}
 	var deleted, written time.Time
 	for _, event := range events {
@@ -166,7 +170,8 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 		if !terminalStatus(event.Status.Value) {
 			nonTerminal[key] = true
 		}
-		if op == "microsoft.compute/virtualmachines/write" && strings.EqualFold(event.Status.Value, "Succeeded") && event.CorrelationID != "" {
+		if op == "microsoft.compute/virtualmachines/write" && strings.EqualFold(event.Status.Value, "Succeeded") && event.CorrelationID != "" &&
+			strings.HasSuffix(strings.ToLower(event.ResourceID), vmID) {
 			if c := strings.ToLower(event.CorrelationID); at.After(vmCreated[c]) {
 				vmCreated[c] = at
 			}
@@ -222,13 +227,14 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 		if paired {
 			continue
 		}
-		// The implicit OS-disk write of a VM create: the VM write of the same
-		// correlation succeeded after the disk write began (a VM create
+		// The implicit OS-disk write of the target VM's create: the disk is
+		// that VM's OS disk ("<vm>-os"), the VM's write of the same correlation
+		// succeeded after the disk write's last pending event (a VM create
 		// succeeds only with its OS disk written), and the disk was deleted
-		// successfully after the disk write's last event.
+		// successfully after that success.
 		parts := strings.SplitN(tuple, "|", 3)
-		if len(reqs) == 1 && parts[2] == "microsoft.compute/disks/write" &&
-			vmCreated[parts[0]].After(reqs[0].from) && removed[parts[1]].After(reqs[0].to) {
+		if created := vmCreated[parts[0]]; len(reqs) == 1 && parts[2] == "microsoft.compute/disks/write" &&
+			strings.HasSuffix(parts[1], osDiskID) && created.After(reqs[0].to) && removed[parts[1]].After(created) {
 			continue
 		}
 		return unknown("mutation has no terminal activity status")
