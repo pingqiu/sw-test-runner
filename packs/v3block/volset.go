@@ -563,34 +563,40 @@ func v3VsWrite(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		return nil, errors.New("v3_vs_write: round (1-16 of [A-Za-z0-9_-]) is required")
 	}
 	outs := s.forEach(ctx, s.selectVolumes(act), func(ctx context.Context, v *vsVolume) outcome {
-		dev, why := setDeviceOf(ctx, node, v.NQN, 5*time.Second)
-		if why != "" {
-			return outcome{Result: "unknown", Detail: why}
-		}
-		if v.Expect == nil {
-			v.Expect = map[string][]string{}
-		}
-		for _, lba := range lbas(s.Blocks) {
-			tag := setBlockTag(v.Name, round, lba)
-			gen := fmt.Sprintf(`python3 -c 'import sys;t=sys.argv[1].encode();sys.stdout.buffer.write((t*(4096//len(t)+1))[:4096])' %s`, shellQuote(tag))
-			cmd := fmt.Sprintf("set -o pipefail; %s | tee >(sha256sum | cut -c1-64 >&2) | dd of=%s bs=4096 seek=%d count=1 oflag=direct conv=fsync,notrunc iflag=fullblock status=none", gen, dev, lba)
-			_, stderr, code, err := node.RunRoot(ctx, "bash -c "+shellQuote(cmd))
-			key := strconv.FormatUint(lba, 10)
-			want := setBlockSHA(tag)
-			if err != nil || code != 0 {
-				v.Expect[key] = unknownWrite(v.Expect[key], want)
-				return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: code %d %s", lba, code, setFirstLine(stderr))}
-			}
-			if sum := strings.TrimSpace(stderr); sum != want {
-				v.Expect[key] = unknownWrite(v.Expect[key], want)
-				return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: the generator wrote %s, not %s", lba, setFirstLine(sum), want)}
-			}
-			v.Expect[key] = []string{want}
-		}
-		return outcome{Result: "ok"}
+		return s.writeRound(ctx, node, v, round)
 	})
 	s.save(actx)
 	return report(actx, act, "v3_vs_write", outs)
+}
+
+// writeRound writes one round of v's blocks (lbas) through its kernel block device. A block whose write failed is
+// unknown (it may hold the new value or the old), and later blocks are not written.
+func (s *vsSet) writeRound(ctx context.Context, node setRunner, v *vsVolume, round string) outcome {
+	dev, why := setDeviceOf(ctx, node, v.NQN, 5*time.Second)
+	if why != "" {
+		return outcome{Result: "unknown", Detail: why}
+	}
+	if v.Expect == nil {
+		v.Expect = map[string][]string{}
+	}
+	for _, lba := range lbas(s.Blocks) {
+		tag := setBlockTag(v.Name, round, lba)
+		gen := fmt.Sprintf(`python3 -c 'import sys;t=sys.argv[1].encode();sys.stdout.buffer.write((t*(4096//len(t)+1))[:4096])' %s`, shellQuote(tag))
+		cmd := fmt.Sprintf("set -o pipefail; %s | tee >(sha256sum | cut -c1-64 >&2) | dd of=%s bs=4096 seek=%d count=1 oflag=direct conv=fsync,notrunc iflag=fullblock status=none", gen, dev, lba)
+		_, stderr, code, err := node.RunRoot(ctx, "bash -c "+shellQuote(cmd))
+		key := strconv.FormatUint(lba, 10)
+		want := setBlockSHA(tag)
+		if err != nil || code != 0 {
+			v.Expect[key] = unknownWrite(v.Expect[key], want)
+			return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: code %d %s", lba, code, setFirstLine(stderr))}
+		}
+		if sum := strings.TrimSpace(stderr); sum != want {
+			v.Expect[key] = unknownWrite(v.Expect[key], want)
+			return outcome{Result: "unknown", Detail: fmt.Sprintf("write lba %d: the generator wrote %s, not %s", lba, setFirstLine(sum), want)}
+		}
+		v.Expect[key] = []string{want}
+	}
+	return outcome{Result: "ok"}
 }
 
 // v3VsVerify reads every expected block of every volume and compares its
