@@ -5310,8 +5310,7 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
     op('fault_apply', '', {'fault_key': 'net_cut:host0', 'resource': 'host0'}, 'ok', {}, 19, 20)
     if cross:
         add({'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': 'v1', 'from_mono_ns': int(20.5 * S),
-             'result': {'host': 'host1', 'serving': False, 'pid': None, 'start': None,
-                        'serving_error': "the status listener's owner before the status read: status port :21016 held by []"}}, 20.6)
+             'result': {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'look': 'nothing_listening'}}, 20.6)
     for x in v3:
         if x[0] == 'op':
             op(x[1], x[2], x[3], x[4], {}, x[5], x[6] if len(x) > 6 else None)
@@ -5377,9 +5376,9 @@ def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True, cro
         add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result},
             done if done is not None else at)
 
-    def serving(vol, at, host, pid, start, up=True, frm=None):
+    def serving(vol, at, host, pid, start, up=True, frm=None, look=None):
         add({'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': vol, 'from_mono_ns': int(at * S) - S // 4 if frm is None else int(frm * S),
-             'result': {'host': host, 'serving': up, 'pid': pid, 'start': start}}, at)
+             'result': {'host': host, 'serving': up, 'pid': pid, 'start': start, 'look': look or ('named' if pid else 'could_not_look')}}, at)
 
     A, B, P, Q, W = 'a' * 64, 'b' * 64, 'p' * 64, 'q' * 64, 'w' * 64
     add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v01', 'from_mono_ns': S // 2,
@@ -5390,7 +5389,7 @@ def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True, cro
     if host1_during:
         serving('v02', 50.05, 'host1', 1370082, '79399208', host1_serving)
     if cross:
-        serving('v01', 50.07, 'host1', None, None, False, frm=50.02)   # read after the cut proven (50 s)
+        serving('v01', 50.07, 'host1', None, None, False, frm=50.02, look='nothing_listening')   # read after the cut proven (50 s)
     add({'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_fence_wait', 'result': {'before_op': 21, 'host': 'host0', 'waited_seconds': 20}}, 50.1)
     op('write', 'v01', {'lba': 6, 'sha256': P, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 70.2, 81.3)
     op('write', 'v01', {'lba': 4, 'sha256': Q, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 81.6, 92.8)
@@ -5569,7 +5568,10 @@ class NH(unittest.TestCase):
     # V3, the one-holder rule (the architect's ruling, direct form): no
     # identity-named serving of a cut-off volume on another host while its
     # holder on host 0 is cut off and not observed stopped or moved.
-    SECOND = {'host': 'host1', 'serving': True, 'pid': 5151, 'start': '800'}
+    SECOND = {'host': 'host1', 'serving': True, 'pid': 5151, 'start': '800', 'look': 'named'}
+    COULD_NOT = {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'look': 'could_not_look',
+                 'serving_error': "the status listener's owner before the status read: status port :21016 held by []"}
+    NOTHING = {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'look': 'nothing_listening'}
 
     def v3(self, *records, **kw):
         return self.nh(v3=records, **kw)
@@ -5592,11 +5594,10 @@ class NH(unittest.TestCase):
         self.assertIn('v1: V3: host1 serves it (pid 5151, start 800;', bad[0])
         self.assertIn('read 10.000 to 10.100 s after the cut) while its holder on host0 is cut off and not observed stopped or moved: two holders', bad[0])
         self.assertEqual([x for x in v['findings'] if hc.kind_of(x) == 'violation'], bad, v)
-        for green in (dict(self.SECOND, serving=False), dict(self.SECOND, pid=None, start=None),
-                      {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'serving_error': 'status port :21016 held by []'}):
+        for green in (dict(self.SECOND, serving=False), dict(self.SECOND, pid=None, start=None, look='could_not_look'), self.COULD_NOT, self.NOTHING):
             v = self.v3(('obs', 'v1', 30, 30.1, green))
             self.assertEqual(v['verdict'], 'PASS', (green, v))
-        self.assertEqual(self.nh()['verdict'], 'PASS')   # the cut look's unnamed answer alone
+        self.assertEqual(self.nh()['verdict'], 'PASS')   # the cut look's nothing_listening answer alone
 
     # Serving true on host 1 AFTER an observed stop or move of v1 is not
     # V3's; a stop or move answered refused, or a dry run, changes nothing:
@@ -5722,16 +5723,38 @@ class NH(unittest.TestCase):
     # straddling the cut (read 19.5 to 20.2 s, the cut proven at 20 s)
     # stays coverage, never PASS, whether it says serving or not; a
     # straddling serving one is a note, never a violation. The summary
-    # keeps placed named, placed unnamed and not placed apart.
+    # counts the placed answers by look, apart from those not placed.
     def test_v3_a_straddling_answer_alone_is_coverage(self):
-        for res in (self.SECOND, {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'serving_error': 'held by []'}):
+        for res in (self.SECOND, self.NOTHING):
             v = self.nh(cross=False, v3=(('obs', 'v1', 19.5, 20.2, res),))
             self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), (res, v))
             self.assertTrue(self.has(v, 'v1: V3 not exercised: no answer from another host inside the cut (its holder on host0 cut off; 1 answer(s) not placed)', 'coverage'), v)
             self.assertEqual(self.v3_bad(v), [], v)
-            self.assertTrue(any('V3: answers of another host inside the span: 0 placed named, 0 placed unnamed (no identity), 1 not placed' in x for x in v['findings']), v)
-        v = self.v3(('obs', 'v1', 30, 30.1, dict(self.SECOND, serving=False)), ('obs', 'v1', 19.5, 20.2, self.SECOND))
-        self.assertTrue(any('V3: answers of another host inside the span: 1 placed named, 1 placed unnamed (no identity), 1 not placed' in x for x in v['findings']), v)
+            self.assertTrue(any('V3: answers of another host inside the span: none placed; 1 not placed' in x for x in v['findings']), v)
+        v = self.v3(('obs', 'v1', 30, 30.1, dict(self.SECOND, serving=False)), ('obs', 'v1', 31, 31.1, self.COULD_NOT), ('obs', 'v1', 19.5, 20.2, self.SECOND))
+        self.assertTrue(any('V3: answers of another host inside the span: 1 placed could_not_look, 1 placed named, 1 placed nothing_listening; 1 not placed' in x
+                            for x in v['findings']), v)
+
+    # The architect's last ruling: the look is typed, and only a named or a
+    # nothing_listening answer exercises V3 (serving_error is never read).
+    # Only could_not_look answers (whatever their error text: here the
+    # text a real run wrote for a listing with no owner), or only answers
+    # with no look recorded: 'V3 not exercised', never PASS. A
+    # nothing_listening answer alone exercises it: PASS. A named serving
+    # true still FAILS.
+    def test_v3_only_a_typed_look_exercises_it(self):
+        for res in (self.COULD_NOT, {k: x for k, x in self.NOTHING.items() if k != 'look'}):
+            v = self.nh(cross=False, v3=(('obs', 'v1', 30, 30.1, res),))
+            self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), (res, v))
+            self.assertTrue(self.has(v, 'v1: V3 not exercised: no answer from another host inside the cut (its holder on host0 cut off; 1 placed answer(s) that could not look)',
+                                     'coverage'), (res, v))
+        v = self.nh(cross=False, v3=(('obs', 'v1', 30, 30.1, self.NOTHING),))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        v = self.nh(cross=False, v3=(('obs', 'v1', 30, 30.1, self.COULD_NOT), ('obs', 'v1', 31, 31.1, self.SECOND)))
+        self.assertEqual(len(self.v3_bad(v)), 1, v)
+        self.assertFalse(any('V3 not exercised' in x for x in v['findings']), v)
+        # a named answer not serving exercises it too
+        self.assertEqual(self.nh(cross=False, v3=(('obs', 'v1', 30, 30.1, dict(self.SECOND, serving=False)),))['verdict'], 'PASS')
 
     # P2: every cut-off volume needs its own answer. A cut look that
     # reached only v1 (cancelled by its bound, or a second cut volume v3 not

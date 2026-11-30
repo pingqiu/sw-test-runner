@@ -3663,21 +3663,25 @@ def nh(recs):
     the history's end; a span ended by one not answered ok, unknown or
     unanswered, is a note naming it), an identity-named serving observation
     of it (serving true, pid and start: the runner's look brackets them) on
-    any host other than host 0 FAILS: two holders. An unreachable or
-    unnamed answer (serving false, or no pid and start) is not evidence
-    either way. Each observation is placed by its own time, never its
+    any host other than host 0 FAILS: two holders. An answer without an
+    identity serving it is no second holder. Each observation is placed by its own time, never its
     record's position: the reading lies between from_mono_ns and mono_ns;
     a record carrying only one time (no from_mono_ns) is placed at mono_ns
     alone. Wholly before the cut or wholly at or after the span's end: not
     V3's; straddling either end: not placed (a note when it says serving;
-    never a violation). Only an answer PLACED inside the span exercises the
-    rule: a cut-off volume with none (none at all, or only answers not
-    placed) is coverage ("V3 not exercised: no answer from another host
-    inside the cut"; NH gates the net-cut scenario, so such a run fails),
-    each cut-off volume on its own (a cut look cut short leaves the volumes
-    it did not reach coverage). Each cut-off volume's note keeps its answers
-    apart: placed named, placed unnamed (no identity: unreachable or
-    unreadable) and not placed. The cut look's notes
+    never a violation). Only an answer PLACED inside the span whose TYPED
+    look (net_cut look_field, the serving look's result; serving_error is
+    never read) is one of net_cut look_exercises exercises the rule: named
+    (a bracketed identity) or nothing_listening (the look reached the host
+    and found no process on the volume's status port: a real observation);
+    could_not_look, or an answer with no look recorded, says nothing either
+    way. A cut-off volume with no such answer (none at all, only answers
+    that could not look, or only answers not placed) is coverage ("V3 not
+    exercised: no answer from another host inside the cut"; NH gates the
+    net-cut scenario, so such a run fails), each cut-off volume on its own
+    (a cut look cut short leaves the volumes it did not reach coverage).
+    Each cut-off volume's note counts its placed answers by look, and those
+    not placed. The cut look's notes
     (cut_look_note) are counted in NH's notes: a cut-off volume with no
     status address on a host the cut leaves, and the unsettled volumes on
     the cut host, not asked.
@@ -3821,11 +3825,16 @@ def nh(recs):
                                  % (cinv['seq'], vol, e[1]['verb'], e[1]['seq'], e[2]['outcome'] if e[2] is not None else 'never'))
         for vol, end in spans.items():
             name = 'cut seq %d, %s' % (cinv['seq'], vol)
-            # The answers read inside the span, kept apart: placed (wholly
-            # inside it) named, placed unnamed (no identity: unreadable or
-            # unreachable), and not placed (straddling the cut or the span's
-            # end). Only a placed answer exercises the rule.
-            named, unnamed, unplaced = 0, 0, 0
+            # The answers read inside the span, kept apart by the look's
+            # TYPED result (net_cut look_field; never serving_error): placed
+            # named, placed nothing_listening (the look reached the host and
+            # found nothing on the volume's listener: a real observation),
+            # placed could_not_look or untyped (it says nothing), and not
+            # placed (straddling the cut or the span's end). Only a placed
+            # answer whose look is one of net_cut look_exercises exercises
+            # the rule.
+            lf, exercises = nc.get('look_field'), nc.get('look_exercises') or ()
+            counts, unplaced = {}, 0
             for r in recs:
                 res = r.get('result') or {}
                 other = res.get(hf)
@@ -3840,20 +3849,25 @@ def nh(recs):
                         notes.append('%s: V3: %s serving it (observation seq %d) read across the %s: not placed'
                                      % (name, other, r['seq'], 'cut' if lo < t_cut else 'first stop or move of it'))
                     continue
-                if not (res.get('pid') and res.get('start')):
-                    unnamed += 1
-                    continue   # unreachable or unnamed: not evidence either way
-                named += 1
-                if res.get(sf) is not True or r['seq'] in v3_failed:
-                    continue
+                look = res.get(lf) if lf else None
+                look = look if isinstance(look, str) and look else 'untyped'
+                counts[look] = counts.get(look, 0) + 1
+                if not serving_obs(r, other) or r['seq'] in v3_failed:
+                    continue   # no identity serving it: not a second holder
                 v3_failed.add(r['seq'])
                 f.append('%s: V3: %s serves it (pid %s, start %s; observation seq %d, read %.3f to %.3f s after the cut) while its holder on %s is cut off '
                          'and not observed stopped or moved: two holders' % (name, other, res.get('pid'), res.get('start'), r['seq'], (lo - t_cut) / 1e9, (hi - t_cut) / 1e9, host0))
-            notes.append('%s: V3: answers of another host inside the span: %d placed named, %d placed unnamed (no identity), %d not placed (across the cut or the span\'s end)'
-                         % (name, named, unnamed, unplaced))
-            if not named + unnamed:
+            notes.append('%s: V3: answers of another host inside the span: %s; %d not placed (across the cut or the span\'s end)'
+                         % (name, ', '.join('%d placed %s' % (counts[k], k) for k in sorted(counts)) or 'none placed', unplaced))
+            exercised = sum(n for k, n in counts.items() if k in exercises)
+            if not exercised:
+                why = []
+                if counts:
+                    why.append('%d placed answer(s) that could not look' % sum(counts.values()))
+                if unplaced:
+                    why.append('%d answer(s) not placed' % unplaced)
                 f.append(Coverage('%s: V3 not exercised: no answer from another host inside the cut (its holder on %s cut off%s)'
-                                  % (name, host0, '; %d answer(s) not placed' % unplaced if unplaced else '')))
+                                  % (name, host0, ''.join('; ' + w for w in why))))
         # The cut look's notes in this cut: the pairs it could not ask, and
         # the unsettled volumes on the cut host it did not ask.
         last = uncut[1]['seq'] if uncut is not None else recs[-1]['seq'] + 1

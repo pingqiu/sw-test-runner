@@ -581,48 +581,74 @@ func (e opEnv) healthCheck(ctx context.Context, actx *tr.ActionContext, node run
 // (verb observe: HEAD, files, workspace) never take it for one.
 const servingVerb = "serving"
 
+// The serving look's typed result (result.look), so no reader takes the
+// error text for evidence: lookNamed, a bracketed identity (one process on
+// the status listener, the same pid and start before and after the status
+// read, and the status read answered); lookNothingListening, both owner
+// reads succeeded and found NO process on the status port, before and
+// after the status read (a real observation: nothing serves the volume
+// there); lookCouldNotLook, anything else (an owner read failed, a
+// listener with more than one or an unnamed owner, the owner changed
+// across the status read, an owner present but the status read failed):
+// it says nothing either way. product/actions.json documents the same
+// three values for the observe part's serving read.
+const (
+	servingLookField     = "look"
+	lookNamed            = "named"
+	lookNothingListening = "nothing_listening"
+	lookCouldNotLook     = "could_not_look"
+)
+
 // servingObservation is the T8 rules' serving observation of one volume,
 // the shape v3_op_observe's serving part records (product/actions.json,
-// scripts/holder_serving.py): {host, serving, pid, start}, host the
+// scripts/holder_serving.py): {host, serving, pid, start, look}, host the
 // volume's current host's label (host0 / host1, checks.json net_cut
 // host0/host1 under host_field), serving its status answer's serving
 // (vsStatus.serving) AND one process named on its status listener
-// (liveHolder), pid and start that process's; with no single nameable
-// process, serving false and pid and start null (NH takes no such record
-// as serving). servingLook brackets the identity it is given.
+// (liveHolder), pid and start that process's, look lookNamed; with no
+// single nameable process, serving false, pid and start null and look
+// lookCouldNotLook (NH takes no such record as serving). servingLook
+// brackets the identity it is given.
 func servingObservation(host string, serving bool, live map[string]any) map[string]any {
 	pid, start := live["pid"], live["start"]
 	if pid == nil || start == nil {
-		return map[string]any{"host": host, "serving": false, "pid": nil, "start": nil}
+		return map[string]any{"host": host, "serving": false, "pid": nil, "start": nil, servingLookField: lookCouldNotLook}
 	}
-	return map[string]any{"host": host, "serving": serving, "pid": pid, "start": start}
+	return map[string]any{"host": host, "serving": serving, "pid": pid, "start": start, servingLookField: lookNamed}
 }
 
 // servingLook reads one volume's serving observation with its identity
-// bracketed: the process on its status listener (liveHolder) read BEFORE
-// and AFTER the status read. The status answer names no process, so only
-// the same pid and start on both sides of it tie its serving to that
-// process; a holder replaced between the reads, or a listener with no
-// single process on either side, gives serving false with no identity and
-// serving_error naming why (the observe part's error field). It answers
-// the status read, the owner after it, and the observation.
+// bracketed: the process on its status listener (listenerOwner) read
+// BEFORE and AFTER the status read. The status answer names no process, so
+// only the same pid and start on both sides of it tie its serving to that
+// process. No process on the port on either side (both reads succeeding):
+// look nothing_listening, serving false, no identity. A holder replaced
+// between the reads, an owner read that failed or named no single process,
+// or a status read that failed under a named owner: look could_not_look,
+// serving false with no identity and serving_error naming why (the observe
+// part's error field; a human's text, never a reader's evidence). It
+// answers the status read, the owner after it, and the observation.
 func servingLook(ctx context.Context, h runner, statusAddr, vol, label string) (vsStatus, bool, map[string]any, map[string]any) {
-	before := liveHolder(ctx, h, statusAddr)
+	before, noneBefore := listenerOwner(ctx, h, statusAddr)
 	st, ok := readStatus(ctx, h, statusAddr, vol)
-	after := liveHolder(ctx, h, statusAddr)
-	unnamed := func(why string) map[string]any {
-		return map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, "serving_error": why}
+	after, noneAfter := listenerOwner(ctx, h, statusAddr)
+	couldNot := func(why string) map[string]any {
+		return map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, servingLookField: lookCouldNotLook, "serving_error": why}
 	}
 	switch {
+	case noneBefore && noneAfter:
+		return st, ok, after, map[string]any{"host": label, "serving": false, "pid": nil, "start": nil, servingLookField: lookNothingListening}
 	case before["pid"] == nil:
-		return st, ok, after, unnamed(fmt.Sprintf("the status listener's owner before the status read: %v", before["error"]))
+		return st, ok, after, couldNot(fmt.Sprintf("the status listener's owner before the status read: %v", before["error"]))
 	case after["pid"] == nil:
-		return st, ok, after, unnamed(fmt.Sprintf("the status listener's owner after the status read: %v", after["error"]))
+		return st, ok, after, couldNot(fmt.Sprintf("the status listener's owner after the status read: %v", after["error"]))
 	case before["pid"] != after["pid"] || before["start"] != after["start"]:
-		return st, ok, after, unnamed(fmt.Sprintf("the status listener changed owner across the status read: pid %v start %v before, pid %v start %v after",
+		return st, ok, after, couldNot(fmt.Sprintf("the status listener changed owner across the status read: pid %v start %v before, pid %v start %v after",
 			before["pid"], before["start"], after["pid"], after["start"]))
+	case !ok:
+		return st, ok, after, couldNot(fmt.Sprintf("the status read failed under pid %v start %v", after["pid"], after["start"]))
 	}
-	return st, ok, after, servingObservation(label, ok && st.serving(vol), after)
+	return st, ok, after, servingObservation(label, st.serving(vol), after)
 }
 
 // v3OpCutLook is the look inside a network cut's fence hold (the random
@@ -755,10 +781,19 @@ func recordLooks(actx *tr.ActionContext, looks []tr.HistoryRecord) error {
 // single process can be named. A holder restarted behind the runner's back
 // shows its own pid and start time here.
 func liveHolder(ctx context.Context, node runner, statusAddr string) map[string]any {
+	live, _ := listenerOwner(ctx, node, statusAddr)
+	return live
+}
+
+// listenerOwner is liveHolder, also answering whether the listener read
+// SUCCEEDED and found no process at all on the status port (nothing
+// listening: a fact, not a failure to look). A listener ss lists without
+// a nameable process is an owner it cannot name, never nothing.
+func listenerOwner(ctx context.Context, node runner, statusAddr string) (map[string]any, bool) {
 	port := portOf(statusAddr)
 	owners, err := listenerPIDs(ctx, node, []string{port})
 	if err != nil {
-		return map[string]any{"error": "listeners: " + err.Error()}
+		return map[string]any{"error": "listeners: " + err.Error()}, false
 	}
 	var pids []string // one process may list its listener twice (IPv4 and IPv6)
 	for _, p := range owners[port] {
@@ -767,14 +802,14 @@ func liveHolder(ctx context.Context, node runner, statusAddr string) map[string]
 		}
 	}
 	if len(pids) != 1 || !digits.MatchString(pids[0]) {
-		return map[string]any{"error": fmt.Sprintf("status port :%s held by %v", port, pids)}
+		return map[string]any{"error": fmt.Sprintf("status port :%s held by %v", port, pids)}, len(pids) == 0
 	}
 	start, state := procStart(ctx, node, pids[0])
 	if state != procRunning {
-		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}
+		return map[string]any{"error": fmt.Sprintf("pid %s: %s", pids[0], state)}, false
 	}
 	n, _ := strconv.Atoi(pids[0])
-	return map[string]any{"pid": n, "start": start}
+	return map[string]any{"pid": n, "start": start}, false
 }
 
 // healthy writes one healthy observation: the first healthy look within wait,
