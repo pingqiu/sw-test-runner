@@ -1,40 +1,40 @@
-"""Checker of one chunk volume's cut, attempt by attempt.
+"""Checker of one chunk volume's cut, attempt by attempt, inside the cut's own window.
 
-python3 -I cut_attempts.py SAMPLES.jsonl CLI.progress HOLDER.log VOLUME [--written-chunks N] [--table OUT.md] [--json OUT.json]
+python3 -I cut_attempts.py SAMPLES.jsonl CLI.progress HOLDER.log VOLUME [--pace-log LOG] [--table OUT.md] [--json OUT.json]
 
 Inputs, each validated whole; anything that does not parse makes every check UNKNOWN:
-  SAMPLES.jsonl  the sampler's lines (v3_sample_cut), one GET /status/durable each: {"t": <unix s>, "CurrentCut":
-                 null | {"attempt": n, "phase": s, "attempt_started_at": iso, "started_at": iso}, "StagedChunks": n,
-                 "DirtyChunks": n, ...}. The first line must be taken before the cut (CurrentCut null): that line is
-                 the measured baseline. StagedChunks and DirtyChunks must be present, non-negative integers on every
-                 line, and StagedChunks must never decrease (a decrease is a counter reset: UNKNOWN).
-  CLI.progress   the cut command's stderr, every non-empty line "<unix s> <text>". "request N ended: CODE ..." lines
-                 must number 1, 2, ... without a gap. A cut that answers in its first request has none.
-  HOLDER.log     the holder's log or only its "storage: cut phases" lines. Each such line of VOLUME must carry its
-                 time, its candidates and a terminated err="..." field.
-  VOLUME         the volume name in the holder's lines.
-  --written-chunks N  chunks the guest wrote during the cut (a concurrent load): CA2's bound grows by N.
+  CLI.progress   the cut command's bracket (v3block withProgress): exactly one "<unix s> BEGIN", the command's stderr
+                 lines each "<unix s> <text>", and exactly one "<unix s> END exit=<status>" after it. [BEGIN, END] is
+                 the cut's window, END's status its completion. "request N ended: CODE" lines number 1, 2, ... with
+                 no gap (a cut that answers in its first request has none).
+  SAMPLES.jsonl  the sampler's lines (v3_sample_cut): {"t": <unix s>, "CurrentCut": null | {"attempt", "phase",
+                 "attempt_started_at", "started_at"}, "StagedChunks": n, "DirtyChunks": n, ...}. StagedChunks and
+                 DirtyChunks must be present, non-negative integers on every line, and StagedChunks never decreases (a
+                 decrease is a reset). The window needs a BASELINE (the last sample at or before BEGIN, with no cut in
+                 progress) and a TERMINAL sample (the first at or after END, with no cut in progress).
+  HOLDER.log     the holder's log(s). Only "storage: cut phases" lines of VOLUME inside the window count; each must
+                 carry its time, its candidates and a terminated err="...".
+  --pace-log     the guest load's log (stage2io pace: "start_ns write_ns flush_ns lba result" per write), when one
+                 ran during the cut: its acknowledged writes (result ok) from the baseline to END are CA2's allowance.
 
-Attempts and lines are matched one to one. A sampled attempt's interval runs from its start (the holder's own
-attempt_started_at) to the next sampled attempt's start; a cut-phases line belongs to the attempt whose interval holds
-its time. A second line in one interval, or a line before the first sampled attempt, is an attempt no sample saw: it
-gets its own row ("unsampled"), and its line still counts for every check. A sampled attempt with no line is "no
-line" (the run ended, or its line was lost).
+Attempts and lines are matched one to one inside the window. A sampled attempt's interval runs from its start (the
+holder's own attempt_started_at) to the next sampled attempt's start, the last one to END; a line belongs to the
+attempt whose interval holds its time. A second line in an interval, or one before the first sampled attempt, is an
+attempt no sample saw: its own row ("unsampled"), still counted. A sampled attempt with no line is "no line".
 
-Per row: the request it ran in (the first request that ended after its start) and that request's end with the time it
-had left; the attempt's start (holder time) and its phases' first sightings (sampled, every few seconds); the dirty set
-at its first sample (the candidates; a cut-phases line's own candidates count is shown beside it but is not used: a
-request-bound attempt logs 0 there, and a completed one may log the barrier's count); stage time = attempt start to the
-last StagedChunks increase within it (sampled); chunks staged in it; whether its request ended while staging still rose;
-how it ended (request bound, refused, published, unsampled, no line).
+Per row: the request it ran in (the first request that ended after its start, or the final answer at END) and that
+request's end with the time it had left; the attempt's start (holder time) and its phases' first sightings (sampled);
+the dirty set at its first sample (the candidates: sampled DirtyChunks, not a census of the captured set; the line's
+own count is shown beside it); stage time (sampled) and chunks staged in it; whether its request ended while staging
+still rose; how it ended.
 
 Checks, each PASS, FAIL or UNKNOWN:
-  CA1  no commit is refused for naming an object "not written yet" (a cut's own earlier upload must be adopted);
-       every line counts, sampled or not
-  CA2  no chunk is staged twice: StagedChunks from the pre-cut baseline to the last sample <= the dirty set the
-       first attempt started with + --written-chunks
-  CA3  the cut published: some line has an empty err. With no published line it is FAIL when the last attempt has
-       its line, UNKNOWN when it has none (the evidence ends before the cut did)
+  CA1  no commit is refused for naming an object "not written yet" (a cut's own earlier upload must be adopted):
+       FAIL on any such line in the window; otherwise UNKNOWN while a sampled attempt has no line, else PASS
+  CA2  no chunk is staged twice: StagedChunks from the BASELINE to the TERMINAL sample <= the BASELINE's dirty set
+       + the acknowledged guest writes from the baseline to END (each can make one chunk dirty again)
+  CA3  the cut completed: END exit=0 with a publication line in the window, or with no line and no sampled attempt
+       at all (a no-op cut); FAIL when END's status is not 0, UNKNOWN when exit 0 has no line but an attempt ran
 The exit code is 0 only when every check passes.
 """
 import argparse
@@ -96,8 +96,6 @@ def read_samples(text):
         rows.append({"t": float(r["t"]), "staged": count(r, "StagedChunks", where), "dirty": count(r, "DirtyChunks", where), "cut": att})
     if not rows:
         raise Unreadable("no samples")
-    if rows[0]["cut"] is not None:
-        raise Unreadable("the first sample is inside an attempt: no measured pre-cut baseline")
     for a, b in zip(rows, rows[1:]):
         if b["t"] < a["t"]:
             raise Unreadable("samples out of time order at %s" % utc(b["t"]))
@@ -106,8 +104,7 @@ def read_samples(text):
     return rows
 
 
-def read_requests(text):
-    reqs = []
+def read_cli(text):
     lines = []
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
@@ -116,23 +113,30 @@ def read_requests(text):
         if not m:
             raise Unreadable("CLI line %d: no timestamp" % n)
         lines.append((float(m.group(1)), m.group(2)))
-    for i, (t, text_) in enumerate(lines):
-        r = re.search(r"request (\d+) ended: ([a-z_]+)", text_)
+    begins = [t for t, x in lines if x == "BEGIN"]
+    ends = [(t, x) for t, x in lines if re.fullmatch(r"END exit=\d+", x)]
+    if len(begins) != 1 or len(ends) != 1 or ends[0][0] < begins[0]:
+        raise Unreadable("the CLI bracket needs one BEGIN and one later END exit=N (found %d and %d)" % (len(begins), len(ends)))
+    window = {"begin": begins[0], "end": ends[0][0], "exit": int(ends[0][1].split("=")[1])}
+    reqs = []
+    for i, (t, x) in enumerate(lines):
+        r = re.search(r"request (\d+) ended: ([a-z_]+)", x)
         if r:
-            # a refusal's message may wrap: the rest of the request's line ("..., 1h55m4s left ...") is then the next
-            rest = text_ if ", " in text_ and " left" in text_ else text_ + " " + (lines[i + 1][1] if i + 1 < len(lines) else "")
+            rest = x if ", " in x and " left" in x else x + " " + (lines[i + 1][1] if i + 1 < len(lines) else "")
             left = re.search(r", ([0-9hms.]+) left", rest)
             reqs.append({"t": t, "n": int(r.group(1)), "code": r.group(2), "left": left.group(1) if left else None})
     for i, r in enumerate(reqs, 1):
         if r["n"] != i:
             raise Unreadable("CLI: request %d ended where request %d was due" % (r["n"], i))
-    return reqs
+    # the final answer is the last request; it ends at END
+    reqs.append({"t": window["end"], "n": len(reqs) + 1, "code": "exit=%d" % window["exit"], "left": None})
+    return window, reqs
 
 
 ERR = re.compile(r' err="((?:[^"\\]|\\.)*)"\s*$')
 
 
-def read_cuts(text, volume):
+def read_cuts(text, volume, window):
     out = []
     for n, line in enumerate(text.splitlines(), 1):
         if CUT_LINE not in line or ('volume="%s"' % volume) not in line:
@@ -143,8 +147,23 @@ def read_cuts(text, volume):
         if not (m and c and e):
             raise Unreadable("holder line %d: a cut-phases line without its time, candidates or a terminated err" % n)
         t = dt.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=dt.timezone.utc).timestamp()
-        out.append({"t": t, "candidates": int(c.group(1)), "err": e.group(1)})
+        if window["begin"] - 0.5 <= t <= window["end"] + 1.0:  # another cut's line is not this cut's evidence
+            out.append({"t": t, "candidates": int(c.group(1)), "err": e.group(1)})
     return out
+
+
+def read_pace(text, since, until):
+    acked = 0
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        f = line.split(" ")
+        if len(f) != 5 or not all(x.isdigit() for x in f[:4]):
+            raise Unreadable("pace log line %d: not start_ns write_ns flush_ns lba result" % n)
+        t = int(f[0]) / 1e9
+        if f[4] == "ok" and since <= t <= until:
+            acked += 1
+    return acked
 
 
 def ending(err):
@@ -155,26 +174,23 @@ def ending(err):
     return "refused: " + err
 
 
-def attempts(samples, reqs, cuts):
+def attempts(samples, reqs, cuts, window):
     sampled = {}
     for s in samples:
         a = s["cut"]
-        if a is None:
+        if a is None or not (window["begin"] - 0.5 <= s["t"] <= window["end"] + 1.0):
             continue
         e = sampled.setdefault(a["attempt"], {"attempt": a["attempt"], "start": a["start"], "phases": {}, "samples": []})
         e["phases"].setdefault(a["phase"], a["phase_start"])
         e["samples"].append(s)
     order = sorted(sampled.values(), key=lambda e: e["start"])
-    rows = []
-    lines = sorted(cuts, key=lambda c: c["t"])
-    li = 0
-    # lines before the first sampled attempt: attempts no sample saw
-    first = order[0]["start"] if order else float("inf")
+    rows, lines, li = [], sorted(cuts, key=lambda c: c["t"]), 0
+    first = order[0]["start"] if order else window["end"] + 1.0
     while li < len(lines) and lines[li]["t"] < first:
         rows.append(unsampled(lines[li], reqs))
         li += 1
     for k, e in enumerate(order):
-        end = order[k + 1]["start"] if k + 1 < len(order) else float("inf")
+        end = order[k + 1]["start"] if k + 1 < len(order) else window["end"] + 1.0
         mine = []
         while li < len(lines) and lines[li]["t"] < end:
             mine.append(lines[li])
@@ -190,10 +206,8 @@ def attempts(samples, reqs, cuts):
         end_text = ending(line["err"]) if line else "no line"
         rising = len(ss) > 1 and ss[-1]["staged"] > ss[-2]["staged"]
         rows.append({
-            "attempt": str(e["attempt"]), "start": e["start"],
-            "phases": sorted(e["phases"].items(), key=lambda kv: kv[1]),
-            "request": req["n"] if req else None, "request_end": req["t"] if req else None,
-            "request_code": req["code"] if req else None, "request_left": req["left"] if req else None,
+            "attempt": str(e["attempt"]), "start": e["start"], "phases": sorted(e["phases"].items(), key=lambda kv: kv[1]),
+            "request": req["n"], "request_end": req["t"], "request_code": req["code"], "request_left": req["left"],
             "candidates": ss[0]["dirty"], "line_candidates": line["candidates"] if line else None,
             "stage_s": round(last_inc - e["start"], 1), "staged": ss[-1]["staged"] - ss[0]["staged"],
             "staging_cut_off": bool(rising and end_text == "request bound"), "end": end_text, "err": line["err"] if line else None,
@@ -204,45 +218,49 @@ def attempts(samples, reqs, cuts):
 
 
 def unsampled(line, reqs):
-    req = next((r for r in reqs if r["t"] >= line["t"]), None)
-    return {"attempt": "unsampled", "start": None, "phases": [], "request": req["n"] if req else None,
-            "request_end": req["t"] if req else None, "request_code": req["code"] if req else None,
-            "request_left": req["left"] if req else None, "candidates": None, "line_candidates": line["candidates"],
-            "stage_s": None, "staged": None, "staging_cut_off": False, "end": ending(line["err"]), "err": line["err"],
-            "line_t": line["t"]}
+    req = next((r for r in reqs if r["t"] >= line["t"]), reqs[-1])
+    return {"attempt": "unsampled", "start": None, "phases": [], "request": req["n"], "request_end": req["t"],
+            "request_code": req["code"], "request_left": req["left"], "candidates": None, "line_candidates": line["candidates"],
+            "stage_s": None, "staged": None, "staging_cut_off": False, "end": ending(line["err"]), "err": line["err"], "line_t": line["t"]}
 
 
-def judge(rows, samples, written):
+def judge(rows, baseline, terminal, window, acked):
     v = {}
     refused = [r for r in rows if r["err"] and NOT_WRITTEN in r["err"]]
-    v["CA1"] = ("FAIL", ["attempt %s: %s" % (r["attempt"], r["err"][:160]) for r in refused]) if refused else ("PASS", [])
-    sampled = [r for r in rows if r["attempt"] != "unsampled"]
-    if not sampled:
-        v["CA2"] = ("UNKNOWN", ["no sampled attempt: the dirty set the cut started with is unknown"])
+    lineless = [r for r in rows if r["end"] == "no line"]
+    if refused:
+        v["CA1"] = ("FAIL", ["attempt %s: %s" % (r["attempt"], r["err"][:160]) for r in refused])
+    elif lineless:
+        v["CA1"] = ("UNKNOWN", ["attempt %s has no line: whether its commit was refused is unknown" % r["attempt"] for r in lineless])
     else:
-        dirty0 = sampled[0]["candidates"]
-        staged = samples[-1]["staged"] - samples[0]["staged"]
-        bound = dirty0 + written
-        if staged > bound:
-            v["CA2"] = ("FAIL", ["%d chunks staged from the pre-cut baseline for a dirty set of %d%s: %d staged again"
-                                 % (staged, dirty0, (" + %d written during the cut" % written) if written else "", staged - bound)])
-        else:
-            v["CA2"] = ("PASS", ["%d staged, bound %d" % (staged, bound)])
+        v["CA1"] = ("PASS", [])
+    if baseline is None:
+        v["CA2"] = ("UNKNOWN", ["no baseline: no sample at or before BEGIN with no cut in progress"])
+    elif terminal is None:
+        v["CA2"] = ("UNKNOWN", ["no terminal sample: none at or after END with no cut in progress (the final staging is not covered)"])
+    else:
+        staged = terminal["staged"] - baseline["staged"]
+        bound = baseline["dirty"] + acked
+        note = "%d staged from the baseline to the terminal sample, bound %d (dirty %d%s)" % (
+            staged, bound, baseline["dirty"], (" + %d acknowledged guest writes" % acked) if acked else "")
+        v["CA2"] = ("FAIL", [note + ": %d staged again" % (staged - bound)]) if staged > bound else ("PASS", [note])
     pub = [r for r in rows if r["err"] == ""]
-    if pub:
-        v["CA3"] = ("PASS", ["attempt %s" % pub[0]["attempt"]])
-    elif rows and rows[-1]["end"] != "no line":
-        v["CA3"] = ("FAIL", ["no attempt published"])
+    if window["exit"] != 0:
+        v["CA3"] = ("FAIL", ["the command exited %d" % window["exit"]])
+    elif pub:
+        v["CA3"] = ("PASS", ["attempt %s published; exit 0" % pub[0]["attempt"]])
+    elif not rows:
+        v["CA3"] = ("PASS", ["exit 0 with no attempt and no line in the window: a no-op cut"])
     else:
-        v["CA3"] = ("UNKNOWN", ["the evidence ends before the cut did: the last attempt has no line"])
+        v["CA3"] = ("UNKNOWN", ["exit 0, an attempt ran, but no publication line is in the window"])
     return v
 
 
-def table(rows, every=None):
-    lines = ["| attempt | request (end, left) | start | phases (sampled%s) | candidates (samples / line) | stage s | staged | staging cut off | end |"
-             % ((" every %s s" % every) if every else ""), "|---|---|---|---|---|---|---|---|---|"]
+def table(rows):
+    lines = ["| attempt | request (end, left) | start | phases (sampled) | candidates (samples / line) | stage s | staged | staging cut off | end |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
-        req = "-" if r["request"] is None else "%d (%s, %s, %s left)" % (r["request"], utc(r["request_end"]), r["request_code"], r["request_left"] or "?")
+        req = "%d (%s, %s, %s left)" % (r["request"], utc(r["request_end"]), r["request_code"], r["request_left"] or "?")
         cand = "%s / %s" % ("-" if r["candidates"] is None else r["candidates"], "-" if r["line_candidates"] is None else r["line_candidates"])
         lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             r["attempt"], req, utc(r["start"]) if r["start"] else ("line " + utc(r.get("line_t"))),
@@ -252,17 +270,22 @@ def table(rows, every=None):
     return "\n".join(lines) + "\n"
 
 
-def run(samples_text, cli_text, holder_text, volume, written=0):
+def run(samples_text, cli_text, holder_text, volume, pace_text=None):
     try:
         samples = read_samples(samples_text)
-        reqs = read_requests(cli_text)
-        cuts = read_cuts(holder_text, volume)
+        window, reqs = read_cli(cli_text)
+        before = [s for s in samples if s["t"] <= window["begin"]]
+        after = [s for s in samples if s["t"] >= window["end"]]
+        # the baseline and the terminal sample bound CA2 only: their absence leaves CA2 UNKNOWN, never CA1 or CA3
+        baseline = before[-1] if before and before[-1]["cut"] is None else None
+        terminal = after[0] if after and after[0]["cut"] is None else None
+        cuts = read_cuts(holder_text, volume, window)
+        since = baseline["t"] if baseline else window["begin"]
+        acked = read_pace(pace_text, since, window["end"]) if pace_text is not None else 0
     except Unreadable as e:
         return [], {k: ("UNKNOWN", ["input: %s" % e]) for k in CHECKS}
-    rows = attempts(samples, reqs, cuts)
-    if not rows:
-        return [], {k: ("UNKNOWN", ["no attempt sampled and no cut-phases line"]) for k in CHECKS}
-    return rows, judge(rows, samples, written)
+    rows = attempts(samples, reqs, cuts, window)
+    return rows, judge(rows, baseline, terminal, window, acked)
 
 
 def main(argv):
@@ -271,22 +294,19 @@ def main(argv):
     p.add_argument("cli")
     p.add_argument("holder")
     p.add_argument("volume")
-    p.add_argument("--written-chunks", type=int, default=0)
+    p.add_argument("--pace-log")
     p.add_argument("--table")
     p.add_argument("--json")
     a = p.parse_args(argv)
     texts = []
-    for f in (a.samples, a.cli, a.holder):
+    for f in [a.samples, a.cli, a.holder] + ([a.pace_log] if a.pace_log else []):
         try:
             with open(f, encoding="utf-8") as fh:
                 texts.append(fh.read())
         except (OSError, UnicodeDecodeError) as e:
             print("%s UNKNOWN: input %s: %s" % ("/".join(CHECKS), f, e))
             return 1
-    if a.written_chunks < 0:
-        print("usage: --written-chunks must not be negative")
-        return 2
-    rows, verdicts = run(texts[0], texts[1], texts[2], a.volume, a.written_chunks)
+    rows, verdicts = run(texts[0], texts[1], texts[2], a.volume, texts[3] if a.pace_log else None)
     if a.table:
         with open(a.table, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(table(rows))

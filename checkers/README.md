@@ -317,21 +317,44 @@ mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
 
 ## cut_attempts.py
 
-`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--written-chunks N] [--table OUT.md] [--json OUT.json]` judges one chunk
-volume's cut attempt by attempt, from the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters
-of `/status/durable`), the cut command's stderr with each line timestamped (`progress` of `v3_op_snapshot` or of a
-stop's detach) and the holder's `storage: cut phases` lines.
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--table OUT.md] [--json OUT.json]` judges one chunk
+volume's cut attempt by attempt, inside the cut's own window. Its inputs:
+- the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`);
+- the cut command's bracket (`progress` of `v3_op_snapshot` or a stop's detach: `BEGIN`, the timestamped stderr,
+  `END exit=N`);
+- the holder's `storage: cut phases` lines;
+- when a guest load ran during the cut, its pace log.
 
-Every input is validated whole; what does not parse makes all checks UNKNOWN: the first sample must precede the cut
-(the measured baseline), StagedChunks and DirtyChunks must be present and never decrease (a decrease is a reset),
-every CLI line carries its timestamp and request numbers have no gap, and every cut-phases line of the volume carries
-its time, candidates and a terminated `err="..."`. Attempts and lines are matched one to one by interval; a second line
-in an interval, or one before the first sampled attempt, is its own "unsampled" row and still counts. Candidates come
-from the samples for every attempt (a line's own count is shown beside them).
+**Validation.** Every input is validated whole; what does not parse makes all checks UNKNOWN:
+- the bracket needs exactly one BEGIN and one later END;
+- StagedChunks and DirtyChunks must be present and never decrease;
+- CLI lines need timestamps, and request numbers have no gap;
+- every cut-phases line of the volume needs its time, candidates and a terminated `err="..."`;
+- pace lines must have their five fields.
 
-Checks: CA1, no commit is refused for naming an object "not written yet" (a cut's own earlier upload must be adopted);
-CA2, no chunk is staged twice for one cut (StagedChunks from the baseline stays within the dirty set the first attempt
-started with plus `--written-chunks`, the chunks a concurrent guest load wrote); CA3, the cut published (UNKNOWN when
-the evidence ends before the cut did). Controls: `python -m unittest discover -s checkers -p 'test_cut_attempts.py'`,
-on a real 1 TiB restore target's first cut after a restart (`testdata/cut-attempts`) and small synthetic cuts, one
-defect each.
+**Matching.** Only lines and samples inside [BEGIN, END] count: another cut's evidence is never borrowed. Attempts and
+lines match one to one by interval. A second line in an interval, or one before the first sampled attempt, is its own
+unsampled row and still counts.
+
+**Checks.**
+- **CA1:** no commit is refused for naming an object "not written yet". It is FAIL on any such line; UNKNOWN while a
+  sampled attempt has no line; otherwise PASS.
+- **CA2:** no chunk is staged twice. StagedChunks from the baseline (the last sample at or before BEGIN, no cut in
+  progress) to the terminal sample (the first at or after END, no cut in progress) stays within the baseline's dirty
+  set plus the guest load's acknowledged writes from the baseline to END. It is UNKNOWN without either sample.
+- **CA3:** the cut completed. PASS needs END exit=0 and a publication line in the window, or no line and no attempt at
+  all (a no-op cut). It is FAIL on a non-zero END, and UNKNOWN when exit 0 has no line but an attempt ran.
+
+**Controls.** `python -m unittest discover -s checkers -p 'test_cut_attempts.py'` runs on:
+- a real 1 TiB restore target's first cut after a restart (`testdata/cut-attempts`; its bracket lines were added from
+  that run's own detach timing);
+- small synthetic cuts, one defect each.
+
+**Limits.**
+- Candidates are sampled DirtyChunks, not a census of the set the cut captured.
+- Phase times, attempt boundaries and stage times are sampled (every `interval_seconds`).
+- A request's "time left" comes from the CLI's line; the actual per-request invocation and deadline are not recorded.
+- The identity check before a signal (`killOwned`) shares one shell command with the signal. That narrows the gap; it
+  does not close it (it is not a pidfd operation).
+- At a full 256 GiB volume, stage2io's verify holds the journal in memory: about 67 million entries, several GB on the
+  host. The runner-side count of a load's LBAs needs no per-LBA memory.
