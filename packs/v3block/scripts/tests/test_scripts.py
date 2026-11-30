@@ -653,54 +653,94 @@ def run_env(script, env, *args):
 
 
 class ProcPeak(unittest.TestCase):
-    """proc_peak.py ADDR MODE: VmHWM and VmRSS of the listening process (or
-    pid:N), its pid and start time; reset writes 5 to clear_refs; a value
-    not read is null with why, never zero."""
+    """proc_peak.py LEDGER NAME ADDR MODE: VmHWM and VmRSS of this run's OWNED
+    process NAME (its last ledger record), only when it is the listener on
+    ADDR's port and its start time matches; reset writes 5 to its clear_refs,
+    its start checked right before and after; anything else is refused
+    before any write, and a value not read is null with why, never zero."""
 
-    STAT = "4242 (block volume) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20 21\n"
+    STAT = "%d (block volume) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 %s 20 21\n"
+    SS = "import os,sys\nl=os.environ.get('FAKE_SS_PIDS','')\nprint(' '.join('users:((\"p\",pid=%s,fd=3))' % p for p in l.split()), end='')\n"
 
-    def proc(self, status, stat=None):
-        d = tempfile.mkdtemp()
-        self.addCleanup(__import__("shutil").rmtree, d, True)
-        os.makedirs(os.path.join(d, "4242"))
-        wr(os.path.join(d, "4242", "status"), status.encode())
-        wr(os.path.join(d, "4242", "stat"), (stat or self.STAT).encode())
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.d, True)
+        self.root = os.path.join(self.d, "proc")
+        os.makedirs(self.root)
+        wr(os.path.join(self.root, "uptime"), b"1234.56 99.0\n")
+        self.ledger = os.path.join(self.d, "owned")
+        wr(self.ledger, b"100 5 weed-master\n4000 600 blockvolume-a-v1\n4242 777 blockvolume-a-v1\n")
+        ss = os.path.join(self.d, "ss.py")
+        wr(ss, self.SS.encode())
+        self.ss = '"%s" "%s"' % (sys.executable, ss)
+
+    def proc(self, pid, start, status):
+        d = os.path.join(self.root, str(pid))
+        os.makedirs(d, exist_ok=True)
+        wr(os.path.join(d, "status"), status.encode())
+        wr(os.path.join(d, "stat"), (self.STAT % (pid, start)).encode())
+        wr(os.path.join(d, "clear_refs"), b"")
         return d
 
-    def peak(self, root, mode, target="pid:4242"):
-        code, out, err = run_env("proc_peak.py", {"V0_PROC_ROOT": root}, target, mode)
+    def peak(self, mode, listeners="4242", name="blockvolume-a-v1"):
+        code, out, err = run_env("proc_peak.py", {"V0_PROC_ROOT": self.root, "V0_SS": self.ss, "FAKE_SS_PIDS": listeners},
+                                 self.ledger, name, "127.0.0.1:20012", mode)
         self.assertEqual(code, 0, err)
         return json.loads(out)["proc"]
 
-    def test_read_names_the_process_and_its_peak(self):
-        root = self.proc("Name:\tblockvolume\nVmHWM:\t  204800 kB\nVmRSS:\t  102400 kB\n")
-        got = self.peak(root, "read")
-        self.assertEqual(got, {"pid": 4242, "start": "777", "VmHWMBytes": 204800 * 1024, "VmRSSBytes": 102400 * 1024, "reset": False, "why": ""})
-        self.assertFalse(os.path.exists(os.path.join(root, "4242", "clear_refs")), "a read reset the peak")
+    def test_read_names_the_owned_process_and_its_peak(self):
+        d = self.proc(4242, "777", "Name:\tblockvolume\nVmHWM:\t  204800 kB\nVmRSS:\t  102400 kB\n")
+        got = self.peak("read")
+        self.assertEqual({k: got[k] for k in ("pid", "start", "VmHWMBytes", "VmRSSBytes", "reset", "why")},
+                         {"pid": 4242, "start": "777", "VmHWMBytes": 204800 * 1024, "VmRSSBytes": 102400 * 1024, "reset": False, "why": ""})
+        self.assertIsInstance(got["now_ticks"], int)
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"", "a read reset the peak")
 
-    def test_reset_writes_5_to_clear_refs(self):
-        root = self.proc("VmHWM:\t 10 kB\nVmRSS:\t 5 kB\n")
-        got = self.peak(root, "reset")
+    def test_reset_writes_5_to_the_owned_clear_refs(self):
+        d = self.proc(4242, "777", "VmHWM:\t 10 kB\nVmRSS:\t 5 kB\n")
+        got = self.peak("reset")
         self.assertTrue(got["reset"], got)
-        self.assertEqual(rd(os.path.join(root, "4242", "clear_refs")), b"5")
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"5")
+
+    def test_red_control_a_foreign_listener_is_never_written(self):
+        # Another process holds the port: refused before any write, and its
+        # clear_refs (and the owned one's) stay untouched.
+        own = self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        foreign = self.proc(5555, "900", "VmHWM:\t 10 kB\n")
+        for listeners in ("5555", "4242 5555", ""):
+            got = self.peak("reset", listeners=listeners)
+            self.assertEqual((got["pid"], got["VmHWMBytes"], got["reset"]), (None, None, False), listeners)
+            self.assertIn("not the owned", got["why"])
+        self.assertEqual((rd(os.path.join(foreign, "clear_refs")), rd(os.path.join(own, "clear_refs"))), (b"", b""))
+
+    def test_red_control_a_replaced_or_reused_pid_is_never_written(self):
+        # The pid listens, but its start time is not the owned one's.
+        d = self.proc(4242, "999", "VmHWM:\t 10 kB\n")
+        got = self.peak("reset")
+        self.assertEqual((got["pid"], got["VmHWMBytes"], got["reset"]), (None, None, False))
+        self.assertIn("replaced", got["why"])
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"")
+
+    def test_red_control_unreadable_or_unowned_identity(self):
+        d = self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        got = self.peak("reset", name="blockmaster")   # not in the ledger
+        self.assertEqual((got["pid"], got["reset"]), (None, False))
+        self.assertIn("not in the ownership ledger", got["why"])
+        os.remove(os.path.join(d, "stat"))
+        got = self.peak("reset")
+        self.assertEqual((got["pid"], got["reset"]), (None, False))
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"")
 
     def test_red_control_no_peak_line_is_null_not_zero(self):
-        root = self.proc("Name:\tx\nVmRSS:\t 5 kB\n")
-        got = self.peak(root, "reset")
-        self.assertIsNone(got["VmHWMBytes"])
-        self.assertFalse(got["reset"])
+        d = self.proc(4242, "777", "Name:\tx\nVmRSS:\t 5 kB\n")
+        got = self.peak("reset")
+        self.assertEqual((got["VmHWMBytes"], got["reset"]), (None, False))
         self.assertIn("no VmHWM", got["why"])
-        self.assertFalse(os.path.exists(os.path.join(root, "4242", "clear_refs")), "reset without a reading")
-
-    def test_red_control_a_process_that_is_gone(self):
-        root = self.proc("VmHWM:\t 10 kB\n")
-        got = self.peak(root, "read", "pid:9999")
-        self.assertEqual((got["pid"], got["VmHWMBytes"]), (None, None))
-        self.assertIn("/proc/9999", got["why"])
+        self.assertEqual(rd(os.path.join(d, "clear_refs")), b"", "reset without a reading")
 
     def test_red_control_an_unknown_mode(self):
-        root = self.proc("VmHWM:\t 10 kB\n")
-        got = self.peak(root, "clear")
+        self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        got = self.peak("clear")
         self.assertEqual((got["pid"], got["reset"]), (None, False))
         self.assertIn("mode", got["why"])
 
@@ -710,12 +750,14 @@ class ProcPeak(unittest.TestCase):
             self.skipTest("needs /proc and ss (Linux)")
         f = FakeStatusPath({})
         self.addCleanup(f.close)
-        code, out, err = run("proc_peak.py", f.addr, "read")
+        st = open("/proc/self/stat").read()
+        wr(self.ledger, ("%d %s blockvolume-a-v1\n" % (os.getpid(), st[st.rindex(")") + 2:].split()[19])).encode())
+        code, out, err = run("proc_peak.py", self.ledger, "blockvolume-a-v1", f.addr, "read")
         self.assertEqual(code, 0, err)
         got = json.loads(out)["proc"]
-        self.assertEqual(got["pid"], os.getpid())
+        self.assertEqual(got["pid"], os.getpid(), got)
         self.assertGreater(got["VmHWMBytes"], 0)
-        code, out, err = run("proc_peak.py", "127.0.0.1:9", "read")
+        code, out, err = run("proc_peak.py", self.ledger, "blockvolume-a-v1", "127.0.0.1:9", "read")
         self.assertEqual(json.loads(out)["proc"]["pid"], None)
 
 

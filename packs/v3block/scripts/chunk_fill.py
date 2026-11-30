@@ -7,6 +7,9 @@ import hashlib,json,os,sys
 # CHUNKS*CHUNK_BLOCKS*4096 bytes, else nothing is written (exit 2). One
 # fsync(2) after the last write; exit 0 only after it returns. Stdout: the
 # sha256 of the per-block sha256 hex digests, one per line in lba order.
+# The writes are buffered and the one fsync flushes them all: the fill's wall
+# time is the device's writeback, not a per-write guest latency, and must
+# never be read as one.
 BS=4096
 dev,chunks,cb,vol,rnd=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]),sys.argv[4],sys.argv[5]
 if chunks<1 or cb<1: sys.stderr.write("chunks and chunk blocks must be positive: nothing written\n"); sys.exit(2)

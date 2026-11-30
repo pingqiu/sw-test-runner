@@ -1082,9 +1082,9 @@
           "netns": "{{volume.netns}}",
           "when": {"field": "volume.layout_id", "not_equals": ""},
           "when_all": [{"field": "peaks", "not_equals": "off"}],
-          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{volume.status_addr}}", "{{peaks}}"],
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{config.work}}/owned", "blockvolume-{{volume.server}}", "{{volume.status_addr}}", "{{peaks}}"],
           "runner_deadline_seconds": 30,
-          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is the one listening on the holder's status address (cmd/blockvolume/main.go:201, --status-addr), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
+          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is this run's OWNED one (its last record in the ownership ledger WORK/owned, scenarios/v3block/m0-own.sh:284-288, ledger_proc), refused unless it is the one listening on the holder's status address (cmd/blockvolume/main.go:201, --status-addr), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
           "read": {
             "kind": "json_object",
             "schema": {"proc": "object"},
@@ -1100,9 +1100,9 @@
           "name": "master_proc",
           "when": {"field": "peaks", "not_equals": "off"},
           "when_all": [{"field": "peaks", "not_equals": "off"}],
-          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{config.master}}", "{{peaks}}"],
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/proc_peak.py"}, "{{config.work}}/owned", "blockmaster", "{{config.master}}", "{{peaks}}"],
           "runner_deadline_seconds": 30,
-          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is the one listening on the master's address (config master, blockmaster --listen), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
+          "cite": "proc(5): /proc/PID/status VmHWM (peak resident set size) and VmRSS, /proc/PID/clear_refs 5 (resets the peak to the current RSS), /proc/PID/stat field 22 (start time); the process is this run's OWNED one (its last record in the ownership ledger WORK/owned, scenarios/v3block/m0-own.sh:284-288, ledger_proc), refused unless it is the one listening on the master's address (config master, blockmaster --listen), read with ss as the serving step reads a holder's listener (declared/process.go:252-281, the listener read): an OS fact, not a log",
           "read": {
             "kind": "json_object",
             "schema": {"proc": "object"},
