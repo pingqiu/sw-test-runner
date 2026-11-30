@@ -427,8 +427,9 @@ func doVerify(c dev, journal string, expect, extent int, opTimeout time.Duration
 	}
 	el := time.Since(start).Seconds()
 	fmt.Printf("BUSY op=verify refusals=%d max_consecutive=%d exhausted=%d\n", bs.refusals, bs.maxConsecutive, bs.exhausted)
-	fmt.Printf("VERIFY journaled=%d ok=%d mismatched=%d read_errors=%d seconds=%.1f MBps=%.1f\n", len(last), ok, bad, rerr,
-		el, float64(len(last))*blockSize/1e6/max(el, 1e-9))
+	// the summary line is the runner's contract (ops_load.go parses it whole); the rate is a line of its own
+	fmt.Printf("VERIFY journaled=%d ok=%d mismatched=%d read_errors=%d\n", len(last), ok, bad, rerr)
+	fmt.Printf("VERIFY_RATE seconds=%.1f MBps=%.1f\n", el, float64(len(last))*blockSize/1e6/max(el, 1e-9))
 	if bad > 0 || rerr > 0 {
 		return 1
 	}
