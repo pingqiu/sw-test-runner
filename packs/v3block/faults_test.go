@@ -1496,3 +1496,194 @@ func TestStallRecordsTheMainGoroutinesTopFrames(t *testing.T) {
 		}
 	}
 }
+
+// In a run with the T8 topology the healthy look also records, after its
+// healthy record, one serving observation per held volume from the same
+// look: verb serving on the volume, {host, serving, pid, start} (the shape
+// of v3_op_observe's serving part), host the current host's label (host0
+// in the cut namespace, host1 in the root one), pid and start the process
+// on its status listener. A holder restarted behind the runner's back is
+// named by its new identity; with no single process on the listener,
+// serving false and no pid; a status that does not serve, serving false
+// with the pid. A single look records them too. Without the topology
+// nothing but the healthy record is written (the tests above).
+func TestHealthyLookRecordsTheServingObservations(t *testing.T) {
+	look := func(f *fakeNode, netns string, single bool) map[string]any {
+		t.Helper()
+		actx, p, e := faultSetup(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		v, err := loadVolume(actx, "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Hosts[v.Cur].Netns = netns
+		saveVolume(actx, v)
+		if single {
+			_, err = e.singleLook(context.Background(), actx, f)
+		} else {
+			_, err = e.healthy(context.Background(), actx, f, 0)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs := closeRecords(t, actx, p)
+		if len(recs) != 2 || recs[0].Verb != "healthy" || recs[1].Kind != tr.HistoryObserve || recs[1].Verb != servingVerb ||
+			recs[1].Volume != "v1" || recs[1].Client != "runner" || recs[1].FromNs > recs[1].MonoNs {
+			t.Fatalf("records %+v", recs)
+		}
+		if _, why := recs[1].Result["serving_error"]; len(recs[1].Result) != 4 && !(why && len(recs[1].Result) == 5 && recs[1].Result["serving"] == false) {
+			t.Fatalf("the serving observation's fields %v (host, serving, pid, start; serving_error only beside serving false)", recs[1].Result)
+		}
+		return recs[1].Result
+	}
+	want := func(name string, got map[string]any, host string, serving bool, pid any, start any) {
+		t.Helper()
+		if got["host"] != host || got["serving"] != serving || got["pid"] != pid || got["start"] != start {
+			t.Errorf("%s: %v, want host %s serving %v pid %v start %v", name, got, host, serving, pid, start)
+		}
+	}
+	want("root namespace", look(healthNode(), "", false), "host1", true, float64(4242), "100")
+	want("cut namespace", look(healthNode(), "cut-x", false), "host0", true, float64(4242), "100")
+	want("single look", look(healthNode(), "cut-x", true), "host0", true, float64(4242), "100")
+	f := healthNode()
+	f.rules = append([]fakeRule{
+		{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("6000"))}},
+		{match: "/proc/6000", answers: []fakeAnswer{ok("start 900\n")}},
+	}, f.rules...)
+	want("restarted holder", look(f, "cut-x", false), "host0", true, float64(6000), "900")
+	f = healthNode()
+	f.rules = append([]fakeRule{{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("6000") + "\n" + statusListener("6001"))}}}, f.rules...)
+	got := look(f, "cut-x", false)
+	want("two processes on the listener", got, "host0", false, nil, nil)
+	if why, _ := got["serving_error"].(string); !strings.Contains(why, "owner before the status read") {
+		t.Errorf("two processes: serving_error %q", why)
+	}
+	// The identity is bracketed: the holder replaced between the owner
+	// read before the status read and the one after it gives serving false
+	// with no identity, naming why (never serving true under the new one).
+	f = healthNode()
+	f.rules = append([]fakeRule{
+		{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("4242")), ok(statusListener("6000"))}},
+		{match: "/proc/6000", answers: []fakeAnswer{ok("start 900\n")}},
+	}, f.rules...)
+	got = look(f, "cut-x", false)
+	want("replaced across the status read", got, "host0", false, nil, nil)
+	if why, _ := got["serving_error"].(string); !strings.Contains(why, "changed owner across the status read: pid 4242 start 100 before, pid 6000 start 900 after") {
+		t.Errorf("replaced: serving_error %q", why)
+	}
+	f = healthNode()
+	f.rules = append([]fakeRule{{match: "/status?volume=v1", answers: []fakeAnswer{ok(statusAt(3, false))}}}, f.rules...)
+	want("not serving", look(f, "cut-x", false), "host0", false, float64(4242), "100")
+}
+
+// The serving observation is the shape v3_op_observe's serving part
+// declares (product/actions.json: its read's schema and fields), under
+// the names checks.json net_cut gives NH (host_field, serving_field): one
+// shape for the scenario's look and the healthy look's.
+func TestServingObservationIsTheObservePartsShape(t *testing.T) {
+	var d struct {
+		Actions []struct {
+			Action string `json:"action"`
+			Steps  []struct {
+				Name string `json:"name"`
+				Read struct {
+					Schema map[string]any `json:"schema"`
+				} `json:"read"`
+			} `json:"steps"`
+		} `json:"actions"`
+	}
+	if err := json.Unmarshal(actionsJSON, &d); err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	for _, a := range d.Actions {
+		for _, s := range a.Steps {
+			if a.Action == "v3_op_observe" && s.Name == "serving" {
+				schema = s.Read.Schema
+			}
+		}
+	}
+	if schema == nil {
+		t.Fatal("v3_op_observe declares no serving part")
+	}
+	var c struct {
+		NetCut struct {
+			Host0        string `json:"host0"`
+			Host1        string `json:"host1"`
+			HostField    string `json:"host_field"`
+			ServingField string `json:"serving_field"`
+		} `json:"net_cut"`
+	}
+	if err := json.Unmarshal(checksJSON, &c); err != nil {
+		t.Fatal(err)
+	}
+	got := servingObservation("host0", true, map[string]any{"pid": 7, "start": "9"})
+	keys := []string{}
+	for k := range got {
+		keys = append(keys, k)
+		if _, ok := schema[k]; !ok {
+			t.Errorf("field %q is not in the observe part's schema %v", k, schema)
+		}
+	}
+	if len(keys) != len(schema) {
+		t.Errorf("fields %v, the observe part's %v", keys, schema)
+	}
+	// The unnamed observation's why is the observe part's error field.
+	if !strings.Contains(string(actionsJSON), `"serving_error": "serving: `) {
+		t.Error("the observe part names no serving_error")
+	}
+	if _, ok := got[c.NetCut.HostField]; !ok || c.NetCut.HostField != "host" {
+		t.Errorf("checks.json host_field %q", c.NetCut.HostField)
+	}
+	if _, ok := got[c.NetCut.ServingField]; !ok || c.NetCut.ServingField != "serving" {
+		t.Errorf("checks.json serving_field %q", c.NetCut.ServingField)
+	}
+	if c.NetCut.Host0 != "host0" || c.NetCut.Host1 != "host1" {
+		t.Errorf("checks.json hosts %q %q: hostLabel's names", c.NetCut.Host0, c.NetCut.Host1)
+	}
+}
+
+// The look inside a cut's fence hold records the serving observation of
+// each held volume on a host the cut leaves (host 1, the root namespace)
+// from its status answer and its listener alone: no supervision (the
+// owned ledger, the master), no healthy look, no restart; a volume on the
+// cut host (host 0, the namespace) is never read.
+func TestCutLookReadsOnlyTheHostsTheCutLeaves(t *testing.T) {
+	look := func(netns string, rules ...fakeRule) ([]tr.HistoryRecord, []string) {
+		t.Helper()
+		actx, p, _ := faultSetup(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		v, err := loadVolume(actx, "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Hosts[v.Cur].Netns = netns
+		saveVolume(actx, v)
+		f := healthNode()
+		f.rules = append(rules, f.rules...)
+		if err := cutLook(context.Background(), actx, f, "host0"); err != nil {
+			t.Fatal(err)
+		}
+		return closeRecords(t, actx, p), f.calls
+	}
+	recs, calls := look("")
+	if len(recs) != 1 || recs[0].Verb != servingVerb || recs[0].Volume != "v1" || recs[0].Result["host"] != "host1" ||
+		recs[0].Result["serving"] != true || recs[0].Result["pid"] != float64(4242) {
+		t.Fatalf("host 1's look: %+v", recs)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "/w/owned") || strings.Contains(c, "v3ctl") || strings.Contains(c, "/proc/77") || strings.Contains(c, "spawn") {
+			t.Errorf("the cut look ran %q (only the status answer and the listener)", c)
+		}
+	}
+	if recs, calls := look("cut-x"); len(recs) != 0 || len(calls) != 0 {
+		t.Fatalf("a volume on the cut host was read: %+v %q", recs, calls)
+	}
+	// Its identity is bracketed too (servingLook): replaced across the
+	// status read, serving false and no pid.
+	recs, _ = look("", fakeRule{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("4242")), ok(statusListener("6000"))}},
+		fakeRule{match: "/proc/6000", answers: []fakeAnswer{ok("start 900\n")}})
+	if len(recs) != 1 || recs[0].Result["serving"] != false || recs[0].Result["pid"] != nil || recs[0].Result["serving_error"] == nil {
+		t.Fatalf("replaced across the status read: %+v", recs)
+	}
+}

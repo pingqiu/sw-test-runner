@@ -5331,15 +5331,127 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
     return recs
 
 
+def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True):
+    """A random run's heal, the shape of a real m2-netcut run (1 s steps):
+    v01 on host 0 (lba 6 = A, lba 4 = B written before the cut), v02 on
+    host 1; the cut proven at 50 s (the fence at 70 s), the runner's fence
+    wait, two fence probes past the fence answered unknown, the uncut at
+    93 s, the holder's unit restart (it fenced and exited 75 during the
+    cut), the healthy look at 110 s and, with serving_obs, its serving
+    observations (verb serving: host, serving, pid, start, the new holder's
+    identity); then reads and a write on host 0. host1_during adds a
+    serving observation of host 1 inside the cut (the cut look's), saying
+    serving host1_serving."""
+    S = FM_S
+    recs = []
+
+    def add(r, at):
+        r['seq'] = len(recs) + 1
+        r['mono_ns'] = int(at * S)
+        recs.append(r)
+        return r
+
+    def op(verb, vol, args, outcome, result, at, done=None):
+        inv = add({'kind': 'invoke', 'client': 'c1', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args}, at)
+        add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result},
+            done if done is not None else at)
+
+    def serving(vol, at, host, pid, start, up=True):
+        add({'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': vol, 'from_mono_ns': int(at * S) - S // 4,
+             'result': {'host': host, 'serving': up, 'pid': pid, 'start': start}}, at)
+
+    A, B, P, Q, W = 'a' * 64, 'b' * 64, 'p' * 64, 'q' * 64, 'w' * 64
+    add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v01', 'from_mono_ns': S // 2,
+         'result': {'host': 'host0', 'serving': True, 'pid': 1369266, 'start': '79398187'}}, 1)
+    op('write', 'v01', {'lba': 6, 'sha256': A, 'host': 'host0'}, 'ok', {}, 5)
+    op('write', 'v01', {'lba': 4, 'sha256': B, 'host': 'host0'}, 'ok', {}, 10)
+    op('fault_apply', '', {'fault_key': 'net_cut:host0', 'volumes': 'v01'}, 'ok', {}, 47, 50)
+    if host1_during:
+        serving('v02', 50.05, 'host1', 1370082, '79399208', host1_serving)
+    add({'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_fence_wait', 'result': {'before_op': 21, 'host': 'host0', 'waited_seconds': 20}}, 50.1)
+    op('write', 'v01', {'lba': 6, 'sha256': P, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 70.2, 81.3)
+    op('write', 'v01', {'lba': 4, 'sha256': Q, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 81.6, 92.8)
+    op('fault_restore', '', {'fault_key': 'net_cut:host0'}, 'ok', {}, 92.81, 93.0)
+    add({'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart',
+         'result': {'volume': 'v01', 'exit_status': 75, 'exited_ms_before': 23311, 'old_pid': '1369266', 'new_pid': '1371370', 'new_start': '79404376'}}, 93.2)
+    add({'kind': 'observe', 'client': 'runner', 'verb': 'healthy',
+         'result': {'healthy': True, 'down': [], 'not_serving': [], 'holders': {'v01': {'pid': 1371370, 'start': '79404376'}, 'v02': {'pid': 1370082, 'start': '79399208'}}}}, 110.3)
+    if serving_obs:
+        serving('v01', 110.31, 'host0', 1371370, '79404376')
+        serving('v02', 110.32, 'host1', 1370082, '79399208')
+    op('read', 'v01', {'lba': 6, 'host': 'host0'}, 'ok', {'sha256': A}, 110.33, 111.2)
+    op('read', 'v01', {'lba': 4, 'host': 'host0'}, 'ok', {'sha256': Q}, 111.24, 111.27)
+    op('write', 'v01', {'lba': 1, 'sha256': W, 'host': 'host0'}, 'ok', {}, 112)
+    op('read', 'v01', {'lba': 1, 'host': 'host0'}, 'ok', {'sha256': W}, 113)
+    add({'kind': 'end'}, 130)
+    return recs
+
+
 class NH(unittest.TestCase):
     """NH, T8's partition heal (checks.json net_cut): V1 and V2 as
     violations, each with its red and its green, on the history's clock."""
+
+    # A random run's heal (the shape of a real m2-netcut run): the healthy
+    # look's serving observations show host 0 serving again with its new
+    # holder, so V1 ends there and V2 is judged at it: no violation. Host
+    # 1's continuity needs a host-1 serving observation inside the cut:
+    # without one it is the one coverage left; with one, PASS. Red: without
+    # the serving observations every read and write after the heal is
+    # after the fence (V1), and host 0 is never shown serving again (V2).
+    # The other checkers judge the same with and without them.
+    def test_random_heal_serving_observations(self):
+        v = hc.check(dump(nh_random_heal()))['NH']
+        bad = [x for x in v['findings'] if hc.kind_of(x) == 'violation']
+        cov = [x for x in v['findings'] if hc.kind_of(x) == 'coverage']
+        self.assertEqual(bad, [], v)
+        self.assertEqual(len(cov), 1, v)
+        self.assertIn('no observation of host 1 stating serving between the cut and the uncut', cov[0])
+        self.assertTrue(any('V2: 3 read(s) on host 0 after it served again' in str(x) for x in v['findings']), v)
+        v = hc.check(dump(nh_random_heal(host1_during=True)))['NH']
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+        # Host 1 seen not serving inside the cut: V2 FAILS (its continuity).
+        v = hc.check(dump(nh_random_heal(host1_during=True, host1_serving=False)))['NH']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        self.assertTrue(self.has(v, 'V2: host 1 not serving v02 during the cut'), v)
+        v = hc.check(dump(nh_random_heal(serving_obs=False)))['NH']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        self.assertTrue(self.has(v, 'V1: host 0 answered read seq'), v)
+        self.assertTrue(self.has(v, 'V1: write seq'), v)
+        self.assertTrue(any('V2' in x and 'serving again' in x for x in v['findings']), v)
+        with_, without = hc.check(dump(nh_random_heal())), hc.check(dump(nh_random_heal(serving_obs=False)))
+        for name in with_:
+            if name == 'NH':
+                continue
+            self.assertEqual((with_[name]['verdict'], with_[name].get('judged'), len(with_[name]['findings'])),
+                             (without[name]['verdict'], without[name].get('judged'), len(without[name]['findings'])), (name, with_[name], without[name]))
 
     def nh(self, **kw):
         return hc.check(dump(nh_history(**kw)))['NH']
 
     def has(self, v, text, kind='violation'):
         return any(text in x and hc.kind_of(x) == kind for x in v['findings'])
+
+    # A random run's cuts skipped for nothing to probe never pass silently:
+    # all skipped is coverage, naming how many; some skipped is a note.
+    def test_skipped_cuts_are_coverage_never_a_pass(self):
+        recs = [r for r in nh_history() if r.get('verb') not in ('fault_apply', 'fault_restore')]
+        end = recs.pop()
+        for _ in range(2):
+            recs.append({'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_skipped', 'volume': '', 'mono_ns': end['mono_ns'],
+                         'result': {'after_op': 3, 'host': 'host0', 'why': 'nothing to probe on the cut host'}})
+        recs.append(end)
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+        self.assertTrue(self.has(v, 'net cut not exercised: 2 cut(s) skipped (no serving cut volume)', 'coverage'), v)
+        # beside a proven cut, a skipped one is a note; the run still judged
+        recs = nh_history()
+        end = recs.pop()
+        recs.append({'seq': 0, 'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_skipped', 'volume': '', 'mono_ns': end['mono_ns'],
+                     'result': {'after_op': 9, 'host': 'host0'}})
+        recs.append(end)
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('1 cut(s) skipped (no serving cut volume)' in str(x) for x in v['findings']), v)
 
     def test_green_the_heal(self):
         v = self.nh()

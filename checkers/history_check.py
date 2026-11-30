@@ -3582,9 +3582,17 @@ def nh(recs):
     retry, ywhere = RECOVERY.get('holder_retry', (None, 'holder_retry not declared'))
     cuts = [(i, c) for i, c in ops_ if i['verb'] == 'fault_apply' and (i.get('args') or {}).get('fault_key') == nc['fault_key']
             and c is not None and c['outcome'] == 'ok']
+    # A random run's cut skipped for nothing to probe (net_cut_skipped)
+    # never passes silently: with no proven cut it is the coverage named,
+    # beside one it is a note.
+    skipped = sum(1 for r in recs if r['kind'] == 'observe' and r.get('verb') == 'net_cut_skipped')
     if not cuts:
+        if skipped:
+            return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('net cut not exercised: %d cut(s) skipped (no serving cut volume)' % skipped)]}
         return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no proven network cut (%s): NH not exercised' % nc['fault_key'])]}
     f, notes, judged = [], [], 0
+    if skipped:
+        notes.append('%d cut(s) skipped (no serving cut volume)' % skipped)
     S = 10**9
 
     def serving_obs(r, host):

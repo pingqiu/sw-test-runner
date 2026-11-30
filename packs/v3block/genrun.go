@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -27,9 +28,20 @@ var genHandlers = map[string]tr.ActionHandlerFunc{
 	"v3_op_stop": blockActions.Handler("v3_op_stop"), "v3_op_move": blockActions.Handler("v3_op_move"), "v3_op_delete": blockActions.Handler("v3_op_delete"), "v3_op_observe": blockActions.Handler("v3_op_observe"),
 	"v3_op_kill": blockActions.Handler("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_healthy": v3OpHealthy,
 	"v3_op_fault_apply_store": blockActions.Handler("v3_op_fault_apply_store"), "v3_op_fault_restore_store": blockActions.Handler("v3_op_fault_restore_store"),
+	// T8's network cut and uncut (the net_cut event kind).
+	"v3_op_fault_apply_net": blockActions.Handler("v3_op_fault_apply_net"), "v3_op_fault_restore_net": blockActions.Handler("v3_op_fault_restore_net"),
 	"v3_op_flush":   blockActions.Handler("v3_op_flush"),
 	"v3_op_release": blockActions.Handler("v3_op_release"),
+	// The look inside a cut's fence hold (CutLook): an observation only.
+	"v3_op_cut_look": v3OpCutLook,
 }
+
+// genNow and genSleep are the random run's clock (nil: the wall clock); a
+// test replaces them.
+var (
+	genNow   func() time.Time
+	genSleep func(ctx context.Context, d time.Duration) error
+)
 
 // The block Driver's rerun is the declaration's (product/actions.json,
 // "retry"): the driver re-issues the action, the action never loops.
@@ -79,7 +91,7 @@ func driven(name string) tr.ActionHandlerFunc {
 // genRunner executes through the block handlers (read when called, so a
 // test's installed handlers count).
 func genRunner(name, node string, m *blockModel) randomrun.Runner {
-	return randomrun.Runner{Name: name, Node: node, Driver: m, Handlers: genHandlers, Header: guestHeader}
+	return randomrun.Runner{Name: name, Node: node, Driver: m, Handlers: genHandlers, Header: guestHeader, Now: genNow, Sleep: genSleep}
 }
 
 // genExec runs one proposal through its handler (a write one lba per call);
@@ -93,6 +105,7 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string { return opParam(act, actx, k) })
 	cfg := GenConfig{Seed: c.Seed, Ops: c.Ops, Pool: c.Pool, Negative: c.Negative, Weights: c.Weights,
 		Faults: c.Faults, FaultProcesses: c.FaultProcesses, RestartWithin: c.RestartWithin, MasterOutage: c.MasterOutage,
+		NetCut: c.NetCut, NetCutHost: c.NetCutHost,
 		InOp: c.InOp, StoreBound: c.StoreBound}
 	if err != nil {
 		return cfg, err
@@ -100,6 +113,8 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	if cfg.Blocks, err = strconv.Atoi(opParam(act, actx, "blocks")); err != nil {
 		return cfg, fmt.Errorf("v3_gen_run: blocks: %w", err)
 	}
+	// The cut host's volumes: the run plan's cut_volumes (the topology's).
+	cfg.NetCutVolumes = strings.Fields(opParam(act, actx, "cut_volumes"))
 	return cfg, nil
 }
 
@@ -110,6 +125,16 @@ func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	cfg, err := genConfig(act, actx)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.NetCut != 0 {
+		// A net cut needs the T8 topology: host 0 placed in its namespace by
+		// v3_op_spec, and the cut host's volumes.
+		if actx.Vars[cutSpecVar] == "" {
+			return nil, fmt.Errorf("v3_gen_run: fault_net_cut without the T8 topology (v3_op_spec placed no host in a namespace)")
+		}
+		if cfg.NetCutHost != "host0" {
+			return nil, fmt.Errorf("v3_gen_run: fault_net_cut_host %q: the topology's cut host is host0", cfg.NetCutHost)
+		}
 	}
 	g, err := NewGenerator(cfg)
 	if err != nil {

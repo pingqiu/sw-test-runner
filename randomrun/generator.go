@@ -43,6 +43,11 @@ type Config struct {
 	// of StoreAction, and the pause's bound in seconds.
 	InOp       InOpFaults
 	StoreBound int
+	// Network cuts (AddNetCuts): the chance of a heal cut of NetCutHost
+	// after each operation where nothing else is scheduled; its uncut
+	// within RestartWithin operations.
+	NetCut     float64
+	NetCutHost string
 }
 
 // Generator proposes operations; Learn feeds back each outcome.
@@ -174,6 +179,10 @@ func (g *Generator) Header() map[string]any {
 		if g.cfg.MasterOutage != 0 {
 			h["fault_master_outage"] = g.cfg.MasterOutage
 		}
+		if g.cfg.NetCut != 0 {
+			h["fault_net_cut"] = g.cfg.NetCut
+			h["fault_net_cut_host"] = g.cfg.NetCutHost
+		}
 		if len(g.cfg.InOp.During) != 0 {
 			h["fault_during"] = slices.Clone(g.cfg.InOp.During)
 		}
@@ -187,7 +196,9 @@ func (g *Generator) Header() map[string]any {
 }
 
 // Faulty says a fault schedule is active (process faults or master outages).
-func (g *Generator) Faulty() bool { return g.cfg.Faults != 0 || g.cfg.MasterOutage != 0 }
+func (g *Generator) Faulty() bool {
+	return g.cfg.Faults != 0 || g.cfg.MasterOutage != 0 || g.cfg.NetCut != 0
+}
 
 // schedule derives a config's fault schedule: kills and restarts, then the
 // master outages. An ordinary kill never names the product's master: a
@@ -207,6 +218,19 @@ func schedule(cfg Config, m Model) (FaultSchedule, error) {
 			return s, fmt.Errorf("master outages on, but the product states no master outage")
 		}
 		if s, err = AddMasterOutages(s, cfg.Ops, master, cfg.MasterOutage, m.ValidProcess); err != nil {
+			return s, err
+		}
+	}
+	if cfg.NetCut != 0 {
+		within := cfg.RestartWithin
+		if within == 0 {
+			within = DefaultRestartWithin
+		}
+		from := 0
+		if o, ok := m.(NetCutOpener); ok {
+			from = o.NetCutOpening(cfg.Pool)
+		}
+		if s, err = AddNetCuts(s, cfg.Ops, cfg.NetCutHost, cfg.NetCut, within, from); err != nil {
 			return s, err
 		}
 	}
@@ -313,6 +337,9 @@ func (g *Generator) Next() (Op, bool) {
 		g.queue = g.queue[1:]
 		if q.op.Forced == "" && g.m.State(q.op.Volume) != q.state {
 			continue // the drawn operation's precondition no longer holds
+		}
+		if w, ok := g.m.(Withholder); ok && w.Withhold(q.op) {
+			continue // the model withholds it now (a fault came between): dropped
 		}
 		return g.propose(q.op), true
 	}
@@ -428,6 +455,11 @@ func (g *Generator) Coverage() map[string]any {
 		}
 		if master, _, ok := g.m.MasterOutage(); ok && g.cfg.MasterOutage != 0 {
 			want = append(want, FaultMasterOutage+"|"+master)
+		}
+		// A run with net cuts reaches its cut cell only by a cut that ran (a
+		// cut skipped for nothing to probe never counts).
+		if g.cfg.NetCut != 0 {
+			want = append(want, FaultNetCut+"|"+g.cfg.NetCutHost)
 		}
 		// An in-operation fault is reached only by a HIT (a MISSED one is
 		// counted apart and never in its place).

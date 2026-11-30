@@ -26,8 +26,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
@@ -244,12 +246,20 @@ const leaseObserveEvery = 10
 type blockModel struct {
 	blocks int // lbas 0..blocks-1 are used for writes and reads
 	faulty bool
-	vols   map[string]*genVol
-	order  []string // pool order
-	drawn  int      // drawn (not forced) operations learnt
-	tail   tailState
-	due    []GenOp  // forced operations owed, in order (Due)
-	notes  []string // coverage notes (Notes)
+	// cutVols are the volumes on the cut host (the run plan's cut_volumes);
+	// cutOpen: a network cut of that host is open now (FaultRan). While it
+	// is, those volumes take only writes (fence probes): no read, no other
+	// operation, no negative (cutBlocks).
+	cutVols map[string]bool
+	cutOpen bool
+	// cutOpened: a cut volume's attach was answered (the opening is over).
+	cutOpened bool
+	vols      map[string]*genVol
+	order     []string // pool order
+	drawn     int      // drawn (not forced) operations learnt
+	tail      tailState
+	due       []GenOp  // forced operations owed, in order (Due)
+	notes     []string // coverage notes (Notes)
 	// pairReady: the drawn count when both sides of a pending pair first
 	// served.
 	pairReady map[string]int
@@ -384,6 +394,10 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	withheld := 0
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
+		if m.cutBlocks(o) || m.endsLastCutVolume(o) {
+			withheld++
+			return
+		}
 		// A side of a pending restore pair is not stopped, moved or deleted
 		// before its pair window (C3).
 		if (o.Action == "v3_op_stop" || o.Action == "v3_op_move" || o.Action == "v3_op_delete") && m.held(m.vols[o.Volume]) {
@@ -436,7 +450,15 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				if m.probeTarget(v) {
 					withheld++
 				} else {
-					add(op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next)))
+					w := op("v3_op_write", n, "lbas", m.lbas(r), "round", fmt.Sprintf("g%d", next))
+					if m.cutOpen && m.cutVols[n] {
+						// A fence probe: one lba, and a short I/O bound, as
+						// past the fence it does not answer; its operation's
+						// deadline then fits the cut's span (OpBound).
+						w.Params["lbas"] = strings.Fields(w.Params["lbas"])[0]
+						w.Params["io_seconds"] = strconv.Itoa(cutProbeIOSeconds)
+					}
+					add(w)
 				}
 				add(op("v3_op_read", n, "lbas", m.readLBAs(r, v)))
 			}
@@ -469,6 +491,39 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			}
 		}
 	}
+	if m.cutOpening() {
+		// A net-cut run opens by bringing the pool's first cut volume to
+		// serve: the creates up to it while it is unborn, then its attach
+		// (NetCutOpening), so the schedule's first cut finds a volume to
+		// probe.
+		first := m.firstName(func(v *genVol) bool { return m.cutVols[v.name] })
+		unborn := m.vols[first].state == stUnborn
+		var opening []GenOp
+		for _, o := range cs {
+			if (unborn && o.Action == "v3_op_create") || (!unborn && o.Action == "v3_op_attach" && o.Volume == first) {
+				opening = append(opening, o)
+			} else {
+				withheld++
+			}
+		}
+		if len(opening) > 0 {
+			return opening
+		}
+	}
+	if m.probesOnly() {
+		// Inside a cut, only the fence probes: every other operation waits.
+		var probes []GenOp
+		for _, o := range cs {
+			if m.FenceProbe(o) {
+				probes = append(probes, o)
+			} else {
+				withheld++
+			}
+		}
+		if len(probes) > 0 {
+			return probes
+		}
+	}
 	return cs
 }
 
@@ -476,12 +531,19 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 // limit it probes; they carry expect=refused. Each is proposed only where no
 // other documented refusal would answer first, so the limit names the cause.
 func (m *blockModel) Negatives() []GenOp {
+	if m.probesOnly() || m.cutOpening() {
+		return nil // only fence probes run inside a cut; nothing else in a net-cut run's opening
+	}
 	var cs []GenOp
 	withheld := 0 // held candidates, counted once per enumeration
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp, limit string) {
 		o.Params["expect"] = "refused"
 		o.Negative = limit
+		if m.cutBlocks(o) {
+			withheld++
+			return
+		}
 		cs = append(cs, o)
 	}
 	unborn := m.firstName(func(v *genVol) bool { return v.state == stUnborn })
@@ -588,6 +650,9 @@ func (m *blockModel) Negatives() []GenOp {
 // read at a healthy point resolves it.
 func (m *blockModel) Learn(o GenOp, outcome string) {
 	v := m.vols[o.Volume]
+	if o.Action == "v3_op_attach" && m.cutVols[o.Volume] {
+		m.cutOpened = true // the opening's attach answered, whatever its outcome (cutOpening)
+	}
 	m.c3Learn(o, outcome)
 	if o.Forced == "pair" || o.Forced == "probe" {
 		m.winLearnt(o)
@@ -784,6 +849,9 @@ func sameOp(a, b GenOp) bool {
 // Before an ordinary stop or move (not on a fenced or killed volume: it
 // cannot be read), C1: the volume's dirty lbas are read back.
 func (m *blockModel) Before(o GenOp) []GenOp {
+	if m.cutBlocks(o) {
+		return nil
+	}
 	v := m.vols[o.Volume]
 	if o.Negative != "" || v == nil || v.fenced || v.killed || (o.Action != "v3_op_stop" && o.Action != "v3_op_move") {
 		return nil
@@ -818,6 +886,9 @@ func (m *blockModel) pairs() [][2]*genVol {
 // ("drop": its volume left for good, or a forced attach whose pair no
 // longer allows it).
 func (m *blockModel) dueState(o GenOp) string {
+	if m.cutBlocks(o) {
+		return "wait" // its volume is on the cut host: after the uncut's heal
+	}
 	v := m.vols[o.Volume]
 	if o.Action == "v3_op_attach" {
 		src := m.vols[v.source]
@@ -847,6 +918,9 @@ func (m *blockModel) dueState(o GenOp) string {
 // unsettled, and are dropped when it left for good. Then the lease
 // observations.
 func (m *blockModel) Due() []GenOp {
+	if m.probesOnly() {
+		return nil // owed operations wait for the uncut's heal
+	}
 	m.pairCheck()
 	for i := 0; i < len(m.due); i++ {
 		switch m.dueState(m.due[i]) {
@@ -865,7 +939,7 @@ func (m *blockModel) Due() []GenOp {
 	// leaseObserveEvery drawn operations.
 	for _, n := range m.order {
 		v := m.vols[n]
-		if v.state == stStopped && !v.leaseLapsed && m.drawn-v.leaseObsAt >= leaseObserveEvery {
+		if v.state == stStopped && !v.leaseLapsed && m.drawn-v.leaseObsAt >= leaseObserveEvery && !m.cutBlocks(m.Observe(n)) {
 			o := m.Observe(n)
 			o.Forced = "lease"
 			return []GenOp{o}
@@ -1176,10 +1250,26 @@ func (m *blockModel) Resolution(o GenOp) (*GenOp, []string) {
 	return nil, []string{o.Volume, o.Params["target_volume"]}
 }
 
-// Fault is v3_op_kill or v3_op_restart of the process.
+// Fault is v3_op_kill or v3_op_restart of the process; a network cut is
+// v3_op_fault_apply_net (the heal variant: its bounds from the product's
+// facts, genNetCut) and its uncut v3_op_fault_restore_net, the same typed
+// actions a scenario drives (actions.json).
 func (m *blockModel) Fault(e randomrun.FaultEvent) GenOp {
+	switch e.Action {
+	case randomrun.FaultNetCut:
+		return GenOp{Action: "v3_op_fault_apply_net", Params: map[string]string{
+			"failsafe_seconds": strconv.Itoa(genNetCut.failsafeSeconds), "max_cut_seconds": strconv.Itoa(genNetCut.spanSeconds),
+			"barrier_seconds": strconv.Itoa(genNetCut.barrierSeconds)}}
+	case randomrun.FaultNetUncut:
+		return GenOp{Action: "v3_op_fault_restore_net", Params: map[string]string{}}
+	}
 	return GenOp{Action: "v3_op_" + e.Action, Params: map[string]string{"process": e.Process}}
 }
+
+// NetCutSpan is the cut-span bound (randomrun.NetCutter): the documented
+// guest connect's ctrl_loss_tmo minus the heal's wait, so the guest keeps
+// its controller through the heal (genNetCut).
+func (m *blockModel) NetCutSpan() (int, bool) { return genNetCut.spanSeconds, genNetCutOK }
 
 // Healthy is v3_op_healthy (wait: its wait_seconds).
 func (m *blockModel) Healthy(wait string) GenOp {
@@ -1203,6 +1293,19 @@ func (m *blockModel) Look() GenOp {
 	return GenOp{Action: "v3_op_healthy", Params: map[string]string{"look": "single"}}
 }
 
+// cutLookSeconds bounds the look inside a cut's fence hold (CutLook): a
+// status read (2 s) and a listener read per held volume the cut leaves;
+// under the fence (checks.json net_cut serving_bound_seconds, 20 s), so
+// the hold still waits for it.
+const cutLookSeconds = 10
+
+// CutLook (randomrun.CutLooker) is v3_op_cut_look of the hosts a cut of
+// host leaves: their held volumes' serving observations, so host 1's
+// continuity through the cut is observed (NH V2).
+func (m *blockModel) CutLook(host string) (GenOp, time.Duration) {
+	return GenOp{Action: "v3_op_cut_look", Params: map[string]string{"cut_host": host}}, cutLookSeconds * time.Second
+}
+
 // OutageRestart is v3_op_restart of the master, ready within the outage bound.
 func (m *blockModel) OutageRestart() GenOp {
 	return GenOp{Action: "v3_op_restart", Params: map[string]string{"process": genOutage.master, "ready_seconds": strconv.Itoa(genOutage.maxSeconds)}}
@@ -1213,6 +1316,18 @@ func (m *blockModel) OutageRestart() GenOp {
 // its restart answered ok waits for a healthy record showing it serving,
 // any other answer takes the volume out (a third state is C6's).
 func (m *blockModel) FaultRan(action, process, outcome string) {
+	switch action {
+	case randomrun.FaultNetCut:
+		m.cutOpen = outcome != tr.OutcomeRefused // a refused cut cut nothing
+		return
+	case randomrun.FaultNetUncut:
+		// Only a proven uncut ends the cut; the uncut's healthy point says
+		// what serves again.
+		if outcome == tr.OutcomeOK {
+			m.cutOpen = false
+		}
+		return
+	}
 	rest, ok := strings.CutPrefix(process, "blockvolume:")
 	k, err := strconv.Atoi(rest)
 	if !ok || err != nil || k < 0 || k >= len(m.order) {
@@ -1285,6 +1400,9 @@ type GenConfig struct {
 	FaultProcesses []string // the processes the schedule may kill
 	RestartWithin  int      // a kill's restart comes within this many operations (default DefaultRestartWithin)
 	MasterOutage   float64  // chance of a short master outage after each operation outside a kill's interval
+	NetCut         float64  // chance of a heal cut of NetCutHost after each operation where nothing else is scheduled
+	NetCutHost     string   // the host a net cut cuts (T8's "host0")
+	NetCutVolumes  []string // the volumes on that host (the run plan's cut_volumes)
 	// In-operation faults (randomrun inop.go): kills timed into an operation
 	// of each InOp.During action, a store pause around one of InOp.StoreAction.
 	InOp       randomrun.InOpFaults
@@ -1305,13 +1423,180 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
 	m := &blockModel{blocks: cfg.Blocks}
+	if cfg.NetCut != 0 {
+		if len(cfg.NetCutVolumes) == 0 {
+			return nil, fmt.Errorf("generator: net cuts need the cut host's volumes (cut_volumes)")
+		}
+		m.cutVols = map[string]bool{}
+		for _, v := range cfg.NetCutVolumes {
+			if !slices.Contains(cfg.Pool, v) {
+				return nil, fmt.Errorf("generator: cut volume %q is not in the pool", v)
+			}
+			m.cutVols[v] = true
+		}
+	}
 	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights,
 		Faults: cfg.Faults, FaultProcesses: cfg.FaultProcesses, RestartWithin: cfg.RestartWithin, MasterOutage: cfg.MasterOutage,
+		NetCut: cfg.NetCut, NetCutHost: cfg.NetCutHost,
 		InOp: cfg.InOp, StoreBound: cfg.StoreBound}, m)
 	if err != nil {
 		return nil, err
 	}
 	return &Generator{Generator: g, m: m, vols: m.vols}, nil
+}
+
+// cutProbeIOSeconds is the I/O bound of a write on a cut volume during a cut
+// (io_seconds): past the fence it hangs to its bound, and the cut-span
+// bound must hold through it (t8-netcut's past_fence_io_seconds).
+const cutProbeIOSeconds = 10
+
+// OpBound is the longest operation o may take (randomrun.OpBounder), from
+// the description alone: for each of its calls (Calls), the action's
+// runner deadline for those params (runnerDeadline: an exception's, or a
+// declared action's, shortened by an io.within_param), times its items (a
+// device action's each list) and its attempts (a declared rerun's, with
+// their pauses). An action or a list it cannot bound states none.
+func (m *blockModel) OpBound(o GenOp) (time.Duration, bool) {
+	var a *declared.Action
+	for i := range blockActions.File.Actions {
+		if blockActions.File.Actions[i].Action == o.Action {
+			a = &blockActions.File.Actions[i]
+		}
+	}
+	var total time.Duration
+	for _, p := range m.Calls(o) {
+		d, err := runnerDeadline(o.Action, p)
+		if err != nil || d <= 0 {
+			return 0, false
+		}
+		if a != nil && a.Each != "" {
+			items := strings.Fields(p[a.Each])
+			if len(items) == 0 || slices.ContainsFunc(items, func(s string) bool { _, err := strconv.Atoi(s); return err != nil }) {
+				return 0, false // an alias (written) or nothing: not bounded here
+			}
+			d *= time.Duration(len(items))
+		}
+		if a != nil && a.Retry != nil && a.Retry.MaxAttempts > 1 {
+			n := time.Duration(a.Retry.MaxAttempts)
+			d = d*n + time.Duration(a.Retry.EverySeconds)*time.Second*(n-1)
+		}
+		total += d
+	}
+	return total, total > 0
+}
+
+// cutOpening: a net-cut run whose opening is on: no cut volume's attach
+// answered yet, and the pool's first cut volume still on its way to serve
+// (unborn or created). An opening answered otherwise (a create or the
+// attach not ok) ends it: the run goes on, and a cut with nothing to probe
+// is skipped (recorded).
+func (m *blockModel) cutOpening() bool {
+	if m.cutVols == nil || m.cutOpened {
+		return false
+	}
+	first := m.vols[m.firstName(func(v *genVol) bool { return m.cutVols[v.name] })]
+	return first != nil && (first.state == stUnborn || first.state == stCreated)
+}
+
+// NetCutOpening (randomrun.NetCutOpener): the operations a net-cut run's
+// opening takes (cutOpening): the creates up to the pool's first cut
+// volume, then its attach. The schedule places no cut before them.
+func (m *blockModel) NetCutOpening(pool []string) int {
+	for i, n := range pool {
+		if m.cutVols[n] {
+			return i + 2
+		}
+	}
+	return 0
+}
+
+// endsLastCutVolume: in a net-cut run, o would end the serving of the
+// last cut volume that serves (an ordinary stop, move or delete of it), so
+// a later cut would have nothing to probe: it is not proposed.
+func (m *blockModel) endsLastCutVolume(o GenOp) bool {
+	if m.cutVols == nil || !m.cutVols[o.Volume] || o.Negative != "" ||
+		(o.Action != "v3_op_stop" && o.Action != "v3_op_move" && o.Action != "v3_op_delete") {
+		return false
+	}
+	if v := m.vols[o.Volume]; v == nil || v.state != stServing {
+		return false
+	}
+	for n := range m.cutVols {
+		if v := m.vols[n]; n != o.Volume && v.state == stServing && !v.killed {
+			return false
+		}
+	}
+	return true
+}
+
+// probesOnly: a cut is open and the cut host has a volume to probe: only
+// fence probes are proposed (every other operation waits for the uncut).
+func (m *blockModel) probesOnly() bool { return m.cutOpen && m.CanProbe() }
+
+// CanProbe (randomrun.Prober): a cut volume serves now, writable (not
+// fenced, killed, or set aside for a release probe), so a fence probe can
+// be proposed.
+func (m *blockModel) CanProbe() bool {
+	for _, n := range m.order {
+		if v := m.vols[n]; m.cutVols[n] && v.state == stServing && !v.fenced && !v.killed && !m.probeTarget(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// FenceProbe (randomrun.FenceProber): a write on a cut volume with the
+// probe's short I/O bound, of one lba.
+func (m *blockModel) FenceProbe(o GenOp) bool {
+	return o.Action == "v3_op_write" && m.cutVols[o.Volume] && o.Negative == "" &&
+		o.Params["io_seconds"] == strconv.Itoa(cutProbeIOSeconds) && len(strings.Fields(o.Params["lbas"])) == 1
+}
+
+// FenceSeconds is the fence after a cut: the serving bound (checks.json
+// net_cut serving_bound_seconds).
+func (m *blockModel) FenceSeconds() int { return genNetCut.servingSeconds }
+
+// MaxAttempts is a declared rerun's most attempts (randomrun.AttemptCounter);
+// 1 for an action without one.
+func (m *blockModel) MaxAttempts(action string) int {
+	for _, a := range blockActions.File.Actions {
+		if a.Action == action && a.Retry != nil {
+			return max(a.Retry.MaxAttempts, 1)
+		}
+	}
+	return 1
+}
+
+// NeverRefused (randomrun.Unrefusable): a device action (a guest read,
+// write or flush) answers ok or unknown, never refused (declared/device.go).
+func (m *blockModel) NeverRefused(action string) bool {
+	for _, a := range blockActions.File.Actions {
+		if a.Action == action {
+			return a.Kind == "device"
+		}
+	}
+	return false
+}
+
+// cutBlocks says whether o may not be proposed now because it touches a
+// volume on the cut host (its volume, or a restore's target) while the cut
+// is open: everything but an ordinary write. A read past the fence answers
+// unknown with nothing to resolve it, and expect not_ok is never generated
+// (randomrun refuses it), so the generator does not propose it at all.
+func (m *blockModel) cutBlocks(o GenOp) bool {
+	if !m.cutOpen || !(m.cutVols[o.Volume] || m.cutVols[o.Params["target_volume"]]) {
+		return false
+	}
+	// Only a fence probe: an ordinary write of one lba with the probe's short
+	// I/O bound (Ordinary makes them); a due or window write waits.
+	return o.Action != "v3_op_write" || o.Negative != "" || o.Params["io_seconds"] != strconv.Itoa(cutProbeIOSeconds) || len(strings.Fields(o.Params["lbas"])) != 1
+}
+
+// Withhold drops a queued operation the cut now blocks (randomrun.Withholder):
+// a stop or move drawn before the cut, with its read-backs. Its dirty lbas
+// stay dirty, so the next stop or move reads them back first.
+func (m *blockModel) Withhold(o GenOp) bool {
+	return m.cutBlocks(o) || (m.probesOnly() && !m.FenceProbe(o))
 }
 
 // candidate is one possible next operation with its weight.

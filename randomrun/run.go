@@ -63,6 +63,11 @@ type Runner struct {
 	Judge JudgeFunc
 	// Unjudged says why a Runner has no Judge (a replay's answer names it).
 	Unjudged string
+	// Now and Sleep are the fault run's clock (a cut's span, the fence
+	// hold); nil: the wall clock and a context-bounded sleep. A test gives
+	// a fake one.
+	Now   func() time.Time
+	Sleep func(ctx context.Context, d time.Duration) error
 }
 
 // outcomeRank orders outcomes for aggregation: the worst wins.
@@ -281,7 +286,9 @@ func (r Runner) stepWith(ctx context.Context, actx *tr.ActionContext, o Op, hk *
 // ParseConfig reads a run's generic parameters through get: seed, ops, pool,
 // negative, weights ("action=integer ..."), and the fault schedule (faults:
 // a rate above 0, or off; fault_processes; fault_restart_within;
-// fault_master_outage: the rate of short master outages, or off).
+// fault_master_outage: the rate of short master outages, or off;
+// fault_net_cut: the rate of heal cuts of the host fault_net_cut_host, or
+// off).
 func ParseConfig(name string, get func(string) string) (Config, error) {
 	var c Config
 	var err error
@@ -318,7 +325,13 @@ func ParseConfig(name string, get func(string) string) (Config, error) {
 			return c, fmt.Errorf("%s: faults: %w", name, err)
 		}
 	}
-	if c.Faults != 0 || c.MasterOutage != 0 {
+	if s := get("fault_net_cut"); s != "" && s != "off" {
+		if c.NetCut, err = strconv.ParseFloat(s, 64); err != nil {
+			return c, fmt.Errorf("%s: fault_net_cut: %w", name, err)
+		}
+		c.NetCutHost = get("fault_net_cut_host")
+	}
+	if c.Faults != 0 || c.MasterOutage != 0 || c.NetCut != 0 {
 		// In-operation faults (inop.go): fault_during, the actions a kill is
 		// timed into (one each); fault_store, the store process a pause
 		// stops around an operation of fault_store_action, for at most
@@ -625,6 +638,26 @@ type faultRun struct {
 	post       func(ctx context.Context, actx *tr.ActionContext) error
 	forcing    bool // a target operation is queued for an armed fault
 	within     int  // the restart bound: an armed store pause's window
+	// The network cut open now (its host, when it was proven cut), and
+	// whether the scheduled uncut has nothing left to do (the cut was
+	// refused, or the span bound uncut it early); now is the clock.
+	cut     string
+	cutAt   time.Time
+	cutDone bool
+	now     func() time.Time
+	// forcedUncuts: a replay's recorded forced uncuts, by after_op (non-nil
+	// in a replay: the span guard follows them, and keeps its own time's
+	// protection); replayDiverged: the replay's own time uncut first.
+	forcedUncuts   map[int]bool
+	replayDiverged bool
+	// sleep is the clock's wait (the fence hold); pastFence: a fence probe
+	// ran past the fence in the open cut; skippedCuts: a replay's recorded
+	// cuts skipped for nothing to probe, by after_op.
+	sleep       func(ctx context.Context, d time.Duration) error
+	pastFence   bool
+	skippedCuts map[int]bool
+	// looked: the open cut's look ran (CutLooker).
+	looked bool
 }
 
 // stepOp runs one proposed operation: with the in-operation fault it fires
@@ -642,6 +675,9 @@ func (f *faultRun) stepOpN(ctx context.Context, actx *tr.ActionContext, r Runner
 	}
 	if o.Forced == ForcedFault {
 		f.forcing = false
+	}
+	if err := f.opGuard(ctx, actx, o); err != nil {
+		return "", 0, err
 	}
 	if e := f.inOpFor(o); e != nil {
 		got, n, fired, err := f.stepInOp(ctx, actx, o, *e)
@@ -742,7 +778,23 @@ func newFaultRun(r Runner, events []FaultEvent, g *Generator, header map[string]
 	if within == 0 {
 		within = DefaultRestartWithin
 	}
-	return &faultRun{r: r, events: events, gen: g, wait: w, outages: outages, duringOf: map[string]bool{}, fired: map[string]bool{}, storeBound: bound, within: within}
+	now, sleep := r.Now, r.Sleep
+	if now == nil {
+		now = time.Now
+	}
+	if sleep == nil {
+		sleep = func(ctx context.Context, d time.Duration) error {
+			t := time.NewTimer(d)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	return &faultRun{r: r, events: events, gen: g, wait: w, outages: outages, duringOf: map[string]bool{}, fired: map[string]bool{}, storeBound: bound, within: within, now: now, sleep: sleep}
 }
 
 // note takes an operation's outcome: an unknown is pending resolution,
@@ -762,6 +814,9 @@ func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int
 	if err := f.expire(actx, opno); err != nil {
 		return err
 	}
+	if err := f.spanGuard(ctx, actx, opno); err != nil {
+		return err
+	}
 	for f.next < len(f.events) && f.events[f.next].AfterOp <= opno {
 		if err := f.run(ctx, actx, f.events[f.next]); err != nil {
 			return err
@@ -774,7 +829,7 @@ func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int
 // finish ends the run: a process still down is restarted (with its healthy
 // point); otherwise one last healthy point.
 func (f *faultRun) finish(ctx context.Context, actx *tr.ActionContext) error {
-	f.next = len(f.events) // kills scheduled after the last operation do not run
+	f.next = len(f.events)      // kills scheduled after the last operation do not run
 	for _, a := range f.armed { // in-operation faults that never found their operation
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "fault_during", Result: map[string]any{
 			"after_op": a.AfterOp, "scheduled": a.Process, "action": a.Action, "hit": false, "why": "MISSED: no target operation before the end"}}); err != nil {
@@ -783,9 +838,12 @@ func (f *faultRun) finish(ctx context.Context, actx *tr.ActionContext) error {
 	}
 	f.armed = nil
 	var err error
-	if f.down != "" {
+	switch {
+	case f.cut != "":
+		err = f.netUncut(ctx, actx, FaultEvent{Action: FaultNetUncut, Target: f.cut}) // with its healthy point
+	case f.down != "":
 		err = f.run(ctx, actx, FaultEvent{Action: FaultRestart, Process: f.down})
-	} else {
+	default:
 		err = f.healthy(ctx, actx)
 	}
 	if errors.Is(err, errUnhealthy) {
@@ -797,6 +855,16 @@ func (f *faultRun) finish(ctx context.Context, actx *tr.ActionContext) error {
 func (f *faultRun) run(ctx context.Context, actx *tr.ActionContext, e FaultEvent) error {
 	if e.Action == FaultMasterOutage {
 		return f.outage(ctx, actx, e)
+	}
+	if e.Action == FaultNetCut {
+		return f.netCut(ctx, actx, e)
+	}
+	if e.Action == FaultNetUncut {
+		if f.cut == "" && f.cutDone {
+			f.cutDone = false // refused, or already uncut by the span bound
+			return nil
+		}
+		return f.netUncut(ctx, actx, e)
 	}
 	if e.Action == FaultKillDuring || e.Action == FaultStorePause {
 		if e.Action == FaultKillDuring {
@@ -861,6 +929,289 @@ func (f *faultRun) run(ctx context.Context, actx *tr.ActionContext, e FaultEvent
 	}
 	f.down, f.downScheduled = "", ""
 	return f.healthy(ctx, actx)
+}
+
+// netCut runs a network cut through the driver's fault operation. A cut
+// refused changed nothing: its scheduled uncut then runs nothing. Any other
+// answer leaves the host cut (an unknown cut is uncut as if it held).
+func (f *faultRun) netCut(ctx context.Context, actx *tr.ActionContext, e FaultEvent) error {
+	// A cut with nothing to probe on the cut host (the model's Prober) is
+	// skipped, recorded; a replay skips where the night did.
+	skip := f.skippedCuts[e.AfterOp]
+	if f.skippedCuts == nil && f.gen != nil {
+		if p, ok := f.gen.m.(Prober); ok && !p.CanProbe() {
+			skip = true
+		}
+	}
+	if skip {
+		f.cutDone = true
+		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_skipped", Result: map[string]any{
+			"after_op": e.AfterOp, "host": e.Target, "why": "nothing to probe on the cut host"}})
+	}
+	f.pastFence, f.looked = false, false
+	got, err := f.r.Exec(ctx, actx, f.r.Driver.Fault(e))
+	if err != nil {
+		return fmt.Errorf("%s %s after operation %d: %w", e.Action, e.Target, e.AfterOp, err)
+	}
+	if f.gen != nil {
+		f.gen.Fault(e.Action, e.Target)
+		f.gen.m.FaultRan(e.Action, e.Target, got)
+	}
+	if got == tr.OutcomeRefused {
+		f.cutDone = true
+		return nil
+	}
+	f.cut, f.cutAt, f.cutDone = e.Target, f.now(), false
+	return nil
+}
+
+// netUncut restores the cut host through the driver's fault operation,
+// then asks for a healthy point: the heal (the cut-off holder re-granted).
+func (f *faultRun) netUncut(ctx context.Context, actx *tr.ActionContext, e FaultEvent) error {
+	if f.cut == "" {
+		return fmt.Errorf("%s of %s after operation %d: nothing is cut", e.Action, e.Target, e.AfterOp)
+	}
+	e.Target = f.cut
+	got := ""
+	attempts := 0
+	// A retry runs only while another attempt still fits the span bound
+	// (its own deadline, from now); with no bound stated, up to
+	// uncutAttempts; with an uncut that states no deadline, once.
+	fits := func() bool {
+		bound, reserve, reserveOK, ok := f.spanBound()
+		if !ok {
+			return true
+		}
+		return reserveOK && f.now().Sub(f.cutAt)+reserve < bound
+	}
+	for attempts < uncutAttempts && got != tr.OutcomeOK && (attempts == 0 || fits()) {
+		attempts++
+		var err error
+		if got, err = f.r.Exec(ctx, actx, f.r.Driver.Fault(e)); err != nil {
+			return fmt.Errorf("%s %s after operation %d: %w", e.Action, e.Target, e.AfterOp, err)
+		}
+	}
+	if f.gen != nil {
+		f.gen.Fault(e.Action, e.Target)
+		f.gen.m.FaultRan(e.Action, e.Target, got) // the model ends the cut on ok only
+	}
+	if got != tr.OutcomeOK {
+		// Not proven: the cut stays open for every purpose (custody, the
+		// model's fence, no other fault). The run ends here, the cut left
+		// to its fail-safe.
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_uncut_unproven", Result: map[string]any{
+			"after_op": e.AfterOp, "host": e.Target, "attempts": attempts, "outcome": got}}); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: %s after operation %d answered %s %d time(s); the run ends with %s cut, left to the cut's fail-safe",
+			errCutUnresolved, e.Action, e.AfterOp, got, attempts, e.Target)
+	}
+	f.cut = ""
+	return f.healthy(ctx, actx)
+}
+
+// uncutAttempts bounds the uncut's retries by the same action: a cut
+// ends only on an uncut answered ok.
+const uncutAttempts = 3
+
+// errCutUnresolved ends a run whose uncut was not proven: the cut stays
+// open, left to its fail-safe.
+var errCutUnresolved = errors.New("network cut not proven uncut")
+
+// spanGuard keeps a cut inside the driver's cut-span bound (NetCutter)
+// after each operation: once the time since the cut plus the uncut's
+// reserve reaches it, or the uncut states no deadline to reserve, the cut
+// is uncut now, recorded as net_cut_forced_uncut, and the scheduled uncut
+// then runs nothing (before each operation, opGuard bounds that whole step
+// by its own deadlines). A replay uncuts where the night's record says
+// AND, as protection, wherever its own time reaches the bound first (a
+// divergence it records); the recorded uncut that then finds nothing cut
+// is recorded too, not an error. No bound, nothing forced.
+func (f *faultRun) spanGuard(ctx context.Context, actx *tr.ActionContext, opno int) error {
+	recorded := f.forcedUncuts != nil && f.forcedUncuts[opno]
+	if recorded && f.cut == "" {
+		if !f.replayDiverged {
+			return fmt.Errorf("the recorded forced uncut after operation %d finds nothing cut", opno)
+		}
+		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_replay_divergence", Result: map[string]any{
+			"recorded_after_op": opno, "why": "the replay's own time had uncut the cut already"}})
+	}
+	if f.cut == "" {
+		return nil
+	}
+	bound, reserve, reserveOK, hasBound := f.spanBound()
+	elapsed := f.now().Sub(f.cutAt)
+	if !recorded && (!hasBound || (reserveOK && elapsed+reserve < bound)) {
+		return nil
+	}
+	return f.forceUncut(ctx, actx, opno, recorded, map[string]any{"elapsed_seconds": elapsed.Seconds()})
+}
+
+// spanBound is the driver's cut-span bound and the reserve the uncut needs
+// (one attempt's own deadline, OpBound; its retries run only while another
+// attempt still fits: netUncut); reserveOK false when the uncut states no
+// deadline (then nothing runs inside a cut); ok false when the driver
+// states no bound.
+func (f *faultRun) spanBound() (bound, reserve time.Duration, reserveOK, ok bool) {
+	nc, ok := f.r.Driver.(NetCutter)
+	if !ok {
+		return 0, 0, false, false
+	}
+	secs, ok := nc.NetCutSpan()
+	if !ok {
+		return 0, 0, false, false
+	}
+	if ob, isB := f.r.Driver.(OpBounder); isB {
+		reserve, reserveOK = ob.OpBound(f.r.Driver.Fault(FaultEvent{Action: FaultNetUncut, Target: f.cut}))
+	}
+	return time.Duration(secs) * time.Second, reserve, reserveOK, true
+}
+
+// stepBound is the longest the step of operation o may take inside a cut:
+// the operation's own deadline (OpBound: every call and attempt of it) plus
+// every observation the step itself runs: two of each subject before a
+// negative and one after (and one after a refusal, unless the action never
+// answers refused: Unrefusable), and two between each re-issue of a
+// declared rerun (AttemptCounter), each at the observation's own deadline.
+// false when any of these states none.
+func (f *faultRun) stepBound(o Op) (time.Duration, bool) {
+	ob, ok := f.r.Driver.(OpBounder)
+	if !ok {
+		return 0, false
+	}
+	d, ok := ob.OpBound(o)
+	if !ok {
+		return 0, false
+	}
+	attempts := 1
+	if ac, isA := f.r.Driver.(AttemptCounter); isA {
+		attempts = max(ac.MaxAttempts(o.Action), 1)
+	}
+	perSubject := 1 // after a refusal, or a negative
+	if u, isU := f.r.Driver.(Unrefusable); isU && u.NeverRefused(o.Action) && o.Negative == "" {
+		perSubject = 0 // it never answers refused: no observation after it
+	}
+	if o.Negative != "" {
+		perSubject += 2
+	}
+	perSubject += len(f.r.Driver.Calls(o)) * 2 * (attempts - 1)
+	for _, s := range f.r.subjects(o) {
+		od, ok := ob.OpBound(f.r.Driver.Observe(s))
+		if !ok {
+			return 0, false
+		}
+		d += od * time.Duration(perSubject)
+	}
+	return d, true
+}
+
+// opGuard holds the cut-span bound for the step about to run while a cut
+// is open: its whole bound (stepBound), added to the time since the cut
+// and the uncut's reserve, must stay under the bound, or it does not run
+// inside the cut: the run uncuts first (recorded, after the previous
+// operation), then runs it. A step with no stated bound, or a cut whose
+// uncut states no deadline, never runs anything inside it. In a replay the
+// same protection holds, recorded as a divergence.
+func (f *faultRun) opGuard(ctx context.Context, actx *tr.ActionContext, o Op) error {
+	if f.cut == "" {
+		return nil
+	}
+	bound, reserve, reserveOK, ok := f.spanBound()
+	if !ok {
+		return nil
+	}
+	d, stated := f.stepBound(o)
+	elapsed := f.now().Sub(f.cutAt)
+	// The fence hold: the first fence probe of the cut runs only once the
+	// fence has passed (the cut + the driver's fence seconds), when it still
+	// fits the bound from there.
+	if fp, isF := f.r.Driver.(FenceProber); isF && fp.FenceProbe(o) && !f.pastFence {
+		fence := time.Duration(fp.FenceSeconds()) * time.Second
+		if wait := fence - elapsed; wait > 0 && stated && reserveOK && fence+d+reserve < bound {
+			res := map[string]any{"before_op": o.No, "host": f.cut, "fence_seconds": fp.FenceSeconds()}
+			// The cut look (CutLooker), once per cut, inside the hold when its
+			// bound fits the wait; the wait is what is left after it.
+			if cl, isL := f.r.Driver.(CutLooker); isL && !f.looked {
+				lo, lb := cl.CutLook(f.cut)
+				if lb > 0 && lb < wait {
+					f.looked = true
+					t0 := f.now()
+					if err := f.cutLook(ctx, actx, lo, lb); err != nil {
+						return err
+					}
+					res["looked_seconds"] = f.now().Sub(t0).Seconds()
+					elapsed = f.now().Sub(f.cutAt)
+					wait = fence - elapsed
+				}
+			}
+			res["waited_seconds"] = max(wait, 0).Seconds()
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_fence_wait", Result: res}); err != nil {
+				return err
+			}
+			if wait > 0 {
+				if err := f.sleep(ctx, wait); err != nil {
+					return err
+				}
+			}
+			elapsed = f.now().Sub(f.cutAt)
+		}
+		if elapsed >= fence {
+			f.pastFence = true
+		}
+	}
+	if stated && reserveOK && elapsed+d+reserve < bound {
+		return nil
+	}
+	res := map[string]any{"elapsed_seconds": elapsed.Seconds(), "next_op": o.Action}
+	if stated {
+		res["next_op_seconds"] = d.Seconds()
+	} else {
+		res["next_op_seconds"] = "not stated"
+	}
+	return f.forceUncut(ctx, actx, o.No-1, false, res)
+}
+
+// cutLook runs the driver's cut look through its handler, bounded by its
+// own bound: an observation (its handler records what it saw), no
+// outcome, no gen_step.
+func (f *faultRun) cutLook(ctx context.Context, actx *tr.ActionContext, o Op, bound time.Duration) error {
+	h, ok := f.r.Handlers[o.Action]
+	if !ok {
+		return fmt.Errorf("no handler for %s", o.Action)
+	}
+	lctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	if _, err := h(lctx, actx, tr.Action{Action: o.Action, Node: f.r.Node, Params: o.Params}); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("the cut look %s: %w", o.Action, err)
+	}
+	return ctx.Err()
+}
+
+// forceUncut uncuts now, recorded as net_cut_forced_uncut after operation
+// opno (with why: res), so the scheduled uncut then runs nothing. In a
+// replay, an uncut the night's record did not name there is a divergence:
+// recorded as one.
+func (f *faultRun) forceUncut(ctx context.Context, actx *tr.ActionContext, opno int, recorded bool, res map[string]any) error {
+	bound, reserve, reserveOK, _ := f.spanBound()
+	host := f.cut
+	res["after_op"], res["host"], res["bound_seconds"] = opno, host, int(bound/time.Second)
+	if reserveOK {
+		res["reserve_seconds"] = reserve.Seconds()
+	} else {
+		res["reserve_seconds"] = "not stated"
+	}
+	if f.forcedUncuts != nil && !recorded {
+		res["replay_divergence"] = true
+		f.replayDiverged = true
+	}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_forced_uncut", Result: res}); err != nil {
+		return err
+	}
+	if err := f.netUncut(ctx, actx, FaultEvent{AfterOp: opno, Action: FaultNetUncut, Target: host}); err != nil {
+		return err
+	}
+	f.cutDone = true
+	return nil
 }
 
 // OutageNothingServing is a master_outage marker's "skipped" when no volume

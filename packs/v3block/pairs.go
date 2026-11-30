@@ -453,9 +453,11 @@ func (m *blockModel) settlePairs(now bool) {
 // shows. The probe (stop or reserve) is chosen by the drawn count's parity
 // at the choice, so the run's seed decides it and the random stream is not
 // drawn. It reports whether the pair's target -> source is the probe's.
+// In a net-cut run a cut volume's pair is never set aside: the probe's stop
+// would leave a later cut nothing to probe (endsLastCutVolume).
 func (m *blockModel) setAside(c *c3Pair, src, tgt *genVol) bool {
 	if !c.aside {
-		if oldPairs || noHold || m.asideChosen || len(m.c3) < 2 || c.tries[1] > 0 || !tgt.inherited || tgt.rewrote || len(src.targets) != 1 {
+		if oldPairs || noHold || m.asideChosen || len(m.c3) < 2 || c.tries[1] > 0 || !tgt.inherited || tgt.rewrote || len(src.targets) != 1 || m.cutVols[src.name] {
 			return false
 		}
 		c.aside, c.probe, m.asideChosen = true, 1+m.drawn%2, true

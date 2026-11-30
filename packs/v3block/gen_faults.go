@@ -52,6 +52,52 @@ func readOutageFacts(b []byte) (outageFacts, bool) {
 
 var genOutage, genOutageOK = readOutageFacts(checksJSON)
 
+// netCutFacts are a generated net cut's bounds: the span bound (the
+// documented guest connect's ctrl_loss_tmo, actions.json guest.connect
+// default, minus the heal's wait: checks.json recovery regrant +
+// start_wait), the barrier (regrant) and the fail-safe above both (by 60 s:
+// m0-own.sh cut requires fail-safe > max cut + barrier).
+type netCutFacts struct{ spanSeconds, barrierSeconds, failsafeSeconds, servingSeconds int }
+
+func readNetCutFacts(checks, desc []byte) (netCutFacts, bool) {
+	var c struct {
+		Recovery []struct {
+			Term    string `json:"term"`
+			Seconds int    `json:"seconds"`
+		} `json:"recovery"`
+	}
+	var n struct {
+		NetCut struct {
+			ServingBoundSeconds int `json:"serving_bound_seconds"`
+		} `json:"net_cut"`
+	}
+	var a struct {
+		Guest struct {
+			Connect struct {
+				Default struct {
+					Options map[string]int `json:"options"`
+				} `json:"default"`
+			} `json:"connect"`
+		} `json:"guest"`
+	}
+	if json.Unmarshal(checks, &c) != nil || json.Unmarshal(desc, &a) != nil || json.Unmarshal(checks, &n) != nil {
+		return netCutFacts{}, false
+	}
+	terms := map[string]int{}
+	for _, r := range c.Recovery {
+		terms[r.Term] = r.Seconds
+	}
+	tmo := a.Guest.Connect.Default.Options["ctrl_loss_tmo"]
+	f := netCutFacts{spanSeconds: tmo - terms["regrant"] - terms["start_wait"], barrierSeconds: terms["regrant"]}
+	f.failsafeSeconds = f.spanSeconds + f.barrierSeconds + 60
+	// The fence: a cut-off holder serves at most this long after its last
+	// renewal, at or before the cut (checks.json net_cut).
+	f.servingSeconds = n.NetCut.ServingBoundSeconds
+	return f, tmo > 0 && terms["regrant"] > 0 && terms["start_wait"] > 0 && f.spanSeconds > 0 && f.servingSeconds > 0
+}
+
+var genNetCut, genNetCutOK = readNetCutFacts(checksJSON, actionsJSON)
+
 // DefaultRestartWithin is the default bound, in operations, between a kill
 // and the restart of the same process.
 const DefaultRestartWithin = randomrun.DefaultRestartWithin

@@ -87,6 +87,77 @@ type Driver interface {
 	OutageRestart() Op
 }
 
+// NetCutter is an optional part of a Driver: the longest a network cut may
+// last, in seconds, before the run uncuts it early (the guest's
+// controller-loss timeout minus the time the heal may take after the
+// uncut, so the guest keeps its device through the heal); ok false: no
+// bound.
+type NetCutter interface {
+	NetCutSpan() (seconds int, ok bool)
+}
+
+// Withholder is an optional part of a Model: a queued operation (one the
+// model asked for before a drawn one, Model.Before, or that drawn one) it
+// withholds when its turn comes is dropped, not run: a fault that came
+// between (a network cut of its subject's host) makes it one the model
+// would not propose now. The model owes a dropped read-back again with the
+// next operation that needs it.
+type Withholder interface {
+	Withhold(o Op) bool
+}
+
+// OpBounder is an optional part of a Driver: the longest an operation may
+// take (its declared deadlines, every call and attempt of it), so a cut
+// holds its span bound through it; false when none is stated.
+type OpBounder interface {
+	OpBound(o Op) (time.Duration, bool)
+}
+
+// AttemptCounter is an optional part of a Driver: the most attempts a step
+// of action may make (a declared rerun's), so a cut's bound counts the
+// observations between them; 1 without it.
+type AttemptCounter interface {
+	MaxAttempts(action string) int
+}
+
+// Unrefusable is an optional part of a Driver: an action whose answers are
+// never refused (an I/O answers ok or unknown), so no observation follows
+// its step unless it is a negative.
+type Unrefusable interface {
+	NeverRefused(action string) bool
+}
+
+// FenceProber is an optional part of a Driver: the operations that probe
+// a cut host's fence (FenceProbe), and the fence's seconds after a cut (the
+// serving bound): a cut's first probe is held until it has passed.
+type FenceProber interface {
+	FenceProbe(o Op) bool
+	FenceSeconds() int
+}
+
+// CutLooker is an optional part of a Driver: a look at the hosts a network
+// cut of host leaves serving (an observation, never an operation: it
+// answers no outcome and runs no product change), run once in each cut's
+// fence hold, before the hold's wait, when its bound fits that wait; the
+// wait is then what is left of it, so the first fence probe still runs at
+// or after the fence.
+type CutLooker interface {
+	CutLook(host string) (o Op, bound time.Duration)
+}
+
+// Prober is an optional part of a Model: whether the cut host has
+// anything to probe now; a cut without is skipped (recorded).
+type Prober interface {
+	CanProbe() bool
+}
+
+// NetCutOpener is an optional part of a Model: the operations a net-cut
+// run of pool opens with, which bring a cut host's volume to serve; the
+// schedule places no network cut before them (AddNetCuts' from).
+type NetCutOpener interface {
+	NetCutOpening(pool []string) int
+}
+
 // SubjectNamer is an optional part of a Driver: the subjects an operation
 // names, observed around a negative or a refusal (default: its Volume).
 // An operation on a pair (a restore into a target) names both, so the
