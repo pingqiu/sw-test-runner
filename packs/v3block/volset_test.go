@@ -2,11 +2,13 @@ package v3block
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -715,5 +717,140 @@ func TestAttachFailsWhenTheHolderCannotBeListed(t *testing.T) {
 	o := s.attach(context.Background(), n, v, 0, time.Second)
 	if o.Result != "unknown" || !strings.Contains(o.Detail, "could not be registered") || !n.issued("echo 4242 >> /w/vol/holders.pids") {
 		t.Fatalf("outcome %+v calls %v", o, n.calls)
+	}
+}
+
+// roundAnswer is vsblocks' answer for v's round: "LBA SHA256" per block.
+func roundAnswer(v *vsVolume, round string, blocks uint64) string {
+	var b strings.Builder
+	for _, lba := range lbas(blocks) {
+		fmt.Fprintf(&b, "%d %s\n", lba, setBlockSHA(setBlockTag(v.Name, round, lba)))
+	}
+	return b.String()
+}
+
+// A round's blocks of one volume are written by ONE writer process (vsblocks), not a shell pipeline per block (an
+// interpreter, tee, sha256sum and dd each), and each block it answers for is credited with its expected sum.
+func TestWriteRoundIsOneWriterProcessPerVolume(t *testing.T) {
+	s := &vsSet{Bin: "/b", Blocks: 16384}
+	v := &vsVolume{Name: "v001", NQN: "nqn.x"}
+	n := (&fakeNode{}).on("/sys/class/nvme", ok("nvme1n1\n")).on("/b/vsblocks", ok(roundAnswer(v, "r1", s.Blocks)))
+	o := s.writeRound(context.Background(), n, v, "r1")
+	writers, pipelines := 0, 0
+	for _, c := range n.calls {
+		if strings.Contains(c, "/b/vsblocks") {
+			writers++
+		}
+		if strings.Contains(c, "python3") || strings.Contains(c, "dd of=") {
+			pipelines++
+		}
+	}
+	if o.Result != "ok" || writers != 1 || pipelines != 0 {
+		t.Fatalf("outcome %+v; writer processes %d, shell pipelines %d: %v", o, writers, pipelines, n.calls)
+	}
+	for _, lba := range lbas(s.Blocks) {
+		want := setBlockSHA(setBlockTag(v.Name, "r1", lba))
+		if got := v.Expect[strconv.FormatUint(lba, 10)]; len(got) != 1 || got[0] != want {
+			t.Fatalf("lba %d expects %v, want [%s]", lba, got, want)
+		}
+	}
+}
+
+// vsblocks itself: each LBA=TAG block is TAG repeated to 4096 bytes at LBA x 4096, and its answer is that block's sum.
+func TestVsblocksWritesTheTaggedBlocks(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go unavailable")
+	}
+	dev := filepath.Join(t.TempDir(), "dev")
+	if err := os.WriteFile(dev, make([]byte, 16*4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tags := map[uint64]string{0: setBlockTag("v1", "r1", 0), 7: setBlockTag("v1", "r1", 7), 15: setBlockTag("v1", "r1", 15)}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, goBin, "run", "vsblocks/main.go", "-direct=false", "-dev", dev,
+		"0="+tags[0], "7="+tags[7], "15="+tags[15]).Output()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	nl := string(rune(10))
+	want := fmt.Sprintf("0 %s%s7 %s%s15 %s%s", setBlockSHA(tags[0]), nl, setBlockSHA(tags[7]), nl, setBlockSHA(tags[15]), nl)
+	if string(out) != want {
+		t.Fatalf("answer %q, want %q", out, want)
+	}
+	b, err := os.ReadFile(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for lba, tag := range tags {
+		blk := b[lba*4096 : (lba+1)*4096]
+		if !strings.HasPrefix(string(blk), tag+tag) || setBlockSHA(tag) != fmt.Sprintf("%x", sha256.Sum256(blk)) {
+			t.Fatalf("lba %d does not hold its tagged block", lba)
+		}
+	}
+	if b[4096] != 0 {
+		t.Fatal("an unnamed block was written")
+	}
+}
+
+// One writer process writes the whole round, so a missing answer proves nothing about the blocks after it: the writer
+// may have written them before its answer was lost or cut. Each block is judged on its own receipt: its sum credits
+// it, a wrong sum or no receipt makes it unknown (old or new); only an explicit "LBA ERROR" line proves the blocks
+// after it were not attempted (they keep what they held).
+func TestWriteRoundJudgesEachBlockOnItsOwnReceipt(t *testing.T) {
+	s := &vsSet{Bin: "/b", Blocks: 16384}
+	ls := lbas(s.Blocks)
+	nl := string(rune(10))
+	sum := func(v *vsVolume, lba uint64) string { return setBlockSHA(setBlockTag(v.Name, "r2", lba)) }
+	line := func(v *vsVolume, lba uint64) string { return fmt.Sprintf("%d %s%s", lba, sum(v, lba), nl) }
+	type state int
+	const (
+		isNew state = iota
+		isUnknown
+		isOld
+	)
+	for name, c := range map[string]struct {
+		answer func(v *vsVolume) fakeAnswer
+		want   [3]state
+	}{
+		"an error on the second block": {func(v *vsVolume) fakeAnswer {
+			return fakeAnswer{out: line(v, ls[0]) + fmt.Sprintf("%d ERROR write: input/output error%s", ls[1], nl), code: 1}
+		}, [3]state{isNew, isUnknown, isOld}},
+		"no answer at all": {func(v *vsVolume) fakeAnswer { return fakeAnswer{code: 137} }, [3]state{isUnknown, isUnknown, isUnknown}},
+		"the answer cut after the first block": {func(v *vsVolume) fakeAnswer {
+			return fakeAnswer{out: line(v, ls[0]), code: 255}
+		}, [3]state{isNew, isUnknown, isUnknown}},
+		"a wrong sum on the second block, right ones after": {func(v *vsVolume) fakeAnswer {
+			return fakeAnswer{out: line(v, ls[0]) + fmt.Sprintf("%d %s%s", ls[1], strings.Repeat("0", 64), nl) + line(v, ls[2])}
+		}, [3]state{isNew, isUnknown, isNew}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := &vsVolume{Name: "v002", NQN: "nqn.y", Expect: map[string][]string{}}
+			for _, lba := range ls {
+				v.Expect[strconv.FormatUint(lba, 10)] = []string{"old"}
+			}
+			n := (&fakeNode{}).on("/sys/class/nvme", ok("nvme1n1\n")).on("/b/vsblocks", c.answer(v))
+			if o := s.writeRound(context.Background(), n, v, "r2"); o.Result != "unknown" {
+				t.Fatalf("outcome %+v", o)
+			}
+			for i, lba := range ls {
+				got := v.Expect[strconv.FormatUint(lba, 10)]
+				switch c.want[i] {
+				case isNew:
+					if len(got) != 1 || got[0] != sum(v, lba) {
+						t.Errorf("block %d should be credited: %v", i, got)
+					}
+				case isUnknown:
+					if len(got) != 2 || !setContains(got, "old") || !setContains(got, sum(v, lba)) {
+						t.Errorf("block %d should be unknown (old or new): %v", i, got)
+					}
+				case isOld:
+					if len(got) != 1 || got[0] != "old" {
+						t.Errorf("block %d was not attempted and should keep its value: %v", i, got)
+					}
+				}
+			}
+		})
 	}
 }
