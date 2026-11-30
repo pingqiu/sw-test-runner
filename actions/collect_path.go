@@ -6,6 +6,7 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,9 @@ import (
 //   - path: remote/local path to collect (required)
 //   - dest: controller-side destination directory (default: artifacts_dir)
 //   - name: destination filename override
+//   - max_bytes: the most a directory may hold before it is archived (default 2 GiB). A larger directory, or one
+//     whose size cannot be read, is refused before any archive is written: a run directory can hold a volume's
+//     data, which is never meant to be collected (nor to fill the node's /tmp).
 func collectPath(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	src := strings.TrimSpace(act.Params["path"])
 	if src == "" {
@@ -75,6 +79,22 @@ func collectPath(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		actx.Log("  collect_path: %s -> %s", src, localPath)
 		return map[string]string{"value": localPath}, nil
 	case "dir":
+		limit := int64(defaultCollectMaxBytes)
+		if s := strings.TrimSpace(act.Params["max_bytes"]); s != "" {
+			v, perr := strconv.ParseInt(s, 10, 64)
+			if perr != nil || v <= 0 {
+				return nil, fmt.Errorf("collect_path: max_bytes %q is not a positive byte count", s)
+			}
+			limit = v
+		}
+		duOut, duErr, duCode, err := node.Run(ctx, "du -sk "+execShellQuote(src))
+		kib, perr := strconv.ParseInt(strings.Fields(duOut + " x")[0], 10, 64)
+		if err != nil || duCode != 0 || perr != nil {
+			return nil, fmt.Errorf("collect_path: the size of %s cannot be read (code=%d stderr=%s err=%v): refusing to archive it", src, duCode, strings.TrimSpace(duErr), err)
+		}
+		if kib*1024 > limit {
+			return nil, fmt.Errorf("collect_path: %s holds %d KiB, above max_bytes %d: refusing to archive it", src, kib, limit)
+		}
 		archiveName := name
 		if !strings.HasSuffix(archiveName, ".tgz") && !strings.HasSuffix(archiveName, ".tar.gz") {
 			archiveName += ".tgz"
@@ -116,6 +136,9 @@ func downloadCollectedPath(ctx context.Context, node interface {
 	}
 	return node.Download(remote, local)
 }
+
+// defaultCollectMaxBytes bounds a collected directory: logs and samples, not data.
+const defaultCollectMaxBytes = 2 << 30
 
 func collectPathTarCommand(archive, parent, base string) string {
 	return fmt.Sprintf(`err="$(mktemp)"

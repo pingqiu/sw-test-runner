@@ -286,9 +286,20 @@ phases:
         node: host
         path: "{{ work }}/io"
         name: "cut-samples"
+      # the holders' and services' logs only: work/vol also holds every volume's data (hundreds of GiB at size), which
+      # is never archived
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/vol-logs"
+          find "$WORK/vol" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.id' \) -exec cp -t "$WORK/vol-logs/" {} +
+          du -sh "$WORK/vol-logs"
       - action: collect_path
         node: host
-        path: "{{ work }}/vol"
+        path: "{{ work }}/vol-logs"
         name: "volume-logs"
       - action: exec
         node: host
