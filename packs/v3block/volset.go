@@ -1407,6 +1407,7 @@ type hostPeak struct {
 	Rescans         int     `json:"rescans"`
 	EmptyTicks      int     `json:"empty_ticks"`
 	IncompleteTicks int     `json:"incomplete_ticks"`
+	ListErrors      int     `json:"list_errors"`
 	Elapsed         float64 `json:"elapsed_s"`
 	Complete        bool    `json:"complete"`
 }
