@@ -20,6 +20,15 @@ import (
 
 const t5Scenario = "../../scenarios/v3block/t5-upgrade.yaml"
 
+// t5CutKill is each interrupted-cut cell's kill: K2 the upgraded holder of
+// v1 (blockvolume:0), timed by CurrentCut; S1 the old holder of its own
+// volume v4 (blockvolume:3, large enough for a cut that stages for seconds),
+// timed by the counters.
+var t5CutKill = map[string]struct{ process, trigger, volume string }{
+	"K2": {"blockvolume:0", "current", "v1"},
+	"S1": {"blockvolume:3", "counters", "v4"},
+}
+
 func TestT5InterruptedCutCellsAreWired(t *testing.T) {
 	s, err := tr.ParseFile(t5Scenario)
 	if err != nil {
@@ -29,7 +38,7 @@ func TestT5InterruptedCutCellsAreWired(t *testing.T) {
 		found := false
 		for _, p := range s.Phases {
 			for _, a := range p.Actions {
-				if a.Action == "v3_op_kill_cut" && a.When != nil && a.When.Equals == cell && a.When.Var == "cell" && a.Params["process"] == "blockvolume:0" && a.Params["trigger"] == map[string]string{"K2": "current", "S1": "counters"}[cell] {
+				if a.Action == "v3_op_kill_cut" && a.When != nil && a.When.Equals == cell && a.When.Var == "cell" && a.Params["process"] == t5CutKill[cell].process && a.Params["trigger"] == t5CutKill[cell].trigger {
 					found = true
 				}
 			}
@@ -121,7 +130,7 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 					}
 				}
 				if a.Action == "v3_op_kill_cut" {
-					if a.Params["process"] != "blockvolume:0" || a.Params["trigger"] != map[string]string{"K2": "current", "S1": "counters"}[cell] {
+					if a.Params["process"] != t5CutKill[cell].process || a.Params["trigger"] != t5CutKill[cell].trigger {
 						bad = append(bad, "wrong resolved interrupted-cut process/trigger")
 					}
 				}
@@ -264,15 +273,16 @@ func TestT5ScenarioOrderAndBinaries(t *testing.T) {
 			}
 			switch cell {
 			case "K2", "S1":
-				cut := idx("v3_op_kill_cut blockvolume:0")
-				if steps[cut-1] != "v3_op_observe v1" || steps[cut+1] != "v3_op_observe v1" {
+				k := t5CutKill[cell]
+				cut := idx("v3_op_kill_cut " + k.process)
+				if steps[cut-1] != "v3_op_observe "+k.volume || steps[cut+1] != "v3_op_observe "+k.volume {
 					t.Fatal("cut kill lacks adjacent observations")
 				}
-				if cut <= idx("v3_op_write v1 "+strings.ToLower(cell)) {
+				if cut <= idx("v3_op_write "+k.volume+" "+strings.ToLower(cell)) {
 					t.Fatal("cut kill did not follow its dirtying write")
 				}
-				restart := idxFrom("v3_op_restart_holder blockvolume:0 /w/bin/new", cut)
-				read := idxFrom("v3_op_read v1", restart)
+				restart := idxFrom("v3_op_restart_holder "+k.process+" /w/bin/new", cut)
+				read := idxFrom("v3_op_read "+k.volume, restart)
 				if !(cut < restart && restart < read) {
 					t.Fatal("cut kill/restart/read order")
 				}

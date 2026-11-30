@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,31 @@ type cutCrashStatus struct {
 	Stats struct{ StagedChunks, CutSeq *uint64 }
 }
 type cutCrashHead struct{ Gen, Position *uint64 }
+
+// cutCrashSampleMS is the default pause, in milliseconds, after each status
+// sample that shows no in-flight cut, before the next HEAD read and status
+// sample. The step's sample_ms param replaces it (1..1000): S1's old-build
+// trigger reads counters, which a short cut can rise and commit between two
+// samples. The pause is the observer's whole knob; the two typed HEAD reads
+// still judge coverage.
+const cutCrashSampleMS = 20
+
+// cutCrashPause waits between samples; tests record the interval.
+var cutCrashPause = pause
+
+// cutCrashSampleInterval is the step's pause between samples: sample_ms when
+// given, else cutCrashSampleMS.
+func cutCrashSampleInterval(act tr.Action) (time.Duration, bool, error) {
+	raw := optionalParam(act, "sample_ms")
+	if raw == "" {
+		return cutCrashSampleMS * time.Millisecond, false, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || !digits.MatchString(raw) || n < 1 || n > 1000 {
+		return 0, false, fmt.Errorf("sample_ms %q: whole milliseconds in 1..1000", raw)
+	}
+	return time.Duration(n) * time.Millisecond, true, nil
+}
 
 // The same ordinary typed action, with a private variable map, runs beside
 // the observer. Tests replace the call with a bounded typed operation.
@@ -70,9 +96,16 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	if mode != "current" && mode != "counters" {
 		return nil, fmt.Errorf("trigger must be current or counters")
 	}
+	interval, given, err := cutCrashSampleInterval(act)
+	if err != nil {
+		return nil, err
+	}
 	p, why := resolveProc(ctx, actx, node, e, process)
 	args := p.args(process)
 	args["signal"], args["during"], args["trigger"] = "KILL", "cut", mode
+	if given {
+		args["sample_ms"] = interval.Milliseconds()
+	}
 	return recordBounded(ctx, actx, e, "kill", "", args, func(ctx context.Context) (outcome string, result map[string]any) {
 		res := map[string]any{"not_exercised": true}
 		miss := func(why string) (string, map[string]any) { res["detail"] = why; return tr.OutcomeUnknown, res }
@@ -162,7 +195,7 @@ func v3OpKillCut(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 			}
 			if !cutCrashInFlight(mode, previous, last) {
 				previous, previousRaw = last, sraw
-				if !pause(ctx, 20*time.Millisecond) {
+				if !cutCrashPause(ctx, interval) {
 					break
 				}
 				continue

@@ -13,6 +13,14 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   wall_fit(observations)        a history's wall clock minus its own clock,
                                 fitted from the leases' printed facts, for
                                 observations without from_wall_ns (or None)
+  holder_builds(recs)           {observation seq: the build its volume's holder
+                                ran, or None} from the launch records
+  cleaning_pass(before, after, sa, sb, diff, builds)
+                                a baseline pair's change explained as a holder's
+                                cleaning pass on a build with no maintenance
+                                status (checks.json observation.cleaning_pass):
+                                (line, None) or (None, why not)
+  cleaning_note(vol, lines)     C5's note of one volume's pairs so explained
   releases(recs)                [(invoke seq, complete seq, source, target)] of
                                 each delete that releases a restore target
                                 from its source (checks.json release_on_delete)
@@ -291,6 +299,311 @@ def account_head_writes(before, after, d, retired, alone):
     return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
 
 
+# --- the old build's cleaning pass (checks.json observation.cleaning_pass) ---
+
+# The verbs that run against a serving holder and never start, stop or
+# replace its process: they leave the build holder_builds knows in place.
+# Any other operation on the volume (a stop, a move, a delete, a fault, a
+# kill or restart reaching it) leaves the build unknown until the next
+# launch completes ok.
+HOLDER_KEPT = ('write', 'read', 'flush', 'cut', 'snapshot', 'snapshot_delete', 'restore', 'release', 'create',
+               'verify', 'verify_orphans', 'maintenance', 'observe')
+_cleaning = None
+
+
+_DECIMAL = re.compile(r'[1-9][0-9]*|0')
+
+
+def _ident(pid, start):
+    """A holder process's identity (pid, start) as the records carry it, or
+    None when either is missing or malformed: the pid a positive int (the
+    healthy record's holders) or the same number as a decimal string (a
+    launch's result.pid, a unit_restart's new_pid); the start a decimal
+    string (/proc/PID/stat's starttime, as result.pid_start, new_start and
+    the healthy record's start carry it). Returned as (pid, start) strings."""
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        pid = str(pid)
+    elif not (isinstance(pid, str) and _DECIMAL.fullmatch(pid) and pid != '0'):
+        return None
+    if not (isinstance(start, str) and _DECIMAL.fullmatch(start)):
+        return None
+    return pid, start
+
+
+def holder_builds(recs):
+    """{observation seq: build} for each observe record of a volume: the
+    build its holder runs, or None, FAIL-CLOSED. A build is established only
+    by
+      a launch of the volume's holder (launch_key: an attach of it, or a
+      restart naming it) answered ok with its result.build and the
+      process's identity (result.pid, result.pid_start), when that launch
+      is the LATEST launch invoked for the volume, no other launch of it is
+      still open, and nothing that can end or replace the holder reached
+      the volume after that launch was invoked; or
+      a unit_restart record naming the volume (result.volume) whose launch
+      answered ok and that records the build and the new identity
+      (result.build, new_pid, new_start).
+    It is cleared (None) by: a launch invoked (until it completes as
+    above), the completion of any launch that is not the latest one, an
+    operation on the volume outside HOLDER_KEPT (a kill or restart by
+    kill_scope; one naming no volume, a fault, a unit_restart naming no
+    volume: every volume), a unit_restart naming the volume without the
+    build and identity, and a healthy record showing the volume's holder
+    with another identity than the launch recorded. While any launch of the
+    volume is open its observations get None."""
+    build, out, inv_of = {}, {}, {}
+    latest, pending, dirty = {}, {}, {}
+    everyone = 0   # the seq of the last operation that reached every volume
+
+    def clear(vol, seq):
+        dirty[vol] = seq
+        build[vol] = None
+
+    def clear_all(seq):
+        nonlocal everyone
+        everyone = seq
+        for vol in list(build):
+            clear(vol, seq)
+    for r in recs:
+        res = r.get('result') or {}
+        if r['kind'] == 'invoke':
+            inv_of[r['seq']] = r
+            key = launch_key(r)
+            if key is not None and key[1] == 'blockvolume':
+                vol = key[0]
+                latest[vol] = r['seq']
+                pending.setdefault(vol, set()).add(r['seq'])
+                build[vol] = None
+                continue
+            if r.get('verb') in HOLDER_KEPT:
+                continue
+            if r.get('verb') in ('kill', 'restart'):
+                scope = kill_scope(r)
+            else:
+                scope = {r['volume']} if r.get('volume') else None
+            if scope is None:
+                clear_all(r['seq'])
+            else:
+                for vol in scope:
+                    clear(vol, r['seq'])
+        elif r['kind'] == 'complete':
+            inv = inv_of.get(r.get('of'))
+            key = launch_key(inv) if inv is not None else None
+            if key is None or key[1] != 'blockvolume':
+                continue
+            vol, s = key[0], inv['seq']
+            pending.get(vol, set()).discard(s)
+            b, ident = res.get('build'), _ident(res.get('pid'), res.get('pid_start'))
+            ok = (s == latest.get(vol) and not pending.get(vol) and max(dirty.get(vol, 0), everyone) < s
+                  and r.get('outcome') == 'ok' and isinstance(b, str) and b and ident is not None)
+            if ok:
+                build[vol] = (b, ident)
+            else:
+                clear(vol, r['seq'])
+        elif r['kind'] == 'observe' and r.get('verb') == 'unit_restart':
+            vol = res.get('volume')
+            if not isinstance(vol, str) or not vol:
+                clear_all(r['seq'])
+                continue
+            b, ident = res.get('build'), _ident(res.get('new_pid'), res.get('new_start'))
+            if res.get('launch') == 'ok' and isinstance(b, str) and b and ident is not None and not pending.get(vol):
+                build[vol] = (b, ident)
+            else:
+                clear(vol, r['seq'])
+        elif r['kind'] == 'observe' and r.get('verb') == 'healthy':
+            holders = res.get('holders')
+            for vol, h in (holders.items() if isinstance(holders, dict) else ()):
+                cur = build.get(vol)
+                if cur is not None and (not isinstance(h, dict) or _ident(h.get('pid'), h.get('start')) != cur[1]):
+                    clear(vol, r['seq'])
+        elif r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
+            cur = build.get(r['volume'])
+            out[r['seq']] = cur[0] if cur is not None and not pending.get(r['volume']) else None
+    return out
+
+
+def _typed_holder(obs):
+    """Whether an observation's holder field carries the holder's typed
+    record (/status/durable ProcessID, HeadWrites, UnknownOutcome, or
+    Maintenance's lastPass)."""
+    h = (obs.get('result') or {}).get('holder')
+    return isinstance(h, dict) and (bool(h.get('process_id')) or isinstance(h.get('head_writes'), dict)
+                                    or isinstance(h.get('unknown_outcome'), dict) or isinstance(h.get('last_pass'), dict))
+
+
+HEAD_DIAG_KEYS = ('claim_id', 'activity', 'position', 'current', 'snapshots')
+
+
+def _bytes(v, n):
+    """A Go byte array as encoding/json prints it: a list of n ints 0..255."""
+    return isinstance(v, list) and len(v) == n and all(_int(x) is not None and 0 <= x < 256 for x in v)
+
+
+def _root(v):
+    """A RootName as the observation records it: {"Hash": 32 bytes}
+    (core/frontend/chunkstore/layout/layout.go:364, :43 at v1.0.0)."""
+    return isinstance(v, dict) and set(v) == {'Hash'} and _bytes(v['Hash'], 32)
+
+
+def _meta(m):
+    """A SnapshotMeta as decoded (layout/head.go:82-87 at v1.0.0, no
+    omitempty): CreatedNs and ExpiresNs ints, Class a string (empty is a
+    class), Labels an object of strings or null."""
+    return (isinstance(m, dict) and set(m) == {'CreatedNs', 'Class', 'ExpiresNs', 'Labels'}
+            and _int(m['CreatedNs']) is not None and _int(m['ExpiresNs']) is not None and isinstance(m['Class'], str)
+            and (m['Labels'] is None or (isinstance(m['Labels'], dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in m['Labels'].items()))))
+
+
+def _dependent(d):
+    """A Dependent as decoded (layout/head.go:38-42 at v1.0.0, no
+    omitempty): Target a non-empty string, TargetID a VolumeID (16 bytes,
+    layout/volume.go:24), Root a root."""
+    return (isinstance(d, dict) and set(d) == {'Target', 'TargetID', 'Root'} and isinstance(d['Target'], str) and d['Target'] != ''
+            and _bytes(d['TargetID'], 16) and _root(d['Root']))
+
+
+def _snapshot(sn):
+    """A Snapshot as decoded (layout/head.go:47-52 at v1.0.0): Root, Position
+    (an int), Meta, Dependents (a list of dependents, or null)."""
+    return (isinstance(sn, dict) and set(sn) == {'Root', 'Position', 'Meta', 'Dependents'} and _root(sn['Root'])
+            and _int(sn['Position']) is not None and _meta(sn['Meta'])
+            and (sn['Dependents'] is None or (isinstance(sn['Dependents'], list) and all(_dependent(d) for d in sn['Dependents']))))
+
+
+def _head_recorded(res):
+    """Why the raw HEAD an observation records is not complete enough for
+    the cleaning signature, or None. Every compared field must be PRESENT
+    and of its type: head gen, epoch (ints), holder (a non-empty string),
+    state (a string); head_diag claim_id (a string), activity (an object
+    with its kind, a string, and its session a string when present: the
+    session is omitempty, layout/head.go:29-31), position (an int), current
+    (a root, or null: no image yet, layout/head.go:150), snapshots (an
+    object, or null: none), each snapshot whole with its nested fields
+    (_snapshot: Root; Position; Meta with CreatedNs, Class, ExpiresNs and
+    Labels, null allowed; Dependents null, [] or each with Target, TargetID
+    and Root: none of them omitempty at v1.0.0); and the snapshot names the
+    observation records equal to head_diag's. A missing field is missing
+    evidence, never equal to another missing one."""
+    head, diag = res.get('head'), res.get('head_diag')
+    if not isinstance(head, dict):
+        return 'no HEAD'
+    for k, ok in (('gen', lambda v: _int(v) is not None), ('epoch', lambda v: _int(v) is not None),
+                  ('holder', lambda v: isinstance(v, str) and v != ''), ('state', lambda v: isinstance(v, str))):
+        if k not in head or not ok(head[k]):
+            return 'HEAD %s %s' % (k, 'not recorded' if k not in head else 'is %r' % (head[k],))
+    if not isinstance(diag, dict):
+        return 'no head_diag'
+    missing = [k for k in HEAD_DIAG_KEYS if k not in diag]
+    if missing:
+        return 'head_diag %s not recorded' % ', '.join(missing)
+    act = diag['activity']
+    if not isinstance(diag['claim_id'], str) or _int(diag['position']) is None or not (diag['current'] is None or _root(diag['current'])) \
+            or not isinstance(act, dict) or not isinstance(act.get('kind'), str) or not isinstance(act.get('session', ''), str):
+        return 'head_diag claim_id, position, current or activity not of its type: %r' % ({k: diag[k] for k in HEAD_DIAG_KEYS if k != 'snapshots'},)
+    snaps = diag['snapshots']
+    if snaps is not None and not isinstance(snaps, dict):
+        return 'head_diag snapshots is %r' % (snaps,)
+    for name, sn in (snaps or {}).items():
+        if not _snapshot(sn):
+            return 'head_diag snapshot %s not recorded whole (Root, Position, Meta: CreatedNs, Class, ExpiresNs, Labels; Dependents: Target, TargetID, Root): %r' % (name, sn)
+    if not isinstance(res.get('snapshots'), list) or sorted(res['snapshots']) != sorted(snaps or {}):
+        return 'the snapshot names %r are not head_diag\'s %r' % (res.get('snapshots'), sorted(snaps or {}))
+    return None
+
+
+def cleaning_pass(before, after, sa, sb, diff, builds):
+    """Whether the change of a baseline pair (two observations of a volume
+    with no operation on it between: before, after; their compared parts
+    sa, sb; the changed parts diff) is the holder's own cleaning pass on a
+    build that reports no maintenance (checks.json observation.cleaning_pass,
+    the architect's ruling). Returns (line, None) when every changed part is
+    explained, else (None, why not). All of:
+      the build: the holder ran the same build at both observations
+        (builds: holder_builds, fail-closed), one the row lists as having
+        no maintenance status, and neither observation's holder field
+        carries a typed record; where the build reports maintenance, only
+        that record may explain a change, never this signature;
+      the record: every compared HEAD field present and of its type on both
+        sides (_head_recorded): a missing field is never equal to another;
+      the signature: HEAD's generation rose, and every other HEAD field the
+        observation records is equal: epoch, holder, state (deleting or
+        not) and head_diag's claim id, position, current root and
+        snapshots (each snapshot's root, position, meta and dependents);
+        activity idle at the earlier observation; an EVEN rise with
+        activity idle at the later one (whole passes: the begin and the end
+        are one HEAD write each), an ODD rise only with activity clean and
+        a session at the later one (a pass caught mid-way);
+      the listing: unchanged, or names under removes_prefix removed and
+        nothing else (no name added, none removed elsewhere);
+      no other part changed (snapshot names, workspace, directories).
+    Not checked: whether the removed names were unreachable from the
+    current root and every snapshot (the observation does not record the
+    roots' contents); that rests on the read checkers (the row's
+    not_judged)."""
+    if _cleaning is None:
+        return None, 'no cleaning_pass row'
+    bb, ba = builds.get(before['seq']), builds.get(after['seq'])
+    if bb is None or bb != ba:
+        return None, "the holder's build is not known at both observations"
+    if bb not in _cleaning['builds']:
+        return None, 'the holder ran build %s, which reports maintenance: only its typed record explains a change' % bb
+    if _typed_holder(before) or _typed_holder(after):
+        return None, "an observation carries the holder's typed record: only that record explains a change"
+    if 'head' not in diff or set(diff) - {'head', 'files'}:
+        return None, 'changed parts %s, not HEAD and the listing alone' % ', '.join(diff)
+    for side, obs in (('earlier', before), ('later', after)):
+        why = _head_recorded(obs.get('result') or {})
+        if why is not None:
+            return None, 'the %s observation (seq %d): %s' % (side, obs['seq'], why)
+    hb, ha = sa.get('head'), sb.get('head')
+    if not (isinstance(hb, tuple) and isinstance(ha, tuple) and len(hb) == len(ha) == 5 and hb[0] == ha[0] == 'head'):
+        return None, 'HEAD not recorded in both'
+    if hb[2:] != ha[2:]:
+        return None, 'HEAD epoch, holder or state changed'
+    if not (_int(hb[1]) is not None and _int(ha[1]) is not None) or ha[1] <= hb[1]:
+        return None, 'HEAD generation did not rise'
+    d = ha[1] - hb[1]
+    db, da = (before.get('result') or {}).get('head_diag'), (after.get('result') or {}).get('head_diag')
+    if not (isinstance(db, dict) and isinstance(da, dict) and all(k in db and k in da for k in HEAD_DIAG_KEYS)):
+        return None, 'head_diag (%s) not recorded in both' % ', '.join(HEAD_DIAG_KEYS)
+    other = sorted(k for k in set(db) | set(da) if k != 'activity' and db.get(k) != da.get(k))
+    if other:
+        return None, 'HEAD %s changed' % ', '.join(other)
+    ab, aa = db['activity'], da['activity']
+
+    def idle(a):
+        return isinstance(a, dict) and a.get('kind') == 'idle' and not a.get('session')
+    if not idle(ab):
+        return None, 'activity %r at the earlier observation, not idle' % (ab,)
+    if d % 2 == 0 and not idle(aa):
+        return None, 'an even generation rise of %d with activity %r at the later observation, not idle' % (d, aa)
+    if d % 2 == 1 and not (isinstance(aa, dict) and aa.get('kind') == 'clean' and isinstance(aa.get('session'), str) and aa['session']):
+        return None, 'an odd generation rise of %d with activity %r at the later observation, not a cleaning session' % (d, aa)
+    removed = []
+    if 'files' in diff:
+        fb, fa = sa.get('files'), sb.get('files')
+        if not (isinstance(fb, tuple) and isinstance(fa, tuple)):
+            return None, 'the listing not recorded in both'
+        rest = list(fb)
+        for name in fa:
+            if name not in rest:
+                return None, 'the listing gained %s' % name
+            rest.remove(name)
+        removed = rest
+        outside = [n for n in removed if not n.startswith(_cleaning['removes_prefix'])]
+        if outside:
+            return None, 'the listing lost %s, outside %s' % (', '.join(outside), _cleaning['removes_prefix'])
+    return ('observations seq %d, %d: HEAD generation +%d (activity %s at the later observation), %d name(s) under %s removed, holder build %s (%s, no maintenance status)'
+            % (before['seq'], after['seq'], d, aa.get('kind'), len(removed), _cleaning['removes_prefix'], bb, _cleaning['builds'][bb])), None
+
+
+def cleaning_note(vol, lines):
+    """C5's note for one volume's baseline pairs explained as cleaning passes:
+    the count, each pair, and what C5 did not check."""
+    return "baseline: %s explained by cleaning pass (old build): %d (%s); the removed names' reachability is not checked by C5: %s" % (
+        vol, len(lines), '; '.join(lines), _cleaning['not_judged'] if _cleaning else '')
+
+
 def no_such_volume(res, vol):
     """The show answered that the master has no record of vol."""
     se = res.get('show_error')
@@ -345,6 +658,8 @@ _time_derived = {}
 # C5 ruling on #200): {field: (lease ns, serving bound ns)}.
 _outage_derived = {}
 OUTAGE_KEYS = {'why', 'cite', 'lease_seconds', 'serving_bound_seconds', 'bound_cite'}
+CLEANING_KEYS = {'builds', 'pass_cite', 'activity_cite', 'removes_prefix', 'removes_cite', 'not_judged', 'why'}
+CLEANING_BUILD_KEYS = {'build', 'release', 'cite'}
 
 
 def placement_rows(checks):
@@ -379,7 +694,7 @@ def placement_rows(checks):
 
 def bind(checks):
     """Take the product facts this module reads from checks.json."""
-    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
+    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, _cleaning, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
     masters = [t['name'] for t in checks.get('fault_targets', []) if t.get('role') == 'master']
     _master = masters[0] if masters else None
     _placement = placement_rows(checks)
@@ -412,6 +727,19 @@ def bind(checks):
             raise ValueError('release_on_delete: keys %s, part head, moves gen, per_release a positive int, outcomes within ok and unknown, '
                              'restored_outcomes ["ok"], a cite' % sorted(RELEASE_KEYS))
         _release = rel
+    _cleaning = None
+    cl = (checks.get('observation') or {}).get('cleaning_pass')
+    if cl is not None:
+        builds = cl.get('builds') if isinstance(cl, dict) else None
+        if (not isinstance(cl, dict) or set(cl) != CLEANING_KEYS or not isinstance(builds, list) or not builds
+                or any(not isinstance(b, dict) or set(b) != CLEANING_BUILD_KEYS or not re.fullmatch(r'[0-9a-f]{40}', str(b['build']))
+                       or not b['release'] or not b['cite'] for b in builds)
+                or len({b['build'] for b in builds}) != len(builds)
+                or not isinstance(cl['removes_prefix'], str) or len(cl['removes_prefix']) < 2 or not cl['removes_prefix'].endswith('/')
+                or not all(isinstance(cl[k], str) and cl[k] for k in ('pass_cite', 'activity_cite', 'removes_cite', 'not_judged', 'why'))):
+            raise ValueError('cleaning_pass: keys %s; builds a non-empty list of {%s} (a 40-hex commit, once each); removes_prefix a directory ("<name>/"); '
+                             'the cites, not_judged and why non-empty' % (sorted(CLEANING_KEYS), ', '.join(sorted(CLEANING_BUILD_KEYS))))
+        _cleaning = dict(cl, builds={b['build']: b['release'] for b in builds})
     _restart_allow = {}
     for r in (checks.get('observation') or {}).get('across_master_restart') or []:
         extra = set(r) - RESTART_ALLOW_KEYS

@@ -5833,3 +5833,338 @@ class NH(unittest.TestCase):
             if name != 'NH':
                 self.assertEqual((with_[name]['verdict'], with_[name].get('judged'), len(with_[name]['findings'])),
                                  (without[name]['verdict'], without[name].get('judged'), len(without[name]['findings'])), (name, with_[name], without[name]))
+
+
+CLEANING_FIXTURE = Path(__file__).resolve().parent / 'testdata' / 't5-s1-cleaning-pass.json'
+V100 = 'bef007fddf341944faa2eb0ed36e1b3aefda96e8'   # v1.0.0: no maintenance status
+NEWER = 'c4b7c0c4c01a4be49e1a3977361446edeb8081c2'  # a later build that reports it
+
+
+class CleaningPass(unittest.TestCase):
+    """checks.json observation.cleaning_pass, the architect's ruling: a
+    baseline pair whose holder ran, by the launch records, a build that
+    reports no maintenance status (v1.0.0), and whose observations carry no
+    typed holder record, is explained when it differs by a cleaning pass
+    alone: HEAD's generation risen (even with activity idle at both ends,
+    odd only with a cleaning session open at the later one), every other
+    HEAD field equal, the listing unchanged or less pool names. C5 names the
+    count per volume. Green: the real T5 S1 pair (gen 12 -> 14, four pool
+    names removed). Red controls: every other HEAD change, an odd rise with
+    activity idle, a build that reports maintenance, a typed record, an
+    unknown build, a listing change outside the pool."""
+
+    PID, START = '214699', '1620365'   # the launch's identity, as the real attach recorded it
+
+    @staticmethod
+    def attach(name, vol='v1'):
+        return {'_name': name, 'kind': 'invoke', 'op': 'HolderInterface.Start', 'verb': 'attach', 'volume': vol, 'args': {}}
+
+    @classmethod
+    def done(cls, name, outcome='ok', build=V100, pid=PID, start=START, verb='attach', vol='v1'):
+        res = {k: v for k, v in (('build', build), ('pid', pid), ('pid_start', start)) if v is not None}
+        return {'_of': name, 'kind': 'complete', 'op': 'HolderInterface.Start', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': res}
+
+    def records(self, edit=None, build=V100, launch='ok', between=(), extra=(), pre=None, mid=()):
+        """The real pair's two observations of v1 after `pre` (raw records,
+        a complete naming its invoke by _of = the invoke's _name; default: an
+        attach of v1 completed `launch` on `build` with the real identity,
+        then `between`, each (verb, volume, args) an invoke and its ok
+        complete); `mid`, raw records, between the two observations; then
+        `extra` (each complete of the invoke before it)."""
+        fx = json.loads(CLEANING_FIXTURE.read_text(encoding='utf-8'))
+        b, a = copy.deepcopy(fx['before']), copy.deepcopy(fx['after'])
+        if edit is not None:
+            edit(b, a)
+        recs, names = [], {}
+
+        def add(r):
+            r = copy.deepcopy(r)
+            r['seq'] = len(recs) + 1
+            r.setdefault('mono_ns', r['seq'])
+            if '_name' in r:
+                names[r.pop('_name')] = r['seq']
+            if '_of' in r:
+                r['of'] = names[r.pop('_of')]
+            recs.append(r)
+            return r
+        if pre is None:
+            pre = [] if launch is None else [self.attach('a'), self.done('a', outcome=launch, build=build or None)]
+            for i, (verb, vol, args) in enumerate(between):
+                pre += [{'_name': 'b%d' % i, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args},
+                        {'_of': 'b%d' % i, 'kind': 'complete', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': 'ok', 'result': {}}]
+        for r in pre:
+            add(r)
+        add({'kind': 'observe', 'verb': 'observe', 'volume': 'v1', 'from_mono_ns': 0, 'result': b})
+        for r in mid:
+            add(r)
+        add({'kind': 'observe', 'verb': 'observe', 'volume': 'v1', 'from_mono_ns': 0, 'result': a})
+        last_invoke = None
+        for r in extra:
+            r = add(r)
+            if r['kind'] == 'invoke':
+                last_invoke = r['seq']
+            elif r['kind'] == 'complete' and 'of' not in r:
+                r['of'] = last_invoke
+        add({'kind': 'end'})
+        return recs
+
+    def judge(self, **kw):
+        cleaned = {}
+        got = hc.baseline(hc.read_history(dump(self.records(**kw))), None, cleaned)
+        return got, cleaned
+
+    def assertExplained(self, **kw):
+        (checked, f), cleaned = self.judge(**kw)
+        self.assertEqual((checked, f), (1, []), cleaned)
+        self.assertEqual(list(cleaned), ['v1'])
+        return cleaned['v1'][0]
+
+    def assertStaysUnknown(self, name, extra=(), **kw):
+        (checked, f), cleaned = self.judge(extra=extra, **kw)
+        self.assertEqual(checked, 1, name)
+        self.assertEqual(cleaned, {}, name)
+        self.assertTrue(f and f[0].startswith('baseline: v1 changed with no operation on it ('), (name, f))
+        # and through C5 with a judged refusal elsewhere: UNKNOWN, no cleaning note
+        v = hc.check(dump(self.records(extra=list(extra) + list(self.REFUSAL), **kw)))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', (name, v))
+        # (an overlapping launch history is UNKNOWN before the baseline: one at a time only)
+        self.assertTrue(v['findings'][0].startswith(('baseline: v1 changed with no operation on it (', 'operations overlap on v1')), (name, v))
+        self.assertFalse(any('explained by cleaning pass' in x for x in v['findings']), (name, v))
+
+    def test_green_the_real_s1_pair_is_explained_and_named(self):
+        line = self.assertExplained()
+        self.assertIn('HEAD generation +2 (activity idle at the later observation), 4 name(s) under pool/ removed', line)
+        self.assertIn('holder build %s (v1.0.0, no maintenance status)' % V100, line)
+
+    REFUSAL = (
+        {'kind': 'observe', 'verb': 'observe', 'volume': 'v0', 'from_mono_ns': 0,
+         'result': {'workspace': {'exit': 0, 'text': ws_text(volume='v0')}, 'head': {'gen': 4, 'epoch': 1, 'holder': 'a/r1', 'state': ''}, 'files': FILES}},
+        {'kind': 'invoke', 'op': 'X.Y', 'verb': 'write', 'volume': 'v0', 'args': NEG},
+        {'kind': 'complete', 'op': 'X.Y', 'verb': 'write', 'volume': 'v0', 'outcome': 'refused', 'result': {}},
+        {'kind': 'observe', 'verb': 'observe', 'volume': 'v0', 'from_mono_ns': 0,
+         'result': {'workspace': {'exit': 0, 'text': ws_text(volume='v0')}, 'head': {'gen': 4, 'epoch': 1, 'holder': 'a/r1', 'state': ''}, 'files': FILES}})
+
+    def test_green_c5_judges_the_run_and_reports_the_count(self):
+        # A refusal elsewhere, judged; the pass on v1 is reported, not silent.
+        v = hc.check(dump(self.records(extra=self.REFUSAL)))['C5']
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+        note = [x for x in v['findings'] if x.startswith('baseline: v1 explained by cleaning pass (old build): 1 (')]
+        self.assertEqual(len(note), 1, v)
+        self.assertIn('reachability is not checked by C5', note[0])
+        self.assertIn('C0, C1 and DUR', note[0])
+        # red: the same run with the holder on a build that reports maintenance
+        v = hc.check(dump(self.records(extra=self.REFUSAL, build=NEWER)))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(v['findings'][0].startswith('baseline: v1 changed with no operation on it (head, files; '), v)
+        self.assertFalse(any('explained by cleaning pass' in x for x in v['findings']), v)
+
+    def test_red_another_head_field_changed(self):
+        def bump_hash(h):
+            h['Hash'][0] ^= 1
+        seeds = {
+            'position': lambda b, a: a['head_diag'].update(position=a['head_diag']['position'] + 1),
+            'current root': lambda b, a: bump_hash(a['head_diag']['current']),
+            'a snapshot root': lambda b, a: bump_hash(a['head_diag']['snapshots']['pre']['Root']),
+            'a snapshot position': lambda b, a: a['head_diag']['snapshots']['pre'].update(Position=22),
+            'a snapshot meta': lambda b, a: a['head_diag']['snapshots']['pre']['Meta'].update(Class='pinned'),
+            'dependents': lambda b, a: a['head_diag']['snapshots']['pre'].update(Dependents=[{'Target': 'v3', 'TargetID': 'x', 'Root': {'Hash': [0] * 32}}]),
+            'a snapshot added in HEAD': lambda b, a: a['head_diag']['snapshots'].update(extra=dict(a['head_diag']['snapshots']['pre'])),
+            'epoch': lambda b, a: a['head'].update(epoch=2),
+            'holder': lambda b, a: a['head'].update(holder='b-v1/r1'),
+            'state (deleting)': lambda b, a: a['head'].update(state='deleting'),
+            'claim id': lambda b, a: a['head_diag'].update(claim_id='0' * 32),
+            'head_diag not recorded': lambda b, a: a.pop('head_diag'),
+        }
+        for name, seed in seeds.items():
+            self.assertStaysUnknown(name, edit=seed)
+
+    def test_red_the_generation_and_activity_rules(self):
+        clean = {'kind': 'clean', 'session': 'c-0123'}
+        self.assertStaysUnknown('odd rise, activity idle', edit=lambda b, a: a['head'].update(gen=13))
+        self.assertStaysUnknown('even rise, a session open at the later one', edit=lambda b, a: a['head_diag'].update(activity=dict(clean)))
+        self.assertStaysUnknown('odd rise, a cleaning without a session', edit=lambda b, a: (a['head'].update(gen=13), a['head_diag'].update(activity={'kind': 'clean'})))
+        self.assertStaysUnknown('odd rise, a snapshot session', edit=lambda b, a: (a['head'].update(gen=13), a['head_diag'].update(activity={'kind': 'snap', 'session': 's-1'})))
+        self.assertStaysUnknown('earlier activity not idle', edit=lambda b, a: b['head_diag'].update(activity=dict(clean)))
+        self.assertStaysUnknown('no rise, names removed', edit=lambda b, a: a['head'].update(gen=12))
+        self.assertStaysUnknown('the generation went down', edit=lambda b, a: a['head'].update(gen=10))
+        # green: an odd rise with the cleaning session open at the later one
+        # (a pass caught mid-way), and two whole passes
+        line = self.assertExplained(edit=lambda b, a: (a['head'].update(gen=13), a['head_diag'].update(activity=dict(clean))))
+        self.assertIn('HEAD generation +1 (activity clean at the later observation)', line)
+        self.assertIn('HEAD generation +4', self.assertExplained(edit=lambda b, a: a['head'].update(gen=16)))
+
+    def test_red_the_listing_and_other_parts(self):
+        def root(r):
+            return next(n for n in r['files'] if n.startswith('root/'))
+        self.assertStaysUnknown('a name added', edit=lambda b, a: a['files'].append('pool/0/9-' + '0' * 64))
+        self.assertStaysUnknown('a name removed outside the pool', edit=lambda b, a: a['files'].remove(root(a)))
+        self.assertStaysUnknown('snapshot names', edit=lambda b, a: a.update(snapshots=['pre', 'x']))
+        self.assertStaysUnknown('workspace', edit=lambda b, a: a.update(workspace={'exit': 0, 'text': ws_text(state='revoking')}))
+        self.assertStaysUnknown('directories', edit=lambda b, a: a.update(dirs=['v1-ffffffff']))
+        # green: the generation alone, nothing removed
+        self.assertIn('0 name(s) under pool/ removed', self.assertExplained(edit=lambda b, a: a.update(files=list(b['files']))))
+
+    def test_red_the_build_rule(self):
+        # Where the build reports maintenance, only its typed record explains:
+        # gen +2 on such a holder with no typed record stays UNKNOWN.
+        self.assertStaysUnknown('a build that reports maintenance, no typed record', build=NEWER)
+        typed = {'process_id': 'p1', 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': None, 'passes_ok': 0}
+        self.assertStaysUnknown('a typed record later', edit=lambda b, a: a.update(holder=dict(typed)))
+        self.assertStaysUnknown('a typed record earlier', edit=lambda b, a: b.update(holder=dict(typed)))
+        self.assertStaysUnknown('no launch recorded', launch=None)
+        self.assertStaysUnknown('a launch with no build', build='')
+        self.assertStaysUnknown('a launch that did not answer ok', launch='unknown')
+        self.assertStaysUnknown('a kill of the holder after its launch', between=(('kill', '', {'process': 'blockvolume:0', 'volume': 'v1'}),))
+        self.assertStaysUnknown('a kill naming no volume after its launch', between=(('kill', '', {'process': 'blockvolume:7'}),))
+        self.assertStaysUnknown('a stop after its launch', between=(('stop', 'v1', {}),))
+        self.assertStaysUnknown('a fault after its launch', between=(('fault_apply', '', {'fault_key': 'x'}),))
+        # operations that keep the holder (a write, a cut, a snapshot) do not
+        self.assertExplained(between=(('write', 'v1', {'lba': 0}), ('cut', 'v1', {}), ('snapshot', 'v1', {'name': 'x'})))
+        # a master restart touches no holder; another volume's kill neither
+        self.assertExplained(between=(('restart', '', {'process': 'blockmaster'}), ('kill', '', {'process': 'blockvolume:1', 'volume': 'v2'})))
+        # the launch must record the process's identity
+        self.assertStaysUnknown('a launch with no pid', pre=[self.attach('a'), self.done('a', pid=None)])
+        self.assertStaysUnknown('a launch with no start', pre=[self.attach('a'), self.done('a', start=None)])
+
+    def test_red_a_stale_launch_completion_establishes_nothing(self):
+        # Review P1-1: a completion sets the build only when its launch is the
+        # latest invoked for the volume, no other launch of it is open, and
+        # nothing that can end or replace the holder came after its invoke.
+        restart = {'_name': 'b', 'kind': 'invoke', 'op': 'HolderInterface.Start', 'verb': 'restart', 'volume': '',
+                   'args': {'process': 'blockvolume:0', 'volume': 'v1'}}
+        # A, then B invoked, A completes OLD, the pair while B is open, then B completes
+        self.assertStaysUnknown('A completes while B is open; B completes after the pair', pre=[self.attach('a'), dict(restart), self.done('a')],
+                                extra=[self.done('b', verb='restart', vol='')])
+        # B completes first while A is still open, then A late: neither establishes
+        self.assertStaysUnknown('B completes while A is open', pre=[self.attach('a'), dict(restart), self.done('b', verb='restart', vol='')])
+        self.assertStaysUnknown('A completes late, after B', pre=[self.attach('a'), dict(restart), self.done('b', verb='restart', vol=''), self.done('a')])
+        # A, then a kill, fault or stop reaching v1, then A completes: no resurrection
+        for name, op in (('a scoped kill', ('kill', '', {'process': 'blockvolume:0', 'volume': 'v1'})),
+                         ('a fault', ('fault_apply', '', {'fault_key': 'x'})), ('a stop', ('stop', 'v1', {}))):
+            pre = [self.attach('a'), {'_name': 'k', 'kind': 'invoke', 'op': 'X.Y', 'verb': op[0], 'volume': op[1], 'args': op[2]},
+                   {'_of': 'k', 'kind': 'complete', 'op': 'X.Y', 'verb': op[0], 'volume': op[1], 'outcome': 'ok', 'result': {}}, self.done('a')]
+            self.assertStaysUnknown('A, %s, then A completes' % name, pre=pre)
+        # green: two launches one after the other, the later one completed
+        self.assertExplained(pre=[self.attach('a'), self.done('a'), dict(restart), self.done('b', verb='restart', vol='')])
+
+    def test_red_a_unit_restart_without_its_build(self):
+        # Review P1-2: the unit relaunches a holder with its recorded command
+        # line; after an in-place rename that may be another build. Without
+        # the build and identity on the record, the build is unknown.
+        install = {'kind': 'observe', 'verb': 'binary_install', 'result': {'name': 'blockvolume', 'product_sha': NEWER}}
+
+        def unit(**kw):
+            r = {'volume': 'v1', 'exit_status': 75, 'old_pid': self.PID, 'old_start': self.START, 'launch': 'ok', 'new_pid': '300', 'new_start': '400'}
+            r.update(kw)
+            return {'kind': 'observe', 'client': 'runner', 'verb': 'unit_restart', 'result': {k: v for k, v in r.items() if v is not None}}
+        base = [self.attach('a'), self.done('a')]
+        self.assertStaysUnknown('rename, then a unit restart with no build', pre=base + [install, unit()])
+        self.assertStaysUnknown('a unit restart with no build, between the pair', mid=[unit()])
+        self.assertStaysUnknown('a unit restart whose launch is unknown', pre=base + [unit(launch='unknown', build=V100)])
+        self.assertStaysUnknown('a unit restart with no new identity', pre=base + [unit(build=V100, new_pid=None, new_start=None)])
+        self.assertStaysUnknown('a unit restart naming another build', pre=base + [unit(build=NEWER)])
+        self.assertStaysUnknown('a unit restart naming no volume', pre=base + [unit(volume=None, build=V100)])
+        # with the OLD build recorded on it, still allowed
+        self.assertIn('holder build %s' % V100, self.assertExplained(pre=base + [unit(build=V100)]))
+        # another volume's unit restart leaves v1 alone
+        self.assertExplained(pre=base + [unit(volume='v2')])
+        # a healthy record showing v1's holder with another identity than its launch
+        healthy = lambda pid, start: {'kind': 'observe', 'verb': 'healthy', 'result': {'holders': {'v1': {'pid': pid, 'start': start}}}}
+        self.assertStaysUnknown('a healthy record with a new holder pid', pre=base + [healthy(999, self.START)])
+        self.assertStaysUnknown('a healthy record with a new holder start', pre=base + [healthy(int(self.PID), '1')])
+        self.assertStaysUnknown('a healthy record with no identity', pre=base + [{'kind': 'observe', 'verb': 'healthy', 'result': {'holders': {'v1': {}}}}])
+        # malformed identities are not known: the launch's pid and start are
+        # decimal strings, the healthy record's pid an int (or the same string)
+        for name, pid, start in (('a pid object', {'n': 1}, self.START), ('a pid list', [1], self.START), ('a pid float', 214699.0, self.START),
+                                 ('a pid with a sign', '+214699', self.START), ('a pid 0', '0', self.START), ('a pid with spaces', ' 214699', self.START),
+                                 ('a start int', self.PID, 1620365), ('a start not decimal', self.PID, '0x18b9cd'), ('a start object', self.PID, {'s': 1})):
+            self.assertStaysUnknown('a launch with %s' % name, pre=[self.attach('a'), self.done('a', pid=pid, start=start)])
+        self.assertStaysUnknown('a unit restart with a malformed new pid', pre=base + [unit(build=V100, new_pid='p300')])
+        self.assertStaysUnknown('a healthy record with a malformed pid', pre=base + [healthy('214699x', self.START)])
+        self.assertExplained(pre=base + [healthy(self.PID, self.START)])   # the pid as a decimal string there too
+        self.assertExplained(pre=base + [healthy(int(self.PID), self.START)])   # the same process (pid an int there)
+
+    def test_red_a_missing_head_field_is_not_equal(self):
+        # Review P1-3: every compared field must be present, of its type, on
+        # both sides; two missing ones are missing evidence, not equal.
+        for field in ('epoch', 'holder', 'state'):
+            for sides in ('both', 'earlier', 'later'):
+                def edit(b, a, field=field, sides=sides):
+                    for r in {'both': (b, a), 'earlier': (b,), 'later': (a,)}[sides]:
+                        r['head'].pop(field)
+                self.assertStaysUnknown('HEAD %s removed (%s)' % (field, sides), edit=edit)
+            for bad in (None, 'x' if field == 'epoch' else 1, True):
+                self.assertStaysUnknown('HEAD %s %r on both' % (field, bad), edit=lambda b, a, f=field, v=bad: (b['head'].update({f: v}), a['head'].update({f: v})))
+        self.assertStaysUnknown('HEAD holder empty on both', edit=lambda b, a: (b['head'].update(holder=''), a['head'].update(holder='')))
+        for key in ('claim_id', 'activity', 'position', 'current', 'snapshots'):
+            self.assertStaysUnknown('head_diag %s removed on both' % key, edit=lambda b, a, k=key: (b['head_diag'].pop(k), a['head_diag'].pop(k)))
+        self.assertStaysUnknown('position null on both', edit=lambda b, a: (b['head_diag'].update(position=None), a['head_diag'].update(position=None)))
+        self.assertStaysUnknown('activity without its kind', edit=lambda b, a: (b['head_diag'].update(activity={}), a['head_diag'].update(activity={})))
+        self.assertStaysUnknown('a current root of the wrong shape', edit=lambda b, a: (b['head_diag'].update(current={'Hash': [1]}), a['head_diag'].update(current={'Hash': [1]})))
+        for key in ('Root', 'Position', 'Meta', 'Dependents'):
+            self.assertStaysUnknown('snapshot %s removed on both' % key,
+                                    edit=lambda b, a, k=key: (b['head_diag']['snapshots']['pre'].pop(k), a['head_diag']['snapshots']['pre'].pop(k)))
+        self.assertStaysUnknown('a snapshot recorded as null on both',
+                                edit=lambda b, a: (b['head_diag']['snapshots'].update(pre=None), a['head_diag']['snapshots'].update(pre=None)))
+        self.assertStaysUnknown('the snapshot names not head_diag\'s', edit=lambda b, a: (b.update(snapshots=[]), a.update(snapshots=[])))
+        # green: a volume with no image yet and no snapshot is recorded whole
+        self.assertExplained(edit=lambda b, a: [r['head_diag'].update(current=None, snapshots=None) or r.update(snapshots=[]) for r in (b, a)])
+
+    # A dependent as the real run recorded one (v1.0.0 layout/head.go:38-42).
+    DEPENDENT = {'Target': 'v3', 'TargetID': [44, 208, 112, 189, 197, 234, 186, 109, 200, 160, 211, 186, 152, 186, 218, 154],
+                 'Root': {'Hash': [79, 124, 61, 115, 173, 71, 240, 191, 143, 46, 174, 189, 167, 154, 43, 20,
+                                   64, 87, 119, 115, 71, 111, 140, 243, 11, 151, 221, 212, 101, 79, 15, 47]}}
+
+    def test_red_an_incomplete_nested_snapshot_field_is_not_equal(self):
+        # Review P2: SnapshotMeta (CreatedNs, Class, ExpiresNs, Labels) and
+        # Dependent (Target, TargetID, Root) have no omitempty at v1.0.0
+        # (layout/head.go:82-87, :38-42): each nested key is required with
+        # its decoded type, per side and on both sides.
+        def sides(fn):
+            return {'both': lambda b, a: (fn(b), fn(a)), 'earlier': lambda b, a: fn(b), 'later': lambda b, a: fn(a)}
+
+        def snap(r):
+            return r['head_diag']['snapshots']['pre']
+        for key in ('CreatedNs', 'Class', 'ExpiresNs', 'Labels'):
+            for side, edit in sides(lambda r, k=key: snap(r)['Meta'].pop(k)).items():
+                self.assertStaysUnknown('Meta %s removed (%s)' % (key, side), edit=edit)
+        for name, bad in (('Meta {}', {}), ('CreatedNs a string', {'CreatedNs': '1', 'Class': '', 'ExpiresNs': 0, 'Labels': None}),
+                          ('Class null', {'CreatedNs': 1, 'Class': None, 'ExpiresNs': 0, 'Labels': None}),
+                          ('ExpiresNs a float', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0.5, 'Labels': None}),
+                          ('Labels a list', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0, 'Labels': []}),
+                          ('Labels of a number', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0, 'Labels': {'a': 1}}),
+                          ('an unknown Meta key', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0, 'Labels': None, 'X': 1})):
+            self.assertStaysUnknown('Meta: %s on both' % name, edit=sides(lambda r, m=bad: snap(r).update(Meta=dict(m)))['both'])
+        dep = self.DEPENDENT
+        for key in ('Target', 'TargetID', 'Root'):
+            short = {k: v for k, v in dep.items() if k != key}
+            for side, edit in sides(lambda r, d=short: snap(r).update(Dependents=[dict(d)])).items():
+                self.assertStaysUnknown('a dependent without %s (%s)' % (key, side), edit=edit)
+        for name, bad in (('[{}]', [{}]), ('Target empty', [dict(dep, Target='')]), ('TargetID 15 bytes', [dict(dep, TargetID=dep['TargetID'][:15])]),
+                          ('TargetID a string', [dict(dep, TargetID='2cd070bd')]), ('Root of 31 bytes', [dict(dep, Root={'Hash': dep['Root']['Hash'][:31]})]),
+                          ('a dependent null', [None]), ('Dependents an object', {'v3': dep})):
+            self.assertStaysUnknown('Dependents %s on both' % name, edit=sides(lambda r, d=bad: snap(r).update(Dependents=copy.deepcopy(d)))['both'])
+        self.assertStaysUnknown('a snapshot with an unknown key on both', edit=sides(lambda r: snap(r).update(X=1))['both'])
+        self.assertStaysUnknown('a root with an unknown key on both', edit=sides(lambda r: r['head_diag']['current'].update(X=1))['both'])
+        # greens: Labels null or of strings, Dependents null, [] or whole,
+        # Class empty (the fixture's), the idle session omitted (omitempty)
+        self.assertExplained(edit=sides(lambda r: snap(r)['Meta'].update(Labels={'k': 'v'}))['both'])
+        self.assertExplained(edit=sides(lambda r: snap(r).update(Dependents=[]))['both'])
+        self.assertExplained(edit=sides(lambda r: snap(r).update(Dependents=[copy.deepcopy(self.DEPENDENT)]))['both'])
+        self.assertExplained(edit=sides(lambda r: r['head_diag'].update(activity={'kind': 'idle'}))['both'])
+
+    def test_the_row_is_data_and_a_bad_row_does_not_load(self):
+        checks = json.loads((Path(hc.__file__).resolve().parent.parent / 'packs' / 'v3block' / 'product' / 'checks.json').read_text(encoding='utf-8'))
+        row = checks['observation']['cleaning_pass']
+        self.assertEqual(([b['build'] for b in row['builds']], [b['release'] for b in row['builds']], row['removes_prefix']), ([V100], ['v1.0.0'], 'pool/'))
+        for cite in ('layout_remote.go:625-672', 'layout/head.go:519-537', 'clean_b.go:28-65', 'provider.go:393-402'):
+            self.assertIn(cite, json.dumps(row))
+        for seed in (lambda r: r.pop('not_judged'), lambda r: r.update(extra='x'), lambda r: r.update(builds=[]),
+                     lambda r: r['builds'][0].update(build='v1.0.0'), lambda r: r['builds'].append(dict(r['builds'][0])),
+                     lambda r: r['builds'][0].pop('cite'), lambda r: r.update(removes_prefix='pool'), lambda r: r.update(removes_prefix='/'),
+                     lambda r: r.update(pass_cite='')):
+            bad = copy.deepcopy(checks)
+            seed(bad['observation']['cleaning_pass'])
+            with self.assertRaises(ValueError):
+                pb.bind(bad)
+        pb.bind(checks)

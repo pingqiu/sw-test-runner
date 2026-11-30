@@ -312,3 +312,87 @@ func TestKillCutNegativeReadsNeverAuthorizeSignal(t *testing.T) {
 		})
 	}
 }
+
+// sample_ms sets the pause after each sample that shows no in-flight cut
+// (T5 S1: about 5 ms, so a short staging is not missed); without it the
+// pause stays 20 ms, every other caller's cadence. The param is recorded in
+// the kill's invoke args only when given. Red controls: a value outside
+// 1..1000 ms or not whole milliseconds is refused before any command runs.
+func TestKillCutSampleIntervalParam(t *testing.T) {
+	for _, tc := range []struct {
+		param    string
+		want     time.Duration
+		recorded any
+	}{
+		{"", 20 * time.Millisecond, nil},
+		{"5", 5 * time.Millisecond, float64(5)},
+		{"1000", time.Second, float64(1000)},
+	} {
+		t.Run("sample_ms="+tc.param, func(t *testing.T) {
+			started := make(chan struct{})
+			// The counters never rise: no sample is in flight, so every
+			// sample is followed by the pause.
+			n := &cutCrashNode{status: `{"Stats":{"StagedChunks":1,"CutSeq":7}}`, after: `{"head":{"Gen":9,"Position":42}}`, signal: "sent " + cmdline(holderArgv), started: started}
+			var pauses []time.Duration
+			oldNode, oldRun, oldPause := opNode, cutCrashRun, cutCrashPause
+			defer func() { opNode, cutCrashRun, cutCrashPause = oldNode, oldRun, oldPause }()
+			opNode = func(*tr.ActionContext, string) (runner, error) { return n, nil }
+			cutCrashRun = func(ctx context.Context, _ *tr.ActionContext, _ tr.Action) error {
+				close(started)
+				<-ctx.Done()
+				return nil
+			}
+			cutCrashPause = func(_ context.Context, d time.Duration) bool {
+				pauses = append(pauses, d)
+				return len(pauses) < 3
+			}
+			a, path, _ := faultSetup(t)
+			for k, v := range eqBaseVars() {
+				a.Vars[k] = v
+			}
+			params := map[string]string{"process": "blockvolume:0", "trigger": "counters"}
+			if tc.param != "" {
+				params["sample_ms"] = tc.param
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out, err := v3OpKillCut(ctx, a, tr.Action{Params: params})
+			if err != nil || out["value"] == tr.OutcomeOK {
+				t.Fatalf("no trigger credited or failed: %v %v", out, err)
+			}
+			if len(pauses) != 3 {
+				t.Fatalf("pauses %v, want 3", pauses)
+			}
+			for _, d := range pauses {
+				if d != tc.want {
+					t.Fatalf("paused %s between samples, want %s", d, tc.want)
+				}
+			}
+			if strings.Contains(strings.Join(n.calls, "\n"), "kill -KILL") {
+				t.Fatal("signal sent without trigger")
+			}
+			for _, r := range closeRecords(t, a, path) {
+				if r.Kind == tr.HistoryInvoke && r.Verb == "kill" {
+					if got, ok := r.Args["sample_ms"]; ok != (tc.recorded != nil) || got != tc.recorded {
+						t.Fatalf("invoke args sample_ms %v (present %v), want %v", got, ok, tc.recorded)
+					}
+				}
+			}
+		})
+	}
+	for _, bad := range []string{"0", "1001", "5ms", "-1", "+5", " 5", "x"} {
+		n := &cutCrashNode{}
+		oldNode := opNode
+		opNode = func(*tr.ActionContext, string) (runner, error) { return n, nil }
+		a, path, _ := faultSetup(t)
+		for k, v := range eqBaseVars() {
+			a.Vars[k] = v
+		}
+		_, err := v3OpKillCut(context.Background(), a, tr.Action{Params: map[string]string{"process": "blockvolume:0", "trigger": "counters", "sample_ms": bad}})
+		opNode = oldNode
+		closeRecords(t, a, path)
+		if err == nil || !strings.Contains(err.Error(), "sample_ms") || len(n.calls) != 0 {
+			t.Errorf("sample_ms %q: err %v, calls %q", bad, err, n.calls)
+		}
+	}
+}
