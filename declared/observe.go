@@ -14,11 +14,14 @@ package declared
 //     OnNotRun (the command could not run) give the fields otherwise.
 //   - "lines": when the command ran, Into is {"exit": code, "text": the
 //     first Lines lines of stdout}, and with StderrLines also "stderr": the
-//     first StderrLines lines of stderr.
+//     first StderrLines lines of stderr. Fields, templates only (the step's
+//     params: what was asked, such as a depth), are written beside it
+//     whatever the answer.
 //   - "json_strings": stdout is a JSON list of strings, into Into; when the
 //     command fails or the answer is not such a list, ErrorInto is Error.
 //
-// A step's When skips it; a derived value, or a computed configuration
+// A step's When skips it, as does any condition of WhenAll that does not
+// hold (every one must); a derived value, or a computed configuration
 // key, a step names that cannot be had puts its error in the step's ErrorInto and the command does not
 // run.
 
@@ -44,6 +47,7 @@ type Step struct {
 	Netns                 string `json:"netns,omitempty"`
 	Name                  string `json:"name"`
 	When                  *Cond  `json:"when,omitempty"`
+	WhenAll               []Cond `json:"when_all,omitempty"`
 	Command               []Word `json:"command"`
 	RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
 	Cite                  string `json:"cite"`
@@ -284,14 +288,23 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 	from, fromWall := actx.History.Now(), time.Now().UnixNano()
 	for i := range a.Steps {
 		st := &a.Steps[i]
+		conds := st.WhenAll
 		if st.When != nil {
-			hold, err := s.holds(st.When)
+			conds = append([]Cond{*st.When}, conds...)
+		}
+		skip := false
+		for j := range conds {
+			hold, err := s.holds(&conds[j])
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", a.Action, err)
 			}
 			if !hold {
-				continue
+				skip = true
+				break
 			}
+		}
+		if skip {
+			continue
 		}
 		cmd, err := s.command(st.Command)
 		if err != nil {
@@ -362,6 +375,9 @@ func (s *scope) read(res map[string]any, r Read, stdout, stderr string, code int
 		}
 		return s.fill(res, r.Fields, data)
 	case "lines":
+		if err := s.fill(res, r.Fields, nil); err != nil {
+			return err
+		}
 		if runErr == nil {
 			first := func(s string, n int) []string {
 				lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
@@ -441,6 +457,11 @@ func (a *Action) checkObserve(defined func(map[string]bool) func(string) error) 
 				return fmt.Errorf("%s: %w", at, err)
 			}
 		}
+		for _, c := range st.WhenAll {
+			if err := base("{{" + c.Field + "}}"); err != nil {
+				return fmt.Errorf("%s: when_all: %w", at, err)
+			}
+		}
 		if err := base(st.Netns); err != nil {
 			return fmt.Errorf("%s: netns: %w", at, err)
 		}
@@ -490,6 +511,14 @@ func (a *Action) checkObserve(defined func(map[string]bool) func(string) error) 
 		case "lines":
 			if r.Into == "" || r.Lines <= 0 || r.StderrLines < 0 {
 				return fmt.Errorf("%s: lines needs into and lines", at)
+			}
+			for k, o := range r.Fields {
+				if o.Template == nil || k == r.Into {
+					return fmt.Errorf("%s: a lines read's fields are templates beside %s, not %q", at, r.Into, k)
+				}
+			}
+			if err := outs(r.Fields); err != nil {
+				return fmt.Errorf("%s: %w", at, err)
 			}
 		case "json_strings":
 			if r.Into == "" || r.ErrorInto == "" {
