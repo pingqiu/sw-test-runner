@@ -698,61 +698,6 @@ func TestWriteRoundIsOneWriterProcessPerVolume(t *testing.T) {
 	}
 }
 
-// The writer's answer is judged per block, in order: a block with its sum is written; the first block without one is
-// unknown (it may hold either value); the blocks after it were not attempted and keep what they held.
-func TestWriteRoundJudgesEachBlock(t *testing.T) {
-	s := &vsSet{Bin: "/b", Blocks: 16384}
-	ls := lbas(s.Blocks)
-	want := func(v *vsVolume, lba uint64) string { return setBlockSHA(setBlockTag(v.Name, "r2", lba)) }
-	key := func(lba uint64) string { return strconv.FormatUint(lba, 10) }
-	nl := string(rune(10))
-	for name, c := range map[string]struct {
-		answer fakeAnswer
-		detail string
-	}{
-		"the second block failed": {fakeAnswer{out: "", code: 1}, "ERROR write"},
-		"no answer at all":        {fakeAnswer{out: "", code: 137}, "no answer"},
-		"a wrong sum":             {fakeAnswer{out: ""}, "the writer wrote"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			v := &vsVolume{Name: "v002", NQN: "nqn.y", Expect: map[string][]string{key(ls[2]): {"old"}}}
-			a := c.answer
-			switch name {
-			case "the second block failed":
-				a.out = fmt.Sprintf("%d %s%s%d ERROR write: input/output error%s", ls[0], want(v, ls[0]), nl, ls[1], nl)
-			case "a wrong sum":
-				a.out = fmt.Sprintf("%d %s%s%d %s%s", ls[0], want(v, ls[0]), nl, ls[1], strings.Repeat("0", 64), nl)
-			}
-			n := (&fakeNode{}).on("/sys/class/nvme", ok("nvme1n1\n")).on("/b/vsblocks", a)
-			o := s.writeRound(context.Background(), n, v, "r2")
-			if o.Result != "unknown" || !strings.Contains(o.Detail, c.detail) {
-				t.Fatalf("outcome %+v", o)
-			}
-			first := 1
-			if name == "no answer at all" {
-				first = 0
-			}
-			for i, lba := range ls {
-				got := v.Expect[key(lba)]
-				switch {
-				case i < first:
-					if len(got) != 1 || got[0] != want(v, lba) {
-						t.Errorf("written lba %d: %v", lba, got)
-					}
-				case i == first:
-					if !setContains(got, want(v, lba)) {
-						t.Errorf("unknown lba %d does not allow the new value: %v", lba, got)
-					}
-				default:
-					if lba == ls[2] && !(len(got) == 1 && got[0] == "old") {
-						t.Errorf("unattempted lba %d changed: %v", lba, got)
-					}
-				}
-			}
-		})
-	}
-}
-
 // vsblocks itself: each LBA=TAG block is TAG repeated to 4096 bytes at LBA x 4096, and its answer is that block's sum.
 func TestVsblocksWritesTheTaggedBlocks(t *testing.T) {
 	goBin, err := exec.LookPath("go")
@@ -788,5 +733,66 @@ func TestVsblocksWritesTheTaggedBlocks(t *testing.T) {
 	}
 	if b[4096] != 0 {
 		t.Fatal("an unnamed block was written")
+	}
+}
+
+// One writer process writes the whole round, so a missing answer proves nothing about the blocks after it: the writer
+// may have written them before its answer was lost or cut. Each block is judged on its own receipt: its sum credits
+// it, a wrong sum or no receipt makes it unknown (old or new); only an explicit "LBA ERROR" line proves the blocks
+// after it were not attempted (they keep what they held).
+func TestWriteRoundJudgesEachBlockOnItsOwnReceipt(t *testing.T) {
+	s := &vsSet{Bin: "/b", Blocks: 16384}
+	ls := lbas(s.Blocks)
+	nl := string(rune(10))
+	sum := func(v *vsVolume, lba uint64) string { return setBlockSHA(setBlockTag(v.Name, "r2", lba)) }
+	line := func(v *vsVolume, lba uint64) string { return fmt.Sprintf("%d %s%s", lba, sum(v, lba), nl) }
+	type state int
+	const (
+		isNew state = iota
+		isUnknown
+		isOld
+	)
+	for name, c := range map[string]struct {
+		answer func(v *vsVolume) fakeAnswer
+		want   [3]state
+	}{
+		"an error on the second block": {func(v *vsVolume) fakeAnswer {
+			return fakeAnswer{out: line(v, ls[0]) + fmt.Sprintf("%d ERROR write: input/output error%s", ls[1], nl), code: 1}
+		}, [3]state{isNew, isUnknown, isOld}},
+		"no answer at all": {func(v *vsVolume) fakeAnswer { return fakeAnswer{code: 137} }, [3]state{isUnknown, isUnknown, isUnknown}},
+		"the answer cut after the first block": {func(v *vsVolume) fakeAnswer {
+			return fakeAnswer{out: line(v, ls[0]), code: 255}
+		}, [3]state{isNew, isUnknown, isUnknown}},
+		"a wrong sum on the second block, right ones after": {func(v *vsVolume) fakeAnswer {
+			return fakeAnswer{out: line(v, ls[0]) + fmt.Sprintf("%d %s%s", ls[1], strings.Repeat("0", 64), nl) + line(v, ls[2])}
+		}, [3]state{isNew, isUnknown, isNew}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := &vsVolume{Name: "v002", NQN: "nqn.y", Expect: map[string][]string{}}
+			for _, lba := range ls {
+				v.Expect[strconv.FormatUint(lba, 10)] = []string{"old"}
+			}
+			n := (&fakeNode{}).on("/sys/class/nvme", ok("nvme1n1\n")).on("/b/vsblocks", c.answer(v))
+			if o := s.writeRound(context.Background(), n, v, "r2"); o.Result != "unknown" {
+				t.Fatalf("outcome %+v", o)
+			}
+			for i, lba := range ls {
+				got := v.Expect[strconv.FormatUint(lba, 10)]
+				switch c.want[i] {
+				case isNew:
+					if len(got) != 1 || got[0] != sum(v, lba) {
+						t.Errorf("block %d should be credited: %v", i, got)
+					}
+				case isUnknown:
+					if len(got) != 2 || !setContains(got, "old") || !setContains(got, sum(v, lba)) {
+						t.Errorf("block %d should be unknown (old or new): %v", i, got)
+					}
+				case isOld:
+					if len(got) != 1 || got[0] != "old" {
+						t.Errorf("block %d was not attempted and should keep its value: %v", i, got)
+					}
+				}
+			}
+		})
 	}
 }
