@@ -5,7 +5,7 @@
 # the pinned weed executable. The completed runner bundle is judged separately.
 
 name: v3block-g5-soak
-timeout: 13h
+timeout: 14h
 always_timeout: 5m
 
 env:

@@ -5,6 +5,10 @@ import sys
 import subprocess
 import yaml  # PyYAML, also required by the scenario tooling
 
+# Five-minute smoke: 122 iterations / 291.509713682 cycle seconds.
+# Half of that rate over twelve hours, rounded down; at least ten snapshot rounds.
+MIN_ITERATIONS = 9039
+
 
 def judge(bundle):
     root = Path(bundle)
@@ -22,10 +26,6 @@ def judge(bundle):
     coverage = json.loads((root / "loop-coverage.json").read_text())
     if coverage["ended"] != "duration":
         raise ValueError("loop did not finish its duration")
-    # One hundred iterations ensure ten snapshot rounds and retention deletion.
-    # The smoke must measure the rate; this is a structural minimum, not a rate claim.
-    if coverage["declared_never_run"] != [] or type(coverage["iterations"]) is not int or coverage["iterations"] < 100:
-        raise ValueError("incomplete workload coverage")
     phases = {}
     last = None
     snapshots = conflicts = 0
@@ -50,6 +50,8 @@ def judge(bundle):
         raise ValueError("history is not closed")
     if phases["sweep"] - phases["cycle"] < 12 * 3600 * 10**9:
         raise ValueError("less than twelve hours in the workload cycle")
+    if coverage["declared_never_run"] != [] or type(coverage["iterations"]) is not int or coverage["iterations"] < MIN_ITERATIONS:
+        raise ValueError("incomplete workload coverage")
     counts = json.loads((root / "answer-counts.json").read_text())
     ratio = counts["snapshot_head_conflict"]
     if type(ratio["conflicts"]) is not int or ratio["conflicts"] != 0:
