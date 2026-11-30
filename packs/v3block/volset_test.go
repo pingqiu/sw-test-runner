@@ -589,3 +589,73 @@ os.path.exists=lambda p: step>=2 if p==sys.argv[3] else realexists(p)
 		}
 	}
 }
+
+// A pid replaced between its command match and its start-time read is not admitted: the match is bracketed by two
+// start-time reads that must name the same process, so a foreign process is never credited as a holder.
+func TestHostSamplerBracketsTheHolderMatch(t *testing.T) {
+	got := samplerHarness(t, `import builtins,io,os,sys,time
+realopen=builtins.open; reallist=os.listdir; realexists=os.path.exists
+step=0; reads=[0]
+def holder():
+    reads[0]+=1
+    return reads[0]<=1
+def fakeopen(path,*args,**kw):
+    if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
+    if path=="/proc/1/cmdline": return io.BytesIO(b"/owned/blockvolume\0" if holder() else b"/other/process\0")
+    if path=="/proc/1/stat": return io.StringIO("1 (x) S "+" ".join(["0"]*18)+(" 777 0" if holder() else " 999 0"))
+    if path=="/proc/1/status": return io.StringIO("VmRSS: 9999999 kB\n")
+    return realopen(path,*args,**kw)
+def listing(path):
+    if path=="/proc": return ["1"]
+    if path=="/proc/1/fd": return list(range(900))
+    return reallist(path)
+def sleep(n):
+    global step
+    step+=1
+builtins.open=fakeopen; os.listdir=listing; time.sleep=sleep
+time.monotonic=lambda: float(step)
+os.path.exists=lambda p: step>=3 if p==sys.argv[3] else realexists(p)
+`)
+	if got.RSS != 0 || got.FDs != 0 {
+		t.Fatalf("a process replaced between its match and its start read was credited: rss %v MiB, fds %d", got.RSS, got.FDs)
+	}
+	if got.EmptyTicks < 1 {
+		t.Fatalf("no holder admitted, but no empty tick counted: %+v", got)
+	}
+}
+
+// A rescan whose fresh holder cannot be read either is an incomplete tick, counted, never a silent complete sample.
+func TestHostSamplerCountsAnIncompleteResample(t *testing.T) {
+	got := samplerHarness(t, `import builtins,io,os,sys,time
+realopen=builtins.open; reallist=os.listdir; realexists=os.path.exists
+step=0
+def stat(start): return io.StringIO("1 (x) S "+" ".join(["0"]*18)+" "+start+" 0")
+def fakeopen(path,*args,**kw):
+    if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
+    if path=="/proc/1/cmdline": return io.BytesIO(b"/other/process\0" if step>=2 else b"/owned/blockvolume\0")
+    if path=="/proc/1/stat": return stat("999" if step>=2 else "777")
+    if path=="/proc/1/status": return io.StringIO("VmRSS: 1024 kB\n")
+    if path=="/proc/2/cmdline": return io.BytesIO(b"/owned/blockvolume\0")
+    if path=="/proc/2/stat": return stat("555")
+    if path=="/proc/2/status":
+        if step==2: raise OSError("unreadable")
+        return io.StringIO("VmRSS: 2048 kB\n")
+    return realopen(path,*args,**kw)
+def listing(path):
+    if path=="/proc": return ["1","2"] if step>=2 else ["1"]
+    if path in ("/proc/1/fd","/proc/2/fd"): return [0,1,2]
+    return reallist(path)
+def sleep(n):
+    global step
+    step+=1
+builtins.open=fakeopen; os.listdir=listing; time.sleep=sleep
+time.monotonic=lambda: float(step)
+os.path.exists=lambda p: step>=4 if p==sys.argv[3] else realexists(p)
+`)
+	if got.IncompleteTicks < 1 || got.Rescans < 1 {
+		t.Fatalf("a failed resample was not counted as incomplete: %+v", got)
+	}
+	if got.RSS != 2 {
+		t.Fatalf("the fresh holder was not credited once readable: %+v", got)
+	}
+}
