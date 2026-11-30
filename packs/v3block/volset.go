@@ -1312,7 +1312,12 @@ sys.exit(1 if pids or nqns else 0)
 // cached with its start time (field 22 of /proc/PID/stat), admitted only when
 // the start time read before and after its command matched is the same: a
 // listed pid that has exited, or now names another process, is not a holder.
-// An unreadable holders file is counted (list_errors) and the last list kept. A tick reads only the
+// An unreadable holders file is counted (list_errors) and the last list kept.
+// CPU: each tick adds the host's busy and total jiffies; each holder's own
+// utime+stime is credited by its change between two ticks of the same identity
+// (time before it was first sampled is not counted); the runner pid (5th
+// argument, empty when the runner is not on this host) is credited with its
+// utime+stime+cutime+cstime change since the start, while it stays the runner. A tick reads only the
 // cached holders, crediting a measurement only when the start time read before
 // and after it is the cached one; a replaced, vanished or unreadable holder
 // makes the tick rescan and resample on the fresh list (counted: rescans); a
@@ -1326,15 +1331,24 @@ sys.exit(1 if pids or nqns else 0)
 // sampler's own cost.
 const hostSampler = `import sys,time,os,json
 binary,out,stop,holders=sys.argv[1:5]
+runner=(sys.argv[5:6] or [""])[0]
+try:
+    CLK=os.sysconf("SC_CLK_TCK")
+except (AttributeError,ValueError,OSError):
+    CLK=100
 def cpu():
     f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
     return sum(f),f[3]+f[4]
-def ident(p):
+def statf(p):
     try:
         s=open("/proc/"+p+"/stat").read()
-        return s[s.rindex(")")+2:].split()[19]
+        f=s[s.rindex(")")+2:].split()
+        return f[19],int(f[11])+int(f[12]),int(f[13])+int(f[14])
     except (OSError,ValueError,IndexError):
         return None
+def ident(p):
+    r=statf(p)
+    return r[0] if r else None
 def scan():
     global pids
     try:
@@ -1352,7 +1366,7 @@ def scan():
         if ident(p)==st: found[p]=st
     return found
 def measure(cache):
-    rss=fds=0; stale=False
+    rss=fds=0; stale=False; jif={}
     for p,st in cache.items():
         if ident(p)!=st: stale=True; continue
         try:
@@ -1361,27 +1375,42 @@ def measure(cache):
                 if line.startswith("VmRSS:"): r=int(line.split()[1])
             f=len(os.listdir("/proc/"+p+"/fd"))
         except (OSError,UnicodeError): stale=True; continue
-        if ident(p)!=st: stale=True; continue
-        rss+=r; fds+=f
-    return rss,fds,stale
+        r2=statf(p)
+        if not r2 or r2[0]!=st: stale=True; continue
+        rss+=r; fds+=f; jif[(p,st)]=r2[1]
+    return rss,fds,stale,jif
+prev_jif={}; holders_j=0
+def account(jif):
+    global prev_jif,holders_j
+    for k,j in jif.items():
+        if k in prev_jif and j>=prev_jif[k]: holders_j+=j-prev_jif[k]
+    prev_jif=jif
+    peak["holders_cpu_s"]=holders_j/CLK
 pids={}; tick=0
 def processes():
     global pids
     if tick%5==0: pids=scan()
-    rss,fds,stale=measure(pids)
+    rss,fds,stale,jif=measure(pids)
     if stale:
         peak["rescans"]+=1
-        pids=scan(); rss,fds,stale=measure(pids)
+        pids=scan(); rss,fds,stale,jif=measure(pids)
         if stale: peak["incomplete_ticks"]+=1
+    account(jif)
     if not pids: peak["empty_ticks"]+=1
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0,capacity_cpu_s=0,busy_cpu_s=0,holders_cpu_s=0,runner_cpu_s=None,runner_lost=False,sampler_cpu_s=0)
 try:
     os.nice(-5-os.nice(0)); peak["nice"]=os.nice(0)
 except (OSError,AttributeError) as e:
     peak["nice_error"]=str(e)
 t0,i0=cpu()
+busy_j=cap_j=0; rbase=None
+if runner:
+    r=statf(runner)
+    if r: rbase=(r[0],r[1]+r[2]); peak["runner_cpu_s"]=0.0
+    else: peak["runner_lost"]=True
+ot=os.times(); own0=ot[0]+ot[1]
 open(out+".ready","x").close()
 end=start+7200
 while True:
@@ -1399,6 +1428,13 @@ while True:
     peak["rss_mib"]=max(peak["rss_mib"],rss)
     peak["open_fds"]=max(peak["open_fds"],fds)
     peak["cpu_busy_pct"]=max(peak["cpu_busy_pct"],100*(1-(i1-i0)/max(1,t1-t0)))
+    busy_j+=(t1-t0)-(i1-i0); cap_j+=t1-t0
+    peak["busy_cpu_s"]=busy_j/CLK; peak["capacity_cpu_s"]=cap_j/CLK
+    if rbase:
+        r=statf(runner)
+        if r and r[0]==rbase[0]: peak["runner_cpu_s"]=(r[1]+r[2]-rbase[1])/CLK
+        else: peak["runner_lost"]=True; rbase=None
+    ot=os.times(); peak["sampler_cpu_s"]=ot[0]+ot[1]-own0
     with open(out+".tmp","w") as f: json.dump(peak,f)
     os.replace(out+".tmp",out)
     t0,i0=t1,i1
