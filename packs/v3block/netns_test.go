@@ -536,7 +536,7 @@ func TestT8ScenarioGatesAndHealthyAfterTheReconnect(t *testing.T) {
 	}
 	// Past the fence: the sleep, a read of host 0's volume, then the write,
 	// each with the short I/O bound; the span check before the end.
-	if !strings.Contains(got, "exec v3_op_read v3_op_write v3_op_observe v3_op_observe v3_op_fault_restore_net") {
+	if !strings.Contains(got, "exec v3_op_read v3_op_write v3_op_observe v3_op_observe v3_op_cut_look v3_op_fault_restore_net") {
 		t.Fatalf("no read past the fence before the write: %s", got)
 	}
 	if !strings.Contains(got, "v3_op_observe exec exec") {
