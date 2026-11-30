@@ -1298,32 +1298,55 @@ sys.exit(1 if pids or nqns else 0)
 `
 
 // hostSampler samples the host CPU and this run's blockvolume RSS/fds each
-// second. Matching the executable follows replacement PIDs after restarts/moves.
+// second. Matching the executable follows replacement PIDs after restarts/moves:
+// the matching PIDs are found by a full /proc scan every 5th tick, or at once
+// when a cached one has gone, so a tick otherwise reads only the holders.
+// It raises its own priority (nice -5; recorded, or why not) so a saturated
+// host delays it less, and records every tick gap above 1.5 s with its wall
+// time (gaps, the first 200) and its longest own read (scan_max_s): a gap can
+// then be placed in the run's phases, and told apart from the sampler's cost.
 const hostSampler = `import sys,time,os,json
 binary,out,stop=sys.argv[1:]
 def cpu():
     f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
     return sum(f),f[3]+f[4]
-def processes():
-    rss=fds=0
+def scan():
+    found=[]
     for p in os.listdir("/proc"):
         if not p.isdigit(): continue
         try:
-            if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()!=binary: continue
+            if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()==binary: found.append(p)
+        except (OSError,UnicodeError): pass
+    return found
+pids=[]; tick=0
+def processes():
+    global pids
+    if tick%5==0: pids=scan()
+    rss=fds=0; gone=False
+    for p in pids:
+        try:
             for line in open("/proc/"+p+"/status"):
                 if line.startswith("VmRSS:"): rss+=int(line.split()[1])
             fds+=len(os.listdir("/proc/"+p+"/fd"))
-        except (OSError,UnicodeError): pass
+        except (OSError,UnicodeError): gone=True
+    if gone: pids=scan()
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0)
+try:
+    os.nice(-5); peak["nice"]=os.nice(0)
+except (OSError,AttributeError) as e:
+    peak["nice_error"]=str(e)
 t0,i0=cpu()
 open(out+".ready","x").close()
 end=start+7200
 while True:
     time.sleep(max(0,next_tick-time.monotonic()))
+    s0=time.monotonic()
     t1,i1=cpu();rss,fds=processes()
-    now=time.monotonic(); next_tick+=1
+    now=time.monotonic(); next_tick+=1; tick+=1
+    peak["scan_max_s"]=max(peak["scan_max_s"],now-s0)
+    if now-last>1.5 and len(peak["gaps"])<200: peak["gaps"].append([round(time.time(),3),round(now-last,3)])
     peak["max_gap_s"]=max(peak["max_gap_s"],now-last);last=now
     peak["elapsed_s"]=now-start
     peak["stopped_unix"]=time.time()
