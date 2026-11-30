@@ -125,13 +125,17 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 		conflicting bool
 	}
 	latest := map[string]observed{}
-	// An asynchronous operation logs its completion under another operation
-	// ID with the request's correlation ID: the latest terminal time per
-	// correlation, resource and operation.
-	completed := map[string]time.Time{}
+	// Per operation chain (operation ID, resource, operation): its first event
+	// and whether any of its events is non-terminal. An asynchronous operation
+	// logs Started/Accepted under the request's operation ID and its
+	// completion as a chain of terminal events only, under another operation
+	// ID with the same correlation ID.
+	first := map[string]time.Time{}
+	nonTerminal := map[string]bool{}
 	// A VM create writes its OS disk implicitly, with no completion of that
-	// disk write: the latest successful delete per resource settles a write
-	// pending before it.
+	// disk write: the succeeded VM writes per correlation, and the latest
+	// successful delete per resource.
+	vmCreated := map[string]time.Time{}
 	removed := map[string]time.Time{}
 	var deleted, written time.Time
 	for _, event := range events {
@@ -156,10 +160,15 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 			old.conflicting = true
 			latest[key] = old
 		}
-		if event.CorrelationID != "" && terminalStatus(event.Status.Value) {
-			ckey := strings.ToLower(event.CorrelationID + "|" + event.ResourceID + "|" + op)
-			if at.After(completed[ckey]) {
-				completed[ckey] = at
+		if f, ok := first[key]; !ok || at.Before(f) {
+			first[key] = at
+		}
+		if !terminalStatus(event.Status.Value) {
+			nonTerminal[key] = true
+		}
+		if op == "microsoft.compute/virtualmachines/write" && strings.EqualFold(event.Status.Value, "Succeeded") && event.CorrelationID != "" {
+			if c := strings.ToLower(event.CorrelationID); at.After(vmCreated[c]) {
+				vmCreated[c] = at
 			}
 		}
 		if strings.HasSuffix(op, "/delete") && strings.EqualFold(event.Status.Value, "Succeeded") {
@@ -176,19 +185,50 @@ func classifySettlement(raw [3][]byte, rg, vm, sub string) (string, []string, st
 			}
 		}
 	}
-	for _, operation := range latest {
+	// Pending requests and completion chains per (correlation, resource,
+	// operation). Each request needs a completion of its own: sorted by
+	// time, they must alternate (each completion after its request's last
+	// event, before the next request's first), or the pairing is ambiguous.
+	type span struct{ from, to time.Time }
+	requests := map[string][]span{}
+	completions := map[string][]time.Time{}
+	for key, operation := range latest {
 		if operation.conflicting {
 			return unknown("conflicting latest activity statuses")
 		}
-		if terminalStatus(operation.event.Status.Value) {
-			continue
-		}
 		e := operation.event
-		ckey := strings.ToLower(e.CorrelationID + "|" + e.ResourceID + "|" + e.OperationName.Value)
-		if done, ok := completed[ckey]; e.CorrelationID != "" && ok && done.After(operation.at) {
+		if e.CorrelationID == "" {
+			if !terminalStatus(e.Status.Value) {
+				return unknown("mutation has no terminal activity status")
+			}
 			continue
 		}
-		if strings.HasSuffix(strings.ToLower(e.OperationName.Value), "/write") && removed[strings.ToLower(e.ResourceID)].After(operation.at) {
+		tuple := strings.ToLower(e.CorrelationID + "|" + e.ResourceID + "|" + e.OperationName.Value)
+		switch {
+		case !terminalStatus(e.Status.Value):
+			requests[tuple] = append(requests[tuple], span{first[key], operation.at})
+		case !nonTerminal[key]:
+			completions[tuple] = append(completions[tuple], first[key])
+		}
+	}
+	for tuple, reqs := range requests {
+		done := completions[tuple]
+		sort.Slice(reqs, func(i, j int) bool { return reqs[i].from.Before(reqs[j].from) })
+		sort.Slice(done, func(i, j int) bool { return done[i].Before(done[j]) })
+		paired := len(done) == len(reqs)
+		for i := 0; paired && i < len(reqs); i++ {
+			paired = done[i].After(reqs[i].to) && (i+1 == len(reqs) || done[i].Before(reqs[i+1].from))
+		}
+		if paired {
+			continue
+		}
+		// The implicit OS-disk write of a VM create: the VM write of the same
+		// correlation succeeded after the disk write began (a VM create
+		// succeeds only with its OS disk written), and the disk was deleted
+		// successfully after the disk write's last event.
+		parts := strings.SplitN(tuple, "|", 3)
+		if len(reqs) == 1 && parts[2] == "microsoft.compute/disks/write" &&
+			vmCreated[parts[0]].After(reqs[0].from) && removed[parts[1]].After(reqs[0].to) {
 			continue
 		}
 		return unknown("mutation has no terminal activity status")
