@@ -609,7 +609,7 @@
         {"name": "verify",
          "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "verify", "--volume", "{{volume.name}}-{{volume.layout8}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--depth", "{{depth}}", "--timeout", "30m"],
          "runner_deadline_seconds": 1900,
-         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; --depth meta or bindings: every named object exists, no chunk read (cmd/sw-block/chunk_verify.go:41, :64 at product main c4b7c0c4); no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
+         "cite": "cmd/sw-block/chunk.go:97-98 (dispatch); cmd/sw-block/chunk_verify.go:18-24 (read-only: VOLUME, HEAD, every root HEAD names, their segments and chunks; exit 0 clean, 3 findings, 1 could not complete, 2 usage), :40 (--depth data: every chunk's bytes hash to its name), all at product main 77bc0fd2; --depth meta or bindings: every named object exists, no chunk read (cmd/sw-block/chunk_verify.go:39 the flag, :56 meta and bindings are names only, at the pin); no --all-snapshots: the product refuses it since PR 779 (bad_request: verify checks every named snapshot itself)",
          "read": {"kind": "lines", "into": "verify", "lines": 100000, "stderr_lines": 8, "fields": {"verify_depth": "{{depth}}"},
            "stderr_why": "a pass that could not complete (exit 1) says why on stderr; a checker needs it to tell an incomplete pass from findings"}}
       ],
@@ -724,7 +724,7 @@
       "io": {
         "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/chunk_fill.py"}, "{{device}}", "{{chunks}}", "1024", "{{volume.name}}", "{{round}}"], "as_root": true,
         "runner_deadline_seconds": 7200, "within_param": "io_seconds",
-        "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); the chunk is 1024 blocks of 4096 bytes: core/frontend/durable/provider.go:75 (DefaultChunkBlocks), cmd/blockvolume/main.go:724 (the holder's), at product main c4b7c0c4; packs/v3block/scripts/chunk_fill.py (one process: the device's size checked first, one write per chunk, one fsync(2) last)",
+        "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); the chunk is 1024 blocks of 4096 bytes: core/frontend/durable/provider.go:74-75 (DefaultChunkBlocks), cmd/blockvolume/main.go:710 (the holder's), at the pin; packs/v3block/scripts/chunk_fill.py (one process: the device's size checked first, one write per chunk, one fsync(2) last)",
         "ok_stdout": "^[0-9a-f]{64}$",
         "failure": "fill exit {{exit}}: {{stderr_first_line}}",
         "result": {"digest": "{{io.stdout}}"}
@@ -794,7 +794,7 @@
           "when": {"field": "config.filer_metrics", "not_equals": ""},
           "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_metrics.py"}, "http://{{config.filer_metrics}}/metrics"],
           "runner_deadline_seconds": 30,
-          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:228-232 at product main c4b7c0c4), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
+          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:197-202, Put: the filer assigns, then the upload; at the pin), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
           "read": {
             "kind": "json_object",
             "schema": {"counters": "object"},
@@ -1048,7 +1048,7 @@
           "when": {"field": "volume.layout_id", "not_equals": ""},
           "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_metrics.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
           "runner_deadline_seconds": 30,
-          "cite": "core/host/volume/status_server.go:195-197 (GET /status: Memory, the process's memory at the time of the request), core/host/volume/memory_status.go:13-21 (ProcessMemoryStatus: HeapAllocBytes, HeapInuseBytes, HeapSysBytes, HeapReleasedBytes, SoftLimitBytes, RSSBytes, AnonymousRSSBytes); core/frontend/durable/provider.go:392-407 (GET /status/durable: Volumes[].Chunk.Stats), core/storage/chunk_seam.go:478-506 (the layer's counters: DirtyChunks, StagedChunks, KnownZeroChunks, ReconcileDone, ReconcileTotal, LastCut, CutSeq, AbsentChunks); all at product main c4b7c0c4",
+          "cite": "core/host/volume/status_server.go:191-192 (GET /status, :376: Memory, the process's memory at the time of the request), core/host/volume/memory_status.go:13-21 (ProcessMemoryStatus: HeapAllocBytes, HeapInuseBytes, HeapSysBytes, HeapReleasedBytes, SoftLimitBytes, RSSBytes, AnonymousRSSBytes); core/frontend/durable/provider.go:382 (GET /status/durable: Volumes[].Chunk), :393-398 (ChunkStatus.Stats), core/storage/chunk_seam.go:451-476 (the layer's counters: DirtyChunks, StagedChunks, KnownZeroChunks, ReconcileDone, ReconcileTotal, LastCut, CutSeq, AbsentChunks); all at the pin",
           "read": {
             "kind": "json_object",
             "schema": {"Memory": "object", "ChunkStats": "object", "Unread": "object"},
@@ -1065,7 +1065,7 @@
           "when": {"field": "volume.layout_id", "not_equals": ""},
           "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_head_size.py"}, "{{config.chunk_listing}}/{{volume.name}}-{{volume.layout8}}"],
           "runner_deadline_seconds": 30,
-          "cite": "core/frontend/chunkstore/layout/volume.go:55-61 (the store directory <name>-<first 8 hex of its id>), core/frontend/chunkstore/layout/head.go:71-73 (HEAD, inline, at most 64 KiB), core/frontend/chunkstore/layout_store.go:357 (the entry is written with FileSize = len(raw)), all at product main c4b7c0c4; read through the SeaweedFS filer's HTTP listing of that directory, its entry HEAD only",
+          "cite": "core/frontend/chunkstore/layout/volume.go:55-61 (the store directory <name>-<first 8 hex of its id>), core/frontend/chunkstore/layout/head.go:73 (HEAD, inline, at most MaxHeadBytes, 64 KiB), core/frontend/chunkstore/layout_store.go:346 (the entry is written with FileSize = len(raw)), all at the pin; read through the SeaweedFS filer's HTTP listing of that directory, its entry HEAD only",
           "read": {
             "kind": "json_object",
             "schema": {"entry": "object"},
@@ -1119,7 +1119,7 @@
           "when": {"field": "config.filer_metrics", "not_equals": ""},
           "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/filer_metrics.py"}, "http://{{config.filer_metrics}}/metrics"],
           "runner_deadline_seconds": 30,
-          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:228-232 at product main c4b7c0c4), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
+          "cite": "the SeaweedFS filer's Prometheus endpoint (weed filer -metricsPort, the address config filer_metrics): SeaweedFS_filerStore_request_total{store,type} counts the filer store's find, insert, update, delete and list operations, SeaweedFS_filer_request_total{code,type} its HTTP requests; the product reaches its store only through the filer (core/frontend/chunkstore/swfs.go:197-202, Put: the filer assigns, then the upload; at the pin), so these count the product's lookups, creates and reads of objects by the filer's own counters, not the product's",
           "read": {
             "kind": "json_object",
             "schema": {"counters": "object"},
@@ -1145,7 +1145,7 @@
         {
           "netns": "{{volume.netns}}", "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "cut", "--volume", "{{volume.name}}", "--status-addr", "{{volume.status_addr}}", "--timeout", "{{timeout_seconds}}s"],
           "runner_deadline_seconds": 30, "plus_param": {"name": "timeout_seconds", "default": 60},
-          "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout (default 60s): POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON), :44-100 (the ok body ChunkCutResponse: headGen, cutLSN, noop, fullHash and stats, ChunkCutStatsBody: candidateChunks, uploadedChunks, uploadedBytes, barrierPauseNs, totalNs and the rest), all at product main c4b7c0c4; cmd/sw-block/chunk_loop.go:84-91 (the CLI relays the holder's body to stdout)",
+          "cite": "cmd/sw-block/chunk.go:79-80 (dispatch), :187-204 (--volume, --status-addr, --min-lsn 0, --timeout (default 60s): POST /chunk/cut {volumeID, minLSN} to the holder's status address); core/host/volume/chunk_control.go:438-462 (the route: one quiesced cut, its result as JSON), :45-58 (the ok body ChunkCutResponse: headGen, cutLSN, noop, fullHash and stats), :63-100 (ChunkCutStatsBody: candidateChunks, uploadedChunks, uploadedBytes, barrierPauseNs, totalNs and the rest); cmd/sw-block/chunk.go:168-173 (chunkPost relays the holder's ok body to stdout); all at the pin (read_at)",
           "decode": {"kind": "error_body", "path": "ops chunk cut",
             "result_ok": {"stats": "stats", "noop": "noop", "full_hash": "fullHash", "head_gen": "headGen", "cut_lsn": "cutLSN"}}
         }
