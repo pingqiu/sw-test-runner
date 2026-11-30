@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -68,17 +69,47 @@ type StepPlus struct {
 }
 
 // Deadline is the step's runner deadline for a step whose params have the
-// values vals: its declared seconds plus PlusParam's.
+// values vals: its declared seconds plus PlusParam's. A value whose deadline
+// would not fit in a time.Duration gives the longest one (DeadlineChecked
+// refuses it; the observation checks every step before any runs).
 func (st *Step) Deadline(vals map[string]string) time.Duration {
-	d := time.Duration(st.RunnerDeadlineSeconds) * time.Second
-	if p := st.PlusParam; p != nil {
-		n, err := strconv.Atoi(vals[p.Name])
-		if err != nil {
-			n = p.Default
-		}
-		d += time.Duration(max(n, 0)*p.UnitSeconds) * time.Second
+	d, err := st.DeadlineChecked(vals)
+	if err != nil {
+		return time.Duration(math.MaxInt64)
 	}
 	return d
+}
+
+// DeadlineChecked is Deadline with checked arithmetic: an error when the
+// base plus the param times unit_seconds overflows a time.Duration.
+func (st *Step) DeadlineChecked(vals map[string]string) (time.Duration, error) {
+	n := 0
+	if p := st.PlusParam; p != nil {
+		v, err := strconv.Atoi(vals[p.Name])
+		if err != nil {
+			v = p.Default
+		}
+		n = max(v, 0)
+	}
+	return stepDeadline(st.RunnerDeadlineSeconds, n, st.PlusParam)
+}
+
+// stepDeadline is base seconds plus n units of p, checked: an error when
+// it overflows a time.Duration.
+func stepDeadline(base, n int, p *StepPlus) (time.Duration, error) {
+	limit := int64(math.MaxInt64 / int64(time.Second))
+	b, total := int64(base), int64(base)
+	if p != nil && n > 0 {
+		u := int64(p.UnitSeconds)
+		if u > 0 && int64(n) > (limit-b)/u {
+			return 0, fmt.Errorf("runner deadline of %d s plus %d x %d s overflows", base, n, u)
+		}
+		total = b + int64(n)*u
+	}
+	if total > limit {
+		return 0, fmt.Errorf("runner deadline of %d s overflows", total)
+	}
+	return time.Duration(total) * time.Second, nil
 }
 
 // Read turns one step's answer into result fields.
@@ -313,6 +344,13 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 	res := map[string]any{}
 	var abandoned []Proc
 	from, fromWall := actx.History.Now(), time.Now().UnixNano()
+	// Every step's runner deadline is computed before any step runs: one
+	// that would overflow refuses the observation with no command run.
+	for i := range a.Steps {
+		if _, err := a.Steps[i].DeadlineChecked(s.vals); err != nil {
+			return nil, fmt.Errorf("%s: step %s: %w", a.Action, a.Steps[i].Name, err)
+		}
+	}
 	for i := range a.Steps {
 		st := &a.Steps[i]
 		conds := st.WhenAll
@@ -480,12 +518,25 @@ func (a *Action) checkObserve(defined func(map[string]bool) func(string) error) 
 			return fmt.Errorf("%s: command, cite and a positive runner_deadline_seconds are required", at)
 		}
 		if p := st.PlusParam; p != nil {
-			isInt := false
-			for _, q := range a.Params {
-				isInt = isInt || (q.Name == p.Name && q.Kind == "int")
+			var q *Param
+			for j := range a.Params {
+				if a.Params[j].Name == p.Name && a.Params[j].Kind == "int" {
+					q = &a.Params[j]
+				}
 			}
-			if !isInt || p.Default < 0 || p.UnitSeconds < 1 {
+			if q == nil || p.Default < 0 || p.UnitSeconds < 1 {
 				return fmt.Errorf("%s: plus_param %q must name an int param, with a default of 0 or more and unit_seconds of 1 or more", at, p.Name)
+			}
+			// Bounded, and every value it allows (its max) fits with the
+			// base; the declared default is the param's own.
+			if q.Max == nil {
+				return fmt.Errorf("%s: plus_param %q names an int param with no max: its deadline would be unbounded", at, p.Name)
+			}
+			if _, err := stepDeadline(st.RunnerDeadlineSeconds, *q.Max, p); err != nil {
+				return fmt.Errorf("%s: plus_param %q at its max %d: %w", at, p.Name, *q.Max, err)
+			}
+			if d, err := strconv.Atoi(q.Default); q.Default != "" && (err != nil || d != p.Default) {
+				return fmt.Errorf("%s: plus_param %q default %d is not the param's default %q", at, p.Name, p.Default, q.Default)
 			}
 		}
 		if st.When != nil {

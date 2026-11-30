@@ -267,6 +267,23 @@ func TestStepPlusParamAndIntBounds(t *testing.T) {
 	if d := f.Actions[0].Steps[0].Deadline(map[string]string{"m": "90"}); d != 5500*time.Second {
 		t.Errorf("Deadline: %s", d)
 	}
+	// The declared default and the computed default deadline agree: base
+	// 100 s plus the param's default of 30 minutes.
+	if d := f.Actions[0].Steps[0].Deadline(map[string]string{}); d != (100+30*60)*time.Second {
+		t.Errorf("default deadline %s", d)
+	}
+	// Red, at run time: a value whose deadline overflows (a description the
+	// parser never accepted, built here) is refused with no command run.
+	big, max0, unit0 := 1000000000000, f.Actions[0].Params[1].Max, f.Actions[0].Steps[0].PlusParam.UnitSeconds
+	f.Actions[0].Params[1].Max = &big
+	f.Actions[0].Steps[0].PlusParam.UnitSeconds = 1000000000
+	if _, err := f.Actions[0].Steps[0].DeadlineChecked(map[string]string{"m": "10"}); err == nil {
+		t.Error("10 x 1e9 s did not overflow")
+	}
+	if _, calls, err := run("10"); err == nil || !strings.Contains(err.Error(), "overflows") || len(calls) != 0 {
+		t.Errorf("an overflowing deadline: %v, %d commands", err, len(calls))
+	}
+	f.Actions[0].Params[1].Max, f.Actions[0].Steps[0].PlusParam.UnitSeconds = max0, unit0
 	// Red: out of range, or not an int, is the runner's error before any command.
 	for _, m := range []string{"0", "601", "-5", "x", "30.5"} {
 		if _, calls, err := run(m); err == nil || len(calls) != 0 {
@@ -280,6 +297,12 @@ func TestStepPlusParamAndIntBounds(t *testing.T) {
 		"a default outside its bounds": {`"default": "30", "min": 1`, `"default": "0", "min": 1`},
 		"min above max":                {`"min": 1, "max": 600`, `"min": 601, "max": 600`},
 		"bounds on a string param":     {`{"name": "volume", "kind": "subject", "vars": true}`, `{"name": "volume", "kind": "subject", "vars": true, "min": 1}`},
+		// Checked arithmetic: every value the bounds allow must fit a
+		// time.Duration (10 units of 1e9 s overflow), the param is bounded,
+		// and the declared default is the param's own.
+		"max x unit overflows (10 x 1e9 s)":    {`"default": 30, "unit_seconds": 60}`, `"default": 30, "unit_seconds": 1000000000}`},
+		"an unbounded plus_param":              {`"min": 1, "max": 600`, `"min": 1`},
+		"a plus_param default not the param's": {`"plus_param": {"name": "m", "default": 30`, `"plus_param": {"name": "m", "default": 31`},
 	} {
 		if !strings.Contains(verifyDesc, bad[0]) {
 			t.Fatalf("%s: seed not in the green twin", name)
