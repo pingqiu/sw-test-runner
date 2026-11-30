@@ -30,7 +30,10 @@
 #
 # Short, for one exclusive host: a small op count and pool, and a cut rate
 # that gives the default seed two cuts (TestM2NetCutScenario). Gated on C0,
-# C1, C6 and NH; the cut-span check at the end fails the run, naming it,
+# C1, C6 and NH (checkers: each must PASS; a coverage result fails the run
+# too): so each cut needs at least one answer from host 1 for each cut-off
+# volume (NH V3: none is coverage, "V3 not exercised: no answer from
+# another host inside the cut"); the cut-span check at the end fails the run, naming it,
 # when any cut lasted past ctrl_loss_tmo minus the heal's wait.
 #
 # A run with fault_net_cut but no cut_volumes, or without the topology, or

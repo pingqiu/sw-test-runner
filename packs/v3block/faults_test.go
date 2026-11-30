@@ -1706,12 +1706,14 @@ func TestCutLookReadsOnlyTheHostsTheCutLeaves(t *testing.T) {
 // identity, serving_error. A second holder there serving v1 is recorded
 // as host 1 serving, with its pid and start: the record V3 FAILS.
 func TestCutLookAsksTheHostsTheCutLeavesOfACutOffVolume(t *testing.T) {
+	intent := intentHeld
 	look := func(rules ...fakeRule) ([]tr.HistoryRecord, []string) {
 		t.Helper()
 		actx, p, _ := faultSetup(t)
 		actx.Vars[cutSpecVar] = "cut-x"
 		v := vol1(t, actx)
 		v.Hosts[0].Netns = "cut-x"
+		v.Extra["intent"] = intent
 		v.Hosts = append(v.Hosts, vsHost{Server: "b-v1", Data: "127.0.0.1:21014", Ctrl: "127.0.0.1:21015", Status: "127.0.0.1:21016", NVMe: "127.0.0.1:21017"})
 		saveVolume(actx, v)
 		f := healthNode()
@@ -1749,5 +1751,18 @@ func TestCutLookAsksTheHostsTheCutLeavesOfACutOffVolume(t *testing.T) {
 	recs, _ = look(fakeRule{match: "ss -Hltnp", answers: []fakeAnswer{ok(second), ok(statusListener("6000"))}}, start800)
 	if len(recs) != 1 || recs[0].Result["serving"] != false || recs[0].Result["pid"] != nil || recs[0].Result["serving_error"] == nil {
 		t.Fatalf("replaced across the status read: %+v", recs)
+	}
+	// An unsettled volume on the cut host (its holder not known): not
+	// asked, no command run; a note says so (NH counts it). A not-held one:
+	// nothing at all.
+	intent = intentUnsettled
+	recs, calls = look()
+	if len(calls) != 0 || len(recs) != 1 || recs[0].Verb != cutLookNoteVerb || recs[0].Volume != "v1" ||
+		recs[0].Result["intent"] != intentUnsettled || recs[0].Result["holder_host"] != "host0" || recs[0].Result["host"] != nil {
+		t.Fatalf("an unsettled volume on the cut host: %+v %q", recs, calls)
+	}
+	intent = intentNotHeld
+	if recs, calls = look(); len(calls) != 0 || len(recs) != 0 {
+		t.Fatalf("a not-held volume on the cut host: %+v %q", recs, calls)
 	}
 }

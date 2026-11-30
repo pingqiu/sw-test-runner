@@ -635,7 +635,8 @@ func servingLook(ctx context.Context, h runner, statusAddr, vol, label string) (
 // the same shape with host the ASKED host (NH's V3, the one-holder rule:
 // a second holder serving a cut-off volume). A volume with no status
 // address on a host the cut leaves records nothing for that pair but a
-// note (cutLookNoteVerb) naming why. Nothing else: no supervision, no
+// note (cutLookNoteVerb) naming why; an unsettled volume on the cut host
+// (its holder not known) is not asked, a note says so. Nothing else: no supervision, no
 // healthy look, no restart, nothing sent to the cut host. It answers
 // "observed"; the context bounds it (a volume not reached by then is not
 // recorded).
@@ -654,18 +655,20 @@ func v3OpCutLook(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	return map[string]string{"value": "observed"}, nil
 }
 
-// cutLookNoteVerb is the verb of the cut look's note on a pair it could
-// not ask (a cut-off volume with no status address on a host the cut
-// leaves): result {asked_host, holder_host, why}; never a serving
-// observation (no host_field, no serving_field), so no checker counts it
-// as one.
+// cutLookNoteVerb is the verb of the cut look's note on what it did not
+// ask: a cut-off volume with no status address on a host the cut leaves
+// (result {asked_host, holder_host, why}), or an UNSETTLED volume on the
+// cut host (result {holder_host, intent: unsettled, why}: its holder is
+// not known, so it is not asked). Never a serving observation (no
+// host_field, no serving_field), so no checker counts it as one; NH counts
+// them in its notes.
 const cutLookNoteVerb = "cut_look_note"
 
 // cutLook records the serving observations of v3OpCutLook, per volume in
 // the spec's order: a held volume on a host the cut leaves, read on its
 // current host; a held volume on the cut host, asked of every host the
 // cut leaves (each of its addresses there), or a note per such host where
-// it has none.
+// it has none; an unsettled volume on the cut host, a note only.
 func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut string) error {
 	var left []string // the hosts the cut leaves: the topology's hosts (hostLabelOf) but cut
 	if actx.Vars[cutSpecVar] != "" {
@@ -694,6 +697,14 @@ func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut strin
 			break
 		}
 		label := hostLabel(actx, v)
+		if label != "" && label == cut && v.Extra["intent"] == intentUnsettled {
+			note := map[string]any{"holder_host": label, "intent": intentUnsettled,
+				"why": fmt.Sprintf("%s is unsettled on the cut host %s: not asked", v.Name, label)}
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: cutLookNoteVerb, Volume: v.Name, Result: note}); err != nil {
+				return err
+			}
+			continue
+		}
 		if label == "" || v.Extra["intent"] != intentHeld {
 			continue
 		}

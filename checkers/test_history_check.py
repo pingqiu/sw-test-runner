@@ -5283,9 +5283,10 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
     of lba 0, 1, 2. Each keyword plants one red, or the overlap green.
     cross: the cut look's one-holder ask of host 1 for the cut-off v1 (V3),
     read 20.5 to 20.6 s, unnamed (nothing listens there: serving false, no
-    identity). v3: more records, each ('op', verb, vol, args, outcome, at)
-    or ('obs', vol, from_s or None, at, result), a serving observation (verb
-    serving) read from from_s (None: the record carries mono_ns alone)."""
+    identity). v3: more records, each ('op', verb, vol, args, outcome, at
+    [, done]), ('inv', verb, vol, args, at) (never answered) or ('obs', vol,
+    from_s or None, at, result), a serving observation (verb serving) read
+    from from_s (None: the record carries mono_ns alone)."""
     S = FM_S
     recs = []
 
@@ -5313,7 +5314,9 @@ def nh_history(ack_after_fence=False, back_at=70, end_at=120, read0=None, host1_
                         'serving_error': "the status listener's owner before the status read: status port :21016 held by []"}}, 20.6)
     for x in v3:
         if x[0] == 'op':
-            op(x[1], x[2], x[3], x[4], {}, x[5])
+            op(x[1], x[2], x[3], x[4], {}, x[5], x[6] if len(x) > 6 else None)
+        elif x[0] == 'inv':   # invoked, never answered
+            add({'kind': 'invoke', 'op': 'X.Y', 'verb': x[1], 'volume': x[2], 'args': x[3]}, x[4])
         else:
             r = {'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': x[1], 'result': x[4]}
             if x[2] is not None:
@@ -5374,8 +5377,8 @@ def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True, cro
         add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'outcome': outcome, 'result': result},
             done if done is not None else at)
 
-    def serving(vol, at, host, pid, start, up=True):
-        add({'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': vol, 'from_mono_ns': int(at * S) - S // 4,
+    def serving(vol, at, host, pid, start, up=True, frm=None):
+        add({'kind': 'observe', 'client': 'runner', 'verb': 'serving', 'volume': vol, 'from_mono_ns': int(at * S) - S // 4 if frm is None else int(frm * S),
              'result': {'host': host, 'serving': up, 'pid': pid, 'start': start}}, at)
 
     A, B, P, Q, W = 'a' * 64, 'b' * 64, 'p' * 64, 'q' * 64, 'w' * 64
@@ -5387,7 +5390,7 @@ def nh_random_heal(serving_obs=True, host1_during=False, host1_serving=True, cro
     if host1_during:
         serving('v02', 50.05, 'host1', 1370082, '79399208', host1_serving)
     if cross:
-        serving('v01', 50.07, 'host1', None, None, False)
+        serving('v01', 50.07, 'host1', None, None, False, frm=50.02)   # read after the cut proven (50 s)
     add({'kind': 'observe', 'client': 'gen', 'verb': 'net_cut_fence_wait', 'result': {'before_op': 21, 'host': 'host0', 'waited_seconds': 20}}, 50.1)
     op('write', 'v01', {'lba': 6, 'sha256': P, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 70.2, 81.3)
     op('write', 'v01', {'lba': 4, 'sha256': Q, 'host': 'host0'}, 'unknown', {'detail': 'timeout after 10s'}, 81.6, 92.8)
@@ -5606,6 +5609,13 @@ class NH(unittest.TestCase):
         for ended in (stop('ok'), stop('unknown'), move('ok'), ('op', 'move', 'v1', {'target_host': 'host1'}, 'ok', 25)):
             v = self.v3(ended, after)
             self.assertEqual(self.v3_bad(v), [], (ended, v))
+            # a span ended by a stop or move not answered ok is noted, by its seq
+            noted = [x for x in v['findings'] if 'V3: its span ended at' in x]
+            if ended[4] == 'ok':
+                self.assertEqual(noted, [], (ended, v))
+            else:
+                seq = next(r['seq'] for r in nh_history(v3=(ended, after)) if r['kind'] == 'invoke' and r['verb'] == 'stop')
+                self.assertEqual(noted, ['cut seq 6, v1: V3: its span ended at stop seq %d answered unknown (it may have taken effect): an answer read after it is not judged' % seq], v)
         for nothing in (stop('refused'), move('refused'), move('ok', dry=True)):
             v = self.v3(nothing, after)
             self.assertEqual(len(self.v3_bad(v)), 1, (nothing, v))
@@ -5656,6 +5666,99 @@ class NH(unittest.TestCase):
         self.assertEqual(self.v3_bad(v), [], v)
         self.assertFalse(any('V3:' in x for x in v['findings'] if hc.kind_of(x) == 'coverage'), v)
 
+    # The holder is placed only by an operation answered ok (the
+    # architect's condition). A REFUSED attach on host 1 before the cut
+    # changed nothing: v1 stays cut off and the second holder still FAILS
+    # (so does an unknown write: it moves no holder). An UNKNOWN attach on
+    # host 1 leaves the holder not known: V3 does not judge v1, and says so
+    # as coverage naming the attach; an ok operation after it places the
+    # holder again.
+    def test_v3_the_holder_placed_only_by_an_ok_answer(self):
+        second = ('obs', 'v1', 30, 30.1, self.SECOND)
+        attach = lambda outcome: ('op', 'attach', 'v1', {'host': 'host1'}, outcome, 12)
+        for before in (attach('refused'), ('op', 'write', 'v1', {'lba': 5, 'sha256': 'e' * 64, 'host': 'host1'}, 'unknown', 12)):
+            v = self.v3(before, second)
+            self.assertEqual(len(self.v3_bad(v)), 1, (before, v))
+        v = self.v3(attach('unknown'), second)
+        self.assertEqual(self.v3_bad(v), [], v)
+        seq = next(r['seq'] for r in nh_history(v3=(attach('unknown'), second)) if r['kind'] == 'invoke' and r['verb'] == 'attach')
+        self.assertTrue(self.has(v, 'cut seq 8, v1: V3: holder not known at the cut: attach seq %d answered unknown, and no operation answered ok before the cut places it after' % seq, 'coverage'), v)
+        self.assertFalse(any('V2: host 1 not serving v1' in x for x in v['findings']), v)
+        # an ok write on host 0 after it places the holder there again
+        v = self.v3(attach('unknown'), ('op', 'write', 'v1', {'lba': 5, 'sha256': 'e' * 64, 'host': 'host0'}, 'ok', 14), second)
+        self.assertEqual(len(self.v3_bad(v)), 1, v)
+        self.assertFalse(any('holder not known' in x for x in v['findings']), v)
+
+    # The second review's P1-a: the holder at the cut comes only from
+    # evidence settled AT the cut (operations completed ok before it). (1)
+    # A refused request to another host (an attach, a forced move) cannot
+    # hide the red. (2) An operation invoked before the cut and never
+    # answered cannot establish a holder: not known, coverage naming it.
+    # (3) A move or stop invoked before the cut whose ok completion arrives
+    # after it is no pre-cut fact: the holder is not known at the cut
+    # (coverage naming it), never placed on its target.
+    def test_v3_the_holder_from_evidence_settled_at_the_cut(self):
+        second = ('obs', 'v1', 30, 30.1, self.SECOND)
+        move = {'target_host': 'host1', 'dry_run': False}
+        for refused in (('op', 'attach', 'v1', {'host': 'host1'}, 'refused', 12), ('op', 'force_move', 'v1', move, 'refused', 12)):
+            v = self.v3(refused, second)
+            self.assertEqual(len(self.v3_bad(v)), 1, (refused, v))
+        for pending, how in ((('inv', 'attach', 'v1', {'host': 'host1'}, 12), 'not answered by the cut (in flight)'),
+                             (('op', 'force_move', 'v1', move, 'ok', 18, 22), 'not answered by the cut (in flight; answered ok after it)'),
+                             (('op', 'stop', 'v1', {'host': 'host0'}, 'ok', 18, 22), 'not answered by the cut (in flight; answered ok after it)')):
+            v = self.v3(pending, second)
+            self.assertNotEqual(v['verdict'], 'PASS', (pending, v))
+            seq = next(r['seq'] for r in nh_history(v3=(pending, second)) if r['kind'] == 'invoke' and r['verb'] == pending[1])
+            self.assertTrue(any(('V3: holder not known at the cut: %s seq %d %s' % (pending[1], seq, how)) in x and hc.kind_of(x) == 'coverage'
+                                for x in v['findings']), (pending, v))
+        # the same move answered ok BEFORE the cut is a pre-cut fact: v1 on
+        # host 1 at the cut, not cut off (not V3's)
+        v = self.v3(('op', 'force_move', 'v1', move, 'ok', 15, 16), second)
+        self.assertEqual(self.v3_bad(v), [], v)
+        self.assertFalse(any('holder not known' in x for x in v['findings']), v)
+
+    # The second review's P1-b: only an answer placed inside the span
+    # exercises the rule. With the cut look's ask removed, a sole answer
+    # straddling the cut (read 19.5 to 20.2 s, the cut proven at 20 s)
+    # stays coverage, never PASS, whether it says serving or not; a
+    # straddling serving one is a note, never a violation. The summary
+    # keeps placed named, placed unnamed and not placed apart.
+    def test_v3_a_straddling_answer_alone_is_coverage(self):
+        for res in (self.SECOND, {'host': 'host1', 'serving': False, 'pid': None, 'start': None, 'serving_error': 'held by []'}):
+            v = self.nh(cross=False, v3=(('obs', 'v1', 19.5, 20.2, res),))
+            self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), (res, v))
+            self.assertTrue(self.has(v, 'v1: V3 not exercised: no answer from another host inside the cut (its holder on host0 cut off; 1 answer(s) not placed)', 'coverage'), v)
+            self.assertEqual(self.v3_bad(v), [], v)
+            self.assertTrue(any('V3: answers of another host inside the span: 0 placed named, 0 placed unnamed (no identity), 1 not placed' in x for x in v['findings']), v)
+        v = self.v3(('obs', 'v1', 30, 30.1, dict(self.SECOND, serving=False)), ('obs', 'v1', 19.5, 20.2, self.SECOND))
+        self.assertTrue(any('V3: answers of another host inside the span: 1 placed named, 1 placed unnamed (no identity), 1 not placed' in x for x in v['findings']), v)
+
+    # P2: every cut-off volume needs its own answer. A cut look that
+    # reached only v1 (cancelled by its bound, or a second cut volume v3 not
+    # visited) leaves v3 coverage, never a completed-all-pairs pass.
+    def test_v3_each_cut_off_volume_needs_its_own_answer(self):
+        v = self.v3(('op', 'write', 'v3', {'lba': 0, 'sha256': 'e' * 64, 'host': 'host0'}, 'ok', 6))
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.has(v, 'v3: V3 not exercised: no answer from another host inside the cut', 'coverage'), v)
+        self.assertFalse(any('v1: V3 not exercised' in x for x in v['findings']), v)
+
+    # The cut look's notes are counted in NH's notes: the unsettled volumes
+    # on the cut host it did not ask, and a pair it could not ask.
+    def test_v3_the_cut_looks_notes_are_counted(self):
+        recs = nh_history()
+        end = recs.pop()
+        at = 21 * FM_S
+        for vol, res in (('v3', {'holder_host': 'host0', 'intent': 'unsettled', 'why': 'v3 is unsettled on the cut host host0: not asked'}),
+                         ('v4', {'holder_host': 'host0', 'intent': 'unsettled', 'why': 'v4 is unsettled on the cut host host0: not asked'}),
+                         ('v5', {'asked_host': 'host1', 'holder_host': 'host0', 'why': 'v5 has no status address on host1: not asked'})):
+            recs.append({'seq': 0, 'kind': 'observe', 'client': 'runner', 'verb': 'cut_look_note', 'volume': vol, 'mono_ns': at, 'result': res})
+        recs.append(end)
+        recs.sort(key=lambda r: (r['mono_ns'], r['kind'] == 'end'))
+        v = hc.check(dump(renumber(recs)))['NH']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('cut seq 6: V3: 2 unsettled volume(s) on the cut host not asked (v3, v4)', v['findings'])
+        self.assertIn('cut seq 6, v5: V3: not asked: v5 has no status address on host1: not asked', v['findings'])
+
     # No answer of another host for the cut-off volume inside its span
     # (the cut look's ask missing): coverage, never a silent PASS. The cut
     # look's answers for a cut-off volume are not host 1's continuity: the
@@ -5663,7 +5766,7 @@ class NH(unittest.TestCase):
     def test_v3_not_exercised_is_coverage_and_not_host_1s_continuity(self):
         v = self.nh(cross=False)
         self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
-        self.assertTrue(self.has(v, 'v1: V3: no observation of another host stating serving it while its holder on host0 is cut off', 'coverage'), v)
+        self.assertTrue(self.has(v, 'v1: V3 not exercised: no answer from another host inside the cut (its holder on host0 cut off)', 'coverage'), v)
         self.assertEqual(self.nh()['verdict'], 'PASS')
         self.assertFalse(any('V2: host 1 not serving v1' in x for x in self.nh()['findings']))
         recs = [r for r in nh_history() if not (r['kind'] == 'observe' and r.get('volume') == 'v2')]
@@ -5673,7 +5776,7 @@ class NH(unittest.TestCase):
         # judge the same with and without it.
         with_, without = hc.check(dump(nh_random_heal(host1_during=True))), hc.check(dump(nh_random_heal(host1_during=True, cross=False)))
         self.assertEqual(with_['NH']['verdict'], 'PASS', with_['NH'])
-        self.assertTrue(any('V3: no observation of another host' in x for x in without['NH']['findings']), without['NH'])
+        self.assertTrue(any('V3 not exercised: no answer from another host inside the cut' in x for x in without['NH']['findings']), without['NH'])
         for name in with_:
             if name != 'NH':
                 self.assertEqual((with_[name]['verdict'], with_[name].get('judged'), len(with_[name]['findings'])),
