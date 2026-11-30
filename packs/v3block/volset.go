@@ -1420,12 +1420,45 @@ type hostPeak struct {
 	NiceError string       `json:"nice_error"`
 	// Rescans counts ticks whose cached holders were replaced, gone or unreadable
 	// (resampled on a fresh scan); EmptyTicks counts ticks that found no holder.
-	Rescans         int     `json:"rescans"`
-	EmptyTicks      int     `json:"empty_ticks"`
-	IncompleteTicks int     `json:"incomplete_ticks"`
-	ListErrors      int     `json:"list_errors"`
-	Elapsed         float64 `json:"elapsed_s"`
-	Complete        bool    `json:"complete"`
+	Rescans         int `json:"rescans"`
+	EmptyTicks      int `json:"empty_ticks"`
+	IncompleteTicks int `json:"incomplete_ticks"`
+	ListErrors      int `json:"list_errors"`
+	// CPU attribution over the window, in CPU-seconds (jiffies / CLK_TCK): the host's
+	// capacity and busy time (/proc/stat), the listed holders' own time while sampled,
+	// the runner process tree's (itself plus its reaped children, only when the runner
+	// is on the sampled host; nil otherwise), and the sampler's own. RunnerLost: the
+	// runner pid stopped being the runner (its value is the last one read).
+	CapacityCPU float64  `json:"capacity_cpu_s"`
+	BusyCPU     float64  `json:"busy_cpu_s"`
+	HoldersCPU  float64  `json:"holders_cpu_s"`
+	RunnerCPU   *float64 `json:"runner_cpu_s"`
+	RunnerLost  bool     `json:"runner_lost"`
+	SamplerCPU  float64  `json:"sampler_cpu_s"`
+	Elapsed     float64  `json:"elapsed_s"`
+	Complete    bool     `json:"complete"`
+}
+
+// attribution reports where the host's busy CPU went. "other" is busy time not attributed to the holders, the
+// runner tree or the sampler (the kernel's own threads, other processes, and the runner's work when the runner is
+// not on the sampled host). Informational: it does not decide the host check.
+func (p hostPeak) attribution() map[string]string {
+	f := func(x float64) string { return fmt.Sprintf("%.2f", x) }
+	other := p.BusyCPU - p.HoldersCPU - p.SamplerCPU
+	runner := "absent (the runner is not on the sampled host)"
+	if p.RunnerCPU != nil {
+		other -= *p.RunnerCPU
+		runner = f(*p.RunnerCPU)
+		if p.RunnerLost {
+			runner += " (lost: the runner pid stopped being the runner)"
+		}
+	}
+	share := "n/a"
+	if p.BusyCPU > 0 {
+		share = fmt.Sprintf("%.1f", 100*p.HoldersCPU/p.BusyCPU)
+	}
+	return map[string]string{"capacity_cpu_s": f(p.CapacityCPU), "busy_cpu_s": f(p.BusyCPU), "holders_cpu_s": f(p.HoldersCPU),
+		"runner_cpu_s": runner, "sampler_cpu_s": f(p.SamplerCPU), "other_cpu_s": f(other), "holders_share_pct": share}
 }
 
 func (p hostPeak) valid() bool {
@@ -1445,7 +1478,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	var cmd string
 	switch mode {
 	case "start":
-		cmd = fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(path+".log"))
+		cmd = fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(runnerPIDOn(node)), shellQuote(path+".log"))
 		cmd += fmt.Sprintf("for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1", shellQuote(path+".ready"))
 	case "stop", "cleanup":
 		cmd = fmt.Sprintf("[ -e %s ] || exit 0\ntouch %s\nfor i in $(seq 1 50); do [ -e %s ] && { cat %s; exit 0; }; sleep 0.1; done\necho 'sampler did not stop' >&2; exit 1", shellQuote(path+".py"), shellQuote(stop), shellQuote(path+".done"), shellQuote(path))
@@ -1466,6 +1499,9 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	res := map[string]string{"value": strconv.Itoa(peak.Samples), "samples": strconv.Itoa(peak.Samples), "max_gap_s": fmt.Sprintf("%.3f", peak.MaxGap), "rss_mib": fmt.Sprintf("%.1f", peak.RSS), "open_fds": strconv.Itoa(peak.FDs), "cpu_busy_pct": fmt.Sprintf("%.1f", peak.CPU),
 		"rescans": strconv.Itoa(peak.Rescans), "empty_ticks": strconv.Itoa(peak.EmptyTicks), "incomplete_ticks": strconv.Itoa(peak.IncompleteTicks),
 		"holder_maxima_complete": strconv.FormatBool(peak.IncompleteTicks == 0)}
+	for k, v := range peak.attribution() {
+		res[k] = v
+	}
 	if act.SaveAs != "" {
 		for k, v := range res {
 			if k != "value" {
@@ -1475,5 +1511,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
 		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["empty_ticks"], res["rescans"], peak.Gaps)
+	actx.Log("  v3_vs_host CPU-seconds: busy=%s of %s; holders=%s runner=%s sampler=%s other=%s (holders %s%% of busy)",
+		res["busy_cpu_s"], res["capacity_cpu_s"], res["holders_cpu_s"], res["runner_cpu_s"], res["sampler_cpu_s"], res["other_cpu_s"], res["holders_share_pct"])
 	return res, nil
 }
