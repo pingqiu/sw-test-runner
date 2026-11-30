@@ -90,8 +90,12 @@ code is 0 only when every checker passes.
       with refusals but no such pair. CLEANING PASS (checks.json
       observation.cleaning_pass, the architect's ruling): a pair whose
       holder ran, by the launch records, a build the row lists as reporting
-      no maintenance (and neither observation carries the holder's typed
-      record) may differ by its cleaning pass alone: HEAD's generation
+      no maintenance (fail-closed: the latest launch of the holder, none
+      open, nothing ending or replacing it since its invoke, no unit
+      restart without its build, no other identity in a healthy record;
+      and neither observation carries the holder's typed record), with
+      every compared HEAD field present on both sides, may differ by its
+      cleaning pass alone: HEAD's generation
       risen, even with activity idle at both (odd only with a cleaning
       session open at the later one), every other HEAD field equal (epoch,
       holder, state, claim id, position, current root, each snapshot's
