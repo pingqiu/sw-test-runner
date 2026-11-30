@@ -1621,3 +1621,40 @@ func TestServingObservationIsTheObservePartsShape(t *testing.T) {
 		t.Errorf("checks.json hosts %q %q: hostLabel's names", c.NetCut.Host0, c.NetCut.Host1)
 	}
 }
+
+// The look inside a cut's fence hold records the serving observation of
+// each held volume on a host the cut leaves (host 1, the root namespace)
+// from its status answer and its listener alone: no supervision (the
+// owned ledger, the master), no healthy look, no restart; a volume on the
+// cut host (host 0, the namespace) is never read.
+func TestCutLookReadsOnlyTheHostsTheCutLeaves(t *testing.T) {
+	look := func(netns string) ([]tr.HistoryRecord, []string) {
+		t.Helper()
+		actx, p, _ := faultSetup(t)
+		actx.Vars[cutSpecVar] = "cut-x"
+		v, err := loadVolume(actx, "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.Hosts[v.Cur].Netns = netns
+		saveVolume(actx, v)
+		f := healthNode()
+		if err := cutLook(context.Background(), actx, f, "host0"); err != nil {
+			t.Fatal(err)
+		}
+		return closeRecords(t, actx, p), f.calls
+	}
+	recs, calls := look("")
+	if len(recs) != 1 || recs[0].Verb != servingVerb || recs[0].Volume != "v1" || recs[0].Result["host"] != "host1" ||
+		recs[0].Result["serving"] != true || recs[0].Result["pid"] != float64(4242) {
+		t.Fatalf("host 1's look: %+v", recs)
+	}
+	for _, c := range calls {
+		if strings.Contains(c, "/w/owned") || strings.Contains(c, "v3ctl") || strings.Contains(c, "/proc/77") || strings.Contains(c, "spawn") {
+			t.Errorf("the cut look ran %q (only the status answer and the listener)", c)
+		}
+	}
+	if recs, calls := look("cut-x"); len(recs) != 0 || len(calls) != 0 {
+		t.Fatalf("a volume on the cut host was read: %+v %q", recs, calls)
+	}
+}

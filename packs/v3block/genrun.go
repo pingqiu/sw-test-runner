@@ -32,6 +32,8 @@ var genHandlers = map[string]tr.ActionHandlerFunc{
 	"v3_op_fault_apply_net": blockActions.Handler("v3_op_fault_apply_net"), "v3_op_fault_restore_net": blockActions.Handler("v3_op_fault_restore_net"),
 	"v3_op_flush":   blockActions.Handler("v3_op_flush"),
 	"v3_op_release": blockActions.Handler("v3_op_release"),
+	// The look inside a cut's fence hold (CutLook): an observation only.
+	"v3_op_cut_look": v3OpCutLook,
 }
 
 // genNow and genSleep are the random run's clock (nil: the wall clock); a

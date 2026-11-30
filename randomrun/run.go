@@ -656,6 +656,8 @@ type faultRun struct {
 	sleep       func(ctx context.Context, d time.Duration) error
 	pastFence   bool
 	skippedCuts map[int]bool
+	// looked: the open cut's look ran (CutLooker).
+	looked bool
 }
 
 // stepOp runs one proposed operation: with the in-operation fault it fires
@@ -946,7 +948,7 @@ func (f *faultRun) netCut(ctx context.Context, actx *tr.ActionContext, e FaultEv
 		return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_skipped", Result: map[string]any{
 			"after_op": e.AfterOp, "host": e.Target, "why": "nothing to probe on the cut host"}})
 	}
-	f.pastFence = false
+	f.pastFence, f.looked = false, false
 	got, err := f.r.Exec(ctx, actx, f.r.Driver.Fault(e))
 	if err != nil {
 		return fmt.Errorf("%s %s after operation %d: %w", e.Action, e.Target, e.AfterOp, err)
@@ -1126,12 +1128,30 @@ func (f *faultRun) opGuard(ctx context.Context, actx *tr.ActionContext, o Op) er
 	if fp, isF := f.r.Driver.(FenceProber); isF && fp.FenceProbe(o) && !f.pastFence {
 		fence := time.Duration(fp.FenceSeconds()) * time.Second
 		if wait := fence - elapsed; wait > 0 && stated && reserveOK && fence+d+reserve < bound {
-			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_fence_wait", Result: map[string]any{
-				"before_op": o.No, "host": f.cut, "waited_seconds": wait.Seconds(), "fence_seconds": fp.FenceSeconds()}}); err != nil {
+			res := map[string]any{"before_op": o.No, "host": f.cut, "fence_seconds": fp.FenceSeconds()}
+			// The cut look (CutLooker), once per cut, inside the hold when its
+			// bound fits the wait; the wait is what is left after it.
+			if cl, isL := f.r.Driver.(CutLooker); isL && !f.looked {
+				lo, lb := cl.CutLook(f.cut)
+				if lb > 0 && lb < wait {
+					f.looked = true
+					t0 := f.now()
+					if err := f.cutLook(ctx, actx, lo, lb); err != nil {
+						return err
+					}
+					res["looked_seconds"] = f.now().Sub(t0).Seconds()
+					elapsed = f.now().Sub(f.cutAt)
+					wait = fence - elapsed
+				}
+			}
+			res["waited_seconds"] = max(wait, 0).Seconds()
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "net_cut_fence_wait", Result: res}); err != nil {
 				return err
 			}
-			if err := f.sleep(ctx, wait); err != nil {
-				return err
+			if wait > 0 {
+				if err := f.sleep(ctx, wait); err != nil {
+					return err
+				}
 			}
 			elapsed = f.now().Sub(f.cutAt)
 		}
@@ -1149,6 +1169,22 @@ func (f *faultRun) opGuard(ctx context.Context, actx *tr.ActionContext, o Op) er
 		res["next_op_seconds"] = "not stated"
 	}
 	return f.forceUncut(ctx, actx, o.No-1, false, res)
+}
+
+// cutLook runs the driver's cut look through its handler, bounded by its
+// own bound: an observation (its handler records what it saw), no
+// outcome, no gen_step.
+func (f *faultRun) cutLook(ctx context.Context, actx *tr.ActionContext, o Op, bound time.Duration) error {
+	h, ok := f.r.Handlers[o.Action]
+	if !ok {
+		return fmt.Errorf("no handler for %s", o.Action)
+	}
+	lctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	if _, err := h(lctx, actx, tr.Action{Action: o.Action, Node: f.r.Node, Params: o.Params}); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("the cut look %s: %w", o.Action, err)
+	}
+	return ctx.Err()
 }
 
 // forceUncut uncuts now, recorded as net_cut_forced_uncut after operation

@@ -1293,6 +1293,19 @@ func (m *blockModel) Look() GenOp {
 	return GenOp{Action: "v3_op_healthy", Params: map[string]string{"look": "single"}}
 }
 
+// cutLookSeconds bounds the look inside a cut's fence hold (CutLook): a
+// status read (2 s) and a listener read per held volume the cut leaves;
+// under the fence (checks.json net_cut serving_bound_seconds, 20 s), so
+// the hold still waits for it.
+const cutLookSeconds = 10
+
+// CutLook (randomrun.CutLooker) is v3_op_cut_look of the hosts a cut of
+// host leaves: their held volumes' serving observations, so host 1's
+// continuity through the cut is observed (NH V2).
+func (m *blockModel) CutLook(host string) (GenOp, time.Duration) {
+	return GenOp{Action: "v3_op_cut_look", Params: map[string]string{"cut_host": host}}, cutLookSeconds * time.Second
+}
+
 // OutageRestart is v3_op_restart of the master, ready within the outage bound.
 func (m *blockModel) OutageRestart() GenOp {
 	return GenOp{Action: "v3_op_restart", Params: map[string]string{"process": genOutage.master, "ready_seconds": strconv.Itoa(genOutage.maxSeconds)}}

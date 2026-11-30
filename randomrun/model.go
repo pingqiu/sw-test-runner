@@ -135,6 +135,16 @@ type FenceProber interface {
 	FenceSeconds() int
 }
 
+// CutLooker is an optional part of a Driver: a look at the hosts a network
+// cut of host leaves serving (an observation, never an operation: it
+// answers no outcome and runs no product change), run once in each cut's
+// fence hold, before the hold's wait, when its bound fits that wait; the
+// wait is then what is left of it, so the first fence probe still runs at
+// or after the fence.
+type CutLooker interface {
+	CutLook(host string) (o Op, bound time.Duration)
+}
+
 // Prober is an optional part of a Model: whether the cut host has
 // anything to probe now; a cut without is skipped (recorded).
 type Prober interface {

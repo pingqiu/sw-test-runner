@@ -238,6 +238,9 @@ func TestGenRunFaultPathHasEveryHandler(t *testing.T) {
 		m.Fault(randomrun.FaultEvent{Action: randomrun.FaultNetUncut, Target: "host0"}),
 		m.Healthy("95"), m.Look(), m.Observe("v1"),
 	}
+	if o, _ := m.CutLook("host0"); true {
+		ops = append(ops, o)
+	}
 	for _, o := range ops {
 		if genHandlers[o.Action] == nil {
 			t.Errorf("the random run has no handler for %s", o.Action)
@@ -305,6 +308,12 @@ func (p *netCutProduct) install(t *testing.T, fence time.Duration) {
 			case "v3_op_healthy":
 				_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "healthy", Result: map[string]any{"healthy": true}})
 				return map[string]string{"value": "observed", randomrun.HealthyKey: randomrun.HealthyTrue}, nil
+			case "v3_op_cut_look":
+				// host 1's volume, serving through the cut
+				_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: "g2",
+					Result: map[string]any{"host": "host1", "serving": true, "pid": 4343, "start": "300"}})
+				p.calls = append(p.calls, netCall{action: name, params: act.Params, at: p.now.Sub(p.cutAt), cut: p.cut})
+				return map[string]string{"value": "observed"}, nil
 			case "v3_op_observe":
 				_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"],
 					Result: map[string]any{"workspace": map[string]any{"exit": 0, "text": []any{"lease state: expired"}}}})
@@ -324,7 +333,9 @@ func (p *netCutProduct) install(t *testing.T, fence time.Duration) {
 // volumes' operations, wait), the first probe held until the cut + the
 // serving bound (20 s, checks.json net_cut); so over the seeds each cut
 // that ran has at least one probe invoked past the fence, and none of
-// those answers ok on this product. A cut with nothing to probe would be
+// those answers ok on this product; the first probe is invoked at or past
+// the fence, and before it, inside the hold, one look at the hosts the cut
+// leaves (v3_op_cut_look, an observation). A cut with nothing to probe would be
 // skipped (recorded), not run; the run's opening brings a cut volume to
 // serve before the first cut and the last one serving is kept serving, so
 // on this product no cut is skipped.
@@ -350,19 +361,33 @@ func TestEveryNetCutProbesPastTheFence(t *testing.T) {
 				skipped++
 			}
 		}
-		late := -1 // -1: no cut open
+		late, looks, probes := -1, 0, 0 // late -1: no cut open
 		for _, c := range p.calls {
 			switch {
 			case c.action == "v3_op_fault_apply_net":
 				cuts++
-				late = 0
+				late, looks, probes = 0, 0, 0
 			case c.action == "v3_op_fault_restore_net":
 				if late == 0 {
 					t.Fatalf("seed %d: a cut without a fence probe past the fence", seed)
 				}
+				if looks != 1 {
+					t.Fatalf("seed %d: %d look(s) at host 1 inside the cut, want one", seed, looks)
+				}
 				late = -1
+			case c.cut && c.action == "v3_op_cut_look":
+				// An observation, inside the hold: before the first probe, of
+				// the hosts the cut leaves.
+				if probes != 0 || c.params["cut_host"] != "host0" {
+					t.Fatalf("seed %d: the cut look %v after %d probe(s)", seed, c.params, probes)
+				}
+				looks++
 			case c.cut && c.action == "v3_op_write" && c.params["volume"] == "g1" && c.params["io_seconds"] != "":
-				if c.at >= fence+time.Second { // invoked at or past the fence (the call's own second counted)
+				if probes == 0 && c.at < fence+time.Second { // the call's own second counted
+					t.Fatalf("seed %d: the first fence probe invoked %v after the cut, before the fence", seed, c.at-time.Second)
+				}
+				probes++
+				if c.at >= fence+time.Second {
 					late++
 					if c.out == tr.OutcomeOK {
 						t.Fatalf("seed %d: a fence probe past the fence answered ok", seed)

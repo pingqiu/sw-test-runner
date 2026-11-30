@@ -596,6 +596,54 @@ func servingObservation(host string, serving bool, live map[string]any) map[stri
 	return map[string]any{"host": host, "serving": serving, "pid": pid, "start": start}
 }
 
+// v3OpCutLook is the look inside a network cut's fence hold (the random
+// run's CutLook): for each HELD volume whose current host is one the cut
+// leaves (its label set and not cut_host), its status answer and the
+// process on its status listener, recorded as its serving observation
+// (servingObservation). Nothing else: no supervision, no healthy look, no
+// restart, nothing on the cut host. It answers "observed"; the context
+// bounds it (a volume not reached by then is not recorded).
+func v3OpCutLook(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	cut := optionalParam(act, "cut_host")
+	if cut == "" {
+		return nil, fmt.Errorf("v3_op_cut_look: cut_host is required")
+	}
+	node, _, err := opConfig(actx, act, "v3_op_cut_look")
+	if err != nil {
+		return nil, err
+	}
+	if err := cutLook(ctx, actx, node, cut); err != nil {
+		return nil, err
+	}
+	return map[string]string{"value": "observed"}, nil
+}
+
+// cutLook records the serving observations of v3OpCutLook.
+func cutLook(ctx context.Context, actx *tr.ActionContext, node runner, cut string) error {
+	for _, n := range strings.Fields(actx.Vars[specOrderVar]) {
+		if ctx.Err() != nil {
+			break
+		}
+		v, err := loadVolume(actx, n)
+		if err != nil {
+			return err
+		}
+		label := hostLabel(actx, v)
+		if label == "" || label == cut || v.Extra["intent"] != intentHeld {
+			continue
+		}
+		h := hostNode(node, v.Hosts[v.Cur])
+		from := actx.History.Now()
+		st, ok := readStatus(ctx, h, v.Hosts[v.Cur].Status, n)
+		live := liveHolder(ctx, h, v.Hosts[v.Cur].Status)
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: servingVerb, Volume: n, FromNs: from,
+			Result: servingObservation(label, ok && st.serving(n), live)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // recordLooks records a look's serving observations, after its healthy
 // record.
 func recordLooks(actx *tr.ActionContext, looks []tr.HistoryRecord) error {
