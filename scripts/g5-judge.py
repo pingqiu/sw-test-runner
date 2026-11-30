@@ -26,6 +26,8 @@ def judge(bundle):
     coverage = json.loads((root / "loop-coverage.json").read_text())
     if coverage["ended"] != "duration":
         raise ValueError("loop did not finish its duration")
+    if coverage["declared_never_run"] != [] or type(coverage["iterations"]) is not int or coverage["iterations"] < MIN_ITERATIONS:
+        raise ValueError("incomplete workload coverage")
     phases = {}
     last = None
     snapshots = conflicts = 0
@@ -50,8 +52,6 @@ def judge(bundle):
         raise ValueError("history is not closed")
     if phases["sweep"] - phases["cycle"] < 12 * 3600 * 10**9:
         raise ValueError("less than twelve hours in the workload cycle")
-    if coverage["declared_never_run"] != [] or type(coverage["iterations"]) is not int or coverage["iterations"] < MIN_ITERATIONS:
-        raise ValueError("incomplete workload coverage")
     counts = json.loads((root / "answer-counts.json").read_text())
     ratio = counts["snapshot_head_conflict"]
     if type(ratio["conflicts"]) is not int or ratio["conflicts"] != 0:
