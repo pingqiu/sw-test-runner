@@ -6073,6 +6073,15 @@ class CleaningPass(unittest.TestCase):
         self.assertStaysUnknown('a healthy record with a new holder pid', pre=base + [healthy(999, self.START)])
         self.assertStaysUnknown('a healthy record with a new holder start', pre=base + [healthy(int(self.PID), '1')])
         self.assertStaysUnknown('a healthy record with no identity', pre=base + [{'kind': 'observe', 'verb': 'healthy', 'result': {'holders': {'v1': {}}}}])
+        # malformed identities are not known: the launch's pid and start are
+        # decimal strings, the healthy record's pid an int (or the same string)
+        for name, pid, start in (('a pid object', {'n': 1}, self.START), ('a pid list', [1], self.START), ('a pid float', 214699.0, self.START),
+                                 ('a pid with a sign', '+214699', self.START), ('a pid 0', '0', self.START), ('a pid with spaces', ' 214699', self.START),
+                                 ('a start int', self.PID, 1620365), ('a start not decimal', self.PID, '0x18b9cd'), ('a start object', self.PID, {'s': 1})):
+            self.assertStaysUnknown('a launch with %s' % name, pre=[self.attach('a'), self.done('a', pid=pid, start=start)])
+        self.assertStaysUnknown('a unit restart with a malformed new pid', pre=base + [unit(build=V100, new_pid='p300')])
+        self.assertStaysUnknown('a healthy record with a malformed pid', pre=base + [healthy('214699x', self.START)])
+        self.assertExplained(pre=base + [healthy(self.PID, self.START)])   # the pid as a decimal string there too
         self.assertExplained(pre=base + [healthy(int(self.PID), self.START)])   # the same process (pid an int there)
 
     def test_red_a_missing_head_field_is_not_equal(self):
@@ -6100,6 +6109,49 @@ class CleaningPass(unittest.TestCase):
         self.assertStaysUnknown('the snapshot names not head_diag\'s', edit=lambda b, a: (b.update(snapshots=[]), a.update(snapshots=[])))
         # green: a volume with no image yet and no snapshot is recorded whole
         self.assertExplained(edit=lambda b, a: [r['head_diag'].update(current=None, snapshots=None) or r.update(snapshots=[]) for r in (b, a)])
+
+    # A dependent as the real run recorded one (v1.0.0 layout/head.go:38-42).
+    DEPENDENT = {'Target': 'v3', 'TargetID': [44, 208, 112, 189, 197, 234, 186, 109, 200, 160, 211, 186, 152, 186, 218, 154],
+                 'Root': {'Hash': [79, 124, 61, 115, 173, 71, 240, 191, 143, 46, 174, 189, 167, 154, 43, 20,
+                                   64, 87, 119, 115, 71, 111, 140, 243, 11, 151, 221, 212, 101, 79, 15, 47]}}
+
+    def test_red_an_incomplete_nested_snapshot_field_is_not_equal(self):
+        # Review P2: SnapshotMeta (CreatedNs, Class, ExpiresNs, Labels) and
+        # Dependent (Target, TargetID, Root) have no omitempty at v1.0.0
+        # (layout/head.go:82-87, :38-42): each nested key is required with
+        # its decoded type, per side and on both sides.
+        def sides(fn):
+            return {'both': lambda b, a: (fn(b), fn(a)), 'earlier': lambda b, a: fn(b), 'later': lambda b, a: fn(a)}
+
+        def snap(r):
+            return r['head_diag']['snapshots']['pre']
+        for key in ('CreatedNs', 'Class', 'ExpiresNs', 'Labels'):
+            for side, edit in sides(lambda r, k=key: snap(r)['Meta'].pop(k)).items():
+                self.assertStaysUnknown('Meta %s removed (%s)' % (key, side), edit=edit)
+        for name, bad in (('Meta {}', {}), ('CreatedNs a string', {'CreatedNs': '1', 'Class': '', 'ExpiresNs': 0, 'Labels': None}),
+                          ('Class null', {'CreatedNs': 1, 'Class': None, 'ExpiresNs': 0, 'Labels': None}),
+                          ('ExpiresNs a float', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0.5, 'Labels': None}),
+                          ('Labels a list', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0, 'Labels': []}),
+                          ('Labels of a number', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0, 'Labels': {'a': 1}}),
+                          ('an unknown Meta key', {'CreatedNs': 1, 'Class': '', 'ExpiresNs': 0, 'Labels': None, 'X': 1})):
+            self.assertStaysUnknown('Meta: %s on both' % name, edit=sides(lambda r, m=bad: snap(r).update(Meta=dict(m)))['both'])
+        dep = self.DEPENDENT
+        for key in ('Target', 'TargetID', 'Root'):
+            short = {k: v for k, v in dep.items() if k != key}
+            for side, edit in sides(lambda r, d=short: snap(r).update(Dependents=[dict(d)])).items():
+                self.assertStaysUnknown('a dependent without %s (%s)' % (key, side), edit=edit)
+        for name, bad in (('[{}]', [{}]), ('Target empty', [dict(dep, Target='')]), ('TargetID 15 bytes', [dict(dep, TargetID=dep['TargetID'][:15])]),
+                          ('TargetID a string', [dict(dep, TargetID='2cd070bd')]), ('Root of 31 bytes', [dict(dep, Root={'Hash': dep['Root']['Hash'][:31]})]),
+                          ('a dependent null', [None]), ('Dependents an object', {'v3': dep})):
+            self.assertStaysUnknown('Dependents %s on both' % name, edit=sides(lambda r, d=bad: snap(r).update(Dependents=copy.deepcopy(d)))['both'])
+        self.assertStaysUnknown('a snapshot with an unknown key on both', edit=sides(lambda r: snap(r).update(X=1))['both'])
+        self.assertStaysUnknown('a root with an unknown key on both', edit=sides(lambda r: r['head_diag']['current'].update(X=1))['both'])
+        # greens: Labels null or of strings, Dependents null, [] or whole,
+        # Class empty (the fixture's), the idle session omitted (omitempty)
+        self.assertExplained(edit=sides(lambda r: snap(r)['Meta'].update(Labels={'k': 'v'}))['both'])
+        self.assertExplained(edit=sides(lambda r: snap(r).update(Dependents=[]))['both'])
+        self.assertExplained(edit=sides(lambda r: snap(r).update(Dependents=[copy.deepcopy(self.DEPENDENT)]))['both'])
+        self.assertExplained(edit=sides(lambda r: r['head_diag'].update(activity={'kind': 'idle'}))['both'])
 
     def test_the_row_is_data_and_a_bad_row_does_not_load(self):
         checks = json.loads((Path(hc.__file__).resolve().parent.parent / 'packs' / 'v3block' / 'product' / 'checks.json').read_text(encoding='utf-8'))

@@ -311,12 +311,23 @@ HOLDER_KEPT = ('write', 'read', 'flush', 'cut', 'snapshot', 'snapshot_delete', '
 _cleaning = None
 
 
+_DECIMAL = re.compile(r'[1-9][0-9]*|0')
+
+
 def _ident(pid, start):
-    """A holder process's identity (pid, start) as strings, or None when
-    either is missing."""
-    if pid in (None, '') or start in (None, '') or isinstance(pid, bool) or isinstance(start, bool):
+    """A holder process's identity (pid, start) as the records carry it, or
+    None when either is missing or malformed: the pid a positive int (the
+    healthy record's holders) or the same number as a decimal string (a
+    launch's result.pid, a unit_restart's new_pid); the start a decimal
+    string (/proc/PID/stat's starttime, as result.pid_start, new_start and
+    the healthy record's start carry it). Returned as (pid, start) strings."""
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        pid = str(pid)
+    elif not (isinstance(pid, str) and _DECIMAL.fullmatch(pid) and pid != '0'):
         return None
-    return str(pid), str(start)
+    if not (isinstance(start, str) and _DECIMAL.fullmatch(start)):
+        return None
+    return pid, start
 
 
 def holder_builds(recs):
@@ -423,10 +434,40 @@ def _typed_holder(obs):
 HEAD_DIAG_KEYS = ('claim_id', 'activity', 'position', 'current', 'snapshots')
 
 
+def _bytes(v, n):
+    """A Go byte array as encoding/json prints it: a list of n ints 0..255."""
+    return isinstance(v, list) and len(v) == n and all(_int(x) is not None and 0 <= x < 256 for x in v)
+
+
 def _root(v):
-    """A RootName as the observation records it: {"Hash": 32 bytes}."""
-    h = v.get('Hash') if isinstance(v, dict) else None
-    return isinstance(h, list) and len(h) == 32 and all(_int(x) is not None and 0 <= x < 256 for x in h)
+    """A RootName as the observation records it: {"Hash": 32 bytes}
+    (core/frontend/chunkstore/layout/layout.go:364, :43 at v1.0.0)."""
+    return isinstance(v, dict) and set(v) == {'Hash'} and _bytes(v['Hash'], 32)
+
+
+def _meta(m):
+    """A SnapshotMeta as decoded (layout/head.go:82-87 at v1.0.0, no
+    omitempty): CreatedNs and ExpiresNs ints, Class a string (empty is a
+    class), Labels an object of strings or null."""
+    return (isinstance(m, dict) and set(m) == {'CreatedNs', 'Class', 'ExpiresNs', 'Labels'}
+            and _int(m['CreatedNs']) is not None and _int(m['ExpiresNs']) is not None and isinstance(m['Class'], str)
+            and (m['Labels'] is None or (isinstance(m['Labels'], dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in m['Labels'].items()))))
+
+
+def _dependent(d):
+    """A Dependent as decoded (layout/head.go:38-42 at v1.0.0, no
+    omitempty): Target a non-empty string, TargetID a VolumeID (16 bytes,
+    layout/volume.go:24), Root a root."""
+    return (isinstance(d, dict) and set(d) == {'Target', 'TargetID', 'Root'} and isinstance(d['Target'], str) and d['Target'] != ''
+            and _bytes(d['TargetID'], 16) and _root(d['Root']))
+
+
+def _snapshot(sn):
+    """A Snapshot as decoded (layout/head.go:47-52 at v1.0.0): Root, Position
+    (an int), Meta, Dependents (a list of dependents, or null)."""
+    return (isinstance(sn, dict) and set(sn) == {'Root', 'Position', 'Meta', 'Dependents'} and _root(sn['Root'])
+            and _int(sn['Position']) is not None and _meta(sn['Meta'])
+            and (sn['Dependents'] is None or (isinstance(sn['Dependents'], list) and all(_dependent(d) for d in sn['Dependents']))))
 
 
 def _head_recorded(res):
@@ -434,11 +475,13 @@ def _head_recorded(res):
     the cleaning signature, or None. Every compared field must be PRESENT
     and of its type: head gen, epoch (ints), holder (a non-empty string),
     state (a string); head_diag claim_id (a string), activity (an object
-    with its kind, a string, and its session a string when present),
-    position (an int), current (a root, or null: no image yet,
-    layout/head.go:150), snapshots (an object, or null: none), each
-    snapshot with its Root (a root), Position (an int), Meta (an object) and
-    Dependents (a list, or null: none); and the snapshot names the
+    with its kind, a string, and its session a string when present: the
+    session is omitempty, layout/head.go:29-31), position (an int), current
+    (a root, or null: no image yet, layout/head.go:150), snapshots (an
+    object, or null: none), each snapshot whole with its nested fields
+    (_snapshot: Root; Position; Meta with CreatedNs, Class, ExpiresNs and
+    Labels, null allowed; Dependents null, [] or each with Target, TargetID
+    and Root: none of them omitempty at v1.0.0); and the snapshot names the
     observation records equal to head_diag's. A missing field is missing
     evidence, never equal to another missing one."""
     head, diag = res.get('head'), res.get('head_diag')
@@ -461,9 +504,8 @@ def _head_recorded(res):
     if snaps is not None and not isinstance(snaps, dict):
         return 'head_diag snapshots is %r' % (snaps,)
     for name, sn in (snaps or {}).items():
-        if not (isinstance(sn, dict) and _root(sn.get('Root')) and _int(sn.get('Position')) is not None and isinstance(sn.get('Meta'), dict)
-                and 'Dependents' in sn and (sn['Dependents'] is None or isinstance(sn['Dependents'], list))):
-            return 'head_diag snapshot %s not recorded whole (Root, Position, Meta, Dependents): %r' % (name, sn)
+        if not _snapshot(sn):
+            return 'head_diag snapshot %s not recorded whole (Root, Position, Meta: CreatedNs, Class, ExpiresNs, Labels; Dependents: Target, TargetID, Root): %r' % (name, sn)
     if not isinstance(res.get('snapshots'), list) or sorted(res['snapshots']) != sorted(snaps or {}):
         return 'the snapshot names %r are not head_diag\'s %r' % (res.get('snapshots'), sorted(snaps or {}))
     return None
