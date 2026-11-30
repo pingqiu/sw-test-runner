@@ -11,13 +11,15 @@ import json,re,subprocess,sys,urllib.request,urllib.parse
 # process, one appearing or vanishing, or the listed owner gone before its
 # start time was read), status_failed (the status read failed under a named
 # owner), owner_read_failed (a listener read, or the owner's /proc entry,
-# unreadable), owner_unnamed (an owner ss cannot name, or more than one).
+# unreadable), owner_unnamed (a listener ss lists with no pid: an owner it
+# cannot name), owner_multiple (two or more named processes on the port: seen,
+# the product's).
 # Not answering, another volume, no single listener: serving false; pid and
 # start null unless named. HOST is echoed (the label).
 addr,vol,host=sys.argv[1],sys.argv[2],sys.argv[3]
 port=addr.rsplit(":",1)[1]
 def owner():
-    # ("one", (pid, start)) | ("none" | "unnamed" | "failed" | "gone", None)
+    # ("one", (pid, start)) | ("none" | "unnamed" | "multiple" | "failed" | "gone", None)
     try:
         p=subprocess.run(["ss","-Hltnp","sport = :"+port],capture_output=True,text=True)
     except OSError:
@@ -34,7 +36,7 @@ def owner():
             return "unnamed",None   # a listener ss cannot name
         pids.update(found)
     if len(pids)!=1:
-        return "unnamed",None
+        return "multiple",None   # two or more named processes
     pid=pids.pop()
     try:
         st=open("/proc/%s/stat"%pid).read()
@@ -44,7 +46,7 @@ def owner():
     except (OSError,ValueError,IndexError):
         return "failed",None
 def reason(k):
-    return {"failed":"owner_read_failed","unnamed":"owner_unnamed"}.get(k,"owner_changed")
+    return {"failed":"owner_read_failed","unnamed":"owner_unnamed","multiple":"owner_multiple"}.get(k,"owner_changed")
 before=owner()
 answered,ready=False,False
 try:

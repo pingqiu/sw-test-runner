@@ -1569,7 +1569,7 @@ func TestHealthyLookRecordsTheServingObservations(t *testing.T) {
 	f = healthNode()
 	f.rules = append([]fakeRule{{match: "ss -Hltnp", answers: []fakeAnswer{ok(statusListener("6000") + "\n" + statusListener("6001"))}}}, f.rules...)
 	got := look(f, "cut-x", false)
-	want("two processes on the listener", got, "host0", false, nil, nil, reasonOwnerUnnamed)
+	want("two processes on the listener", got, "host0", false, nil, nil, reasonOwnerMultiple)
 	if why, _ := got["serving_error"].(string); !strings.Contains(why, "owner before the status read") {
 		t.Errorf("two processes: serving_error %q", why)
 	}
@@ -1708,15 +1708,16 @@ func TestServingObservationIsTheObservePartsShape(t *testing.T) {
 			t.Errorf("actions.json does not document the look %q", v)
 		}
 	}
-	// The could_not_look causes (look_reason): four values, each documented
+	// The could_not_look causes (look_reason): five values, each documented
 	// in actions.json; checks.json names the field, could_not_look, and the
-	// two that mean the runner did not see (V2 coverage), the other two the
-	// product's (V2's strict failure).
+	// two that mean the runner did not see (V2 coverage: owner_read_failed,
+	// owner_unnamed), never owner_multiple (two named processes: seen, the
+	// product's, V2's strict failure with owner_changed and status_failed).
 	if c.NetCut.LookCouldNot != lookCouldNotLook || c.NetCut.ReasonField != servingLookReasonField ||
 		!slices.Equal(c.NetCut.RunnerBlind, []string{reasonOwnerReadFailed, reasonOwnerUnnamed}) {
 		t.Errorf("checks.json look_could_not %q, look_reason_field %q, look_runner_blind %v", c.NetCut.LookCouldNot, c.NetCut.ReasonField, c.NetCut.RunnerBlind)
 	}
-	for _, v := range []string{reasonOwnerChanged, reasonStatusFailed, reasonOwnerReadFailed, reasonOwnerUnnamed} {
+	for _, v := range []string{reasonOwnerChanged, reasonStatusFailed, reasonOwnerReadFailed, reasonOwnerUnnamed, reasonOwnerMultiple} {
 		if !strings.Contains(string(actionsJSON), v+" (") {
 			t.Errorf("actions.json does not document the look_reason %q", v)
 		}

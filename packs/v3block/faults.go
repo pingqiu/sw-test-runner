@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -600,11 +601,13 @@ const servingVerb = "serving"
 // or the listed owner gone before its start time was read);
 // reasonStatusFailed, the status read failed under a named owner;
 // reasonOwnerReadFailed, an owner read itself failed (the listener
-// listing, or the owner's /proc entry unreadable); reasonOwnerUnnamed, an
-// owner ss cannot name, or more than one owner. NH's V2 keeps the strict
-// failure for the first two (the product's) and takes the last two as
-// coverage (the runner could not look): checks.json net_cut
-// look_reason_field and look_runner_blind.
+// listing, or the owner's /proc entry unreadable); reasonOwnerUnnamed, a
+// listener ss lists with no pid (an owner it cannot name);
+// reasonOwnerMultiple, two or more NAMED processes on the status port (the
+// runner saw them: the product's). NH's V2 keeps the strict failure for
+// owner_changed, status_failed and owner_multiple (the product's) and
+// takes owner_read_failed and owner_unnamed as coverage (the runner could
+// not look): checks.json net_cut look_reason_field and look_runner_blind.
 const (
 	servingLookField     = "look"
 	lookNamed            = "named"
@@ -616,6 +619,7 @@ const (
 	reasonStatusFailed     = "status_failed"
 	reasonOwnerReadFailed  = "owner_read_failed"
 	reasonOwnerUnnamed     = "owner_unnamed"
+	reasonOwnerMultiple    = "owner_multiple"
 )
 
 // servingObservation is the T8 rules' serving observation of one volume,
@@ -663,6 +667,8 @@ func servingLook(ctx context.Context, h runner, statusAddr, vol, label string) (
 			return reasonOwnerReadFailed
 		case ownerUnnamed:
 			return reasonOwnerUnnamed
+		case ownerMultiple:
+			return reasonOwnerMultiple
 		}
 		return reasonOwnerChanged // none on one side only, or the owner gone
 	}
@@ -822,7 +828,8 @@ type ownerKind int
 const (
 	ownerOne        ownerKind = iota // one process, named with its start time
 	ownerNone                        // the listing succeeded: no process on the port
-	ownerUnnamed                     // more than one owner, or one ss cannot name
+	ownerUnnamed                     // a listener ss lists with no pid (an owner it cannot name)
+	ownerMultiple                    // two or more named processes on the port
 	ownerReadFailed                  // the listing, or the owner's /proc entry, unreadable
 	ownerGone                        // the listed owner was gone when its start time was read
 )
@@ -844,9 +851,12 @@ func listenerOwner(ctx context.Context, node runner, statusAddr string) (map[str
 		}
 	}
 	if len(pids) != 1 || !digits.MatchString(pids[0]) {
-		k := ownerUnnamed
-		if len(pids) == 0 {
+		k := ownerMultiple
+		switch {
+		case len(pids) == 0:
 			k = ownerNone
+		case slices.ContainsFunc(pids, func(p string) bool { return !digits.MatchString(p) }):
+			k = ownerUnnamed
 		}
 		return map[string]any{"error": fmt.Sprintf("status port :%s held by %v", port, pids)}, k
 	}

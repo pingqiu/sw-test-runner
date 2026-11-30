@@ -364,6 +364,21 @@ class HolderServing(unittest.TestCase):
             self.assertEqual(code, 0, err)
             self.assertEqual((json.loads(out)["serving"], json.loads(out)["look"]), (False, "named"), body)
 
+    def test_red_two_named_processes_are_owner_multiple(self):
+        # The status port's listening socket shared with a child process
+        # (inherited): ss names two pids on it. The look saw them: could not
+        # look, look_reason owner_multiple (the product's), never
+        # owner_unnamed (the runner blind). Linux only (ss, /proc).
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": True})
+        fd = f.srv.socket.fileno()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], pass_fds=(fd,))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        code, out, err = run("holder_serving.py", f.addr, "v1", "host1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"host": "host1", "serving": False, "pid": None, "start": None,
+                                           "look": "could_not_look", "look_reason": "owner_multiple"})
+
     def test_red_nothing_listening_is_not_serving_and_names_no_pid(self):
         code, out, err = run("holder_serving.py", "127.0.0.1:9", "v1", "host1")
         self.assertEqual(code, 0, err)

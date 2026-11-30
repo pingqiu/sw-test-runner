@@ -3645,9 +3645,10 @@ def nh(recs):
     stating serving at all is coverage (continuity not exercised). A
     serving-false answer the runner could not look for (look could_not_look
     with look_reason one of net_cut look_runner_blind: owner_read_failed,
-    owner_unnamed) is coverage, not judged ("the runner could not look");
-    one whose cause is the product's (owner_changed, status_failed), or
-    with no cause recorded, still FAILS. serving_error is never read. A
+    owner_unnamed, a listener ss lists with no pid) is coverage, not judged
+    ("the runner could not look"); one whose cause is the product's
+    (owner_changed, status_failed, owner_multiple: two or more named
+    processes on the port), or with no cause recorded, still FAILS. serving_error is never read. A
     host-1 volume here is one not cut off: host 1's answer for a cut-off
     volume read inside its V3 span, "not serving" included, is V3's
     evidence (the cut look asks host 1 about the cut host's volumes; host 1
@@ -3898,7 +3899,7 @@ def nh(recs):
         # A could_not_look answer whose typed cause (net_cut
         # look_reason_field) is one of look_runner_blind says the runner did
         # not see: coverage, not judged, and not counted as seen; any other
-        # cause (owner_changed, status_failed: the product's), or none, keeps
+        # cause (owner_changed, status_failed, owner_multiple: the product's), or none, keeps
         # the strict failure. serving_error is never read.
         lf, rf = nc.get('look_field'), nc.get('look_reason_field')
         blind = set(nc.get('look_runner_blind') or ())

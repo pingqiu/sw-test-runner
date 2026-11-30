@@ -5738,7 +5738,9 @@ class NH(unittest.TestCase):
     # The architect's ruling on V2: a could_not_look answer of host 1's
     # volume (v2) inside the cut is split by its typed cause (look_reason,
     # never serving_error). owner_changed and status_failed are the
-    # product's: the strict V2 failure. owner_read_failed and owner_unnamed
+    # product's: the strict V2 failure, and so is owner_multiple (two named
+    # processes on host 1's listener: seen, the second review's red).
+    # owner_read_failed and owner_unnamed (a listener with no pid)
     # mean the runner did not see: coverage ("not judged, the runner could
     # not look"), no violation. A could_not_look with no cause recorded
     # keeps the strict failure. V3's counting is unchanged.
@@ -5748,7 +5750,7 @@ class NH(unittest.TestCase):
             if reason is not None:
                 res['look_reason'] = reason
             return self.nh(v3=(('obs', 'v2', 50.5, 50.6, res),))
-        for reason in ('owner_changed', 'status_failed', None):
+        for reason in ('owner_changed', 'status_failed', 'owner_multiple', None):
             v = answer(reason, 'held by []: the runner could not look')   # the text never decides
             self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), (reason, v))
             self.assertTrue(self.has(v, 'V2: host 1 not serving v2 during the cut'), (reason, v))
