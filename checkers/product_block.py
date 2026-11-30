@@ -308,7 +308,21 @@ def account_head_writes(before, after, d, retired, alone):
         if alone and raced:
             return 'unknown', why + ', but the observation seq %d raced its own HEAD read (%s)' % (before['seq'], raced)
         return ('violation', why + ': another writer removed them') if alone else ('unknown', why + ', with another operation between')
+    raced_after = after_raced(after)
+    if raced_after:
+        # A write counted after the after observation's HEAD read could make
+        # up for a foreign write the count misses: equal counts prove nothing.
+        return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
+            pa, total, counted, d, span, after['seq'], raced_after)
     return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+
+
+def after_raced(after):
+    """Why the observation after may have raced its own HEAD read (a write
+    counted by its counters that its HEAD does not show), or None: its
+    counters moved across its HEAD read (holder_pre against holder), or its
+    maintenance lastPass ended inside its reading."""
+    return _raced(after, head_gen=False)
 
 
 def before_raced(before):
@@ -319,6 +333,13 @@ def before_raced(before):
     maintenance lastPass ended (atNs, wall clock) inside its reading's span
     (from_wall_ns to its end), or that pass saw a later HEAD generation
     (lastPass.headGen above head.gen)."""
+    return _raced(before, head_gen=True)
+
+
+def _raced(obs, head_gen):
+    """Why the observation obs may have raced its own HEAD read, or None
+    (before_raced, after_raced)."""
+    before = obs
     res = before.get('result') or {}
     pre, post = res.get('holder_pre'), res.get('holder')
     if isinstance(pre, dict) and isinstance(post, dict) and (
@@ -331,6 +352,8 @@ def before_raced(before):
     at, frm, fm, mono = last.get('atNs'), before.get('from_wall_ns'), before.get('from_mono_ns'), before.get('mono_ns')
     if all(isinstance(x, int) and not isinstance(x, bool) for x in (at, frm, fm, mono)) and frm <= at <= frm + (mono - fm):
         return 'its last maintenance pass ended inside its reading'
+    if not head_gen:
+        return None
     hg, head = last.get('headGen'), res.get('head')
     g = head.get('gen') if isinstance(head, dict) else None
     if all(isinstance(x, int) and not isinstance(x, bool) for x in (hg, g)) and hg > g:
