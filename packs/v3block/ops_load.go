@@ -421,7 +421,7 @@ func stopSampler(ctx context.Context, node runner, out, pid, start string, bound
 const samplePy = `import json,sys,time,urllib.request
 d=json.load(urllib.request.urlopen(sys.argv[1],timeout=3))
 c=((d.get("Volumes") or [{}])[0].get("Chunk") or {});s=c.get("Stats") or {}
-k=("DirtyChunks","StagedChunks","AbsentChunks","KnownZeroChunks","CutsOK","CutsNoop","CutsFailed","CutsAborted","CutsRefused","CutSeq","PendingUnresolved","Reconciling","ReconcileDone","ReconcileTotal")
+k=("Hydration","DirtyChunks","StagedChunks","AbsentChunks","KnownZeroChunks","CutsOK","CutsNoop","CutsFailed","CutsAborted","CutsRefused","CutSeq","PendingUnresolved","Reconciling","ReconcileDone","ReconcileTotal")
 r={"t":time.time(),"CurrentCut":c.get("CurrentCut")};r.update({x:s.get(x) for x in k});print(json.dumps(r,separators=(",",":")))`
 
 // sampleLoop is the sampler's shell loop: it ends at out+".stop", after maxS seconds, or after 30 failed reads in
@@ -431,4 +431,78 @@ func sampleLoop(out, url string, every, maxS int) string {
 while [ ! -e %[2]s ] && [ "$(date +%%s)" -lt "$end" ] && [ "$miss" -lt 30 ]; do
   python3 -c %[5]s %[3]s >> %[1]s 2>/dev/null && miss=0 || miss=$((miss + 1)); sleep %[6]d; done`,
 		shellQuote(out), shellQuote(out+".stop"), shellQuote(url), maxS, shellQuote(samplePy), every)
+}
+
+// v3OpRestart kills the volume's holder by its identity and starts it again (verb restart, HolderInterface.Start),
+// whatever cuts it has published: the restart of a volume that has served (a restored target after its read-back).
+// Params: blocks, ready_seconds (default 120).
+func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, e, v, err := opBegin(actx, act, "v3_op_restart")
+	if err != nil {
+		return nil, err
+	}
+	h := v.Hosts[v.Cur]
+	blocks := uint64(actions.ParseInt(optionalParam(act, "blocks"), 4096))
+	bound := time.Duration(actions.ParseInt(optionalParam(act, "ready_seconds"), 120)) * time.Second
+	defer saveVolume(actx, v)
+	return record(actx, e, "restart", v.Name, map[string]any{"server": h.Server, "min_epoch": v.Epoch}, func() (string, map[string]any) {
+		return e.killAndStart(ctx, node, v, h, blocks, bound)
+	})
+}
+
+// v3Pace starts or stops a light guest write load on the volume's kernel block device while another step runs
+// (stage2io pace: one block written and flushed every interval, cycling over lbas, until its stop file). It is not
+// journaled: its lbas must lie outside every journaled load. Launched owned and joined like the sampler; the stop
+// answers the number of operations it logged. Params: mode (start|stop), lbas, log (an absolute path),
+// interval_ms (default 50), max_seconds (default 14400).
+func v3Pace(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	node, _, v, err := opBegin(actx, act, "v3_pace")
+	if err != nil {
+		return nil, err
+	}
+	logPath := opParam(act, actx, "log")
+	if !absPathRe.MatchString(logPath) {
+		return nil, errors.New("v3_pace: log (an absolute path) is required")
+	}
+	e := opEnv{bin: opParam(act, actx, "bin_dir"), ownScript: opParam(act, actx, "own_script"), work: opParam(act, actx, "work"), owner: opParam(act, actx, "owner")}
+	key := "v3pace_" + v.Name
+	switch requireParam(act, actx, "mode") {
+	case "stop":
+		pid, start, _ := strings.Cut(actx.Vars[key], " ")
+		ops, why := stopSampler(ctx, node, logPath, pid, start, 60*time.Second)
+		if why != "" {
+			return nil, fmt.Errorf("v3_pace: stop: %s", why)
+		}
+		delete(actx.Vars, key)
+		actx.Log("  v3_pace(%s): stopped and joined, %d operations in %s", v.Name, ops, logPath)
+		return map[string]string{"value": strconv.Itoa(ops)}, nil
+	case "start":
+		if actx.Vars[key] != "" {
+			return nil, fmt.Errorf("v3_pace: a load on %s already runs", v.Name)
+		}
+	default:
+		return nil, errors.New("v3_pace: mode start or stop")
+	}
+	lbas := optionalParam(act, "lbas")
+	if _, err := countLBAs(lbas); err != nil {
+		return nil, fmt.Errorf("v3_pace: %w", err)
+	}
+	every := actions.ParseInt(optionalParam(act, "interval_ms"), 50)
+	maxS := actions.ParseInt(optionalParam(act, "max_seconds"), 14400)
+	if every < 1 || maxS < 1 {
+		return nil, errors.New("v3_pace: interval_ms and max_seconds must be positive")
+	}
+	dev, why := deviceOf(ctx, node, v.NQN, 5*time.Second)
+	if why != "" {
+		return nil, fmt.Errorf("v3_pace: %s", why)
+	}
+	cmd := fmt.Sprintf("%s pace -dev %s -lbas %s -log %s -interval %dms -stop-file %s -max-duration %ds", shellQuote(e.stage2io()),
+		shellQuote(dev), shellQuote(lbas), shellQuote(logPath), every, shellQuote(logPath+".stop"), maxS)
+	pid, start, why := startSampler(ctx, node, e, "pace-"+v.Name, "rm -f "+shellQuote(logPath+".stop")+"; exec "+cmd, logPath+".out")
+	if why != "" {
+		return nil, fmt.Errorf("v3_pace: start: %s", why)
+	}
+	actx.Vars[key] = pid + " " + start
+	actx.Log("  v3_pace(%s): pid %s writing %s every %d ms", v.Name, pid, lbas, every)
+	return map[string]string{"value": pid}, nil
 }

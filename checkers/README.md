@@ -317,16 +317,21 @@ mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
 
 ## cut_attempts.py
 
-`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--table OUT.md] [--json OUT.json]` judges one chunk volume's cut attempt
-by attempt, from the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of
-`/status/durable`), the cut command's stderr with each line timestamped (`progress` of `v3_op_snapshot` or of a
-stop's detach) and the holder's `storage: cut phases` lines. The table has one row per attempt: its request and that
-request's end, its phase starts, its stage time (attempt start to the last StagedChunks increase in it), the chunks it
-staged, whether its request ended while staging was still rising, and how it ended. An attempt its request's bound
-ended logs `candidates=0`: the table marks that 0 as not measured.
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--written-chunks N] [--table OUT.md] [--json OUT.json]` judges one chunk
+volume's cut attempt by attempt, from the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters
+of `/status/durable`), the cut command's stderr with each line timestamped (`progress` of `v3_op_snapshot` or of a
+stop's detach) and the holder's `storage: cut phases` lines.
 
-Checks: CA1, no commit is refused for naming an object "not written yet" (a cut's own upload from an earlier attempt
-must be adopted); CA2, no chunk is staged twice for one cut (the counter's change over the cut stays within the dirty
-set the first attempt started with); CA3, the cut published. An input that does not parse, or no sampled attempt, is
-UNKNOWN for all three. Controls: `python -m unittest discover -s checkers -p 'test_cut_attempts.py'` on a real 1 TiB
-restore target's first cut after a restart (`testdata/cut-attempts`), a clean variant of it, and unreadable inputs.
+Every input is validated whole; what does not parse makes all checks UNKNOWN: the first sample must precede the cut
+(the measured baseline), StagedChunks and DirtyChunks must be present and never decrease (a decrease is a reset),
+every CLI line carries its timestamp and request numbers have no gap, and every cut-phases line of the volume carries
+its time, candidates and a terminated `err="..."`. Attempts and lines are matched one to one by interval; a second line
+in an interval, or one before the first sampled attempt, is its own "unsampled" row and still counts. Candidates come
+from the samples for every attempt (a line's own count is shown beside them).
+
+Checks: CA1, no commit is refused for naming an object "not written yet" (a cut's own earlier upload must be adopted);
+CA2, no chunk is staged twice for one cut (StagedChunks from the baseline stays within the dirty set the first attempt
+started with plus `--written-chunks`, the chunks a concurrent guest load wrote); CA3, the cut published (UNKNOWN when
+the evidence ends before the cut did). Controls: `python -m unittest discover -s checkers -p 'test_cut_attempts.py'`,
+on a real 1 TiB restore target's first cut after a restart (`testdata/cut-attempts`) and small synthetic cuts, one
+defect each.

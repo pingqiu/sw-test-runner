@@ -1,32 +1,54 @@
-# A chunk volume's lifecycle at a full size, on one host: create, a journaled load of every block, a holder restart
-# BEFORE the first cut (the restart loses what only the process knew, e.g. the known-zero set), the first snapshot
-# as that cut (sampled every 2 s, judged per attempt by checkers/cut_attempts.py), the read-back, a restore and its
-# read-back against the same journal, then the documented stop + delete of the target and the source. The size is a
-# parameter (size_bytes, blocks, last_lba agree: blocks = size_bytes / 4096, last_lba = blocks - 1).
+# A chunk volume's lifecycle at a full size, on one host. Each row names the fallback it reaches:
+#   - first cut after a restart: the journaled load of the volume (all but a small sub-range), a holder restart
+#     BEFORE any cut (the restart loses what only the process knew), then the first snapshot as that cut while a light
+#     guest load writes the sub-range: a write during staging leaves its chunk a candidate (CA2's bound is the
+#     starting dirty set + the chunks written during the cut);
+#   - cut of a freshly restored volume before anything is read: a snapshot of the target right after its attach (the
+#     candidate scan over absent chunks, inside the write pause);
+#   - restart of a restored volume that was only read: after the target's read-back, a restart and a second
+#     read-back; the fetches of the second read are recorded (expected today: every chunk again);
+#   - the documented stop + delete of the target and of the source, each detach judged per attempt.
+#   - not here: the known-zero path at size (a creating start that fails before its attach commit). Its shape is
+#     covered by the small acceptance scenario; its cost at size is unmeasured by this scenario.
+# Every cut is sampled every sample_seconds and judged attempt by attempt by checkers/cut_attempts.py.
+#
+# The size is a parameter; the build refuses unless these agree: size_bytes = blocks x 4096, last_lba = blocks - 1,
+# load_blocks + pace_blocks = blocks, load_last_lba = load_blocks - 1, pace_first_lba = load_blocks, and
+# pace_blocks = pace_chunks x chunk_blocks (the product's chunk, in blocks).
+# p0_commits: the product commits the build must contain (space separated), each checked as an ancestor of the
+# product checkout's HEAD; "none" only for a smoke of the scenario itself.
 #
 # Validate: go run ./cmd/swblock validate scenarios/public/chunk-lifecycle.yaml
 # Run:      swblock run -results-dir <bundle-root> -env product_src=<checkout> -env runner_src=<this checkout> \
-#             -env weed=<stock weed binary> [-env size_bytes=... -env blocks=... -env last_lba=...] scenarios/public/chunk-lifecycle.yaml
+#             -env weed=<stock weed binary> -env p0_commits="<sha> ..." [size env...] scenarios/public/chunk-lifecycle.yaml
 name: chunk-lifecycle
-timeout: 600m
+timeout: 720m
 always_timeout: 10m
 
 env:
   product_src: ""
   runner_src: ""
   weed: ""
+  p0_commits: ""
   work: "/root/chunk-lifecycle"
-  size_bytes: "274877906944"   # 256 GiB
-  blocks: "67108864"           # size_bytes / 4096
-  last_lba: "67108863"         # blocks - 1
+  size_bytes: "274877906944"     # 256 GiB
+  blocks: "67108864"             # size_bytes / 4096
+  last_lba: "67108863"           # blocks - 1
+  chunk_blocks: "1024"           # the product's 4 MiB chunk
+  pace_blocks: "4096"            # the guest load's sub-range during the first cut, outside the journaled load
+  pace_chunks: "4"               # pace_blocks / chunk_blocks
+  load_blocks: "67104768"        # blocks - pace_blocks
+  load_last_lba: "67104767"      # load_blocks - 1
+  pace_first_lba: "67104768"     # load_blocks
+  pace_interval_ms: "50"
   load_seconds: "14400"
-  cut_timeout: "180m"          # the CLI's --timeout of the snapshot and of each detach (request loop above 5 min)
+  cut_timeout: "180m"            # the CLI's --timeout of each snapshot and detach (request loop above 5 min)
   sample_seconds: "2"
   base_port: "21000"
   weed_master_port: "19533"
   weed_volume_port: "19580"
   weed_filer_port: "19588"
-  weed_filer_grpc_port: "29588"   # the filer port + 10000, SeaweedFS's convention
+  weed_filer_grpc_port: "29588"  # the filer port + 10000, SeaweedFS's convention
   weed_max_volumes: "600"
   master_port: "19600"
   chunk_path: "/chunks"
@@ -46,18 +68,27 @@ topology:
 phases:
   - name: build
     actions:
-      # the size parameters must agree: a load of fewer blocks than the volume is not a load of the volume
       - action: exec
         node: host
         timeout: 10s
         env.SIZE: "{{ size_bytes }}"
         env.BLOCKS: "{{ blocks }}"
         env.LAST: "{{ last_lba }}"
+        env.CB: "{{ chunk_blocks }}"
+        env.PB: "{{ pace_blocks }}"
+        env.PC: "{{ pace_chunks }}"
+        env.LB: "{{ load_blocks }}"
+        env.LL: "{{ load_last_lba }}"
+        env.PF: "{{ pace_first_lba }}"
         cmd: |
           set -eu
-          [ "$SIZE" -gt 0 ] && [ "$BLOCKS" -gt 0 ] || { echo "size_bytes and blocks must be positive" >&2; exit 2; }
-          [ "$SIZE" -eq $(( BLOCKS * 4096 )) ] || { echo "size_bytes $SIZE is not blocks $BLOCKS x 4096" >&2; exit 2; }
-          [ "$LAST" -eq $(( BLOCKS - 1 )) ] || { echo "last_lba $LAST is not blocks - 1" >&2; exit 2; }
+          no() { echo "size parameters: $*" >&2; exit 2; }
+          [ "$SIZE" -gt 0 ] && [ "$BLOCKS" -gt 0 ] && [ "$CB" -gt 0 ] && [ "$PB" -gt 0 ] && [ "$LB" -gt 0 ] || no "every count must be positive"
+          [ "$SIZE" -eq $(( BLOCKS * 4096 )) ] || no "size_bytes $SIZE is not blocks $BLOCKS x 4096"
+          [ "$LAST" -eq $(( BLOCKS - 1 )) ] || no "last_lba $LAST is not blocks - 1"
+          [ $(( LB + PB )) -eq "$BLOCKS" ] || no "load_blocks + pace_blocks is not blocks"
+          [ "$LL" -eq $(( LB - 1 )) ] && [ "$PF" -eq "$LB" ] || no "load_last_lba or pace_first_lba"
+          [ "$PB" -eq $(( PC * CB )) ] && [ $(( LB % CB )) -eq 0 ] || no "the pace range is not pace_chunks whole chunks"
       - action: exec
         node: host
         timeout: 30s
@@ -69,14 +100,22 @@ phases:
         node: host
         timeout: 20m
         env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
         env.WORK: "{{ work }}"
         env.PACK: "{{ runner_src }}/packs/v3block"
+        env.P0: "{{ p0_commits }}"
         cmd: |
           set -eu
           [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
           [ -f "$PACK/v3ctl/main.go" ] && [ -f "$PACK/stage2io/main.go" ] || { echo "runner_src is not this checkout: $PACK" >&2; exit 2; }
+          # the build receipt: the product commits it must carry, each an ancestor of HEAD; "none" only for a smoke
+          [ -n "$P0" ] || { echo "p0_commits is required (or none for a smoke of the scenario)" >&2; exit 2; }
+          if [ "$P0" != none ]; then
+            for c in $P0; do
+              git -C "$SRC" merge-base --is-ancestor "$c" HEAD || { echo "the product checkout does not contain $c" >&2; exit 2; }
+            done
+          fi
           mkdir -p "$WORK/bin" "$WORK/log" "$WORK/io" "$WORK/journal"
-          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
           for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
           for t in v3ctl stage2io; do
             d="$SRC/.runner-$t-$$"; mkdir "$d"; tail -n +2 "$PACK/$t/main.go" > "$d/main.go"
@@ -84,7 +123,10 @@ phases:
             [ "$t" = stage2io ] && sed 's/^package stage2io$/package main/' "$PACK/$t/journal.go" > "$d/journal.go"
             (cd "$SRC" && go build -o "$WORK/bin/$t" "./$(basename "$d")"); rm -r "$d"
           done
-          cat "$WORK/product.sha"
+          { echo "product $(git -C "$SRC" rev-parse HEAD) dirty=$(git -C "$SRC" status --porcelain | wc -l)"
+            echo "runner $(git -C "$RUNNER" rev-parse HEAD) dirty=$(git -C "$RUNNER" status --porcelain | wc -l)"
+            echo "p0 $P0"; echo "go $(go version)"
+            (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl stage2io); } | tee "$WORK/io/build.txt"
 
   - name: store
     actions:
@@ -104,11 +146,11 @@ phases:
           set -eu
           [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
           mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
-          "$WEED" version > "$WORK/weed.version"
+          "$WEED" version > "$WORK/weed.version"; sha256sum "$WEED" >> "$WORK/io/build.txt"
           bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP -- "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=1024 -defaultReplication=000
           bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP -- "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$MAXV
           bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
-          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/probe/" >/dev/null && exit 0; sleep 0.5; done
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/io/build.txt" "http://127.0.0.1:$FP/probe/" >/dev/null && exit 0; sleep 0.5; done
           echo "filer never accepted a write" >&2; exit 1
 
   - name: master
@@ -141,35 +183,50 @@ phases:
     actions:
       - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}"}
       - {action: v3_op_attach, node: host, volume: src, blocks: "{{ blocks }}", ready_seconds: "300"}
-      - {action: v3_op_load, node: host, volume: src, mode: write, lbas: "0-{{ last_lba }}", journal: "{{ work }}/journal/src.jsonl",
+      - {action: v3_op_load, node: host, volume: src, mode: write, lbas: "0-{{ load_last_lba }}", journal: "{{ work }}/journal/src.jsonl",
          seed: "7", gen: "1", flush_every: "256", timeout_seconds: "{{ load_seconds }}"}
-      # the restart before the first cut: refused (a runner failure) if a cut has published by now
+      # refused (a runner failure, nothing killed) if a cut has published by now
       - {action: v3_op_restart_before_cut, node: host, volume: src, blocks: "{{ blocks }}", ready_seconds: "300"}
 
   - name: first-cut
     actions:
-      - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.cut.jsonl", interval_seconds: "{{ sample_seconds }}"}
-      - {action: v3_op_snapshot, node: host, volume: src, name: s1, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.snap.progress"}
-      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.cut.jsonl"}
-      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ blocks }}", timeout_seconds: "{{ load_seconds }}"}
+      - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_pace, node: host, volume: src, mode: start, lbas: "{{ pace_first_lba }}-{{ last_lba }}", log: "{{ work }}/io/src.pace.log",
+         interval_ms: "{{ pace_interval_ms }}"}
+      - {action: v3_op_snapshot, node: host, volume: src, name: s1, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.first.progress"}
+      - {action: v3_pace, node: host, volume: src, mode: stop, log: "{{ work }}/io/src.pace.log"}
+      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.first.jsonl"}
+      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ load_blocks }}", timeout_seconds: "{{ load_seconds }}"}
 
   - name: restore
     actions:
       - {action: v3_op_restore, node: host, volume: src, snapshot: s1, target_volume: tgt}
       - {action: v3_op_attach, node: host, volume: tgt, blocks: "{{ blocks }}", ready_seconds: "300"}
-      # the target reads back the source's journal: every block as the snapshot holds it (a full read-fill)
-      - {action: v3_op_load, node: host, volume: tgt, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ blocks }}", timeout_seconds: "{{ load_seconds }}"}
+      # the cut of a freshly restored volume before anything is read: the candidate scan over absent chunks
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_snapshot, node: host, volume: tgt, name: t0, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/tgt.first.progress"}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.first.jsonl"}
+      # the full read-fill: every journaled block as the snapshot holds it
+      - {action: v3_op_load, node: host, volume: tgt, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ load_blocks }}", timeout_seconds: "{{ load_seconds }}"}
+      # the restart of a restored volume that was only read, and its second read-back (fetches sampled)
+      - {action: v3_op_restart, node: host, volume: tgt, blocks: "{{ blocks }}", ready_seconds: "300"}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.read2.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_load, node: host, volume: tgt, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ load_blocks }}", timeout_seconds: "{{ load_seconds }}"}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.read2.jsonl"}
 
   - name: delete
     actions:
-      - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.cut.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_snapshot_delete, node: host, volume: tgt, name: t0}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.detach.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_op_stop, node: host, volume: tgt, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/tgt.detach.progress"}
-      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.cut.jsonl"}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.detach.jsonl"}
       - {action: v3_op_delete, node: host, volume: tgt}
       - {action: v3_op_observe, node: host, volume: tgt}
       - {action: v3_op_release, node: host, volume: src, target_volume: tgt}
       - {action: v3_op_snapshot_delete, node: host, volume: src, name: s1}
+      - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.detach.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_op_stop, node: host, volume: src, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.detach.progress"}
+      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.detach.jsonl"}
       - {action: v3_op_delete, node: host, volume: src}
       - {action: v3_op_observe, node: host, volume: src}
 
@@ -184,7 +241,8 @@ phases:
         env.WORK: "{{ work }}"
         env.NQN: "nqn.2026-11.io.seaweedfs:op-{{ run_id }}-"
         cmd: |
-          for f in "$WORK"/io/*.cut.jsonl; do [ -e "$f" ] && touch "$f.stop"; done
+          # samplers and the guest load end at their stop files; the teardown then stops whatever the run owns
+          for f in "$WORK"/io/*.jsonl "$WORK"/io/*.pace.log; do [ -e "$f" ] && touch "$f.stop"; done
           bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
 
   - name: judge
@@ -207,19 +265,41 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
-      # the first cut after the restart, and the target's cut at its stop: one table and three checks each
+      # every cut, attempt by attempt; the first cut ran beside the guest load over pace_chunks chunks
       - action: exec
         node: host
-        timeout: 2m
+        timeout: 3m
         env.WORK: "{{ work }}"
         env.ART: "{{ artifacts_dir }}"
         env.CHECK: "{{ runner_src }}/checkers/cut_attempts.py"
+        env.PC: "{{ pace_chunks }}"
         cmd: |
           set -u; rc=0
-          for c in "src snap" "tgt detach"; do
+          for c in "src first $PC" "tgt first 0" "tgt detach 0" "src detach 0"; do
             set -- $c
-            cat "$WORK"/vol/*"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
-            python3 -I "$CHECK" "$WORK/io/$1.cut.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" \
-              --table "$ART/$1.cut-attempts.md" --json "$ART/$1.cut-attempts.json" || rc=1
+            cat "$WORK"/vol/a-"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
+            python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" --written-chunks "$3" \
+              --table "$ART/$1.$2.cut-attempts.md" --json "$ART/$1.$2.cut-attempts.json" || rc=1
           done
           exit $rc
+      # the restored volume's second read-back after its restart: the fetches it made (Chunk.Stats.Hydration)
+      - action: exec
+        node: host
+        timeout: 1m
+        env.IN: "{{ work }}/io/tgt.read2.jsonl"
+        env.OUT: "{{ artifacts_dir }}/tgt.read2.fetches.txt"
+        env.LB: "{{ load_blocks }}"
+        env.CB: "{{ chunk_blocks }}"
+        cmd: |
+          python3 -I - "$IN" "$OUT" "$LB" "$CB" <<'PY'
+          import json, sys
+          rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+          h = [r.get("Hydration") or {} for r in rows]
+          if len(h) < 2 or any(not isinstance(x.get("Fetches"), int) for x in h):
+              sys.exit("no complete Hydration counters in the samples")
+          chunks = int(sys.argv[3]) // int(sys.argv[4])
+          d = {k: h[-1].get(k, 0) - h[0].get(k, 0) for k in ("Fetches", "Completed", "FetchErrors", "WaitCalls")}
+          line = "second read-back after the restart: %(Fetches)d fetches, %(Completed)d completed, %(FetchErrors)d errors, %(WaitCalls)d waits" % d
+          line += " for %d chunks read (%d samples)\n" % (chunks, len(rows))
+          open(sys.argv[2], "w").write(line); print(line, end="")
+          PY

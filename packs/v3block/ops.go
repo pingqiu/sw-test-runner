@@ -44,6 +44,7 @@ var opIDs = map[string]string{
 	"load_verify":        "Guest.Read",
 	"load_zero":          "Guest.Read",
 	"restart_before_cut": "HolderInterface.Start",
+	"restart":            "HolderInterface.Start",
 }
 
 // opEnv is the configuration every operation shares, from params or vars.
