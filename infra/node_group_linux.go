@@ -3,7 +3,9 @@
 package infra
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"sort"
@@ -64,7 +66,10 @@ var (
 func procState(pid int) (proc, int) {
 	b, err := readStat(pid)
 	if err != nil {
-		return proc{}, procAbsent // the previous behaviour: any failed read is taken for absence
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			return proc{}, procAbsent
+		}
+		return proc{}, procUnknown
 	}
 	s := string(b)
 	i := strings.LastIndexByte(s, ')')
@@ -96,8 +101,7 @@ func procTable() (map[int]proc, map[int]bool, error) {
 			unknown[pid] = true
 		}
 	}
-	_ = err // the previous behaviour: a failed listing is ignored
-	return t, unknown, nil
+	return t, unknown, err
 }
 
 // extend adds to record the processes of table t that belong to the command: its process group pgid, and every
