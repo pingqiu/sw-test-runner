@@ -97,6 +97,11 @@ phases:
           git -C "$RUNNER" show "$RUNNER_HEAD:packs/v3block/v3ctl/main.go" > "$WORK/v3ctl.go"
           tail -n +2 "$WORK/v3ctl.go" > "$WORK/src/.runner-v3ctl/main.go"
           (cd "$WORK/src" && go build -o "$WORK/bin/v3ctl" ./.runner-v3ctl)
+          # the round writer (one process per volume per round), from the pinned runner tree the same way
+          mkdir "$WORK/src/.runner-vsblocks"
+          git -C "$RUNNER" show "$RUNNER_HEAD:packs/v3block/vsblocks/main.go" > "$WORK/vsblocks.go"
+          tail -n +2 "$WORK/vsblocks.go" > "$WORK/src/.runner-vsblocks/main.go"
+          (cd "$WORK/src" && go build -o "$WORK/bin/vsblocks" ./.runner-vsblocks)
   - name: store
     actions:
       - action: exec
