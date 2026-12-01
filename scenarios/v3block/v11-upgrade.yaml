@@ -1,0 +1,367 @@
+# v1.1 release gate rows 2 and 3: the native upgrade v1.0.2 -> v1.1, and
+# v1.0.2 refusing a v1.1 HEAD.
+#
+# One host, run as root (kernel NVMe/TCP). The build pair, the in-place
+# binary swap and the launch checks are T5's (t5-upgrade.yaml, build-pair.sh):
+# bin/old is v1.0.2, bin/new the v1.1 candidate; every process runs from
+# bin/host and every launch names the build it runs by its executable's hash.
+# One volume, v1, made by the old build in this run, so every read is judged
+# against this run's acknowledged writes.
+#
+# Cells (run var cell, one per run):
+#   clean    the documented clean stop (a detach) on v1.0.2, then the new
+#            build attaches: its upgrade seeds every whole local chunk from
+#            HEAD (product #880).
+#   unclean  SIGKILL on v1.0.2 with acknowledged writes not yet cut, then the
+#            same holder relaunched as the new build: every local chunk is
+#            left to the compare pass.
+# Run var back puts v1.0.2 back on the volume:
+#   after_cut  after the new build's first cut (HEAD version 1): gate row 3.
+#              The old CLI's show answers the typed newer-version refusal
+#              (observation show_error.newer_version); the old holder's start
+#              is recorded with its exit as observed; the new CLI's
+#              observations show HEAD unchanged by the refused attempts.
+#   early      after the new build attached, before its first cut (HEAD
+#              still version 0, the local store already v1.1): recorded, not
+#              judged, until its expected answer is ruled.
+#
+# HEAD's format version is recorded by every observation (head_version: 0
+# for the v1.0 record, 1 for v1.1); it changes at the first cut under the
+# new build, never at attach. The compare pass has no typed state yet: the
+# cells that judge it wait for one. Nothing here decides a result: the
+# checkers judge the history.
+#
+#   swblock run -env product_src_old=/src/v1.0.2 -env product_src_new=/src/candidate \
+#     -env runner_src=$PWD -env weed=/path/weed -env port_base=21000 \
+#     -env build_tags_new=swblock_lab_bigvol -env cell=clean -env back=after_cut \
+#     scenarios/v3block/v11-upgrade.yaml
+name: v3block-v11-upgrade
+timeout: 4h
+always_timeout: 5m
+
+env:
+  product_src_old: ""
+  product_src_new: ""
+  prebuilt_bin_old: ""
+  prebuilt_bin_new: ""
+  runner_src: ""
+  weed: ""
+  port_base: "21000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/v11-run-"
+  # The volume: small by default; the gate's run of record is 256 GiB
+  # (size_bytes 274877906944, durable_blocks 67108864) with fill perchunk.
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  fill: ""
+  fill_io_seconds: "7200"
+  v1_lbas: "0 1 2 3 1024 2048 4095"
+  # The new build's go build tags: the v1.1 format is lab-only until it is
+  # declared (rehearsals: swblock_lab_bigvol, plus swblock_v11_format once
+  # that tag is split off); the run of record builds without tags. The old
+  # build is a release build and takes none.
+  build_tags_new: ""
+  product_loop_interval: ""
+  cell: "clean"
+  back: ""
+  # How long the old holder's start on a newer HEAD is given before its
+  # restart answers: it is expected to refuse at once.
+  back_ready_seconds: "60"
+  checkers: "C0,C1,C2,DUR"
+  blocked_checkers: ""
+  healthy_wait: "95"
+  chunk_path: "/v11"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin/host"
+  builds: "{{ work }}/bin/old {{ work }}/bin/new"
+  build_srcs: "{{ product_src_old }} {{ product_src_new }}"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  cell: ["clean", "unclean"]
+  back: ["", "after_cut", "early"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "v1"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The run's settings a checker reads: whether the product loop is on
+      # (an unknown cut's placement tells a product move from a holder
+      # changed unasked by it).
+      - action: v3_run_header
+        node: host
+        product_loop_interval: "{{ product_loop_interval }}"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # Before any daemon starts (DAG F5): refused when a listener of the run
+      # plan cannot be bound, a port lies in the kernel's ephemeral range, a
+      # controller already carries this run's NQN prefix, or the run's
+      # network namespace exists.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      # The two builds, each from its own commit (T5 R1); bin/host starts as
+      # a copy of bin/old.
+      - action: exec
+        node: host
+        timeout: 40m
+        env.PAIR: "{{ runner_src }}/scenarios/v3block/build-pair.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.OLD: "{{ product_src_old }}"
+        env.NEW: "{{ product_src_new }}"
+        env.OLDPRE: "{{ prebuilt_bin_old }}"
+        env.NEWPRE: "{{ prebuilt_bin_new }}"
+        env.NEWTAGS: "{{ build_tags_new }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log" "$WORK/bin/host"
+          bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE" "" "$NEWTAGS"
+          for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/old/$b" "$WORK/bin/host/$b"; done
+          cp "$WORK/bin/old/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=32
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/v11-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "v1"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      # The blockmaster from bin/host (the old build): loop OFF unless
+      # product_loop_interval is set.
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.LOOP: "{{ product_loop_interval }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/host/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            ${LOOP:+--lifecycle-product-loop-interval "$LOOP"}
+          # The stall watch (m0-own.sh spawn --stall): a stall at the first
+          # start fails the step, its facts and the master's stacks in WORK/log.
+          # A log directory that cannot be listed is not "no stall".
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+
+  # The volume, made by the old build (v1.0.2) in this run, so every read is
+  # judged against this run's own acknowledged writes (C1, C2, DUR). Rounds
+  # p1..p3 are cut; s1 and s2 are snapshots taken after a write each; round
+  # d1 is written last and left dirty (acknowledged, not cut), the data an
+  # unclean stop must keep. fill: perchunk writes one distinct block in
+  # every 4 MiB chunk first (the gate's 256 GiB shape), so every chunk is
+  # present locally and remotely; "" (the default) writes only v1_lbas.
+  - name: setup
+    actions:
+      - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}"}
+      - {action: v3_op_fill, node: host, volume: v1, pattern: perchunk, timeout_seconds: "{{ fill_io_seconds }}", when: {var: fill, equals: perchunk}}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p2}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: p3}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s2}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: d1}
+      - {action: v3_op_observe, node: host, volume: v1}
+
+  # The master first (the v1.0.x upgrade order: blockmaster, then each
+  # volume host, then the CLI): stopped, its binary replaced, started again
+  # as the new build; the holder keeps serving on the old build meanwhile.
+  - name: master-upgrade
+    actions:
+      - {action: v3_op_stop_master, node: host}
+      - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/new"}
+      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+
+  # The holder, one cell per run.
+  # clean: the documented clean stop, a detach (ops chunk detach --plain,
+  #   then the process gone: v3_op_stop), so the new build's upgrade seeds
+  #   every whole local chunk from HEAD (product #880) and the compare pass
+  #   has nothing to do. The holder is started again as the new build by an
+  #   attach.
+  # unclean: SIGKILL with round d1 dirty, then the same holder relaunched as
+  #   the new build; every local chunk is left to the compare pass.
+  - name: holder-upgrade
+    actions:
+      - {action: v3_op_stop, node: host, volume: v1, when: {var: cell, equals: clean}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: unclean}}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new"}
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: clean}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: unclean}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      # The CLI last: from here every observation reads HEAD with the new
+      # build (an old CLI cannot read a v1.1 HEAD once one is written).
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new"}
+      - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new"}
+      # Attached, not yet cut: HEAD is still the v1.0 record (head_version 0).
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+
+  # back early (Q3): the old build put back after the new one attached and
+  # before its first cut: HEAD is still version 0, the local store already
+  # the v1.1 format. The answer is recorded, not judged, until it is ruled.
+  - name: back-early
+    actions:
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: back, equals: early}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old", when: {var: back, equals: early}}
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/old", when: {var: back, equals: early}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: early}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: early}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: early}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: back, equals: early}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new", when: {var: back, equals: early}}
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: back, equals: early}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: back, equals: early}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: back, equals: early}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: early}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: back, equals: early}}
+
+  # The first cut under the new build: HEAD becomes the v1.1 record
+  # (head_version 1) at this cut and not before. Then new writes, a
+  # snapshot and a data verify of every root.
+  - name: after-upgrade
+    actions:
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n1}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s3}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_verify, node: host, volume: v1, depth: data}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+
+  # back (gate row 3): v1.0.2 put back on a v1.1 HEAD. The old CLI's show is
+  # refused with the typed newer-version answer (show_error.newer_version);
+  # the old holder's start is recorded with its exit as observed (the
+  # expected answer is the lead's ruling). The new CLI's observations before
+  # and after show HEAD unchanged by the refused attempts; then the new
+  # build serves the same data again.
+  - name: back
+    actions:
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old", when: {var: back, equals: after_cut}}
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/old", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: back, equals: after_cut}}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol"
+        name: "volume-logs"
+      # exec runs the command under sh (POSIX, dash on Debian/Ubuntu): no bash syntax.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        env.BLOCKED: "{{ blocked_checkers }}"
+        cmd: |
+          set -f; set --; IFS='|'; for b in $BLOCKED; do if [ -n "$b" ]; then set -- "$@" --blocked "$b"; fi; done; unset IFS; set +f
+          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only "$@"
