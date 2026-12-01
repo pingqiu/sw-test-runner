@@ -745,29 +745,13 @@ func (e opEnv) workspace(ctx context.Context, node runner, vol string, args ...s
 // (sorted; empty when HEAD holds none) as "snapshots". The command prints
 // the product's decoded HEAD, whose snapshots map is the volume's snapshot
 // list. Without a readable HEAD there is no list: "snapshots_error" says why.
-//
-// HEAD's format version is recorded as "head_version" (absent in the JSON on
-// a v1.0 HEAD: version 0). An older binary's typed refusal of a newer HEAD is
-// recorded as show_error.newer_version, the version its message names: the
-// error body {code internal, message} whose message is exactly the text of
-// layout.ErrHeadNewerVersion as v1.0.2 words it (newerVersionRe). Any other
-// answer leaves it out, so a checker reads its absence as "not that refusal".
 func observeChunkShow(res map[string]any, stdout string, code int, err error) {
 	if err != nil || code != 0 {
 		var eb struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Code string `json:"code"`
 		}
 		_ = json.Unmarshal([]byte(strings.TrimSpace(stdout)), &eb)
-		se := map[string]any{"exit": code, "code": eb.Code}
-		if err == nil && eb.Code == "internal" {
-			if m := newerVersionRe.FindStringSubmatch(eb.Message); m != nil {
-				if v, perr := strconv.Atoi(m[1]); perr == nil {
-					se["newer_version"] = v
-				}
-			}
-		}
-		res["show_error"] = se
+		res["show_error"] = map[string]any{"exit": code, "code": eb.Code}
 		if err != nil {
 			res["snapshots_error"] = fmt.Sprintf("chunk show: %v", err)
 		} else {
@@ -778,7 +762,6 @@ func observeChunkShow(res map[string]any, stdout string, code int, err error) {
 	var body struct {
 		Head *struct {
 			Gen       uint64
-			Version   int
 			Epoch     uint64
 			Holder    string
 			State     string
@@ -791,7 +774,6 @@ func observeChunkShow(res map[string]any, stdout string, code int, err error) {
 		return
 	}
 	res["head"] = map[string]any{"gen": body.Head.Gen, "epoch": body.Head.Epoch, "holder": body.Head.Holder, "state": body.Head.State}
-	res["head_version"] = body.Head.Version
 	names := make([]string, 0, len(body.Head.Snapshots))
 	for n := range body.Head.Snapshots {
 		names = append(names, n)
@@ -799,12 +781,6 @@ func observeChunkShow(res map[string]any, stdout string, code int, err error) {
 	sort.Strings(names)
 	res["snapshots"] = names
 }
-
-// newerVersionRe is the whole message of a v1.0.x binary refusing a HEAD of
-// a newer format: layout.ErrHeadNewerVersion (it wraps ErrMalformed) with the
-// version DecodeHead names (core/frontend/chunkstore/layout/head.go at
-// v1.0.2, where the CLI answers it under code internal).
-var newerVersionRe = regexp.MustCompile(`^layout: malformed: HEAD written by a newer version: use a newer binary \(version ([0-9]+); this binary reads only the v1\.0 format\)$`)
 
 func firstLines(s string, n int) []string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
