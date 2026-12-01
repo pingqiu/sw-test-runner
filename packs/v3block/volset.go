@@ -88,6 +88,11 @@ func (s *vsSet) save(actx *tr.ActionContext) {
 
 func (s *vsSet) cli() string { return s.Bin + "/sw-block" }
 
+// holderLaunchCmd starts a holder in the background and prints its pid (seam).
+func holderLaunchCmd(bin string, args []string, logPath string) string {
+	return fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(bin), strings.Join(quoteAll(args), " "), shellQuote(logPath))
+}
+
 // holdersFile lists every holder this set started, one "PID START" per line (the host sampler's holders).
 func (s *vsSet) holdersFile() string { return s.Root + "/holders.pids" }
 func (s *vsSet) v3ctl() string       { return s.Bin + "/v3ctl" }
@@ -432,7 +437,7 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 		return outcome{Result: "unknown", Detail: "mkdir"}
 	}
 	// Start in the background and print the child's own pid: no ps grep.
-	cmd := fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(s.Bin+"/blockvolume"), strings.Join(quoteAll(s.volumeArgs(v, h)), " "), shellQuote(logPath))
+	cmd := holderLaunchCmd(s.Bin+"/blockvolume", s.volumeArgs(v, h), logPath)
 	stdout, stderr, code, err := node.Run(ctx, cmd)
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
