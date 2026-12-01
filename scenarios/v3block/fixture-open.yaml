@@ -192,6 +192,27 @@ phases:
 
   - name: master
     actions:
+      # The run's typed ops know the volumes from the spec action (it names
+      # each volume's holder ports and NQN); it writes into this run's own
+      # directory, and that spec must be the fixture's, byte for byte (the
+      # master runs on the fixture's file).
+      - action: v3_op_spec
+        node: host
+        volumes: "v1 v2"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 30s
+        env.WORK: "{{ work }}"
+        env.FIX: "{{ fixture_work }}"
+        cmd: |
+          set -eu
+          if ! cmp -s "$WORK/cluster-spec.yaml" "$FIX/cluster-spec.yaml"; then
+            diff "$FIX/cluster-spec.yaml" "$WORK/cluster-spec.yaml" >&2 || true
+            echo "this run's spec is not the fixture's: port_base and run_tag must be the fixture run's" >&2; exit 2
+          fi
       - action: exec
         node: host
         timeout: 3m

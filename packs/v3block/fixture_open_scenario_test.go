@@ -105,6 +105,8 @@ func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
 				step += ":" + a.Params["name"] + "@" + strings.TrimPrefix(a.Params["from"], "{{ work }}/bin/")
 			case "exec":
 				switch {
+				case strings.Contains(a.Params["cmd"], `cmp -s "$WORK/cluster-spec.yaml" "$FIX/cluster-spec.yaml"`):
+					step = "spec=fixture"
 				case strings.Contains(a.Params["env.CHECK"], "head-v10-check.py"):
 					step = "head-check"
 				case strings.Contains(a.Params["cmd"], `cp "$WORK/bin/new/$b" "$WORK/bin/host/$b"`):
@@ -120,6 +122,7 @@ func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
 	}
 	want := []string{
 		"build:host=new",
+		"master:v3_op_spec", "master:spec=fixture",
 		"open-new:v3_op_attach@new", "open-new:v3_op_read", "open-new:v3_op_verify", "open-new:v3_op_cut", "open-new:head-check",
 		"back-to-old:v3_op_kill_term", "back-to-old:v3_op_stop_master",
 		"back-to-old:v3_op_install:blockmaster@old", "back-to-old:v3_op_install:blockvolume@old", "back-to-old:v3_op_install:sw-block@old",
