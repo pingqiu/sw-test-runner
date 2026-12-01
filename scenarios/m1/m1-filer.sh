@@ -10,10 +10,11 @@
 #                                             module never imports the product); SRC's commit in
 #                                             WORK/m1/product.sha and in every run record
 #   m1-filer.sh ladder WORK                   for each N of $LADDER: fill to N, then measure at N
-#   m1-filer.sh cold   WORK TOKEN OWN         stop the filer, drop its store from the page
-#                                             cache, start it again under a cgroup memory cap
-#                                             (systemd-run --scope -p MemoryMax=$COLD_MEMORY_MAX),
-#                                             then measure at the top N (point "cold")
+#   m1-filer.sh cold   WORK TOKEN OWN         stop the filer, start it again under a cgroup
+#                                             memory cap (systemd-run --scope -p
+#                                             MemoryMax=$COLD_MEMORY_MAX), wait until it answers,
+#                                             drop its store from the page cache, then measure at
+#                                             the top N (point "cold")
 #   m1-filer.sh delete WORK TOKEN OWN         with DELETE_ON=uncapped (the default) a capped filer
 #                                             is first restarted without the cap; then measure
 #                                             (predelete), delete volume $DELETE_VOLUME through the
@@ -27,6 +28,9 @@
 # and, for the restarts, FP FG FM MP (the filer's ports and the master's).
 set -euo pipefail
 PROC=${PROC:-/proc}
+# KILL and SYSTEMD_RUN exist for the controls (stand-ins); the run uses kill and systemd-run.
+KILL=${KILL:-kill}
+SYSTEMD_RUN=${SYSTEMD_RUN:-systemd-run}
 
 die() { echo "m1-filer.sh: $*" >&2; exit 1; }
 
@@ -76,7 +80,7 @@ stop_filer() {
   fpid=$(running_pid "$1" "$2")
   [ -n "$fpid" ] || die "no running $2 of this run in $1/owned"
   st=$(start_of "$fpid")
-  kill -TERM "$fpid"
+  $KILL -TERM "$fpid"
   for i in $(seq 1 600); do [ "$(start_of "$fpid" 2>/dev/null || true)" = "$st" ] || return 0; sleep 0.1; done
   die "$2 (pid $fpid) is still running 60 s after SIGTERM"
 }
@@ -113,13 +117,16 @@ ladder)
   ;;
 cold)
   WORK=$2 TOK=$3 OWN=$4
-  command -v systemd-run >/dev/null || die "no systemd-run: the cold point's memory cap cannot be applied (nothing stopped)"
+  command -v "$SYSTEMD_RUN" >/dev/null || die "no systemd-run: the cold point's memory cap cannot be applied (nothing stopped)"
   stop_filer "$WORK" weed-filer
-  if [ "$COLD_EVICT" = true ]; then drive evict cold-evict; fi
   start_filer "$WORK" "$TOK" "$OWN" weed-filer-cold \
-    systemd-run --scope --quiet --collect -p MemoryMax="$COLD_MEMORY_MAX" --unit="m1-filer-cold-$TOK" --
-  # --check-cold: the store's residency just before the measure; above 5%
-  # the point is typed cold_not_cold
+    "$SYSTEMD_RUN" --scope --quiet --collect -p MemoryMax="$COLD_MEMORY_MAX" --unit="m1-filer-cold-$TOK" --
+  # The capped filer's start re-reads (and compacts) the store, so the
+  # eviction comes after it answers (probe: HEAD reads, retried), right
+  # before the measure. --check-cold reads the residency once more just
+  # before the measure: above 5% the point is typed cold_not_cold.
+  drive probe cold
+  if [ "$COLD_EVICT" = true ]; then drive evict cold; fi
   measure cold "$(top_n)" --check-cold
   ;;
 delete)

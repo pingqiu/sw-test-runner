@@ -649,6 +649,24 @@ func (s *subHists) add(method string, ns int64, outcome string) {
 	s.o[method][outcome]++
 }
 
+// probe reads volume 0's HEAD, retried until the filer answers (a restarted
+// filer), within bound: read only, every attempt an operation in the
+// history.
+func (d *driver) probe(ctx context.Context, point string, bound time.Duration) error {
+	d.ensureKnown(1)
+	k := opKey{Op: opReadHead, Phase: "probe", Point: point, C: 1}
+	end := d.now().Add(bound)
+	for {
+		if _, o := d.readHeadOne(ctx, k, d.vols[0]); o == outOK {
+			return nil
+		}
+		if d.now().After(end) || ctx.Err() != nil {
+			return errors.New("probe: the filer never answered a HEAD read")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 // ready creates volume 0 and its first chunk, each retried until the store
 // answers (the filer and the volume server may still be joining the
 // master). Every attempt is an operation in the history; a refusal of the

@@ -443,3 +443,25 @@ func TestRunRecordAndTheRunnerBuild(t *testing.T) {
 		t.Errorf("fill in the runner's build: exit %d %s", code, stderr.String())
 	}
 }
+
+// probe is read only: it reads volume 0's HEAD until the filer answers,
+// each attempt an operation, and creates nothing.
+func TestProbeReadsHeadOnly(t *testing.T) {
+	f := newFake()
+	d, out := testDriver(t, f, 100)
+	ctx := context.Background()
+	if err := d.ensureVolumes(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	creates := f.creates
+	if err := d.probe(ctx, "cold", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.h.flush(); err != nil {
+		t.Fatal(err)
+	}
+	cs := completes(t, out.Bytes())
+	if f.creates != creates || len(cs) != 1 || cs[0].Op != opReadHead || cs[0].Phase != "probe" || cs[0].Outcome != outOK {
+		t.Fatalf("probe: %d creates, completions %+v", f.creates-creates, cs)
+	}
+}

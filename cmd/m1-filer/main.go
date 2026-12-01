@@ -18,6 +18,7 @@
 // One invocation runs one phase and appends to the history (JSON lines):
 //
 //	ready    create volume 0 and its chunk 0, retried until the store answers
+//	probe    read volume 0's HEAD, retried until the filer answers (read only)
 //	fill     create chunks up to the cumulative --target, resumable
 //	measure  lookup, HEAD conditional update and list at the current --n
 //	delete   delete volume --volume through the product's volume delete
@@ -65,7 +66,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	var c config
 	fs := flag.NewFlagSet("m1-filer", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&c.phase, "phase", "", "ready | fill | measure | delete | env | evict")
+	fs.StringVar(&c.phase, "phase", "", "ready | probe | fill | measure | delete | env | evict")
 	fs.StringVar(&c.filerGRPC, "filer-grpc", "", "the filer's gRPC address, host:port")
 	fs.StringVar(&c.base, "base", "/m1", "the chunk store's base directory in the filer")
 	fs.StringVar(&c.history, "history", "", "the history file (JSON lines), appended")
@@ -110,13 +111,13 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 		return c, errors.New("--history and --seed are required")
 	}
 	switch c.phase {
-	case "ready", "fill", "measure", "delete":
+	case "ready", "probe", "fill", "measure", "delete":
 		if c.filerGRPC == "" {
 			return c, fmt.Errorf("--phase %s needs --filer-grpc", c.phase)
 		}
 	case "env", "evict":
 	default:
-		return c, fmt.Errorf("--phase %q: ready, fill, measure, delete, env or evict", c.phase)
+		return c, fmt.Errorf("--phase %q: ready, probe, fill, measure, delete, env or evict", c.phase)
 	}
 	return c, nil
 }
@@ -185,6 +186,8 @@ func runPhase(ctx context.Context, cfg config, h *history) error {
 	switch cfg.phase {
 	case "ready":
 		return d.ready(ctx, cfg.readyBound)
+	case "probe":
+		return d.probe(ctx, cfg.point, cfg.readyBound)
 	case "fill":
 		return d.fill(ctx, fillOpts{point: cfg.point, target: cfg.target, c: cfg.c, sample: cfg.sample, rateNs: cfg.rateEvery.Nanoseconds()})
 	case "measure":

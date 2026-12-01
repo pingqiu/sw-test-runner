@@ -174,3 +174,75 @@ func TestM1ScriptSequence(t *testing.T) {
 		t.Errorf("the refused cold step called the driver: %s", b2[len(b):])
 	}
 }
+
+// Red (the smoke's cold point was not cold): the capped filer's restart
+// re-reads the store, so the eviction must come AFTER the restart (and the
+// filer answering), right before the cold measure. Stand-ins: the driver
+// keeps a residency state (evict drops it to 0; a --check-cold measure types
+// the point from it), the spawn of the restarted filer brings the store back
+// into the cache (0.8), the recorded filer is a fake /proc entry that a
+// stand-in kill retires. Evict-then-restart types the point cold_not_cold;
+// restart-then-evict types it cold.
+func TestM1ColdEvictsAfterTheCappedRestart(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	work := t.TempDir()
+	proc := filepath.Join(work, "proc")
+	for _, d := range []string{"bin", "m1", filepath.Join("proc", "4242")} {
+		if err := os.MkdirAll(filepath.Join(work, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := filepath.ToSlash(work)
+	write := func(name, body string, mode os.FileMode) {
+		if err := os.WriteFile(filepath.Join(work, name), []byte(body), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("state", "1.0\n", 0o644)
+	write(filepath.Join("proc", "4242", "stat"), "4242 (weed) S"+strings.Repeat(" 0", 18)+" 99 0 0\n", 0o644)
+	write("owned", "4242 99 weed-filer\n", 0o644)
+	write(filepath.Join("bin", "m1-filer"), `#!/bin/sh
+echo "$*" >> '`+w+`/calls'
+case " $* " in *" --phase evict "*) echo 0 > '`+w+`/state' ;; esac
+case " $* " in *" --check-cold "*) if [ "$(cat '`+w+`/state')" = 0 ]; then echo cold; else echo cold_not_cold; fi > '`+w+`/typed' ;; esac
+`, 0o755)
+	write("own.sh", `#!/bin/sh
+echo "own $*" >> '`+w+`/calls'
+[ "$1" = spawn ] && echo 0.8 > '`+w+`/state'
+exit 0
+`, 0o755)
+	write("kill.sh", `#!/bin/sh
+mv "$PROC/$2" "$PROC/gone-$2"
+`, 0o755)
+	script, _ := filepath.Abs(filepath.Join("..", "..", "scenarios", "m1", "m1-filer.sh"))
+	cmd := exec.Command(bash, filepath.ToSlash(script), "cold", w, "tok", w+"/own.sh")
+	cmd.Env = append(os.Environ(), "LADDER=100 300", "SEED=s", "PER_VOLUME=100", "CONCS=1", "LOOKUPS=5", "UPDATES_PER_VOLUME=2",
+		"STALE_EVERY=1000", "LIST_PAGES=1", "LIST_FULL=1", "RAND_SEED=1", "WEED=/bin/weed", "FILER_GRPC=127.0.0.1:1",
+		"FILER_METRICS=127.0.0.1:2", "VOLUME_HTTP=127.0.0.1:3", "COLD_MEMORY_MAX=2G", "COLD_EVICT=true", "MP=1", "FP=2", "FG=3", "FM=4",
+		"PROC="+filepath.ToSlash(proc), "KILL="+w+"/kill.sh", "SYSTEMD_RUN=true")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cold: %v %s", err, out)
+	}
+	typed, _ := os.ReadFile(filepath.Join(work, "typed"))
+	calls, _ := os.ReadFile(filepath.Join(work, "calls"))
+	if strings.TrimSpace(string(typed)) != "cold" {
+		t.Fatalf("the cold point typed %q; the steps:\n%s", typed, calls)
+	}
+	var order []string
+	for _, l := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		f := strings.Fields(l)
+		switch {
+		case f[0] == "own":
+			order = append(order, "spawn "+f[4])
+		case len(f) > 1 && f[0] == "--phase":
+			order = append(order, f[1]+" "+f[3])
+		}
+	}
+	if want := "spawn weed-filer-cold,probe cold,evict cold,measure cold"; strings.Join(order, ",") != want {
+		t.Errorf("cold steps %v, want %s", order, want)
+	}
+}
