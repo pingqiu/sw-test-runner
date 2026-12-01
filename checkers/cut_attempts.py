@@ -275,6 +275,12 @@ COMMIT = re.compile(r"gen=(\d+)->(\d+) head_write=commit\b")
 UNCHANGED = re.compile(r"gen=(\d+)->(\d+) head_write=snapshot-unchanged\b")
 
 
+def of_volume(line, volume):
+    """A holder line of exactly VOLUME: its label is "VOLUME-<layout id>" (hex); a prefix neighbour ("VOLUME-other-...")
+    is another volume."""
+    return re.search(r'\bvolume="%s-[0-9a-f]+"' % re.escape(volume), line) is not None
+
+
 def read_stop(history_text, volume):
     """The volume's one stop and the HEAD read on each side of it (by sequence), from the run's history."""
     recs = []
@@ -348,21 +354,22 @@ def stop_proof(stop, window, sealed_lines):
 def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_commits=None, sealed_lines=None,
           unchanged=None):
     v = {}
-    # an unchanged root's snapshot, published by the holder in the window: one HEAD write, no cut, no cut-phases line
-    published_unchanged = [u for u in (unchanged or []) if u["activity"] == "idle" and u["snapshots"] >= 1]
-    any_line = any(r["end"] != "no line" for r in rows)
+    # an unchanged root's snapshot, published by the holder in the window: one HEAD write, no cut, no cut-phases line.
+    # It is credited only to the lineless attempt whose interval holds it, and only when that attempt had no dirty
+    # candidate (nothing to cut); with no sampled attempt at all, only when the baseline had nothing dirty.
+    credit = unchanged_credit(rows, unchanged, window, baseline)
     since = baseline["t"] if baseline else window["begin"]
     acked = sum(1 for t in acks if since <= t <= window["end"]) if acks is not None else 0
     refused = [r for r in rows if r["err"] and NOT_WRITTEN in r["err"]]
     lineless = [r for r in rows if r["end"] == "no line"]
     if refused:
         v["CA1"] = ("FAIL", ["attempt %s: %s" % (r["attempt"], r["err"][:160]) for r in refused])
-    elif lineless and published_unchanged and not any_line:
-        u = published_unchanged[0]
-        v["CA1"] = ("PASS", ["no commit: the snapshot was published unchanged (snapshot-unchanged gen %d->%d), no cut ran"
-                             % (u["gen_from"], u["gen_to"])])
+    elif [r for r in lineless if r["attempt"] not in credit["rows"]]:
+        v["CA1"] = ("UNKNOWN", ["attempt %s has no line: whether its commit was refused is unknown" % r["attempt"]
+                                for r in lineless if r["attempt"] not in credit["rows"]])
     elif lineless:
-        v["CA1"] = ("UNKNOWN", ["attempt %s has no line: whether its commit was refused is unknown" % r["attempt"] for r in lineless])
+        v["CA1"] = ("PASS", ["attempt %s: no commit, the snapshot was published unchanged (snapshot-unchanged gen %d->%d) with no "
+                             "dirty candidate, so no cut ran" % (a, u["gen_from"], u["gen_to"]) for a, u in sorted(credit["rows"].items())])
     else:
         v["CA1"] = ("PASS", [])
     if baseline is None:
@@ -400,11 +407,11 @@ def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_c
         v["CA3"] = (verdict, findings)
     elif pub:
         v["CA3"] = ("PASS", ["attempt %s published; exit 0" % pub[0]["attempt"]])
-    elif published_unchanged:
-        u = published_unchanged[0]
+    elif credit["published"] is not None:
+        u = credit["published"]
         v["CA3"] = ("PASS", ["exit 0; the holder published the snapshot unchanged (head_write=snapshot-unchanged gen %d->%d, "
-                             "snapshots %d, activity idle): an unchanged root runs no cut, so it has no cut-phases line"
-                             % (u["gen_from"], u["gen_to"], u["snapshots"])])
+                             "snapshots %d, activity idle) with no dirty candidate: an unchanged root runs no cut, so it has "
+                             "no cut-phases line" % (u["gen_from"], u["gen_to"], u["snapshots"])])
     elif not rows and noop_proven(baseline, terminal):
         v["CA3"] = ("PASS", ["exit 0, no attempt and no line; the holder counted a no-op cut (CutsNoop %d -> %d, CutsOK unchanged)"
                              % (baseline["noop"], terminal["noop"])])
@@ -417,6 +424,28 @@ def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_c
         v["CA4"] = (("PASS", ["%d guest writes acknowledged during the cut" % during]) if during
                     else ("FAIL", ["the guest load acknowledged no write during the cut: the under-load row was not exercised"]))
     return v
+
+
+def unchanged_credit(rows, unchanged, window, baseline):
+    """Which lineless attempts an unchanged-snapshot HEAD write accounts for: {"rows": {attempt: write}, "published":
+    the crediting write or None}. A write is a publication when it leaves snapshots >= 1 and activity idle. It credits
+    the lineless sampled attempt whose interval (its start to the next sampled attempt's start, the last to END) holds
+    it, when that attempt's dirty candidates were 0. With no sampled attempt, it is the publication only when the
+    baseline had nothing dirty."""
+    pubs = [u for u in (unchanged or []) if u["activity"] == "idle" and u["snapshots"] >= 1]
+    sampled = sorted((r for r in rows if r.get("start") and r["attempt"] != "unsampled"), key=lambda r: r["start"])
+    out = {"rows": {}, "published": None}
+    for k, r in enumerate(sampled):
+        until = sampled[k + 1]["start"] if k + 1 < len(sampled) else window["end"]
+        if r["end"] != "no line" or r["candidates"] != 0:
+            continue
+        mine = [u for u in pubs if r["start"] <= u["t"] <= until]
+        if mine:
+            out["rows"][r["attempt"]] = mine[0]
+            out["published"] = out["published"] or mine[0]
+    if not sampled and pubs and baseline is not None and baseline["dirty"] == 0:
+        out["published"] = pubs[0]
+    return out
 
 
 def noop_proven(baseline, terminal):
@@ -445,7 +474,7 @@ def read_holder_commits(text, volume, window):
     """The holder's own HEAD commit lines of VOLUME (its directory "VOLUME-<layout>") inside the window: detail only."""
     out = []
     for line in text.splitlines():
-        if 'volume="%s-' % volume not in line:
+        if not of_volume(line, volume):
             continue
         m = re.match(r"(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+)", line)
         c = COMMIT.search(line)
@@ -461,7 +490,7 @@ def read_unchanged(text, volume, window):
     each with its generations, the activity it left and the snapshot count it recorded."""
     out = []
     for line in text.splitlines():
-        if 'volume="%s-' % volume not in line:
+        if not of_volume(line, volume):
             continue
         m = re.match(r"(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+)", line)
         u = UNCHANGED.search(line)
