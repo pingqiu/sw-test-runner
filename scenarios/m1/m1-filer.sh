@@ -5,7 +5,10 @@
 # client); this script only sequences the phases, finds the processes this
 # run spawned (WORK/owned, by pid AND start time) and restarts the filer.
 #
-#   m1-filer.sh build  RUNNER WORK            build the driver into WORK/bin/m1-filer
+#   m1-filer.sh build  RUNNER WORK SRC        build the driver into WORK/bin/m1-filer inside the
+#                                             product checkout SRC (build-m1filer.sh: the runner
+#                                             module never imports the product); SRC's commit in
+#                                             WORK/m1/product.sha and in every run record
 #   m1-filer.sh ladder WORK                   for each N of $LADDER: fill to N, then measure at N
 #   m1-filer.sh cold   WORK TOKEN OWN         stop the filer, drop its store from the page
 #                                             cache, start it again under a cgroup memory cap
@@ -91,9 +94,10 @@ top_n() { local n=""; for x in $LADDER; do n=$x; done; echo "$n"; }
 
 case "${1:-}" in
 build)
-  RUNNER=$2 WORK=$3
+  RUNNER=$2 WORK=$3 SRC=$4
   mkdir -p "$WORK/bin" "$WORK/m1"
-  (cd "$RUNNER" && go build -o "$WORK/bin/m1-filer" ./cmd/m1-filer)
+  bash "$RUNNER/scenarios/m1/build-m1filer.sh" "$SRC" "$RUNNER" "$WORK/bin" build
+  cp "$WORK/bin/m1-filer.product.sha" "$WORK/m1/product.sha"
   (cd "$RUNNER" && git rev-parse HEAD) > "$WORK/m1/runner.sha"
   cp "$0" "$WORK/m1/m1-filer.sh"
   ;;
@@ -129,6 +133,6 @@ delete)
   measure postdelete-10m "$n"
   ;;
 *)
-  die "usage: build RUNNER WORK | ladder WORK | cold WORK TOKEN OWN | delete WORK TOKEN OWN"
+  die "usage: build RUNNER WORK SRC | ladder WORK | cold WORK TOKEN OWN | delete WORK TOKEN OWN"
   ;;
 esac

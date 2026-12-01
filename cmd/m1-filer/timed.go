@@ -1,3 +1,5 @@
+//go:build ignore
+
 package main
 
 import (
@@ -16,8 +18,8 @@ import (
 type probe struct {
 	mu    sync.Mutex
 	calls []subRec
-	errs  map[string]error // the last error of each method, for typing
-	hists *subHists        // instead of calls: aggregate by method (long sweeps)
+	errs  map[string]error                              // the last error of each method, for typing
+	sink  func(method string, ns int64, outcome string) // instead of calls: hand each to the caller (long sweeps)
 }
 
 type probeKey struct{}
@@ -30,8 +32,8 @@ func (p *probe) add(method string, d time.Duration, err error) {
 	o, r := classify(err)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.hists != nil {
-		p.hists.add(method, d.Nanoseconds(), o)
+	if p.sink != nil {
+		p.sink(method, d.Nanoseconds(), o)
 		return
 	}
 	p.calls = append(p.calls, subRec{M: method, Ns: d.Nanoseconds(), O: o, R: r})
@@ -54,30 +56,6 @@ func record(ctx context.Context, method string, start time.Time, err error) {
 	if p, ok := ctx.Value(probeKey{}).(*probe); ok {
 		p.add(method, time.Since(start), err)
 	}
-}
-
-// subHists aggregates sub-call durations by method, exact counts per bucket.
-type subHists struct {
-	mu sync.Mutex
-	m  map[string]*hdr
-	o  map[string]map[string]int64
-}
-
-func newSubHists() *subHists {
-	return &subHists{m: map[string]*hdr{}, o: map[string]map[string]int64{}}
-}
-
-func (s *subHists) add(method string, ns int64, outcome string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	h, ok := s.m[method]
-	if !ok {
-		h = &hdr{}
-		s.m[method] = h
-		s.o[method] = map[string]int64{}
-	}
-	h.add(ns)
-	s.o[method][outcome]++
 }
 
 // timedFiler is the product's Filer interface, wrapped: every call goes to

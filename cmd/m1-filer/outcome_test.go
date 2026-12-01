@@ -1,3 +1,5 @@
+//go:build ignore
+
 package main
 
 import (
@@ -71,23 +73,23 @@ func (f *conflictFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.
 func TestDriverOperationsRecordTypedOutcomes(t *testing.T) {
 	for _, flaky := range []bool{false, true} {
 		mem := chunkstore.NewMemFiler()
-		d, out := testDriver(t, &conflictFiler{Filer: mem}, 4)
+		d, p, out := productDriver(t, &conflictFiler{Filer: mem}, 4)
 		ctx := context.Background()
 		if err := d.ensureVolumes(ctx, 1); err != nil {
 			t.Fatal(err)
 		}
-		d.f.(*timedFiler).inner.(*conflictFiler).flaky = flaky
+		p.f.(*timedFiler).inner.(*conflictFiler).flaky = flaky
 		k := opKey{Op: opCreate, Phase: "fill", Point: "t", N: 1, C: 1}
 		d.createOne(ctx, k, 0, true)
 		v := d.vols[0]
-		h, _, err := v.store.ReadHead(ctx)
+		h, _, err := p.store(0).ReadHead(ctx)
 		if flaky {
-			h = layout.Unclaimed(v.ref.ID, nil)
+			h = layout.Unclaimed(volumeID("seed-1", 0), nil)
 			h.Gen = 1
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		d.updateOne(ctx, opKey{Op: opUpdateHead, Phase: "measure", Point: "t", N: 1, C: 1}, v, h, false)
+		d.updateOne(ctx, opKey{Op: opUpdateHead, Phase: "measure", Point: "t", N: 1, C: 1}, v, headView{Gen: h.Gen, State: h.State, v: h}, false)
 		if err := d.h.flush(); err != nil {
 			t.Fatal(err)
 		}

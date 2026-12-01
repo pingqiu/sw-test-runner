@@ -98,9 +98,10 @@ type invRec struct {
 	Inv int64  `json:"inv"`
 	ID  int64  `json:"id"`
 	opKey
-	Volume string `json:"volume,omitempty"`
-	Key    string `json:"key,omitempty"`
-	T      int64  `json:"t_ns"`
+	Volume    string `json:"volume,omitempty"`
+	Key       string `json:"key,omitempty"`
+	Authority string `json:"authority,omitempty"` // a delete's: the stand-in when there is no master
+	T         int64  `json:"t_ns"`
 }
 
 type subRec struct {

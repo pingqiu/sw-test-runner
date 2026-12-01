@@ -26,7 +26,7 @@ func TestM1ScenarioSteps(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.Env["runner_src"], s.Env["weed"] = "/runner", "/bin/weed"
+		s.Env["runner_src"], s.Env["weed"], s.Env["product_src"] = "/runner", "/bin/weed", "/product"
 		s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
 		if smoke {
 			s.Env["ladder"], s.Env["per_volume"], s.Env["lookups"] = "100000 300000", "100000", "10000"
@@ -82,6 +82,9 @@ func TestM1ScenarioSteps(t *testing.T) {
 		want := []string{"v3_run_plan", "metrics port", "own claim", "own preflight", "m1 build", "weed", "m1 ladder", "m1 cold", "m1 delete", "own teardown", "table", "collect_path", "collect_path"}
 		if strings.Join(steps, "\n") != strings.Join(want, "\n") {
 			t.Fatalf("steps:\n%s\nwant:\n%s", strings.Join(steps, "\n"), strings.Join(want, "\n"))
+		}
+		if b := envOf["build"]; b["env.SRC"] != "/product" || b["env.RUNNER"] != "/runner" {
+			t.Errorf("build env: %v", b)
 		}
 		l := envOf["ladder"]
 		wantLadder := map[bool]string{false: "1000000 3000000 10000000 30000000", true: "100000 300000"}[smoke]

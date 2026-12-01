@@ -1,20 +1,17 @@
 package main
 
+// The runner's own tests of the driver: the product-free half, over a fake
+// port (fake_test.go). The product side's tests are product_test.go and
+// outcome_test.go, run inside PRODUCT_SRC (product_side_test.go).
+
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"log"
 	"math/rand/v2"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -22,239 +19,51 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
-// memBlobs is a fake needle store: Put hands out fids, Get returns them,
-// DeleteBlob forgets them.
-type memBlobs struct {
-	mu   sync.Mutex
-	n    int
-	m    map[string][]byte
-	puts int
-	dels int
-}
-
-func (b *memBlobs) Put(_ context.Context, data []byte) (string, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.m == nil {
-		b.m = map[string][]byte{}
-	}
-	b.n++
-	b.puts++
-	fid := "1," + strconv.Itoa(b.n)
-	b.m[fid] = append([]byte(nil), data...)
-	return fid, nil
-}
-
-func (b *memBlobs) Get(_ context.Context, fid string) ([]byte, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	d, ok := b.m[fid]
-	if !ok {
-		return nil, chunkstore.ErrBlobNotFound
-	}
-	return d, nil
-}
-
-func (b *memBlobs) DeleteBlob(_ context.Context, fid string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	delete(b.m, fid)
-	b.dels++
-	return nil
-}
-
-const testBase = "/m1"
-
-// dirFiler is the product's MemFiler with the one filer behaviour the
-// driver's resume and the product's own BCatalog.listObjects rely on: a
-// CreateEntry creates the missing parent directories (as weed's filer does),
-// so listing pool/ names the shard directories.
-type dirFiler struct{ *chunkstore.MemFiler }
-
-func newDirFiler() dirFiler { return dirFiler{chunkstore.NewMemFiler()} }
-
-func (f dirFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, oExcl bool) error {
-	if err := f.MemFiler.CreateEntry(ctx, dir, e, oExcl); err != nil {
-		return err
-	}
-	for d := dir; d != "/" && d != "."; d = path.Dir(d) {
-		_ = f.MemFiler.CreateEntry(ctx, path.Dir(d), &filerpb.Entry{Name: path.Base(d), IsDirectory: true}, true)
-	}
-	return nil
-}
-
-func testDriver(t *testing.T, f chunkstore.Filer, perVol int64) (*driver, *bytes.Buffer) {
+func testDriver(t *testing.T, p product, perVol int64) (*driver, *bytes.Buffer) {
 	t.Helper()
 	var out bytes.Buffer
-	h := newHistory(&out, nil)
-	d, err := newDriver(h, f, &memBlobs{}, testBase, "seed-1", perVol)
+	d, err := newDriver(newHistory(&out, nil), p, perVol)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return d, &out
 }
 
-// records parses the history, every line one JSON object with a kind.
-func records(t *testing.T, b []byte) []map[string]any {
-	t.Helper()
-	var out []map[string]any
-	sc := bufio.NewScanner(bytes.NewReader(b))
-	sc.Buffer(make([]byte, 1<<20), 1<<24)
-	for sc.Scan() {
-		var m map[string]any
-		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
-			t.Fatalf("history line %q: %v", sc.Text(), err)
-		}
-		if m["k"] == nil {
-			t.Fatalf("history line without a kind: %s", sc.Text())
-		}
-		out = append(out, m)
-	}
-	return out
-}
-
-func completes(t *testing.T, b []byte) []cplRec {
-	t.Helper()
-	var out []cplRec
-	for _, line := range bytes.Split(b, []byte("\n")) {
-		if !bytes.Contains(line, []byte(`"k":"cpl"`)) {
-			continue
-		}
-		var c cplRec
-		if err := json.Unmarshal(line, &c); err != nil {
-			t.Fatal(err)
-		}
-		if c.Op == opCreateVolume {
-			continue
-		}
-		out = append(out, c)
-	}
-	return out
-}
-
-func sums(t *testing.T, b []byte) []sumRec {
-	t.Helper()
-	var out []sumRec
-	for _, line := range bytes.Split(b, []byte("\n")) {
-		if !bytes.Contains(line, []byte(`"k":"sum"`)) {
-			continue
-		}
-		var s sumRec
-		if err := json.Unmarshal(line, &s); err != nil {
-			t.Fatal(err)
-		}
-		out = append(out, s)
-	}
-	return out
-}
-
-// Red: the key of a created entry is the product's layout: the volume's
-// directory is layout.VolumeDir(name, id) under the base, the chunk is
-// pool/<index/10000>/<index>-<sha256 of its bytes> (layout.NameChunk(..).Path()),
-// and the product's own Stat finds it there. Index 12345 lies in shard 1, and
-// the name's suffix is the payload's SHA-256, checked here by hand.
-func TestCreatedEntryKeyIsTheProductLayout(t *testing.T) {
-	mem := chunkstore.NewMemFiler()
-	d, _ := testDriver(t, mem, 20000)
-	ctx := context.Background()
-	if err := d.ensureVolumes(ctx, 1); err != nil {
-		t.Fatal(err)
-	}
-	k := opKey{Op: opCreate, Phase: "fill", Point: "t", N: 1, C: 1}
-	for _, g := range []int64{0, 12345} {
-		if r := d.createOne(ctx, k, g, false); r.outcome != outOK {
-			t.Fatalf("create %d: %s", g, r.outcome)
-		}
-	}
-	v := d.vols[0]
-	if want := path.Join(testBase, layout.VolumeDir("m1v0", volumeID("seed-1", 0))); v.root != want {
-		t.Fatalf("volume root %s, want %s", v.root, want)
-	}
-	for _, idx := range []uint64{0, 12345} {
-		data := payload(v.ref.ID, idx)
-		sum := sha256.Sum256(data)
-		name := strconv.FormatUint(idx, 10) + "-" + hex.EncodeToString(sum[:])
-		dir := path.Join(v.root, "pool", strconv.FormatUint(idx/10000, 10))
-		if want := layout.NameChunk(idx, data).Path(); chunkRel(v.ref.ID, idx) != want {
-			t.Errorf("chunk %d: key %s, the product's %s", idx, chunkRel(v.ref.ID, idx), want)
-		}
-		e, err := mem.LookupEntry(ctx, dir, name)
-		if err != nil {
-			t.Errorf("chunk %d: no entry at %s/%s: %v", idx, dir, name, err)
-			continue
-		}
-		if len(e.Chunks) != 1 || e.Attributes.GetFileSize() != uint64(len(data)) {
-			t.Errorf("chunk %d: entry is not one needle of the payload: %+v", idx, e)
-		}
-		if _, found, err := v.store.Stat(ctx, path.Join("pool", strconv.FormatUint(idx/10000, 10), name)); err != nil || !found {
-			t.Errorf("chunk %d: the product's Stat: found %v, %v", idx, found, err)
-		}
-		if n, err := layout.ParseChunkName(name); err != nil || n.Index != idx {
-			t.Errorf("chunk %d: name %s does not parse as the product's: %v", idx, name, err)
-		}
-	}
-}
-
-// staleBlindFiler accepts every update, whatever its expected attributes:
-// a filer that does not honour expected_extended.
-type staleBlindFiler struct{ *chunkstore.MemFiler }
-
-func (f staleBlindFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, _ map[string][]byte) error {
-	return f.MemFiler.UpdateEntry(ctx, dir, e, nil)
-}
-
-// Red: at c = 1 every stale-every-th HEAD update is sent with gen-1. On the
-// product's filer semantics (MemFiler) it is refused, a precondition, and the
-// other updates succeed; on a filer that ignores the condition the stale
-// update's acceptance is recorded as a violation and counted in the summary.
-func TestStaleGenUpdateIsRefused(t *testing.T) {
+// Red: at c = 1 every stale-every-th HEAD update is sent with gen-1. Refused
+// by the store, it is recorded refused with expect refused; accepted (a
+// store ignoring the condition), it is recorded a violation and counted in
+// the summary.
+func TestStaleGenUpdateViolationIsRecorded(t *testing.T) {
 	for _, blind := range []bool{false, true} {
-		var f chunkstore.Filer = chunkstore.NewMemFiler()
-		if blind {
-			f = staleBlindFiler{f.(*chunkstore.MemFiler)}
-		}
+		f := newFake()
+		f.blind = blind
 		d, out := testDriver(t, f, 100)
 		ctx := context.Background()
-		if err := d.fill(ctx, fillOpts{point: "f", target: 100, c: 1, sample: 0}); err != nil {
+		if err := d.fill(ctx, fillOpts{point: "f", target: 100, c: 1}); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.measure(ctx, measureOpts{point: "m", n: 100, concs: []int{1}, lookups: 0, updatesVol: 50, staleEvery: 10, rng: rand.New(rand.NewPCG(1, 2))}); err != nil {
+		if err := d.measure(ctx, measureOpts{point: "m", n: 100, concs: []int{1}, updatesVol: 50, staleEvery: 10, rng: rand.New(rand.NewPCG(1, 2))}); err != nil {
 			t.Fatal(err)
 		}
 		if err := d.h.flush(); err != nil {
 			t.Fatal(err)
 		}
-		var stale, staleRefused, violations, normalOK int
+		var stale, refused, violations int
 		for _, c := range completes(t, out.Bytes()) {
-			if c.Op != opUpdateHead {
-				continue
-			}
-			if c.Variant == "stale" {
+			if c.Op == opUpdateHead && c.Variant == "stale" {
 				stale++
-				if c.Outcome == outRefused && c.Reason == "precondition" && !c.Violation && c.Expect == outRefused {
-					staleRefused++
+				if c.Outcome == outRefused && c.Expect == outRefused && !c.Violation {
+					refused++
 				}
 				if c.Violation {
 					violations++
 				}
-			} else if c.Outcome == outOK {
-				normalOK++
 			}
 		}
-		if stale != 5 {
-			t.Fatalf("blind=%v: %d stale updates, want 5 (every 10th of 50)", blind, stale)
-		}
-		if !blind && (staleRefused != 5 || normalOK != 45) {
-			t.Errorf("stale updates refused %d of 5, normal ok %d of 45", staleRefused, normalOK)
-		}
-		if blind && violations != 5 {
-			t.Errorf("a filer accepting stale updates: %d violations recorded, want 5", violations)
+		if stale != 5 || (!blind && refused != 5) || (blind && violations != 5) {
+			t.Fatalf("blind=%v: %d stale, %d refused, %d violations", blind, stale, refused, violations)
 		}
 		var sv int64 = -1
 		for _, s := range sums(t, out.Bytes()) {
@@ -273,7 +82,7 @@ func TestStaleGenUpdateIsRefused(t *testing.T) {
 // here from the cpl records alone, and its counts are theirs. Durations come
 // from a clock that steps by a known amount so the values are distinct.
 func TestSummaryPercentilesAreRecomputedFromTheSamples(t *testing.T) {
-	d, out := testDriver(t, chunkstore.NewMemFiler(), 300)
+	d, out := testDriver(t, newFake(), 300)
 	var mu sync.Mutex
 	var tick int64
 	d.now = func() time.Time {
@@ -359,69 +168,42 @@ func deref(p *int64) any {
 	return *p
 }
 
-// flakyCreateFiler loses the answer to every create after the first `ok`
-// chunk creates (HEAD and VOLUME pass): an interrupted ingest.
-type flakyCreateFiler struct {
-	dirFiler
-	mu      sync.Mutex
-	ok      int
-	creates int
-}
-
-func (f *flakyCreateFiler) CreateEntry(ctx context.Context, dir string, e *filerpb.Entry, oExcl bool) error {
-	if strings.Contains(dir, "/pool/") {
-		f.mu.Lock()
-		f.creates++
-		pass := f.ok > 0
-		f.ok--
-		f.mu.Unlock()
-		if !pass {
-			return errors.New("chunkstore: create: rpc error: code = Unavailable")
-		}
-	}
-	return f.dirFiler.CreateEntry(ctx, dir, e, oExcl)
-}
-
 // Red: the ingest resumes from what a listing finds: a second fill after an
-// interrupted one creates exactly the missing chunks (holes included), never
-// one already present, and the final store holds every chunk of the target
-// across volumes, each found by the product's Stat. A third fill to the same
-// target creates nothing.
+// interrupted one creates exactly the missing chunks (holes included),
+// never one already present; a third fill to the same target creates
+// nothing.
 func TestIngestIsResumable(t *testing.T) {
-	ff := &flakyCreateFiler{dirFiler: newDirFiler(), ok: 1300}
-	d, out := testDriver(t, ff, 1000)
+	f := newFake()
+	f.okCreates = 1300
 	ctx := context.Background()
-	if err := d.fill(ctx, fillOpts{point: "a", target: 2500, c: 4, sample: 0}); err != nil {
+	d, _ := testDriver(t, f, 1000)
+	if err := d.fill(ctx, fillOpts{point: "a", target: 2500, c: 4}); err != nil {
 		t.Fatal(err)
 	}
-	first := ff.creates
-	ff.ok = 1 << 30
-	ff.creates = 0
-	d2, out2 := testDriver(t, ff, 1000)
-	if err := d2.fill(ctx, fillOpts{point: "b", target: 2500, c: 4, sample: 0}); err != nil {
+	first := f.creates
+	f.okCreates, f.creates = -1, 0
+	d2, out2 := testDriver(t, f, 1000)
+	if err := d2.fill(ctx, fillOpts{point: "b", target: 2500, c: 4}); err != nil {
 		t.Fatal(err)
 	}
-	if first != 2500 || ff.creates != 1200 {
-		t.Fatalf("first fill created %d chunk entries (want 2500 attempts), the resumed one %d (want the 1200 missing)", first, ff.creates)
+	if first != 2500 || f.creates != 1200 {
+		t.Fatalf("first fill attempted %d (want 2500), the resumed one %d (want the 1200 missing)", first, f.creates)
 	}
-	ff.creates = 0
-	d3, out3 := testDriver(t, ff, 1000)
-	if err := d3.fill(ctx, fillOpts{point: "c", target: 2500, c: 4, sample: 0}); err != nil {
+	f.creates = 0
+	d3, _ := testDriver(t, f, 1000)
+	if err := d3.fill(ctx, fillOpts{point: "c", target: 2500, c: 4}); err != nil {
 		t.Fatal(err)
 	}
-	if ff.creates != 0 {
-		t.Fatalf("a fill to a reached target created %d", ff.creates)
+	if f.creates != 0 {
+		t.Fatalf("a fill to a reached target created %d", f.creates)
 	}
-	for g := int64(0); g < 2500; g++ {
-		v := d3.vols[g/1000]
-		if _, found, err := v.store.Stat(ctx, chunkRel(v.ref.ID, uint64(g%1000))); err != nil || !found {
-			t.Fatalf("chunk %d missing after the resume: %v", g, err)
+	for k, v := range f.vols {
+		if want := map[int]int{0: 1000, 1: 1000, 2: 500}[k]; len(v.chunks) != want {
+			t.Errorf("volume %d holds %d chunks, want %d", k, len(v.chunks), want)
 		}
 	}
-	for _, x := range []*driver{d, d2, d3} {
-		if err := x.h.flush(); err != nil {
-			t.Fatal(err)
-		}
+	if err := d2.h.flush(); err != nil {
+		t.Fatal(err)
 	}
 	var counted int64
 	for _, r := range records(t, out2.Bytes()) {
@@ -432,27 +214,14 @@ func TestIngestIsResumable(t *testing.T) {
 	if counted != 1300 {
 		t.Errorf("the resumed fill counted %d present by listing, want 1300", counted)
 	}
-	for i, b := range []*bytes.Buffer{out, out2, out3} {
-		for _, r := range records(t, b.Bytes()) {
-			if r["k"] == "step" {
-				t.Logf("fill %d step: %v", i, r)
-			}
-		}
-	}
 }
 
-func TestMain(m *testing.M) {
-	log.SetOutput(io.Discard) // the product's HEAD-write log lines
-	os.Exit(m.Run())
-}
-
-// The delete phase runs the product's volume delete (no master: the
-// noMaster authority) over one volume: every chunk of it is removed through
-// the product's DeleteEntry, its HEAD ends deleted, the rate record counts
-// every object, and a measure afterwards draws only from the remaining
-// volumes (their chunks all found).
+// The delete phase deletes one volume through the port (every object, its
+// HEAD deleted), names the stand-in authority in every sweep's invocation,
+// counts every object in its rate record; a measure afterwards draws only
+// from the remaining volumes.
 func TestDeleteOneVolumeThenMeasureTheRest(t *testing.T) {
-	f := newDirFiler()
+	f := newFake()
 	d, out := testDriver(t, f, 500)
 	ctx := context.Background()
 	if err := d.fill(ctx, fillOpts{point: "f", target: 1500, c: 4}); err != nil {
@@ -461,12 +230,8 @@ func TestDeleteOneVolumeThenMeasureTheRest(t *testing.T) {
 	if err := d.deleteVolume(ctx, "del", 0, time.Second, 0); err != nil {
 		t.Fatal(err)
 	}
-	h, _, err := d.vols[0].store.ReadHead(ctx)
-	if err != nil || h.State != layout.StateDeleted {
-		t.Fatalf("volume 0 HEAD state %q, %v; want deleted", h.State, err)
-	}
-	if es, _ := f.ListEntries(ctx, path.Join(d.vols[0].root, "pool", "0"), "", "", 0); len(es) != 0 {
-		t.Fatalf("%d chunks left in the deleted volume", len(es))
+	if f.vols[0].state != stateDeleted || len(f.vols[0].chunks) != 0 {
+		t.Fatalf("volume 0: state %q, %d chunks", f.vols[0].state, len(f.vols[0].chunks))
 	}
 	if err := d.measure(ctx, measureOpts{point: "after", n: 1500, concs: []int{1}, lookups: 200, updatesVol: 3, staleEvery: 1000, listPages: 5, listFull: 1, rng: rand.New(rand.NewPCG(5, 6))}); err != nil {
 		t.Fatal(err)
@@ -475,19 +240,26 @@ func TestDeleteOneVolumeThenMeasureTheRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var done float64
+	invs := 0
 	for _, r := range records(t, out.Bytes()) {
-		if r["k"] == "rate" && r["op"] == opDeleteVolume {
-			done = r["done"].(float64)
-		}
-	}
-	if done != 500 {
-		t.Errorf("delete rate counts %v objects, want 500", done)
-	}
-	for _, c := range completes(t, out.Bytes()) {
-		if c.Point != "after" {
+		if r["op"] != opDeleteVolume {
 			continue
 		}
-		if c.Volume == d.vols[0].ref.Dir() || c.Outcome != outOK {
+		if r["k"] == "rate" {
+			done = r["done"].(float64)
+		}
+		if r["k"] == "inv" {
+			invs++
+			if r["authority"] != "stand-in, no master" {
+				t.Errorf("delete invocation without the stand-in authority: %v", r)
+			}
+		}
+	}
+	if done != 500 || invs != 1 {
+		t.Errorf("delete: %v objects in the rate record (want 500), %d invocations", done, invs)
+	}
+	for _, c := range completes(t, out.Bytes()) {
+		if c.Point == "after" && (c.Volume == f.VolumeDir(0) || c.Outcome != outOK) {
 			t.Errorf("after the delete: %s on %s: %s %s", c.Op, c.Volume, c.Outcome, c.Err)
 		}
 	}
@@ -542,7 +314,7 @@ func TestTableReadsTheDriversHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := newHistory(f, f)
-	d, err := newDriver(h, newDirFiler(), &memBlobs{}, testBase, "seed-1", 400)
+	d, err := newDriver(h, newFake(), 400)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,10 +408,11 @@ func TestTableReadsTheDriversHistory(t *testing.T) {
 	}
 }
 
-// The run record names the product module the driver was built with (its
-// pinned version, from the build), and the env phase writes its records
-// with every absent source left out, never 0.
-func TestRunRecordNamesTheProductModule(t *testing.T) {
+// The run record names the product the driver was built from ("not
+// reported" in the runner's own build, which has none), the env phase writes
+// its records with every absent source left out, never 0, and a product
+// phase refuses in a build without the product.
+func TestRunRecordAndTheRunnerBuild(t *testing.T) {
 	hp := filepath.Join(t.TempDir(), "h.jsonl")
 	var stderr bytes.Buffer
 	if code := run([]string{"--phase", "env", "--history", hp, "--seed", "s", "--point", "p"}, &stderr); code != 0 {
@@ -653,8 +426,9 @@ func TestRunRecordNamesTheProductModule(t *testing.T) {
 	if len(rs) != 3 || rs[0]["k"] != "run" || rs[1]["k"] != "env" || rs[2]["k"] != "env" {
 		t.Fatalf("records %v", rs)
 	}
-	if pm, _ := rs[0]["product_module"].(string); !strings.HasPrefix(pm, productModule+"@v") {
-		t.Errorf("product_module %q", pm)
+	// The runner's own build has no product: its run record says so.
+	if rs[0]["product_sha"] != "not reported" || rs[0]["product_module"] != "not reported" {
+		t.Errorf("runner build: product_sha %v, product_module %v", rs[0]["product_sha"], rs[0]["product_module"])
 	}
 	for _, f := range []string{"filer_rss_kb", "store_bytes", "filer_store", "volume_needles", "weed_version"} {
 		if _, ok := rs[1][f]; ok {
@@ -663,5 +437,9 @@ func TestRunRecordNamesTheProductModule(t *testing.T) {
 	}
 	if code := run([]string{"--phase", "fill", "--history", hp, "--seed", "s"}, &stderr); code != 2 {
 		t.Errorf("fill without --filer-grpc: exit %d, want 2 (usage)", code)
+	}
+	stderr.Reset()
+	if code := run([]string{"--phase", "fill", "--history", hp, "--seed", "s", "--filer-grpc", "127.0.0.1:1"}, &stderr); code != 1 || !strings.Contains(stderr.String(), "built without the product") {
+		t.Errorf("fill in the runner's build: exit %d %s", code, stderr.String())
 	}
 }

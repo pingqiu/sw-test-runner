@@ -7,6 +7,14 @@
 // ok / refused / unknown from the product's answer, timed alone and with
 // its Filer / Blobs sub-calls (a wrapper around the product's interfaces).
 //
+// Two halves. The files without a build line are product-free: flags,
+// phases, the history, statistics, the environment record; the runner
+// module builds and tests them. The files with "//go:build ignore" (the
+// port's implementation, the timing wrappers, the outcome typing, the key
+// names, and their tests) import the product: scenarios/m1/build-m1filer.sh
+// compiles both halves inside the run's PRODUCT_SRC checkout and records its
+// commit (productSHA). A runner build has no product: only env and evict.
+//
 // One invocation runs one phase and appends to the history (JSON lines):
 //
 //	ready    create volume 0 and its chunk 0, retried until the store answers
@@ -37,8 +45,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 )
 
 const productModule = "github.com/seaweedfs/seaweed-block"
@@ -162,12 +168,15 @@ func runPhase(ctx context.Context, cfg config, h *history) error {
 	case "evict":
 		return evict(cfg.envSrc.storeDir, h)
 	}
-	sw, err := chunkstore.DialSWFS(chunkstore.SWFSConfig{FilerGRPC: cfg.filerGRPC})
+	if openProduct == nil {
+		return errors.New("built without the product: build with scenarios/m1/build-m1filer.sh against PRODUCT_SRC")
+	}
+	p, closeP, err := openProduct(cfg)
 	if err != nil {
 		return err
 	}
-	defer sw.Close()
-	d, err := newDriver(h, sw, sw, cfg.base, cfg.seed, cfg.perVol)
+	defer closeP()
+	d, err := newDriver(h, p, cfg.perVol)
 	if err != nil {
 		return err
 	}
@@ -192,25 +201,29 @@ type runRec struct {
 	Point   string            `json:"point"`
 	Args    []string          `json:"args"`
 	Product string            `json:"product_module"` // path@version, from the build
+	SHA     string            `json:"product_sha"`    // the PRODUCT_SRC commit it was built from
 	Go      string            `json:"go"`
 	Ops     map[string]string `json:"ops"` // each op name -> the product call
 	Notes   []string          `json:"notes"`
 }
 
 func runRecord(cfg config, args []string, inv int64) runRec {
-	r := runRec{K: "run", Inv: inv, Phase: cfg.phase, Point: cfg.point, Args: args, Product: "not reported", Go: "not reported",
+	r := runRec{K: "run", Inv: inv, Phase: cfg.phase, Point: cfg.point, Args: args, Product: "not reported", SHA: productSHA, Go: "not reported",
 		Ops: map[string]string{
 			opCreateVolume: "chunkstore.BCatalog.CreateVolume -> layout.CreateVolume (VOLUME, then HEAD: exclusive CreateEntry, inline)",
 			opCreate:       "chunkstore.LayoutStore.Create: Blobs.Put (AssignVolume + needle POST), then CreateEntry o_excl",
 			opStat:         "chunkstore.LayoutStore.Stat: LookupDirectoryEntry",
 			opReadHead:     "chunkstore.LayoutStore.ReadHead: LookupDirectoryEntry",
-			opUpdateHead:   "chunkstore.LayoutStore.UpdateHead(gen, head, " + string(headCause) + "): UpdateEntry expected_extended {gen, volume}",
+			opUpdateHead:   "chunkstore.LayoutStore.UpdateHead(gen, head, commit): UpdateEntry expected_extended {gen, volume}",
 			opList:         "chunkstore.LayoutStore.ListChunkCandidates: ListEntries, pages of 1000",
 			opDeleteVolume: "chunkstore.BCatalog.DeleteVolume -> layout.DeleteVolume (HEAD deleting, list, DeleteEntry per object, HEAD deleted)",
 		},
-		Notes: []string{"no blockmaster: volumes by layout.CreateVolume, delete authority noMaster (ruling)"}}
+		Notes: []string{"no blockmaster: volumes by layout.CreateVolume, the delete's authority a stand-in (ruling)"}}
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		r.Go = bi.GoVersion
+		if bi.Main.Path == productModule {
+			r.Product = bi.Main.Path + "@" + bi.Main.Version + " (built inside PRODUCT_SRC)"
+		}
 		for _, m := range bi.Deps {
 			if m.Path == productModule {
 				r.Product = m.Path + "@" + m.Version
@@ -221,33 +234,4 @@ func runRecord(cfg config, args []string, inv int64) runRec {
 		}
 	}
 	return r
-}
-
-// ready creates volume 0 and its first chunk, each retried until the
-// store answers (the filer and the volume server may still be joining the
-// master). Every attempt is an operation in the history; a refusal of the
-// chunk (it exists: a resumed run) is ready too.
-func (d *driver) ready(ctx context.Context, bound time.Duration) error {
-	end := d.now().Add(bound)
-	for {
-		err := d.ensureVolumes(ctx, 1)
-		if err == nil {
-			break
-		}
-		if d.now().After(end) || ctx.Err() != nil {
-			return fmt.Errorf("ready: %w", err)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	k := opKey{Op: opCreate, Phase: "ready", Point: "ready", N: 1, C: 1}
-	for {
-		r := d.createOne(ctx, k, 0, true)
-		if r.outcome != outUnknown {
-			return nil
-		}
-		if d.now().After(end) || ctx.Err() != nil {
-			return errors.New("ready: the store never answered a create")
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
 }

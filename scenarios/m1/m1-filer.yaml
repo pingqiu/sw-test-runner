@@ -3,8 +3,11 @@
 #
 # One host: the runner starts weed (master, volume server, filer: the weed
 # binary given by env, its version recorded) and runs the driver
-# cmd/m1-filer, which imports the product module pinned in go.mod
-# (chunkstore.DialSWFS, BCatalog, LayoutStore, layout). No blockmaster:
+# cmd/m1-filer, built inside the run's product checkout product_src
+# (scenarios/m1/build-m1filer.sh, as v3ctl is built: the runner module never
+# imports the product), so it measures the product's own client at that
+# commit (chunkstore.DialSWFS, BCatalog, LayoutStore, layout), recorded in
+# every run record. No blockmaster:
 # volumes are created with layout.CreateVolume (the ruling). Steps, all in
 # scenarios/m1/m1-filer.sh (kept with the evidence):
 #   ladder  for each N of `ladder` (cumulative chunks): fill to N, then
@@ -22,10 +25,10 @@
 # reads it alone. Nothing here judges a result.
 #
 # The full ladder (about 20 GB of store and needles, on the run's work disk):
-#   swblock run -env runner_src=$PWD -env weed=/path/weed -env port_base=23000 \
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed -env port_base=23000 \
 #     -env work_prefix=/data/m1-run- scenarios/m1/m1-filer.yaml
 # The smoke (same steps, 100 k and 300 k, three volumes of 100 k):
-#   swblock run -env runner_src=$PWD -env weed=/path/weed -env port_base=23000 \
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed -env port_base=23000 \
 #     -env ladder="100000 300000" -env per_volume=100000 -env lookups=10000 \
 #     -env updates_per_volume=1000 -env list_pages=100 -env list_full=10 \
 #     -env create_sample=10000 -env project_n=30000000 scenarios/m1/m1-filer.yaml
@@ -34,6 +37,7 @@ timeout: 20h
 always_timeout: 10m
 
 env:
+  product_src: ""
   runner_src: ""
   weed: ""
   port_base: "23000"
@@ -112,7 +116,8 @@ phases:
         env.M1: "{{ runner_src }}/scenarios/m1/m1-filer.sh"
         env.RUNNER: "{{ runner_src }}"
         env.WORK: "{{ work }}"
-        cmd: bash "$M1" build "$RUNNER" "$WORK"
+        env.SRC: "{{ product_src }}"
+        cmd: bash "$M1" build "$RUNNER" "$WORK" "$SRC"
 
   - name: store
     actions:

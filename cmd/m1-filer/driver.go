@@ -5,17 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"path"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
-	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // Operation names: the product functions each measured operation calls.
@@ -29,118 +22,69 @@ const (
 	opDeleteVolume = "BCatalog.DeleteVolume"
 )
 
-// headCause is the cut's HEAD write: a commit (layout/head_cause.go).
-const headCause = layout.CauseCommit
-
-// session is the writer session the driver's chunks carry (LayoutStore.Create
-// refuses none; Stat refuses an object without one).
-const session = "m1-filer"
+// shardSize is the product's pool fan-out (layout.ShardSize): indexes per
+// shard directory. product.go checks it equals the product's constant.
+const shardSize = 10000
 
 // pageSize is the product's list page (cleaning, verify and the catalog all
 // page at 1000).
 const pageSize = 1000
 
-// chunkBytes is the geometry's chunk size, the product's default (4 MiB); the
-// chunks themselves are tiny, the VOLUME record only declares it.
-const chunkBytes = 4 << 20
-
 type vol struct {
-	k     int
-	ref   chunkstore.VolumeRef
-	root  string
-	store *chunkstore.LayoutStore
-	keys  int64 // chunks the measure draws from (its share of N)
+	k    int
+	dir  string
+	keys int64 // chunks the measure draws from (its share of N)
 }
 
 type driver struct {
 	h      *history
-	f      chunkstore.Filer // timed, around the product's client
-	b      chunkstore.Blobs // timed, around the product's client
-	cat    *chunkstore.BCatalog
-	base   string
-	seed   string
+	p      product
 	perVol int64
 	vols   []*vol
 	now    func() time.Time
 	col    *collector // active while a block of operations is summarized
 }
 
-func newDriver(h *history, f chunkstore.Filer, b chunkstore.Blobs, base, seed string, perVol int64) (*driver, error) {
-	if perVol <= 0 || perVol > layout.ShardSize*1<<20 {
+func newDriver(h *history, p product, perVol int64) (*driver, error) {
+	if perVol <= 0 || perVol > shardSize*1<<20 {
 		return nil, fmt.Errorf("per-volume chunk count %d out of range", perVol)
 	}
-	tf, tb := &timedFiler{f}, wrapBlobs(b)
-	cat, err := chunkstore.NewBCatalog(tf, tb, base)
-	if err != nil {
-		return nil, err
-	}
-	return &driver{h: h, f: tf, b: tb, cat: cat, base: base, seed: seed, perVol: perVol, now: time.Now}, nil
-}
-
-func (d *driver) volumeRef(k int) chunkstore.VolumeRef {
-	return chunkstore.VolumeRef{Name: volumeName(k), ID: volumeID(d.seed, k)}
-}
-
-func (d *driver) geometry() layout.Geometry {
-	return layout.Geometry{SizeBytes: uint64(d.perVol) * chunkBytes, BlockSize: 4096, ChunkBytes: chunkBytes}
+	return &driver{h: h, p: p, perVol: perVol, now: time.Now}, nil
 }
 
 // volumesFor is the number of volumes n chunks fill.
 func (d *driver) volumesFor(n int64) int { return int((n + d.perVol - 1) / d.perVol) }
 
-// ensureVolumes creates (or finds, the product's create being re-runnable)
-// volumes 0..v-1, through BCatalog.CreateVolume (layout.CreateVolume); no
-// master, as ruled.
+// ensureVolumes creates (or finds: the product's create is re-runnable)
+// volumes 0..v-1.
 func (d *driver) ensureVolumes(ctx context.Context, v int) error {
 	for k := len(d.vols); k < v; k++ {
-		ref := d.volumeRef(k)
-		st, err := d.cat.Store(ref)
-		if err != nil {
-			return err
+		dir := d.p.VolumeDir(k)
+		key := opKey{Op: opCreateVolume, Phase: "volumes", Point: dir, C: 1}
+		id, t0 := d.begin(key, dir, "", "")
+		a := d.p.CreateVolume(ctx, k)
+		d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: key, Volume: dir, Outcome: a.Outcome, Reason: a.Reason, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: a.Sub, Err: a.Err})
+		if a.Outcome != outOK {
+			return fmt.Errorf("create volume %s: %s %s", dir, a.Outcome, a.Err)
 		}
-		key := opKey{Op: opCreateVolume, Phase: "volumes", Point: ref.Dir(), C: 1}
-		id := d.h.nextID()
-		t0 := d.now()
-		d.h.put(invRec{K: "inv", Inv: d.h.inv, ID: id, opKey: key, Volume: ref.Dir(), T: t0.UnixNano()})
-		p := &probe{}
-		_, err = d.cat.CreateVolume(withProbe(ctx, p), ref, d.geometry())
-		o, r := classify(err)
-		d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: key, Volume: ref.Dir(), Outcome: o, Reason: r, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: p.calls, Err: errText(err)})
-		if err != nil {
-			return fmt.Errorf("create volume %s: %w", ref.Dir(), err)
-		}
-		d.vols = append(d.vols, &vol{k: k, ref: ref, root: path.Join(d.base, ref.Dir()), store: st})
+		d.vols = append(d.vols, &vol{k: k, dir: dir})
 	}
 	return nil
 }
 
-func errText(err error) string {
-	if err == nil {
-		return ""
+// ensureKnown builds the volume handles 0..v-1 without writing anything.
+func (d *driver) ensureKnown(v int) {
+	for k := len(d.vols); k < v; k++ {
+		d.vols = append(d.vols, &vol{k: k, dir: d.p.VolumeDir(k)})
 	}
-	return err.Error()
 }
 
 // begin writes an operation's invocation and returns its id and start.
-func (d *driver) begin(k opKey, volume, key string) (int64, time.Time) {
+func (d *driver) begin(k opKey, volume, key, authority string) (int64, time.Time) {
 	id := d.h.nextID()
 	t0 := d.now()
-	d.h.put(invRec{K: "inv", Inv: d.h.inv, ID: id, opKey: k, Volume: volume, Key: key, T: t0.UnixNano()})
+	d.h.put(invRec{K: "inv", Inv: d.h.inv, ID: id, opKey: k, Volume: volume, Key: key, Authority: authority, T: t0.UnixNano()})
 	return id, t0
-}
-
-// typed is the outcome of an operation whose answer came from one product
-// sub-call: that call's own error types it when it ran (it separates a
-// not-found from a refusal the layout code folds together); otherwise the
-// operation's error does.
-func typed(p *probe, method string, err error) (string, string) {
-	if sub, ran := p.lastErr(method); ran {
-		if err == nil {
-			return outOK, ""
-		}
-		return classify(sub)
-	}
-	return classify(err)
 }
 
 type createResult struct {
@@ -149,101 +93,80 @@ type createResult struct {
 	sub     []subRec
 }
 
-// createOne creates global chunk g through LayoutStore.Create: the needle
-// (Blobs.Put), then the exclusive CreateEntry. Sampled operations are
-// written to the history as inv and cpl; every one is returned for the
-// step's histograms.
+// createOne creates global chunk g through the product's Create. Sampled
+// operations are written to the history as inv and cpl; every one is
+// returned for the step's histograms.
 func (d *driver) createOne(ctx context.Context, k opKey, g int64, sampled bool) createResult {
 	v := d.vols[g/d.perVol]
 	idx := uint64(g % d.perVol)
-	rel := chunkRel(v.ref.ID, idx)
 	var id int64
 	var t0 time.Time
 	if sampled {
-		id, t0 = d.begin(k, v.ref.Dir(), rel)
+		id, t0 = d.begin(k, v.dir, d.p.ChunkKey(v.k, idx), "")
 	} else {
 		t0 = d.now()
 	}
-	p := &probe{}
-	err := v.store.Create(withProbe(ctx, p), rel, payload(v.ref.ID, idx), session)
+	a := d.p.CreateChunk(ctx, v.k, idx)
 	dur := d.now().Sub(t0).Nanoseconds()
-	o, r := typed(p, "Filer.CreateEntry", err)
 	if sampled {
-		d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.ref.Dir(), Outcome: o, Reason: r, Dur: dur, T: d.now().UnixNano(), Sub: p.calls, Err: errText(err)})
+		d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.dir, Outcome: a.Outcome, Reason: a.Reason, Dur: dur, T: d.now().UnixNano(), Sub: a.Sub, Err: a.Err})
 	}
-	return createResult{outcome: o, dur: dur, sub: p.calls}
+	return createResult{outcome: a.Outcome, dur: dur, sub: a.Sub}
 }
 
-// readHeadOne reads a volume's HEAD through LayoutStore.ReadHead.
-func (d *driver) readHeadOne(ctx context.Context, k opKey, v *vol) (layout.Head, string) {
-	id, t0 := d.begin(k, v.ref.Dir(), layout.HeadName)
-	p := &probe{}
-	h, found, err := v.store.ReadHead(withProbe(ctx, p))
-	o, r := classify(err)
-	if err == nil && !found {
-		o, r = outUnknown, "not_found"
-	}
-	d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.ref.Dir(), Outcome: o, Reason: r, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: p.calls, Gen: h.Gen, Err: errText(err)})
-	return h, o
+// readHeadOne reads a volume's HEAD.
+func (d *driver) readHeadOne(ctx context.Context, k opKey, v *vol) (headView, string) {
+	id, t0 := d.begin(k, v.dir, "HEAD", "")
+	h, a := d.p.ReadHead(ctx, v.k)
+	d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.dir, Outcome: a.Outcome, Reason: a.Reason, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: a.Sub, Gen: h.Gen, Err: a.Err})
+	return h, a.Outcome
 }
 
-// updateOne writes HEAD through LayoutStore.UpdateHead with the cut's cause:
-// conditional on gen h.Gen (and the volume id), writing gen+1. A stale
-// update sends gen-1 and must be refused: if it is not, the completion is
-// marked a violation (a result, recorded, never retried).
-func (d *driver) updateOne(ctx context.Context, k opKey, v *vol, h layout.Head, stale bool) string {
+// updateOne writes HEAD conditionally on gen h.Gen (and the volume id),
+// writing gen+1. A stale update sends gen-1 and must be refused: if it is
+// not, the completion is marked a violation (a result, recorded, never
+// retried).
+func (d *driver) updateOne(ctx context.Context, k opKey, v *vol, h headView, stale bool) string {
 	expected := h.Gen
 	if stale {
 		k.Variant = "stale"
 		expected = h.Gen - 1
 	}
-	id, t0 := d.begin(k, v.ref.Dir(), layout.HeadName)
-	p := &probe{}
-	err := v.store.UpdateHead(withProbe(ctx, p), expected, h, headCause)
-	dur := d.now().Sub(t0).Nanoseconds()
-	method := "Filer.UpdateEntry"
-	if expected == 0 {
-		method = "Filer.CreateEntry"
-	}
-	o, r := typed(p, method, err)
-	rec := cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.ref.Dir(), Outcome: o, Reason: r, Dur: dur, T: d.now().UnixNano(), Sub: p.calls, Gen: expected, Err: errText(err)}
+	id, t0 := d.begin(k, v.dir, "HEAD", "")
+	a := d.p.UpdateHead(ctx, v.k, h, expected)
+	rec := cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.dir, Outcome: a.Outcome, Reason: a.Reason, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: a.Sub, Gen: expected, Err: a.Err}
 	if stale {
 		rec.Expect = outRefused
-		rec.Violation = o == outOK
+		rec.Violation = a.Outcome == outOK
 	}
 	d.complete(rec)
-	return o
+	return a.Outcome
 }
 
-// statOne looks one chunk up through LayoutStore.Stat (LookupDirectoryEntry).
+// statOne looks one chunk up (LookupDirectoryEntry).
 func (d *driver) statOne(ctx context.Context, k opKey, v *vol, idx uint64) string {
-	rel := chunkRel(v.ref.ID, idx)
-	id, t0 := d.begin(k, v.ref.Dir(), rel)
-	p := &probe{}
-	_, found, err := v.store.Stat(withProbe(ctx, p), rel)
-	o, r := classify(err)
-	if err == nil && !found {
-		o, r = outUnknown, "not_found"
-	}
-	d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.ref.Dir(), Outcome: o, Reason: r, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: p.calls, Err: errText(err)})
-	return o
+	id, t0 := d.begin(k, v.dir, d.p.ChunkKey(v.k, idx), "")
+	a := d.p.StatChunk(ctx, v.k, idx)
+	d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.dir, Outcome: a.Outcome, Reason: a.Reason, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: a.Sub, Err: a.Err})
+	return a.Outcome
 }
 
-// listOne lists one pool shard through LayoutStore.ListChunkCandidates: its
-// first page (full false), or every page until a short one (full true).
+// listOne lists one pool shard: its first page (full false), or every page
+// until a short one (full true).
 func (d *driver) listOne(ctx context.Context, k opKey, v *vol, shard uint64, full bool) string {
 	k.Variant = "page"
 	if full {
 		k.Variant = "full"
 	}
-	id, t0 := d.begin(k, v.ref.Dir(), path.Join(layout.PoolDir, strconv.FormatUint(shard, 10)))
-	p := &probe{}
+	id, t0 := d.begin(k, v.dir, "pool/"+strconv.FormatUint(shard, 10), "")
+	var subs []subRec
 	after, entries, pages := "", 0, 0
-	var err error
+	var a answer
 	for {
-		var names []layout.ChunkName
-		names, err = v.store.ListChunkCandidates(withProbe(ctx, p), shard, after, pageSize)
-		if err != nil {
+		var names []listed
+		names, a = d.p.ListShard(ctx, v.k, shard, after, pageSize)
+		subs = append(subs, a.Sub...)
+		if a.Outcome != outOK {
 			break
 		}
 		pages++
@@ -251,16 +174,15 @@ func (d *driver) listOne(ctx context.Context, k opKey, v *vol, shard uint64, ful
 		if !full || len(names) < pageSize {
 			break
 		}
-		after = names[len(names)-1].String()
+		after = names[len(names)-1].Name
 	}
-	o, r := classify(err)
-	d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.ref.Dir(), Outcome: o, Reason: r, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: p.calls, Entries: entries, Pages: pages, Err: errText(err)})
-	return o
+	d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: k, Volume: v.dir, Outcome: a.Outcome, Reason: a.Reason, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Sub: subs, Entries: entries, Pages: pages, Err: a.Err})
+	return a.Outcome
 }
 
 // present lists a volume's pool as the product does (the shard directories,
-// then each shard in pages of 1000 through ListChunkCandidates) and returns
-// the indexes found, as a bitmap of perVol bits.
+// then each shard in pages of 1000) and returns the indexes found, as a
+// bitmap of perVol bits.
 func (d *driver) present(ctx context.Context, v *vol) ([]uint64, int64, error) {
 	t0 := d.now()
 	bits := make([]uint64, (d.perVol+63)/64)
@@ -269,37 +191,37 @@ func (d *driver) present(ctx context.Context, v *vol) ([]uint64, int64, error) {
 	var shards []uint64
 	after := ""
 	for {
-		es, err := d.f.ListEntries(ctx, path.Join(v.root, layout.PoolDir), "", after, pageSize)
-		if err != nil {
-			return nil, 0, err
+		names, a := d.p.ListShards(ctx, v.k, after, pageSize)
+		if a.Outcome != outOK {
+			return nil, 0, fmt.Errorf("list %s/pool: %s %s", v.dir, a.Outcome, a.Err)
 		}
 		pages++
-		for _, e := range es {
-			s, err := strconv.ParseUint(e.Name, 10, 64)
-			if err != nil || !e.IsDirectory {
-				return nil, 0, fmt.Errorf("%s: pool entry %q is not a shard directory", v.ref.Dir(), e.Name)
+		for _, name := range names {
+			s, err := strconv.ParseUint(name, 10, 64)
+			if err != nil {
+				return nil, 0, fmt.Errorf("%s: pool entry %q is not a shard directory", v.dir, name)
 			}
 			shards = append(shards, s)
 		}
-		if len(es) < pageSize {
+		if len(names) < pageSize {
 			break
 		}
-		after = es[len(es)-1].Name
+		after = names[len(names)-1]
 	}
 	for _, s := range shards {
 		after := ""
 		for {
-			names, err := v.store.ListChunkCandidates(ctx, s, after, pageSize)
-			if err != nil {
-				return nil, 0, err
+			names, a := d.p.ListShard(ctx, v.k, s, after, pageSize)
+			if a.Outcome != outOK {
+				return nil, 0, fmt.Errorf("list %s/pool/%d: %s %s", v.dir, s, a.Outcome, a.Err)
 			}
 			pages++
 			for _, c := range names {
 				if int64(c.Index) >= d.perVol {
-					return nil, 0, fmt.Errorf("%s: chunk %s past the per-volume count %d (another run's seed?)", v.ref.Dir(), c, d.perVol)
+					return nil, 0, fmt.Errorf("%s: chunk %s past the per-volume count %d (another run's seed?)", v.dir, c.Name, d.perVol)
 				}
-				if c != layout.NameChunk(c.Index, payload(v.ref.ID, c.Index)) {
-					return nil, 0, fmt.Errorf("%s: chunk %s is not this run's content", v.ref.Dir(), c)
+				if !c.Ours {
+					return nil, 0, fmt.Errorf("%s: chunk %s is not this run's content", v.dir, c.Name)
 				}
 				if bits[c.Index/64]&(1<<(c.Index%64)) == 0 {
 					bits[c.Index/64] |= 1 << (c.Index % 64)
@@ -309,10 +231,10 @@ func (d *driver) present(ctx context.Context, v *vol) ([]uint64, int64, error) {
 			if len(names) < pageSize {
 				break
 			}
-			after = names[len(names)-1].String()
+			after = names[len(names)-1].Name
 		}
 	}
-	d.h.put(countRec{K: "count", Inv: d.h.inv, Volume: v.ref.Dir(), Present: n, Shards: len(shards), Pages: pages, Dur: d.now().Sub(t0).Nanoseconds()})
+	d.h.put(countRec{K: "count", Inv: d.h.inv, Volume: v.dir, Present: n, Shards: len(shards), Pages: pages, Dur: d.now().Sub(t0).Nanoseconds()})
 	return bits, n, nil
 }
 
@@ -341,7 +263,7 @@ func (d *driver) fill(ctx context.Context, o fillOpts) error {
 	for i, v := range d.vols[:d.volumesFor(o.target)] {
 		b, n, err := d.present(ctx, v)
 		if err != nil {
-			return fmt.Errorf("fill: count %s: %w", v.ref.Dir(), err)
+			return fmt.Errorf("fill: count %s: %w", v.dir, err)
 		}
 		have[i], present = b, present+n
 	}
@@ -529,38 +451,20 @@ func (d *driver) rateTicker(k opKey, every int64, done *atomic.Int64, total int6
 // holding any of the first n chunks, whose HEAD is neither deleting nor
 // deleted (read through the product).
 func (d *driver) live(ctx context.Context, n int64) ([]*vol, error) {
-	if err := d.ensureKnown(d.volumesFor(n)); err != nil {
-		return nil, err
-	}
+	d.ensureKnown(d.volumesFor(n))
 	var out []*vol
 	for _, v := range d.vols[:d.volumesFor(n)] {
-		h, found, err := v.store.ReadHead(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("%s: HEAD: %w", v.ref.Dir(), err)
+		h, a := d.p.ReadHead(ctx, v.k)
+		if a.Outcome != outOK {
+			return nil, fmt.Errorf("%s: HEAD: %s %s %s", v.dir, a.Outcome, a.Reason, a.Err)
 		}
-		if !found {
-			return nil, fmt.Errorf("%s: no HEAD", v.ref.Dir())
-		}
-		if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
+		if h.State == stateDeleting || h.State == stateDeleted {
 			continue
 		}
 		v.keys = min(d.perVol, n-int64(v.k)*d.perVol)
 		out = append(out, v)
 	}
 	return out, nil
-}
-
-// ensureKnown builds the volume handles 0..v-1 without writing anything.
-func (d *driver) ensureKnown(v int) error {
-	for k := len(d.vols); k < v; k++ {
-		ref := d.volumeRef(k)
-		st, err := d.cat.Store(ref)
-		if err != nil {
-			return err
-		}
-		d.vols = append(d.vols, &vol{k: k, ref: ref, root: path.Join(d.base, ref.Dir()), store: st})
-	}
-	return nil
 }
 
 // measureOpts are one measure point's parameters.
@@ -638,7 +542,7 @@ func (d *driver) measure(ctx context.Context, o measureOpts) error {
 	flush := d.collect()
 	for i := 0; i < o.listPages+o.listFull && ctx.Err() == nil; i++ {
 		v := vols[o.rng.IntN(len(vols))]
-		shard := uint64(o.rng.Int64N((v.keys + layout.ShardSize - 1) / layout.ShardSize))
+		shard := uint64(o.rng.Int64N((v.keys + shardSize - 1) / shardSize))
 		d.listOne(ctx, k, v, shard, i >= o.listPages)
 	}
 	flush()
@@ -665,24 +569,13 @@ func (d *driver) parallel(ctx context.Context, c, n int, op func(i int)) {
 	wg.Wait()
 }
 
-// noMaster is the delete authority without a blockmaster (the ruling: no
-// master in M1). The product's delete asks its authority to reserve the
-// volume and to confirm no live lease; with no master there is no lease and
-// nothing to reserve, so both answer yes. Everything else (HEAD deleting,
-// the listing, each conditional object delete, HEAD deleted) is the
-// product's layout.DeleteVolume.
-type noMaster struct{}
-
-func (noMaster) Reserve(context.Context) error     { return nil }
-func (noMaster) NoLiveLease(context.Context) error { return nil }
-
-// deleteVolume deletes volume k through BCatalog.DeleteVolume, in sweeps as
-// the product's ops chunk volume-delete runs it: a sweep that ends on a
-// transient error is run again while sweeps make progress within bound.
+// deleteVolume deletes volume k through the product's volume delete, in
+// sweeps as the product's ops chunk volume-delete runs it: a sweep that
+// ends on a transient error is run again while sweeps make progress within
+// bound. Every sweep's invocation names the delete's authority (the
+// stand-in: no master).
 func (d *driver) deleteVolume(ctx context.Context, point string, k int, bound time.Duration, rateNs int64) error {
-	if err := d.ensureKnown(k + 1); err != nil {
-		return err
-	}
+	d.ensureKnown(k + 1)
 	v := d.vols[k]
 	key := opKey{Op: opDeleteVolume, Phase: "delete", Point: point, C: 1}
 	var done, total atomic.Int64
@@ -691,27 +584,24 @@ func (d *driver) deleteVolume(ctx context.Context, point string, k int, bound ti
 	defer stop()
 	start := d.now()
 	last := start
-	var err error
+	var a answer
 	for {
-		id, t0 := d.begin(key, v.ref.Dir(), "")
-		p := &probe{hists: sub}
+		id, t0 := d.begin(key, v.dir, "", d.p.Authority())
 		var swept atomic.Int64
-		_, err = d.cat.DeleteVolume(withProbe(ctx, p), v.ref, noMaster{}, func(pr layout.DeleteProgress) {
-			if pr.Object == "" {
-				total.Store(int64(len(pr.Objects)))
+		var transient bool
+		a, transient = d.p.DeleteVolume(ctx, v.k, func(objects int, ok bool) {
+			if !ok {
+				total.Store(int64(objects))
 				return
 			}
-			if pr.Done {
-				done.Add(1)
-				swept.Add(1)
-			}
-		})
-		o, r := classify(err)
-		d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: key, Volume: v.ref.Dir(), Outcome: o, Reason: r, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Entries: int(swept.Load()), Err: errText(err)})
+			done.Add(1)
+			swept.Add(1)
+		}, sub.add)
+		d.complete(cplRec{K: "cpl", Inv: d.h.inv, ID: id, opKey: key, Volume: v.dir, Outcome: a.Outcome, Reason: a.Reason, Dur: d.now().Sub(t0).Nanoseconds(), T: d.now().UnixNano(), Entries: int(swept.Load()), Err: a.Err})
 		if swept.Load() > 0 {
 			last = d.now()
 		}
-		if err == nil || ctx.Err() != nil || !transient(err) || d.now().Sub(last) >= bound {
+		if a.Outcome == outOK || ctx.Err() != nil || !transient || d.now().Sub(last) >= bound {
 			break
 		}
 	}
@@ -722,21 +612,68 @@ func (d *driver) deleteVolume(ctx context.Context, point string, k int, bound ti
 		d.h.put(histRec{K: "hist", Inv: d.h.inv, opKey: key, Field: m, Count: hh.n, Buckets: hh.buckets(), Out: sub.o[m]})
 	}
 	sub.mu.Unlock()
-	o, _ := classify(err)
 	var ok, unk int64
-	if o == outOK {
+	if a.Outcome == outOK {
 		ok = 1
 	} else {
 		unk = 1
 	}
 	d.h.put(sumRec{K: "sum", Inv: d.h.inv, opKey: key, Field: "objects", Count: done.Load(), OK: ok, Unknown: unk, WallNs: wall, Source: "rate"})
-	return err
+	if a.Outcome != outOK {
+		return fmt.Errorf("delete %s: %s %s", v.dir, a.Outcome, a.Err)
+	}
+	return nil
 }
 
-func grpcCode(err error) codes.Code { return status.Code(err) }
+// subHists aggregates sub-call durations by method, exact counts per bucket.
+type subHists struct {
+	mu sync.Mutex
+	m  map[string]*hdr
+	o  map[string]map[string]int64
+}
 
-// transient is the product CLI's retry rule for a delete sweep
-// (cmd/sw-block/chunk_volume_delete.go): a deadline or an unavailable filer.
-func transient(err error) bool {
-	return errors.Is(err, context.DeadlineExceeded) || grpcCode(err) == codes.DeadlineExceeded || grpcCode(err) == codes.Unavailable
+func newSubHists() *subHists {
+	return &subHists{m: map[string]*hdr{}, o: map[string]map[string]int64{}}
+}
+
+func (s *subHists) add(method string, ns int64, outcome string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h, ok := s.m[method]
+	if !ok {
+		h = &hdr{}
+		s.m[method] = h
+		s.o[method] = map[string]int64{}
+	}
+	h.add(ns)
+	s.o[method][outcome]++
+}
+
+// ready creates volume 0 and its first chunk, each retried until the store
+// answers (the filer and the volume server may still be joining the
+// master). Every attempt is an operation in the history; a refusal of the
+// chunk (it exists: a resumed run) is ready too.
+func (d *driver) ready(ctx context.Context, bound time.Duration) error {
+	end := d.now().Add(bound)
+	for {
+		err := d.ensureVolumes(ctx, 1)
+		if err == nil {
+			break
+		}
+		if d.now().After(end) || ctx.Err() != nil {
+			return fmt.Errorf("ready: %w", err)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	k := opKey{Op: opCreate, Phase: "ready", Point: "ready", N: 1, C: 1}
+	for {
+		r := d.createOne(ctx, k, 0, true)
+		if r.outcome != outUnknown {
+			return nil
+		}
+		if d.now().After(end) || ctx.Err() != nil {
+			return errors.New("ready: the store never answered a create")
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }

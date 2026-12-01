@@ -1,3 +1,5 @@
+//go:build ignore
+
 package main
 
 import (
@@ -5,13 +7,6 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-)
-
-// Outcomes of one operation, typed from the product's own answer.
-const (
-	outOK      = "ok"
-	outRefused = "refused"
-	outUnknown = "unknown"
 )
 
 // classify types the product's error, by the product's sentinels only:
