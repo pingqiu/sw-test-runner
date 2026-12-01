@@ -9,8 +9,10 @@ package v3block
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -147,6 +149,7 @@ type profNode struct {
 	signal  string           // the signal command's answer ("" sends)
 	onSig   func(*profNode)  // what the holder does on SIGUSR1
 	intact  bool             // gzip -t of the profile passes
+	lost    bool             // the signal is delivered but its answer is lost
 	calls   []string
 	signals int
 }
@@ -162,6 +165,9 @@ func (n *profNode) Run(_ context.Context, cmd string) (string, string, int, erro
 		if n.onSig != nil {
 			n.onSig(n)
 		}
+		if n.lost {
+			return "", "", -1, errors.New("ssh: connection reset")
+		}
 		return "sent " + cmdline(holderArgv) + "\n", "", 0, nil
 	case strings.Contains(cmd, "gzip -t"):
 		for name, size := range n.files {
@@ -170,10 +176,13 @@ func (n *profNode) Run(_ context.Context, cmd string) (string, string, int, erro
 			}
 		}
 		return "", "gzip: unexpected end of file", 1, nil
-	case strings.Contains(cmd, "blockvolume-4242-"):
+	case profListing.MatchString(cmd):
+		pid := profListing.FindStringSubmatch(cmd)[1]
 		var b strings.Builder
 		for name, size := range n.files {
-			fmt.Fprintf(&b, "%s %d\n", name, size)
+			if strings.HasPrefix(name, "blockvolume-"+pid+"-") {
+				fmt.Fprintf(&b, "%s %d\n", name, size)
+			}
 		}
 		return b.String(), "", 0, nil
 	}
@@ -186,7 +195,16 @@ func (n *profNode) RunRoot(ctx context.Context, cmd string) (string, string, int
 
 // profRun runs the steps on one context (the volume's state carries over)
 // and answers each step's return and the history's records.
+var profListing = regexp.MustCompile(`/blockvolume-([0-9]+)-\*\.pprof`)
+
 func profRun(t *testing.T, node *profNode, argv []string, steps ...map[string]string) ([]map[string]string, []error, []tr.HistoryRecord) {
+	t.Helper()
+	return profRunHook(t, node, argv, nil, steps...)
+}
+
+// profRunHook is profRun with between(i) run before step i (a delayed file,
+// a holder restarted).
+func profRunHook(t *testing.T, node *profNode, argv []string, between func(int, *profNode, *tr.ActionContext), steps ...map[string]string) ([]map[string]string, []error, []tr.HistoryRecord) {
 	t.Helper()
 	old := opNode
 	opNode = func(*tr.ActionContext, string) (runner, error) { return node, nil }
@@ -207,7 +225,10 @@ func profRun(t *testing.T, node *profNode, argv []string, steps ...map[string]st
 	actx.History = hist
 	var rets []map[string]string
 	var errs []error
-	for _, s := range steps {
+	for i, s := range steps {
+		if between != nil {
+			between(i, node, actx)
+		}
 		params := map[string]string{"volume": "v1"}
 		for k, v := range s {
 			params[k] = v
@@ -335,5 +356,87 @@ func TestCPUProfileOutcomes(t *testing.T) {
 	_, errs, recs := profRun(t, &profNode{files: map[string]int64{}}, profArgv, map[string]string{"phase": "toggle"})
 	if errs[0] == nil || len(invokes(recs)) != 0 {
 		t.Errorf("phase toggle: err %v, records %v", errs[0], recs)
+	}
+}
+
+// The holder toggles, so a signal that may have been delivered is never
+// followed by a blind second one: its state stays starting or stopping,
+// bound to the holder's identity, until the directory settles it, and every
+// start or stop meanwhile is refused with nothing sent. Red controls: a
+// delayed file, a lost answer, an unknown stop; a restarted holder makes
+// the record stale.
+func TestCPUProfileNoBlindToggle(t *testing.T) {
+	type step = map[string]string
+	start0, stop, stop0, start := step{"phase": "start", "wait_seconds": "0"}, step{"phase": "stop"}, step{"phase": "stop", "wait_seconds": "0"}, step{"phase": "start"}
+	addFile := func(at int, name string) func(int, *profNode, *tr.ActionContext) {
+		return func(i int, n *profNode, _ *tr.ActionContext) {
+			if i == at {
+				n.files[name] = 100
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		node    *profNode
+		between func(int, *profNode, *tr.ActionContext)
+		steps   []step
+		want    []string
+		signals int
+	}{
+		// A start whose file appears late: the stop after it sends nothing
+		// while no file is seen, and a start sends nothing either.
+		{"delayed file, not yet seen", &profNode{files: map[string]int64{}}, nil,
+			[]step{start0, stop, start}, []string{"unknown", "refused", "refused"}, 1},
+		// Once the file is seen, the start is settled as running: a start is
+		// refused (it would stop it), a stop is sent and completes.
+		{"delayed file, then seen", &profNode{files: map[string]int64{}, intact: true}, addFile(1, "blockvolume-4242-1.pprof"),
+			[]step{start0, start, stop}, []string{"unknown", "refused", "ok"}, 2},
+		// The signal was delivered (the file appears) but its answer was lost.
+		{"lost answer, file seen", &profNode{files: map[string]int64{}, lost: true, intact: true, onSig: func(n *profNode) { n.files["blockvolume-4242-1.pprof"] = 100 }}, nil,
+			[]step{start, start}, []string{"unknown", "refused"}, 1},
+		{"lost answer, no file", &profNode{files: map[string]int64{}, lost: true}, nil,
+			[]step{start, stop, start}, []string{"unknown", "refused", "refused"}, 1},
+		// A stop whose profile is not complete: no start, no stop is sent
+		// until it is; once complete, a start is sent again.
+		{"unknown stop, not complete", &profNode{files: map[string]int64{}, onSig: func(n *profNode) { n.files["blockvolume-4242-1.pprof"] = 100 }}, nil,
+			[]step{start, stop0, start, stop}, []string{"ok", "unknown", "refused", "refused"}, 2},
+		{"unknown stop, then complete", &profNode{files: map[string]int64{}, onSig: func(n *profNode) {
+			if n.signals == 3 {
+				n.files["blockvolume-4242-2.pprof"] = 100
+			} else {
+				n.files["blockvolume-4242-1.pprof"] = 100
+			}
+		}}, func(i int, n *profNode, _ *tr.ActionContext) { n.intact = i >= 2 },
+			[]step{start, stop0, start}, []string{"ok", "unknown", "ok"}, 3},
+		// The holder restarted: the starting record names another process,
+		// which is gone; it is ignored and the new holder's start is sent.
+		{"a restarted holder", &profNode{files: map[string]int64{}, onSig: func(n *profNode) {
+			if n.signals == 2 {
+				n.files["blockvolume-5151-1.pprof"] = 100
+			}
+		}}, func(i int, _ *profNode, actx *tr.ActionContext) {
+			if i == 1 {
+				v, _ := loadVolume(actx, "v1")
+				v.PID, v.PIDStart = "5151", "900"
+				saveVolume(actx, v)
+			}
+		}, []step{start0, start}, []string{"unknown", "ok"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rets, errs, recs := profRunHook(t, tc.node, profArgv, tc.between, tc.steps...)
+			var got []string
+			for i, r := range rets {
+				if errs[i] != nil {
+					t.Fatalf("step %d: %v", i, errs[i])
+				}
+				got = append(got, r["value"])
+			}
+			if strings.Join(got, " ") != strings.Join(tc.want, " ") || tc.node.signals != tc.signals {
+				t.Errorf("outcomes %v (want %v), %d signals (want %d)", got, tc.want, tc.node.signals, tc.signals)
+				for _, c := range completes(recs) {
+					t.Logf("  %s %v", c.Outcome, c.Result)
+				}
+			}
+		})
 	}
 }
