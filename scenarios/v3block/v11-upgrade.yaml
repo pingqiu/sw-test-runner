@@ -320,6 +320,10 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      # A second start of the old holder: a unit that restarts on its exit
+      # status starts it again on the same HEAD; the answer must not change.
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
       - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
