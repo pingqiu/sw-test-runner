@@ -40,6 +40,21 @@ MEASURES = [
 ]
 LABEL = {m[0]: m for m in MEASURES}
 
+# Composite rows: one operation makes several product calls. The ceiling
+# (p99 > 100 ms) is per call, so a composite row's total is reported and
+# never judged against it; its per-call column (every one of these
+# sub-calls, each timed alone) is. A full shard is one ListEntries per page;
+# the whole create is the needle (Blobs.Put: assign and POST) and the
+# CreateEntry.
+COMPOSITE = {
+    'list, a full shard': ['Filer.ListEntries'],
+    'create (whole, with the needle)': ['Blobs.Put', 'Filer.CreateEntry'],
+}
+
+# The plan names some values at an N ("at 30 M"; the cold point is "at 30 M"
+# too): such a value is judged only when the top step is that N.
+AT_30M = 30_000_000
+
 # The plan's predictions, its text copied. where: 'top' (the largest ladder
 # point: values are judged at the top step, ruling 239-a(4)), 'cold' (the
 # cold point, judged only when its residency typed it cold, 239-a(3)).
@@ -240,7 +255,11 @@ def build(recs, project_n=30_000_000):
 def make_row(point, n, label, op, phase, variant, field, c, cpls):
     vals = samples(cpls, field)
     r = {'point': point, 'n': n if n is not None else NR, 'measure': label, 'op': op, 'phase': phase, 'variant': variant,
-         'field': field, 'c': c, 'prediction': [], 'judged': []}
+         'field': field, 'c': c, 'prediction': [], 'judged': [], 'composite': label in COMPOSITE}
+    if label in COMPOSITE:
+        r['per_call_count'], r['per_page_mean_ns'] = NR, None
+        for name, _ in QUANTILES:
+            r['per_call_' + name + '_ns'] = None
     if not cpls:
         r.update(count=NR, ok=NR, refused=NR, unknown=NR, refused_share=NR)
         for name, _ in QUANTILES:
@@ -256,10 +275,27 @@ def make_row(point, n, label, op, phase, variant, field, c, cpls):
     for name, q in QUANTILES:
         r[name + '_ns'] = nearest_rank(s, q)
         r[name] = ms(r[name + '_ns'])
+    if label in COMPOSITE:
+        calls = sorted(sc.get('ns', 0) for x in cpls for sc in (x.get('sub') or []) if sc.get('m') in COMPOSITE[label])
+        r['per_call_count'] = len(calls)
+        for name, q in QUANTILES:
+            r['per_call_' + name + '_ns'] = nearest_rank(calls, q)
+        pages = sum(x.get('pages') or 0 for x in cpls)
+        r['per_page_mean_ns'] = sum(x['dur_ns'] for x in cpls) // pages if pages else None
     okv = sorted(v for v, x in zip(samples(cpls, field), cpls) if x.get('outcome') == 'ok') if field == 'dur_ns' else []
     refv = sorted(v for v, x in zip(samples(cpls, field), cpls) if x.get('outcome') == 'refused') if field == 'dur_ns' else []
     r['p50_ok_ns'], r['p50_refused_ns'] = nearest_rank(okv, 5000), nearest_rank(refv, 5000)
     return r
+
+
+def ceiling_p99(r):
+    """The p99 the ceiling judges: a composite row's per-call p99, else the row's."""
+    return r.get('per_call_p99_ns') if r.get('composite') else r['p99_ns']
+
+
+def named_n(src, text):
+    """The N a predicted value names, or None."""
+    return AT_30M if ('(at 30 M)' in text or src == R1A2) else None
 
 
 def judge_rows(rows, top, flags):
@@ -281,7 +317,12 @@ def judge_rows(rows, top, flags):
             if note not in r['prediction']:
                 r['prediction'].append(note)
             v = r.get(stat + '_ns')
-            if v is None:
+            at = named_n(src, text)
+            if at is not None and r['n'] != at:
+                msg = 'not judged (top step N=%s): %s' % (r['n'], text)
+                if msg not in r['judged']:
+                    r['judged'].append(msg)
+            elif v is None:
                 r['judged'].append('%s %s' % (stat, NR))
             elif outside(v, kind, lo, hi):
                 flag(r, 'OFF >25%%: %s %s ms vs %s' % (stat, ms(v), text))
@@ -291,8 +332,10 @@ def judge_rows(rows, top, flags):
         if r['measure'] == 'HEAD conditional update' and r['c'] != 1 and r['p50_ok_ns'] and r['p50_refused_ns']:
             if r['p50_refused_ns'] > r['p50_ok_ns'] * (1 + TOL):
                 flag(r, 'OFF >25%%: refused p50 %s ms vs ok p50 %s ms (the refused path no slower)' % (ms(r['p50_refused_ns']), ms(r['p50_ok_ns'])))
-        if r['p99_ns'] is not None and r['p99_ns'] > CEILING_NS:
-            flag(r, 'CEILING: p99 %s ms > 100 ms (the per-filer limit, at this N)' % ms(r['p99_ns']))
+        p99 = ceiling_p99(r)
+        if p99 is not None and p99 > CEILING_NS:
+            what = 'per call p99' if r.get('composite') else 'p99'
+            flag(r, 'CEILING: %s %s ms > 100 ms (the per-filer limit, at this N)' % (what, ms(p99)))
     idx = {(r['point'], r['measure'], r['c']): r for r in rows}
     for r in rows:
         if r['measure'] == 'HEAD update, stale gen (refused path)' and r['p50_ns'] is not None:
@@ -324,10 +367,12 @@ def ceiling_rows(rows, flags):
             continue
         e = out.setdefault((r['measure'], r['c']), {'measure': r['measure'], 'c': r['c'], 'first_n': 'none', 'crossed': [], 'steps': 0})
         e['steps'] += 1
-        if r['p99_ns'] is not None and r['p99_ns'] > CEILING_NS:
+        p99 = ceiling_p99(r)
+        if p99 is not None and p99 > CEILING_NS:
             if not e['crossed']:
                 e['first_n'] = n
-                flags.append('CEILING: %s c=%s first crossed at N=%d (p99 %s ms)' % (r['measure'], r['c'], n, ms(r['p99_ns'])))
+                flags.append('CEILING: %s c=%s first crossed at N=%d (%s %s ms)' % (
+                    r['measure'], r['c'], n, 'per call p99' if r.get('composite') else 'p99', ms(p99)))
             e['crossed'].append(r['point'])
     return list(out.values())
 
@@ -392,7 +437,9 @@ def judge_env(env, top, flags):
             continue
         for label, f, kind, lo, hi, src, text in ENV_VALUE_PREDICTIONS:
             v = e.get(f)
-            if v == NR:
+            if named_n(src, text) is not None and ladder_n(top) != named_n(src, text):
+                e['judged'].append('not judged (top step N=%s): %s %s' % (ladder_n(top), label, text))
+            elif v == NR:
                 e['judged'].append('%s %s' % (label, NR))
             elif outside(float(v), kind, lo, hi):
                 e['judged'].append('OFF >25%%: %s %s vs %s' % (label, v, text))
@@ -438,13 +485,22 @@ def rate_rows(recs, project_n, flags):
 def render_md(t):
     L = ['# M1 filer metadata', '', 'Every percentile is recomputed from the raw records (nearest rank). Times in ms. '
          'OFF: more than 25%% outside the plan\'s prediction; CEILING: a p99 over 100 ms. "%s": the history lacks the source.' % NR, '']
-    L += ['## Operations', '', '| point | N | measure | c | count | ok / refused / unknown | p50 | p99 | p99.9 | prediction | judged |',
-          '|---|---|---|---|---|---|---|---|---|---|---|']
+    L += ['Composite rows (several product calls per operation): %s. Their p50, p99 and p99.9 are the whole operation, reported '
+          'and never judged against the per-call ceiling; their "per call" column (each call timed alone: %s) is, and a full '
+          'shard also shows its mean per page (total / pages). Values the plan names at 30 M (and the cold point, named at 30 M) '
+          'are judged only when the top step is 30 M.' % (', '.join(COMPOSITE), '; '.join('%s: %s' % (k, ' and '.join(v)) for k, v in COMPOSITE.items())), '']
+    L += ['## Operations', '', '| point | N | measure | c | count | ok / refused / unknown | p50 | p99 | p99.9 | per call p50 / p99 / p99.9 (calls) | prediction | judged |',
+          '|---|---|---|---|---|---|---|---|---|---|---|---|']
     for r in t['rows']:
         oru = NR if r['count'] == NR else '%s / %s / %s' % (r['ok'], r['refused'], r['unknown'])
         point = r['point'] + (' (%s)' % r['cold'] if 'cold' in r else '')
-        L.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
-            point, r['n'], r['measure'], r['c'], r['count'], oru, r['p50'], r['p99'], r['p999'],
+        pc = '-'
+        if r.get('composite'):
+            pc = '%s / %s / %s (%s)' % (ms(r['per_call_p50_ns']), ms(r['per_call_p99_ns']), ms(r['per_call_p999_ns']), r['per_call_count'])
+            if r.get('per_page_mean_ns'):
+                pc += '; mean per page %s' % ms(r['per_page_mean_ns'])
+        L.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
+            point, r['n'], r['measure'] + (' (composite)' if r.get('composite') else ''), r['c'], r['count'], oru, r['p50'], r['p99'], r['p999'], pc,
             '<br>'.join(r['prediction']) or '-', '<br>'.join(r['judged']) or '-'))
     L += ['', '## Ladder fits (log-log, least squares)', '', '| measure | c | stat | points | exponent | r2 | prediction | judged |', '|---|---|---|---|---|---|---|---|']
     for f in t['fits']:

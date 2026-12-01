@@ -175,7 +175,8 @@ class ColdPoint(unittest.TestCase):
     residency just before the measure was at most 5% (typed cold)."""
 
     def hist(self, typed, fraction):
-        h = Hist().op('LayoutStore.Stat', 'measure', 'cold', 300000, 1, [8 * MS] * 50)  # p50 8 ms: OFF vs cold 1 to 3 ms
+        h = Hist().op('LayoutStore.Stat', 'measure', 'n30000000', 30_000_000, 1, [500_000] * 50)
+        h.op('LayoutStore.Stat', 'measure', 'cold', 30_000_000, 1, [8 * MS] * 50)  # p50 8 ms: OFF vs cold 1 to 3 ms
         if typed:
             h.recs.append({'k': 'residency', 'inv': 1, 'point': 'cold', 'when': 'before-measure', 'bytes': 1000,
                            'resident_bytes': int(fraction * 1000), 'fraction': fraction, 'max': 0.05, 'typed': typed, 't_ns': 1})
@@ -232,6 +233,72 @@ class Ceiling(unittest.TestCase):
         h.op('LayoutStore.Stat', 'measure', 'n3000000', 3_000_000, 1, [500_000] * 100)
         t = mt.build(mt.load(h.write()))
         self.assertFalse(any('OFF' in j for j in row(t, 'n1000000', 'lookup', 1)['judged']))
+
+
+def full_shard(h, point, n, pages_ns):
+    """One full-shard listing: one Filer.ListEntries sub-call per page."""
+    h.id += 1
+    d = sum(pages_ns) + 1000
+    h.t += d
+    key = {'op': 'LayoutStore.ListChunkCandidates', 'phase': 'measure', 'point': point, 'n': n, 'c': 1, 'variant': 'full'}
+    h.recs.append(dict(k='inv', inv=1, id=h.id, t_ns=h.t - d, **key))
+    h.recs.append(dict(k='cpl', inv=1, id=h.id, outcome='ok', dur_ns=d, t_ns=h.t, pages=len(pages_ns), entries=1000 * len(pages_ns),
+                       sub=[{'m': 'Filer.ListEntries', 'ns': x, 'o': 'ok'} for x in pages_ns], **key))
+
+
+class Composite(unittest.TestCase):
+    """A composite row (several product calls per operation) is reported, not
+    judged against the per-call ceiling; its per-call column is."""
+
+    def test_a_full_shard_of_ten_12_ms_pages_is_not_a_ceiling(self):
+        h = Hist()
+        for _ in range(10):
+            full_shard(h, 'n300000', 300000, [12 * MS] * 10)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'list, a full shard', 1)
+        self.assertGreater(r['p99_ns'], 100 * MS)  # the total, reported
+        self.assertTrue(r['composite'])
+        self.assertEqual(r['per_call_p99_ns'], 12 * MS)
+        self.assertFalse(any('CEILING' in j for j in r['judged']), r['judged'])
+        self.assertFalse(any('CEILING' in f for f in t['flags']), t['flags'])
+        self.assertIn('composite', mt.render_md(t))
+
+    def test_one_page_over_100_ms_is(self):
+        h = Hist()
+        for i in range(10):  # 2 pages of every 10 over 100 ms: the per-call p99 is 150 ms
+            full_shard(h, 'n300000', 300000, [12 * MS] * 8 + [150 * MS] * 2)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'list, a full shard', 1)
+        self.assertEqual(r['per_call_p99_ns'], 150 * MS)
+        self.assertTrue(any('CEILING' in j and 'per call' in j for j in r['judged']), r['judged'])
+        c = [x for x in t['ceilings'] if x['measure'] == 'list, a full shard'][0]
+        self.assertEqual(c['first_n'], 300000)
+
+
+class AtThirtyMillion(unittest.TestCase):
+    """A value the plan names at 30 M is judged only when the top step is
+    30 M; otherwise it reads 'not judged (top step N=...)'."""
+
+    def test_a_ladder_topping_at_300k_does_not_judge_values_at_30m(self):
+        h = Hist()
+        h.op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [10 * MS] * 100,
+             sub={'Blobs.Put': lambda d: d // 2, 'Filer.CreateEntry': lambda d: d // 2})  # 5 ms metadata: OFF vs 1 to 3 at 30 M
+        h.env('n300000', store_bytes=82_000_000)  # vs 6 to 15 GB at 30 M
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'create (metadata, CreateEntry)', 64)
+        self.assertFalse(any('OFF' in j for j in r['judged']), r['judged'])
+        self.assertTrue(any('not judged (top step N=300000)' in j for j in r['judged']), r['judged'])
+        e = [x for x in t['env'] if x['point'] == 'n300000'][0]
+        self.assertFalse(any('OFF' in j for j in e['judged']), e['judged'])
+        self.assertTrue(any('not judged (top step N=300000)' in j for j in e['judged']), e['judged'])
+
+    def test_a_ladder_topping_at_30m_judges_them(self):
+        h = Hist()
+        h.op('LayoutStore.Create', 'fill', 'n30000000', 30_000_000, 64, [10 * MS] * 100,
+             sub={'Blobs.Put': lambda d: d // 2, 'Filer.CreateEntry': lambda d: d // 2})
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n30000000', 'create (metadata, CreateEntry)', 64)
+        self.assertTrue(any('OFF' in j for j in r['judged']), r['judged'])
 
 
 class Fits(unittest.TestCase):
