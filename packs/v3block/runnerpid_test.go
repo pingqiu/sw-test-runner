@@ -105,3 +105,31 @@ func TestRunnerPIDOnlyOnTheSampledHost(t *testing.T) {
 	}
 	_ = context.Background
 }
+
+// An on-host runner the sampler could not read even once is lost, never "absent": the report must not claim the
+// runner is off the host when only its reading failed.
+func TestHostAttributionNamesALostRunner(t *testing.T) {
+	got := hostPeak{BusyCPU: 10, HoldersCPU: 4, RunnerLost: true}.attribution()
+	if !strings.HasPrefix(got["runner_cpu_s"], "lost") || got["runner_lost"] != "true" {
+		t.Fatalf("runner_cpu_s=%q runner_lost=%q: want lost and true", got["runner_cpu_s"], got["runner_lost"])
+	}
+	if a := (hostPeak{BusyCPU: 10}).attribution(); !strings.HasPrefix(a["runner_cpu_s"], "absent") || a["runner_lost"] != "false" {
+		t.Fatalf("no runner on the host: %v", a)
+	}
+}
+
+// /proc/stat's guest and guest_nice are already inside user and nice, and steal is time this VM did not get: busy is
+// user+nice+system+irq+softirq, the capacity is the first eight fields, and steal is reported apart.
+func TestHostSamplerCountsBusyWithoutGuestOrSteal(t *testing.T) {
+	h := strings.Replace(cpuHarness("", 99),
+		`if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))`,
+		`if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0 0 0 %d %d 0"%(100*(step+1),50*(step+1),20*(step+1),40*(step+1)))`, 1)
+	if !strings.Contains(h, "0 0 0 %d %d 0") {
+		t.Fatal("the fixture's /proc/stat line was not replaced")
+	}
+	got := samplerHarness(t, h)
+	// 12 ticks: user 100 (of it guest 40), idle 50, steal 20 per tick
+	if !near(got.BusyCPU, 12) || !near(got.CapacityCPU, 20.4) || !near(got.StealCPU, 2.4) {
+		t.Fatalf("busy %v capacity %v steal %v: want 12, 20.4, 2.4", got.BusyCPU, got.CapacityCPU, got.StealCPU)
+	}
+}

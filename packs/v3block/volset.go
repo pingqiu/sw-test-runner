@@ -1527,6 +1527,7 @@ type hostPeak struct {
 	RunnerCPU   *float64 `json:"runner_cpu_s"`
 	RunnerLost  bool     `json:"runner_lost"`
 	SamplerCPU  float64  `json:"sampler_cpu_s"`
+	StealCPU    float64  `json:"steal_cpu_s"`
 	Elapsed     float64  `json:"elapsed_s"`
 	Complete    bool     `json:"complete"`
 }
