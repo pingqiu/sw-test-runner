@@ -249,7 +249,20 @@ def account_head_writes(before, after, d, retired, alone):
                    can come from the read order (the counters are read after
                    HEAD in the observation, so a background write between the
                    two reads is counted and not seen): it errs toward saying
-                   less, never toward a pass or a violation."""
+                   less, never toward a pass or a violation.
+    An 'explained' needs the observation after to carry a typed, stable
+    bracket too (after_raced): its read before HEAD present, typed and equal
+    to its read after it, and no maintenance pass in its reading; otherwise
+    'unknown'. A history recorded before runner d308ec8 has no such read and
+    reads 'unknown' where it read 'explained': the conservative direction,
+    by design (no waiver for older histories, none rewritten).
+    A violation also needs the observation before not to have raced its own
+    HEAD read (before_raced): its counters read before HEAD (holder_pre)
+    equal to those read after it, so the count from either read is the
+    same, and no maintenance pass in its reading; otherwise 'unknown'. (The
+    count runs from its read after HEAD, so a write between its HEAD read and
+    that read is never counted as one HEAD shows: 'explained' never says more
+    than happened.)"""
     span = 'observations seq %d, %d' % (before['seq'], after['seq'])
     hb, ha = (before.get('result') or {}).get('holder'), (after.get('result') or {}).get('holder')
     if not isinstance(hb, dict) or not isinstance(ha, dict):
@@ -288,15 +301,101 @@ def account_head_writes(before, after, d, retired, alone):
         return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
     if total > d:
         return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
+    raced = before_raced(before)
     if total < d:
         why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
+        if alone and raced:
+            return 'unknown', why + ', but the observation seq %d raced its own HEAD read (%s)' % (before['seq'], raced)
         if alone:
             return 'violation', why + ': another writer wrote HEAD, and the refused operation is the only operation on the volume between them'
         return 'unknown', why + ', and another operation on the volume ran between them'
     if writes.get(RETIRE_CAUSE, 0) < retired:
         why = '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        if alone and raced:
+            return 'unknown', why + ', but the observation seq %d raced its own HEAD read (%s)' % (before['seq'], raced)
         return ('violation', why + ': another writer removed them') if alone else ('unknown', why + ', with another operation between')
+    raced_after = after_raced(after)
+    if raced_after:
+        # A write counted after the after observation's HEAD read could make
+        # up for a foreign write the count misses: equal counts prove nothing.
+        return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
+            pa, total, counted, d, span, after['seq'], raced_after)
     return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+
+
+def after_raced(after):
+    """Why the observation after does not prove it did not race its own HEAD
+    read (a write counted by its counters that its HEAD does not show), or
+    None: its read before HEAD (holder_pre) absent, null, failed or not
+    typed, its counters moved across its HEAD read (holder_pre against
+    holder), or its maintenance lastPass ended inside its reading."""
+    return _raced(after, head_gen=False, require_pre=True)
+
+
+def before_raced(before):
+    """Why the observation before may have raced its own HEAD read (a
+    background HEAD write between its HEAD read and its counters' read, so
+    its counters count a write its HEAD does not show), or None: its
+    counters moved across the HEAD read (holder_pre against holder), its
+    maintenance lastPass ended (atNs, wall clock) inside its reading's span
+    (from_wall_ns to its end), or that pass saw a later HEAD generation
+    (lastPass.headGen above head.gen)."""
+    return _raced(before, head_gen=True, require_pre=True)
+
+
+def _untyped_counters(h):
+    """Why the holder counter read h is not typed evidence, or None: an
+    object with a process identity (a non-empty string) and its head_writes
+    and unknown_outcome maps of non-negative integers (never a bool or a
+    float)."""
+    if not isinstance(h, dict):
+        return 'not recorded' if h is None else 'not an object'
+    if not isinstance(h.get('process_id'), str) or not h.get('process_id'):
+        return 'no process identity'
+    for key in ('head_writes', 'unknown_outcome'):
+        cs = h.get(key)
+        if not isinstance(cs, dict):
+            return 'no %s map' % key
+        bad = sorted(c for c, n in cs.items() if isinstance(n, bool) or not isinstance(n, int) or n < 0)
+        if bad:
+            return '%s %s not non-negative integers' % (key, ', '.join('%s=%r' % (c, cs[c]) for c in bad))
+    return None
+
+
+def _raced(obs, head_gen, require_pre):
+    """Why the observation obs may have raced its own HEAD read, or None
+    (before_raced, after_raced)."""
+    before = obs
+    res = before.get('result') or {}
+    pre, post = res.get('holder_pre'), res.get('holder')
+    # The bracket: the counters read before HEAD must be recorded and typed
+    # on the observation before (an absent, failed or malformed read cannot
+    # show that nothing moved); on the observation after, a recorded one
+    # must be typed. Equality is of typed values only (a bool or a float is
+    # not a typed counter, though Python compares True == 1 and 1.0 == 1).
+    if require_pre or pre is not None or 'holder_pre_error' in res:
+        bad = _untyped_counters(pre) or ('its read before HEAD failed: %s' % res['holder_pre_error'] if 'holder_pre_error' in res else None)
+        if bad:
+            return 'its counters before HEAD are not typed evidence (%s)' % bad
+        bad = _untyped_counters(post)
+        if bad:
+            return 'its counters after HEAD are not typed evidence (%s)' % bad
+        if (pre.get('process_id') != post.get('process_id') or pre.get('head_writes') != post.get('head_writes')
+                or pre.get('unknown_outcome') != post.get('unknown_outcome')):
+            return 'its counters moved across its HEAD read'
+    last = post.get('last_pass') if isinstance(post, dict) else None
+    if not isinstance(last, dict):
+        return None
+    at, frm, fm, mono = last.get('atNs'), before.get('from_wall_ns'), before.get('from_mono_ns'), before.get('mono_ns')
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in (at, frm, fm, mono)) and frm <= at <= frm + (mono - fm):
+        return 'its last maintenance pass ended inside its reading'
+    if not head_gen:
+        return None
+    hg, head = last.get('headGen'), res.get('head')
+    g = head.get('gen') if isinstance(head, dict) else None
+    if all(isinstance(x, int) and not isinstance(x, bool) for x in (hg, g)) and hg > g:
+        return 'its last maintenance pass saw HEAD generation %d, above the %d it read' % (hg, g)
+    return None
 
 
 # --- the old build's cleaning pass (checks.json observation.cleaning_pass) ---

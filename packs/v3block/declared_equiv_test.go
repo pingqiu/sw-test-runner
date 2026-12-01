@@ -590,6 +590,8 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	checkEquivalentAs(t, "v3_op_observe", v3OpObserveFrozen, cases, func(c eqCase, r *eqRun) {
 		noListing := c.vars["filer"] != ""              // the cases whose filer has no listing address
 		if c.params["volume"] == "v1" && r.err == nil { // the holder steps run for a volume with a layout id
+			// The holder's counters are read before HEAD (holder_pre) and after it (holder).
+			r.calls = append([]string{"python3 -I -c " + holderScript + " 127.0.0.1:20012 v1"}, r.calls...)
 			r.calls = append(r.calls, "python3 -I -c "+holderScript+" 127.0.0.1:20012 v1", "python3 -I -c "+metricsScript+" 127.0.0.1:20012 v1")
 			if !noListing {
 				r.calls = append(r.calls, "python3 -I -c "+headScript+" http://127.0.0.1:8888/chunks/v1-01234567")
@@ -600,6 +602,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 				var want map[string]any
 				_ = json.Unmarshal([]byte(`{"process_id":"p1","head_writes":{"clean-begin":2,"claim":1},"unknown_outcome":{},"last_pass":{"atNs":5,"removed":1},"passes_ok":3,"running":null}`), &want)
 				rec.Result["holder"] = want
+				rec.Result["holder_pre"] = want
 				var m map[string]any
 				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"metrics_unread":{}}`), &m)
 				for k, v := range m {
@@ -645,7 +648,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	if len(r.records) != 2 {
 		t.Fatalf("records %v", r.records)
 	}
-	for _, k := range []string{"head", "head_diag", "snapshots", "workspace", "dirs", "files", "holder", "memory", "chunk_stats", "head_bytes"} {
+	for _, k := range []string{"head", "head_diag", "snapshots", "workspace", "dirs", "files", "holder_pre", "holder", "memory", "chunk_stats", "head_bytes"} {
 		if _, ok := r.records[0].Result[k]; !ok {
 			t.Errorf("no %s in %v", k, r.records[0].Result)
 		}
