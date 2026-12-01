@@ -88,14 +88,34 @@ func TestV0HolderProfileSharesV0Scale(t *testing.T) {
 
 // The profile scenario through the real engine with recording handlers: it
 // loads and validates, every parameter resolves, its operations are create,
-// attach, [fill], first cut, profile start, write, cut, profile stop and
-// snapshot, each between observations of v1, and the attach runs with the
-// run's memory limit and the resolved profile directory in its vars.
+// attach, [fill], first cut, profile start, write, cut, profile stop,
+// [heap profile] and snapshot, each between observations of v1, and the
+// attach runs with the run's memory limit and the resolved profile
+// directory in its vars. The heap profile runs only with heap_profile on:
+// off (the default) the operations are the ones without it. Red control: a
+// heap_profile value it does not know is refused at load.
 func TestV0HolderProfileScenario(t *testing.T) {
 	reg := tr.NewRegistry()
 	RegisterPack(reg)
-	for _, pattern := range []string{"zero", "perchunk"} {
-		t.Run(pattern, func(t *testing.T) {
+	{
+		s, err := tr.ParseFile(v0ProfileScenario)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Env["heap_profile"] != "" {
+			t.Errorf("heap_profile defaults to %q, want off", s.Env["heap_profile"])
+		}
+		s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
+		for _, v := range []string{"true", "yes", "1"} {
+			s.Env["heap_profile"] = v
+			if p := tr.ValidateVars(s, reg); len(p) == 0 {
+				t.Errorf("heap_profile=%q: not refused at load", v)
+			}
+		}
+	}
+	for _, c := range []struct{ pattern, heap string }{{"zero", ""}, {"perchunk", ""}, {"perchunk", "on"}} {
+		pattern := c.pattern
+		t.Run(pattern+"/heap="+c.heap, func(t *testing.T) {
 			s, err := tr.ParseFile(v0ProfileScenario)
 			if err != nil {
 				t.Fatal(err)
@@ -104,7 +124,7 @@ func TestV0HolderProfileScenario(t *testing.T) {
 			if p := tr.ValidateVars(s, reg); len(p) != 0 {
 				t.Fatalf("does not validate: %v", p)
 			}
-			s.Env["pattern"], s.Env["holder_memory_limit_mib"] = pattern, "2048"
+			s.Env["pattern"], s.Env["holder_memory_limit_mib"], s.Env["heap_profile"] = pattern, "2048", c.heap
 			s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
 			var mu sync.Mutex
 			type step struct {
@@ -136,7 +156,7 @@ func TestV0HolderProfileScenario(t *testing.T) {
 			}
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_run_header", "v3_op_spec", "v3_op_create", "v3_op_attach",
-				"v3_op_fill", "v3_op_write", "v3_op_cut", "v3_op_snapshot", "v3_op_observe", "v3_op_cpu_profile"} {
+				"v3_op_fill", "v3_op_write", "v3_op_cut", "v3_op_snapshot", "v3_op_observe", "v3_op_cpu_profile", "v3_op_heap_profile"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -164,7 +184,11 @@ func TestV0HolderProfileScenario(t *testing.T) {
 			if pattern == "perchunk" {
 				want = append(want, "v3_op_fill")
 			}
-			want = append(want, "v3_op_cut", "v3_op_cpu_profile start", "v3_op_write", "v3_op_cut", "v3_op_cpu_profile stop", "v3_op_snapshot")
+			want = append(want, "v3_op_cut", "v3_op_cpu_profile start", "v3_op_write", "v3_op_cut", "v3_op_cpu_profile stop")
+			if c.heap == "on" {
+				want = append(want, "v3_op_heap_profile")
+			}
+			want = append(want, "v3_op_snapshot")
 			if strings.Join(ops, ", ") != strings.Join(want, ", ") {
 				t.Errorf("operations %v, want %v", ops, want)
 			}

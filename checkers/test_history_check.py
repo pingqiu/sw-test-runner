@@ -3297,6 +3297,18 @@ class HolderBuildAcrossProfile(unittest.TestCase):
                           ('op', 'cpu_profile', {'phase': 'stop'}), ('obs',), ('op', 'snapshot', {'name': 's1'}), ('obs',))
         self.assertEqual(got, [OLD_SHA] * 6)
 
+    def test_a_heap_profile_keeps_the_build(self):
+        # heap_profile (v3_op_heap_profile: a GET of the holder's lab heap
+        # route) reads the holder and neither relaunches nor changes it.
+        self.assertIn('heap_profile', pb.HOLDER_KEPT)
+        got = self.builds(('attach', OLD_SHA), ('obs',), ('op', 'cut', {}), ('obs',),
+                          ('op', 'heap_profile', {'status_addr': '127.0.0.1:20012', 'gc': True}), ('obs',), ('op', 'snapshot', {'name': 's1'}), ('obs',))
+        self.assertEqual(got, [OLD_SHA] * 4)
+        # A relaunch still clears it, and the restart's build is the one kept after.
+        got = self.builds(('attach', OLD_SHA), ('obs',), ('op', 'kill', {'process': 'blockvolume:0', 'volume': 'v1', 'signal': 'TERM'}), ('obs',),
+                          ('restart', NEW_SHA), ('obs',), ('op', 'heap_profile', {}), ('obs',))
+        self.assertEqual(got, [OLD_SHA, None, NEW_SHA, NEW_SHA])
+
     def test_red_a_relaunch_still_clears_and_reestablishes_it(self):
         # A kill (not kept) clears it; the restart that completes ok on the
         # new build establishes that one; a profile after it keeps it.
