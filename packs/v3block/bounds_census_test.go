@@ -6,6 +6,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,19 +15,31 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
-// The bound census: every fixed total the v3block pack, its scenarios and its
-// box scripts carry, each listed in product/bounds.json with its value and
-// the basis it rests on (a measurement at the scale it guards, a no-progress
-// window, a parameter the scenario sets, or "unmeasured"). A bound that is
-// not listed, or whose value differs from the list, fails the census: a new
-// fixed total must say what it rests on before it can land.
+// The bound census: every fixed total the v3block pack, its subpackages, its
+// scenarios and its box and driver scripts carry, each listed in
+// product/bounds.json with its value and the basis it rests on (a
+// measurement at the scale it guards, a no-progress window, a parameter the
+// scenario sets, or "unmeasured"). A bound that is not listed, or whose value
+// differs from the list, fails the census: a new fixed total must say what it
+// rests on before it can land.
 //
-// BOUNDS_CENSUS_WRITE=1 rewrites the list from the sources, keeping each
-// listed basis and marking a new bound "unmeasured".
+// Fail closed: every entry's id carries its whole source line (text) or its
+// whole expression (Go), so any edit of a bound-bearing line changes the
+// census; a text line that looks like a duration (a duration keyword next to a
+// number, or a number with a time unit) but holds no recognized form is listed
+// as "unclassified" by its text. What the census cannot see: a total computed
+// at run time is listed as "derived" with the expression it comes from, not
+// its value; files outside the scanned carriers (see sourceBounds) are not
+// read.
+//
+// BOUNDS_CENSUS_WRITE=1 rewrites the list from the sources, keeping a listed
+// basis only while its value is unchanged and marking any other bound
+// "unmeasured".
 
 const boundsFile = "product/bounds.json"
 
@@ -35,9 +49,72 @@ type boundEntry struct {
 	Basis string `json:"basis"`
 }
 
-// boundBasis is one of: measured: <value, run, scale>; progress: <signal>;
-// param: <name>; unmeasured.
-var boundBasis = regexp.MustCompile(`^(unmeasured|(measured|progress|param): \S.*)$`)
+var (
+	// measured: <duration> at <scale>, run <reference>
+	basisMeasured = regexp.MustCompile(`^measured: (\d\S*) at [^,]+, run \S.*$`)
+	basisProgress = regexp.MustCompile(`^progress: \S.*$`)
+	basisParam    = regexp.MustCompile(`^param: [A-Za-z_][A-Za-z0-9_.]*$`)
+)
+
+// checkBasis is "" when basis is valid for value: unmeasured; progress:
+// <signal>; param: <name>; or measured: <duration> at <scale>, run <ref>,
+// whose value is at least twice the measurement.
+func checkBasis(value, basis string) string {
+	switch {
+	case basis == "unmeasured", basisProgress.MatchString(basis), basisParam.MatchString(basis):
+		return ""
+	case basisMeasured.MatchString(basis):
+		m, err := time.ParseDuration(basisMeasured.FindStringSubmatch(basis)[1])
+		if err != nil {
+			return "its measurement is not a duration"
+		}
+		v, ok := boundDuration(value)
+		if !ok {
+			return "its value " + value + " is not a fixed duration"
+		}
+		if v < 2*m {
+			return fmt.Sprintf("its value %s is under twice the measured %s", value, m)
+		}
+		return ""
+	}
+	return "not unmeasured, progress: <signal>, param: <name> or measured: <duration> at <scale>, run <ref>"
+}
+
+// boundDuration reads a bound's value: a duration ("30s", "5m", "2h") or a
+// bare number of seconds ("90").
+func boundDuration(v string) (time.Duration, bool) {
+	if d, err := time.ParseDuration(v); err == nil {
+		return d, true
+	}
+	if f, err := strconv.ParseFloat(v, 64); err == nil {
+		return time.Duration(f * float64(time.Second)), true
+	}
+	return 0, false
+}
+
+// mergeBounds is the list BOUNDS_CENSUS_WRITE writes: every source bound,
+// keeping a listed basis only while its value is unchanged (a new value's
+// basis must be stated again).
+func mergeBounds(src map[string]string, listed []boundEntry) []boundEntry {
+	old := map[string]boundEntry{}
+	for _, e := range listed {
+		old[e.ID] = e
+	}
+	ids := make([]string, 0, len(src))
+	for id := range src {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]boundEntry, 0, len(ids))
+	for _, id := range ids {
+		b := "unmeasured"
+		if e, ok := old[id]; ok && e.Value == src[id] && e.Basis != "" {
+			b = e.Basis
+		}
+		out = append(out, boundEntry{ID: id, Value: src[id], Basis: b})
+	}
+	return out
+}
 
 // boundKey says which keys of the product's actions hold a fixed total.
 func boundKey(k string) bool {
@@ -67,13 +144,26 @@ func scalar(v any) (string, bool) {
 	return "", false
 }
 
-// actionBounds lists the product actions' fixed totals by action and JSON path.
+func merge(dst, src map[string]string) {
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+// actionBounds lists the product actions' fixed totals by action and JSON
+// path, the bounds inside each command's words (joined in order) and inside
+// every executable string (a "script").
 func actionBounds(t *testing.T) map[string]string {
 	t.Helper()
 	raw, err := os.ReadFile("product/actions.json")
 	if err != nil {
 		t.Fatal(err)
 	}
+	return actionDocBounds(t, raw)
+}
+
+func actionDocBounds(t *testing.T, raw []byte) map[string]string {
+	t.Helper()
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
@@ -99,11 +189,24 @@ func actionBounds(t *testing.T) map[string]string {
 						continue
 					}
 				}
+				if k == "script" {
+					if s, ok := x[k].(string); ok && strings.Contains(s, "\n") {
+						merge(out, textBounds(prefix+"/script", s))
+						continue
+					}
+				}
 				walk(prefix+"/"+k, x[k])
 			}
 		case []any:
+			var words []string
 			for i, e := range x {
+				if s, ok := e.(string); ok {
+					words = append(words, s)
+				}
 				walk(fmt.Sprintf("%s[%d]", prefix, i), e)
+			}
+			if len(words) > 1 {
+				merge(out, textBounds(prefix+" words", strings.Join(words, " ")))
 			}
 		}
 	}
@@ -130,7 +233,9 @@ func actionBounds(t *testing.T) map[string]string {
 }
 
 // scenarioBounds lists each v3block scenario's total, its always total, every
-// step's timeout (by phase and step index) and its bound-named env defaults.
+// step's timeout (by phase and step index), its bound-named env defaults, and
+// the bounds inside every step's string parameters (its command text, an
+// embedded script).
 func scenarioBounds(t *testing.T) map[string]string {
 	t.Helper()
 	files, err := filepath.Glob("../../scenarios/v3block/*.yaml")
@@ -163,15 +268,30 @@ func scenarioBounds(t *testing.T) map[string]string {
 			out[base+": always_timeout"] = s.AlwaysTimeout
 		}
 		for k, v := range s.Env {
-			if boundParam(k) && v != "" {
+			switch {
+			case boundParam(k) && v != "":
 				out[base+": env "+k] = v
+			default:
+				merge(out, textBounds(base+": env "+k, v))
 			}
 		}
 		for _, p := range s.Phases {
 			for i, a := range p.Actions {
-				if v, ok := a["timeout"]; ok {
-					if s, ok := scalarYAML(v); ok {
-						out[fmt.Sprintf("%s: %s[%d] %v timeout", base, p.Name, i, a["action"])] = s
+				step := fmt.Sprintf("%s: %s[%d] %v", base, p.Name, i, a["action"])
+				keys := make([]string, 0, len(a))
+				for k := range a {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if k == "timeout" {
+						if s, ok := scalarYAML(a[k]); ok {
+							out[step+" timeout"] = s
+						}
+						continue
+					}
+					if v, ok := a[k].(string); ok {
+						merge(out, textBounds(step+" "+k, v))
 					}
 				}
 			}
@@ -190,57 +310,174 @@ func scalarYAML(v any) (string, bool) {
 	return "", false
 }
 
-// goBounds lists the pack's fixed time totals in its Go sources: every
-// "N * time.Second|Minute|Hour" and "time.Second|Minute|Hour * N" outside
-// tests, by file, enclosing declaration and expression, numbered when one
-// declaration holds the same expression more than once.
+// goBounds lists the fixed time totals of every non-test Go source of the
+// pack and its subpackages (testdata excluded).
 func goBounds(t *testing.T) map[string]string {
 	t.Helper()
-	files, err := filepath.Glob("*.go")
+	out := map[string]string{}
+	err := filepath.WalkDir(".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		got, err := goSourceBounds(filepath.ToSlash(p), src)
+		if err != nil {
+			return err
+		}
+		merge(out, got)
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := map[string]string{}
+	return out
+}
+
+// goSourceBounds lists one Go file's time totals, by file, enclosing
+// declaration and expression, numbered when one declaration holds the same
+// expression more than once:
+//   - every arithmetic expression (+ - * /) holding a time unit (Hour, Minute,
+//     Second, Millisecond), and every bare unit, taken whole (5*(2*time.Second)
+//     is one bound): its value when it is constant, "derived" otherwise (a
+//     unit times a variable comes from that variable);
+//   - every bound inside a string literal (an embedded shell or Python script,
+//     a command line: see textBounds).
+func goSourceBounds(name string, src []byte) (map[string]string, error) {
 	fset := token.NewFileSet()
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
+	file, err := parser.ParseFile(fset, name, src, 0)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, d := range file.Decls {
+		owner := declName(d)
+		seen := map[string]int{}
+		add := func(expr, value string) {
+			seen[expr]++
+			id := fmt.Sprintf("%s: %s %s", name, owner, expr)
+			if seen[expr] > 1 {
+				id += fmt.Sprintf(" #%d", seen[expr])
+			}
+			out[id] = value
 		}
-		file, err := parser.ParseFile(fset, f, nil, 0)
-		if err != nil {
-			t.Fatal(err)
+		record := func(e ast.Expr) {
+			value := "derived"
+			if ns, ok := constDuration(e); ok {
+				value = time.Duration(ns).String()
+			}
+			add(types.ExprString(e), value)
 		}
-		for _, d := range file.Decls {
-			owner := declName(d)
-			seen := map[string]int{}
-			ast.Inspect(d, func(n ast.Node) bool {
-				b, ok := n.(*ast.BinaryExpr)
-				if !ok || b.Op != token.MUL {
-					return true
+		ast.Inspect(d, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BinaryExpr:
+				switch x.Op {
+				case token.ADD, token.SUB, token.MUL, token.QUO:
+					if hasUnit(x) {
+						record(x)
+						return false
+					}
 				}
-				lit, unit := durationParts(b)
-				if lit == "" {
-					return true
+			case *ast.ParenExpr:
+				if hasUnit(x) {
+					record(x)
+					return false
 				}
-				expr := lit + " * time." + unit
-				seen[expr]++
-				id := fmt.Sprintf("%s: %s %s", f, owner, expr)
-				if seen[expr] > 1 {
-					id += fmt.Sprintf(" #%d", seen[expr])
+			case *ast.SelectorExpr:
+				if timeUnit(x) != 0 {
+					record(x)
+					return false
 				}
-				out[id] = lit + strings.ToLower(unit[:1])
-				return false
-			})
+			case *ast.BasicLit:
+				if x.Kind == token.STRING {
+					s, err := strconv.Unquote(x.Value)
+					if err != nil {
+						return true
+					}
+					prefix := fmt.Sprintf("%s: %s ", name, owner)
+					for k, v := range textBounds(prefix+"string", s) {
+						add(strings.TrimPrefix(k, prefix), v)
+					}
+				}
+			}
+			return true
+		})
+	}
+	return out, nil
+}
+
+// hasUnit says whether e holds a time unit.
+func hasUnit(e ast.Node) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if s, ok := n.(*ast.SelectorExpr); ok && timeUnit(s) != 0 {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// constDuration is the value in nanoseconds of a constant duration
+// expression: number literals, time units, time.Duration(...) of a constant,
+// parentheses and + - * /.
+func constDuration(e ast.Expr) (float64, bool) {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		if x.Kind == token.INT || x.Kind == token.FLOAT {
+			f, err := strconv.ParseFloat(x.Value, 64)
+			return f, err == nil
+		}
+	case *ast.SelectorExpr:
+		if u := timeUnit(x); u != 0 {
+			return float64(u), true
+		}
+	case *ast.ParenExpr:
+		return constDuration(x.X)
+	case *ast.CallExpr:
+		if s, ok := x.Fun.(*ast.SelectorExpr); ok && len(x.Args) == 1 {
+			if id, ok := s.X.(*ast.Ident); ok && id.Name == "time" && s.Sel.Name == "Duration" {
+				return constDuration(x.Args[0])
+			}
+		}
+	case *ast.BinaryExpr:
+		a, ok1 := constDuration(x.X)
+		b, ok2 := constDuration(x.Y)
+		if !ok1 || !ok2 {
+			return 0, false
+		}
+		switch x.Op {
+		case token.ADD:
+			return a + b, true
+		case token.SUB:
+			return a - b, true
+		case token.MUL:
+			return a * b, true
+		case token.QUO:
+			if b != 0 {
+				return a / b, true
+			}
 		}
 	}
-	return out
+	return 0, false
 }
 
 func declName(d ast.Decl) string {
 	switch x := d.(type) {
 	case *ast.FuncDecl:
 		if x.Recv != nil && len(x.Recv.List) == 1 {
-			return fmt.Sprintf("(%s).%s", exprText(x.Recv.List[0].Type), x.Name.Name)
+			return fmt.Sprintf("(%s).%s", types.ExprString(x.Recv.List[0].Type), x.Name.Name)
 		}
 		return x.Name.Name
 	case *ast.GenDecl:
@@ -253,66 +490,171 @@ func declName(d ast.Decl) string {
 	return "decl"
 }
 
-func exprText(e ast.Expr) string {
-	switch x := e.(type) {
-	case *ast.StarExpr:
-		return "*" + exprText(x.X)
-	case *ast.Ident:
-		return x.Name
+// timeUnit is the duration of time.Hour, Minute, Second or Millisecond; 0
+// for anything else.
+func timeUnit(e ast.Expr) time.Duration {
+	s, ok := e.(*ast.SelectorExpr)
+	if !ok {
+		return 0
 	}
-	return "?"
-}
-
-// durationParts is (the number literal, the unit) of a literal times a
-// time.Second, Minute or Hour, either way round; empty otherwise.
-func durationParts(b *ast.BinaryExpr) (string, string) {
-	unit := func(e ast.Expr) string {
-		s, ok := e.(*ast.SelectorExpr)
-		if !ok {
-			return ""
-		}
-		if id, ok := s.X.(*ast.Ident); !ok || id.Name != "time" {
-			return ""
-		}
-		switch s.Sel.Name {
-		case "Second", "Minute", "Hour":
-			return s.Sel.Name
-		}
-		return ""
+	if id, ok := s.X.(*ast.Ident); !ok || id.Name != "time" {
+		return 0
 	}
-	lit := func(e ast.Expr) string {
-		if l, ok := e.(*ast.BasicLit); ok && (l.Kind == token.INT || l.Kind == token.FLOAT) {
-			return l.Value
-		}
-		return ""
+	switch s.Sel.Name {
+	case "Hour":
+		return time.Hour
+	case "Minute":
+		return time.Minute
+	case "Second":
+		return time.Second
+	case "Millisecond":
+		return time.Millisecond
 	}
-	if l, u := lit(b.X), unit(b.Y); l != "" && u != "" {
-		return l, u
-	}
-	if u, l := unit(b.X), lit(b.Y); l != "" && u != "" {
-		return l, u
-	}
-	return "", ""
+	return 0
 }
 
 var (
 	shellTimeout = regexp.MustCompile(`(^|[^-\w])timeout\s+(\d+(\.\d+)?[smh]?)\b`)
+	curlTimeout  = regexp.MustCompile(`(^|\s)(-m|--max-time|--connect-timeout)\s+(\d+(\.\d+)?)\b`)
+	flagTimeout  = regexp.MustCompile(`(^|\s)--timeout[ =](\d+(\.\d+)?(ms|s|m|h)?)\b`)
 	shellPoll    = regexp.MustCompile(`seq 1 (\d+)\)`)
-	shellSleep   = regexp.MustCompile(`\bsleep\s+(\d+(\.\d+)?)\b`)
-	pyTimeout    = regexp.MustCompile(`\btimeout=(\d+(\.\d+)?)\b`)
+	pyPoll       = regexp.MustCompile(`^(\s*)for \w+ in range\((\d+)\)\s*:`)
+	shellSleep   = regexp.MustCompile(`\bsleep\s*\(?\s*(\d+(\.\d+)?)\b`)
+	pyTimeout    = regexp.MustCompile(`\btimeout\s*=\s*(\d+(\.\d+)?)\b`)
 	pyDeadline   = regexp.MustCompile(`monotonic\(\)\s*\+\s*(\d+(\.\d+)?)\b`)
+	// A line that looks like a duration: a duration keyword with a number on
+	// the line, or a number with a time unit.
+	durationLike = regexp.MustCompile(`(?i)(\b(timeout|deadline|sleep|max-time|connect-timeout|seconds|monotonic|alarm|wait_for)\b.*\d|\b\d+(\.\d+)?(ms|s|m|h)\b)`)
+	numbers      = regexp.MustCompile(`\d+(\.\d+)?`)
 )
 
-// scriptBounds lists the in-repo box and driver scripts' fixed totals: a
-// shell "timeout N" (also inside a Python string), a shell polling loop
-// ("seq 1 N" whose body sleeps S within three lines: N x S), a Python
-// "timeout=N" and a Python "monotonic() + N" deadline. Each is named by its
-// file and its trimmed line, numbered when a file holds the same line more
-// than once.
+// textBounds lists the bounds in a script's text (a file, a command, a script
+// embedded in a string), each named by name, its kind and its trimmed line,
+// numbered when the text holds the same line more than once:
+//   - a shell "timeout N"; a curl "-m N", "--max-time N" or "--connect-timeout
+//     N"; a "--timeout N" argument; a Python "timeout = N" and a
+//     "monotonic() + N" deadline;
+//   - a polling loop: a shell "for ... in $(seq 1 N)" up to its "done", or a
+//     Python "for ... in range(N):" block, whose body sleeps S: N x S;
+//   - any other line that looks like a duration (see durationLike):
+//     "unclassified", its value the numbers on the line.
+//
+// A line whose first word is # is a comment.
+func textBounds(name, text string) map[string]string {
+	out := map[string]string{}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	seen := map[string]int{}
+	add := func(kind, line, value string) {
+		key := kind + " " + strings.Join(strings.Fields(line), " ")
+		seen[key]++
+		id := name + " " + key
+		if seen[key] > 1 {
+			id += fmt.Sprintf(" #%d", seen[key])
+		}
+		out[id] = value
+	}
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		before := len(out)
+		for _, m := range pyTimeout.FindAllStringSubmatch(line, -1) {
+			add("timeout=", line, m[1])
+		}
+		for _, m := range pyDeadline.FindAllStringSubmatch(line, -1) {
+			add("deadline", line, m[1])
+		}
+		for _, m := range shellTimeout.FindAllStringSubmatch(line, -1) {
+			add("timeout", line, m[2])
+		}
+		for _, m := range curlTimeout.FindAllStringSubmatch(line, -1) {
+			add(m[2], line, m[3])
+		}
+		for _, m := range flagTimeout.FindAllStringSubmatch(line, -1) {
+			add("--timeout", line, m[2])
+		}
+		if m := shellPoll.FindStringSubmatch(line); m != nil {
+			if s, ok := shellLoopSleep(lines, i); ok {
+				n, _ := strconv.Atoi(m[1])
+				add("poll", line, strconv.FormatFloat(float64(n)*s, 'f', -1, 64)+"s")
+			}
+		}
+		if m := pyPoll.FindStringSubmatch(line); m != nil {
+			indent := len(m[1])
+			end := func(l string) bool {
+				return strings.TrimSpace(l) != "" && len(l)-len(strings.TrimLeft(l, " \t")) <= indent
+			}
+			if s, ok := loopSleep(lines, i, end); ok {
+				n, _ := strconv.Atoi(m[2])
+				add("poll", line, strconv.FormatFloat(float64(n)*s, 'f', -1, 64)+"s")
+			}
+		}
+		if len(out) == before && durationLike.MatchString(line) {
+			add("unclassified", line, strings.Join(numbers.FindAllString(line, -1), ","))
+		}
+	}
+	return out
+}
+
+var (
+	shellDo   = regexp.MustCompile(`\bdo\b`)
+	shellDone = regexp.MustCompile(`\bdone\b`)
+)
+
+// shellLoopSleep is the sleep in the body of the shell loop that starts at
+// lines[i], at the loop's own depth (an inner loop's sleep is not it), up to
+// the "done" that closes it (at most 200 lines).
+func shellLoopSleep(lines []string, i int) (float64, bool) {
+	count := func(re *regexp.Regexp, l string) int { return len(re.FindAllStringIndex(l, -1)) }
+	sleep := func(l string) (float64, bool) {
+		s := shellSleep.FindStringSubmatch(l)
+		if s == nil {
+			return 0, false
+		}
+		d, _ := strconv.ParseFloat(s[1], 64)
+		return d, true
+	}
+	// The start line: a one-line loop holds its body there.
+	if d, ok := sleep(lines[i]); ok {
+		return d, true
+	}
+	depth := count(shellDo, lines[i]) - count(shellDone, lines[i])
+	for j := i + 1; depth > 0 && j < len(lines) && j <= i+200; j++ {
+		l := lines[j]
+		if depth == 1 && count(shellDo, l) == 0 {
+			if d, ok := sleep(l); ok {
+				return d, true
+			}
+		}
+		depth += count(shellDo, l) - count(shellDone, l)
+	}
+	return 0, false
+}
+
+// loopSleep is the sleep in the body of the loop that starts at lines[i]
+// (the start line included), up to the line end reports (at most 200 lines).
+func loopSleep(lines []string, i int, end func(string) bool) (float64, bool) {
+	for j := i; j < len(lines) && j <= i+200; j++ {
+		if j > i && end(lines[j]) && !strings.Contains(lines[j], "sleep") {
+			return 0, false
+		}
+		if s := shellSleep.FindStringSubmatch(lines[j]); s != nil {
+			d, _ := strconv.ParseFloat(s[1], 64)
+			return d, true
+		}
+		if j > i && end(lines[j]) {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// scriptBounds lists the in-repo box and driver scripts' bounds (see
+// textBounds), named by file.
 func scriptBounds(t *testing.T) map[string]string {
 	t.Helper()
 	var files []string
-	for _, g := range []string{"../../scenarios/v3block/*.sh", "scripts/*.py", "scripts/*.sh", "../../scripts/r4/*.py"} {
+	for _, g := range []string{"../../scenarios/v3block/*.sh", "../../scenarios/v3block/*.py", "scripts/*.py", "scripts/*.sh", "../../scripts/r4/*.py"} {
 		m, err := filepath.Glob(g)
 		if err != nil {
 			t.Fatal(err)
@@ -328,52 +670,14 @@ func scriptBounds(t *testing.T) map[string]string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-		seen := map[string]int{}
-		add := func(kind, line, value string) {
-			key := kind + " " + strings.Join(strings.Fields(line), " ")
-			seen[key]++
-			id := filepath.Base(f) + ": " + key
-			if seen[key] > 1 {
-				id += fmt.Sprintf(" #%d", seen[key])
-			}
-			out[id] = value
-		}
-		for i, line := range lines {
-			if strings.HasPrefix(strings.TrimSpace(line), "#") {
-				continue
-			}
-			if strings.HasSuffix(f, ".py") {
-				for _, m := range pyTimeout.FindAllStringSubmatch(line, -1) {
-					add("timeout=", line, m[1])
-				}
-				for _, m := range pyDeadline.FindAllStringSubmatch(line, -1) {
-					add("deadline", line, m[1])
-				}
-				for _, m := range shellTimeout.FindAllStringSubmatch(line, -1) {
-					add("timeout", line, m[2])
-				}
-				continue
-			}
-			for _, m := range shellTimeout.FindAllStringSubmatch(line, -1) {
-				add("timeout", line, m[2])
-			}
-			if m := shellPoll.FindStringSubmatch(line); m != nil {
-				for j := i; j < len(lines) && j <= i+3; j++ {
-					if s := shellSleep.FindStringSubmatch(lines[j]); s != nil {
-						n, _ := strconv.Atoi(m[1])
-						d, _ := strconv.ParseFloat(s[1], 64)
-						add("poll", line, strconv.FormatFloat(float64(n)*d, 'f', -1, 64)+"s")
-						break
-					}
-				}
-			}
-		}
+		merge(out, textBounds(filepath.Base(f)+":", string(raw)))
 	}
 	return out
 }
 
-// sourceBounds is every fixed total the census covers, by id.
+// sourceBounds is every bound the census covers, by id: the product actions,
+// the v3block scenarios, the pack's Go (with subpackages) and the box and
+// driver scripts.
 func sourceBounds(t *testing.T) map[string]string {
 	t.Helper()
 	all := map[string]string{}
@@ -404,29 +708,13 @@ func readBounds(t *testing.T) []boundEntry {
 	return list
 }
 
-// Every fixed total in the pack, its scenarios and its box scripts is listed in
-// product/bounds.json with its value and a basis; nothing listed is stale.
+// Every bound in the pack, its scenarios and its box scripts is listed in
+// product/bounds.json with its value and a valid basis; nothing listed is stale.
 func TestBoundCensusListsEveryFixedTotal(t *testing.T) {
 	src := sourceBounds(t)
 	listed := readBounds(t)
 	if os.Getenv("BOUNDS_CENSUS_WRITE") == "1" {
-		basis := map[string]string{}
-		for _, e := range listed {
-			basis[e.ID] = e.Basis
-		}
-		ids := make([]string, 0, len(src))
-		for id := range src {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		out := make([]boundEntry, 0, len(ids))
-		for _, id := range ids {
-			b := basis[id]
-			if b == "" {
-				b = "unmeasured"
-			}
-			out = append(out, boundEntry{ID: id, Value: src[id], Basis: b})
-		}
+		out := mergeBounds(src, listed)
 		raw, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
 			t.Fatal(err)
@@ -446,8 +734,8 @@ func TestBoundCensusListsEveryFixedTotal(t *testing.T) {
 			t.Errorf("%s lists %q twice", boundsFile, e.ID)
 		}
 		seen[e.ID] = true
-		if !boundBasis.MatchString(e.Basis) {
-			t.Errorf("%q: basis %q is not unmeasured, measured: ..., progress: ... or param: ...", e.ID, e.Basis)
+		if why := checkBasis(e.Value, e.Basis); why != "" {
+			t.Errorf("%q: basis %q: %s", e.ID, e.Basis, why)
 		}
 		v, ok := src[e.ID]
 		switch {
@@ -465,6 +753,156 @@ func TestBoundCensusListsEveryFixedTotal(t *testing.T) {
 	}
 	sort.Strings(missing)
 	for _, m := range missing {
-		t.Errorf("a fixed total not in %s: %s (list it with its basis)", boundsFile, m)
+		t.Errorf("a bound not in %s: %s (list it with its basis)", boundsFile, m)
+	}
+}
+
+// The Go scanner takes each time expression whole (its constant value, or
+// "derived"), each bare unit and milliseconds, and the bounds inside string
+// literals; changing a factor of a nested product changes the value.
+func TestBoundCensusGoForms(t *testing.T) {
+	src := `package p
+import ("context"; "time")
+var stopBound = 10 * time.Second
+func f(ctx context.Context, n int) {
+	_, _ = context.WithTimeout(ctx, time.Minute)
+	_ = time.NewTimer(5 * (2 * time.Second))
+	_ = time.Duration(n) * time.Second
+	_ = 250 * time.Millisecond
+	_ = "r=json.load(urllib.request.urlopen(u,timeout=10))"
+	_ = ` + "`" + `for i in $(seq 1 40); do
+  echo x
+  echo y
+  echo z
+  sleep 0.5
+done; curl -s -m 2 x` + "`" + `
+}`
+	got, err := goSourceBounds("p.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"p.go: stopBound 10 * time.Second":                                          "10s",
+		"p.go: f time.Minute":                                                       "1m0s",
+		"p.go: f 5 * (2 * time.Second)":                                             "10s",
+		"p.go: f time.Duration(n) * time.Second":                                    "derived",
+		"p.go: f 250 * time.Millisecond":                                            "250ms",
+		"p.go: f string timeout= r=json.load(urllib.request.urlopen(u,timeout=10))": "10",
+		"p.go: f string poll for i in $(seq 1 40); do":                              "20s",
+		"p.go: f string -m done; curl -s -m 2 x":                                    "2",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%q = %q, want %q (all: %v)", k, got[k], v, got)
+		}
+	}
+	changed, _ := goSourceBounds("p.go", []byte(strings.Replace(src, "5 * (2", "8 * (2", 1)))
+	if changed["p.go: f 8 * (2 * time.Second)"] != "16s" {
+		t.Errorf("a changed factor of a nested product was not seen: %v", changed)
+	}
+	changed, _ = goSourceBounds("p.go", []byte(strings.Replace(src, "timeout=10", "timeout=1", 1)))
+	if changed["p.go: f string timeout= r=json.load(urllib.request.urlopen(u,timeout=1))"] != "1" {
+		t.Errorf("a changed embedded timeout was not seen: %v", changed)
+	}
+}
+
+// The text scanner finds each named form, scans a polling loop to its end,
+// lists any other duration-like line as unclassified, and skips a comment.
+func TestBoundCensusTextForms(t *testing.T) {
+	text := strings.Join([]string{
+		"# timeout 99 a comment",
+		"timeout 45 systemctl stop u",
+		"curl --max-time 5 u",
+		"end=time.monotonic()+300",
+		"p.wait(timeout = 7)",
+		"sw-block ops chunk detach --timeout 120s",
+		"local end=$(( SECONDS + 5 ))",
+		"end = time.monotonic()+(240 if peers else 120)",
+		"timeout --signal=KILL 19s cmd",
+		"for i in $(seq 1 240); do",
+		"  a", "  b", "  c", "  d",
+		"  sleep 0.5",
+		"done",
+		"for i in range(30):",
+		"    check()",
+		"    time.sleep(2)",
+		"echo after",
+		"for j in $(seq 1 10); do",
+		"  for p in a b; do x; done",
+		"  for q in c; do",
+		"    sleep 9",
+		"  done",
+		"  sleep 0.25",
+		"done",
+	}, "\n")
+	got := textBounds("s:", text)
+	want := map[string]string{
+		"s: timeout timeout 45 systemctl stop u":                         "45",
+		"s: --max-time curl --max-time 5 u":                              "5",
+		"s: deadline end=time.monotonic()+300":                           "300",
+		"s: timeout= p.wait(timeout = 7)":                                "7",
+		"s: --timeout sw-block ops chunk detach --timeout 120s":          "120s",
+		"s: unclassified local end=$(( SECONDS + 5 ))":                   "5",
+		"s: unclassified end = time.monotonic()+(240 if peers else 120)": "240,120",
+		"s: unclassified timeout --signal=KILL 19s cmd":                  "19",
+		"s: poll for i in $(seq 1 240); do":                              "120s",
+		"s: poll for i in range(30):":                                    "60s",
+		"s: poll for j in $(seq 1 10); do":                               "2.5s", // its own sleep, not the inner loop's
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%q = %q, want %q", k, got[k], v)
+		}
+	}
+	for k := range got {
+		if strings.Contains(k, "99") {
+			t.Errorf("a comment was listed: %q", k)
+		}
+	}
+}
+
+// A command's literal --timeout in the product actions is a bound, and
+// changing it changes the census.
+func TestBoundCensusActionCommandForms(t *testing.T) {
+	doc := `{"actions":[{"action":"a","variants":[{"command":["sw-block","ops","chunk","detach","--timeout","77s"]}]}]}`
+	got := actionDocBounds(t, []byte(doc))
+	if got["actions.json:a/variants[0]/command words --timeout sw-block ops chunk detach --timeout 77s"] != "77s" {
+		t.Errorf("a command's --timeout was not listed: %v", got)
+	}
+	changed := actionDocBounds(t, []byte(strings.Replace(doc, "77s", "999s", 1)))
+	if _, ok := changed["actions.json:a/variants[0]/command words --timeout sw-block ops chunk detach --timeout 999s"]; !ok {
+		t.Errorf("a changed --timeout was not seen: %v", changed)
+	}
+}
+
+// A basis is unmeasured, a progress signal, a parameter, or a measurement with
+// its scale and run, at most half the value; a rewrite keeps a basis only
+// while the value it was stated for is unchanged.
+func TestBoundCensusBasisAndRewrite(t *testing.T) {
+	for _, c := range []struct {
+		value, basis string
+		ok           bool
+	}{
+		{"90", "unmeasured", true},
+		{"5m", "progress: verify progress lines", true},
+		{"{{ verify_minutes }}", "param: verify_minutes", true},
+		{"30m", "measured: 12m29s at 256 GiB 7 snapshots, run open-gate-2", true},
+		{"20m", "measured: 12m29s at 256 GiB 7 snapshots, run open-gate-2", false}, // under 2x
+		{"30m", "measured: guess", false},
+		{"30m", "measured: 12m29s", false}, // no scale or run
+		{"90", "guess", false},
+		{"90", "param: ", false},
+	} {
+		if got := checkBasis(c.value, c.basis) == ""; got != c.ok {
+			t.Errorf("checkBasis(%q, %q) valid=%v, want %v", c.value, c.basis, got, c.ok)
+		}
+	}
+	listed := []boundEntry{{ID: "a", Value: "30m", Basis: "measured: 12m at x, run r"}, {ID: "b", Value: "90", Basis: "progress: p"}}
+	out := mergeBounds(map[string]string{"a": "60m", "b": "90", "c": "5s"}, listed)
+	want := map[string]string{"a": "unmeasured", "b": "progress: p", "c": "unmeasured"}
+	for _, e := range out {
+		if e.Basis != want[e.ID] {
+			t.Errorf("rewrite: %s basis %q, want %q", e.ID, e.Basis, want[e.ID])
+		}
 	}
 }
