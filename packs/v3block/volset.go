@@ -1387,8 +1387,10 @@ try:
 except (AttributeError,ValueError,OSError):
     CLK=100
 def cpu():
-    f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
-    return sum(f),f[3]+f[4]
+    # user nice system idle iowait irq softirq steal [guest guest_nice]: guest and guest_nice are already inside
+    # user and nice, so the capacity is the first eight; steal is time this VM did not get, so it is not busy
+    f=([int(x) for x in open("/proc/stat").readline().split()[1:]]+[0]*8)[:8]
+    return sum(f),f[3]+f[4],f[7]
 def statf(p):
     try:
         s=open("/proc/"+p+"/stat").read()
@@ -1455,13 +1457,13 @@ def processes():
     if not pids: peak["empty_ticks"]+=1
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0,capacity_cpu_s=0,busy_cpu_s=0,holders_cpu_s=0,runner_cpu_s=None,runner_lost=False,sampler_cpu_s=0)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0,capacity_cpu_s=0,busy_cpu_s=0,holders_cpu_s=0,runner_cpu_s=None,runner_lost=False,sampler_cpu_s=0,steal_cpu_s=0)
 try:
     os.nice(-5-os.nice(0)); peak["nice"]=os.nice(0)
 except (OSError,AttributeError) as e:
     peak["nice_error"]=str(e)
-t0,i0=cpu()
-busy_j=cap_j=0; rbase=None
+t0,i0,g0=cpu()
+busy_j=cap_j=steal_j=0; rbase=None
 if runner:
     r=statf(runner)
     if r: rbase=(r[0],r[1]+r[2]); peak["runner_cpu_s"]=0.0
@@ -1472,7 +1474,7 @@ end=start+7200
 while True:
     time.sleep(max(0,next_tick-time.monotonic()))
     s0=time.monotonic()
-    t1,i1=cpu();rss,fds=processes()
+    t1,i1,g1=cpu();rss,fds=processes()
     now=time.monotonic(); next_tick+=1; tick+=1
     peak["scan_max_s"]=max(peak["scan_max_s"],now-s0)
     if now-last>1.5 and len(peak["gaps"])<200: peak["gaps"].append([round(time.time(),3),round(now-last,3)])
@@ -1483,9 +1485,9 @@ while True:
     peak["samples"]+=1
     peak["rss_mib"]=max(peak["rss_mib"],rss)
     peak["open_fds"]=max(peak["open_fds"],fds)
-    peak["cpu_busy_pct"]=max(peak["cpu_busy_pct"],100*(1-(i1-i0)/max(1,t1-t0)))
-    busy_j+=(t1-t0)-(i1-i0); cap_j+=t1-t0
-    peak["busy_cpu_s"]=busy_j/CLK; peak["capacity_cpu_s"]=cap_j/CLK
+    peak["cpu_busy_pct"]=max(peak["cpu_busy_pct"],100*((t1-t0)-(i1-i0)-(g1-g0))/max(1,t1-t0))
+    busy_j+=(t1-t0)-(i1-i0)-(g1-g0); cap_j+=t1-t0; steal_j+=g1-g0
+    peak["busy_cpu_s"]=busy_j/CLK; peak["capacity_cpu_s"]=cap_j/CLK; peak["steal_cpu_s"]=steal_j/CLK
     if rbase:
         r=statf(runner)
         if r and r[0]==rbase[0]: peak["runner_cpu_s"]=(r[1]+r[2]-rbase[1])/CLK
@@ -1493,7 +1495,7 @@ while True:
     ot=os.times(); peak["sampler_cpu_s"]=ot[0]+ot[1]-own0
     with open(out+".tmp","w") as f: json.dump(peak,f)
     os.replace(out+".tmp",out)
-    t0,i0=t1,i1
+    t0,i0,g0=t1,i1,g1
     if peak["complete"] or now>=end: break
 open(out+".done","x").close()
 `
@@ -1545,13 +1547,17 @@ func (p hostPeak) attribution() map[string]string {
 		if p.RunnerLost {
 			runner += " (lost: the runner pid stopped being the runner)"
 		}
+	} else if p.RunnerLost {
+		// the runner is on the host but its pid could not be read even once: unknown, never "absent"
+		runner = "lost (the on-host runner's pid could not be read)"
 	}
 	share := "n/a"
 	if p.BusyCPU > 0 {
 		share = fmt.Sprintf("%.1f", 100*p.HoldersCPU/p.BusyCPU)
 	}
 	return map[string]string{"capacity_cpu_s": f(p.CapacityCPU), "busy_cpu_s": f(p.BusyCPU), "holders_cpu_s": f(p.HoldersCPU),
-		"runner_cpu_s": runner, "sampler_cpu_s": f(p.SamplerCPU), "other_cpu_s": f(other), "holders_share_pct": share}
+		"runner_cpu_s": runner, "runner_lost": strconv.FormatBool(p.RunnerLost), "sampler_cpu_s": f(p.SamplerCPU),
+		"steal_cpu_s": f(p.StealCPU), "other_cpu_s": f(other), "holders_share_pct": share}
 }
 
 func (p hostPeak) valid() bool {
@@ -1617,7 +1623,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, list errors %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
 		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["list_errors"], res["empty_ticks"], res["rescans"], peak.Gaps)
-	actx.Log("  v3_vs_host CPU-seconds: busy=%s of %s; holders=%s runner=%s sampler=%s other=%s (holders %s%% of busy)",
-		res["busy_cpu_s"], res["capacity_cpu_s"], res["holders_cpu_s"], res["runner_cpu_s"], res["sampler_cpu_s"], res["other_cpu_s"], res["holders_share_pct"])
+	actx.Log("  v3_vs_host CPU-seconds: busy=%s of %s (steal %s apart); holders=%s runner=%s sampler=%s other=%s (holders %s%% of busy)",
+		res["busy_cpu_s"], res["capacity_cpu_s"], res["steal_cpu_s"], res["holders_cpu_s"], res["runner_cpu_s"], res["sampler_cpu_s"], res["other_cpu_s"], res["holders_share_pct"])
 	return res, nil
 }
