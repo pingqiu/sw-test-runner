@@ -19,11 +19,13 @@
 # Phases: build (bin/old the v1.0.1 release, bin/new the v1.0.2 candidate;
 # bin/host starts as bin/new), store (weed on the fixture's directories),
 # master (blockmaster on the fixture's stores), open-new (attach, the
-# snapshots listed, reads, verify, a cut, HEAD has no version field),
+# snapshots listed, reads, verify, a cut, HEAD's raw bytes have no v1.1
+# field: head-v10-check.py, the bytes kept under log/),
 # back-to-old (the holder and the master stopped, bin/old installed, both
 # restarted on the same state, the same reads and verify), teardown (stops
 # the run's processes, removes no file), judge (C0, and the read-back
-# against the fixture's history).
+# against the fixture's history: every read, and every observation's HEAD
+# (s1..s7 by name and value, the current root) equal to the fixture's).
 #
 #   swblock run -env fixture_work=/mnt/b/run/c07-v102fix-12010948/w-c07v102 \
 #     -env fixture_history=/path/fixture-history.jsonl \
@@ -58,6 +60,9 @@ env:
   read_lbas: "0 1 2 3 4 5 6 7 8 9 1024 2048 4096 1048576 67107840 67108863"
   # Reads the read-back must judge: read_lbas on each build.
   min_reads: "32"
+  # Observations the read-back must judge: two on the candidate (after the
+  # attach and after the cut) and one on the release.
+  min_observes: "3"
   cut_timeout: "600"
   attach_ready_seconds: "1800"
   verify_minutes: "120"
@@ -220,15 +225,11 @@ phases:
       - action: exec
         node: host
         timeout: 1m
-        env.FP: "{{ weed_filer_port }}"
+        env.CHECK: "{{ runner_src }}/scenarios/v3block/head-v10-check.py"
+        env.FP: "127.0.0.1:{{ weed_filer_port }}"
         env.CP: "{{ chunk_path }}"
-        env.WORK: "{{ work }}"
-        cmd: |
-          set -eu
-          dir=$(curl -sf -m 10 -H 'Accept: application/json' "http://127.0.0.1:$FP$CP/" | python3 -I -c 'import json,sys; e=[x["FullPath"].rsplit("/",1)[1] for x in json.load(sys.stdin).get("Entries") or [] if x["FullPath"].rsplit("/",1)[1].startswith("v1-")]; print(e[0] if len(e)==1 else "")')
-          [ -n "$dir" ] || { echo "no single v1 directory under $CP" >&2; exit 1; }
-          curl -sf -m 10 "http://127.0.0.1:$FP$CP/$dir/HEAD" > "$WORK/head.now"
-          python3 -I -c 'import json,sys; h=json.load(open(sys.argv[1])); bad=[k for k in ("version","ext","current_bytes") if k in h]; print("HEAD keys:", sorted(h)); sys.exit("HEAD carries %s: not a v1.0 record" % bad if bad else 0)' "$WORK/head.now"
+        env.OUT: "{{ work }}/log/head-open-new.json"
+        cmd: python3 -I "$CHECK" "$FP" "$CP" v1 "$OUT"
 
   # Back to the release, on the HEAD the candidate wrote (r2.771 b).
   - name: back-to-old
@@ -246,15 +247,11 @@ phases:
       - action: exec
         node: host
         timeout: 1m
-        env.FP: "{{ weed_filer_port }}"
+        env.CHECK: "{{ runner_src }}/scenarios/v3block/head-v10-check.py"
+        env.FP: "127.0.0.1:{{ weed_filer_port }}"
         env.CP: "{{ chunk_path }}"
-        env.WORK: "{{ work }}"
-        cmd: |
-          set -eu
-          dir=$(curl -sf -m 10 -H 'Accept: application/json' "http://127.0.0.1:$FP$CP/" | python3 -I -c 'import json,sys; e=[x["FullPath"].rsplit("/",1)[1] for x in json.load(sys.stdin).get("Entries") or [] if x["FullPath"].rsplit("/",1)[1].startswith("v1-")]; print(e[0] if len(e)==1 else "")')
-          [ -n "$dir" ] || { echo "no single v1 directory under $CP" >&2; exit 1; }
-          curl -sf -m 10 "http://127.0.0.1:$FP$CP/$dir/HEAD" > "$WORK/head.now"
-          python3 -I -c 'import json,sys; h=json.load(open(sys.argv[1])); bad=[k for k in ("version","ext","current_bytes") if k in h]; print("HEAD keys:", sorted(h)); sys.exit("HEAD carries %s: not a v1.0 record" % bad if bad else 0)' "$WORK/head.now"
+        env.OUT: "{{ work }}/log/head-back-to-old.json"
+        cmd: python3 -I "$CHECK" "$FP" "$CP" v1 "$OUT"
 
   - name: teardown
     always: true
@@ -300,4 +297,5 @@ phases:
         env.FIXH: "{{ fixture_history }}"
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.MIN: "{{ min_reads }}"
-        cmd: python3 -I "$FX" "$FIXH" "$HIST" v1 "$MIN"
+        env.MINO: "{{ min_observes }}"
+        cmd: python3 -I "$FX" "$FIXH" "$HIST" v1 "$MIN" "$MINO"

@@ -105,7 +105,7 @@ func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
 				step += ":" + a.Params["name"] + "@" + strings.TrimPrefix(a.Params["from"], "{{ work }}/bin/")
 			case "exec":
 				switch {
-				case strings.Contains(a.Params["cmd"], "head.now"):
+				case strings.Contains(a.Params["env.CHECK"], "head-v10-check.py"):
 					step = "head-check"
 				case strings.Contains(a.Params["cmd"], `cp "$WORK/bin/new/$b" "$WORK/bin/host/$b"`):
 					step = "host=new"
