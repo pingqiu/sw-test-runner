@@ -86,9 +86,32 @@ func (s *vsSet) save(actx *tr.ActionContext) {
 	actx.Vars[volSetVar] = string(b)
 }
 
-func (s *vsSet) cli() string        { return s.Bin + "/sw-block" }
-func (s *vsSet) v3ctl() string      { return s.Bin + "/v3ctl" }
-func (v *vsVolume) host() setVsHost { return v.Hosts[v.Cur] }
+func (s *vsSet) cli() string { return s.Bin + "/sw-block" }
+
+// holderLaunchIdent is the POSIX sh wrapper a holder starts in: it writes its own "PID START" (the start time is
+// field 22 of /proc/PID/stat: field 20 after the ") " that ends the command name) to $IDENT, atomically, and then
+// exec's the holder, which keeps both the pid and the start time. The identity is the process's own, read before the
+// holder runs, so no later read can name a process that reused the pid.
+// The holder runs only after its receipt is published: an unreadable or malformed own start, or a receipt that cannot
+// be written or renamed, exits instead, so no holder ever runs without the identity that registers it.
+const holderLaunchIdent = `r=$(cat /proc/$$/stat) || exit 1; r=${r##*) }; s=$(printf "%s\n" "$r" | cut -d" " -f20); ` +
+	`case $s in ""|*[!0-9]*) exit 1;; esac; ` +
+	`printf "%s %s\n" "$$" "$s" > "$IDENT.tmp" && mv "$IDENT.tmp" "$IDENT" && exec "$0" "$@"; exit 1`
+
+// holderLaunchCmd starts a holder in the background through holderLaunchIdent and prints the identity it reported,
+// "PID START" (at most 5 s; it fails when none came). A stale identity file is removed first.
+func holderLaunchCmd(bin string, args []string, logPath string) string {
+	ident := logPath + ".ident"
+	return fmt.Sprintf("rm -f %s || exit 1\nIDENT=%s setsid sh -c %s %s %s >%s 2>&1 </dev/null &\n"+
+		"for i in $(seq 1 50); do [ -s %s ] && { cat %s; exit 0; }; sleep 0.1; done; echo 'the holder reported no identity' >&2; exit 1",
+		shellQuote(ident), shellQuote(ident), shellQuote(holderLaunchIdent), shellQuote(bin), strings.Join(quoteAll(args), " "), shellQuote(logPath),
+		shellQuote(ident), shellQuote(ident))
+}
+
+// holdersFile lists every holder this set started, one "PID START" per line (the host sampler's holders).
+func (s *vsSet) holdersFile() string { return s.Root + "/holders.pids" }
+func (s *vsSet) v3ctl() string       { return s.Bin + "/v3ctl" }
+func (v *vsVolume) host() setVsHost  { return v.Hosts[v.Cur] }
 
 // vsSpecHosts lays out the endpoints of volume i (1-based): ten ports each
 // from base, the first four for host 0 and the next four for host 1.
@@ -429,13 +452,22 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 		return outcome{Result: "unknown", Detail: "mkdir"}
 	}
 	// Start in the background and print the child's own pid: no ps grep.
-	cmd := fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(s.Bin+"/blockvolume"), strings.Join(quoteAll(s.volumeArgs(v, h)), " "), shellQuote(logPath))
+	cmd := holderLaunchCmd(s.Bin+"/blockvolume", s.volumeArgs(v, h), logPath)
 	stdout, stderr, code, err := node.Run(ctx, cmd)
-	pid := strings.TrimSpace(stdout)
-	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
-		return outcome{Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
+	// the launch answers the holder's own identity, "PID START", read by the holder's process before it exec'd the
+	// holder: the sampler admits only that process, never a later one on the same pid, even of the same binary
+	id := strings.Fields(stdout)
+	num := regexp.MustCompile(`^[0-9]+$`)
+	if err != nil || code != 0 || len(id) != 2 || !num.MatchString(id[0]) || !num.MatchString(id[1]) {
+		return outcome{Result: "unknown", Detail: "start: the holder reported no identity (pid and start time): " + setFirstLine(stderr)}
 	}
+	pid, start := id[0], id[1]
 	v.PID = pid
+	// the host sampler reads its holders from this list (it never scans /proc): a holder it cannot list is not
+	// sampled, so a failed registration fails the start rather than leave the sampling silently short
+	if _, _, code, err := node.Run(ctx, fmt.Sprintf("echo %s %s >> %s", pid, start, shellQuote(s.holdersFile()))); err != nil || code != 0 {
+		return outcome{Result: "unknown", Detail: "the started holder " + pid + " could not be registered for the host sampler"}
+	}
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
@@ -1342,9 +1374,12 @@ sys.exit(1 if pids or nqns else 0)
 
 // hostSampler samples the host CPU and this run's blockvolume RSS/fds each
 // second. Matching the executable follows replacement PIDs after restarts/moves:
-// the matching holders are found by a full /proc scan every 5th tick, each
+// the holders are the pids the runner registered when it started them (one per
+// line in the holders file, read every 5th tick; /proc is never listed), each
 // cached with its start time (field 22 of /proc/PID/stat), admitted only when
-// the start time read before and after its command matched is the same. A tick reads only the
+// the start time read before and after its command matched is the same: a
+// listed pid that has exited, or now names another process, is not a holder.
+// An unreadable holders file is counted (list_errors) and the last list kept. A tick reads only the
 // cached holders, crediting a measurement only when the start time read before
 // and after it is the cached one; a replaced, vanished or unreadable holder
 // makes the tick rescan and resample on the fresh list (counted: rescans); a
@@ -1357,7 +1392,7 @@ sys.exit(1 if pids or nqns else 0)
 // gap can then be placed in the run's phases, and told apart from the
 // sampler's own cost.
 const hostSampler = `import sys,time,os,json
-binary,out,stop=sys.argv[1:]
+binary,out,stop,holders=sys.argv[1:5]
 def cpu():
     f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
     return sum(f),f[3]+f[4]
@@ -1368,11 +1403,22 @@ def ident(p):
     except (OSError,ValueError,IndexError):
         return None
 def scan():
+    global pids
+    try:
+        lines=[l.split() for l in open(holders)]
+    except OSError:
+        peak["list_errors"]+=1
+        return pids
+    listed=[]
+    for f in lines:
+        if not f: continue
+        if len(f)!=2 or not (f[0].isdigit() and f[1].isdigit()):
+            peak["list_errors"]+=1; continue
+        listed.append((f[0],f[1]))
     found={}
-    for p in os.listdir("/proc"):
-        if not p.isdigit(): continue
+    for p,reg in listed:
         st=ident(p)
-        if not st: continue
+        if not st or st!=reg: continue
         try:
             if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()!=binary: continue
         except (OSError,UnicodeError): continue
@@ -1403,7 +1449,7 @@ def processes():
     if not pids: peak["empty_ticks"]+=1
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0)
 try:
     os.nice(-5-os.nice(0)); peak["nice"]=os.nice(0)
 except (OSError,AttributeError) as e:
@@ -1450,12 +1496,29 @@ type hostPeak struct {
 	Rescans         int     `json:"rescans"`
 	EmptyTicks      int     `json:"empty_ticks"`
 	IncompleteTicks int     `json:"incomplete_ticks"`
+	ListErrors      int     `json:"list_errors"`
 	Elapsed         float64 `json:"elapsed_s"`
 	Complete        bool    `json:"complete"`
 }
 
 func (p hostPeak) valid() bool {
 	return p.Samples >= 1 && p.Complete && p.MaxGap > 0 && p.MaxGap <= 2 && p.Elapsed > 0 && float64(p.Samples) >= math.Floor(p.Elapsed)-1 && p.RSS >= 0 && p.FDs >= 0 && p.CPU >= 0 && p.CPU <= 100
+}
+
+// hostSamplerStartCmd starts the host sampler on the node, after creating its (possibly empty) holder registry: the
+// time before the first attach is an empty list, not a list error.
+func hostSamplerStartCmd(s *vsSet, path, stop string) string {
+	cmd := fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\ntouch %s\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(s.holdersFile()), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(path+".log"))
+	return cmd + fmt.Sprintf("for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1", shellQuote(path+".ready"))
+}
+
+// hostResult is the action's public result from the sampler's maxima. A registry the sampler could not read
+// (list_errors) leaves the holder coverage unknown, so the maxima are complete only without it.
+func hostResult(peak hostPeak) map[string]string {
+	return map[string]string{"value": strconv.Itoa(peak.Samples), "samples": strconv.Itoa(peak.Samples), "max_gap_s": fmt.Sprintf("%.3f", peak.MaxGap), "rss_mib": fmt.Sprintf("%.1f", peak.RSS), "open_fds": strconv.Itoa(peak.FDs), "cpu_busy_pct": fmt.Sprintf("%.1f", peak.CPU),
+		"rescans": strconv.Itoa(peak.Rescans), "empty_ticks": strconv.Itoa(peak.EmptyTicks), "incomplete_ticks": strconv.Itoa(peak.IncompleteTicks),
+		"list_errors":            strconv.Itoa(peak.ListErrors),
+		"holder_maxima_complete": strconv.FormatBool(peak.IncompleteTicks == 0 && peak.ListErrors == 0)}
 }
 
 // v3VsHost brackets every IO phase with start/stop. The stop reports maxima,
@@ -1471,8 +1534,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	var cmd string
 	switch mode {
 	case "start":
-		cmd = fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(path+".log"))
-		cmd += fmt.Sprintf("for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1", shellQuote(path+".ready"))
+		cmd = hostSamplerStartCmd(s, path, stop)
 	case "stop", "cleanup":
 		cmd = fmt.Sprintf("[ -e %s ] || exit 0\ntouch %s\nfor i in $(seq 1 50); do [ -e %s ] && { cat %s; exit 0; }; sleep 0.1; done\necho 'sampler did not stop' >&2; exit 1", shellQuote(path+".py"), shellQuote(stop), shellQuote(path+".done"), shellQuote(path))
 	default:
@@ -1489,9 +1551,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err := json.Unmarshal([]byte(stdout), &peak); err != nil || !peak.valid() {
 		return nil, fmt.Errorf("v3_vs_host: missing/invalid samples: %s", setFirstLine(stdout))
 	}
-	res := map[string]string{"value": strconv.Itoa(peak.Samples), "samples": strconv.Itoa(peak.Samples), "max_gap_s": fmt.Sprintf("%.3f", peak.MaxGap), "rss_mib": fmt.Sprintf("%.1f", peak.RSS), "open_fds": strconv.Itoa(peak.FDs), "cpu_busy_pct": fmt.Sprintf("%.1f", peak.CPU),
-		"rescans": strconv.Itoa(peak.Rescans), "empty_ticks": strconv.Itoa(peak.EmptyTicks), "incomplete_ticks": strconv.Itoa(peak.IncompleteTicks),
-		"holder_maxima_complete": strconv.FormatBool(peak.IncompleteTicks == 0)}
+	res := hostResult(peak)
 	if act.SaveAs != "" {
 		for k, v := range res {
 			if k != "value" {
@@ -1499,7 +1559,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 			}
 		}
 	}
-	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
-		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["empty_ticks"], res["rescans"], peak.Gaps)
+	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, list errors %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
+		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["list_errors"], res["empty_ticks"], res["rescans"], peak.Gaps)
 	return res, nil
 }
