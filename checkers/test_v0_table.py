@@ -1079,6 +1079,45 @@ class BeforeAfter(unittest.TestCase):
                                                    'from': 'rows (the before table records no provenance)'}])
         self.assertEqual(self.entry(j, 'cut#1', 'wall_ms')['ratio_after_before'], 1.0)
 
+    def old_table(self, d, hist):
+        """A before table written before the holder memory limit column
+        (the runner set no limit then): the column gone from it."""
+        bj, b, _ = self.table(d, 'before', [hist])
+        b['columns'].remove('holder_memory_limit_mib')
+        for r in b['rows']:
+            del r['holder_memory_limit_mib']
+        Path(bj).write_text(json.dumps(b), encoding='utf-8')
+        return bj
+
+    def test_a_table_without_the_limit_column_pairs_with_a_limit_not_set(self):
+        # The column absent: the runner set no limit, the product default.
+        # An after attach that passed none records "default" (no holder
+        # before it): both are "not set by the runner", one key.
+        with tempfile.TemporaryDirectory() as d:
+            bj = self.old_table(d, small(SIZES[0], cut_ms=2000))
+            _, j, md = self.table(d, 'after', [small(SIZES[0], cut_ms=3000)], '--before', bj)
+        for op, ratio in (('cut#1', 1.5), ('create#1', 1.0), ('attach#1', 1.0)):
+            e = self.entry(j, op, 'wall_ms')
+            self.assertEqual((e['holder_memory_limit_mib'], e['ratio_after_before']), ('not set by the runner', ratio), op)
+        self.assertEqual({e['holder_memory_limit_mib'] for e in j['comparison']}, {'not set by the runner'})
+        self.assertIn('| not set by the runner |', md)
+        # The rows keep their own column: what the attach passed.
+        self.assertEqual({r['holder_memory_limit_mib'] for r in j['rows']}, {'no holder', 'default'})
+
+    def test_red_a_limit_set_never_pairs_with_one_not_set(self):
+        with tempfile.TemporaryDirectory() as d:
+            bj = self.old_table(d, small(SIZES[0]))
+            _, j, _ = self.table(d, 'after', [small(SIZES[0], mem=2048)], '--before', bj)
+        es = [e for e in j['comparison'] if (e['op'], e['measure']) == ('cut#1', 'wall_ms')]
+        self.assertEqual(sorted((str(e['holder_memory_limit_mib']), e['before_value'] == 'not in before', e['after_value'] == 'not in after') for e in es),
+                         [('2048', True, False), ('not set by the runner', False, True)])
+        # A before table WITH the column, its limit "not reported" (a limit
+        # the record did not hold as a number): not the unset key, never paired.
+        h = small(SIZES[0], mem='2048')
+        j, _ = self.compare([h], [small(SIZES[0])])
+        e = [e for e in j['comparison'] if (e['op'], e['measure'], e['holder_memory_limit_mib']) == ('cut#1', 'wall_ms', NR)]
+        self.assertEqual([x['after_value'] for x in e], ['not in after'])
+
     def test_without_before_only_provenance_is_added(self):
         with tempfile.TemporaryDirectory() as d:
             _, j, md = self.table(d, 'only', [small(SIZES[0], header={'product_sha': 'aaa1111'})])

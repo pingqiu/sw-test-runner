@@ -130,7 +130,11 @@ an earlier build), and prints it beside this invocation's rows (the after
 runs): the JSON's comparison and the markdown's Before and after table. One
 comparison row is every field that makes two rows the same work at the same
 size (pattern, op, after, volume, N, V, holder memory limit, C relationship,
-S, measured or projected), all but the build. Per row and numeric measure:
+S, measured or projected), all but the build. A limit the runner did not
+set is one key, "not set by the runner": an attach that passed none
+("default"), no holder yet, and a before table written before the
+holder_memory_limit_mib column (its runs set none: the product default);
+a limit that was set (2048, 0) never pairs with it. Per row and numeric measure:
 each side's value (measured: the mean of its eligible rows, the ones the
 fits take; "not eligible (why)" when none is; projected: the projected
 value), the ratio after/before ("before is 0", "not comparable" when either
@@ -175,6 +179,10 @@ PROVED = 'proved'
 DEFAULT_LIMIT = 'default'
 NO_HOLDER = 'no holder'
 UNKNOWN_LIMIT = 'unknown'
+# The comparison's key for a limit the runner did not set: an attach that
+# passed none ("default"), no holder yet, or a before table written before
+# the column existed (the runner set no limit then).
+NOT_SET = 'not set by the runner'
 
 
 def _int(v):
@@ -756,8 +764,21 @@ KEY_FIELDS = ('pattern', 'op', 'after', 'volume', 'N', 'V', 'holder_memory_limit
 
 def _key(r):
     basis = 'projected' if str(r['basis']).startswith('projected') else 'measured'
+    limit = r['holder_memory_limit_mib']
+    if limit in (DEFAULT_LIMIT, NO_HOLDER, NOT_SET):
+        limit = NOT_SET
     return tuple(str(x) if isinstance(x, (dict, list)) else x for x in (
-        r['pattern'], r['op'], r['after'], r['volume'], r['N'], r['V'], r['holder_memory_limit_mib'], c_relation(r), r['S'], basis))
+        r['pattern'], r['op'], r['after'], r['volume'], r['N'], r['V'], limit, c_relation(r), r['S'], basis))
+
+
+def _before_row(r):
+    """A before table's row with every column: one written before the
+    holder memory limit column existed ran with no limit set by the runner
+    (the product's default), so its limit is NOT_SET, not "not reported"."""
+    n = finish(r)
+    if 'holder_memory_limit_mib' not in r:
+        n['holder_memory_limit_mib'] = NOT_SET
+    return n
 
 
 def _why(r):
@@ -820,7 +841,7 @@ def compare(before_rows, after_rows):
     """One entry per comparison row and measure: each side's value (or
     "not in before" / "not in after"), the ratio after/before, and each
     side's fits of the row's cohort. Rows on one side only are kept."""
-    bs = [finish(r) for r in before_rows]
+    bs = [_before_row(r) for r in before_rows]
     bg, ag = {}, {}
     for r in bs:
         bg.setdefault(_key(r), []).append(r)
