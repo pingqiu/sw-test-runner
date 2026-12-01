@@ -255,7 +255,7 @@ def select_invocations(recs):
     groups = {}
     for v in invs:
         groups.setdefault((v['phase'], v['point']), []).append(v)
-    selected, status = [], {}
+    selected, status, chosen = [], {}, {}
     for (phase, point), vs in groups.items():
         good = [v for v in vs if not v['problems']]
         if phase not in JUDGED_PHASES:
@@ -265,16 +265,45 @@ def select_invocations(recs):
         if len(good) == 1:
             selected += good[0]['recs']
             status[(phase, point)] = None
+            chosen[(phase, point)] = good[0]
         elif good:
             status[(phase, point)] = 'not judged: %d complete attempts at this point (not pooled)' % len(good)
         else:
             status[(phase, point)] = 'not judged: no complete invocation (%s)' % ' | '.join('; '.join(v['problems']) for v in vs)
-    return selected, status, invs
+    return selected, status, invs, chosen
+
+
+COLD_MAX = 0.05
+
+
+def cold_evidence(v):
+    """The cold type of one measure invocation v, from its own residency
+    record alone: read before its first operation, a non-empty store, the
+    resident bytes within it, the fraction their ratio, at most COLD_MAX.
+    Anything missing, stale or contradictory is cold_unmeasured (why)."""
+    if v is None:
+        return 'cold_unmeasured (no complete measure invocation)'
+    res = [r for r in v['recs'] if r.get('k') == 'residency' and r.get('when') == 'before-measure']
+    if len(res) != 1:
+        return 'cold_unmeasured (%d residency records in its invocation)' % len(res)
+    r = res[0]
+    first = min((x.get('t_ns', 0) for x in v['recs'] if x.get('k') == 'inv'), default=None)
+    b, res_b, fr = r.get('bytes'), r.get('resident_bytes'), r.get('fraction')
+    if first is None or r.get('t_ns') is None or r['t_ns'] >= first:
+        return 'cold_unmeasured (stale: the residency was not read before the measure)'
+    if not isinstance(b, int) or b <= 0 or not isinstance(res_b, int) or not 0 <= res_b <= b:
+        return 'cold_unmeasured (bytes %s, resident %s)' % (b, res_b)
+    if fr is None or abs(fr - res_b / b) > 1e-9:
+        return 'cold_unmeasured (contradictory: fraction %s, resident %s of %s)' % (fr, res_b, b)
+    typed = 'cold' if fr <= COLD_MAX else 'cold_not_cold'
+    if r.get('typed') != typed:
+        return 'cold_unmeasured (contradictory: typed %s, fraction %.4f)' % (r.get('typed'), fr)
+    return typed
 
 
 def build(recs, project_n=30_000_000):
     flags = []
-    recs, status, invs = select_invocations(recs)
+    recs, status, invs, chosen = select_invocations(recs)
     cpl = {}       # (point, op, variant, c, phase) -> [cpl]
     nval = {}      # point -> n
     fill_points, measure_points = set(), set()
@@ -296,10 +325,8 @@ def build(recs, project_n=30_000_000):
             nval.setdefault(r.get('point'), r.get('target'))
         elif k == 'env' and r.get('phase') == 'measure':
             measure_points.add(r.get('point'))
-    cold_type = {}
-    for r in recs:
-        if r.get('k') == 'residency' and r.get('when') == 'before-measure' and r.get('typed'):
-            cold_type[r.get('point')] = r['typed']
+    # the cold point's type: its own measure invocation's residency evidence
+    cold_type = {'cold': cold_evidence(chosen.get(('measure', 'cold')))}
     for (phase, point), why in status.items():
         if why and phase in ('fill', 'measure'):
             (fill_points if phase == 'fill' else measure_points).add(point)
@@ -428,7 +455,7 @@ def judge_rows(rows, top, flags):
         where = 'top' if r['point'] == top else 'cold' if r['point'] == 'cold' else 'ladder' if ladder_n(r['point']) is not None else 'other'
         if where == 'cold' and r.get('cold') != 'cold':
             # not shown cold by its residency: shown, never judged as cold
-            r['judged'].append('%s: not judged as cold' % (r.get('cold') if r.get('cold') != NR else 'residency not reported'))
+            r['judged'].append('%s: not judged as cold' % r.get('cold'))
             where = 'other'
         for label, c, w, stat, kind, lo, hi, src, text in VALUE_PREDICTIONS:
             if label != r['measure'] or (c is not None and c != r['c']) or r['outcome'] != 'ok':

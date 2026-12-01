@@ -249,8 +249,63 @@ class ColdPoint(unittest.TestCase):
     def test_an_unmeasured_cold_point_is_not_judged_as_cold(self):
         t = self.hist(None, 0)
         r = row(t, 'cold', 'lookup', 1)
-        self.assertEqual(r['cold'], NR)
+        self.assertTrue(r['cold'].startswith('cold_unmeasured'), r['cold'])
         self.assertFalse(any('OFF' in j for j in r['judged']), r['judged'])
+
+
+class ColdEvidence(unittest.TestCase):
+    """Review item 6: the cold type is bound to the measured invocation: its
+    own residency record, read before its first operation, with a non-empty
+    store, resident bytes within it, the fraction their ratio and at most
+    0.05. Missing, stale or contradictory evidence is cold_unmeasured, never
+    inherited from another attempt."""
+
+    def cold(self, h, attempt=1, durs=None):
+        h.op('LayoutStore.Stat', 'measure', 'n30000000', 30_000_000, 1, [500_000] * 50)
+        return h.op('LayoutStore.Stat', 'measure', 'cold', 30_000_000, 1, durs or [8 * MS] * 50, attempt=attempt)
+
+    def residency(self, h, attempt=1, t_ns=1, bytes_=1000, resident=10, fraction=None, typed='cold'):
+        h.rec('measure', 'cold', attempt, k='residency', point='cold', when='before-measure', bytes=bytes_, resident_bytes=resident,
+              fraction=resident / bytes_ if fraction is None and bytes_ else fraction, max=0.05, typed=typed, t_ns=t_ns)
+        return h
+
+    def judged_as_cold(self, t):
+        r = row(t, 'cold', 'lookup', 1)
+        return r, any('OFF' in j for j in r['judged'])
+
+    def test_a_prior_attempts_cold_record_does_not_qualify_a_later_measure_without_one(self):
+        h = Hist()
+        self.cold(h, attempt=1, durs=[8 * MS] * 3)
+        self.residency(h, attempt=1)
+        h.truncate('measure', 'cold', 1)
+        self.cold(h, attempt=2)
+        r, judged = self.judged_as_cold(mt.build(mt.load(h.write())))
+        self.assertTrue(r['cold'].startswith('cold_unmeasured'), r['cold'])
+        self.assertFalse(judged, r['judged'])
+
+    def test_typed_cold_with_fraction_020_is_contradictory(self):
+        h = self.residency(self.cold(Hist()), resident=200, fraction=0.20, typed='cold')
+        r, judged = self.judged_as_cold(mt.build(mt.load(h.write())))
+        self.assertTrue(r['cold'].startswith('cold_unmeasured') and 'contradict' in r['cold'], r['cold'])
+        self.assertFalse(judged, r['judged'])
+
+    def test_a_residency_read_after_the_measure_began_is_stale(self):
+        h = self.residency(self.cold(Hist()), t_ns=10**18)
+        r, judged = self.judged_as_cold(mt.build(mt.load(h.write())))
+        self.assertTrue(r['cold'].startswith('cold_unmeasured'), r['cold'])
+        self.assertFalse(judged)
+
+    def test_an_empty_store_is_unmeasured(self):
+        h = self.residency(self.cold(Hist()), bytes_=0, resident=0, fraction=None)
+        r, judged = self.judged_as_cold(mt.build(mt.load(h.write())))
+        self.assertTrue(r['cold'].startswith('cold_unmeasured'), r['cold'])
+        self.assertFalse(judged)
+
+    def test_valid_evidence_at_most_5_percent_is_cold_and_judged(self):
+        h = self.residency(self.cold(Hist()), resident=50)
+        r, judged = self.judged_as_cold(mt.build(mt.load(h.write())))
+        self.assertEqual(r['cold'], 'cold')
+        self.assertTrue(judged, r['judged'])
 
 
 class Ceiling(unittest.TestCase):
