@@ -31,29 +31,36 @@ PROC=${PROC:-/proc}
 # KILL and SYSTEMD_RUN exist for the controls (stand-ins); the run uses kill and systemd-run.
 KILL=${KILL:-kill}
 SYSTEMD_RUN=${SYSTEMD_RUN:-systemd-run}
+# STAT_READ reads /proc/PID/stat (cat); a control replaces it to change an
+# identity between two reads.
+STAT_READ=${STAT_READ:-cat}
 
 die() { echo "m1-filer.sh: $*" >&2; exit 1; }
 
 start_of() { # PID -> start time (field 22 of stat, counted after the last ')')
   local s
-  s=$(cat "$PROC/$1/stat" 2>/dev/null) || return 1
+  s=$($STAT_READ "$PROC/$1/stat" 2>/dev/null) || return 1
   s=${s##*) }
   set -- $s
   echo "${20}"
 }
 
-# running_pid WORK NAME...: the pid of the LAST ledger entry with one of the
-# names whose process still runs with its recorded start time; "" if none.
-running_pid() {
+# running_ident WORK NAME...: "PID START" of the LAST ledger entry with one
+# of the names whose process still runs with its recorded start time (the
+# ledger's identity, never a fresh read); "" if none.
+running_ident() {
   local w=$1; shift
   local line pid st name n
   while read -r pid st name; do
     for n in "$@"; do
-      if [ "$name" = "$n" ] && [ "$(start_of "$pid" 2>/dev/null || true)" = "$st" ]; then line=$pid; fi
+      if [ "$name" = "$n" ] && [ "$(start_of "$pid" 2>/dev/null || true)" = "$st" ]; then line="$pid $st"; fi
     done
   done < "$w/owned"
   echo "${line:-}"
 }
+
+# running_pid WORK NAME...: the pid of running_ident (for the env record).
+running_pid() { local id; id=$(running_ident "$@"); echo "${id%% *}"; }
 
 # drive PHASE POINT [ARGS...]: one driver invocation, appending to the history.
 drive() {
@@ -73,13 +80,17 @@ measure() { # POINT N [ARGS...]
     --stale-every "$STALE_EVERY" --list-pages "$LIST_PAGES" --list-full "$LIST_FULL" --rand-seed "$RAND_SEED" "$@"
 }
 
-# stop_filer WORK NAME: SIGTERM to this run's running filer NAME (pid and
-# start time from the ledger), then wait until it is gone.
+# stop_filer WORK NAME: SIGTERM to this run's running filer NAME, by the
+# ledger's recorded identity (pid AND start time): read again right before
+# the signal, and if it changed (the pid now holds another process) or
+# cannot be read, nothing is sent. Then wait until that identity is gone.
 stop_filer() {
-  local fpid st
-  fpid=$(running_pid "$1" "$2")
-  [ -n "$fpid" ] || die "no running $2 of this run in $1/owned"
-  st=$(start_of "$fpid")
+  local id fpid st cur
+  id=$(running_ident "$1" "$2")
+  [ -n "$id" ] || die "no running $2 of this run in $1/owned"
+  fpid=${id%% *} st=${id#* }
+  cur=$(start_of "$fpid" 2>/dev/null) || die "$2 (pid $fpid): its identity cannot be read: nothing sent"
+  [ "$cur" = "$st" ] || die "$2 (pid $fpid): start $cur, the ledger's $st: another process holds the pid: nothing sent"
   $KILL -TERM "$fpid"
   for i in $(seq 1 600); do [ "$(start_of "$fpid" 2>/dev/null || true)" = "$st" ] || return 0; sleep 0.1; done
   die "$2 (pid $fpid) is still running 60 s after SIGTERM"
