@@ -50,7 +50,11 @@ env:
   weed_volume_port: "19580"
   weed_filer_port: "19588"
   weed_filer_grpc_port: "29588"  # the filer port + 10000, SeaweedFS's convention
-  weed_max_volumes: "600"
+  # The volume server's -max (volumes of weed_volume_size_mb each): "auto" (or "") derives it from size_bytes, the
+  # volumes the chunk store needs with a quarter of headroom and 8 spare, at least 600 (the earlier fixed value: a
+  # 256 GiB row keeps it); a number overrides. The value used is in the run's io/build.txt and its log.
+  weed_max_volumes: "auto"
+  weed_volume_size_mb: "1024"
   master_port: "19600"
   chunk_path: "/chunks"
   lock_dirs_test_only: "true"
@@ -136,6 +140,23 @@ phases:
 
   - name: store
     actions:
+      # The volume server's -max: weed_max_volumes, or derived from size_bytes (the engine has no arithmetic).
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: weed_max_volumes_used
+        env.SIZE: "{{ size_bytes }}"
+        env.MAXV: "{{ weed_max_volumes }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        cmd: |
+          set -eu
+          case "$VMB" in ''|*[!0-9]*|0) echo "weed_volume_size_mb $VMB is not a positive number" >&2; exit 2 ;; esac
+          if [ -z "$MAXV" ] || [ "$MAXV" = auto ]; then
+            unit=$(( VMB * 1048576 )); need=$(( (SIZE + unit - 1) / unit ))
+            MAXV=$(( (need * 125 + 99) / 100 + 8 )); [ "$MAXV" -ge 600 ] || MAXV=600
+          fi
+          case "$MAXV" in *[!0-9]*|0) echo "weed_max_volumes $MAXV is not a positive number or auto" >&2; exit 2 ;; esac
+          echo "$MAXV"
       - action: exec
         node: host
         timeout: 5m
@@ -147,13 +168,15 @@ phases:
         env.VP: "{{ weed_volume_port }}"
         env.FP: "{{ weed_filer_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
-        env.MAXV: "{{ weed_max_volumes }}"
+        env.MAXV: "{{ weed_max_volumes_used }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
         cmd: |
           set -eu
           [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
           mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
           "$WEED" version > "$WORK/weed.version"; sha256sum "$WEED" >> "$WORK/io/build.txt"
-          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP -- "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=1024 -defaultReplication=000
+          echo "weed volume -max $MAXV (volumes of $VMB MiB)" | tee -a "$WORK/io/build.txt"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP -- "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
           bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP -- "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$MAXV
           bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
           for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/io/build.txt" "http://127.0.0.1:$FP/probe/" >/dev/null && exit 0; sleep 0.5; done
