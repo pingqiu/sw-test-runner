@@ -497,6 +497,18 @@ class SnapshotUnchanged(unittest.TestCase):
         v = run(UNCHANGED_SAMPLES, bracket(T0 + 1, T0 + 3, exit_=1), UNCHANGED_HEAD)[1]
         self.assertEqual(v["CA3"][0], "FAIL")
 
+    def test_a_prefix_neighbour_volumes_write_is_not_borrowed(self):
+        # volume "v" must not take the publication of "v-other" (its label is "v-other-<layout>")
+        neighbour = [head(T0 + 2.5, "snapshot-unchanged", 3, "idle", 1, volume="v-other")]
+        v = run(UNCHANGED_SAMPLES, UNCHANGED_CLI, neighbour)[1]
+        self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"))
+
+    def test_an_unchanged_write_does_not_excuse_a_dirty_attempt(self):
+        # an attempt with eight dirty candidates ran without a line: an unchanged snapshot in the window proves nothing
+        # about that attempt's commit, so it stays UNKNOWN
+        v = run(CLEAN, CLEAN_CLI, [head(T0 + 2.5, "snapshot-unchanged", 3, "idle", 1)])[1]
+        self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"))
+
 
 if __name__ == "__main__":
     unittest.main()
