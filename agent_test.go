@@ -231,12 +231,15 @@ func TestAgent_Upload_ValidPath(t *testing.T) {
 		t.Skip("upload test requires /tmp on Unix")
 	}
 
-	_, baseURL := startTestAgent(t, AgentConfig{Port: 0})
+	// The agent's upload base is this test's own directory: a fixed
+	// /tmp/sw-test-runner is shared by every user of the host.
+	base := t.TempDir() + "/"
+	_, baseURL := startTestAgent(t, AgentConfig{Port: 0, UploadBase: base})
 
-	// Create a temp subdir under /tmp/sw-test-runner/.
-	uploadDir := "/tmp/sw-test-runner/test-upload"
-	os.MkdirAll(uploadDir, 0755)
-	t.Cleanup(func() { os.RemoveAll(uploadDir) })
+	uploadDir := base + "test-upload"
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		t.Fatal(err)
+	}
 
 	uploadPath := filepath.Join(uploadDir, "testfile.bin")
 	content := []byte("test binary content")
@@ -369,12 +372,14 @@ func TestAgent_Artifacts_ValidDir(t *testing.T) {
 		t.Skip("artifacts test requires /tmp on Unix")
 	}
 
-	_, baseURL := startTestAgent(t, AgentConfig{Port: 0})
+	base := t.TempDir() + "/" // the agent's own upload base (see TestAgent_Upload_ValidPath)
+	_, baseURL := startTestAgent(t, AgentConfig{Port: 0, UploadBase: base})
 
 	// Create test directory with files.
-	dir := fmt.Sprintf("/tmp/sw-test-runner/test-artifacts-%d", time.Now().UnixNano())
-	os.MkdirAll(dir, 0755)
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	dir := base + "test-artifacts"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
 
 	os.WriteFile(filepath.Join(dir, "log.txt"), []byte("test log content"), 0644)
 	os.WriteFile(filepath.Join(dir, "dmesg.txt"), []byte("kernel messages"), 0644)
@@ -431,5 +436,17 @@ func TestAgent_Phase_VarSubstitution(t *testing.T) {
 
 	if phaseResp.NewVars["out"] != "hello-world" {
 		t.Errorf("var substitution failed: out = %q", phaseResp.NewVars["out"])
+	}
+}
+
+// An upload base given without a trailing "/" still refuses a sibling that
+// shares its name: the agent's path check is a prefix check.
+func TestAgent_UploadBaseWithoutSlashRefusesASibling(t *testing.T) {
+	a := NewAgent(AgentConfig{UploadBase: "/x/base", Registry: NewRegistry()})
+	if isPathUnder("/x/base-other/f", a.uploadBase) {
+		t.Fatalf("base %q admits a sibling directory", a.uploadBase)
+	}
+	if !isPathUnder("/x/base/f", a.uploadBase) {
+		t.Fatalf("base %q refuses its own file", a.uploadBase)
 	}
 }

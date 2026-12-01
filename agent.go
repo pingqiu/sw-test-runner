@@ -21,19 +21,20 @@ import (
 
 // Agent runs on each test node, executing actions locally on behalf of the coordinator.
 type Agent struct {
-	ID            string
-	Hostname      string
-	Port          int
+	ID             string
+	Hostname       string
+	Port           int
 	CoordinatorURL string
-	Token         string
-	AllowExec     bool
-	Persistent    bool     // stay running across coordinator restarts
-	Nodes         []string // node names this agent handles
+	Token          string
+	AllowExec      bool
+	Persistent     bool     // stay running across coordinator restarts
+	Nodes          []string // node names this agent handles
 
-	registry  *Registry
-	localNode *LocalNode
-	startTime time.Time
-	log       *log.Logger
+	registry   *Registry
+	localNode  *LocalNode
+	startTime  time.Time
+	log        *log.Logger
+	uploadBase string // see AgentConfig.UploadBase
 
 	mu       sync.Mutex
 	server   *http.Server
@@ -51,6 +52,9 @@ type AgentConfig struct {
 	Nodes          []string
 	Registry       *Registry
 	Logger         *log.Logger
+	// UploadBase is the directory uploads and artifact reads must stay under;
+	// empty means UploadBasePath, the protocol's path on every node.
+	UploadBase string
 }
 
 // NewAgent creates a new Agent with the given configuration.
@@ -61,6 +65,16 @@ func NewAgent(cfg AgentConfig) *Agent {
 	}
 
 	agentID := fmt.Sprintf("agent-%s-%d", hostname, os.Getpid())
+
+	uploadBase := cfg.UploadBase
+	if uploadBase == "" {
+		uploadBase = UploadBasePath
+	}
+	// isPathUnder is a prefix check: the base must end in "/" so that a
+	// sibling sharing its name ("/x/base-other") is not under it.
+	if !strings.HasSuffix(uploadBase, "/") {
+		uploadBase += "/"
+	}
 
 	logger := cfg.Logger
 	if logger == nil {
@@ -80,6 +94,7 @@ func NewAgent(cfg AgentConfig) *Agent {
 		localNode:      NewLocalNode(hostname),
 		startTime:      time.Now(),
 		log:            logger,
+		uploadBase:     uploadBase,
 	}
 }
 
@@ -511,9 +526,9 @@ func (a *Agent) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Path safety: must start with UploadBasePath and no traversal.
-	if !isPathSafe(path) {
-		writeJSON(w, http.StatusForbidden, UploadResponse{Error: fmt.Sprintf("path must start with %s and contain no '..'", UploadBasePath)})
+	// Path safety: must start with the upload base and no traversal.
+	if !isPathUnder(path, a.uploadBase) {
+		writeJSON(w, http.StatusForbidden, UploadResponse{Error: fmt.Sprintf("path must start with %s and contain no '..'", a.uploadBase)})
 		return
 	}
 
@@ -555,9 +570,9 @@ func (a *Agent) handleArtifacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Path safety: must be under UploadBasePath, no traversal.
-	if !isPathSafe(dir) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("dir must be under %s with no '..'", UploadBasePath)})
+	// Path safety: must be under the upload base, no traversal.
+	if !isPathUnder(dir, a.uploadBase) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": fmt.Sprintf("dir must be under %s with no '..'", a.uploadBase)})
 		return
 	}
 
@@ -667,13 +682,17 @@ func (a *Agent) handleExec(w http.ResponseWriter, r *http.Request) {
 }
 
 // isPathSafe checks that a path is under UploadBasePath and has no traversal.
-func isPathSafe(p string) bool {
+func isPathSafe(p string) bool { return isPathUnder(p, UploadBasePath) }
+
+// isPathUnder checks that a path is under base (ending in "/") and has no
+// traversal.
+func isPathUnder(p, base string) bool {
 	if strings.Contains(p, "..") {
 		return false
 	}
 	// Use forward-slash path cleaning (Unix paths, even on Windows coordinator).
 	cleaned := posixClean(p)
-	return strings.HasPrefix(cleaned, UploadBasePath)
+	return strings.HasPrefix(cleaned, base)
 }
 
 // posixClean normalizes a path using forward slashes (Unix convention).

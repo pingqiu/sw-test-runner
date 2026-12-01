@@ -357,6 +357,11 @@ func TestDeploymentReadbackVerifiesActualProtectedFilesThroughPinnedSSH(t *testi
 
 // Barrier after genuine find output models an independent privileged installation.
 func TestDeploymentReadbackRefusesEntryAddedAfterEnumeration(t *testing.T) {
+	// The same precondition as the fixture it uses (deploymentFixtureSession),
+	// checked before this test's own /opt scratch directory is made.
+	if os.Geteuid() != 0 {
+		t.Skip("local Linux root needed to model a protected installation and unprivileged SSH child")
+	}
 	scratch, mkErr := os.MkdirTemp("/opt", "codex01-readback-barrier-")
 	if mkErr != nil {
 		t.Fatal(mkErr)
