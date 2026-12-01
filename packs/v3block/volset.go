@@ -184,6 +184,10 @@ type outcome struct {
 	Result string // ok | refused | unknown
 	Detail string
 	Dur    time.Duration
+	// Checked is the store format and version line a blockvolume launch was
+	// checked against (storeFormatValues): nil when nothing was launched or
+	// for a release run.
+	Checked map[string]string
 }
 
 // forEach runs op on every selected volume with s.Parallel workers and
@@ -242,6 +246,10 @@ func report(actx *tr.ActionContext, act tr.Action, name string, outs []outcome) 
 		durs = append(durs, o.Dur)
 	}
 	res := latency(durs)
+	if ev := launchEvidence(outs); ev != "" {
+		res["store_format_launches"] = ev
+		actx.Log("  %s: store format launches %s", name, ev)
+	}
 	res["value"] = strconv.Itoa(len(outs) - len(bad))
 	res["failed"] = strconv.Itoa(len(bad))
 	if act.SaveAs != "" {
@@ -260,6 +268,27 @@ func report(actx *tr.ActionContext, act tr.Action, name string, outs []outcome) 
 		return res, fmt.Errorf("%s: %d of %d volumes not ok: %s", name, len(bad), len(outs), strings.Join(bad, "; "))
 	}
 	return res, nil
+}
+
+// launchEvidence is every checked blockvolume launch, per volume: a JSON
+// object from "<store_format> | <version line>" to the volumes launched so
+// (sorted), ok or not. Empty when no outcome carries a check.
+func launchEvidence(outs []outcome) string {
+	by := map[string][]string{}
+	for _, o := range outs {
+		if o.Checked != nil {
+			k := o.Checked["store_format"] + " | " + o.Checked["version"]
+			by[k] = append(by[k], o.Volume)
+		}
+	}
+	if len(by) == 0 {
+		return ""
+	}
+	for _, v := range by {
+		sort.Strings(v)
+	}
+	b, _ := json.Marshal(by)
+	return string(b)
 }
 
 // latency is p50, p99 (nearest rank) and max in milliseconds.
@@ -405,31 +434,35 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 		return outcome{Result: "unknown", Detail: "mkdir"}
 	}
 	// The store format the run asked, against the binary (store_format.go).
-	if _, _, err := startStoreFormat(ctx, node, s.Bin+"/blockvolume"); err != nil {
+	// Every outcome after the check carries what it checked: the launch's
+	// evidence, also when a later step fails.
+	format, version, err := startStoreFormat(ctx, node, s.Bin+"/blockvolume")
+	if err != nil {
 		return outcome{Result: "refused", Detail: "not started: " + err.Error()}
 	}
+	checked := storeFormatValues(format, version)
 	// Start in the background and print the child's own pid: no ps grep.
 	cmd := fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(s.Bin+"/blockvolume"), strings.Join(quoteAll(s.volumeArgs(v, h)), " "), shellQuote(logPath))
 	stdout, stderr, code, err := node.Run(ctx, cmd)
 	pid := strings.TrimSpace(stdout)
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
-		return outcome{Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
+		return outcome{Checked: checked, Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
 	}
 	v.PID = pid
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
-		return outcome{Result: r, Detail: d + " (log " + logPath + ")"}
+		return outcome{Checked: checked, Result: r, Detail: d + " (log " + logPath + ")"}
 	}
 	v.Epoch = epoch
 	host, port, _ := strings.Cut(h.NVMe, ":")
 	if why := setNvmeConnect(ctx, node, host, port, v.NQN); why != "" {
-		return outcome{Result: "unknown", Detail: why}
+		return outcome{Checked: checked, Result: "unknown", Detail: why}
 	}
 	if _, why := setDeviceOf(ctx, node, v.NQN, 20*time.Second); why != "" {
-		return outcome{Result: "unknown", Detail: why}
+		return outcome{Checked: checked, Result: "unknown", Detail: why}
 	}
-	return outcome{Result: "ok"}
+	return outcome{Checked: checked, Result: "ok"}
 }
 
 // nvmeConnect connects the kernel NVMe/TCP host to nqn at host:port through
@@ -1117,11 +1150,12 @@ func v3VsMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 			return outcome{Result: "unknown", Detail: perr.Error()}
 		}
 		v.Cur, v.Moved = 1, true
-		if o := s.attach(ctx, node, v, e2-1, bound); o.Result != "ok" {
-			return outcome{Result: o.Result, Detail: "target: " + o.Detail}
+		o := s.attach(ctx, node, v, e2-1, bound)
+		if o.Result != "ok" {
+			return outcome{Result: o.Result, Detail: "target: " + o.Detail, Checked: o.Checked}
 		}
 		// The freeze ends when the target serves; the connect after it is the guest's.
-		return outcome{Result: "ok", Dur: time.Since(start)}
+		return outcome{Result: "ok", Dur: time.Since(start), Checked: o.Checked}
 	})
 	s.save(actx)
 	return report(actx, act, "v3_vs_move", outs)

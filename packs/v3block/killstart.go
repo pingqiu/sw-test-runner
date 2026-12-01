@@ -256,16 +256,6 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return tr.OutcomeRefused, map[string]any{"detail": "no store path in " + process + "'s command line, or no status address: nothing started"}
 		}
 		res := map[string]any{"port": port, "mode": mode}
-		// The store format the run asked, against the binary each attempt
-		// launches (store_format.go).
-		storeFormat, version, ferr := startStoreFormat(ctx, node, p.Argv[0])
-		if ferr != nil {
-			res["detail"] = ferr.Error() + ": nothing started"
-			return tr.OutcomeRefused, res
-		}
-		for k, v := range storeFormatValues(storeFormat, version) {
-			res[k] = v
-		}
 		var misses []string
 		// Per attempt, what C5 needs to know whether a launch could have run
 		// as the product and answered (a master renewing leases inside an
@@ -280,6 +270,22 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				res["misses"] = misses
 				return tr.OutcomeUnknown, res
 			}
+			// The store format the run asked, against the binary this attempt
+			// launches, read again for every attempt (store_format.go): a binary
+			// replaced between attempts is checked before its launch.
+			storeFormat, version, ferr := startStoreFormat(ctx, node, p.Argv[0])
+			if ferr != nil {
+				res["detail"] = fmt.Sprintf("attempt %d: %s: nothing started", n, ferr.Error())
+				if n == 1 {
+					return tr.OutcomeRefused, res
+				}
+				res["misses"] = misses
+				return tr.OutcomeUnknown, res
+			}
+			checked := storeFormatValues(storeFormat, version)
+			for k, v := range checked {
+				res[k] = v
+			}
 			name := fmt.Sprintf("%s-killstart%d", base, n)
 			// No port after --: the spawn returns as soon as the process runs.
 			// It runs as a shell stopped before its exec.
@@ -289,7 +295,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			if err != nil || code != 0 || !digits.MatchString(pid) {
 				res["detail"] = fmt.Sprintf("spawn exit %d: %s", code, firstLine(stderr))
 				res["misses"] = misses
-				tried = append(tried, map[string]any{"attempt": n, "spawn_failed": true, "killed": false})
+				tried = append(tried, withStoreFormat(map[string]any{"attempt": n, "spawn_failed": true, "killed": false}, checked))
 				res["attempts"] = tried
 				if n == 1 {
 					return tr.OutcomeRefused, res
@@ -336,7 +342,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			// stopped: the catch's own SIGSTOP went and the process was then seen
 			// stopped (state T): the harness's stop, as a stall's class reads it.
 			stoppedByCatch := facts["state"] == "T" && facts["trigger"] != "" && facts["trigger"] != "identity_changed" && facts["trigger"] != "gone" && facts["trigger"] != "stop_failed" && facts["trigger"] != "none"
-			tried = append(tried, map[string]any{"attempt": n, "pid": pid, "start": start, "continued": continued, "port_held": facts["port_held"], "killed": sent && gone == "", "stopped": stoppedByCatch})
+			tried = append(tried, withStoreFormat(map[string]any{"attempt": n, "pid": pid, "start": start, "continued": continued, "port_held": facts["port_held"], "killed": sent && gone == "", "stopped": stoppedByCatch}, checked))
 			res["attempts"] = tried
 			if !sent || gone != "" {
 				res["detail"] = fmt.Sprintf("attempt %d: SIGKILL of pid %s not certain (sent %v, %s)", n, pid, sent, gone)

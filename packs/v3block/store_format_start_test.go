@@ -199,3 +199,64 @@ func TestDeclaredStartPastItsDeadlineDuringTheCheckLaunchesNothing(t *testing.T)
 		t.Errorf("a step past its deadline during the check launched: %v", dr.calls)
 	}
 }
+
+// Each kill-start attempt reads the binary's version before its own launch:
+// the binary is replaced in place between attempts (v1.1, then cap-only), so
+// the second attempt is refused before it spawns, and the first attempt's
+// record carries the format and version it was checked against.
+func TestEveryKillStartAttemptChecksItsOwnLaunch(t *testing.T) {
+	noStandIns(t)
+	t.Setenv(storeFormatEnv, "v1.1")
+	v11 := "blockmaster revision=1 LAB BUILD(swblock_lab_bigvol) LAB BUILD(swblock_v11_format)"
+	swap := eqRule{"-version", []eqAnswer{{out: v11 + "\n"}, {out: "blockmaster revision=1 LAB BUILD(swblock_lab_bigvol)\n"}}}
+	// Attempt 1 is not credited (it held its port), so a second runs.
+	ks := killStartCase(t, true, "2", append([]eqRule{swap}, masterRules(seen("ready", "T", "800", "/w/bin/blockmaster", "true", "4", "0"))...))
+	done := killStartComplete(t, ks)
+	spawns := 0
+	for _, c := range ks.calls {
+		if strings.Contains(c, "/own.sh spawn") {
+			spawns++
+		}
+	}
+	detail, _ := done.Result["detail"].(string)
+	if done.Outcome != tr.OutcomeUnknown || !strings.Contains(detail, "attempt 2") || !strings.Contains(detail, "is not built for it") || spawns != 1 {
+		t.Fatalf("a binary replaced before attempt 2: outcome %s, detail %q, %d spawns (want unknown, attempt 2 refused, one spawn)", done.Outcome, detail, spawns)
+	}
+	tried, _ := json.Marshal(done.Result["attempts"])
+	var attempts []map[string]any
+	if err := json.Unmarshal(tried, &attempts); err != nil || len(attempts) != 1 || attempts[0]["store_format"] != "v1.1" || attempts[0]["version"] != v11 {
+		t.Fatalf("attempt 1's record does not carry its checked format and version: %s %v", tried, err)
+	}
+}
+
+// A many-volume launch records, per volume, the format and version line it
+// was checked against, in the action's result, also when a step after the
+// launch fails; a release run records nothing.
+func TestManyVolumeAttachRecordsEachLaunchsStoreFormat(t *testing.T) {
+	noStandIns(t)
+	t.Setenv(storeFormatEnv, "v1.1")
+	s := &vsSet{Root: "/w/root", Bin: "/w/bin"}
+	attach := func(name, version string) outcome {
+		v := &vsVolume{Name: name, LayoutID: eqLayout, Hosts: vsSpecHosts(30000, 1, name)}
+		// The launch itself fails after the check: the evidence stays.
+		node := &eqNode{rules: []eqRule{{"mkdir -p", []eqAnswer{{}}}, {"-version", []eqAnswer{{out: version + "\n"}}}, {"setsid", []eqAnswer{{code: 1, errOut: "no exec"}}}}, n: make([]int, 3)}
+		o := s.attach(context.Background(), node, v, 0, time.Second)
+		o.Volume = name
+		return o
+	}
+	outs := []outcome{attach("v002", v11Line), attach("v001", v11Line)}
+	var logs []string
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(f string, a ...interface{}) { logs = append(logs, f) }}
+	res, err := report(actx, tr.Action{}, "v3_vs_attach", outs)
+	if err == nil {
+		t.Fatal("failed launches reported ok")
+	}
+	want := `{"v1.1 | ` + v11Line + `":["v001","v002"]}`
+	if res["store_format_launches"] != want {
+		t.Fatalf("store_format_launches = %q, want %q", res["store_format_launches"], want)
+	}
+	t.Setenv(storeFormatEnv, "")
+	if res, _ := report(actx, tr.Action{}, "v3_vs_attach", []outcome{attach("v003", relLine)}); res["store_format_launches"] != "" {
+		t.Fatalf("a release run recorded %q", res["store_format_launches"])
+	}
+}

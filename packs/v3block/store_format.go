@@ -103,6 +103,15 @@ func daemonStoreFormat(ctx context.Context, node declared.Runner, argv []string)
 	return storeFormatValues(format, version), nil
 }
 
+// withStoreFormat adds a launch's checked store format and version line (from
+// storeFormatValues; none for a release run) to that launch's record.
+func withStoreFormat(rec map[string]any, checked map[string]string) map[string]any {
+	for k, v := range checked {
+		rec[k] = v
+	}
+	return rec
+}
+
 // storeFormatValues is what a start records about its store format: the
 // format and the version line when the run asked a format or the binary is a
 // lab build; nothing for a release run (its history is unchanged).
