@@ -115,9 +115,9 @@ class Hist:
         return f.name
 
 
-def row(table, point, measure, c, variant=''):
+def row(table, point, measure, c, outcome='ok'):
     for r in table['rows']:
-        if r['point'] == point and r['measure'] == measure and r['c'] == c:
+        if r['point'] == point and r['measure'] == measure and r['c'] == c and r.get('outcome', 'ok') == outcome:
             return r
     return None
 
@@ -434,6 +434,51 @@ class Invocations(unittest.TestCase):
               wall_ns=1, present_after=299999, established=False)
         t = mt.build(mt.load(h.write()))
         self.assertEqual(row(t, 'n300000', 'create (whole, with the needle)', 64)['count'], NR)
+
+
+class Outcomes(unittest.TestCase):
+    """Review item 4: one distribution per outcome. A prediction for a
+    successful operation reads its ok samples only; refused and unknown get
+    their own rows; a sub-call is filtered by its own outcome."""
+
+    def test_fast_unknown_lookups_do_not_make_a_fast_ok_p99(self):
+        h = Hist().op('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, [200_000] * 99, outcome='unknown')
+        h.op('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, [40 * MS])
+        t = mt.build(mt.load(h.write()))
+        ok, unk = row(t, 'n300000', 'lookup', 1), row(t, 'n300000', 'lookup', 1, 'unknown')
+        self.assertEqual((ok['count'], ok['p99_ns']), (1, 40 * MS))
+        self.assertEqual((unk['count'], unk['p99_ns']), (99, 200_000))
+        # the ok p99 of 40 ms is judged OFF vs c = 1 lookup p99 < 5 ms; the unknown row is not judged
+        self.assertTrue(any('OFF' in j and 'p99' in j for j in ok['judged']), ok['judged'])
+        self.assertFalse(any('OFF' in j for j in unk['judged']), unk['judged'])
+
+    def test_a_sub_call_is_filtered_by_its_own_outcome(self):
+        sub = {'Blobs.Put': lambda d: MS, 'Filer.CreateEntry': lambda d: d - MS}
+        h = Hist().op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [2 * MS] * 10, sub=sub)
+        h.op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [51 * MS] * 10, outcome='refused', sub=sub)
+        t = mt.build(mt.load(h.write()))
+        ok = row(t, 'n300000', 'create (metadata, CreateEntry)', 64)
+        ref = row(t, 'n300000', 'create (metadata, CreateEntry)', 64, 'refused')
+        self.assertEqual((ok['count'], ok['p99_ns']), (10, MS))
+        self.assertEqual((ref['count'], ref['p99_ns']), (10, 50 * MS))
+
+    def test_cas_refusals_at_c64_have_their_own_row_and_the_ok_row_is_successes_only(self):
+        h = Hist().op('LayoutStore.UpdateHead', 'measure', 'n300000', 300000, 64, [2 * MS] * 10)
+        h.op('LayoutStore.UpdateHead', 'measure', 'n300000', 300000, 64, [9 * MS] * 30, outcome='refused')
+        t = mt.build(mt.load(h.write()))
+        ok = row(t, 'n300000', 'HEAD conditional update', 64)
+        ref = row(t, 'n300000', 'HEAD conditional update', 64, 'refused')
+        self.assertEqual((ok['count'], ok['p50_ns'], ref['count'], ref['p50_ns']), (10, 2 * MS, 30, 9 * MS))
+        self.assertEqual(ok['refused_share'], '0.7500')
+        self.assertTrue(any('refused path no slower' in j for j in ref['judged']), ref['judged'])
+
+    def test_the_stale_path_is_its_refused_row(self):
+        h = Hist().op('LayoutStore.UpdateHead', 'measure', 'n300000', 300000, 1, [2 * MS] * 10)
+        h.op('LayoutStore.UpdateHead', 'measure', 'n300000', 300000, 1, [MS] * 5, outcome='refused', variant='stale')
+        t = mt.build(mt.load(h.write()))
+        st = row(t, 'n300000', 'HEAD update, stale gen (refused path)', 1, 'refused')
+        self.assertEqual((st['count'], st['p50_ns']), (5, MS))
+        self.assertIsNone(row(t, 'n300000', 'HEAD update, stale gen (refused path)', 1))
 
 
 class Fits(unittest.TestCase):

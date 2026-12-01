@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -78,7 +77,8 @@ func TestStaleGenUpdateViolationIsRecorded(t *testing.T) {
 }
 
 // Red: every summary's percentiles are the nearest-rank percentiles of the
-// raw completions it covers (same op, variant, phase, point, n, c), recomputed
+// raw samples it covers (same op, variant, phase, point, n, c, and one
+// outcome: an operation's own, or a sub-call's own, per call), recomputed
 // here from the cpl records alone, and its counts are theirs. Durations come
 // from a clock that steps by a known amount so the values are distinct.
 func TestSummaryPercentilesAreRecomputedFromTheSamples(t *testing.T) {
@@ -101,33 +101,34 @@ func TestSummaryPercentilesAreRecomputedFromTheSamples(t *testing.T) {
 	if err := d.h.flush(); err != nil {
 		t.Fatal(err)
 	}
-	raw := map[opKey][]int64{}
-	sub := map[string][]int64{}
-	counts := map[opKey][3]int64{}
+	// Review item 4: one distribution per outcome. The operation's
+	// durations by its outcome; each sub-call per call, by its own outcome.
+	type key struct {
+		k       opKey
+		field   string
+		outcome string
+	}
+	raw := map[key][]int64{}
+	outcomes := map[opKey]map[string]bool{}
 	for _, c := range completes(t, out.Bytes()) {
-		raw[c.opKey] = append(raw[c.opKey], c.Dur)
-		per := map[string]int64{}
+		raw[key{c.opKey, "dur_ns", c.Outcome}] = append(raw[key{c.opKey, "dur_ns", c.Outcome}], c.Dur)
+		if outcomes[c.opKey] == nil {
+			outcomes[c.opKey] = map[string]bool{}
+		}
+		outcomes[c.opKey][c.Outcome] = true
 		for _, s := range c.Sub {
-			per[s.M] += s.Ns
+			raw[key{c.opKey, s.M, s.O}] = append(raw[key{c.opKey, s.M, s.O}], s.Ns)
 		}
-		for m, ns := range per {
-			sub[fmt.Sprint(c.opKey, m)] = append(sub[fmt.Sprint(c.opKey, m)], ns)
-		}
-		n := counts[c.opKey]
-		n[map[string]int{outOK: 0, outRefused: 1, outUnknown: 2}[c.Outcome]]++
-		counts[c.opKey] = n
 	}
 	ss := sums(t, out.Bytes())
-	seen := map[opKey]bool{}
+	seen := map[key]bool{}
+	mixed := 0
 	for _, s := range ss {
-		samples := raw[s.opKey]
-		if s.Field != "dur_ns" {
-			samples = sub[fmt.Sprint(s.opKey, s.Field)]
-		} else {
-			seen[s.opKey] = true
-		}
-		if int64(len(samples)) != s.Count {
-			t.Errorf("%+v %s: summary count %d, %d raw samples", s.opKey, s.Field, s.Count, len(samples))
+		kk := key{s.opKey, s.Field, s.Outcome}
+		seen[kk] = true
+		samples := raw[kk]
+		if s.Outcome == "" || int64(len(samples)) != s.Count {
+			t.Errorf("%+v %s outcome %q: summary count %d, %d raw samples of that outcome", s.opKey, s.Field, s.Outcome, s.Count, len(samples))
 			continue
 		}
 		sorted := append([]int64(nil), samples...)
@@ -144,17 +145,28 @@ func TestSummaryPercentilesAreRecomputedFromTheSamples(t *testing.T) {
 		for name, got := range map[string]*int64{"p50": s.P50, "p99": s.P99, "p99.9": s.P999} {
 			want := rank(map[string]float64{"p50": 0.5, "p99": 0.99, "p99.9": 0.999}[name])
 			if got == nil || *got != want {
-				t.Errorf("%+v %s %s: summary %v, recomputed %d", s.opKey, s.Field, name, deref(got), want)
+				t.Errorf("%+v %s %s %s: summary %v, recomputed %d", s.opKey, s.Field, s.Outcome, name, deref(got), want)
 			}
 		}
-		if c := counts[s.opKey]; s.OK != c[0] || s.Refused != c[1] || s.Unknown != c[2] {
-			t.Errorf("%+v: summary ok/refused/unknown %d/%d/%d, raw %v", s.opKey, s.OK, s.Refused, s.Unknown, c)
+		if s.Field == "dur_ns" {
+			want := map[string][3]int64{outOK: {s.Count, 0, 0}, outRefused: {0, s.Count, 0}, outUnknown: {0, 0, s.Count}}[s.Outcome]
+			if [3]int64{s.OK, s.Refused, s.Unknown} != want {
+				t.Errorf("%+v %s: ok/refused/unknown %d/%d/%d", s.opKey, s.Outcome, s.OK, s.Refused, s.Unknown)
+			}
 		}
 	}
-	for k := range raw {
-		if !seen[k] {
-			t.Errorf("%+v: raw completions with no summary", k)
+	for kk := range raw {
+		if !seen[kk] {
+			t.Errorf("%+v %s %s: raw samples with no summary", kk.k, kk.field, kk.outcome)
 		}
+	}
+	for _, o := range outcomes {
+		if len(o) > 1 {
+			mixed++
+		}
+	}
+	if mixed == 0 {
+		t.Fatal("no operation with two outcomes: the control needs refusals (the stale path, the CAS at c > 1)")
 	}
 	if len(ss) < 10 {
 		t.Fatalf("only %d summaries", len(ss))

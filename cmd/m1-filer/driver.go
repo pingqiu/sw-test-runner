@@ -370,57 +370,51 @@ feed:
 }
 
 // collector gathers the completions written while it is active, for the
-// summaries of that block of operations.
+// summaries of that block of operations: one distribution per outcome (an
+// operation's durations by its own outcome; each sub-call, per call, by
+// the call's own outcome), so an unknown or a refusal never stands in for
+// a success.
 type collector struct {
 	mu    sync.Mutex
-	m     map[opKey]*agg
-	order []opKey
+	m     map[aggKey]*agg
+	order []aggKey
+}
+
+type aggKey struct {
+	k       opKey
+	field   string // dur_ns, or a sub-call's method
+	outcome string
 }
 
 type agg struct {
-	dur                []int64
-	sub                map[string][]int64 // per operation, the sum of that sub-call's ns in it
-	subOrder           []string
-	ok, ref, unk, viol int64
-	first, last        int64
+	samples     []int64
+	viol        int64
+	first, last int64
+}
+
+func (c *collector) get(k aggKey, r cplRec) *agg {
+	a, ok := c.m[k]
+	if !ok {
+		a = &agg{first: r.T - r.Dur}
+		c.m[k] = a
+		c.order = append(c.order, k)
+	}
+	a.first, a.last = min(a.first, r.T-r.Dur), max(a.last, r.T)
+	return a
 }
 
 func (c *collector) add(r cplRec) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	a, ok := c.m[r.opKey]
-	if !ok {
-		a = &agg{sub: map[string][]int64{}, first: r.T - r.Dur}
-		c.m[r.opKey] = a
-		c.order = append(c.order, r.opKey)
-	}
-	a.dur = append(a.dur, r.Dur)
-	per := map[string]int64{}
-	var names []string
-	for _, s := range r.Sub {
-		if _, seen := per[s.M]; !seen {
-			names = append(names, s.M)
-		}
-		per[s.M] += s.Ns
-	}
-	for _, m := range names {
-		if _, seen := a.sub[m]; !seen {
-			a.subOrder = append(a.subOrder, m)
-		}
-		a.sub[m] = append(a.sub[m], per[m])
-	}
-	switch r.Outcome {
-	case outOK:
-		a.ok++
-	case outRefused:
-		a.ref++
-	default:
-		a.unk++
-	}
+	a := c.get(aggKey{r.opKey, "dur_ns", r.Outcome}, r)
+	a.samples = append(a.samples, r.Dur)
 	if r.Violation {
 		a.viol++
 	}
-	a.first, a.last = min(a.first, r.T-r.Dur), max(a.last, r.T)
+	for _, s := range r.Sub {
+		sa := c.get(aggKey{r.opKey, s.M, s.O}, r)
+		sa.samples = append(sa.samples, s.Ns)
+	}
 }
 
 // complete writes an operation's completion (and gives it to the active
@@ -433,10 +427,10 @@ func (d *driver) complete(r cplRec) {
 }
 
 // collect starts a collector; the returned func writes its summaries, one
-// per (op, variant, c) for the whole duration and one per product sub-call,
-// computed from the raw completions alone, and stops it.
+// per (op, variant, c, field, outcome), computed from the raw samples
+// alone, and stops it.
 func (d *driver) collect() func() {
-	c := &collector{m: map[opKey]*agg{}}
+	c := &collector{m: map[aggKey]*agg{}}
 	d.col = c
 	return func() {
 		d.col = nil
@@ -444,19 +438,28 @@ func (d *driver) collect() func() {
 		defer c.mu.Unlock()
 		for _, k := range c.order {
 			a := c.m[k]
-			d.summary(k, "dur_ns", a.dur, a, a.last-a.first)
-			for _, m := range a.subOrder {
-				d.summary(k, m, a.sub[m], a, a.last-a.first)
-			}
+			d.summary(k, a)
 		}
 	}
 }
 
-// summary writes the summary of raw samples, from those samples alone.
-func (d *driver) summary(k opKey, field string, raw []int64, a *agg, wall int64) {
-	p50, p99, p999 := percentiles(raw)
-	d.h.put(sumRec{K: "sum", Inv: d.h.inv, opKey: k, Field: field, Count: int64(len(raw)), OK: a.ok, Refused: a.ref, Unknown: a.unk,
-		Violations: a.viol, P50: p50, P99: p99, P999: p999, WallNs: wall, Source: "cpl"})
+// summary writes the summary of one distribution, from its samples alone.
+func (d *driver) summary(k aggKey, a *agg) {
+	p50, p99, p999 := percentiles(a.samples)
+	n := int64(len(a.samples))
+	r := sumRec{K: "sum", Inv: d.h.inv, opKey: k.k, Field: k.field, Outcome: k.outcome, Count: n, Violations: a.viol,
+		P50: p50, P99: p99, P999: p999, WallNs: a.last - a.first, Source: "cpl"}
+	if k.field == "dur_ns" {
+		switch k.outcome {
+		case outOK:
+			r.OK = n
+		case outRefused:
+			r.Refused = n
+		default:
+			r.Unknown = n
+		}
+	}
+	d.h.put(r)
 }
 
 // rateTicker writes a rate record every interval until stopped.

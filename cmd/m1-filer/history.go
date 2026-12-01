@@ -141,6 +141,7 @@ type sumRec struct {
 	Inv int64  `json:"inv"`
 	opKey
 	Field      string `json:"field"`
+	Outcome    string `json:"outcome"` // the samples' outcome (the operation's, or for a sub-call field the call's own)
 	Count      int64  `json:"count"`
 	OK         int64  `json:"ok"`
 	Refused    int64  `json:"refused"`
