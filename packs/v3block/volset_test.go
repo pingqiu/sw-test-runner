@@ -715,7 +715,7 @@ func TestAttachFailsWhenTheHolderCannotBeListed(t *testing.T) {
 	v := &vsVolume{Name: "v001", LayoutID: "0011223344556677", Hosts: [2]setVsHost{{Server: "a-v001", Status: "127.0.0.1:1"}}}
 	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("/proc/4242/stat", ok("123456\n")).on("holders.pids", fakeAnswer{code: 1})
 	o := s.attach(context.Background(), n, v, 0, time.Second)
-	if o.Result != "unknown" || !strings.Contains(o.Detail, "could not be registered") || !n.issued("echo 4242 >> /w/vol/holders.pids") {
+	if o.Result != "unknown" || !strings.Contains(o.Detail, "could not be registered") || !n.issued("echo 4242 123456 >> /w/vol/holders.pids") {
 		t.Fatalf("outcome %+v calls %v", o, n.calls)
 	}
 }

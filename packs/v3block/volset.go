@@ -88,7 +88,7 @@ func (s *vsSet) save(actx *tr.ActionContext) {
 
 func (s *vsSet) cli() string { return s.Bin + "/sw-block" }
 
-// holdersFile lists, one pid per line, every holder this set started (the host sampler's holders).
+// holdersFile lists every holder this set started, one "PID START" per line (the host sampler's holders).
 func (s *vsSet) holdersFile() string { return s.Root + "/holders.pids" }
 func (s *vsSet) v3ctl() string       { return s.Bin + "/v3ctl" }
 func (v *vsVolume) host() setVsHost  { return v.Hosts[v.Cur] }
@@ -441,7 +441,14 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 	v.PID = pid
 	// the host sampler reads its holders from this list (it never scans /proc): a holder it cannot list is not
 	// sampled, so a failed registration fails the start rather than leave the sampling silently short
-	if _, _, code, err := node.Run(ctx, fmt.Sprintf("echo %s >> %s", pid, shellQuote(s.holdersFile()))); err != nil || code != 0 {
+	// the holder's identity is its pid and its start time (field 22 of /proc/PID/stat), read right after the launch:
+	// the sampler admits only that process, never a later one on the same pid, even of the same binary
+	startOut, _, code, err := node.Run(ctx, fmt.Sprintf(`awk '{s=$0; sub(/.*\) /, "", s); split(s, f, " "); print f[20]}' /proc/%s/stat`, pid))
+	start := strings.TrimSpace(startOut)
+	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(start) {
+		return outcome{Result: "unknown", Detail: "the started holder " + pid + "'s start time could not be read for the host sampler"}
+	}
+	if _, _, code, err := node.Run(ctx, fmt.Sprintf("echo %s %s >> %s", pid, start, shellQuote(s.holdersFile()))); err != nil || code != 0 {
 		return outcome{Result: "unknown", Detail: "the started holder " + pid + " could not be registered for the host sampler"}
 	}
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
@@ -1381,14 +1388,20 @@ def ident(p):
 def scan():
     global pids
     try:
-        listed=[l.strip() for l in open(holders) if l.strip().isdigit()]
+        lines=[l.split() for l in open(holders)]
     except OSError:
         peak["list_errors"]+=1
         return pids
+    listed=[]
+    for f in lines:
+        if not f: continue
+        if len(f)!=2 or not (f[0].isdigit() and f[1].isdigit()):
+            peak["list_errors"]+=1; continue
+        listed.append((f[0],f[1]))
     found={}
-    for p in listed:
+    for p,reg in listed:
         st=ident(p)
-        if not st: continue
+        if not st or st!=reg: continue
         try:
             if open("/proc/"+p+"/cmdline","rb").read().split(b"\0")[0].decode()!=binary: continue
         except (OSError,UnicodeError): continue
@@ -1475,17 +1488,20 @@ func (p hostPeak) valid() bool {
 	return p.Samples >= 1 && p.Complete && p.MaxGap > 0 && p.MaxGap <= 2 && p.Elapsed > 0 && float64(p.Samples) >= math.Floor(p.Elapsed)-1 && p.RSS >= 0 && p.FDs >= 0 && p.CPU >= 0 && p.CPU <= 100
 }
 
-// hostSamplerStartCmd starts the host sampler on the node (seam).
+// hostSamplerStartCmd starts the host sampler on the node, after creating its (possibly empty) holder registry: the
+// time before the first attach is an empty list, not a list error.
 func hostSamplerStartCmd(s *vsSet, path, stop string) string {
-	cmd := fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(path+".log"))
+	cmd := fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\ntouch %s\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(s.holdersFile()), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(path+".log"))
 	return cmd + fmt.Sprintf("for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1", shellQuote(path+".ready"))
 }
 
-// hostResult is the action's public result from the sampler's maxima (seam).
+// hostResult is the action's public result from the sampler's maxima. A registry the sampler could not read
+// (list_errors) leaves the holder coverage unknown, so the maxima are complete only without it.
 func hostResult(peak hostPeak) map[string]string {
 	return map[string]string{"value": strconv.Itoa(peak.Samples), "samples": strconv.Itoa(peak.Samples), "max_gap_s": fmt.Sprintf("%.3f", peak.MaxGap), "rss_mib": fmt.Sprintf("%.1f", peak.RSS), "open_fds": strconv.Itoa(peak.FDs), "cpu_busy_pct": fmt.Sprintf("%.1f", peak.CPU),
 		"rescans": strconv.Itoa(peak.Rescans), "empty_ticks": strconv.Itoa(peak.EmptyTicks), "incomplete_ticks": strconv.Itoa(peak.IncompleteTicks),
-		"holder_maxima_complete": strconv.FormatBool(peak.IncompleteTicks == 0)}
+		"list_errors":            strconv.Itoa(peak.ListErrors),
+		"holder_maxima_complete": strconv.FormatBool(peak.IncompleteTicks == 0 && peak.ListErrors == 0)}
 }
 
 // v3VsHost brackets every IO phase with start/stop. The stop reports maxima,
@@ -1519,9 +1535,6 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		return nil, fmt.Errorf("v3_vs_host: missing/invalid samples: %s", setFirstLine(stdout))
 	}
 	res := hostResult(peak)
-	_ = map[string]string{"value": strconv.Itoa(peak.Samples), "samples": strconv.Itoa(peak.Samples), "max_gap_s": fmt.Sprintf("%.3f", peak.MaxGap), "rss_mib": fmt.Sprintf("%.1f", peak.RSS), "open_fds": strconv.Itoa(peak.FDs), "cpu_busy_pct": fmt.Sprintf("%.1f", peak.CPU),
-		"rescans": strconv.Itoa(peak.Rescans), "empty_ticks": strconv.Itoa(peak.EmptyTicks), "incomplete_ticks": strconv.Itoa(peak.IncompleteTicks),
-		"holder_maxima_complete": strconv.FormatBool(peak.IncompleteTicks == 0)}
 	if act.SaveAs != "" {
 		for k, v := range res {
 			if k != "value" {
@@ -1529,7 +1542,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 			}
 		}
 	}
-	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
-		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["empty_ticks"], res["rescans"], peak.Gaps)
+	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, list errors %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
+		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["list_errors"], res["empty_ticks"], res["rescans"], peak.Gaps)
 	return res, nil
 }
