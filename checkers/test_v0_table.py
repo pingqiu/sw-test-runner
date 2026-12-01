@@ -206,6 +206,32 @@ class Rows(unittest.TestCase):
         self.assertTrue(all(r['measures'].startswith('workload pattern zero') for r in z))
         self.assertTrue(all('not a stand-in for perchunk' in r['measures'] for r in z))
 
+    def test_the_holder_memory_limit_from_the_attach(self):
+        # The attach records the limit it passed; none passed is "default",
+        # never 0; a 0 passed is 0; before any attach of the volume there is
+        # no holder.
+        self.assertIn('holder_memory_limit_mib', vt.COLUMNS)
+        for mem, want in ((None, 'default'), (2048, 2048), (0, 0)):
+            by = rows_by_op(vt.rows_of(small(SIZES[0], mem=mem).recs, 'r1'))
+            self.assertEqual(by[('v1', 'create#1')]['holder_memory_limit_mib'], 'no holder', mem)
+            for op in ('attach#1', 'cut#1', 'verify(bindings)#1'):
+                self.assertEqual(by[('v1', op)]['holder_memory_limit_mib'], want, (mem, op))
+        # A holder started again keeps its command line: the restart's rows
+        # keep the attach's limit; the restore target's own attach decides v2's.
+        for (vol, op), r in self.by.items():
+            want = 'no holder' if op in ('create#1', 'restore#1') else 'default'
+            self.assertEqual(r['holder_memory_limit_mib'], want, (vol, op))
+        h = v0_history()
+        for r in h.recs:
+            if r.get('verb') == 'attach' and r['volume'] == 'v1' and r['kind'] == 'invoke':
+                r['args']['holder_memory_limit_mib'] = 2048
+        by = rows_by_op(vt.rows_of(h.recs, 'r1'))
+        self.assertEqual([by[('v1', o)]['holder_memory_limit_mib'] for o in ('create#1', 'attach#1', 'restart#1', 'cut#3', 'kill#2')], ['no holder', 2048, 2048, 2048, 2048])
+        self.assertEqual([by[('v2', o)]['holder_memory_limit_mib'] for o in ('restore#1', 'attach#1', 'delete#1')], ['no holder', 'default', 'default'])
+        # A limit that is not a number in the record is not reported, never a value.
+        h = small(SIZES[0], mem='2048')
+        self.assertEqual(rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'cut#1')]['holder_memory_limit_mib'], NR)
+
     def test_c_n_v(self):
         self.assertEqual((self.by[('v1', 'cut#1')]['C'], self.by[('v1', 'cut#2')]['C']), (262144, 1))
         self.assertEqual((self.by[('v1', 'verify(bindings)#1')]['N'], self.by[('v1', 'cut#3')]['N'], self.by[('v1', 'clean#1')]['N']), (0, 1, 1))
@@ -498,8 +524,9 @@ class Peaks(unittest.TestCase):
         self.assertEqual(self.peak(dict(self.A, pid=41, start='100'), dict(self.A, start='801')), 900.0)
 
 
-def small(size, cut_outcome='ok', cut_ms=2000, verify_exit=0, n=0, tags='t1', complete=True, v=1):
-    """A short history: create, attach, one cut (its outcome), one verify."""
+def small(size, cut_outcome='ok', cut_ms=2000, verify_exit=0, n=0, tags='t1', complete=True, v=1, mem=None):
+    """A short history: create, attach (holder_memory_limit_mib mem, None:
+    not passed), one cut (its outcome), one verify."""
     h = Hist()
     h.header('perchunk', tags)
     for i in range(1, v):
@@ -507,7 +534,7 @@ def small(size, cut_outcome='ok', cut_ms=2000, verify_exit=0, n=0, tags='t1', co
     h.observe('v1')
     h.op('create', 'v1', {'size_bytes': size})
     h.observe('v1')
-    h.op('attach', 'v1', {}, during=lambda: h.launch('v1', 42, 'p1'))
+    h.op('attach', 'v1', {} if mem is None else {'holder_memory_limit_mib': mem}, during=lambda: h.launch('v1', 42, 'p1'))
     snaps = ['s%d' % i for i in range(n)]
     h.observe('v1', cut_seq=0, dirty=size // (4 * MIB), snaps=snaps)
     h.op('cut', 'v1', {}, outcome=cut_outcome, ms=cut_ms, complete=complete,
@@ -641,6 +668,21 @@ class Projection(unittest.TestCase):
         self.assertEqual((p1, f1), (p2, f2))
         c = {x['op']: x for x in p1}['cut#1']
         self.assertEqual((c['N'], c['V'], c['build_tags'], c['C']), (10, 1, 't1', (10 << 40) // (4 * MIB)))
+
+    def test_red_cohorts_never_mix_holder_memory_limits(self):
+        # The holder's Go memory limit (the attach's holder_memory_limit_mib)
+        # changes what a cut costs: rows under two limits are not one S slope.
+        for a, b in ((None, 2048), (2048, 0), (None, 0)):
+            rows = vt.rows_of(small(SIZES[0], mem=a).recs, 'r1') + vt.rows_of(small(SIZES[1], cut_ms=8000, mem=b).recs, 'r2')
+            proj, fits = vt.project(rows, 10 << 40, 'perchunk')
+            self.assertNotIn('cut#1', {x['op'] for x in proj}, (a, b))
+        rows = vt.rows_of(small(SIZES[0], mem=2048).recs, 'r1') + vt.rows_of(small(SIZES[1], cut_ms=8000, mem=2048).recs, 'r2')
+        proj, fits = vt.project(rows, 10 << 40, 'perchunk')
+        c = {x['op']: x for x in proj}['cut#1']
+        self.assertEqual(c['holder_memory_limit_mib'], 2048)
+        self.assertEqual({f['holder_memory_limit_mib'] for f in fits if f['op'] == 'cut#1'}, {2048})
+        md = vt.markdown(rows + proj, fits)
+        self.assertIn('| holder_memory_limit_mib |', md.split('Fits')[1])
 
     def test_power_fit(self):
         b, k, r2 = vt.power_fit([(1, 3.0), (2, 12.0), (4, 48.0)])
@@ -817,6 +859,35 @@ class Checkers(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             v = hc.check(lines)
         self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+
+    def test_a_profiled_cut(self):
+        # v0-holder-profile.yaml: the profile's start and stop (verb
+        # cpu_profile, ok) around the one-chunk cut. C0 passes them; each is
+        # a row of its own, and the cut's window stays proved; a refused
+        # profile not declared is C0's finding.
+        def hist(stop_outcome):
+            h = small(SIZES[0], mem=2048)
+            h.op('cpu_profile', 'v1', {'phase': 'start', 'dir': '/w/log/cpu-profile'}, result={'path': '/w/log/cpu-profile/blockvolume-42-1.pprof'})
+            h.observe('v1', cut_seq=1, last_cut=LC)
+            h.op('write', 'v1', {'lba': 0, 'round': 'c1'})
+            h.observe('v1', cut_seq=1, last_cut=LC, dirty=1)
+            h.op('cut', 'v1', {}, result={'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 1000}})
+            h.observe('v1', cut_seq=2, last_cut=LC)
+            h.op('cpu_profile', 'v1', {'phase': 'stop', 'dir': '/w/log/cpu-profile'}, outcome=stop_outcome,
+                 result={'path': '/w/log/cpu-profile/blockvolume-42-1.pprof', 'size_bytes': 4321} if stop_outcome == 'ok' else {'detail': 'no profile started'})
+            h.observe('v1', cut_seq=2, last_cut=LC)
+            h.end()
+            return h
+        h = hist('ok')
+        with contextlib.redirect_stdout(io.StringIO()):
+            v = hc.check([json.dumps(r) for r in h.recs])
+        self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+        by = rows_by_op(vt.rows_of(h.recs, 'r1'))
+        self.assertEqual([by[('v1', o)]['window'] for o in ('cpu_profile#1', 'cut#2', 'cpu_profile#2')], ['proved'] * 3)
+        self.assertEqual([by[('v1', o)]['holder_memory_limit_mib'] for o in ('cpu_profile#1', 'cut#2')], [2048, 2048])
+        with contextlib.redirect_stdout(io.StringIO()):
+            v = hc.check([json.dumps(r) for r in hist('refused').recs])
+        self.assertEqual(v['C0']['verdict'], 'FAIL', v['C0'])
 
 
 if __name__ == '__main__':

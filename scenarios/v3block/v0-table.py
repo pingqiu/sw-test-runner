@@ -26,6 +26,14 @@ last before it of that volume.
                 perchunk (one block in every chunk) also the manifests,
                 commit checks and HEAD's chunk map. One never stands in for
                 the other.
+  holder_memory_limit_mib
+                the Go soft memory limit (MiB) of the holder serving the
+                row's volume: the args.holder_memory_limit_mib of the
+                volume's latest attach invoked at or before the row (a
+                restart keeps its holder's command line, so its limit);
+                "default" when that attach passed none (the product's own
+                default), 0 only when 0 was passed (GOMEMLIMIT kept); "no
+                holder" before the volume's first attach
   window        proved when no other operation's work interval (an
                 operation's invoke to its completion, open or unknown: to the
                 end; a verify's or an await's start to its record) overlaps
@@ -91,7 +99,8 @@ window: the window check above finds it.
 
 --project-size adds, for --project-pattern (default perchunk), one row per
 cohort measured at two or more sizes and not at BYTES. A cohort is one
-operation (op, after) at one N, V, build and C relationship to S; only
+operation (op, after) at one N, V, build, holder memory limit and C
+relationship to S; only
 completed ok work with a timing enters it (a refusal, an unknown, an open
 invocation or a verify that did not exit 0 stays a diagnostic row). Each
 numeric measure is fitted as a power of S (least squares on log S, log
@@ -115,7 +124,7 @@ MEASURES = {
     'zero': 'workload pattern zero (the run writes no data before its first cut: chunks absent), not an observed state: exercises the loops over chunk indices (scans, per-chunk slice, presence file, maps sized by S); not a stand-in for perchunk',
     'perchunk': 'workload pattern perchunk (one block written in every chunk by the fill), not an observed state: present chunks, so manifests, commit checks and HEAD chunk map grow with S, plus the index loops',
 }
-COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
+COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'holder_memory_limit_mib', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
            'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
            'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'basis', 'fit')
@@ -127,6 +136,8 @@ HTTP = 'SeaweedFS_filer_request_total'
 CHUNK = 4 << 20
 WEAK_R2 = 0.99
 PROVED = 'proved'
+DEFAULT_LIMIT = 'default'
+NO_HOLDER = 'no holder'
 
 
 def _int(v):
@@ -396,6 +407,18 @@ def rows_of(recs, run):
         elif r.get('verb') == 'restore' and a.get('source') in sizes:
             sizes[r['volume']] = sizes[a['source']]
 
+    attaches = [(r['seq'], r.get('volume'), r.get('args') or {}) for r in recs if r.get('kind') == 'invoke' and r.get('verb') == 'attach']
+
+    def limit_at(vol, seq):
+        # The latest attach of the volume invoked at or before seq: the
+        # limit its holder runs with ("default": none passed).
+        a = [args for s, v, args in attaches if v == vol and s <= seq]
+        if not a:
+            return NO_HOLDER
+        if 'holder_memory_limit_mib' not in a[-1]:
+            return DEFAULT_LIMIT
+        return _int(a[-1]['holder_memory_limit_mib'])
+
     def volumes_at(seq):
         n = set()
         for r in recs:
@@ -491,7 +514,7 @@ def rows_of(recs, run):
                 src = NR
         row = {
             'run': run, 'S': sizes.get(vol), 'C': _c(before), 'N': _n(before), 'V': volumes_at(start),
-            'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags,
+            'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags, 'holder_memory_limit_mib': limit_at(vol, start),
             'op': '%s#%d' % (verb, count[key]), 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
             'outcome': outcome, 'window': win, 'wall_ms': wall, 'candidates': cand, 'uploaded': upl, 'pause_ms': pause,
             'cut_source': src, 'head_bytes': _int(ra.get('head_bytes')),
@@ -565,24 +588,24 @@ def c_relation(r):
 
 def project(rows, size, pattern):
     """Projected rows at size, and the fits they came from. A cohort is one
-    operation (op, after) at one N, V, build and C relationship: rows that
-    differ in any of them are not one S slope."""
+    operation (op, after) at one N, V, build, holder memory limit and C
+    relationship: rows that differ in any of them are not one S slope."""
     groups = {}
     for r in rows:
         if not eligible(r) or r['pattern'] != pattern or _int(r['S']) is None:
             continue
-        key = (r['op'], r['after'], r['N'], r['V'], r['build_tags'], c_relation(r))
+        key = (r['op'], r['after'], r['N'], r['V'], r['build_tags'], r['holder_memory_limit_mib'], c_relation(r))
         groups.setdefault(key, []).append(r)
     out, fits = [], []
     for key in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
-        op, after, n, v, tags, crel = key
+        op, after, n, v, tags, limit, crel = key
         rs = sorted(groups[key], key=lambda r: (r['S'], r['run']))
         sizes = sorted({r['S'] for r in rs})
         if size in sizes or len(sizes) < 2:
             continue
         c = size // CHUNK if crel == 'C = S/4MiB' else (int(crel.split('= ')[1]) if crel.startswith('C = ') else None)
         row = {'run': 'projected', 'S': size, 'C': c, 'N': n, 'V': v, 'pattern': pattern,
-               'measures': MEASURES.get(pattern), 'build_tags': tags, 'op': op, 'after': after,
+               'measures': MEASURES.get(pattern), 'build_tags': tags, 'holder_memory_limit_mib': limit, 'op': op, 'after': after,
                'volume': rs[0]['volume'], 'outcome': 'projected', 'window': 'projected', 'cut_source': 'projected'}
         notes = []
         for col in NUMERIC:
@@ -598,7 +621,7 @@ def project(rows, size, pattern):
             rat = ratios(pts)
             weak = r2 < WEAK_R2
             notes.append('%s ~ S^%.2f (r2 %.3f%s, %d sizes; %s)' % (col, b, r2, ', WEAK' if weak else '', len({x for x, _ in pts}), ', '.join(rat)))
-            fits.append({'pattern': pattern, 'op': op, 'after': after, 'N': n, 'V': v, 'build_tags': tags, 'C': crel,
+            fits.append({'pattern': pattern, 'op': op, 'after': after, 'N': n, 'V': v, 'build_tags': tags, 'holder_memory_limit_mib': limit, 'C': crel,
                          'measure': col, 'exponent': round(b, 4), 'r2': round(r2, 4), 'weak': weak, 'ratios': rat,
                          'sizes': sorted({x for x, _ in pts}), 'projected_at': size, 'projected': row[col]})
         row['basis'] = 'projected: power fit over sizes %s' % ', '.join(str(s) for s in sizes)
@@ -624,11 +647,11 @@ def markdown(rows, fits):
         lines.append('| ' + ' | '.join(_cell(r[c]).replace('|', '/') for c in COLUMNS) + ' |')
     if fits:
         lines += ['', 'Fits (projected values are labelled projected; r2 below %.2f is WEAK):' % WEAK_R2, '',
-                  '| pattern | op | after | N | V | build_tags | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected |',
-                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+                  '| pattern | op | after | N | V | build_tags | holder_memory_limit_mib | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         for f in fits:
-            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s |' % (
-                f['pattern'], f['op'], f['after'], f['N'], f['V'], f['build_tags'], f['C'], f['measure'], f['exponent'], f['r2'],
+            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s |' % (
+                f['pattern'], f['op'], f['after'], f['N'], f['V'], f['build_tags'], f['holder_memory_limit_mib'], f['C'], f['measure'], f['exponent'], f['r2'],
                 ' WEAK' if f['weak'] else '', ', '.join(f['ratios']), ', '.join(map(str, f['sizes'])), f['projected_at'], f['projected']))
     return '\n'.join(lines) + '\n'
 
