@@ -55,6 +55,7 @@ type config struct {
 	c, lookups, updatesVol, staleEvery, listPages, listFull  int
 	concs                                                    []int
 	volume                                                   int
+	checkCold                                                bool
 	randSeed                                                 uint64
 	timeout, deleteBound, readyBound, rateEvery              time.Duration
 	envSrc                                                   envSources
@@ -83,6 +84,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.IntVar(&c.listPages, "list-pages", 1000, "measure: random first pages of 1000")
 	fs.IntVar(&c.listFull, "list-full", 100, "measure: full-shard listings")
 	fs.IntVar(&c.volume, "volume", 0, "delete: the volume index to delete")
+	fs.BoolVar(&c.checkCold, "check-cold", false, "measure: read the store's page-cache residency first and type the point (cold, or cold_not_cold above 5%)")
 	fs.Uint64Var(&c.randSeed, "rand-seed", 1, "measure: the key draw's seed (recorded)")
 	fs.DurationVar(&c.timeout, "timeout", 12*time.Hour, "the phase's bound")
 	fs.DurationVar(&c.deleteBound, "delete-bound", 120*time.Second, "delete: a sweep's no-progress window (the product CLI's --timeout default)")
@@ -186,6 +188,11 @@ func runPhase(ctx context.Context, cfg config, h *history) error {
 	case "fill":
 		return d.fill(ctx, fillOpts{point: cfg.point, target: cfg.target, c: cfg.c, sample: cfg.sample, rateNs: cfg.rateEvery.Nanoseconds()})
 	case "measure":
+		if cfg.checkCold {
+			// the cold point's residency, just before its measure: > 5% resident
+			// types the point cold_not_cold (the table does not judge it as cold)
+			residency(h, cfg.envSrc.storeDir, cfg.point, "before-measure", true)
+		}
 		return d.measure(ctx, measureOpts{point: cfg.point, n: cfg.n, concs: cfg.concs, lookups: cfg.lookups, updatesVol: cfg.updatesVol,
 			staleEvery: cfg.staleEvery, listPages: cfg.listPages, listFull: cfg.listFull, rng: rand.New(rand.NewPCG(cfg.randSeed, 0x6d31))})
 	case "delete":

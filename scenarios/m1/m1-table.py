@@ -41,7 +41,8 @@ MEASURES = [
 LABEL = {m[0]: m for m in MEASURES}
 
 # The plan's predictions, its text copied. where: 'top' (the largest ladder
-# point: "predicted value at 30 M"), 'ladder' (every ladder point), 'cold'.
+# point: values are judged at the top step, ruling 239-a(4)), 'cold' (the
+# cold point, judged only when its residency typed it cold, 239-a(3)).
 # kind: 'range' (lo..hi), 'max' (< hi). c None: any concurrency.
 R0 = 'r0 table'
 R1A1 = 'r1 addition 1'
@@ -55,12 +56,12 @@ VALUE_PREDICTIONS = [
     ('HEAD conditional update', None, 'top', 'p50', 'range', 1 * MS, 3 * MS, R0, 'p50 1 to 3 ms; p99 < 20 ms; the refused path no slower (at 30 M)'),
     ('HEAD conditional update', None, 'top', 'p99', 'max', None, 20 * MS, R0, 'p50 1 to 3 ms; p99 < 20 ms; the refused path no slower (at 30 M)'),
     ('list, a 1000-entry page', None, 'top', 'p50', 'range', 10 * MS, 30 * MS, R0, 'p50 10 to 30 ms (at 30 M)'),
-    ('lookup', 1, 'ladder', 'p50', 'range', 200_000, 1 * MS, R1A1, 'c = 1: lookup p50 0.2 to 1 ms, p99 < 5 ms'),
-    ('lookup', 1, 'ladder', 'p99', 'max', None, 5 * MS, R1A1, 'c = 1: lookup p50 0.2 to 1 ms, p99 < 5 ms'),
-    ('HEAD conditional update', 1, 'ladder', 'p50', 'range', 1 * MS, 3 * MS, R1A1, 'c = 1: HEAD update p50 1 to 3 ms, p99 < 10 ms'),
-    ('HEAD conditional update', 1, 'ladder', 'p99', 'max', None, 10 * MS, R1A1, 'c = 1: HEAD update p50 1 to 3 ms, p99 < 10 ms'),
-    ('lookup', 64, 'ladder', 'p50', 'range', 2 * MS, 10 * MS, R1A1, 'c = 64: lookup p50 2 to 10 ms, p99 < 50 ms (queueing on one filer, 8 cores)'),
-    ('lookup', 64, 'ladder', 'p99', 'max', None, 50 * MS, R1A1, 'c = 64: lookup p50 2 to 10 ms, p99 < 50 ms (queueing on one filer, 8 cores)'),
+    ('lookup', 1, 'top', 'p50', 'range', 200_000, 1 * MS, R1A1, 'c = 1: lookup p50 0.2 to 1 ms, p99 < 5 ms'),
+    ('lookup', 1, 'top', 'p99', 'max', None, 5 * MS, R1A1, 'c = 1: lookup p50 0.2 to 1 ms, p99 < 5 ms'),
+    ('HEAD conditional update', 1, 'top', 'p50', 'range', 1 * MS, 3 * MS, R1A1, 'c = 1: HEAD update p50 1 to 3 ms, p99 < 10 ms'),
+    ('HEAD conditional update', 1, 'top', 'p99', 'max', None, 10 * MS, R1A1, 'c = 1: HEAD update p50 1 to 3 ms, p99 < 10 ms'),
+    ('lookup', 64, 'top', 'p50', 'range', 2 * MS, 10 * MS, R1A1, 'c = 64: lookup p50 2 to 10 ms, p99 < 50 ms (queueing on one filer, 8 cores)'),
+    ('lookup', 64, 'top', 'p99', 'max', None, 50 * MS, R1A1, 'c = 64: lookup p50 2 to 10 ms, p99 < 50 ms (queueing on one filer, 8 cores)'),
     ('lookup', 1, 'cold', 'p50', 'range', 1 * MS, 3 * MS, R1A2, 'lookup p50 1 to 3 ms and p99 < 30 ms at c = 1'),
     ('lookup', 1, 'cold', 'p99', 'max', None, 30 * MS, R1A2, 'lookup p50 1 to 3 ms and p99 < 30 ms at c = 1'),
     ('list, a 1000-entry page', None, 'cold', 'p50', 'range', 30 * MS, 100 * MS, R1A2, 'a list page p50 30 to 100 ms'),
@@ -183,6 +184,10 @@ def build(recs, project_n=30_000_000):
             nval.setdefault(r.get('point'), r.get('target'))
         elif k == 'env' and r.get('phase') == 'measure':
             measure_points.add(r.get('point'))
+    cold_type = {}
+    for r in recs:
+        if r.get('k') == 'residency' and r.get('when') == 'before-measure' and r.get('typed'):
+            cold_type[r.get('point')] = r['typed']
     expect_c = {
         'fill': sorted(concs['fill']) or [64],
         'measure': sorted(concs['measure'] | {1, 64}),
@@ -203,7 +208,10 @@ def build(recs, project_n=30_000_000):
             else:
                 cs = expect_c[phase]
             for c in cs:
-                rows.append(make_row(p, nval.get(p), label, op, phase, variant, field, c, cpl.get((p, op, variant, c, phase), [])))
+                r = make_row(p, nval.get(p), label, op, phase, variant, field, c, cpl.get((p, op, variant, c, phase), []))
+                if p == 'cold':
+                    r['cold'] = cold_type.get(p, NR)
+                rows.append(r)
     # Summaries are cross-checked against the samples.
     byrow = {(r['point'], r['op'], r['variant'], r['c'], r['phase'], r['field']): r for r in rows}
     for s in recs:
@@ -219,11 +227,14 @@ def build(recs, project_n=30_000_000):
         if s.get('count') != (r['count'] if r['count'] != NR else 0):
             flags.append('summary disagrees with its samples: %s %s c=%s count %s vs %s' % (r['point'], r['measure'], r['c'], s.get('count'), r['count']))
     judge_rows(rows, top, flags)
+    ceilings = ceiling_rows(rows, flags)
     env = env_rows(recs, points)
     fits = ladder_fits(rows, env, ladder, flags)
     judge_env(env, top, flags)
     rates = rate_rows(recs, project_n, flags)
-    return {'rows': rows, 'fits': fits, 'env': env, 'rates': rates, 'flags': flags, 'top': top, 'ladder': ladder}
+    residency = [r for r in recs if r.get('k') == 'residency']
+    return {'rows': rows, 'fits': fits, 'ceilings': ceilings, 'env': env, 'rates': rates, 'residency': residency,
+            'flags': flags, 'top': top, 'ladder': ladder}
 
 
 def make_row(point, n, label, op, phase, variant, field, c, cpls):
@@ -257,11 +268,14 @@ def judge_rows(rows, top, flags):
         flags.append('%s: %s c=%s (N %s): %s' % (r['point'], r['measure'], r['c'], r['n'], msg))
     for r in rows:
         where = 'top' if r['point'] == top else 'cold' if r['point'] == 'cold' else 'ladder' if ladder_n(r['point']) is not None else 'other'
+        if where == 'cold' and r.get('cold') != 'cold':
+            # not shown cold by its residency: shown, never judged as cold
+            r['judged'].append('%s: not judged as cold' % (r.get('cold') if r.get('cold') != NR else 'residency not reported'))
+            where = 'other'
         for label, c, w, stat, kind, lo, hi, src, text in VALUE_PREDICTIONS:
             if label != r['measure'] or (c is not None and c != r['c']):
                 continue
-            applies = w == where or (w == 'ladder' and where == 'top')
-            if not applies:
+            if w != where:
                 continue
             note = '%s: %s' % (src, text)
             if note not in r['prediction']:
@@ -298,6 +312,24 @@ def judge_rows(rows, top, flags):
                     r['judged'].append('%s vs %s: %s' % (stat, base, NR))
                 elif abs(v / b - 1) > TOL:
                     flag(r, 'OFF >25%%: %s %s ms vs %s ms at %s (unchanged within 25%%)' % (stat, ms(v), ms(b), base))
+
+
+def ceiling_rows(rows, flags):
+    """The ceiling at every ladder step: for each measure and concurrency, the
+    steps whose p99 passed 100 ms and the first N where it did."""
+    out = {}
+    for r in sorted(rows, key=lambda r: ladder_n(r['point']) or 0):
+        n = ladder_n(r['point'])
+        if n is None:
+            continue
+        e = out.setdefault((r['measure'], r['c']), {'measure': r['measure'], 'c': r['c'], 'first_n': 'none', 'crossed': [], 'steps': 0})
+        e['steps'] += 1
+        if r['p99_ns'] is not None and r['p99_ns'] > CEILING_NS:
+            if not e['crossed']:
+                e['first_n'] = n
+                flags.append('CEILING: %s c=%s first crossed at N=%d (p99 %s ms)' % (r['measure'], r['c'], n, ms(r['p99_ns'])))
+            e['crossed'].append(r['point'])
+    return list(out.values())
 
 
 def env_rows(recs, points):
@@ -410,12 +442,22 @@ def render_md(t):
           '|---|---|---|---|---|---|---|---|---|---|---|']
     for r in t['rows']:
         oru = NR if r['count'] == NR else '%s / %s / %s' % (r['ok'], r['refused'], r['unknown'])
+        point = r['point'] + (' (%s)' % r['cold'] if 'cold' in r else '')
         L.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
-            r['point'], r['n'], r['measure'], r['c'], r['count'], oru, r['p50'], r['p99'], r['p999'],
+            point, r['n'], r['measure'], r['c'], r['count'], oru, r['p50'], r['p99'], r['p999'],
             '<br>'.join(r['prediction']) or '-', '<br>'.join(r['judged']) or '-'))
     L += ['', '## Ladder fits (log-log, least squares)', '', '| measure | c | stat | points | exponent | r2 | prediction | judged |', '|---|---|---|---|---|---|---|---|']
     for f in t['fits']:
         L.append('| %s | %s | %s | %s | %s | %s | %s | %s |' % (f['measure'], f['c'], f['stat'], f['points'], f['exponent'], f['r2'], f['prediction'], '<br>'.join(f['judged']) or '-'))
+    L += ['', '## Ceiling (p99 > 100 ms), every step', '', '| measure | c | steps | first crossing N | crossed at |', '|---|---|---|---|---|']
+    for c in t['ceilings']:
+        L.append('| %s | %s | %s | %s | %s |' % (c['measure'], c['c'], c['steps'], c['first_n'], ', '.join(c['crossed']) or '-'))
+    L += ['', '## Store residency (page cache, mincore)', '']
+    for r in t['residency']:
+        L.append('- %s %s: %s of %s bytes resident (fraction %s)%s' % (r.get('point'), r.get('when'), r.get('resident_bytes', NR), r.get('bytes', NR),
+                 NR if r.get('fraction') is None else '%.4f' % r['fraction'], ', typed ' + r['typed'] if r.get('typed') else ''))
+    if not t['residency']:
+        L.append('- ' + NR)
     L += ['', '## Environment (before each measure)', '', '| point | ' + ' | '.join(ENV_FIELDS) + ' | measure_cpu_ticks | judged |', '|' + '---|' * (len(ENV_FIELDS) + 3)]
     for e in t['env']:
         L.append('| %s | %s | %s | %s |' % (e['point'], ' | '.join(str(e[f]) for f in ENV_FIELDS), e['measure_cpu_ticks'], '<br>'.join(e.get('judged') or []) or '-'))

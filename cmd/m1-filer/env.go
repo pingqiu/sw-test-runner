@@ -308,6 +308,8 @@ type evictRec struct {
 // start reads the store cold. Nothing is written or removed; other files
 // of the host keep their cache.
 func evict(dir string, h *history) error {
+	residency(h, dir, "cold-evict", "before-evict", false)
+	defer residency(h, dir, "cold-evict", "after-evict", false)
 	t0 := time.Now()
 	r := evictRec{K: "evict", Inv: h.inv, Dir: dir}
 	if dir == "" {

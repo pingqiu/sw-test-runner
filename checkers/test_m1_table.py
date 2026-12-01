@@ -170,6 +170,70 @@ class PostDelete(unittest.TestCase):
         self.assertFalse(any('OFF' in j for j in later['judged']), later['judged'])
 
 
+class ColdPoint(unittest.TestCase):
+    """Ruling 239-a(3): the cold point is judged as cold only when its
+    residency just before the measure was at most 5% (typed cold)."""
+
+    def hist(self, typed, fraction):
+        h = Hist().op('LayoutStore.Stat', 'measure', 'cold', 300000, 1, [8 * MS] * 50)  # p50 8 ms: OFF vs cold 1 to 3 ms
+        if typed:
+            h.recs.append({'k': 'residency', 'inv': 1, 'point': 'cold', 'when': 'before-measure', 'bytes': 1000,
+                           'resident_bytes': int(fraction * 1000), 'fraction': fraction, 'max': 0.05, 'typed': typed, 't_ns': 1})
+        return mt.build(mt.load(h.write()))
+
+    def test_a_cold_point_is_judged_as_cold(self):
+        t = self.hist('cold', 0.01)
+        r = row(t, 'cold', 'lookup', 1)
+        self.assertTrue(any('OFF' in j for j in r['judged']), r['judged'])
+        self.assertEqual(r['cold'], 'cold')
+
+    def test_a_point_over_5_percent_resident_is_cold_not_cold_shown_and_not_judged_as_cold(self):
+        t = self.hist('cold_not_cold', 0.2)
+        r = row(t, 'cold', 'lookup', 1)
+        self.assertEqual(r['cold'], 'cold_not_cold')
+        self.assertFalse(any('OFF' in j for j in r['judged']), r['judged'])
+        self.assertTrue(any('cold_not_cold' in j for j in r['judged']), r['judged'])
+        self.assertIn('cold_not_cold', mt.render_md(t))
+
+    def test_an_unmeasured_cold_point_is_not_judged_as_cold(self):
+        t = self.hist(None, 0)
+        r = row(t, 'cold', 'lookup', 1)
+        self.assertEqual(r['cold'], NR)
+        self.assertFalse(any('OFF' in j for j in r['judged']), r['judged'])
+
+
+class Ceiling(unittest.TestCase):
+    """Ruling 239-a(4): the ceiling (p99 > 100 ms) is judged at every step,
+    and the first N where it is crossed is reported."""
+
+    def test_a_ceiling_at_a_middle_step_is_reported_with_its_first_crossing_n(self):
+        h = Hist()
+        for n, p99 in ((1_000_000, 20), (3_000_000, 150), (10_000_000, 60), (30_000_000, 140)):
+            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 64, [5 * MS] * 98 + [p99 * MS] * 2)
+        t = mt.build(mt.load(h.write()))
+        c = [x for x in t['ceilings'] if x['measure'] == 'lookup' and x['c'] == 64]
+        self.assertEqual(len(c), 1, t['ceilings'])
+        self.assertEqual(c[0]['first_n'], 3_000_000)
+        self.assertEqual(c[0]['crossed'], ['n3000000', 'n30000000'])
+        self.assertTrue(any('CEILING' in j for j in row(t, 'n3000000', 'lookup', 64)['judged']))
+        self.assertTrue(any('first crossed at N=3000000' in f for f in t['flags']), t['flags'])
+
+    def test_no_crossing_reports_none(self):
+        h = Hist()
+        for n in (1_000_000, 3_000_000, 10_000_000):
+            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 1, [MS] * 100)
+        t = mt.build(mt.load(h.write()))
+        c = [x for x in t['ceilings'] if x['measure'] == 'lookup' and x['c'] == 1][0]
+        self.assertEqual(c['first_n'], 'none')
+
+    def test_values_are_judged_at_the_top_step_only(self):
+        h = Hist()
+        h.op('LayoutStore.Stat', 'measure', 'n1000000', 1_000_000, 1, [3 * MS] * 100)  # OFF vs 0.2 to 1 ms, but not the top
+        h.op('LayoutStore.Stat', 'measure', 'n3000000', 3_000_000, 1, [500_000] * 100)
+        t = mt.build(mt.load(h.write()))
+        self.assertFalse(any('OFF' in j for j in row(t, 'n1000000', 'lookup', 1)['judged']))
+
+
 class Fits(unittest.TestCase):
     def test_loglog_exponent_and_r2(self):
         pts = [(n, 3.0 * n ** 0.5) for n in (1e6, 3e6, 1e7, 3e7)]

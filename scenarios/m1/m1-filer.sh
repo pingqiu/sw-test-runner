@@ -63,9 +63,10 @@ drive() {
     --volume-http "$VOLUME_HTTP" ${fpid:+--filer-pid "$fpid"} ${vpid:+--volume-pid "$vpid"} "$@"
 }
 
-measure() { # POINT N
-  drive measure "$1" --n "$2" --concs "$CONCS" --lookups "$LOOKUPS" --updates-per-volume "$UPDATES_PER_VOLUME" \
-    --stale-every "$STALE_EVERY" --list-pages "$LIST_PAGES" --list-full "$LIST_FULL" --rand-seed "$RAND_SEED"
+measure() { # POINT N [ARGS...]
+  local point=$1 n=$2; shift 2
+  drive measure "$point" --n "$n" --concs "$CONCS" --lookups "$LOOKUPS" --updates-per-volume "$UPDATES_PER_VOLUME" \
+    --stale-every "$STALE_EVERY" --list-pages "$LIST_PAGES" --list-full "$LIST_FULL" --rand-seed "$RAND_SEED" "$@"
 }
 
 # stop_filer WORK NAME: SIGTERM to this run's running filer NAME (pid and
@@ -117,7 +118,9 @@ cold)
   if [ "$COLD_EVICT" = true ]; then drive evict cold-evict; fi
   start_filer "$WORK" "$TOK" "$OWN" weed-filer-cold \
     systemd-run --scope --quiet --collect -p MemoryMax="$COLD_MEMORY_MAX" --unit="m1-filer-cold-$TOK" --
-  measure cold "$(top_n)"
+  # --check-cold: the store's residency just before the measure; above 5%
+  # the point is typed cold_not_cold
+  measure cold "$(top_n)" --check-cold
   ;;
 delete)
   WORK=$2 TOK=$3 OWN=$4
