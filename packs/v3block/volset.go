@@ -1379,7 +1379,12 @@ sys.exit(1 if pids or nqns else 0)
 // cached with its start time (field 22 of /proc/PID/stat), admitted only when
 // the start time read before and after its command matched is the same: a
 // listed pid that has exited, or now names another process, is not a holder.
-// An unreadable holders file is counted (list_errors) and the last list kept. A tick reads only the
+// An unreadable holders file is counted (list_errors) and the last list kept.
+// CPU: each tick adds the host's busy and total jiffies; each holder's own
+// utime+stime is credited by its change between two ticks of the same identity
+// (time before it was first sampled is not counted); the runner pid (5th
+// argument, empty when the runner is not on this host) is credited with its
+// utime+stime+cutime+cstime change since the start, while it stays the runner. A tick reads only the
 // cached holders, crediting a measurement only when the start time read before
 // and after it is the cached one; a replaced, vanished or unreadable holder
 // makes the tick rescan and resample on the fresh list (counted: rescans); a
@@ -1393,15 +1398,26 @@ sys.exit(1 if pids or nqns else 0)
 // sampler's own cost.
 const hostSampler = `import sys,time,os,json
 binary,out,stop,holders=sys.argv[1:5]
+runner=(sys.argv[5:6] or [""])[0]
+try:
+    CLK=os.sysconf("SC_CLK_TCK")
+except (AttributeError,ValueError,OSError):
+    CLK=100
 def cpu():
-    f=[int(x) for x in open("/proc/stat").readline().split()[1:]]
-    return sum(f),f[3]+f[4]
-def ident(p):
+    # user nice system idle iowait irq softirq steal [guest guest_nice]: guest and guest_nice are already inside
+    # user and nice, so the capacity is the first eight; steal is time this VM did not get, so it is not busy
+    f=([int(x) for x in open("/proc/stat").readline().split()[1:]]+[0]*8)[:8]
+    return sum(f),f[3]+f[4],f[7]
+def statf(p):
     try:
         s=open("/proc/"+p+"/stat").read()
-        return s[s.rindex(")")+2:].split()[19]
+        f=s[s.rindex(")")+2:].split()
+        return f[19],int(f[11])+int(f[12]),int(f[13])+int(f[14])
     except (OSError,ValueError,IndexError):
         return None
+def ident(p):
+    r=statf(p)
+    return r[0] if r else None
 def scan():
     global pids
     try:
@@ -1425,7 +1441,7 @@ def scan():
         if ident(p)==st: found[p]=st
     return found
 def measure(cache):
-    rss=fds=0; stale=False
+    rss=fds=0; stale=False; jif={}
     for p,st in cache.items():
         if ident(p)!=st: stale=True; continue
         try:
@@ -1434,33 +1450,48 @@ def measure(cache):
                 if line.startswith("VmRSS:"): r=int(line.split()[1])
             f=len(os.listdir("/proc/"+p+"/fd"))
         except (OSError,UnicodeError): stale=True; continue
-        if ident(p)!=st: stale=True; continue
-        rss+=r; fds+=f
-    return rss,fds,stale
+        r2=statf(p)
+        if not r2 or r2[0]!=st: stale=True; continue
+        rss+=r; fds+=f; jif[(p,st)]=r2[1]
+    return rss,fds,stale,jif
+prev_jif={}; holders_j=0
+def account(jif):
+    global prev_jif,holders_j
+    for k,j in jif.items():
+        if k in prev_jif and j>=prev_jif[k]: holders_j+=j-prev_jif[k]
+    prev_jif=jif
+    peak["holders_cpu_s"]=holders_j/CLK
 pids={}; tick=0
 def processes():
     global pids
     if tick%5==0: pids=scan()
-    rss,fds,stale=measure(pids)
+    rss,fds,stale,jif=measure(pids)
     if stale:
         peak["rescans"]+=1
-        pids=scan(); rss,fds,stale=measure(pids)
+        pids=scan(); rss,fds,stale,jif=measure(pids)
         if stale: peak["incomplete_ticks"]+=1
+    account(jif)
     if not pids: peak["empty_ticks"]+=1
     return rss/1024,fds
 start=time.monotonic(); last=start; next_tick=start+1
-peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0)
+peak=dict(samples=0,rss_mib=0,open_fds=0,cpu_busy_pct=0,max_gap_s=0,started_unix=time.time(),elapsed_s=0,complete=False,gaps=[],scan_max_s=0,rescans=0,empty_ticks=0,incomplete_ticks=0,list_errors=0,capacity_cpu_s=0,busy_cpu_s=0,holders_cpu_s=0,runner_cpu_s=None,runner_lost=False,sampler_cpu_s=0,steal_cpu_s=0)
 try:
     os.nice(-5-os.nice(0)); peak["nice"]=os.nice(0)
 except (OSError,AttributeError) as e:
     peak["nice_error"]=str(e)
-t0,i0=cpu()
+t0,i0,g0=cpu()
+busy_j=cap_j=steal_j=0; rbase=None
+if runner:
+    r=statf(runner)
+    if r: rbase=(r[0],r[1]+r[2]); peak["runner_cpu_s"]=0.0
+    else: peak["runner_lost"]=True
+ot=os.times(); own0=ot[0]+ot[1]
 open(out+".ready","x").close()
 end=start+7200
 while True:
     time.sleep(max(0,next_tick-time.monotonic()))
     s0=time.monotonic()
-    t1,i1=cpu();rss,fds=processes()
+    t1,i1,g1=cpu();rss,fds=processes()
     now=time.monotonic(); next_tick+=1; tick+=1
     peak["scan_max_s"]=max(peak["scan_max_s"],now-s0)
     if now-last>1.5 and len(peak["gaps"])<200: peak["gaps"].append([round(time.time(),3),round(now-last,3)])
@@ -1471,10 +1502,17 @@ while True:
     peak["samples"]+=1
     peak["rss_mib"]=max(peak["rss_mib"],rss)
     peak["open_fds"]=max(peak["open_fds"],fds)
-    peak["cpu_busy_pct"]=max(peak["cpu_busy_pct"],100*(1-(i1-i0)/max(1,t1-t0)))
+    peak["cpu_busy_pct"]=max(peak["cpu_busy_pct"],100*((t1-t0)-(i1-i0)-(g1-g0))/max(1,t1-t0))
+    busy_j+=(t1-t0)-(i1-i0)-(g1-g0); cap_j+=t1-t0; steal_j+=g1-g0
+    peak["busy_cpu_s"]=busy_j/CLK; peak["capacity_cpu_s"]=cap_j/CLK; peak["steal_cpu_s"]=steal_j/CLK
+    if rbase:
+        r=statf(runner)
+        if r and r[0]==rbase[0]: peak["runner_cpu_s"]=(r[1]+r[2]-rbase[1])/CLK
+        else: peak["runner_lost"]=True; rbase=None
+    ot=os.times(); peak["sampler_cpu_s"]=ot[0]+ot[1]-own0
     with open(out+".tmp","w") as f: json.dump(peak,f)
     os.replace(out+".tmp",out)
-    t0,i0=t1,i1
+    t0,i0,g0=t1,i1,g1
     if peak["complete"] or now>=end: break
 open(out+".done","x").close()
 `
@@ -1493,12 +1531,50 @@ type hostPeak struct {
 	NiceError string       `json:"nice_error"`
 	// Rescans counts ticks whose cached holders were replaced, gone or unreadable
 	// (resampled on a fresh scan); EmptyTicks counts ticks that found no holder.
-	Rescans         int     `json:"rescans"`
-	EmptyTicks      int     `json:"empty_ticks"`
-	IncompleteTicks int     `json:"incomplete_ticks"`
-	ListErrors      int     `json:"list_errors"`
-	Elapsed         float64 `json:"elapsed_s"`
-	Complete        bool    `json:"complete"`
+	Rescans         int `json:"rescans"`
+	EmptyTicks      int `json:"empty_ticks"`
+	IncompleteTicks int `json:"incomplete_ticks"`
+	ListErrors      int `json:"list_errors"`
+	// CPU attribution over the window, in CPU-seconds (jiffies / CLK_TCK): the host's
+	// capacity and busy time (/proc/stat), the listed holders' own time while sampled,
+	// the runner process tree's (itself plus its reaped children, only when the runner
+	// is on the sampled host; nil otherwise), and the sampler's own. RunnerLost: the
+	// runner pid stopped being the runner (its value is the last one read).
+	CapacityCPU float64  `json:"capacity_cpu_s"`
+	BusyCPU     float64  `json:"busy_cpu_s"`
+	HoldersCPU  float64  `json:"holders_cpu_s"`
+	RunnerCPU   *float64 `json:"runner_cpu_s"`
+	RunnerLost  bool     `json:"runner_lost"`
+	SamplerCPU  float64  `json:"sampler_cpu_s"`
+	StealCPU    float64  `json:"steal_cpu_s"`
+	Elapsed     float64  `json:"elapsed_s"`
+	Complete    bool     `json:"complete"`
+}
+
+// attribution reports where the host's busy CPU went. "other" is busy time not attributed to the holders, the
+// runner tree or the sampler (the kernel's own threads, other processes, and the runner's work when the runner is
+// not on the sampled host). Informational: it does not decide the host check.
+func (p hostPeak) attribution() map[string]string {
+	f := func(x float64) string { return fmt.Sprintf("%.2f", x) }
+	other := p.BusyCPU - p.HoldersCPU - p.SamplerCPU
+	runner := "absent (the runner is not on the sampled host)"
+	if p.RunnerCPU != nil {
+		other -= *p.RunnerCPU
+		runner = f(*p.RunnerCPU)
+		if p.RunnerLost {
+			runner += " (lost: the runner pid stopped being the runner)"
+		}
+	} else if p.RunnerLost {
+		// the runner is on the host but its pid could not be read even once: unknown, never "absent"
+		runner = "lost (the on-host runner's pid could not be read)"
+	}
+	share := "n/a"
+	if p.BusyCPU > 0 {
+		share = fmt.Sprintf("%.1f", 100*p.HoldersCPU/p.BusyCPU)
+	}
+	return map[string]string{"capacity_cpu_s": f(p.CapacityCPU), "busy_cpu_s": f(p.BusyCPU), "holders_cpu_s": f(p.HoldersCPU),
+		"runner_cpu_s": runner, "runner_lost": strconv.FormatBool(p.RunnerLost), "sampler_cpu_s": f(p.SamplerCPU),
+		"steal_cpu_s": f(p.StealCPU), "other_cpu_s": f(other), "holders_share_pct": share}
 }
 
 func (p hostPeak) valid() bool {
@@ -1507,8 +1583,8 @@ func (p hostPeak) valid() bool {
 
 // hostSamplerStartCmd starts the host sampler on the node, after creating its (possibly empty) holder registry: the
 // time before the first attach is an empty list, not a list error.
-func hostSamplerStartCmd(s *vsSet, path, stop string) string {
-	cmd := fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\ntouch %s\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(s.holdersFile()), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(path+".log"))
+func hostSamplerStartCmd(s *vsSet, path, stop, runnerPID string) string {
+	cmd := fmt.Sprintf("mkdir -p %s; test ! -e %s || exit 2\ntouch %s\nprintf %%s %s > %s\nsetsid python3 -I %s %s %s %s %s %s > %s 2>&1 < /dev/null &\n", shellQuote(s.Root), shellQuote(path+".py"), shellQuote(s.holdersFile()), shellQuote(hostSampler), shellQuote(path+".py"), shellQuote(path+".py"), shellQuote(s.Bin+"/blockvolume"), shellQuote(path), shellQuote(stop), shellQuote(s.holdersFile()), shellQuote(runnerPID), shellQuote(path+".log"))
 	return cmd + fmt.Sprintf("for i in $(seq 1 50); do [ -e %s ] && exit 0; sleep 0.1; done; echo 'sampler did not start' >&2; exit 1", shellQuote(path+".ready"))
 }
 
@@ -1534,7 +1610,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	var cmd string
 	switch mode {
 	case "start":
-		cmd = hostSamplerStartCmd(s, path, stop)
+		cmd = hostSamplerStartCmd(s, path, stop, runnerPIDOn(node))
 	case "stop", "cleanup":
 		cmd = fmt.Sprintf("[ -e %s ] || exit 0\ntouch %s\nfor i in $(seq 1 50); do [ -e %s ] && { cat %s; exit 0; }; sleep 0.1; done\necho 'sampler did not stop' >&2; exit 1", shellQuote(path+".py"), shellQuote(stop), shellQuote(path+".done"), shellQuote(path))
 	default:
@@ -1552,6 +1628,9 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		return nil, fmt.Errorf("v3_vs_host: missing/invalid samples: %s", setFirstLine(stdout))
 	}
 	res := hostResult(peak)
+	for k, v := range peak.attribution() {
+		res[k] = v
+	}
 	if act.SaveAs != "" {
 		for k, v := range res {
 			if k != "value" {
@@ -1561,5 +1640,7 @@ func v3VsHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	actx.Log("  v3_vs_host maxima: samples=%s max_gap=%ss RSS=%s MiB fds=%s CPU=%s%% (holder maxima complete: %s; incomplete ticks %s, list errors %s, empty %s, rescans %s; gaps over 1.5 s: %v)",
 		res["samples"], res["max_gap_s"], res["rss_mib"], res["open_fds"], res["cpu_busy_pct"], res["holder_maxima_complete"], res["incomplete_ticks"], res["list_errors"], res["empty_ticks"], res["rescans"], peak.Gaps)
+	actx.Log("  v3_vs_host CPU-seconds: busy=%s of %s (steal %s apart); holders=%s runner=%s sampler=%s other=%s (holders %s%% of busy)",
+		res["busy_cpu_s"], res["capacity_cpu_s"], res["steal_cpu_s"], res["holders_cpu_s"], res["runner_cpu_s"], res["sampler_cpu_s"], res["other_cpu_s"], res["holders_share_pct"])
 	return res, nil
 }

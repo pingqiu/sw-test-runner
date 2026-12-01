@@ -907,7 +907,7 @@ func TestHostResultCountsListErrorsAsIncomplete(t *testing.T) {
 // error.
 func TestHostSamplerStartCreatesTheRegistry(t *testing.T) {
 	s := &vsSet{Bin: "/b", Root: "/w/vol"}
-	cmd := hostSamplerStartCmd(s, "/w/vol/host-samples.json", "/w/vol/host-samples.json.stop")
+	cmd := hostSamplerStartCmd(s, "/w/vol/host-samples.json", "/w/vol/host-samples.json.stop", "")
 	touch, launch := strings.Index(cmd, "touch "+shellQuote(s.holdersFile())), strings.Index(cmd, "setsid python3")
 	if touch < 0 || launch < 0 || touch > launch {
 		t.Fatalf("the start command does not create the registry before the sampler: %s", cmd)
