@@ -40,15 +40,13 @@ MEASURES = [
 ]
 LABEL = {m[0]: m for m in MEASURES}
 
-# Composite rows: one operation makes several product calls. The ceiling
-# (p99 > 100 ms) is per call, so a composite row's total is reported and
-# never judged against it; its per-call column (every one of these
-# sub-calls, each timed alone) is. A full shard is one ListEntries per page;
-# the whole create is the needle (Blobs.Put: assign and POST) and the
-# CreateEntry.
+# Composite rows: paged operations, one filer call per page (the ruling:
+# the ceiling, p99 > 100 ms, is per filer call). A composite row's total is
+# reported and never judged against the ceiling; its per-call column (each
+# page's own call, timed alone) is. A full shard is one ListEntries per
+# page. Every other row is one operation, judged on its own p99.
 COMPOSITE = {
     'list, a full shard': ['Filer.ListEntries'],
-    'create (whole, with the needle)': ['Blobs.Put', 'Filer.CreateEntry'],
 }
 
 # The plan names some values at an N ("at 30 M"; the cold point is "at 30 M"
@@ -485,7 +483,7 @@ def rate_rows(recs, project_n, flags):
 def render_md(t):
     L = ['# M1 filer metadata', '', 'Every percentile is recomputed from the raw records (nearest rank). Times in ms. '
          'OFF: more than 25%% outside the plan\'s prediction; CEILING: a p99 over 100 ms. "%s": the history lacks the source.' % NR, '']
-    L += ['Composite rows (several product calls per operation): %s. Their p50, p99 and p99.9 are the whole operation, reported '
+    L += ['Composite rows (paged operations, one filer call per page): %s. Their p50, p99 and p99.9 are the whole operation, reported '
           'and never judged against the per-call ceiling; their "per call" column (each call timed alone: %s) is, and a full '
           'shard also shows its mean per page (total / pages). Values the plan names at 30 M (and the cold point, named at 30 M) '
           'are judged only when the top step is 30 M.' % (', '.join(COMPOSITE), '; '.join('%s: %s' % (k, ' and '.join(v)) for k, v in COMPOSITE.items())), '']

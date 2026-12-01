@@ -275,6 +275,20 @@ class Composite(unittest.TestCase):
         self.assertEqual(c['first_n'], 300000)
 
 
+class OnlyPagedRowsAreComposite(unittest.TestCase):
+    """The ruling: only a paged operation is composite. The whole create is
+    one row, its total judged against the ceiling as before."""
+
+    def test_the_whole_create_is_not_composite_and_its_total_is_judged(self):
+        h = Hist().op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [5 * MS] * 90 + [150 * MS] * 10,
+                      sub={'Blobs.Put': lambda d: d // 2, 'Filer.CreateEntry': lambda d: d // 2})
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'create (whole, with the needle)', 64)
+        self.assertFalse(r['composite'])
+        self.assertTrue(any(j.startswith('CEILING: p99 150.000') for j in r['judged']), r['judged'])
+        self.assertEqual(list(mt.COMPOSITE), ['list, a full shard'])
+
+
 class AtThirtyMillion(unittest.TestCase):
     """A value the plan names at 30 M is judged only when the top step is
     30 M; otherwise it reads 'not judged (top step N=...)'."""
