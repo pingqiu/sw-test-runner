@@ -1,6 +1,8 @@
 package testrunner_test
 
 import (
+	"context"
+	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -46,9 +48,11 @@ func TestChunkLifecycleWeedMaxVolumes(t *testing.T) {
 	if !strings.Contains(store.Params["cmd"], "-volumeSizeLimitMB=$VMB") || store.Params["env.VMB"] != "{{ weed_volume_size_mb }}" {
 		t.Fatal("the master's volume size is not the one the derivation divides by")
 	}
-	run := func(size, maxv string) (int, error) {
+	var runVMB func(size, maxv, vmb string) (int, error)
+	run := func(size, maxv string) (int, error) { return runVMB(size, maxv, s.Env["weed_volume_size_mb"]) }
+	runVMB = func(size, maxv, vmb string) (int, error) {
 		c := exec.Command(sh, "-c", derive.Params["cmd"])
-		c.Env = append(c.Environ(), "SIZE="+size, "MAXV="+maxv, "VMB="+s.Env["weed_volume_size_mb"])
+		c.Env = append(c.Environ(), "SIZE="+size, "MAXV="+maxv, "VMB="+vmb)
 		out, err := c.Output()
 		if err != nil {
 			return 0, err
@@ -79,9 +83,69 @@ func TestChunkLifecycleWeedMaxVolumes(t *testing.T) {
 			t.Errorf("%s: -max %d below the volumes the store needs", c.name, got)
 		}
 	}
-	for _, bad := range []string{"many", "-5", "0"} {
+	// A positive decimal number only: a numeric zero spelled otherwise (00),
+	// a hex or padded spelling, or a leading zero (octal to the shell) is
+	// refused, for weed_max_volumes and for weed_volume_size_mb (with an
+	// explicit positive weed_max_volumes too).
+	for _, bad := range []string{"many", "-5", "0", "00", "0x10", " 5", "5 ", "010"} {
 		if _, err := run(strconv.Itoa(256*gib), bad); err == nil {
 			t.Errorf("weed_max_volumes %q accepted", bad)
 		}
+		if _, err := runVMB(strconv.Itoa(256*gib), "2000", bad); err == nil {
+			t.Errorf("weed_volume_size_mb %q accepted (weed_max_volumes 2000)", bad)
+		}
 	}
+	// And nothing is spawned: through the engine, the derivation step fails
+	// the store phase before the step that starts weed.
+	for _, c := range [][2]string{{"00", "1024"}, {"2000", "00"}, {"0x10", "1024"}, {" 5", "1024"}} {
+		if spawned, err := spawnsWeed(t, sh, c[0], c[1]); err == nil || spawned {
+			t.Errorf("weed_max_volumes %q, weed_volume_size_mb %q: run error %v, weed spawned %v", c[0], c[1], err, spawned)
+		}
+	}
+	if spawned, err := spawnsWeed(t, sh, "auto", "1024"); err != nil || !spawned {
+		t.Errorf("green: run error %v, weed spawned %v", err, spawned)
+	}
+}
+
+// spawnsWeed runs chunk-lifecycle through the engine with recording
+// handlers that run only the -max derivation (sh, its real command); it
+// says whether the step that starts weed ran, and the run's error.
+func spawnsWeed(t *testing.T, sh, maxv, vmb string) (bool, error) {
+	t.Helper()
+	s, err := tr.ParseFile("scenarios/public/chunk-lifecycle.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Env["product_src"], s.Env["runner_src"], s.Env["weed"], s.Env["p0_commits"] = "/src", "/runner", "/bin/weed", "none"
+	s.Env["weed_max_volumes"], s.Env["weed_volume_size_mb"] = maxv, vmb
+	s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
+	spawned := false
+	handler := func(_ context.Context, _ *tr.ActionContext, a tr.Action) (map[string]string, error) {
+		if a.Action == "exec" && a.SaveAs == "weed_max_volumes_used" {
+			c := exec.Command(sh, "-c", a.Params["cmd"])
+			c.Env = append(c.Environ(), "SIZE="+a.Params["env.SIZE"], "MAXV="+a.Params["env.MAXV"], "VMB="+a.Params["env.VMB"])
+			out, err := c.Output()
+			if err != nil {
+				return nil, fmt.Errorf("derivation: %v", err)
+			}
+			return map[string]string{"value": strings.TrimSpace(string(out))}, nil
+		}
+		if a.Action == "exec" && strings.Contains(a.Params["cmd"], "weed-volume") {
+			spawned = true
+		}
+		return map[string]string{"value": "ok"}, nil
+	}
+	r := tr.NewRegistry()
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if !r.Has(a.Action) {
+				r.RegisterFunc(a.Action, tr.TierCore, handler)
+			}
+		}
+	}
+	res := tr.NewEngine(r, nil).Run(context.Background(), s, &tr.ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+	if res.Status != tr.StatusPass {
+		return spawned, fmt.Errorf("%s: %s", res.Status, res.Error)
+	}
+	return spawned, nil
 }

@@ -150,12 +150,14 @@ phases:
         env.VMB: "{{ weed_volume_size_mb }}"
         cmd: |
           set -eu
-          case "$VMB" in ''|*[!0-9]*|0) echo "weed_volume_size_mb $VMB is not a positive number" >&2; exit 2 ;; esac
+          # A positive decimal number, no leading zero (00 is zero; 010 would be octal to the shell), else nothing starts.
+          pos() { case "$1" in [1-9]|[1-9]*[0-9]) case "$1" in *[!0-9]*) return 1 ;; esac; [ "$1" -gt 0 ] ;; *) return 1 ;; esac; }
+          pos "$VMB" || { echo "weed_volume_size_mb '$VMB' is not a positive decimal number" >&2; exit 2; }
           if [ -z "$MAXV" ] || [ "$MAXV" = auto ]; then
             unit=$(( VMB * 1048576 )); need=$(( (SIZE + unit - 1) / unit ))
             MAXV=$(( (need * 125 + 99) / 100 + 8 )); [ "$MAXV" -ge 600 ] || MAXV=600
           fi
-          case "$MAXV" in *[!0-9]*|0) echo "weed_max_volumes $MAXV is not a positive number or auto" >&2; exit 2 ;; esac
+          pos "$MAXV" || { echo "weed_max_volumes '$MAXV' is not a positive decimal number or auto" >&2; exit 2; }
           echo "$MAXV"
       - action: exec
         node: host
