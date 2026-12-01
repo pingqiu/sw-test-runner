@@ -325,7 +325,13 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+        # C1 and DUR judge reads against this run's history, which holds none
+        # of the fixture's writes: blocked here (r2.527), FX below judges the
+        # reads against the fixture's own history instead.
+        cmd: >-
+          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+          --blocked "C1=the run's history holds none of the fixture's writes; fixture-readback.py judges these reads"
+          --blocked "DUR=the run's history holds none of the fixture's writes; fixture-readback.py judges these reads"
       # The reads against the fixture's own history (the run's holds none of its writes).
       - action: exec
         node: host
