@@ -26,13 +26,26 @@ import (
 var launchClock = regexp.MustCompile(`\.[0-9]{16,20}\.log`)
 
 // procView is one run as compared: its parts as JSON, the launch clock
-// replaced.
+// replaced, and a daemon's store-format check (its -version read before the
+// launch, store_format.go) left out: it is the runner's check of the
+// binary, not a step of the operation.
 func procView(r eqRun) map[string]string {
-	r.calls = squeeze(r.calls)
+	r.calls = squeeze(withoutVersionReads(r.calls))
 	out := map[string]string{}
 	for what, v := range map[string]any{"return": r.ret, "records": r.records, "commands": r.calls, "vars": r.vars, "logs": r.logs} {
 		b, _ := json.MarshalIndent(v, "", " ")
 		out[what] = launchClock.ReplaceAllString(string(b), ".<ns>.log")
+	}
+	return out
+}
+
+func withoutVersionReads(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasSuffix(c, "/blockvolume -version") || strings.HasSuffix(c, "/blockmaster -version") {
+			continue
+		}
+		out = append(out, c)
 	}
 	return out
 }

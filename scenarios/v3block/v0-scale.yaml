@@ -72,7 +72,9 @@ env:
   # create cap and the headroom guard).
   build_tags: ""
   # The store format the run is for (v1.1, v1.0 or ""; a lab build must say
-  # it): checked against the daemons' -version markers by build-bins.sh.
+  # it): checked against the daemons' -version markers by build-bins.sh. The
+  # runner's SW_STORE_FORMAT environment, which every daemon start is checked
+  # against, fills it and must agree with it.
   store_format: ""
   # Bounds a large volume needs, each the runner's or the CLI's, never a
   # checker's: the cut's --timeout, the holder's start wait, the fill's I/O.
