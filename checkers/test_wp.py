@@ -1,5 +1,5 @@
 """Controls of WP, the guest write pause of one cut's barrier against the
-budget W = 4 ms (rule r2.778/r2.779): the maximum over a run, for an idle
+budget W = 4 ms (the v1.1 cost table's write-pause budget): the maximum over a run, for an idle
 cut and for a cut under load. Each red control is a seeded history WP must
 catch; the green ones hold the boundary (exactly W passes) and the count (a
 cut seen in its answer and in an observation is one cut)."""

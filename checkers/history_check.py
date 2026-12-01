@@ -312,7 +312,7 @@ code is 0 only when every checker passes.
       exercised) when the history holds no ok kill of the master.
   WP  the guest write pause of one cut's barrier is within the product's
       budget W (the reader's WRITE_PAUSE_BUDGET_NS, a constant no run can
-      loosen; block: 4 ms, r2.778/r2.779), as the maximum over the run.
+      loosen; block: 4 ms, the v1.1 cost table), as the maximum over the run.
       Sources, typed only: every ok answer of the reader's
       WRITE_PAUSE_VERBS (answer_pause), and every observation's last cut
       (observed_cut: the holder process, its cut count and the cut's
@@ -4099,7 +4099,7 @@ CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1
 # r2.527 keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
 # violation is not a non-gating one under --only. WP, a budget ruled for a
-# named run shape (r2.778/r2.779), is selectable, required of no scenario
+# named run shape (the v1.1 cost table), is selectable, required of no scenario
 # that does not name it.
 NAMED_ONLY = ('WP',)
 

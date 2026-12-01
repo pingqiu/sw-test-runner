@@ -989,11 +989,11 @@ def verify_result(obs):
 # W, the write-pause budget: the guest write pause of one cut's barrier
 # (the cut's stats.barrierPauseNs), judged as the maximum over a run, for an
 # idle cut and for a cut under load, must be at most 4 ms (lead ruling
-# r2.778/r2.779; lab red: at the largest supported size's shape, the max over
+# The v1.1 cost table's write-pause budget; lab red: at the largest supported size's shape, the max over
 # the run's cuts <= 4 ms). A constant of the reviewed reader, never a
 # checks.json row or a scenario parameter: no run can loosen it.
 WRITE_PAUSE_BUDGET_NS = 4000000
-WRITE_PAUSE_RULE = 'r2.778/r2.779'
+WRITE_PAUSE_RULE = 'v1.1 cost table: the write-pause budget'
 
 # The operations whose ok answer carries the barrier's pause: the cut
 # (actions.json v3_op_cut: result_ok stats, the holder's ChunkCutStatsBody
