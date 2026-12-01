@@ -402,11 +402,13 @@ def _raced(obs, head_gen, require_pre):
 
 # The verbs that run against a serving holder and never start, stop or
 # replace its process: they leave the build holder_builds knows in place.
-# Any other operation on the volume (a stop, a move, a delete, a fault, a
-# kill or restart reaching it) leaves the build unknown until the next
-# launch completes ok.
+# cpu_profile is a CPU profile of the holder (SIGUSR1 to its recorded
+# identity, toggled by the holder itself): it neither relaunches nor changes
+# the process. Any other operation on the volume (a stop, a move, a delete, a
+# fault, a kill or restart reaching it) leaves the build unknown until the
+# next launch completes ok.
 HOLDER_KEPT = ('write', 'read', 'flush', 'cut', 'snapshot', 'snapshot_delete', 'restore', 'release', 'create',
-               'verify', 'verify_orphans', 'maintenance', 'observe')
+               'verify', 'verify_orphans', 'maintenance', 'observe', 'cpu_profile')
 _cleaning = None
 
 

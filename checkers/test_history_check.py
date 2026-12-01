@@ -3423,6 +3423,52 @@ class NB(unittest.TestCase):
         self.assertTrue(v['findings'][0].startswith('no binary renamed in'), v)
 
 
+class HolderBuildAcrossProfile(unittest.TestCase):
+    """holder_builds (product_block): a CPU profile of the holder (verb
+    cpu_profile: SIGUSR1 to its recorded identity) neither relaunches nor
+    replaces it, so the build its launch established stays known across it;
+    a real relaunch still clears it until that launch completes."""
+
+    def builds(self, *steps):
+        # steps: ('attach', build) | ('op', verb, args) | ('obs',) on v1;
+        # answers the build of each observation, in order.
+        recs, obs = [], []
+        for st in steps:
+            n = len(recs)
+            if st[0] == 'obs':
+                recs.append({'seq': n + 1, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'mono_ns': n + 1, 'result': {}})
+                obs.append(n + 1)
+                continue
+            if st[0] == 'attach':
+                verb, vol, args, res = 'attach', 'v1', {}, {'build': st[1], 'pid': '4242', 'pid_start': '100'}
+            elif st[0] == 'restart':
+                verb, vol, args, res = 'restart', '', {'process': 'blockvolume:0', 'volume': 'v1'}, {'build': st[1], 'pid': '4343', 'pid_start': '200'}
+            else:
+                verb, vol, args, res = st[1], 'v1', st[2], {}
+            recs.append({'seq': n + 1, 'kind': 'invoke', 'op': 'X.Y', 'verb': verb, 'volume': vol, 'args': args, 'mono_ns': n + 1})
+            recs.append({'seq': n + 2, 'kind': 'complete', 'of': n + 1, 'op': 'X.Y', 'verb': verb, 'volume': vol, 'mono_ns': n + 2, 'outcome': 'ok', 'result': res})
+        got = pb.holder_builds(recs)
+        return [got.get(s) for s in obs]
+
+    def test_a_profile_keeps_the_build(self):
+        self.assertIn('cpu_profile', pb.HOLDER_KEPT)
+        got = self.builds(('attach', OLD_SHA), ('obs',), ('op', 'write', {'lba': 0}), ('obs',),
+                          ('op', 'cpu_profile', {'phase': 'start'}), ('obs',), ('op', 'cut', {}), ('obs',),
+                          ('op', 'cpu_profile', {'phase': 'stop'}), ('obs',), ('op', 'snapshot', {'name': 's1'}), ('obs',))
+        self.assertEqual(got, [OLD_SHA] * 6)
+
+    def test_red_a_relaunch_still_clears_and_reestablishes_it(self):
+        # A kill (not kept) clears it; the restart that completes ok on the
+        # new build establishes that one; a profile after it keeps it.
+        got = self.builds(('attach', OLD_SHA), ('obs',), ('op', 'cpu_profile', {'phase': 'start'}), ('obs',),
+                          ('op', 'kill', {'process': 'blockvolume:0', 'volume': 'v1', 'signal': 'TERM'}), ('obs',),
+                          ('restart', NEW_SHA), ('obs',), ('op', 'cpu_profile', {'phase': 'stop'}), ('obs',))
+        self.assertEqual(got, [OLD_SHA, OLD_SHA, None, NEW_SHA, NEW_SHA])
+        # An operation outside the kept verbs (a stop) still clears it.
+        got = self.builds(('attach', OLD_SHA), ('obs',), ('op', 'stop', {}), ('obs',), ('op', 'cpu_profile', {'phase': 'start'}), ('obs',))
+        self.assertEqual(got, [OLD_SHA, None, None])
+
+
 class KillTouches(unittest.TestCase):
     """A holder kill or restart touches the volume its holder serves (the
     product's kill_scope): two observations of that volume around it are no

@@ -1,0 +1,322 @@
+# V0's one-chunk cut and snapshot with the holder's memory limit raised, and a
+# CPU profile of that cut.
+#
+# v0-scale.yaml's setup (build, store, master), its first operations
+# (create, attach, [fill], first cut) and its end (teardown, judge) are the
+# same steps here, held identical by a test (TestV0HolderProfileSharesV0Scale);
+# a run bundle freezes the scenario as one file, so they are not included.
+# Then:
+#   cpu profile start  SIGUSR1 to v1's holder (v3_op_cpu_profile phase start:
+#                      a new blockvolume-<pid>-<n>.pprof in the profile dir)
+#   one-chunk cut      one block written, then the cut (as v0-scale)
+#   cpu profile stop   SIGUSR1 again: the profile written out, ok when it is a
+#                      complete gzip stream; its path and size recorded
+#   snapshot           N 0 -> 1
+# each between an observation of v1 before and after it.
+#
+# The holder starts with holder_memory_limit_mib (blockvolume
+# --memory-limit-mib; "" passes none: the product default, 4 x 64 MiB) and
+# holder_cpu_profile_dir (--cpu-profile-dir; "" here is WORK/log/cpu-profile,
+# so the profile is collected with the daemon logs). The attach records both,
+# and v0-table.py partitions by the limit. C0 judges every outcome; there is
+# no delete, so C7 is not run.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env port_base=22000 -env build_tags=swblock_lab_bigvol \
+#     -env size_bytes=1099511627776 -env durable_blocks=268435456 -env chunks=262144 \
+#     -env pattern=perchunk -env holder_memory_limit_mib=2048 \
+#     scenarios/v3block/v0-holder-profile.yaml
+name: v3block-v0-holder-profile
+timeout: 12h
+always_timeout: 10m
+
+env:
+  product_src: ""
+  prebuilt_bin: ""
+  runner_src: ""
+  weed: ""
+  port_base: "22000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/v0-run-"
+  # The volume: size_bytes = durable_blocks x 4096 = chunks x 4 MiB (checked
+  # before anything starts: the engine has no arithmetic). The default is
+  # small, for one host and the fake.
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  chunks: "4"
+  pattern: "zero"
+  # go build tags of the product binaries ("": none; the lab build lifts the
+  # create cap and the headroom guard).
+  build_tags: ""
+  # Bounds a large volume needs, each the runner's or the CLI's, never a
+  # checker's: the cut's --timeout, the holder's start wait, the fill's I/O.
+  cut_timeout: "300"
+  attach_ready_seconds: "600"
+  fill_io_seconds: "7200"
+  verify_depth: "bindings"
+  # The verify's --timeout in minutes (1..600; the runner deadline stays
+  # 100 s above it). 30 is the action's default; a large perchunk volume's
+  # verify needs more.
+  verify_timeout_minutes: "30"
+  healthy_wait: "95"
+  # A cleaning pass's wait: the holder's completed passes, polled every second.
+  cleaning_wait: "1800"
+  # The store: one weed volume server with room for a perchunk fill (one 4
+  # MiB object per chunk): volumes of weed_volume_size_mb, weed_volume_max
+  # of them (0: as many as the disk holds).
+  weed_volume_size_mb: "1024"
+  weed_volume_max: "0"
+  chunk_path: "/v0"
+  lock_dirs_test_only: "true"
+  # The holder's start flags, read by v3_op_attach from these vars and kept
+  # by a restart (the command line it ran with): holder_memory_limit_mib is
+  # blockvolume --memory-limit-mib, the Go soft memory limit in MiB (0
+  # preserves GOMEMLIMIT); holder_cpu_profile_dir is --cpu-profile-dir (an
+  # absolute path; created before the start). "" passes neither flag: the
+  # product's defaults. The attach records what it passed (the table's
+  # holder_memory_limit_mib column).
+  holder_memory_limit_mib: ""
+  holder_cpu_profile_dir: ""
+  # The profile's wait: the file's appearance after the start, the complete
+  # gzip stream after the stop (v3_op_cpu_profile wait_seconds).
+  cpu_profile_wait: "30"
+  checkers: "C0"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  # The filer's Prometheus endpoint (weed filer -metricsPort): its request
+  # counters around each operation. Its port is port_base + 5 (a port of the
+  # run's block v3_run_plan leaves unused), set below.
+  filer_metrics: "127.0.0.1:{{ weed_filer_metrics_port }}"
+
+env_enums:
+  pattern: ["zero", "perchunk"]
+  verify_depth: ["data", "bindings", "meta"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "v1 v2"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        scale_pattern: "{{ pattern }}"
+        build_tags: "{{ build_tags }}"
+      # The volume's three sizes agree, before anything is claimed or built.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.S: "{{ size_bytes }}"
+        env.B: "{{ durable_blocks }}"
+        env.C: "{{ chunks }}"
+        cmd: |
+          set -eu
+          for v in "$S" "$B" "$C"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and chunks are whole numbers: $S $B $C" >&2; exit 2 ;; esac; done
+          [ "$((B * 4096))" -eq "$S" ] && [ "$((C * 4194304))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096 and chunks $C x 4194304" >&2; exit 2; }
+      # The filer's metrics port: port_base + 5, inside the run's claimed block.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: weed_filer_metrics_port
+        env.PB: "{{ port_base }}"
+        cmd: echo $((PB + 5))
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS -/127.0.0.1/$FM
+      # One build, with the run's build tags (build-bins.sh TAGS).
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        env.TAGS: "{{ build_tags }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE" "$TAGS"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        env.VMAX: "{{ weed_volume_max }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$VMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG $FM -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" -metricsIp=127.0.0.1 -metricsPort=$FM
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/v0-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "v1 v2"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+
+  # The holder's profile directory: holder_cpu_profile_dir, or WORK/log/cpu-profile
+  # (collected with the daemon logs); an absolute path, created before the attach.
+  - name: profile-dir
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: holder_cpu_profile_dir
+        env.D: "{{ holder_cpu_profile_dir }}"
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          d="${D:-$WORK/log/cpu-profile}"
+          case "$d" in /*) ;; *) echo "holder_cpu_profile_dir is not an absolute path: $d" >&2; exit 2 ;; esac
+          mkdir -p "$d"
+          echo "$d"
+
+  # v0-scale's first operations, then the profiled one-chunk cut and a snapshot,
+  # each between an observation before and after.
+  - name: operations
+    actions:
+      # create
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # attach
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # pattern perchunk: one block in every chunk, one guest process
+      - {action: v3_op_fill, node: host, volume: v1, chunks: "{{ chunks }}", round: p2, io_seconds: "{{ fill_io_seconds }}", when: {var: pattern, equals: perchunk}}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset, when: {var: pattern, equals: perchunk}}
+      # first cut
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # the profile starts
+      - {action: v3_op_cpu_profile, node: host, volume: v1, phase: start, wait_seconds: "{{ cpu_profile_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # one-chunk cut: one block written, then the cut
+      - {action: v3_op_write, node: host, volume: v1, lbas: "0", round: c1}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # the profile stops and is written out
+      - {action: v3_op_cpu_profile, node: host, volume: v1, phase: stop, wait_seconds: "{{ cpu_profile_wait }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot (N 0 -> 1)
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      # The holders' logs only: the durable root holds each volume's store
+      # file, sparse and as large as the volume.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.TABLE: "{{ runner_src }}/scenarios/v3block/v0-table.py"
+        env.OUT: "{{ artifacts_dir }}"
+        cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/v0-table.json" --md "$OUT/v0-table.md"
