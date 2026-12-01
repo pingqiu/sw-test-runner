@@ -2225,6 +2225,71 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v11-upgrade.yaml: always_timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: build[4] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: env back_ready_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v11-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: timeout",
+    "value": "4h",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v3ctl/main.go: main 60 * time.Second",
     "value": "1m0s",
     "basis": "unmeasured"
