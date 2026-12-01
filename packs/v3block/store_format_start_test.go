@@ -2,121 +2,200 @@ package v3block
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
+// The package's tests start stand-in daemons that answer no -version; the
+// exception is test-only, and the tests below turn it off.
+func init() { testAllowUnreadableVersion = true }
+
+func noStandIns(t *testing.T) {
+	t.Helper()
+	saved := testAllowUnreadableVersion
+	testAllowUnreadableVersion = false
+	t.Cleanup(func() { testAllowUnreadableVersion = saved })
+}
+
 type versionFake struct {
-	out  string
+	outs []string // one answer per read, the last repeated
 	code int
 	err  error
 	runs int
 }
 
 func (f *versionFake) Run(_ context.Context, cmd string) (string, string, int, error) {
-	f.runs++
 	if !strings.HasSuffix(cmd, " -version") {
 		return "", "", 1, errors.New("unexpected command " + cmd)
 	}
-	return f.out, "", f.code, f.err
+	out := ""
+	if len(f.outs) > 0 {
+		out = f.outs[min(f.runs, len(f.outs)-1)]
+	}
+	f.runs++
+	return out, "", f.code, f.err
 }
 
 func (f *versionFake) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
 	return f.Run(ctx, cmd)
 }
 
-// Every daemon start checks the binary's -version against the run's
-// SW_STORE_FORMAT, however the binary was built: a lab build must say its
-// format, v1.1 needs the format marker, v1.0 refuses it, and a binary that
-// cannot answer starts only when no format is asked.
+const (
+	capLine = "blockvolume revision=1 modified=false LAB BUILD(swblock_lab_bigvol)"
+	v11Line = "blockvolume revision=1 modified=false LAB BUILD(swblock_lab_bigvol) LAB BUILD(swblock_v11_format)"
+	relLine = "blockvolume revision=1 modified=false"
+)
+
+// The check: a lab build must say its format, v1.1 needs the format
+// marker, v1.0 refuses it, a binary that cannot answer is refused, and the
+// version is read on every launch (a binary replaced in place is read again).
 func TestStartStoreFormat(t *testing.T) {
-	const (
-		cap = "blockvolume revision=1 modified=false LAB BUILD(swblock_lab_bigvol)"
-		v11 = "blockvolume revision=1 modified=false LAB BUILD(swblock_lab_bigvol) LAB BUILD(swblock_v11_format)"
-		rel = "blockvolume revision=1 modified=false"
-	)
-	n := 0
-	check := func(out string, code int, err error, format string) (string, error) {
-		n++ // a fresh binary path per case: no cached answer
-		return checkStoreFormat(context.Background(), &versionFake{out: out + "\n", code: code, err: err}, "host", "/bin/bv"+strings.Repeat("x", n), format)
+	noStandIns(t)
+	check := func(f *versionFake, format string) (string, error) {
+		return checkStoreFormat(context.Background(), f, "/w/bin/blockvolume", format)
 	}
 	for name, c := range map[string]struct {
-		out, format string
-		code        int
-		err         error
-		want        string
+		out, format, want string
 	}{
-		"v1.1 build, v1.1 asked":        {out: v11, format: "v1.1", want: v11},
-		"format-only build, v1.1 asked": {out: "x LAB BUILD(swblock_v11_format)", format: "v1.1", want: "x LAB BUILD(swblock_v11_format)"},
-		"cap build, v1.0 asked":         {out: cap, format: "v1.0", want: cap},
-		"release build, nothing asked":  {out: rel, want: rel},
-		"a stand-in that cannot answer": {code: 2, want: versionUnreadable},
+		"v1.1 build, v1.1 asked":        {v11Line, "v1.1", v11Line},
+		"format-only build, v1.1 asked": {"x LAB BUILD(swblock_v11_format)", "v1.1", "x LAB BUILD(swblock_v11_format)"},
+		"cap build, v1.0 asked":         {capLine, "v1.0", capLine},
+		"release build, nothing asked":  {relLine, "", relLine},
 	} {
-		got, err := check(c.out, c.code, c.err, c.format)
-		if err != nil || got != c.want {
+		if got, err := check(&versionFake{outs: []string{c.out + "\n"}}, c.format); err != nil || got != c.want {
 			t.Errorf("green, %s: %q %v", name, got, err)
 		}
 	}
 	for name, c := range map[string]struct {
-		out, format string
-		code        int
-		err         error
-		diag        string
+		f      *versionFake
+		format string
+		diag   string
 	}{
-		"cap build, nothing asked (the silent v1.0 path)": {out: cap, diag: "is a lab build"},
-		"format build, nothing asked":                     {out: v11, diag: "is a lab build"},
-		"v1.1 asked of a cap-only build":                  {out: cap, format: "v1.1", diag: "is not built for it"},
-		"v1.1 asked of a release build":                   {out: rel, format: "v1.1", diag: "is not built for it"},
-		"v1.0 asked of a v1.1 build":                      {out: v11, format: "v1.0", diag: "built for the draft v1.1 format"},
-		"v1.1 asked, -version fails":                      {code: 2, format: "v1.1", diag: "did not answer"},
-		"v1.1 asked, -version cannot run":                 {err: errors.New("no such file"), format: "v1.1", diag: "did not answer"},
-		"not a format":                                    {out: rel, format: "v2", diag: "v1.1, v1.0 or empty"},
+		"cap build, nothing asked (the silent v1.0 path)": {&versionFake{outs: []string{capLine}}, "", "is a lab build"},
+		"format build, nothing asked":                     {&versionFake{outs: []string{v11Line}}, "", "is a lab build"},
+		"v1.1 asked of a cap-only build":                  {&versionFake{outs: []string{capLine}}, "v1.1", "is not built for it"},
+		"v1.1 asked of a release build":                   {&versionFake{outs: []string{relLine}}, "v1.1", "is not built for it"},
+		"v1.0 asked of a v1.1 build":                      {&versionFake{outs: []string{v11Line}}, "v1.0", "built for the draft v1.1 format"},
+		"nothing asked, -version fails":                   {&versionFake{code: 2}, "", "did not answer"},
+		"nothing asked, -version empty":                   {&versionFake{outs: []string{"\n"}}, "", "did not answer"},
+		"nothing asked, -version cannot run":              {&versionFake{err: errors.New("no such file")}, "", "did not answer"},
+		"v1.1 asked, -version fails":                      {&versionFake{code: 2}, "v1.1", "did not answer"},
+		"not a format":                                    {&versionFake{outs: []string{relLine}}, "v2", "v1.1, v1.0 or empty"},
 	} {
-		if _, err := check(c.out, c.code, c.err, c.format); err == nil || !strings.Contains(err.Error(), c.diag) {
+		if _, err := check(c.f, c.format); err == nil || !strings.Contains(err.Error(), c.diag) {
 			t.Errorf("%s: %v, want an error with %q", name, err, c.diag)
 		}
 	}
-	// One -version read per binary and format in a run.
-	f := &versionFake{out: v11 + "\n"}
-	for i := 0; i < 3; i++ {
-		if _, err := checkStoreFormat(context.Background(), f, "host", "/bin/once", "v1.1"); err != nil {
-			t.Fatal(err)
-		}
+	// The same node, path and format: first a v1.1 binary, then a cap-only
+	// one replaced in place. The second launch reads again and is refused.
+	f := &versionFake{outs: []string{v11Line, capLine}}
+	if _, err := check(f, "v1.1"); err != nil {
+		t.Fatal(err)
 	}
-	if f.runs != 1 {
-		t.Errorf("-version read %d times for one binary, want 1", f.runs)
+	if _, err := check(f, "v1.1"); err == nil || f.runs != 2 {
+		t.Errorf("a binary replaced in place at the same path was not read again (%d reads): %v", f.runs, err)
+	}
+	// A cancelled read is not proof, even where a stand-in may start.
+	testAllowUnreadableVersion = true
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := checkStoreFormat(ctx, &versionFake{code: 2}, "/w/bin/blockvolume", ""); err == nil {
+		t.Error("a cancelled -version read let the daemon start")
 	}
 }
 
-// The declared engine's starts go through the same check (the pack's
-// executor carries it): a blockvolume or blockmaster launch reads -version
-// and an undeclared lab build is refused before anything launches; any
-// other process is not read.
-func TestDeclaredStartsCheckTheStoreFormat(t *testing.T) {
-	if blockActions.BeforeStart == nil {
-		t.Fatal("the pack's declared executor has no BeforeStart: its daemon starts are unchecked")
+func launched(calls []string, what string) bool {
+	for _, c := range calls {
+		if strings.Contains(c, what) {
+			return true
+		}
 	}
+	return false
+}
+
+// Every daemon launch path of the pack refuses an undeclared lab build
+// before anything launches, driving the real handlers: the kill start, the
+// master restart (a swapped binary included), the many-volume attach and the
+// declared engine's attach.
+func TestEveryLaunchPathChecksTheStoreFormat(t *testing.T) {
+	noStandIns(t)
 	t.Setenv(storeFormatEnv, "")
-	lab := &versionFake{out: "blockvolume revision=1 LAB BUILD(swblock_lab_bigvol)\n"}
-	if _, err := daemonStoreFormat(context.Background(), lab, []string{"/w/declared-a/blockvolume", "-master", "m"}); err == nil || !strings.Contains(err.Error(), "is a lab build") {
-		t.Errorf("an undeclared lab blockvolume: %v", err)
+	lab := eqRule{"-version", []eqAnswer{{out: "blockmaster revision=1 LAB BUILD(swblock_lab_bigvol)\n"}}}
+
+	// The kill start of the blockmaster.
+	ks := killStartCase(t, true, "1", append([]eqRule{lab}, masterRules(seen("ready", "T", "800", "/w/bin/blockmaster", "false", "4", "0"))...))
+	done := killStartComplete(t, ks)
+	detail, _ := done.Result["detail"].(string)
+	if done.Outcome != tr.OutcomeRefused || !strings.Contains(detail, "is a lab build") || launched(ks.calls, "/own.sh spawn") {
+		t.Errorf("kill start of an undeclared lab blockmaster: %+v (launched %v)", done, launched(ks.calls, "/own.sh spawn"))
 	}
-	master := &versionFake{out: "blockmaster revision=1 LAB BUILD(swblock_lab_bigvol)\n"}
-	if _, err := daemonStoreFormat(context.Background(), master, []string{"/w/declared-b/blockmaster"}); err == nil {
-		t.Error("an undeclared lab blockmaster started")
+
+	// The master restart, from its recorded binary and from a swapped one.
+	mk, _ := json.Marshal(faultProc{Name: "blockmaster", PID: "77", Start: "700", KilledPID: "77", Argv: masterArgv})
+	for name, params := range map[string]map[string]string{
+		"restart":         {"process": "blockmaster", "ready_seconds": "2"},
+		"swapped restart": {"process": "blockmaster", "ready_seconds": "2", "swap_bin_dir": "/w/new"},
+	} {
+		rules := []eqRule{lab,
+			{"/proc/77", []eqAnswer{{out: "absent\n"}}},
+			{"cat /w/owned", []eqAnswer{{out: masterLedger}}},
+			{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
+		}
+		c := eqCase{name: name, params: params, vars: faultVars(t, map[string]string{masterVar: string(mk), "own_script": "/own.sh", "owner": "tok"}), vols: faultVols(false), rules: rules}
+		r := runEq(t, v3OpRestart, c, false)
+		if launched(r.calls, "/own.sh spawn") {
+			t.Errorf("%s of an undeclared lab blockmaster launched it: %v", name, r.calls)
+		}
+		if !launched(r.calls, " -version") {
+			t.Errorf("%s did not read the binary's version: %v", name, r.calls)
+		}
 	}
-	other := &versionFake{}
-	if v, err := daemonStoreFormat(context.Background(), other, []string{"/usr/bin/weed", "server"}); err != nil || v != nil || other.runs != 0 {
-		t.Errorf("another process was checked: %v %v (%d reads)", v, err, other.runs)
+
+	// The many-volume attach.
+	s := &vsSet{Root: "/w/root", Bin: "/w/bin"}
+	v := &vsVolume{Name: "v001", LayoutID: eqLayout, Hosts: vsSpecHosts(30000, 1, "v001")}
+	node := &eqNode{rules: []eqRule{{"mkdir -p", []eqAnswer{{}}}, {"-version", []eqAnswer{{out: capLine + "\n"}}}, {"setsid", []eqAnswer{{out: "99\n"}}}}, n: make([]int, 3)}
+	o := s.attach(context.Background(), node, v, 0, time.Second)
+	if o.Result != "refused" || !strings.Contains(o.Detail, "is a lab build") || launched(node.calls, "setsid") {
+		t.Errorf("many-volume attach of an undeclared lab blockvolume: %+v (calls %v)", o, node.calls)
 	}
-	rel := &versionFake{out: "blockvolume revision=1\n"}
-	if v, err := daemonStoreFormat(context.Background(), rel, []string{"/w/declared-c/blockvolume"}); err != nil || v != nil {
-		t.Errorf("a release blockvolume in a run with no format: %v %v (want started, nothing recorded)", v, err)
+
+	// The declared engine's attach (through the executor's BeforeStart).
+	dc := eqCase{name: "declared", params: map[string]string{"volume": "v1"}, vols: eqVolumes(), rules: []eqRule{
+		{"-version", []eqAnswer{{out: capLine + "\n"}}}, {"setsid sh -c", []eqAnswer{{out: "5555\n"}}}, {"ss -Hltnp", []eqAnswer{{}}}, {"mkdir -p", []eqAnswer{{}}},
+	}}
+	dr := runEq(t, blockActions.Handler("v3_op_attach"), dc, true)
+	if launched(dr.calls, "setsid sh -c") {
+		t.Errorf("the declared attach launched an undeclared lab blockvolume: %v", dr.calls)
 	}
-	t.Setenv(storeFormatEnv, "v1.1")
-	v11 := &versionFake{out: "blockvolume revision=1 LAB BUILD(swblock_lab_bigvol) LAB BUILD(swblock_v11_format)\n"}
-	if v, err := daemonStoreFormat(context.Background(), v11, []string{"/w/declared-d/blockvolume"}); err != nil || v["store_format"] != "v1.1" || !strings.Contains(v["version"], "swblock_v11_format") {
-		t.Errorf("a v1.1 run's blockvolume: %v %v (want started with the format and version recorded)", v, err)
+	if !launched(dr.calls, "/blockvolume -version") {
+		t.Errorf("the declared attach did not read the binary's version: %v", dr.calls)
+	}
+}
+
+// The executor re-checks its step's context after the store-format check:
+// a step whose deadline passes during the check launches nothing, though the
+// launch itself runs in a context of its own.
+func TestDeclaredStartPastItsDeadlineDuringTheCheckLaunchesNothing(t *testing.T) {
+	defer func(d time.Duration) { exceptionDeadlineOverride = d }(exceptionDeadlineOverride)
+	exceptionDeadlineOverride = 200 * time.Millisecond
+	saved := blockActions.BeforeStart
+	t.Cleanup(func() { blockActions.BeforeStart = saved })
+	blockActions.BeforeStart = func(ctx context.Context, _ declared.Runner, _ []string) (map[string]string, error) {
+		<-ctx.Done() // a check that outlives the step, then answers success
+		return nil, nil
+	}
+	dc := eqCase{name: "late", params: map[string]string{"volume": "v1"}, vols: eqVolumes(), rules: []eqRule{
+		{"setsid sh -c", []eqAnswer{{out: "5555\n"}}}, {"ss -Hltnp", []eqAnswer{{}}}, {"mkdir -p", []eqAnswer{{}}},
+	}}
+	dr := runEq(t, blockActions.Handler("v3_op_attach"), dc, true)
+	if launched(dr.calls, "setsid sh -c") {
+		t.Errorf("a step past its deadline during the check launched: %v", dr.calls)
 	}
 }

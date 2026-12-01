@@ -6,7 +6,6 @@ import (
 	"os"
 	"path"
 	"strings"
-	"sync"
 
 	"github.com/pingqiu/sw-test-runner/declared"
 )
@@ -20,11 +19,16 @@ import (
 //     SW_STORE_FORMAT says its format;
 //   - v1.1 needs the draft format's marker LAB BUILD(swblock_v11_format);
 //     v1.0 refuses it;
-//   - a binary that cannot answer -version starts only when no format is
-//     asked (a stand-in in a test; every product build answers).
+//   - a binary that cannot answer -version (a failed, empty or cancelled
+//     read) does not start: nothing proves it is not a lab build. Only a
+//     test's stand-in daemon may start that way (testAllowUnreadableVersion).
 //
-// The start's result carries store_format and version, so the run's history
-// records them.
+// The version is read on every launch (never cached by path: a binary can be
+// replaced in place, as an upgrade's swap does). Every daemon launch of the
+// pack goes through it: v3_start_*, the declared engine's starts
+// (BeforeStart), the many-volume attach, the master restart and the kill
+// start. The start's result carries store_format and version for a run that
+// asked a format or started a lab build, so the run's history records them.
 const (
 	storeFormatEnv    = "SW_STORE_FORMAT"
 	labMarker         = "LAB BUILD("
@@ -36,25 +40,27 @@ type versionRunner interface {
 	Run(ctx context.Context, cmd string) (string, string, int, error)
 }
 
-var storeFormatChecked sync.Map // node + "\x00" + bin + "\x00" + format -> version line
+// testAllowUnreadableVersion lets a test's stand-in daemon, which answers no
+// -version, start in a run that asks no format. Set only by tests.
+var testAllowUnreadableVersion bool
 
 // checkStoreFormat reads bin's -version on r and checks it against format
-// (see above). It returns the version line, or versionUnreadable.
-func checkStoreFormat(ctx context.Context, r versionRunner, nodeName, bin, format string) (string, error) {
+// (see above). It returns the version line (versionUnreadable for a test's
+// stand-in).
+func checkStoreFormat(ctx context.Context, r versionRunner, bin, format string) (string, error) {
 	switch format {
 	case "", "v1.0", "v1.1":
 	default:
 		return "", fmt.Errorf("%s=%q: v1.1, v1.0 or empty", storeFormatEnv, format)
 	}
-	key := nodeName + "\x00" + bin + "\x00" + format
-	if v, ok := storeFormatChecked.Load(key); ok {
-		return v.(string), nil
-	}
 	stdout, stderr, code, err := r.Run(ctx, shellQuote(bin)+" -version")
 	version := strings.TrimSpace(strings.SplitN(stdout+"\n", "\n", 2)[0])
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil || code != 0 || version == "" {
-		if format != "" {
-			return "", fmt.Errorf("%s=%s, but %s -version did not answer (exit %d, %v): %s", storeFormatEnv, format, bin, code, err, strings.TrimSpace(stderr))
+		if format != "" || !testAllowUnreadableVersion || ctx.Err() != nil {
+			return "", fmt.Errorf("%s -version did not answer (exit %d, %v): %s: nothing proves it is not a lab build, not started", bin, code, err, strings.TrimSpace(stderr))
 		}
 		version = versionUnreadable
 	}
@@ -68,14 +74,13 @@ func checkStoreFormat(ctx context.Context, r versionRunner, nodeName, bin, forma
 	case format == "v1.0" && v11:
 		return "", fmt.Errorf("%s=v1.0, but %s is built for the draft v1.1 format (%q)", storeFormatEnv, bin, version)
 	}
-	storeFormatChecked.Store(key, version)
 	return version, nil
 }
 
 // startStoreFormat is checkStoreFormat with the run's SW_STORE_FORMAT.
-func startStoreFormat(ctx context.Context, r versionRunner, nodeName, bin string) (string, string, error) {
+func startStoreFormat(ctx context.Context, r versionRunner, bin string) (string, string, error) {
 	format := os.Getenv(storeFormatEnv)
-	v, err := checkStoreFormat(ctx, r, nodeName, bin, format)
+	v, err := checkStoreFormat(ctx, r, bin, format)
 	return format, v, err
 }
 
@@ -91,7 +96,7 @@ func daemonStoreFormat(ctx context.Context, node declared.Runner, argv []string)
 	default:
 		return nil, nil
 	}
-	format, version, err := startStoreFormat(ctx, node, fmt.Sprintf("%p", node), argv[0])
+	format, version, err := startStoreFormat(ctx, node, argv[0])
 	if err != nil {
 		return nil, err
 	}

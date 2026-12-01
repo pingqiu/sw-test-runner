@@ -256,6 +256,16 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return tr.OutcomeRefused, map[string]any{"detail": "no store path in " + process + "'s command line, or no status address: nothing started"}
 		}
 		res := map[string]any{"port": port, "mode": mode}
+		// The store format the run asked, against the binary each attempt
+		// launches (store_format.go).
+		storeFormat, version, ferr := startStoreFormat(ctx, node, p.Argv[0])
+		if ferr != nil {
+			res["detail"] = ferr.Error() + ": nothing started"
+			return tr.OutcomeRefused, res
+		}
+		for k, v := range storeFormatValues(storeFormat, version) {
+			res[k] = v
+		}
 		var misses []string
 		// Per attempt, what C5 needs to know whether a launch could have run
 		// as the product and answered (a master renewing leases inside an

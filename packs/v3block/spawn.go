@@ -93,7 +93,7 @@ func v3StartBlockmaster(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	if bin == "" {
 		return nil, fmt.Errorf("v3_start_blockmaster: bin param required")
 	}
-	storeFormat, version, err := startStoreFormat(ctx, node, act.Node, bin)
+	storeFormat, version, err := startStoreFormat(ctx, node, bin)
 	if err != nil {
 		return nil, fmt.Errorf("v3_start_blockmaster: %w", err)
 	}
@@ -215,7 +215,7 @@ func v3StartBlockvolume(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 			return nil, fmt.Errorf("v3_start_blockvolume: %s param required", k)
 		}
 	}
-	storeFormat, version, err := startStoreFormat(ctx, node, act.Node, bin)
+	storeFormat, version, err := startStoreFormat(ctx, node, bin)
 	if err != nil {
 		return nil, fmt.Errorf("v3_start_blockvolume: %w", err)
 	}

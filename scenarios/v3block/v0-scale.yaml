@@ -43,9 +43,13 @@
 # every daemon reports that format's marker (v1.0: unless none does). One
 # host, run as root (kernel NVMe/TCP).
 #
-#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+# The run's format is the runner's SW_STORE_FORMAT environment, which every
+# daemon start checks (the build reads it too); store_format, if given, must
+# agree with it.
+#
+#   SW_STORE_FORMAT=v1.1 swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed -env port_base=22000 \
-#     -env build_tags=swblock_lab_bigvol,swblock_v11_format -env store_format=v1.1 \
+#     -env build_tags=swblock_lab_bigvol,swblock_v11_format \
 #     -env size_bytes=68719476736 -env durable_blocks=16777216 -env chunks=16384 \
 #     -env pattern=perchunk scenarios/v3block/v0-scale.yaml
 name: v3block-v0-scale

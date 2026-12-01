@@ -975,6 +975,11 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		if before, err = x.BeforeStart(ctx, s.node, argv); err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": "start: not run: " + err.Error()}, false
 		}
+		// The launch below runs in a context of its own: a step cancelled
+		// during the check does not launch.
+		if err := ctx.Err(); err != nil {
+			return tr.OutcomeUnknown, map[string]any{"detail": "start: not run: " + err.Error()}, false
+		}
 	}
 	// The launch, the identity and the ownership run in a context of their
 	// own, not the step's deadline: a child once launched is always read and

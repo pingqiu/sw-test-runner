@@ -404,6 +404,10 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 	if _, _, code, err := node.Run(ctx, mk); err != nil || code != 0 {
 		return outcome{Result: "unknown", Detail: "mkdir"}
 	}
+	// The store format the run asked, against the binary (store_format.go).
+	if _, _, err := startStoreFormat(ctx, node, s.Bin+"/blockvolume"); err != nil {
+		return outcome{Result: "refused", Detail: "not started: " + err.Error()}
+	}
 	// Start in the background and print the child's own pid: no ps grep.
 	cmd := fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(s.Bin+"/blockvolume"), strings.Join(quoteAll(s.volumeArgs(v, h)), " "), shellQuote(logPath))
 	stdout, stderr, code, err := node.Run(ctx, cmd)
