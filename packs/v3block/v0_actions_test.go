@@ -252,3 +252,40 @@ func TestV0VerifyTimeout(t *testing.T) {
 		}
 	}
 }
+
+// v3_op_delete's extra_deadline_seconds (0..86400) adds to each attempt's
+// runner deadline and never to the command (its --timeout bounds one sweep;
+// a delete that progresses keeps sweeping): V0's 1 TiB delete ran past the
+// fixed 90 s. Red: the declared deadline with the param is the sum, and
+// without it the default is unchanged (90 s); the command is the same
+// either way; out of range is the runner's error, no command run.
+func TestV0DeleteExtraDeadline(t *testing.T) {
+	if d, err := runnerDeadline("v3_op_delete", map[string]string{"volume": "v1"}); err != nil || d != 90*time.Second {
+		t.Fatalf("default deadline %s %v", d, err)
+	}
+	if d, err := runnerDeadline("v3_op_delete", map[string]string{"volume": "v1", "extra_deadline_seconds": "1800"}); err != nil || d != 1890*time.Second {
+		t.Fatalf("deadline with 1800 extra %s %v", d, err)
+	}
+	defer func(f func(time.Duration) time.Duration) { blockActions.Deadline = f }(blockActions.Deadline)
+	var got time.Duration
+	blockActions.Deadline = func(d time.Duration) time.Duration { got = d; return d }
+	deleted := []eqRule{{"volume-delete", []eqAnswer{{out: "{}"}}}}
+	run := func(params map[string]string) eqRun {
+		got = 0
+		return runEq(t, blockActions.Handler("v3_op_delete"), eqCase{name: "delete", params: params, rules: deleted}, true)
+	}
+	r := run(map[string]string{"volume": "v1"})
+	if r.err != nil || len(r.calls) != 1 || got != 90*time.Second {
+		t.Fatalf("default: %v %q deadline %s", r.err, r.calls, got)
+	}
+	base := r.calls[0]
+	r = run(map[string]string{"volume": "v1", "extra_deadline_seconds": "1800"})
+	if r.err != nil || len(r.calls) != 1 || got != 1890*time.Second || r.calls[0] != base {
+		t.Fatalf("1800 extra: %v %q deadline %s (command must be %q)", r.err, r.calls, got, base)
+	}
+	for _, v := range []string{"-1", "86401", "x"} {
+		if r := run(map[string]string{"volume": "v1", "extra_deadline_seconds": v}); r.err == nil || len(r.calls) != 0 {
+			t.Errorf("extra_deadline_seconds %q: %v %q", v, r.err, r.calls)
+		}
+	}
+}
