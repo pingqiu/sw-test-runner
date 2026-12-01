@@ -457,5 +457,46 @@ class Stop(unittest.TestCase):
         self.assertIn("commit gen 8->9", v["CA3"][1][-1])
 
 
+def head(t, kind, gen, activity, snapshots, volume="v"):
+    """The holder's HEAD-write line (the product's layout log format; its volume label is "VOLUME-<layout id>")."""
+    return ('%s layout: HEAD write level=INFO volume="%s-0a1b2c3d" volume_id=0a1b2c3d gen=%d->%d head_write=%s session="s-1" '
+            'epoch=1 holder="h/r1" claim="c1" activity=%s state= current="root1" position=0 snapshots=%d dependents=0 took_ms=0.4'
+            % (logt(t), volume, gen, gen + 1, kind, activity, snapshots))
+
+
+# a restored target's first snapshot with nothing dirty: the root is unchanged, so the holder publishes the snapshot
+# with one HEAD write (head_write=snapshot-unchanged) and runs no cut, so it logs no cut-phases line
+UNCHANGED_SAMPLES = [sample(T0, 0, 0), sample(T0 + 1.6, 0, 0, 1, T0 + 1.5, phase="stage"), sample(T0 + 4, 0, 0)]
+UNCHANGED_CLI = bracket(T0 + 1, T0 + 3)
+UNCHANGED_HEAD = [head(T0 + 1.8, "session-begin", 2, "snap", 0), head(T0 + 2.5, "snapshot-unchanged", 3, "idle", 1)]
+
+
+class SnapshotUnchanged(unittest.TestCase):
+    def test_an_unchanged_snapshot_is_published_without_a_cut(self):
+        rows, v = run(UNCHANGED_SAMPLES, UNCHANGED_CLI, UNCHANGED_HEAD)
+        self.assertEqual([r["end"] for r in rows], ["no line"])
+        self.assertEqual(verdicts(v), {"CA1": "PASS", "CA2": "PASS", "CA3": "PASS"})
+        self.assertIn("snapshot-unchanged gen 3->4", v["CA3"][1][0])
+        self.assertIn("no commit", v["CA1"][1][0])
+
+    def test_an_unchanged_write_outside_the_window_is_not_borrowed(self):
+        before = [head(T0 + 0.5, "snapshot-unchanged", 3, "idle", 1)]
+        v = run(UNCHANGED_SAMPLES, UNCHANGED_CLI, before)[1]
+        self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"))
+
+    def test_another_volumes_unchanged_write_is_not_borrowed(self):
+        other = [head(T0 + 2.5, "snapshot-unchanged", 3, "idle", 1, volume="w")]
+        v = run(UNCHANGED_SAMPLES, UNCHANGED_CLI, other)[1]
+        self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"))
+
+    def test_a_write_that_left_no_snapshot_is_no_publication(self):
+        none = [head(T0 + 2.5, "snapshot-unchanged", 3, "idle", 0)]
+        self.assertEqual(run(UNCHANGED_SAMPLES, UNCHANGED_CLI, none)[1]["CA3"][0], "UNKNOWN")
+
+    def test_a_failed_command_still_fails(self):
+        v = run(UNCHANGED_SAMPLES, bracket(T0 + 1, T0 + 3, exit_=1), UNCHANGED_HEAD)[1]
+        self.assertEqual(v["CA3"][0], "FAIL")
+
+
 if __name__ == "__main__":
     unittest.main()
