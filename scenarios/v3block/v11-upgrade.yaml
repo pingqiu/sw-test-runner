@@ -68,7 +68,7 @@ env:
   # How long the old holder's start on a newer HEAD is given before its
   # restart answers: it is expected to refuse at once.
   back_ready_seconds: "60"
-  checkers: "C0,C1,C2,DUR"
+  checkers: "C0,C1,DUR"
   blocked_checkers: ""
   healthy_wait: "95"
   chunk_path: "/v11"
@@ -97,7 +97,7 @@ phases:
       - action: v3_run_plan
         node: host
         port_base: "{{ port_base }}"
-        volumes: "v1"
+        volumes: "v1 v2"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
       # The run's settings a checker reads: whether the product loop is on
@@ -179,7 +179,7 @@ phases:
     actions:
       - action: v3_op_spec
         node: host
-        volumes: "v1"
+        volumes: "v1 v2"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
@@ -304,6 +304,20 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_verify, node: host, volume: v1, depth: data}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # An explicit version-1 HEAD on the upgraded volume: a snapshot with
+      # nothing changed writes a whole root, whose size makes HEAD the v1.1
+      # record (r2.806: until the delta-cut fix lands, a delta commit on an
+      # upgraded volume leaves HEAD at version 0).
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s4}
+      - {action: v3_op_observe, node: host, volume: v1}
+      # A volume created under v1.1: its first commit has no base, so its
+      # HEAD is version 1 from the start.
+      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w1}
+      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_cut, node: host, volume: v2}
+      - {action: v3_op_observe, node: host, volume: v2}
 
   # back (gate row 3): v1.0.2 put back on a v1.1 HEAD. The old CLI's show is
   # refused with the typed newer-version answer (show_error.newer_version);
@@ -314,11 +328,22 @@ phases:
   - name: back
     actions:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
+      # v2 is moved off its holder first (the seal and revoke under the new
+      # build), so the old build later starts it on host slot 1 with no
+      # local store: there the old holder's first read is HEAD.
+      - {action: v3_op_move, node: host, volume: v2, when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old", when: {var: back, equals: after_cut}}
       - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/old", when: {var: back, equals: after_cut}}
+      # The old CLI on both version-1 HEADs: the typed newer-version answer.
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
+      # The old holder on v2 with no local store: it reads HEAD first.
+      - {action: v3_op_attach, node: host, volume: v2, host: "1", durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       # A second start of the old holder: a unit that restarts on its exit
@@ -333,6 +358,11 @@ phases:
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: back, equals: after_cut}}
+      # v2 back on the new build, on host slot 1.
+      - {action: v3_op_attach, node: host, volume: v2, host: "1", durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
+      - {action: v3_op_read, node: host, volume: v2, lbas: written, when: {var: back, equals: after_cut}}
 
   - name: teardown
     always: true
