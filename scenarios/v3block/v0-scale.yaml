@@ -37,11 +37,15 @@
 # Sizes beyond the product's create cap (256 GiB) and the holder's create
 # headroom refusal need the product build with the lab-only build tag
 # swblock_lab_bigvol (product PR #826): build_tags is passed to go build as
-# -tags, and recorded in the run header and in the build's build.tags. One
+# -tags, and recorded in the run header and in the build's build.tags. Such
+# a build must say its store format (store_format): v1.1 adds the product's
+# separate swblock_v11_format tag, and build-bins.sh refuses the build unless
+# every daemon reports that format's marker (v1.0: unless none does). One
 # host, run as root (kernel NVMe/TCP).
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
-#     -env weed=/path/weed -env port_base=22000 -env build_tags=swblock_lab_bigvol \
+#     -env weed=/path/weed -env port_base=22000 \
+#     -env build_tags=swblock_lab_bigvol,swblock_v11_format -env store_format=v1.1 \
 #     -env size_bytes=68719476736 -env durable_blocks=16777216 -env chunks=16384 \
 #     -env pattern=perchunk scenarios/v3block/v0-scale.yaml
 name: v3block-v0-scale
@@ -67,6 +71,9 @@ env:
   # go build tags of the product binaries ("": none; the lab build lifts the
   # create cap and the headroom guard).
   build_tags: ""
+  # The store format the run is for (v1.1, v1.0 or ""; a lab build must say
+  # it): checked against the daemons' -version markers by build-bins.sh.
+  store_format: ""
   # Bounds a large volume needs, each the runner's or the CLI's, never a
   # checker's: the cut's --timeout, the holder's start wait, the fill's I/O.
   cut_timeout: "300"
@@ -170,6 +177,7 @@ phases:
         env.SRC: "{{ product_src }}"
         env.PRE: "{{ prebuilt_bin }}"
         env.TAGS: "{{ build_tags }}"
+        env.STORE_FORMAT: "{{ store_format }}"
         cmd: |
           set -eu
           mkdir -p "$WORK/log"

@@ -16,6 +16,19 @@
 # build phase, run here per directory against that directory's own
 # checkout). A run with two builds (an upgrade: OUT bin/old from the old
 # checkout, bin/new from the new one) calls this once for each.
+#
+# STORE_FORMAT (environment: v1.1, v1.0 or empty) is the store format the
+# run is for, checked against what each daemon says it is built for (its
+# -version revision markers) before anything is published:
+#   - v1.1: blockmaster, blockvolume and sw-block each report the draft
+#     format's marker LAB BUILD(swblock_v11_format) (product build tag
+#     swblock_v11_format);
+#   - v1.0: none of them reports it;
+#   - empty: allowed only for a build that is not a lab cap build (no
+#     swblock_lab_bigvol in TAGS, no LAB BUILD(swblock_lab_bigvol) marker),
+#     so a lab run at a lifted size never takes a store format silently.
+# Each daemon's -version line is kept in OUT/build.version, and the format
+# in OUT/store.format.
 set -eu
 SRC=${1:?product checkout}; RUNNER=${2:?runner checkout}; OUT=${3:?out dir}; PREBUILT=${4:-}; TAGS=${5:-}
 case "$TAGS" in *[!A-Za-z0-9_,.-]*) echo "build tags $TAGS: letters, digits, _ . - and commas only" >&2; exit 2 ;; esac
@@ -62,6 +75,28 @@ else
   (cd "$SRC" && go build -o "$OUT/v3ctl" "./$(basename "$d")"); rm -r "$d"
   echo "binaries $OUT: built on this host"
 fi
+FMT=${STORE_FORMAT:-}
+case "$FMT" in ''|v1.0|v1.1) ;; *) echo "store format '$FMT': v1.1, v1.0 or empty" >&2; exit 2 ;; esac
+versions=""; lab=""
+case ",$TAGS," in *,swblock_lab_bigvol,*) lab=1 ;; esac
+for b in blockmaster blockvolume sw-block; do
+  v=$("$OUT/$b" -version 2>&1) || { echo "$b -version failed: $v: nothing published" >&2; exit 2; }
+  v=$(printf '%s\n' "$v" | head -1)
+  versions="$versions$b: $v
+"
+  case "$v" in *"LAB BUILD(swblock_lab_bigvol)"*) lab=1 ;; esac
+  case "$FMT:$v" in
+    v1.1:*"LAB BUILD(swblock_v11_format)"*) ;;
+    v1.1:*) echo "store format v1.1, but $b is not built for it (no LAB BUILD(swblock_v11_format) in '$v'; build with -tags ...,swblock_v11_format): nothing published" >&2; exit 2 ;;
+    v1.0:*"LAB BUILD(swblock_v11_format)"*) echo "store format v1.0, but $b is built for the draft v1.1 format ('$v'): nothing published" >&2; exit 2 ;;
+  esac
+done
+if [ -n "$lab" ] && [ -z "$FMT" ]; then
+  echo "a lab cap build (swblock_lab_bigvol) must say its store format: STORE_FORMAT=v1.1 (with the swblock_v11_format tag) or v1.0: nothing published" >&2; exit 2
+fi
+printf '%s' "$versions" > "$OUT/build.version"
+[ -z "$FMT" ] || echo "$FMT" > "$OUT/store.format"
+printf '%s' "$versions"
 echo "$head" > "$OUT/product.sha"
 [ -z "$TAGS" ] || echo "$TAGS" > "$OUT/build.tags"
 (cd "$OUT" && for b in $BINS; do printf '%s  %s\n' "$(sha256sum < "$b" | cut -c1-64)" "$b"; done > SHA256SUMS)
