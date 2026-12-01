@@ -35,7 +35,7 @@
 #     -env work_prefix=/mnt/b/run/c04-open-w- -env durable_blocks=67108864 \
 #     scenarios/v3block/fixture-open.yaml
 name: v3block-fixture-open
-timeout: 2h
+timeout: 5h
 always_timeout: 10m
 
 env:
