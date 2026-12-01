@@ -194,7 +194,8 @@ class Flags(unittest.TestCase):
         self.assertTrue(any('lookup' in f and 'c=64' in f for f in t['flags']), t['flags'])
 
     def test_a_p99_past_100_ms_is_the_ceiling(self):
-        h = Hist().op('LayoutStore.UpdateHead', 'measure', 'n300000', 300000, 64, [5 * MS] * 90 + [150 * MS] * 10)
+        h = Hist().op('LayoutStore.UpdateHead', 'measure', 'n300000', 300000, 64, [5 * MS] * 90 + [150 * MS] * 10,
+                      sub={'Filer.UpdateEntry': lambda d: d})
         t = mt.build(mt.load(h.write()))
         r = row(t, 'n300000', 'HEAD conditional update', 64)
         self.assertTrue(any('CEILING' in j for j in r['judged']), r['judged'])
@@ -259,7 +260,7 @@ class Ceiling(unittest.TestCase):
     def test_a_ceiling_at_a_middle_step_is_reported_with_its_first_crossing_n(self):
         h = Hist()
         for n, p99 in ((1_000_000, 20), (3_000_000, 150), (10_000_000, 60), (30_000_000, 140)):
-            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 64, [5 * MS] * 98 + [p99 * MS] * 2)
+            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 64, [5 * MS] * 98 + [p99 * MS] * 2, sub={'Filer.LookupEntry': lambda d: d})
         t = mt.build(mt.load(h.write()))
         c = [x for x in t['ceilings'] if x['measure'] == 'lookup' and x['c'] == 64]
         self.assertEqual(len(c), 1, t['ceilings'])
@@ -271,7 +272,7 @@ class Ceiling(unittest.TestCase):
     def test_no_crossing_reports_none(self):
         h = Hist()
         for n in (1_000_000, 3_000_000, 10_000_000):
-            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 1, [MS] * 100)
+            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 1, [MS] * 100, sub={'Filer.LookupEntry': lambda d: d})
         t = mt.build(mt.load(h.write()))
         c = [x for x in t['ceilings'] if x['measure'] == 'lookup' and x['c'] == 1][0]
         self.assertEqual(c['first_n'], 'none')
@@ -320,23 +321,40 @@ class Composite(unittest.TestCase):
         t = mt.build(mt.load(h.write()))
         r = row(t, 'n300000', 'list, a full shard', 1)
         self.assertEqual(r['per_call_p99_ns'], 150 * MS)
-        self.assertTrue(any('CEILING' in j and 'per call' in j for j in r['judged']), r['judged'])
+        self.assertTrue(any('CEILING' in j and 'filer call' in j for j in r['judged']), r['judged'])
         c = [x for x in t['ceilings'] if x['measure'] == 'list, a full shard'][0]
         self.assertEqual(c['first_n'], 300000)
 
 
-class OnlyPagedRowsAreComposite(unittest.TestCase):
-    """The ruling: only a paged operation is composite. The whole create is
-    one row, its total judged against the ceiling as before."""
+class CeilingPerFilerCall(unittest.TestCase):
+    """Review item 5: the ceiling is per filer call, for every row. A row's
+    whole operation is reported; the ceiling is judged on its filer calls
+    (each timed alone, of the row's outcome), never on an operation that is
+    more than one call."""
 
-    def test_the_whole_create_is_not_composite_and_its_total_is_judged(self):
-        h = Hist().op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [5 * MS] * 90 + [150 * MS] * 10,
-                      sub={'Blobs.Put': lambda d: d // 2, 'Filer.CreateEntry': lambda d: d // 2})
-        t = mt.build(mt.load(h.write()))
+    def create(self, put_ms, entry_ms, n=100):
+        h = Hist().op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [(put_ms + entry_ms) * MS] * n,
+                      sub={'Blobs.Put': lambda d: put_ms * MS, 'Filer.CreateEntry': lambda d: entry_ms * MS})
+        return mt.build(mt.load(h.write()))
+
+    def test_a_150_ms_create_of_75_ms_put_and_75_ms_createentry_is_not_a_ceiling(self):
+        t = self.create(75, 75)
         r = row(t, 'n300000', 'create (whole, with the needle)', 64)
-        self.assertFalse(r['composite'])
-        self.assertTrue(any(j.startswith('CEILING: p99 150.000') for j in r['judged']), r['judged'])
-        self.assertEqual(list(mt.COMPOSITE), ['list, a full shard'])
+        self.assertEqual((r['p99_ns'], r['per_call_p99_ns']), (150 * MS, 75 * MS))
+        self.assertFalse(any('CEILING' in j for j in r['judged']), r['judged'])
+        self.assertFalse(any('CEILING' in f for f in t['flags']), t['flags'])
+
+    def test_a_create_whose_createentry_passes_100_ms_is(self):
+        t = self.create(5, 150)
+        r = row(t, 'n300000', 'create (whole, with the needle)', 64)
+        self.assertTrue(any(j.startswith('CEILING: filer call p99 150.000') for j in r['judged']), r['judged'])
+
+    def test_a_row_with_no_filer_call_timed_is_not_judged_against_the_ceiling(self):
+        h = Hist().op('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, [150 * MS] * 10)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'lookup', 1)
+        self.assertFalse(any(j.startswith('CEILING') for j in r['judged']), r['judged'])
+        self.assertTrue(any('no filer call timed' in j for j in r['judged']), r['judged'])
 
 
 class AtThirtyMillion(unittest.TestCase):

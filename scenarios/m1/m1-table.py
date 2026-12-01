@@ -40,13 +40,13 @@ MEASURES = [
 ]
 LABEL = {m[0]: m for m in MEASURES}
 
-# Composite rows: paged operations, one filer call per page (the ruling:
-# the ceiling, p99 > 100 ms, is per filer call). A composite row's total is
-# reported and never judged against the ceiling; its per-call column (each
-# page's own call, timed alone) is. A full shard is one ListEntries per
-# page. Every other row is one operation, judged on its own p99.
+# The ceiling (p99 > 100 ms) is per FILER CALL, for every row: a row's
+# whole operation is reported, and its filer calls (each Filer.* sub-call,
+# timed alone, of the row's outcome) are judged. Composite rows are those
+# whose operation is more than one call; their total is never a filer call:
 COMPOSITE = {
-    'list, a full shard': ['Filer.ListEntries'],
+    'list, a full shard': 'one ListEntries per page',
+    'create (whole, with the needle)': 'Blobs.Put (an assign and a volume-server POST, not one filer call) and CreateEntry',
 }
 
 # The plan names some values at an N ("at 30 M"; the cold point is "at 30 M"
@@ -373,10 +373,9 @@ def make_row(point, n, label, op, phase, variant, field, c, cpls, outcome):
     # the whole group's outcome counts, as a result (the CAS refusal share at c > 1)
     r['ops_ok'], r['ops_refused'], r['ops_unknown'] = outs.count('ok'), outs.count('refused'), outs.count('unknown')
     r['refused_share'] = '%.4f' % (r['ops_refused'] / len(outs)) if outs else NR
-    if label in COMPOSITE:
-        r['per_call_count'], r['per_page_mean_ns'] = NR, None
-        for name, _ in QUANTILES:
-            r['per_call_' + name + '_ns'] = None
+    r['per_call_count'], r['per_page_mean_ns'] = NR, None
+    for name, _ in QUANTILES:
+        r['per_call_' + name + '_ns'] = None
     if not vals:
         r['count'] = NR
         for name, _ in QUANTILES:
@@ -387,21 +386,27 @@ def make_row(point, n, label, op, phase, variant, field, c, cpls, outcome):
     for name, q in QUANTILES:
         r[name + '_ns'] = nearest_rank(s, q)
         r[name] = ms(r[name + '_ns'])
-    if label in COMPOSITE:
+    # the row's filer calls: its own samples when they are a filer call's,
+    # else every Filer.* sub-call of its operations, by the call's own outcome
+    if field.startswith('Filer.'):
+        calls = s
+    else:
         calls = sorted(x.get('ns', 0) for cp in cpls if cp.get('outcome') == outcome
-                       for x in (cp.get('sub') or []) if x.get('m') in COMPOSITE[label] and x.get('o') == outcome)
+                       for x in (cp.get('sub') or []) if str(x.get('m', '')).startswith('Filer.') and x.get('o') == outcome)
+    if calls:
         r['per_call_count'] = len(calls)
         for name, q in QUANTILES:
             r['per_call_' + name + '_ns'] = nearest_rank(calls, q)
-        mine = [cp for cp in cpls if cp.get('outcome') == outcome]
-        pages = sum(cp.get('pages') or 0 for cp in mine)
-        r['per_page_mean_ns'] = sum(cp['dur_ns'] for cp in mine) // pages if pages else None
+    mine = [cp for cp in cpls if cp.get('outcome') == outcome]
+    pages = sum(cp.get('pages') or 0 for cp in mine)
+    if variant == 'full' and pages:
+        r['per_page_mean_ns'] = sum(cp['dur_ns'] for cp in mine) // pages
     return r
 
 
 def ceiling_p99(r):
-    """The p99 the ceiling judges: a composite row's per-call p99, else the row's."""
-    return r.get('per_call_p99_ns') if r.get('composite') else r['p99_ns']
+    """The p99 the ceiling judges: the row's filer calls' (None: none timed)."""
+    return r.get('per_call_p99_ns')
 
 
 def named_n(src, text):
@@ -447,9 +452,11 @@ def judge_rows(rows, top, flags):
             if label == r['measure'] and (c is None or c == r['c']) and where in ('ladder', 'top') and r['outcome'] != 'ok':
                 r['prediction'].append('%s: %s' % (src, text))
         p99 = ceiling_p99(r)
-        if p99 is not None and p99 > CEILING_NS:
-            what = 'per call p99' if r.get('composite') else 'p99'
-            flag(r, 'CEILING: %s %s ms > 100 ms (the per-filer limit, at this N)' % (what, ms(p99)))
+        if p99 is None:
+            if r['count'] != NR:
+                r['judged'].append('no filer call timed: the ceiling is not judged')
+        elif p99 > CEILING_NS:
+            flag(r, 'CEILING: filer call p99 %s ms > 100 ms (the per-filer limit, at this N)' % ms(p99))
     idx = {(r['point'], r['measure'], r['c']): r for r in rows if r['outcome'] == 'ok'}
     for r in rows:
         if r.get('unjudged'):
@@ -493,8 +500,7 @@ def ceiling_rows(rows, flags):
         if p99 is not None and p99 > CEILING_NS:
             if not e['crossed']:
                 e['first_n'] = n
-                flags.append('CEILING: %s c=%s first crossed at N=%d (%s %s ms)' % (
-                    r['measure'], r['c'], n, 'per call p99' if r.get('composite') else 'p99', ms(p99)))
+                flags.append('CEILING: %s c=%s first crossed at N=%d (filer call p99 %s ms)' % (r['measure'], r['c'], n, ms(p99)))
             e['crossed'].append(r['point'])
     return list(out.values())
 
@@ -609,20 +615,19 @@ def render_md(t):
          'outcome: a prediction for a successful operation reads its ok samples only; refused and unknown have their own rows '
          '(unknown: reported, never judged). Times in ms. '
          'OFF: more than 25%% outside the plan\'s prediction; CEILING: a p99 over 100 ms. "%s": the history lacks the source.' % NR, '']
-    L += ['Composite rows (paged operations, one filer call per page): %s. Their p50, p99 and p99.9 are the whole operation, reported '
-          'and never judged against the per-call ceiling; their "per call" column (each call timed alone: %s) is, and a full '
-          'shard also shows its mean per page (total / pages). Values the plan names at 30 M (and the cold point, named at 30 M) '
-          'are judged only when the top step is 30 M.' % (', '.join(COMPOSITE), '; '.join('%s: %s' % (k, ' and '.join(v)) for k, v in COMPOSITE.items())), '']
-    L += ['## Operations', '', '| point | N | measure | c | outcome | count | operations ok / refused / unknown | p50 | p99 | p99.9 | per call p50 / p99 / p99.9 (calls) | prediction | judged |',
+    L += ['The ceiling (p99 > 100 ms) is per filer call, for every row: each row reports its whole operation (p50, p99, '
+          'p99.9) and is judged on its "filer call" column (each Filer.* call timed alone, of the row\'s outcome). Composite '
+          'rows, whose operation is more than one call: %s; a full shard also shows its mean per page (total / pages). Values '
+          'the plan names at 30 M (and the cold point, named at 30 M) are judged only when the top step is 30 M.' % (
+              '; '.join('%s (%s)' % kv for kv in COMPOSITE.items())), '']
+    L += ['## Operations', '', '| point | N | measure | c | outcome | count | operations ok / refused / unknown | p50 | p99 | p99.9 | filer call p50 / p99 / p99.9 (calls) | prediction | judged |',
           '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for r in t['rows']:
         oru = '%s / %s / %s' % (r['ops_ok'], r['ops_refused'], r['ops_unknown'])
         point = r['point'] + (' (%s)' % r['cold'] if 'cold' in r else '')
-        pc = '-'
-        if r.get('composite'):
-            pc = '%s / %s / %s (%s)' % (ms(r['per_call_p50_ns']), ms(r['per_call_p99_ns']), ms(r['per_call_p999_ns']), r['per_call_count'])
-            if r.get('per_page_mean_ns'):
-                pc += '; mean per page %s' % ms(r['per_page_mean_ns'])
+        pc = '%s / %s / %s (%s)' % (ms(r['per_call_p50_ns']), ms(r['per_call_p99_ns']), ms(r['per_call_p999_ns']), r['per_call_count'])
+        if r.get('per_page_mean_ns'):
+            pc += '; mean per page %s' % ms(r['per_page_mean_ns'])
         L.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |' % (
             point, r['n'], r['measure'] + (' (composite)' if r.get('composite') else ''), r['c'], r['outcome'], r['count'], oru, r['p50'], r['p99'], r['p999'], pc,
             '<br>'.join(r['prediction']) or '-', '<br>'.join(r['judged']) or '-'))
