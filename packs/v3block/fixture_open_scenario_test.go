@@ -89,7 +89,8 @@ func TestFixtureOpenScenarioLoadsAndChangesNothing(t *testing.T) {
 // stop, the three release binaries are installed from bin/old BEFORE the
 // master's swap and the holder's restart, both checked against bin/old. The
 // reads and verify run on each build, and the HEAD check after each.
-func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
+func fixtureOpenSequence(t *testing.T, legs string) []string {
+	t.Helper()
 	s, err := tr.ParseFile(fixtureOpenScenario)
 	if err != nil {
 		t.Fatal(err)
@@ -97,6 +98,9 @@ func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
 	var seq []string
 	for _, p := range s.Phases {
 		for _, a := range p.Actions {
+			if a.When != nil && a.When.Var == "legs" && a.When.Equals != legs {
+				continue
+			}
 			step := a.Action
 			switch a.Action {
 			case "v3_op_attach", "v3_op_swap", "v3_op_restart_holder":
@@ -109,8 +113,8 @@ func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
 					step = "spec=fixture"
 				case strings.Contains(a.Params["env.CHECK"], "head-v10-check.py"):
 					step = "head-check"
-				case strings.Contains(a.Params["cmd"], `cp "$WORK/bin/new/$b" "$WORK/bin/host/$b"`):
-					step = "host=new"
+				case strings.Contains(a.Params["cmd"], `cp "$WORK/bin/$first/$b" "$WORK/bin/host/$b"`):
+					step = "host=first"
 				default:
 					continue
 				}
@@ -120,8 +124,13 @@ func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
 			seq = append(seq, p.Name+":"+step)
 		}
 	}
+	return seq
+}
+
+func TestFixtureOpenScenarioOpensOnTheCandidateThenTheRelease(t *testing.T) {
+	seq := fixtureOpenSequence(t, "both")
 	want := []string{
-		"build:host=new",
+		"build:host=first",
 		"master:v3_op_spec", "master:spec=fixture",
 		"open-new:v3_op_attach@new", "open-new:v3_op_read", "open-new:v3_op_verify", "open-new:v3_op_cut", "open-new:head-check",
 		"back-to-old:v3_op_kill_term", "back-to-old:v3_op_stop_master",
@@ -154,5 +163,22 @@ func TestFixtureOpenExecCommandsRunUnderPOSIXSh(t *testing.T) {
 				t.Errorf("phase %s: exec does not parse under sh: %v: %s", p.Name, err, out)
 			}
 		}
+	}
+}
+
+// legs=old runs the release leg alone, on a HEAD a candidate leg already
+// wrote: bin/host starts as the release, no candidate step and no swap runs,
+// the release's holder attaches checked against bin/old, then the reads,
+// the verify and the HEAD check.
+func TestFixtureOpenScenarioRunsTheReleaseLegAlone(t *testing.T) {
+	seq := fixtureOpenSequence(t, "old")
+	want := []string{
+		"build:host=first",
+		"master:v3_op_spec", "master:spec=fixture",
+		"back-to-old:v3_op_attach@old",
+		"back-to-old:v3_op_read", "back-to-old:v3_op_verify", "back-to-old:head-check",
+	}
+	if !slices.Equal(seq, want) {
+		t.Errorf("order:\n got %v\nwant %v", seq, want)
 	}
 }

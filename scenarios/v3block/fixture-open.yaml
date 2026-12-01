@@ -63,6 +63,12 @@ env:
   # Observations the read-back must judge: two on the candidate (after the
   # attach and after the cut) and one on the release.
   min_observes: "3"
+  # Which legs run: "both" (the candidate opens the fixture, then the
+  # release opens the HEAD the candidate wrote) or "old" (the release leg
+  # alone, on a fixture a "both" run's candidate leg already opened: its
+  # holder attaches on bin/old directly). An "old" run sets min_reads 16 and
+  # min_observes 1 (one build's reads and its observation).
+  legs: "both"
   cut_timeout: "600"
   attach_ready_seconds: "1800"
   verify_minutes: "120"
@@ -78,6 +84,9 @@ env:
   root: "{{ fixture_work }}/vol"
   client: "c1"
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  legs: ["both", "old"]
 
 topology:
   nodes:
@@ -154,12 +163,15 @@ phases:
         env.NEW: "{{ product_src_new }}"
         env.OLDPRE: "{{ prebuilt_bin_old }}"
         env.NEWPRE: "{{ prebuilt_bin_new }}"
+        env.LEGS: "{{ legs }}"
         cmd: |
           set -eu
           mkdir -p "$WORK/log" "$WORK/bin/host"
           bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE"
-          for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/new/$b" "$WORK/bin/host/$b"; done
-          cp "$WORK/bin/new/product.sha" "$WORK/product.sha"
+          first=new
+          [ "$LEGS" = old ] && first=old
+          for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/$first/$b" "$WORK/bin/host/$b"; done
+          cp "$WORK/bin/$first/product.sha" "$WORK/product.sha"
 
   # weed on the fixture's directories, with fixture-snapshots.yaml's flags
   # (its weed_volume_size_mb and weed_volume_max defaults: 1024, 0).
@@ -236,15 +248,16 @@ phases:
   # The candidate opens the volume the release wrote.
   - name: open-new
     actions:
-      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_observe, node: host, volume: v1, files: skipped}
-      - {action: v3_op_read, node: host, volume: v1, lbas: "{{ read_lbas }}"}
-      - {action: v3_op_verify, node: host, volume: v1, timeout_minutes: "{{ verify_minutes }}"}
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", check_bin_dir: "{{ work }}/bin/new", when: {var: legs, equals: both}}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, when: {var: legs, equals: both}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: "{{ read_lbas }}", when: {var: legs, equals: both}}
+      - {action: v3_op_verify, node: host, volume: v1, timeout_minutes: "{{ verify_minutes }}", when: {var: legs, equals: both}}
       # No dirt: the cut changes no block; the candidate writes HEAD.
-      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
-      - {action: v3_op_observe, node: host, volume: v1, files: skipped}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}", when: {var: legs, equals: both}}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, when: {var: legs, equals: both}}
       - action: exec
         node: host
+        when: {var: legs, equals: both}
         timeout: 1m
         env.CHECK: "{{ runner_src }}/scenarios/v3block/head-v10-check.py"
         env.FP: "127.0.0.1:{{ weed_filer_port }}"
@@ -255,13 +268,16 @@ phases:
   # Back to the release, on the HEAD the candidate wrote (r2.771 b).
   - name: back-to-old
     actions:
-      - {action: v3_op_kill_term, node: host, process: "blockvolume:0"}
-      - {action: v3_op_stop_master, node: host}
-      - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/old"}
-      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old"}
-      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/old"}
-      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/old"}
-      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", ready_seconds: "{{ attach_ready_seconds }}", check_bin_dir: "{{ work }}/bin/old"}
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: legs, equals: both}}
+      - {action: v3_op_stop_master, node: host, when: {var: legs, equals: both}}
+      - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/old", when: {var: legs, equals: both}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old", when: {var: legs, equals: both}}
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/old", when: {var: legs, equals: both}}
+      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/old", when: {var: legs, equals: both}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", ready_seconds: "{{ attach_ready_seconds }}", check_bin_dir: "{{ work }}/bin/old", when: {var: legs, equals: both}}
+      # The release leg alone: the release's master is already up (bin/host
+      # started as bin/old); its holder attaches on the HEAD a candidate wrote.
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", check_bin_dir: "{{ work }}/bin/old", when: {var: legs, equals: old}}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped}
       - {action: v3_op_read, node: host, volume: v1, lbas: "{{ read_lbas }}"}
       - {action: v3_op_verify, node: host, volume: v1, timeout_minutes: "{{ verify_minutes }}"}
