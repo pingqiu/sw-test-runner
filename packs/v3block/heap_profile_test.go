@@ -8,6 +8,7 @@ package v3block
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,12 +44,21 @@ func (n *heapNode) RunRoot(ctx context.Context, cmd string) (string, string, int
 
 func heapRun(t *testing.T, node *heapNode, params map[string]string) (map[string]string, error, []tr.HistoryRecord) {
 	t.Helper()
+	return heapRunVols(t, node, params, nil)
+}
+
+// heapRunVols is heapRun with the volumes changed first (mut, when set).
+func heapRunVols(t *testing.T, node *heapNode, params map[string]string, mut func([]*opVolume)) (map[string]string, error, []tr.HistoryRecord) {
+	t.Helper()
 	old := opNode
 	opNode = func(*tr.ActionContext, string) (runner, error) { return node, nil }
 	defer func() { opNode = old }()
 	actx := &tr.ActionContext{Vars: eqBaseVars(), Log: func(string, ...interface{}) {}}
 	vs := eqVolumes()
 	vs[0].PID, vs[0].PIDStart = "4242", "100"
+	if mut != nil {
+		mut(vs)
+	}
 	for _, v := range vs {
 		saveVolume(actx, v)
 	}
@@ -187,5 +197,62 @@ func TestHeapProfileOutcomes(t *testing.T) {
 	_, err, recs := heapRun(t, &heapNode{starts: []string{"start 100\n"}}, map[string]string{"gc": "maybe"})
 	if err == nil || len(invokes(recs)) != 0 {
 		t.Errorf("gc maybe: %v %v", err, recs)
+	}
+}
+
+// The GET runs where the holder's status listener is: inside its host's
+// network namespace when it has one (T8's host 0: the listener is on the
+// namespace's loopback), as every holder-side read there does
+// (declared.NetnsCommand); the identity reads stay in the root namespace
+// (/proc is the machine's). Without a namespace the command is the plain
+// one. Red control: a namespace name ip netns would not take is refused,
+// nothing fetched, never run in the root namespace instead.
+func TestHeapProfileNetns(t *testing.T) {
+	fetchOf := func(n *heapNode) string {
+		for _, c := range n.calls {
+			if strings.Contains(c, "/debug/pprof/heap") {
+				return c
+			}
+		}
+		return ""
+	}
+	good := func() *heapNode { return &heapNode{starts: []string{"start 100\n"}, fetch: "0 200 0 500\n"} }
+
+	plain := good()
+	ret, err, recs := heapRun(t, plain, nil)
+	if err != nil || ret["value"] != tr.OutcomeOK {
+		t.Fatalf("root namespace: %v %v", ret, err)
+	}
+	if pf := fetchOf(plain); strings.Contains(pf, "ip netns") || !strings.HasPrefix(pf, "mkdir -p ") {
+		t.Errorf("root namespace: the fetch is not the plain command: %s", pf)
+	}
+	if _, ok := invokes(recs)[0].Args["netns"]; ok {
+		t.Errorf("root namespace: the invoke records a namespace: %v", invokes(recs)[0].Args)
+	}
+
+	in := good()
+	ret, err, recs = heapRunVols(t, in, nil, func(vs []*opVolume) { vs[0].Hosts[0].Netns = "v0-ns0" })
+	if err != nil || ret["value"] != tr.OutcomeOK {
+		t.Fatalf("namespace: %v %v %v", ret, err, recs)
+	}
+	if f := fetchOf(in); !strings.HasPrefix(f, "ip netns exec v0-ns0 sh -c ") {
+		t.Errorf("namespace: the fetch does not enter v0-ns0: %s", f)
+	}
+	for _, c := range in.calls {
+		if strings.Contains(c, "/proc/4242") && strings.Contains(c, "ip netns") {
+			t.Errorf("an identity read entered the namespace: %s", c)
+		}
+	}
+	if a := invokes(recs)[0].Args; a["netns"] != "v0-ns0" {
+		t.Errorf("invoke does not record the namespace: %v", a)
+	}
+
+	bad := good()
+	ret, err, recs = heapRunVols(t, bad, nil, func(vs []*opVolume) { vs[0].Hosts[0].Netns = "bad ns;x" })
+	if err != nil || ret["value"] != tr.OutcomeRefused || fetchOf(bad) != "" {
+		t.Errorf("a malformed namespace: %v %v, fetch %q", ret, err, fetchOf(bad))
+	}
+	if cs := completes(recs); len(cs) != 1 || !strings.Contains(fmt.Sprint(cs[0].Result["detail"]), "namespace") {
+		t.Errorf("a malformed namespace: %v", recs)
 	}
 }

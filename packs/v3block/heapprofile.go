@@ -5,9 +5,15 @@ package v3block
 // swblock_lab_bigvol serves GET /debug/pprof/heap on its existing status
 // listener (the --status-addr the attach passed), loopback clients only;
 // a release build has no such route (product PR #849; the cites are in the
-// exception's entry). The runner GETs it from that listener, from the
-// holder's own host (its network namespace, if any), and maps the product's
-// answer:
+// exception's entry). The runner GETs it from that listener with curl. When
+// the holder's current host lives in a network namespace (T8's host 0, the
+// volume's netns field, the {{volume.netns}} / {{process.netns}} of the
+// declared holder actions), the GET runs inside it as those actions' reads
+// do (ip netns exec <netns> sh -c '<command>', declared.InNetns): the
+// listener is on that namespace's loopback. Otherwise it runs in the root
+// namespace. A namespace name ip netns would not take is refused, nothing
+// asked. The identity reads stay in the root namespace (/proc is the
+// machine's). It maps the product's answer:
 //
 //   ok       HTTP 200 and the body a complete gzip stream (gzip -t; a pprof
 //            profile is gzip-compressed) of more than 0 bytes, saved as
@@ -16,7 +22,8 @@ package v3block
 //            identity is read before and after the GET: the same process.
 //   refused  404 (no route: a release build, or a product without the
 //            route), 403 (the route's loopback refusal), or nothing asked
-//            (no holder identity recorded, or it is not running).
+//            (no holder identity recorded, or it is not running, or a
+//            malformed namespace name).
 //   unknown  anything else: a curl failure (timeout, connection), another
 //            status, a 200 whose body is short or not a complete gzip
 //            stream, another process at the pid after the GET.
@@ -25,7 +32,8 @@ package v3block
 // only when complete; nothing is deleted. Params: volume, gc (true: ?gc=1,
 // a full GC first, the product page's form for live allocations),
 // timeout_seconds (60, curl's --max-time). Recorded as an operation of the
-// environment (verb heap_profile, Env.HeapProfile) on the volume.
+// environment (verb heap_profile, Env.HeapProfile) on the volume; its args
+// name the status address, gc and, when it has one, the host's netns.
 
 import (
 	"context"
@@ -35,6 +43,7 @@ import (
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/actions"
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 func init() {
@@ -70,13 +79,22 @@ func v3OpHeapProfile(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 		url += "?gc=1"
 	}
 	args := map[string]any{"status_addr": h.Status, "gc": gc}
+	if h.Netns != "" {
+		args["netns"] = h.Netns
+	}
 	pid, start := v.PID, v.PIDStart
 	return recordBounded(ctx, actx, e, "heap_profile", v.Name, args, func(ctx context.Context) (string, map[string]any) {
 		if !digits.MatchString(pid) || !digits.MatchString(start) {
 			return tr.OutcomeRefused, map[string]any{"detail": "no holder identity recorded: nothing asked"}
 		}
 		res := map[string]any{"pid": pid, "pid_start": start}
-		hn := hostNode(node, h)
+		// Not hostNode: it falls back to the root namespace on a name it
+		// cannot use, and this GET must reach the holder's own listener.
+		hn, nerr := declared.InNetns(node, h.Netns)
+		if nerr != nil {
+			res["detail"] = "the holder's host namespace: " + nerr.Error() + ": nothing asked"
+			return tr.OutcomeRefused, res
+		}
 		if got, state := procStart(ctx, node, pid); state != procRunning || got != start {
 			if state == procUnreadable {
 				res["detail"] = "the holder's identity could not be read: nothing asked"
