@@ -503,6 +503,15 @@ class SnapshotUnchanged(unittest.TestCase):
         v = run(UNCHANGED_SAMPLES, UNCHANGED_CLI, neighbour)[1]
         self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"))
 
+    def test_a_write_at_the_next_attempts_start_credits_only_that_attempt(self):
+        # intervals are half-open, [start, next start): a write exactly at attempt 2's start is attempt 2's alone, so
+        # attempt 1 (no line, nothing dirty) is still unexplained
+        two = [sample(T0, 0, 0), sample(T0 + 1.2, 0, 0, 1, T0 + 1.1, phase="stage"),
+               sample(T0 + 2.1, 0, 0, 2, T0 + 2.0, phase="stage"), sample(T0 + 4, 0, 0)]
+        v = run(two, bracket(T0 + 1, T0 + 3), [head(T0 + 2.0, "snapshot-unchanged", 3, "idle", 1)])[1]
+        self.assertEqual(v["CA1"][0], "UNKNOWN")
+        self.assertEqual([f.split(" has")[0] for f in v["CA1"][1]], ["attempt 1"])
+
     def test_an_unchanged_write_does_not_excuse_a_dirty_attempt(self):
         # an attempt with eight dirty candidates ran without a line: an unchanged snapshot in the window proves nothing
         # about that attempt's commit, so it stays UNKNOWN
