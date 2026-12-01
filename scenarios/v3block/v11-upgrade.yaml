@@ -306,7 +306,7 @@ phases:
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
       # An explicit version-1 HEAD on the upgraded volume: a snapshot with
       # nothing changed writes a whole root, whose size makes HEAD the v1.1
-      # record (r2.806: until the delta-cut fix lands, a delta commit on an
+      # record (until the delta-cut fix lands, a delta commit on an
       # upgraded volume leaves HEAD at version 0).
       - {action: v3_op_snapshot, node: host, volume: v1, name: s4}
       - {action: v3_op_observe, node: host, volume: v1}
