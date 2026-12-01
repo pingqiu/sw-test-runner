@@ -92,8 +92,11 @@ func (s *vsSet) cli() string { return s.Bin + "/sw-block" }
 // field 22 of /proc/PID/stat: field 20 after the ") " that ends the command name) to $IDENT, atomically, and then
 // exec's the holder, which keeps both the pid and the start time. The identity is the process's own, read before the
 // holder runs, so no later read can name a process that reused the pid.
-const holderLaunchIdent = `r=$(cat /proc/$$/stat); r=${r##*) }; s=$(printf "%s\n" "$r" | cut -d" " -f20); ` +
-	`printf "%s %s\n" "$$" "$s" > "$IDENT.tmp" && mv "$IDENT.tmp" "$IDENT"; exec "$0" "$@"`
+// The holder runs only after its receipt is published: an unreadable or malformed own start, or a receipt that cannot
+// be written or renamed, exits instead, so no holder ever runs without the identity that registers it.
+const holderLaunchIdent = `r=$(cat /proc/$$/stat) || exit 1; r=${r##*) }; s=$(printf "%s\n" "$r" | cut -d" " -f20); ` +
+	`case $s in ""|*[!0-9]*) exit 1;; esac; ` +
+	`printf "%s %s\n" "$$" "$s" > "$IDENT.tmp" && mv "$IDENT.tmp" "$IDENT" && exec "$0" "$@"; exit 1`
 
 // holderLaunchCmd starts a holder in the background through holderLaunchIdent and prints the identity it reported,
 // "PID START" (at most 5 s; it fails when none came). A stale identity file is removed first.
