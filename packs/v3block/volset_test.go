@@ -437,7 +437,7 @@ clock=[0.0,1.0,4.0,5.0,6.0,7.0,8.0]
 def fakeopen(path,*args,**kw):
     if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
     if path==sys.argv[4]:
-        scans[0]+=1; return io.StringIO("1\n")
+        scans[0]+=1; return io.StringIO("1 777\n")
     if path=="/proc/1/cmdline": return io.BytesIO(b"/owned/blockvolume\0")
     if path=="/proc/1/stat":
         if step==3: raise OSError("vanished")
@@ -495,7 +495,7 @@ func samplerRun(t *testing.T, py, path, out string, env ...string) ([]byte, erro
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := os.Stat(out + ".holders"); os.IsNotExist(err) {
-		if err := os.WriteFile(out+".holders", []byte("1\n"), 0o644); err != nil {
+		if err := os.WriteFile(out+".holders", []byte("1 777\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -640,7 +640,7 @@ step=0
 def stat(start): return io.StringIO("1 (x) S "+" ".join(["0"]*18)+" "+start+" 0")
 def fakeopen(path,*args,**kw):
     if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
-    if path==sys.argv[4]: return io.StringIO("1\n2\n" if step>=2 else "1\n")
+    if path==sys.argv[4]: return io.StringIO("1 777\n2 555\n" if step>=2 else "1 777\n")
     if path=="/proc/1/cmdline": return io.BytesIO(b"/other/process\0" if step>=2 else b"/owned/blockvolume\0")
     if path=="/proc/1/stat": return stat("999" if step>=2 else "777")
     if path=="/proc/1/status": return io.StringIO("VmRSS: 1024 kB\n")
@@ -680,7 +680,7 @@ def fakeopen(path,*args,**kw):
     if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
     if path==sys.argv[4]:
         if step==6: raise OSError("unreadable list")
-        return io.StringIO("1\n7\n9\n" if step>=5 else "1\n7\n")
+        return io.StringIO("1 100\n7 700\n9 900\n" if step>=5 else "1 100\n7 700\n")
     if path in ("/proc/1/cmdline","/proc/9/cmdline"): return io.BytesIO(b"/owned/blockvolume\0")
     if path=="/proc/7/cmdline": return io.BytesIO(b"/other/process\0")
     if path=="/proc/1/stat": return stat("100")
@@ -713,9 +713,9 @@ os.path.exists=lambda p: step>=12 if p==sys.argv[3] else realexists(p)
 func TestAttachFailsWhenTheHolderCannotBeListed(t *testing.T) {
 	s := &vsSet{Bin: "/b", Root: "/w/vol"}
 	v := &vsVolume{Name: "v001", LayoutID: "0011223344556677", Hosts: [2]setVsHost{{Server: "a-v001", Status: "127.0.0.1:1"}}}
-	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("holders.pids", fakeAnswer{code: 1})
+	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("/proc/4242/stat", ok("123456\n")).on("holders.pids", fakeAnswer{code: 1})
 	o := s.attach(context.Background(), n, v, 0, time.Second)
-	if o.Result != "unknown" || !strings.Contains(o.Detail, "could not be registered") || !n.issued("echo 4242 >> /w/vol/holders.pids") {
+	if o.Result != "unknown" || !strings.Contains(o.Detail, "could not be registered") || !n.issued("echo 4242 123456 >> /w/vol/holders.pids") {
 		t.Fatalf("outcome %+v calls %v", o, n.calls)
 	}
 }
@@ -852,5 +852,80 @@ func TestWriteRoundJudgesEachBlockOnItsOwnReceipt(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A registered holder is its pid AND the start time its launch read: a later process on the same pid, even of the
+// same binary, is never credited. A registry line without its start is malformed,
+// counted as a list error, and admits nothing.
+func TestHostSamplerAdmitsOnlyTheRegisteredStart(t *testing.T) {
+	got := samplerHarness(t, `import builtins,io,os,sys,time
+realopen=builtins.open; reallist=os.listdir; realexists=os.path.exists
+step=0
+def stat(start): return io.StringIO("1 (x) S "+" ".join(["0"]*18)+" "+start+" 0")
+def fakeopen(path,*args,**kw):
+    if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
+    if path==sys.argv[4]: return io.StringIO("1 777\n2\n")
+    if path in ("/proc/1/cmdline","/proc/2/cmdline"): return io.BytesIO(b"/owned/blockvolume\0")
+    if path=="/proc/1/stat": return stat("900" if step>=3 else "777")
+    if path=="/proc/1/status": return io.StringIO("VmRSS: %d kB\n"%(9999999 if step>=3 else 1024))
+    if path=="/proc/2/stat": return stat("555")
+    if path=="/proc/2/status": return io.StringIO("VmRSS: 4096 kB\n")
+    return realopen(path,*args,**kw)
+def listing(path):
+    if path=="/proc": raise AssertionError("the sampler listed /proc")
+    if path in ("/proc/1/fd","/proc/2/fd"): return [0,1]
+    return reallist(path)
+def sleep(n):
+    global step
+    step+=1
+builtins.open=fakeopen; os.listdir=listing; time.sleep=sleep
+time.monotonic=lambda: float(step)
+os.path.exists=lambda p: step>=8 if p==sys.argv[3] else realexists(p)
+`)
+	if got.RSS != 1 {
+		t.Fatalf("credited rss %v MiB: want only the registered holder before its pid was reused (1 MiB)", got.RSS)
+	}
+	if got.ListErrors < 1 {
+		t.Fatalf("a registry line without its start time was not counted: %+v", got)
+	}
+}
+
+// A holder registry the sampler could not read leaves the holder coverage unknown: the public result says how many
+// reads failed and never calls the maxima complete.
+func TestHostResultCountsListErrorsAsIncomplete(t *testing.T) {
+	res := hostResult(hostPeak{Samples: 7, MaxGap: 1, Elapsed: 7, Complete: true, ListErrors: 1})
+	if res["list_errors"] != "1" || res["holder_maxima_complete"] != "false" {
+		t.Fatalf("list_errors=%q holder_maxima_complete=%q: want 1 and false", res["list_errors"], res["holder_maxima_complete"])
+	}
+	if hostResult(hostPeak{Samples: 7, MaxGap: 1, Elapsed: 7, Complete: true})["holder_maxima_complete"] != "true" {
+		t.Fatal("a clean run is not complete")
+	}
+}
+
+// The sampler starts with an existing (possibly empty) registry, so the time before the first attach is not a list
+// error.
+func TestHostSamplerStartCreatesTheRegistry(t *testing.T) {
+	s := &vsSet{Bin: "/b", Root: "/w/vol"}
+	cmd := hostSamplerStartCmd(s, "/w/vol/host-samples.json", "/w/vol/host-samples.json.stop", "")
+	touch, launch := strings.Index(cmd, "touch "+shellQuote(s.holdersFile())), strings.Index(cmd, "setsid python3")
+	if touch < 0 || launch < 0 || touch > launch {
+		t.Fatalf("the start command does not create the registry before the sampler: %s", cmd)
+	}
+}
+
+// attach registers the started holder as "PID START", the start time read from /proc right after the launch; a start
+// it cannot read fails the start like a failed registration.
+func TestAttachRegistersThePidWithItsStartTime(t *testing.T) {
+	s := &vsSet{Bin: "/b", Root: "/w/vol"}
+	v := &vsVolume{Name: "v001", LayoutID: "0011223344556677", Hosts: [2]setVsHost{{Server: "a-v001", Status: "127.0.0.1:1"}}}
+	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("/proc/4242/stat", ok("123456\n")).on("holders.pids", fakeAnswer{code: 1})
+	s.attach(context.Background(), n, v, 0, time.Second)
+	if !n.issued("echo 4242 123456 >> /w/vol/holders.pids") {
+		t.Fatalf("the holder was not registered with its start time: %v", n.calls)
+	}
+	n2 := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("/proc/4242/stat", fakeAnswer{code: 1})
+	if o := s.attach(context.Background(), n2, v, 0, time.Second); o.Result != "unknown" || !strings.Contains(o.Detail, "start time") {
+		t.Fatalf("an unreadable start time: %+v, want unknown naming the start time", o)
 	}
 }

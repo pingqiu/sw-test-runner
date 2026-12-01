@@ -24,7 +24,7 @@ step=0
 def stat(start,u,c=0): return io.StringIO("1 (x) S "+" ".join(["0"]*10)+" %d 0 %d 0 "%(u,c)+" ".join(["0"]*4)+" "+start+" 0")
 def fakeopen(path,*args,**kw):
     if path=="/proc/stat": return io.StringIO("cpu %d 0 0 %d 0"%(100*(step+1),50*(step+1)))
-    if path==sys.argv[4]: return io.StringIO("1\n9\n" if step>=5 else "1\n")
+    if path==sys.argv[4]: return io.StringIO("1 100\n9 900\n" if step>=5 else "1 100\n")
     if path in ("/proc/1/cmdline","/proc/9/cmdline"): return io.BytesIO(b"/owned/blockvolume\0")
     if path=="/proc/1/stat": return stat("100",10*step)
     if path=="/proc/9/stat": return stat("900",1000+5*step)
