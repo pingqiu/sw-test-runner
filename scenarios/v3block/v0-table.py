@@ -28,12 +28,18 @@ last before it of that volume.
                 the other.
   holder_memory_limit_mib
                 the Go soft memory limit (MiB) of the holder serving the
-                row's volume: the args.holder_memory_limit_mib of the
-                volume's latest attach invoked at or before the row (a
-                restart keeps its holder's command line, so its limit);
-                "default" when that attach passed none (the product's own
-                default), 0 only when 0 was passed (GOMEMLIMIT kept); "no
-                holder" before the volume's first attach
+                row's volume, from ESTABLISHED launches only: an attach of
+                the volume that completed ok sets its args.holder_memory_limit_mib
+                ("default" when it passed none: the product's own default;
+                0 only when 0 was passed, GOMEMLIMIT kept); an attach
+                refused started nothing and keeps the limit before it; an
+                attach that completed unknown (or refused_effect), or is
+                still open at the row, makes it "unknown" until a later ok
+                attach (the running holder is then not known); a restart
+                keeps its holder's command line, so its limit. Read at the
+                row's completion (an attach's own row: what it established).
+                "no holder" before the first established launch. A row whose
+                limit is unknown or not reported enters no fit
   window        proved when no other operation's work interval (an
                 operation's invoke to its completion, open or unknown: to the
                 end; a verify's or an await's start to its record) overlaps
@@ -138,6 +144,7 @@ WEAK_R2 = 0.99
 PROVED = 'proved'
 DEFAULT_LIMIT = 'default'
 NO_HOLDER = 'no holder'
+UNKNOWN_LIMIT = 'unknown'
 
 
 def _int(v):
@@ -407,17 +414,25 @@ def rows_of(recs, run):
         elif r.get('verb') == 'restore' and a.get('source') in sizes:
             sizes[r['volume']] = sizes[a['source']]
 
-    attaches = [(r['seq'], r.get('volume'), r.get('args') or {}) for r in recs if r.get('kind') == 'invoke' and r.get('verb') == 'attach']
-
     def limit_at(vol, seq):
-        # The latest attach of the volume invoked at or before seq: the
-        # limit its holder runs with ("default": none passed).
-        a = [args for s, v, args in attaches if v == vol and s <= seq]
-        if not a:
-            return NO_HOLDER
-        if 'holder_memory_limit_mib' not in a[-1]:
-            return DEFAULT_LIMIT
-        return _int(a[-1]['holder_memory_limit_mib'])
+        # The limit of the volume's holder as of seq, from established
+        # launches only: an ok attach sets it, a refused one keeps it, an
+        # unknown (or refused_effect) one, or one still open, makes it
+        # unknown until a later ok attach.
+        cur, open_ = NO_HOLDER, {}
+        for r in recs:
+            if r['seq'] > seq:
+                break
+            if r.get('kind') == 'invoke' and r.get('verb') == 'attach' and r.get('volume') == vol:
+                a = r.get('args') or {}
+                open_[r['seq']] = DEFAULT_LIMIT if 'holder_memory_limit_mib' not in a else _int(a['holder_memory_limit_mib'])
+            elif r.get('kind') == 'complete' and r.get('of') in open_:
+                limit = open_.pop(r['of'])
+                if r.get('outcome') == 'ok':
+                    cur = limit
+                elif r.get('outcome') != 'refused':
+                    cur = UNKNOWN_LIMIT
+        return UNKNOWN_LIMIT if open_ else cur
 
     def volumes_at(seq):
         n = set()
@@ -470,6 +485,7 @@ def rows_of(recs, run):
             outcome = comp.get('outcome') if comp else 'open'
             cand, upl, pause, src = _cut_columns(verb, comp, before, after)
             own = {r['seq']}
+            lim_seq = end
         elif r.get('kind') == 'observe' and r.get('verb') == 'verify':
             vol, verb = r.get('volume') or '', 'verify'
             v = _res(r).get('verify')
@@ -483,6 +499,7 @@ def rows_of(recs, run):
             before, after = before_of(vol, r['seq']), after_of(vol, r['seq'])
             cand, upl, pause, src = _cut_columns('verify', None, before, after)
             own = {r['seq']}
+            lim_seq = r['seq']
         elif r.get('kind') == 'observe' and r.get('verb') == 'await' and _res(r).get('field') == 'holder.passes_ok':
             # A cleaning: the snapshot delete that kicked the pass, then its wait.
             vol, verb = r.get('volume') or '', 'clean'
@@ -497,6 +514,7 @@ def rows_of(recs, run):
             after = tries[-1] if tries else None
             cand, upl, pause, src = _cut_columns('clean', None, before, after)
             own = {start, r['seq']}
+            lim_seq = r['seq']
         else:
             continue
         win = window(before, after, own, cleaning_own=(verb == 'clean'))
@@ -514,7 +532,7 @@ def rows_of(recs, run):
                 src = NR
         row = {
             'run': run, 'S': sizes.get(vol), 'C': _c(before), 'N': _n(before), 'V': volumes_at(start),
-            'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags, 'holder_memory_limit_mib': limit_at(vol, start),
+            'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags, 'holder_memory_limit_mib': limit_at(vol, lim_seq),
             'op': '%s#%d' % (verb, count[key]), 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
             'outcome': outcome, 'window': win, 'wall_ms': wall, 'candidates': cand, 'uploaded': upl, 'pause_ms': pause,
             'cut_source': src, 'head_bytes': _int(ra.get('head_bytes')),
@@ -567,8 +585,11 @@ def eligible(r):
     (a verify: exit 0), with a timing, in a proved window (a shared one,
     overlapped by other work or a background cleaning pass, is not this
     operation's alone); a cleaning only with its new pass proved (the same
-    holder counted one). Any other row stays a diagnostic row."""
+    holder counted one); its holder's memory limit known (not unknown,
+    not "not reported"). Any other row stays a diagnostic row."""
     if r['basis'] != 'measured' or r['outcome'] not in ('ok', 'exit 0') or _num(r['wall_ms']) is None or r['window'] != PROVED:
+        return False
+    if r['holder_memory_limit_mib'] in (UNKNOWN_LIMIT, NR):
         return False
     if str(r['op']).startswith('clean#'):
         return isinstance(r['cleaning'], dict)

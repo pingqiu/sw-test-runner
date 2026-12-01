@@ -684,6 +684,73 @@ class Projection(unittest.TestCase):
         md = vt.markdown(rows + proj, fits)
         self.assertIn('| holder_memory_limit_mib |', md.split('Fits')[1])
 
+    def reattach(self, size, second, outcome, cut_ms=2000, stop_first=False):
+        """create, attach (default limit) ok, [stop,] a second attach with
+        limit `second` answered `outcome`, then one ok cut."""
+        h = Hist()
+        h.header('perchunk', 't1')
+        h.observe('v1')
+        h.op('create', 'v1', {'size_bytes': size})
+        h.observe('v1')
+        h.op('attach', 'v1', {}, during=lambda: h.launch('v1', 42, 'p1'))
+        h.observe('v1', cut_seq=0, dirty=size // (4 * MIB))
+        if stop_first:
+            h.op('stop', 'v1', {})
+            h.observe('v1', cut_seq=0, dirty=size // (4 * MIB))
+        h.op('attach', 'v1', {'holder_memory_limit_mib': second}, outcome=outcome,
+             result={'detail': 'endpoint :20012 already listens'} if outcome != 'ok' else {}, during=(lambda: h.launch('v1', 43, 'p2')) if outcome == 'ok' else None)
+        h.observe('v1', cut_seq=0, dirty=size // (4 * MIB))
+        h.op('cut', 'v1', {}, ms=cut_ms, result={'stats': {'candidateChunks': size // (4 * MIB), 'uploadedChunks': 1, 'barrierPauseNs': 1000}})
+        h.observe('v1', cut_seq=1, last_cut=LC)
+        return h
+
+    def test_red_a_refused_reattach_keeps_the_running_holders_limit(self):
+        # P2-2's witness: the refused attach (endpoints held) started
+        # nothing; the cut ran on the default-limit holder.
+        rows = vt.rows_of(self.reattach(SIZES[0], 2048, 'refused').recs, 'r1')
+        by = rows_by_op(rows)
+        self.assertEqual([by[('v1', o)]['holder_memory_limit_mib'] for o in ('attach#1', 'attach#2', 'cut#1')], ['default', 'default', 'default'])
+        # Through project: it fits with a default-limit run, never a 2048 one.
+        other = vt.rows_of(small(SIZES[1], cut_ms=8000).recs, 'r2')
+        proj, fits = vt.project(rows + other, 10 << 40, 'perchunk')
+        self.assertEqual({x['op']: x for x in proj}['cut#1']['holder_memory_limit_mib'], 'default')
+        proj, _ = vt.project(rows + vt.rows_of(small(SIZES[1], cut_ms=8000, mem=2048).recs, 'r2'), 10 << 40, 'perchunk')
+        self.assertNotIn('cut#1', {x['op'] for x in proj})
+
+    def test_red_an_unknown_or_open_reattach_is_unknown(self):
+        for outcome in ('unknown', 'refused_effect'):
+            rows = vt.rows_of(self.reattach(SIZES[0], 2048, outcome).recs, 'r1')
+            by = rows_by_op(rows)
+            self.assertEqual([by[('v1', o)]['holder_memory_limit_mib'] for o in ('attach#1', 'attach#2', 'cut#1')], ['default', 'unknown', 'unknown'], outcome)
+            # An unknown limit is in no cohort: not with default, not with 2048.
+            for mem in (None, 2048):
+                proj, _ = vt.project(rows + vt.rows_of(small(SIZES[1], cut_ms=8000, mem=mem).recs, 'r2'), 10 << 40, 'perchunk')
+                self.assertNotIn('cut#1', {x['op'] for x in proj}, (outcome, mem))
+        # An attach still open: its holder is not established.
+        h = Hist()
+        h.header('perchunk', 't1')
+        h.observe('v1')
+        h.op('create', 'v1', {'size_bytes': SIZES[0]})
+        h.observe('v1')
+        h.op('attach', 'v1', {}, during=lambda: h.launch('v1', 42, 'p1'))
+        h.observe('v1', cut_seq=0)
+        h.op('attach', 'v1', {'holder_memory_limit_mib': 2048}, complete=False)
+        h.observe('v1', cut_seq=0)
+        h.op('cut', 'v1', {})
+        h.observe('v1', cut_seq=1, last_cut=LC)
+        by = rows_by_op(vt.rows_of(h.recs, 'r1'))
+        self.assertEqual([by[('v1', o)]['holder_memory_limit_mib'] for o in ('attach#2', 'cut#1')], ['unknown', 'unknown'])
+
+    def test_a_successful_replacement_takes_its_limit(self):
+        rows = vt.rows_of(self.reattach(SIZES[0], 2048, 'ok', stop_first=True).recs, 'r1')
+        by = rows_by_op(rows)
+        self.assertEqual([by[('v1', o)]['holder_memory_limit_mib'] for o in ('attach#1', 'stop#1', 'attach#2', 'cut#1')], ['default', 'default', 2048, 2048])
+        other = vt.rows_of(small(SIZES[1], cut_ms=8000, mem=2048).recs, 'r2')
+        proj, fits = vt.project(rows + other, 10 << 40, 'perchunk')
+        self.assertEqual({x['op']: x for x in proj}['cut#1']['holder_memory_limit_mib'], 2048)
+        proj, _ = vt.project(rows + vt.rows_of(small(SIZES[1], cut_ms=8000).recs, 'r2'), 10 << 40, 'perchunk')
+        self.assertNotIn('cut#1', {x['op'] for x in proj})
+
     def test_power_fit(self):
         b, k, r2 = vt.power_fit([(1, 3.0), (2, 12.0), (4, 48.0)])
         self.assertAlmostEqual(b, 2.0)
