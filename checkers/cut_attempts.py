@@ -14,7 +14,9 @@ Inputs, each validated whole; anything that does not parse makes every check UNK
                  decrease is a reset). The window needs a BASELINE (the last sample at or before BEGIN, with no cut in
                  progress) and a TERMINAL sample (the first at or after END, with no cut in progress).
   HOLDER.log     the holder's log(s). Only "storage: cut phases" lines of VOLUME inside the window count; each must
-                 carry its time, its candidates and a terminated err="...".
+                 carry its time, its candidates and a terminated err="...". Its HEAD writes of VOLUME (directory
+                 "VOLUME-<layout>") with head_write=snapshot-unchanged inside the window are read too: an unchanged root
+                 publishes its snapshot with that one write and runs no cut, so it has no cut-phases line.
   --pace-log     the guest load's log (stage2io pace: "start_ns write_ns flush_ns lba result" per write), when one
                  ran during the cut: its acknowledged writes (result ok) from the baseline to END are CA2's allowance.
   --stop         the cut was a stop (v3_op_stop: the plain detach); HISTORY.jsonl is the run's history. A stop's holder
@@ -41,11 +43,15 @@ still rose; how it ended.
 
 Checks, each PASS, FAIL or UNKNOWN:
   CA1  no commit is refused for naming an object "not written yet" (a cut's own earlier upload must be adopted):
-       FAIL on any such line in the window; otherwise UNKNOWN while a sampled attempt has no line, else PASS
+       FAIL on any such line in the window; otherwise UNKNOWN while a sampled attempt has no line, unless the
+       window has no cut-phases line at all and the holder published the snapshot unchanged (no cut, so no commit
+       to refuse: PASS), else PASS
   CA2  no chunk is staged twice: StagedChunks from the BASELINE to the TERMINAL sample <= the BASELINE's dirty set
        + the acknowledged guest writes from the baseline to END (each can make one chunk dirty again)
-  CA3  the cut completed: END exit=0 with a publication line in the window, or a no-op the holder itself counted (no
-       line, no attempt, and from the baseline to the terminal sample CutsNoop rose, CutsOK did not, nothing staged);
+  CA3  the cut completed: END exit=0 with a publication line in the window, or an unchanged snapshot the holder
+       published in the window (a head_write=snapshot-unchanged write leaving snapshots >= 1 and activity idle), or a
+       no-op the holder itself counted (no line, no attempt, and from the baseline to the terminal sample CutsNoop
+       rose, CutsOK did not, nothing staged);
        FAIL when END's status is not 0; UNKNOWN otherwise (quiet counters are not a proven no-op). With --stop:
        PASS on the detached proof above with exit 0; FAIL when an observation read after the stop contradicts it;
        UNKNOWN when HEAD was not read on either side ("stop judged without HEAD")
@@ -266,6 +272,7 @@ def unsampled(line, reqs):
 
 SEALED = re.compile(r"sealed HEAD generation: (\d+)$")
 COMMIT = re.compile(r"gen=(\d+)->(\d+) head_write=commit\b")
+UNCHANGED = re.compile(r"gen=(\d+)->(\d+) head_write=snapshot-unchanged\b")
 
 
 def read_stop(history_text, volume):
@@ -338,14 +345,22 @@ def stop_proof(stop, window, sealed_lines):
                     % (g, pre.get("epoch"), pre["holder"], pre["claim_id"][:8])]
 
 
-def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_commits=None, sealed_lines=None):
+def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_commits=None, sealed_lines=None,
+          unchanged=None):
     v = {}
+    # an unchanged root's snapshot, published by the holder in the window: one HEAD write, no cut, no cut-phases line
+    published_unchanged = [u for u in (unchanged or []) if u["activity"] == "idle" and u["snapshots"] >= 1]
+    any_line = any(r["end"] != "no line" for r in rows)
     since = baseline["t"] if baseline else window["begin"]
     acked = sum(1 for t in acks if since <= t <= window["end"]) if acks is not None else 0
     refused = [r for r in rows if r["err"] and NOT_WRITTEN in r["err"]]
     lineless = [r for r in rows if r["end"] == "no line"]
     if refused:
         v["CA1"] = ("FAIL", ["attempt %s: %s" % (r["attempt"], r["err"][:160]) for r in refused])
+    elif lineless and published_unchanged and not any_line:
+        u = published_unchanged[0]
+        v["CA1"] = ("PASS", ["no commit: the snapshot was published unchanged (snapshot-unchanged gen %d->%d), no cut ran"
+                             % (u["gen_from"], u["gen_to"])])
     elif lineless:
         v["CA1"] = ("UNKNOWN", ["attempt %s has no line: whether its commit was refused is unknown" % r["attempt"] for r in lineless])
     else:
@@ -385,6 +400,11 @@ def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_c
         v["CA3"] = (verdict, findings)
     elif pub:
         v["CA3"] = ("PASS", ["attempt %s published; exit 0" % pub[0]["attempt"]])
+    elif published_unchanged:
+        u = published_unchanged[0]
+        v["CA3"] = ("PASS", ["exit 0; the holder published the snapshot unchanged (head_write=snapshot-unchanged gen %d->%d, "
+                             "snapshots %d, activity idle): an unchanged root runs no cut, so it has no cut-phases line"
+                             % (u["gen_from"], u["gen_to"], u["snapshots"])])
     elif not rows and noop_proven(baseline, terminal):
         v["CA3"] = ("PASS", ["exit 0, no attempt and no line; the holder counted a no-op cut (CutsNoop %d -> %d, CutsOK unchanged)"
                              % (baseline["noop"], terminal["noop"])])
@@ -436,6 +456,26 @@ def read_holder_commits(text, volume, window):
     return out
 
 
+def read_unchanged(text, volume, window):
+    """The holder's head_write=snapshot-unchanged writes of VOLUME (its directory "VOLUME-<layout>") inside the window,
+    each with its generations, the activity it left and the snapshot count it recorded."""
+    out = []
+    for line in text.splitlines():
+        if 'volume="%s-' % volume not in line:
+            continue
+        m = re.match(r"(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d+)", line)
+        u = UNCHANGED.search(line)
+        a = re.search(r"\bactivity=(\S*)", line)
+        s = re.search(r"\bsnapshots=(\d+)", line)
+        if not (m and u and a and s):
+            continue
+        t = dt.datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S.%f").replace(tzinfo=dt.timezone.utc).timestamp()
+        if window["begin"] <= t <= window["end"]:
+            out.append({"t": t, "gen_from": int(u.group(1)), "gen_to": int(u.group(2)), "activity": a.group(1),
+                        "snapshots": int(s.group(1))})
+    return out
+
+
 def run(samples_text, cli_text, holder_text, volume, pace_text=None, history_text=None):
     try:
         samples = read_samples(samples_text)
@@ -459,7 +499,7 @@ def run(samples_text, cli_text, holder_text, volume, pace_text=None, history_tex
         return [], {k: ("UNKNOWN", ["input: %s" % e]) for k in CHECKS + (("CA4",) if pace_text is not None else ())}
     rows = attempts(samples, reqs, cuts, window)
     if stop is None:
-        return rows, judge(rows, baseline, terminal, window, acks)
+        return rows, judge(rows, baseline, terminal, window, acks, unchanged=read_unchanged(holder_text, volume, window))
     return rows, judge(rows, baseline, terminal, window, acks, stop=stop, cuts=cuts,
                        holder_commits=read_holder_commits(holder_text, volume, window), sealed_lines=sealed)
 
