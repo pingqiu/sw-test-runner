@@ -60,6 +60,13 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   intended_states(recs, seq)    {volume: held | not_held | unsettled} before a record
   third_state(healthy_obs)      [(volume, why)] of volumes in neither consistent state
   settled(obs)                  (volume, state, evidence) of a settled record, else None
+  UPGRADE_CLI, UPGRADE_HOLDER   UP: the binaries whose build answers an observation, and a holder start
+  UPGRADE_COMMIT_VERBS          UP: the operations that write HEAD (a rise of its version lies at one)
+  record_version(obs)           UP: HEAD's format version an observation read, or None
+  UPGRADE_RECORD, UPGRADE_VERSION_FIELD
+                                UP: the versioned record's name and its version's result field, for findings
+  newer_version_refusal(obs)    UP: N when the show answered the typed newer-version refusal, else None
+  FINAL_START_STATUSES          UP: the holder's exit statuses its unit never restarts
 """
 import json
 import os
@@ -1767,6 +1774,58 @@ def launch_key(inv):
         if args.get('volume'):
             return args['volume'], 'blockvolume'
     return None
+
+
+# UP: the native upgrade v1.0 -> v1.1 and the old build put back.
+# The CLI whose build answers an observation (the last binary_install of it
+# names that build; the run's first copy is not recorded), and the binary a
+# holder start runs (launch_key).
+UPGRADE_CLI = 'sw-block'
+UPGRADE_HOLDER = 'blockvolume'
+# The operations that write a new HEAD (a cut commits the dirty data, a
+# snapshot writes a root): HEAD's format version rises at one of these,
+# never at a start.
+UPGRADE_COMMIT_VERBS = ('cut', 'snapshot')
+# The record whose format version the upgrade changes, and the observation's
+# field that carries it (0 for the v1.0 record, 1 for v1.1).
+UPGRADE_RECORD = 'HEAD'
+UPGRADE_VERSION_FIELD = 'head_version'
+# The v1.0.x reader's refusal of a HEAD with a version field (product
+# v1.0.2, 2a91bfe: core/frontend/chunkstore/layout/layout.go:40
+# ErrMalformed "layout: malformed", head.go:325 ErrHeadNewerVersion, :349
+# the version and the cure appended), answered by sw-block with code
+# internal (cmd/sw-block/chunk.go:342 codeInternalCLI). The whole message,
+# matched exactly: any other text, code or a missing message is not it.
+NEWER_VERSION_CODE = 'internal'
+NEWER_VERSION_MESSAGE = re.compile(r'layout: malformed: HEAD written by a newer version: use a newer binary '
+                                   r'\(version ([1-9][0-9]*); this binary reads only the v1\.0 format\)')
+# The holder's exit statuses its shipped unit never restarts
+# (deploy/systemd/sw-blockvolume@.service RestartPreventExitStatus=78 79:
+# :78 at v1.0.2 2a91bfe, :81 at the v1.1 candidate 39bcac4). Any other
+# status is restarted by Restart=on-failure (a start refused on every
+# launch is then a restart loop).
+FINAL_START_STATUSES = (78, 79)
+
+
+def record_version(obs):
+    """HEAD's format version an observation read (result.head_version:
+    0 for the v1.0 record, 1 for v1.1), with a readable HEAD; else None."""
+    res = obs.get('result') or {}
+    v = res.get(UPGRADE_VERSION_FIELD)
+    if observed_gen(obs) is None or not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        return None
+    return v
+
+
+def newer_version_refusal(obs):
+    """N when an observation's show answered the newer-version refusal
+    (code internal and exactly NEWER_VERSION_MESSAGE, version N >= 1);
+    otherwise None."""
+    se = (obs.get('result') or {}).get('show_error')
+    if not isinstance(se, dict) or se.get('code') != NEWER_VERSION_CODE or not isinstance(se.get('message'), str):
+        return None
+    m = NEWER_VERSION_MESSAGE.fullmatch(se['message'])
+    return int(m.group(1)) if m else None
 
 
 # The head_commit cases on which the checker reads the next observation.

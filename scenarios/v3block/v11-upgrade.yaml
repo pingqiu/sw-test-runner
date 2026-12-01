@@ -29,7 +29,10 @@
 # for the v1.0 record, 1 for v1.1); it changes at the first cut under the
 # new build, never at attach. The compare pass has no typed state yet: the
 # cells that judge it wait for one. Nothing here decides a result: the
-# checkers judge the history.
+# checkers judge the history. UP (named in checkers) judges the version's
+# rise at commits, the old CLI's refusal, HEAD unchanged across the old
+# build's attempts and the old holder's start answer (a final exit status,
+# recorded by the start); a run without back leaves those not exercised.
 #
 #   swblock run -env product_src_old=/src/v1.0.2 -env product_src_new=/src/candidate \
 #     -env runner_src=$PWD -env weed=/path/weed -env port_base=21000 \
@@ -68,7 +71,7 @@ env:
   # How long the old holder's start on a newer HEAD is given before its
   # restart answers: it is expected to refuse at once.
   back_ready_seconds: "60"
-  checkers: "C0,C1,DUR"
+  checkers: "C0,C1,DUR,UP"
   blocked_checkers: ""
   healthy_wait: "95"
   chunk_path: "/v11"
@@ -352,7 +355,11 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
       - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
+      # The new CLI on both volumes before any new-build start: HEAD as the
+      # old build's attempts left it (UP compares its gen with the last one
+      # before the old build was installed).
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: back, equals: after_cut}}
