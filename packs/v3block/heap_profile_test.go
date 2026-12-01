@@ -10,27 +10,67 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// heapNode answers the holder's identity reads (start, then after) and the
-// fetch's one line "<curl exit> <http status> <gzip -t exit> <size>".
+// heapNode answers the holder's identity reads (every /proc/4242 read, in
+// turn: the root check before, the owner reads' before and after, the root
+// check after), the status listener's owner listing (ss, in turn; none
+// given: the holder, pid 4242, owns port 20012; "ERR": the listing fails),
+// another pid's identity (procs; none given: start 50), the fetch's one
+// line "<curl exit> <http status> <gzip -t exit> <size>", and the rename.
 type heapNode struct {
-	starts []string // successive answers of the identity read
+	starts []string // successive answers of pid 4242's identity read
+	ss     []string
+	procs  map[string]string
 	fetch  string
 	calls  []string
 	reads  int
+	lists  int
+	moved  int
 }
+
+// ssOwner is an ss line of the status port 20012 held by pids.
+func ssOwner(pids ...string) string {
+	var u []string
+	for i, p := range pids {
+		u = append(u, fmt.Sprintf(`("blockvolume",pid=%s,fd=%d)`, p, 9+i))
+	}
+	return "LISTEN 0 4096 127.0.0.1:20012 0.0.0.0:* users:(" + strings.Join(u, ",") + ")\n"
+}
+
+var heapProcRe = regexp.MustCompile(`/proc/([0-9]+)`)
 
 func (n *heapNode) Run(_ context.Context, cmd string) (string, string, int, error) {
 	n.calls = append(n.calls, cmd)
 	switch {
 	case strings.Contains(cmd, "/debug/pprof/heap"):
 		return n.fetch, "", 0, nil
-	case strings.Contains(cmd, "/proc/4242"):
+	case strings.Contains(cmd, "mv -f -- "):
+		n.moved++
+		return "", "", 0, nil
+	case strings.Contains(cmd, "ss -Hltnp"):
+		a := ssOwner("4242")
+		if len(n.ss) > 0 {
+			a = n.ss[min(n.lists, len(n.ss)-1)]
+		}
+		n.lists++
+		if a == "ERR" {
+			return "", "ss: cannot open netlink socket", 1, nil
+		}
+		return a, "", 0, nil
+	case heapProcRe.MatchString(cmd):
+		pid := heapProcRe.FindStringSubmatch(cmd)[1]
+		if pid != "4242" {
+			if a, ok := n.procs[pid]; ok {
+				return a, "", 0, nil
+			}
+			return "start 50\n", "", 0, nil
+		}
 		a := n.starts[min(n.reads, len(n.starts)-1)]
 		n.reads++
 		return a, "", 0, nil
@@ -105,18 +145,26 @@ func TestHeapProfileOK(t *testing.T) {
 			fetch = c
 		}
 	}
-	// The holder's own status listener, gc=1 by default; the body kept under
-	// a temporary name, renamed to the profile only when complete.
-	for _, w := range []string{"http://127.0.0.1:20012/debug/pprof/heap?gc=1", "gzip -t", "mv -f", path} {
+	// The holder's own status listener, straight (no proxy), gc=1 by
+	// default; the body kept under a temporary name, renamed to the profile
+	// only after the owner and the holder are checked again.
+	for _, w := range []string{"http://127.0.0.1:20012/debug/pprof/heap?gc=1", "--noproxy '*'", "gzip -t", path + ".body"} {
 		if !strings.Contains(fetch, w) {
 			t.Errorf("fetch lacks %q: %s", w, fetch)
 		}
 	}
-	if strings.Contains(fetch, "rm ") {
-		t.Errorf("fetch deletes: %s", fetch)
+	if strings.Contains(fetch, "rm ") || strings.Contains(fetch, "mv ") {
+		t.Errorf("fetch deletes or renames: %s", fetch)
 	}
-	if node.reads != 2 {
-		t.Errorf("identity read %d times, want before and after", node.reads)
+	if node.moved != 1 || !strings.HasSuffix(node.calls[len(node.calls)-1], " "+path) || !strings.HasPrefix(node.calls[len(node.calls)-1], "mv -f -- ") {
+		t.Errorf("not renamed last into %s: %v", path, node.calls)
+	}
+	// The process checks (root) and the listener owner bracketing the GET.
+	if node.reads != 4 || node.lists != 2 {
+		t.Errorf("identity read %d times (want 4: two checks, two owner reads), owner listed %d times (want 2)", node.reads, node.lists)
+	}
+	if res["owner_before"] == nil || res["owner_after"] == nil || res[servingLookReasonField] != nil {
+		t.Errorf("owners not recorded, or a reason on an ok: %v", res)
 	}
 }
 
@@ -139,7 +187,7 @@ func TestHeapProfileOutcomes(t *testing.T) {
 		{"another status", "0 500 1 30\n", "unknown", "500", []string{"start 100\n"}, nil, true},
 		{"an unreadable answer", "garbage\n", "unknown", "answer", []string{"start 100\n"}, nil, true},
 		{"the holder is gone: nothing asked", "", "refused", "not running", []string{"absent\n"}, nil, false},
-		{"another holder after the GET", "0 200 0 500\n", "unknown", "changed", []string{"start 100\n", "start 300\n"}, nil, true},
+		{"another holder after the GET", "0 200 0 500\n", "unknown", "changed", []string{"start 100\n", "start 100\n", "start 100\n", "start 300\n"}, nil, true},
 		{"gc off", "0 200 0 500\n", "ok", "", []string{"start 100\n"}, map[string]string{"gc": "false"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -238,10 +286,24 @@ func TestHeapProfileNetns(t *testing.T) {
 	if f := fetchOf(in); !strings.HasPrefix(f, "ip netns exec v0-ns0 sh -c ") {
 		t.Errorf("namespace: the fetch does not enter v0-ns0: %s", f)
 	}
+	// The process checks stay in the root namespace; the owner reads (the
+	// listing and the owner's identity) are the namespace's.
+	rootReads, nsReads, nsLists := 0, 0, 0
 	for _, c := range in.calls {
-		if strings.Contains(c, "/proc/4242") && strings.Contains(c, "ip netns") {
-			t.Errorf("an identity read entered the namespace: %s", c)
+		switch {
+		case strings.Contains(c, "/proc/4242") && strings.Contains(c, "ip netns exec v0-ns0"):
+			nsReads++
+		case strings.Contains(c, "/proc/4242"):
+			rootReads++
+		case strings.Contains(c, "ss -Hltnp"):
+			if !strings.Contains(c, "ip netns exec v0-ns0") {
+				t.Errorf("an owner listing outside the namespace: %s", c)
+			}
+			nsLists++
 		}
+	}
+	if rootReads != 2 || nsReads != 2 || nsLists != 2 {
+		t.Errorf("identity reads root %d (want 2), namespace %d (want 2); owner listings %d (want 2)", rootReads, nsReads, nsLists)
 	}
 	if a := invokes(recs)[0].Args; a["netns"] != "v0-ns0" {
 		t.Errorf("invoke does not record the namespace: %v", a)
@@ -254,5 +316,66 @@ func TestHeapProfileNetns(t *testing.T) {
 	}
 	if cs := completes(recs); len(cs) != 1 || !strings.Contains(fmt.Sprint(cs[0].Result["detail"]), "namespace") {
 		t.Errorf("a malformed namespace: %v", recs)
+	}
+}
+
+// The answer is attributed to the holder only when the status listener's
+// named owner (listenerOwner, in the holder's namespace) is the recorded
+// holder both before and after the GET; the recorded holder stays alive in
+// every case here, so only the owner checks can tell. Anything else is
+// unknown with a typed look_reason, never ok and never a product refusal,
+// and the body is never renamed into place. Red controls: a stable foreign
+// listener (its 403, its 200 gzip), a handoff after the GET (a 404, a 200
+// gzip), an unreadable or vanished owner, more than one owner. Green: the
+// genuine owner on both sides.
+func TestHeapProfileListenerOwner(t *testing.T) {
+	holder, foreign := ssOwner("4242"), ssOwner("7777")
+	alive := []string{"start 100\n"}
+	for _, tc := range []struct {
+		name, fetch string
+		ss          []string
+		want        string
+		reason      string
+		fetched     bool
+	}{
+		{"genuine owner on both sides", "0 200 0 500\n", []string{holder}, "ok", "", true},
+		{"genuine owner, its 404", "0 404 1 19\n", []string{holder}, "refused", "", true},
+		{"a stable foreign listener (its 200 gzip)", "0 200 0 500\n", []string{foreign}, "unknown", reasonOwnerForeign, false},
+		{"a stable foreign listener (its 403)", "0 403 1 35\n", []string{foreign}, "unknown", reasonOwnerForeign, false},
+		{"a handoff after the GET (a 404)", "0 404 1 19\n", []string{holder, foreign}, "unknown", reasonOwnerChanged, true},
+		{"a handoff after the GET (a 200 gzip)", "0 200 0 500\n", []string{holder, foreign}, "unknown", reasonOwnerChanged, true},
+		{"the owner unreadable before", "0 200 0 500\n", []string{"ERR"}, "unknown", reasonOwnerReadFailed, false},
+		{"the owner unreadable after", "0 200 0 500\n", []string{holder, "ERR"}, "unknown", reasonOwnerReadFailed, true},
+		{"nothing listens after", "0 403 1 35\n", []string{holder, ""}, "unknown", reasonOwnerNone, true},
+		{"two owners", "0 200 0 500\n", []string{ssOwner("4242", "7777")}, "unknown", reasonOwnerMultiple, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &heapNode{starts: alive, ss: tc.ss, fetch: tc.fetch}
+			ret, err, recs := heapRun(t, node, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs := completes(recs)
+			if ret["value"] != tc.want || len(cs) != 1 {
+				t.Fatalf("outcome %v, want %s: %v", ret, tc.want, recs)
+			}
+			res := cs[0].Result
+			if got, _ := res[servingLookReasonField].(string); got != tc.reason {
+				t.Errorf("look_reason %q, want %q: %v", got, tc.reason, res)
+			}
+			fetched := false
+			for _, c := range node.calls {
+				fetched = fetched || strings.Contains(c, "/debug/pprof/heap")
+			}
+			if fetched != tc.fetched {
+				t.Errorf("fetched %v, want %v", fetched, tc.fetched)
+			}
+			if tc.want != tr.OutcomeOK && (node.moved != 0 || res["path"] != nil) {
+				t.Errorf("a %s answer renamed or recorded a profile: moved %d, %v", tc.want, node.moved, res)
+			}
+			if res["owner_before"] == nil {
+				t.Errorf("owner before not recorded: %v", res)
+			}
+		})
 	}
 }
