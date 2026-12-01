@@ -809,6 +809,52 @@
           }
         },
         {
+          "name": "holder_pre",
+          "netns": "{{volume.netns}}",
+          "when": {
+            "field": "volume.layout_id",
+            "not_equals": ""
+          },
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/holder_counters.py"},
+            "{{volume.status_addr}}",
+            "{{volume.name}}"
+          ],
+          "runner_deadline_seconds": 30,
+          "cite": "the holder's counters read BEFORE the HEAD read (holder_pre), the holder step reading them again after it, so the two bracket it: a background HEAD write between the reads shows as a counter move across them; core/host/volume/status_server.go:378, 717 (the holder's GET /status/durable at the pin, which has no counters yet); product #732 and #713 (read at main 77bc0fd2, after the pin: the holder's GET /status/durable, status_server handleStatusDurable lines 781-831, top-level ProcessID the host incarnation; durable VolumeStatus HeadWrites and UnknownOutcome by census cause, provider lines 362-364 and 801-808; ChunkStatus.Maintenance.lastPass, maintenance_status MaintenanceStatus; docs/status-schema lines 73-79, 221-237)",
+          "read": {
+            "kind": "json_object",
+            "schema": {
+              "ProcessID": "string",
+              "HeadWrites": "object",
+              "UnknownOutcome": "object",
+              "LastPass": "object",
+              "PassesOk": "int",
+              "Running": "object"
+            },
+            "fields": {
+              "holder_pre": {
+                "object": {
+                  "process_id": {"value": "ProcessID"},
+                  "head_writes": {"value": "HeadWrites"},
+                  "unknown_outcome": {"value": "UnknownOutcome"},
+                  "last_pass": {"value": "LastPass"},
+                  "passes_ok": {"value": "PassesOk"},
+                  "running": {"value": "Running"}
+                }
+              }
+            },
+            "on_unreadable": {"holder_pre_error": "holder status before HEAD: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_pre_error": "holder status before HEAD: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_pre_error": "holder status before HEAD: {{error}}"},
+            "error_into": "holder_pre_error"
+          }
+        },
+        {
           "name": "head",
           "command": [
             {"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block",

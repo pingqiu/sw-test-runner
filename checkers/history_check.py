@@ -82,7 +82,12 @@ code is 0 only when every checker passes.
       holder process's HEAD-write counters in its background causes, exactly;
       fewer counted writes than the change, with the counters present and no
       other operation between, is a violation; anything it cannot count is
-      UNKNOWN, named, never a pass).
+      UNKNOWN, named, never a pass. Rule (b) needs each observation's HEAD
+      read bracketed by the holder's counters, read before and after it,
+      typed and equal (recorded from runner d308ec8 on): a history recorded
+      before that has no such bracket and now reads UNKNOWN where it read
+      explained, the conservative direction, by design; no old history is
+      rewritten).
       BASELINE: two consecutive observations of a volume with no operation
       touching it invoked between them must show the same state; the product
       works in the background (checkpoint publishing, cleaning), and a
