@@ -554,6 +554,46 @@ class Outcomes(unittest.TestCase):
         self.assertIsNone(row(t, 'n300000', 'HEAD update, stale gen (refused path)', 1))
 
 
+class Coverage(unittest.TestCase):
+    """Review item 7: a fit or a 'none' crossing is a statement about the
+    whole ladder: unavailable until every intended point is present, with
+    the missing points shown."""
+
+    def ladder(self, skip):
+        h = Hist()
+        for n in (1_000_000, 3_000_000, 10_000_000, 30_000_000):
+            p = 'n%d' % n
+            if n == skip:  # the point's measure ran, without lookups
+                h.op('LayoutStore.UpdateHead', 'measure', p, n, 1, [2 * MS] * 10, sub={'Filer.UpdateEntry': lambda d: d})
+                continue
+            h.op('LayoutStore.Stat', 'measure', p, n, 1, [int(200_000 * (n / 1e6) ** 0.05)] * 20, sub={'Filer.LookupEntry': lambda d: d})
+        return mt.build(mt.load(h.write()))
+
+    def test_four_intended_points_with_one_lookup_missing_give_no_exponent_and_no_none_crossing(self):
+        t = self.ladder(skip=10_000_000)
+        f = [x for x in t['fits'] if x['measure'] == 'lookup' and x['c'] == 1 and x['stat'] == 'p50'][0]
+        self.assertTrue(str(f['exponent']).startswith('not available'), f)
+        self.assertIn('n10000000', ' '.join(f['judged']) + str(f['points']))
+        c = [x for x in t['ceilings'] if x['measure'] == 'lookup' and x['c'] == 1 and x['outcome'] == 'ok'][0]
+        self.assertNotEqual(c['first_n'], 'none')
+        self.assertIn('n10000000', str(c['first_n']))
+
+    def test_the_complete_ladder_is_fitted_and_shows_none(self):
+        t = self.ladder(skip=None)
+        f = [x for x in t['fits'] if x['measure'] == 'lookup' and x['c'] == 1 and x['stat'] == 'p50'][0]
+        self.assertIsInstance(f['exponent'], float)
+        c = [x for x in t['ceilings'] if x['measure'] == 'lookup' and x['c'] == 1 and x['outcome'] == 'ok'][0]
+        self.assertEqual(c['first_n'], 'none')
+
+    def test_the_intended_ladder_can_be_given(self):
+        h = Hist()
+        for n in (1_000_000, 3_000_000, 10_000_000):
+            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 1, [500_000] * 20, sub={'Filer.LookupEntry': lambda d: d})
+        t = mt.build(mt.load(h.write()), ladder=[1_000_000, 3_000_000, 10_000_000, 30_000_000])
+        f = [x for x in t['fits'] if x['measure'] == 'lookup' and x['c'] == 1 and x['stat'] == 'p50'][0]
+        self.assertTrue(str(f['exponent']).startswith('not available'), f)
+
+
 class Fits(unittest.TestCase):
     def test_loglog_exponent_and_r2(self):
         pts = [(n, 3.0 * n ** 0.5) for n in (1e6, 3e6, 1e7, 3e7)]

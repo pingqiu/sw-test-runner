@@ -301,8 +301,12 @@ def cold_evidence(v):
     return typed
 
 
-def build(recs, project_n=30_000_000):
+def build(recs, project_n=30_000_000, ladder=None):
+    """ladder: the intended ladder's N values (the scenario's); every ladder
+    point any invocation names is intended as well."""
     flags = []
+    intended = {ladder_n(r.get('point')) for r in recs if r.get('k') == 'run' and r.get('phase') in ('fill', 'measure')} | set(ladder or [])
+    intended = sorted(n for n in intended if n is not None)
     recs, status, invs, chosen = select_invocations(recs)
     cpl = {}       # (point, op, variant, c, phase) -> [cpl]
     nval = {}      # point -> n
@@ -378,9 +382,9 @@ def build(recs, project_n=30_000_000):
         if s.get('count') != (r['count'] if r['count'] != NR else 0):
             flags.append('summary disagrees with its samples: %s %s c=%s count %s vs %s' % (r['point'], r['measure'], r['c'], s.get('count'), r['count']))
     judge_rows(rows, top, flags)
-    ceilings = ceiling_rows(rows, flags)
+    ceilings = ceiling_rows(rows, flags, intended)
     env = env_rows(recs, points)
-    fits = ladder_fits(rows, env, ladder, flags)
+    fits = ladder_fits(rows, env, intended, flags)
     judge_env(env, top, flags)
     rates = rate_rows(recs, project_n, flags)
     residency = [r for r in recs if r.get('k') == 'residency']
@@ -389,7 +393,7 @@ def build(recs, project_n=30_000_000):
         if why:
             flags.append('%s %s: %s' % (phase, point, why))
     return {'rows': rows, 'fits': fits, 'ceilings': ceilings, 'env': env, 'rates': rates, 'residency': residency,
-            'invocations': report, 'flags': flags, 'top': top, 'ladder': ladder}
+            'invocations': report, 'flags': flags, 'top': top, 'ladder': ladder, 'intended': intended}
 
 
 def make_row(point, n, label, op, phase, variant, field, c, cpls, outcome):
@@ -512,24 +516,46 @@ def judge_rows(rows, top, flags):
                     flag(r, 'OFF >25%%: %s %s ms vs %s ms at %s (unchanged within 25%%)' % (stat, ms(v), ms(b), base))
 
 
-def ceiling_rows(rows, flags):
-    """The ceiling at every ladder step: for each measure and concurrency, the
-    steps whose p99 passed 100 ms and the first N where it did."""
-    out = {}
-    for r in sorted(rows, key=lambda r: ladder_n(r['point']) or 0):
+def ceiling_rows(rows, flags, intended):
+    """The ceiling at every intended ladder step: for each measure,
+    concurrency and outcome (ok, refused), the steps whose filer-call p99
+    passed 100 ms, and the first N where it did. A first crossing needs every
+    earlier intended step present, and "none" needs every step present;
+    otherwise the conclusion is not available and the missing steps are
+    named."""
+    by = {}
+    for r in rows:
         n = ladder_n(r['point'])
-        if n is None or r['outcome'] == 'unknown':
+        if n is None or r['outcome'] == 'unknown' or r.get('unjudged'):
             continue
-        e = out.setdefault((r['measure'], r['c'], r['outcome']), {'measure': r['measure'], 'c': r['c'], 'outcome': r['outcome'],
-                                                                   'first_n': 'none', 'crossed': [], 'steps': 0})
-        e['steps'] += 1
-        p99 = ceiling_p99(r)
-        if p99 is not None and p99 > CEILING_NS:
-            if not e['crossed']:
-                e['first_n'] = n
-                flags.append('CEILING: %s c=%s first crossed at N=%d (filer call p99 %s ms)' % (r['measure'], r['c'], n, ms(p99)))
-            e['crossed'].append(r['point'])
-    return list(out.values())
+        by.setdefault((r['measure'], r['c'], r['outcome']), {})[n] = ceiling_p99(r)
+    out = []
+    for (measure, c, outcome), vals in by.items():
+        e = {'measure': measure, 'c': c, 'outcome': outcome, 'crossed': [], 'missing': [], 'steps': 0}
+        first = None
+        for n in intended:
+            v = vals.get(n)
+            if v is None:
+                e['missing'].append('n%d' % n)
+                continue
+            e['steps'] += 1
+            if v > CEILING_NS:
+                e['crossed'].append('n%d' % n)
+                if first is None:
+                    first = (n, list(e['missing']), v)
+        if first is not None:
+            n, before, v = first
+            e['first_n'] = n if not before else 'not available (missing %s before n%d)' % (', '.join(before), n)
+            flags.append('CEILING: %s c=%s %s crossed at N=%d (filer call p99 %s ms)%s' % (
+                measure, c, outcome, n, ms(v), '' if not before else '; first crossing not available: missing ' + ', '.join(before)))
+            if not before:
+                flags[-1] = 'CEILING: %s c=%s %s first crossed at N=%d (filer call p99 %s ms)' % (measure, c, outcome, n, ms(v))
+        elif e['missing']:
+            e['first_n'] = 'not available (missing %s)' % ', '.join(e['missing'])
+        else:
+            e['first_n'] = 'none'
+        out.append(e)
+    return out
 
 
 def env_rows(recs, points):
@@ -551,7 +577,10 @@ def env_rows(recs, points):
     return out
 
 
-def ladder_fits(rows, env, ladder, flags):
+def ladder_fits(rows, env, intended, flags):
+    """The log-log exponent over the intended ladder: available only with a
+    value at every intended point (and at least 3); the missing points are
+    named."""
     fits = []
     shape = {s[0]: s for s in SHAPE_PREDICTIONS}
     series = {}
@@ -560,19 +589,23 @@ def ladder_fits(rows, env, ladder, flags):
         if n is None or r['measure'] not in shape or r['variant'] == 'stale' or r['outcome'] != 'ok':
             continue
         for stat in ('p50', 'p99'):
-            series.setdefault((r['measure'], r['c'], stat), []).append((n, r[stat + '_ns']))
+            series.setdefault((r['measure'], r['c'], stat), {})[n] = None if r.get('unjudged') else r[stat + '_ns']
     for e in env:
         n = ladder_n(e['point'])
         if n is None:
             continue
         for label, f in (('filer store disk', 'store_bytes'), ('filer RSS', 'filer_rss_kb')):
-            series.setdefault((label, NR, f), []).append((n, e[f] if e[f] != NR else None))
-    for (label, c, stat), pts in sorted(series.items(), key=lambda kv: (kv[0][0], str(kv[0][1]), kv[0][2])):
-        good = [(n, v) for n, v in pts if v]
-        f = {'measure': label, 'c': c, 'stat': stat, 'points': len(good), 'judged': []}
+            series.setdefault((label, NR, f), {})[n] = e[f] if e[f] != NR else None
+    for (label, c, stat), vals in sorted(series.items(), key=lambda kv: (kv[0][0], str(kv[0][1]), kv[0][2])):
+        good = [(n, vals[n]) for n in intended if vals.get(n)]
+        missing = ['n%d' % n for n in intended if not vals.get(n)]
+        f = {'measure': label, 'c': c, 'stat': stat, 'points': '%d of %d' % (len(good), len(intended)), 'missing': missing, 'judged': []}
         _, kind, lo, hi, src, text = shape[label]
         f['prediction'] = '%s: %s' % (src, text)
-        if len(good) < 3:
+        if missing:
+            f['exponent'] = f['r2'] = 'not available (missing %s)' % ', '.join(missing)
+            f['judged'].append('the ladder is incomplete: missing %s' % ', '.join(missing))
+        elif len(good) < 3:
             f['exponent'] = f['r2'] = NR
             f['judged'].append('%d ladder points; 3 needed' % len(good))
         else:
@@ -661,9 +694,11 @@ def render_md(t):
     L += ['', '## Ladder fits (log-log, least squares)', '', '| measure | c | stat | points | exponent | r2 | prediction | judged |', '|---|---|---|---|---|---|---|---|']
     for f in t['fits']:
         L.append('| %s | %s | %s | %s | %s | %s | %s | %s |' % (f['measure'], f['c'], f['stat'], f['points'], f['exponent'], f['r2'], f['prediction'], '<br>'.join(f['judged']) or '-'))
-    L += ['', '## Ceiling (p99 > 100 ms), every step', '', '| measure | c | outcome | steps | first crossing N | crossed at |', '|---|---|---|---|---|---|']
+    L += ['', '## Ceiling (filer call p99 > 100 ms), every intended step (%s)' % ', '.join('n%d' % n for n in t['intended']), '',
+          '| measure | c | outcome | steps present | missing | first crossing N | crossed at |', '|---|---|---|---|---|---|---|']
     for c in t['ceilings']:
-        L.append('| %s | %s | %s | %s | %s | %s |' % (c['measure'], c['c'], c['outcome'], c['steps'], c['first_n'], ', '.join(c['crossed']) or '-'))
+        L.append('| %s | %s | %s | %s | %s | %s | %s |' % (c['measure'], c['c'], c['outcome'], c['steps'], ', '.join(c['missing']) or '-',
+                                                       c['first_n'], ', '.join(c['crossed']) or '-'))
     L += ['', '## Store residency (page cache, mincore)', '']
     for r in t['residency']:
         L.append('- %s %s: %s of %s bytes resident (fraction %s)%s' % (r.get('point'), r.get('when'), r.get('resident_bytes', NR), r.get('bytes', NR),
@@ -690,8 +725,9 @@ def main(argv=None):
     ap.add_argument('--md')
     ap.add_argument('--json')
     ap.add_argument('--project-n', type=int, default=30_000_000)
+    ap.add_argument('--ladder', default='', help='the intended ladder, N values separated by spaces (the scenario\'s)')
     a = ap.parse_args(argv)
-    t = build(load(a.history), a.project_n)
+    t = build(load(a.history), a.project_n, [int(x) for x in a.ladder.split()])
     md = render_md(t)
     if a.md:
         with open(a.md, 'w', encoding='utf-8') as f:

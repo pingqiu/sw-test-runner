@@ -257,7 +257,8 @@ phases:
         env.TABLE: "{{ runner_src }}/scenarios/m1/m1-table.py"
         env.OUT: "{{ artifacts_dir }}"
         env.PN: "{{ project_n }}"
-        cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/m1-table.json" --md "$OUT/m1-table.md" --project-n "$PN"
+        env.LADDER: "{{ ladder }}"
+        cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/m1-table.json" --md "$OUT/m1-table.md" --project-n "$PN" --ladder "$LADDER"
       - action: collect_path
         node: host
         path: "{{ work }}/m1"
