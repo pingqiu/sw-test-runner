@@ -1,0 +1,303 @@
+# The v1.0.1 -> v1.0.2 open of an existing volume, and back: a KEPT fixture
+# (fixture-snapshots.yaml, made by the v1.0.1 release) opened by the v1.0.2
+# candidate, then by v1.0.1 again on the HEAD the candidate wrote (r2.771 b:
+# v1.0.2 is read-side only; its HEADs stay readable by v1.0.1).
+#
+# The fixture's image is left as it was built: no guest write, no fill, no
+# snapshot, no snapshot delete, no restore, no delete (fixture-readback.py
+# refuses a run that has any). The only HEAD writes are the holders' claims
+# and one cut with no dirt; a later gate reads s1..s7 and the current image
+# unchanged.
+#
+# The fixture's state is used IN PLACE (fixture_work: the fixture run's work
+# directory): weed's directories, the master's stores and cluster spec, and
+# the holder's root. This run's own work directory (a new one: the claim
+# refuses an existing one) holds only its binaries, logs and history. The
+# fixture's spec names its holders' ports and NVMe NQNs, so port_base and
+# run_tag must be the fixture run's (they derive both).
+#
+# Phases: build (bin/old the v1.0.1 release, bin/new the v1.0.2 candidate;
+# bin/host starts as bin/new), store (weed on the fixture's directories),
+# master (blockmaster on the fixture's stores), open-new (attach, the
+# snapshots listed, reads, verify, a cut, HEAD has no version field),
+# back-to-old (the holder and the master stopped, bin/old installed, both
+# restarted on the same state, the same reads and verify), teardown (stops
+# the run's processes, removes no file), judge (C0, and the read-back
+# against the fixture's history).
+#
+#   swblock run -env fixture_work=/mnt/b/run/c07-v102fix-12010948/w-c07v102 \
+#     -env fixture_history=/path/fixture-history.jsonl \
+#     -env product_src_old=/src/v1.0.1 -env prebuilt_bin_old=/path/prebuilt-v1.0.1 \
+#     -env product_src_new=/src/v1.0.2-candidate -env prebuilt_bin_new=/path/prebuilt-v1.0.2 \
+#     -env runner_src=$PWD -env weed=/path/weed -env port_base=11000 -env run_tag=c07v102 \
+#     -env work_prefix=/mnt/b/run/c04-open-w- -env durable_blocks=67108864 \
+#     scenarios/v3block/fixture-open.yaml
+name: v3block-fixture-open
+timeout: 2h
+always_timeout: 10m
+
+env:
+  fixture_work: ""
+  fixture_history: ""
+  product_src_old: ""
+  prebuilt_bin_old: ""
+  product_src_new: ""
+  prebuilt_bin_new: ""
+  # The release the fixture was made by: bin/old must be built from it.
+  release_commit: "107f86efa9ae03bdfff859a7f93a78f4d81c3a24"
+  runner_src: ""
+  weed: ""
+  port_base: "22000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/fixture-open-"
+  durable_blocks: "4096"
+  # The blocks read on each build: the seven snapshot writes (lba 1..7), the
+  # fill's first blocks of chunks 0, 1, 2, 4 and 1024 and of the last chunk
+  # of a 256 GiB volume, blocks never written, and the last lba.
+  read_lbas: "0 1 2 3 4 5 6 7 8 9 1024 2048 4096 1048576 67107840 67108863"
+  # Reads the read-back must judge: read_lbas on each build.
+  min_reads: "32"
+  cut_timeout: "600"
+  attach_ready_seconds: "1800"
+  verify_minutes: "120"
+  healthy_wait: "95"
+  chunk_path: "/fixture"
+  lock_dirs_test_only: "true"
+  checkers: "C0"
+  bin_dir: "{{ work }}/bin/host"
+  builds: "{{ work }}/bin/old {{ work }}/bin/new"
+  build_srcs: "{{ product_src_old }} {{ product_src_new }}"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ fixture_work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "v1 v2"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+      # The fixture is a finished fixture-snapshots run: its directories
+      # exist, none of its processes runs, and its history is given.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.FIX: "{{ fixture_work }}"
+        env.HIST: "{{ fixture_history }}"
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          case "$FIX" in /*) ;; *) echo "fixture_work must be an absolute directory: '$FIX'" >&2; exit 2 ;; esac
+          [ "$FIX" != "$WORK" ] || { echo "fixture_work is this run's own work directory" >&2; exit 2; }
+          for d in weed/m weed/v weed/f master/authority master/lifecycle vol; do
+            [ -d "$FIX/$d" ] || { echo "fixture_work lacks $d: $FIX is not a kept fixture" >&2; exit 2; }
+          done
+          [ -f "$FIX/cluster-spec.yaml" ] || { echo "fixture_work lacks cluster-spec.yaml" >&2; exit 2; }
+          [ -s "$HIST" ] || { echo "fixture_history is required: $HIST" >&2; exit 2; }
+          if ps -eo args= | grep -F -- "$FIX/" | grep -v grep >&2; then echo "a process still runs on the fixture" >&2; exit 2; fi
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      # bin/old must be the release the fixture was made by.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.PRE: "{{ prebuilt_bin_old }}"
+        env.WANT: "{{ release_commit }}"
+        cmd: |
+          set -eu
+          [ -f "$PRE/product.sha" ] && [ "$(cat "$PRE/product.sha")" = "$WANT" ] || { echo "prebuilt_bin_old $PRE is not built from $WANT" >&2; exit 2; }
+      # The two builds, each checked against its own checkout (build-pair.sh);
+      # bin/host starts as a copy of bin/new: the candidate opens first.
+      - action: exec
+        node: host
+        timeout: 40m
+        env.PAIR: "{{ runner_src }}/scenarios/v3block/build-pair.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.OLD: "{{ product_src_old }}"
+        env.NEW: "{{ product_src_new }}"
+        env.OLDPRE: "{{ prebuilt_bin_old }}"
+        env.NEWPRE: "{{ prebuilt_bin_new }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log" "$WORK/bin/host"
+          bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE"
+          for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/new/$b" "$WORK/bin/host/$b"; done
+          cp "$WORK/bin/new/product.sha" "$WORK/product.sha"
+
+  # weed on the fixture's directories, with fixture-snapshots.yaml's flags
+  # (its weed_volume_size_mb and weed_volume_max defaults: 1024, 0).
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.FIX: "{{ fixture_work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$FIX/weed/m" -volumeSizeLimitMB=1024 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$FIX/weed/v" -master=127.0.0.1:$MP -max=0
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$FIX/weed/f"
+          # Ready when the fixture's volume directory lists (read only: no probe write into the fixture's store).
+          for i in $(seq 1 120); do curl -sf -m 5 -H 'Accept: application/json' "http://127.0.0.1:$FP/fixture/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never listed the fixture's chunk path" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.FIX: "{{ fixture_work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/host/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$FIX/master/authority" --lifecycle-store "$FIX/master/lifecycle" \
+            --cluster-spec "$FIX/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+
+  # The candidate opens the volume the release wrote.
+  - name: open-new
+    actions:
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", check_bin_dir: "{{ work }}/bin/new"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped}
+      - {action: v3_op_read, node: host, volume: v1, lbas: "{{ read_lbas }}"}
+      - {action: v3_op_verify, node: host, volume: v1, timeout_minutes: "{{ verify_minutes }}"}
+      # No dirt: the cut changes no block; the candidate writes HEAD.
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped}
+      - action: exec
+        node: host
+        timeout: 1m
+        env.FP: "{{ weed_filer_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          dir=$(curl -sf -m 10 -H 'Accept: application/json' "http://127.0.0.1:$FP$CP/" | python3 -I -c 'import json,sys; e=[x["FullPath"].rsplit("/",1)[1] for x in json.load(sys.stdin).get("Entries") or [] if x["FullPath"].rsplit("/",1)[1].startswith("v1-")]; print(e[0] if len(e)==1 else "")')
+          [ -n "$dir" ] || { echo "no single v1 directory under $CP" >&2; exit 1; }
+          curl -sf -m 10 "http://127.0.0.1:$FP$CP/$dir/HEAD" > "$WORK/head.now"
+          python3 -I -c 'import json,sys; h=json.load(open(sys.argv[1])); bad=[k for k in ("version","ext","current_bytes") if k in h]; print("HEAD keys:", sorted(h)); sys.exit("HEAD carries %s: not a v1.0 record" % bad if bad else 0)' "$WORK/head.now"
+
+  # Back to the release, on the HEAD the candidate wrote (r2.771 b).
+  - name: back-to-old
+    actions:
+      - {action: v3_op_kill_term, node: host, process: "blockvolume:0"}
+      - {action: v3_op_stop_master, node: host}
+      - {action: v3_op_install, node: host, name: blockmaster, from: "{{ work }}/bin/old"}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/old"}
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/old"}
+      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/old"}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", ready_seconds: "{{ attach_ready_seconds }}", check_bin_dir: "{{ work }}/bin/old"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped}
+      - {action: v3_op_read, node: host, volume: v1, lbas: "{{ read_lbas }}"}
+      - {action: v3_op_verify, node: host, volume: v1, timeout_minutes: "{{ verify_minutes }}"}
+      - action: exec
+        node: host
+        timeout: 1m
+        env.FP: "{{ weed_filer_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          dir=$(curl -sf -m 10 -H 'Accept: application/json' "http://127.0.0.1:$FP$CP/" | python3 -I -c 'import json,sys; e=[x["FullPath"].rsplit("/",1)[1] for x in json.load(sys.stdin).get("Entries") or [] if x["FullPath"].rsplit("/",1)[1].startswith("v1-")]; print(e[0] if len(e)==1 else "")')
+          [ -n "$dir" ] || { echo "no single v1 directory under $CP" >&2; exit 1; }
+          curl -sf -m 10 "http://127.0.0.1:$FP$CP/$dir/HEAD" > "$WORK/head.now"
+          python3 -I -c 'import json,sys; h=json.load(open(sys.argv[1])); bad=[k for k in ("version","ext","current_bytes") if k in h]; print("HEAD keys:", sorted(h)); sys.exit("HEAD carries %s: not a v1.0 record" % bad if bad else 0)' "$WORK/head.now"
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        env.FIX: "{{ fixture_work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$FIX"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+      # The reads against the fixture's own history (the run's holds none of its writes).
+      - action: exec
+        node: host
+        timeout: 2m
+        env.FX: "{{ runner_src }}/scenarios/v3block/fixture-readback.py"
+        env.FIXH: "{{ fixture_history }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.MIN: "{{ min_reads }}"
+        cmd: python3 -I "$FX" "$FIXH" "$HIST" v1 "$MIN"
