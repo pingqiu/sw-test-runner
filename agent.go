@@ -70,6 +70,11 @@ func NewAgent(cfg AgentConfig) *Agent {
 	if uploadBase == "" {
 		uploadBase = UploadBasePath
 	}
+	// isPathUnder is a prefix check: the base must end in "/" so that a
+	// sibling sharing its name ("/x/base-other") is not under it.
+	if !strings.HasSuffix(uploadBase, "/") {
+		uploadBase += "/"
+	}
 
 	logger := cfg.Logger
 	if logger == nil {

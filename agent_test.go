@@ -438,3 +438,15 @@ func TestAgent_Phase_VarSubstitution(t *testing.T) {
 		t.Errorf("var substitution failed: out = %q", phaseResp.NewVars["out"])
 	}
 }
+
+// An upload base given without a trailing "/" still refuses a sibling that
+// shares its name: the agent's path check is a prefix check.
+func TestAgent_UploadBaseWithoutSlashRefusesASibling(t *testing.T) {
+	a := NewAgent(AgentConfig{UploadBase: "/x/base", Registry: NewRegistry()})
+	if isPathUnder("/x/base-other/f", a.uploadBase) {
+		t.Fatalf("base %q admits a sibling directory", a.uploadBase)
+	}
+	if !isPathUnder("/x/base/f", a.uploadBase) {
+		t.Fatalf("base %q refuses its own file", a.uploadBase)
+	}
+}
