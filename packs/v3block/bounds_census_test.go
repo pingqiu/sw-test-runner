@@ -32,10 +32,19 @@ import (
 // whole expression (Go), so any edit of a bound-bearing line changes the
 // census; a text line that looks like a duration (a duration keyword next to a
 // number, or a number with a time unit) but holds no recognized form is listed
-// as "unclassified" by its text. What the census cannot see: a total computed
-// at run time is listed as "derived" with the expression it comes from, not
-// its value; files outside the scanned carriers (see sourceBounds) are not
-// read.
+// as "unclassified" by its text; a polling loop whose sleep is not found is
+// listed by its iteration count. Go constants are resolved across the files of
+// a package, and a constant whose name says it is a bound is listed with its
+// value. Every value carries its unit when its form or its name gives one (a
+// shell timeout is seconds, timeout_minutes is minutes); a bare number's unit
+// is unknown, and a measured basis cannot rest on it.
+//
+// What the census cannot see: a total computed at run time is listed as
+// "derived" with the expression it comes from, not its value; a constant with
+// a name that does not say it is a bound, used outside a time expression (in a
+// format string, say), is not listed; a duration written with no duration
+// keyword and no time unit; files outside the scanned carriers (see
+// sourceBounds).
 //
 // BOUNDS_CENSUS_WRITE=1 rewrites the list from the sources, keeping a listed
 // basis only while its value is unchanged and marking any other bound
@@ -68,11 +77,14 @@ func checkBasis(value, basis string) string {
 		if err != nil {
 			return "its measurement is not a duration"
 		}
+		if m <= 0 {
+			return "its measurement is not positive"
+		}
 		v, ok := boundDuration(value)
 		if !ok {
-			return "its value " + value + " is not a fixed duration"
+			return "its value " + value + " is not a duration with a unit"
 		}
-		if v < 2*m {
+		if m > v/2 {
 			return fmt.Sprintf("its value %s is under twice the measured %s", value, m)
 		}
 		return ""
@@ -80,16 +92,39 @@ func checkBasis(value, basis string) string {
 	return "not unmeasured, progress: <signal>, param: <name> or measured: <duration> at <scale>, run <ref>"
 }
 
-// boundDuration reads a bound's value: a duration ("30s", "5m", "2h") or a
-// bare number of seconds ("90").
+// boundDuration reads a bound's value: a duration with its unit ("30s", "5m",
+// "2h"). A bare number has no known unit and is not read.
 func boundDuration(v string) (time.Duration, bool) {
-	if d, err := time.ParseDuration(v); err == nil {
-		return d, true
+	d, err := time.ParseDuration(v)
+	return d, err == nil
+}
+
+// nameUnit is the unit a bound's name gives its bare number (timeout_minutes:
+// m, ready_seconds: s, cutCrashSampleMS: ms); "" when the name gives none.
+func nameUnit(name string) string {
+	n := strings.ToLower(name)
+	switch {
+	case strings.Contains(n, "minutes"):
+		return "m"
+	case strings.Contains(n, "seconds"), strings.HasSuffix(n, "secs"):
+		return "s"
+	case strings.HasSuffix(n, "ms"), strings.Contains(n, "millis"):
+		return "ms"
+	case strings.Contains(n, "hours"):
+		return "h"
 	}
-	if f, err := strconv.ParseFloat(v, 64); err == nil {
-		return time.Duration(f * float64(time.Second)), true
+	return ""
+}
+
+// boundUnit gives a bare number its unit; any other value is kept.
+func boundUnit(v, unit string) string {
+	if unit == "" {
+		return v
 	}
-	return 0, false
+	if _, err := strconv.ParseFloat(v, 64); err == nil {
+		return v + unit
+	}
+	return v
 }
 
 // mergeBounds is the list BOUNDS_CENSUS_WRITE writes: every source bound,
@@ -185,7 +220,7 @@ func actionDocBounds(t *testing.T, raw []byte) map[string]string {
 			for _, k := range keys {
 				if boundKey(k) {
 					if s, ok := scalar(x[k]); ok {
-						out[prefix+"/"+k] = s
+						out[prefix+"/"+k] = boundUnit(s, nameUnit(k))
 						continue
 					}
 				}
@@ -218,7 +253,7 @@ func actionDocBounds(t *testing.T, raw []byte) map[string]string {
 			pm, _ := p.(map[string]any)
 			pn, _ := pm["name"].(string)
 			if def, ok := scalar(pm["default"]); ok && boundParam(pn) {
-				out["actions.json:"+name+" param "+pn] = def
+				out["actions.json:"+name+" param "+pn] = boundUnit(def, nameUnit(pn))
 			}
 		}
 		rest := map[string]any{}
@@ -270,7 +305,7 @@ func scenarioBounds(t *testing.T) map[string]string {
 		for k, v := range s.Env {
 			switch {
 			case boundParam(k) && v != "":
-				out[base+": env "+k] = v
+				out[base+": env "+k] = boundUnit(v, nameUnit(k))
 			default:
 				merge(out, textBounds(base+": env "+k, v))
 			}
@@ -311,10 +346,11 @@ func scalarYAML(v any) (string, bool) {
 }
 
 // goBounds lists the fixed time totals of every non-test Go source of the
-// pack and its subpackages (testdata excluded).
+// pack and its subpackages (testdata excluded), each package's constants
+// resolved across its files.
 func goBounds(t *testing.T) map[string]string {
 	t.Helper()
-	out := map[string]string{}
+	pkgs := map[string]map[string][]byte{}
 	err := filepath.WalkDir(".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -332,17 +368,87 @@ func goBounds(t *testing.T) map[string]string {
 		if err != nil {
 			return err
 		}
-		got, err := goSourceBounds(filepath.ToSlash(p), src)
-		if err != nil {
-			return err
+		dir := filepath.Dir(p)
+		if pkgs[dir] == nil {
+			pkgs[dir] = map[string][]byte{}
 		}
-		merge(out, got)
+		pkgs[dir][filepath.ToSlash(p)] = src
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	out := map[string]string{}
+	for _, files := range pkgs {
+		got, err := goPackageBounds(files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		merge(out, got)
+	}
 	return out
+}
+
+// goSourceBounds is goPackageBounds of a package of one file.
+func goSourceBounds(name string, src []byte) (map[string]string, error) {
+	return goPackageBounds(map[string][]byte{name: src})
+}
+
+// goConsts is the value of each numeric constant of a package (its files'
+// top-level and local const declarations), resolving constants that name
+// other constants; a name declared twice with different values, or whose
+// value is not constant (iota, a call), is not resolved.
+func goConsts(files []*ast.File) map[string]float64 {
+	type spec struct {
+		name string
+		expr ast.Expr
+	}
+	var specs []spec
+	for _, f := range files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			g, ok := n.(*ast.GenDecl)
+			if !ok || g.Tok != token.CONST {
+				return true
+			}
+			for _, sp := range g.Specs {
+				v := sp.(*ast.ValueSpec)
+				if len(v.Values) != len(v.Names) {
+					continue
+				}
+				for i, id := range v.Names {
+					specs = append(specs, spec{id.Name, v.Values[i]})
+				}
+			}
+			return true
+		})
+	}
+	consts := map[string]float64{}
+	ambiguous := map[string]bool{}
+	for pass := 0; pass <= len(specs); pass++ {
+		grew := false
+		for _, sp := range specs {
+			if ambiguous[sp.name] {
+				continue
+			}
+			v, ok := constValue(sp.expr, consts)
+			if !ok {
+				continue
+			}
+			old, had := consts[sp.name]
+			switch {
+			case !had:
+				consts[sp.name] = v
+				grew = true
+			case old != v:
+				ambiguous[sp.name] = true
+				delete(consts, sp.name)
+			}
+		}
+		if !grew {
+			break
+		}
+	}
+	return consts
 }
 
 // goSourceBounds lists one Go file's time totals, by file, enclosing
@@ -354,13 +460,35 @@ func goBounds(t *testing.T) map[string]string {
 //     unit times a variable comes from that variable);
 //   - every bound inside a string literal (an embedded shell or Python script,
 //     a command line: see textBounds).
-func goSourceBounds(name string, src []byte) (map[string]string, error) {
+//   - every constant whose name says it is a bound (see boundParam, nameUnit)
+//     and whose value holds no time unit: its value, in the unit its name
+//     gives.
+//
+// A constant in an expression is resolved across the package's files.
+func goPackageBounds(srcs map[string][]byte) (map[string]string, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, name, src, 0)
-	if err != nil {
-		return nil, err
+	names := make([]string, 0, len(srcs))
+	for n := range srcs {
+		names = append(names, n)
 	}
+	sort.Strings(names)
+	files := make([]*ast.File, 0, len(names))
+	for _, n := range names {
+		f, err := parser.ParseFile(fset, n, srcs[n], 0)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, f)
+	}
+	consts := goConsts(files)
 	out := map[string]string{}
+	for i, file := range files {
+		goFileBounds(names[i], file, consts, out)
+	}
+	return out, nil
+}
+
+func goFileBounds(name string, file *ast.File, consts map[string]float64, out map[string]string) {
 	for _, d := range file.Decls {
 		owner := declName(d)
 		seen := map[string]int{}
@@ -374,13 +502,33 @@ func goSourceBounds(name string, src []byte) (map[string]string, error) {
 		}
 		record := func(e ast.Expr) {
 			value := "derived"
-			if ns, ok := constDuration(e); ok {
+			if ns, ok := constValue(e, consts); ok {
 				value = time.Duration(ns).String()
 			}
 			add(types.ExprString(e), value)
 		}
 		ast.Inspect(d, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.GenDecl:
+				if x.Tok != token.CONST {
+					return true
+				}
+				for _, sp := range x.Specs {
+					v := sp.(*ast.ValueSpec)
+					for i, id := range v.Names {
+						if i >= len(v.Values) || hasUnit(v.Values[i]) || (!boundParam(id.Name) && nameUnit(id.Name) == "") {
+							continue
+						}
+						if l, ok := v.Values[i].(*ast.BasicLit); ok && l.Kind == token.STRING {
+							continue
+						}
+						value := "derived"
+						if c, ok := constValue(v.Values[i], consts); ok {
+							value = boundUnit(strconv.FormatFloat(c, 'f', -1, 64), nameUnit(id.Name))
+						}
+						add("const "+id.Name, value)
+					}
+				}
 			case *ast.BinaryExpr:
 				switch x.Op {
 				case token.ADD, token.SUB, token.MUL, token.QUO:
@@ -414,7 +562,6 @@ func goSourceBounds(name string, src []byte) (map[string]string, error) {
 			return true
 		})
 	}
-	return out, nil
 }
 
 // hasUnit says whether e holds a time unit.
@@ -429,11 +576,14 @@ func hasUnit(e ast.Node) bool {
 	return found
 }
 
-// constDuration is the value in nanoseconds of a constant duration
-// expression: number literals, time units, time.Duration(...) of a constant,
-// parentheses and + - * /.
-func constDuration(e ast.Expr) (float64, bool) {
+// constValue is the value of a constant expression, a duration in
+// nanoseconds: number literals, the package's constants, time units,
+// time.Duration(...) of a constant, parentheses and + - * /.
+func constValue(e ast.Expr, consts map[string]float64) (float64, bool) {
 	switch x := e.(type) {
+	case *ast.Ident:
+		v, ok := consts[x.Name]
+		return v, ok
 	case *ast.BasicLit:
 		if x.Kind == token.INT || x.Kind == token.FLOAT {
 			f, err := strconv.ParseFloat(x.Value, 64)
@@ -444,16 +594,16 @@ func constDuration(e ast.Expr) (float64, bool) {
 			return float64(u), true
 		}
 	case *ast.ParenExpr:
-		return constDuration(x.X)
+		return constValue(x.X, consts)
 	case *ast.CallExpr:
 		if s, ok := x.Fun.(*ast.SelectorExpr); ok && len(x.Args) == 1 {
 			if id, ok := s.X.(*ast.Ident); ok && id.Name == "time" && s.Sel.Name == "Duration" {
-				return constDuration(x.Args[0])
+				return constValue(x.Args[0], consts)
 			}
 		}
 	case *ast.BinaryExpr:
-		a, ok1 := constDuration(x.X)
-		b, ok2 := constDuration(x.Y)
+		a, ok1 := constValue(x.X, consts)
+		b, ok2 := constValue(x.Y, consts)
 		if !ok1 || !ok2 {
 			return 0, false
 		}
@@ -519,13 +669,13 @@ var (
 	flagTimeout  = regexp.MustCompile(`(^|\s)--timeout[ =](\d+(\.\d+)?(ms|s|m|h)?)\b`)
 	shellPoll    = regexp.MustCompile(`seq 1 (\d+)\)`)
 	pyPoll       = regexp.MustCompile(`^(\s*)for \w+ in range\((\d+)\)\s*:`)
-	shellSleep   = regexp.MustCompile(`\bsleep\s*\(?\s*(\d+(\.\d+)?)\b`)
+	shellSleep   = regexp.MustCompile(`\bsleep\s*\(?\s*(\d*\.?\d+)\b`)
 	pyTimeout    = regexp.MustCompile(`\btimeout\s*=\s*(\d+(\.\d+)?)\b`)
 	pyDeadline   = regexp.MustCompile(`monotonic\(\)\s*\+\s*(\d+(\.\d+)?)\b`)
 	// A line that looks like a duration: a duration keyword with a number on
 	// the line, or a number with a time unit.
 	durationLike = regexp.MustCompile(`(?i)(\b(timeout|deadline|sleep|max-time|connect-timeout|seconds|monotonic|alarm|wait_for)\b.*\d|\b\d+(\.\d+)?(ms|s|m|h)\b)`)
-	numbers      = regexp.MustCompile(`\d+(\.\d+)?`)
+	numbers      = regexp.MustCompile(`\d+(\.\d+)?|\B\.\d+`)
 )
 
 // textBounds lists the bounds in a script's text (a file, a command, a script
@@ -533,9 +683,11 @@ var (
 // numbered when the text holds the same line more than once:
 //   - a shell "timeout N"; a curl "-m N", "--max-time N" or "--connect-timeout
 //     N"; a "--timeout N" argument; a Python "timeout = N" and a
-//     "monotonic() + N" deadline;
+//     "monotonic() + N" deadline. A bare N is seconds in each form but
+//     --timeout's, whose unit is the tool's and is left unknown;
 //   - a polling loop: a shell "for ... in $(seq 1 N)" up to its "done", or a
-//     Python "for ... in range(N):" block, whose body sleeps S: N x S;
+//     Python "for ... in range(N):" block, whose body sleeps S: N x S; a loop
+//     whose sleep is not found is listed as "loop", its value N iterations;
 //   - any other line that looks like a duration (see durationLike):
 //     "unclassified", its value the numbers on the line.
 //
@@ -559,24 +711,28 @@ func textBounds(name, text string) map[string]string {
 		}
 		before := len(out)
 		for _, m := range pyTimeout.FindAllStringSubmatch(line, -1) {
-			add("timeout=", line, m[1])
+			add("timeout=", line, boundUnit(m[1], "s"))
 		}
 		for _, m := range pyDeadline.FindAllStringSubmatch(line, -1) {
-			add("deadline", line, m[1])
+			add("deadline", line, boundUnit(m[1], "s"))
 		}
 		for _, m := range shellTimeout.FindAllStringSubmatch(line, -1) {
-			add("timeout", line, m[2])
+			add("timeout", line, boundUnit(m[2], "s"))
 		}
-		for _, m := range curlTimeout.FindAllStringSubmatch(line, -1) {
-			add(m[2], line, m[3])
+		if strings.Contains(line, "curl") {
+			for _, m := range curlTimeout.FindAllStringSubmatch(line, -1) {
+				add(m[2], line, boundUnit(m[3], "s"))
+			}
 		}
 		for _, m := range flagTimeout.FindAllStringSubmatch(line, -1) {
 			add("--timeout", line, m[2])
 		}
 		if m := shellPoll.FindStringSubmatch(line); m != nil {
+			n, _ := strconv.Atoi(m[1])
 			if s, ok := shellLoopSleep(lines, i); ok {
-				n, _ := strconv.Atoi(m[1])
 				add("poll", line, strconv.FormatFloat(float64(n)*s, 'f', -1, 64)+"s")
+			} else {
+				add("loop", line, m[1]+" iterations")
 			}
 		}
 		if m := pyPoll.FindStringSubmatch(line); m != nil {
@@ -584,9 +740,11 @@ func textBounds(name, text string) map[string]string {
 			end := func(l string) bool {
 				return strings.TrimSpace(l) != "" && len(l)-len(strings.TrimLeft(l, " \t")) <= indent
 			}
+			n, _ := strconv.Atoi(m[2])
 			if s, ok := loopSleep(lines, i, end); ok {
-				n, _ := strconv.Atoi(m[2])
 				add("poll", line, strconv.FormatFloat(float64(n)*s, 'f', -1, 64)+"s")
+			} else {
+				add("loop", line, m[2]+" iterations")
 			}
 		}
 		if len(out) == before && durationLike.MatchString(line) {
@@ -603,7 +761,7 @@ var (
 
 // shellLoopSleep is the sleep in the body of the shell loop that starts at
 // lines[i], at the loop's own depth (an inner loop's sleep is not it), up to
-// the "done" that closes it (at most 200 lines).
+// the "done" that closes it.
 func shellLoopSleep(lines []string, i int) (float64, bool) {
 	count := func(re *regexp.Regexp, l string) int { return len(re.FindAllStringIndex(l, -1)) }
 	sleep := func(l string) (float64, bool) {
@@ -619,7 +777,7 @@ func shellLoopSleep(lines []string, i int) (float64, bool) {
 		return d, true
 	}
 	depth := count(shellDo, lines[i]) - count(shellDone, lines[i])
-	for j := i + 1; depth > 0 && j < len(lines) && j <= i+200; j++ {
+	for j := i + 1; depth > 0 && j < len(lines); j++ {
 		l := lines[j]
 		if depth == 1 && count(shellDo, l) == 0 {
 			if d, ok := sleep(l); ok {
@@ -632,9 +790,9 @@ func shellLoopSleep(lines []string, i int) (float64, bool) {
 }
 
 // loopSleep is the sleep in the body of the loop that starts at lines[i]
-// (the start line included), up to the line end reports (at most 200 lines).
+// (the start line included), up to the line end reports.
 func loopSleep(lines []string, i int, end func(string) bool) (float64, bool) {
-	for j := i; j < len(lines) && j <= i+200; j++ {
+	for j := i; j < len(lines); j++ {
 		if j > i && end(lines[j]) && !strings.Contains(lines[j], "sleep") {
 			return 0, false
 		}
@@ -787,9 +945,9 @@ done; curl -s -m 2 x` + "`" + `
 		"p.go: f 5 * (2 * time.Second)":                                             "10s",
 		"p.go: f time.Duration(n) * time.Second":                                    "derived",
 		"p.go: f 250 * time.Millisecond":                                            "250ms",
-		"p.go: f string timeout= r=json.load(urllib.request.urlopen(u,timeout=10))": "10",
+		"p.go: f string timeout= r=json.load(urllib.request.urlopen(u,timeout=10))": "10s",
 		"p.go: f string poll for i in $(seq 1 40); do":                              "20s",
-		"p.go: f string -m done; curl -s -m 2 x":                                    "2",
+		"p.go: f string -m done; curl -s -m 2 x":                                    "2s",
 	}
 	for k, v := range want {
 		if got[k] != v {
@@ -801,8 +959,109 @@ done; curl -s -m 2 x` + "`" + `
 		t.Errorf("a changed factor of a nested product was not seen: %v", changed)
 	}
 	changed, _ = goSourceBounds("p.go", []byte(strings.Replace(src, "timeout=10", "timeout=1", 1)))
-	if changed["p.go: f string timeout= r=json.load(urllib.request.urlopen(u,timeout=1))"] != "1" {
+	if changed["p.go: f string timeout= r=json.load(urllib.request.urlopen(u,timeout=1))"] != "1s" {
 		t.Errorf("a changed embedded timeout was not seen: %v", changed)
+	}
+}
+
+// A constant is resolved where a time expression uses it, across the files
+// of its package, and a constant named as a bound is listed with its value
+// in its name's unit: changing either constant changes the census.
+func TestBoundCensusGoConstants(t *testing.T) {
+	a := `package p
+const waitSeconds = 17
+const cutCrashSampleMS = 20
+const retries = 3
+`
+	b := `package p
+import ("fmt"; "time")
+func f() {
+	_ = time.Duration(waitSeconds) * time.Second
+	_ = fmt.Sprintf("sleep %d", retries)
+}`
+	got, err := goPackageBounds(map[string][]byte{"a.go": []byte(a), "b.go": []byte(b)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"b.go: f time.Duration(waitSeconds) * time.Second": "17s",
+		"a.go: waitSeconds const waitSeconds":              "17s",
+		"a.go: cutCrashSampleMS const cutCrashSampleMS":    "20ms",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%q = %q, want %q (all: %v)", k, got[k], v, got)
+		}
+	}
+	changed, _ := goPackageBounds(map[string][]byte{"a.go": []byte(strings.Replace(a, "17", "999", 1)), "b.go": []byte(b)})
+	if changed["b.go: f time.Duration(waitSeconds) * time.Second"] != "16m39s" || changed["a.go: waitSeconds const waitSeconds"] != "999s" {
+		t.Errorf("a changed constant was not seen: %v", changed)
+	}
+	// A name declared twice with different values is not resolved.
+	twice := a + "func g() { const waitSeconds = 5; _ = waitSeconds }\n"
+	amb, _ := goPackageBounds(map[string][]byte{"a.go": []byte(twice), "b.go": []byte(b)})
+	if amb["b.go: f time.Duration(waitSeconds) * time.Second"] != "derived" {
+		t.Errorf("an ambiguous constant was resolved: %v", amb)
+	}
+}
+
+// A polling loop's sleep is found however far into its body it is, and a loop
+// whose sleep is not found is listed by its iteration count: changing the
+// count changes the census either way.
+func TestBoundCensusLongAndSleeplessLoops(t *testing.T) {
+	body := strings.Repeat("  echo x\n", 201)
+	long := "for i in $(seq 1 8); do\n" + body + "  sleep 1\ndone\n"
+	if got := textBounds("s:", long)["s: poll for i in $(seq 1 8); do"]; got != "8s" {
+		t.Errorf("a sleep 201 lines into the body: poll = %q, want 8s", got)
+	}
+	if got := textBounds("s:", strings.Replace(long, "seq 1 8", "seq 1 80", 1))["s: poll for i in $(seq 1 80); do"]; got != "80s" {
+		t.Errorf("a changed count with a far sleep: poll = %q, want 80s", got)
+	}
+	sleepless := "for i in $(seq 1 8); do\n  try || break\ndone\nfor i in range(4):\n    check()\n"
+	got := textBounds("s:", sleepless)
+	if got["s: loop for i in $(seq 1 8); do"] != "8 iterations" || got["s: loop for i in range(4):"] != "4 iterations" {
+		t.Errorf("a loop with no sleep was not listed by its count: %v", got)
+	}
+	py := "for i in range(30):\n" + strings.Repeat("    x()\n", 250) + "    time.sleep(.5)\n"
+	if got := textBounds("s:", py)["s: poll for i in range(30):"]; got != "15s" {
+		t.Errorf("a Python sleep(.5) 250 lines into the body: poll = %q, want 15s", got)
+	}
+}
+
+// Each form and name gives a bare number its unit: a minute-valued parameter
+// is minutes, a shell timeout seconds; a --timeout's bare number and a name
+// without a unit stay bare, and no measured basis rests on a bare number.
+func TestBoundCensusUnits(t *testing.T) {
+	doc := `{"actions":[{"action":"v","params":[{"name":"timeout_minutes","default":30},{"name":"cut_timeout","default":300}],"runner_deadline_seconds":100}]}`
+	got := actionDocBounds(t, []byte(doc))
+	for k, v := range map[string]string{
+		"actions.json:v param timeout_minutes":   "30m",
+		"actions.json:v param cut_timeout":       "300",
+		"actions.json:v/runner_deadline_seconds": "100s",
+	} {
+		if got[k] != v {
+			t.Errorf("%q = %q, want %q (all: %v)", k, got[k], v, got)
+		}
+	}
+	text := textBounds("s:", "timeout 30 x\ntool --timeout 30\nmkdir -m 700 d\n")
+	if text["s: timeout timeout 30 x"] != "30s" || text["s: --timeout tool --timeout 30"] != "30" {
+		t.Errorf("text units: %v", text)
+	}
+	for k := range text {
+		if strings.Contains(k, "mkdir") && !strings.Contains(k, "unclassified") {
+			t.Errorf("mkdir -m was read as a curl bound: %q", k)
+		}
+	}
+	m := "measured: 12m at 256 GiB, run r"
+	if why := checkBasis(got["actions.json:v param timeout_minutes"], m); why != "" {
+		t.Errorf("a 30-minute bound over a 12-minute measurement was rejected: %s", why)
+	}
+	if checkBasis("30", m) == "" {
+		t.Error("a measured basis was accepted for a bare number")
+	}
+	// No overflow: twice this measurement exceeds the largest duration.
+	if checkBasis("2562047h", "measured: 2000000h at x, run r") == "" {
+		t.Error("a bound under twice a huge measurement was accepted")
 	}
 }
 
@@ -837,10 +1096,10 @@ func TestBoundCensusTextForms(t *testing.T) {
 	}, "\n")
 	got := textBounds("s:", text)
 	want := map[string]string{
-		"s: timeout timeout 45 systemctl stop u":                         "45",
-		"s: --max-time curl --max-time 5 u":                              "5",
-		"s: deadline end=time.monotonic()+300":                           "300",
-		"s: timeout= p.wait(timeout = 7)":                                "7",
+		"s: timeout timeout 45 systemctl stop u":                         "45s",
+		"s: --max-time curl --max-time 5 u":                              "5s",
+		"s: deadline end=time.monotonic()+300":                           "300s",
+		"s: timeout= p.wait(timeout = 7)":                                "7s",
 		"s: --timeout sw-block ops chunk detach --timeout 120s":          "120s",
 		"s: unclassified local end=$(( SECONDS + 5 ))":                   "5",
 		"s: unclassified end = time.monotonic()+(240 if peers else 120)": "240,120",
