@@ -713,7 +713,7 @@ os.path.exists=lambda p: step>=12 if p==sys.argv[3] else realexists(p)
 func TestAttachFailsWhenTheHolderCannotBeListed(t *testing.T) {
 	s := &vsSet{Bin: "/b", Root: "/w/vol"}
 	v := &vsVolume{Name: "v001", LayoutID: "0011223344556677", Hosts: [2]setVsHost{{Server: "a-v001", Status: "127.0.0.1:1"}}}
-	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("/proc/4242/stat", ok("123456\n")).on("holders.pids", fakeAnswer{code: 1})
+	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242 123456\n")).on("holders.pids", fakeAnswer{code: 1})
 	o := s.attach(context.Background(), n, v, 0, time.Second)
 	if o.Result != "unknown" || !strings.Contains(o.Detail, "could not be registered") || !n.issued("echo 4242 123456 >> /w/vol/holders.pids") {
 		t.Fatalf("outcome %+v calls %v", o, n.calls)
@@ -914,18 +914,25 @@ func TestHostSamplerStartCreatesTheRegistry(t *testing.T) {
 	}
 }
 
-// attach registers the started holder as "PID START", the start time read from /proc right after the launch; a start
-// it cannot read fails the start like a failed registration.
-func TestAttachRegistersThePidWithItsStartTime(t *testing.T) {
+// attach registers exactly the identity the launch itself reported, "PID START": a holder that exits early and whose
+// pid is reused before any later read can never be registered as the replacement. A launch that reports no start time
+// fails the start like a failed registration.
+func TestAttachRegistersTheLaunchedIdentity(t *testing.T) {
 	s := &vsSet{Bin: "/b", Root: "/w/vol"}
 	v := &vsVolume{Name: "v001", LayoutID: "0011223344556677", Hosts: [2]setVsHost{{Server: "a-v001", Status: "127.0.0.1:1"}}}
-	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("/proc/4242/stat", ok("123456\n")).on("holders.pids", fakeAnswer{code: 1})
+	// a later read of pid 4242 would find a reused process (start 999999): it must not be what is registered
+	n := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242 123456\n")).on("/proc/4242/stat", ok("999999\n")).on("holders.pids", fakeAnswer{code: 1})
 	s.attach(context.Background(), n, v, 0, time.Second)
 	if !n.issued("echo 4242 123456 >> /w/vol/holders.pids") {
-		t.Fatalf("the holder was not registered with its start time: %v", n.calls)
+		t.Fatalf("the launch's own identity was not registered: %v", n.calls)
 	}
-	n2 := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n")).on("/proc/4242/stat", fakeAnswer{code: 1})
-	if o := s.attach(context.Background(), n2, v, 0, time.Second); o.Result != "unknown" || !strings.Contains(o.Detail, "start time") {
-		t.Fatalf("an unreadable start time: %+v, want unknown naming the start time", o)
+	for _, c := range n.calls {
+		if strings.Contains(c, "/proc/4242/stat") {
+			t.Fatalf("the start time was read again after the launch: %q", c)
+		}
+	}
+	n2 := (&fakeNode{}).on("mkdir -p", ok("")).on("setsid", ok("4242\n"))
+	if o := s.attach(context.Background(), n2, v, 0, time.Second); o.Result != "unknown" || !strings.Contains(o.Detail, "identity") {
+		t.Fatalf("a launch without its start time: %+v, want unknown naming the identity", o)
 	}
 }

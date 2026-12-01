@@ -88,6 +88,23 @@ func (s *vsSet) save(actx *tr.ActionContext) {
 
 func (s *vsSet) cli() string { return s.Bin + "/sw-block" }
 
+// holderLaunchIdent is the POSIX sh wrapper a holder starts in: it writes its own "PID START" (the start time is
+// field 22 of /proc/PID/stat: field 20 after the ") " that ends the command name) to $IDENT, atomically, and then
+// exec's the holder, which keeps both the pid and the start time. The identity is the process's own, read before the
+// holder runs, so no later read can name a process that reused the pid.
+const holderLaunchIdent = `r=$(cat /proc/$$/stat); r=${r##*) }; s=$(printf "%s\n" "$r" | cut -d" " -f20); ` +
+	`printf "%s %s\n" "$$" "$s" > "$IDENT.tmp" && mv "$IDENT.tmp" "$IDENT"; exec "$0" "$@"`
+
+// holderLaunchCmd starts a holder in the background through holderLaunchIdent and prints the identity it reported,
+// "PID START" (at most 5 s; it fails when none came). A stale identity file is removed first.
+func holderLaunchCmd(bin string, args []string, logPath string) string {
+	ident := logPath + ".ident"
+	return fmt.Sprintf("rm -f %s || exit 1\nIDENT=%s setsid sh -c %s %s %s >%s 2>&1 </dev/null &\n"+
+		"for i in $(seq 1 50); do [ -s %s ] && { cat %s; exit 0; }; sleep 0.1; done; echo 'the holder reported no identity' >&2; exit 1",
+		shellQuote(ident), shellQuote(ident), shellQuote(holderLaunchIdent), shellQuote(bin), strings.Join(quoteAll(args), " "), shellQuote(logPath),
+		shellQuote(ident), shellQuote(ident))
+}
+
 // holdersFile lists every holder this set started, one "PID START" per line (the host sampler's holders).
 func (s *vsSet) holdersFile() string { return s.Root + "/holders.pids" }
 func (s *vsSet) v3ctl() string       { return s.Bin + "/v3ctl" }
@@ -432,22 +449,19 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 		return outcome{Result: "unknown", Detail: "mkdir"}
 	}
 	// Start in the background and print the child's own pid: no ps grep.
-	cmd := fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(s.Bin+"/blockvolume"), strings.Join(quoteAll(s.volumeArgs(v, h)), " "), shellQuote(logPath))
+	cmd := holderLaunchCmd(s.Bin+"/blockvolume", s.volumeArgs(v, h), logPath)
 	stdout, stderr, code, err := node.Run(ctx, cmd)
-	pid := strings.TrimSpace(stdout)
-	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
-		return outcome{Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
+	// the launch answers the holder's own identity, "PID START", read by the holder's process before it exec'd the
+	// holder: the sampler admits only that process, never a later one on the same pid, even of the same binary
+	id := strings.Fields(stdout)
+	num := regexp.MustCompile(`^[0-9]+$`)
+	if err != nil || code != 0 || len(id) != 2 || !num.MatchString(id[0]) || !num.MatchString(id[1]) {
+		return outcome{Result: "unknown", Detail: "start: the holder reported no identity (pid and start time): " + setFirstLine(stderr)}
 	}
+	pid, start := id[0], id[1]
 	v.PID = pid
 	// the host sampler reads its holders from this list (it never scans /proc): a holder it cannot list is not
 	// sampled, so a failed registration fails the start rather than leave the sampling silently short
-	// the holder's identity is its pid and its start time (field 22 of /proc/PID/stat), read right after the launch:
-	// the sampler admits only that process, never a later one on the same pid, even of the same binary
-	startOut, _, code, err := node.Run(ctx, fmt.Sprintf(`awk '{s=$0; sub(/.*\) /, "", s); split(s, f, " "); print f[20]}' /proc/%s/stat`, pid))
-	start := strings.TrimSpace(startOut)
-	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(start) {
-		return outcome{Result: "unknown", Detail: "the started holder " + pid + "'s start time could not be read for the host sampler"}
-	}
 	if _, _, code, err := node.Run(ctx, fmt.Sprintf("echo %s %s >> %s", pid, start, shellQuote(s.holdersFile()))); err != nil || code != 0 {
 		return outcome{Result: "unknown", Detail: "the started holder " + pid + " could not be registered for the host sampler"}
 	}
