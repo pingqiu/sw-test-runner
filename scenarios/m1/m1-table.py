@@ -174,8 +174,105 @@ def samples(cpls, field):
     return out
 
 
+KEY_FIELDS = ('op', 'phase', 'point', 'n', 'c', 'variant')
+JUDGED_PHASES = ('fill', 'measure', 'delete')
+
+
+def examine(inv, rs):
+    """One invocation's evidence: its phase and point (from its run record)
+    and every reason it is not complete and coherent."""
+    v = {'inv': inv, 'recs': rs, 'problems': [], 'phase': None, 'point': None}
+    prob = v['problems']
+    runs = [r for r in rs if r.get('k') == 'run']
+    ends = [r for r in rs if r.get('k') == 'end']
+    if len(runs) != 1:
+        prob.append('%d run records' % len(runs))
+    else:
+        v['phase'], v['point'] = runs[0].get('phase'), runs[0].get('point')
+    if not ends:
+        prob.append('no end record (truncated)')
+    elif len(ends) > 1:
+        prob.append('%d end records' % len(ends))
+    elif not ends[0].get('ok'):
+        prob.append('ended with an error: %s' % ends[0].get('err', ''))
+    invs, cpls = {}, {}
+    for r in rs:
+        k = r.get('k')
+        if k in ('inv', 'cpl'):
+            m = invs if k == 'inv' else cpls
+            if r.get('id') in m:
+                prob.append('duplicate %s id %s' % (k, r.get('id')))
+            m[r.get('id')] = r
+    lone = sorted(set(invs) ^ set(cpls), key=str)
+    if lone:
+        prob.append('%d unmatched inv/cpl ids (first %s)' % (len(lone), lone[0]))
+    for i in set(invs) & set(cpls):
+        if any(invs[i].get(f, '') != cpls[i].get(f, '') for f in KEY_FIELDS):
+            prob.append('inv and cpl %s disagree on their operation' % i)
+            break
+    # summaries reconcile with the completions they cover
+    for sm in rs:
+        if sm.get('k') != 'sum' or sm.get('source') != 'cpl' or sm.get('field') != 'dur_ns':
+            continue
+        n = sum(1 for c in cpls.values() if all(c.get(f, '') == sm.get(f, '') for f in KEY_FIELDS)
+                and ('outcome' not in sm or c.get('outcome') == sm.get('outcome')))
+        if n != sm.get('count'):
+            prob.append('summary count %s, %d completions (%s c=%s)' % (sm.get('count'), n, sm.get('op'), sm.get('c')))
+    if v['phase'] == 'fill':
+        steps = [r for r in rs if r.get('k') == 'step']
+        hists = [r for r in rs if r.get('k') == 'hist' and r.get('field') == 'dur_ns']
+        rates = [r for r in rs if r.get('k') == 'rate']
+        if len(steps) != 1 or len(hists) != 1:
+            prob.append('%d step and %d histogram records' % (len(steps), len(hists)))
+        else:
+            st, hi = steps[0], hists[0]
+            outs = hi.get('outcomes') or {}
+            if hi.get('count') != st.get('attempted') or any(outs.get(o, 0) != st.get(o, 0) for o in ('ok', 'refused', 'unknown')):
+                prob.append('step (%s attempted, %s/%s/%s) and histogram (%s, %s) disagree' % (
+                    st.get('attempted'), st.get('ok'), st.get('refused'), st.get('unknown'), hi.get('count'), outs))
+            if not rates or rates[-1].get('done') != st.get('attempted'):
+                prob.append('final rate %s, step %s attempted' % (rates[-1].get('done') if rates else None, st.get('attempted')))
+            if not st.get('established'):
+                prob.append('target not established (%s of %s present)' % (st.get('present_after'), st.get('target')))
+    if v['phase'] == 'measure':
+        adm = [r for r in rs if r.get('k') == 'admission']
+        if not adm or not adm[-1].get('admitted'):
+            prob.append('not admitted (no established fill of its N)')
+    return v
+
+
+def select_invocations(recs):
+    """The records of the one complete invocation of each judged (phase,
+    point), and why the others' points are not judged. Attempts are never
+    pooled: a point with two complete attempts is not judged."""
+    by = {}
+    for r in recs:
+        if r.get('inv') is not None:
+            by.setdefault(r['inv'], []).append(r)
+    invs = [examine(i, rs) for i, rs in by.items()]
+    groups = {}
+    for v in invs:
+        groups.setdefault((v['phase'], v['point']), []).append(v)
+    selected, status = [], {}
+    for (phase, point), vs in groups.items():
+        good = [v for v in vs if not v['problems']]
+        if phase not in JUDGED_PHASES:
+            for v in good:
+                selected += v['recs']
+            continue
+        if len(good) == 1:
+            selected += good[0]['recs']
+            status[(phase, point)] = None
+        elif good:
+            status[(phase, point)] = 'not judged: %d complete attempts at this point (not pooled)' % len(good)
+        else:
+            status[(phase, point)] = 'not judged: no complete invocation (%s)' % ' | '.join('; '.join(v['problems']) for v in vs)
+    return selected, status, invs
+
+
 def build(recs, project_n=30_000_000):
     flags = []
+    recs, status, invs = select_invocations(recs)
     cpl = {}       # (point, op, variant, c, phase) -> [cpl]
     nval = {}      # point -> n
     fill_points, measure_points = set(), set()
@@ -201,6 +298,9 @@ def build(recs, project_n=30_000_000):
     for r in recs:
         if r.get('k') == 'residency' and r.get('when') == 'before-measure' and r.get('typed'):
             cold_type[r.get('point')] = r['typed']
+    for (phase, point), why in status.items():
+        if why and phase in ('fill', 'measure'):
+            (fill_points if phase == 'fill' else measure_points).add(point)
     expect_c = {
         'fill': sorted(concs['fill']) or [64],
         'measure': sorted(concs['measure'] | {1, 64}),
@@ -221,7 +321,9 @@ def build(recs, project_n=30_000_000):
             else:
                 cs = expect_c[phase]
             for c in cs:
-                r = make_row(p, nval.get(p), label, op, phase, variant, field, c, cpl.get((p, op, variant, c, phase), []))
+                r = make_row(p, nval.get(p, ladder_n(p)), label, op, phase, variant, field, c, cpl.get((p, op, variant, c, phase), []))
+                if status.get((phase, p)):
+                    r['unjudged'] = status[(phase, p)]
                 if p == 'cold':
                     r['cold'] = cold_type.get(p, NR)
                 rows.append(r)
@@ -246,8 +348,12 @@ def build(recs, project_n=30_000_000):
     judge_env(env, top, flags)
     rates = rate_rows(recs, project_n, flags)
     residency = [r for r in recs if r.get('k') == 'residency']
+    report = [{'inv': v['inv'], 'phase': v['phase'], 'point': v['point'], 'problems': v['problems']} for v in invs]
+    for (phase, point), why in sorted(status.items(), key=str):
+        if why:
+            flags.append('%s %s: %s' % (phase, point, why))
     return {'rows': rows, 'fits': fits, 'ceilings': ceilings, 'env': env, 'rates': rates, 'residency': residency,
-            'flags': flags, 'top': top, 'ladder': ladder}
+            'invocations': report, 'flags': flags, 'top': top, 'ladder': ladder}
 
 
 def make_row(point, n, label, op, phase, variant, field, c, cpls):
@@ -301,6 +407,9 @@ def judge_rows(rows, top, flags):
         r['judged'].append(msg)
         flags.append('%s: %s c=%s (N %s): %s' % (r['point'], r['measure'], r['c'], r['n'], msg))
     for r in rows:
+        if r.get('unjudged'):
+            r['judged'].append(r['unjudged'])
+            continue
         where = 'top' if r['point'] == top else 'cold' if r['point'] == 'cold' else 'ladder' if ladder_n(r['point']) is not None else 'other'
         if where == 'cold' and r.get('cold') != 'cold':
             # not shown cold by its residency: shown, never judged as cold
@@ -518,6 +627,9 @@ def render_md(t):
     L += ['', '## Rates', '']
     for r in t['rates']:
         L.append('- ' + ', '.join('%s: %s' % (k, v) for k, v in r.items()))
+    L += ['', '## Invocations (joined by invocation and op id)', '', '| inv | phase | point | problems |', '|---|---|---|---|']
+    for v in t.get('invocations', []):
+        L.append('| %s | %s | %s | %s |' % (v['inv'], v['phase'], v['point'], '; '.join(v['problems']) or 'complete'))
     L += ['', '## Flags', '']
     L += ['- ' + f for f in t['flags']] or ['- none']
     return '\n'.join(L) + '\n'

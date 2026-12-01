@@ -21,27 +21,40 @@ MS = 1_000_000
 
 
 class Hist:
-    """A synthetic driver history: inv/cpl pairs, the driver's own summaries
-    (nearest rank), env records around phases, fill steps and rates."""
+    """A synthetic driver history, one invocation per (phase, point, attempt)
+    as the driver writes it: a run record first, an end record last
+    (unless truncated), inv/cpl pairs, the driver's own summaries (nearest
+    rank), env records; a measure invocation's admission, a fill
+    invocation's step, histogram and final rate, consistent with its
+    creates."""
 
     def __init__(self):
         self.recs, self.id, self.t = [], 0, 1_000_000_000
+        self.invs = {}          # (phase, point, attempt) -> inv id
+        self.truncated = set()  # inv ids written without an end record
 
-    def op(self, op, phase, point, n, c, durs, outcome='ok', variant='', sub=None, volume='m1v0-aaaaaaaa'):
+    def inv_for(self, phase, point, attempt=1):
+        key = (phase, point, attempt)
+        if key not in self.invs:
+            self.invs[key] = 1000 + len(self.invs)
+        return self.invs[key]
+
+    def op(self, op, phase, point, n, c, durs, outcome='ok', variant='', sub=None, volume='m1v0-aaaaaaaa', attempt=1):
+        inv = self.inv_for(phase, point, attempt)
         for d in durs:
             self.id += 1
             self.t += d + 10
             key = {'op': op, 'phase': phase, 'point': point, 'n': n, 'c': c}
             if variant:
                 key['variant'] = variant
-            self.recs.append(dict(k='inv', inv=1, id=self.id, t_ns=self.t - d, volume=volume, **key))
-            r = dict(k='cpl', inv=1, id=self.id, outcome=outcome, dur_ns=d, t_ns=self.t, volume=volume, **key)
+            self.recs.append(dict(k='inv', inv=inv, id=self.id, t_ns=self.t - d, volume=volume, **key))
+            r = dict(k='cpl', inv=inv, id=self.id, outcome=outcome, dur_ns=d, t_ns=self.t, volume=volume, **key)
             if sub:
                 r['sub'] = [{'m': m, 'ns': f(d), 'o': outcome} for m, f in sub.items()]
             self.recs.append(r)
         return self
 
-    def summarize(self, op, phase, point, n, c, durs, variant='', field='dur_ns', fudge=0):
+    def summarize(self, op, phase, point, n, c, durs, variant='', field='dur_ns', fudge=0, attempt=1, outcome='ok'):
         s = sorted(durs)
 
         def rank(q):
@@ -50,17 +63,53 @@ class Hist:
         if variant:
             key['variant'] = variant
         p50 = rank(5000)
-        self.recs.append(dict(k='sum', inv=1, field=field, count=len(s), ok=len(s), refused=0, unknown=0, violations=0,
+        self.recs.append(dict(k='sum', inv=self.inv_for(phase, point, attempt), field=field, outcome=outcome, count=len(s),
+                              ok=len(s) if outcome == 'ok' else 0, refused=len(s) if outcome == 'refused' else 0,
+                              unknown=len(s) if outcome == 'unknown' else 0, violations=0,
                               p50_ns=None if p50 is None else p50 + fudge, p99_ns=rank(9900), p999_ns=rank(9990), wall_ns=1, source='cpl', **key))
         return self
 
-    def env(self, point, phase='measure', when='before', **fields):
-        self.recs.append(dict(k='env', inv=1, phase=phase, point=point, when=when, t_ns=self.t, **fields))
+    def env(self, point, phase='measure', when='before', attempt=1, **fields):
+        self.recs.append(dict(k='env', inv=self.inv_for(phase, point, attempt), phase=phase, point=point, when=when, t_ns=self.t, **fields))
         return self
+
+    def rec(self, inv_phase, inv_point, attempt=1, **fields):
+        """Any other record of that invocation."""
+        self.recs.append(dict(inv=self.inv_for(inv_phase, inv_point, attempt), **fields))
+        return self
+
+    def truncate(self, phase, point, attempt=1):
+        self.truncated.add(self.inv_for(phase, point, attempt))
+        return self
+
+    def records(self):
+        head, tail = [], []
+        for (phase, point, attempt), inv in self.invs.items():
+            head.append({'k': 'run', 'inv': inv, 'phase': phase, 'point': point})
+            mine = [r for r in self.recs if r.get('inv') == inv]
+            if phase == 'measure':
+                n = next((r.get('n') for r in mine if r.get('k') == 'cpl'), None)
+                head.append({'k': 'admission', 'inv': inv, 'point': point, 'n': n, 'admitted': True})
+            if phase == 'fill':
+                creates = [r for r in mine if r.get('k') == 'cpl' and r.get('op') == 'LayoutStore.Create']
+                outs = {o: sum(1 for r in creates if r['outcome'] == o) for o in ('ok', 'refused', 'unknown')}
+                target = creates[0]['n'] if creates else 0
+                c = creates[0]['c'] if creates else 64
+                if not any(r.get('k') == 'step' for r in mine):
+                    tail.append({'k': 'hist', 'inv': inv, 'op': 'LayoutStore.Create', 'phase': 'fill', 'point': point, 'n': target, 'c': c,
+                                 'field': 'dur_ns', 'count': len(creates), 'buckets': [], 'outcomes': {o: v for o, v in outs.items() if v}})
+                    tail.append({'k': 'rate', 'inv': inv, 'op': 'LayoutStore.Create', 'phase': 'fill', 'point': point, 'n': target, 'c': c,
+                                 'done': len(creates), 'total': len(creates), 't_ns': self.t})
+                    tail.append({'k': 'step', 'inv': inv, 'point': point, 'target': target, 'present': 0, 'attempted': len(creates),
+                                 'ok': outs['ok'], 'refused': outs['refused'], 'unknown': outs['unknown'], 'c': c, 'wall_ns': 1_000_000_000,
+                                 'present_after': target, 'established': True})
+            if inv not in self.truncated:
+                tail.append({'k': 'end', 'inv': inv, 'phase': phase, 'point': point, 'ok': True})
+        return head + self.recs + tail
 
     def write(self):
         f = tempfile.NamedTemporaryFile('w', suffix='.jsonl', delete=False)
-        for r in self.recs:
+        for r in self.records():
             f.write(json.dumps(r) + '\n')
         f.close()
         return f.name
@@ -178,7 +227,7 @@ class ColdPoint(unittest.TestCase):
         h = Hist().op('LayoutStore.Stat', 'measure', 'n30000000', 30_000_000, 1, [500_000] * 50)
         h.op('LayoutStore.Stat', 'measure', 'cold', 30_000_000, 1, [8 * MS] * 50)  # p50 8 ms: OFF vs cold 1 to 3 ms
         if typed:
-            h.recs.append({'k': 'residency', 'inv': 1, 'point': 'cold', 'when': 'before-measure', 'bytes': 1000,
+            h.recs.append({'k': 'residency', 'inv': h.inv_for('measure', 'cold'), 'point': 'cold', 'when': 'before-measure', 'bytes': 1000,
                            'resident_bytes': int(fraction * 1000), 'fraction': fraction, 'max': 0.05, 'typed': typed, 't_ns': 1})
         return mt.build(mt.load(h.write()))
 
@@ -241,8 +290,9 @@ def full_shard(h, point, n, pages_ns):
     d = sum(pages_ns) + 1000
     h.t += d
     key = {'op': 'LayoutStore.ListChunkCandidates', 'phase': 'measure', 'point': point, 'n': n, 'c': 1, 'variant': 'full'}
-    h.recs.append(dict(k='inv', inv=1, id=h.id, t_ns=h.t - d, **key))
-    h.recs.append(dict(k='cpl', inv=1, id=h.id, outcome='ok', dur_ns=d, t_ns=h.t, pages=len(pages_ns), entries=1000 * len(pages_ns),
+    inv = h.inv_for('measure', point)
+    h.recs.append(dict(k='inv', inv=inv, id=h.id, t_ns=h.t - d, **key))
+    h.recs.append(dict(k='cpl', inv=inv, id=h.id, outcome='ok', dur_ns=d, t_ns=h.t, pages=len(pages_ns), entries=1000 * len(pages_ns),
                        sub=[{'m': 'Filer.ListEntries', 'ns': x, 'o': 'ok'} for x in pages_ns], **key))
 
 
@@ -313,6 +363,77 @@ class AtThirtyMillion(unittest.TestCase):
         t = mt.build(mt.load(h.write()))
         r = row(t, 'n30000000', 'create (metadata, CreateEntry)', 64)
         self.assertTrue(any('OFF' in j for j in r['judged']), r['judged'])
+
+
+class Invocations(unittest.TestCase):
+    """Review item 3: the history is joined by invocation and op id before
+    anything is judged. Only a complete, coherent invocation counts (its run
+    and end records, unique and matching inv/cpl pairs, summaries whose
+    counts reconcile, a fill's step reconciled with its histogram and rate);
+    one complete invocation per point, never pooled with another attempt."""
+
+    def lookups(self, h, durs, attempt=1):
+        return h.op('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, durs, attempt=attempt)
+
+    def test_a_truncated_measure_with_an_unmatched_invocation_is_not_judged(self):
+        h = self.lookups(Hist(), [500_000])
+        h.rec('measure', 'n300000', k='inv', id=99999, op='LayoutStore.Stat', phase='measure', point='n300000', n=300000, c=1, t_ns=1)
+        h.truncate('measure', 'n300000')
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'lookup', 1)
+        self.assertEqual(r['count'], NR)
+        self.assertTrue(any('not judged' in j and 'no end record' in j and 'unmatched' in j for j in r['judged']), r['judged'])
+
+    def test_an_unmatched_invocation_alone_makes_it_incomplete(self):
+        h = self.lookups(Hist(), [500_000] * 10)
+        h.rec('measure', 'n300000', k='inv', id=99999, op='LayoutStore.Stat', phase='measure', point='n300000', n=300000, c=1, t_ns=1)
+        t = mt.build(mt.load(h.write()))
+        self.assertEqual(row(t, 'n300000', 'lookup', 1)['count'], NR)
+
+    def test_repeated_complete_attempts_are_not_pooled(self):
+        h = self.lookups(Hist(), [1 * MS] * 10)
+        self.lookups(h, [3 * MS] * 10, attempt=2)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'lookup', 1)
+        self.assertEqual(r['count'], NR)
+        self.assertTrue(any('2 complete attempts' in j for j in r['judged']), r['judged'])
+
+    def test_a_failed_attempt_then_a_complete_one_uses_the_complete_one_alone(self):
+        h = self.lookups(Hist(), [1 * MS] * 7)
+        h.truncate('measure', 'n300000')
+        self.lookups(h, [3 * MS] * 10, attempt=2)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'lookup', 1)
+        self.assertEqual((r['count'], r['p50_ns']), (10, 3 * MS))
+
+    def test_a_summary_whose_count_conflicts_makes_it_incomplete(self):
+        h = self.lookups(Hist(), [500_000] * 10)
+        h.summarize('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, [500_000] * 9)
+        t = mt.build(mt.load(h.write()))
+        self.assertEqual(row(t, 'n300000', 'lookup', 1)['count'], NR)
+
+    def test_a_fill_whose_step_disagrees_with_its_histogram_is_not_judged(self):
+        h = Hist().op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [2 * MS] * 10,
+                      sub={'Blobs.Put': lambda d: d // 2, 'Filer.CreateEntry': lambda d: d // 2})
+        base = dict(op='LayoutStore.Create', phase='fill', point='n300000', n=300000, c=64)
+        h.rec('fill', 'n300000', k='hist', field='dur_ns', count=10, buckets=[], outcomes={'ok': 9, 'unknown': 1}, **base)
+        h.rec('fill', 'n300000', k='rate', done=10, total=10, t_ns=1, **base)
+        h.rec('fill', 'n300000', k='step', point='n300000', target=300000, present=0, attempted=10, ok=10, refused=0, unknown=0, c=64,
+              wall_ns=1, present_after=300000, established=True)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'create (metadata, CreateEntry)', 64)
+        self.assertEqual(r['count'], NR)
+        self.assertTrue(any('histogram' in j for j in r['judged']), r['judged'])
+
+    def test_a_fill_not_established_is_not_judged(self):
+        h = Hist().op('LayoutStore.Create', 'fill', 'n300000', 300000, 64, [2 * MS] * 10)
+        base = dict(op='LayoutStore.Create', phase='fill', point='n300000', n=300000, c=64)
+        h.rec('fill', 'n300000', k='hist', field='dur_ns', count=10, buckets=[], outcomes={'ok': 10}, **base)
+        h.rec('fill', 'n300000', k='rate', done=10, total=10, t_ns=1, **base)
+        h.rec('fill', 'n300000', k='step', point='n300000', target=300000, present=0, attempted=10, ok=10, refused=0, unknown=0, c=64,
+              wall_ns=1, present_after=299999, established=False)
+        t = mt.build(mt.load(h.write()))
+        self.assertEqual(row(t, 'n300000', 'create (whole, with the needle)', 64)['count'], NR)
 
 
 class Fits(unittest.TestCase):

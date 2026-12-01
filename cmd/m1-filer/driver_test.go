@@ -310,42 +310,30 @@ func TestTableReadsTheDriversHistory(t *testing.T) {
 	}
 	dir := t.TempDir()
 	hp := filepath.Join(dir, "history.jsonl")
-	f, err := os.Create(hp)
-	if err != nil {
-		t.Fatal(err)
+	// Every phase is one real invocation of the CLI (run record, env,
+	// admission, end record), over one fake product kept across them.
+	f := newFake()
+	f.spin = 2 * time.Microsecond // durations are never 0
+	saved := openProduct
+	openProduct = func(config) (product, func() error, error) { return f, func() error { return nil }, nil }
+	defer func() { openProduct = saved }()
+	invoke := func(args ...string) {
+		t.Helper()
+		var stderr bytes.Buffer
+		base := []string{"--history", hp, "--seed", "s", "--filer-grpc", "127.0.0.1:1", "--per-volume", "400", "--rate-every", "0"}
+		if code := run(append(base, args...), &stderr); code != 0 {
+			t.Fatalf("m1-filer %v: exit %d %s", args, code, stderr.String())
+		}
 	}
-	h := newHistory(f, f)
-	d, err := newDriver(h, newFake(), 400)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	tick := time.Now().UnixNano()
-	d.now = func() time.Time { // a clock that always moves: durations are never 0
-		mu.Lock()
-		defer mu.Unlock()
-		tick += 1000 + tick%7
-		return time.Unix(0, tick)
-	}
-	ctx := context.Background()
 	for _, n := range []int64{300, 600, 900} {
-		p := "n" + strconv.FormatInt(n, 10)
-		if err := d.fill(ctx, fillOpts{point: p, target: n, c: 4, sample: 100}); err != nil {
-			t.Fatal(err)
-		}
-		if err := d.measure(ctx, measureOpts{point: p, n: n, concs: []int{1, 4}, lookups: 50, updatesVol: 20, staleEvery: 5, listPages: 3, listFull: 1, rng: rand.New(rand.NewPCG(uint64(n), 1))}); err != nil {
-			t.Fatal(err)
-		}
+		p, ns := "n"+strconv.FormatInt(n, 10), strconv.FormatInt(n, 10)
+		invoke("--phase", "fill", "--point", p, "--target", ns, "--c", "4", "--create-sample", "100")
+		invoke("--phase", "measure", "--point", p, "--n", ns, "--concs", "1,4", "--lookups", "50", "--updates-per-volume", "20",
+			"--stale-every", "5", "--list-pages", "3", "--list-full", "1", "--rand-seed", ns)
 	}
-	if err := d.deleteVolume(ctx, "delete", 0, time.Second, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.measure(ctx, measureOpts{point: "postdelete-0m", n: 900, concs: []int{1}, lookups: 50, updatesVol: 5, staleEvery: 1000, listPages: 3, rng: rand.New(rand.NewPCG(9, 9))}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.close(); err != nil {
-		t.Fatal(err)
-	}
+	invoke("--phase", "delete", "--point", "delete", "--volume", "0")
+	invoke("--phase", "measure", "--point", "postdelete-0m", "--n", "900", "--concs", "1", "--lookups", "50", "--updates-per-volume", "5",
+		"--stale-every", "1000", "--list-pages", "3", "--list-full", "0")
 	out := filepath.Join(dir, "t.json")
 	if b, err := exec.Command(py, "-I", filepath.Join("..", "..", "scenarios", "m1", "m1-table.py"), hp, "--json", out, "--md", filepath.Join(dir, "t.md")).CombinedOutput(); err != nil {
 		t.Fatalf("m1-table.py: %v %s", err, b)
@@ -373,7 +361,7 @@ func TestTableReadsTheDriversHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range tab.Flags {
-		if strings.Contains(f, "summary disagrees") || strings.Contains(f, "VIOLATION") {
+		if strings.Contains(f, "summary disagrees") || strings.Contains(f, "VIOLATION") || strings.Contains(f, "not judged") {
 			t.Errorf("flag: %s", f)
 		}
 	}
@@ -424,7 +412,8 @@ func TestRunRecordAndTheRunnerBuild(t *testing.T) {
 		t.Fatal(err)
 	}
 	rs := records(t, b)
-	if len(rs) != 3 || rs[0]["k"] != "run" || rs[1]["k"] != "env" || rs[2]["k"] != "env" {
+	// an invocation is explicit about its end: run first, end last, ok
+	if len(rs) != 4 || rs[0]["k"] != "run" || rs[1]["k"] != "env" || rs[2]["k"] != "env" || rs[3]["k"] != "end" || rs[3]["ok"] != true || rs[3]["inv"] != rs[0]["inv"] {
 		t.Fatalf("records %v", rs)
 	}
 	// The runner's own build has no product: its run record says so.
@@ -442,6 +431,11 @@ func TestRunRecordAndTheRunnerBuild(t *testing.T) {
 	stderr.Reset()
 	if code := run([]string{"--phase", "fill", "--history", hp, "--seed", "s", "--filer-grpc", "127.0.0.1:1"}, &stderr); code != 1 || !strings.Contains(stderr.String(), "built without the product") {
 		t.Errorf("fill in the runner's build: exit %d %s", code, stderr.String())
+	}
+	b, _ = os.ReadFile(hp)
+	rs = records(t, b)
+	if last := rs[len(rs)-1]; last["k"] != "end" || last["ok"] != false || !strings.Contains(last["err"].(string), "built without the product") {
+		t.Errorf("a failed invocation's end record: %v", last)
 	}
 }
 

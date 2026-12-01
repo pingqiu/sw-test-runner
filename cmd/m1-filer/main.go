@@ -152,6 +152,9 @@ func run(args []string, stderr io.Writer) int {
 	defer cancelT()
 	h.put(runRecord(cfg, args, h.inv))
 	err = runPhase(ctx, cfg, h)
+	// The invocation's end, last: without it (a crash, a kill) the
+	// invocation is incomplete and the table judges nothing of it.
+	h.put(endRec{K: "end", Inv: h.inv, Phase: cfg.phase, Point: cfg.point, OK: err == nil, Err: errText(err)})
 	if cerr := h.close(); err == nil {
 		err = cerr
 	}
@@ -217,6 +220,22 @@ func runPhase(ctx context.Context, cfg config, h *history) error {
 		return d.deleteVolume(ctx, cfg.point, cfg.volume, cfg.deleteBound, cfg.rateEvery.Nanoseconds())
 	}
 	return nil
+}
+
+type endRec struct {
+	K     string `json:"k"`
+	Inv   int64  `json:"inv"`
+	Phase string `json:"phase"`
+	Point string `json:"point"`
+	OK    bool   `json:"ok"`
+	Err   string `json:"err,omitempty"`
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 type runRec struct {

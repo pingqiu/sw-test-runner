@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -46,7 +47,12 @@ func openHistory(path string) (*history, error) {
 }
 
 func newHistory(w io.Writer, c io.Closer) *history {
-	return &history{w: bufio.NewWriterSize(w, 1<<20), f: c, inv: time.Now().UnixNano()}
+	// the invocation id: its start in ns, its low 16 bits random, so two
+	// invocations started within the clock's resolution never share one
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	inv := time.Now().UnixNano()&^0xffff | int64(b[0])<<8 | int64(b[1])
+	return &history{w: bufio.NewWriterSize(w, 1<<20), f: c, inv: inv}
 }
 
 // put writes one record; the first write error is kept and returned by close.

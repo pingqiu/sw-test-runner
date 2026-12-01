@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 )
 
 // fakeProduct is the port without the product, for the runner's own tests:
@@ -21,6 +22,7 @@ type fakeProduct struct {
 	lose      map[uint64]bool // chunk indexes (of volume 0) whose create is lost: unknown, not stored
 	creates   int
 	tick      int64
+	spin      time.Duration // each call spins this long (durations never 0)
 }
 
 type fakeVol struct {
@@ -31,7 +33,12 @@ type fakeVol struct {
 
 func newFake() *fakeProduct { return &fakeProduct{vols: map[int]*fakeVol{}, okCreates: -1} }
 
-func (f *fakeProduct) ns() int64 { f.tick++; return 100 + (f.tick*7919)%997 }
+func (f *fakeProduct) ns() int64 {
+	for t0 := time.Now(); time.Since(t0) < f.spin; {
+	}
+	f.tick++
+	return 100 + (f.tick*7919)%997
+}
 
 func (f *fakeProduct) VolumeDir(k int) string { return "m1v" + strconv.Itoa(k) + "-fake" }
 

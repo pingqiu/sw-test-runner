@@ -105,13 +105,6 @@ func answerOf(pr *probe, outcome, reason string, err error) answer {
 	return answer{Outcome: outcome, Reason: reason, Err: errText(err), Sub: pr.calls}
 }
 
-func errText(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
-
 // typed is the outcome of an operation whose answer came from one product
 // sub-call: that call's own error types it when it ran (it separates a
 // not-found from a refusal the layout code folds together); otherwise the
