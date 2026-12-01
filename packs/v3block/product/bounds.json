@@ -40,6 +40,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_delete param extra_deadline_seconds",
+    "value": "0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_delete/retry/every_seconds",
     "value": "3s",
     "basis": "unmeasured"
@@ -515,6 +520,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "cpuprofile.go: v3OpCpuProfile 200 * time.Millisecond",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cpuprofile.go: v3OpCpuProfile 200 * time.Millisecond #2",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cpuprofile.go: v3OpCpuProfile time.Duration(actions.ParseInt(optionalParam(act, \"wait_seconds\"), 10)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
     "id": "faults.go: (opEnv).healthy 500 * time.Millisecond",
     "value": "500ms",
     "basis": "unmeasured"
@@ -647,6 +667,11 @@
   {
     "id": "gen.go: cutProbeIOSeconds const cutProbeIOSeconds",
     "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "heapprofile.go: v3OpHeapProfile string unclassified (28: timeout, 7: no connection)",
+    "value": "28,7",
     "basis": "unmeasured"
   },
   {
@@ -2000,6 +2025,106 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v0-holder-profile.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: build[6] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env cut_timeout",
+    "value": "300",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: env verify_timeout_minutes",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: profile-dir[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v0-scale.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
@@ -2037,6 +2162,11 @@
   {
     "id": "v0-scale.yaml: env cut_timeout",
     "value": "300",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env delete_extra_deadline_seconds",
+    "value": "0s",
     "basis": "unmeasured"
   },
   {
