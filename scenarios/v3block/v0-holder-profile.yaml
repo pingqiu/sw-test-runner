@@ -11,8 +11,19 @@
 #   one-chunk cut      one block written, then the cut (as v0-scale)
 #   cpu profile stop   SIGUSR1 again: the profile written out, ok when it is a
 #                      complete gzip stream; its path and size recorded
+#   [heap profile]     only with heap_profile=on: a GET of the holder's heap
+#                      profile from its status listener (v3_op_heap_profile),
+#                      saved under WORK/log/heap-profile when complete
 #   snapshot           N 0 -> 1
 # each between an observation of v1 before and after it.
+#
+# The heap profile is gated by its OWN var, heap_profile ("" off, the
+# default; "on" runs it), not by build_tags: only a holder built with the
+# lab tag swblock_lab_bigvol AND from a product that has the heap route
+# serves it; any other build answers 404, which the action records as
+# refused, and C0 fails an undeclared refusal. A lab-tagged build of a
+# product without the route (a baseline build kept for comparison) must run
+# with heap_profile off. Off, the scenario's steps are the ones without it.
 #
 # The holder starts with holder_memory_limit_mib (blockvolume
 # --memory-limit-mib; "" passes none: the product default, 4 x 64 MiB) and
@@ -81,6 +92,9 @@ env:
   # The profile's wait: the file's appearance after the start, the complete
   # gzip stream after the stop (v3_op_cpu_profile wait_seconds).
   cpu_profile_wait: "30"
+  # "on": one heap profile of v1's holder after the profiled cut (lab-tagged
+  # build with the heap route only, see above); "": none.
+  heap_profile: ""
   checkers: "C0"
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"
@@ -96,6 +110,7 @@ env:
 env_enums:
   pattern: ["zero", "perchunk"]
   verify_depth: ["data", "bindings", "meta"]
+  heap_profile: ["", "on"]
 
 topology:
   nodes:
@@ -272,6 +287,9 @@ phases:
       # the profile stops and is written out
       - {action: v3_op_cpu_profile, node: host, volume: v1, phase: stop, wait_seconds: "{{ cpu_profile_wait }}"}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # heap_profile on: the holder's heap profile (lab-tagged build with the route only)
+      - {action: v3_op_heap_profile, node: host, volume: v1, when: {var: heap_profile, equals: "on"}}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset, when: {var: heap_profile, equals: "on"}}
       # snapshot (N 0 -> 1)
       - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}

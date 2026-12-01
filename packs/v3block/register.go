@@ -79,6 +79,8 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_cut_look": v3OpCutLook, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
 		// A CPU profile of a volume's holder (cpuprofile.go): SIGUSR1 to its recorded identity.
 		"v3_op_cpu_profile": v3OpCpuProfile,
+		// A heap profile of a volume's holder (heapprofile.go): a GET of its lab route on the status listener.
+		"v3_op_heap_profile": v3OpHeapProfile,
 		// Store faults (actions.json): a pause of the store process and its continue.
 		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
 		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).
