@@ -144,8 +144,18 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			started, joined := make(chan struct{}), make(chan struct{})
 			n := &cutCrashNode{status: tc.status, after: tc.after, signal: tc.signal, started: started}
-			oldNode, oldRun := opNode, cutCrashRun
+			oldNode, oldRun, oldNow := opNode, cutCrashRun, cutCrashNow
 			opNode = func(*tr.ActionContext, string) (runner, error) { return n, nil }
+			// A clock that moves 1 ms per status read: the cadence is
+			// measured, not raced against the host clock's resolution.
+			var clockMu sync.Mutex
+			tick := time.Unix(0, 0)
+			cutCrashNow = func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				tick = tick.Add(time.Millisecond)
+				return tick
+			}
 			cutCrashRun = func(ctx context.Context, a *tr.ActionContext, _ tr.Action) error {
 				defer close(joined)
 				seq, err := a.History.Invoke(tr.HistoryRecord{Client: "c1", Op: opIDs["cut"], Verb: "cut", Volume: "v1"})
@@ -156,7 +166,7 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 				<-ctx.Done()
 				return a.History.Complete(seq, tr.OutcomeUnknown, map[string]any{"detail": "caller ended"})
 			}
-			defer func() { opNode, cutCrashRun = oldNode, oldRun }()
+			defer func() { opNode, cutCrashRun, cutCrashNow = oldNode, oldRun, oldNow }()
 			a, path, _ := faultSetup(t)
 			for k, v := range eqBaseVars() {
 				a.Vars[k] = v
@@ -205,7 +215,7 @@ func TestKillCutRecordsOrderedProofAndJoinsTypedCut(t *testing.T) {
 				if !ok || prev["Volumes"] == nil {
 					t.Fatal("previous status is not the raw response", done.Result)
 				}
-				if done.Result["status_samples"].(float64) < 2 || done.Result["status_gap_max_ns"].(float64) <= 0 {
+				if done.Result["status_samples"].(float64) < 2 || done.Result["status_gap_max_ns"].(float64) != float64(time.Millisecond) {
 					t.Fatal("cadence missing", done.Result)
 				}
 				if done.Result["in_flight_inferred"] != (tc.mode == "counters") {
