@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# m1-filer.sh: the M1 filer scenario's steps (scenarios/m1/m1-filer.yaml), as
+# one script kept with the run's evidence (copied into WORK/m1). Every
+# measured operation is the driver's (cmd/m1-filer: the product's own
+# client); this script only sequences the phases, finds the processes this
+# run spawned (WORK/owned, by pid AND start time) and restarts the filer.
+#
+#   m1-filer.sh build  RUNNER WORK            build the driver into WORK/bin/m1-filer
+#   m1-filer.sh ladder WORK                   for each N of $LADDER: fill to N, then measure at N
+#   m1-filer.sh cold   WORK TOKEN OWN         stop the filer, drop its store from the page
+#                                             cache, start it again under a cgroup memory cap
+#                                             (systemd-run --scope -p MemoryMax=$COLD_MEMORY_MAX),
+#                                             then measure at the top N (point "cold")
+#   m1-filer.sh delete WORK TOKEN OWN         with DELETE_ON=uncapped (the default) a capped filer
+#                                             is first restarted without the cap; then measure
+#                                             (predelete), delete volume $DELETE_VOLUME through the
+#                                             product, measure the rest at once (postdelete-0m) and
+#                                             after $DELETE_WAIT seconds (postdelete-10m)
+#
+# The driver's settings come from the environment: LADDER, SEED, PER_VOLUME,
+# FILL_C, CREATE_SAMPLE, CONCS, LOOKUPS, UPDATES_PER_VOLUME, STALE_EVERY,
+# LIST_PAGES, LIST_FULL, RAND_SEED, FILER_GRPC, FILER_METRICS, VOLUME_HTTP,
+# WEED, COLD_MEMORY_MAX, COLD_EVICT, DELETE_VOLUME, DELETE_WAIT, DELETE_ON
+# and, for the restarts, FP FG FM MP (the filer's ports and the master's).
+set -euo pipefail
+PROC=${PROC:-/proc}
+
+die() { echo "m1-filer.sh: $*" >&2; exit 1; }
+
+start_of() { # PID -> start time (field 22 of stat, counted after the last ')')
+  local s
+  s=$(cat "$PROC/$1/stat" 2>/dev/null) || return 1
+  s=${s##*) }
+  set -- $s
+  echo "${20}"
+}
+
+# running_pid WORK NAME...: the pid of the LAST ledger entry with one of the
+# names whose process still runs with its recorded start time; "" if none.
+running_pid() {
+  local w=$1; shift
+  local line pid st name n
+  while read -r pid st name; do
+    for n in "$@"; do
+      if [ "$name" = "$n" ] && [ "$(start_of "$pid" 2>/dev/null || true)" = "$st" ]; then line=$pid; fi
+    done
+  done < "$w/owned"
+  echo "${line:-}"
+}
+
+# drive PHASE POINT [ARGS...]: one driver invocation, appending to the history.
+drive() {
+  local w=$WORK phase=$1 point=$2; shift 2
+  local fpid vpid
+  fpid=$(running_pid "$w" weed-filer weed-filer-cold weed-filer-warm)
+  vpid=$(running_pid "$w" weed-volume)
+  "$w/bin/m1-filer" --phase "$phase" --point "$point" --history "$w/m1/history.jsonl" --seed "$SEED" \
+    --product-log "$w/m1/product.log" --filer-grpc "$FILER_GRPC" --per-volume "$PER_VOLUME" \
+    --weed "$WEED" --filer-metrics "$FILER_METRICS" --filer-store-dir "$w/weed/f" \
+    --volume-http "$VOLUME_HTTP" ${fpid:+--filer-pid "$fpid"} ${vpid:+--volume-pid "$vpid"} "$@"
+}
+
+measure() { # POINT N
+  drive measure "$1" --n "$2" --concs "$CONCS" --lookups "$LOOKUPS" --updates-per-volume "$UPDATES_PER_VOLUME" \
+    --stale-every "$STALE_EVERY" --list-pages "$LIST_PAGES" --list-full "$LIST_FULL" --rand-seed "$RAND_SEED"
+}
+
+# stop_filer WORK NAME: SIGTERM to this run's running filer NAME (pid and
+# start time from the ledger), then wait until it is gone.
+stop_filer() {
+  local fpid st
+  fpid=$(running_pid "$1" "$2")
+  [ -n "$fpid" ] || die "no running $2 of this run in $1/owned"
+  st=$(start_of "$fpid")
+  kill -TERM "$fpid"
+  for i in $(seq 1 600); do [ "$(start_of "$fpid" 2>/dev/null || true)" = "$st" ] || return 0; sleep 0.1; done
+  die "$2 (pid $fpid) is still running 60 s after SIGTERM"
+}
+
+# start_filer WORK TOKEN OWN NAME [WRAPPER...]: spawn the filer again on the
+# same store and ports (m0-own.sh spawn: recorded in the ledger, waited until
+# its ports listen).
+start_filer() {
+  local w=$1 tok=$2 own=$3 name=$4; shift 4
+  bash "$own" spawn "$w" "$tok" "$name" "$FP" "$FG" "$FM" -- "$@" \
+    "$WEED" filer -ip=127.0.0.1 -port="$FP" -port.grpc="$FG" -master=127.0.0.1:"$MP" -defaultStoreDir="$w/weed/f" \
+    -metricsIp=127.0.0.1 -metricsPort="$FM"
+}
+
+top_n() { local n=""; for x in $LADDER; do n=$x; done; echo "$n"; }
+
+case "${1:-}" in
+build)
+  RUNNER=$2 WORK=$3
+  mkdir -p "$WORK/bin" "$WORK/m1"
+  (cd "$RUNNER" && go build -o "$WORK/bin/m1-filer" ./cmd/m1-filer)
+  (cd "$RUNNER" && git rev-parse HEAD) > "$WORK/m1/runner.sha"
+  cp "$0" "$WORK/m1/m1-filer.sh"
+  ;;
+ladder)
+  WORK=$2
+  for v in $LADDER; do case "$v" in ''|*[!0-9]*) die "LADDER holds $v: whole numbers" ;; esac; done
+  drive ready ready
+  for n in $LADDER; do
+    drive fill "n$n" --target "$n" --c "$FILL_C" --create-sample "$CREATE_SAMPLE"
+    measure "n$n" "$n"
+  done
+  ;;
+cold)
+  WORK=$2 TOK=$3 OWN=$4
+  command -v systemd-run >/dev/null || die "no systemd-run: the cold point's memory cap cannot be applied (nothing stopped)"
+  stop_filer "$WORK" weed-filer
+  if [ "$COLD_EVICT" = true ]; then drive evict cold-evict; fi
+  start_filer "$WORK" "$TOK" "$OWN" weed-filer-cold \
+    systemd-run --scope --quiet --collect -p MemoryMax="$COLD_MEMORY_MAX" --unit="m1-filer-cold-$TOK" --
+  measure cold "$(top_n)"
+  ;;
+delete)
+  WORK=$2 TOK=$3 OWN=$4
+  n=$(top_n)
+  if [ "$DELETE_ON" = uncapped ] && [ -n "$(running_pid "$WORK" weed-filer-cold)" ]; then
+    stop_filer "$WORK" weed-filer-cold
+    start_filer "$WORK" "$TOK" "$OWN" weed-filer-warm
+  fi
+  measure predelete "$n"
+  drive delete delete --volume "$DELETE_VOLUME"
+  measure postdelete-0m "$n"
+  sleep "$DELETE_WAIT"
+  measure postdelete-10m "$n"
+  ;;
+*)
+  die "usage: build RUNNER WORK | ladder WORK | cold WORK TOKEN OWN | delete WORK TOKEN OWN"
+  ;;
+esac

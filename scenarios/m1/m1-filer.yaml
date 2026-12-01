@@ -1,0 +1,263 @@
+# M1: one weed filer's metadata cost at many objects, in the product's key
+# layout, through the product's own client.
+#
+# One host: the runner starts weed (master, volume server, filer: the weed
+# binary given by env, its version recorded) and runs the driver
+# cmd/m1-filer, which imports the product module pinned in go.mod
+# (chunkstore.DialSWFS, BCatalog, LayoutStore, layout). No blockmaster:
+# volumes are created with layout.CreateVolume (the ruling). Steps, all in
+# scenarios/m1/m1-filer.sh (kept with the evidence):
+#   ladder  for each N of `ladder` (cumulative chunks): fill to N, then
+#           measure at N (lookup and HEAD conditional update at each of
+#           `concs`, list pages and full shards)
+#   cold    the filer stopped, its store dropped from the page cache
+#           (cold_evict), started again under systemd-run --scope -p
+#           MemoryMax=cold_memory_max (a transient cgroup v2 scope, gone with
+#           the process), then measured at the top N
+#   delete  (delete_on uncapped: the filer restarted without the cap first)
+#           measured right before (predelete), volume delete_volume deleted by
+#           the product's volume delete, the rest measured at once and after
+#           delete_wait_seconds
+# The driver's history (WORK/m1/history.jsonl) is the record; m1-table.py
+# reads it alone. Nothing here judges a result.
+#
+# The full ladder (about 20 GB of store and needles, on the run's work disk):
+#   swblock run -env runner_src=$PWD -env weed=/path/weed -env port_base=23000 \
+#     -env work_prefix=/data/m1-run- scenarios/m1/m1-filer.yaml
+# The smoke (same steps, 100 k and 300 k, three volumes of 100 k):
+#   swblock run -env runner_src=$PWD -env weed=/path/weed -env port_base=23000 \
+#     -env ladder="100000 300000" -env per_volume=100000 -env lookups=10000 \
+#     -env updates_per_volume=1000 -env list_pages=100 -env list_full=10 \
+#     -env create_sample=10000 -env project_n=30000000 scenarios/m1/m1-filer.yaml
+name: m1-filer
+timeout: 20h
+always_timeout: 10m
+
+env:
+  runner_src: ""
+  weed: ""
+  port_base: "23000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/m1-run-"
+  # the cumulative N ladder, and the chunks per volume (8 volumes of 3.75 M at 30 M)
+  ladder: "1000000 3000000 10000000 30000000"
+  per_volume: "3750000"
+  fill_c: "64"
+  create_sample: "100000"
+  concs: "1,64"
+  lookups: "100000"
+  updates_per_volume: "10000"
+  stale_every: "1000"
+  list_pages: "1000"
+  list_full: "100"
+  rand_seed: "1"
+  seed: ""
+  cold_memory_max: "2G"
+  cold_evict: "true"
+  delete_on: "uncapped"
+  delete_volume: "0"
+  delete_wait_seconds: "600"
+  project_n: "30000000"
+  weed_volume_size_mb: "1024"
+
+env_enums:
+  cold_evict: ["true", "false"]
+  delete_on: ["uncapped", "capped"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "v1"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The filer's metrics port: port_base + 5, inside the run's claimed block.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: weed_filer_metrics_port
+        env.PB: "{{ port_base }}"
+        cmd: echo $((PB + 5))
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS -/127.0.0.1/$FM
+      - action: exec
+        node: host
+        timeout: 20m
+        env.M1: "{{ runner_src }}/scenarios/m1/m1-filer.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        cmd: bash "$M1" build "$RUNNER" "$WORK"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f" "$WORK/log"
+          "$WEED" version > "$WORK/m1/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=0
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG $FM -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" -metricsIp=127.0.0.1 -metricsPort=$FM
+
+  - name: ladder
+    actions:
+      - action: exec
+        node: host
+        timeout: 16h
+        env.M1: "{{ runner_src }}/scenarios/m1/m1-filer.sh"
+        env.WORK: "{{ work }}"
+        env.LADDER: "{{ ladder }}"
+        env.SEED: "{{ seed }}{{ work }}"
+        env.PER_VOLUME: "{{ per_volume }}"
+        env.FILL_C: "{{ fill_c }}"
+        env.CREATE_SAMPLE: "{{ create_sample }}"
+        env.CONCS: "{{ concs }}"
+        env.LOOKUPS: "{{ lookups }}"
+        env.UPDATES_PER_VOLUME: "{{ updates_per_volume }}"
+        env.STALE_EVERY: "{{ stale_every }}"
+        env.LIST_PAGES: "{{ list_pages }}"
+        env.LIST_FULL: "{{ list_full }}"
+        env.RAND_SEED: "{{ rand_seed }}"
+        env.WEED: "{{ weed }}"
+        env.FILER_GRPC: "127.0.0.1:{{ weed_filer_grpc_port }}"
+        env.FILER_METRICS: "127.0.0.1:{{ weed_filer_metrics_port }}"
+        env.VOLUME_HTTP: "127.0.0.1:{{ weed_volume_port }}"
+        cmd: bash "$M1" ladder "$WORK"
+
+  - name: cold
+    actions:
+      - action: exec
+        node: host
+        timeout: 3h
+        env.M1: "{{ runner_src }}/scenarios/m1/m1-filer.sh"
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.LADDER: "{{ ladder }}"
+        env.SEED: "{{ seed }}{{ work }}"
+        env.PER_VOLUME: "{{ per_volume }}"
+        env.CONCS: "{{ concs }}"
+        env.LOOKUPS: "{{ lookups }}"
+        env.UPDATES_PER_VOLUME: "{{ updates_per_volume }}"
+        env.STALE_EVERY: "{{ stale_every }}"
+        env.LIST_PAGES: "{{ list_pages }}"
+        env.LIST_FULL: "{{ list_full }}"
+        env.RAND_SEED: "{{ rand_seed }}"
+        env.WEED: "{{ weed }}"
+        env.FILER_GRPC: "127.0.0.1:{{ weed_filer_grpc_port }}"
+        env.FILER_METRICS: "127.0.0.1:{{ weed_filer_metrics_port }}"
+        env.VOLUME_HTTP: "127.0.0.1:{{ weed_volume_port }}"
+        env.COLD_MEMORY_MAX: "{{ cold_memory_max }}"
+        env.COLD_EVICT: "{{ cold_evict }}"
+        env.MP: "{{ weed_master_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: bash "$M1" cold "$WORK" "$TOK" "$OWN"
+
+  - name: delete
+    actions:
+      - action: exec
+        node: host
+        timeout: 4h
+        env.M1: "{{ runner_src }}/scenarios/m1/m1-filer.sh"
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.LADDER: "{{ ladder }}"
+        env.SEED: "{{ seed }}{{ work }}"
+        env.PER_VOLUME: "{{ per_volume }}"
+        env.CONCS: "{{ concs }}"
+        env.LOOKUPS: "{{ lookups }}"
+        env.UPDATES_PER_VOLUME: "{{ updates_per_volume }}"
+        env.STALE_EVERY: "{{ stale_every }}"
+        env.LIST_PAGES: "{{ list_pages }}"
+        env.LIST_FULL: "{{ list_full }}"
+        env.RAND_SEED: "{{ rand_seed }}"
+        env.WEED: "{{ weed }}"
+        env.FILER_GRPC: "127.0.0.1:{{ weed_filer_grpc_port }}"
+        env.FILER_METRICS: "127.0.0.1:{{ weed_filer_metrics_port }}"
+        env.VOLUME_HTTP: "127.0.0.1:{{ weed_volume_port }}"
+        env.DELETE_ON: "{{ delete_on }}"
+        env.DELETE_VOLUME: "{{ delete_volume }}"
+        env.DELETE_WAIT: "{{ delete_wait_seconds }}"
+        env.MP: "{{ weed_master_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: bash "$M1" delete "$WORK" "$TOK" "$OWN"
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  # The record and the logs only: the filer store and the volume server's
+  # data stay in WORK/weed, for the clear at END.
+  - name: judge
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 10m
+        env.HIST: "{{ work }}/m1/history.jsonl"
+        env.TABLE: "{{ runner_src }}/scenarios/m1/m1-table.py"
+        env.OUT: "{{ artifacts_dir }}"
+        env.PN: "{{ project_n }}"
+        cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/m1-table.json" --md "$OUT/m1-table.md" --project-n "$PN"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/m1"
+        name: "m1-record"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"

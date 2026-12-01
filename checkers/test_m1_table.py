@@ -1,0 +1,192 @@
+"""Controls of the M1 filer table writer (scenarios/m1/m1-table.py): it reads
+the driver's history alone; every percentile is recomputed from the raw cpl
+records (nearest rank, the driver's integer rule) and a summary that
+disagrees is flagged; a source the history lacks reads "not reported",
+never 0; a row more than 25% off its prediction, or a p99 past the 100 ms
+ceiling, is flagged; the ladder's log-log exponent comes with its r^2."""
+import importlib.util
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+
+TABLE = Path(__file__).resolve().parent.parent / 'scenarios' / 'm1' / 'm1-table.py'
+_spec = importlib.util.spec_from_file_location('m1_table', TABLE)
+mt = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mt)
+
+NR = 'not reported'
+MS = 1_000_000
+
+
+class Hist:
+    """A synthetic driver history: inv/cpl pairs, the driver's own summaries
+    (nearest rank), env records around phases, fill steps and rates."""
+
+    def __init__(self):
+        self.recs, self.id, self.t = [], 0, 1_000_000_000
+
+    def op(self, op, phase, point, n, c, durs, outcome='ok', variant='', sub=None, volume='m1v0-aaaaaaaa'):
+        for d in durs:
+            self.id += 1
+            self.t += d + 10
+            key = {'op': op, 'phase': phase, 'point': point, 'n': n, 'c': c}
+            if variant:
+                key['variant'] = variant
+            self.recs.append(dict(k='inv', inv=1, id=self.id, t_ns=self.t - d, volume=volume, **key))
+            r = dict(k='cpl', inv=1, id=self.id, outcome=outcome, dur_ns=d, t_ns=self.t, volume=volume, **key)
+            if sub:
+                r['sub'] = [{'m': m, 'ns': f(d), 'o': outcome} for m, f in sub.items()]
+            self.recs.append(r)
+        return self
+
+    def summarize(self, op, phase, point, n, c, durs, variant='', field='dur_ns', fudge=0):
+        s = sorted(durs)
+
+        def rank(q):
+            return s[max(1, (len(s) * q + 9999) // 10000) - 1] if s else None
+        key = {'op': op, 'phase': phase, 'point': point, 'n': n, 'c': c}
+        if variant:
+            key['variant'] = variant
+        p50 = rank(5000)
+        self.recs.append(dict(k='sum', inv=1, field=field, count=len(s), ok=len(s), refused=0, unknown=0, violations=0,
+                              p50_ns=None if p50 is None else p50 + fudge, p99_ns=rank(9900), p999_ns=rank(9990), wall_ns=1, source='cpl', **key))
+        return self
+
+    def env(self, point, phase='measure', when='before', **fields):
+        self.recs.append(dict(k='env', inv=1, phase=phase, point=point, when=when, t_ns=self.t, **fields))
+        return self
+
+    def write(self):
+        f = tempfile.NamedTemporaryFile('w', suffix='.jsonl', delete=False)
+        for r in self.recs:
+            f.write(json.dumps(r) + '\n')
+        f.close()
+        return f.name
+
+
+def row(table, point, measure, c, variant=''):
+    for r in table['rows']:
+        if r['point'] == point and r['measure'] == measure and r['c'] == c:
+            return r
+    return None
+
+
+class PercentilesFromSamples(unittest.TestCase):
+    def test_nearest_rank_is_the_drivers_integer_rule(self):
+        s = list(range(1, 1001))
+        self.assertEqual(mt.nearest_rank(s, 5000), 500)
+        self.assertEqual(mt.nearest_rank(s, 9900), 990)
+        self.assertEqual(mt.nearest_rank(s, 9990), 999)
+        self.assertEqual(mt.nearest_rank([7], 9990), 7)
+        self.assertIsNone(mt.nearest_rank([], 5000))
+
+    def test_row_percentiles_are_recomputed_and_a_disagreeing_summary_is_flagged(self):
+        durs = [(i * 7919) % 1000 * 1000 + 200_000 for i in range(1, 501)]
+        h = Hist().op('LayoutStore.Stat', 'measure', 'n100000', 100000, 1, durs)
+        h.summarize('LayoutStore.Stat', 'measure', 'n100000', 100000, 1, durs, fudge=5)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n100000', 'lookup', 1)
+        s = sorted(durs)
+        self.assertEqual(r['count'], 500)
+        self.assertEqual(r['p50_ns'], s[249])
+        self.assertEqual(r['p99_ns'], s[494])
+        self.assertEqual(r['p999_ns'], s[499])
+        self.assertTrue(any('summary' in f and 'n100000' in f for f in t['flags']), t['flags'])
+
+    def test_create_metadata_row_comes_from_the_createentry_sub_call(self):
+        durs = [3 * MS] * 100
+        h = Hist().op('LayoutStore.Create', 'fill', 'n100000', 100000, 64, durs,
+                      sub={'Blobs.Put': lambda d: d // 2, 'Filer.CreateEntry': lambda d: d // 3})
+        t = mt.build(mt.load(h.write()))
+        self.assertEqual(row(t, 'n100000', 'create (whole, with the needle)', 64)['p50_ns'], 3 * MS)
+        self.assertEqual(row(t, 'n100000', 'create (metadata, CreateEntry)', 64)['p50_ns'], MS)
+
+
+class NotReported(unittest.TestCase):
+    def test_absent_sources_read_not_reported_never_zero(self):
+        h = Hist().op('LayoutStore.Stat', 'measure', 'n100000', 100000, 1, [500_000] * 10)
+        h.env('n100000', filer_rss_kb=1024)  # no store_bytes, no store type, no weed version
+        t = mt.build(mt.load(h.write()))
+        e = [x for x in t['env'] if x['point'] == 'n100000'][0]
+        self.assertEqual(e['store_bytes'], NR)
+        self.assertEqual(e['filer_store'], NR)
+        self.assertEqual(e['weed_version'], NR)
+        self.assertEqual(e['filer_rss_kb'], 1024)
+        md = mt.render_md(t)
+        self.assertIn(NR, md)
+        # a measure absent from the history (c = 64 lookups) is a row "not reported"
+        r = row(t, 'n100000', 'lookup', 64)
+        self.assertIsNotNone(r)
+        self.assertEqual(r['p50'], NR)
+        self.assertEqual(r['count'], NR)
+
+    def test_a_fit_with_fewer_than_three_points_is_not_reported(self):
+        h = Hist()
+        for n in (100000, 300000):
+            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 1, [500_000] * 10)
+        t = mt.build(mt.load(h.write()))
+        f = [x for x in t['fits'] if x['measure'] == 'lookup' and x['c'] == 1 and x['stat'] == 'p50'][0]
+        self.assertEqual(f['exponent'], NR)
+
+
+class Flags(unittest.TestCase):
+    def test_a_row_more_than_25_percent_off_is_flagged_and_one_within_is_not(self):
+        h = Hist()
+        # c = 1 lookup predicted p50 0.2 to 1 ms, p99 < 5 ms (r1 addition 1)
+        h.op('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, [1_200_000] * 100)  # p50 1.2 ms: within 1.25 ms
+        h.op('LayoutStore.Stat', 'measure', 'n300000', 300000, 64, [13_000_000] * 100)  # p50 13 ms: > 10 ms x 1.25
+        t = mt.build(mt.load(h.write()))
+        ok = row(t, 'n300000', 'lookup', 1)
+        off = row(t, 'n300000', 'lookup', 64)
+        self.assertFalse(any('OFF' in j for j in ok['judged']), ok['judged'])
+        self.assertTrue(any('OFF' in j and 'p50' in j for j in off['judged']), off['judged'])
+        self.assertTrue(any('lookup' in f and 'c=64' in f for f in t['flags']), t['flags'])
+
+    def test_a_p99_past_100_ms_is_the_ceiling(self):
+        h = Hist().op('LayoutStore.UpdateHead', 'measure', 'n300000', 300000, 64, [5 * MS] * 90 + [150 * MS] * 10)
+        t = mt.build(mt.load(h.write()))
+        r = row(t, 'n300000', 'HEAD conditional update', 64)
+        self.assertTrue(any('CEILING' in j for j in r['judged']), r['judged'])
+        self.assertTrue(any('CEILING' in f for f in t['flags']))
+
+    def test_the_prediction_column_is_the_plans_text(self):
+        h = Hist().op('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, [500_000] * 10)
+        t = mt.build(mt.load(h.write()))
+        self.assertIn('p50 0.2 to 1 ms, p99 < 5 ms', ' '.join(row(t, 'n300000', 'lookup', 1)['prediction']))
+
+
+class PostDelete(unittest.TestCase):
+    def test_the_remaining_volumes_are_judged_against_the_measure_right_before_the_delete(self):
+        h = Hist()
+        h.op('LayoutStore.Stat', 'measure', 'n300000', 300000, 1, [400_000] * 50)
+        h.op('LayoutStore.Stat', 'measure', 'predelete', 300000, 1, [500_000] * 50)
+        h.op('LayoutStore.Stat', 'measure', 'postdelete-0m', 300000, 1, [700_000] * 50)  # +40% vs predelete
+        h.op('LayoutStore.Stat', 'measure', 'postdelete-10m', 300000, 1, [550_000] * 50)  # +10%
+        t = mt.build(mt.load(h.write()))
+        now, later = row(t, 'postdelete-0m', 'lookup', 1), row(t, 'postdelete-10m', 'lookup', 1)
+        self.assertTrue(any('OFF' in j and 'predelete' in j for j in now['judged']), now['judged'])
+        self.assertFalse(any('OFF' in j for j in later['judged']), later['judged'])
+
+
+class Fits(unittest.TestCase):
+    def test_loglog_exponent_and_r2(self):
+        pts = [(n, 3.0 * n ** 0.5) for n in (1e6, 3e6, 1e7, 3e7)]
+        e, r2 = mt.fit_loglog(pts)
+        self.assertAlmostEqual(e, 0.5, places=9)
+        self.assertAlmostEqual(r2, 1.0, places=9)
+
+    def test_ladder_fit_flags_an_exponent_past_its_prediction(self):
+        h = Hist()
+        for n in (1_000_000, 3_000_000, 10_000_000):
+            d = int(200_000 * (n / 1e6) ** 0.5)  # exponent 0.5: predicted < 0.1
+            h.op('LayoutStore.Stat', 'measure', 'n%d' % n, n, 1, [d] * 20)
+        t = mt.build(mt.load(h.write()))
+        f = [x for x in t['fits'] if x['measure'] == 'lookup' and x['c'] == 1 and x['stat'] == 'p50'][0]
+        self.assertAlmostEqual(f['exponent'], 0.5, places=2)
+        self.assertTrue(any('OFF' in j for j in f['judged']), f)
+
+
+if __name__ == '__main__':
+    unittest.main()
