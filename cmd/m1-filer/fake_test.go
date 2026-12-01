@@ -16,8 +16,9 @@ import (
 type fakeProduct struct {
 	mu        sync.Mutex
 	vols      map[int]*fakeVol
-	blind     bool // accept a stale HEAD update (a filer ignoring the condition)
-	okCreates int  // chunk creates that succeed before every later one is lost (unknown); < 0: all
+	blind     bool            // accept a stale HEAD update (a filer ignoring the condition)
+	okCreates int             // chunk creates that succeed before every later one is lost (unknown); < 0: all
+	lose      map[uint64]bool // chunk indexes (of volume 0) whose create is lost: unknown, not stored
 	creates   int
 	tick      int64
 }
@@ -58,7 +59,7 @@ func (f *fakeProduct) CreateChunk(_ context.Context, k int, idx uint64) answer {
 	defer f.mu.Unlock()
 	f.creates++
 	put := f.sub("Blobs.Put", outOK, "")
-	if f.okCreates == 0 {
+	if f.okCreates == 0 || (k == 0 && f.lose[idx]) {
 		return answer{Outcome: outUnknown, Reason: "other", Err: "unavailable", Sub: append(put, f.sub("Filer.CreateEntry", outUnknown, "other")...)}
 	}
 	if f.okCreates > 0 {

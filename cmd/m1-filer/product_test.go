@@ -156,10 +156,10 @@ func TestCreatedEntryKeyIsTheProductLayout(t *testing.T) {
 
 // staleBlindFiler accepts every update, whatever its expected attributes:
 // a filer that does not honour expected_extended.
-type staleBlindFiler struct{ *chunkstore.MemFiler }
+type staleBlindFiler struct{ dirFiler }
 
 func (f staleBlindFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, _ map[string][]byte) error {
-	return f.MemFiler.UpdateEntry(ctx, dir, e, nil)
+	return f.dirFiler.UpdateEntry(ctx, dir, e, nil)
 }
 
 // Red: at c = 1 every stale-every-th HEAD update is sent with gen-1. On the
@@ -168,9 +168,9 @@ func (f staleBlindFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb
 // update's acceptance is recorded as a violation and counted in the summary.
 func TestStaleGenUpdateIsRefused(t *testing.T) {
 	for _, blind := range []bool{false, true} {
-		var f chunkstore.Filer = chunkstore.NewMemFiler()
+		var f chunkstore.Filer = newDirFiler()
 		if blind {
-			f = staleBlindFiler{f.(*chunkstore.MemFiler)}
+			f = staleBlindFiler{newDirFiler()}
 		}
 		d, out := testDriver(t, f, 100)
 		ctx := context.Background()
@@ -253,8 +253,9 @@ func TestIngestIsResumable(t *testing.T) {
 	ff := &flakyCreateFiler{dirFiler: newDirFiler(), ok: 1300}
 	d, out := testDriver(t, ff, 1000)
 	ctx := context.Background()
-	if err := d.fill(ctx, fillOpts{point: "a", target: 2500, c: 4, sample: 0}); err != nil {
-		t.Fatal(err)
+	// the interrupted fill does not establish its target
+	if err := d.fill(ctx, fillOpts{point: "a", target: 2500, c: 4, sample: 0}); err == nil {
+		t.Fatal("an interrupted fill established its target")
 	}
 	first := ff.creates
 	ff.ok = 1 << 30
@@ -287,7 +288,7 @@ func TestIngestIsResumable(t *testing.T) {
 	}
 	var counted int64
 	for _, r := range records(t, out2.Bytes()) {
-		if r["k"] == "count" {
+		if r["k"] == "count" && r["when"] == "before" {
 			counted += int64(r["present"].(float64))
 		}
 	}

@@ -170,6 +170,7 @@ type countRec struct {
 	K       string `json:"k"`
 	Inv     int64  `json:"inv"`
 	Volume  string `json:"volume"`
+	When    string `json:"when"` // before (the resume) | after (the step's occupancy)
 	Present int64  `json:"present"`
 	Shards  int    `json:"shards"`
 	Pages   int    `json:"pages"`
@@ -188,4 +189,8 @@ type stepRec struct {
 	Unknown   int64  `json:"unknown"`
 	C         int    `json:"c"`
 	WallNs    int64  `json:"wall_ns"`
+	// PresentAfter is the occupancy of the target after the step, counted by
+	// listing as the resume counts; Established that it is the whole target.
+	PresentAfter int64 `json:"present_after"`
+	Established  bool  `json:"established"`
 }

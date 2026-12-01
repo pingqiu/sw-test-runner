@@ -177,8 +177,9 @@ func TestIngestIsResumable(t *testing.T) {
 	f.okCreates = 1300
 	ctx := context.Background()
 	d, _ := testDriver(t, f, 1000)
-	if err := d.fill(ctx, fillOpts{point: "a", target: 2500, c: 4}); err != nil {
-		t.Fatal(err)
+	// the interrupted fill does not establish its target
+	if err := d.fill(ctx, fillOpts{point: "a", target: 2500, c: 4}); err == nil {
+		t.Fatal("an interrupted fill established its target")
 	}
 	first := f.creates
 	f.okCreates, f.creates = -1, 0
@@ -207,7 +208,7 @@ func TestIngestIsResumable(t *testing.T) {
 	}
 	var counted int64
 	for _, r := range records(t, out2.Bytes()) {
-		if r["k"] == "count" {
+		if r["k"] == "count" && r["when"] == "before" {
 			counted += int64(r["present"].(float64))
 		}
 	}

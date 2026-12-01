@@ -191,6 +191,21 @@ func runPhase(ctx context.Context, cfg config, h *history) error {
 	case "fill":
 		return d.fill(ctx, fillOpts{point: cfg.point, target: cfg.target, c: cfg.c, sample: cfg.sample, rateNs: cfg.rateEvery.Nanoseconds()})
 	case "measure":
+		// admitted only on an established fill of this N (its occupancy
+		// counted after the fill): a failed fill never claims its target
+		if err := h.flush(); err != nil {
+			return err
+		}
+		ok, err := admitted(cfg.history, cfg.n)
+		if err != nil || !ok {
+			reason := "no established fill of this N in the history"
+			if err != nil {
+				reason = err.Error()
+			}
+			h.put(admissionRec{K: "admission", Inv: h.inv, Point: cfg.point, N: cfg.n, Admitted: false, Reason: reason})
+			return fmt.Errorf("measure at N=%d not admitted: %s", cfg.n, reason)
+		}
+		h.put(admissionRec{K: "admission", Inv: h.inv, Point: cfg.point, N: cfg.n, Admitted: true})
 		if cfg.checkCold {
 			// the cold point's residency, just before its measure: > 5% resident
 			// types the point cold_not_cold (the table does not judge it as cold)

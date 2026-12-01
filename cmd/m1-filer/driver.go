@@ -183,7 +183,7 @@ func (d *driver) listOne(ctx context.Context, k opKey, v *vol, shard uint64, ful
 // present lists a volume's pool as the product does (the shard directories,
 // then each shard in pages of 1000) and returns the indexes found, as a
 // bitmap of perVol bits.
-func (d *driver) present(ctx context.Context, v *vol) ([]uint64, int64, error) {
+func (d *driver) present(ctx context.Context, v *vol, when string) ([]uint64, int64, error) {
 	t0 := d.now()
 	bits := make([]uint64, (d.perVol+63)/64)
 	var n int64
@@ -234,7 +234,7 @@ func (d *driver) present(ctx context.Context, v *vol) ([]uint64, int64, error) {
 			after = names[len(names)-1].Name
 		}
 	}
-	d.h.put(countRec{K: "count", Inv: d.h.inv, Volume: v.dir, Present: n, Shards: len(shards), Pages: pages, Dur: d.now().Sub(t0).Nanoseconds()})
+	d.h.put(countRec{K: "count", Inv: d.h.inv, Volume: v.dir, When: when, Present: n, Shards: len(shards), Pages: pages, Dur: d.now().Sub(t0).Nanoseconds()})
 	return bits, n, nil
 }
 
@@ -261,7 +261,7 @@ func (d *driver) fill(ctx context.Context, o fillOpts) error {
 	have := make([][]uint64, len(d.vols))
 	var present int64
 	for i, v := range d.vols[:d.volumesFor(o.target)] {
-		b, n, err := d.present(ctx, v)
+		b, n, err := d.present(ctx, v, "before")
 		if err != nil {
 			return fmt.Errorf("fill: count %s: %w", v.dir, err)
 		}
@@ -328,9 +328,45 @@ feed:
 		d.h.put(histRec{K: "hist", Inv: d.h.inv, opKey: key, Field: f.field, Count: f.h.n, Buckets: f.h.buckets(), Out: out})
 	}
 	flush()
+	if err := ctx.Err(); err != nil {
+		d.h.put(stepRec{K: "step", Inv: d.h.inv, Point: o.point, Target: o.target, Present: present, Attempted: attempted,
+			OK: outs[outOK], Refused: outs[outRefused], Unknown: outs[outUnknown], C: o.c, WallNs: wall, PresentAfter: -1})
+		return err
+	}
+	// The target's occupancy, counted by listing as the resume counts: every
+	// volume this step created into is listed again. Only a whole target is
+	// established; a failed create stays a diagnostic (its cpl, the
+	// histogram's outcomes) and is never retried here.
+	var after int64
+	for i, v := range d.vols[:d.volumesFor(o.target)] {
+		touched := false
+		for g := int64(i) * d.perVol; g < min(o.target, int64(i+1)*d.perVol); g++ {
+			if idx := g % d.perVol; have[i][idx/64]&(1<<(idx%64)) == 0 {
+				touched = true
+				break
+			}
+		}
+		if touched {
+			b, _, err := d.present(ctx, v, "after")
+			if err != nil {
+				return fmt.Errorf("fill: count %s after the step: %w", v.dir, err)
+			}
+			have[i] = b
+		}
+		for g := int64(i) * d.perVol; g < min(o.target, int64(i+1)*d.perVol); g++ {
+			if idx := g % d.perVol; have[i][idx/64]&(1<<(idx%64)) != 0 {
+				after++
+			}
+		}
+	}
+	est := after == o.target
 	d.h.put(stepRec{K: "step", Inv: d.h.inv, Point: o.point, Target: o.target, Present: present, Attempted: attempted,
-		OK: outs[outOK], Refused: outs[outRefused], Unknown: outs[outUnknown], C: o.c, WallNs: wall})
-	return ctx.Err()
+		OK: outs[outOK], Refused: outs[outRefused], Unknown: outs[outUnknown], C: o.c, WallNs: wall, PresentAfter: after, Established: est})
+	if !est {
+		return fmt.Errorf("fill to N=%d not established: %d present after the step (ok %d, refused %d, unknown %d)",
+			o.target, after, outs[outOK], outs[outRefused], outs[outUnknown])
+	}
+	return nil
 }
 
 // collector gathers the completions written while it is active, for the
