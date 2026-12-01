@@ -691,8 +691,12 @@ spawn)
   # (lost_bind), whether it exited at once or later; otherwise the daemon
   # failed. The log is where spawn wrote it ($log, set by --log). A stall
   # recorded before (WORK/log/NAME.PID.stall, written before its SIGQUIT)
-  # stays: the caller reads it whatever spawn answers.
+  # stays: the caller reads it whatever spawn answers. The gone child's pid
+  # is printed first (the last line of output, as on success): its exit
+  # status is WORK/log/NAME.PID.exit, which the waiter writes once it reaps
+  # it, so a caller reads why it exited from the launcher's own record.
   exited() {
+    echo "$pid"
     grep -qi 'address already in use' "$log" 2> /dev/null && lost_bind "$w" "$name" "$pid" "${ports[@]}"
     die "$name $1 (see $log)"
   }

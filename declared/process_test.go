@@ -547,3 +547,113 @@ func TestProcessOwningLauncher(t *testing.T) {
 		t.Fatalf("a failed identity read: %v calls %q", out, n.calls)
 	}
 }
+
+// A start whose process exits before it serves records the exit status the
+// launch wrapper (or the owning launcher) wrote for it: result exit_status
+// (an int) and exit_ns, read from that launch's own exit file, never
+// guessed: no record, or a malformed one, is no field. The three places a
+// start finds its process gone: right after the launch (exited at once),
+// while it waits for readiness (exited before serving), and an owning
+// launcher that failed because its child was already gone and named it
+// (its last line of output). Red controls: no record; a malformed record;
+// an identity that cannot be read (the process may run: no exit read); a
+// launcher that names no pid; a process that serves (no exit read).
+func TestProcessStartRecordsTheExitStatus(t *testing.T) {
+	const ns = "1796165018725165295"
+	start := func(n *ruleNode) (map[string]any, string) {
+		t.Helper()
+		sub := &subject{f: map[string]string{"addr": "127.0.0.1:9001", "epoch": "2"}}
+		x, actx, p := processSetup(t, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_start")(context.Background(), actx, tr.Action{Params: map[string]string{"svc": "s1", "ready_seconds": "1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx.History.Close()
+		var res map[string]any
+		for _, r := range readRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				res = r.Result
+			}
+		}
+		return res, out["value"]
+	}
+	beforeServing := func(exit answer) *ruleNode {
+		return (&ruleNode{}).on("exitrec=", exit).on("ss -Hltnp", answer{}).on("setsid sh -c", answer{out: "5555\n"}).
+			on("/proc/5555", answer{out: "start 77\n"}, answer{out: "absent\n"})
+	}
+	n := beforeServing(answer{out: "75 " + ns + "\n"})
+	res, v := start(n)
+	if v != tr.OutcomeUnknown || res["detail"] != "svcd exited before serving" || res["exit_status"] != float64(75) || res["exit_ns"] != float64(1796165018725165295) || res["pid"] != "5555" {
+		t.Fatalf("exited before serving: %v %v", v, res)
+	}
+	if n.issued("exitrec=/logs/s1.") != 1 || n.issued(".log.exit;") != 1 {
+		t.Fatalf("the exit record is not the launch's own exit file: %q", n.calls)
+	}
+	for name, exit := range map[string]answer{"no record": {out: "absent\n"}, "malformed": {out: "75\n"}, "not numbers": {out: "x y\n"}, "unreadable": {errOut: "denied", code: 1}} {
+		if res, v := start(beforeServing(exit)); v != tr.OutcomeUnknown || res["detail"] != "svcd exited before serving" {
+			t.Errorf("%s: %v %v", name, v, res)
+		} else if _, has := res["exit_status"]; has {
+			t.Errorf("%s: an exit status recorded: %v", name, res)
+		} else if _, has := res["exit_ns"]; has {
+			t.Errorf("%s: an exit time recorded: %v", name, res)
+		}
+	}
+	// Exited at once: gone at the first identity read.
+	n = (&ruleNode{}).on("exitrec=", answer{out: "1 " + ns + "\n"}).on("ss -Hltnp", answer{}).on("setsid sh -c", answer{out: "5555\n"}).
+		on("/proc/5555", answer{out: "absent\n"})
+	if res, v := start(n); v != tr.OutcomeUnknown || res["exit_status"] != float64(1) {
+		t.Fatalf("exited at once: %v %v", v, res)
+	}
+	// Red: the identity cannot be read: the process may run, no exit read.
+	n = (&ruleNode{}).on("exitrec=", answer{out: "1 " + ns + "\n"}).on("ss -Hltnp", answer{}).on("setsid sh -c", answer{out: "5555\n"}).
+		on("/proc/5555", answer{code: 3})
+	if res, v := start(n); v != tr.OutcomeUnknown || res["exit_status"] != nil || n.issued("exitrec=") != 0 {
+		t.Fatalf("identity unreadable: %v %v %q", v, res, n.calls)
+	}
+	// Red: a process that serves: no exit read.
+	n = (&ruleNode{}).on("exitrec=", answer{out: "0 " + ns + "\n"}).on("ss -Hltnp", answer{}, answer{out: held}).on("setsid sh -c", answer{out: "5555\n"}).
+		on("/proc/5555", answer{out: "start 77\n"}).on("curl ", answer{out: `{"Name":"s1","Epoch":3}`})
+	if res, v := start(n); v != tr.OutcomeOK || res["exit_status"] != nil || n.issued("exitrec=") != 0 {
+		t.Fatalf("serving: %v %v %q", v, res, n.calls)
+	}
+
+	// The owning launcher (a restart, as the block pack's holder restart
+	// launches): it failed because its child was already gone, and named it.
+	desc := strings.Replace(processDesc, `"log": "/logs/r.{{now_ns}}.log",`,
+		`"log": "/logs/r.{{now_ns}}.log", "launcher": {"command": ["/own.sh", "spawn", "/w", "tok", "svcd", "--log", "{{launched.log}}", "--"], "exit_file": "/w/log/svcd.{{launched.pid}}.exit", "cite": "x.go:9"},`, 1)
+	restart := func(n *ruleNode) (map[string]any, string) {
+		t.Helper()
+		sub := &subject{f: map[string]string{"pid": "5555", "pid_start": "77", "killed_pid": "5555", "killed_argv": `["/old/svcd","--x"]`, "addr": "127.0.0.1:9001"}}
+		x, actx, p := processSetupDesc(t, desc, n, map[string]*subject{"s1": sub})
+		out, err := x.Handler("p_restart")(context.Background(), actx, tr.Action{Params: map[string]string{"proc": "s1"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actx.History.Close()
+		var res map[string]any
+		for _, r := range readRecords(t, p) {
+			if r.Kind == tr.HistoryComplete {
+				res = r.Result
+			}
+		}
+		return res, out["value"]
+	}
+	gone := "m0-own: svcd (pid 6666, start 88) is not running as launched: it exited at once or its pid is another process now (see /logs/r.1.log)"
+	n = (&ruleNode{}).on("exitrec=", answer{out: "1 " + ns + "\n"}).on("/proc/5555", answer{out: "absent\n"}).on("/own.sh spawn", answer{out: "6666\n", errOut: gone, code: 1})
+	res, v = restart(n)
+	if v != tr.OutcomeUnknown || res["pid"] != "6666" || res["exit_status"] != float64(1) || res["exit_ns"] != float64(1796165018725165295) ||
+		!strings.Contains(fmt.Sprint(res["detail"]), "is not running as launched") || n.issued("exitrec=/w/log/svcd.6666.exit;") != 1 {
+		t.Fatalf("the launcher's gone child: %v %v %q", v, res, n.calls)
+	}
+	// Red: the launcher names no pid: nothing read, no pid recorded.
+	n = (&ruleNode{}).on("exitrec=", answer{out: "1 " + ns + "\n"}).on("/proc/5555", answer{out: "absent\n"}).on("/own.sh spawn", answer{errOut: "m0-own: svcd not started: not owned", code: 1})
+	if res, v := restart(n); v != tr.OutcomeUnknown || res["pid"] != nil || res["exit_status"] != nil || n.issued("exitrec=") != 0 {
+		t.Fatalf("a launcher refusal with no pid: %v %v %q", v, res, n.calls)
+	}
+	// Red: the launcher named its gone child but wrote no exit record: the
+	// pid, and no status.
+	n = (&ruleNode{}).on("exitrec=", answer{out: "absent\n"}).on("/proc/5555", answer{out: "absent\n"}).on("/own.sh spawn", answer{out: "6666\n", errOut: gone, code: 1})
+	if res, v := restart(n); v != tr.OutcomeUnknown || res["pid"] != "6666" || res["exit_status"] != nil {
+		t.Fatalf("no exit record: %v %v", v, res)
+	}
+}

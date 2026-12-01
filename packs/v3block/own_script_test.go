@@ -904,3 +904,43 @@ time.sleep(60)`
 		t.Errorf("red control: a STOP intent without its receipt: %v", f)
 	}
 }
+
+// A child that exits before spawn answers: spawn fails "is not running as
+// launched" and prints the gone child's pid as its last line of output, so
+// a caller reads its exit status from the waiter's own record
+// (WORK/log/NAME.PID.exit), the status the child exited with. The
+// publication is delayed so the child is gone before spawn reads it.
+func TestOwnSpawnNamesTheChildThatExitedAtOnce(t *testing.T) {
+	needLinux(t)
+	dir := t.TempDir()
+	work := filepath.Join(dir, "work")
+	tok, _ := own(t, nil, "claim", work)
+	tok = strings.TrimSpace(tok)
+	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
+	cmd := exec.Command("bash", ownScript, "spawn", work, tok, "gone", "--log", filepath.Join(work, "log", "gone.log"), "--", "sh", "-c", "exit 75")
+	cmd.Env = append(os.Environ(), "OWN_TEST_PUBLISH_DELAY=1")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err == nil || !strings.Contains(stderr.String(), "is not running as launched") {
+		t.Fatalf("spawn of a child that exits at once: %v stdout %q stderr %q", err, stdout.String(), stderr.String())
+	}
+	lines := strings.Fields(stdout.String())
+	if len(lines) == 0 {
+		t.Fatalf("no pid printed: stderr %q", stderr.String())
+	}
+	pid := lines[len(lines)-1]
+	if !strings.Contains(stderr.String(), "(pid "+pid+", ") {
+		t.Fatalf("printed pid %s, the refusal names another: %q", pid, stderr.String())
+	}
+	var got string
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if b, err := os.ReadFile(filepath.Join(work, "log", "gone."+pid+".exit")); err == nil {
+			got = strings.Fields(string(b))[0]
+			break
+		}
+	}
+	if got != "75" {
+		t.Fatalf("exit record of pid %s: %q, want 75", pid, got)
+	}
+}
