@@ -429,7 +429,8 @@ def judge(rows, baseline, terminal, window, acks, stop=None, cuts=None, holder_c
 def unchanged_credit(rows, unchanged, window, baseline):
     """Which lineless attempts an unchanged-snapshot HEAD write accounts for: {"rows": {attempt: write}, "published":
     the crediting write or None}. A write is a publication when it leaves snapshots >= 1 and activity idle. It credits
-    the lineless sampled attempt whose interval (its start to the next sampled attempt's start, the last to END) holds
+    the lineless sampled attempt whose half-open interval ([its start, the next sampled attempt's start); the last one
+    through END) holds
     it, when that attempt's dirty candidates were 0. With no sampled attempt, it is the publication only when the
     baseline had nothing dirty."""
     pubs = [u for u in (unchanged or []) if u["activity"] == "idle" and u["snapshots"] >= 1]
@@ -439,7 +440,9 @@ def unchanged_credit(rows, unchanged, window, baseline):
         until = sampled[k + 1]["start"] if k + 1 < len(sampled) else window["end"]
         if r["end"] != "no line" or r["candidates"] != 0:
             continue
-        mine = [u for u in pubs if r["start"] <= u["t"] <= until]
+        # half-open, [start, next start): a write at the next attempt's start is that attempt's; the last runs through END
+        last = k + 1 == len(sampled)
+        mine = [u for u in pubs if r["start"] <= u["t"] and (u["t"] <= until if last else u["t"] < until)]
         if mine:
             out["rows"][r["attempt"]] = mine[0]
             out["published"] = out["published"] or mine[0]
