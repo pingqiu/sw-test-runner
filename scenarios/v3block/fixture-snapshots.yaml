@@ -1,0 +1,333 @@
+# A KEPT fixture: one volume with seven snapshots, made by the product's
+# v1.0.1 release, left in place for later runs to read.
+#
+# v0-holder-profile.yaml's setup (build, store, master) and its end
+# (teardown, judge), copied, not included (a run bundle freezes the
+# scenario as one file). Then, each followed by an observation of v1:
+#   create, attach, [fill] (pattern perchunk: one block in every chunk),
+#   the first cut; then seven times: one block written at its own lba
+#   (1..7), a cut, a snapshot s1..s7.
+# No delete and no profile: the fixture is kept. The teardown stops the
+# run's processes and deletes the run's kernel NVMe controllers; it removes
+# no file (the store under WORK/weed and the holder's root under WORK/vol
+# stay). C0 judges every outcome.
+#
+# The binaries are the v1.0.1 release's, PREBUILT (no product build):
+# prebuilt_bin is a directory made by scenarios/v3block/prebuild.sh from a
+# checkout of the release commit (blockmaster, blockvolume, sw-block, the
+# runner's v3ctl, product.sha, SHA256SUMS), product_src that checkout. The
+# run is refused unless both name release_commit. Every flag and subcommand
+# this scenario passes exists in v1.0.1 (packs/v3block
+# TestFixtureSnapshotsUsesOnlyV101Flags); the holder's optional flags
+# (holder_memory_limit_mib, holder_cpu_profile_dir) stay empty, so they are
+# not passed. 256 GiB needs no lab tag at v1.0.1 (its create cap refuses
+# only above 256 GiB; the holder's headroom check needs size + 64 MiB free).
+#
+#   swblock run -env product_src=/path/seaweed-block-v1.0.1 -env prebuilt_bin=/path/prebuilt-v1.0.1 \
+#     -env runner_src=$PWD -env weed=/path/weed -env port_base=22000 \
+#     -env size_bytes=274877906944 -env durable_blocks=67108864 -env chunks=65536 \
+#     -env pattern=perchunk scenarios/v3block/fixture-snapshots.yaml
+name: v3block-fixture-snapshots
+timeout: 12h
+always_timeout: 10m
+
+env:
+  product_src: ""
+  prebuilt_bin: ""
+  # The release the fixture is made by: v1.0.1's tag commit. product_src and
+  # prebuilt_bin (its product.sha) must both be at it.
+  release_commit: "107f86efa9ae03bdfff859a7f93a78f4d81c3a24"
+  runner_src: ""
+  weed: ""
+  port_base: "22000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/fixture-run-"
+  # The volume: size_bytes = durable_blocks x 4096 = chunks x 4 MiB (checked
+  # before anything starts: the engine has no arithmetic). The default is
+  # small, for one host and the fake.
+  size_bytes: "16777216"
+  durable_blocks: "4096"
+  chunks: "4"
+  pattern: "zero"
+  # go build tags of the product binaries ("": none; the lab build lifts the
+  # create cap and the headroom guard).
+  build_tags: ""
+  # Bounds a large volume needs, each the runner's or the CLI's, never a
+  # checker's: the cut's --timeout, the holder's start wait, the fill's I/O.
+  cut_timeout: "300"
+  attach_ready_seconds: "600"
+  fill_io_seconds: "7200"
+  healthy_wait: "95"
+  # The store: one weed volume server with room for a perchunk fill (one 4
+  # MiB object per chunk): volumes of weed_volume_size_mb, weed_volume_max
+  # of them (0: as many as the disk holds).
+  weed_volume_size_mb: "1024"
+  weed_volume_max: "0"
+  chunk_path: "/fixture"
+  lock_dirs_test_only: "true"
+  # The holder's optional start flags stay empty: not passed (v1.0.1 has
+  # them, but the fixture runs with the product's defaults).
+  holder_memory_limit_mib: ""
+  holder_cpu_profile_dir: ""
+  checkers: "C0"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+  # The filer's Prometheus endpoint (weed filer -metricsPort): its request
+  # counters around each operation. Its port is port_base + 5 (a port of the
+  # run's block v3_run_plan leaves unused), set below.
+  filer_metrics: "127.0.0.1:{{ weed_filer_metrics_port }}"
+
+env_enums:
+  pattern: ["zero", "perchunk"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "v1 v2"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        scale_pattern: "{{ pattern }}"
+        build_tags: "{{ build_tags }}"
+      # The volume's three sizes agree, before anything is claimed or built.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.S: "{{ size_bytes }}"
+        env.B: "{{ durable_blocks }}"
+        env.C: "{{ chunks }}"
+        cmd: |
+          set -eu
+          for v in "$S" "$B" "$C"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and chunks are whole numbers: $S $B $C" >&2; exit 2 ;; esac; done
+          [ "$((B * 4096))" -eq "$S" ] && [ "$((C * 4194304))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096 and chunks $C x 4194304" >&2; exit 2; }
+      # The filer's metrics port: port_base + 5, inside the run's claimed block.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: weed_filer_metrics_port
+        env.PB: "{{ port_base }}"
+        cmd: echo $((PB + 5))
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS -/127.0.0.1/$FM
+      # The release's prebuilt binaries only: no product build here.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        env.WANT: "{{ release_commit }}"
+        cmd: |
+          set -eu
+          [ -n "$PRE" ] || { echo "prebuilt_bin is required: the fixture runs the release's prebuilt binaries" >&2; exit 2; }
+          [ -f "$PRE/product.sha" ] && [ "$(cat "$PRE/product.sha")" = "$WANT" ] || { echo "prebuilt_bin $PRE is not built from $WANT" >&2; exit 2; }
+          [ "$(git -C "$SRC" rev-parse HEAD)" = "$WANT" ] || { echo "product_src $SRC is not at $WANT" >&2; exit 2; }
+      # The binaries copied from prebuilt_bin, checked against its SHA256SUMS (build-bins.sh).
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        env.TAGS: "{{ build_tags }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE" "$TAGS"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        env.VMAX: "{{ weed_volume_max }}"
+        env.FM: "{{ weed_filer_metrics_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$VMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG $FM -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f" -metricsIp=127.0.0.1 -metricsPort=$FM
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/v0-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "v1 v2"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+          l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
+          if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
+
+  # v0-scale's first operations, then seven times a one-block write, a cut and a
+  # snapshot, each followed by an observation.
+  - name: operations
+    actions:
+      # create
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # attach
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # pattern perchunk: one block in every chunk, one guest process
+      - {action: v3_op_fill, node: host, volume: v1, chunks: "{{ chunks }}", round: p2, io_seconds: "{{ fill_io_seconds }}", when: {var: pattern, equals: perchunk}}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset, when: {var: pattern, equals: perchunk}}
+      # first cut
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot s1: one block at lba 1, a cut, the snapshot
+      - {action: v3_op_write, node: host, volume: v1, lbas: "1", round: f1}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s1}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot s2: one block at lba 2, a cut, the snapshot
+      - {action: v3_op_write, node: host, volume: v1, lbas: "2", round: f2}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s2}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot s3: one block at lba 3, a cut, the snapshot
+      - {action: v3_op_write, node: host, volume: v1, lbas: "3", round: f3}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s3}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot s4: one block at lba 4, a cut, the snapshot
+      - {action: v3_op_write, node: host, volume: v1, lbas: "4", round: f4}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s4}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot s5: one block at lba 5, a cut, the snapshot
+      - {action: v3_op_write, node: host, volume: v1, lbas: "5", round: f5}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s5}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot s6: one block at lba 6, a cut, the snapshot
+      - {action: v3_op_write, node: host, volume: v1, lbas: "6", round: f6}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s6}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # snapshot s7: one block at lba 7, a cut, the snapshot
+      - {action: v3_op_write, node: host, volume: v1, lbas: "7", round: f7}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_cut, node: host, volume: v1, timeout_seconds: "{{ cut_timeout }}"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s7}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      # The holders' logs only: the durable root holds each volume's store
+      # file, sparse and as large as the volume.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only

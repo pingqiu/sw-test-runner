@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,10 @@ import (
 
 const v0Scenario = "../../scenarios/v3block/v0-scale.yaml"
 
+// The commits the recording handlers answer for the product's and the
+// runner's checkouts (git rev-parse HEAD).
+const v0ProductSHA, v0RunnerSHA = "0123456789abcdef0123456789abcdef01234567", "89abcdef0123456789abcdef0123456789abcdef"
+
 // The V0 scale scenario through the real engine with recording handlers,
 // for each pattern: it loads, every parameter resolves, its typed
 // operations are the ruled list in order (the fill only in pattern
@@ -22,13 +27,36 @@ const v0Scenario = "../../scenarios/v3block/v0-scale.yaml"
 // right before and right after it, the observations skip the store's file
 // listing (except after a delete, which C7 reads), and the judge runs the
 // checkers and then the table writer on the history, collecting no store.
+// With loaded_cuts the run adds a third volume v3 (to the run plan and the
+// cluster spec, through the loaded-plan phase) and, after the operations:
+// v3's create, attach, fill and first cut, each between observations of v3,
+// then three phases that each run one long write of v3 and one cut of v3 at
+// once, each pair between observations of v3. Without it (the default) the
+// steps are the ruled list above and nothing else: every step loaded_cuts
+// adds is gated on it.
 func TestV0ScenarioIsTheRuledList(t *testing.T) {
-	for _, pattern := range []string{"zero", "perchunk"} {
-		t.Run(pattern, func(t *testing.T) {
+	for _, c := range []struct{ pattern, loaded string }{{"zero", "false"}, {"perchunk", "false"}, {"zero", "true"}, {"perchunk", "true"}} {
+		pattern, loaded := c.pattern, c.loaded == "true"
+		t.Run(pattern+"/loaded_cuts="+c.loaded, func(t *testing.T) {
 			s, err := tr.ParseFile(v0Scenario)
 			if err != nil {
 				t.Fatal(err)
 			}
+			if s.Env["loaded_cuts"] != "false" || s.Env["loaded_cut_delay"] != "1s" || s.Env["spec_volumes"] != "v1 v2" {
+				t.Fatalf("defaults: loaded_cuts %q, loaded_cut_delay %q, spec_volumes %q", s.Env["loaded_cuts"], s.Env["loaded_cut_delay"], s.Env["spec_volumes"])
+			}
+			defaultBlocks, err := strconv.Atoi(s.Env["durable_blocks"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			bash := ""
+			if loaded {
+				if bash, err = exec.LookPath("bash"); err != nil {
+					t.Skip("no bash: the loaded-plan step's command is run")
+				}
+			}
+			// The delay of the loaded cuts is the engine's real sleep: none here.
+			s.Env["loaded_cuts"], s.Env["loaded_cut_delay"] = c.loaded, "0s"
 			s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
 			s.Env["pattern"], s.Env["build_tags"], s.Env["verify_timeout_minutes"] = pattern, "swblock_lab_bigvol", "120"
 			s.Env["delete_extra_deadline_seconds"] = "1800"
@@ -64,6 +92,22 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				if a.Action == "exec" && strings.Contains(a.Params["cmd"], "PB + 5") {
 					return map[string]string{"value": "22005"}, nil
 				}
+				if a.Action == "exec" && a.SaveAs == "spec_volumes" {
+					// The loaded-plan step: its own command, run.
+					out, err := v0LoadedPlan(bash, a.Params["cmd"], a.Params["env.SV"])
+					if err != nil {
+						return nil, err
+					}
+					return map[string]string{"value": out}, nil
+				}
+				if a.Action == "exec" && strings.Contains(a.Params["cmd"], "rev-parse HEAD") {
+					switch {
+					case a.Params["env.SRC"] == "/src":
+						return map[string]string{"value": v0ProductSHA}, nil
+					case a.Params["env.RUNNER"] == "/runner":
+						return map[string]string{"value": v0RunnerSHA}, nil
+					}
+				}
 				if a.Action == "v3_op_observe" && opParam(a, actx, "filer_metrics") != "127.0.0.1:22005" {
 					bad = append(bad, "the observation's filer_metrics is "+opParam(a, actx, "filer_metrics"))
 				}
@@ -85,6 +129,21 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			for _, b := range bad {
 				t.Error(b)
 			}
+
+			// A loaded phase runs its write and its cut at once: which the
+			// recording saw first is the scheduler's. Each such pair is put
+			// in one order, the write then the cut, before the steps are read.
+			loadedWrite := func(st step) bool {
+				return st.action == "v3_op_write" && st.params["volume"] == "v3" && strings.HasPrefix(st.params["round"], "lc")
+			}
+			cutOf3 := func(st step) bool { return st.action == "v3_op_cut" && st.params["volume"] == "v3" }
+			for i := 0; i+1 < len(steps); i++ {
+				if cutOf3(steps[i]) && loadedWrite(steps[i+1]) {
+					steps[i], steps[i+1] = steps[i+1], steps[i]
+				}
+			}
+			// pairedCut: step i is the cut that ran beside the loaded write at i-1.
+			pairedCut := func(i int) bool { return i > 0 && i < len(steps) && cutOf3(steps[i]) && loadedWrite(steps[i-1]) }
 
 			// The typed operations, in order: the ruled list and the steps it needs.
 			name := func(st step) string {
@@ -114,6 +173,14 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
 				"v3_op_stop_master", "v3_op_restart blockmaster", "v3_op_stop v2", "v3_op_delete v2", "v3_op_create v2",
 				"v3_op_release v1 v2", "v3_op_stop v1", "v3_op_delete v1", "v3_op_create v1")
+			if loaded {
+				// v3: create, attach, fill, an idle first cut, then three
+				// loaded phases of a write and a cut at once.
+				want = append(want, "v3_op_create v3", "v3_op_attach v3", "v3_op_fill v3", "v3_op_cut v3")
+				for k := 1; k <= 3; k++ {
+					want = append(want, "v3_op_write v3", "v3_op_cut v3")
+				}
+			}
 			if strings.Join(ops, "\n") != strings.Join(want, "\n") {
 				t.Fatalf("operations:\n%s\nwant:\n%s", strings.Join(ops, "\n"), strings.Join(want, "\n"))
 			}
@@ -123,7 +190,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			observes := func(i int, vol string) bool {
 				return i >= 0 && i < len(steps) && steps[i].action == "v3_op_observe" && steps[i].params["volume"] == vol
 			}
-			ruled := map[string]string{"v3_op_create": "", "v3_op_attach": "", "v3_op_fill": "v1", "v3_op_cut": "v1", "v3_op_snapshot": "v1",
+			ruled := map[string]string{"v3_op_create": "", "v3_op_attach": "", "v3_op_fill": "", "v3_op_cut": "", "v3_op_snapshot": "v1",
 				"v3_op_restart_holder": "v1", "v3_op_restore": "v2", "v3_op_verify": "v1", "v3_op_delete": "", "v3_op_await": "v1"}
 			n := 0
 			for i, st := range steps {
@@ -146,13 +213,20 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 					}
 					before = i - 2
 				}
+				if pairedCut(i) {
+					before = i - 2 // the loaded write beside it comes first
+				}
 				if !observes(before, vol) || !observes(i+1, vol) {
 					t.Errorf("%s is not between observations of %s", name(st), vol)
 				}
 			}
 			// create x3 (two refused re-creates), attach x2, [fill], cut x5, snapshot x12, restart, restore,
-			// verify x2, delete x2, cleaning x2.
-			if wantN := map[string]int{"zero": 30, "perchunk": 31}[pattern]; n != wantN {
+			// verify x2, delete x2, cleaning x2; loaded: v3's create, attach, fill and cut, and three loaded cuts.
+			wantN := map[string]int{"zero": 30, "perchunk": 31}[pattern]
+			if loaded {
+				wantN += 7
+			}
+			if n != wantN {
 				t.Errorf("%d ruled operations, want %d", n, wantN)
 			}
 			// EVERY operation (and verify) lies between observations of its
@@ -170,14 +244,25 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				case vol == "":
 					vol = "v1" // blockvolume:0 is v1's holder; a master step is observed through v1
 				}
-				after := i + 1
+				before, after := i-1, i+1
 				if st.action == "v3_op_snapshot_delete" {
 					if steps[i+1].action != "v3_op_await" {
 						t.Errorf("snapshot delete %d is not followed by its await", i)
 					}
 					after = i + 2
 				}
-				if !observes(i-1, vol) || !observes(after, vol) {
+				// A loaded pair, the write and the cut that ran beside it, lies
+				// between observations as one.
+				if loadedWrite(st) {
+					if !pairedCut(i + 1) {
+						t.Errorf("loaded write %d has no cut beside it", i)
+					}
+					after = i + 2
+				}
+				if pairedCut(i) {
+					before = i - 2
+				}
+				if !observes(before, vol) || !observes(after, vol) {
 					t.Errorf("%s (step %d) is not between observations of %s", name(st), i, vol)
 				}
 			}
@@ -223,7 +308,9 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 						t.Errorf("verify params %v", st.params)
 					}
 				case "v3_run_header":
-					if st.params["scale_pattern"] != pattern || st.params["build_tags"] != "swblock_lab_bigvol" || st.params["product_loop_interval"] != "" {
+					// The builds of record: the product checkout's and the runner's commits.
+					if st.params["scale_pattern"] != pattern || st.params["build_tags"] != "swblock_lab_bigvol" || st.params["product_loop_interval"] != "" ||
+						st.params["product_sha"] != v0ProductSHA || st.params["runner_sha"] != v0RunnerSHA {
 						t.Errorf("run header %v", st.params)
 					}
 				case "v3_op_observe":
@@ -251,6 +338,77 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 						t.Errorf("collects %q: only the logs, never a store", p)
 					}
 				}
+			}
+			// The volume list of the run plan and the cluster spec: v3 only
+			// with loaded_cuts. The loaded writes: 128 blocks each (about 75 ms
+			// a block, so the write outlasts the delayed cut beside it many
+			// times over), distinct across the phases, each its own round, all
+			// inside the default size's first chunk and none the fill's block.
+			wantVolumes := map[bool]string{false: "v1 v2", true: "v1 v2 v3"}[loaded]
+			seen, rounds, plans := map[string]bool{}, map[string]bool{}, 0
+			for i, st := range steps {
+				switch {
+				case st.action == "v3_run_plan" || st.action == "v3_op_spec":
+					plans++
+					if st.params["volumes"] != wantVolumes {
+						t.Errorf("%s volumes %q, want %q", st.action, st.params["volumes"], wantVolumes)
+					}
+				case loadedWrite(st):
+					lbas := strings.Fields(st.params["lbas"])
+					if len(lbas) != 128 || rounds[st.params["round"]] {
+						t.Errorf("loaded write %d: %d blocks, round %q (seen before: %v)", i, len(lbas), st.params["round"], rounds[st.params["round"]])
+					}
+					rounds[st.params["round"]] = true
+					for _, l := range lbas {
+						n, err := strconv.Atoi(l)
+						if err != nil || seen[l] || n%1024 == 0 || n >= 1024 || n >= defaultBlocks {
+							t.Errorf("loaded write %d: block %q (written before: %v)", i, l, seen[l])
+						}
+						seen[l] = true
+					}
+				case pairedCut(i):
+					if st.params["delay"] != "0s" || st.params["timeout_seconds"] != "300" {
+						t.Errorf("loaded cut %d params %v: the run's loaded_cut_delay and cut_timeout", i, st.params)
+					}
+				case st.action == "v3_op_fill" && st.params["volume"] == "v3":
+					if !loaded {
+						t.Errorf("v3 filled without loaded_cuts")
+					}
+				}
+			}
+			if plans != 2 || len(rounds) != map[bool]int{false: 0, true: 3}[loaded] {
+				t.Errorf("%d run plan and spec steps, loaded rounds %v", plans, rounds)
+			}
+			// Every step of a loaded phase runs only with loaded_cuts, and the
+			// three loaded phases each run exactly a write and a cut of v3 at once.
+			parallel := 0
+			for _, ph := range s.Phases {
+				if !strings.HasPrefix(ph.Name, "loaded") {
+					if ph.Parallel {
+						t.Errorf("phase %s runs in parallel", ph.Name)
+					}
+					for _, a := range ph.Actions {
+						if a.When != nil && a.When.Var == "loaded_cuts" {
+							t.Errorf("phase %s: a step gated on loaded_cuts outside the loaded phases", ph.Name)
+						}
+					}
+					continue
+				}
+				for _, a := range ph.Actions {
+					if a.When == nil || a.When.Var != "loaded_cuts" || a.When.Equals != "true" || a.When.In != nil {
+						t.Errorf("phase %s: %s is not gated on loaded_cuts", ph.Name, a.Action)
+					}
+				}
+				if ph.Parallel {
+					parallel++
+					if len(ph.Actions) != 2 || ph.Actions[0].Action != "v3_op_write" || ph.Actions[1].Action != "v3_op_cut" ||
+						ph.Actions[0].Params["volume"] != "v3" || ph.Actions[1].Params["volume"] != "v3" || ph.Actions[1].Params["delay"] != "{{ loaded_cut_delay }}" {
+						t.Errorf("parallel phase %s: %v", ph.Name, ph.Actions)
+					}
+				}
+			}
+			if parallel != 3 {
+				t.Errorf("%d parallel loaded phases, want 3", parallel)
 			}
 			if recreated != 2 {
 				t.Errorf("%d creates of a deleted name, want 2 (C7's reservation rule, gated)", recreated)
@@ -281,6 +439,50 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				t.Errorf("the run does not end with the table: %v", last)
 			}
 		})
+	}
+}
+
+// v0LoadedPlan runs the loaded-plan step's command (its spec_volumes) with
+// bash, the env SV as the scenario passes it.
+func v0LoadedPlan(bash, cmd, sv string) (string, error) {
+	c := exec.Command(bash, "-c", cmd)
+	c.Env = append(os.Environ(), "SV="+sv)
+	out, err := c.Output()
+	if err != nil {
+		return "", fmt.Errorf("loaded plan: %v", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// The loaded-plan step names v3 only beside the run's own list. Red
+// control: a spec_volumes set by hand is refused.
+func TestV0LoadedPlanRefusesAHandSetList(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	s, err := tr.ParseFile(v0Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := ""
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "exec" && a.SaveAs == "spec_volumes" {
+				cmd = a.Params["cmd"]
+			}
+		}
+	}
+	if cmd == "" {
+		t.Fatal("no loaded-plan step")
+	}
+	if out, err := v0LoadedPlan(bash, cmd, "v1 v2"); err != nil || out != "v1 v2 v3" {
+		t.Fatalf("green: %q %v", out, err)
+	}
+	for _, sv := range []string{"v1 v2 v3", "v1", ""} {
+		if out, err := v0LoadedPlan(bash, cmd, sv); err == nil {
+			t.Errorf("spec_volumes %q: not refused (%q)", sv, out)
+		}
 	}
 }
 

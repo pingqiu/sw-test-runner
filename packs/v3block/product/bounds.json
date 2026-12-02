@@ -595,6 +595,96 @@
     "basis": "unmeasured"
   },
   {
+    "id": "fixture-snapshots.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[6] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[7] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env cut_timeout",
+    "value": "300",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
     "id": "g5-soak.yaml: always_timeout",
     "value": "25m",
     "basis": "unmeasured"
@@ -667,6 +757,96 @@
   {
     "id": "gen.go: cutProbeIOSeconds const cutProbeIOSeconds",
     "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestEndGroup time.Duration(grace) * time.Second + goTestSetupSeconds * time.Second",
+    "value": "derived",
+    "basis": "param: group_grace_seconds"
+  },
+  {
+    "id": "gotest.go: goTestGroupCleanup string unclassified 2\u003e/dev/null; sleep 1; fi; fi; m=$(",
+    "value": "2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestGroupCleanup string unclassified while [ $i -lt %d ] \u0026\u0026 [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;",
+    "value": "1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestBuildDefaultSeconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestGroupGraceDefaultSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestKillGraceSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestOuterSlackSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestSetupSeconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun g.runTimeout / time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: goTestOneRun goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun string unclassified ]; do sleep 1; done;",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun time.Duration(outer + goTestKillGraceSeconds + g.groupGrace) * time.Second + goTestSetupSeconds * time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: readGoTestParams goTestBuildDefaultSeconds * time.Second",
+    "value": "15m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: readGoTestParams time.Duration(b) * time.Second",
+    "value": "derived",
+    "basis": "param: build_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: readGoTestParams time.Duration(sec) * time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: v3GoTest g.runTimeout / time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: v3GoTest goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: v3GoTestTeardown goTestSetupSeconds * time.Second",
+    "value": "2m0s",
     "basis": "unmeasured"
   },
   {
@@ -1182,6 +1362,36 @@
   {
     "id": "many-volumes.yaml: timeout",
     "value": "120m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: env run_timeout_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: header[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: timeout",
+    "value": "12h",
     "basis": "unmeasured"
   },
   {
@@ -2100,6 +2310,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v0-holder-profile.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v0-holder-profile.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
     "value": "5s",
     "basis": "unmeasured"
@@ -2175,6 +2395,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v0-scale.yaml: env loaded_cut_delay unclassified 1s",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v0-scale.yaml: env verify_timeout_minutes",
     "value": "30m",
     "basis": "unmeasured"
@@ -2195,8 +2420,23 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v0-scale.yaml: loaded-plan[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v0-scale.yaml: master[1] exec timeout",
     "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: provenance[1] exec timeout",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {

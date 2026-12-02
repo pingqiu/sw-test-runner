@@ -11,6 +11,8 @@ from unittest import mock
 
 import history_check as hc
 import product_block as pb
+from test_wp import wp_pass_history
+from test_gt import gt_pass_history
 from test_up import up_pass_history
 
 FIXTURE = Path(__file__).resolve().parent / 'testdata' / 'm0-history.jsonl'
@@ -449,9 +451,10 @@ class Evidence(unittest.TestCase):
     def test_each_checker_fails_without_its_operations(self):
         only_end = synth()
         v = verdicts(only_end)
-        # C5 too: a run without a refusal did not exercise it. UP is UNKNOWN,
-        # never PASS, on a history with no observation of HEAD's version.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL', 'FM': 'FAIL', 'NH': 'FAIL', 'UP': 'UNKNOWN'})
+        # C5 too: a run without a refusal did not exercise it. WP and GT are UNKNOWN,
+        # never PASS, on a history with no cut (the budget is judged on measured cuts only) and no go_test record;
+        # UP is UNKNOWN, never PASS, on a history with no observation of HEAD's version.
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'FM': 'FAIL', 'GT': 'UNKNOWN', 'MO': 'FAIL', 'NB': 'FAIL', 'NH': 'FAIL', 'TM': 'FAIL', 'UP': 'UNKNOWN', 'VF': 'FAIL', 'WP': 'UNKNOWN'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -2359,6 +2362,8 @@ class Judged(unittest.TestCase):
             'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
             'FM forced move': fm_history(),
             'NH heal': nh_history(),
+            'WP cuts': [json.loads(l) for l in wp_pass_history().lines()],
+            'GT go tests': [json.loads(l) for l in gt_pass_history().lines()],
             'UP back cell': [json.loads(l) for l in up_pass_history().lines()],
         }
 
@@ -4386,6 +4391,58 @@ class StoreFault(unittest.TestCase):
                 {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'Env.Kill', 'verb': 'kill', 'volume': '', 'mono_ns': 3, 'outcome': 'ok', 'result': {}},
                 {'seq': 4, 'kind': 'complete', 'of': 1, 'op': 'X.W', 'verb': 'write', 'volume': 'v1', 'mono_ns': 4, 'outcome': 'unknown', 'result': {}}]
         self.assertEqual(hc.overlaps(hc.read_history(dump(recs))), set())
+
+
+class NoDataVerbs(unittest.TestCase):
+    """A plain cut changes no state the data checkers keep: a write
+    overlapping it is judged; a snapshot, or a cut naming one, still counts;
+    and an overlap withholds C0's placement only on its own volume."""
+
+    def pair(self, second_verb, second_args, vol2='v1'):
+        # A write of v1 open while the second operation is invoked and answered.
+        return [{'seq': 1, 'kind': 'invoke', 'op': 'X.W', 'verb': 'write', 'volume': 'v1', 'args': {'lba': 0, 'sha256': A}, 'mono_ns': 1},
+                {'seq': 2, 'kind': 'invoke', 'op': 'X.C', 'verb': second_verb, 'volume': vol2, 'args': second_args, 'mono_ns': 2},
+                {'seq': 3, 'kind': 'complete', 'of': 2, 'op': 'X.C', 'verb': second_verb, 'volume': vol2, 'mono_ns': 3, 'outcome': 'ok', 'result': {}},
+                {'seq': 4, 'kind': 'complete', 'of': 1, 'op': 'X.W', 'verb': 'write', 'volume': 'v1', 'mono_ns': 4, 'outcome': 'ok', 'result': {}},
+                {'seq': 5, 'kind': 'invoke', 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v1', 'args': {'lba': 0}, 'mono_ns': 5},
+                {'seq': 6, 'kind': 'complete', 'of': 5, 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v1', 'mono_ns': 6, 'outcome': 'ok', 'result': {'sha256': A}},
+                {'seq': 7, 'kind': 'end', 'mono_ns': 7}]
+
+    def test_a_write_overlapping_a_plain_cut_is_judged(self):
+        recs = self.pair('cut', {'timeout_seconds': 300})
+        self.assertEqual(hc.overlaps(hc.read_history(dump(recs))), set())
+        out = hc.check(dump(recs))
+        for name in ('C1', 'DUR'):
+            self.assertNotIn('operations overlap', '\n'.join(map(str, out[name]['findings'])), out[name])
+        self.assertEqual(out['C1']['verdict'], 'PASS', out['C1'])
+
+    def test_red_a_write_overlapping_a_snapshot_still_counts(self):
+        recs = self.pair('snapshot', {'name': 's1'})
+        self.assertEqual(hc.overlaps(hc.read_history(dump(recs))), {'v1'})
+        self.assertEqual(hc.check(dump(recs))['C1']['verdict'], 'UNKNOWN')
+
+    def test_red_a_cut_naming_a_snapshot_still_counts(self):
+        for args in ({'snapshot': 's1'}, {'name': 's1'}):
+            recs = self.pair('cut', args)
+            self.assertEqual(hc.overlaps(hc.read_history(dump(recs))), {'v1'}, args)
+
+    def test_an_overlap_withholds_placement_only_on_its_volume(self):
+        # v3: a write overlapping a snapshot (an overlap). v1, one at a time:
+        # a write answered unknown, then a read showing its value. C0 places
+        # v1's unknown (C6 resolves it), which a run-wide rule would not.
+        v3 = [dict(r, volume='v3', seq=r['seq'] + 100, **({'of': r['of'] + 100} if 'of' in r else {}))
+              for r in self.pair('snapshot', {'name': 's1'}, vol2='v3')[:4]]   # write and snapshot of v3, overlapping
+        v1 = [{'seq': 201, 'kind': 'invoke', 'op': 'X.W', 'verb': 'write', 'volume': 'v1', 'args': {'lba': 0, 'sha256': B}, 'mono_ns': 201},
+              {'seq': 202, 'kind': 'complete', 'of': 201, 'op': 'X.W', 'verb': 'write', 'volume': 'v1', 'mono_ns': 202, 'outcome': 'unknown', 'result': {'detail': 'x'}},
+              {'seq': 203, 'kind': 'invoke', 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v1', 'args': {'lba': 0}, 'mono_ns': 203},
+              {'seq': 204, 'kind': 'complete', 'of': 203, 'op': 'Guest.Read', 'verb': 'read', 'volume': 'v1', 'mono_ns': 204, 'outcome': 'ok', 'result': {'sha256': B}}]
+        recs = v3 + v1 + [{'seq': 205, 'kind': 'end', 'mono_ns': 205}]
+        new = {r['seq']: i for i, r in enumerate(recs, 1)}   # a history's seqs run 1, 2, ...
+        recs = [dict(r, seq=new[r['seq']], mono_ns=new[r['seq']], **({'of': new[r['of']]} if 'of' in r else {})) for r in recs]
+        self.assertEqual(hc.overlaps(hc.read_history(dump(recs))), {'v3'})
+        c0 = hc.check(dump(recs))['C0']
+        self.assertFalse(any('write v1' in str(x) and 'not placed' in str(x) for x in c0['findings']), c0)
+        self.assertEqual(c0['verdict'], 'PASS', c0)
 
 if __name__ == '__main__':
     unittest.main()

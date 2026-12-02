@@ -3,6 +3,7 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,9 +23,18 @@ var runHeaderFields = []string{"product_loop_interval"}
 // certificates (never a key); scale_pattern and build_tags, a V0 scale run's
 // data pattern (zero or perchunk) and the go build tags its product
 // binaries were built with (a lab-only tag lifts product limits);
+// product_sha and runner_sha, the builds of record: the product commit the
+// run's binaries were built from and the runner checkout's commit, each a
+// lowercase hex commit id (7 to 64 digits, as git prints it) or refused.
 // upgrade_cell, the v1.1 upgrade scenario's cell, from which UP reads which
 // rows the run exercises (rolling, finalize: the format gate's).
-var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "upgrade_cell"}
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "product_sha", "runner_sha", "upgrade_cell"}
+
+// runHeaderSHAs are the optional fields that must be a commit id when set.
+var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
+
+// commitID is a git commit id as git prints it (an abbreviated one too).
+var commitID = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
 // The master's clock against the runner's (the architect's ruling on a
 // forced move's lost range, whose end is a master-clock time compared with
@@ -57,6 +67,9 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	}
 	for _, k := range runHeaderOptional {
 		if v := act.Params[k]; v != "" {
+			if runHeaderSHAs[k] && !commitID.MatchString(v) {
+				return nil, fmt.Errorf("v3_run_header: %s %q is not a commit id (7 to 64 lowercase hex digits)", k, v)
+			}
 			res[k] = v
 		}
 	}
