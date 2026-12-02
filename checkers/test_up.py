@@ -26,7 +26,7 @@ NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary
          '(version %d; this binary reads only the v1.0 format)')
 OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
        'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean',
-       'finalize_format': 'FormatGate.Finalize', 'retire_host': 'FormatGate.RetireHost', 'force_move': 'HolderInterface.ForcedMove',
+       'finalize_format': 'FormatGate.Finalize', 'retire_host': 'FormatGate.Retire', 'force_move': 'HolderInterface.ForcedMove',
        'write': 'Guest.Write', 'read': 'Guest.Read'}
 
 

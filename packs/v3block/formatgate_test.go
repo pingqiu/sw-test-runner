@@ -144,3 +144,15 @@ func TestForceMoveTypedPreviewAndReason(t *testing.T) {
 		t.Errorf("the message text changed the typed fields: %v vs %v", res, res2)
 	}
 }
+
+// The format gate's operations carry the model's action names (FormatGate
+// Finalize and Retire: the product's invariant table, docs/design/
+// invariants.md INV-FMT-RETIRE-001 "FormatGate Retire"): one vocabulary for
+// models, code and runner.
+func TestFormatGateOpIDsAreTheModelsActions(t *testing.T) {
+	for verb, want := range map[string]string{"finalize_format": "FormatGate.Finalize", "retire_host": "FormatGate.Retire"} {
+		if opIDs[verb] != want {
+			t.Errorf("verb %s: op id %q, want %q", verb, opIDs[verb], want)
+		}
+	}
+}

@@ -42,7 +42,7 @@ import (
 
 func init() {
 	opIDs["finalize_format"] = "FormatGate.Finalize"
-	opIDs["retire_host"] = "FormatGate.RetireHost"
+	opIDs["retire_host"] = "FormatGate.Retire"
 }
 
 var serverIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
