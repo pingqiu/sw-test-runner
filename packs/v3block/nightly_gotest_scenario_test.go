@@ -36,7 +36,7 @@ func TestNightlyGoTestScenarioWiring(t *testing.T) {
 				return map[string]string{"value": "ok"}, nil
 			}
 			r := tr.NewRegistry()
-			for _, name := range []string{"exec", "v3_run_header", "v3_go_test", "v3_history_end"} {
+			for _, name := range []string{"exec", "v3_run_header", "v3_go_test", "v3_go_test_teardown", "v3_history_end"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
@@ -66,6 +66,10 @@ func TestNightlyGoTestScenarioWiring(t *testing.T) {
 					if _, err := readGoTestParams(a.Params); err != nil {
 						t.Errorf("the step's params are refused: %v", err)
 					}
+				case "v3_go_test_teardown":
+					if a.Params["out_dir"] != "/bundle/artifacts/gotest" {
+						t.Errorf("teardown out_dir %q", a.Params["out_dir"])
+					}
 				case "exec":
 					if c := a.Params["cmd"]; strings.Contains(c, `python3 -I "$CHECK"`) {
 						judged = true
@@ -75,7 +79,7 @@ func TestNightlyGoTestScenarioWiring(t *testing.T) {
 					}
 				}
 			}
-			want := "v3_run_header exec v3_go_test v3_history_end exec exec"
+			want := "v3_run_header exec v3_go_test v3_go_test_teardown v3_history_end exec exec"
 			if got := strings.Join(seq, " "); got != want {
 				t.Errorf("steps %q, want %q", got, want)
 			}

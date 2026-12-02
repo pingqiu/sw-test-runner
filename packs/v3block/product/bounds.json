@@ -760,6 +760,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "gotest.go: goTestEndGroup time.Duration(grace) * time.Second + goTestSetupSeconds * time.Second",
+    "value": "derived",
+    "basis": "param: group_grace_seconds"
+  },
+  {
+    "id": "gotest.go: goTestGroupCleanup string unclassified 2\u003e/dev/null; sleep 1; fi; fi; m=$(",
+    "value": "2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestGroupCleanup string unclassified while [ $i -lt %d ] \u0026\u0026 [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;",
+    "value": "1,1",
+    "basis": "unmeasured"
+  },
+  {
     "id": "gotest.go: goTestKillGraceSeconds const goTestBuildDefaultSeconds",
     "value": "900s",
     "basis": "unmeasured"
@@ -795,16 +810,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "gotest.go: goTestOneRun string unclassified kill -KILL -- -$p 2\u003e/dev/null; sleep 1; fi; m=$(pgrep -g $p | wc -l); echo $rc $p $n $m; }",
-    "value": "2,1",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "gotest.go: goTestOneRun string unclassified while [ $i -lt %d ] \u0026\u0026 kill -0 -- -$p 2\u003e/dev/null; do sleep 1; i=$((i+1)); done;",
-    "value": "0,2,1,1",
-    "basis": "unmeasured"
-  },
-  {
     "id": "gotest.go: goTestOneRun time.Duration(outer + goTestKillGraceSeconds + g.groupGrace) * time.Second + goTestSetupSeconds * time.Second",
     "value": "derived",
     "basis": "param: run_timeout_seconds"
@@ -831,6 +836,11 @@
   },
   {
     "id": "gotest.go: v3GoTest goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: v3GoTestTeardown goTestSetupSeconds * time.Second",
     "value": "2m0s",
     "basis": "unmeasured"
   },

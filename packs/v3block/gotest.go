@@ -25,6 +25,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -405,6 +406,15 @@ func v3GoTest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 			}
 			r, err := goTestOneRun(ctx, node, g, bin, importPath, pkgDir, name, n)
 			if err != nil {
+				// A run cut short (the step cancelled, its command lost) is
+				// recorded with its group and what its cleanup found, then
+				// the summary, marked interrupted.
+				if r.N != 0 {
+					runs[name] = append(runs[name], r)
+					_ = actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "go_test_run", Result: map[string]any{
+						"group": group, "pkg": g.pkg, "product_sha": sha, "test": name, "asked": g.count, "run": r,
+					}})
+				}
 				_ = write(map[string]any{"interrupted": err.Error()})
 				return nil, fmt.Errorf("v3_go_test: run %d of %s: %w", n, name, err)
 			}
@@ -425,35 +435,45 @@ func v3GoTest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 
 // goTestOneRun runs the test once in its own process and reads its events.
 // An error is the runner's (the command could not be issued or its answer
-// read), never the test's.
+// read, or the step was cancelled during the run), never the test's; with
+// it comes the run's record when the run was started (N set): outcome
+// unknown, its group and what the group's cleanup found.
 //
 // The run is its own session and process group: setsid in a background job
 // of a non-interactive shell (not a group leader, so setsid does not fork)
 // makes the run's pid its session and group id, and every process the test
-// starts stays in that group unless it leaves it itself. TMPDIR and GOTMPDIR
-// are the run's own directory, so the test's t.TempDir and the go command's
-// work files land there and stay (nothing is removed). Once the binary has
-// exited (by itself or by timeout's kill), the members of the group still
-// alive are counted by group id (pgrep -g), signaled by group id (kill --
-// -PGID: TERM, then KILL after the grace), and counted again; never by name.
-// The answer's one line is: exit status, group id, members left, members
-// left after the KILL.
+// starts stays in that group unless it leaves it itself. The group's leader
+// writes its own pid to the run's .pgid file before it execs the test (so
+// no member of the group exists before its id is on disk), and the group's
+// end is appended there ("ended") once no member remains. TMPDIR and
+// GOTMPDIR are the run's own directory, so the test's t.TempDir and the go
+// command's work files land there and stay (nothing is removed). Once the
+// binary has exited (by itself or by timeout's kill), the group's members
+// still alive are counted and signaled by group id (goTestGroupCleanup). The
+// answer's one line is: exit status, group id, members left, members left
+// after the KILL.
+//
+// When the step is cancelled during the run, node.Run's context kills the
+// waiting shell and the group survives it (its own session): the group is
+// then ended from Go, under a context of its own (goTestEndGroup), read from
+// the .pgid file.
 func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importPath, pkgDir, name string, n int) (goTestRun, error) {
 	base := fmt.Sprintf("%s/runs/%s-%02d", g.outDir, name, n)
 	logDir := fmt.Sprintf("%s/logs/%s-%02d", g.outDir, name, n)
 	tmpDir := fmt.Sprintf("%s/tmp/%s-%02d", g.outDir, name, n)
+	pgidFile := base + ".pgid"
 	sec := int(g.runTimeout / time.Second)
 	outer := sec + goTestOuterSlackSeconds
+	// The group's leader: records its pid, then becomes timeout (same pid).
+	leader := "echo $$ >" + shellQuote(pgidFile) + " && exec" + fmt.Sprintf(" timeout -k %d %d ", goTestKillGraceSeconds, outer) + shellQuote(bin) +
+		fmt.Sprintf(" -test.v=test2json -test.count=1 -test.timeout %ds -test.run ", sec) + shellQuote("^"+name+"$")
 	// The product test keeps a failed test's whole daemon logs in
 	// SWBLOCK_TEST_LOG_DIR (cmd/blockvolume keepFullLog).
 	cmd := "mkdir -p " + shellQuote(logDir) + " " + shellQuote(tmpDir) + " && cd " + shellQuote(pkgDir) + " && { " +
 		"TMPDIR=" + shellQuote(tmpDir) + " GOTMPDIR=" + shellQuote(tmpDir) + " SWBLOCK_TEST_LOG_DIR=" + shellQuote(logDir) +
-		fmt.Sprintf(" setsid timeout -k %d %d ", goTestKillGraceSeconds, outer) + shellQuote(bin) +
-		fmt.Sprintf(" -test.v=test2json -test.count=1 -test.timeout %ds -test.run ", sec) + shellQuote("^"+name+"$") +
-		" >" + shellQuote(base+".out") + " 2>&1 </dev/null & p=$!; wait $p; rc=$?;" +
-		" n=$(pgrep -g $p | wc -l); if [ $n -gt 0 ]; then kill -TERM -- -$p 2>/dev/null; i=0;" +
-		fmt.Sprintf(" while [ $i -lt %d ] && kill -0 -- -$p 2>/dev/null; do sleep 1; i=$((i+1)); done;", g.groupGrace) +
-		" kill -KILL -- -$p 2>/dev/null; sleep 1; fi; m=$(pgrep -g $p | wc -l); echo $rc $p $n $m; }"
+		" setsid sh -c " + shellQuote(leader) +
+		" >" + shellQuote(base+".out") + " 2>&1 </dev/null & p=$!; wait $p; rc=$?; " +
+		goTestGroupCleanup("$p", g.groupGrace) + " [ $m -eq 0 ] && echo ended >>" + shellQuote(pgidFile) + "; echo $rc $p $n $m; }"
 	// The runner's own backstop, past the outer kill, its grace and the
 	// leftover group's grace.
 	rctx, cancel := context.WithTimeout(ctx, time.Duration(outer+goTestKillGraceSeconds+g.groupGrace)*time.Second+goTestSetupSeconds*time.Second)
@@ -462,7 +482,18 @@ func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importP
 	wall := time.Since(start)
 	cancel()
 	if err != nil || code != 0 {
-		return goTestRun{}, fmt.Errorf("the run's command: exit %d %v %s", code, err, firstLine(stderr))
+		why := fmt.Sprintf("the run's command: exit %d %v %s", code, err, firstLine(stderr))
+		r := goTestRun{N: n, Outcome: goTestUnknown, Exit: -1, WallMs: wall.Milliseconds(), ElapsedMs: wall.Milliseconds(),
+			Reason: "interrupted: " + why, TmpDir: tmpDir, LogDir: logDir}
+		// Not under the cancelled context: a context of its own, bounded.
+		eg, gerr := goTestEndGroup(context.WithoutCancel(ctx), node, pgidFile, g.groupGrace)
+		r.PGID, r.LeftoverSignaled, r.LeftoverAfterKill = eg.PGID, eg.Signaled, eg.After
+		if gerr != nil {
+			r.Reason += "; the group's cleanup: " + gerr.Error()
+		} else {
+			r.Reason += "; the group: " + eg.State
+		}
+		return r, errors.New(why)
 	}
 	f := strings.Fields(out)
 	nums := make([]int, len(f))
@@ -496,6 +527,138 @@ func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importP
 		r.Reason = strings.TrimPrefix(r.Reason+fmt.Sprintf("; %d line(s) not test2json events", bad), "; ")
 	}
 	return r, nil
+}
+
+// goTestGroupCleanup is the shell that ends the process group whose id is p
+// (a shell word: the run's pid, which is its session id too). Members are
+// counted by session and group id both (pgrep -s p -g p), so a group of
+// that number in another session is never counted. When any remain: TERM to
+// the group (kill -- -p), a wait of up to grace seconds while any remain,
+// KILL to the group if any still do, and a count again. Never by name. It
+// sets n (members found) and m (members left after the KILL).
+func goTestGroupCleanup(p string, grace int) string {
+	alive := "pgrep -s " + p + " -g " + p
+	return "n=$(" + alive + " | wc -l); if [ $n -gt 0 ]; then kill -TERM -- -" + p + " 2>/dev/null; i=0;" +
+		fmt.Sprintf(" while [ $i -lt %d ] && [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;", grace, alive) +
+		" if [ -n \"$(" + alive + ")\" ]; then kill -KILL -- -" + p + " 2>/dev/null; sleep 1; fi; fi; m=$(" + alive + " | wc -l);"
+}
+
+// goTestGroupEnd is what ending one recorded group found: its id (0: no
+// group was recorded), its state (none: no group recorded; ended: its end
+// was already recorded; clean: no member was alive; signaled: members were
+// signaled), the members signaled and those left after the KILL.
+type goTestGroupEnd struct {
+	File     string `json:"file,omitempty"`
+	PGID     int    `json:"pgid"`
+	State    string `json:"state"`
+	Signaled int    `json:"leftover_signaled"`
+	After    int    `json:"leftover_after_kill"`
+}
+
+// goTestEndGroup ends the group a run's .pgid file records, if its end is
+// not recorded there, by group id only (goTestGroupCleanup), under its own
+// bounded context; it appends "ended" once no member remains. An id that is
+// not a number above 1 is never signaled (kill -- -1 would reach every
+// process of the user).
+func goTestEndGroup(ctx context.Context, node runner, pgidFile string, grace int) (goTestGroupEnd, error) {
+	c, cancel := context.WithTimeout(ctx, time.Duration(grace)*time.Second+goTestSetupSeconds*time.Second)
+	defer cancel()
+	f := shellQuote(pgidFile)
+	cmd := "p=$(head -n1 " + f + " 2>/dev/null); case $p in ''|*[!0-9]*|0|1) echo none; exit 0;; esac; " +
+		"if grep -qx ended " + f + "; then echo $p ended; exit 0; fi; " +
+		goTestGroupCleanup("$p", grace) + " [ $m -eq 0 ] && echo ended >>" + f + "; echo $p $n $m"
+	out, stderr, code, err := node.Run(c, cmd)
+	if err != nil || code != 0 {
+		return goTestGroupEnd{File: pgidFile}, fmt.Errorf("%s: exit %d %v %s", pgidFile, code, err, firstLine(stderr))
+	}
+	w := strings.Fields(out)
+	e := goTestGroupEnd{File: pgidFile}
+	switch {
+	case len(w) == 1 && w[0] == "none":
+		e.State = "none"
+		return e, nil
+	case len(w) == 2 && w[1] == "ended":
+		e.PGID, err = strconv.Atoi(w[0])
+		e.State = "ended"
+	case len(w) == 3:
+		if e.PGID, err = strconv.Atoi(w[0]); err == nil {
+			if e.Signaled, err = strconv.Atoi(w[1]); err == nil {
+				e.After, err = strconv.Atoi(w[2])
+			}
+		}
+		e.State = "clean"
+		if e.Signaled > 0 {
+			e.State = "signaled"
+		}
+	default:
+		err = fmt.Errorf("not none, <pgid> ended or <pgid> <found> <left>")
+	}
+	if err != nil {
+		return e, fmt.Errorf("%s: the answer %q: %v", pgidFile, strings.TrimSpace(out), err)
+	}
+	return e, nil
+}
+
+// v3GoTestTeardown ends every group a v3_go_test step under out_dir
+// recorded (runs/*.pgid) whose end is not recorded, by group id only
+// (goTestEndGroup): the always-run teardown, for a group a cancelled or
+// crashed runner left. One observe record go_test_teardown lists each
+// group and the residue (members still alive after the KILL); the step
+// fails when any remain, or when a group could not be read or ended.
+func v3GoTestTeardown(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	outDir := strings.TrimRight(strings.TrimSpace(act.Params["out_dir"]), "/")
+	if outDir == "" {
+		return nil, fmt.Errorf("v3_go_test_teardown: out_dir is required")
+	}
+	grace := goTestGroupGraceDefaultSeconds
+	if v := strings.TrimSpace(act.Params["group_grace_seconds"]); v != "" {
+		b, err := strconv.Atoi(v)
+		if err != nil || b < 1 {
+			return nil, fmt.Errorf("v3_go_test_teardown: group_grace_seconds %q is not a positive whole number", v)
+		}
+		grace = b
+	}
+	node, err := opNode(actx, act.Node)
+	if err != nil {
+		return nil, fmt.Errorf("v3_go_test_teardown: %w", err)
+	}
+	lctx, lcancel := context.WithTimeout(ctx, goTestSetupSeconds*time.Second)
+	out, stderr, code, err := node.Run(lctx, "for f in "+shellQuote(outDir+"/runs")+"/*.pgid; do [ -f \"$f\" ] && echo \"$f\"; done; true")
+	lcancel()
+	if err != nil || code != 0 {
+		return nil, fmt.Errorf("v3_go_test_teardown: listing %s/runs: exit %d %v %s", outDir, code, err, firstLine(stderr))
+	}
+	var groups []goTestGroupEnd
+	var bad []string
+	residue := 0
+	for _, f := range strings.Split(strings.TrimSpace(out), "\n") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		e, err := goTestEndGroup(ctx, node, f, grace)
+		e.File = path.Base(f)
+		if err != nil {
+			bad = append(bad, err.Error())
+			e.State = "unreadable"
+		}
+		residue += e.After
+		groups = append(groups, e)
+	}
+	if groups == nil {
+		groups = []goTestGroupEnd{}
+	}
+	actx.Log("  v3_go_test_teardown: %d recorded group(s), residue %d", len(groups), residue)
+	if actx.History != nil {
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "go_test_teardown", Result: map[string]any{
+			"groups": groups, "residue": residue, "errors": bad,
+		}}); err != nil {
+			return nil, err
+		}
+	}
+	if residue > 0 || len(bad) > 0 {
+		return nil, fmt.Errorf("v3_go_test_teardown: %d member(s) of recorded groups alive after the KILL; %s", residue, strings.Join(bad, "; "))
+	}
+	return map[string]string{"value": fmt.Sprint(len(groups))}, nil
 }
 
 // lastLines is the last n non-empty lines of s, joined by " | ".
