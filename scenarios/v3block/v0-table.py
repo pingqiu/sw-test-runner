@@ -77,7 +77,12 @@ last before it of that volume.
                 status read before the write, write_wait_ns the runner's wait
                 for the dd from its launch to the poll that saw it end, the
                 poll interval included, status_after_ns the status read
-                after); "parts not recorded" when the answer has none
+                after); "parts not recorded" when the answer has none.
+                Clock domains: write_ns (wall_ms of a "write alone" row) is
+                the node's wall clock (date +%s%N around the dd's session);
+                the other parts and composite_ms are the runner's monotonic
+                clock. A node clock step during a write is not detected, and
+                wall_ms <= write_wait_ms is not guaranteed on a real node
   candidates, uploaded, pause_ms
                 a cut: the ok answer's stats (candidateChunks,
                 uploadedChunks, barrierPauseNs); any operation (a cut without

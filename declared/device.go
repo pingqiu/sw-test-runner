@@ -104,6 +104,11 @@ type IO struct {
 //	         saw it end (the poll interval included)
 //	after    the after_ok read right after the ok I/O (its time, read or not)
 //
+// Clock domains: io is the node's wall clock (RunTime); resolve, before,
+// io_wait and after are the runner's monotonic clock. A node clock step
+// during the I/O is not detected, and io <= io_wait is not guaranteed on a
+// real node.
+//
 // Only io is required; before needs after_ok's before, after needs after_ok.
 type IOParts struct {
 	Resolve string `json:"resolve,omitempty"`

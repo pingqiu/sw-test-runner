@@ -728,9 +728,12 @@ var writeParts = []string{"resolve_ns", "status_before_ns", "write_ns", "write_w
 // handler: an ok write's result also holds its timed parts (writeParts),
 // each a count of ns measured by the runner around its part (write_ns, the
 // I/O's own run time, by the node's waiter around the command; with the
-// node not reporting it, write_ns_unread says why), write_ns within
-// write_wait_ns. They are checked, then dropped: a measured time cannot be
-// predicted. Any other completion holds none of them.
+// node not reporting it, write_ns_unread says why). write_ns is the node's
+// wall clock, the others the runner's monotonic clock, so write_ns within
+// write_wait_ns is not a property of a real node (the sim host derives both
+// from one monotonic clock); this check asserts no ordering between them.
+// They are checked, then dropped: a measured time cannot be predicted. Any
+// other completion holds none of them.
 func asWriteParts(rep reporter, name string, r *eqRun) {
 	for i := range r.records {
 		rec := &r.records[i]

@@ -86,7 +86,10 @@ func procStartShell(prefix, p string) string {
 // to just after it reaps the command, so it holds the session's start
 // (setsid, bash) and the command, and none of the runner's launch or
 // polling. Ns is valid only when Why is empty: Why says why the node did
-// not report it (a waiter from before the timing, a date without %N).
+// not report it (a waiter from before the timing, a date without %N). It is
+// the node's wall clock, not the runner's monotonic one: a step of the
+// node's clock while the command runs is not detected, and Ns is not
+// guaranteed to lie within the runner's own wait for the command.
 type RunTime struct {
 	Ns  int64
 	Why string

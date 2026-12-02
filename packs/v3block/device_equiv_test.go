@@ -425,6 +425,11 @@ func TestDeclaredWriteRecordsItsParts(t *testing.T) {
 			t.Errorf("%s is not a count of ns: %#v (%v)", k, done.Result[k], done.Result)
 		}
 	}
+	// The sim host's run time comes from the runner's own monotonic clock, so
+	// here it lies within the wait; on a real node write_ns is the node's
+	// wall clock and this containment is not guaranteed (nor shown by this
+	// check). TestDeclaredWriteNsIsTheNodesRunNotTheWait shows write_ns is the
+	// node's report, not the wait.
 	if w, ww := done.Result["write_ns"], done.Result["write_wait_ns"]; w == nil || ww == nil || w.(float64) > ww.(float64) {
 		t.Errorf("write_ns %v beyond write_wait_ns %v", w, ww)
 	}
