@@ -31,7 +31,14 @@ package v3block
 //     between two polls is timed by elapsed_ns alone).
 // The baseline is the holder part of the volume's last observation recorded
 // before the trigger (passes_ok, last_pass.atNs, process_id), so a pass
-// that ends before the first poll still counts; with none, the first poll.
+// that ends before the first poll still counts; with none, the first poll,
+// and then the record says attributed false (with attribution_why) unless
+// that poll showed a pass running: a kicked pass that already ended is inside
+// such a baseline, and the pass seen may be the next one. pass_deadline_hit:
+// the pass seen ended on the product's own pass deadline (boundedPass's
+// context, provider_chunk.go:1491-1512 at the pin), its removed counts one
+// bounded pass's, not the whole cleaning (the next pass comes an interval
+// later, :1475-1483, so the probe does not wait for it).
 // Outcome ok when a new pass is seen; unknown at the bound with none, or at
 // once when the status has no maintenance object, does not read, or names
 // another holder process than the baseline's (its passesOk is another
@@ -48,6 +55,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -280,6 +288,9 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		rec["baseline_from"] = "first poll"
 	}
 	var startSeen int64
+	// attribution: a baseline from the observation before the trigger holds no pass the trigger kicked; a
+	// baseline from the first poll does unless that poll shows a pass running (the kicked one, still going)
+	attributed, attributionWhy := trig.base != nil, ""
 	var seen *maintPoll
 	var observed int64
 	why, polls := "", 0
@@ -297,6 +308,11 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		switch {
 		case base == nil:
 			base = &p
+			if p.inProgress && p.start > 0 {
+				attributed = true
+			} else {
+				attributionWhy = "the baseline is the first poll (no observation of the volume before the trigger), which showed no pass running: a pass the trigger kicked that already ended is inside the baseline, so the pass seen may be the next one"
+			}
 		case base.process != "" && p.process != base.process:
 			why = fmt.Sprintf("the holder's process is %q, not the baseline's %q: its passesOk is another process's count", p.process, base.process)
 		case p.passes > base.passes || p.hasAt && (!base.hasAt || p.atNs != base.atNs):
@@ -325,6 +341,14 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		rec["passes_ok_after"] = seen.passes
 		rec["observed_mono_ns"], rec["elapsed_ns"] = observed, observed-trig.triggerMono
 		rec["pass_at_ns"] = seen.atNs
+		rec["attributed"] = attributed
+		if !attributed {
+			rec["attribution_why"] = attributionWhy
+		}
+		// the product bounds each pass (boundedPass, context.WithTimeout): a pass that ended on that deadline did
+		// part of the cleaning, its removed counts one bounded pass's
+		errText, _ := seen.last["error"].(string)
+		rec["pass_deadline_hit"] = strings.Contains(errText, context.DeadlineExceeded.Error())
 		rec["pass_start_ns"], rec["pass_ns"] = nil, nil
 		if startSeen > 0 && seen.hasAt && seen.atNs > startSeen && seen.passes-base.passes <= 1 {
 			rec["pass_start_ns"], rec["pass_ns"] = startSeen, seen.atNs-startSeen

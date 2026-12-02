@@ -76,7 +76,9 @@ last before it of that volume.
                 pass, the probe's every_ms its resolution); pass_ms its pass_ns,
                 the product's own start (a poll saw the pass running) to its
                 end (lastPass.atNs), not reported when no poll saw it running.
-                Not reported when the probe saw no pass. The row carries no
+                Not reported when the probe saw no pass; "unattributed" when the
+                pass it saw may not be the delete's (attributed false: a
+                first-poll baseline that showed no pass running). The row carries no
                 other measure, no window and enters no fit or comparison; the
                 probe is no work interval of the other rows (a status read)
   head_bytes    the observation after: HEAD's FileSize in the filer listing
@@ -194,6 +196,8 @@ UNKNOWN_LIMIT = 'unknown'
 # passed none ("default"), no holder yet, or a before table written before
 # the column existed (the runner set no limit then).
 NOT_SET = 'not set by the runner'
+# A maintenance probe whose pass may not be the one its snapshot delete kicked (await_maintenance attributed false).
+UNATTRIBUTED = 'unattributed'
 
 
 def _int(v):
@@ -573,12 +577,15 @@ def rows_of(recs, run):
             key = (vol, 'maintenance')
             count[key] = count.get(key, 0) + 1
             seen = res.get('outcome') == 'ok'
+            # attributed unless the record says it is not, or (a record before the field) its baseline was the first
+            # poll: the pass timed may then be the next one, never this delete's
+            attributed = res.get('attributed') is True or (res.get('attributed') is None and res.get('baseline_from') != 'first poll')
             out.append(finish({
                 'run': run, 'S': sizes.get(vol), 'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags,
                 'holder_memory_limit_mib': limit_at(vol, r['seq']), 'op': 'maintenance#%d' % count[key], 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
                 'outcome': res.get('outcome') or NR,
-                'pass_elapsed_ms': _ms(res.get('elapsed_ns')) if seen else None,
-                'pass_ms': _ms(res.get('pass_ns')) if seen else None,
+                'pass_elapsed_ms': (UNATTRIBUTED if not attributed else _ms(res.get('elapsed_ns'))) if seen else None,
+                'pass_ms': (UNATTRIBUTED if not attributed else _ms(res.get('pass_ns'))) if seen else None,
                 'basis': 'measured', 'fit': None,
             }))
             continue
