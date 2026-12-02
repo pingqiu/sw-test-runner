@@ -187,7 +187,7 @@ func TestDeclaredStartPastItsDeadlineDuringTheCheckLaunchesNothing(t *testing.T)
 	exceptionDeadlineOverride = 200 * time.Millisecond
 	saved := blockActions.BeforeStart
 	t.Cleanup(func() { blockActions.BeforeStart = saved })
-	blockActions.BeforeStart = func(ctx context.Context, _ declared.Runner, _ []string) (map[string]string, error) {
+	blockActions.BeforeStart = func(ctx context.Context, _ *tr.ActionContext, _ declared.Runner, _ []string) (map[string]string, error) {
 		<-ctx.Done() // a check that outlives the step, then answers success
 		return nil, nil
 	}

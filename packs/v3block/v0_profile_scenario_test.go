@@ -27,7 +27,7 @@ func sharedWithV0Scale(scale, prof *tr.Scenario) []string {
 		return nil
 	}
 	var out []string
-	for _, n := range []string{"build", "store", "master", "teardown", "judge"} {
+	for _, n := range []string{"provenance", "build", "store", "master", "teardown", "judge"} {
 		a, b := phase(scale, n), phase(prof, n)
 		if a == nil || b == nil || !reflect.DeepEqual(*a, *b) {
 			out = append(out, "phase "+n)
@@ -73,10 +73,11 @@ func TestV0HolderProfileSharesV0Scale(t *testing.T) {
 		t.Fatalf("differs from v0-scale: %v", d)
 	}
 	for name, mutate := range map[string]func(a, b *tr.Scenario){
-		"a store step":       func(a, b *tr.Scenario) { b.Phases[1].Actions[0].Timeout = "6m" },
-		"the attach":         func(a, b *tr.Scenario) { b.Phases[len(b.Phases)-3].Actions[3].Params["ready_seconds"] = "60" },
-		"the judge":          func(a, b *tr.Scenario) { a.Phases[len(a.Phases)-1].Actions[0].Node = "other" },
-		"a limit by default": func(a, b *tr.Scenario) { a.Env["holder_memory_limit_mib"] = "2048" },
+		"a store step":         func(a, b *tr.Scenario) { b.Phases[2].Actions[0].Timeout = "6m" },
+		"the builds of record": func(a, b *tr.Scenario) { b.Phases[0].Actions[1].Params["cmd"] = "echo 0123456" },
+		"the attach":           func(a, b *tr.Scenario) { b.Phases[len(b.Phases)-3].Actions[3].Params["ready_seconds"] = "60" },
+		"the judge":            func(a, b *tr.Scenario) { a.Phases[len(a.Phases)-1].Actions[0].Node = "other" },
+		"a limit by default":   func(a, b *tr.Scenario) { a.Env["holder_memory_limit_mib"] = "2048" },
 	} {
 		a, b := load()
 		mutate(a, b)

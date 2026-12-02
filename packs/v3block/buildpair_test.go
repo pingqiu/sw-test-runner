@@ -1,6 +1,8 @@
 package v3block
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,6 +36,13 @@ func fixtureCheckout(t *testing.T, dir, content string) string {
 // a v3ctl main.go), with the given checkouts and prebuilt directories.
 func runPair(t *testing.T, old, new, oldPre, newPre string) (string, string, error) {
 	t.Helper()
+	return runPairWith(t, nil, old, new, oldPre, newPre)
+}
+
+// runPairWith is runPair with extra environment and build-pair.sh's
+// optional arguments after the prebuilt directories.
+func runPairWith(t *testing.T, env []string, old, new, oldPre, newPre string, more ...string) (string, string, error) {
+	t.Helper()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("no bash")
@@ -66,7 +75,10 @@ func runPair(t *testing.T, old, new, oldPre, newPre string) (string, string, err
 		t.Fatal(err)
 	}
 	work := filepath.Join(t.TempDir(), "work")
-	cmd := exec.Command(bash, filepath.Join(runner, "scenarios", "v3block", "build-pair.sh"), runner, work, old, new, oldPre, newPre)
+	cmd := exec.Command(bash, append([]string{filepath.Join(runner, "scenarios", "v3block", "build-pair.sh"), runner, work, old, new, oldPre, newPre}, more...)...)
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	out, err := cmd.CombinedOutput()
 	return work, string(out), err
 }
@@ -133,6 +145,73 @@ func TestUpgradeRunBuildsTwoProductsEachFromItsOwnCommit(t *testing.T) {
 	for _, f := range []string{"product.sha", "SHA256SUMS"} {
 		if _, err := os.Stat(filepath.Join(work, "bin", "new", f)); err == nil {
 			t.Fatalf("bin/new/%s was published after a failed copy check", f)
+		}
+	}
+}
+
+// labPrebuilt is prebuiltDir whose daemons answer -version with the draft
+// v1.1 format's marker (a lab build, no build tags: the marker alone, as a
+// GOFLAGS-tagged build shows), its SHA256SUMS rewritten.
+func labPrebuilt(t *testing.T, sha string) string {
+	t.Helper()
+	d := prebuiltDir(t, sha, "")
+	for _, b := range []string{"blockmaster", "blockvolume", "sw-block"} {
+		if err := os.WriteFile(filepath.Join(d, b), []byte("#!/bin/sh\necho '"+b+" revision=1 LAB BUILD(swblock_v11_format)'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sums strings.Builder
+	for _, b := range []string{"blockmaster", "blockvolume", "sw-block", "v3ctl"} {
+		data, err := os.ReadFile(filepath.Join(d, b))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(data), b)
+	}
+	if err := os.WriteFile(filepath.Join(d, "SHA256SUMS"), []byte(sums.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// An upgrade from a release build to a v1.1 lab build: each build is
+// checked against its own store format (OLD_FORMAT "", NEW_FORMAT v1.1),
+// with the runner's SW_STORE_FORMAT=by-build or unset; bin/new carries
+// store.format v1.1 and bin/old none (the pack's by-build check reads them).
+// Reds: the new lab build given no format, the old release build given
+// v1.1, one format without the other, and a one-format run (SW_STORE_FORMAT
+// v1.1, which fills the old build's empty format) are each refused.
+func TestUpgradePairChecksEachBuildAgainstItsOwnStoreFormat(t *testing.T) {
+	t.Setenv("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+	root := t.TempDir()
+	oldSrc, newSrc := filepath.Join(root, "old"), filepath.Join(root, "new")
+	oldHead := fixtureCheckout(t, oldSrc, "module x // old\n")
+	newHead := fixtureCheckout(t, newSrc, "module x // new\n")
+	for _, sw := range []string{"SW_STORE_FORMAT=by-build", "SW_STORE_FORMAT="} {
+		work, out, err := runPairWith(t, []string{sw, "STORE_FORMAT="}, oldSrc, newSrc, prebuiltDir(t, oldHead, ""), labPrebuilt(t, newHead), "", "", "", "v1.1")
+		if err != nil || !strings.Contains(out, "upgrade: old "+oldHead+" -> new "+newHead) {
+			t.Fatalf("green, %s: %v %s", sw, err, out)
+		}
+		if b, err := os.ReadFile(filepath.Join(work, "bin", "new", "store.format")); err != nil || strings.TrimSpace(string(b)) != "v1.1" {
+			t.Errorf("%s: bin/new/store.format %q %v", sw, b, err)
+		}
+		if _, err := os.Stat(filepath.Join(work, "bin", "old", "store.format")); err == nil {
+			t.Errorf("%s: the release build bin/old carries a store.format", sw)
+		}
+	}
+	for name, c := range map[string]struct {
+		env  []string
+		more []string
+		diag string
+	}{
+		"the new lab build given no format":     {[]string{"SW_STORE_FORMAT=by-build"}, []string{"", "", "", ""}, "must say its store format"},
+		"the old release build given v1.1":      {[]string{"SW_STORE_FORMAT=by-build"}, []string{"", "", "v1.1", "v1.1"}, "is not built for it"},
+		"one format without the other":          {[]string{"SW_STORE_FORMAT=by-build"}, []string{"", "", ""}, "give both"},
+		"a one-format run (v1.1) of two builds": {[]string{"SW_STORE_FORMAT=v1.1"}, []string{"", "", "", "v1.1"}, "is not built for it"},
+	} {
+		if _, out, err := runPairWith(t, append(c.env, "STORE_FORMAT="), oldSrc, newSrc, prebuiltDir(t, oldHead, ""), labPrebuilt(t, newHead), c.more...); err == nil || !strings.Contains(out, c.diag) {
+			t.Errorf("%s: %v, want a refusal with %q: %s", name, err, c.diag, out)
 		}
 	}
 }

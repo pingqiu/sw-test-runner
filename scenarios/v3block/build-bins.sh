@@ -18,9 +18,10 @@
 # checkout, bin/new from the new one) calls this once for each.
 #
 # STORE_FORMAT (environment: v1.1, v1.0 or empty; SW_STORE_FORMAT, the
-# runner's setting, fills it and must agree with it) is the store format the
-# run is for, checked against what each daemon says it is built for (its
-# -version revision markers) before anything is published:
+# runner's setting, fills it and must agree with it, except by-build: a run
+# of two builds, each build with its own STORE_FORMAT, build-pair.sh) is the
+# store format of this build, checked against what each daemon says it is
+# built for (its -version revision markers) before anything is published:
 #   - v1.1: blockmaster, blockvolume and sw-block each report the draft
 #     format's marker LAB BUILD(swblock_v11_format) (product build tag
 #     swblock_v11_format);
@@ -81,8 +82,9 @@ fi
 FMT=${STORE_FORMAT:-}
 # SW_STORE_FORMAT is the runner's own setting (the pack checks every daemon
 # start against it): it fills an empty STORE_FORMAT, and must agree with a
-# set one.
-if [ -n "${SW_STORE_FORMAT:-}" ]; then
+# set one. by-build (the pack checks each launch against its own build's
+# store.format) leaves STORE_FORMAT as this build's own.
+if [ -n "${SW_STORE_FORMAT:-}" ] && [ "$SW_STORE_FORMAT" != by-build ]; then
   [ -z "$FMT" ] || [ "$FMT" = "$SW_STORE_FORMAT" ] || { echo "store format '$FMT' disagrees with the runner's SW_STORE_FORMAT '$SW_STORE_FORMAT': nothing published" >&2; exit 2; }
   FMT=$SW_STORE_FORMAT
 fi

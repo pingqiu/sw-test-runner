@@ -310,6 +310,28 @@ code is 0 only when every checker passes.
       with no write or no look is UNKNOWN ("short master outage not exercised
       in window"). Reported: "short master outages judged: <n>". FAIL (not
       exercised) when the history holds no ok kill of the master.
+  WP  the guest write pause of one cut's barrier is within the product's
+      budget W (the reader's WRITE_PAUSE_BUDGET_NS, a constant no run can
+      loosen; block: 4 ms, the v1.1 cost table), as the maximum over the run.
+      Sources, typed only: every ok answer of the reader's
+      WRITE_PAUSE_VERBS (answer_pause), and every observation's last cut
+      (observed_cut: the holder process, its cut count and the cut's
+      pause). A reading of the same process and count as the reading
+      before it is the same cut, counted once; a reading whose count rose
+      by exactly the number of ok cut operations between it and the
+      reading before it is the last of those operations' cut, counted once
+      (the larger value judged, a difference noted); any other rise is a
+      cut of its own. A cut is under load when a guest I/O operation (the
+      reader's GUEST_LOAD_VERBS) of its volume was in flight over its
+      interval (an answered cut: its invoke to its completion; a cut seen
+      only in an observation: over the whole span since the reading
+      before), idle when none was, else not placed (measured, in neither
+      class). FAIL naming every cut over W with its value; otherwise
+      UNKNOWN (never PASS) when no ok cut carries its pause, when an ok cut
+      or a counted cut lacks it, when no idle cut is measured, or when the
+      history holds guest I/O and no cut under load is measured; else PASS.
+      The per-class maxima are reported. WP gates a run only where a
+      scenario names it in --checkers (NAMED_ONLY).
   GT  named product tests, each run K times in its own process (the reader's
       GO_TEST_VERB summary of a v3_go_test step, and its GO_TEST_RUN_VERB
       record of each run): per test, FAIL when any run did not pass (a
@@ -641,7 +663,15 @@ def c0(recs):
     points = healthy_points(recs)
     # C6 places nothing where it does not judge (an unknown environment, or
     # overlapping operations): there no unknown is resolved for C0 either.
-    placing = unknown_environment(recs) is None and not overlaps(recs)
+    # The shadow is per (volume, block), so an overlap withholds placement
+    # only on the volumes it touched (a restore: its source and its target).
+    environment_known = unknown_environment(recs) is None
+    overlapped = overlaps(recs)
+
+    def placing_for(inv):
+        vols = {inv.get('volume'), (inv.get('args') or {}).get('source') if inv['verb'] == 'restore' else None}
+        vols.discard(None)
+        return environment_known and not (vols & overlapped)
     for inv, comp in ops_:
         name = '%s %s seq %d' % (inv['verb'], inv.get('volume', ''), inv['seq'])
         if inv['seq'] in earlier:
@@ -708,7 +738,7 @@ def c0(recs):
                                      % (name, res.get('pid'), res.get('start'), stalled['seq']), 'restart_harness_ended'))
                     continue
             state, why = 'not placed: C6 does not judge this history', []
-            if placing:
+            if placing_for(inv):
                 _, state, why, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
             if state == 'resolved':
                 judged += 1   # placed (took effect or did not) or settled: resolved, not unknown
@@ -879,16 +909,28 @@ class Shadow:
         return {lba for (v, lba) in list(self.allowed) + list(self.pending) if v == vol} | set(self.base.get(vol, {}))
 
 
+# Verbs with no data effect in the data checkers' shadow: a plain cut (one
+# naming no snapshot) is only appended as an event; snapshots are frozen by
+# the snapshot verb, restores by restore, durability by flush and kill. So a
+# cut overlapping a write cannot change a C1, C2, C3, C5, DUR or C6 verdict.
+# An allowlist: every other verb (snapshot, restore, detach, move, delete...)
+# keeps counting as an overlap.
+NO_DATA_VERBS = ('cut',)
+
+
 def overlaps(recs):
     """Volumes on which two operations were open at once. The data checkers
     apply operations at their completion and freeze a snapshot as its
     invoke set plus the writes completed during it: right only when the
     operations on a volume never overlap (M0 issues them one at a time). On
     an overlap they answer UNKNOWN rather than judge. A restore touches its
-    source and its target."""
+    source and its target. A plain cut (NO_DATA_VERBS, naming no snapshot)
+    is not counted."""
     open_on, found = {}, set()
     for r in recs:
         if r['kind'] == 'invoke':
+            if r['verb'] in NO_DATA_VERBS and not any((r.get('args') or {}).get(k) for k in ('snapshot', 'name')):
+                continue   # a plain cut changes no state the data checkers keep: its order against a write changes no verdict
             vols = {r.get('volume')}
             if r['verb'] == 'restore':
                 vols.add((r.get('args') or {}).get('source'))
@@ -3966,6 +4008,141 @@ def nh(recs):
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
+def _work(inv, comp):
+    """An operation's work interval on the history's clock: its invoke to
+    its completion (an open invocation: to the end)."""
+    return inv['mono_ns'], (comp['mono_ns'] if comp is not None else float('inf'))
+
+
+def wp(recs):
+    """WP, the guest write pause of one cut's barrier against the product's
+    budget W (see WP above)."""
+    budget = getattr(PRODUCT, 'WRITE_PAUSE_BUDGET_NS', None)
+    if not isinstance(budget, int) or not all(hasattr(PRODUCT, n) for n in ('WRITE_PAUSE_VERBS', 'GUEST_LOAD_VERBS', 'answer_pause', 'observed_cut')):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no write-pause budget or reader: WP not judged']}
+    rule = getattr(PRODUCT, 'WRITE_PAUSE_RULE', '')
+    verbs, loads = tuple(PRODUCT.WRITE_PAUSE_VERBS), tuple(PRODUCT.GUEST_LOAD_VERBS)
+    ops_ = operations(recs)
+    load_work = {}   # volume -> [(start, end, invoke seq)] of each guest I/O operation
+    for inv, comp in ops_:
+        if inv['verb'] in loads:
+            load_work.setdefault(inv['volume'], []).append(_work(inv, comp) + (inv['seq'],))
+
+    def in_flight(vol, lo, hi):
+        return [s for a, b, s in load_work.get(vol, ()) if a < hi and b > lo]
+
+    def throughout(vol, lo, hi):
+        return [s for a, b, s in load_work.get(vol, ()) if a <= lo and b >= hi]
+
+    def loaded(seqs):
+        return 'under load (guest I/O seq %s in flight)' % ', '.join(map(str, seqs))
+
+    cuts, unknown, not_ok = [], [], 0
+    answered = {}   # volume -> [{start, end, cut: index into cuts or None, cls, name}] of each ok cut operation
+    for inv, comp in ops_:
+        if inv['verb'] not in verbs:
+            continue
+        if comp is None or comp['outcome'] != 'ok':
+            not_ok += 1
+            continue
+        vol = inv['volume']
+        name = '%s seq %d %s' % (inv['verb'], inv['seq'], vol)
+        lo, hi = _work(inv, comp)
+        ld = in_flight(vol, lo, hi)
+        cls = loaded(ld) if ld else 'idle'
+        ns, why = PRODUCT.answer_pause(comp)
+        entry = {'start': lo, 'end': hi, 'cut': None, 'cls': cls, 'name': name}
+        if ns is None:
+            unknown.append(Coverage('%s: ok, its write pause not measured: %s' % (name, why), 'unknown_unobserved'))
+        else:
+            entry['cut'] = len(cuts)
+            cuts.append({'name': name, 'ns': ns, 'cls': cls})
+        answered.setdefault(vol, []).append(entry)
+    notes, prev = [], {}   # prev: volume -> (observation, process, cut seq) of its last reading of the cut count
+    for r in recs:
+        if r['kind'] != 'observe':
+            continue
+        oc = PRODUCT.observed_cut(r)
+        if oc is None:
+            continue
+        vol = r['volume']
+        proc, seq, ns, why = oc
+        p = prev.get(vol)
+        prev[vol] = (r, proc, seq)
+        if seq == 0 or (p is not None and p[1] == proc and p[2] == seq):
+            continue   # no cut yet, or the same cut seen again
+        lo = p[0]['mono_ns'] if p is not None else 0
+        hi = r['from_mono_ns'] if isinstance(r.get('from_mono_ns'), int) else r['mono_ns']
+        oname = 'observation seq %d %s (cut count %d)' % (r['seq'], vol, seq)
+        # The operation's cut: the same holder process counted exactly one
+        # cut per ok cut operation between the two readings, so the last cut
+        # this reading shows is the last of those operations'.
+        between = [e for e in answered.get(vol, ()) if e['start'] > lo and e['end'] <= hi]
+        if p is not None and proc is not None and p[1] == proc and between and seq - p[2] == len(between):
+            e = between[-1]
+            if ns is None:
+                continue
+            if e['cut'] is None:
+                e['cut'] = len(cuts)
+                cuts.append({'name': '%s (its pause read by %s)' % (e['name'], oname), 'ns': ns, 'cls': e['cls']})
+                continue
+            c = cuts[e['cut']]
+            if ns != c['ns']:
+                notes.append(Note('%s: its answer says %d ns, %s says %d ns: the larger is judged' % (c['name'], c['ns'], oname, ns)))
+                c['ns'] = max(c['ns'], ns)
+            continue
+        # The count may have risen by more cuts than the answers between the
+        # readings and this reading's last cut account for (a capture
+        # interval's cuts, or cuts between readings of a new process): each of
+        # those is a cut whose pause nobody measured. Never a PASS by silence.
+        base = p[2] if p is not None and proc is not None and p[1] == proc else 0
+        measured = sum(1 for e in between if e['cut'] is not None)
+        # The reading's own last cut counts as a further measurement only when
+        # no answered cut lies between the readings: otherwise it may be that
+        # answer's cut, already counted (UNKNOWN rather than a false PASS).
+        own = 0 if measured else 1
+        skipped = (seq - base) - measured - own
+        if skipped > 0:
+            unknown.append(Coverage('%s: the cut count rose by %d since %s, %d measured by answers and %d by this reading: '
+                                    '%d cut(s) whose write pause nobody measured'
+                                    % (oname, seq - base, 'observation seq %d' % p[0]['seq'] if base else 'the process start',
+                                       measured, own, skipped), 'unknown_unobserved'))
+        if ns is None:
+            unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, why), 'unknown_unobserved'))
+            continue
+        # A cut no answer measured: it fell between the reading before and
+        # this one; under load only when a guest I/O operation was in flight
+        # over that whole span, idle only when none touched it.
+        ld, whole = in_flight(vol, lo, hi), throughout(vol, lo, hi)
+        cls = 'idle' if not ld else (loaded(whole) if whole else 'not placed')
+        cuts.append({'name': '%s, a cut after seq %s' % (oname, p[0]['seq'] if p is not None else 'the start'), 'ns': ns, 'cls': cls})
+    groups = (('idle', [c for c in cuts if c['cls'] == 'idle']),
+              ('under load', [c for c in cuts if c['cls'].startswith('under load')]),
+              ('not placed (guest I/O in flight over part of the span the cut fell in)', [c for c in cuts if c['cls'] == 'not placed']))
+    for label, cs in groups:
+        top = max(cs, key=lambda c: c['ns']) if cs else None
+        notes.append(Note('%s: %d cut(s)%s' % (label, len(cs), ', max %d ns (%s)' % (top['ns'], top['name']) if top else '')))
+    notes.append(Note('W = %d ns (%s); cuts measured: %d; cut operations not ok, not measured: %d' % (budget, rule, len(cuts), not_ok)))
+    over = ['%s: %s: write pause %d ns over W = %d ns (%s)' % (c['name'], c['cls'], c['ns'], budget, rule) for c in cuts if c['ns'] > budget]
+    if over:
+        return {'verdict': 'FAIL', 'judged': len(cuts), 'findings': over + unknown + notes}
+    if not cuts and not unknown:
+        return {'verdict': 'UNKNOWN', 'judged': 0,
+                'findings': [Coverage('no ok cut carries its write pause (%s): WP not exercised' % ', '.join(verbs))] + notes}
+    if unknown:
+        return {'verdict': 'UNKNOWN', 'judged': len(cuts), 'findings': unknown + notes}
+    gaps = []
+    if not groups[0][1]:
+        gaps.append(Coverage('no idle cut measured: the idle case not exercised'))
+    any_load = sorted(s for w in load_work.values() for _, _, s in w)
+    if any_load and not groups[1][1]:
+        gaps.append(Coverage('no cut under load measured, though the history holds guest I/O (seq %s%s): the load case not exercised'
+                             % (', '.join(map(str, any_load[:5])), ', ...' if len(any_load) > 5 else '')))
+    if gaps:
+        return {'verdict': 'UNKNOWN', 'judged': len(cuts), 'findings': gaps + notes}
+    return {'verdict': 'PASS', 'judged': len(cuts), 'findings': notes}
+
+
 def _gt_rate(k, n):
     """k of n runs failed, as "k/n failed (r%)"."""
     return '%d/%d failed (%d%%)' % (k, n, int(100.0 * k / n + 0.5)) if n else '0/0 failed'
@@ -4046,12 +4223,14 @@ def gt(recs):
     return {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'GT': gt}
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt}
 # The --only rule keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
-# violation is not a non-gating one under --only. GT judges a nightly row's named
-# product tests: selectable, required of no scenario that does not name it.
-NAMED_ONLY = ('GT',)
+# violation is not a non-gating one under --only. WP, a budget ruled for a
+# named run shape (the v1.1 cost table), is selectable, required of no scenario
+# that does not name it. GT judges a nightly row's named product tests:
+# selectable, required of no scenario that does not name it.
+NAMED_ONLY = ('GT', 'WP')
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

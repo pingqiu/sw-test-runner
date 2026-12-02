@@ -548,6 +548,8 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 		{name: "garbage", params: p, rules: with(eqAnswer{out: `nope`})},
 		{name: "a generation of the wrong type", params: p, rules: with(eqAnswer{out: `{"head":{"Gen":"5"}}`})},
 		{name: "snapshots not an object", params: p, rules: with(eqAnswer{out: `{"head":{"Gen":5,"Snapshots":[1]}}`})},
+		{name: "a v1.1 HEAD (format version 1)", params: p, rules: with(eqAnswer{out: `{"head":{"Gen":7,"Version":1,"Epoch":2,"Holder":"r1","State":"serving","Snapshots":{}}}`})},
+		{name: "an older binary refusing a newer HEAD", params: p, rules: with(chunkErr("internal", "layout: malformed: HEAD written by a newer version: use a newer binary (version 1; this binary reads only the v1.0 format)"))},
 		{name: "an error body", params: p, rules: with(chunkErr("not_found", "no volume"))},
 		{name: "a code to quote", params: p, rules: with(eqAnswer{out: `{"code":"a\"b\c"}`, code: 2})},
 		{name: "no error body", params: p, rules: with(eqAnswer{out: "boom", code: 1})},
@@ -568,7 +570,8 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	cases = append(cases, commonErrorCases(p, with(eqAnswer{out: head}))...)
 	// The deliberate changes since the frozen handler: the workspace field
 	// also keeps the first 4 lines of the show's stderr, a readable HEAD
-	// also records the rest of HEAD beside it (head_diag), a failed show
+	// also records the rest of HEAD beside it (head_diag) and its format
+	// version (head_version: 0 for the v1.0 record, 1 for v1.1), a failed show
 	// that ran also records its error body's message beside the code (C6
 	// tells a volume the master does not know from another bad request by
 	// it), and a volume with a layout id also records its holder's process
@@ -629,6 +632,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 				for _, rule := range c.rules {
 					if rule.match == "ops chunk show" {
 						rec.Result["head_diag"] = wantHeadDiag(t, rule.answers[0].out)
+						rec.Result["head_version"] = wantHeadVersion(t, rule.answers[0].out)
 					}
 				}
 			}
@@ -648,11 +652,27 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	if len(r.records) != 2 {
 		t.Fatalf("records %v", r.records)
 	}
-	for _, k := range []string{"head", "head_diag", "snapshots", "workspace", "dirs", "files", "holder_pre", "holder", "memory", "chunk_stats", "head_bytes"} {
+	for _, k := range []string{"head", "head_diag", "head_version", "snapshots", "workspace", "dirs", "files", "holder_pre", "holder", "memory", "chunk_stats", "head_bytes"} {
 		if _, ok := r.records[0].Result[k]; !ok {
 			t.Errorf("no %s in %v", k, r.records[0].Result)
 		}
 	}
+}
+
+// wantHeadVersion is the head_version a readable HEAD records: HEAD's
+// format version as the show prints it (Version: absent on a v1.0 HEAD,
+// which reads 0; 1 on a v1.1 HEAD), as a history record read back holds it.
+func wantHeadVersion(t *testing.T, out string) any {
+	t.Helper()
+	var b struct {
+		Head struct {
+			Version uint64
+		} `json:"head"`
+	}
+	if err := json.Unmarshal([]byte(out), &b); err != nil {
+		t.Fatalf("show answer %q: %v", out, err)
+	}
+	return float64(b.Head.Version)
 }
 
 // toAny is a []string as a history record read back holds it.

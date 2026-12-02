@@ -82,7 +82,12 @@ func TestStaleGenUpdateViolationIsRecorded(t *testing.T) {
 // here from the cpl records alone, and its counts are theirs. Durations come
 // from a clock that steps by a known amount so the values are distinct.
 func TestSummaryPercentilesAreRecomputedFromTheSamples(t *testing.T) {
-	d, out := testDriver(t, newFake(), 300)
+	// Seeded refusals: three HEAD updates of the c = 1 pass are refused
+	// whatever their gen, so the plain update has two outcomes in every run
+	// (a race between the c = 4 writers is not something to rely on).
+	f := newFake()
+	f.refuseUpd = map[int]bool{5: true, 11: true, 23: true}
+	d, out := testDriver(t, f, 300)
 	var mu sync.Mutex
 	var tick int64
 	d.now = func() time.Time {
@@ -167,6 +172,10 @@ func TestSummaryPercentilesAreRecomputedFromTheSamples(t *testing.T) {
 	}
 	if mixed == 0 {
 		t.Fatal("no operation with two outcomes: the control needs refusals (the stale path, the CAS at c > 1)")
+	}
+	plain := opKey{Op: opUpdateHead, Phase: "measure", Point: "m", N: 600, C: 1}
+	if o := outcomes[plain]; !o[outOK] || !o[outRefused] {
+		t.Fatalf("the seeded refusals did not land in the plain c = 1 update: outcomes %v", o)
 	}
 	if len(ss) < 10 {
 		t.Fatalf("only %d summaries", len(ss))
