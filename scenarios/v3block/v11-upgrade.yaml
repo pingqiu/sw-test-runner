@@ -10,11 +10,15 @@
 #
 # Cells (run var cell, one per run):
 #   clean    the documented clean stop (a detach) on v1.0.2, then the new
-#            build attaches: its upgrade seeds every whole local chunk from
-#            HEAD (product #880).
+#            build attaches at format level 0 (still the v1.0 format); after
+#            the finalize, the clean stop again and the attach at level 1:
+#            the store upgrade seeds every whole local chunk from HEAD
+#            (product #880).
 #   unclean  SIGKILL on v1.0.2 with acknowledged writes not yet cut, then the
-#            same holder relaunched as the new build: every local chunk is
-#            left to the compare pass.
+#            same holder relaunched as the new build at level 0; after the
+#            finalize, SIGKILL again with acknowledged writes not yet cut and
+#            the relaunch at level 1: every local chunk is left to the
+#            compare pass.
 #   rolling  gate row 5 (the format gate, product #933): host slot 0 kept on
 #            the old build, slot 1 and the master on the new; volumes on
 #            both, moves both ways and a failover to slot 0, before any
@@ -24,28 +28,38 @@
 #            the store upgrade at the next attach and cut, a master
 #            restart, and a late old host refused as a move target
 #            (phase gate-finalize).
-# clean and unclean run the phases holder-upgrade and after-upgrade (and
-# back, with run var back); rolling and finalize run their own phase and no
-# other cell's. The run header records the cell (upgrade_cell): UP judges a
-# gate cell by its rows (checkers/history_check.py UP).
+# clean and unclean run the phases holder-upgrade, finalize-upgrade and
+# after-upgrade (and back-early or back, with run var back); rolling and
+# finalize run their own phase and no other cell's. The run header records
+# the cell (upgrade_cell): UP judges a gate cell by its rows
+# (checkers/history_check.py UP).
 # Run var back puts v1.0.2 back on the volume:
-#   after_cut  after the new build's first cut (HEAD version 1): gate row 3.
-#              The old CLI's show answers the typed newer-version refusal
-#              (observation show_error.newer_version); the old holder's start
-#              is recorded with its exit as observed; the new CLI's
-#              observations show HEAD unchanged by the refused attempts.
-#   early      after the new build attached, before its first cut (HEAD
-#              still version 0, the local store already v1.1): recorded, not
-#              judged, until its expected answer is ruled.
+#   after_cut  after the finalize and the first commits at level 1 (HEAD
+#              version 1): gate row 3. The old CLI's show answers the typed
+#              newer-version refusal (observation show_error.newer_version);
+#              the old holder's start is recorded with its exit as observed
+#              (at level 1 the master grants no line to a process whose own
+#              report is below the cluster's level, product #942); the new
+#              CLI's observations show HEAD unchanged by the refused attempts.
+#   early      after the new build attached at level 0, before the finalize
+#              (HEAD version 0, the local store still v1.0: at level 0 the
+#              new build does not upgrade it): recorded, not judged, until
+#              its expected answer is ruled.
 #
-# HEAD's format version is recorded by every observation (head_version: 0
-# for the v1.0 record, 1 for v1.1); it changes at the first cut under the
-# new build, never at attach. The compare pass has no typed state yet: the
-# cells that judge it wait for one. Nothing here decides a result: the
-# checkers judge the history. UP (named in checkers) judges the version's
-# rise at commits, the old CLI's refusal, HEAD unchanged across the old
-# build's attempts and the old holder's start answer (a final exit status,
-# recorded by the start); a run without back leaves those not exercised.
+# The format level (products #933, #942): a master that starts on existing
+# state keeps level 0 until `sw-block cluster finalize-format`, which is
+# refused while a registered host does not read level 1; a holder runs the
+# level it attached at, and the store upgrade (the seed after a clean stop,
+# else the compare pass) runs at its first attach at level 1. HEAD's format
+# version is recorded by every observation (head_version: 0 for the v1.0
+# record, 1 for v1.1); it changes at the first commit by a holder attached
+# at level 1, never at an attach or at the finalize. The compare pass has
+# no typed state yet: the cells that judge it wait for one. Nothing here
+# decides a result: the checkers judge the history. UP (named in
+# checkers) judges the version's rise at commits, the old CLI's refusal,
+# HEAD unchanged across the old build's attempts and the old holder's start
+# answer (a final exit status, recorded by the start); a run without back
+# leaves those not exercised.
 #
 # A gate cell runs a candidate with the format gate; move_wait_seconds is
 # the forced move's wait past the barrier (as T8's).
@@ -95,7 +109,9 @@ env:
   # barrier: the re-grant plus a margin, as T8's.
   move_wait_seconds: "70"
   # How long the old holder's start on a newer HEAD is given before its
-  # restart answers: it is expected to refuse at once.
+  # restart answers. At level 1 its process is not granted (it reports level
+  # 0), so it may wait for its assignment until its own timeout rather than
+  # refuse at once; the answer is recorded as observed.
   back_ready_seconds: "60"
   checkers: "C0,C1,DUR,UP"
   blocked_checkers: ""
@@ -428,15 +444,16 @@ phases:
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}
 
-  # The holder, one cell per run.
+  # The holder's binary, one cell per run. The cluster is still at format
+  # level 0 (it has state from v1.0.2), so the new build attaches on the
+  # v1.0 format: no store upgrade, no seed, no compare pass yet (those run at
+  # the attach at level 1, phase finalize-upgrade).
   # clean: the documented clean stop, the seal and move back to its own host
   #   (v3_op_move_same: detach, revoke and the ACK; T5's seal_return), so the
-  #   holder starts at a new epoch and the new build's upgrade seeds
-  #   every whole local chunk from HEAD (product #880) and the compare pass
-  #   has nothing to do. The holder is started again as the new build by an
-  #   attach.
+  #   holder starts at a new epoch. The holder is started again as the new
+  #   build by an attach.
   # unclean: SIGKILL with round d1 dirty, then the same holder relaunched as
-  #   the new build; every local chunk is left to the compare pass.
+  #   the new build, which recovers d1 from its log.
   - name: holder-upgrade
     actions:
       - {action: v3_op_move_same, node: host, volume: v1, when: {var: cell, equals: clean}}
@@ -450,13 +467,15 @@ phases:
       # build (an old CLI cannot read a v1.1 HEAD once one is written).
       - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
-      # Attached, not yet cut: HEAD is still the v1.0 record (head_version 0).
+      # Attached at level 0: HEAD is still the v1.0 record (head_version 0).
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
 
-  # back early (Q3): the old build put back after the new one attached and
-  # before its first cut: HEAD is still version 0, the local store already
-  # the v1.1 format. The answer is recorded, not judged, until it is ruled.
+  # back early (Q3): the old build put back after the new one attached at
+  # level 0 and before the finalize: HEAD is still version 0 and the local
+  # store still the v1.0 format (at level 0 the new build does not upgrade
+  # it). The answer is recorded, not judged, until it is ruled. It runs
+  # before the finalize: after it the cluster is at level 1.
   - name: back-early
     actions:
       - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: back, equals: early}}
@@ -473,17 +492,67 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: early}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: back, equals: early}}
 
-  # The first cut under the new build: HEAD becomes the v1.1 record
-  # (head_version 1) at this cut and not before. Then new writes, a
-  # snapshot and a data verify of every root.
+  # The finalize (clean and unclean). Up to here the new build has served v1
+  # at format level 0 on the v1.0 format. The finalize is refused while a
+  # registered host does not read level 1, and a host that runs no holder
+  # has no report: v2 is made now on a-v2 by the new build (the spec's
+  # placement of v2 holds a-v2, so it cannot be retired; at level 0 v2 is a
+  # v1.0 store), and b-v1 and b-v2, idle, are retired. Then the finalize,
+  # with v1 observed before and after it (HEAD unchanged: the finalize
+  # writes the master's level, not HEAD). The master restarts: the level is
+  # durable (the finalize answers already) and the spec registers b-v1 and
+  # b-v2 again (the back cell moves v2 to b-v2). Then each holder attaches
+  # again, at level 1, where the store upgrade runs: v1 after the cell's
+  # stop again (clean: the seal and move to its own host, so the upgrade
+  # seeds every whole local chunk from HEAD, product #880, and the compare
+  # pass has nothing to do; unclean: SIGKILL with round d2 acknowledged and
+  # not cut, then the relaunch, so every local chunk is left to the compare
+  # pass), and v2 after the seal and move, nothing written to it yet. HEAD
+  # stays version 0 until the first commit at level 1 (after-upgrade).
+  - name: finalize-upgrade
+    actions:
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_retire_host, node: host, server: b-v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_retire_host, node: host, server: b-v2, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_finalize_format, node: host, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      # The level survives a master restart; every spec host registers again.
+      - {action: v3_op_stop_master, node: host, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_finalize_format, node: host, when: {var: cell, in: [clean, unclean]}}
+      # v1 at level 1: the store upgrade, after the cell's stop.
+      - {action: v3_op_move_same, node: host, volume: v1, when: {var: cell, equals: clean}}
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: clean}}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: d2, when: {var: cell, equals: unclean}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: unclean}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: unclean}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
+      # v2 at level 1, nothing written to it yet.
+      - {action: v3_op_move_same, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
+
+  # The first commits at level 1: HEAD becomes the v1.1 record (head_version
+  # 1) at the first commit that changes it (the first cut in the unclean
+  # cell, which takes round d2; in the clean cell, with nothing written
+  # since the seal, at the latest the delta cut of round n0) and not before.
+  # Then new writes, a snapshot and a data verify of every root.
   - name: after-upgrade
     actions:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
-      # The first changed (delta) cut under the new build: every HEAD the
-      # new build commits is the v1.1 record, this one included.
+      # A changed (delta) cut at level 1: every HEAD a holder attached at
+      # level 1 commits is the v1.1 record, this one included.
       - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n0, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
@@ -492,34 +561,33 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_verify, node: host, volume: v1, depth: data, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
-      # An explicit version-1 HEAD on the upgraded volume: a snapshot with
-      # nothing changed writes a whole root, whose size makes HEAD the v1.1
-      # record (until the delta-cut fix lands, a delta commit on an
-      # upgraded volume leaves HEAD at version 0).
+      # A snapshot with nothing changed (a whole root) on the upgraded
+      # volume: at level 1 the v1.1 record too (UP judges every commit that
+      # advances HEAD by the level its holder attached at).
       - {action: v3_op_snapshot, node: host, volume: v1, name: s4, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
-      # A volume created under v1.1: its first commit has no base, so its
-      # HEAD is version 1 from the start.
-      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}", when: {var: cell, in: [clean, unclean]}}
-      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
+      # v2, made at level 0 and attached again at level 1 before anything
+      # was written to it: its first commit makes HEAD version 1.
       - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_cut, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
 
-  # back (gate row 3): v1.0.2 put back on a v1.1 HEAD. The old CLI's show is
-  # refused with the typed newer-version answer (show_error.newer_version);
-  # the old holder's start is recorded with its exit as observed (the
-  # expected answer is the lead's ruling). The new CLI's observations before
-  # and after show HEAD unchanged by the refused attempts; then the new
-  # build serves the same data again.
+  # back (gate row 3): v1.0.2 put back on a v1.1 HEAD, the cluster at level
+  # 1. The old CLI's show is refused with the typed newer-version answer
+  # (show_error.newer_version); the old holder's start is recorded with its
+  # exit as observed, not judged here: at level 1 the master grants no line
+  # to a process whose own report is below the cluster's level (product
+  # #942), and the old binary reports level 0, so its start is not granted.
+  # The new CLI's observations before and after show HEAD unchanged by the
+  # refused attempts; then the new build serves the same data again.
   - name: back
     actions:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       # v2 is moved off its holder first (the seal and revoke under the new
-      # build), so the old build later starts it on host slot 1 with no
-      # local store: there the old holder's first read is HEAD.
+      # build), so the old build later starts it on host slot 1 (b-v2,
+      # registered again by the master's restart) with no local store.
       - {action: v3_op_move, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
@@ -529,7 +597,7 @@ phases:
       # The old CLI on both version-1 HEADs: the typed newer-version answer.
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
-      # The old holder on v2 with no local store: it reads HEAD first.
+      # The old holder on v2 with no local store: not granted at level 1.
       - {action: v3_op_attach, node: host, volume: v2, host: "1", durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}

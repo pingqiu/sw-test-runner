@@ -114,20 +114,32 @@ class H:
 
 
 def upgraded(v1_commit='ok', v2_restart_after_cut=False):
-    """The upgrade and the first v1.1 commits, as the scenario runs them:
-    v1 made by the old build, the master, holder and CLI upgraded, HEAD
-    version 1 at a snapshot (answered v1_commit); v2 made under v1.1,
-    version 1 at its first cut (with v2_restart_after_cut, its holder
-    restarted between that cut and the next observation); v2 moved to host
-    slot 1; v1's holder stopped. Each new-build holder is observed attached
-    at format level 1 (the level UP judges a commit by)."""
+    """The upgrade and the first v1.1 commits, as the scenario's clean cell
+    runs them (products #933, #942: an upgraded cluster stays at format
+    level 0 until the finalize; a holder runs the level it attached at): v1
+    made by the old build; the master, holder and CLI upgraded, v1's holder
+    attached at level 0 (HEAD version 0); v2 made at level 0 on a-v2; the
+    idle b-v1 and b-v2 retired; the finalize, v1 observed before and after
+    it (HEAD unchanged); the master restarted, the finalize already; v1 and
+    v2 each sealed and attached again at level 1; HEAD version 1 at v1's
+    snapshot (answered v1_commit) and at v2's first cut (with
+    v2_restart_after_cut, its holder restarted between that cut and the
+    next observation); v2 moved to host slot 1; v1's holder stopped."""
     h = H()
     h.op('create', 'v1').attach('v1', 'a-v1', OLD)
     h.obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
     h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', NEW)
     h.install('sw-block', NEW).install('v3ctl', NEW)
+    h.obs('v1', 6, 0, level=0)
+    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=0)
+    h.retire('b-v1').retire('b-v2')
+    h.obs('v1', 6, 0, level=0).finalize('ok').obs('v1', 6, 0, level=0)
+    h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW})
+    h.finalize('ok', already=True)
+    h.op('move', 'v1', {'from': 'a-v1', 'to': 'a-v1'}).attach('v1', 'a-v1', NEW).obs('v1', 8, 0, level=1)
+    h.op('move', 'v2', {'from': 'a-v2', 'to': 'a-v2'}).attach('v2', 'a-v2', NEW).obs('v2', 4, 0, level=1)
     h.obs('v1', 11, 0, level=1).op('snapshot', 'v1', {'name': 's4'}, v1_commit).obs('v1', 15, 1)
-    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=1).op('cut', 'v2')
+    h.obs('v2', 4, 0, level=1).op('cut', 'v2')
     if v2_restart_after_cut:
         h.op('kill', 'v2').restart('v2', NEW)
     h.obs('v2', 4, 1)
@@ -276,6 +288,22 @@ class Pass(unittest.TestCase):
         v = up(back().lines())
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertGreater(v['judged'], 0)
+
+    def test_the_version_1_heads_follow_the_finalize_and_a_start_at_level_1(self):
+        # The model as the scenario runs it: no observation reads a version-1
+        # HEAD before the ok finalize (not already), and each volume's first
+        # one follows a start of its holder observed at level 1.
+        recs = [json.loads(l) for l in back().lines()]
+        fin = [r['seq'] for r in recs if r['kind'] == 'complete' and r.get('verb') == 'finalize_format'
+               and r['outcome'] == 'ok' and r['result'].get('already') is False]
+        self.assertEqual(len(fin), 1, fin)
+        for vol in ('v1', 'v2'):
+            first = next(r['seq'] for r in recs if r['kind'] == 'observe' and r.get('volume') == vol and (r['result'].get('head_version') or 0) >= 1)
+            self.assertGreater(first, fin[0], vol)
+            lvl1 = [r['seq'] for r in recs if r['kind'] == 'observe' and r.get('volume') == vol and fin[0] < r['seq'] < first
+                    and pb.attach_level(r) == (1, False)]
+            self.assertTrue(lvl1, vol)
+        self.assertEqual(up(back().lines())['verdict'], 'PASS')
 
     def test_a_start_of_the_old_build_before_the_upgrade_is_not_judged(self):
         # The setup's attach by the old build (HEAD version 0, no v1.1 local
