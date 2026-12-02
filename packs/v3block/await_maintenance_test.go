@@ -213,7 +213,7 @@ func TestAwaitMaintenanceStartedAfterInvoke(t *testing.T) {
 		"a pass started after the invoke":       {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
 		"first-poll baseline idle, then an end": {[]fakeAnswer{maintStatus("P1", idle(4, old, "")), maintStatus("P1", idle(5, after+4000, ""))}, firstPoll, true},
 		"first-poll baseline, a start after":    {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, firstPoll, true},
-		"already running before the invoke":     {[]fakeAnswer{maintStatus("P1", running(3, before, old, "")), maintStatus("P1", idle(4, before+4000, ""))}, nil, nil},
+		"already running before the invoke":     {[]fakeAnswer{maintStatus("P1", running(3, before, old, "")), maintStatus("P1", idle(4, after, ""))}, nil, nil},
 		"ended before the first poll":           {[]fakeAnswer{maintStatus("P1", idle(4, after, ""))}, nil, nil},
 		"an end before the invoke":              {[]fakeAnswer{maintStatus("P1", idle(4, before, ""))}, nil, false},
 	} {

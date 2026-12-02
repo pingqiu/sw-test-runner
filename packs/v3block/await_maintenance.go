@@ -17,32 +17,30 @@ package v3block
 // Its one observe record await_maintenance {volume, outcome, trigger,
 // trigger_mono_ns, trigger_wall_ns, delete_*, observed_mono_ns,
 // invoke_to_end_observed_ns, every_ms, within_seconds, polls, baseline_from,
-// process_id, passes_ok_before, passes_ok_after, pass_at_ns, pass_start_ns,
-// pass_ns, paired, pairing_why, attributed, attribution_why,
-// pass_deadline_hit, error, planned/removed counts, head_gen, why}:
-//   - trigger_mono_ns: the snapshot delete's INVOKE (the pass may start
-//     before the delete answers), or the since param, in the history's clock;
-//     trigger_wall_ns the same instant in the wall clock (one host: the
-//     product's clock too);
+// process_id, passes_ok_before, passes_ok_after, observed_start_ns,
+// observed_end_ns, observed_start_to_end_ns, observed_start_to_end_note,
+// pass_ns (always null), paired (always false), pairing_why,
+// started_after_invoke, started_after_invoke_why, pass_deadline_hit, error,
+// planned/removed counts, head_gen, why}. It claims no single pass and no
+// cause, only observations and their order:
+//   - trigger_mono_ns: the snapshot delete's INVOKE, or the since param, in the
+//     history's clock; trigger_wall_ns the same instant in the wall clock (one
+//     host: the product's clock too);
 //   - invoke_to_end_observed_ns = observed - trigger: from the delete's invoke
-//     to the poll that saw a pass END. Its own quantity, NOT the pass's
-//     duration: a pass may have been running before the delete, or the
-//     delete may kick a later pass while the probe sees an earlier one end;
-//   - pass_start_ns, pass_ns, paired: the product's own start (currentStartNs
-//     of the last poll that saw the pass running) and end - start, only when
-//     the observations bind both to ONE attempt: the end's poll sees no pass
-//     running, and the counters moved by exactly one attempt (a clean
-//     lastPass and passesOk +1, or a failed one and passesOk unchanged; the
-//     product counts only successes, but replaces lastPass on a failure too).
-//     Otherwise pass_ns null, paired false, pairing_why. The status records
-//     no pass start: two attempts inside one poll gap whose counters look like
-//     one are not told apart (every_ms bounds that gap);
-//   - attributed: true only when the evidence says the pass seen is the
-//     delete's kick: a baseline from the observation before the delete and,
-//     after the delete, a poll with no pass running and nothing ended, or a
-//     pass seen running that started after the delete's invoke; otherwise
-//     null (unknown) with attribution_why (a pass already running before the
-//     delete, a pass that ended before the first poll, a first-poll baseline);
+//     to the poll that saw a pass END;
+//   - observed_start_ns (the currentStartNs a poll saw running),
+//     observed_end_ns (lastPass.atNs, when the pass ENDED) and
+//     observed_start_to_end_ns: from a start seen running to an end seen. It
+//     may span more than one attempt: the status records no pass start
+//     (lastPass has none), so a failed attempt and another wholly between two
+//     polls look like one, and a start seen may belong to an earlier attempt.
+//     No pass duration is ever claimed (pass_ns null, paired false);
+//   - started_after_invoke: ORDER, not cause: true when a poll after the
+//     invoke saw no pass running and none ended, or saw a pass running that
+//     began after the invoke; false when the end seen is before the invoke;
+//     null otherwise, each with its why. A periodic pass may start after the
+//     invoke too, and the delete may kick a later pass or coalesce with a
+//     running one, so neither the counts nor the spans are the delete's;
 //   - process_id: the holder's ProcessID, required non-empty on every poll and
 //     on the baseline observation (else that observation is no baseline).
 // The baseline is the holder part of the volume's last observation recorded
@@ -304,8 +302,7 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		rec["trigger"], rec["delete_seq"], rec["delete_complete_mono_ns"], rec["delete_outcome"] = "snapshot_delete", trig.deleteSeq, trig.completeMono, trig.deleteOutcome
 	}
 	base := trig.base
-	fromObserve := base != nil
-	if fromObserve {
+	if base != nil {
 		rec["baseline_from"] = "observe before the trigger"
 	} else {
 		rec["baseline_from"] = "first poll"
@@ -352,7 +349,9 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 			} else {
 				startBefore = true
 			}
-		} else if base != &p {
+		} else {
+			// every poll is after the invoke: one with no pass running (the baseline poll included) means the pass
+			// that ends later began after it
 			idleAfter = true
 		}
 		left := end.Sub(nowFn())
@@ -377,40 +376,40 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		// the runner's span from the delete's invoke to the poll that saw a pass end: not the pass's duration (a pass
 		// may have been running before the delete, or the delete may kick a later one)
 		rec["observed_mono_ns"], rec["invoke_to_end_observed_ns"] = observed, observed-trig.triggerMono
-		rec["pass_at_ns"] = seen.atNs
 		errText, _ := seen.last["error"].(string)
 		// the product bounds each pass (boundedPass, context.WithTimeout): a pass that ended on that deadline did
 		// part of the cleaning, its removed counts one bounded pass's
 		rec["pass_deadline_hit"] = strings.Contains(errText, context.DeadlineExceeded.Error())
-		// pairing: the start seen running and the end seen are ONE attempt only when the observations allow no
-		// other: the last poll before the end saw the pass running from S, the end's poll sees no pass running, and
-		// the counters moved by exactly one attempt (a clean lastPass and passesOk +1, or a failed one and passesOk
-		// unchanged). The status records no pass start, so two attempts inside one poll gap whose counters look like
-		// one attempt are not told apart: every_ms bounds that gap
-		rec["pass_start_ns"], rec["pass_ns"], rec["paired"] = nil, nil, false
-		switch d := seen.passes - lastRunPasses(lastRun); {
-		case lastRun == nil:
-			rec["pairing_why"] = "no poll saw the pass running: its start is not observed"
-		case seen.inProgress:
-			rec["pairing_why"] = "a pass was running when the end was seen: the end may be another attempt's than the start seen"
-		case !seen.hasAt || seen.atNs <= lastRun.start:
-			rec["pairing_why"] = "the end seen does not follow the start seen"
-		case errText == "" && d != 1 || errText != "" && d != 0:
-			rec["pairing_why"] = fmt.Sprintf("passesOk rose %d with the last pass %s: not exactly one attempt since the start seen", d,
-				map[bool]string{true: "clean", false: "failed"}[errText == ""])
-		default:
-			rec["pass_start_ns"], rec["pass_ns"], rec["paired"] = lastRun.start, seen.atNs-lastRun.start, true
+		// the observations, under names that claim no single pass: the start a poll saw running, the end a poll saw
+		// (lastPass.atNs), and their difference
+		rec["observed_start_ns"], rec["observed_end_ns"], rec["observed_start_to_end_ns"] = nil, nil, nil
+		if seen.hasAt {
+			rec["observed_end_ns"] = seen.atNs
 		}
-		// attribution: the pass seen is the delete's kick only on evidence, from a baseline before the delete
+		if lastRun != nil {
+			rec["observed_start_ns"] = lastRun.start
+			if seen.hasAt && seen.atNs > lastRun.start {
+				rec["observed_start_to_end_ns"] = seen.atNs - lastRun.start
+			}
+		}
+		rec["observed_start_to_end_note"] = "from a start seen running to an end seen; may span more than one attempt (never a pass's duration)"
+		// no pass duration, ever: the status records no pass start, so a failed attempt and another wholly between
+		// two polls look like one, and a start seen may belong to an earlier attempt
+		rec["pass_ns"], rec["paired"] = nil, false
+		rec["pairing_why"] = "the status records no pass start (lastPass has none): a failed attempt and another wholly between two polls look like one, and a start seen may belong to an earlier attempt, so no observation here is one pass's duration"
+		// order, not cause: whether the pass that ended began after the delete's invoke (a periodic pass may start
+		// after it too, and the delete may kick a later pass or coalesce with a running one)
 		switch {
-		case !fromObserve:
-			rec["attributed"], rec["attribution_why"] = nil, "the baseline is the first poll (no observation of the volume with its holder process before the trigger): a pass the trigger kicked may already have ended inside it, so the pass seen may be the next one"
-		case idleAfter || startAfter:
-			rec["attributed"] = true
+		case seen.hasAt && seen.atNs < triggerWall:
+			rec["started_after_invoke"], rec["started_after_invoke_why"] = false, "the end seen is before the delete's invoke"
+		case idleAfter:
+			rec["started_after_invoke"], rec["started_after_invoke_why"] = true, "a poll after the invoke saw no pass running and none ended: the pass that ended began after it"
+		case startAfter:
+			rec["started_after_invoke"], rec["started_after_invoke_why"] = true, "a poll saw a pass running that began after the invoke: the pass that ended is it or a later one"
 		case startBefore:
-			rec["attributed"], rec["attribution_why"] = nil, "the pass seen running began before the delete's invoke (a pass already running): the pass seen ending may not be the delete's kick"
+			rec["started_after_invoke"], rec["started_after_invoke_why"] = nil, "the pass seen running began before the invoke, and the pass that ended is it or a later one: its start is not known"
 		default:
-			rec["attributed"], rec["attribution_why"] = nil, "no poll after the delete saw the holder idle or a pass start before the end: the pass that ended may not be the delete's kick"
+			rec["started_after_invoke"], rec["started_after_invoke_why"] = nil, "no poll before the end saw the holder idle or a pass running: when the pass that ended began is not known"
 		}
 		for k, src := range map[string]string{"error": "error", "planned": "planned", "removed": "removed", "planned_chunks": "plannedChunks",
 			"planned_roots": "plannedRoots", "planned_segments": "plannedSegments", "planned_lists": "plannedLists", "removed_chunks": "removedChunks",
@@ -431,14 +430,6 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "await_maintenance", Volume: vol, Result: rec}); err != nil {
 		return nil, err
 	}
-	actx.Log("  v3_op_await_maintenance(%s): %s after %d polls, paired %v, attributed %v", vol, outcome, polls, rec["paired"], rec["attributed"])
+	actx.Log("  v3_op_await_maintenance(%s): %s after %d polls, started_after_invoke %v", vol, outcome, polls, rec["started_after_invoke"])
 	return map[string]string{"value": outcome}, nil
-}
-
-// lastRunPasses is the passesOk of the last poll that saw a pass running (0 when none did).
-func lastRunPasses(p *maintPoll) int64 {
-	if p == nil {
-		return 0
-	}
-	return p.passes
 }

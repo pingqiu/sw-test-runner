@@ -69,25 +69,26 @@ last before it of that volume.
                 observation after it, when its CutSeq rose from the
                 observation before it in the same holder process; "no cut"
                 when CutSeq did not move
-  delete_to_end_ms, pass_ms
-                a maintenance probe's row only (every other row: not reported):
+  delete_to_end_ms, observed_start_to_end_ms, started_after_invoke
+                a maintenance probe's row only (every other row: not reported),
+                its observations, claiming no single pass and no cause:
                 delete_to_end_ms its invoke_to_end_observed_ns, from the
                 snapshot delete's invoke to the poll that saw a pass end (the
-                probe's every_ms its resolution): NOT the pass's duration (a
-                pass may have run before the delete, or the delete kick a later
-                one); pass_ms its pass_ns, the product's own start (a poll saw
-                the pass running) to its end (lastPass.atNs), only when the
-                record pairs them to one attempt (paired true), else
-                "unpaired".
+                probe's every_ms its resolution); observed_start_to_end_ms its
+                observed_start_to_end_ns, from a start seen running to an end
+                seen: it may span more than one attempt (the status records no
+                pass start), never a pass's duration, not reported when no poll
+                saw a start; started_after_invoke the record's temporal flag
+                (whether the pass that ended began after the invoke: true,
+                false, or not reported when unknown), order and never cause: a
+                periodic pass may start after the invoke too.
                 planned_chunks, removed_chunks, removed_roots, removed_segments
-                and pass_deadline_hit: the probe's pass as its record states it
-                (its counts, and whether it ended on the product's own pass
+                and pass_deadline_hit: the pass that ended, as its record states
+                it (its counts, and whether it ended on the product's own pass
                 deadline), to compare a run's passes; not in any fit.
-                Not reported when the probe saw no pass; "unattributed" when the
-                record does not establish that the pass is the delete's kick
-                (attributed true). The row carries no other measure, no window
-                and enters no fit or comparison; the probe is no work interval
-                of the other rows (a status read)
+                Not reported when the probe saw no pass end. The row carries no
+                other measure, no window and enters no fit or comparison; the
+                probe is no work interval of the other rows (a status read)
   head_bytes    the observation after: HEAD's FileSize in the filer listing
   heap_mib, rss_mib
                 the observation after: the holder's /status Memory
@@ -184,7 +185,7 @@ MEASURES = {
 COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'holder_memory_limit_mib', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
            'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
-           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'delete_to_end_ms', 'pass_ms', 'planned_chunks', 'removed_chunks', 'removed_roots',
+           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'delete_to_end_ms', 'observed_start_to_end_ms', 'started_after_invoke', 'planned_chunks', 'removed_chunks', 'removed_roots',
            'removed_segments', 'pass_deadline_hit', 'basis', 'fit')
 NUMERIC = ('wall_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'filer_store_total', 'filer_http_total')
@@ -204,10 +205,6 @@ UNKNOWN_LIMIT = 'unknown'
 # passed none ("default"), no holder yet, or a before table written before
 # the column existed (the runner set no limit then).
 NOT_SET = 'not set by the runner'
-# A maintenance probe whose pass may not be the one its snapshot delete kicked (await_maintenance attributed false).
-UNATTRIBUTED = 'unattributed'
-# A maintenance probe whose start and end the observations do not bind to one attempt (await_maintenance paired false).
-UNPAIRED = 'unpaired'
 # A maintenance probe's pass, as its record states it: compared across the passes of a run, never fitted.
 PASS_COUNTS = ('planned_chunks', 'removed_chunks', 'removed_roots', 'removed_segments', 'pass_deadline_hit')
 
@@ -597,16 +594,15 @@ def rows_of(recs, run):
             key = (vol, 'maintenance')
             count[key] = count.get(key, 0) + 1
             seen = res.get('outcome') == 'ok'
-            # attributed only when the record says the evidence establishes it (attributed true)
-            attributed = res.get('attributed') is True
             out.append(finish({
                 'run': run, 'S': sizes.get(vol), 'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags,
                 'holder_memory_limit_mib': limit_at(vol, r['seq']), 'op': 'maintenance#%d' % count[key], 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
                 'outcome': res.get('outcome') or NR,
-                'delete_to_end_ms': (UNATTRIBUTED if not attributed else _ms(res.get('invoke_to_end_observed_ns'))) if seen else None,
-                'pass_ms': (UNATTRIBUTED if not attributed else _ms(res.get('pass_ns')) if res.get('paired') is True else UNPAIRED) if seen else None,
+                'delete_to_end_ms': _ms(res.get('invoke_to_end_observed_ns')) if seen else None,
+                'observed_start_to_end_ms': _ms(res.get('observed_start_to_end_ns')) if seen else None,
+                'started_after_invoke': res.get('started_after_invoke') if seen and isinstance(res.get('started_after_invoke'), bool) else None,
                 # the pass's own counts and whether it ended on its deadline: the passes compared (F12), never fitted
-                **{c: (UNATTRIBUTED if not attributed else _pass_value(res, c)) if seen else None for c in PASS_COUNTS},
+                **{c: _pass_value(res, c) if seen else None for c in PASS_COUNTS},
                 'basis': 'measured', 'fit': None,
             }))
             continue
