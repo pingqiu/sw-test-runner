@@ -310,6 +310,28 @@ code is 0 only when every checker passes.
       with no write or no look is UNKNOWN ("short master outage not exercised
       in window"). Reported: "short master outages judged: <n>". FAIL (not
       exercised) when the history holds no ok kill of the master.
+  WP  the guest write pause of one cut's barrier is within the product's
+      budget W (the reader's WRITE_PAUSE_BUDGET_NS, a constant no run can
+      loosen; block: 4 ms, the v1.1 cost table), as the maximum over the run.
+      Sources, typed only: every ok answer of the reader's
+      WRITE_PAUSE_VERBS (answer_pause), and every observation's last cut
+      (observed_cut: the holder process, its cut count and the cut's
+      pause). A reading of the same process and count as the reading
+      before it is the same cut, counted once; a reading whose count rose
+      by exactly the number of ok cut operations between it and the
+      reading before it is the last of those operations' cut, counted once
+      (the larger value judged, a difference noted); any other rise is a
+      cut of its own. A cut is under load when a guest I/O operation (the
+      reader's GUEST_LOAD_VERBS) of its volume was in flight over its
+      interval (an answered cut: its invoke to its completion; a cut seen
+      only in an observation: over the whole span since the reading
+      before), idle when none was, else not placed (measured, in neither
+      class). FAIL naming every cut over W with its value; otherwise
+      UNKNOWN (never PASS) when no ok cut carries its pause, when an ok cut
+      or a counted cut lacks it, when no idle cut is measured, or when the
+      history holds guest I/O and no cut under load is measured; else PASS.
+      The per-class maxima are reported. WP gates a run only where a
+      scenario names it in --checkers (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
 args fault_key, resource, vm_id), never a record kind of its own. A fault is
@@ -3954,7 +3976,132 @@ def nh(recs):
     return verdict(f + notes_of(notes), judged=judged) if f else {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh}
+def _work(inv, comp):
+    """An operation's work interval on the history's clock: its invoke to
+    its completion (an open invocation: to the end)."""
+    return inv['mono_ns'], (comp['mono_ns'] if comp is not None else float('inf'))
+
+
+def wp(recs):
+    """WP, the guest write pause of one cut's barrier against the product's
+    budget W (see WP above)."""
+    budget = getattr(PRODUCT, 'WRITE_PAUSE_BUDGET_NS', None)
+    if not isinstance(budget, int) or not all(hasattr(PRODUCT, n) for n in ('WRITE_PAUSE_VERBS', 'GUEST_LOAD_VERBS', 'answer_pause', 'observed_cut')):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no write-pause budget or reader: WP not judged']}
+    rule = getattr(PRODUCT, 'WRITE_PAUSE_RULE', '')
+    verbs, loads = tuple(PRODUCT.WRITE_PAUSE_VERBS), tuple(PRODUCT.GUEST_LOAD_VERBS)
+    ops_ = operations(recs)
+    load_work = {}   # volume -> [(start, end, invoke seq)] of each guest I/O operation
+    for inv, comp in ops_:
+        if inv['verb'] in loads:
+            load_work.setdefault(inv['volume'], []).append(_work(inv, comp) + (inv['seq'],))
+
+    def in_flight(vol, lo, hi):
+        return [s for a, b, s in load_work.get(vol, ()) if a < hi and b > lo]
+
+    def throughout(vol, lo, hi):
+        return [s for a, b, s in load_work.get(vol, ()) if a <= lo and b >= hi]
+
+    def loaded(seqs):
+        return 'under load (guest I/O seq %s in flight)' % ', '.join(map(str, seqs))
+
+    cuts, unknown, not_ok = [], [], 0
+    answered = {}   # volume -> [{start, end, cut: index into cuts or None, cls, name}] of each ok cut operation
+    for inv, comp in ops_:
+        if inv['verb'] not in verbs:
+            continue
+        if comp is None or comp['outcome'] != 'ok':
+            not_ok += 1
+            continue
+        vol = inv['volume']
+        name = '%s seq %d %s' % (inv['verb'], inv['seq'], vol)
+        lo, hi = _work(inv, comp)
+        ld = in_flight(vol, lo, hi)
+        cls = loaded(ld) if ld else 'idle'
+        ns, why = PRODUCT.answer_pause(comp)
+        entry = {'start': lo, 'end': hi, 'cut': None, 'cls': cls, 'name': name}
+        if ns is None:
+            unknown.append(Coverage('%s: ok, its write pause not measured: %s' % (name, why), 'unknown_unobserved'))
+        else:
+            entry['cut'] = len(cuts)
+            cuts.append({'name': name, 'ns': ns, 'cls': cls})
+        answered.setdefault(vol, []).append(entry)
+    notes, prev = [], {}   # prev: volume -> (observation, process, cut seq) of its last reading of the cut count
+    for r in recs:
+        if r['kind'] != 'observe':
+            continue
+        oc = PRODUCT.observed_cut(r)
+        if oc is None:
+            continue
+        vol = r['volume']
+        proc, seq, ns, why = oc
+        p = prev.get(vol)
+        prev[vol] = (r, proc, seq)
+        if seq == 0 or (p is not None and p[1] == proc and p[2] == seq):
+            continue   # no cut yet, or the same cut seen again
+        lo = p[0]['mono_ns'] if p is not None else 0
+        hi = r['from_mono_ns'] if isinstance(r.get('from_mono_ns'), int) else r['mono_ns']
+        oname = 'observation seq %d %s (cut count %d)' % (r['seq'], vol, seq)
+        # The operation's cut: the same holder process counted exactly one
+        # cut per ok cut operation between the two readings, so the last cut
+        # this reading shows is the last of those operations'.
+        between = [e for e in answered.get(vol, ()) if e['start'] > lo and e['end'] <= hi]
+        if p is not None and proc is not None and p[1] == proc and between and seq - p[2] == len(between):
+            e = between[-1]
+            if ns is None:
+                continue
+            if e['cut'] is None:
+                e['cut'] = len(cuts)
+                cuts.append({'name': '%s (its pause read by %s)' % (e['name'], oname), 'ns': ns, 'cls': e['cls']})
+                continue
+            c = cuts[e['cut']]
+            if ns != c['ns']:
+                notes.append(Note('%s: its answer says %d ns, %s says %d ns: the larger is judged' % (c['name'], c['ns'], oname, ns)))
+                c['ns'] = max(c['ns'], ns)
+            continue
+        if ns is None:
+            unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, why), 'unknown_unobserved'))
+            continue
+        # A cut no answer measured: it fell between the reading before and
+        # this one; under load only when a guest I/O operation was in flight
+        # over that whole span, idle only when none touched it.
+        ld, whole = in_flight(vol, lo, hi), throughout(vol, lo, hi)
+        cls = 'idle' if not ld else (loaded(whole) if whole else 'not placed')
+        cuts.append({'name': '%s, a cut after seq %s' % (oname, p[0]['seq'] if p is not None else 'the start'), 'ns': ns, 'cls': cls})
+    groups = (('idle', [c for c in cuts if c['cls'] == 'idle']),
+              ('under load', [c for c in cuts if c['cls'].startswith('under load')]),
+              ('not placed (guest I/O in flight over part of the span the cut fell in)', [c for c in cuts if c['cls'] == 'not placed']))
+    for label, cs in groups:
+        top = max(cs, key=lambda c: c['ns']) if cs else None
+        notes.append(Note('%s: %d cut(s)%s' % (label, len(cs), ', max %d ns (%s)' % (top['ns'], top['name']) if top else '')))
+    notes.append(Note('W = %d ns (%s); cuts measured: %d; cut operations not ok, not measured: %d' % (budget, rule, len(cuts), not_ok)))
+    over = ['%s: %s: write pause %d ns over W = %d ns (%s)' % (c['name'], c['cls'], c['ns'], budget, rule) for c in cuts if c['ns'] > budget]
+    if over:
+        return {'verdict': 'FAIL', 'judged': len(cuts), 'findings': over + unknown + notes}
+    if not cuts and not unknown:
+        return {'verdict': 'UNKNOWN', 'judged': 0,
+                'findings': [Coverage('no ok cut carries its write pause (%s): WP not exercised' % ', '.join(verbs))] + notes}
+    if unknown:
+        return {'verdict': 'UNKNOWN', 'judged': len(cuts), 'findings': unknown + notes}
+    gaps = []
+    if not groups[0][1]:
+        gaps.append(Coverage('no idle cut measured: the idle case not exercised'))
+    any_load = sorted(s for w in load_work.values() for _, _, s in w)
+    if any_load and not groups[1][1]:
+        gaps.append(Coverage('no cut under load measured, though the history holds guest I/O (seq %s%s): the load case not exercised'
+                             % (', '.join(map(str, any_load[:5])), ', ...' if len(any_load) > 5 else '')))
+    if gaps:
+        return {'verdict': 'UNKNOWN', 'judged': len(cuts), 'findings': gaps + notes}
+    return {'verdict': 'PASS', 'judged': len(cuts), 'findings': notes}
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp}
+# r2.527 keeps every checker run and written. A checker named here gates a
+# run only where a scenario names it in --checkers: never by default, and its
+# violation is not a non-gating one under --only. WP, a budget ruled for a
+# named run shape (the v1.1 cost table), is selectable, required of no scenario
+# that does not name it.
+NAMED_ONLY = ('WP',)
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 
@@ -4014,8 +4161,9 @@ def main(argv):
     p.add_argument('--product', default=DEFAULT_PRODUCT,
                    help='the product description directory (holds checks.json); default: the block product')
     p.add_argument('--checkers',
-                   help='comma-separated checkers whose verdicts decide the exit code (default: all); '
-                        'every checker is still run and written to --json')
+                   help='comma-separated checkers whose verdicts decide the exit code (default: all but %s, '
+                        'which decide only where named); every checker is still run and written to --json'
+                        % ', '.join(NAMED_ONLY))
     p.add_argument('--only', action='store_true',
                    help='the --checkers set GATES the run (r2.527); every checker still runs, is written and printed; '
                         'a violation in a non-gating checker prints FAIL (non-gating) and fails the run unless that '
@@ -4026,7 +4174,7 @@ def main(argv):
                         'the run is NOT verified by it (repeatable)')
     a = p.parse_args(argv)
     load_product(a.product)
-    required = sorted(CHECKERS)
+    required = sorted(c for c in CHECKERS if c not in NAMED_ONLY)
     if a.checkers:
         required = [c.strip() for c in a.checkers.split(',') if c.strip()]
         bad = [c for c in required if c not in CHECKERS]
@@ -4049,7 +4197,8 @@ def main(argv):
     unlisted_violations = []
     if a.only:
         unlisted_violations = [name for name, v in sorted(result.items())
-                               if name not in required and name not in blocked and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
+                               if name not in required and name not in blocked and name not in NAMED_ONLY
+                               and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
     for name, why in blocked.items():
         result[name] = dict(result[name], blocked=why)
     text = json.dumps(result, indent=1, sort_keys=True)
@@ -4061,7 +4210,8 @@ def main(argv):
             print('%s BLOCKED: did not judge (%s); its own verdict %s' % (name, blocked[name], v['verdict']))
             continue
         shown = v['verdict'] + (' (coverage)' if v.get('fail_kind') == 'coverage' else '')
-        print('%s %s%s%s' % (name, shown, '' if name in required else (' (non-gating)' if a.only else ' (not required)'),
+        unnamed = ' (not named)' if name in NAMED_ONLY else (' (non-gating)' if a.only else ' (not required)')
+        print('%s %s%s%s' % (name, shown, '' if name in required else unnamed,
                              (': ' + '; '.join(v['findings'][:3])) if v['findings'] else ''))
     if blocked:
         # Said on stdout and stderr both: a green run is not verified by a
