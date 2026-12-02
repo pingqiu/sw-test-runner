@@ -14,12 +14,15 @@ GIB = 1 << 30
 MS = 1000000
 
 
-def summary(cls, net, sync=300000, visits=4, complete=True, verdict="PASS"):
-    """One window's CA5 summary, as cut_attempts.py --write-pause-out writes it."""
+def summary(cls, net, sync=300000, visits=4, complete=True, verdict="PASS", run=None):
+    """One window's CA5 summary, as cut_attempts.py --write-pause-out writes it (run: its --history/--build block)."""
     net = int(round(net))
     classes = {cls: {"cuts": 1, "max_pause_minus_sync_ns": net, "max_sync_ns": sync, "max_pause_ns": net + sync,
                      "max_pause_candidate_ops": 0, "max_candidate_visits": visits}} if complete else {}
-    return {"check": "CA5", "verdict": verdict, "class": cls, "complete": complete, "budget_ns": 4 * MS, "classes": classes}
+    s = {"check": "CA5", "verdict": verdict, "class": cls, "complete": complete, "budget_ns": 4 * MS, "classes": classes}
+    if run is not None:
+        s["run"] = run
+    return s
 
 
 def run_of(size_gib, loaded, idle, **kw):
@@ -120,6 +123,153 @@ class Flatness(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(pf.main(small + ["--run", str(256 * GIB), str(d / "absent.json")]), 1)
             self.assertIn("UNKNOWN", out.getvalue())
+
+
+
+def incomplete(cls):
+    return summary(cls, 0, complete=False, verdict="UNKNOWN")
+
+
+class IncompleteWindows(unittest.TestCase):
+    """A window that did not read every cut may hold the largest pause: its class is UNKNOWN in every run it is in,
+    unless the growth already measured proves a FAIL that no unread window can undo."""
+
+    def test_an_incomplete_twin_of_a_measured_class_is_unknown(self):
+        rows = [run_of(64, MS, MS), (256 * GIB, [summary("loaded", MS), incomplete("loaded"), summary("idle", MS)])]
+        _, v = pf.run(rows)
+        self.assertEqual(verdicts(v), {"loaded": "UNKNOWN", "idle": "PASS"})
+        self.assertIn("incomplete", v["loaded"][1][0])
+        with tempfile.TemporaryDirectory() as d:
+            files = []
+            for i, x in enumerate([summary("loaded", MS), summary("idle", MS), summary("loaded", MS), incomplete("loaded"), summary("idle", MS)]):
+                (Path(d) / str(i)).write_text(json.dumps(x), encoding="utf-8")
+                files.append(str(Path(d) / str(i)))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pf.main(["--run", str(64 * GIB)] + files[:2] + ["--run", str(256 * GIB)] + files[2:]), 1)
+
+    def test_a_measured_growth_still_fails_beside_an_unread_window_at_the_largest_size(self):
+        # an unread window at the largest size can only raise that size's value: the measured growth is a proven FAIL
+        rows = [run_of(64, MS, MS), (256 * GIB, [summary("loaded", 3 * MS), incomplete("loaded"), summary("idle", MS)])]
+        self.assertEqual(verdicts(pf.run(rows)[1])["loaded"], "FAIL")
+
+    def test_an_unread_window_at_the_smallest_size_leaves_the_growth_unproven(self):
+        # there it may hold a larger smallest-size value, which would shrink the growth
+        rows = [(64 * GIB, [summary("loaded", MS), incomplete("loaded"), summary("idle", MS)]), run_of(256, 3 * MS, MS)]
+        self.assertEqual(verdicts(pf.run(rows)[1])["loaded"], "UNKNOWN")
+
+    def test_an_unread_window_of_no_class_makes_every_class_unknown(self):
+        unread = {"check": "CA5", "verdict": "UNKNOWN", "class": None, "complete": False, "budget_ns": 4 * MS, "classes": {}, "cuts": []}
+        rows = [run_of(64, MS, MS), (256 * GIB, [summary("loaded", MS), summary("idle", MS), unread])]
+        self.assertEqual(verdicts(pf.run(rows)[1]), {"loaded": "UNKNOWN", "idle": "UNKNOWN"})
+
+
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+
+
+def run_block(size_gib, product=SHA_A, dirty=0, size=None):
+    return {"volume": "src", "size_bytes": size if size is not None else size_gib * GIB, "product": product,
+            "product_dirty": dirty, "errors": []}
+
+
+def run_dir(root, name, size_gib, loaded=MS, idle=MS, tgt_run=None, **kw):
+    """A run's artifacts: its two first snapshots' summaries, each with the run's recorded size and product."""
+    art = Path(root) / name / "artifacts"
+    art.mkdir(parents=True)
+    src_run = run_block(size_gib, **kw)
+    (art / "src.first.pause.json").write_text(json.dumps(summary("loaded", loaded, run=src_run)), encoding="utf-8")
+    (art / "tgt.first.pause.json").write_text(json.dumps(summary("idle", idle, run=tgt_run if tgt_run is not None else dict(src_run, volume="tgt"))),
+                                               encoding="utf-8")
+    return str(Path(root) / name)
+
+
+class Row1Gate(unittest.TestCase):
+    """--row1-gate: the cohort is bound to each run's own records (the size its history says the source was created at,
+    the product its build receipt names): exactly 64, 256 and 1024 GiB, one clean product build across them."""
+
+    def gate(self, *dirs):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = pf.main(["--row1-gate"] + list(dirs))
+        return rc, out.getvalue()
+
+    def test_three_sizes_of_one_build_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = self.gate(run_dir(d, "a", 64), run_dir(d, "b", 256), run_dir(d, "c", 1024))
+            self.assertEqual(rc, 0, out)
+            self.assertIn("cohort PASS", out)
+            self.assertIn("loaded PASS", out)
+            # the run's artifacts directory itself is accepted as well
+            rc, _ = self.gate(str(Path(d) / "a" / "artifacts"), str(Path(d) / "b"), str(Path(d) / "c"))
+            self.assertEqual(rc, 0)
+
+    def test_mixed_builds_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = self.gate(run_dir(d, "a", 64), run_dir(d, "b", 256, product=SHA_B), run_dir(d, "c", 1024))
+            self.assertEqual(rc, 1)
+            self.assertIn("cohort FAIL", out)
+            self.assertIn(SHA_B[:12], out)
+
+    def test_a_relabelled_size_fails(self):
+        # the directory says 1024 GiB, the run's own records say 256 GiB: the records decide, and the cohort has no
+        # 1024 GiB run and two 256 GiB ones
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = self.gate(run_dir(d, "run64", 64), run_dir(d, "run256", 256), run_dir(d, "run1024", 256))
+            self.assertEqual(rc, 1)
+            self.assertIn("cohort FAIL", out)
+            self.assertIn("256 GiB twice", out)
+
+    def test_missing_256_is_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = self.gate(run_dir(d, "a", 64), run_dir(d, "c", 1024))
+            self.assertEqual(rc, 1)
+            self.assertIn("cohort UNKNOWN", out)
+            self.assertIn("no 256 GiB run", out)
+
+    def test_a_size_outside_the_row_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = self.gate(run_dir(d, "a", 64), run_dir(d, "b", 256), run_dir(d, "c", 1024), run_dir(d, "e", 512))
+            self.assertEqual(rc, 1)
+            self.assertIn("cohort FAIL", out)
+
+    def test_a_run_without_its_records_is_unknown(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, kw in (("no size", dict(size=0)), ("no product", dict(product=None)), ("a dirty build", dict(dirty=2))):
+                sub = Path(d) / name.replace(" ", "-")
+                rc, out = self.gate(run_dir(sub, "a", 64), run_dir(sub, "b", 256, **kw), run_dir(sub, "c", 1024))
+                self.assertEqual(rc, 1, name)
+                self.assertIn("cohort UNKNOWN", out, name)
+            sub = Path(d) / "no-block"
+            a = run_dir(sub, "a", 64)
+            (Path(a) / "artifacts" / "src.first.pause.json").write_text(json.dumps(summary("loaded", MS)), encoding="utf-8")
+            rc, out = self.gate(a, run_dir(sub, "b", 256), run_dir(sub, "c", 1024))
+            self.assertIn("cohort UNKNOWN", out)
+            rc, out = self.gate(str(Path(d) / "absent"), run_dir(sub, "b2", 256), run_dir(sub, "c2", 1024))
+            self.assertIn("cohort UNKNOWN", out)
+
+    def test_one_runs_summaries_must_agree(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = run_dir(d, "b", 256, tgt_run=run_block(1024, product=SHA_A))
+            rc, out = self.gate(run_dir(d, "a", 64), b, run_dir(d, "c", 1024))
+            self.assertEqual(rc, 1)
+            self.assertIn("cohort UNKNOWN", out)
+
+    def test_flatness_is_judged_from_64_to_1024(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = self.gate(run_dir(d, "a", 64), run_dir(d, "b", 256, loaded=1.4 * MS), run_dir(d, "c", 1024, loaded=2.85 * MS))
+            self.assertEqual(rc, 1)
+            self.assertIn("cohort PASS", out)
+            self.assertIn("loaded FAIL", out)
+
+    def test_the_generic_mode_refuses_a_label_its_records_contradict(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = run_dir(d, "a", 64), run_dir(d, "b", 256)
+            arts = lambda r: [str(Path(r) / "artifacts" / n) for n in ("src.first.pause.json", "tgt.first.pause.json")]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = pf.main(["--run", str(64 * GIB)] + arts(a) + ["--run", str(1024 * GIB)] + arts(b))
+            self.assertEqual(rc, 1)
+            self.assertIn("cohort FAIL", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pf.main(["--run", str(64 * GIB)] + arts(a) + ["--run", str(256 * GIB)] + arts(b)), 0, out.getvalue())
 
 
 if __name__ == "__main__":
