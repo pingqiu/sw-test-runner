@@ -37,9 +37,12 @@ def finalize(seq, outcome='ok'):
             {'seq': seq + 1, 'kind': 'complete', 'of': seq, 'op': 'X.Y', 'verb': 'finalize_format', 'volume': '', 'mono_ns': seq + 1, 'outcome': outcome, 'result': {}}]
 
 
-def master(seq, level, mono=None):
-    """The runner's read of the master's level: sw-block cluster format-level."""
-    return {'seq': seq, 'kind': 'observe', 'client': 'runner', 'verb': 'format_level', 'mono_ns': seq if mono is None else mono,
+def master(seq, level, mono=None, start=None):
+    """The runner's read of the master's level: sw-block cluster format-level.
+    start: the reading's start (from_mono_ns); by default the record's own
+    stamp (a read with no span)."""
+    m = seq if mono is None else mono
+    return {'seq': seq, 'kind': 'observe', 'client': 'runner', 'verb': 'format_level', 'mono_ns': m, 'from_mono_ns': m if start is None else start,
             'result': {'cluster_format_level': {'exit': 0, 'text': ['format level %d' % level]}}}
 
 
@@ -306,6 +309,89 @@ class FMCeiling(unittest.TestCase):
         # no restart: the cut + regrant, no level needed
         v = self.fm(None)
         self.assertTrue(any("refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s" in x for x in v['findings']), v)
+
+
+class DelayedMasterRead(unittest.TestCase):
+    """The master's answer is recorded after the read ends: its level held at
+    some moment of the reading (from_mono_ns to mono_ns), not at the record.
+    A level 0 read whose reading overlaps a finalize cannot carry level 0
+    past that finalize; one whose reading began after the finalize ended
+    holds as before."""
+
+    def recs(self, start):
+        return [obs(1, None)] + [dict(r, mono_ns=m) for r, m in zip(finalize(2), (20, 30))] + [master(4, 0, mono=40, start=start)]
+
+    def test_red_a_delayed_zero_overlapping_a_finalize_is_no_level_after_it(self):
+        for start in (10, 25):   # began before the finalize, or during it
+            at = hc.PRODUCT.format_levels(self.recs(start))
+            self.assertEqual(at(5)[0], None, start)
+            self.assertEqual(at(4)[0], None, start)
+
+    def test_a_read_begun_after_the_finalize_holds_as_before(self):
+        at = hc.PRODUCT.format_levels(self.recs(35))
+        self.assertEqual([at(s)[0] for s in (1, 4, 5)], [0, 0, 0])
+
+    def test_a_read_with_no_start_holds_only_before_any_finalize(self):
+        r = self.recs(10)
+        del r[-1]['from_mono_ns']
+        at = hc.PRODUCT.format_levels(r)
+        self.assertEqual([at(s)[0] for s in (1, 2, 5)], [0, None, None])
+
+
+class DefiniteChangeWithUndecidedExpiry(unittest.TestCase):
+    """An expiry the format level would decide does not hide a change that is
+    known at either level: within the workspace answer (another holder or
+    epoch) and in another part (HEAD, snapshots). Only a pair whose sole
+    question is the expiry is not compared."""
+
+    E, R, S = NoRestartCeiling.E, NoRestartCeiling.R, NoRestartCeiling.S
+
+    def ws(self, expiry, validity, holder='r1@1'):
+        t = NoRestartCeiling.text(None, 'revoking', expiry, validity)
+        return [x if not x.startswith('holder:') else 'holder: %s (logical replica)' % holder for x in t]
+
+    def pair(self, later_holder='r1@1', later_gen=1, later_snaps=()):
+        before = {'workspace': {'exit': 0, 'text': self.ws(self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
+        later = {'workspace': {'exit': 0, 'text': self.ws(self.R + 40 * self.S, 5, later_holder)}, 'dirs': WS['dirs'], 'snapshots': list(later_snaps)}
+        recs = history(('obs', 'v0', 1, FILES, before), ('obs', 'v0', later_gen, FILES, later))
+        self.wall(recs, 'v0')
+        return hc.baseline(hc.read_history(dump(recs)))
+
+    def wall(self, recs, vol):
+        o = [r for r in recs if r['kind'] == 'observe' and r.get('volume') == vol]
+        o[0]['from_wall_ns'] = self.R - 10 * self.S
+        o[-1]['from_wall_ns'] = self.R - (o[-1]['mono_ns'] - o[-1]['from_mono_ns'])
+
+    def test_the_expiry_alone_is_not_compared(self):
+        self.assertEqual(self.pair(), (0, []))
+
+    def test_red_an_immutable_workspace_change_is_reported(self):
+        checked, f = self.pair(later_holder='r2@2')
+        self.assertEqual(checked, 1)
+        self.assertTrue(f and 'workspace' in f[0], f)
+
+    def test_red_another_parts_change_is_reported(self):
+        for kw, part in (({'later_gen': 2}, 'head'), ({'later_snaps': ['s9']}, 'snapshots')):
+            checked, f = self.pair(**kw)
+            self.assertEqual(checked, 1, kw)
+            self.assertTrue(f and part in f[0], (kw, f))
+            self.assertNotIn('workspace', f[0].split('; observations')[0], (kw, f))   # the expiry is not called a change
+
+    def test_red_a_refusal_with_a_change_and_an_undecided_expiry_never_passes(self):
+        # A clean baseline pair (v0) and a clean judged refusal (v1) under the
+        # same limit as v2's refusal, whose HEAD changed while its lease expiry
+        # is undecided: C5 must report v2's change, not PASS on the others.
+        NEG = {'expect': 'refused'}
+        clean = {'workspace': {'exit': 0, 'text': self.ws(self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
+        before = {'workspace': {'exit': 0, 'text': self.ws(self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
+        later = {'workspace': {'exit': 0, 'text': self.ws(self.R + 40 * self.S, 5)}, 'dirs': WS['dirs'], 'snapshots': []}
+        recs = history(('obs', 'v0', 1, FILES, clean), ('obs', 'v0', 1, FILES, clean),
+                       ('obs', 'v1', 4, FILES, clean), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES, clean),
+                       ('obs', 'v2', 4, FILES, before), ('write', 'v2', NEG, 'refused'), ('obs', 'v2', 5, FILES, later))
+        self.wall(recs, 'v2')
+        v = hc.check(dump(recs))['C5']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('v2' in x and 'head changed' in x for x in v['findings']), v)
 
 
 class FreshAndLegacyTwins(unittest.TestCase):

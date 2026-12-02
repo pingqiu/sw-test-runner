@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -57,27 +58,71 @@ func TestDeclaredFormatLevelObservation(t *testing.T) {
 // The fresh-cluster scenarios read the master's level after it starts and
 // before the first create: their histories carry the typed level, so no
 // lease row falls back to an assumed one (and no level-0 rule is applied to
-// a level-1 cluster).
+// a level-1 cluster). A read before the master's owned start would answer
+// exit 1 and show nothing; a read after a create would miss the start.
+// Red on mutants: the read moved before the master's start, after the first
+// create, or removed.
 func TestFreshScenariosReadTheClusterFormatLevel(t *testing.T) {
 	for _, f := range []string{"../../scenarios/v3block/m0-sequence.yaml", "../../scenarios/v3block/t8-netcut.yaml"} {
 		s, err := tr.ParseFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
-		read, create, n := -1, -1, 0
+		var acts []tr.Action
 		for _, ph := range s.Phases {
-			for _, a := range ph.Actions {
-				if a.Action == "v3_op_format_level" && read < 0 {
-					read = n
-				}
-				if a.Action == "v3_op_create" && create < 0 {
-					create = n
-				}
-				n++
+			acts = append(acts, ph.Actions...)
+		}
+		if why := formatLevelReadOrder(acts); why != "" {
+			t.Errorf("%s: %s", f, why)
+		}
+		read := -1
+		for i, a := range acts {
+			if a.Action == "v3_op_format_level" {
+				read = i
+				break
 			}
 		}
-		if read < 0 || create < 0 || read > create {
-			t.Errorf("%s: the cluster's format level is read at action %d, the first create is action %d: read it before any create", f, read, create)
+		if read < 0 {
+			continue
+		}
+		moved := func(to int) []tr.Action {
+			rest := append(append([]tr.Action(nil), acts[:read]...), acts[read+1:]...)
+			return append(append(append([]tr.Action(nil), rest[:to]...), acts[read]), rest[to:]...)
+		}
+		without := append(append([]tr.Action(nil), acts[:read]...), acts[read+1:]...)
+		lastCreate := 0
+		for i, a := range without {
+			if a.Action == "v3_op_create" {
+				lastCreate = i
+			}
+		}
+		for name, mutant := range map[string][]tr.Action{"before the master's start": moved(0), "after the creates": moved(lastCreate + 1), "removed": without} {
+			if formatLevelReadOrder(mutant) == "" {
+				t.Errorf("%s: the read %s is not caught", f, name)
+			}
 		}
 	}
+}
+
+// formatLevelReadOrder is "" when the first v3_op_format_level follows the
+// master's owned start (an exec whose cmd spawns blockmaster) and precedes
+// the first v3_op_create; else why not.
+func formatLevelReadOrder(acts []tr.Action) string {
+	start, read, create := -1, -1, -1
+	for i, a := range acts {
+		cmd := a.Params["cmd"]
+		if start < 0 && a.Action == "exec" && strings.Contains(cmd, " spawn ") && strings.Contains(cmd, "blockmaster") {
+			start = i
+		}
+		if read < 0 && a.Action == "v3_op_format_level" {
+			read = i
+		}
+		if create < 0 && a.Action == "v3_op_create" {
+			create = i
+		}
+	}
+	if start < 0 || read < 0 || create < 0 || !(start < read && read < create) {
+		return fmt.Sprintf("the master starts at action %d, its format level is read at action %d, the first create is action %d: read it after the start and before any create", start, read, create)
+	}
+	return ""
 }
