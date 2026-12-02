@@ -760,6 +760,66 @@
     "basis": "unmeasured"
   },
   {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestBuildDefaultSeconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestKillGraceSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestOuterSlackSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestSetupSeconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun g.runTimeout / time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: goTestOneRun goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun time.Duration(outer + goTestKillGraceSeconds) * time.Second + goTestSetupSeconds * time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: readGoTestParams goTestBuildDefaultSeconds * time.Second",
+    "value": "15m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: readGoTestParams time.Duration(b) * time.Second",
+    "value": "derived",
+    "basis": "param: build_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: readGoTestParams time.Duration(sec) * time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: v3GoTest g.runTimeout / time.Second",
+    "value": "derived",
+    "basis": "param: run_timeout_seconds"
+  },
+  {
+    "id": "gotest.go: v3GoTest goTestSetupSeconds * time.Second",
+    "value": "2m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "heapprofile.go: v3OpHeapProfile string unclassified (28: timeout, 7: no connection)",
     "value": "28,7",
     "basis": "unmeasured"
