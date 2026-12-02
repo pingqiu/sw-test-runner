@@ -131,6 +131,12 @@ def read_calibration(c, roots):
         return None, "the calibration records no filesystem identity (dir, st_dev, device)"
     if not roots:
         return None, "the run identified no durable root: the calibration is not bound to the WAL's filesystem"
+    # every identified root must be a whole identity: one that did not read leaves its filesystem unknown
+    broken = [r.get("unreadable") or str(r.get("path")) for r in roots
+              if r.get("unreadable") or not isinstance(r.get("path"), str) or not r.get("path") or not nonneg(r.get("st_dev"))
+              or not isinstance(r.get("device"), str) or not r.get("device")]
+    if broken:
+        return None, "a durable root's identity does not read (%s): its filesystem is unknown" % ", ".join(broken)
     off = [r.get("path") for r in roots if (r.get("st_dev"), r.get("device")) != ident]
     if off:
         return None, "the calibration (st_dev %s, %s) is not on the durable root's filesystem of %s" % (ident[0], ident[1], ", ".join(map(str, off)))
@@ -308,13 +314,24 @@ def gate(dirs, sync_flat=False):
             continue
         products.setdefault(product, []).append(d)
         by_size.setdefault(size, []).append(d)
-        # the run's flush calibration and the durable roots it identified, from its artifacts
+        # the run's flush calibration and the durable roots it identified, from its artifacts. A durable-root file
+        # that does not read, or is not a durable-root record, is an identity the run could not establish: it stays in
+        # the run as an unreadable root, so the calibration cannot be bound (never silently dropped)
         for n in ["flush-calibration.json"] + sorted(x for x in os.listdir(art) if x.startswith("durable-root.") and x.endswith(".json")):
-            if os.path.isfile(os.path.join(art, n)):
-                try:
-                    sums = sums + [load(os.path.join(art, n))]
-                except (OSError, UnicodeDecodeError, ValueError) as e:
-                    report.append("%s: %s does not read (%s): the run is uncalibrated" % (d, n, e))
+            if not os.path.isfile(os.path.join(art, n)):
+                continue
+            try:
+                x = load(os.path.join(art, n))
+                why = None if n == "flush-calibration.json" or isinstance(x, dict) and x.get("check") == "durable-root" else "not a durable-root record"
+            except (OSError, UnicodeDecodeError, ValueError) as e:
+                x, why = None, str(e)
+            if why is None:
+                sums = sums + [x]
+            elif n != "flush-calibration.json":
+                sums = sums + [{"check": "durable-root", "unreadable": "%s: %s" % (n, why)}]
+                report.append("%s: %s does not read (%s): the run is uncalibrated" % (d, n, why))
+            else:
+                report.append("%s: %s does not read (%s): the run is uncalibrated" % (d, n, why))
         runs.append((size, sums))
         report.append("%s: %s GiB (%d B), product %s" % (d, gib(size), size, product))
     if len(products) > 1:
