@@ -810,6 +810,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "gotest.go: goTestOneRun string unclassified ]; do sleep 1; done;",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
     "id": "gotest.go: goTestOneRun time.Duration(outer + goTestKillGraceSeconds + g.groupGrace) * time.Second + goTestSetupSeconds * time.Second",
     "value": "derived",
     "basis": "param: run_timeout_seconds"

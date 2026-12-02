@@ -91,10 +91,13 @@ type goTestRun struct {
 	// group id is the run's pid), its TMPDIR, and the members of its group
 	// still alive once the test binary had exited: signaled (TERM, then
 	// KILL after the grace), and still there after the KILL.
-	PGID              int    `json:"pgid"`
-	TmpDir            string `json:"tmp_dir,omitempty"`
-	LeftoverSignaled  int    `json:"leftover_signaled"`
-	LeftoverAfterKill int    `json:"leftover_after_kill"`
+	PGID   int    `json:"pgid"`
+	TmpDir string `json:"tmp_dir,omitempty"`
+	// CancelledBeforeStart: the run's cancel marker was set before its group
+	// leader recorded a group, so the leader never starts the test.
+	CancelledBeforeStart bool `json:"cancelled_before_start,omitempty"`
+	LeftoverSignaled     int  `json:"leftover_signaled"`
+	LeftoverAfterKill    int  `json:"leftover_after_kill"`
 }
 
 // testing's location prefix of a t.Log, t.Error or t.Fatal line
@@ -237,6 +240,10 @@ type goTestParams struct {
 	count                             int
 	runTimeout, buildTimeout          time.Duration
 	groupGrace                        int // seconds
+	// holdUntil, a test hook (param test_hold_until, never set by a
+	// scenario): each run's group leader waits, before it records its pid,
+	// until this file exists (it first creates <file>.waiting).
+	holdUntil string
 }
 
 func readGoTestParams(p map[string]string) (goTestParams, error) {
@@ -286,6 +293,7 @@ func readGoTestParams(p map[string]string) (goTestParams, error) {
 		}
 		g.groupGrace = b
 	}
+	g.holdUntil = strings.TrimSpace(p["test_hold_until"])
 	return g, nil
 }
 
@@ -442,10 +450,16 @@ func v3GoTest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 // The run is its own session and process group: setsid in a background job
 // of a non-interactive shell (not a group leader, so setsid does not fork)
 // makes the run's pid its session and group id, and every process the test
-// starts stays in that group unless it leaves it itself. The group's leader
-// writes its own pid to the run's .pgid file before it execs the test (so
-// no member of the group exists before its id is on disk), and the group's
-// end is appended there ("ended") once no member remains. TMPDIR and
+// starts stays in that group unless it leaves it itself. The shell first
+// creates the run's .launch file (the slot the teardown reads), then starts
+// the leader. The group's leader writes its own pid to the run's .pgid file,
+// THEN looks for the run's .cancel marker: present, it appends "ended:
+// cancelled before start" and exits without starting the test; absent, it
+// execs the test (so no member of the group exists before its id is on
+// disk). A cleanup creates the .cancel marker FIRST and THEN reads the .pgid
+// file (goTestEndGroup): either the cleanup sees the pgid and ends the
+// group, or the leader sees the marker and never starts. The group's end is
+// appended to the .pgid file ("ended") once no member remains. TMPDIR and
 // GOTMPDIR are the run's own directory, so the test's t.TempDir and the go
 // command's work files land there and stay (nothing is removed). Once the
 // binary has exited (by itself or by timeout's kill), the group's members
@@ -464,12 +478,18 @@ func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importP
 	pgidFile := base + ".pgid"
 	sec := int(g.runTimeout / time.Second)
 	outer := sec + goTestOuterSlackSeconds
-	// The group's leader: records its pid, then becomes timeout (same pid).
-	leader := "echo $$ >" + shellQuote(pgidFile) + " && exec" + fmt.Sprintf(" timeout -k %d %d ", goTestKillGraceSeconds, outer) + shellQuote(bin) +
+	// The group's leader: records its pid, then, unless the run's cancel
+	// marker is there, becomes timeout (same pid).
+	hold := ""
+	if g.holdUntil != "" {
+		hold = ": >" + shellQuote(g.holdUntil+".waiting") + "; while [ ! -e " + shellQuote(g.holdUntil) + " ]; do sleep 1; done; "
+	}
+	leader := hold + "echo $$ >" + shellQuote(pgidFile) + " && if [ -e " + shellQuote(base+".cancel") + " ]; then echo 'ended: cancelled before start' >>" + shellQuote(pgidFile) +
+		"; exit 0; fi; exec" + fmt.Sprintf(" timeout -k %d %d ", goTestKillGraceSeconds, outer) + shellQuote(bin) +
 		fmt.Sprintf(" -test.v=test2json -test.count=1 -test.timeout %ds -test.run ", sec) + shellQuote("^"+name+"$")
 	// The product test keeps a failed test's whole daemon logs in
 	// SWBLOCK_TEST_LOG_DIR (cmd/blockvolume keepFullLog).
-	cmd := "mkdir -p " + shellQuote(logDir) + " " + shellQuote(tmpDir) + " && cd " + shellQuote(pkgDir) + " && { " +
+	cmd := "mkdir -p " + shellQuote(logDir) + " " + shellQuote(tmpDir) + " && : >" + shellQuote(base+".launch") + " && cd " + shellQuote(pkgDir) + " && { " +
 		"TMPDIR=" + shellQuote(tmpDir) + " GOTMPDIR=" + shellQuote(tmpDir) + " SWBLOCK_TEST_LOG_DIR=" + shellQuote(logDir) +
 		" setsid sh -c " + shellQuote(leader) +
 		" >" + shellQuote(base+".out") + " 2>&1 </dev/null & p=$!; wait $p; rc=$?; " +
@@ -486,8 +506,8 @@ func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importP
 		r := goTestRun{N: n, Outcome: goTestUnknown, Exit: -1, WallMs: wall.Milliseconds(), ElapsedMs: wall.Milliseconds(),
 			Reason: "interrupted: " + why, TmpDir: tmpDir, LogDir: logDir}
 		// Not under the cancelled context: a context of its own, bounded.
-		eg, gerr := goTestEndGroup(context.WithoutCancel(ctx), node, pgidFile, g.groupGrace)
-		r.PGID, r.LeftoverSignaled, r.LeftoverAfterKill = eg.PGID, eg.Signaled, eg.After
+		eg, gerr := goTestEndGroup(context.WithoutCancel(ctx), node, base, g.groupGrace)
+		r.PGID, r.LeftoverSignaled, r.LeftoverAfterKill, r.CancelledBeforeStart = eg.PGID, eg.Signaled, eg.After, eg.CancelledBeforeStart
 		if gerr != nil {
 			r.Reason += "; the group's cleanup: " + gerr.Error()
 		} else {
@@ -543,29 +563,39 @@ func goTestGroupCleanup(p string, grace int) string {
 		" if [ -n \"$(" + alive + ")\" ]; then kill -KILL -- -" + p + " 2>/dev/null; sleep 1; fi; fi; m=$(" + alive + " | wc -l);"
 }
 
-// goTestGroupEnd is what ending one recorded group found: its id (0: no
-// group was recorded), its state (none: no group recorded; ended: its end
-// was already recorded; clean: no member was alive; signaled: members were
-// signaled), the members signaled and those left after the KILL.
+// goTestGroupEnd is what ending one run's group found: its id (0: no group
+// was recorded), its state (none: no group recorded when the cancel marker
+// was set, so the leader will not start the test; cancelled: the leader saw
+// the marker and did not start it; ended: its end was already recorded;
+// clean: no member was alive; signaled: members were signaled), whether the
+// run was cancelled before it started (none, cancelled), the members
+// signaled and those left after the KILL.
 type goTestGroupEnd struct {
-	File     string `json:"file,omitempty"`
-	PGID     int    `json:"pgid"`
-	State    string `json:"state"`
-	Signaled int    `json:"leftover_signaled"`
-	After    int    `json:"leftover_after_kill"`
+	File                 string `json:"file,omitempty"`
+	PGID                 int    `json:"pgid"`
+	State                string `json:"state"`
+	CancelledBeforeStart bool   `json:"cancelled_before_start"`
+	Signaled             int    `json:"leftover_signaled"`
+	After                int    `json:"leftover_after_kill"`
 }
 
-// goTestEndGroup ends the group a run's .pgid file records, if its end is
-// not recorded there, by group id only (goTestGroupCleanup), under its own
-// bounded context; it appends "ended" once no member remains. An id that is
-// not a number above 1 is never signaled (kill -- -1 would reach every
-// process of the user).
-func goTestEndGroup(ctx context.Context, node runner, pgidFile string, grace int) (goTestGroupEnd, error) {
+// goTestEndGroup ends one run's group (base: the run's path without an
+// extension), under its own bounded context. FIRST it creates the run's
+// .cancel marker, THEN it reads the .pgid file: no pid there yet, the leader
+// will see the marker and never start the test; a pid whose end is recorded
+// ("ended", or "ended: cancelled before start"), nothing to do; else the
+// group is ended by group id only (goTestGroupCleanup) and "ended" appended
+// once no member remains. An id that is not a number above 1 is never
+// signaled (kill -- -1 would reach every process of the user).
+func goTestEndGroup(ctx context.Context, node runner, base string, grace int) (goTestGroupEnd, error) {
+	pgidFile := base + ".pgid"
 	c, cancel := context.WithTimeout(ctx, time.Duration(grace)*time.Second+goTestSetupSeconds*time.Second)
 	defer cancel()
 	f := shellQuote(pgidFile)
-	cmd := "p=$(head -n1 " + f + " 2>/dev/null); case $p in ''|*[!0-9]*|0|1) echo none; exit 0;; esac; " +
-		"if grep -qx ended " + f + "; then echo $p ended; exit 0; fi; " +
+	cmd := ": >" + shellQuote(base+".cancel") + " || exit 3; " +
+		"p=$(head -n1 " + f + " 2>/dev/null); case $p in ''|*[!0-9]*|0|1) echo none; exit 0;; esac; " +
+		"if grep -q 'cancelled before start' " + f + "; then echo $p cancelled; exit 0; fi; " +
+		"if grep -q '^ended' " + f + "; then echo $p ended; exit 0; fi; " +
 		goTestGroupCleanup("$p", grace) + " [ $m -eq 0 ] && echo ended >>" + f + "; echo $p $n $m"
 	out, stderr, code, err := node.Run(c, cmd)
 	if err != nil || code != 0 {
@@ -575,8 +605,11 @@ func goTestEndGroup(ctx context.Context, node runner, pgidFile string, grace int
 	e := goTestGroupEnd{File: pgidFile}
 	switch {
 	case len(w) == 1 && w[0] == "none":
-		e.State = "none"
+		e.State, e.CancelledBeforeStart = "none", true
 		return e, nil
+	case len(w) == 2 && w[1] == "cancelled":
+		e.PGID, err = strconv.Atoi(w[0])
+		e.State, e.CancelledBeforeStart = "cancelled", true
 	case len(w) == 2 && w[1] == "ended":
 		e.PGID, err = strconv.Atoi(w[0])
 		e.State = "ended"
@@ -591,7 +624,7 @@ func goTestEndGroup(ctx context.Context, node runner, pgidFile string, grace int
 			e.State = "signaled"
 		}
 	default:
-		err = fmt.Errorf("not none, <pgid> ended or <pgid> <found> <left>")
+		err = fmt.Errorf("not none, <pgid> cancelled, <pgid> ended or <pgid> <found> <left>")
 	}
 	if err != nil {
 		return e, fmt.Errorf("%s: the answer %q: %v", pgidFile, strings.TrimSpace(out), err)
@@ -599,10 +632,11 @@ func goTestEndGroup(ctx context.Context, node runner, pgidFile string, grace int
 	return e, nil
 }
 
-// v3GoTestTeardown ends every group a v3_go_test step under out_dir
-// recorded (runs/*.pgid) whose end is not recorded, by group id only
-// (goTestEndGroup): the always-run teardown, for a group a cancelled or
-// crashed runner left. One observe record go_test_teardown lists each
+// v3GoTestTeardown ends every run a v3_go_test step under out_dir launched
+// (runs/*.launch, and runs/*.pgid), its .pgid there or not yet
+// (goTestEndGroup: the .cancel marker first, then the group by group id
+// only): the always-run teardown, for a group a cancelled or crashed runner
+// left, or a leader that has not recorded its group yet. One observe record go_test_teardown lists each
 // group and the residue (members still alive after the KILL); the step
 // fails when any remain, or when a group could not be read or ended.
 func v3GoTestTeardown(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -623,7 +657,8 @@ func v3GoTestTeardown(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		return nil, fmt.Errorf("v3_go_test_teardown: %w", err)
 	}
 	lctx, lcancel := context.WithTimeout(ctx, goTestSetupSeconds*time.Second)
-	out, stderr, code, err := node.Run(lctx, "for f in "+shellQuote(outDir+"/runs")+"/*.pgid; do [ -f \"$f\" ] && echo \"$f\"; done; true")
+	runsDir := shellQuote(outDir + "/runs")
+	out, stderr, code, err := node.Run(lctx, "for f in "+runsDir+"/*.launch "+runsDir+"/*.pgid; do [ -f \"$f\" ] && echo \"${f%.*}\"; done | sort -u")
 	lcancel()
 	if err != nil || code != 0 {
 		return nil, fmt.Errorf("v3_go_test_teardown: listing %s/runs: exit %d %v %s", outDir, code, err, firstLine(stderr))

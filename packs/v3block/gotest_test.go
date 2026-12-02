@@ -132,8 +132,8 @@ func TestGoTestStepRecords(t *testing.T) {
 	fail := `{"Action":"run","Test":"TestB"}` + "\n" + `{"Action":"output","Test":"TestB","Output":"    b_test.go:7: no quorum\n"}` + "\n" + `{"Action":"fail","Test":"TestB","Elapsed":2}` + "\n"
 	n := (&fakeNode{}).on("rev-parse HEAD", ok("abc123\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
 		on("go list", ok("example.com/p/cmd/blockvolume\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
-		on("TestA-01.pgid && exec", ok("0 4242 0 0\n")).on("TestA-02.pgid && exec", ok("0 4245 0 0\n")).
-		on("TestB-01.pgid && exec", ok("1 4243 0 0\n")).on("TestB-02.pgid && exec", ok("0 4244 1 0\n")).
+		on("TestA-01.pgid && if", ok("0 4242 0 0\n")).on("TestA-02.pgid && if", ok("0 4245 0 0\n")).
+		on("TestB-01.pgid && if", ok("1 4243 0 0\n")).on("TestB-02.pgid && if", ok("0 4244 1 0\n")).
 		on("TestA-0", ok(pass)).on("TestB-01.out", ok(fail)).on("TestB-02.out", ok(strings.Replace(fail, `"fail"`, `"pass"`, 1)))
 	actx, p := deadlineCtx(t, n)
 	params := map[string]string{"product_src": "/p", "pkg": "./cmd/blockvolume", "tests": "TestA TestB", "count": "2", "run_timeout_seconds": "900",
@@ -151,7 +151,10 @@ func TestGoTestStepRecords(t *testing.T) {
 			// TMPDIR and GOTMPDIR, the leftover group signaled by group id.
 			bashSyntax(t, c)
 			// The group's leader writes its pid before it execs the test.
-			for _, w := range []string{"cd /p/cmd/blockvolume &&", "setsid sh -c 'echo $$ >/o/runs/Test", ".pgid && exec timeout -k 30 960 /o/bin/blockvolume.test",
+			// The slot first; the leader records its pid, then starts the
+			// test only when the run's cancel marker is absent.
+			for _, w := range []string{": >/o/runs/Test", ".launch && cd /p/cmd/blockvolume &&", "setsid sh -c 'echo $$ >/o/runs/Test", ".pgid && if [ -e /o/runs/Test",
+				".cancel ]; then echo ", "ended: cancelled before start", "; exit 0; fi; exec timeout -k 30 960 /o/bin/blockvolume.test",
 				"-test.v=test2json -test.count=1 -test.timeout 900s",
 				"SWBLOCK_TEST_LOG_DIR=/o/logs/", ">/o/runs/", "TMPDIR=/o/tmp/Test", "GOTMPDIR=/o/tmp/Test", "</dev/null & p=$!; wait $p; rc=$?;",
 				"n=$(pgrep -s $p -g $p | wc -l)", "kill -TERM -- -$p", `while [ $i -lt 10 ] && [ -n "$(pgrep -s $p -g $p)" ]`, "kill -KILL -- -$p",
@@ -476,7 +479,7 @@ type cancelDuringRun struct {
 }
 
 func (c cancelDuringRun) Run(ctx context.Context, cmd string) (string, string, int, error) {
-	if strings.Contains(cmd, "TestA-02.pgid && exec") {
+	if strings.Contains(cmd, "TestA-02.pgid && if") {
 		c.fakeNode.Run(ctx, cmd)
 		c.cancel()
 		return "", "", -1, fmt.Errorf("command timed out: %w", context.Canceled)
@@ -495,7 +498,7 @@ func TestGoTestStepCancelledDuringARun(t *testing.T) {
 	pass := `{"Action":"pass","Test":"TestA","Elapsed":1}` + "\n"
 	n := (&fakeNode{}).on("rev-parse HEAD", ok("abc\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
 		on("go list", ok("example.com/p\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
-		on("head -n1 /o/runs/TestA-02.pgid", ok("4242 3 0\n")).on("TestA-01.pgid && exec", ok("0 4241 0 0\n")).on("go tool test2json", ok(pass))
+		on("head -n1 /o/runs/TestA-02.pgid", ok("4242 3 0\n")).on("TestA-01.pgid && if", ok("0 4241 0 0\n")).on("go tool test2json", ok(pass))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	node := cancelDuringRun{fakeNode: n, cancel: cancel, errs: map[string]error{}}
@@ -516,8 +519,9 @@ func TestGoTestStepCancelledDuringARun(t *testing.T) {
 		}
 	}
 	bashSyntax(t, cleanup)
-	for _, w := range []string{"p=$(head -n1 /o/runs/TestA-02.pgid 2>/dev/null); case $p in ''|*[!0-9]*|0|1) echo none; exit 0;; esac;",
-		"grep -qx ended /o/runs/TestA-02.pgid", "pgrep -s $p -g $p", "kill -TERM -- -$p", "while [ $i -lt 2 ]", "kill -KILL -- -$p", "echo ended >>/o/runs/TestA-02.pgid"} {
+	// The cancel marker FIRST, then the pgid.
+	for _, w := range []string{": >/o/runs/TestA-02.cancel || exit 3; p=$(head -n1 /o/runs/TestA-02.pgid 2>/dev/null); case $p in ''|*[!0-9]*|0|1) echo none; exit 0;; esac;",
+		"if grep -q 'cancelled before start' /o/runs/TestA-02.pgid; then echo $p cancelled; exit 0; fi;", "grep -q '^ended' /o/runs/TestA-02.pgid", "pgrep -s $p -g $p", "kill -TERM -- -$p", "while [ $i -lt 2 ]", "kill -KILL -- -$p", "echo ended >>/o/runs/TestA-02.pgid"} {
 		if !strings.Contains(cleanup, w) {
 			t.Errorf("cleanup %q lacks %q", cleanup, w)
 		}
@@ -532,7 +536,8 @@ func TestGoTestStepCancelledDuringARun(t *testing.T) {
 	}
 	r2 := recs[1].Result["run"].(map[string]any)
 	if r2["n"] != float64(2) || r2["outcome"] != "unknown" || r2["pgid"] != float64(4242) || r2["leftover_signaled"] != float64(3) ||
-		r2["leftover_after_kill"] != float64(0) || !strings.Contains(fmt.Sprint(r2["reason"]), "interrupted") || !strings.Contains(fmt.Sprint(r2["reason"]), "the group: signaled") {
+		r2["leftover_after_kill"] != float64(0) || !strings.Contains(fmt.Sprint(r2["reason"]), "interrupted") || !strings.Contains(fmt.Sprint(r2["reason"]), "the group: signaled") ||
+		r2["cancelled_before_start"] != nil {
 		t.Errorf("the interrupted run's record %v", r2)
 	}
 	s := recs[2].Result
@@ -541,11 +546,37 @@ func TestGoTestStepCancelledDuringARun(t *testing.T) {
 	}
 }
 
+// Cancelled before the leader recorded a group (the cleanup set the marker
+// and found no pid; or the leader already saw the marker): the run's record
+// says cancelled before start.
+func TestGoTestStepCancelledBeforeStart(t *testing.T) {
+	for _, answer := range []string{"none\n", "4242 cancelled\n"} {
+		pass := `{"Action":"pass","Test":"TestA","Elapsed":1}` + "\n"
+		n := (&fakeNode{}).on("rev-parse HEAD", ok("abc\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
+			on("go list", ok("example.com/p\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
+			on("head -n1 /o/runs/TestA-02.pgid", ok(answer)).on("TestA-01.pgid && if", ok("0 4241 0 0\n")).on("go tool test2json", ok(pass))
+		ctx, cancel := context.WithCancel(context.Background())
+		node := cancelDuringRun{fakeNode: n, cancel: cancel, errs: map[string]error{}}
+		actx, p := deadlineCtx(t, node)
+		params := map[string]string{"product_src": "/p", "pkg": "./p", "tests": "TestA", "count": "3", "run_timeout_seconds": "60", "out_dir": "/o"}
+		if _, err := v3GoTest(ctx, actx, tr.Action{Node: "host", Params: params}); err == nil {
+			t.Fatalf("%q: no error", answer)
+		}
+		cancel()
+		actx.History.Close()
+		recs := goTestHistory(t, p)
+		r2 := recs[1].Result["run"].(map[string]any)
+		if r2["n"] != float64(2) || r2["cancelled_before_start"] != true || r2["leftover_signaled"] != float64(0) {
+			t.Errorf("%q: the run's record %v", answer, r2)
+		}
+	}
+}
+
 // The teardown: every recorded group whose end is not recorded is ended by
 // group id; a group already ended or never recorded is listed as such; a
 // member left after the KILL, or an answer that cannot be read, fails it.
 func TestGoTestTeardown(t *testing.T) {
-	list := "/o/runs/TestA-01.pgid\n/o/runs/TestA-02.pgid\n/o/runs/TestB-01.pgid\n"
+	list := "/o/runs/TestA-01\n/o/runs/TestA-02\n/o/runs/TestB-01\n/o/runs/TestB-02\n"
 	run := func(n *fakeNode) (error, map[string]any) {
 		actx, p := deadlineCtx(t, n)
 		_, err := v3GoTestTeardown(context.Background(), actx, tr.Action{Node: "host", Params: map[string]string{"out_dir": "/o/", "group_grace_seconds": "3"}})
@@ -556,7 +587,7 @@ func TestGoTestTeardown(t *testing.T) {
 		}
 		return err, recs[0].Result
 	}
-	n := (&fakeNode{}).on("for f in /o/runs/*.pgid", ok(list)).on("TestA-01.pgid", ok("4300 2 0\n")).on("TestA-02.pgid", ok("4301 ended\n")).on("TestB-01.pgid", ok("none\n"))
+	n := (&fakeNode{}).on("for f in /o/runs/*.launch /o/runs/*.pgid", ok(list)).on("TestA-01.pgid", ok("4300 2 0\n")).on("TestA-02.pgid", ok("4301 ended\n")).on("TestB-01.pgid", ok("none\n")).on("TestB-02.pgid", ok("4303 cancelled\n"))
 	err, res := run(n)
 	if err != nil || res["residue"] != float64(0) {
 		t.Fatalf("%v %v", err, res)
@@ -566,21 +597,24 @@ func TestGoTestTeardown(t *testing.T) {
 		m := g.(map[string]any)
 		states = append(states, fmt.Sprintf("%v:%v:%v:%v", m["file"], m["pgid"], m["state"], m["leftover_signaled"]))
 	}
-	if got := strings.Join(states, " "); got != "TestA-01.pgid:4300:signaled:2 TestA-02.pgid:4301:ended:0 TestB-01.pgid:0:none:0" {
+	if got := strings.Join(states, " "); got != "TestA-01:4300:signaled:2 TestA-02:4301:ended:0 TestB-01:0:none:0 TestB-02:4303:cancelled:0" {
 		t.Errorf("groups %q", got)
 	}
 	for _, c := range n.calls {
 		bashSyntax(t, c)
+		if strings.Contains(c, "head -n1") && !strings.HasPrefix(c, ": >/o/runs/Test") {
+			t.Errorf("the teardown reads a pgid before it sets the cancel marker: %q", c)
+		}
 	}
-	err, res = run((&fakeNode{}).on("for f in /o/runs/*.pgid", ok("/o/runs/TestA-01.pgid\n")).on("TestA-01.pgid", ok("4302 1 1\n")))
+	err, res = run((&fakeNode{}).on("for f in /o/runs/*.launch /o/runs/*.pgid", ok("/o/runs/TestA-01\n")).on("TestA-01.pgid", ok("4302 1 1\n")))
 	if err == nil || res["residue"] != float64(1) {
 		t.Errorf("a member left after the KILL: %v %v", err, res)
 	}
-	err, _ = run((&fakeNode{}).on("for f in /o/runs/*.pgid", ok("/o/runs/TestA-01.pgid\n")).on("TestA-01.pgid", ok("what\n")))
+	err, _ = run((&fakeNode{}).on("for f in /o/runs/*.launch /o/runs/*.pgid", ok("/o/runs/TestA-01\n")).on("TestA-01.pgid", ok("what\n")))
 	if err == nil {
 		t.Error("an unreadable answer passed")
 	}
-	err, res = run((&fakeNode{}).on("for f in /o/runs/*.pgid", ok("")))
+	err, res = run((&fakeNode{}).on("for f in /o/runs/*.launch /o/runs/*.pgid", ok("")))
 	if err != nil || len(res["groups"].([]any)) != 0 {
 		t.Errorf("no group recorded: %v %v", err, res)
 	}
@@ -745,5 +779,97 @@ func TestGoTestTeardownEndsALeftGroupForReal(t *testing.T) {
 	g := recs[0].Result["groups"].([]any)[0].(map[string]any)
 	if g["pgid"] != float64(pgid) || g["state"] != "signaled" || g["leftover_signaled"] != float64(1) || g["leftover_after_kill"] != float64(0) || recs[0].Result["residue"] != float64(0) {
 		t.Errorf("teardown record %v", recs[0].Result)
+	}
+}
+
+// Red control, for real (the late leader): the group leader is held (the
+// test hook) before it records its pid; the step is cancelled while it
+// holds, the teardown runs, then the leader is released. It must see the
+// cancel marker and never start the test: no "started" file in the run's
+// TMPDIR, its .pgid says cancelled before start, no member of its group
+// remains, and the run's record says cancelled before start.
+func TestGoTestLateLeaderNeverStartsForReal(t *testing.T) {
+	linuxGroups(t)
+	dir := filepath.ToSlash(t.TempDir())
+	src := goTestModule(t, dir, `//go:build gtcase
+
+package p
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestStart(t *testing.T) {
+	if err := os.WriteFile(filepath.Join(os.TempDir(), "started"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+`)
+	out, release := dir+"/out", dir+"/release"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for i := 0; i < 6000; i++ {
+			if _, err := os.Stat(release + ".waiting"); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	actx, p := deadlineCtx(t, bashNode{})
+	params := map[string]string{"product_src": src, "pkg": "./p", "tests": "TestStart", "count": "1", "run_timeout_seconds": "60",
+		"out_dir": out, "tags": "gtcase", "group_grace_seconds": "1", "test_hold_until": release}
+	if _, err := v3GoTest(ctx, actx, tr.Action{Node: "host", Params: params}); err == nil {
+		t.Fatal("the cancelled step answered no error")
+	}
+	if _, err := v3GoTestTeardown(context.Background(), actx, tr.Action{Node: "host", Params: map[string]string{"out_dir": out, "group_grace_seconds": "1"}}); err != nil {
+		t.Fatalf("teardown: %v", err)
+	}
+	actx.History.Close()
+	if err := os.WriteFile(release, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pgidFile := out + "/runs/TestStart-01.pgid"
+	var pg []byte
+	for i := 0; i < 1000; i++ {
+		pg, _ = os.ReadFile(pgidFile)
+		if strings.Contains(string(pg), "ended: cancelled before start") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(string(pg), "ended: cancelled before start") {
+		t.Fatalf("the released leader's .pgid %q", pg)
+	}
+	time.Sleep(time.Second)
+	if _, err := os.Stat(out + "/tmp/TestStart-01/started"); err == nil {
+		t.Error("the test started after the step was cancelled")
+	}
+	var pgid int
+	fmt.Sscan(strings.SplitN(string(pg), "\n", 2)[0], &pgid)
+	if pgid <= 1 {
+		t.Fatalf("pgid %q", pg)
+	}
+	if m := groupMembers(pgid); m != "" {
+		t.Errorf("group %d still has members %q", pgid, m)
+	}
+	var run map[string]any
+	var td map[string]any
+	for _, r := range goTestHistory(t, p) {
+		switch r.Verb {
+		case "go_test_run":
+			run = r.Result["run"].(map[string]any)
+		case "go_test_teardown":
+			td = r.Result
+		}
+	}
+	if run == nil || run["cancelled_before_start"] != true {
+		t.Errorf("the run's record %v", run)
+	}
+	if td == nil || td["residue"] != float64(0) {
+		t.Errorf("the teardown's record %v", td)
 	}
 }
