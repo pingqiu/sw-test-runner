@@ -156,3 +156,18 @@ func TestFormatGateOpIDsAreTheModelsActions(t *testing.T) {
 		}
 	}
 }
+
+// A typed preview needs its admission field: exit 0 with JSON that decodes
+// but carries no boolean admitted ({}, null, an unrelated object, a wrong
+// type, null admitted) is unknown, never a refusal.
+func TestForcePreviewTypedNeedsABooleanAdmission(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"code":"FailedPrecondition"}`, `{"admitted":"false","code":"FailedPrecondition"}`,
+		`{"admitted":null,"code":"FailedPrecondition"}`, `{"admitted":0}`, `[]`, `"x"`} {
+		if out, res := forcePreviewTypedOutcome(0, body, ""); out != tr.OutcomeUnknown {
+			t.Errorf("%s: %s %v, want unknown", body, out, res)
+		}
+	}
+	if out, _ := forcePreviewTypedOutcome(0, `{"admitted":false}`, ""); out != tr.OutcomeRefused {
+		t.Errorf("admitted false: %s, want refused", out)
+	}
+}

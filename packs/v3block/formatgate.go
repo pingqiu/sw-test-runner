@@ -60,6 +60,16 @@ type finalizeJSON struct {
 	Message     string `json:"message"`
 }
 
+// previewJSON is the typed answer of `force-move --dry-run --json`
+// (cmd/sw-block/workspace.go workspaceForceMoveAnswer): admitted must be
+// present and boolean.
+type previewJSON struct {
+	Admitted *bool  `json:"admitted"`
+	Until    string `json:"until"`
+	Code     string `json:"code"`
+	Reason   string `json:"reason"`
+}
+
 // finalizeTypedReason is the master's typed reason of the hosts refusal
 // (core/rpc/lifecycleclient ReasonFormatHostsTooOld).
 const finalizeTypedReason = "FORMAT_HOSTS_TOO_OLD"
@@ -143,7 +153,7 @@ func retireHostOutcome(server string, exit int, stdout, stderr string) (string, 
 // carries one, is typed_reason; the preview's reason text is never read.
 func forcePreviewTypedOutcome(exit int, stdout, stderr string) (string, map[string]any) {
 	res := map[string]any{"exit": exit, "answer": "json"}
-	var a forceMoveJSON
+	var a previewJSON
 	decoded := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &a) == nil
 	if decoded {
 		res["code"] = a.Code
@@ -152,11 +162,14 @@ func forcePreviewTypedOutcome(exit int, stdout, stderr string) (string, map[stri
 		}
 	}
 	if exit == 0 {
-		if !decoded {
-			res["detail"] = "the --json answer does not decode: " + firstLine(stdout)
+		// Only an answer that carries a boolean admitted is a typed
+		// preview: {}, null, an unrelated object or a wrong type decode
+		// (or not) without one, and are no refusal.
+		if !decoded || a.Admitted == nil {
+			res["detail"] = "the --json answer carries no boolean admitted: " + firstLine(stdout)
 			return tr.OutcomeUnknown, res
 		}
-		if a.Admitted {
+		if *a.Admitted {
 			return tr.OutcomeOK, res
 		}
 		res["reason"] = "refused"
