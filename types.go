@@ -1,6 +1,7 @@
 package testrunner
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -163,10 +164,33 @@ type Action struct {
 }
 
 // StepWhen is a step's condition: the run var Var (declared in the
-// scenario's env) equals Equals.
+// scenario's env) equals Equals, or, when In is given, is one of In (then
+// Equals is not given).
 type StepWhen struct {
-	Var    string `yaml:"var" json:"var"`
-	Equals string `yaml:"equals" json:"equals"`
+	Var    string   `yaml:"var" json:"var"`
+	Equals string   `yaml:"equals" json:"equals"`
+	In     []string `yaml:"in,omitempty" json:"in,omitempty"`
+}
+
+// Holds reports whether the run var's value v satisfies the condition.
+func (w *StepWhen) Holds(v string) bool {
+	if w.In != nil {
+		for _, x := range w.In {
+			if x == v {
+				return true
+			}
+		}
+		return false
+	}
+	return v == w.Equals
+}
+
+// String is the condition as a reader writes it.
+func (w *StepWhen) String() string {
+	if w.In != nil {
+		return fmt.Sprintf("%s in %q", w.Var, w.In)
+	}
+	return fmt.Sprintf("%s = %q", w.Var, w.Equals)
 }
 
 // ArtifactSpec configures what to collect on failure.

@@ -384,15 +384,19 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// A step whose condition does not hold is skipped, and recorded so.
 	if w := act.When; w != nil {
 		got := resolveAction(Action{Params: map[string]string{"v": "{{ " + w.Var + " }}"}}, actx.Vars).Params["v"]
-		if got != w.Equals {
+		if !w.Holds(got) {
 			if actx.History != nil {
-				if err := actx.History.Observe(HistoryObserve, HistoryRecord{Client: "runner", Verb: "step_skipped",
-					Result: map[string]any{"action": act.Action, "when_var": w.Var, "when_equals": w.Equals, "value": got}}); err != nil {
+				res := map[string]any{"action": act.Action, "when_var": w.Var, "when_equals": w.Equals, "value": got}
+				if w.In != nil {
+					delete(res, "when_equals")
+					res["when_in"] = w.In
+				}
+				if err := actx.History.Observe(HistoryObserve, HistoryRecord{Client: "runner", Verb: "step_skipped", Result: res}); err != nil {
 					return ActionResult{Action: act.Action, Status: StatusFail, Error: err.Error()}
 				}
 			}
 			if actx.Log != nil {
-				actx.Log("  %s: skipped (%s is %q, not %q)", act.Action, w.Var, got, w.Equals)
+				actx.Log("  %s: skipped (%s is %q; the step needs %s)", act.Action, w.Var, got, w.String())
 			}
 			return ActionResult{Action: act.Action, Status: StatusSkip, Output: "skipped: " + w.Var + " is " + got}
 		}

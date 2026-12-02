@@ -81,7 +81,8 @@ const desc = head + `
  "exceptions": [{"action": "p_attach", "why": "a process start", "declarable_with": "a process step", "runner_deadline_seconds": 30}]}`
 
 func lookup(action, path, code, message string) (string, map[string]any) {
-	if code == "nope" || (code == "gone" && strings.Contains(message, "before")) || (code == "busy" && message == "later") {
+	if code == "nope" || (code == "gone" && strings.Contains(message, "before")) || (code == "busy" && message == "later") ||
+		(code == "1" && path == "finalize" && strings.Contains(message, "refused: hosts too old: ")) {
 		return tr.OutcomeRefused, nil
 	}
 	if code == "reserved" {

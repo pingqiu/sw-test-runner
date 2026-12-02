@@ -98,6 +98,12 @@ type SeqStep struct {
 	ResultAnswered    map[string]Value  `json:"result_answered,omitempty"`
 	Result            map[string]Value  `json:"result,omitempty"`
 	OnOKSet           map[string]string `json:"on_ok_set,omitempty"`
+	// RefusedBeforeChange, on the changing step only (ChangesFrom), is the
+	// cite that the product refuses this call before it writes anything: a
+	// refusal the table decides for this step's own answer then stands as
+	// refused (no earlier step changed state). Any other failure of the
+	// step is still unknown.
+	RefusedBeforeChange string `json:"refused_before_change,omitempty"`
 	// device_disconnect: the declared device resolver, and the record of it
 	Resolver  string            `json:"resolver,omitempty"`
 	Observe   *DisconnectRecord `json:"observe,omitempty"`
@@ -247,6 +253,9 @@ func (f *File) checkSequence(a *Action, keys, run map[string]bool) error {
 		}
 		seen[st.Name] = true
 		changes = changes || st.Name == q.ChangesFrom
+		if st.RefusedBeforeChange != "" && (st.Name != q.ChangesFrom || st.Kind != "command") {
+			return fmt.Errorf("%s: refused_before_change is the changing command step's only (changes_from %q)", at, q.ChangesFrom)
+		}
 		base := defined(captured)
 		if err := base(st.Netns); err != nil {
 			return fmt.Errorf("%s: netns: %w", at, err)
@@ -446,7 +455,7 @@ func (x *Executor) sequence(s *scope, actx *tr.ActionContext, act tr.Action, a *
 				continue
 			}
 			res["detail"] = prefix[i] + detail
-			if changed {
+			if changed && !(outcome == tr.OutcomeRefused && st.RefusedBeforeChange != "" && st.Name == a.Sequence.ChangesFrom) {
 				outcome = tr.OutcomeUnknown
 			}
 			return outcome, res
@@ -612,7 +621,10 @@ func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep
 			outcome, detail, _ = DecodeErrorBody(x.Lookup, action, j.Path, stdout, code)
 		case "exit_code":
 			if code != 0 {
-				outcome, _ = x.Lookup(action, j.Path, strconv.Itoa(code), "")
+				// The table sees stderr as the answer's message: a row
+				// that refuses this exit only for the product's text
+				// (message_contains) holds for that text alone.
+				outcome, _ = x.Lookup(action, j.Path, strconv.Itoa(code), strings.TrimSpace(stderr))
 				if outcome == tr.OutcomeRefusedEffect {
 					outcome = tr.OutcomeRefused
 				}

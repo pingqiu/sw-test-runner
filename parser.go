@@ -213,6 +213,9 @@ func validate(s *Scenario) error {
 				if _, ok := s.Env[w.Var]; !ok || w.Var == "" {
 					return fmt.Errorf("phase %q, action %d (%s): when names the run var %q, which env does not declare", phase.Name, i, act.Action, w.Var)
 				}
+				if w.In != nil && (len(w.In) == 0 || w.Equals != "") {
+					return fmt.Errorf("phase %q, action %d (%s): when gives in with no value, or both in and equals", phase.Name, i, act.Action)
+				}
 			}
 			// Validate target references.
 			if act.Target != "" {
@@ -330,7 +333,7 @@ func ValidateVars(s *Scenario, r *Registry) []error {
 	for _, phase := range s.Phases {
 		for i, act := range phase.Actions {
 			anyOf := r.RequiredVars(act.Action)
-			if len(anyOf) == 0 || (act.When != nil && s.Env[act.When.Var] != act.When.Equals) {
+			if len(anyOf) == 0 || (act.When != nil && !act.When.Holds(s.Env[act.When.Var])) {
 				continue
 			}
 			ok := false
