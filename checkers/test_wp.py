@@ -45,14 +45,20 @@ class Hist:
         self.complete(s, outcome, result)
         return s
 
-    def cut(self, vol, pause, outcome='ok', noop=False, stats=None, load=False):
-        """A cut whose ok answer carries stats.barrierPauseNs = pause (None:
-        the stats lack it); load: a fill of client c2 is in flight over it.
-        The cut's invoke seq."""
+    def cut(self, vol, pause, outcome='ok', noop=False, stats=None, load=False, sync=0, ops=None):
+        """A cut whose ok answer carries stats.barrierPauseNs = pause and
+        stats.syncNs = sync, the in-pause sync (None: the stats lack it; the
+        product sends syncNs with every ok cut, so 0 by default), and
+        stats.pauseCandidateOps = ops when not None; load: a fill of client
+        c2 is in flight over it. The cut's invoke seq."""
         if stats is None:
             stats = {'candidateChunks': 1, 'uploadedChunks': 1}
             if pause is not None:
                 stats['barrierPauseNs'] = pause
+            if sync is not None:
+                stats['syncNs'] = sync
+            if ops is not None:
+                stats['pauseCandidateOps'] = ops
         res = {'stats': stats, 'noop': noop} if outcome == 'ok' else {'detail': 'x'}
         f = self.invoke('fill', vol, client='c2', args={'round': 'p'}) if load else None
         s = self.invoke('cut', vol, args={'timeout_seconds': 60})
@@ -61,12 +67,16 @@ class Hist:
             self.complete(f)
         return s
 
-    def observe(self, vol, cut_seq, pause=None, proc='p1', last_cut=True):
+    def observe(self, vol, cut_seq, pause=None, proc='p1', last_cut=True, sync=0, ops=None):
         lc = None
         if cut_seq and last_cut:
             lc = {'CandidateChunks': 1, 'UploadedChunks': 1}
             if pause is not None:
                 lc['BarrierPauseNs'] = pause
+            if sync is not None:
+                lc['SyncNs'] = sync
+            if ops is not None:
+                lc['PauseCandidateOps'] = ops
         res = {'holder': {'process_id': proc}, 'chunk_stats': {'CutSeq': cut_seq, 'LastCut': lc, 'DirtyChunks': 0}}
         return self._add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'from_mono_ns': self.t + 1, 'result': res})
 
@@ -315,6 +325,174 @@ class Count(unittest.TestCase):
         self.assertIn('idle: 1 cut(s), max 0 ns', text(v))
 
 
+class PauseMinusSync(unittest.TestCase):
+    """W is 4 ms plus one device flush of the dirty tail since the
+    pre-barrier sync: per cut, BarrierPauseNs - SyncNs (SyncNs, the device
+    sync inside the pause) must be at most 4 ms, idle and under load. A
+    total over 4 ms whose excess is all in-pause sync is a named finding,
+    not a FAIL; a cut whose SyncNs is not recorded is UNKNOWN (never a PASS
+    by subtracting zero); per-candidate work in the pause FAILS."""
+
+    def two(self, idle, loaded):
+        """An idle cut and a cut under load, each (pause, sync[, ops]), each
+        seen again by an observation. The two cuts' invoke seqs."""
+        h = Hist()
+        h.observe('v1', 0)
+        out = []
+        for k, (spec, load) in enumerate(((idle, False), (loaded, True))):
+            pause, sync = spec[0], spec[1]
+            ops = spec[2] if len(spec) > 2 else None
+            out.append(h.cut('v1', pause, sync=sync, ops=ops, load=load))
+            h.observe('v1', k + 1, pause, sync=sync, ops=ops)
+        return h.end(), out
+
+    def test_red_loaded_total_over_w_all_sync_passes_with_the_finding(self):
+        # Mutant red: judging the total (7 ms > 4 ms) FAILS this.
+        h, (_, s) = self.two((1 * MS, 200000), (7 * MS, 5 * MS))
+        v = judge(h)
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
+        line = [x for x in v['findings'] if 'total over W by the in-pause sync only' in x]
+        self.assertEqual(len(line), 1, v)
+        self.assertIn('cut seq %d' % s, line[0])
+        self.assertIn('pause 7000000 ns, sync 5000000 ns, pause-sync 2000000 ns', line[0])
+        self.assertIn('under load', line[0])
+        # SyncNs on its own per cut, and its maximum per class.
+        self.assertIn('max sync 200000 ns', [x for x in v['findings'] if x.startswith('idle:')][0])
+        self.assertIn('max sync 5000000 ns', [x for x in v['findings'] if x.startswith('under load:')][0])
+        self.assertTrue(any(('cut seq %d' % s) in x and 'sync 5000000 ns' in x and 'pause-sync 2000000 ns' in x
+                            and 'total over W' not in x for x in v['findings']), v)
+
+    def test_red_loaded_pause_7_sync_2_fails(self):
+        # Mutant red: waiving any total whose excess holds some in-pause sync.
+        h, (_, s) = self.two((1 * MS, 0), (7 * MS, 2 * MS))
+        v = judge(h)
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        over = [x for x in v['findings'] if 'over W' in x and 'in-pause sync only' not in x]
+        self.assertEqual(len(over), 1, v)
+        self.assertIn('cut seq %d' % s, over[0])
+        self.assertIn('pause-sync 5000000 ns', over[0])
+        self.assertIn('under load', over[0])
+
+    def test_red_idle_pause_4_5_sync_0_4_fails(self):
+        # Mutant red: the same waiver; 4.5 - 0.4 = 4.1 ms > 4 ms.
+        h, (s, _) = self.two((4500000, 400000), (1 * MS, 0))
+        v = judge(h)
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        over = [x for x in v['findings'] if 'over W' in x and 'in-pause sync only' not in x]
+        self.assertEqual(len(over), 1, v)
+        self.assertIn('cut seq %d' % s, over[0])
+        self.assertIn('pause-sync 4100000 ns', over[0])
+        self.assertIn('idle', over[0])
+
+    def test_exactly_w_after_the_sync_passes(self):
+        h, _ = self.two((W + 3 * MS, 3 * MS), (W + 1, 1))
+        v = judge(h)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(len([x for x in v['findings'] if 'in-pause sync only' in x]), 2, v)
+
+    def test_red_sync_absent_is_unknown(self):
+        # Mutant red: subtracting 0 for an absent SyncNs PASSES the first
+        # (1 ms) and FAILS the second (5 ms); both are UNKNOWN.
+        for pause in (1 * MS, 5 * MS):
+            h, (s, _) = self.two((pause, None), (1 * MS, 0))
+            v = judge(h)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (pause, v))
+            self.assertTrue(any(('cut seq %d' % s) in x and 'syncNs' in x for x in v['findings']), v)
+
+    def test_red_an_observed_cut_without_its_sync_is_unknown(self):
+        # A cut only an observation shows, LastCut without SyncNs.
+        h = Hist()
+        h.observe('v1', 0)
+        h.cut('v1', 1 * MS)
+        h.observe('v1', 1, 1 * MS)
+        o = h.observe('v1', 2, 1 * MS, sync=None)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any(('observation seq %d' % o) in x and 'SyncNs' in x for x in v['findings']), v)
+
+    def test_red_an_observed_cut_judges_pause_minus_sync(self):
+        # Mutant red: judging the observation's total FAILS this.
+        h = Hist()
+        h.observe('v1', 0)
+        h.cut('v1', 1 * MS)
+        h.observe('v1', 1, 1 * MS)
+        o = h.observe('v1', 2, 7 * MS, sync=5 * MS)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any(('observation seq %d' % o) in x and 'in-pause sync only' in x for x in v['findings']), v)
+
+    def test_an_answer_without_the_sync_takes_its_observations(self):
+        # The same cut read twice: the observation carries the sync the
+        # answer lacks, so the cut is judged (the smaller sync, the larger
+        # pause: never a looser reading than either).
+        h = Hist()
+        h.observe('v1', 0)
+        h.cut('v1', 6 * MS, sync=None)
+        h.observe('v1', 1, 6 * MS, sync=3 * MS)
+        v = judge(h.end())
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 1), v)
+        h = Hist()
+        h.observe('v1', 0)
+        h.cut('v1', 6 * MS, sync=3 * MS)
+        h.observe('v1', 1, 6 * MS, sync=1 * MS)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('pause-sync 5000000 ns', text(v))
+
+    def test_red_a_sync_longer_than_its_pause_is_unknown(self):
+        # Mutant red: accepting it judges a negative pause-sync and PASSES.
+        h, (s, _) = self.two((1 * MS, 2 * MS), (1 * MS, 0))
+        v = judge(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any(('cut seq %d' % s) in x and 'longer than' in x for x in v['findings']), v)
+
+    def test_red_pause_candidate_ops_fail(self):
+        # Mutant red: ignoring PauseCandidateOps PASSES this (1 ms, sync 0).
+        h, (s, _) = self.two((1 * MS, 0, 3), (1 * MS, 0, 0))
+        v = judge(h)
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+        ops = [x for x in v['findings'] if 'per-candidate operation' in x]
+        self.assertEqual(len(ops), 1, v)
+        self.assertIn('cut seq %d' % s, ops[0])
+        self.assertIn('3 per-candidate operation(s)', ops[0])
+
+    def test_red_pause_candidate_ops_in_an_observation_fail(self):
+        h = Hist()
+        h.observe('v1', 0)
+        h.cut('v1', 1 * MS)
+        h.observe('v1', 1, 1 * MS)
+        o = h.observe('v1', 2, 1 * MS, ops=2)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(('observation seq %d' % o) in x and '2 per-candidate operation(s)' in x for x in v['findings']), v)
+
+    def test_pause_candidate_ops_not_carried_is_noted(self):
+        # The product at the actions' pin sends no pauseCandidateOps: not
+        # invented, the cuts without it named in a note.
+        v = judge(wp_pass_history())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('pauseCandidateOps not carried', text(v))
+
+    def test_reader_returns_the_sync_beside_the_pause(self):
+        r = pb.answer_pause({'kind': 'complete', 'outcome': 'ok',
+                             'result': {'stats': {'barrierPauseNs': 7 * MS, 'syncNs': 5 * MS, 'pauseCandidateOps': 0}}})
+        self.assertEqual((r['pause'], r['sync'], r['ops']), (7 * MS, 5 * MS, 0), r)
+        r = pb.answer_pause({'kind': 'complete', 'outcome': 'ok', 'result': {'stats': {'barrierPauseNs': 7 * MS}}})
+        self.assertEqual((r['pause'], r['sync'], r['ops']), (7 * MS, None, None), r)
+        self.assertIn('syncNs', r['sync_why'])
+        for bad in ('1', -1, True, 1.5):
+            r = pb.answer_pause({'kind': 'complete', 'outcome': 'ok', 'result': {'stats': {'barrierPauseNs': 7 * MS, 'syncNs': bad}}})
+            self.assertIsNone(r['sync'], bad)
+        h = Hist()
+        h.observe('v1', 1, 7 * MS, sync=5 * MS, ops=3)
+        proc, seq, r = pb.observed_cut(h.recs[-1])
+        self.assertEqual((proc, seq, r['pause'], r['sync'], r['ops']), ('p1', 1, 7 * MS, 5 * MS, 3), r)
+        h.observe('v1', 1, 7 * MS, sync=None)
+        _, _, r = pb.observed_cut(h.recs[-1])
+        self.assertEqual((r['pause'], r['sync'], r['ops']), (7 * MS, None, None), r)
+        self.assertIn('SyncNs', r['sync_why'])
+
+
 def loaded_cuts_history(gap=False):
     """The shape of v0-scale's loaded cuts: v3 created, attached, filled and
     cut once idle, each between observations; then three phases, each one
@@ -341,9 +519,9 @@ def loaded_cuts_history(gap=False):
             h.complete(w)
             if i == 2 and gap and k == 3:
                 cut = h.invoke('cut', 'v3', args={'timeout_seconds': 300})
-                h.complete(cut, 'ok', {'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 3 * MS}, 'noop': False})
+                h.complete(cut, 'ok', {'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 3 * MS, 'syncNs': 0}, 'noop': False})
             elif i == 4 and cut is not None and not (gap and k == 3):
-                h.complete(cut, 'ok', {'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 2 * MS + k}, 'noop': False})
+                h.complete(cut, 'ok', {'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 2 * MS + k, 'syncNs': 0}, 'noop': False})
         h.observe('v3', 1 + k, (3 * MS) if gap and k == 3 else (2 * MS + k))
     return h.end()
 

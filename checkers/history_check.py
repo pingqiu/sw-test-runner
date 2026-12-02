@@ -310,28 +310,44 @@ code is 0 only when every checker passes.
       with no write or no look is UNKNOWN ("short master outage not exercised
       in window"). Reported: "short master outages judged: <n>". FAIL (not
       exercised) when the history holds no ok kill of the master.
-  WP  the guest write pause of one cut's barrier is within the product's
-      budget W (the reader's WRITE_PAUSE_BUDGET_NS, a constant no run can
-      loosen; block: 4 ms, the v1.1 cost table), as the maximum over the run.
+  WP  the guest write pause of one cut's barrier, less the device sync
+      inside that pause, is within the product's budget W (the reader's
+      WRITE_PAUSE_BUDGET_NS, a constant no run can loosen; block: 4 ms plus
+      one device flush of the dirty tail since the pre-barrier sync, the
+      v1.1 cost table). Per cut the judged value is pause - sync
+      (BarrierPauseNs - SyncNs; SyncNs runs from the barrier lock to after
+      the sync, inside the pause), idle and under load.
       Sources, typed only: every ok answer of the reader's
-      WRITE_PAUSE_VERBS (answer_pause), and every observation's last cut
-      (observed_cut: the holder process, its cut count and the cut's
-      pause). A reading of the same process and count as the reading
-      before it is the same cut, counted once; a reading whose count rose
-      by exactly the number of ok cut operations between it and the
-      reading before it is the last of those operations' cut, counted once
-      (the larger value judged, a difference noted); any other rise is a
-      cut of its own. A cut is under load when a guest I/O operation (the
-      reader's GUEST_LOAD_VERBS) of its volume was in flight over its
-      interval (an answered cut: its invoke to its completion; a cut seen
-      only in an observation: over the whole span since the reading
-      before), idle when none was, else not placed (measured, in neither
-      class). FAIL naming every cut over W with its value; otherwise
-      UNKNOWN (never PASS) when no ok cut carries its pause, when an ok cut
-      or a counted cut lacks it, when no idle cut is measured, or when the
-      history holds guest I/O and no cut under load is measured; else PASS.
-      The per-class maxima are reported. WP gates a run only where a
-      scenario names it in --checkers (NAMED_ONLY).
+      WRITE_PAUSE_VERBS (answer_pause: the pause, the in-pause sync and the
+      per-candidate operations in the pause), and every observation's last
+      cut (observed_cut: the holder process, its cut count and the same
+      three values of the cut). A reading of the same process and count as
+      the reading before it is the same cut, counted once; a reading whose
+      count rose by exactly the number of ok cut operations between it and
+      the reading before it is the last of those operations' cut, counted
+      once (the larger pause, the smaller sync and the larger operation
+      count judged, a difference noted); any other rise is a cut of its
+      own. A cut is under load when a guest I/O operation (the reader's
+      GUEST_LOAD_VERBS) of its volume was in flight over its interval (an
+      answered cut: its invoke to its completion; a cut seen only in an
+      observation: over the whole span since the reading before), idle
+      when none was, else not placed (measured, in neither class). FAIL
+      naming every cut whose pause - sync is over W with its pause, sync
+      and pause - sync, and every cut with per-candidate operations in the
+      pause (PauseCandidateOps > 0: the pause must do O(1) work); a total
+      over W whose excess is all in-pause sync is a named finding ("total
+      over W by the in-pause sync only: pause X, sync Y, pause-sync Z"),
+      not a FAIL. Otherwise UNKNOWN (never PASS) when no ok cut carries its
+      pause, when an ok cut or a counted cut lacks it, when a measured cut's
+      sync is not recorded (never a PASS by subtracting zero) or is longer
+      than its pause (the record contradicts itself), when no idle cut is
+      measured, or when the history holds guest I/O and no cut under load
+      is measured; else PASS. Reported: each cut's pause, sync and pause -
+      sync, and per class the maxima of pause - sync, of sync and of pause;
+      cuts whose answer or observation carries no PauseCandidateOps (a
+      product build that sends none) are noted, the value never invented.
+      WP gates a run only where a scenario names it in --checkers
+      (NAMED_ONLY).
   GT  named product tests, each run K times in its own process (the reader's
       GO_TEST_VERB summary of a v3_go_test step, and its GO_TEST_RUN_VERB
       record of each run): per test, FAIL when any run did not pass (a
@@ -4014,9 +4030,31 @@ def _work(inv, comp):
     return inv['mono_ns'], (comp['mono_ns'] if comp is not None else float('inf'))
 
 
+def _wp_cut(name, cls, rd):
+    """One measured cut of WP from a reading (answer_pause, observed_cut)."""
+    return {'name': name, 'cls': cls, 'ns': rd['pause'], 'sync': rd['sync'], 'sync_why': rd['sync_why'], 'ops': rd['ops']}
+
+
+def _wp_merge(c, rd, oname, notes):
+    """A second reading rd (an observation's, oname) of the same cut c: the
+    larger pause, the smaller in-pause sync and the larger count of
+    per-candidate operations are judged (never a looser reading than
+    either); a difference is noted."""
+    ns, sync, ops = rd['pause'], rd['sync'], rd['ops']
+    if ns != c['ns']:
+        notes.append(Note('%s: its answer says %d ns, %s says %d ns: the larger is judged' % (c['name'], c['ns'], oname, ns)))
+        c['ns'] = max(c['ns'], ns)
+    if sync is not None and sync != c['sync']:
+        if c['sync'] is not None:
+            notes.append(Note('%s: its answer says sync %d ns, %s says sync %d ns: the smaller is judged' % (c['name'], c['sync'], oname, sync)))
+        c['sync'] = sync if c['sync'] is None else min(c['sync'], sync)
+    if ops is not None:
+        c['ops'] = ops if c['ops'] is None else max(c['ops'], ops)
+
+
 def wp(recs):
-    """WP, the guest write pause of one cut's barrier against the product's
-    budget W (see WP above)."""
+    """WP, the guest write pause of one cut's barrier less its in-pause
+    sync against the product's budget W (see WP above)."""
     budget = getattr(PRODUCT, 'WRITE_PAUSE_BUDGET_NS', None)
     if not isinstance(budget, int) or not all(hasattr(PRODUCT, n) for n in ('WRITE_PAUSE_VERBS', 'GUEST_LOAD_VERBS', 'answer_pause', 'observed_cut')):
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no write-pause budget or reader: WP not judged']}
@@ -4037,7 +4075,11 @@ def wp(recs):
     def loaded(seqs):
         return 'under load (guest I/O seq %s in flight)' % ', '.join(map(str, seqs))
 
-    cuts, unknown, not_ok = [], [], 0
+    def ops_over(name, cls, ops):
+        return ('%s: %s: %d per-candidate operation(s) in the pause (PauseCandidateOps): the pause must do O(1) work'
+                % (name, cls, ops))
+
+    cuts, unknown, not_ok, unmeasured_ops = [], [], 0, []
     answered = {}   # volume -> [{start, end, cut: index into cuts or None, cls, name}] of each ok cut operation
     for inv, comp in ops_:
         if inv['verb'] not in verbs:
@@ -4050,13 +4092,15 @@ def wp(recs):
         lo, hi = _work(inv, comp)
         ld = in_flight(vol, lo, hi)
         cls = loaded(ld) if ld else 'idle'
-        ns, why = PRODUCT.answer_pause(comp)
+        rd = PRODUCT.answer_pause(comp)
         entry = {'start': lo, 'end': hi, 'cut': None, 'cls': cls, 'name': name}
-        if ns is None:
-            unknown.append(Coverage('%s: ok, its write pause not measured: %s' % (name, why), 'unknown_unobserved'))
+        if rd['pause'] is None:
+            unknown.append(Coverage('%s: ok, its write pause not measured: %s' % (name, rd['pause_why']), 'unknown_unobserved'))
+            if rd['ops']:
+                unmeasured_ops.append(ops_over(name, cls, rd['ops']))
         else:
             entry['cut'] = len(cuts)
-            cuts.append({'name': name, 'ns': ns, 'cls': cls})
+            cuts.append(_wp_cut(name, cls, rd))
         answered.setdefault(vol, []).append(entry)
     notes, prev = [], {}   # prev: volume -> (observation, process, cut seq) of its last reading of the cut count
     for r in recs:
@@ -4066,7 +4110,8 @@ def wp(recs):
         if oc is None:
             continue
         vol = r['volume']
-        proc, seq, ns, why = oc
+        proc, seq, rd = oc
+        ns = rd['pause']
         p = prev.get(vol)
         prev[vol] = (r, proc, seq)
         if seq == 0 or (p is not None and p[1] == proc and p[2] == seq):
@@ -4084,12 +4129,9 @@ def wp(recs):
                 continue
             if e['cut'] is None:
                 e['cut'] = len(cuts)
-                cuts.append({'name': '%s (its pause read by %s)' % (e['name'], oname), 'ns': ns, 'cls': e['cls']})
+                cuts.append(_wp_cut('%s (its pause read by %s)' % (e['name'], oname), e['cls'], rd))
                 continue
-            c = cuts[e['cut']]
-            if ns != c['ns']:
-                notes.append(Note('%s: its answer says %d ns, %s says %d ns: the larger is judged' % (c['name'], c['ns'], oname, ns)))
-                c['ns'] = max(c['ns'], ns)
+            _wp_merge(cuts[e['cut']], rd, oname, notes)
             continue
         # The count may have risen by more cuts than the answers between the
         # readings and this reading's last cut account for (a capture
@@ -4107,25 +4149,73 @@ def wp(recs):
                                     '%d cut(s) whose write pause nobody measured'
                                     % (oname, seq - base, 'observation seq %d' % p[0]['seq'] if base else 'the process start',
                                        measured, own, skipped), 'unknown_unobserved'))
-        if ns is None:
-            unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, why), 'unknown_unobserved'))
-            continue
         # A cut no answer measured: it fell between the reading before and
         # this one; under load only when a guest I/O operation was in flight
         # over that whole span, idle only when none touched it.
         ld, whole = in_flight(vol, lo, hi), throughout(vol, lo, hi)
         cls = 'idle' if not ld else (loaded(whole) if whole else 'not placed')
-        cuts.append({'name': '%s, a cut after seq %s' % (oname, p[0]['seq'] if p is not None else 'the start'), 'ns': ns, 'cls': cls})
+        cname = '%s, a cut after seq %s' % (oname, p[0]['seq'] if p is not None else 'the start')
+        if ns is None:
+            unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, rd['pause_why']), 'unknown_unobserved'))
+            if rd['ops']:
+                unmeasured_ops.append(ops_over(cname, cls, rd['ops']))
+            continue
+        cuts.append(_wp_cut(cname, cls, rd))
+    # Each cut judged: its pause less its in-pause sync (pause-sync) against
+    # W; a cut whose sync is not recorded, or longer than its pause, is not
+    # judged (never a PASS by subtracting zero).
+    over, ops_fail, per_cut, sync_only, no_ops = [], list(unmeasured_ops), [], [], []
+    for c in cuts:
+        if c['ops'] is None:
+            no_ops.append(c['name'])
+        elif c['ops'] > 0:
+            ops_fail.append(ops_over(c['name'], c['cls'], c['ops']))
+        ops_text = ', PauseCandidateOps %d' % c['ops'] if c['ops'] is not None else ''
+        if c['sync'] is None:
+            c['net'] = None
+            unknown.append(Coverage('%s: write pause %d ns, its in-pause sync not recorded (%s): not judged against W, never a PASS by subtracting 0'
+                                    % (c['name'], c['ns'], c['sync_why']), 'unknown_unobserved'))
+            per_cut.append(Note('%s: %s: pause %d ns, sync not recorded%s' % (c['name'], c['cls'], c['ns'], ops_text)))
+            continue
+        if c['sync'] > c['ns']:
+            c['net'] = None
+            unknown.append(Coverage('%s: in-pause sync %d ns longer than its write pause %d ns: the record contradicts itself, not judged'
+                                    % (c['name'], c['sync'], c['ns']), 'unknown_unobserved'))
+            per_cut.append(Note('%s: %s: pause %d ns, sync %d ns (longer than the pause)%s' % (c['name'], c['cls'], c['ns'], c['sync'], ops_text)))
+            continue
+        c['net'] = c['ns'] - c['sync']
+        per_cut.append(Note('%s: %s: pause %d ns, sync %d ns, pause-sync %d ns%s' % (c['name'], c['cls'], c['ns'], c['sync'], c['net'], ops_text)))
+        if c['net'] > budget:
+            over.append('%s: %s: write pause %d ns, in-pause sync %d ns, pause-sync %d ns over W = %d ns (%s)'
+                        % (c['name'], c['cls'], c['ns'], c['sync'], c['net'], budget, rule))
+        elif c['ns'] > budget:
+            sync_only.append(Note('%s: %s: total over W by the in-pause sync only: pause %d ns, sync %d ns, pause-sync %d ns (W = %d ns)'
+                                  % (c['name'], c['cls'], c['ns'], c['sync'], c['net'], budget)))
     groups = (('idle', [c for c in cuts if c['cls'] == 'idle']),
               ('under load', [c for c in cuts if c['cls'].startswith('under load')]),
               ('not placed (guest I/O in flight over part of the span the cut fell in)', [c for c in cuts if c['cls'] == 'not placed']))
     for label, cs in groups:
-        top = max(cs, key=lambda c: c['ns']) if cs else None
-        notes.append(Note('%s: %d cut(s)%s' % (label, len(cs), ', max %d ns (%s)' % (top['ns'], top['name']) if top else '')))
-    notes.append(Note('W = %d ns (%s); cuts measured: %d; cut operations not ok, not measured: %d' % (budget, rule, len(cuts), not_ok)))
-    over = ['%s: %s: write pause %d ns over W = %d ns (%s)' % (c['name'], c['cls'], c['ns'], budget, rule) for c in cuts if c['ns'] > budget]
-    if over:
-        return {'verdict': 'FAIL', 'judged': len(cuts), 'findings': over + unknown + notes}
+        judged_ = [c for c in cs if c['net'] is not None]
+        parts = []
+        if judged_:
+            top = max(judged_, key=lambda c: c['net'])
+            parts.append(', max %d ns pause-sync (%s)' % (top['net'], top['name']))
+            top = max(judged_, key=lambda c: c['sync'])
+            parts.append('; max sync %d ns (%s)' % (top['sync'], top['name']))
+        if cs:
+            top = max(cs, key=lambda c: c['ns'])
+            parts.append('; max pause %d ns (%s)' % (top['ns'], top['name']))
+            if len(judged_) < len(cs):
+                parts.append('; %d not judged (sync not recorded or longer than the pause)' % (len(cs) - len(judged_)))
+        notes.append(Note('%s: %d cut(s)%s' % (label, len(cs), ''.join(parts))))
+    if no_ops:
+        notes.append(Note('pauseCandidateOps not carried by %d of %d cut(s) (a product build that sends none): per-candidate work '
+                          'in the pause not judged for %s%s' % (len(no_ops), len(cuts), ', '.join(no_ops[:3]), ', ...' if len(no_ops) > 3 else '')))
+    notes.append(Note('W = %d ns (%s), judged per cut as write pause - in-pause sync; cuts measured: %d; cut operations not ok, not measured: %d'
+                      % (budget, rule, len(cuts), not_ok)))
+    notes = sync_only + per_cut + notes
+    if over or ops_fail:
+        return {'verdict': 'FAIL', 'judged': len(cuts), 'findings': over + ops_fail + unknown + notes}
     if not cuts and not unknown:
         return {'verdict': 'UNKNOWN', 'judged': 0,
                 'findings': [Coverage('no ok cut carries its write pause (%s): WP not exercised' % ', '.join(verbs))] + notes}

@@ -314,3 +314,21 @@ producer/adapter writers remain unwired here and must prove sequential issuance
 before writing this declaration; a synthetic fixture declaration does not
 qualify a real run. Missing/false/truthy-impostor controls and a guard-removal
 mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
+
+## Write pause (WP)
+
+`history_check.py` judges WP, the guest write pause of one cut's barrier, from
+typed values only: each ok cut answer's `stats` (`barrierPauseNs`, `syncNs`,
+`pauseCandidateOps`) and each observation's holder `LastCut` (`BarrierPauseNs`,
+`SyncNs`, `PauseCandidateOps`), read by the product reader (`answer_pause`,
+`observed_cut` in `product_block.py`). The budget W is 4 ms plus one device
+flush of the dirty tail since the pre-barrier sync, so the value judged per
+cut is `BarrierPauseNs - SyncNs`, where `SyncNs` is the device sync inside the
+pause. A cut over 4 ms after its sync is subtracted FAILS, idle or under load;
+a total over 4 ms whose excess is all in-pause sync is a named finding line,
+not a FAIL; any per-candidate operation in the pause (`PauseCandidateOps > 0`)
+FAILS. A cut whose sync is not recorded is UNKNOWN, never a PASS by
+subtracting zero; so is a sync longer than its pause. `SyncNs` is reported
+per cut and as a maximum per class. A product build that sends no
+`pauseCandidateOps` is noted; the value is never invented. Controls:
+`test_wp.py` (class `PauseMinusSync` holds the controls of this rule).
