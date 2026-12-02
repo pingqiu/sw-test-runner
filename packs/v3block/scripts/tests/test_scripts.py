@@ -559,9 +559,10 @@ class FakeRoutes:
 
 
 class HolderMetrics(unittest.TestCase):
-    """holder_metrics.py ADDR VOLUME: /status Memory and /status/durable
-    Chunk.Stats of the volume, each null with why in Unread when the holder
-    did not answer or did not send it (never zero); always one JSON object."""
+    """holder_metrics.py ADDR VOLUME: /status Memory and FormatLevel and
+    /status/durable Chunk.Stats of the volume, each null with why in Unread
+    when the holder did not answer or did not send it (never zero); always
+    one JSON object."""
 
     MEM = {"HeapAllocBytes": 10, "HeapInuseBytes": 11, "HeapSysBytes": 12, "HeapReleasedBytes": 0, "SoftLimitBytes": -1, "RSSBytes": 20, "AnonymousRSSBytes": 15}
     STATS = {"CutSeq": 3, "DirtyChunks": 0, "KnownZeroChunks": 4, "LastCut": {"CandidateChunks": 2, "UploadedChunks": 1, "BarrierPauseNs": 99}}
@@ -572,10 +573,10 @@ class HolderMetrics(unittest.TestCase):
         return h
 
     def test_both_sources(self):
-        h = self.holder({"/status": {"Memory": self.MEM}, "/status/durable": {"Volumes": [{"VolumeID": "v2"}, {"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
+        h = self.holder({"/status": {"Memory": self.MEM, "FormatLevel": 1}, "/status/durable": {"Volumes": [{"VolumeID": "v2"}, {"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
         code, out, err = run("holder_metrics.py", h.addr, "v1")
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out), {"Memory": self.MEM, "ChunkStats": self.STATS, "Unread": {}})
+        self.assertEqual(json.loads(out), {"Memory": self.MEM, "ChunkStats": self.STATS, "FormatLevel": 1, "Unread": {}})
         self.assertEqual(sorted(h.queries), ["/status/durable?volume=v1", "/status?volume=v1"])
 
     def test_red_control_a_status_without_memory_is_null_not_zero(self):
@@ -585,7 +586,20 @@ class HolderMetrics(unittest.TestCase):
         got = json.loads(out)
         self.assertIsNone(got["Memory"])
         self.assertIsNone(got["ChunkStats"])
-        self.assertEqual(sorted(got["Unread"]), ["ChunkStats", "Memory"])
+        self.assertIsNone(got["FormatLevel"])
+        self.assertEqual(sorted(got["Unread"]), ["ChunkStats", "FormatLevel", "Memory"])
+
+    def test_red_control_a_format_level_that_is_not_a_level_is_null(self):
+        # A build before the format gate sends no FormatLevel; a value that
+        # is not a non-negative integer is not read as one.
+        for bad in (True, "1", -1, 1.5, None):
+            h = self.holder({"/status": {"Memory": self.MEM, "FormatLevel": bad}, "/status/durable": {"Volumes": [{"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
+            code, out, err = run("holder_metrics.py", h.addr, "v1")
+            self.assertEqual(code, 0, err)
+            got = json.loads(out)
+            self.assertIsNone(got["FormatLevel"], bad)
+            self.assertEqual(got["Memory"], self.MEM)
+            self.assertIn("FormatLevel", got["Unread"])
 
     def test_red_control_one_failing_route_keeps_the_other(self):
         h = self.holder({"/status": 500, "/status/durable": {"Volumes": [{"VolumeID": "v1", "Chunk": {"Stats": self.STATS}}]}})
