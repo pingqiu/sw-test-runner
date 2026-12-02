@@ -392,12 +392,27 @@ code is 0 only when every checker passes.
       start of the volume; either observation missing is UNKNOWN for that
       volume.
       4. Each start of the old build on a volume with a HEAD of version 1
-      or more, or with a v1.1 local store (an ok start of the new build of
-      that volume on that server before), must answer a final refusal: an
+      or more, or with a v1.1 local store, must answer a final refusal: an
       exit status in FINAL_START_STATUSES (the unit's
       RestartPreventExitStatus). Another status FAILS (the unit restarts
       it: a restart loop), an ok start FAILS (the old holder served), no
-      exit status is UNKNOWN.
+      exit status is UNKNOWN. A local store is v1.1 once an ok start of the
+      new build of that volume on that server attached it at format level 1
+      (the level is the master's and only rises): the level an observation
+      of that start records (attach_level, else assigned_level), else level
+      1 when an ok finalize (FINALIZE_VERB) answered before that start. A
+      new-build start at level 0 leaves a v1.0 store, so the old build's
+      start after it is a rollback, not judged here. An old start after a
+      new-build start whose level the history does not tell (no such
+      observation, no ok finalize before it) is UNKNOWN, never judged by
+      assumption.
+      4b. No version-1 record without the gate: on a volume whose first ok
+      holder start ran the old build, the first observation with
+      head_version 1 or more must follow an ok finalize; none before it
+      FAILS (the format moved without the gate); a finalize answered
+      unknown (or not at all) before it, and no ok one, is UNKNOWN; a
+      history in which no observation records a new-build holder's attach
+      level (a build before the gate) leaves it UNKNOWN.
       5. No back cell: items 2-4 not exercised (coverage), never PASS by
       absence; so is an item a back cell gives nothing to judge. No
       observation with head_version: UNKNOWN.
@@ -4510,6 +4525,34 @@ def up(recs):
                     f.append('%s: its holder attached at format level 0 (observation seq %d): a %s committed at level 0 is not version 0'
                              % (what, lq, rec))
 
+    # 4b. No version-1 record without the gate: on a volume the old build
+    # started first, the first version-1 reading follows an ok finalize.
+    fins = [(i, c) for i, c in ops_ if i['verb'] == PRODUCT.FINALIZE_VERB]
+    gated = any(PRODUCT.attach_level(o) is not None for o in obs)
+    for vol, seq_ in sorted(by_vol.items()):
+        first_ok = next(((i, c) for v, i, c in starts if v == vol and c is not None and c['outcome'] == 'ok'), None)
+        if first_ok is None or old is None or start_build(*first_ok) != old:
+            continue
+        rise = next((o for o in seq_ if hv(o) >= 1), None)
+        if rise is None:
+            continue
+        judged[0] += 1
+        before = [(i, c) for i, c in fins if i['seq'] < rise['seq']]
+        okf = [i['seq'] for i, c in before if c is not None and c['seq'] < rise['seq'] and c['outcome'] == 'ok']
+        what = '%s: %s %d at observation seq %d' % (vol, vf, hv(rise), rise['seq'])
+        if okf:
+            notes.append(Note('%s, after the ok finalize seq %d' % (what, okf[0])))
+        elif before:
+            unknown.append(Coverage('%s: no ok finalize before it, finalize seq %s answered %s: whether the format moved without the gate is not known'
+                                    % (what, ', '.join(str(i['seq']) for i, _ in before),
+                                       ', '.join((c['outcome'] if c is not None and c['seq'] < rise['seq'] else 'nothing') for _, c in before)),
+                                    'unknown_unobserved'))
+        elif not gated:
+            unknown.append(Coverage('%s: no finalize before it, and no observation records a new-build holder\'s attach level '
+                                    '(a build before the format gate): not judged' % what, 'unknown_unobserved'))
+        else:
+            f.append('%s with no ok finalize before it: the format moved without the gate' % what)
+
     cell = upgrade_cell(recs)
     pass_rows(obs, ops_, starts, start_build, new, commits, cell, f, unknown, cov, notes)
     gate = cell in PRODUCT.GATE_CELLS
@@ -4576,27 +4619,60 @@ def up(recs):
                                       % (vol, rec, gen_of(pre), pre['seq'], post['seq'])))
 
         # 4. The old holder's start on a newer record or a v1.1 local store.
-        server_of, stores = {}, {}   # volume -> server of its last attach; (volume, server) -> the new build's first ok start seq
+        # The level a new-build start attached at: what an observation of
+        # that start records (until the volume's next start), else 1 when
+        # an ok finalize answered before it; None when the history does
+        # not tell.
+        def start_level(vol, inv, comp):
+            nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == vol and i2['seq'] > inv['seq']), default=float('inf'))
+            seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
+            al = {PRODUCT.attach_level(o) for o in seen if PRODUCT.attach_level(o) is not None}
+            if len(al) == 1:
+                level, behind = al.pop()
+                return (1, 'observation of its attach level') if level >= 1 or behind else (0, 'observation of its attach level')
+            asl = {PRODUCT.assigned_level(o) for o in seen if PRODUCT.assigned_level(o) is not None}
+            if not al and len(asl) == 1:
+                return (min(asl.pop(), 1), 'observation of its assigned level')
+            okf = next((i['seq'] for i, c in fins if c is not None and c['outcome'] == 'ok' and c['seq'] < inv['seq']), None)
+            if okf is not None:
+                return 1, 'the ok finalize seq %d before it' % okf
+            return None, None
+        server_of, stores = {}, {}   # volume -> server of its last attach; (volume, server) -> [(seq, level, why)] of the new build's ok starts
         for vol, inv, comp in starts:
             args = inv.get('args') or {}
             if inv['verb'] == 'attach':
                 server_of[vol] = args.get('server')
             server = server_of.get(vol)
             b = start_build(inv, comp)
-            last, store = version_before(vol, inv['seq']), stores.get((vol, server))
+            last, made = version_before(vol, inv['seq']), stores.get((vol, server), [])
             if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
-                stores.setdefault((vol, server), inv['seq'])
+                stores.setdefault((vol, server), []).append((inv['seq'],) + start_level(vol, inv, comp))
             newer = last is not None and last[1] >= 1
-            if not newer and store is None:
+            v11 = next((m for m in made if m[1] == 1), None)
+            untold = next((m for m in made if m[1] is None), None)
+            if not newer and v11 is None and untold is None:
+                if made and old is not None and b == old:
+                    notes.append(Note('%s: start seq %d (%s) of the old build on %s after the new build attached it at format level 0 only '
+                                      '(start seq %s): a v1.0 store, a rollback, not judged'
+                                      % (vol, inv['seq'], inv['verb'], server, ', '.join(str(m[0]) for m in made))))
                 continue
             if newer:
                 why = '%s version %d (observation seq %d)' % (rec, last[1], last[0])
+            elif v11 is not None:
+                why = 'a v1.1 local store on %s (the new build attached it at format level 1 at start seq %d: %s)' % (server, v11[0], v11[2])
             else:
-                why = 'a v1.1 local store on %s (the new build served it at start seq %d)' % (server, store)
+                why = None
             if b is None and back_at is not None and inv['seq'] > back_at:
-                unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded' % (vol, inv['seq'], inv['verb'], why), 'unknown_unobserved'))
+                unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded'
+                                        % (vol, inv['seq'], inv['verb'], why or 'a local store of the new build'), 'unknown_unobserved'))
                 continue
             if old is None or b != old:
+                continue
+            if why is None:
+                unknown.append(Coverage('%s: start seq %d (%s) of the old build on %s after the new build\'s start seq %d, whose format level '
+                                        'the history does not tell (no observation of its level, no ok finalize before it): '
+                                        'whether its local store is v1.1 is not known' % (vol, inv['seq'], inv['verb'], server, untold[0]),
+                                        'unknown_unobserved'))
                 continue
             judged[3] += 1
             name = '%s: start seq %d (%s) of the old build on %s' % (vol, inv['seq'], inv['verb'], why)

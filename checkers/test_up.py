@@ -363,10 +363,12 @@ class Fail(unittest.TestCase):
         self.fails(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), 'the old holder served')
 
     def test_old_holder_on_a_v11_local_store_with_a_version_0_head(self):
-        # back=early: HEAD still version 0, the local store already v1.1.
+        # The old build put back after the new build attached at level 1
+        # (after the ok finalize), before its first commit: HEAD still
+        # version 0, the local store already v1.1.
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
-        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 5, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).finalize('ok').attach('v1', 'a-v1', NEW).obs('v1', 5, 0)
         h.op('kill', 'v1').install('blockvolume', OLD).install('sw-block', OLD).obs('v1', 5, 0)
         h.restart('v1', None, 'unknown', detail='blockvolume exited before serving', exit_status=1, exit_ns=1)
         self.fails(h, 'exit status 1')
@@ -474,6 +476,104 @@ class RealRun(unittest.TestCase):
         self.assertEqual(len(viol), 3, viol)   # the three starts (item 1b: not judged, above)
         self.assertEqual(sum('v2' in f and 'exit status 75' in f for f in viol), 1, viol)
         self.assertEqual(sum('v1' in f and 'exit status 1' in f for f in viol), 2, viol)
+
+
+def back_early(new_start_seed=None, old_outcome='ok', **old_res):
+    """The old build put back on v1 after one ok start of the new build,
+    HEAD still version 0: new_start_seed(h) adds the level evidence of that
+    start (an observation, a finalize before it); the old start answers
+    old_outcome."""
+    h = H()
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+    h.install('blockmaster', NEW).install('blockvolume', NEW).install('sw-block', NEW)
+    (new_start_seed or (lambda h: h.attach('v1', 'a-v1', NEW).obs('v1', 5, 0)))(h)
+    h.op('kill', 'v1').install('blockvolume', OLD).install('sw-block', OLD).obs('v1', 5, 0)
+    h.restart('v1', None, old_outcome, **old_res)
+    return h
+
+
+class Item4Level(unittest.TestCase):
+    """Item 4 by the level the new build attached the local store at: v1.1
+    only at level 1 (an observation of that start, else an ok finalize
+    before it); at level 0 a v1.0 store and the old build's start a
+    rollback; no evidence UNKNOWN."""
+
+    def v(self, h):
+        return up(h.lines())
+
+    def test_back_early_at_level_0_an_ok_old_start_is_a_rollback(self):
+        v = self.v(back_early(lambda h: h.attach('v1', 'a-v1', NEW).obs('v1', 5, 0, level=0)))
+        self.assertEqual([f for f in v['findings'] if hc.kind_of(f) == 'violation'], [], v['findings'])
+        self.assertFalse(any('start seq' in f and 'of the old build on' in f and 'a rollback' not in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('a rollback' in f for f in v['findings']), v['findings'])
+
+    def test_red_finalize_then_new_attach_then_old_served(self):
+        v = self.v(back_early(lambda h: h.finalize('ok').attach('v1', 'a-v1', NEW).obs('v1', 5, 0)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('the old holder served' in f and 'v1.1 local store' in f and 'the ok finalize seq' in f for f in v['findings']), v['findings'])
+
+    def test_red_level_1_observed_then_old_served(self):
+        v = self.v(back_early(lambda h: h.attach('v1', 'a-v1', NEW).obs('v1', 5, 0, level=1)))
+        self.assertTrue(any('the old holder served' in f and 'observation of its attach level' in f for f in v['findings']), v['findings'])
+
+    def test_assigned_level_0_is_a_rollback(self):
+        v = self.v(back_early(lambda h: h.attach('v1', 'a-v1', NEW).obs('v1', 5, 0, assigned=0)))
+        self.assertFalse(any('the old holder served' in f for f in v['findings']), v['findings'])
+
+    def test_no_level_evidence_is_unknown_never_judged(self):
+        for res in ({'outcome': 'ok'}, {'outcome': 'unknown', 'exit_status': 1, 'exit_ns': 1}):
+            v = self.v(back_early(old_outcome=res.pop('outcome'), **res))
+            self.assertFalse(any('the old holder served' in f or 'exit status 1' in f for f in v['findings']), v['findings'])
+            self.assertTrue(any('whose format level the history does not tell' in f for f in v['findings']), v['findings'])
+            self.assertNotEqual(v['verdict'], 'PASS', v)
+
+    def test_a_finalize_after_the_new_start_tells_nothing(self):
+        v = self.v(back_early(lambda h: h.attach('v1', 'a-v1', NEW).obs('v1', 5, 0).finalize('ok')))
+        self.assertTrue(any('whose format level the history does not tell' in f for f in v['findings']), v['findings'])
+
+
+class NoRiseWithoutTheGate(unittest.TestCase):
+    """4b: on a volume the old build started first, the first version-1
+    record follows an ok finalize."""
+
+    def history(self, fin=None, level=1):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+        h.install('blockmaster', NEW).install('blockvolume', NEW).install('sw-block', NEW)
+        if fin == 'ok':
+            h.finalize('ok')
+        elif fin == 'unknown':
+            h.finalize('unknown')
+        h.attach('v1', 'a-v1', NEW).obs('v1', 6, 0, level=level).op('snapshot', 'v1', {'name': 's1'}).obs('v1', 8, 1)
+        return h
+
+    def test_red_a_rise_with_no_finalize(self):
+        v = up(self.history().lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('with no ok finalize before it: the format moved without the gate' in f for f in v['findings']), v['findings'])
+
+    def test_a_rise_after_the_ok_finalize(self):
+        v = up(self.history('ok').lines())
+        self.assertFalse(any('without the gate' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('after the ok finalize seq' in f for f in v['findings']), v['findings'])
+
+    def test_a_finalize_answered_unknown_is_unknown(self):
+        v = up(self.history('unknown').lines())
+        self.assertFalse(any('no ok finalize before it: the format moved' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('whether the format moved without the gate is not known' in f for f in v['findings']), v['findings'])
+
+    def test_a_build_before_the_gate_is_unknown(self):
+        v = up(self.history(level=None).lines())
+        self.assertFalse(any('no ok finalize before it: the format moved' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('a build before the format gate' in f for f in v['findings']), v['findings'])
+
+    def test_a_volume_the_new_build_started_first_is_not_judged(self):
+        h = H()
+        h.op('create', 'v0').attach('v0', 'a-v0', OLD).obs('v0', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW)
+        h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=1).op('cut', 'v2').obs('v2', 4, 1)
+        v = up(h.lines())
+        self.assertFalse(any('v2' in f and 'gate' in f for f in v['findings']), v['findings'])
 
 
 HELD = 'in_progress: in_progress: upgrade_compare compared 1 of 4 chunks (cursor 1); kept: true'
