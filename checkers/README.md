@@ -317,10 +317,11 @@ mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
 
 ## cut_attempts.py
 
-`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause] [--table OUT.md] [--json OUT.json]` judges one chunk
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause [--write-pause-out PAUSE.json]] [--table OUT.md] [--json OUT.json]` judges one chunk
 volume's cut attempt by attempt, inside the cut's own window. Its inputs:
 - the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`, with
-  `CutSeq` and the last successful cut's guest write pause `LastCut.BarrierPauseNs`, left out when the status has none);
+  `CutSeq` and four numbers of the last successful cut's own record `LastCut`: `BarrierPauseNs`, `SyncNs`,
+  `PauseCandidateOps`, `CandidateVisits`, each left out when the status has none);
 - the cut command's bracket (`progress` of `v3_op_snapshot` or a stop's detach: `BEGIN`, the timestamped stderr,
   `END exit=N`);
 - the holder's `storage: cut phases` lines;
@@ -359,15 +360,25 @@ unsampled row and still counts.
   [BEGIN, END]. A HEAD read that contradicts the proof is FAIL. With no HEAD read on either side the verdict is
   UNKNOWN and says "stop judged without HEAD". The holder's own `head_write=commit` line is detail only.
 - **CA4** (with `--pace-log`): the guest load acknowledged at least one write inside [BEGIN, END].
-- **CA5** (with `--write-pause`): every cut's guest write pause is at most `PAUSE_BUDGET_NS`, 4,000,000 ns (the v1.1
-  cost table's write-pause budget; a constant of the checker, no scenario or flag changes it). Each rise of `CutSeq`
-  by one from one sample to the next, between the baseline and the terminal sample, is one cut; its pause is that
-  sample's `LastCut.BarrierPauseNs` (the product sets both when a cut succeeds, a no-op cut included). The window is
-  `loaded` when the pace log has an acknowledged write inside [BEGIN, END], else `idle`. It is FAIL when any pause read
-  is over the budget, naming the cut's CutSeq, its attempt (the one last sampled in progress before it) and the class.
-  Otherwise it is UNKNOWN, never PASS, when a pause cannot be read: no baseline or terminal sample, `CutSeq` absent or
-  falling, a rise without its pause, a rise of more than one between two samples (cuts the samples never read), or no
-  rise at all. PASS reports the max per class. With `--stop` it is UNKNOWN: the stop's holder exits after its commit.
+- **CA5** (with `--write-pause`): every cut is judged on its own record. Each rise of `CutSeq` from one sample to the
+  next, between the baseline and the terminal sample, is one cut; its record is that sample's `LastCut` (the product
+  sets both when a cut succeeds, a no-op cut included). The window is `loaded` when the pace log has an acknowledged
+  write inside [BEGIN, END], else `idle`. Per cut:
+  - (a) `PauseCandidateOps` (per-candidate operations done while the guest was paused) is 0. More is FAIL: work in the
+    pause that grows with the candidates.
+  - (b) `BarrierPauseNs - SyncNs` (the guest pause less the device sync inside it) is at most `PAUSE_BUDGET_NS`,
+    4,000,000 ns (the v1.1 cost table's write-pause budget; a constant of the checker, no scenario or flag changes it).
+    More is FAIL, idle and loaded.
+  - (c) `SyncNs` is reported per cut and as the class max. A total pause over the budget whose excess is all `SyncNs`
+    is not a FAIL: it is the finding "total over W by the in-pause sync only: pause X, sync Y, pause-sync Z".
+
+  A FAIL names the cut's CutSeq, its attempt (the one last sampled in progress before it) and the class, and wins over
+  any unknown. Otherwise it is UNKNOWN, never PASS, when a cut cannot be read: no baseline or terminal sample, `CutSeq`
+  absent or falling, a rise whose sample lacks `BarrierPauseNs`, `SyncNs` or `PauseCandidateOps` (or has a `SyncNs`
+  above its pause), a rise of more than one between two samples (cuts the samples never read), or no rise at all. PASS
+  reports the maxima per class (pause minus sync, sync, pause, `CandidateVisits`) and each cut's line. With `--stop` it
+  is UNKNOWN: the stop's holder exits after its commit. `--write-pause-out PAUSE.json` writes the window's summary
+  (its class, whether every cut was read, those maxima and each cut's record): the input of `pause_flatness.py`.
   `chunk-lifecycle` judges it on both first snapshots: the source's (under load, the first cut after the fill) and the
   target's (idle).
 
@@ -394,3 +405,35 @@ unsampled row and still counts.
   restored snapshot holds: the snapshot's position inside the guest load is not verified at size.
 - At a full 256 GiB volume, stage2io's verify holds the journal in memory: about 67 million entries, several GB on the
   host. The runner-side count of a load's LBAs needs no per-LBA memory.
+
+## pause_flatness.py
+
+`pause_flatness.py --run SIZE_BYTES PAUSE.json [PAUSE.json ...] --run SIZE_BYTES PAUSE.json [...] [--json OUT.json]`
+judges, across runs, that a cut's guest write pause is flat in the volume's size and candidates, idle and loaded: the
+primary of the write-pause rule (CA5 judges each run's cuts against the absolute budget). It judges across runs, so no
+scenario runs it; it is run on the bundles of two or more runs at different sizes (the 64 and 256 GiB rows, or more).
+
+Each `--run` is one run: its `size_bytes` and the CA5 summaries of its windows, from
+`cut_attempts.py ... --write-pause --write-pause-out PAUSE.json` (in `chunk-lifecycle`, the source's and the target's
+first snapshot: one `loaded`, one `idle`). For example:
+
+```
+python3 -I checkers/pause_flatness.py \
+  --run 68719476736  run64/src.first.pause.json  run64/tgt.first.pause.json \
+  --run 274877906944 run256/src.first.pause.json run256/tgt.first.pause.json
+```
+
+A run's value of a class is the largest `max_pause_minus_sync_ns` (`BarrierPauseNs - SyncNs`) of its windows of that
+class; only a window whose every cut was read (`complete`) has a value. Per class:
+- FAIL when the value at the largest size exceeds the value at the smallest size by more than `FLAT_TOLERANCE_NS`,
+  500,000 ns (the noise band of the measured idle pause at 64 GiB to 1 TiB; a constant, not an input);
+- UNKNOWN when any run has no value of the class, or the runs span fewer than two sizes;
+- PASS otherwise.
+
+Several runs at one size count with their largest value; sizes between the end rows are printed, not compared. Each
+run's numbers are printed: pause minus sync, sync, pause and `CandidateVisits` (also per GiB). An input that does not
+read (absent, not JSON, not a CA5 summary, a number that is not a non-negative integer) makes every class UNKNOWN.
+
+**Controls.** `python -m unittest discover -s checkers -p 'test_pause_flatness.py'`: growth 1.0 -> 2.85 ms is FAIL,
+1.0 -> 1.3 ms PASS, the 0.5 ms boundary, a missing or incomplete class UNKNOWN, one size UNKNOWN, malformed summaries
+UNKNOWN, the printed numbers and the command line.

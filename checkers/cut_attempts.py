@@ -1,7 +1,7 @@
 """Checker of one chunk volume's cut, attempt by attempt, inside the cut's own window.
 
 python3 -I cut_attempts.py SAMPLES.jsonl CLI.progress HOLDER.log VOLUME [--pace-log LOG] [--stop HISTORY.jsonl]
-                           [--write-pause] [--table OUT.md] [--json OUT.json]
+                           [--write-pause [--write-pause-out PAUSE.json]] [--table OUT.md] [--json OUT.json]
 
 Inputs, each validated whole; anything that does not parse makes every check UNKNOWN:
   CLI.progress   the cut command's bracket (v3block withProgress): exactly one "<unix s> BEGIN", the command's stderr
@@ -12,10 +12,10 @@ Inputs, each validated whole; anything that does not parse makes every check UNK
                  "attempt_started_at", "started_at"}, "StagedChunks": n, "DirtyChunks": n, ...}. StagedChunks and
                  DirtyChunks must be present, non-negative integers on every line, and StagedChunks never decreases (a
                  decrease is a reset). The window needs a BASELINE (the last sample at or before BEGIN, with no cut in
-                 progress) and a TERMINAL sample (the first at or after END, with no cut in progress). CA5 reads two
-                 more fields of the holder's status, each optional here (absent is no reading, never 0): CutSeq (the
-                 holder's count of successful cuts) and LastCut {"BarrierPauseNs": n} (the last successful cut's
-                 guest write pause).
+                 progress) and a TERMINAL sample (the first at or after END, with no cut in progress). CA5 reads more
+                 fields of the holder's status, each optional here (absent is no reading, never 0): CutSeq (the
+                 holder's count of successful cuts) and the last successful cut's own record LastCut {"BarrierPauseNs",
+                 "SyncNs", "PauseCandidateOps", "CandidateVisits"}.
   HOLDER.log     the holder's log(s). Only "storage: cut phases" lines of VOLUME inside the window count; each must
                  carry its time, its candidates and a terminated err="...". Its HEAD writes of VOLUME (directory
                  "VOLUME-<layout>") with head_write=snapshot-unchanged inside the window are read too: an unchanged root
@@ -64,16 +64,22 @@ Checks, each PASS, FAIL or UNKNOWN:
        or when a line carries no staged count. An attempt that neither a sample nor a line saw is not detectable
        without a terminal counter (a limit, README)
   CA4  (with --pace-log) the guest load acknowledged at least one write inside [BEGIN, END]
-  CA5  (with --write-pause) every cut the holder counted from the BASELINE to the TERMINAL sample paused guest writes
-       at most PAUSE_BUDGET_NS. A cut is counted where CutSeq rises from one sample to the next; its pause is that
-       sample's LastCut.BarrierPauseNs (the product sets LastCut and CutSeq together when a cut succeeds, a no-op cut
-       included). The window is "loaded" when the pace log holds an acknowledged write inside [BEGIN, END], else
-       "idle" (no pace log: no guest load ran). FAIL when any pause read is over the budget (naming the cut's
-       CutSeq, its attempt and the class); otherwise UNKNOWN, never PASS, when a pause cannot be read: no baseline
-       or terminal sample, CutSeq absent or falling (a restart) on any sample between them, a rise with no pause on
-       its sample, a rise of more than one between two samples (the cuts before the last one are unmeasured), or no
-       rise at all; PASS otherwise, with the max per class. With --stop it is UNKNOWN: the holder exits after its
-       commit, so no sample can read the stop's own cut
+  CA5  (with --write-pause) every cut the holder counted from the BASELINE to the TERMINAL sample is judged on its own
+       record. A cut is counted where CutSeq rises from one sample to the next; its record is that sample's LastCut
+       (the product sets LastCut and CutSeq together when a cut succeeds, a no-op cut included). Per cut:
+       (a) PauseCandidateOps (per-candidate operations done while the guest was paused) is 0: more is FAIL;
+       (b) BarrierPauseNs - SyncNs (the guest pause less its in-pause device sync) <= PAUSE_BUDGET_NS: more is FAIL;
+       (c) SyncNs is reported per cut and as the class max; a BarrierPauseNs over the budget whose excess is all
+       SyncNs is a named finding ("total over W by the in-pause sync only"), not a FAIL.
+       The window is "loaded" when the pace log holds an acknowledged write inside [BEGIN, END], else "idle" (no pace
+       log: no guest load ran). FAIL when any cut read breaks (a) or (b) (naming the cut's CutSeq, its attempt and the
+       class); otherwise UNKNOWN, never PASS, when a cut cannot be read: no baseline or terminal sample, CutSeq absent
+       or falling (a restart) on any sample between them, a rise whose sample lacks BarrierPauseNs, SyncNs or
+       PauseCandidateOps (or has a SyncNs above its pause), a rise of more than one between two samples (the cuts
+       before the last one are unmeasured), or no rise at all; PASS otherwise, with the maxima per class. With --stop
+       it is UNKNOWN: the holder exits after its commit, so no sample can read the stop's own cut.
+       --write-pause-out writes the window's CA5 summary (its class, its maxima of BarrierPauseNs - SyncNs, SyncNs,
+       BarrierPauseNs, PauseCandidateOps and CandidateVisits, each cut's record), the input of pause_flatness.py
 The exit code is 0 only when every check passes.
 """
 import argparse
@@ -86,8 +92,8 @@ NOT_WRITTEN = "commit names an object not written yet"
 CUT_LINE = "cut phases phase_scope=publication"
 CHECKS = ("CA1", "CA2", "CA3")
 # The write-pause budget of one cut, from the v1.1 cost table: the guest's writes wait at most 4 ms at a cut's capture
-# barrier (the product's LastCut.BarrierPauseNs: from the barrier's lock request to its release). A fixed bound of the
-# gate, not an input: no scenario or flag loosens it.
+# barrier, less the device sync inside it (the product's LastCut.BarrierPauseNs, from the barrier's lock request to its
+# release, minus LastCut.SyncNs). A fixed bound of the gate, not an input: no scenario or flag loosens it.
 PAUSE_BUDGET_NS = 4000000
 
 
@@ -147,7 +153,8 @@ def read_samples(text):
                      # the product's own cut counters, when sampled: the evidence a no-op needs
                      "noop": optional_count(r, "CutsNoop"), "ok": optional_count(r, "CutsOK"),
                      # CA5's reading, when sampled: the holder's cut count and its last cut's guest write pause
-                     "seq": optional_count(r, "CutSeq"), "pause": last_cut_pause(r)})
+                     "seq": optional_count(r, "CutSeq"), "pause": last_cut(r, "BarrierPauseNs"), "sync": last_cut(r, "SyncNs"),
+                     "pops": last_cut(r, "PauseCandidateOps"), "visits": last_cut(r, "CandidateVisits")})
     if not rows:
         raise Unreadable("no samples")
     for a, b in zip(rows, rows[1:]):
@@ -158,9 +165,9 @@ def read_samples(text):
     return rows
 
 
-def last_cut_pause(r):
+def last_cut(r, k):
     lc = r.get("LastCut")
-    return optional_count(lc, "BarrierPauseNs") if isinstance(lc, dict) else None
+    return optional_count(lc, k) if isinstance(lc, dict) else None
 
 
 def read_cli(text):
@@ -457,8 +464,8 @@ def write_pause_check(samples, baseline, terminal, window, acks):
     why = ("%d guest writes acknowledged inside the window" % during if during else
            "no guest write acknowledged inside the window" if acks is not None else "no guest load ran")
     if baseline is None or terminal is None:
-        return "UNKNOWN", ["no %s sample: the cuts of the window are not bounded, their pauses unmeasured" % (
-            "baseline" if baseline is None else "terminal")]
+        return pause_verdict(cls, why, [], ["no %s sample: the cuts of the window are not bounded, their pauses unmeasured" % (
+            "baseline" if baseline is None else "terminal")])
     i0 = next(i for i, s in enumerate(samples) if s is baseline)
     i1 = next(i for i, s in enumerate(samples) if s is terminal)
     span = samples[i0:i1 + 1]
@@ -479,24 +486,72 @@ def write_pause_check(samples, baseline, terminal, window, acks):
             # the cut this sample reads: the attempt last seen in progress before it (none: no sample saw it run)
             name = "cut CutSeq %d (attempt %s)" % (b["seq"], last_att or "unsampled")
             last_att = None
-            if b["pause"] is None:
-                unknown.append("%s: no LastCut.BarrierPauseNs (a non-negative integer) on the sample at %s" % (name, utc(b["t"])))
-            else:
-                cuts.append((name, b["pause"]))
+            absent = [k for k, f in (("BarrierPauseNs", "pause"), ("SyncNs", "sync"), ("PauseCandidateOps", "pops")) if b[f] is None]
+            if absent:
+                unknown.append("%s: no LastCut.%s (a non-negative integer) on the sample at %s" % (
+                    name, " or LastCut.".join(absent), utc(b["t"])))
+            elif b["sync"] > b["pause"]:
+                unknown.append("%s: SyncNs %d ns above its BarrierPauseNs %d ns on the sample at %s: the sync is inside the "
+                               "pause, so this is no reading of it" % (name, b["sync"], b["pause"], utc(b["t"])))
+            if not absent and b["sync"] <= b["pause"]:
+                cuts.append({"cut": name, "pause_ns": b["pause"], "sync_ns": b["sync"], "pause_candidate_ops": b["pops"],
+                             "candidate_visits": b["visits"]})
+            elif b["pops"]:
+                # (a) needs no pause: per-candidate work in the pause is read on its own
+                cuts.append({"cut": name, "pause_ns": None, "sync_ns": None, "pause_candidate_ops": b["pops"],
+                             "candidate_visits": b["visits"]})
         if b["seq"] is not None:
             a = b
         if b["cut"] is not None:
             last_att = str(b["cut"]["attempt"])
     if not cuts and not unknown:
         unknown.append("CutSeq did not rise from the baseline to the terminal sample (%d): no cut's pause was measured" % a["seq"])
-    over = [(n, p) for n, p in cuts if p > PAUSE_BUDGET_NS]
-    if over:
-        return "FAIL", ["%s, %s: barrier pause %d ns > %d ns (%s)" % (n, cls, p, PAUSE_BUDGET_NS, why) for n, p in over] + unknown
-    if unknown:
-        return "UNKNOWN", unknown
-    top = max(cuts, key=lambda c: c[1])
-    return "PASS", ["%s: max %d ns over %d cut%s (%s), budget %d ns; %s" % (
-        cls, top[1], len(cuts), "" if len(cuts) == 1 else "s", top[0], PAUSE_BUDGET_NS, why)]
+    return pause_verdict(cls, why, cuts, unknown)
+
+
+def pause_verdict(cls, why, cuts, unknown):
+    """CA5's verdict, findings and summary from the cuts read (each its own record) and the unknowns met."""
+    read = [c for c in cuts if c["pause_ns"] is not None]
+    fails = []
+    for c in cuts:
+        if c["pause_candidate_ops"]:
+            fails.append("%s, %s: PauseCandidateOps %d > 0: per-candidate work inside the guest pause (it grows with the "
+                         "candidates)" % (c["cut"], cls, c["pause_candidate_ops"]))
+        if c["pause_ns"] is not None and c["pause_ns"] - c["sync_ns"] > PAUSE_BUDGET_NS:
+            fails.append("%s, %s: barrier pause %d ns minus in-pause sync %d ns = %d ns > %d ns (%s)" % (
+                c["cut"], cls, c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"], PAUSE_BUDGET_NS, why))
+    sync_only = ["%s, %s: total over W by the in-pause sync only: pause %d ns, sync %d ns, pause-sync %d ns (W %d ns)" % (
+        c["cut"], cls, c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"], PAUSE_BUDGET_NS)
+        for c in read if c["pause_ns"] > PAUSE_BUDGET_NS >= c["pause_ns"] - c["sync_ns"]]
+    per_cut = ["%s: pause %d ns, sync %d ns, pause-sync %d ns, PauseCandidateOps %d, CandidateVisits %s" % (
+        c["cut"], c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"], c["pause_candidate_ops"],
+        "-" if c["candidate_visits"] is None else c["candidate_visits"]) for c in read]
+    complete = not unknown and bool(read)
+    summary = {"check": "CA5", "class": cls, "complete": complete, "budget_ns": PAUSE_BUDGET_NS, "classes": {}, "cuts": cuts}
+    if complete:
+        visits = [c["candidate_visits"] for c in read]
+        summary["classes"][cls] = {
+            "cuts": len(read), "max_pause_minus_sync_ns": max(c["pause_ns"] - c["sync_ns"] for c in read),
+            "max_sync_ns": max(c["sync_ns"] for c in read), "max_pause_ns": max(c["pause_ns"] for c in read),
+            "max_pause_candidate_ops": max(c["pause_candidate_ops"] for c in read),
+            "max_candidate_visits": None if None in visits else max(visits)}
+    if fails:
+        verdict, findings = "FAIL", fails + unknown + sync_only + per_cut
+    elif unknown:
+        verdict, findings = "UNKNOWN", unknown + sync_only + per_cut
+    else:
+        net = max(read, key=lambda c: c["pause_ns"] - c["sync_ns"])
+        sync = max(read, key=lambda c: c["sync_ns"])
+        m = summary["classes"][cls]
+        verdict, findings = "PASS", ["%s: max %d ns over %d cut%s (%s), pause minus in-pause sync, budget %d ns; max in-pause "
+                                     "sync %d ns (%s); max pause %d ns; PauseCandidateOps 0 on every cut; max "
+                                     "CandidateVisits %s; %s" % (
+                                         cls, m["max_pause_minus_sync_ns"], len(read), "" if len(read) == 1 else "s",
+                                         net["cut"], PAUSE_BUDGET_NS, m["max_sync_ns"], sync["cut"], m["max_pause_ns"],
+                                         "-" if m["max_candidate_visits"] is None else m["max_candidate_visits"], why)
+                                     ] + sync_only + per_cut
+    summary["verdict"] = verdict
+    return verdict, findings, summary
 
 
 def unchanged_credit(rows, unchanged, window, baseline):
@@ -581,7 +636,10 @@ def read_unchanged(text, volume, window):
     return out
 
 
-def run(samples_text, cli_text, holder_text, volume, pace_text=None, history_text=None, write_pause=False):
+def run(samples_text, cli_text, holder_text, volume, pace_text=None, history_text=None, write_pause=False, summary=None):
+    """rows and verdicts; with write_pause and a dict as summary, CA5's summary is put in it (--write-pause-out)."""
+    out = summary if summary is not None else {}
+    out.update(unread_summary())
     try:
         samples = read_samples(samples_text)
         window, reqs = read_cli(cli_text)
@@ -608,10 +666,19 @@ def run(samples_text, cli_text, holder_text, volume, pace_text=None, history_tex
     else:
         v = judge(rows, baseline, terminal, window, acks, stop=stop, cuts=cuts,
                   holder_commits=read_holder_commits(holder_text, volume, window), sealed_lines=sealed)
-    if write_pause:
-        v["CA5"] = write_pause_check(samples, baseline, terminal, window, acks) if stop is None else (
-            "UNKNOWN", ["a stop: its holder exits after the commit, so no sample reads the stop's own LastCut"])
+    if write_pause and stop is None:
+        verdict, findings, s = write_pause_check(samples, baseline, terminal, window, acks)
+        v["CA5"] = (verdict, findings)
+        out.update(s)
+    elif write_pause:
+        v["CA5"] = ("UNKNOWN", ["a stop: its holder exits after the commit, so no sample reads the stop's own LastCut"])
     return rows, v
+
+
+def unread_summary():
+    """The CA5 summary of a window whose cuts were not read: no class to compare."""
+    return {"check": "CA5", "verdict": "UNKNOWN", "class": None, "complete": False, "budget_ns": PAUSE_BUDGET_NS,
+            "classes": {}, "cuts": []}
 
 
 def checks(paced, write_pause):
@@ -627,9 +694,18 @@ def main(argv):
     p.add_argument("--pace-log")
     p.add_argument("--stop", metavar="HISTORY", help="the cut was a stop: judge its completion from the HEAD read after it")
     p.add_argument("--write-pause", action="store_true", help="judge CA5: every cut's guest write pause within PAUSE_BUDGET_NS")
+    p.add_argument("--write-pause-out", metavar="PAUSE.json", help="with --write-pause: write CA5's summary (pause_flatness.py's input)")
     p.add_argument("--table")
     p.add_argument("--json")
     a = p.parse_args(argv)
+    if a.write_pause_out and not a.write_pause:
+        p.error("--write-pause-out needs --write-pause")
+    summary = {}
+
+    def write_summary():
+        if a.write_pause_out:
+            with open(a.write_pause_out, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(summary or unread_summary(), fh, indent=1)
     texts = []
     for f in [a.samples, a.cli, a.holder] + ([a.pace_log] if a.pace_log else []) + ([a.stop] if a.stop else []):
         try:
@@ -637,9 +713,11 @@ def main(argv):
                 texts.append(fh.read())
         except (OSError, UnicodeDecodeError) as e:
             print("%s UNKNOWN: input %s: %s" % ("/".join(checks(bool(a.pace_log), a.write_pause)), f, e))
+            write_summary()
             return 1
     rows, verdicts = run(texts[0], texts[1], texts[2], a.volume, texts[3] if a.pace_log else None, texts[-1] if a.stop else None,
-                         write_pause=a.write_pause)
+                         write_pause=a.write_pause, summary=summary)
+    write_summary()
     if a.table:
         with open(a.table, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(table(rows))

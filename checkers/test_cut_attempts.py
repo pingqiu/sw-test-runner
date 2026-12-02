@@ -551,6 +551,11 @@ def run_wp(samples, cli=CLEAN_CLI, holder=CLEAN_LINE, pace_log=None, history=Non
 LOADED = pace((T0 + 2, 1000, "ok"))  # one acknowledged guest write inside [BEGIN, END]
 
 
+def fails(v):
+    """CA5's failing findings (a cut over the budget or with work in its pause), without its per-cut lines."""
+    return [f for f in v["CA5"][1] if " > " in f]
+
+
 class WritePause(unittest.TestCase):
     """CA5: the guest write pause of each cut the holder counted in the window (Chunk.Stats CutSeq rising by one; that
     sample's LastCut.BarrierPauseNs) is at most W; the cut is loaded when the guest load acknowledged a write inside
@@ -640,7 +645,7 @@ class WritePause(unittest.TestCase):
                sample(T0 + 3, 6, 8, cut_seq=6, pause=300, sync=0, pops=0), sample(T0 + 4, 8, 0, cut_seq=7, pause=W + 7, sync=0, pops=0)]
         _, v = run_wp(two)
         self.assertEqual(v["CA5"][0], "FAIL")
-        self.assertEqual(len(v["CA5"][1]), 1)
+        self.assertEqual(len(fails(v)), 1)  # one failing cut; every cut also has its per-cut line
         self.assertIn("CutSeq 7", v["CA5"][1][0])
         ok = two[:-1] + [sample(T0 + 4, 8, 0, cut_seq=7, pause=900, sync=0, pops=0)]
         _, v = run_wp(ok)
@@ -692,7 +697,7 @@ class WritePauseEveryCut(unittest.TestCase):
     def test_an_earlier_cut_over_w_fails_though_the_last_is_within(self):
         _, v = run_wp(span((6, W + 1), (7, 10)))
         self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
-        self.assertEqual(len(v["CA5"][1]), 1)
+        self.assertEqual(len(fails(v)), 1)  # one failing cut; every cut also has its per-cut line
         self.assertIn("cut CutSeq 6 (attempt 1), idle: barrier pause %d ns" % (W + 1), v["CA5"][1][0])
 
     def test_the_reported_max_is_an_earlier_cut(self):
@@ -818,6 +823,8 @@ class ScenarioJudge(unittest.TestCase):
             cmd = judge_cmd(yaml_text if yaml_text is not None else SCENARIO.read_text(encoding="utf-8"))
             p = subprocess.run([git_bash(), "-c", cmd], env=env, capture_output=True, text=True, timeout=120)
             argv = [json.loads(l) for l in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
+            # the CA5 summaries the step left in its artifacts (pause_flatness.py's input)
+            self.summaries = {f.name: json.loads(f.read_text(encoding="utf-8")) for f in art.glob("*.pause.json")}
             return p.returncode, p.stdout + p.stderr, {" ".join(a[3:4] + [Path(a[0]).name.split(".")[1]]): a for a in argv}
 
     def test_the_first_snapshots_carry_write_pause_and_the_stops_do_not(self):
@@ -831,6 +838,12 @@ class ScenarioJudge(unittest.TestCase):
         self.assertIn("--pace-log", calls["src first"])
         self.assertEqual(rc, 0, out)
         self.assertEqual(out.count("CA5 PASS"), 2, out)
+        # each first snapshot leaves its CA5 summary in the artifacts, for the cross-run flatness check
+        for k, v in (("src first", "src"), ("tgt first", "tgt")):
+            i = calls[k].index("--write-pause-out")
+            self.assertTrue(calls[k][i + 1].endswith("/%s.first.pause.json" % v), calls[k])
+        self.assertEqual({n: (x["class"], x["verdict"], x["complete"]) for n, x in self.summaries.items()},
+                         {"src.first.pause.json": ("loaded", "PASS", True), "tgt.first.pause.json": ("idle", "PASS", True)})
 
     def test_a_ca5_that_does_not_pass_fails_the_step(self):
         ok = paused(W, before=1)
@@ -856,7 +869,7 @@ class ScenarioJudge(unittest.TestCase):
     def test_without_the_flag_line_the_control_is_red(self):
         # the control's own check: the scenario with its --write-pause line removed judges no CA5 at all
         text = SCENARIO.read_text(encoding="utf-8")
-        flag = '            [ "$2" = first ] && pace="$pace --write-pause"\n'
+        flag = '            [ "$2" = first ] && pace="$pace --write-pause --write-pause-out $ART/$1.first.pause.json"\n'
         self.assertEqual(text.count(flag), 1)
         rc, out, calls = self.judge(paused(W + 1), paused(W + 1), text.replace(flag, ""))
         self.assertEqual(rc, 0, out)

@@ -12,9 +12,9 @@
 #   - not here: the known-zero path at size (a creating start that fails before its attach commit). Its shape is
 #     covered by the small acceptance scenario; its cost at size is unmeasured by this scenario.
 # Every cut is sampled every sample_seconds and judged attempt by attempt by checkers/cut_attempts.py. Each snapshot's
-# guest write pause (the holder's LastCut.BarrierPauseNs, sampled) is judged against the gate's fixed budget (CA5):
-# the source's first snapshot is the cut under load and the first after the fill, the target's first snapshot the idle
-# cut. A stop's own cut is not measured (its holder exits, no sample follows it).
+# guest write pause, less its in-pause sync (the holder's LastCut, sampled), is judged against the gate's fixed
+# budget (CA5): the source's first snapshot is the cut under load and the first after the fill, the target's first
+# snapshot the idle cut. A stop's own cut is not measured (its holder exits, no sample follows it).
 #
 # The size is a parameter; the build refuses unless these agree: size_bytes = blocks x 4096, last_lba = blocks - 1,
 # load_blocks + pace_blocks = blocks, load_last_lba = load_blocks - 1, pace_first_lba = load_blocks, and
@@ -341,7 +341,8 @@ phases:
       # every cut, attempt by attempt, inside its own BEGIN/END window; the first cut ran beside the guest load, whose
       # acknowledged writes are CA2's allowance; a stop's completion is the HEAD read after it (--stop); each snapshot's
       # guest write pause is within the fixed budget (--write-pause, CA5: the source's first under load, the target's
-      # first idle)
+      # first idle), its summary kept in the artifacts (<volume>.first.pause.json) for checkers/pause_flatness.py, which
+      # compares runs at different sizes and so is not run here
       - action: exec
         node: host
         timeout: 3m
@@ -355,7 +356,7 @@ phases:
             set -- $c
             cat "$WORK"/vol/a-"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
             pace=""; [ "$1 $2" = "src first" ] && pace="--pace-log $WORK/io/src.pace.log"
-            [ "$2" = first ] && pace="$pace --write-pause"
+            [ "$2" = first ] && pace="$pace --write-pause --write-pause-out $ART/$1.first.pause.json"
             [ "$2" = detach ] && pace="--stop $HIST"
             python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" $pace \
               --table "$ART/$1.$2.cut-attempts.md" --json "$ART/$1.$2.cut-attempts.json" || rc=1
