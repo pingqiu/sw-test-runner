@@ -224,6 +224,9 @@ phases:
 
   - name: first-cut
     actions:
+      # the cluster's store format level, read from the master once the source is attached and before its first
+      # snapshot (FL1 in the judge: a new cluster starts at level 1)
+      - {action: v3_op_format_level, node: host, at: start}
       - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_pace, node: host, volume: src, mode: start, lbas: "{{ pace_first_lba }}-{{ last_lba }}", log: "{{ work }}/io/src.pace.log",
          journal: "{{ work }}/journal/src.pace.jsonl", interval_ms: "{{ pace_interval_ms }}"}
@@ -284,6 +287,8 @@ phases:
       # here, at this step only (C7)
       - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}", expect: refused}
       - {action: v3_op_observe, node: host, volume: src}
+      # the format level again at the run's end, while the master still runs (FL1)
+      - {action: v3_op_format_level, node: host, at: end}
 
   - name: teardown
     always: true
@@ -338,6 +343,15 @@ phases:
         # content correctness here is the load ops' VERIFY (each block's journaled content): this row's writes are
         # not block-by-block history records, so C1-C3 are reported NOT_RUN, never PASS
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --checkers C0,C7
+      # the cluster's store format level read at the run's start and at its end is 1 on both (FL1): a new cluster
+      # starts at level 1, fixed in the checker; another level is FAIL, a missing or unknown reading UNKNOWN
+      - action: exec
+        node: host
+        timeout: 1m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/format-level.json"
+        env.CHECK: "{{ runner_src }}/checkers/format_level.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
       # every cut, attempt by attempt, inside its own BEGIN/END window; the first cut ran beside the guest load, whose
       # acknowledged writes are CA2's allowance; a stop's completion is the HEAD read after it (--stop); each snapshot's
       # guest write pause is within the fixed budget (--write-pause, CA5: the source's first under load, the target's

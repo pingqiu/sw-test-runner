@@ -37,7 +37,7 @@ func TestReadFormatLevel(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			n := (&fakeNode{}).on("cluster format-level", c.answer)
 			res := readFormatLevel(context.Background(), n, e, "start")
-			if !n.issued("'/b/sw-block' cluster format-level --master '127.0.0.1:19600'") {
+			if !n.issued("/b/sw-block cluster format-level --master 127.0.0.1:19600") {
 				t.Fatalf("not the product's command with the run's master: %v", n.calls)
 			}
 			if res["answer"] != c.want || res["at"] != "start" || res["exit"] != c.answer.code {

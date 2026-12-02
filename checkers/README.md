@@ -442,3 +442,25 @@ read (absent, not JSON, not a CA5 summary, a number that is not a non-negative i
 1.0 -> 1.3 ms PASS, the 0.5 ms boundary, a missing or incomplete class UNKNOWN, one size UNKNOWN, malformed summaries
 UNKNOWN, the growing-sync finding (present when the sync grows, absent when it is flat or falls), the printed numbers
 and the command line.
+
+## format_level.py
+
+`format_level.py HISTORY.jsonl [--json OUT.json]` judges the cluster's store format level over one run, from the run's
+history. The run reads it with `v3_op_format_level` (the product's `sw-block cluster format-level --master ADDR`,
+which prints `format level N` and exits 0, or exits non-zero when the master does not answer) at its start and at its
+end. Each reading is an observation (verb `format_level`, no volume) with its point (`at`: `start` or `end`), its
+answer (`ok` only on exit 0 with exactly that line, else `unknown`), the level (ok only), the exit code and the output.
+
+- **FL1:** every reading at the start and at the end is level 1 (`EXPECTED_FORMAT_LEVEL`: a new cluster starts at
+  level 1; a constant of the checker, no scenario or flag changes it). It is FAIL when an ok reading names another
+  level, and FAIL wins. Otherwise it is UNKNOWN, never PASS, when a point has no reading, a reading is unknown or has no
+  integer level, a reading names another point, or the history does not read (a line that is not JSON, or no end
+  record).
+
+`chunk-lifecycle` reads the level after the source is attached and before its first snapshot, and again after its
+last operation before the teardown; its judge step runs FL1 and fails unless it passes.
+
+**Controls.** `python -m unittest discover -s checkers -p 'test_format_level.py'`: level 1 at both points PASS, level 0
+or 2 at either point FAIL, unknown, missing or malformed readings UNKNOWN, FAIL over UNKNOWN, the command line; and on
+`chunk-lifecycle` itself, the two readings in place and its judge step, run with bash (skipped where no POSIX bash
+exists) over seeded histories, failing unless both are level 1.
