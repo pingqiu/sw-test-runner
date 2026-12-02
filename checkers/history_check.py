@@ -1773,7 +1773,10 @@ def baseline(recs, compared=None, cleaned=None):
     as a holder's cleaning pass on a build that reports no maintenance
     (cleaning_pass, the architect's ruling) is no finding: it is counted in
     `cleaned` {volume: [line]}, which C5 reports per volume, never
-    silently."""
+    silently. A pair left open by a lease expiry only the cluster's format
+    level would decide (state_diff's undecided) is not established: not
+    counted, whether nothing else differs or the cleaning pass explains the
+    rest; a definite change no pass explains is still a finding."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
     windows = master_outages(recs)
@@ -1791,16 +1794,22 @@ def baseline(recs, compared=None, cleaned=None):
             if vol in last:
                 sa, sb, rw = observed_state(last[vol], fit, levels), observed_state(r, fit, levels), master_restart_between(restarts, last[vol]['seq'], r['seq'])
                 outage = master_outage_between(windows, last[vol]['seq'], r['seq'])
-                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), outage)
+                und = []
+                diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), outage, undecided=und)
                 if diff is not None:
                     note_compared(compared, last[vol], r, sa, sb, rw)
                 if diff is not None:
-                    checked += 1
                     line = PRODUCT.cleaning_pass(last[vol], r, sa[0], sb[0], diff, builds)[0] if diff and hasattr(PRODUCT, 'cleaning_pass') else None
-                    if line is not None:
+                    # The pass explains the other changes, but a lease expiry
+                    # only the format level would decide stays open: the pair
+                    # is not established, as an expiry-only pair (no
+                    # coverage, no finding, no cleaning count).
+                    if line is None or not und:
+                        checked += 1
+                    if line is not None and not und:
                         if cleaned is not None:
                             cleaned.setdefault(vol, []).append(line)
-                    elif diff:
+                    elif line is None and diff:
                         f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal'
                                  % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq']))
             last[vol] = r
