@@ -1503,6 +1503,22 @@ class FinalizeBlockers(unittest.TestCase):
             v = self.v(siblings('AB', after=after))
             self.assertTrue(self.has(v, self.MAYBE), (outcome, v['findings']))
 
+    def test_an_unknown_master_restart_makes_a_running_old_holder_maybe(self):
+        # A restart answered unknown may have installed a new master with no
+        # reports: an ok finalize after it, the old holder still running, may
+        # be legal: UNKNOWN, not FAIL.
+        v = self.v(siblings('AB', after=lambda h: h.op('restart', 'blockmaster', {'process': 'blockmaster'}, 'unknown', {'detail': 'x'})))
+        self.assertFalse(self.has(v, self.BLOCKS), v['findings'])
+        self.assertTrue(self.has(v, self.MAYBE), v['findings'])
+
+    def test_red_an_unknown_master_restart_then_the_old_holder_started_again(self):
+        # The old holder started again (ok) after the uncertain restart: it
+        # got its assignment from whatever master runs: blocking again.
+        def after(h):
+            h.op('restart', 'blockmaster', {'process': 'blockmaster'}, 'unknown', {'detail': 'x'}).restart('vA', OLD)
+        v = self.v(siblings('AB', after=after))
+        self.assertTrue(self.has(v, self.BLOCKS), v['findings'])
+
     def test_red_a_refused_master_restart_leaves_a_running_old_holder_blocking(self):
         v = self.v(siblings('AB', after=lambda h: h.op('restart', 'blockmaster', {'process': 'blockmaster'}, 'refused', {'detail': 'x'})))
         self.assertTrue(self.has(v, self.BLOCKS), v['findings'])

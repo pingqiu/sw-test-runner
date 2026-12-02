@@ -5121,6 +5121,10 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
     # proves none, and keeps whatever the master held.
     master_starts = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder
                      and c is not None and c['outcome'] == 'ok']
+    # The master's restarts answered unknown (or never): each may have
+    # installed a new master with no reports, or not.
+    master_uncertain = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder
+                        and (c is None or c['outcome'] == 'unknown')]
     retires = [(i['seq'], (i.get('args') or {}).get('server')) for i, c in ops_
                if i['verb'] == retire_verb and c is not None and c['outcome'] == 'ok']
 
@@ -5176,12 +5180,16 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
           completion, else not blocking; one that answered unknown with no
           exit record may still run and report: maybe, however long ago;
         - only an ok master start (a proven new incarnation) clears the
-          reports; a refused or unknown restart clears nothing;
+          reports; a refused or unknown restart clears nothing, but an
+          unknown one may have installed a master with no reports: a
+          running old holder started before it is maybe, until a later ok
+          start of it;
         - an ok retire of the server after the start clears its reports.
         A new-build process reports level 1 and never blocks."""
         t_of = {r['seq']: r.get('mono_ns') for r in recs}
         t_fin = t_of.get(seq)
         last_master = max([m for m in master_starts if m < seq], default=0)
+        last_uncertain = max([m for m in master_uncertain if m < seq], default=0)
         definite, maybe = set(), set()
         for idx, (vol, inv, comp, server, build) in enumerate(ext):
             if inv['seq'] >= seq or not server or old is None or build != old:
@@ -5229,7 +5237,9 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
                 # record shows that report arriving: maybe. An ok start after
                 # the master's last start got its assignment from that master,
                 # which so holds its report: definite.
-                (maybe if end_maybe or last_master > inv['seq'] else definite).add(server)
+                # A master restart answered unknown since may likewise have
+                # installed a master with no reports: maybe.
+                (maybe if end_maybe or last_master > inv['seq'] or last_uncertain > inv['seq'] else definite).add(server)
                 continue
             if last_master > end['seq']:
                 continue
