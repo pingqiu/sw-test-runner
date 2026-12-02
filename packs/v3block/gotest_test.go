@@ -79,10 +79,10 @@ func TestGoTestRunClassification(t *testing.T) {
 func TestGoTestParams(t *testing.T) {
 	ok := map[string]string{"product_src": "/p/", "pkg": "./cmd/blockvolume", "tests": "TestA  TestB", "count": "20", "run_timeout_seconds": "900", "out_dir": "/o"}
 	g, err := readGoTestParams(ok)
-	if err != nil || g.src != "/p" || len(g.tests) != 2 || g.count != 20 || g.runTimeout != 900*time.Second || g.buildTimeout != goTestBuildDefaultSeconds*time.Second {
+	if err != nil || g.src != "/p" || len(g.tests) != 2 || g.count != 20 || g.runTimeout != 900*time.Second || g.buildTimeout != goTestBuildDefaultSeconds*time.Second || g.groupGrace != goTestGroupGraceDefaultSeconds {
 		t.Fatalf("%+v %v", g, err)
 	}
-	for k, v := range map[string]string{"product_src": "", "pkg": "cmd/blockvolume", "tests": "TestA TestA", "count": "0", "run_timeout_seconds": "x", "out_dir": "", "build_timeout_seconds": "-1"} {
+	for k, v := range map[string]string{"product_src": "", "pkg": "cmd/blockvolume", "tests": "TestA TestA", "count": "0", "run_timeout_seconds": "x", "out_dir": "", "build_timeout_seconds": "-1", "group_grace_seconds": "0"} {
 		bad := map[string]string{}
 		for a, b := range ok {
 			bad[a] = b
@@ -132,7 +132,7 @@ func TestGoTestStepRecords(t *testing.T) {
 	fail := `{"Action":"run","Test":"TestB"}` + "\n" + `{"Action":"output","Test":"TestB","Output":"    b_test.go:7: no quorum\n"}` + "\n" + `{"Action":"fail","Test":"TestB","Elapsed":2}` + "\n"
 	n := (&fakeNode{}).on("rev-parse HEAD", ok("abc123\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
 		on("go list", ok("example.com/p/cmd/blockvolume\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
-		on("-test.run '^TestA$'", ok("0\n")).on("-test.run '^TestB$'", ok("1\n"), ok("0\n")).
+		on("-test.run '^TestA$'", ok("0 4242 0 0\n")).on("-test.run '^TestB$'", ok("1 4243 0 0\n"), ok("0 4244 1 0\n")).
 		on("TestA-0", ok(pass)).on("TestB-01.out", ok(fail)).on("TestB-02.out", ok(strings.Replace(fail, `"fail"`, `"pass"`, 1)))
 	actx, p := deadlineCtx(t, n)
 	params := map[string]string{"product_src": "/p", "pkg": "./cmd/blockvolume", "tests": "TestA TestB", "count": "2", "run_timeout_seconds": "900",
@@ -146,7 +146,11 @@ func TestGoTestStepRecords(t *testing.T) {
 	for _, c := range n.calls {
 		if strings.Contains(c, "-test.run") {
 			runCmds++
-			for _, w := range []string{"cd /p/cmd/blockvolume &&", "timeout -k 30 960 /o/bin/blockvolume.test", "-test.v=test2json -test.count=1 -test.timeout 900s", "SWBLOCK_TEST_LOG_DIR=/o/logs/", ">/o/runs/"} {
+			// Its own session and group (setsid; the group id is $!), its own
+			// TMPDIR and GOTMPDIR, the leftover group signaled by group id.
+			for _, w := range []string{"cd /p/cmd/blockvolume &&", "setsid timeout -k 30 960 /o/bin/blockvolume.test", "-test.v=test2json -test.count=1 -test.timeout 900s",
+				"SWBLOCK_TEST_LOG_DIR=/o/logs/", ">/o/runs/", "TMPDIR=/o/tmp/Test", "GOTMPDIR=/o/tmp/Test", "</dev/null & p=$!; wait $p; rc=$?;",
+				"n=$(pgrep -g $p | wc -l)", "kill -TERM -- -$p", "while [ $i -lt 10 ] && kill -0 -- -$p", "kill -KILL -- -$p", "m=$(pgrep -g $p | wc -l); echo $rc $p $n $m"} {
 				if !strings.Contains(c, w) {
 					t.Errorf("run command %q lacks %q", c, w)
 				}
@@ -184,6 +188,21 @@ func TestGoTestStepRecords(t *testing.T) {
 	if first["outcome"] != "fail" || first["error_line"] != "b_test.go:7: no quorum" || first["exit"] != float64(1) || first["elapsed_ms"] != float64(2000) {
 		t.Errorf("TestB run 1 %v", first)
 	}
+	if first["pgid"] != float64(4243) || first["tmp_dir"] != "/o/tmp/TestB-01" || first["leftover_signaled"] != float64(0) {
+		t.Errorf("TestB run 1's group %v", first)
+	}
+	second := b["per_run"].([]any)[1].(map[string]any)
+	if second["outcome"] != "pass" || second["leftover_signaled"] != float64(1) || second["leftover_after_kill"] != float64(0) {
+		t.Errorf("TestB run 2: a pass that left one member in its group %v", second)
+	}
+	// An answer that is not the four numbers fails the step (never a guess).
+	bad := (&fakeNode{}).on("rev-parse HEAD", ok("abc\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
+		on("go list", ok("example.com/p\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).on("-test.run", ok("0\n"))
+	actx, _ = deadlineCtx(t, bad)
+	if _, err := v3GoTest(context.Background(), actx, tr.Action{Node: "host", Params: params}); err == nil || !strings.Contains(err.Error(), "group id") {
+		t.Errorf("an answer without the group: %v", err)
+	}
+	actx.History.Close()
 
 	// A failed build: the summary with build_error and no runs, then the step fails.
 	nb := (&fakeNode{}).on("rev-parse HEAD", ok("abc\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
@@ -233,10 +252,12 @@ func TestGoTestStepRunsRealProcesses(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs a test binary")
 	}
-	for _, tool := range []string{"bash", "git", "go", "timeout"} {
-		p, err := exec.LookPath(tool)
-		if err != nil || (runtime.GOOS == "windows" && strings.Contains(strings.ToLower(p), `\windows\system32`)) {
-			t.Skipf("%s not on PATH (or the Windows launcher): %v", tool, err)
+	if runtime.GOOS != "linux" {
+		t.Skip("each run is its own session and process group (setsid, pgrep -g, kill -- -PGID): Linux only")
+	}
+	for _, tool := range []string{"bash", "git", "go", "timeout", "setsid", "pgrep"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not on PATH: %v", tool, err)
 		}
 	}
 	dir := filepath.ToSlash(t.TempDir())
@@ -250,6 +271,8 @@ package p
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -259,6 +282,30 @@ func TestBad(t *testing.T)  { t.Fatalf("no quorum: 1 fenced survivors, need 2") 
 func TestHang(t *testing.T) { time.Sleep(time.Hour) }
 func TestExit(t *testing.T) { os.Exit(0) }
 func TestSkip(t *testing.T) { t.Skip("Linux only") }
+
+// TestLeak passes and leaves a child that ignores TERM in its process
+// group, its pid in $TMPDIR/leak.pid.
+func TestLeak(t *testing.T) {
+	c := exec.Command("sh", "-c", "trap '' TERM; echo $$ >\"$TMPDIR/leak.pid.part\"; mv \"$TMPDIR/leak.pid.part\" \"$TMPDIR/leak.pid\"; exec sleep 300")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 500; i++ {
+		if _, err := os.Stat(filepath.Join(os.TempDir(), "leak.pid")); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the child never wrote its pid")
+}
+
+// TestTmp writes where its temporary files go.
+func TestTmp(t *testing.T) {
+	d := t.TempDir()
+	if err := os.WriteFile(filepath.Join(os.TempDir(), "seen"), []byte(os.TempDir()+"\n"+d+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
 `,
 	}
 	for name, body := range files {
@@ -275,8 +322,8 @@ func TestSkip(t *testing.T) { t.Skip("Linux only") }
 		}
 	}
 	actx, p := deadlineCtx(t, bashNode{})
-	params := map[string]string{"product_src": src, "pkg": "./p", "tests": "TestOK TestBad TestHang TestExit TestSkip", "count": "2",
-		"run_timeout_seconds": "3", "out_dir": dir + "/out", "tags": "gtcase"}
+	params := map[string]string{"product_src": src, "pkg": "./p", "tests": "TestOK TestBad TestHang TestExit TestSkip TestLeak TestTmp", "count": "2",
+		"run_timeout_seconds": "3", "out_dir": dir + "/out", "tags": "gtcase", "group_grace_seconds": "1"}
 	if _, err := v3GoTest(context.Background(), actx, tr.Action{Node: "host", Params: params}); err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +344,7 @@ func TestSkip(t *testing.T) { t.Skip("Linux only") }
 	if s.Verb != "go_test" || s.Result["import_path"] != "example.com/gt/p" || len(fmt.Sprint(s.Result["product_sha"])) != 40 {
 		t.Fatalf("summary %v", s.Result)
 	}
-	want := map[string]string{"TestOK": "pass", "TestBad": "fail", "TestHang": "timeout", "TestExit": "unknown", "TestSkip": "skip"}
+	want := map[string]string{"TestOK": "pass", "TestBad": "fail", "TestHang": "timeout", "TestExit": "unknown", "TestSkip": "skip", "TestLeak": "pass", "TestTmp": "pass"}
 	for _, x := range s.Result["tests"].([]any) {
 		m := x.(map[string]any)
 		name := m["test"].(string)
@@ -315,6 +362,39 @@ func TestSkip(t *testing.T) { t.Skip("Linux only") }
 			}
 			if name == "TestHang" && !strings.HasPrefix(fmt.Sprint(rr["error_line"]), "panic: test timed out after 3s") {
 				t.Errorf("TestHang error line %v", rr["error_line"])
+			}
+			tmp := fmt.Sprintf("%s/out/tmp/%s-%02d", dir, name, int(rr["n"].(float64)))
+			if rr["tmp_dir"] != tmp {
+				t.Errorf("%s run %v: tmp_dir %v, want %s", name, rr["n"], rr["tmp_dir"], tmp)
+			}
+			pgid := int(rr["pgid"].(float64))
+			// No member of the run's group remains, whatever the run did.
+			if out, _ := exec.Command("pgrep", "-g", fmt.Sprint(pgid)).Output(); strings.TrimSpace(string(out)) != "" {
+				t.Errorf("%s run %v: group %d still has members %q", name, rr["n"], pgid, out)
+			}
+			left, after := rr["leftover_signaled"], rr["leftover_after_kill"]
+			switch name {
+			case "TestLeak":
+				// The child outlived the binary and ignored TERM: counted, then KILLed.
+				if left != float64(1) || after != float64(0) {
+					t.Errorf("TestLeak run %v: leftover_signaled %v, leftover_after_kill %v; want 1 and 0", rr["n"], left, after)
+				}
+				b, err := os.ReadFile(tmp + "/leak.pid")
+				if err != nil {
+					t.Fatalf("TestLeak's child pid not in its TMPDIR: %v", err)
+				}
+				if _, err := os.Stat("/proc/" + strings.TrimSpace(string(b))); err == nil {
+					t.Errorf("TestLeak run %v: its child %s is still alive", rr["n"], strings.TrimSpace(string(b)))
+				}
+			case "TestTmp":
+				b, err := os.ReadFile(tmp + "/seen")
+				if err != nil || !strings.HasPrefix(string(b), tmp+"\n"+tmp+"/") {
+					t.Errorf("TestTmp run %v: TMPDIR and t.TempDir not under %s: %q %v", rr["n"], tmp, b, err)
+				}
+			default:
+				if left != float64(0) || after != float64(0) {
+					t.Errorf("%s run %v: leftover_signaled %v, leftover_after_kill %v; want 0", name, rr["n"], left, after)
+				}
 			}
 		}
 	}
@@ -341,7 +421,7 @@ func TestGoTestStepInterrupted(t *testing.T) {
 	pass := `{"Action":"pass","Test":"TestA","Elapsed":1}` + "\n"
 	n := (&fakeNode{}).on("rev-parse HEAD", ok("abc\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
 		on("go list", ok("example.com/p\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
-		on("-test.run", ok("0\n")).on("go tool test2json", ok(pass))
+		on("-test.run", ok("0 4242 0 0\n")).on("go tool test2json", ok(pass))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	node := cancelOn{fakeNode: n, match: "TestA-02.out 2>&1", cancel: cancel}

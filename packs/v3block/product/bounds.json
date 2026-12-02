@@ -765,6 +765,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "gotest.go: goTestKillGraceSeconds const goTestGroupGraceDefaultSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "gotest.go: goTestKillGraceSeconds const goTestKillGraceSeconds",
     "value": "30s",
     "basis": "unmeasured"
@@ -790,7 +795,17 @@
     "basis": "unmeasured"
   },
   {
-    "id": "gotest.go: goTestOneRun time.Duration(outer + goTestKillGraceSeconds) * time.Second + goTestSetupSeconds * time.Second",
+    "id": "gotest.go: goTestOneRun string unclassified kill -KILL -- -$p 2\u003e/dev/null; sleep 1; fi; m=$(pgrep -g $p | wc -l); echo $rc $p $n $m; }",
+    "value": "2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun string unclassified while [ $i -lt %d ] \u0026\u0026 kill -0 -- -$p 2\u003e/dev/null; do sleep 1; i=$((i+1)); done;",
+    "value": "0,2,1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "gotest.go: goTestOneRun time.Duration(outer + goTestKillGraceSeconds + g.groupGrace) * time.Second + goTestSetupSeconds * time.Second",
     "value": "derived",
     "basis": "param: run_timeout_seconds"
   },
@@ -1344,7 +1359,6 @@
     "value": "900s",
     "basis": "unmeasured"
   },
-
   {
     "id": "nightly-gotest.yaml: header[1] exec timeout",
     "value": "30s",

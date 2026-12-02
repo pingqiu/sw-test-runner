@@ -9,7 +9,11 @@
 # package directory (-test.count=1 -test.run '^Name$', its own
 # -test.timeout, under timeout -k), as the product CI's
 # .github/scripts/run-named-tests.sh runs a named process-level test, so one
-# run's panic, hang or leaked child cannot taint the next. Each run is read
+# run's panic or hang cannot taint the next. Each run is also its own
+# session and process group with its own TMPDIR, and a member of its group
+# still alive after the test binary exits (a leaked child) is signaled by
+# group id, TERM then KILL, and counted in the run's record
+# (leftover_signaled), so a shared box keeps no daemon of a run. Each run is read
 # from go tool test2json's events and recorded as it ends; the step's
 # go_test record holds the product commit, the go version and every run.
 # No daemon and no store here: the tests start their own processes (the
@@ -28,7 +32,7 @@
 # is longer (about 20 minutes), but such a run fails at its first late
 # command anyway. The CI measures 13.4 s and 17.0 s
 # (.github/process-level-seconds.txt). K = 20 runs each: about 15 minutes in
-# all when they pass; at most 2 x 20 x (900 + 60 + 30) s, 11 h, when every
+# all when they pass; at most 2 x 20 x (900 + 60 + 30 + 10) s, 11 h, when every
 # run hangs, inside the run's 12h timeout.
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
@@ -75,7 +79,7 @@ phases:
           [ -n "$SRC" ] && [ -d "$SRC/$PKG" ] || { echo "product_src $SRC has no package $PKG" >&2; exit 2; }
           [ -n "$RUNNER" ] && [ -f "$RUNNER/checkers/history_check.py" ] || { echo "runner_src $RUNNER is not a runner checkout" >&2; exit 2; }
           missing=""
-          for t in go git timeout; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          for t in go git timeout setsid pgrep; do command -v "$t" >/dev/null || missing="$missing $t"; done
           command -v python3 >/dev/null || missing="$missing python3"
           [ -z "$missing" ] || { echo "not on PATH:$missing" >&2; exit 2; }
 
@@ -90,8 +94,10 @@ phases:
         count: "{{ count }}"
         run_timeout_seconds: "{{ run_timeout_seconds }}"
         tags: "{{ build_tags }}"
-        # Each run's events, raw output and the failed test's whole daemon
-        # logs (SWBLOCK_TEST_LOG_DIR), and the test binary: in the bundle.
+        # Each run's events, raw output, the failed test's whole daemon logs
+        # (SWBLOCK_TEST_LOG_DIR) and its TMPDIR and GOTMPDIR (tmp/<test>-<n>:
+        # a killed run's t.TempDir stays there, nothing is removed), and the
+        # test binary: in the bundle.
         out_dir: "{{ artifacts_dir }}/gotest"
 
   - name: judge

@@ -12,11 +12,14 @@ package v3block
 // scenario's build tags), and every run is its own process of it, started
 // in the package directory with -test.v=test2json -test.count=1
 // -test.timeout T -test.run '^Name$' under timeout -k 30, its output
-// converted by go tool test2json -t -p <import path>. A panic, a hang or a
-// leaked child of one run ends with its process; the next run is a new one.
-// The one difference from the CI: the outer kill fires T + 60 s after the
-// start, not at T, so the test binary's own -test.timeout fires first and
-// prints the goroutines of a hung test.
+// converted by go tool test2json -t -p <import path>. A panic or a hang of
+// one run ends with its process; the next run is a new one. Two differences
+// from the CI: the outer kill fires T + 60 s after the start, not at T, so
+// the test binary's own -test.timeout fires first and prints the goroutines
+// of a hung test; and, for a shared lab box, each run is its own session and
+// process group with its own TMPDIR, and any member of its group still
+// alive after the binary exits (a leaked child) is signaled by group id,
+// TERM then KILL, and counted in the run's record (goTestOneRun).
 
 import (
 	"bufio"
@@ -45,6 +48,10 @@ const (
 	// goTestBuildDefaultSeconds bounds the test binary's build when the step
 	// gives no build_timeout_seconds.
 	goTestBuildDefaultSeconds = 900
+	// goTestGroupGraceDefaultSeconds: after the TERM to a run's leftover
+	// group members, the wait before the KILL, when the step gives no
+	// group_grace_seconds.
+	goTestGroupGraceDefaultSeconds = 10
 	// goTestTailLines: the output lines kept of a run that did not pass.
 	goTestTailLines = 20
 )
@@ -79,6 +86,14 @@ type goTestRun struct {
 	Tail      []string `json:"tail,omitempty"`
 	Events    string   `json:"events,omitempty"`
 	LogDir    string   `json:"log_dir,omitempty"`
+	// The run's own process group (its session, started by setsid: the
+	// group id is the run's pid), its TMPDIR, and the members of its group
+	// still alive once the test binary had exited: signaled (TERM, then
+	// KILL after the grace), and still there after the KILL.
+	PGID              int    `json:"pgid"`
+	TmpDir            string `json:"tmp_dir,omitempty"`
+	LeftoverSignaled  int    `json:"leftover_signaled"`
+	LeftoverAfterKill int    `json:"leftover_after_kill"`
 }
 
 // testing's location prefix of a t.Log, t.Error or t.Fatal line
@@ -220,6 +235,7 @@ type goTestParams struct {
 	tests                             []string
 	count                             int
 	runTimeout, buildTimeout          time.Duration
+	groupGrace                        int // seconds
 }
 
 func readGoTestParams(p map[string]string) (goTestParams, error) {
@@ -260,6 +276,14 @@ func readGoTestParams(p map[string]string) (goTestParams, error) {
 			return g, fmt.Errorf("build_timeout_seconds %q is not a positive whole number", v)
 		}
 		g.buildTimeout = time.Duration(b) * time.Second
+	}
+	g.groupGrace = goTestGroupGraceDefaultSeconds
+	if v := strings.TrimSpace(p["group_grace_seconds"]); v != "" {
+		b, err := strconv.Atoi(v)
+		if err != nil || b < 1 {
+			return g, fmt.Errorf("group_grace_seconds %q is not a positive whole number", v)
+		}
+		g.groupGrace = b
 	}
 	return g, nil
 }
@@ -317,15 +341,16 @@ func v3GoTest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, fmt.Errorf("v3_go_test: the package: %w", err)
 	}
-	if _, err := setup("mkdir -p " + shellQuote(g.outDir+"/bin") + " " + shellQuote(g.outDir+"/runs") + " " + shellQuote(g.outDir+"/logs")); err != nil {
+	if _, err := setup("mkdir -p " + shellQuote(g.outDir+"/bin") + " " + shellQuote(g.outDir+"/runs") + " " + shellQuote(g.outDir+"/logs") + " " + shellQuote(g.outDir+"/tmp")); err != nil {
 		return nil, fmt.Errorf("v3_go_test: out_dir: %w", err)
 	}
 	group := fmt.Sprintf("%s-%d", path.Base(g.pkg), time.Now().UnixNano())
 	summary := map[string]any{
 		"group": group, "pkg": g.pkg, "import_path": importPath, "product_sha": sha, "product_dirty": dirtyOut != "",
 		"go_version": goVersion, "tags": g.tags, "count": g.count, "run_timeout_seconds": int(g.runTimeout / time.Second),
-		"isolation": "one process of the package's test binary per run: -test.count=1 -test.run '^Name$', its own -test.timeout, under timeout -k",
-		"out_dir":   g.outDir,
+		"isolation":           "one process of the package's test binary per run, its own session and process group (setsid) and TMPDIR: -test.count=1 -test.run '^Name$', its own -test.timeout, under timeout -k; the group's leftover members signaled by group id",
+		"group_grace_seconds": g.groupGrace,
+		"out_dir":             g.outDir,
 	}
 	if g.runnerSrc != "" {
 		if rs, err := setup("git -C " + shellQuote(g.runnerSrc) + " rev-parse HEAD"); err == nil {
@@ -401,19 +426,37 @@ func v3GoTest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 // goTestOneRun runs the test once in its own process and reads its events.
 // An error is the runner's (the command could not be issued or its answer
 // read), never the test's.
+//
+// The run is its own session and process group: setsid in a background job
+// of a non-interactive shell (not a group leader, so setsid does not fork)
+// makes the run's pid its session and group id, and every process the test
+// starts stays in that group unless it leaves it itself. TMPDIR and GOTMPDIR
+// are the run's own directory, so the test's t.TempDir and the go command's
+// work files land there and stay (nothing is removed). Once the binary has
+// exited (by itself or by timeout's kill), the members of the group still
+// alive are counted by group id (pgrep -g), signaled by group id (kill --
+// -PGID: TERM, then KILL after the grace), and counted again; never by name.
+// The answer's one line is: exit status, group id, members left, members
+// left after the KILL.
 func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importPath, pkgDir, name string, n int) (goTestRun, error) {
 	base := fmt.Sprintf("%s/runs/%s-%02d", g.outDir, name, n)
 	logDir := fmt.Sprintf("%s/logs/%s-%02d", g.outDir, name, n)
+	tmpDir := fmt.Sprintf("%s/tmp/%s-%02d", g.outDir, name, n)
 	sec := int(g.runTimeout / time.Second)
 	outer := sec + goTestOuterSlackSeconds
 	// The product test keeps a failed test's whole daemon logs in
 	// SWBLOCK_TEST_LOG_DIR (cmd/blockvolume keepFullLog).
-	cmd := "mkdir -p " + shellQuote(logDir) + " && cd " + shellQuote(pkgDir) + " && { SWBLOCK_TEST_LOG_DIR=" + shellQuote(logDir) +
-		fmt.Sprintf(" timeout -k %d %d ", goTestKillGraceSeconds, outer) + shellQuote(bin) +
+	cmd := "mkdir -p " + shellQuote(logDir) + " " + shellQuote(tmpDir) + " && cd " + shellQuote(pkgDir) + " && { " +
+		"TMPDIR=" + shellQuote(tmpDir) + " GOTMPDIR=" + shellQuote(tmpDir) + " SWBLOCK_TEST_LOG_DIR=" + shellQuote(logDir) +
+		fmt.Sprintf(" setsid timeout -k %d %d ", goTestKillGraceSeconds, outer) + shellQuote(bin) +
 		fmt.Sprintf(" -test.v=test2json -test.count=1 -test.timeout %ds -test.run ", sec) + shellQuote("^"+name+"$") +
-		" >" + shellQuote(base+".out") + " 2>&1; echo $?; }"
-	// The runner's own backstop, past the outer kill and its grace.
-	rctx, cancel := context.WithTimeout(ctx, time.Duration(outer+goTestKillGraceSeconds)*time.Second+goTestSetupSeconds*time.Second)
+		" >" + shellQuote(base+".out") + " 2>&1 </dev/null & p=$!; wait $p; rc=$?;" +
+		" n=$(pgrep -g $p | wc -l); if [ $n -gt 0 ]; then kill -TERM -- -$p 2>/dev/null; i=0;" +
+		fmt.Sprintf(" while [ $i -lt %d ] && kill -0 -- -$p 2>/dev/null; do sleep 1; i=$((i+1)); done;", g.groupGrace) +
+		" kill -KILL -- -$p 2>/dev/null; sleep 1; fi; m=$(pgrep -g $p | wc -l); echo $rc $p $n $m; }"
+	// The runner's own backstop, past the outer kill, its grace and the
+	// leftover group's grace.
+	rctx, cancel := context.WithTimeout(ctx, time.Duration(outer+goTestKillGraceSeconds+g.groupGrace)*time.Second+goTestSetupSeconds*time.Second)
 	start := time.Now()
 	out, stderr, code, err := node.Run(rctx, cmd)
 	wall := time.Since(start)
@@ -421,16 +464,25 @@ func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importP
 	if err != nil || code != 0 {
 		return goTestRun{}, fmt.Errorf("the run's command: exit %d %v %s", code, err, firstLine(stderr))
 	}
-	exit, perr := strconv.Atoi(strings.TrimSpace(out))
-	if perr != nil {
-		return goTestRun{}, fmt.Errorf("the run's exit status %q is not a number", strings.TrimSpace(out))
+	f := strings.Fields(out)
+	nums := make([]int, len(f))
+	for i, w := range f {
+		if nums[i], err = strconv.Atoi(w); err != nil {
+			break
+		}
 	}
+	if len(f) != 4 || err != nil || nums[1] <= 0 {
+		return goTestRun{}, fmt.Errorf("the run's answer %q is not: exit status, group id, members left, members left after the kill", strings.TrimSpace(out))
+	}
+	exit := nums[0]
+	group := goTestRun{PGID: nums[1], TmpDir: tmpDir, LeftoverSignaled: nums[2], LeftoverAfterKill: nums[3]}
 	cctx, ccancel := context.WithTimeout(ctx, goTestSetupSeconds*time.Second)
 	events, cerr, ccode, err := node.Run(cctx, "go tool test2json -t -p "+shellQuote(importPath)+" <"+shellQuote(base+".out")+" >"+shellQuote(base+".json")+" && cat "+shellQuote(base+".json"))
 	ccancel()
 	if err != nil || ccode != 0 {
-		r := goTestRun{N: n, Outcome: goTestUnknown, Exit: exit, WallMs: wall.Milliseconds(), ElapsedMs: wall.Milliseconds(),
-			Reason: fmt.Sprintf("test2json: exit %d %v %s", ccode, err, firstLine(cerr)), LogDir: logDir}
+		r := group
+		r.N, r.Outcome, r.Exit, r.WallMs, r.ElapsedMs = n, goTestUnknown, exit, wall.Milliseconds(), wall.Milliseconds()
+		r.Reason, r.LogDir = fmt.Sprintf("test2json: exit %d %v %s", ccode, err, firstLine(cerr)), logDir
 		if exit == 124 || exit == 137 {
 			r.Outcome = goTestTimeout
 		}
@@ -439,6 +491,7 @@ func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importP
 	evs, bad := parseGoTestEvents(events)
 	r := classifyGoTestRun(evs, name, exit, wall, g.runTimeout)
 	r.N, r.Events, r.LogDir = n, base+".json", logDir
+	r.PGID, r.TmpDir, r.LeftoverSignaled, r.LeftoverAfterKill = group.PGID, group.TmpDir, group.LeftoverSignaled, group.LeftoverAfterKill
 	if bad > 0 {
 		r.Reason = strings.TrimPrefix(r.Reason+fmt.Sprintf("; %d line(s) not test2json events", bad), "; ")
 	}
