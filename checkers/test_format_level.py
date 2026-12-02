@@ -32,9 +32,15 @@ def obs(seq, stats, verb='observe'):
     return {'seq': seq, 'kind': 'observe', 'verb': verb, 'volume': 'v1', 'mono_ns': seq, 'result': {} if stats is None else {'chunk_stats': dict(stats)}}
 
 
-def finalize(seq):
+def finalize(seq, outcome='ok'):
     return [{'seq': seq, 'kind': 'invoke', 'op': 'X.Y', 'verb': 'finalize_format', 'volume': '', 'args': {}, 'mono_ns': seq},
-            {'seq': seq + 1, 'kind': 'complete', 'of': seq, 'op': 'X.Y', 'verb': 'finalize_format', 'volume': '', 'mono_ns': seq + 1, 'outcome': 'ok', 'result': {}}]
+            {'seq': seq + 1, 'kind': 'complete', 'of': seq, 'op': 'X.Y', 'verb': 'finalize_format', 'volume': '', 'mono_ns': seq + 1, 'outcome': outcome, 'result': {}}]
+
+
+def master(seq, level, mono=None):
+    """The runner's read of the master's level: sw-block cluster format-level."""
+    return {'seq': seq, 'kind': 'observe', 'client': 'runner', 'verb': 'format_level', 'mono_ns': seq if mono is None else mono,
+            'result': {'cluster_format_level': {'exit': 0, 'text': ['format level %d' % level]}}}
 
 
 class Reader(unittest.TestCase):
@@ -57,11 +63,15 @@ class Reader(unittest.TestCase):
 
 
 class Levels(unittest.TestCase):
-    """The cluster's level at a point of the history (format_levels): the
-    level only rises, and only by a finalize. With no finalize recorded the
-    level is the same throughout, so every consistent attach level says it;
-    level 1 shown at a point holds from there on, finalize or not; level 0
-    shown before the first finalize holds until it."""
+    """The cluster's level at a point of the history (format_levels). The
+    level only rises, and only by a finalize (a refused one changes
+    nothing). The evidence: the master's own answer (format_level, exact at
+    its record) and the holders' levels (an attach level or the latest
+    assignment's, true at a moment at or before their record). Level 1 at
+    a record holds from it on, and before it back to the latest finalize;
+    the master's level 0 holds before its record, and after it up to the
+    next finalize; a holder's level 0 holds wherever no finalize began
+    before the point. Both levels at one point: no level."""
 
     def levels(self, recs):
         return hc.PRODUCT.format_levels(recs)
@@ -74,7 +84,7 @@ class Levels(unittest.TestCase):
     def test_red_no_evidence_or_both_levels_without_a_finalize_is_no_level(self):
         at = self.levels([obs(1, None), obs(2, {'FormatV11': True})])
         self.assertEqual(at(2)[0], None)
-        self.assertIn('no observation', at(2)[1])
+        self.assertIn('no record', at(2)[1])
         at = self.levels([obs(1, LEVEL0), obs(5, LEVEL1)])
         self.assertEqual([at(s)[0] for s in (1, 5, 9)], [None] * 3)
         self.assertIn('both', at(9)[1])
@@ -82,12 +92,41 @@ class Levels(unittest.TestCase):
     def test_a_finalize_splits_the_history(self):
         recs = [obs(1, LEVEL0)] + finalize(5) + [obs(8, None), obs(10, LEVEL1), obs(12, LEVEL0)]
         at = self.levels(recs)
-        self.assertEqual([at(s)[0] for s in (1, 4, 5, 8, 9, 10, 12, 99)], [0, 0, None, None, None, 1, 1, 1])
+        # 5: the finalize may be under way; 8 and 9: after it ended, and level 1
+        # is shown at 10 with no finalize between
+        self.assertEqual([at(s)[0] for s in (1, 4, 5, 8, 9, 10, 12, 99)], [0, 0, None, 1, 1, 1, 1, 1])
 
-    def test_red_level_0_after_a_finalize_says_nothing_before_or_after_it(self):
-        # a holder that attached before the finalize reports level 0 after it
+    def test_red_a_holder_level_0_after_a_finalize_says_nothing_after_it_began(self):
+        # its assignment may predate the finalize; before the finalize it holds
         at = self.levels(finalize(2) + [obs(5, LEVEL0)])
-        self.assertEqual([at(s)[0] for s in (1, 5, 9)], [None, None, None])
+        self.assertEqual([at(s)[0] for s in (1, 2, 5, 9)], [0, None, None, None])
+
+    def test_the_masters_answer_is_exact_at_its_record(self):
+        recs = [master(1, 0)] + finalize(5) + [obs(10, LEVEL1)]
+        at = self.levels(recs)
+        self.assertEqual([at(s)[0] for s in (1, 3, 4, 5, 7, 10)], [0, 0, 0, None, 1, 1])
+        at = self.levels(finalize(2) + [master(5, 0)])   # a finalize that did not raise it
+        self.assertEqual([at(s)[0] for s in (1, 5, 9)], [0, 0, 0])
+        at = self.levels([master(3, 1)])
+        self.assertEqual([at(s)[0] for s in (1, 3, 9)], [1, 1, 1])
+
+    def test_a_refused_finalize_changes_nothing(self):
+        at = self.levels([master(1, 0)] + finalize(5, 'refused') + [obs(9, None)])
+        self.assertEqual([at(s)[0] for s in (1, 6, 9)], [0, 0, 0])
+
+    def test_the_latest_assignment_level_is_evidence(self):
+        for v, want in ((1, 1), (0, 0)):
+            at = self.levels([{'seq': 4, 'kind': 'observe', 'verb': 'observe', 'volume': 'v1', 'mono_ns': 4, 'result': {'format_level': v}}])
+            self.assertEqual(at(9)[0], want)
+
+    def test_red_the_masters_answer_is_read_only_whole(self):
+        for res in ({'exit': 0, 'text': ['format level 2']}, {'exit': 1, 'text': ['format level 1']}, {'exit': 0, 'text': ['format level 1', 'x']},
+                    {'exit': 0, 'text': ['the format level 1']}, {'exit': 0, 'text': ['format level 01']}, {'exit': 0, 'text': 'format level 1'},
+                    {'exit': 0}, {'text': ['format level 1']}, None):
+            r = {'seq': 1, 'kind': 'observe', 'verb': 'format_level', 'mono_ns': 1, 'result': {} if res is None else {'cluster_format_level': res}}
+            self.assertIsNone(hc.PRODUCT.master_format_level(r), res)
+        self.assertEqual(hc.PRODUCT.master_format_level(master(1, 1)), 1)
+        self.assertEqual(hc.PRODUCT.master_format_level(master(1, 0)), 0)
 
 
 class Rows(unittest.TestCase):
@@ -267,6 +306,58 @@ class FMCeiling(unittest.TestCase):
         # no restart: the cut + regrant, no level needed
         v = self.fm(None)
         self.assertTrue(any("refused by the barrier 5.000 s after its ceiling (the cut + regrant 65 s" in x for x in v['findings']), v)
+
+
+class FreshAndLegacyTwins(unittest.TestCase):
+    """The same history twice, once a fresh cluster (the master answers
+    level 1 at the run's start, as every fresh-cluster run at the pin) and
+    once a legacy one (the master answers level 0: a cluster holding v1.0
+    data, the only state where v1.0's horizon rules apply). A level-0 rule
+    is applied only on the legacy twin's typed evidence; the fresh twin
+    gets the level-1 rule; neither falls back to an assumed level."""
+
+    def fm(self, level, refuse_at):
+        recs = fm_history(refuse_after=True, master_restart_at=40, refuse_at=refuse_at)
+        m = master(0, level, mono=int(0.2 * 10**9))   # after the run header, before anything else
+        old = {r['seq']: i + 2 if i else 1 for i, r in enumerate(recs)}
+        recs = recs[:1] + [m] + recs[1:]
+        for i, r in enumerate(recs):
+            r['seq'] = i + 1
+        for r in recs:
+            if r['kind'] == 'complete':
+                r['of'] = old[r['of']]
+        return hc.check(dump(recs))['FM']
+
+    def late(self, v):
+        return [x for x in v['findings'] if 'refused by the barrier' in x and 'after its ceiling (' in x]
+
+    def test_fm_fresh_twin_restart_plus_50_s(self):
+        v = self.fm(1, 95)
+        self.assertTrue(any('master_barrier 50 s' in x for x in self.late(v)), v)
+
+    def test_fm_legacy_twin_restart_plus_65_s(self):
+        self.assertEqual(self.late(self.fm(0, 95)), [])
+        self.assertTrue(any('master_barrier 65 s' in x for x in self.late(self.fm(0, 110))))
+
+    def ceiling_pair(self, level, expiry):
+        t = NoRestartCeiling()
+        before = {'workspace': {'exit': 0, 'text': t.text('revoking', t.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
+        later = {'workspace': {'exit': 0, 'text': t.text('revoking', expiry, 5)}, 'dirs': WS['dirs'], 'snapshots': []}
+        recs = history(('obs', 'v0', 1, FILES, before), ('obs', 'v0', 1, FILES, later))
+        o = [r for r in recs if r['kind'] == 'observe']
+        o[0]['from_wall_ns'] = t.R - 10 * t.S
+        o[-1]['from_wall_ns'] = t.R - (o[-1]['mono_ns'] - o[-1]['from_mono_ns'])
+        recs = [master(0, level, mono=0)] + recs
+        for i, r in enumerate(recs):
+            r['seq'] = i + 1
+        return hc.baseline(hc.read_history(dump(recs)))
+
+    def test_no_restart_fresh_twin_32_s_legacy_twin_47_s(self):
+        t = NoRestartCeiling
+        self.assertEqual(self.ceiling_pair(1, t.R + 32 * t.S), (1, []))
+        self.assertTrue(self.ceiling_pair(1, t.R + 40 * t.S)[1])
+        self.assertEqual(self.ceiling_pair(0, t.R + 40 * t.S), (1, []))
+        self.assertTrue(self.ceiling_pair(0, t.R + 48 * t.S)[1])
 
 
 if __name__ == '__main__':
