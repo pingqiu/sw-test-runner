@@ -36,6 +36,14 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   followup_calls(followup)      the invocations a store pause's follow-up makes: [(verb, volume, {arg: value})]
   VERIFY_VERBS                  the observations that hold a store verify's answer
   verify_result(obs)            (clean | findings | unknown, why) of one, decoded as its typed result
+  GO_TEST_VERB, GO_TEST_RUN_VERB
+                                the observations of named product tests run K times
+                                (packs/v3block gotest.go): the step's summary, one run
+  GO_TEST_OUTCOMES, GO_TEST_PASS
+                                a run's outcomes, and the one that is a pass
+  go_test_tests(obs)            ([{test, asked, runs, listed, problems}], why) of a summary
+  go_test_run_of(obs)           (group, test, asked, run) of a run record, or None
+  go_test_error(run)            a run's first error line, or why it has none
   observation_findings(obs)     what one observation contradicts in itself
                                 (a lease printed expired while still valid)
   show_part(state, part)        one part, short, for a finding
@@ -976,6 +984,100 @@ def verify_result(obs):
     if code == 3 and findings:
         return 'findings', '%d finding(s): %s' % (len(findings), '; '.join('%s %s %s' % (f['Class'], f['Path'], f['Detail']) for f in findings[:10]))
     return 'unknown', 'exit %d disagrees with %d finding(s)' % (code, len(findings))
+
+
+# --- named product tests (GT) ----------------------------------------------
+
+# The v3_go_test step (packs/v3block/gotest.go) runs each named test of a
+# product package count times, each run its own process of the package's
+# test binary, and reads each run from go tool test2json's events: one
+# observe go_test_run per run as it ends, then one observe go_test, the
+# step's summary (the product commit, the go version and, per test, every
+# run). A run's outcome is the step's reading of the test's own terminal
+# event, its exit status and its wall time: pass only with the test's pass
+# event and exit 0.
+GO_TEST_VERB = 'go_test'
+GO_TEST_RUN_VERB = 'go_test_run'
+GO_TEST_OUTCOMES = ('pass', 'fail', 'skip', 'timeout', 'unknown')
+GO_TEST_PASS = 'pass'
+
+
+def _go_run_problem(run):
+    """Why a recorded run cannot be read ('' when it can)."""
+    if not isinstance(run, dict):
+        return 'a run that is not a record: %r' % (run,)
+    if _int(run.get('n')) is None:
+        return 'a run without its number n'
+    if run.get('outcome') not in GO_TEST_OUTCOMES:
+        return 'run %d outcome %r is not one of %s' % (run['n'], run.get('outcome'), ', '.join(GO_TEST_OUTCOMES))
+    return ''
+
+
+def go_test_tests(obs):
+    """([{test, asked, runs, listed, problems}], why) of a go_test summary:
+    per named test the count asked (the test's own asked, else the step's
+    count), its readable runs, the run count the record states (listed) and
+    what the record contradicts in itself (a stated count that is not the
+    runs listed, a run that cannot be read, a run number twice). why is
+    non-empty, and the list empty, when the record lists no tests."""
+    res = obs.get('result') or {}
+    tests = res.get('tests')
+    if not isinstance(tests, list) or not tests:
+        return [], 'the record lists no tests'
+    out = []
+    for t in tests:
+        if not isinstance(t, dict) or not isinstance(t.get('test'), str) or not t['test']:
+            return [], 'a test entry without its name: %r' % (t,)
+        asked = _int(t.get('asked'))
+        if asked is None:
+            asked = _int(res.get('count'))
+        per = t.get('per_run')
+        problems = []
+        if asked is None or asked < 1:
+            problems.append('no count asked')
+            asked = 0
+        if not isinstance(per, list):
+            problems.append('no list of runs')
+            per = []
+        runs, seen = [], set()
+        for r in per:
+            why = _go_run_problem(r)
+            if why:
+                problems.append(why)
+                continue
+            if r['n'] in seen:
+                problems.append('run %d listed twice' % r['n'])
+            seen.add(r['n'])
+            runs.append(r)
+        listed = _int(t.get('runs'))
+        if listed != len(per):
+            problems.append('the record records %s runs and lists %d' % (t.get('runs'), len(per)))
+        out.append({'test': t['test'], 'asked': asked, 'runs': runs, 'listed': listed, 'problems': problems})
+    return out, ''
+
+
+def go_test_run_of(obs):
+    """(group, test, asked, run) of a go_test_run record; None when it is
+    not one or cannot be read."""
+    res = obs.get('result') or {}
+    run = res.get('run')
+    if obs.get('verb') != GO_TEST_RUN_VERB or not isinstance(res.get('test'), str) or _go_run_problem(run):
+        return None
+    return res.get('group'), res['test'], _int(res.get('asked')) or 0, run
+
+
+def go_test_error(run):
+    """A run's first error line as the step recorded it (the test's first
+    located testing line of a fail, its first panic line of a timeout or an
+    unknown); else the step's reason; else the last output line kept."""
+    for k in ('error_line', 'reason'):
+        v = run.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    tail = run.get('tail')
+    if isinstance(tail, list) and tail and isinstance(tail[-1], str):
+        return tail[-1].strip()
+    return 'no output recorded'
 
 
 # --- observation -----------------------------------------------------------

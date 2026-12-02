@@ -11,6 +11,7 @@ from unittest import mock
 
 import history_check as hc
 import product_block as pb
+from test_gt import gt_pass_history
 
 FIXTURE = Path(__file__).resolve().parent / 'testdata' / 'm0-history.jsonl'
 
@@ -448,8 +449,9 @@ class Evidence(unittest.TestCase):
     def test_each_checker_fails_without_its_operations(self):
         only_end = synth()
         v = verdicts(only_end)
-        # C5 too: a run without a refusal did not exercise it.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL', 'FM': 'FAIL', 'NH': 'FAIL'})
+        # C5 too: a run without a refusal did not exercise it. GT is UNKNOWN,
+        # never PASS, on a history with no go_test record.
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'MO': 'FAIL', 'NB': 'FAIL', 'TM': 'FAIL', 'VF': 'FAIL', 'FM': 'FAIL', 'NH': 'FAIL', 'GT': 'UNKNOWN'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -2357,6 +2359,7 @@ class Judged(unittest.TestCase):
             'NB new build': nb_history(('attach', 'v1', OLD_SHA), ('install', 'blockvolume', NEW_SHA), ('restart', 'blockvolume:0', 'v1', NEW_SHA)),
             'FM forced move': fm_history(),
             'NH heal': nh_history(),
+            'GT go tests': [json.loads(l) for l in gt_pass_history().lines()],
         }
 
     def test_no_checker_passes_on_nothing(self):
