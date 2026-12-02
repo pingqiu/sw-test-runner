@@ -15,6 +15,10 @@ import (
 
 const v0Scenario = "../../scenarios/v3block/v0-scale.yaml"
 
+// The commits the recording handlers answer for the product's and the
+// runner's checkouts (git rev-parse HEAD).
+const v0ProductSHA, v0RunnerSHA = "0123456789abcdef0123456789abcdef01234567", "89abcdef0123456789abcdef0123456789abcdef"
+
 // The V0 scale scenario through the real engine with recording handlers,
 // for each pattern: it loads, every parameter resolves, its typed
 // operations are the ruled list in order (the fill only in pattern
@@ -63,6 +67,14 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				steps = append(steps, step{a.Action, p})
 				if a.Action == "exec" && strings.Contains(a.Params["cmd"], "PB + 5") {
 					return map[string]string{"value": "22005"}, nil
+				}
+				if a.Action == "exec" && strings.Contains(a.Params["cmd"], "rev-parse HEAD") {
+					switch {
+					case a.Params["env.SRC"] == "/src":
+						return map[string]string{"value": v0ProductSHA}, nil
+					case a.Params["env.RUNNER"] == "/runner":
+						return map[string]string{"value": v0RunnerSHA}, nil
+					}
 				}
 				if a.Action == "v3_op_observe" && opParam(a, actx, "filer_metrics") != "127.0.0.1:22005" {
 					bad = append(bad, "the observation's filer_metrics is "+opParam(a, actx, "filer_metrics"))
@@ -223,7 +235,9 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 						t.Errorf("verify params %v", st.params)
 					}
 				case "v3_run_header":
-					if st.params["scale_pattern"] != pattern || st.params["build_tags"] != "swblock_lab_bigvol" || st.params["product_loop_interval"] != "" {
+					// The builds of record: the product checkout's and the runner's commits.
+					if st.params["scale_pattern"] != pattern || st.params["build_tags"] != "swblock_lab_bigvol" || st.params["product_loop_interval"] != "" ||
+						st.params["product_sha"] != v0ProductSHA || st.params["runner_sha"] != v0RunnerSHA {
 						t.Errorf("run header %v", st.params)
 					}
 				case "v3_op_observe":

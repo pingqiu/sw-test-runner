@@ -37,8 +37,9 @@
 # Sizes beyond the product's create cap (256 GiB) and the holder's create
 # headroom refusal need the product build with the lab-only build tag
 # swblock_lab_bigvol (product PR #826): build_tags is passed to go build as
-# -tags, and recorded in the run header and in the build's build.tags. One
-# host, run as root (kernel NVMe/TCP).
+# -tags, and recorded in the run header and in the build's build.tags. The
+# run header also records the product and runner commits (the provenance
+# phase). One host, run as root (kernel NVMe/TCP).
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed -env port_base=22000 -env build_tags=swblock_lab_bigvol \
@@ -123,6 +124,26 @@ topology:
       is_local: true
 
 phases:
+  # The builds of record, for the run header's product_sha and runner_sha:
+  # the product checkout's HEAD (the commit build-bins.sh builds and writes
+  # as product.sha; a prebuilt directory must name the same) and the runner
+  # checkout's HEAD. Empty when not a git checkout: the header then records
+  # none and the table reads "not reported". Its own phase, before the
+  # build, so the build's step indices stay as they are.
+  - name: provenance
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: product_sha
+        env.SRC: "{{ product_src }}"
+        cmd: git -C "$SRC" rev-parse HEAD 2>/dev/null || true
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: runner_sha
+        env.RUNNER: "{{ runner_src }}"
+        cmd: git -C "$RUNNER" rev-parse HEAD 2>/dev/null || true
   - name: build
     actions:
       - action: v3_run_plan
@@ -136,6 +157,8 @@ phases:
         product_loop_interval: ""
         scale_pattern: "{{ pattern }}"
         build_tags: "{{ build_tags }}"
+        product_sha: "{{ product_sha }}"
+        runner_sha: "{{ runner_sha }}"
       # The volume's three sizes agree, before anything is claimed or built.
       - action: exec
         node: host

@@ -2000,6 +2000,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v0-holder-profile.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-holder-profile.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v0-scale.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
@@ -2067,6 +2077,16 @@
   {
     "id": "v0-scale.yaml: master[1] exec timeout",
     "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: provenance[1] exec timeout",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {
