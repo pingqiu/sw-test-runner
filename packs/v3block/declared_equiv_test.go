@@ -571,7 +571,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	// The holder's memory and chunk-layer counters (the "metrics" step) and
 	// HEAD's size in the filer listing (the "head_bytes" step), V0: one
 	// answer each for every case; the frozen handler has neither step.
-	metricsAns := eqAnswer{out: `{"Memory":{"HeapAllocBytes":1,"RSSBytes":2},"ChunkStats":{"CutSeq":3},"Unread":{}}`}
+	metricsAns := eqAnswer{out: `{"Memory":{"HeapAllocBytes":1,"RSSBytes":2},"ChunkStats":{"CutSeq":3},"FormatLevel":1,"Unread":{}}`}
 	headAns := eqAnswer{out: `{"entry":{"bytes":321}}`}
 	obs := func(show, wsA, dirs, files eqAnswer) []eqRule {
 		return []eqRule{{"ChunkStats", []eqAnswer{metricsAns}}, {"FileSize", []eqAnswer{headAns}},
@@ -623,8 +623,10 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	// holder's memory and chunk-layer counters (memory, chunk_stats,
 	// metrics_unread) and HEAD's size in the filer listing (head_bytes; a
 	// filer whose listing address cannot be computed: head_bytes_error, as
-	// the file listing's error); every other field, and the head the frozen
-	// handler records, is unchanged.
+	// the file listing's error), and (the format gate) the format level of
+	// the holder's latest assignment, its /status FormatLevel (format_level,
+	// null when the holder does not send it); every other field, and the
+	// head the frozen handler records, is unchanged.
 	script := func(name string) string {
 		b, err := os.ReadFile("scripts/" + name)
 		if err != nil {
@@ -650,7 +652,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 				rec.Result["holder"] = want
 				rec.Result["holder_pre"] = want
 				var m map[string]any
-				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"metrics_unread":{}}`), &m)
+				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"format_level":1,"metrics_unread":{}}`), &m)
 				for k, v := range m {
 					rec.Result[k] = v
 				}
@@ -695,7 +697,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	if len(r.records) != 2 {
 		t.Fatalf("records %v", r.records)
 	}
-	for _, k := range []string{"head", "head_diag", "head_version", "snapshots", "workspace", "dirs", "files", "holder_pre", "holder", "memory", "chunk_stats", "head_bytes"} {
+	for _, k := range []string{"head", "head_diag", "head_version", "snapshots", "workspace", "dirs", "files", "holder_pre", "holder", "memory", "chunk_stats", "format_level", "head_bytes"} {
 		if _, ok := r.records[0].Result[k]; !ok {
 			t.Errorf("no %s in %v", k, r.records[0].Result)
 		}

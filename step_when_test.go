@@ -64,3 +64,65 @@ func TestStepWhenRunsOneVariantAndRecordsTheSkip(t *testing.T) {
 		t.Fatalf("an undeclared var loaded: %v", err)
 	}
 }
+
+const whenInScenario = `name: when-in
+env:
+  cell: clean
+topology:
+  nodes:
+    host:
+      is_local: true
+phases:
+  - name: p
+    actions:
+      - {action: a, node: host, when: {var: cell, in: [clean, unclean]}}
+      - {action: b, node: host, when: {var: cell, in: [rolling, finalize]}}
+      - {action: c, node: host, when: {var: cell, equals: clean}}
+`
+
+// A when may list the values it holds for (in): the step runs while the run
+// var is any of them, and is skipped (and recorded so) otherwise. Red
+// controls: a step whose list does not hold the value does not run; a when
+// that gives both equals and in, or an empty in, does not load.
+func TestStepWhenInRunsForAnyListedValue(t *testing.T) {
+	s, err := Parse([]byte(whenInScenario))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran []string
+	r := NewRegistry()
+	for _, n := range []string{"a", "b", "c"} {
+		r.RegisterFunc(n, TierCore, func(_ context.Context, _ *ActionContext, a Action) (map[string]string, error) {
+			ran = append(ran, a.Action)
+			return map[string]string{"value": "ok"}, nil
+		})
+	}
+	p := filepath.Join(t.TempDir(), "h.jsonl")
+	h, err := OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actx := &ActionContext{Scenario: s, Vars: map[string]string{}, History: h, Log: func(string, ...interface{}) {}}
+	res := NewEngine(r, nil).Run(context.Background(), s, actx)
+	h.Close()
+	if res.Status != StatusPass || strings.Join(ran, " ") != "a c" {
+		t.Fatalf("status %s ran %v (%s)", res.Status, ran, res.Error)
+	}
+	skipped := 0
+	for _, r := range readRecords(t, p) {
+		if r.Verb == "step_skipped" && r.Result["action"] == "b" && r.Result["when_var"] == "cell" && r.Result["value"] == "clean" {
+			if in, ok := r.Result["when_in"].([]any); !ok || len(in) != 2 || in[0] != "rolling" {
+				t.Fatalf("skip record when_in %v", r.Result["when_in"])
+			}
+			skipped++
+		}
+	}
+	if skipped != 1 {
+		t.Fatalf("skip records %d", skipped)
+	}
+	for _, bad := range []string{"{var: cell, equals: clean, in: [clean]}", "{var: cell, in: []}"} {
+		if _, err := Parse([]byte(strings.Replace(whenInScenario, "{var: cell, in: [clean, unclean]}", bad, 1))); err == nil {
+			t.Fatalf("when %s loaded", bad)
+		}
+	}
+}

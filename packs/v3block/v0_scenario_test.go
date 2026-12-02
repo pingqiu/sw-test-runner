@@ -395,7 +395,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 					continue
 				}
 				for _, a := range ph.Actions {
-					if a.When == nil || *a.When != (tr.StepWhen{Var: "loaded_cuts", Equals: "true"}) {
+					if a.When == nil || a.When.Var != "loaded_cuts" || a.When.Equals != "true" || a.When.In != nil {
 						t.Errorf("phase %s: %s is not gated on loaded_cuts", ph.Name, a.Action)
 					}
 				}

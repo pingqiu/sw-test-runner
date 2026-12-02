@@ -13,7 +13,9 @@ package v3block
 // exactly true or false: anything else is refused locally, nothing sent),
 // request (default <volume>-force-<epoch>), typed_answer (optional: "true"
 // asks the move, not a dry run, for its typed answer, `force-move --json`;
-// "" or "false" the text answer; anything else is refused locally).
+// "all" the move and the dry run, `--dry-run --json` (product #939); "" or
+// "false" the text answer; anything else is refused locally). A typed
+// answer records the master's typed reason as typed_reason.
 //
 // The lost range (lost_range_typed, lost_range_proven, lost_after_lsn,
 // lost_until_ns) is recorded only from the typed answer, never from the
@@ -133,7 +135,7 @@ type forceMoveJSON struct {
 	Admitted  bool    `json:"admitted"`
 	Until     string  `json:"until"`
 	Code      string  `json:"code"`
-	Reason    string  `json:"reason"` // the master's typed reason (cmd/sw-block/workspace.go:130, :214), e.g. BINARY_TOO_OLD
+	Reason    string  `json:"reason"` // the master's typed reason (product #939; cmd/sw-block/workspace.go:130, :214 at the pin), e.g. BINARY_TOO_OLD
 	MoveID    string  `json:"move_id"`
 	KeptGen   *uint64 `json:"kept_gen"`
 	KeptLSN   *uint64 `json:"kept_lsn"`
@@ -153,6 +155,20 @@ type forceMoveJSON struct {
 // "typed" only when new_epoch, new_host and new_replica are all present;
 // lost_range_typed when lost_range is.
 func forceMoveTypedOutcome(request string, exit int, stdout, stderr string) (string, map[string]any) {
+	return forceMoveTyped(request, exit, stdout, stderr, true)
+}
+
+// forceMoveTypedOnly is forceMoveTypedOutcome for typed_answer all (rows 5
+// and 6: only typed fields decide): the barrier comes from the typed until
+// alone; an absent or invalid until records no barrier, and no printed
+// "admissible at" sentence is read.
+func forceMoveTypedOnly(request string, exit int, stdout, stderr string) (string, map[string]any) {
+	return forceMoveTyped(request, exit, stdout, stderr, false)
+}
+
+// forceMoveTyped maps a typed answer; textBarrier keeps the legacy
+// fallback to the printed barrier sentence (typed_answer true).
+func forceMoveTyped(request string, exit int, stdout, stderr string, textBarrier bool) (string, map[string]any) {
 	res := map[string]any{"exit": exit, "answer": "json"}
 	detail := strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
 	var a forceMoveJSON
@@ -213,12 +229,18 @@ func forceMoveTypedOutcome(request string, exit int, stdout, stderr string) (str
 	// typed until when the answer decodes and carries it, else from the
 	// printed "admissible at" text, as for the text answer.
 	both := stdout + "\n" + stderr
+	if !textBarrier {
+		both = ""
+	}
 	barrier := func() {
 		if decoded && a.Until != "" {
 			if t, err := time.Parse(time.RFC3339Nano, a.Until); err == nil {
 				res["reason"], res["admissible_at_ns"] = forceBarrierReason, t.UnixNano()
 				return
 			}
+		}
+		if !textBarrier {
+			return
 		}
 		if m := forceAdmissibleRE.FindStringSubmatch(both); m != nil {
 			res["reason"] = forceBarrierReason
@@ -319,7 +341,8 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	// the move (not a dry run) then reads every value from the typed answer.
 	// "" or "false" the text answer; anything else is refused locally.
 	rawTyped := optionalParam(act, "typed_answer")
-	typed, typedOK := map[string]bool{"": false, "true": true, "false": false}[rawTyped]
+	typed, typedOK := map[string]bool{"": false, "true": true, "false": false, "all": true}[rawTyped]
+	typedPreview := rawTyped == "all"
 	if request == "" && volume != "" && epoch != "" {
 		request = volume + "-force-" + epoch
 	}
@@ -340,14 +363,21 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 		if why != "" {
 			return tr.OutcomeRefused, map[string]any{"detail": why, "reason": "refused_locally"}
 		}
+		if dryRun && typedPreview {
+			argv = append(argv, "--json")
+		}
 		stdout, stderr, code, err := node.Run(ctx, e.cliEnv()+shellQuote(e.cli())+" "+strings.Join(quoteAll(argv), " "))
 		if err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": "the command did not run to an answer: " + err.Error()}
 		}
 		var out string
 		var res map[string]any
-		if typed && !dryRun {
+		if typed && !dryRun && typedPreview {
+			out, res = forceMoveTypedOnly(request, code, stdout, stderr)
+		} else if typed && !dryRun {
 			out, res = forceMoveTypedOutcome(request, code, stdout, stderr)
+		} else if dryRun && typedPreview {
+			out, res = forcePreviewTypedOutcome(code, stdout, stderr)
 		} else {
 			out, res = forceMoveOutcome(dryRun, volume, request, code, stdout, stderr)
 		}

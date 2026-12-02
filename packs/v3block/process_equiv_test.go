@@ -423,7 +423,12 @@ func TestProcessEquivalenceRedControls(t *testing.T) {
 }
 
 // withoutReadback sets aside a declared run's connect read-back: its
-// command, its result field and the run's guest_connect record.
+// command, its result field and the run's guest_connect record. And the
+// fourth deliberate addition: a start that finds its holder gone reads
+// that launch's exit record (declared.ExitRecordCmd, "exitrec=..."); the
+// frozen handlers read none. Only the command is set aside: the cases
+// answer it with no rule (no record), so a recorded exit_status would
+// still differ here. Tested on its own (exit_status_test.go).
 // maintenanceFlag is the attach's --chunk-maintenance-interval and its
 // value in a recorded command, quoted or not.
 var maintenanceFlag = regexp.MustCompile(` '?--chunk-maintenance-interval'? '?[0-9a-z]+'?`)
@@ -435,6 +440,9 @@ var maintenanceArgv = regexp.MustCompile(`,\\?"--chunk-maintenance-interval\\?",
 func withoutReadback(r eqRun) eqRun {
 	var calls []string
 	for _, c := range r.calls {
+		if strings.HasPrefix(c, "exitrec=") {
+			continue
+		}
 		if !strings.Contains(c, "fast_io_fail_tmo kato") {
 			// The third deliberate addition: the holder's maintenance
 			// interval on its command line (the frozen handler passes none,
@@ -835,6 +843,16 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 		t.Errorf("a deviation recorded that no step gave: %+v", recs[0].Result)
 	} else if _, ok := recs[0].Result["master_same_host"]; ok {
 		t.Errorf("master_same_host recorded that no step gave: %+v", recs[0].Result)
+	}
+	// The upgrade scenario's cell, recorded as given (UP reads which gate
+	// rows the run exercises from it); none given, none recorded.
+	if recs, err := run(map[string]string{"product_loop_interval": "", "upgrade_cell": "rolling"}); err != nil || len(recs) != 1 || recs[0].Result["upgrade_cell"] != "rolling" {
+		t.Errorf("a header with an upgrade cell: %+v %v", recs, err)
+	}
+	if recs, _ := run(map[string]string{"product_loop_interval": ""}); len(recs) != 1 {
+		t.Fatalf("a header: %+v", recs)
+	} else if _, ok := recs[0].Result["upgrade_cell"]; ok {
+		t.Errorf("an upgrade cell recorded that no step gave: %+v", recs[0].Result)
 	}
 	// The master's clock against the runner's, typed.
 	recs, err := run(map[string]string{"product_loop_interval": "", "master_same_host": "false", "master_clock_offset_ns": "-1500", "master_clock_offset_err_ns": "200"})

@@ -83,6 +83,26 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   intended_states(recs, seq)    {volume: held | not_held | unsettled} before a record
   third_state(healthy_obs)      [(volume, why)] of volumes in neither consistent state
   settled(obs)                  (volume, state, evidence) of a settled record, else None
+  UPGRADE_CLI, UPGRADE_HOLDER   UP: the binaries whose build answers an observation, and a holder start
+  UPGRADE_COMMIT_VERBS          UP: the operations that write HEAD (a rise of its version lies at one)
+  record_version(obs)           UP: HEAD's format version an observation read, or None
+  UPGRADE_RECORD, UPGRADE_VERSION_FIELD
+                                UP: the versioned record's name and its version's result field, for findings
+  newer_version_refusal(obs)    UP: N when the show answered the typed newer-version refusal, else None
+  FINAL_START_STATUSES          UP: the holder's exit statuses its unit never restarts
+  attach_level(obs)             UP: (level, behind) the observed holder's layer attached at, or None
+  assigned_level(obs)           UP: the format level of the observed holder's latest assignment, or None
+  FINALIZE_VERB, RETIRE_VERB    UP: the format gate's operator operations
+  GATE_CELLS                    UP: the upgrade cells of the format gate's rows (run_header upgrade_cell)
+  typed_reason(comp)            UP: the product's typed reason an answer carried (result typed_reason), or None
+  finalize_refused_hosts(comp)  UP: the hosts a finalize's typed hosts refusal names, or None
+  BINARY_TOO_OLD, FORMAT_HOSTS_TOO_OLD
+                                UP: the format gate's typed reasons (a move or placement; the finalize)
+  upgrade_pass(obs)             UP: the state of the observed holder's upgrade compare pass, or None
+  upgrade_pass_held(comp)       UP: whether a commit's answer is the pass's typed hold (in_progress)
+  UPGRADE_PASS_RUNNING, UPGRADE_PASS_NONE, UPGRADE_PASS_SEEDED, UPGRADE_PASS_COMPARED,
+  UPGRADE_PASS_ENDED, UPGRADE_PASS_FAILED
+                                UP: the pass's states (none at level 0; seeded or compared at level 1)
 """
 import json
 import os
@@ -2108,6 +2128,170 @@ def launch_key(inv):
         if args.get('volume'):
             return args['volume'], 'blockvolume'
     return None
+
+
+# UP: the native upgrade v1.0 -> v1.1 and the old build put back.
+# The CLI whose build answers an observation (the last binary_install of it
+# names that build; the run's first copy is not recorded), and the binary a
+# holder start runs (launch_key).
+UPGRADE_CLI = 'sw-block'
+UPGRADE_HOLDER = 'blockvolume'
+# The operations that write a new HEAD (a cut commits the dirty data, a
+# snapshot writes a root): HEAD's format version rises at one of these,
+# never at a start.
+UPGRADE_COMMIT_VERBS = ('cut', 'snapshot')
+# The record whose format version the upgrade changes, and the observation's
+# field that carries it (0 for the v1.0 record, 1 for v1.1).
+UPGRADE_RECORD = 'HEAD'
+UPGRADE_VERSION_FIELD = 'head_version'
+# The v1.0.x reader's refusal of a HEAD with a version field (product
+# v1.0.2, 2a91bfe: core/frontend/chunkstore/layout/layout.go:40
+# ErrMalformed "layout: malformed", head.go:325 ErrHeadNewerVersion, :349
+# the version and the cure appended), answered by sw-block with code
+# internal (cmd/sw-block/chunk.go:342 codeInternalCLI). The whole message,
+# matched exactly: any other text, code or a missing message is not it.
+NEWER_VERSION_CODE = 'internal'
+NEWER_VERSION_MESSAGE = re.compile(r'layout: malformed: HEAD written by a newer version: use a newer binary '
+                                   r'\(version ([1-9][0-9]*); this binary reads only the v1\.0 format\)')
+# The holder's exit statuses its shipped unit never restarts
+# (deploy/systemd/sw-blockvolume@.service RestartPreventExitStatus=78 79:
+# :78 at v1.0.2 2a91bfe, :81 at the v1.1 candidate 39bcac4). Any other
+# status is restarted by Restart=on-failure (a start refused on every
+# launch is then a restart loop).
+FINAL_START_STATUSES = (78, 79)
+
+
+def record_version(obs):
+    """HEAD's format version an observation read (result.head_version:
+    0 for the v1.0 record, 1 for v1.1), with a readable HEAD; else None."""
+    res = obs.get('result') or {}
+    v = res.get(UPGRADE_VERSION_FIELD)
+    if observed_gen(obs) is None or not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        return None
+    return v
+
+
+def newer_version_refusal(obs):
+    """N when an observation's show answered the newer-version refusal
+    (code internal and exactly NEWER_VERSION_MESSAGE, version N >= 1);
+    otherwise None."""
+    se = (obs.get('result') or {}).get('show_error')
+    if not isinstance(se, dict) or se.get('code') != NEWER_VERSION_CODE or not isinstance(se.get('message'), str):
+        return None
+    m = NEWER_VERSION_MESSAGE.fullmatch(se['message'])
+    return int(m.group(1)) if m else None
+
+
+# The format gate (product #933, read at the pin e974f966): the cluster's
+# format level (0 until the operator's finalize, then 1, never lower), the
+# level each assignment carries, and the level a holder's layer attached at.
+# The layer decides once at attach (core/storage/chunk_v11_format.go:10-38,
+# chunk_layer.go:378-405): at level 1 it runs the v1.1 format; at level 0 it
+# runs v1.0, unless HEAD is already version 1, when it runs v1.1 "behind"
+# the volume; /status/durable Chunk.Stats says which (chunk_seam.go:550-555:
+# FormatV11, FormatLevelBehindVolume), recorded in the observation's
+# chunk_stats. /status FormatLevel is the latest assignment's level
+# (frontend/types.go:39-42), recorded as format_level.
+FINALIZE_VERB = 'finalize_format'
+RETIRE_VERB = 'retire_host'
+GATE_CELLS = ('rolling', 'finalize')
+# The format gate's typed reasons (product #939, core/rpc/lifecycleclient
+# reason.go): BINARY_TOO_OLD on a move or placement refused because the
+# target reported a read level below the cluster's (only for a host that
+# reported: an unreported host is placeable, #942), FORMAT_HOSTS_TOO_OLD on
+# the finalize's hosts refusal. The runner records the answer's typed
+# reason as typed_reason (the finalize's --json reason, a force-move --json
+# reason); nothing reads a message text.
+BINARY_TOO_OLD = 'BINARY_TOO_OLD'
+FORMAT_HOSTS_TOO_OLD = 'FORMAT_HOSTS_TOO_OLD'
+
+
+def attach_level(obs):
+    """(level, behind) of the observed holder's layer, from its two typed
+    flags (chunk_stats FormatV11 and FormatLevelBehindVolume, both always
+    sent by a build with the gate): level 1 when it runs v1.1 and is not
+    behind (attached at level 1); (0, True) behind (attached at level 0 over
+    a version-1 HEAD, also running v1.1); (0, False) on v1.0. Both must be
+    booleans and consistent (behind runs v1.1): a missing, null or
+    non-boolean flag, or behind without v1.1, is no evidence (None), so
+    FormatV11 alone never proves level 1."""
+    st = (obs.get('result') or {}).get('chunk_stats')
+    if not isinstance(st, dict):
+        return None
+    v11, behind = st.get('FormatV11'), st.get('FormatLevelBehindVolume')
+    if not isinstance(v11, bool) or not isinstance(behind, bool) or (behind and not v11):
+        return None
+    return (1 if v11 and not behind else 0), behind
+
+
+# The upgrade compare pass (product UpgradePass, read at the pin e974f966): a store upgraded at an attach at format level 1 runs it unless
+# the start proves a clean stop (seeded) or nothing is unknown (none); at
+# level 0 the store is not upgraded and no pass runs. The holder's
+# /status/durable Chunk.Stats.UpgradePass (core/storage/chunk_seam.go:549,
+# chunk_upgrade_wire.go:23-36: State none, seeded, running, done or failed;
+# Compared, Total, Outcome), recorded whole in chunk_stats; a layer that
+# never prepared a pass (level 0) reports the zero State "". While the pass
+# has not ended every cut, snapshot, backup or sealing detach is answered at
+# once with code in_progress (HTTP 409, retryable; chunk_control.go:276-280,
+# :316-318; chunk_upgrade_pass.go:25-37), before anything is written
+# (chunk_layer.go:1532-1536, admitUpgradePass before the cut starts).
+UPGRADE_PASS_RUNNING = 'running'
+UPGRADE_PASS_NONE = ('', 'none')
+UPGRADE_PASS_SEEDED = 'seeded'
+UPGRADE_PASS_COMPARED = ('running', 'done')
+UPGRADE_PASS_ENDED = ('', 'none', 'seeded', 'done')
+UPGRADE_PASS_FAILED = 'failed'
+UPGRADE_PASS_HELD_CODE = 'in_progress'
+
+
+def upgrade_pass(obs):
+    """The state of the observed holder's upgrade compare pass
+    (chunk_stats UpgradePass.State), or None when the observation records
+    none (a build before the pass, or no holder answer)."""
+    st = (obs.get('result') or {}).get('chunk_stats')
+    p = st.get('UpgradePass') if isinstance(st, dict) else None
+    if not isinstance(p, dict) or not isinstance(p.get('State'), str):
+        return None
+    return p['State']
+
+
+def upgrade_pass_held(comp):
+    """Whether a commit's answer is the compare pass's typed hold: the
+    product's error body with code in_progress. The declared executor records
+    a failed error-body answer's detail as "<code>: <message>"
+    (declared.DecodeErrorBody); the pinned outcome table has no row for this
+    code yet (the pin predates it), so the outcome is unknown and the code is
+    read from that detail, never from a log."""
+    if comp is None or comp.get('outcome') == 'ok':
+        return False
+    d = (comp.get('result') or {}).get('detail')
+    return isinstance(d, str) and d.startswith(UPGRADE_PASS_HELD_CODE + ': ')
+
+
+def assigned_level(obs):
+    """The format level of the observed holder's latest assignment (its
+    /status FormatLevel, format_level), or None when not recorded."""
+    v = (obs.get('result') or {}).get('format_level')
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        return None
+    return v
+
+
+def typed_reason(comp):
+    """The product's typed reason an answer carried (result typed_reason),
+    or None."""
+    v = ((comp or {}).get('result') or {}).get('typed_reason')
+    return v if isinstance(v, str) and v else None
+
+
+def finalize_refused_hosts(comp):
+    """The hosts a finalize refused with the typed hosts refusal
+    (FORMAT_HOSTS_TOO_OLD) names (result hosts_too_old, from the answer's
+    typed hosts), or None when the answer is not that refusal."""
+    if comp is None or comp.get('outcome') != 'refused' or typed_reason(comp) != FORMAT_HOSTS_TOO_OLD:
+        return None
+    h = (comp.get('result') or {}).get('hosts_too_old')
+    return list(h) if isinstance(h, list) and all(isinstance(x, str) for x in h) else None
 
 
 # The head_commit cases on which the checker reads the next observation.
