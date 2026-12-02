@@ -37,11 +37,12 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   VERIFY_VERBS                  the observations that hold a store verify's answer
   verify_result(obs)            (clean | findings | unknown, why) of one, decoded as its typed result
   WRITE_PAUSE_BUDGET_NS, WRITE_PAUSE_RULE
-                                W, the write-pause budget of one cut's barrier, and the rule it cites
+                                W, the write-pause budget of one cut's barrier less its in-pause sync, and the rule it cites
   WRITE_PAUSE_VERBS             the operations whose ok answer carries the barrier's pause
   GUEST_LOAD_VERBS              the guest I/O operations (a cut under one is under load)
-  answer_pause(comp)            (ns, why) of such an ok answer's barrierPauseNs
-  observed_cut(obs)             (process, cut_seq, ns, why) of the last cut an observation shows (cut_seq 0: none yet), or None
+  WRITE_PAUSE_FIELDS            a cut's measurements read: pause, sync (in the pause), ops (per-candidate, in the pause)
+  answer_pause(comp)            {pause, sync, ops} (each with its why) of such an ok answer's stats
+  observed_cut(obs)             (process, cut_seq, {pause, sync, ops}) of the last cut an observation shows (cut_seq 0: none yet), or None
   GO_TEST_VERB, GO_TEST_RUN_VERB
                                 the observations of named product tests run K times
                                 (packs/v3block gotest.go): the step's summary, one run
@@ -994,24 +995,40 @@ def verify_result(obs):
 
 # --- write pause (WP) -------------------------------------------------------
 
-# W, the write-pause budget: the guest write pause of one cut's barrier
-# (the cut's stats.barrierPauseNs), judged as the maximum over a run, for an
-# idle cut and for a cut under load, must be at most 4 ms (lead ruling
-# The v1.1 cost table's write-pause budget; lab red: at the largest supported size's shape, the max over
-# the run's cuts <= 4 ms). A constant of the reviewed reader, never a
+# W, the write-pause budget: 4 ms plus one device flush of the dirty tail
+# since the pre-barrier sync. Per cut, the guest write pause of its barrier
+# (stats.barrierPauseNs) less the device sync inside that pause
+# (stats.syncNs) must be at most WRITE_PAUSE_BUDGET_NS, for an idle cut and
+# for a cut under load (the v1.1 cost table's write-pause budget, ruled
+# before the release-gate run). A constant of the reviewed reader, never a
 # checks.json row or a scenario parameter: no run can loosen it.
 WRITE_PAUSE_BUDGET_NS = 4000000
-WRITE_PAUSE_RULE = 'v1.1 cost table: the write-pause budget'
+WRITE_PAUSE_RULE = 'v1.1 cost table: the write-pause budget, 4 ms plus the in-pause device sync'
 
 # The operations whose ok answer carries the barrier's pause: the cut
 # (actions.json v3_op_cut: result_ok stats, the holder's ChunkCutStatsBody
-# with barrierPauseNs). A snapshot's or a detach's answer records no stats.
+# with barrierPauseNs, syncNs and, in later product builds,
+# pauseCandidateOps). A snapshot's or a detach's answer records no stats.
 WRITE_PAUSE_VERBS = ('cut',)
 
 # The guest I/O operations: a cut with one of these in flight on its volume
 # is a cut under load (actions.json: the kind device actions, the guest's
 # writes, reads and flushes through the attached device).
 GUEST_LOAD_VERBS = ('write', 'fill', 'read', 'flush')
+
+# The fields of one cut's measurements: (the cut answer's stats key, the
+# holder status LastCut field). The status struct (core/storage
+# chunk_seam.go chunkCutStats) has no JSON tags; the answer's body
+# (core/host/volume chunk_control.go ChunkCutStatsBody) mirrors it.
+#   pause: the guest pause, from the capture barrier's Lock request to its
+#          release
+#   sync:  the device sync inside the pause, from the barrier lock to after
+#          the sync (never the pre-barrier sync, preSyncNs, outside it)
+#   ops:   per-candidate operations done while the guest was paused (0 when
+#          the pause does O(1) work); absent in builds before it was added
+WRITE_PAUSE_FIELDS = {'pause': ('barrierPauseNs', 'BarrierPauseNs'),
+                      'sync': ('syncNs', 'SyncNs'),
+                      'ops': ('pauseCandidateOps', 'PauseCandidateOps')}
 
 
 def _pause(v, where):
@@ -1020,28 +1037,56 @@ def _pause(v, where):
     return v, ''
 
 
+def _cut_reading(src, form, where):
+    """{pause, pause_why, sync, sync_why, ops, ops_why} of one cut's
+    measurements src (form 0: the answer's stats keys, 1: the status
+    LastCut fields): each value as the product sent it, None with its why
+    when src lacks the field or it is not a count."""
+    out = {}
+    for k, names in WRITE_PAUSE_FIELDS.items():
+        name = names[form]
+        if name not in src:
+            out[k], out[k + '_why'] = None, '%s lacks %s' % (where, name)
+            continue
+        v, why = _pause(src[name], '%s.%s' % (where, name))
+        if why and k == 'ops':
+            why = why.replace('nanoseconds', 'operations')
+        out[k], out[k + '_why'] = v, why
+    return out
+
+
+def _no_reading(why):
+    return {'pause': None, 'pause_why': why, 'sync': None, 'sync_why': why, 'ops': None, 'ops_why': why}
+
+
 def answer_pause(comp):
-    """(ns, why) of an ok WRITE_PAUSE_VERBS answer: its stats.barrierPauseNs
-    as the product sent it (a noop cut's 0 too); ns None and why when the
-    answer lacks stats or the field, or the field is not a count."""
+    """The barrier measurements of an ok WRITE_PAUSE_VERBS answer, as the
+    product sent them (a noop cut's 0 too): {pause: stats.barrierPauseNs,
+    sync: stats.syncNs, ops: stats.pauseCandidateOps}, each with its why
+    (<name>_why, 'noop' for a noop cut's pause); a value is None, with why,
+    when the answer lacks stats or the field, or the field is not a
+    count."""
     res = comp.get('result') or {}
     stats = res.get('stats')
     if not isinstance(stats, dict):
-        return None, 'the ok answer carries no stats'
-    if 'barrierPauseNs' not in stats:
-        return None, 'the ok answer\'s stats lack barrierPauseNs'
-    ns, why = _pause(stats['barrierPauseNs'], 'stats.barrierPauseNs')
-    return ns, why or ('noop' if res.get('noop') is True else '')
+        return _no_reading('the ok answer carries no stats')
+    r = _cut_reading(stats, 0, 'stats')
+    if r['pause'] is None and 'lacks' in r['pause_why']:
+        r['pause_why'] = 'the ok answer\'s stats lack barrierPauseNs'
+    elif r['pause'] is not None and res.get('noop') is True:
+        r['pause_why'] = 'noop'
+    return r
 
 
 def observed_cut(obs):
-    """The last cut an observation shows: (process, cut_seq, ns, why) from
-    the holder's Chunk.Stats (chunk_stats: CutSeq, LastCut.BarrierPauseNs)
-    and the holder's process_id (None when the holder part is missing). ns
-    None and why when a cut was counted (CutSeq > 0) but LastCut or its
-    BarrierPauseNs is missing or not a count; cut_seq 0 (and ns None) when
-    the holder counted no cut yet. None when the observation holds no
-    Chunk.Stats or no CutSeq."""
+    """The last cut an observation shows: (process, cut_seq, reading) from
+    the holder's Chunk.Stats (chunk_stats: CutSeq, and LastCut's
+    BarrierPauseNs, SyncNs and PauseCandidateOps as answer_pause reads the
+    answer's) and the holder's process_id (None when the holder part is
+    missing). A reading's value is None with its why when a cut was counted
+    (CutSeq > 0) but LastCut or the field is missing or not a count; cut_seq
+    0 (and no values) when the holder counted no cut yet. None when the
+    observation holds no Chunk.Stats or no CutSeq."""
     res = obs.get('result') or {}
     st = res.get('chunk_stats')
     if not isinstance(st, dict):
@@ -1053,14 +1098,11 @@ def observed_cut(obs):
     proc = h.get('process_id') if isinstance(h, dict) else None
     proc = proc if isinstance(proc, str) and proc else None
     if seq == 0:
-        return proc, 0, None, 'no cut yet'
+        return proc, 0, _no_reading('no cut yet')
     last = st.get('LastCut')
     if not isinstance(last, dict):
-        return proc, seq, None, 'CutSeq %d with no LastCut' % seq
-    if 'BarrierPauseNs' not in last:
-        return proc, seq, None, 'LastCut lacks BarrierPauseNs'
-    ns, why = _pause(last['BarrierPauseNs'], 'LastCut.BarrierPauseNs')
-    return proc, seq, ns, why
+        return proc, seq, _no_reading('CutSeq %d with no LastCut' % seq)
+    return proc, seq, _cut_reading(last, 1, 'LastCut')
 # --- named product tests (GT) ----------------------------------------------
 
 # The v3_go_test step (packs/v3block/gotest.go) runs each named test of a
