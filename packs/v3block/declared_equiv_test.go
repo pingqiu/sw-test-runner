@@ -441,6 +441,18 @@ func asSnapshotAttempt(c eqCase, r *eqRun) {
 	}
 }
 
+// withDeleteSweepTimeout is the deliberate change since the frozen delete:
+// the declared delete passes its --timeout explicitly (sweep_timeout_seconds,
+// 25 s by default), below its runner deadline
+// (TestDeleteSweepTimeoutBelowDeadline).
+func withDeleteSweepTimeout(r *eqRun) {
+	for i, c := range r.calls {
+		if strings.Contains(c, " ops chunk volume-delete ") {
+			r.calls[i] = c + " --timeout 25s"
+		}
+	}
+}
+
 func asOneAttempt(_ eqCase, r *eqRun) {
 	for i := range r.records {
 		switch r.records[i].Kind {
@@ -485,7 +497,10 @@ func TestDeclaredDeleteEquivalent(t *testing.T) {
 		{name: "a volume without a layout id", params: map[string]string{"volume": "tgt"}, rules: on(deleted)},
 	}
 	cases = append(cases, commonErrorCases(p, on(deleted))...)
-	checkEquivalentAs(t, "v3_op_delete", v3OpDeleteFrozen, cases, asOneAttempt)
+	checkEquivalentAs(t, "v3_op_delete", v3OpDeleteFrozen, cases, func(c eqCase, r *eqRun) {
+		asOneAttempt(c, r)
+		withDeleteSweepTimeout(r)
+	})
 }
 
 // The declared delete reruns ONLY for the answer the page tells the
@@ -731,6 +746,7 @@ func TestDeclaredDeleteRefusedEffect(t *testing.T) {
 	}
 	checkEquivalentAs(t, "v3_op_delete", v3OpDeleteFrozen, cases, func(c eqCase, r *eqRun) {
 		asOneAttempt(c, r)
+		withDeleteSweepTimeout(r)
 		r.ret["value"] = tr.OutcomeRefusedEffect
 		for i := range r.records {
 			if r.records[i].Kind == tr.HistoryComplete {

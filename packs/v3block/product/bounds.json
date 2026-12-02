@@ -45,6 +45,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_delete param sweep_timeout_seconds",
+    "value": "25s",
+    "basis": "progress: the delete's --timeout is its no-progress window; each confirmed removal extends it and a sweep ends at the last progress + it"
+  },
+  {
     "id": "actions.json:v3_op_delete/retry/every_seconds",
     "value": "3s",
     "basis": "unmeasured"
@@ -2388,6 +2393,11 @@
     "id": "v0-scale.yaml: env delete_extra_deadline_seconds",
     "value": "0s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env delete_sweep_timeout_seconds",
+    "value": "25s",
+    "basis": "param: sweep_timeout_seconds"
   },
   {
     "id": "v0-scale.yaml: env fill_io_seconds",
