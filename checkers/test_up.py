@@ -27,7 +27,7 @@ NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary
 OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
        'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean',
        'finalize_format': 'FormatGate.Finalize', 'retire_host': 'FormatGate.Retire', 'force_move': 'HolderInterface.ForcedMove',
-       'write': 'Guest.Write', 'read': 'Guest.Read'}
+       'write': 'Guest.Write', 'read': 'Guest.Read', 'delete': 'MoveAdmission.DelMark'}
 
 
 class H:
@@ -1312,8 +1312,31 @@ class HostLevels(unittest.TestCase):
             v, hit = self.hit(siblings('AB', after=lambda h, o=outcome: h.op('kill', 'vA', None, o)))
             self.assertTrue(hit, (outcome, v['findings']))
 
-    def test_red_an_unknown_move_away_clears_nothing(self):
+    def test_an_unknown_move_away_makes_the_report_maybe(self):
+        # A move of the old vA answered unknown may have landed (then its
+        # report expires and the product rightly finalizes): node-b is maybe,
+        # the ok finalize UNKNOWN, not FAIL.
         v, hit = self.hit(siblings('AB', after=lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'}, 'unknown')))
+        self.assertFalse(hit, v['findings'])
+        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+
+    def test_an_unknown_forced_move_away_makes_the_report_maybe(self):
+        v, hit = self.hit(siblings('AB', after=lambda h: h.force_move('vA', 'node-c', False, 'unknown')))
+        self.assertFalse(hit, v['findings'])
+        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+
+    def test_an_ok_delete_removes_the_report(self):
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('delete', 'vA')))
+        self.assertFalse(hit, v['findings'])
+        self.assertFalse(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+
+    def test_an_unknown_delete_makes_the_report_maybe(self):
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('delete', 'vA', None, 'unknown')))
+        self.assertFalse(hit, v['findings'])
+        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_refused_delete_keeps_the_report(self):
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('delete', 'vA', None, 'refused')))
         self.assertTrue(hit, v['findings'])
 
     def test_red_an_ok_move_away_with_no_later_report(self):

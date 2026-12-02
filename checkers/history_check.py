@@ -454,8 +454,10 @@ code is 0 only when every checker passes.
       (last_levels): a report of level 0 stands for a volume while the
       host serves it, whatever its sibling volumes run (a kill or stop
       leaves the placement and the report, and so does a failed, unknown
-      or open start elsewhere; only an ok move away, an ok start
-      elsewhere, an ok replacement start or a typed observation of
+      or open start elsewhere; a move away or a volume delete answered
+      unknown makes the report maybe (UNKNOWN), an ok delete removes it;
+      only an ok move away, an ok start elsewhere, an ok delete, an ok
+      replacement start or a typed observation of
       the v1.1 build changes it), and the host's last level changes only
       on a report, never on a process ending, across a master restart.
       Only an ok old-build start reports level 0: one that failed or
@@ -4983,7 +4985,12 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         - an ok move or forced move of the volume (not a dry run), or its
           ok start on another server, takes its report off the server it
           left (a failed, unknown or open start elsewhere does not: the
-          report stays, and the attempt's target holds a maybe);
+          report stays, and the attempt's target holds a maybe); a move or
+          forced move answered unknown (or not at all) makes an old report
+          on its source maybe (if it landed, the report expires);
+        - an ok volume delete removes the volume's report and the server's
+          level is that of its other reports (none: no level); a delete
+          answered unknown (or not at all) makes an old report maybe;
           a kill or stop leaves it (the placement and the report stay), and
           a move answered unknown changes nothing.
         The server's last reported level is the lowest of its reports when
@@ -4997,14 +5004,24 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
                 events.append((inv['seq'], 'start', server, vol, build, comp is not None and comp['outcome'] == 'ok'))
         for i2, c2 in ops_:
-            if i2['seq'] >= seq or i2['verb'] not in ('move', 'force_move') or c2 is None or c2['outcome'] != 'ok':
+            if i2['seq'] >= seq or not i2.get('volume'):
+                continue
+            answered = c2 is not None and c2['seq'] < seq
+            if c2 is not None and c2['outcome'] == 'refused':
+                continue
+            at = c2['seq'] if answered else i2['seq']
+            certain = answered and c2['outcome'] == 'ok'
+            if i2['verb'] == 'delete':
+                events.append((at, 'delete' if certain else 'delete_maybe', None, i2['volume'], None, True))
+                continue
+            if i2['verb'] not in ('move', 'force_move'):
                 continue
             args = i2.get('args') or {}
             if i2['verb'] == 'force_move' and args.get('dry_run') is not False:
                 continue
             frm = args.get('from') if i2['verb'] == 'move' else None
-            if i2.get('volume') and (i2['verb'] == 'force_move' or frm != args.get('to')):
-                events.append((c2['seq'], 'leave', frm, i2['volume'], None, True))
+            if i2['verb'] == 'force_move' or frm != args.get('to'):
+                events.append((at, 'leave' if certain else 'leave_maybe', frm, i2['volume'], None, True))
         for o in obs:
             al = PRODUCT.attach_level(o)
             if o['seq'] < seq and al is not None and (al[0] >= 1 or al[1]):
@@ -5020,6 +5037,18 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
                 for srv, rep in reports.items():
                     if vol in rep and (server is None or srv == server):
                         del rep[vol]
+            elif kind in ('leave_maybe', 'delete_maybe'):
+                # Perhaps landed: an old report there may be gone (expired
+                # or deleted), so it is no longer known old.
+                for srv, rep in reports.items():
+                    if rep.get(vol) == 'old' and (server is None or srv == server):
+                        rep[vol] = 'maybe'
+                        last[srv] = combine(rep.values())
+            elif kind == 'delete':
+                for srv, rep in reports.items():
+                    if vol in rep:
+                        del rep[vol]
+                        last[srv] = combine(rep.values()) if rep else None
             elif kind == 'report_new':
                 for srv, rep in reports.items():
                     if vol in rep:
