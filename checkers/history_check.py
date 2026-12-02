@@ -191,8 +191,11 @@ code is 0 only when every checker passes.
       JUDGED and listed. A holder the unit starts again after a master
       outage (a unit_restart record whose exit lies before the master's ok
       restart completed) is shown serving by max(its exit + regrant, that
-      restart's completion + master_barrier 50 s) + start wait, or it is a
-      violation (unit_restart_findings). An UPPER bound only: returning
+      restart's completion + master_barrier) + start wait, or it is a
+      violation (unit_restart_findings); master_barrier is the one of the
+      cluster's format level at that restart (level 1 50 s, level 0 65 s;
+      with no level shown a verdict both levels give, else UNKNOWN). An
+      UPPER bound only: returning
       earlier is never judged (a lease the master still holds is renewed at
       once). Unknowns: a resolution point is a `healthy`
       observation with healthy true and no operation in flight, or the end
@@ -442,7 +445,17 @@ def load_product(product_dir):
     BOUNDS.clear()
     BOUNDS.update({r['verb']: (r['seconds'], r['cite']) for r in checks.get('bounds', [])})
     RECOVERY.clear()
-    RECOVERY.update({r['term']: (r['seconds'], r['cite']) for r in checks.get('recovery', [])})
+    for r in checks.get('recovery', []):
+        if 'by_format_level' not in r:
+            RECOVERY[r['term']] = (r['seconds'], r['cite'])
+            continue
+        # A term keyed on the cluster's format level: {level: (seconds, cite)}.
+        by = r['by_format_level']
+        if 'seconds' in r or not isinstance(by, dict) or not by or not all(
+                k.isdigit() and isinstance(v, dict) and set(v) == {'seconds', 'cite'} and isinstance(v['seconds'], (int, float))
+                and not isinstance(v['seconds'], bool) and v['seconds'] > 0 and v['cite'] for k, v in by.items()):
+            raise ValueError('recovery %r: by_format_level is {level: {seconds, cite}}, with no seconds of its own' % r.get('term'))
+        RECOVERY[r['term']] = {int(k): (v['seconds'], v['cite']) for k, v in by.items()}
     roles = {}
     for t in checks.get('fault_targets', []):
         roles.setdefault(t.get('role'), t)
@@ -1371,12 +1384,35 @@ def touches(inv, vol):
     return vol in (inv.get('volume'), (inv.get('args') or {}).get('source') if inv['verb'] == 'restore' else None)
 
 
-def observed_state(obs, wall_fit=None):
+def observed_state(obs, wall_fit=None, levels=None):
     """The comparable state of an observation: {part: value} for each part it
     records, and {part: why} for each part it records but cannot compare. The
     parts are checks.json's observation.compared; the product reader reads them.
-    wall_fit: the history's fitted wall offset (history_wall_fit)."""
-    return PRODUCT.observed_state(obs, STATE_PARTS, wall_fit)
+    wall_fit: the history's fitted wall offset (history_wall_fit). levels:
+    the history's format levels (format_levels), or None."""
+    if levels is None:
+        return PRODUCT.observed_state(obs, STATE_PARTS, wall_fit)
+    return PRODUCT.observed_state(obs, STATE_PARTS, wall_fit, levels(obs['seq']))
+
+
+def format_levels(recs):
+    """seq -> (the cluster's format level at that record or None, why), from
+    the product reader (format_levels); a reader without one shows none."""
+    if hasattr(PRODUCT, 'format_levels'):
+        return PRODUCT.format_levels(recs)
+    return lambda seq: (None, 'the product reader shows no format level')
+
+
+def level_terms(term, level):
+    """[(level or None, seconds, cite)] of a recovery term at a known level
+    (one) or, with none known, at every level it names. A term not keyed on
+    the level is one entry with level None."""
+    t = RECOVERY[term]
+    if isinstance(t, tuple):
+        return [(None, t[0], t[1])]
+    if level in t:
+        return [(level, t[level][0], t[level][1])]
+    return [(lv, t[lv][0], t[lv][1]) for lv in sorted(t)]
 
 
 def history_wall_fit(recs):
@@ -1519,8 +1555,19 @@ def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
     if one:
         return None, 'records %s in one observation only' % ', '.join(one)
     # `a` is the earlier observation: the product reader decides whether the
-    # later value is the same state (it may allow a step that time alone makes).
-    return [p for p in STATE_PARTS if p in sa and not PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage=outage)], [p for p in STATE_PARTS if p not in sa]
+    # later value is the same state (it may allow a step that time alone
+    # makes), or that it cannot decide (None: the pair is not compared).
+    diff = []
+    for p in STATE_PARTS:
+        if p not in sa:
+            continue
+        same = PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage=outage)
+        if same is None:
+            why = PRODUCT.undecided_why(p, sa[p], sb[p], restart_wall_ns) if hasattr(PRODUCT, 'undecided_why') else None
+            return None, '%s: %s' % (p, why or 'the product reader cannot decide it')
+        if not same:
+            diff.append(p)
+    return diff, [p for p in STATE_PARTS if p not in sa]
 
 
 def show_part(state, part):
@@ -1565,6 +1612,7 @@ def baseline(recs, compared=None, cleaned=None):
     restarts = master_restarts(recs)
     windows = master_outages(recs)
     fit = history_wall_fit(recs)
+    levels = format_levels(recs)
     rel = PRODUCT.releases(recs)
     builds = PRODUCT.holder_builds(recs) if hasattr(PRODUCT, 'holder_builds') else {}
     for r in recs:
@@ -1575,7 +1623,7 @@ def baseline(recs, compared=None, cleaned=None):
         elif r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume'):
             vol = r['volume']
             if vol in last:
-                sa, sb, rw = observed_state(last[vol], fit), observed_state(r, fit), master_restart_between(restarts, last[vol]['seq'], r['seq'])
+                sa, sb, rw = observed_state(last[vol], fit, levels), observed_state(r, fit, levels), master_restart_between(restarts, last[vol]['seq'], r['seq'])
                 outage = master_outage_between(windows, last[vol]['seq'], r['seq'])
                 diff, _ = state_diff(sa, sb, rw, released_between(rel, vol, last[vol]['seq'], r['seq']), outage)
                 if diff is not None:
@@ -1628,6 +1676,7 @@ def c5(recs):
     restarts = master_restarts(recs)
     windows = master_outages(recs)
     fit = history_wall_fit(recs)
+    levels = format_levels(recs)
     rel = PRODUCT.releases(recs)
     # An observation that contradicts itself (a lease printed expired while
     # still valid) is a product result, whatever the refusals show.
@@ -1679,7 +1728,7 @@ def c5(recs):
         if before is None or after is None:
             notes.append('not judged: %s: no valid observation %s it' % (name, 'before' if before is None else 'after'))
             continue
-        b, a = observed_state(before, fit), observed_state(after, fit)
+        b, a = observed_state(before, fit, levels), observed_state(after, fit, levels)
         rw = master_restart_between(restarts, before['seq'], after['seq'])
         diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']), master_outage_between(windows, before['seq'], after['seq']))
         if diff is not None:
@@ -2289,13 +2338,14 @@ def recovery_findings(recs, ops_, healthy):
     return f, notes, timed
 
 
-def unit_restart_findings(recs, healthy):
+def unit_restart_findings(recs, healthy, undecided=None):
     """A holder the unit started again after a master outage, on the
     history's one clock, in the page's own terms: a re-grant comes at most
     regrant after the holder's process stopped and, if blockmaster
-    restarted meanwhile, at most master_barrier after that restart (its
-    start deadline start + TTL plus the skew: core/authority/authority.go
-    :321, core/authority/workspace.go:477-490), whichever is later; then the
+    restarted meanwhile, at most master_barrier after that restart (the
+    restart deadline start + TTL plus the skew at format level 1, also the
+    horizon written before the restart plus the skew at level 0: checks.json
+    recovery master_barrier by_format_level), whichever is later; then the
     start wait. An UPPER bound only: a holder serving earlier is never
     judged, and this rule has no lower-bound check. A unit restart with no
     healthy record showing it serving and none past the bound is a
@@ -2310,13 +2360,17 @@ def unit_restart_findings(recs, healthy):
     exit is the record's stamp minus exited_ms_before (an upper bound on
     the exit: the bound is never tighter than the page's). A unit_restart
     with no master outage around its exit is left to the rules as they
-    were. Returns (findings, notes, timed)."""
+    were. master_barrier is keyed on the cluster's format level at that
+    restart (level_terms): with none shown, a recovery inside the bound at
+    every level passes, one past it at every level is a violation, and one
+    between is appended to `undecided` (C6 UNKNOWN), never judged on a level
+    not shown. Returns (findings, notes, timed)."""
     f, notes, timed = [], [], 0
     if 'master_barrier' not in RECOVERY:
         return f, notes, timed
     regrant, rwhere = RECOVERY['regrant']
     wait, wwhere = RECOVERY['start_wait']
-    barrier, bwhere = RECOVERY['master_barrier']
+    levels = format_levels(recs)
     s = 10**9
     windows = master_windows(recs)
     for r in recs:
@@ -2330,8 +2384,10 @@ def unit_restart_findings(recs, healthy):
         rest = [rc for ki, kc, ri, rc in windows if rc is not None and ki['seq'] < r['seq'] and rc['mono_ns'] > exited]
         if not rest:
             continue
-        restarted = max(rc['mono_ns'] for rc in rest)
-        deadline = max(exited + regrant * s, restarted + barrier * s) + wait * s
+        last_rc = max(rest, key=lambda rc: rc['mono_ns'])
+        restarted = last_rc['mono_ns']
+        lv, lwhy = levels(last_rc['seq'])
+        terms = level_terms('master_barrier', lv)
         name = 'unit restart seq %d %s' % (r['seq'], vol)
         served = None
         for h in healthy:
@@ -2343,23 +2399,42 @@ def unit_restart_findings(recs, healthy):
                 served = h
                 break
         late = lambda ns: (ns - exited) / 1e9
-        terms = 'max(exit + regrant %g s = %.3f s, master restart seq %d completion + master_barrier %g s = %.3f s) + start wait %g s (%s; %s; %s)' % (
-            regrant, late(exited + regrant * s), max(rest, key=lambda rc: rc['mono_ns'])['seq'], barrier, late(restarted + barrier * s), wait, rwhere, bwhere, wwhere)
+
+        def bound(t):
+            tl, barrier, bwhere = t
+            deadline = max(exited + regrant * s, restarted + barrier * s) + wait * s
+            at = '' if tl is None else (' (format level %d: %s)' % (tl, lwhy) if len(terms) == 1 else ' (at format level %d)' % tl)
+            return deadline, 'max(exit + regrant %g s = %.3f s, master restart seq %d completion + master_barrier %g s%s = %.3f s) + start wait %g s (%s; %s; %s)' % (
+                regrant, late(exited + regrant * s), last_rc['seq'], barrier, at, late(restarted + barrier * s), wait, rwhere, bwhere, wwhere)
+        lo, hi = min((bound(t) for t in terms), key=lambda b: b[0]), max((bound(t) for t in terms), key=lambda b: b[0])
+
+        def between(what):
+            undecided_ = '%s: %s, past the bound %.3f s at format level %s but within %.3f s at level %s; the history shows no format level (%s): not judged' % (
+                name, what, late(lo[0]), min(terms, key=lambda t: t[1])[0], late(hi[0]), max(terms, key=lambda t: t[1])[0], lwhy)
+            notes.append(undecided_)
+            if undecided is not None:
+                undecided.append(undecided_)
         if served is None:
-            if any(h['seq'] > r['seq'] and h['mono_ns'] > deadline for h in healthy):
-                f.append('%s: not shown serving by the bound %.3f s after its exit = %s' % (name, late(deadline), terms))
+            if any(h['seq'] > r['seq'] and h['mono_ns'] > hi[0] for h in healthy):
+                f.append('%s: not shown serving by the bound %.3f s after its exit = %s' % (name, late(hi[0]), hi[1]))
                 timed += 1
+            elif any(h['seq'] > r['seq'] and h['mono_ns'] > lo[0] for h in healthy):
+                between('not shown serving by the last healthy record')
             else:
                 # No evidence of the recovery either way: the history ends
                 # (or its healthy records stop) before the bound. Coverage,
                 # as C6 treats a kill the history never shows recovered: the
                 # run FAILs (coverage), never PASS on it.
                 f.append(Finding('%s: no healthy record after it shows it serving, and none lies past the bound %.3f s after its exit = %s: the recovery is not observed'
-                                 % (name, late(deadline), terms), 'kill_unrecovered_in_history'))
+                                 % (name, late(hi[0]), hi[1]), 'kill_unrecovered_in_history'))
             continue
-        timed += 1
-        if served['mono_ns'] > deadline:
-            f.append('%s: serving at %.3f s after its exit (healthy seq %d), past the bound %.3f s = %s' % (name, late(served['mono_ns']), served['seq'], late(deadline), terms))
+        if served['mono_ns'] > hi[0]:
+            timed += 1
+            f.append('%s: serving at %.3f s after its exit (healthy seq %d), past the bound %.3f s = %s' % (name, late(served['mono_ns']), served['seq'], late(hi[0]), hi[1]))
+        elif served['mono_ns'] > lo[0]:
+            between('serving at %.3f s after its exit (healthy seq %d)' % (late(served['mono_ns']), served['seq']))
+        else:
+            timed += 1
     return f, notes, timed
 
 
@@ -2609,7 +2684,8 @@ def c6(recs):
     f_rec, n_rec, timed = recovery_findings(recs, ops_, healthy)
     f += f_rec
     notes += n_rec
-    f_unit, n_unit, t_unit = unit_restart_findings(recs, healthy)
+    unit_undecided = []
+    f_unit, n_unit, t_unit = unit_restart_findings(recs, healthy, unit_undecided)
     f += f_unit
     notes += n_unit
     timed += t_unit
@@ -2631,8 +2707,9 @@ def c6(recs):
     judged = resolved + timed   # judged: unknowns resolved plus recoveries timed
     if f:
         return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(notes + [count])}
-    if unruled:
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': ['no resolution rule for an unknown: %s' % ', '.join(unruled)] + notes + [count]}
+    if unruled or unit_undecided:
+        first = ['no resolution rule for an unknown: %s' % ', '.join(unruled)] if unruled else []
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': first + unit_undecided + [x for x in notes if x not in unit_undecided] + [count]}
     if not judged:
         # Healthy points alone, with no unknown to resolve and no recovery
         # to time: nothing was judged, so no PASS.
@@ -3224,8 +3301,10 @@ def fm(recs):
     moved_reason. FAIL (not exercised) without a proven cut or a move.
 
     The architect's early read, applied: the floor is the PRINTED lease
-    expiry + the skew, which sits below the real barrier (the stored
-    horizon): a move admitted before it is certainly early, but FM's PASS
+    expiry + the skew, which sits at or below the real barrier at either
+    format level (level 1: the latest deadline + the skew; level 0: also
+    the stored horizon + the skew): a move admitted before it is certainly
+    early, but FM's PASS
     does not show the barrier exact (each judged move says so). The ceiling
     FAILS only a BARRIER refusal (result reason net_cut.barrier_reason, or
     net_cut.barrier_text in its detail); another refusal after it is not
@@ -3291,7 +3370,8 @@ def fm(recs):
     if not cuts:
         return {'verdict': 'FAIL', 'judged': 0, 'findings': [Coverage('no proven network cut (%s): FM not exercised' % nc['fault_key'])]}
     regrant, rwhere = RECOVERY['regrant']
-    mbar = RECOVERY.get('master_barrier')
+    mbar = 'master_barrier' in RECOVERY
+    levels = format_levels(recs)
     f, notes, judged, env = [], [], 0, []
     obs = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe']
     for cinv, ccomp in cuts:
@@ -3313,13 +3393,27 @@ def fm(recs):
                 the cut + regrant, or, when a master restart after the cut
                 completed BEFORE that refusal (it re-arms every lease at its
                 start), the later of that and the restart + master_barrier
-                (checks.json). A restart after the refusal cannot excuse it."""
-                ceiling, cwhy = t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere)
+                (checks.json, keyed on the cluster's format level at that
+                restart). A restart after the refusal cannot excuse it.
+                Returns (lo, hi, why no level): the ceiling at the level
+                shown (lo = hi), or with none shown the ceilings at the
+                levels that give the earliest and the latest (each a
+                (ns, why) pair) and why no level is shown."""
+                base = (t_cut + regrant * 10**9, 'the cut + regrant %g s, %s' % (regrant, rwhere))
+                lo, hi, nolevel = base, base, None
                 for ri, rc in ops_:
                     if ri['verb'] == 'restart' and MASTER is not None and PRODUCT.process_of(ri) == MASTER and rc is not None and rc['outcome'] == 'ok' \
-                            and ccomp['seq'] < rc['seq'] < before and mbar is not None and rc['mono_ns'] + mbar[0] * 10**9 > ceiling:
-                        ceiling, cwhy = rc['mono_ns'] + mbar[0] * 10**9, 'the master restart seq %d + master_barrier %g s, %s' % (ri['seq'], mbar[0], mbar[1])
-                return ceiling, cwhy
+                            and ccomp['seq'] < rc['seq'] < before and mbar:
+                        lv, lwhy = levels(rc['seq'])
+                        terms = level_terms('master_barrier', lv)
+                        at = lambda tl: '' if tl is None else (' (format level %d: %s)' % (tl, lwhy) if len(terms) == 1 else ' (at format level %d)' % tl)
+                        cands = [(rc['mono_ns'] + sec * 10**9, 'the master restart seq %d + master_barrier %g s%s, %s'
+                                  % (ri['seq'], sec, at(tl), cite)) for tl, sec, cite in terms]
+                        if len(cands) > 1:
+                            nolevel = lwhy
+                        lo = max(lo, min(cands, key=lambda c: c[0]), key=lambda c: c[0])
+                        hi = max(hi, max(cands, key=lambda c: c[0]), key=lambda c: c[0])
+                return lo, hi, nolevel
 
             def restart_during(inv, comp):
                 """A master restart answered ok whose [invocation, completion]
@@ -3339,16 +3433,21 @@ def fm(recs):
                 if c['outcome'] == 'ok' and floor is not None and c['mono_ns'] < floor:
                     f.append('%s: forced move seq %d%s admitted %.3f s before the barrier\'s floor (the last lease expiry + skew, observation seq %d; %s)'
                              % (name, i['seq'], ' (dry run)' if dry else '', (floor - c['mono_ns']) / 1e9, pre[-1]['seq'], nc['barrier_cite']))
-                ceiling, cwhy = ceiling_at(i['seq'])
+                (ceiling, _), (ceiling_hi, cwhy), nolevel = ceiling_at(i['seq'])
                 during = restart_during(i, c) if c['outcome'] in REFUSALS and i['mono_ns'] > ceiling else None
                 if during is not None:
                     notes.append('%s: forced move seq %d refused after its ceiling (%s), but a master restart overlapped the call (restart seq %d): '
                                  'it may have re-armed the barrier, not judged' % (name, i['seq'], cwhy, during['seq']))
                 elif c['outcome'] in REFUSALS and i['mono_ns'] > ceiling:
                     cres = c.get('result') or {}
-                    if cres.get('reason') == nc['barrier_reason'] or nc['barrier_text'] in str(cres.get('detail') or ''):
+                    barrier_refusal = cres.get('reason') == nc['barrier_reason'] or nc['barrier_text'] in str(cres.get('detail') or '')
+                    if barrier_refusal and i['mono_ns'] > ceiling_hi:
                         f.append('%s: forced move seq %d refused by the barrier %.3f s after its ceiling (%s)'
-                                 % (name, i['seq'], (i['mono_ns'] - ceiling) / 1e9, cwhy))
+                                 % (name, i['seq'], (i['mono_ns'] - ceiling_hi) / 1e9, cwhy))
+                    elif barrier_refusal:
+                        env.append('%s: forced move seq %d refused by the barrier between its ceilings at the two format levels (%.3f s after the earlier, %.3f s before the later: '
+                                   'the restart + master_barrier); the history shows no format level (%s): not judged'
+                                   % (name, i['seq'], (i['mono_ns'] - ceiling) / 1e9, (ceiling_hi - i['mono_ns']) / 1e9, nolevel))
                     else:
                         notes.append('%s: forced move seq %d refused after the barrier\'s ceiling for another reason (%s): not judged'
                                      % (name, i['seq'], str(cres.get('reason') or cres.get('detail') or '')[:80]))
@@ -3373,7 +3472,7 @@ def fm(recs):
                 if L['move']['seq'] == minv['seq']:
                     notes.append('%s: FM counts move seq %d\'s loss: %d write(s) acknowledged on host 0 above or straddling the kept LSN %s (%s)'
                                  % (name, minv['seq'], len(L['cands']), L['kept'], ', '.join('seq %d' % i['seq'] for i, _, _ in L['cands']) or 'none'))
-            notes.append('%s: the barrier\'s floor is the printed lease expiry + skew, below the real barrier (the stored horizon): '
+            notes.append('%s: the barrier\'s floor is the printed lease expiry + skew, at or below the real barrier (the latest deadline + skew; at format level 0 also the stored horizon + skew): '
                          'this PASS does not show the barrier exact' % name)
             # (2) and (3): host 1's image, from the product's answers.
             writes = {}

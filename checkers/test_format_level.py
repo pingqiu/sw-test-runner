@@ -44,16 +44,16 @@ class Reader(unittest.TestCase):
     v1.1 HEAD. Anything else is no evidence."""
 
     def test_the_three_consistent_forms(self):
-        self.assertEqual(pb.holder_attach_level(obs(1, LEVEL1)), 1)
-        self.assertEqual(pb.holder_attach_level(obs(1, LEVEL0)), 0)
-        self.assertEqual(pb.holder_attach_level(obs(1, LEVEL0_V11_HEAD)), 0)
+        self.assertEqual(hc.PRODUCT.holder_attach_level(obs(1, LEVEL1)), 1)
+        self.assertEqual(hc.PRODUCT.holder_attach_level(obs(1, LEVEL0)), 0)
+        self.assertEqual(hc.PRODUCT.holder_attach_level(obs(1, LEVEL0_V11_HEAD)), 0)
 
     def test_red_inconsistent_missing_or_untyped_is_no_evidence(self):
         for st in ({'FormatV11': False, 'FormatLevelBehindVolume': True},   # behind a v1.1 HEAD it does not run
                    {'FormatV11': True}, {'FormatLevelBehindVolume': False}, {},
                    {'FormatV11': 'true', 'FormatLevelBehindVolume': False}, {'FormatV11': 1, 'FormatLevelBehindVolume': 0}, None):
-            self.assertIsNone(pb.holder_attach_level(obs(1, st)), st)
-        self.assertIsNone(pb.holder_attach_level({'seq': 1, 'kind': 'observe', 'verb': 'observe', 'result': {'chunk_stats': None}}))
+            self.assertIsNone(hc.PRODUCT.holder_attach_level(obs(1, st)), st)
+        self.assertIsNone(hc.PRODUCT.holder_attach_level({'seq': 1, 'kind': 'observe', 'verb': 'observe', 'result': {'chunk_stats': None}}))
 
 
 class Levels(unittest.TestCase):
@@ -64,7 +64,7 @@ class Levels(unittest.TestCase):
     shown before the first finalize holds until it."""
 
     def levels(self, recs):
-        return pb.format_levels(recs)
+        return hc.PRODUCT.format_levels(recs)
 
     def test_no_finalize_one_level_holds_throughout(self):
         for st, want in ((LEVEL1, 1), (LEVEL0, 0), (LEVEL0_V11_HEAD, 0)):
@@ -245,7 +245,7 @@ class FMCeiling(unittest.TestCase):
         return hc.check(dump(recs))['FM']
 
     def late(self, v):
-        return [x for x in v['findings'] if 'refused by the barrier' in x]
+        return [x for x in v['findings'] if 'refused by the barrier' in x and 'after its ceiling (' in x]
 
     def test_level_1_restart_plus_50_s(self):
         v = self.fm(LEVEL1, master_restart_at=40, refuse_at=95)

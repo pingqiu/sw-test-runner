@@ -3555,9 +3555,13 @@ class AcrossMasterRestart(unittest.TestCase):
     or no step, and is MONOTONE (equal or later, never earlier). Across a
     blockmaster restart it is at most the restart's wall time + TTL (30 s) +
     slack (2 s); across no restart at most the later reading's end in wall
-    time + 1.5 x TTL + slack (47 s), the end from from_wall_ns, else from
-    the history's fit, else unchecked. In a renewing state (granted at
-    either) it is not compared. Every other kept fact equal."""
+    time + 1.5 x TTL + slack (47 s) at format level 0 (these histories show
+    it: the holder attached at level 0; level 1 and no level shown are
+    test_format_level's), the end from from_wall_ns, else from the history's
+    fit, else unchecked. In a renewing state (granted at either) it is not
+    compared. Every other kept fact equal."""
+
+    LEVEL0 = {'chunk_stats': {'FormatV11': False, 'FormatLevelBehindVolume': False}}
 
     W = 1795836860000000000   # the restart's wall time, ns
     E = 1795836866594534158   # the expiry before it
@@ -3575,8 +3579,8 @@ class AcrossMasterRestart(unittest.TestCase):
         the history's fit (bvalid: the earlier validity, 0 gives no fit when
         the later lease is expired)."""
         bstate, astate = states
-        before = {'workspace': {'exit': 0, 'text': self.text(bstate, self.E, bvalid)}, 'dirs': WS['dirs'], 'snapshots': []}
-        later = {'workspace': {'exit': 0, 'text': self.text(astate, after_expiry, 0 if astate == 'expired' else 5, **after)}, 'dirs': WS['dirs'], 'snapshots': []}
+        before = dict({'workspace': {'exit': 0, 'text': self.text(bstate, self.E, bvalid)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
+        later = dict({'workspace': {'exit': 0, 'text': self.text(astate, after_expiry, 0 if astate == 'expired' else 5, **after)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
         steps = [('obs', 'v0', 1, FILES, before)]
         if restart:
             steps += [('kill', '', {'process': 'blockmaster'}, 'ok'), ('restart', '', {'process': 'blockmaster'}, 'ok')]
@@ -3705,8 +3709,8 @@ class AcrossMasterRestart(unittest.TestCase):
         # (monotone, at most the later reading's end + 47 s), not the
         # restart's own allowance.
         def case(expiry):
-            before = {'workspace': {'exit': 0, 'text': self.text('revoking', self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
-            later = {'workspace': {'exit': 0, 'text': self.text('revoking', expiry, 5)}, 'dirs': WS['dirs'], 'snapshots': []}
+            before = dict({'workspace': {'exit': 0, 'text': self.text('revoking', self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
+            later = dict({'workspace': {'exit': 0, 'text': self.text('revoking', expiry, 5)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
             recs = history(('kill', '', {'process': 'blockmaster'}, 'ok'), ('restart', '', {'process': 'blockmaster'}, 'ok'),
                            ('obs', 'v0', 1, FILES, before), ('kill', '', {'process': 'blockmaster'}, 'ok'),
                            ('restart', '', {'process': 'blockmaster'}, 'ok'), ('obs', 'v0', 1, FILES, later))
@@ -3726,17 +3730,23 @@ class AcrossMasterRestart(unittest.TestCase):
         row = checks['observation']['across_master_restart'][0]
         self.assertEqual((row['fact'], row['ttl_seconds'], row['slack_seconds'], row['state_field']), ('lease expiry_ns', 30, 2, 'lease state'))
         self.assertEqual({s['state']: s['renews'] for s in row['states']}, {'granted': True, 'revoking': False, 'expired': False})
-        self.assertEqual((row['no_restart_ttl_factor'], row['skew_seconds'], row['expired_state'], row['validity']),
-                         (1.5, 20, 'expired', 'host validity_ns at query'))
+        by = row['no_restart_by_format_level']
+        self.assertEqual((by['0']['ttl_factor'], by['1']['ttl_factor'], row['skew_seconds'], row['expired_state'], row['validity']),
+                         (1.5, 1, 20, 'expired', 'host validity_ns at query'))
         for cite in ('core/authority/workspace_lease_v100.go:123', ':166', 'core/authority/authority.go:270'):
-            self.assertIn(cite, row['no_restart_cite'])
+            self.assertIn(cite, by['0']['cite'])
+        for cite in ('core/authority/workspace_lease_view.go:139-142', ':292-306', 'core/authority/authority.go:335'):
+            self.assertIn(cite, by['1']['cite'])
         for cite in ('core/authority/workspace_lease_view.go:176-179', 'cmd/blockmaster/main.go:141'):
             self.assertIn(cite, row['skew_cite'])
         for seed in (lambda r: r.update(ttl_seconds='30'), lambda r: r.update(slack_seconds=-1), lambda r: r.update(ceiling='none'),
                      lambda r: r['states'][0].update(renews='yes'), lambda r: r['states'].append(dict(r['states'][1])),
                      lambda r: r.pop('state_field'), lambda r: r['states'][1].pop('cite'),
-                     lambda r: r.pop('no_restart_ttl_factor'), lambda r: r.update(no_restart_ttl_factor='1.5'),
-                     lambda r: r.update(no_restart_ttl_factor=0), lambda r: r.pop('no_restart_cite'),
+                     lambda r: r.pop('no_restart_by_format_level'), lambda r: r['no_restart_by_format_level'].pop('0'),
+                     lambda r: r['no_restart_by_format_level'].update({'2': r['no_restart_by_format_level']['1']}),
+                     lambda r: r['no_restart_by_format_level']['0'].update(ttl_factor='1.5'),
+                     lambda r: r['no_restart_by_format_level']['1'].update(ttl_factor=0), lambda r: r['no_restart_by_format_level']['1'].pop('cite'),
+                     lambda r: r['no_restart_by_format_level']['0'].update(extra='x'), lambda r: r.update(no_restart_ttl_factor=1.5),
                      lambda r: r.pop('skew_seconds'), lambda r: r.update(skew_seconds=0), lambda r: r.pop('skew_cite'),
                      lambda r: r.pop('validity'), lambda r: r.update(expired_state='granted'), lambda r: r.update(expired_state='gone')):
             bad = copy.deepcopy(checks)
@@ -4034,7 +4044,10 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
     holder the unit starts again after a master outage serves by max(its
     exit + regrant 65 s, the master's restart completion + master_barrier
     50 s) + start wait 30 s (checks.json recovery, docs/volume-lifecycle.md
-    :352-356, :368-370). Here the exit is at 20 s, the master's restart
+    :352-356, :368-370). master_barrier 50 s is format level 1's: these
+    histories show it (an observation of the holder attached at level 1,
+    after the healthy record; level 0 and no level shown are
+    test_format_level's). Here the exit is at 20 s, the master's restart
     completes at 41 s: the bound is max(85, 91) + 30 = 121 s. Reds: serving
     1 s after the bound FAILS, 1 s before passes; a unit_restart with no
     master outage is judged as before (the new rule adds nothing)."""
@@ -4061,7 +4074,9 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
                   {'seq': 6, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 41 * S, 'result': {}}]
         r += [{'seq': 7, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': served_at,
                'result': {'healthy': True, 'holders': {'v1': {'pid': 5, 'start': '2'}}, 'not_serving': [], 'down': []}},
-              {'seq': 8, 'kind': 'end', 'mono_ns': served_at + 1}]
+              {'seq': 8, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'mono_ns': served_at + 1,
+               'result': {'chunk_stats': {'FormatV11': True, 'FormatLevelBehindVolume': False}}},
+              {'seq': 9, 'kind': 'end', 'mono_ns': served_at + 2}]
         return r
 
     def unit(self, served_at, outage=True):
@@ -4095,7 +4110,7 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
         # judged on time) C6 must still not PASS.
         S = self.S
         recs = self.recs(100 * S)
-        last = recs[-2]
+        last = [r for r in recs if r.get('verb') == 'healthy'][-1]
         last['result'] = {'healthy': False, 'holders': {'v1': {'error': 'status port held by []'}}, 'not_serving': ['v1'], 'down': ['blockvolume:0']}
         f, notes, timed = hc.unit_restart_findings(hc.read_history(dump(recs)), [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'healthy'])
         self.assertTrue(f and 'the recovery is not observed' in f[0] and hc.kind_of(f[0]) == 'coverage', (f, notes))
@@ -4734,7 +4749,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
                no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
                lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None, text_move=False, typed_no_id=False,
-               host0_read1=None, b_unflushed=False, lost_after='kept', b_host='host0', reads1_more=(), kill_after=None):
+               host0_read1=None, b_unflushed=False, lost_after='kept', b_host='host0', reads1_more=(), kill_after=None, level=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4775,7 +4790,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     op('attach', 'v1', {'host': 'host0', 'chunk_capture_interval': '60s' if timer_on else '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {}, 0.5, 0.6)
     # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
     diag0 = {} if no_root else {'head_diag': {'current': 'R0'}}
-    obs('v1', 1, dict({'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)}, **diag0))
+    lvl = {} if level is None else {'chunk_stats': {'FormatV11': level == 1, 'FormatLevelBehindVolume': False}}   # the holder's attach level
+    obs('v1', 1, dict({'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)}, **diag0, **lvl))
     op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', w(1), 2, 2)
     op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
     op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
@@ -4907,12 +4923,13 @@ class FM(unittest.TestCase):
 
     def test_a_master_restart_moves_the_ceiling(self):
         # the cut at 20 s: ceiling 85 s; a master restart completed at 60 s
-        # moves it to 60 + 50 = 110 s.
-        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90)
+        # moves it to 60 + 50 = 110 s (master_barrier at format level 1, which
+        # the history shows: level 0 and no level are test_format_level's).
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90, level=1)
         self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
-        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=99)
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=99, level=1)
         self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
-        v = self.fm(refuse_after=True, master_restart_at=40, refuse_at=95)   # 40 + 50 = 90 > 85: refused 5 s after
+        v = self.fm(refuse_after=True, master_restart_at=40, refuse_at=95, level=1)   # 40 + 50 = 90 > 85: refused 5 s after
         self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the master restart seq'), v)
 
     def test_red_a_later_master_restart_does_not_excuse_an_earlier_late_refusal(self):
@@ -4944,7 +4961,7 @@ class FM(unittest.TestCase):
 
     def test_the_floor_is_said_to_sit_below_the_real_barrier(self):
         v = self.fm()
-        self.assertTrue(any('below the real barrier (the stored horizon): this PASS does not show the barrier exact' in x for x in v['findings']), v)
+        self.assertTrue(any('at or below the real barrier (the latest deadline + skew; at format level 0 also the stored horizon + skew): this PASS does not show the barrier exact' in x for x in v['findings']), v)
 
     def test_green_a_background_cut_covered_by_the_kept_lsn(self):
         # host 0's timer on (it may cut by itself): a background cut published

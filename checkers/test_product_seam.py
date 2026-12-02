@@ -130,7 +130,8 @@ class Data(unittest.TestCase):
             self.assertTrue(row.get('field') and row.get('why'), row)
 
     def test_the_checker_reads_the_tables_from_the_data(self):
-        self.assertEqual(hc.RECOVERY, {r['term']: (r['seconds'], r['cite']) for r in self.checks['recovery']})
+        self.assertEqual(hc.RECOVERY, {r['term']: (r['seconds'], r['cite']) if 'by_format_level' not in r
+                                       else {int(k): (v['seconds'], v['cite']) for k, v in r['by_format_level'].items()} for r in self.checks['recovery']})
         self.assertEqual(hc.BOUNDS, {r['verb']: (r['seconds'], r['cite']) for r in self.checks['bounds']})
         self.assertEqual(hc.STATE_PARTS, tuple(self.checks['observation']['compared']))
         self.assertEqual(hc.PRODUCT.__name__, self.checks['reader']['module'])
