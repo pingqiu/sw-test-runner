@@ -22,10 +22,13 @@ package v3block
 //   "" on success), hosts [{server, reported}] (the refused hosts, from the
 //   refusal's typed metadata), format_level, message}. The refusal is given
 //   before any write (core/host/master/format_gate.go FinalizeFormat).
-//   retire-host (runClusterRetireHost, clusterExit): exit 0 retired; 2 a
-//   usage error or a request the master calls malformed (InvalidArgument),
-//   nothing removed; 1 a master refusal and an unreachable master alike. It
-//   has no typed answer: exit 1 is unknown, the text recorded, never read.
+//   retire-host (runClusterRetireHost, at seaweed-block main 00916176): the
+//   same exit codes as finalize-format's, 0 retired, 2 refused (the master's
+//   typed reason HOST_HOLDS_WORK for a host that still holds a lease or an
+//   assignment, before anything is removed), 75 unavailable, 1 any other
+//   failure, a usage error included; --json prints {result (retired,
+//   refused, unavailable, failed), reason, server, volumes (the held ones,
+//   from the refusal's typed metadata), message}.
 // A typed action maps the answer to ok / refused / unknown; it never reads
 // a log. Nothing here judges: the checkers (UP) read the recorded fields.
 
@@ -126,19 +129,60 @@ func finalizeFormatOutcome(exit int, stdout, stderr string) (string, map[string]
 	return tr.OutcomeUnknown, res
 }
 
-// retireHostOutcome maps one retire-host answer by its exit code alone:
-// 0 ok; 2 refused locally (usage, or a request the master calls malformed:
-// nothing removed); every other exit unknown, 1 included (a refusal and an
-// unreachable master share it, and nothing typed tells them apart).
+// retireJSON is retire-host's --json answer (cmd/sw-block/cluster_format.go
+// retireAnswer at seaweed-block main 00916176).
+type retireJSON struct {
+	Result  string   `json:"result"`
+	Reason  string   `json:"reason"`
+	Server  string   `json:"server"`
+	Volumes []string `json:"volumes"`
+	Message string   `json:"message"`
+}
+
+// retireTypedReason is the master's typed reason of a retire refused for a
+// host that still holds work (core/rpc/lifecycleclient ReasonHostHoldsWork).
+const retireTypedReason = "HOST_HOLDS_WORK"
+
+// retireHostOutcome maps one retire-host --json answer: exit 0 ok when
+// result is retired for this server; exit 2 refused, reason holds_work with
+// the held volumes when the typed reason is HOST_HOLDS_WORK, else reason
+// refused; exit 1 with reason usage refused locally (nothing sent); every
+// other answer unknown (75 unavailable, 1 a failure). result and
+// typed_reason record the answer's own fields; the message is detail only.
 func retireHostOutcome(server string, exit int, stdout, stderr string) (string, map[string]any) {
 	res := map[string]any{"exit": exit}
-	if exit == 0 {
-		return tr.OutcomeOK, res
+	var a retireJSON
+	decoded := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &a) == nil && a.Result != ""
+	if decoded {
+		res["result"] = a.Result
+		if a.Reason != "" {
+			res["typed_reason"] = a.Reason
+		}
+		if a.Message != "" {
+			res["detail"] = a.Message
+		}
+	} else if d := strings.TrimSpace(firstLine(strings.TrimSpace(stderr))); d != "" {
+		res["detail"] = d
 	}
-	res["detail"] = strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
-	if exit == 2 {
-		res["reason"] = "refused_locally"
+	switch exit {
+	case 0:
+		if decoded && a.Result == "retired" && a.Server == server {
+			delete(res, "detail")
+			return tr.OutcomeOK, res
+		}
+		res["detail"] = "the --json answer is not a retired answer for " + server + ": " + firstLine(stdout)
+		return tr.OutcomeUnknown, res
+	case 2:
+		res["reason"] = "refused"
+		if decoded && a.Reason == retireTypedReason {
+			res["reason"], res["volumes"] = "holds_work", append([]string{}, a.Volumes...)
+		}
 		return tr.OutcomeRefused, res
+	case 1:
+		if decoded && a.Result == "failed" && a.Reason == "usage" {
+			res["reason"] = "refused_locally"
+			return tr.OutcomeRefused, res
+		}
 	}
 	return tr.OutcomeUnknown, res
 }
@@ -214,7 +258,8 @@ func v3OpFinalizeFormat(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 }
 
 // v3OpRetireHost is v3_op_retire_host: one `sw-block cluster retire-host
-// --server S --confirm S`, recorded as verb retire_host with args.server.
+// --server S --confirm S --json`, recorded as verb retire_host with
+// args.server.
 func v3OpRetireHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, e, err := opConfig(actx, act, "v3_op_retire_host")
 	if err != nil {
@@ -225,7 +270,7 @@ func v3OpRetireHost(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		if !serverIDRE.MatchString(server) {
 			return tr.OutcomeRefused, map[string]any{"reason": "refused_locally", "detail": fmt.Sprintf("server %q is not a server id: nothing sent", server)}
 		}
-		argv := []string{"cluster", "retire-host", "--master", e.master, "--server", server, "--confirm", server}
+		argv := []string{"cluster", "retire-host", "--master", e.master, "--server", server, "--confirm", server, "--json"}
 		stdout, stderr, code, err := node.Run(ctx, e.cliEnv()+shellQuote(e.cli())+" "+strings.Join(quoteAll(argv), " "))
 		if err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": "the command did not run to an answer: " + err.Error()}
