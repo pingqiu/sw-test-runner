@@ -1698,10 +1698,14 @@ def released_between(rel, vol, lo, hi):
     return sum(1 for i, c, s, t in rel if s == vol and lo < i and c < hi)
 
 
-def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
+def state_diff(a, b, restart_wall_ns=None, released=0, outage=None, undecided=None):
     """The parts in which two comparable states differ, and the parts not
     compared because neither records them, or (None, why) when they cannot be
-    compared."""
+    compared. undecided: a list that receives why each part the product
+    reader could not decide was not (a lease expiry the format level would
+    decide), also when a definite difference is returned beside it: a
+    caller that explains the definite differences away must not count the
+    pair as judged."""
     (sa, ba), (sb, bb) = a, b
     if ba or bb:
         return None, 'records %s' % '; '.join('%s: %s' % kv for kv in sorted({**ba, **bb}.items()))
@@ -1714,6 +1718,7 @@ def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
     # A definite change in any part stands, whatever another part leaves
     # undecided; only a pair with no definite change and an undecided part
     # is not compared.
+    undecided_ = undecided
     diff, undecided = [], []
     for p in STATE_PARTS:
         if p not in sa:
@@ -1724,6 +1729,8 @@ def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
             undecided.append('%s: %s' % (p, why or 'the product reader cannot decide it'))
         elif not same:
             diff.append(p)
+    if undecided_ is not None:
+        undecided_ += undecided
     if undecided and not diff:
         return None, '; '.join(undecided)
     return diff, [p for p in STATE_PARTS if p not in sa]
@@ -1824,7 +1831,12 @@ def c5(recs):
     its effect. Judged only when the operations never overlap
     (unknown_on_overlap): an operation open on the volume during the refusal
     could move HEAD between the two observations, and the observations could
-    no longer be laid to the refusal alone."""
+    no longer be laid to the refusal alone. A refusal whose pair is left open
+    by a lease expiry only the cluster's format level would decide (with no
+    other difference, or with every other difference explained as the
+    holder's background work) is not judged, adds no coverage, and makes C5
+    UNKNOWN, naming it: never a PASS on a level the history does not show;
+    a definite change beside such an expiry is still judged."""
     ops_ = operations(recs)
     # Every refused attempt is judged under its limit: an earlier attempt (a
     # rerun through, say, the lease horizon) is a refusal like any other,
@@ -1846,6 +1858,7 @@ def c5(recs):
     limit = limits_of(recs)
     f, notes, gaps = [], [], set()
     unexplained = []   # rule (b): a HEAD generation change the holder's counters do not account for
+    undecided = []     # refusals left open by a lease expiry only the format level would decide
     per = {}   # limit -> [refusals, judged], every refused attempt
     compared = {}   # (earlier seq, later seq) -> the reader's rule that compared the pair (a note)
     attempts_judged = 0   # of those, attempts a later attempt of the same request replaced
@@ -1889,9 +1902,14 @@ def c5(recs):
             continue
         b, a = observed_state(before, fit, levels), observed_state(after, fit, levels)
         rw = master_restart_between(restarts, before['seq'], after['seq'])
-        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']), master_outage_between(windows, before['seq'], after['seq']))
+        und = []
+        diff, missing = state_diff(b, a, rw, released_between(rel, vol, before['seq'], after['seq']), master_outage_between(windows, before['seq'], after['seq']), undecided=und)
         if diff is not None:
             note_compared(compared, before, after, b, a, rw)
+        if diff is None and und:
+            # Only what the format level would decide is open: never a PASS.
+            undecided.append('not judged: %s (%s): observations seq %d, %d: %s' % (name, lim, before['seq'], after['seq'], missing))
+            continue
         if diff is None:
             notes.append('not judged: %s: observations seq %d, %d: %s' % (name, before['seq'], after['seq'], missing))
             continue
@@ -1934,6 +1952,12 @@ def c5(recs):
             elif cannot and not found:
                 notes.append('not judged: %s: observation seq %d cannot show its effect: %s' % (name, after['seq'], '; '.join(cannot)))
                 continue
+        if und and not found:
+            # Every definite difference explained away (or none): the expiry
+            # the format level would decide is still open. The pair is not
+            # judged and adds no coverage, as an expiry-only pair.
+            undecided.append('not judged: %s (%s): observations seq %d, %d: %s' % (name, lim, before['seq'], after['seq'], '; '.join(und)))
+            continue
         gaps.update(missing)
         per[lim][1] += 1
         if not last:
@@ -1963,8 +1987,8 @@ def c5(recs):
         return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': (bf or ['baseline not established: no two consecutive observations of a volume with nothing between them']) + f + report + notes}
     if f:
         return {'verdict': 'FAIL', 'judged': judged, 'findings': f + notes_of(unexplained + report + notes)}
-    if unexplained:
-        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + report + notes}
+    if unexplained or undecided:
+        return {'verdict': 'UNKNOWN', 'judged': judged, 'findings': unexplained + undecided + report + notes}
     unjudged = [lim for lim, (n, j) in sorted(per.items()) if not j]
     if unjudged or guarded:
         first = ['limit(s) with no judged refusal: %s' % ', '.join(unjudged)] if unjudged else []
