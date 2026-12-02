@@ -2,6 +2,8 @@ package v3block
 
 import (
 	"fmt"
+	"path"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -438,6 +440,57 @@ func TestV11CertainRefusalsAreDeclared(t *testing.T) {
 	for _, k := range []string{"back kill", "finalize dry run"} {
 		if !found[k] {
 			t.Errorf("no %s step", k)
+		}
+	}
+}
+
+// DUR is judged exactly in the runs that kill a holder (its precondition: a
+// kill of a holder or an unflushed write; the clean stop and the finalize
+// cell have neither): the judge's per-run checker set, chosen by cell and
+// back when the checkers run var is empty, names DUR iff the run's steps
+// kill a holder; UP and C0, C1 always.
+func TestV11JudgeNamesDURExactlyWhereAHolderIsKilled(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Env["checkers"] != "" {
+		t.Fatalf("checkers run var %q: empty selects the run's own set", s.Env["checkers"])
+	}
+	var judge string
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if a.Action == "exec" && strings.Contains(a.Params["cmd"], "--checkers") {
+				judge = a.Params["cmd"]
+			}
+		}
+	}
+	m := regexp.MustCompile(`case "\$CELL/\$BACK" in ([^)]*)\) C=C0,C1,UP ;; \*\) C=C0,C1,DUR,UP ;; esac`).FindStringSubmatch(judge)
+	if m == nil {
+		t.Fatalf("the judge chooses no per-run checker set: %q", judge)
+	}
+	noDUR := strings.Split(m[1], "|")
+	for _, cell := range []string{"clean", "unclean", "rolling", "finalize"} {
+		for _, back := range []string{"", "after_cut", "early"} {
+			steps, err := v11Steps(s, cell, back)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kills := false
+			for _, st := range steps {
+				if (st.a.Action == "v3_op_kill" || st.a.Action == "v3_op_kill_term") && strings.HasPrefix(st.a.Params["process"], "blockvolume") {
+					kills = true
+				}
+			}
+			dur := true
+			for _, pat := range noDUR {
+				if ok, _ := path.Match(pat, cell+"/"+back); ok {
+					dur = false
+				}
+			}
+			if dur != kills {
+				t.Errorf("%s/back=%s: DUR judged %v, a holder killed %v", cell, back, dur, kills)
+			}
 		}
 	}
 }

@@ -1465,7 +1465,7 @@ class NamedOnly(unittest.TestCase):
 
     def test_the_v11_upgrade_scenario_names_it(self):
         text = (Path(__file__).resolve().parent.parent / 'scenarios' / 'v3block' / 'v11-upgrade.yaml').read_text(encoding='utf-8')
-        self.assertTrue('checkers: "C0,C1,DUR,UP"' in text, 'v11-upgrade.yaml does not name UP in its checkers')
+        self.assertTrue('C=C0,C1,UP ;;' in text and 'C=C0,C1,DUR,UP ;;' in text, 'v11-upgrade.yaml does not name UP in its checker sets')
 
 
 if __name__ == '__main__':

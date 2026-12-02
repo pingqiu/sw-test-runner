@@ -119,7 +119,10 @@ env:
   # 0), so it may wait for its assignment until its own timeout rather than
   # refuse at once; the answer is recorded as observed.
   back_ready_seconds: "60"
-  checkers: "C0,C1,DUR,UP"
+  # The checkers the judge names: empty selects the run's own set, C0, C1
+  # and UP always, DUR only in the runs that kill a holder (its precondition:
+  # the clean and finalize cells with no back cell kill none).
+  checkers: ""
   blocked_checkers: ""
   healthy_wait: "95"
   chunk_path: "/v11"
@@ -669,6 +672,11 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         env.BLOCKED: "{{ blocked_checkers }}"
+        env.CHECKERS: "{{ checkers }}"
+        env.CELL: "{{ cell }}"
+        env.BACK: "{{ back }}"
         cmd: |
           set -f; set --; IFS='|'; for b in $BLOCKED; do if [ -n "$b" ]; then set -- "$@" --blocked "$b"; fi; done; unset IFS; set +f
-          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only "$@"
+          C="$CHECKERS"
+          if [ -z "$C" ]; then case "$CELL/$BACK" in clean/|finalize/) C=C0,C1,UP ;; *) C=C0,C1,DUR,UP ;; esac; fi
+          python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "$C" --only "$@"
