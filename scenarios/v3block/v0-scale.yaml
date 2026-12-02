@@ -103,6 +103,11 @@ env:
   # keeps sweeping). A 1 TiB perchunk delete (about 262k objects) ran past
   # 90 s; the lab cohort sets more.
   delete_extra_deadline_seconds: "0"
+  # The delete's --timeout, its no-progress window (1..86400; 25 s by
+  # default, so a delete that makes no progress answers within the 90 s
+  # deadline). A cohort that raises the extra deadline may raise this with
+  # it while 3 x it + 15 s stays within 90 s + the extra.
+  delete_sweep_timeout_seconds: "25"
   healthy_wait: "95"
   # A cleaning pass's wait: the holder's completed passes, polled every second.
   cleaning_wait: "1800"
@@ -439,7 +444,7 @@ phases:
       - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
       - {action: v3_op_stop, node: host, volume: v2}
       - {action: v3_op_observe, node: host, volume: v2, files: skipped, peaks: reset}
-      - {action: v3_op_delete, node: host, volume: v2, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}"}
+      - {action: v3_op_delete, node: host, volume: v2, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}", sweep_timeout_seconds: "{{ delete_sweep_timeout_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v2, peaks: reset}
       # The deleted name again: v1 of the product keeps a deleted name's
       # reservation, so this create is REFUSED (declared at this step, C0); C7
@@ -453,7 +458,7 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_stop, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
-      - {action: v3_op_delete, node: host, volume: v1, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}"}
+      - {action: v3_op_delete, node: host, volume: v1, extra_deadline_seconds: "{{ delete_extra_deadline_seconds }}", sweep_timeout_seconds: "{{ delete_sweep_timeout_seconds }}"}
       - {action: v3_op_observe, node: host, volume: v1, peaks: reset}
       - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}", expect: refused}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}

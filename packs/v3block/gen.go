@@ -151,7 +151,7 @@ var (
 	limDeleteSnapDep   = genLimit("delete_snapshot_dependent").Name // SD:692
 	limEleventhSnap    = genLimit("eleventh_snapshot").Name         // design page only: docs/design/invariants.md:1092
 	limRestoreExisting = genLimit("restore_existing").Name          // VL:88-90, SD:672
-	limRestoreTarget   = genLimit("restore_from_target").Name       // SD:688, SD:693 (side effect: the target name stays bound)
+	limRestoreTarget   = genLimit("restore_from_target").Name       // SD:965, SD:973 (refused: nothing changes, the target name stays free)
 	limReleaseLive     = genLimit("release_live").Name              // SD:696
 )
 
@@ -650,9 +650,10 @@ func (m *blockModel) Negatives() []GenOp {
 //     answered unknown) has committed its reservation first: the volume is
 //     reserved (OG:193-195). Answered refused (not_admitted before
 //     persistence: the lease horizon has not passed) it reserved nothing.
-//   - a restore from a snapshot of a restore target (not_admitted, answered
-//     unknown or refused) leaves the target name bound (SD:693); the source
-//     is unchanged.
+//   - a restore from a snapshot of a restore target answered unknown may
+//     have left the target's pending record: the name bound; the source is
+//     unchanged. Answered refused (restore_source_not_own) it changed nothing:
+//     the target name stays free (SD:973 at the pin).
 //
 // Any other unknown outcome, and a negative answered ok, take the volumes out
 // of the run: the shadow cannot say what changed.
@@ -728,8 +729,10 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 			}
 			return
 		case limRestoreTarget:
-			t := m.vols[o.Params["target_volume"]]
-			t.state, t.source, t.fromSnap = stBound, o.Volume, o.Params["snapshot"]
+			if outcome == tr.OutcomeUnknown {
+				t := m.vols[o.Params["target_volume"]]
+				t.state, t.source, t.fromSnap = stBound, o.Volume, o.Params["snapshot"]
+			}
 			return
 		}
 	}

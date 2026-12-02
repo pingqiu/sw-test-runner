@@ -681,6 +681,9 @@ class RollbackLevel0(unittest.TestCase):
 
 
 HELD = 'in_progress: in_progress: upgrade_compare compared 1 of 4 chunks (cursor 1); kept: true'
+# The executor's record of the held answer at the pin: the error body's typed
+# code as result.code (declared.DecodeErrorBody), beside the detail text.
+HELD_RESULT = {'detail': HELD, 'code': 'in_progress'}
 
 
 def unclean_cell(seed=None):
@@ -700,7 +703,7 @@ def unclean_cell(seed=None):
     h.finalize('ok')
     h.op('kill', 'v1').restart('v1', NEW)
     if not seed(h, 'held cut'):
-        h.op('cut', 'v1', None, 'unknown', {'detail': HELD})
+        h.op('cut', 'v1', None, 'unknown', dict(HELD_RESULT))
     if not seed(h, 'running obs'):
         h.obs('v1', 4, 0, level=1, upass='running')
     if not seed(h, 'done obs'):
@@ -750,7 +753,7 @@ class UpgradePass(unittest.TestCase):
     def test_red_held_after_the_pass_ended(self):
         def seed(h, s):
             if s == 'held cut':
-                h.obs('v1', 4, 0, level=1, upass='done').op('cut', 'v1', None, 'unknown', {'detail': HELD})
+                h.obs('v1', 4, 0, level=1, upass='done').op('cut', 'v1', None, 'unknown', dict(HELD_RESULT))
                 return True
             return False
         self.has(unclean_cell(seed=seed), 'after observation seq')
@@ -758,7 +761,7 @@ class UpgradePass(unittest.TestCase):
     def test_red_held_at_level_0(self):
         def seed(h, s):
             if s == 'level 0 obs':
-                h.obs('v1', 4, 0, level=0, upass='').op('cut', 'v1', None, 'unknown', {'detail': HELD})
+                h.obs('v1', 4, 0, level=0, upass='').op('cut', 'v1', None, 'unknown', dict(HELD_RESULT))
                 return True
             return False
         self.has(unclean_cell(seed=seed), 'its holder attached at format level 0 (started seq')
@@ -804,11 +807,19 @@ class UpgradePass(unittest.TestCase):
         self.assertEqual(pb.upgrade_pass({'result': {'chunk_stats': {'UpgradePass': {'State': ''}}}}), '')
         for st in (None, {}, {'UpgradePass': None}, {'UpgradePass': {'State': 1}}, {'UpgradePass': {}}):
             self.assertIsNone(pb.upgrade_pass({'result': {'chunk_stats': st}}), st)
-        self.assertTrue(pb.upgrade_pass_held({'outcome': 'unknown', 'result': {'detail': HELD}}))
-        for c in (None, {'outcome': 'ok', 'result': {'detail': HELD}}, {'outcome': 'unknown', 'result': {'detail': 'host_slot_busy: x'}},
+        self.assertTrue(pb.upgrade_pass_held({'outcome': 'unknown', 'result': dict(HELD_RESULT)}))
+        self.assertTrue(pb.upgrade_pass_held({'outcome': 'unknown', 'result': {'code': 'in_progress'}}))   # the code alone
+        for c in (None, {'outcome': 'ok', 'result': dict(HELD_RESULT)}, {'outcome': 'unknown', 'result': {'detail': 'host_slot_busy: x', 'code': 'host_slot_busy'}},
                   {'outcome': 'unknown', 'result': {'detail': 'exit 1 without an error body in_progress: '}},
-                  {'outcome': 'unknown', 'result': {}}):
+                  {'outcome': 'unknown', 'result': {}}, {'outcome': 'unknown', 'result': {'code': 'IN_PROGRESS'}}):
             self.assertFalse(pb.upgrade_pass_held(c), c)
+
+    def test_red_the_detail_text_alone_is_not_the_hold(self):
+        # A held answer recorded with only its "<code>: <message>" detail and
+        # no typed code (an executor before result.code, or a text that says
+        # in_progress) is not the hold: only result.code is read.
+        self.assertFalse(pb.upgrade_pass_held({'outcome': 'unknown', 'result': {'detail': HELD}}))
+        self.assertFalse(pb.upgrade_pass_held({'outcome': 'unknown', 'result': {'detail': HELD, 'code': 'remote_unavailable'}}))
 
 
 TOO_OLD = ('move target node "%s" reads format level 0 (the lowest of its processes); '

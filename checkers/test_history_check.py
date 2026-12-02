@@ -1607,6 +1607,7 @@ def live(files=('HEAD', 'VOLUME'), holder='a-v1/r1', epoch=1, state=''):
 
 ROOT1, ROOT2 = 'root/' + '1' * 64, 'root/' + '2' * 64
 KILL = ('kill', '', {'process': 'blockvolume:0', 'pid': 42, 'signal': 'KILL'}, 'ok', {})
+VNF = {'exit': 1, 'code': 'volume_not_found'}   # ops chunk show: no such volume (typed)
 RESTART = ('restart', '', {'process': 'blockvolume:0'}, 'ok', {})
 MOVE = {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1, 'request': 'v1-move-1'}
 
@@ -1773,18 +1774,20 @@ class HeadCounters(unittest.TestCase):
 
 class RestoreReplay(unittest.TestCase):
     """The architect's ruling on #201: a restore refused with the
-    foreign-source text (outcomes.json, product #710) is a refusal only the
+    foreign-source code (outcomes.json restore_source_not_own, product #710;
+    the result's typed code, never the detail's text) is a refusal only the
     first time; after an earlier attempt of the same target answered
     unknown (Unavailable among them) or never completed, the refusal removes
     that attempt's record, so every checker reads it as unknown and places
     it by the observation (product_block.replay_refusals)."""
-    TEXT = 'not_admitted: rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume\'s chunks: "v10-s1"'
-    NONE = {'show_error': {'exit': 2, 'code': 'bad_request',
+    TEXT = 'restore_source_not_own: rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume\'s chunks: "v10-s1"'
+    # the target's show at the pin: the typed volume_not_found (the message is not read)
+    NONE = {'show_error': {'exit': 1, 'code': 'volume_not_found',
                            'message': 'resolve --volume "v2" at the master: rpc error: code = NotFound desc = volume not found'},
             'dirs': [], 'workspace': {'exit': 1, 'text': [''], 'stderr': ['workspace show: workspace show: workspace move requires an existing RF1 volume']}}
     RESTORE = {'source': 'v1', 'snapshot': 's1', 'expect': 'refused'}
 
-    def check(self, earlier=None, target='v2', text=None):
+    def check(self, earlier=None, target='v2', text=None, code='restore_source_not_own'):
         steps = list(BASE)
         if earlier:
             steps += [('obs', 'v2', 4, None), ('restore', earlier[0], self.RESTORE, earlier[1])]
@@ -1794,7 +1797,8 @@ class RestoreReplay(unittest.TestCase):
             if r['kind'] == 'observe' and r['volume'] == 'v2':
                 r['result'] = dict(self.NONE)
             if r['kind'] == 'complete' and r['verb'] == 'restore':
-                r['result'] = {'detail': (text or self.TEXT) if r['outcome'] == 'refused' else 'remote_unavailable: create volume: created, store not ready; retry'}
+                r['result'] = ({'detail': text or self.TEXT, 'code': code} if r['outcome'] == 'refused'
+                               else {'detail': 'remote_unavailable: create volume: created, store not ready; retry', 'code': 'remote_unavailable'})
         return hc.check(dump(recs))
 
     def test_a_first_refusal_of_a_target_is_judged_a_refusal(self):
@@ -1819,8 +1823,15 @@ class RestoreReplay(unittest.TestCase):
             self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), (earlier, v['C5']))
 
     def test_another_refusal_text_after_an_unknown_attempt_is_not_reread(self):
-        v = self.check(earlier=('v2', 'unknown'), text='not_admitted: rpc error: code = FailedPrecondition desc = something else')
+        v = self.check(earlier=('v2', 'unknown'), text='not_admitted: rpc error: code = FailedPrecondition desc = something else', code='not_admitted')
         self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), v['C5'])
+
+    def test_red_the_foreign_source_text_without_its_code_is_not_reread(self):
+        # The text alone (the generic not_admitted the product answered before
+        # its typed code, or a record without a code) is never matched.
+        for code in ('not_admitted', None):
+            v = self.check(earlier=('v2', 'unknown'), code=code)
+            self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), (code, v['C5']))
 
 
 class C6(unittest.TestCase):
@@ -2012,34 +2023,54 @@ class C6(unittest.TestCase):
 
     # restores
     def test_an_unknown_restore_placed_by_the_target_passes(self):
-        for after in (live(holder='a-v2/r1'), {'show_error': {'exit': 1, 'code': 'volume_not_found'}}):
+        for after in (live(holder='a-v2/r1'), {'show_error': VNF, 'dirs': []}):
             self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
                            ('obs', 'v2', after))
 
-    # `ops chunk show` of a name the master has no record of (the CLI's
-    # bad_request with the master's NotFound, product_block.NO_SUCH_VOLUME)
+    # At the pin `ops chunk show` answers the typed volume_not_found (exit 1)
+    # both for a name the master has no record of (cmd/sw-block/chunk_b.go
+    # :143-146) and for an absent HEAD of a name it knows (:361): the checker judges
+    # on that code only, never on a message text, and where the two cases
+    # would place the restore differently it does not place it.
     NO_V2 = {'exit': 2, 'code': 'bad_request',
              'message': 'resolve --volume "v2" at the master: rpc error: code = NotFound desc = volume not found'}
 
-    def test_an_unknown_restore_whose_target_the_master_does_not_know_did_not_take_effect(self):
-        v = self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
-                           ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': []}))
-        self.assertIn('unknowns resolved: 1', v['findings'])
+    def test_volume_not_found_and_no_directory_of_the_name_did_not_take_effect(self):
+        for files in (None, []):
+            obs = dict({'show_error': VNF, 'dirs': []}, **({} if files is None else {'files': files}))
+            v = self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                               ('obs', 'v2', obs))
+            self.assertIn('unknowns resolved: 1', v['findings'])
+
+    def test_red_the_old_text_form_is_not_read(self):
+        # bad_request with the master's NotFound message: the text is never
+        # read, so it places nothing (the product answers volume_not_found).
+        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': []}), contains='no status')
 
     def test_red_a_bad_request_for_another_reason_does_not_resolve(self):
         for se, why in ((dict(self.NO_V2, message='--chunk-filer is required'), 'another bad request'),
                         (dict(self.NO_V2, message='resolve --volume "v2" at the master: rpc error: code = Unavailable desc = connection refused'), 'the master did not answer'),
-                        (dict(self.NO_V2, message='resolve --volume "v3" at the master: rpc error: code = NotFound desc = volume not found'), 'another name'),
                         ({'exit': 2, 'code': 'bad_request'}, 'no message recorded (histories before it was)'),
                         (dict(self.NO_V2, code='internal'), 'the text under another code')):
             self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
                            ('obs', 'v2', {'show_error': se, 'dirs': []}), contains='no status')
 
-    def test_red_an_unknown_target_the_master_does_not_know_with_a_directory_left(self):
-        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
-                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': ['v2-0123abcd']}), contains='no HEAD but objects')
-        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
-                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs_error': 'listing: down'}), contains='no directory listing')
+    def test_red_volume_not_found_without_a_directory_listing_is_not_placed(self):
+        # The name the master may not know has no file listing: only the
+        # directories can show it left nothing.
+        for obs in ({'show_error': VNF}, {'show_error': VNF, 'dirs_error': 'listing: down'}):
+            self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                           ('obs', 'v2', obs), contains='no directory listing')
+
+    def test_red_volume_not_found_with_a_directory_and_no_files_is_not_placed(self):
+        # An empty directory of a name the master knows (did not take
+        # effect) and a directory left by a name it has no record of (a
+        # third state) answer the same code: not placed, either way.
+        for files in ([], None):
+            obs = dict({'show_error': VNF, 'dirs': ['v2-0123abcd']}, **({} if files is None else {'files': files}))
+            self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                           ('obs', 'v2', obs), contains='cannot tell')
 
     def test_red_an_unknown_restore_leaving_volume_without_head(self):
         self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
@@ -2084,8 +2115,8 @@ class C6(unittest.TestCase):
         return hc.check(dump(recs))['C6']
 
     def test_the_recovery_terms_are_the_pages_two_constants(self):
-        self.assertEqual(hc.RECOVERY['regrant'], (65, 'docs/volume-lifecycle.md:352-356'))
-        self.assertEqual(hc.RECOVERY['start_wait'], (30, 'docs/volume-lifecycle.md:368-370'))
+        self.assertEqual(hc.RECOVERY['regrant'], (65, 'docs/volume-lifecycle.md:364-368'))
+        self.assertEqual(hc.RECOVERY['start_wait'], (30, 'docs/volume-lifecycle.md:385-387'))
 
     def timed(self, restart_at, healthy_at, *between):
         """Kill completed at t=0, restart completed at t=restart_at, the
@@ -3527,9 +3558,13 @@ class AcrossMasterRestart(unittest.TestCase):
     or no step, and is MONOTONE (equal or later, never earlier). Across a
     blockmaster restart it is at most the restart's wall time + TTL (30 s) +
     slack (2 s); across no restart at most the later reading's end in wall
-    time + 1.5 x TTL + slack (47 s), the end from from_wall_ns, else from
-    the history's fit, else unchecked. In a renewing state (granted at
-    either) it is not compared. Every other kept fact equal."""
+    time + 1.5 x TTL + slack (47 s) at format level 0 (these histories show
+    it: the holder attached at level 0; level 1 and no level shown are
+    test_format_level's), the end from from_wall_ns, else from the history's
+    fit, else unchecked. In a renewing state (granted at either) it is not
+    compared. Every other kept fact equal."""
+
+    LEVEL0 = {'chunk_stats': {'FormatV11': False, 'FormatLevelBehindVolume': False}}
 
     W = 1795836860000000000   # the restart's wall time, ns
     E = 1795836866594534158   # the expiry before it
@@ -3547,8 +3582,8 @@ class AcrossMasterRestart(unittest.TestCase):
         the history's fit (bvalid: the earlier validity, 0 gives no fit when
         the later lease is expired)."""
         bstate, astate = states
-        before = {'workspace': {'exit': 0, 'text': self.text(bstate, self.E, bvalid)}, 'dirs': WS['dirs'], 'snapshots': []}
-        later = {'workspace': {'exit': 0, 'text': self.text(astate, after_expiry, 0 if astate == 'expired' else 5, **after)}, 'dirs': WS['dirs'], 'snapshots': []}
+        before = dict({'workspace': {'exit': 0, 'text': self.text(bstate, self.E, bvalid)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
+        later = dict({'workspace': {'exit': 0, 'text': self.text(astate, after_expiry, 0 if astate == 'expired' else 5, **after)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
         steps = [('obs', 'v0', 1, FILES, before)]
         if restart:
             steps += [('kill', '', {'process': 'blockmaster'}, 'ok'), ('restart', '', {'process': 'blockmaster'}, 'ok')]
@@ -3677,8 +3712,8 @@ class AcrossMasterRestart(unittest.TestCase):
         # (monotone, at most the later reading's end + 47 s), not the
         # restart's own allowance.
         def case(expiry):
-            before = {'workspace': {'exit': 0, 'text': self.text('revoking', self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
-            later = {'workspace': {'exit': 0, 'text': self.text('revoking', expiry, 5)}, 'dirs': WS['dirs'], 'snapshots': []}
+            before = dict({'workspace': {'exit': 0, 'text': self.text('revoking', self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
+            later = dict({'workspace': {'exit': 0, 'text': self.text('revoking', expiry, 5)}, 'dirs': WS['dirs'], 'snapshots': []}, **self.LEVEL0)
             recs = history(('kill', '', {'process': 'blockmaster'}, 'ok'), ('restart', '', {'process': 'blockmaster'}, 'ok'),
                            ('obs', 'v0', 1, FILES, before), ('kill', '', {'process': 'blockmaster'}, 'ok'),
                            ('restart', '', {'process': 'blockmaster'}, 'ok'), ('obs', 'v0', 1, FILES, later))
@@ -3698,17 +3733,23 @@ class AcrossMasterRestart(unittest.TestCase):
         row = checks['observation']['across_master_restart'][0]
         self.assertEqual((row['fact'], row['ttl_seconds'], row['slack_seconds'], row['state_field']), ('lease expiry_ns', 30, 2, 'lease state'))
         self.assertEqual({s['state']: s['renews'] for s in row['states']}, {'granted': True, 'revoking': False, 'expired': False})
-        self.assertEqual((row['no_restart_ttl_factor'], row['skew_seconds'], row['expired_state'], row['validity']),
-                         (1.5, 20, 'expired', 'host validity_ns at query'))
-        for cite in ('core/authority/workspace_lease_view.go:306', ':455', 'core/authority/authority.go:257'):
-            self.assertIn(cite, row['no_restart_cite'])
-        for cite in ('core/authority/workspace_lease_view.go:154-157', 'cmd/blockmaster/main.go:138'):
+        by = row['no_restart_by_format_level']
+        self.assertEqual((by['0']['ttl_factor'], by['1']['ttl_factor'], row['skew_seconds'], row['expired_state'], row['validity']),
+                         (1.5, 1, 20, 'expired', 'host validity_ns at query'))
+        for cite in ('core/authority/workspace_lease_v100.go:123', ':166', 'core/authority/authority.go:270'):
+            self.assertIn(cite, by['0']['cite'])
+        for cite in ('core/authority/workspace_lease_view.go:139-142', ':292-306', 'core/authority/authority.go:335'):
+            self.assertIn(cite, by['1']['cite'])
+        for cite in ('core/authority/workspace_lease_view.go:176-179', 'cmd/blockmaster/main.go:141'):
             self.assertIn(cite, row['skew_cite'])
         for seed in (lambda r: r.update(ttl_seconds='30'), lambda r: r.update(slack_seconds=-1), lambda r: r.update(ceiling='none'),
                      lambda r: r['states'][0].update(renews='yes'), lambda r: r['states'].append(dict(r['states'][1])),
                      lambda r: r.pop('state_field'), lambda r: r['states'][1].pop('cite'),
-                     lambda r: r.pop('no_restart_ttl_factor'), lambda r: r.update(no_restart_ttl_factor='1.5'),
-                     lambda r: r.update(no_restart_ttl_factor=0), lambda r: r.pop('no_restart_cite'),
+                     lambda r: r.pop('no_restart_by_format_level'), lambda r: r['no_restart_by_format_level'].pop('0'),
+                     lambda r: r['no_restart_by_format_level'].update({'2': r['no_restart_by_format_level']['1']}),
+                     lambda r: r['no_restart_by_format_level']['0'].update(ttl_factor='1.5'),
+                     lambda r: r['no_restart_by_format_level']['1'].update(ttl_factor=0), lambda r: r['no_restart_by_format_level']['1'].pop('cite'),
+                     lambda r: r['no_restart_by_format_level']['0'].update(extra='x'), lambda r: r.update(no_restart_ttl_factor=1.5),
                      lambda r: r.pop('skew_seconds'), lambda r: r.update(skew_seconds=0), lambda r: r.pop('skew_cite'),
                      lambda r: r.pop('validity'), lambda r: r.update(expired_state='granted'), lambda r: r.update(expired_state='gone')):
             bad = copy.deepcopy(checks)
@@ -3794,7 +3835,7 @@ class ReleaseOnDelete(unittest.TestCase):
         checks = json.loads((Path(hc.__file__).resolve().parent.parent / 'packs' / 'v3block' / 'product' / 'checks.json').read_text(encoding='utf-8'))
         row = checks['observation']['release_on_delete']
         self.assertEqual((row['verb'], row['restored_by'], row['part'], row['moves'], row['per_release']), ('delete', 'restore', 'head', 'gen', 1))
-        for cite in ('delete.go:176-183', 'head.go:519-539', 'INV-SNAPK-RELEASE-001'):
+        for cite in ('delete.go:184-191', 'head.go:699-734', 'INV-SNAPK-RELEASE-001'):
             self.assertIn(cite, row['cite'])
         for seed in (lambda r: r.update(part='files'), lambda r: r.update(moves='epoch'), lambda r: r.update(per_release=0),
                      lambda r: r.update(outcomes=['ok', 'refused']), lambda r: r.update(restored_outcomes=['ok', 'unknown']),
@@ -4006,7 +4047,10 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
     holder the unit starts again after a master outage serves by max(its
     exit + regrant 65 s, the master's restart completion + master_barrier
     50 s) + start wait 30 s (checks.json recovery, docs/volume-lifecycle.md
-    :352-356, :368-370). Here the exit is at 20 s, the master's restart
+    :352-356, :368-370). master_barrier 50 s is format level 1's: these
+    histories show it (an observation of the holder attached at level 1,
+    after the healthy record; level 0 and no level shown are
+    test_format_level's). Here the exit is at 20 s, the master's restart
     completes at 41 s: the bound is max(85, 91) + 30 = 121 s. Reds: serving
     1 s after the bound FAILS, 1 s before passes; a unit_restart with no
     master outage is judged as before (the new rule adds nothing)."""
@@ -4033,7 +4077,9 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
                   {'seq': 6, 'kind': 'observe', 'client': 'runner', 'verb': 'note', 'mono_ns': 41 * S, 'result': {}}]
         r += [{'seq': 7, 'kind': 'observe', 'client': 'runner', 'verb': 'healthy', 'mono_ns': served_at,
                'result': {'healthy': True, 'holders': {'v1': {'pid': 5, 'start': '2'}}, 'not_serving': [], 'down': []}},
-              {'seq': 8, 'kind': 'end', 'mono_ns': served_at + 1}]
+              {'seq': 8, 'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'mono_ns': served_at + 1,
+               'result': {'chunk_stats': {'FormatV11': True, 'FormatLevelBehindVolume': False}}},
+              {'seq': 9, 'kind': 'end', 'mono_ns': served_at + 2}]
         return r
 
     def unit(self, served_at, outage=True):
@@ -4067,7 +4113,7 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
         # judged on time) C6 must still not PASS.
         S = self.S
         recs = self.recs(100 * S)
-        last = recs[-2]
+        last = [r for r in recs if r.get('verb') == 'healthy'][-1]
         last['result'] = {'healthy': False, 'holders': {'v1': {'error': 'status port held by []'}}, 'not_serving': ['v1'], 'down': ['blockvolume:0']}
         f, notes, timed = hc.unit_restart_findings(hc.read_history(dump(recs)), [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'healthy'])
         self.assertTrue(f and 'the recovery is not observed' in f[0] and hc.kind_of(f[0]) == 'coverage', (f, notes))
@@ -4138,7 +4184,7 @@ class ExpiredLeaseObservation(unittest.TestCase):
         got = hc.PRODUCT.observation_findings(self.obs('expired', self.END + 10 * self.S + 1))
         self.assertEqual(len(got), 1, got)
         self.assertIn('lease state expired, but its printed expiry', got[0])
-        self.assertIn('workspace_lease_view.go:154-157', got[0])
+        self.assertIn('workspace_lease_view.go:176-179', got[0])
 
     def test_the_rule_reads_the_end_not_the_start_and_needs_from_wall_ns(self):
         # 3 s between start and end: an expiry 2 s past start + skew/2 is fine
@@ -4706,7 +4752,7 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
                dry_refusal=None, b_interval=None, host0_read=None, refuse_done=None, restart_from=None,
                no_gen1=False, pos1=None, epoch1=2, holder1='srv1/r2', counters=None, root1='R0', no_root=False, rewrite1=None,
                lost_until=90, lost_proven=True, same_host=True, moff=None, merr=None, text_move=False, typed_no_id=False,
-               host0_read1=None, b_unflushed=False, lost_after='kept', b_host='host0', reads1_more=(), kill_after=None):
+               host0_read1=None, b_unflushed=False, lost_after='kept', b_host='host0', reads1_more=(), kill_after=None, level=None):
     """A T8 forced-move history on the history's clock (1 s steps): v1 on
     host 0; lba 0 written (A) before the published cut, lba 1 written (B)
     after it; the cut proven at 20 s; a dry run refused before the floor
@@ -4747,7 +4793,8 @@ def fm_history(admit_before=False, refuse_after=False, read1=None, read0=None, a
     op('attach', 'v1', {'host': 'host0', 'chunk_capture_interval': '60s' if timer_on else '0', 'chunk_snapshot_schedule': 'off'}, 'ok', {}, 0.5, 0.6)
     # the pre-cut lease expiry: 20 s on the history's clock, so the floor = 40 s
     diag0 = {} if no_root else {'head_diag': {'current': 'R0'}}
-    obs('v1', 1, dict({'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)}, **diag0))
+    lvl = {} if level is None else {'chunk_stats': {'FormatV11': level == 1, 'FormatLevelBehindVolume': False}}   # the holder's attach level
+    obs('v1', 1, dict({'host': 'host0', 'head': {'gen': 6}, 'workspace': fm_ws('granted', 20 * S + FM_W0, 19 * S)}, **diag0, **lvl))
     op('write', 'v1', {'lba': 1, 'sha256': Z, 'host': 'host0'}, 'ok', w(1), 2, 2)
     op('write', 'v1', {'lba': 0, 'sha256': A, 'host': 'host0'}, 'ok', w(2), 3, 3)
     op('cut', 'v1', {'host': 'host0'}, 'ok', {}, 4, 5)
@@ -4879,12 +4926,13 @@ class FM(unittest.TestCase):
 
     def test_a_master_restart_moves_the_ceiling(self):
         # the cut at 20 s: ceiling 85 s; a master restart completed at 60 s
-        # moves it to 60 + 50 = 110 s.
-        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90)
+        # moves it to 60 + 50 = 110 s (master_barrier at format level 1, which
+        # the history shows: level 0 and no level are test_format_level's).
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=90, level=1)
         self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
-        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=99)
+        v = self.fm(refuse_after=True, master_restart_at=60, refuse_at=99, level=1)
         self.assertFalse(any('refused by the barrier' in x for x in v['findings']), v)
-        v = self.fm(refuse_after=True, master_restart_at=40, refuse_at=95)   # 40 + 50 = 90 > 85: refused 5 s after
+        v = self.fm(refuse_after=True, master_restart_at=40, refuse_at=95, level=1)   # 40 + 50 = 90 > 85: refused 5 s after
         self.assertTrue(self.has(v, 'refused by the barrier 5.000 s after its ceiling (the master restart seq'), v)
 
     def test_red_a_later_master_restart_does_not_excuse_an_earlier_late_refusal(self):
@@ -4916,7 +4964,7 @@ class FM(unittest.TestCase):
 
     def test_the_floor_is_said_to_sit_below_the_real_barrier(self):
         v = self.fm()
-        self.assertTrue(any('below the real barrier (the stored horizon): this PASS does not show the barrier exact' in x for x in v['findings']), v)
+        self.assertTrue(any('at or below the real barrier (the latest deadline + skew; at format level 0 also the stored horizon + skew): this PASS does not show the barrier exact' in x for x in v['findings']), v)
 
     def test_green_a_background_cut_covered_by_the_kept_lsn(self):
         # host 0's timer on (it may cut by itself): a background cut published
@@ -6221,6 +6269,48 @@ class CleaningPass(unittest.TestCase):
         {'kind': 'complete', 'op': 'X.Y', 'verb': 'write', 'volume': 'v0', 'outcome': 'refused', 'result': {}},
         {'kind': 'observe', 'verb': 'observe', 'volume': 'v0', 'from_mono_ns': 0,
          'result': {'workspace': {'exit': 0, 'text': ws_text(volume='v0')}, 'head': {'gen': 4, 'epoch': 1, 'holder': 'a/r1', 'state': ''}, 'files': FILES}})
+
+    # A lease expiry only the format level would decide, beside the pass:
+    # both observations print the lease revoking, the later expiry 40 s past
+    # its reading's end in wall time (within level 0's ceiling, 47 s, past
+    # level 1's, 32 s), and the history shows no format level.
+    UE, UR, US = 1795836866594534158, 1795836850000000000, 10**9
+
+    def undecided(self, head_edit=None):
+        def edit(b, a):
+            for res, expiry, validity in ((b, self.UE, 2), (a, self.UR + 40 * self.US, 5)):
+                res['workspace']['text'] = [('lease state: revoking' if x.startswith('lease state:') else
+                                             'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity) if x.startswith('lease expiry_ns:') else x)
+                                            for x in res['workspace']['text']]
+            if head_edit:
+                head_edit(b, a)
+        return edit
+
+    def with_wall(self, recs):
+        obs = [r for r in recs if r['kind'] == 'observe' and r.get('volume') == 'v1']
+        obs[0]['from_wall_ns'] = self.UR - 10 * self.US
+        obs[-1]['from_wall_ns'] = self.UR - (obs[-1]['mono_ns'] - obs[-1]['from_mono_ns'])
+        return recs
+
+    def test_red_a_pass_beside_an_undecided_expiry_adds_no_baseline(self):
+        # The cleaning pass explains HEAD and the listing, the expiry stays
+        # level-ambiguous: the pair is not established (no coverage, no
+        # finding), and as the only baseline C5 cannot PASS beside a judged
+        # refusal elsewhere.
+        cleaned = {}
+        checked, f = hc.baseline(hc.read_history(dump(self.with_wall(self.records(edit=self.undecided())))), None, cleaned)
+        self.assertEqual((checked, f), (0, []), cleaned)
+        v = hc.check(dump(self.with_wall(self.records(edit=self.undecided(), extra=self.REFUSAL))))['C5']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('baseline not established' in x for x in v['findings']), v)
+
+    def test_an_unexplained_change_beside_an_undecided_expiry_is_still_a_finding(self):
+        def epoch(b, a):
+            a['head']['epoch'] = b['head']['epoch'] + 1
+        checked, f = hc.baseline(hc.read_history(dump(self.with_wall(self.records(edit=self.undecided(epoch))))))
+        self.assertEqual(checked, 1)
+        self.assertTrue(f and f[0].startswith('baseline: v1 changed with no operation on it (') and 'head' in f[0], f)
 
     def test_green_c5_judges_the_run_and_reports_the_count(self):
         # A refusal elsewhere, judged; the pass on v1 is reported, not silent.

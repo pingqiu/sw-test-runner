@@ -8,8 +8,13 @@ directories and files, the tombstone a delete leaves, and the process names
 of a kill. Numbers and names a page states live in checks.json, not here.
 
   bind(checks)                  receives checks.json once, at load
-  observed_state(obs, parts, wall_fit=None)
-                                an observation's comparable parts
+  observed_state(obs, parts, wall_fit=None, level=None)
+                                an observation's comparable parts (level: the
+                                cluster's format level then, format_levels)
+  master_format_level(obs)      the cluster's format level the master answered
+                                (sw-block cluster format-level), or None
+  format_levels(recs)           seq -> (the cluster's format level at that record
+                                or None, why) (checks.json format_level)
   wall_fit(observations)        a history's wall clock minus its own clock,
                                 fitted from the leases' printed facts, for
                                 observations without from_wall_ns (or None)
@@ -27,7 +32,10 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   same_part(part, before, after, restart_wall_ns=None, released=0)
                                 whether a later value shows the same state
                                 (across a master restart at that wall time:
-                                checks.json observation.across_master_restart)
+                                checks.json observation.across_master_restart);
+                                None when it cannot be decided (undecided_why)
+  undecided_why(part, before, after, restart_wall_ns=None)
+                                why same_part could not decide a pair
   expiry_rule(part, before, after, restart_wall_ns=None)
                                 which across_master_restart rule compared a
                                 pair's expiry, or None
@@ -103,33 +111,32 @@ import statistics
 
 TOMBSTONE = {'HEAD', 'VOLUME'}   # a deleted volume's directory keeps exactly these
 LIVE = {'HEAD', 'VOLUME'}        # a live volume's directory holds at least these
-# `ops chunk show` of a name the master has no record of: the CLI resolves
-# the name at the master first and answers bad_request with this message
-# (cmd/sw-block/chunk_b.go:101-103 "resolve --%s %q at the master: %w";
-# core/host/master/services.go:236-237 GetVolume answers NotFound "volume not
-# found" when it has no record; chunk_b.go:132-133 refs() failing is
-# bad_request). The same code answers every other bad request (a flag, the
-# filer dial, ...), so only this exact message, for the observed name, says
-# "no such volume".
-NO_SUCH_VOLUME = 'resolve --volume "%s" at the master: rpc error: code = NotFound desc = volume not found'
+# `ops chunk show` answers the typed code volume_not_found (exit 1) both for
+# a name the master has no record of (the resolve's NotFound,
+# cmd/sw-block/chunk_b.go:143-146) and for an absent HEAD of a name it knows
+# (chunk_b.go:361, layout.ErrHeadAbsent). Only the code is read, never a
+# message: where the two cases would place an operation differently and
+# nothing else recorded tells them apart, it is not placed.
+NOT_FOUND = 'volume_not_found'
 
 
-_restore_refusal_text = None
+_restore_refusal_code = None
 
 
 def replay_refusals(recs):
     """Completions the runner recorded refused that the checkers read as
     unknown (the architect's ruling on #201): a restore refused with the
-    foreign-source text (outcomes.json) whose target an EARLIER restore
+    foreign-source code (outcomes.json, restore_source_not_own: the product's
+    typed answer, recorded as the result's code) whose target an EARLIER restore
     attempt in the history left possibly recorded, that attempt answered
     unknown (Unavailable among them) or never completed. Product #710
-    removes the target's record before it answers that text, so on a replay
+    removes the target's record before it answers that code, so on a replay
     the refusal removes the earlier attempt's record: it changed something,
     and "a refusal changes nothing" does not hold. Both are then placed by
     the observation (place_by_status: no record at the master and no
     directory is did not take effect). A first such refusal of a target, with
     no earlier attempt of it, stays refused. Returns {complete seq: why}."""
-    if not _restore_refusal_text:
+    if not _restore_refusal_code:
         return {}
     out, pending = {}, {}   # pending: target -> seq of an earlier restore attempt answered unknown or never completed
     comp = {r['of']: r for r in recs if r['kind'] == 'complete'}
@@ -137,8 +144,8 @@ def replay_refusals(recs):
         if r['kind'] != 'invoke' or r.get('verb') != 'restore':
             continue
         vol, c = r.get('volume'), comp.get(r['seq'])
-        detail = str((c.get('result') or {}).get('detail', '')) if c else ''
-        if c is not None and c['outcome'] == 'refused' and _restore_refusal_text in detail and vol in pending:
+        code = (c.get('result') or {}).get('code') if c else None
+        if c is not None and c['outcome'] == 'refused' and code == _restore_refusal_code and vol in pending:
             out[c['seq']] = ('a replay of restore %s: the earlier attempt seq %d answered unknown or never completed, and the '
                              'refusal removes its target record (product #710): not a refusal that changed nothing' % (vol, pending[vol]))
         if c is None or c['outcome'] == 'unknown':
@@ -742,11 +749,6 @@ def cleaning_note(vol, lines):
         vol, len(lines), '; '.join(lines), _cleaning['not_judged'] if _cleaning else '')
 
 
-def no_such_volume(res, vol):
-    """The show answered that the master has no record of vol."""
-    se = res.get('show_error')
-    return (isinstance(se, dict) and se.get('code') == 'bad_request'
-            and se.get('message') == NO_SUCH_VOLUME % vol)
 # The master's answer to a create of a deleted name (v1: the name's deletion
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
@@ -780,7 +782,14 @@ PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what', 'sup
 # within a ceiling (the row's ttl, slack, factor and skew, in ns).
 _restart_allow = {}
 RESTART_ALLOW_KEYS = {'fact', 'state_field', 'states', 'ttl_seconds', 'slack_seconds', 'cite', 'why',
-                      'no_restart_ttl_factor', 'no_restart_cite', 'validity', 'expired_state', 'skew_seconds', 'skew_cite'}
+                      'no_restart_by_format_level', 'validity', 'expired_state', 'skew_seconds', 'skew_cite'}
+RESTART_LEVEL_KEYS = {'ttl_factor', 'cite'}
+# The cluster's format levels a pin-build master runs (a v1.0.x master runs
+# level 0's rules); a row keyed on the level names each.
+FORMAT_LEVELS = (0, 1)
+# checks.json format_level: how a history shows the cluster's format level.
+_format_level = None
+FORMAT_LEVEL_KEYS = {'verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'finalize_verbs', 'cite', 'why'}
 RESTART_STATE_KEYS = {'state', 'renews', 'cite'}
 # checks.json observation.release_on_delete: the row, or None. A delete of
 # a restore target releases it from its source's dependents, which moves the
@@ -832,7 +841,7 @@ def placement_rows(checks):
 
 def bind(checks):
     """Take the product facts this module reads from checks.json."""
-    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, _cleaning, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
+    global _master, _time_derived, _outage_derived, _placement, _restart_allow, _release, _cleaning, _format_level, PLACED_BY_STATUS, NEEDS_BASELINE, NOTED, PLACED_RIGHT_AFTER
     masters = [t['name'] for t in checks.get('fault_targets', []) if t.get('role') == 'master']
     _master = masters[0] if masters else None
     _placement = placement_rows(checks)
@@ -878,17 +887,34 @@ def bind(checks):
             raise ValueError('cleaning_pass: keys %s; builds a non-empty list of {%s} (a 40-hex commit, once each); removes_prefix a directory ("<name>/"); '
                              'the cites, not_judged and why non-empty' % (sorted(CLEANING_KEYS), ', '.join(sorted(CLEANING_BUILD_KEYS))))
         _cleaning = dict(cl, builds={b['build']: b['release'] for b in builds})
+    _format_level = None
+    fl = checks.get('format_level')
+    if fl is not None:
+        fins = fl.get('finalize_verbs') if isinstance(fl, dict) else None
+        if (not isinstance(fl, dict) or set(fl) != FORMAT_LEVEL_KEYS
+                or not all(isinstance(fl[k], str) and fl[k] for k in ('verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'cite', 'why'))
+                or not isinstance(fins, list) or not fins or not all(isinstance(v, str) and v for v in fins)):
+            raise ValueError('format_level: keys %s; verb, part, the two fields, master_verb, master_part, cite and why non-empty strings; finalize_verbs a non-empty list of verbs'
+                             % sorted(FORMAT_LEVEL_KEYS))
+        _format_level = dict(fl, finalize_verbs=frozenset(fins))
     _restart_allow = {}
     for r in (checks.get('observation') or {}).get('across_master_restart') or []:
         extra = set(r) - RESTART_ALLOW_KEYS
         if extra or not isinstance(r.get('ttl_seconds'), int) or not isinstance(r.get('slack_seconds'), int) or r['ttl_seconds'] <= 0 or r['slack_seconds'] < 0:
             raise ValueError('across_master_restart row %r: keys %s outside %s, or a ttl/slack that is not a non-negative int' % (r.get('fact'), sorted(extra), sorted(RESTART_ALLOW_KEYS)))
-        factor, skew = r.get('no_restart_ttl_factor'), r.get('skew_seconds')
-        if (not isinstance(factor, (int, float)) or isinstance(factor, bool) or factor <= 0 or not r.get('no_restart_cite')
+        by, skew = r.get('no_restart_by_format_level'), r.get('skew_seconds')
+        factors = {}
+        if isinstance(by, dict) and set(by) == {str(lv) for lv in FORMAT_LEVELS}:
+            for lv in FORMAT_LEVELS:
+                e = by[str(lv)]
+                f = e.get('ttl_factor') if isinstance(e, dict) else None
+                if isinstance(e, dict) and set(e) == RESTART_LEVEL_KEYS and isinstance(f, (int, float)) and not isinstance(f, bool) and f > 0 and e['cite']:
+                    factors[lv] = f
+        if (len(factors) != len(FORMAT_LEVELS)
                 or not isinstance(skew, int) or isinstance(skew, bool) or skew <= 0 or not r.get('skew_cite')
                 or not r.get('validity') or not r.get('expired_state')):
-            raise ValueError('across_master_restart row %r: its no_restart_ttl_factor (a positive number) and no_restart_cite, '
-                             'its validity field, its expired_state, its skew_seconds (a positive int) and skew_cite' % r.get('fact'))
+            raise ValueError('across_master_restart row %r: its no_restart_by_format_level (each of the levels %s: {ttl_factor: a positive number, cite}), '
+                             'its validity field, its expired_state, its skew_seconds (a positive int) and skew_cite' % (r.get('fact'), ', '.join(map(str, FORMAT_LEVELS))))
         states = r.get('states')
         if not r.get('state_field') or not isinstance(states, list) or not states:
             raise ValueError('across_master_restart row %r: its state_field and its states' % r.get('fact'))
@@ -901,7 +927,7 @@ def bind(checks):
             raise ValueError('across_master_restart row %r: expired_state %r is not one of its states that does not renew' % (r.get('fact'), r['expired_state']))
         _restart_allow[r['fact']] = {
             'ttl': r['ttl_seconds'] * 10**9, 'slack': r['slack_seconds'] * 10**9, 'field': r['state_field'], 'renews': renews,
-            'extend': int(round(factor * r['ttl_seconds'] * 10**9)), 'validity': r['validity'],
+            'extend': {lv: int(round(f * r['ttl_seconds'] * 10**9)) for lv, f in factors.items()}, 'validity': r['validity'],
             'expired': r['expired_state'], 'skew': skew * 10**9, 'skew_cite': r['skew_cite']}
 
 
@@ -915,18 +941,18 @@ ITEM = object()
 def bind_product_dir(product_dir):
     """Read the actions of the description next to checks.json. The block
     reader needs them (followup_calls): a missing actions.json is an error,
-    never an empty set. Also the text of restore's refused not_admitted
-    (outcomes.json, the row's message_contains: one definition), which
+    never an empty set. Also the code of restore's refused foreign-source
+    row (outcomes.json, restore_source_not_own: one definition), which
     replay_refusals reads."""
-    global _actions, _restore_refusal_text
+    global _actions, _restore_refusal_code
     _actions = {}
-    _restore_refusal_text = None
+    _restore_refusal_code = None
     po = os.path.join(product_dir, 'outcomes.json')
     if os.path.exists(po):
         with open(po, encoding='utf-8') as fh:
             for r in json.load(fh).get('rows', []):
-                if r.get('action') == 'restore' and r.get('code') == 'not_admitted' and r.get('outcome') == 'refused':
-                    _restore_refusal_text = r.get('message_contains')
+                if r.get('action') == 'restore' and r.get('code') == 'restore_source_not_own' and r.get('outcome') == 'refused':
+                    _restore_refusal_code = r['code']
     p = os.path.join(product_dir, 'actions.json')
     if not os.path.exists(p):
         raise ValueError('%s: no actions.json: the block reader cannot resolve the follow-ups of a store fault' % product_dir)
@@ -1429,6 +1455,119 @@ def attach_writes(obs, attach, census):
     return 'counted', sum(writes.values()), ', '.join('%s %d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
 
 
+MASTER_LEVEL_LINE = re.compile(r'format level ([01])')
+
+
+def master_format_level(obs):
+    """The cluster's format level the master answered (0 or 1), or None: an
+    observation of checks.json format_level's master_verb whose master_part
+    is {exit 0, text: exactly one line "format level N"}, the whole answer
+    of `sw-block cluster format-level` (cmd/sw-block/cluster_format.go:64-84:
+    that line and exit 0, else exit 1 or 2 with nothing on stdout). Any other
+    shape, exit or line is no evidence."""
+    fl = _format_level
+    if fl is None or obs.get('kind') not in (None, 'observe') or obs.get('verb') != fl['master_verb']:
+        return None
+    a = (obs.get('result') or {}).get(fl['master_part'])
+    if not isinstance(a, dict) or a.get('exit') != 0 or isinstance(a.get('exit'), bool):
+        return None
+    text = a.get('text')
+    if not isinstance(text, list) or len([x for x in text if x != '']) != 1 or not isinstance(text[0], str):
+        return None
+    m = MASTER_LEVEL_LINE.fullmatch(text[0])
+    return int(m.group(1)) if m else None
+
+
+def format_levels(recs):
+    """seq -> (the cluster's format level at that record, or None, why).
+
+    The level only rises, and only by a finalize (checks.json format_level
+    cite); a finalize's span is its invocation to its completion (to the
+    end when it never completed), and a refused one changes nothing. The
+    evidence: the master's own answer (master_format_level), the level at
+    some moment of its reading, which began after the last record stamped
+    before its from_mono_ns (its record comes when the read ends; with no
+    from_mono_ns it counts as a holder's); a holder's attach level (attach_level, on an
+    observation of format_level's verb) and
+    its latest assignment's level (assigned_level), each the master's level
+    at some moment at or before its record. Then:
+      - level 1 shown at record S holds at every T >= S, and at T < S when
+        no finalize's span reaches into (T, S];
+      - the master's level 0 read after record B (the last record before
+        its reading began) holds at every T <= B, and at T > B when no
+        finalize's span reaches into (B, T]: a finalize overlapping the
+        reading may have raised the level before the answer was recorded;
+      - a holder's level 0 at S holds at T when no finalize began at or
+        before T (its moment is unknown, at or before S);
+    both levels holding at T is no level (they contradict), neither is no
+    level.
+
+    The rows keyed on the level read it here, and with no level they keep a
+    verdict only where both levels give the same one (restart_expiry; the
+    checker's level_terms for master_barrier): within the bound at both
+    levels holds, past it at both is a violation, between the two is never
+    a PASS (not compared, UNKNOWN or not judged)."""
+    fl = _format_level
+    if fl is None:
+        return lambda seq: (None, 'the description states no format_level')
+    ev = []   # (seq, level, began, why): began, the last record before a master read began (None: not known)
+    for r in recs:
+        if r.get('kind') != 'observe':
+            continue
+        lv = master_format_level(r)
+        if lv is not None:
+            # The answer is recorded after the read ends: the level held at a
+            # moment of the reading (from_mono_ns to mono_ns), so it is
+            # placed after the last record stamped before the reading began.
+            start = _int(r.get('from_mono_ns'))
+            began = None
+            if start is not None:
+                began = max((x['seq'] for x in recs if x['seq'] < r['seq'] and _int(x.get('mono_ns')) is not None and x['mono_ns'] < start), default=0)
+            ev.append((r['seq'], lv, began, 'the master answered level %d in its reading recorded at seq %d' % (lv, r['seq'])))
+            continue
+        got = attach_level(r) if r.get('verb') == fl['verb'] else None
+        if got is not None:
+            a = got[0]
+            ev.append((r['seq'], a, None, 'a holder attached at level %d by seq %d' % (a, r['seq'])))
+        g = assigned_level(r) if r.get('verb') == fl['verb'] else None
+        if g is not None and g in (0, 1):
+            ev.append((r['seq'], g, None, "a holder's latest assignment carried level %d by seq %d" % (g, r['seq'])))
+    comp = {r['of']: r for r in recs if r.get('kind') == 'complete'}
+    spans = []
+    for r in recs:
+        if r.get('kind') == 'invoke' and r.get('verb') in fl['finalize_verbs']:
+            c = comp.get(r['seq'])
+            if c is not None and c.get('outcome') == 'refused':
+                continue
+            spans.append((r['seq'], c['seq'] if c is not None else float('inf')))
+    if not ev:
+        return lambda seq: (None, "no record shows the format level (no master answer, no holder's %s and %s, no assignment level)"
+                            % (fl['v11_field'], fl['behind_field']))
+
+    def changed(a, b):
+        """A finalize's span reaches into (a, b]."""
+        return any(i <= b and c > a for i, c in spans)
+
+    def at(t):
+        says = {}
+        for s, lv, began, why in ev:
+            if lv == 1:
+                ok = s <= t or not changed(t, s)
+            elif began is not None:
+                ok = t <= began or not changed(began, t)
+            else:
+                ok = not any(i <= t for i, _ in spans)
+            if ok:
+                says.setdefault(lv, why)
+        if len(says) == 2:
+            return None, 'both levels are shown for seq %d: %s; %s' % (t, says[0], says[1])
+        if says:
+            lv, why = next(iter(says.items()))
+            return lv, 'level %d: %s' % (lv, why)
+        return None, 'no evidence holds at seq %d across the finalize(s) at seq %s' % (t, ', '.join(str(i) for i, _ in spans))
+    return at
+
+
 def observed_gen(obs):
     """The HEAD generation an observation shows, or None."""
     head = (obs.get('result') or {}).get('head')
@@ -1463,12 +1602,14 @@ def wall_fit(observations):
     return statistics.median_low(offs) if offs else None
 
 
-def observed_state(obs, parts, wall_fit=None):
+def observed_state(obs, parts, wall_fit=None, level=None):
     """The comparable state of an observation: {part: value} for each part it
     records, and {part: why} for each part it records but cannot compare.
     `parts` is checks.json's observation.compared; a part this module cannot
     read is a KeyError (caught at load). wall_fit: the history's fitted wall
-    offset (wall_fit()), used only when the record has no from_wall_ns."""
+    offset (wall_fit()), used only when the record has no from_wall_ns.
+    level: (the cluster's format level at this record or None, why), from
+    format_levels; None: not known."""
     res = obs.get('result') or {}
     state, bad = {}, {}
     for part in parts:
@@ -1476,8 +1617,9 @@ def observed_state(obs, parts, wall_fit=None):
         if got is None:
             continue
         if isinstance(got[1], Workspace):
+            lv, lwhy = level if level is not None else (None, 'no format level read')
             got[1].clock = dict(got[1].clock, from_ns=_int(obs.get('from_mono_ns')), at_ns=_int(obs.get('mono_ns')),
-                                end_wall_ns=reading_end_wall(obs, wall_fit))
+                                end_wall_ns=reading_end_wall(obs, wall_fit), level=lv, level_why=lwhy)
         (state if got[0] == 'ok' else bad)[part] = got[1]
     return state, bad
 
@@ -1520,14 +1662,18 @@ def restart_expiry(before, after, restart_wall_ns):
     the restart's wall time + ttl + slack (a lease the restart left never
     expiring is one that never takes its step). Across no restart (or a
     restart that records no wall time in a history that has the field) it
-    is at most the later reading's end in wall time + no_restart_ttl_factor
-    x ttl + slack (the extender's horizon); with no end in wall time (no
-    from_wall_ns and no fit) that ceiling is not checked, the order still
-    is. None when it is not compared: no row, a renewing state at either
-    observation (granted), a state the row does not list, a value not
-    recorded, or a master restart between in a history that records no
-    restart's wall time at all (restart_wall_ns 'unrecorded': a history
-    from before the field)."""
+    is at most the later reading's end in wall time + the ttl factor of the
+    cluster's format level at the later observation x ttl + slack (level 0:
+    the extender's horizon, 1.5; level 1: the last grant's deadline, 1); with
+    no end in wall time (no from_wall_ns and no fit) that ceiling is not
+    checked, the order still is. With no format level known the ceiling
+    holds when it holds at every level, fails when it fails at every level,
+    and is UNDECIDED otherwise (never a pass on a level not shown). None
+    when it is not compared: no row, a renewing state at either observation
+    (granted), a state the row does not list, a value not recorded, or a
+    master restart between in a history that records no restart's wall
+    time at all (restart_wall_ns 'unrecorded': a history from before the
+    field)."""
     if not isinstance(before, Workspace) or not isinstance(after, Workspace) or restart_wall_ns == 'unrecorded':
         return None
     for fact, row in _restart_allow.items():
@@ -1542,7 +1688,30 @@ def restart_expiry(before, after, restart_wall_ns):
         if restart_wall_ns is not None:
             return a <= restart_wall_ns + row['ttl'] + row['slack']
         end = (after.clock or {}).get('end_wall_ns')
-        return end is None or a <= end + row['extend'] + row['slack']
+        if end is None:
+            return True
+        lv = (after.clock or {}).get('level')
+        if lv in row['extend']:
+            return a <= end + row['extend'][lv] + row['slack']
+        held = {a <= end + x + row['slack'] for x in row['extend'].values()}
+        return held.pop() if len(held) == 1 else UNDECIDED
+    return None
+
+
+# restart_expiry's answer when the format level decides it and none is known.
+UNDECIDED = 'undecided'
+
+
+def undecided_why(part, before, after, restart_wall_ns=None):
+    """Why same_part could not decide this pair (it returned None), or None."""
+    if part != 'workspace' or restart_expiry(before, after, restart_wall_ns) != UNDECIDED:
+        return None
+    for fact, row in _restart_allow.items():
+        c = after.clock or {}
+        return ('its lease expiry %s across no master restart lies within the ceiling of one format level and above the other\'s '
+                '(the reading end + %s), and the history shows no format level (%s)'
+                % (c.get(fact), ', '.join('level %d: %g s' % (lv, (x + row['slack']) / 1e9) for lv, x in sorted(row['extend'].items())),
+                   c.get('level_why')))
     return None
 
 
@@ -1561,7 +1730,7 @@ def expiry_rule(part, before, after, restart_wall_ns=None):
         return None
     if not all(dict(v[1]).get(row['field']) is not None for v in (before, after) for row in _restart_allow.values()):
         return None
-    if restart_expiry(before, after, restart_wall_ns) is None:
+    if restart_expiry(before, after, restart_wall_ns) in (None, UNDECIDED):
         return NOT_COMPARED
     return EXPIRY_RULES[0] if restart_wall_ns is not None else EXPIRY_RULES[1]
 
@@ -1689,12 +1858,27 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
     reader's master_outage_between), or None: across them a listed lease
     state step is explained by arithmetic (outage_explains); the time
     fields are not kept facts, and every other kept fact (holder, epoch,
-    replica, host, moves, bindings, ACK) must still be equal."""
+    replica, host, moves, bindings, ACK) must still be equal. None when it
+    cannot be decided: the expiry's ceiling depends on a format level the
+    history does not show (undecided_why)."""
     if part == (_release or {}).get('part') and before != after:
         return released_head(before, after, released)
     across = restart_expiry(before, after, restart_wall_ns) if part == 'workspace' else None
     if across is False:
         return False
+    if across == UNDECIDED:
+        # Only the expiry's ceiling waits on the level. A kept fact that
+        # differs even if the expiry holds (the most it can explain) is a
+        # change at either level; otherwise the pair is undecided.
+        return False if kept_same(part, before, after, True, outage) is False else None
+    return kept_same(part, before, after, across is True, outage)
+
+
+def kept_same(part, before, after, fact_compared, outage=None):
+    """same_part past the expiry: equal values, or a workspace answer whose
+    only difference is one time_derived step that time or a recorded outage
+    explains (fact_compared: the expiry already compared and within its
+    bound), every other kept fact equal."""
     if before == after:
         return True
     if part != 'workspace' or not isinstance(before, Workspace) or not isinstance(after, Workspace):
@@ -1706,7 +1890,7 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, across is True) or outage_explains(bk, bv, av, before, after, outage)):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, fact_compared) or outage_explains(bk, bv, av, before, after, outage)):
             stepped = True
             continue
         return False
@@ -2060,13 +2244,13 @@ def newer_version_refusal(obs):
     return int(m.group(1)) if m else None
 
 
-# The format gate (product #933, read at its head f78d55a8): the cluster's
+# The format gate (product #933, read at the pin e974f966): the cluster's
 # format level (0 until the operator's finalize, then 1, never lower), the
 # level each assignment carries, and the level a holder's layer attached at.
 # The layer decides once at attach (core/storage/chunk_v11_format.go:10-38,
-# chunk_layer.go:346-375): at level 1 it runs the v1.1 format; at level 0 it
+# chunk_layer.go:378-405): at level 1 it runs the v1.1 format; at level 0 it
 # runs v1.0, unless HEAD is already version 1, when it runs v1.1 "behind"
-# the volume; /status/durable Chunk.Stats says which (chunk_seam.go:535-540:
+# the volume; /status/durable Chunk.Stats says which (chunk_seam.go:550-555:
 # FormatV11, FormatLevelBehindVolume), recorded in the observation's
 # chunk_stats. /status FormatLevel is the latest assignment's level
 # (frontend/types.go:39-42), recorded as format_level.
@@ -2102,8 +2286,7 @@ def attach_level(obs):
     return (1 if v11 and not behind else 0), behind
 
 
-# The upgrade compare pass (product UpgradePass r2, seaweed-block main
-# 89d96aca): a store upgraded at an attach at format level 1 runs it unless
+# The upgrade compare pass (product UpgradePass, read at the pin e974f966): a store upgraded at an attach at format level 1 runs it unless
 # the start proves a clean stop (seeded) or nothing is unknown (none); at
 # level 0 the store is not upgraded and no pass runs. The holder's
 # /status/durable Chunk.Stats.UpgradePass (core/storage/chunk_seam.go:549,
@@ -2113,7 +2296,7 @@ def attach_level(obs):
 # has not ended every cut, snapshot, backup or sealing detach is answered at
 # once with code in_progress (HTTP 409, retryable; chunk_control.go:276-280,
 # :316-318; chunk_upgrade_pass.go:25-37), before anything is written
-# (chunk_layer.go:1526-1530, admitUpgradePass before the cut starts).
+# (chunk_layer.go:1532-1536, admitUpgradePass before the cut starts).
 UPGRADE_PASS_RUNNING = 'running'
 UPGRADE_PASS_NONE = ('', 'none')
 UPGRADE_PASS_SEEDED = 'seeded'
@@ -2136,15 +2319,14 @@ def upgrade_pass(obs):
 
 def upgrade_pass_held(comp):
     """Whether a commit's answer is the compare pass's typed hold: the
-    product's error body with code in_progress. The declared executor records
-    a failed error-body answer's detail as "<code>: <message>"
-    (declared.DecodeErrorBody); the pinned outcome table has no row for this
-    code yet (the pin predates it), so the outcome is unknown and the code is
-    read from that detail, never from a log."""
+    product's error body with code in_progress, as the declared executor
+    records it, the result's typed code (result.code, declared.DecodeErrorBody)
+    and never the "<code>: <message>" detail beside it. The outcome table has
+    no row for the code, so the answer decodes unknown; an ok answer is
+    never a hold."""
     if comp is None or comp.get('outcome') == 'ok':
         return False
-    d = (comp.get('result') or {}).get('detail')
-    return isinstance(d, str) and d.startswith(UPGRADE_PASS_HELD_CODE + ': ')
+    return (comp.get('result') or {}).get('code') == UPGRADE_PASS_HELD_CODE
 
 
 def assigned_level(obs):
@@ -2230,21 +2412,28 @@ def place_by_status(inv, obs, base):
                 return None, 'no listing (%s)' % res.get('listing_error', 'none recorded')
             missing = sorted(LIVE - set(files))
             return ('third', 'HEAD answers but %s missing' % ', '.join(missing)) if missing else ('took effect', 'HEAD and VOLUME present')
-        unknown_name = no_such_volume(res, inv.get('volume'))
-        if err == 'volume_not_found' or unknown_name:
+        if err == NOT_FOUND:
+            # The code alone: the name unknown to the master, or its HEAD
+            # absent (NOT_FOUND). Objects under the name are a third state
+            # either way; no directory of the name at all is "did not" either
+            # way; a directory with no file listed under it is "did not" for
+            # an empty directory of a known name and a third state for a name
+            # the master has no record of: not placed.
             if res.get('listing_error'):
                 return None, 'no listing (%s)' % res['listing_error']
-            # A name the master does not know has no layout id, so no file
-            # listing: its directories (any <name>-<id>) are the evidence.
-            if unknown_name and (res.get('dirs_error') or not isinstance(res.get('dirs'), list)):
-                return None, 'no directory listing (%s)' % res.get('dirs_error', 'none recorded')
-            left = sorted(files or []) + (sorted(res['dirs']) if unknown_name else [])
-            if left:
-                return 'third', 'no HEAD but objects present: %s' % ', '.join(left[:4])
-            return 'did not', ('the master has no record of it, and no directory' if unknown_name else 'no such volume')
+            if isinstance(files, list) and files:
+                return 'third', 'no HEAD but objects present: %s' % ', '.join(sorted(files)[:4])
+            dirs = res.get('dirs')
+            if res.get('dirs_error') or not isinstance(dirs, list):
+                return None, ('no directory listing (%s): %s answers both a name the master has no record of and an absent HEAD, '
+                              'so only the directories can show nothing is left' % (res.get('dirs_error', 'none recorded'), NOT_FOUND))
+            if not dirs:
+                return 'did not', '%s and no directory of the name' % NOT_FOUND
+            return None, ('%s with directories %s and no file listed under them: the code cannot tell an empty directory of a name the master knows '
+                          '(did not) from a directory left by a name it has no record of (third)' % (NOT_FOUND, ', '.join(sorted(dirs)[:4])))
         return None, 'no status (%r)' % (head if head is not None else res.get('show_error'))
     if not isinstance(head, dict):
-        if verb == 'delete' and err == 'volume_not_found':
+        if verb == 'delete' and err == NOT_FOUND:   # either case: absent instead of its tombstone
             return 'third', 'the volume is absent instead of its tombstone'
         return None, 'no status (%r)' % (head if head is not None else res.get('show_error'))
     if not isinstance(files, list):
