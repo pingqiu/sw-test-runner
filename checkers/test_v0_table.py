@@ -102,22 +102,19 @@ class Hist:
                           'from_mono_ns': self.t - ms * 1000000, 'mono_ns': self.t,
                           'result': {'verify': {'exit': code, 'text': ['{"Complete":true}']}, 'verify_depth': depth}})
 
-    def probe(self, vol, outcome='ok', span_ns=1234567890, pass_ns=987654321, attributed=True, baseline_from='observe before the trigger',
+    def probe(self, vol, outcome='ok', span_ns=1234567890, start_to_end_ns=987654321, started_after=True, baseline_from='observe before the trigger',
               counts=None, deadline=False):
-        """The runner-timed probe of the pass a snapshot delete kicked (v3_op_await_maintenance): one observe record
-        await_maintenance; span_ns its invoke_to_end_observed_ns (from the delete's invoke to the poll that saw the pass end), pass_ns
-        the product's own start-to-end when a poll saw the pass running (None: not seen)."""
+        """The runner-timed probe of a pass end after a snapshot delete (v3_op_await_maintenance): one observe record
+        await_maintenance; span_ns its invoke_to_end_observed_ns, start_to_end_ns its observed_start_to_end_ns (None:
+        no start seen), started_after its started_after_invoke (True, False or None)."""
         res = {'volume': vol, 'outcome': outcome, 'trigger': 'snapshot_delete', 'every_ms': 100, 'within_seconds': 1800, 'polls': 12,
                'passes_ok_before': 0, 'passes_ok_after': 1 if outcome == 'ok' else 0, 'baseline_from': baseline_from}
-        if attributed is not None:
-            res['attributed'] = attributed
-            if not attributed:
-                res['attribution_why'] = 'the baseline is the first poll, which showed no pass running'
         if outcome == 'ok':
             res.update(trigger_mono_ns=self.t - 20000000, observed_mono_ns=self.t + span_ns - 20000000, invoke_to_end_observed_ns=span_ns,
-                       paired=pass_ns is not None,
-                       pass_at_ns=9, pass_start_ns=None if pass_ns is None else 9 - pass_ns, pass_ns=pass_ns, error='', planned=4, removed=4,
-                       pass_deadline_hit=deadline)
+                       observed_start_ns=None if start_to_end_ns is None else 9 - start_to_end_ns, observed_end_ns=9,
+                       observed_start_to_end_ns=start_to_end_ns, pass_ns=None, paired=False,
+                       pairing_why='the status records no pass start', started_after_invoke=started_after,
+                       started_after_invoke_why='fixture', error='', planned=4, removed=4, pass_deadline_hit=deadline)
             res.update(counts if counts is not None else
                        {'planned_chunks': 2, 'removed_chunks': 2, 'removed_roots': 1, 'removed_segments': 1})
         else:
@@ -318,53 +315,42 @@ class Rows(unittest.TestCase):
 
 
 class MaintenanceProbe(unittest.TestCase):
-    """The runner-timed probe of the first cleaning's pass is its own row (op maintenance#N, measures delete_to_end_ms:
-    the probe's invoke_to_end_observed_ns, from the delete's invoke to the poll that saw the pass end, not the pass's
-    duration; and pass_ms: the product's own start-to-end of one attempt, when the observations pair them), and
-    changes no other row: no window, no fit, no 'after'."""
+    """The runner's probe of a pass end after a snapshot delete is its own row (op maintenance#N): delete_to_end_ms (the
+    delete's invoke to the poll that saw a pass end), observed_start_to_end_ms (from a start seen running to an end
+    seen; it may span more than one attempt: never a pass duration), started_after_invoke (the temporal flag: whether
+    the pass that ended began after the invoke; never a cause), and the pass's counts; no other row changes: no
+    window, no fit, no 'after'."""
 
-    def test_the_probe_row(self):
-        rows = vt.rows_of(v0_history().recs, 'r1')
-        r = rows_by_op(rows)[('v1', 'maintenance#1')]
-        self.assertEqual((r['outcome'], r['delete_to_end_ms'], r['pass_ms'], r['after'], r['S']), ('ok', 1234.568, 987.654, 'snapshot_delete', 1 << 40))
-        for k in ('wall_ms', 'window', 'candidates', 'pause_ms', 'cleaning', 'filer_store_total', 'holder_peak_mib', 'C', 'N'):
-            self.assertEqual(r[k], NR, k)
-        self.assertFalse(vt.eligible(r))
-        # every other row carries no pass measure
-        self.assertEqual({x['delete_to_end_ms'] for x in rows if x['op'] != 'maintenance#1'}, {NR})
-        self.assertEqual({x['pass_ms'] for x in rows if x['op'] != 'maintenance#1'}, {NR})
-
-    def test_a_pass_not_seen_running_has_no_product_duration(self):
-        h = v0_history(probe=None)
-        rows = vt.rows_of(h.recs, 'r1')
-        self.assertNotIn(('v1', 'maintenance#1'), rows_by_op(rows))
-        h2 = Hist()
-        h2.header()
-        h2.observe('v1')
-        h2.op('create', 'v1', {'size_bytes': 1 << 30})
-        h2.op('snapshot_delete', 'v1', {'name': 's1'})
-        h2.probe('v1', pass_ns=None)
-        r = rows_by_op(vt.rows_of(h2.recs, 'r1'))[('v1', 'maintenance#1')]
-        self.assertEqual((r['delete_to_end_ms'], r['pass_ms']), (1234.568, 'unpaired'))
-
-    def test_an_unattributed_probe_shows_no_pass_value(self):
-        # the first poll was the baseline and showed no pass running: the pass timed may be the next one
-        for kw in (dict(attributed=False, baseline_from='first poll'), dict(attributed=None, baseline_from='first poll')):
-            h = Hist()
-            h.header()
-            h.op('create', 'v1', {'size_bytes': 1 << 30})
-            h.op('snapshot_delete', 'v1', {'name': 's1'})
-            h.probe('v1', **kw)
-            r = rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'maintenance#1')]
-            self.assertEqual((r['outcome'], r['delete_to_end_ms'], r['pass_ms']), ('ok', 'unattributed', 'unattributed'), kw)
-        # a first-poll baseline that saw the pass running is attributed: its values stand
+    def row(self, **kw):
         h = Hist()
         h.header()
         h.op('create', 'v1', {'size_bytes': 1 << 30})
         h.op('snapshot_delete', 'v1', {'name': 's1'})
-        h.probe('v1', attributed=True, baseline_from='first poll')
-        r = rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'maintenance#1')]
-        self.assertEqual((r['delete_to_end_ms'], r['pass_ms']), (1234.568, 987.654))
+        h.probe('v1', **kw)
+        return rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'maintenance#1')]
+
+    def test_the_probe_row(self):
+        rows = vt.rows_of(v0_history().recs, 'r1')
+        r = rows_by_op(rows)[('v1', 'maintenance#1')]
+        self.assertEqual((r['outcome'], r['delete_to_end_ms'], r['observed_start_to_end_ms'], r['started_after_invoke'], r['after'], r['S']),
+                         ('ok', 1234.568, 987.654, True, 'snapshot_delete', 1 << 40))
+        for k in ('wall_ms', 'window', 'candidates', 'pause_ms', 'cleaning', 'filer_store_total', 'holder_peak_mib', 'C', 'N'):
+            self.assertEqual(r[k], NR, k)
+        self.assertFalse(vt.eligible(r))
+        for c in ('delete_to_end_ms', 'observed_start_to_end_ms', 'started_after_invoke'):
+            self.assertEqual({x[c] for x in rows if x['op'] != 'maintenance#1'}, {NR}, c)
+
+    def test_no_start_seen_has_no_start_to_end(self):
+        self.assertNotIn(('v1', 'maintenance#1'), rows_by_op(vt.rows_of(v0_history(probe=None).recs, 'r1')))
+        r = self.row(start_to_end_ns=None)
+        self.assertEqual((r['delete_to_end_ms'], r['observed_start_to_end_ms']), (1234.568, NR))
+
+    def test_the_temporal_flag_stands_beside_the_values(self):
+        # never a cause, never masking: the values are the observations, the flag says the order known
+        for flag in (True, False, None):
+            r = self.row(started_after=flag)
+            self.assertEqual((r['delete_to_end_ms'], r['observed_start_to_end_ms'], r['removed_chunks'], r['started_after_invoke']),
+                             (1234.568, 987.654, 2, NR if flag is None else flag), flag)
 
     def test_each_cleanings_probe_is_its_own_row(self):
         # two snapshot deletes, each followed by its probe (F12: two passes, each with its own kick): maintenance#1
@@ -376,13 +362,13 @@ class MaintenanceProbe(unittest.TestCase):
             h2.recs, h2.t, h2.holders, h2.master = recs, h.t, h.holders, h.master
             h2.op('snapshot_delete', 'v1', {'name': 's11', 'via': 'holder'}, ms=20)
             if second:
-                h2.probe('v1', span_ns=2500000000, pass_ns=None)
+                h2.probe('v1', span_ns=2500000000, start_to_end_ns=None)
             h2.observe('v1')
             return h2.recs
         rows = vt.rows_of(hist(True), 'r1')
         by = rows_by_op(rows)
         self.assertEqual((by[('v1', 'maintenance#1')]['delete_to_end_ms'], by[('v1', 'maintenance#2')]['delete_to_end_ms']), (1234.568, 2500.0))
-        self.assertEqual((by[('v1', 'maintenance#2')]['pass_ms'], by[('v1', 'maintenance#2')]['after']), ('unpaired', 'snapshot_delete'))
+        self.assertEqual((by[('v1', 'maintenance#2')]['observed_start_to_end_ms'], by[('v1', 'maintenance#2')]['after']), (NR, 'snapshot_delete'))
         others = [r for r in rows if not r['op'].startswith('maintenance#')]
         self.assertEqual(others, [r for r in vt.rows_of(hist(False), 'r1') if not r['op'].startswith('maintenance#')])
 
@@ -405,36 +391,13 @@ class MaintenanceProbe(unittest.TestCase):
             self.assertIn(c, vt.COLUMNS)
             self.assertNotIn(c, vt.NUMERIC)
             self.assertEqual({r[c] for r in rows if not r['op'].startswith('maintenance#')}, {NR}, c)
-        # an unattributed probe's counts may be the next pass's: shown unattributed; an unknown one: not reported
-        h = Hist()
-        h.header()
-        h.op('create', 'v1', {'size_bytes': 1 << 30})
-        h.op('snapshot_delete', 'v1', {'name': 's1'})
-        h.probe('v1', attributed=False, baseline_from='first poll')
-        h.op('snapshot_delete', 'v1', {'name': 's2'})
-        h.probe('v1', outcome='unknown')
-        by = rows_by_op(vt.rows_of(h.recs, 'r1'))
-        self.assertEqual({by[('v1', 'maintenance#1')][c] for c in cols}, {'unattributed'})
-        self.assertEqual({by[('v1', 'maintenance#2')][c] for c in cols}, {NR})
-
-    def test_attribution_unknown_and_unpaired(self):
-        def row(**kw):
-            h = Hist()
-            h.header()
-            h.op('create', 'v1', {'size_bytes': 1 << 30})
-            h.op('snapshot_delete', 'v1', {'name': 's1'})
-            h.probe('v1', **kw)
-            return rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'maintenance#1')]
-        # an observation baseline but no evidence that the pass seen is the delete's kick: unattributed
-        r = row(attributed=None)
-        self.assertEqual((r['delete_to_end_ms'], r['pass_ms'], r['removed_chunks']), ('unattributed', 'unattributed', 'unattributed'))
-        # attributed but unpaired: the span and the counts, no pass duration
-        r = row(attributed=True, pass_ns=None)
-        self.assertEqual((r['delete_to_end_ms'], r['pass_ms'], r['removed_chunks']), (1234.568, 'unpaired', 2))
+        # an unknown probe: not reported
+        r = self.row(outcome='unknown')
+        self.assertEqual({r[c] for c in cols}, {NR})
 
     def test_an_unknown_probe_reports_no_measure(self):
         r = rows_by_op(vt.rows_of(v0_history(probe='unknown').recs, 'r1'))[('v1', 'maintenance#1')]
-        self.assertEqual((r['outcome'], r['delete_to_end_ms'], r['pass_ms']), ('unknown', NR, NR))
+        self.assertEqual((r['outcome'], r['delete_to_end_ms'], r['observed_start_to_end_ms'], r['started_after_invoke']), ('unknown', NR, NR, NR))
 
     def test_red_the_probe_changes_no_other_row(self):
         with_probe = [r for r in vt.rows_of(v0_history().recs, 'r1') if r['op'] != 'maintenance#1']
@@ -445,12 +408,12 @@ class MaintenanceProbe(unittest.TestCase):
                 self.assertEqual(a[k], b[k], (a['op'], k))
 
     def test_the_columns(self):
-        self.assertIn('delete_to_end_ms', vt.COLUMNS)
-        self.assertNotIn('pass_elapsed_ms', vt.COLUMNS)  # it was never the pass's duration
-        self.assertIn('pass_ms', vt.COLUMNS)
-        # the probe's measures enter no comparison or fit of the other rows' measures
-        self.assertNotIn('delete_to_end_ms', vt.NUMERIC)
-        self.assertNotIn('pass_ms', vt.NUMERIC)
+        for c in ('delete_to_end_ms', 'observed_start_to_end_ms', 'started_after_invoke'):
+            self.assertIn(c, vt.COLUMNS)
+            self.assertNotIn(c, vt.NUMERIC)  # never fitted or compared
+        # never a pass duration, never a cause
+        for c in ('pass_elapsed_ms', 'pass_ms', 'attributed'):
+            self.assertNotIn(c, vt.COLUMNS)
 
 
 class NotReportedNeverZero(unittest.TestCase):

@@ -132,10 +132,11 @@ func probeRun(t *testing.T, node *fakeNode, params map[string]string, seed func(
 
 func ns64(n int64) float64 { return float64(n) }
 
-// The bound case: the observation before the delete is the baseline; a poll after the delete shows no pass running
-// and nothing ended, then the pass running from S, then idle with exactly one attempt ended (passesOk +1, its lastPass
-// clean): S and E are one pass's, the delete's kick.
-func TestAwaitMaintenancePairsABoundSinglePass(t *testing.T) {
+// The observations, recorded under names that claim no single pass: the start a poll saw running, the end a poll
+// saw (lastPass.atNs), their difference (from a start seen running to an end seen; it may span more than one attempt),
+// the span from the delete's invoke to the poll that saw the end, and whether the pass that ended began after the
+// invoke. No pass duration is ever claimed: the status records no pass start.
+func TestAwaitMaintenanceRecordsTheObservations(t *testing.T) {
 	n := (&fakeNode{}).on("status/durable",
 		maintStatus("P1", idle(3, old, "")),
 		maintStatus("P1", running(3, after, old, "")),
@@ -149,18 +150,24 @@ func TestAwaitMaintenancePairsABoundSinglePass(t *testing.T) {
 		t.Fatalf("not the holder's status read: %v", n.calls)
 	}
 	want := map[string]any{"outcome": "ok", "trigger": "snapshot_delete", "baseline_from": "observe before the trigger",
-		"passes_ok_before": 3.0, "passes_ok_after": 4.0, "pass_at_ns": ns64(after + 4000), "pass_start_ns": ns64(after), "pass_ns": 4000.0,
-		"paired": true, "attributed": true, "error": "", "planned": 4.0, "removed": 3.0, "planned_chunks": 2.0, "removed_chunks": 2.0,
-		"head_gen": 7.0, "polls": 4.0, "process_id": "P1"}
+		"passes_ok_before": 3.0, "passes_ok_after": 4.0, "observed_start_ns": ns64(after), "observed_end_ns": ns64(after + 4000),
+		"observed_start_to_end_ns": 4000.0, "pass_ns": nil, "paired": false, "started_after_invoke": true,
+		"error": "", "planned": 4.0, "removed": 3.0, "planned_chunks": 2.0, "removed_chunks": 2.0, "head_gen": 7.0, "polls": 4.0, "process_id": "P1"}
 	for k, w := range want {
 		if r[k] != w {
 			t.Errorf("%s = %v, want %v (%v)", k, r[k], w, r)
 		}
 	}
-	// the runner's span from the delete's invoke to the poll that saw the pass end: its own quantity, not the pass's
-	// duration
-	if _, ok := r["elapsed_ns"]; ok {
-		t.Errorf("the span is still named elapsed_ns: %v", r)
+	for _, k := range []string{"elapsed_ns", "pass_start_ns", "pass_at_ns", "attributed", "attribution_why"} {
+		if _, ok := r[k]; ok {
+			t.Errorf("%s is recorded: it claims what the status cannot show (%v)", k, r)
+		}
+	}
+	if why, _ := r["pairing_why"].(string); !strings.Contains(why, "records no pass start") {
+		t.Errorf("pairing_why %q", r["pairing_why"])
+	}
+	if note, _ := r["observed_start_to_end_note"].(string); !strings.Contains(note, "may span more than one attempt") {
+		t.Errorf("observed_start_to_end_note %q", r["observed_start_to_end_note"])
 	}
 	tr0, obs, span := r["trigger_mono_ns"].(float64), r["observed_mono_ns"].(float64), r["invoke_to_end_observed_ns"].(float64)
 	if tr0 != r["_delete_invoke"] || r["delete_complete_mono_ns"] != r["_delete_complete"] || span != obs-tr0 || span <= 0 || obs > r["_mono_ns"].(float64) {
@@ -171,81 +178,80 @@ func TestAwaitMaintenancePairsABoundSinglePass(t *testing.T) {
 	}
 }
 
-// Two attempts the observations show: a pass A running, then (A ended) a pass B running at the poll that sees the end.
-// The end seen is A's or a later one's: never paired with A's start.
-func TestAwaitMaintenanceAnotherAttemptSeenIsUnpaired(t *testing.T) {
-	for name, endPoll := range map[string]map[string]any{
-		"failed A, then B running":             running(3, after+9000, after+5000, "busy: a cut session is open"),
-		"successful A counted, then B running": running(4, after+9000, after+5000, ""),
-	} {
+// A fails and B runs wholly between two polls, B succeeding or failing: the status after them is the same as after
+// one attempt's, so no observation shows a single pass: never a pass duration, the observations as they are.
+func TestAwaitMaintenanceNeverClaimsOnePass(t *testing.T) {
+	cases := map[string][]fakeAnswer{
+		"one successful attempt (as it may look)":       {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))},
+		"failed A, then successful B between the polls": {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))},
+		"one failed attempt (as it may look)":           {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(3, after+4000, "busy: a cut session is open"))},
+		"failed A, then failed B between the polls":     {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(3, after+4000, "busy: a cut session is open"))},
+		"A running, then the end seen while B runs":     {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", running(3, after+9000, after+5000, "busy"))},
+		"counters of two attempts (clean, passesOk +2)": {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(5, after+4000, ""))},
+	}
+	for name, polls := range cases {
 		t.Run(name, func(t *testing.T) {
-			n := (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P1", endPoll))
-			out, r, _ := probeRun(t, n, nil, nil)
-			if out["value"] != tr.OutcomeOK || r["paired"] != false || r["pass_ns"] != nil || r["pairing_why"] == nil {
+			out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", polls...), nil, nil)
+			if out["value"] != tr.OutcomeOK || r["pass_ns"] != nil || r["paired"] != false || r["observed_start_ns"] != ns64(after) {
 				t.Fatalf("%v %v", out, r)
 			}
 		})
 	}
 }
 
-// Counters that no single attempt explains: a clean lastPass with passesOk +2, or a failed lastPass with passesOk +1
-// (an earlier attempt succeeded, then this one failed): more than one attempt ended between the polls: unpaired.
-func TestAwaitMaintenanceCountersOfMoreThanOneAttemptAreUnpaired(t *testing.T) {
-	for name, endPoll := range map[string]map[string]any{
-		"clean, passesOk +2":  idle(5, after+4000, ""),
-		"failed, passesOk +1": idle(4, after+4000, "busy: a cut session is open"),
-		"one failed attempt":  idle(3, after+4000, "busy: a cut session is open"), // passesOk unchanged: consistent
+// started_after_invoke is ORDER, not cause: whether the pass that ended began after the delete's invoke. True when a
+// poll after the invoke saw the holder idle with nothing ended, or saw a pass running that started after it; false when
+// the end seen is before the invoke; else null with why.
+func TestAwaitMaintenanceStartedAfterInvoke(t *testing.T) {
+	firstPoll := func(h *tr.History) { deleteV1(h) }
+	for name, c := range map[string]struct {
+		polls []fakeAnswer
+		seed  func(*tr.History)
+		want  any
+	}{
+		"idle after the invoke, then the end":   {[]fakeAnswer{maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
+		"a pass started after the invoke":       {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
+		"first-poll baseline idle, then an end": {[]fakeAnswer{maintStatus("P1", idle(4, old, "")), maintStatus("P1", idle(5, after+4000, ""))}, firstPoll, true},
+		"first-poll baseline, a start after":    {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, firstPoll, true},
+		"already running before the invoke":     {[]fakeAnswer{maintStatus("P1", running(3, before, old, "")), maintStatus("P1", idle(4, before+4000, ""))}, nil, nil},
+		"ended before the first poll":           {[]fakeAnswer{maintStatus("P1", idle(4, after, ""))}, nil, nil},
+		"an end before the invoke":              {[]fakeAnswer{maintStatus("P1", idle(4, before, ""))}, nil, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			n := (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P1", endPoll))
-			_, r, _ := probeRun(t, n, nil, nil)
-			wantPaired := name == "one failed attempt"
-			if r["paired"] != wantPaired {
-				t.Fatalf("paired %v, want %v: %v", r["paired"], wantPaired, r)
+			out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", c.polls...), nil, c.seed)
+			if out["value"] != tr.OutcomeOK || r["started_after_invoke"] != c.want {
+				t.Fatalf("started_after_invoke %v, want %v: %v", r["started_after_invoke"], c.want, r)
+			}
+			if why, _ := r["started_after_invoke_why"].(string); why == "" {
+				t.Errorf("no started_after_invoke_why: %v", r)
 			}
 		})
 	}
 }
 
-// Attribution needs evidence that the pass seen is the delete's kick: a baseline from before the delete and, after
-// it, a poll with no pass running and none ended, or a pass seen running that started after the delete's invoke.
-func TestAwaitMaintenanceAttribution(t *testing.T) {
-	firstPoll := func(h *tr.History) { deleteV1(h) }
-	for name, c := range map[string]struct {
-		polls  []fakeAnswer
-		seed   func(*tr.History)
-		want   any // true or nil (unknown)
-		paired bool
-	}{
-		"idle after the delete, then the pass": {[]fakeAnswer{maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true, false},
-		"a pass started after the delete":      {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true, true},
-		"already running before the delete":    {[]fakeAnswer{maintStatus("P1", running(3, before, old, "")), maintStatus("P1", idle(4, before+4000, ""))}, nil, nil, true},
-		"ended before the first poll":          {[]fakeAnswer{maintStatus("P1", idle(4, after, ""))}, nil, nil, false},
-		"first-poll baseline, running":         {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, firstPoll, nil, true},
-		"first-poll baseline, idle":            {[]fakeAnswer{maintStatus("P1", idle(4, old, "")), maintStatus("P1", idle(5, after+4000, ""))}, firstPoll, nil, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", c.polls...), nil, c.seed)
-			if out["value"] != tr.OutcomeOK || r["attributed"] != c.want || r["paired"] != c.paired {
-				t.Fatalf("attributed %v (want %v), paired %v (want %v): %v", r["attributed"], c.want, r["paired"], c.paired, r)
-			}
-			if c.want == nil {
-				if why, _ := r["attribution_why"].(string); why == "" {
-					t.Errorf("unknown attribution without why: %v", r)
-				}
-			}
-			if name == "already running before the delete" && !strings.Contains(r["attribution_why"].(string), "before the delete") {
-				t.Errorf("why: %v", r["attribution_why"])
-			}
-		})
+// A periodic pass and a delete's kick that the polls see alike are recorded alike: the record claims no cause.
+func TestAwaitMaintenanceAPeriodicPassTwinIsRecordedAlike(t *testing.T) {
+	polls := func() *fakeNode {
+		return (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, "")))
+	}
+	_, kicked, _ := probeRun(t, polls(), nil, nil)   // the delete's kick, as the run would assume
+	_, periodic, _ := probeRun(t, polls(), nil, nil) // the hourly timer's pass starting just after the delete
+	for _, k := range []string{"observed_start_ns", "observed_end_ns", "observed_start_to_end_ns", "started_after_invoke", "paired", "pass_ns",
+		"removed_chunks", "planned_chunks", "pass_deadline_hit"} {
+		if kicked[k] != periodic[k] {
+			t.Errorf("%s: %v and %v", k, kicked[k], periodic[k])
+		}
+	}
+	if _, ok := kicked["attributed"]; ok {
+		t.Errorf("a cause is claimed: %v", kicked)
 	}
 }
 
 func TestAwaitMaintenanceAFailedPassIsSeenWithItsError(t *testing.T) {
-	// a failed pass does not count in passesOk, but its lastPass ends with the error: a pass, its error as data
+	// a failed pass does not count in passesOk, but its lastPass ends with the error: a pass end, its error as data
 	n := (&fakeNode{}).on("status/durable", maintStatus("P1", idle(3, after, "busy: a cut session is open")))
 	out, r, _ := probeRun(t, n, nil, nil)
-	if out["value"] != tr.OutcomeOK || r["error"] != "busy: a cut session is open" || r["passes_ok_after"] != 3.0 || r["pass_at_ns"] != ns64(after) {
+	if out["value"] != tr.OutcomeOK || r["error"] != "busy: a cut session is open" || r["passes_ok_after"] != 3.0 || r["observed_end_ns"] != ns64(after) {
 		t.Fatalf("%v %v", out, r)
 	}
 }
@@ -269,7 +275,7 @@ func TestAwaitMaintenanceNoPassWithinTheBoundIsUnknown(t *testing.T) {
 	if err != nil || out["value"] != tr.OutcomeUnknown || r["outcome"] != "unknown" {
 		t.Fatalf("%v %v %v", out, err, r)
 	}
-	if r["pass_at_ns"] != nil || r["invoke_to_end_observed_ns"] != nil || !strings.Contains(r["why"].(string), "no new pass") || r["polls"].(float64) < 2 {
+	if r["observed_end_ns"] != nil || r["invoke_to_end_observed_ns"] != nil || !strings.Contains(r["why"].(string), "no new pass") || r["polls"].(float64) < 2 {
 		t.Errorf("%v", r)
 	}
 }
@@ -288,7 +294,7 @@ func TestAwaitMaintenanceHolderIdentity(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, r, err := probeRun(t, (&fakeNode{}).on("status/durable", a), map[string]string{"within_seconds": "1"}, nil)
-			if err != nil || out["value"] != tr.OutcomeUnknown || r["pass_at_ns"] != nil || r["pass_ns"] != nil || r["why"] == nil {
+			if err != nil || out["value"] != tr.OutcomeUnknown || r["observed_end_ns"] != nil || r["observed_start_to_end_ns"] != nil || r["why"] == nil {
 				t.Fatalf("%v %v %v", out, err, r)
 			}
 		})
@@ -313,7 +319,7 @@ func TestAwaitMaintenanceHolderIdentity(t *testing.T) {
 		seed := func(h *tr.History) { observeV1(proc)(h); deleteV1(h) }
 		n := (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, "")))
 		out, r, _ := probeRun(t, n, nil, seed)
-		if out["value"] != tr.OutcomeOK || r["baseline_from"] != "first poll" || r["attributed"] != nil {
+		if out["value"] != tr.OutcomeOK || r["baseline_from"] != "first poll" {
 			t.Errorf("baseline process %v: %v %v", proc, out, r)
 		}
 	}
