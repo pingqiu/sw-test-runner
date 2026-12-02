@@ -19,8 +19,11 @@ compared. Each run's numbers are printed: pause minus sync, sync, pause and Cand
 When a class's in-pause sync max grows from the smallest size to the largest, a finding says so ("sync grows with size
 in <class>: ..."): the sync is the device's, outside the rule, so it is never a FAIL. With --sync-flat (the rerun after
 the product bounds the pre-barrier tail, so the in-pause sync must not grow with the size) a check "<class>-sync" judges
-the in-pause sync max the same way against SYNC_FLAT_TOLERANCE_NS: FAIL above it (proven as for the pause), UNKNOWN on
-the same unread or missing windows, PASS otherwise; the finding line is then not given.
+the in-pause sync max the same way, instead of the finding line. With every run carrying a valid flush calibration (in
+--run mode a file among its summaries with check "flush-calibration"; with --row1-gate its artifacts'
+flush-calibration.json), the tolerance is the cohort's largest p99 + IDLE_SYNC_SPREAD_NS: FAIL above it (proven as for
+the pause). With any run uncalibrated, a growth above SYNC_FLAT_TOLERANCE_NS is UNKNOWN, never FAIL. UNKNOWN on the
+same unread or missing windows; PASS otherwise.
 
 --run SIZE_BYTES names a run's size on the command line. A summary that records its run (cut_attempts.py --history
 --build: "run": {"size_bytes", "product", ...}) and contradicts that size is a relabelled run: the "cohort" check FAILs.
@@ -51,14 +54,19 @@ import sys
 # the in-pause sync was 0.9 to 1.05 ms; the band is set from those numbers and from the run-to-run spread of the
 # in-pause sync at one size. A fixed bound of the rule, not an input.
 FLAT_TOLERANCE_NS = 500000
-# --sync-flat: the allowed growth of the in-pause sync max (SyncNs) from the smallest size to the largest, once the
-# pre-barrier sync bounds what the pause flushes to the product's 1 MiB tail. Its basis: before that bound the loaded
-# first cut's sync grew from 0.12 ms at 64 GiB to 4.75 ms at 256 GiB (+4.63 ms, the defect), while the idle sync stayed
-# within 0.71 to 0.82 ms at every size (0.11 ms apart) and a build with the bound measured 0.14 ms at 64 GiB. A tail
-# anywhere between 0 and 1 MiB is within the bound at any size, so the sync may differ by the flush of up to 1 MiB,
-# about 1 ms on an NVMe device writing about 1 GB/s (an assumption of the device class, not a measurement), plus the
-# idle spread: 1 ms, well below the defect's growth. A fixed bound of the rule, not an input.
+# --sync-flat, once the pre-barrier sync bounds what the pause flushes to the product's 1 MiB tail: a tail anywhere
+# between 0 and 1 MiB is legal at any size, so the in-pause sync max may grow from the smallest size to the largest by
+# the device's flush of 1 MiB plus the idle sync's own spread. The flush is measured on each run's device (its flush
+# calibration, scenarios/v3block/flush-calibration.sh): with every run calibrated, the tolerance is the largest p99 of
+# the cohort + IDLE_SYNC_SPREAD_NS. Without a calibration the device's flush cost is not known (a slower device flushes
+# a legal 1 MiB tail in about 5 ms), so a growth over SYNC_FLAT_TOLERANCE_NS is UNKNOWN, never FAIL; a smaller one
+# PASSes. Its basis: before the bound the loaded first cut's sync grew from 0.12 ms at 64 GiB to 4.75 ms at 256 GiB
+# (+4.63 ms, the defect) and a build with the bound measured 0.14 ms at 64 GiB. Fixed bounds of the rule, not inputs.
 SYNC_FLAT_TOLERANCE_NS = 1000000
+# The idle in-pause sync's measured spread: 0.71 to 0.82 ms at every size (0.11 ms apart).
+IDLE_SYNC_SPREAD_NS = 110000
+# A calibration counts only with at least this many timed runs (the scenario takes 50).
+CALIBRATION_MIN_RUNS = 50
 GIB = 1 << 30
 FIELDS = ("max_pause_minus_sync_ns", "max_sync_ns", "max_pause_ns")
 CLASSES = ("idle", "loaded")
@@ -96,6 +104,22 @@ def read_summary(s, where):
     return out, set(), run
 
 
+def read_calibration(c):
+    """A run's flush calibration (check "flush-calibration"): its p99 in ns, recomputed from its samples (nearest
+    rank), or None when it is not one: fewer than CALIBRATION_MIN_RUNS samples, a sample that is not a positive integer,
+    a count or a recorded p99 its samples do not give."""
+    samples = c.get("samples_ns") if isinstance(c, dict) and c.get("check") == "flush-calibration" else None
+    if not isinstance(samples, list) or len(samples) < CALIBRATION_MIN_RUNS or c.get("n") != len(samples) or \
+            not all(nonneg(x) and x > 0 for x in samples):
+        return None
+    p99 = sorted(samples)[(len(samples) * 99 + 99) // 100 - 1]
+    return p99 if c.get("p99_ns") == p99 else None
+
+
+def is_calibration(x):
+    return isinstance(x, dict) and x.get("check") == "flush-calibration"
+
+
 def merge(classes_list):
     """A run's classes from its windows: per class the largest of each number (visits: None if any is unknown)."""
     out = {}
@@ -122,8 +146,12 @@ def run(runs, sync_flat=False):
     try:
         if any(not nonneg(size) or size == 0 for size, _ in runs):
             raise Unreadable("a size is not a positive integer")
-        rows, relabelled = [], []
+        rows, relabelled, p99s = [], [], []
         for i, (size, sums) in enumerate(runs):
+            # a run's flush calibration travels with its summaries: exactly one valid one calibrates it
+            cals = [read_calibration(x) for x in sums if is_calibration(x)]
+            p99s.append((size, cals[0] if len(cals) == 1 else None))
+            sums = [x for x in sums if not is_calibration(x)]
             read = [read_summary(s, "run %d (%s GiB) summary %d" % (i + 1, gib(size), j + 1)) for j, s in enumerate(sums)]
             rows.append((size, merge(c for c, _, _ in read), set().union(*[u for _, u, _ in read]) if read else set()))
             for _, _, r in read:
@@ -143,6 +171,10 @@ def run(runs, sync_flat=False):
             report.append("%s GiB (%d B) %s: an incomplete window (not every cut read)" % (gib(size), size, cls))
         if not classes and not unread:
             report.append("%s GiB (%d B): no complete window" % (gib(size), size))
+    for size, p99 in sorted(p99s, key=lambda r: r[0]):
+        report.append("%s GiB (%d B): flush calibration %s" % (gib(size), size, "p99 %d ns" % p99 if p99 is not None else "none (or not valid)"))
+    uncalibrated = [size for size, p99 in p99s if p99 is None]
+    sync_tol = max(p99 for _, p99 in p99s) + IDLE_SYNC_SPREAD_NS if p99s and not uncalibrated else None
     verdicts = {}
     sizes = sorted({size for size, _, _ in rows})
     for cls in CLASSES:
@@ -182,14 +214,25 @@ def run(runs, sync_flat=False):
             verdicts[cls] = ("PASS", [note + " <= %d ns" % FLAT_TOLERANCE_NS])
         slo, shi = at(lo_size, "max_sync_ns"), at(hi_size, "max_sync_ns")
         if sync_flat:
-            # --sync-flat: the in-pause sync is judged like the pause minus sync, against its own tolerance
+            # --sync-flat: the in-pause sync is judged like the pause minus sync, against the calibrated tolerance;
+            # uncalibrated, a growth over SYNC_FLAT_TOLERANCE_NS is UNKNOWN (the device's flush cost is not known)
             snote = "%d ns at %s GiB -> %d ns at %s GiB: %+d ns" % (slo, gib(lo_size), shi, gib(hi_size), shi - slo)
-            if shi - slo > SYNC_FLAT_TOLERANCE_NS and lo_whole:
-                verdicts[key] = ("FAIL", [snote + " > %d ns: the in-pause sync grows with the size" % SYNC_FLAT_TOLERANCE_NS] + unknown)
+            if sync_tol is not None:
+                basis = " (calibrated: the cohort's largest flush p99 %d ns + the idle spread %d ns)" % (sync_tol - IDLE_SYNC_SPREAD_NS, IDLE_SYNC_SPREAD_NS)
+                if shi - slo > sync_tol and lo_whole:
+                    verdicts[key] = ("FAIL", [snote + " > %d ns%s: the in-pause sync grows with the size" % (sync_tol, basis)] + unknown)
+                elif unknown:
+                    verdicts[key] = ("UNKNOWN", unknown + ["measured: " + snote])
+                else:
+                    verdicts[key] = ("PASS", [snote + " <= %d ns%s" % (sync_tol, basis)])
+            elif shi - slo > SYNC_FLAT_TOLERANCE_NS:
+                verdicts[key] = ("UNKNOWN", [snote + " > %d ns, but the cohort has no flush calibration in every run (none at %s "
+                                             "GiB): the device's flush of a legal 1 MiB tail is not known, so the growth is not "
+                                             "judged" % (SYNC_FLAT_TOLERANCE_NS, ", ".join(gib(x) for x in uncalibrated))] + unknown)
             elif unknown:
                 verdicts[key] = ("UNKNOWN", unknown + ["measured: " + snote])
             else:
-                verdicts[key] = ("PASS", [snote + " <= %d ns" % SYNC_FLAT_TOLERANCE_NS])
+                verdicts[key] = ("PASS", [snote + " <= %d ns (uncalibrated)" % SYNC_FLAT_TOLERANCE_NS])
         # by default the in-pause sync is reported, never judged: its growth with the size is a finding
         elif shi > slo:
             verdicts[cls][1].append("sync grows with size in %s: %d ns at %s GiB -> %d ns at %s GiB" % (
@@ -240,6 +283,12 @@ def gate(dirs, sync_flat=False):
             continue
         products.setdefault(product, []).append(d)
         by_size.setdefault(size, []).append(d)
+        cal = os.path.join(art, "flush-calibration.json")
+        if os.path.isfile(cal):
+            try:
+                sums = sums + [load(cal)]
+            except (OSError, UnicodeDecodeError, ValueError) as e:
+                report.append("%s: flush-calibration.json does not read (%s): the run is uncalibrated" % (d, e))
         runs.append((size, sums))
         report.append("%s: %s GiB (%d B), product %s" % (d, gib(size), size, product))
     if len(products) > 1:

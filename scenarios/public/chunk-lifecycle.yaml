@@ -216,6 +216,16 @@ phases:
       # and before any volume is created: the level the stores are created at (FL1 in the judge: a new cluster starts at
       # level 1). A reading after a create or attach would also pass a finalize in between.
       - {action: v3_op_format_level, node: host, at: start}
+      # the device's flush cost, measured before any volume on the work directory's filesystem (where the WAL lives): 50
+      # timed runs of a 1 MiB O_DIRECT write with fdatasync, their samples and p99 in the artifacts. No product is
+      # involved; the p99 calibrates checkers/pause_flatness.py --sync-flat across runs.
+      - action: exec
+        node: host
+        timeout: 5m
+        env.CAL: "{{ runner_src }}/scenarios/v3block/flush-calibration.sh"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}/flush-calibration.json"
+        cmd: bash "$CAL" "$WORK/io" "$OUT" 50
 
   - name: load
     actions:

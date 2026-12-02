@@ -449,12 +449,29 @@ class; only a window whose every cut was read (`complete`) has a value. Per clas
 - PASS otherwise.
 
 With `--sync-flat` (the rerun after the product bounds the pre-barrier tail, so the in-pause sync must not grow with
-the size) a check `<class>-sync` judges each class's in-pause sync max the same way, against `SYNC_FLAT_TOLERANCE_NS`,
-1,000,000 ns, instead of the growing-sync finding: FAIL above it (proven as for the pause), UNKNOWN on the same unread
-or missing windows, PASS otherwise. Its basis: before the bound the loaded first cut's sync grew from 0.12 ms at 64 GiB
-to 4.75 ms at 256 GiB, the idle sync stayed within 0.71 to 0.82 ms at every size, and a build with the bound measured
-0.14 ms at 64 GiB; a tail anywhere between 0 and 1 MiB is legal at any size, and flushing 1 MiB takes about 1 ms on an
-NVMe device writing about 1 GB/s (an assumption of the device class, not a measurement).
+the size) a check `<class>-sync` judges each class's in-pause sync max the same way, instead of the growing-sync
+finding. A tail anywhere between 0 and 1 MiB is legal at any size, so the sync may grow by the device's flush of 1 MiB
+plus the idle sync's own spread, and the flush is measured, not assumed:
+- with every run carrying a valid flush calibration (below), the tolerance is the cohort's largest p99 +
+  `IDLE_SYNC_SPREAD_NS` (110,000 ns: the measured idle sync, 0.71 to 0.82 ms at every size): FAIL above it (proven as
+  for the pause);
+- with any run uncalibrated (none, or not valid: fewer than 50 samples, a count or recorded p99 its samples do not
+  give), a growth above `SYNC_FLAT_TOLERANCE_NS` (1,000,000 ns) is UNKNOWN, never FAIL (a slower device flushes a legal
+  1 MiB tail in about 5 ms); a smaller one PASSes;
+- UNKNOWN on the same unread or missing windows; PASS otherwise.
+
+For reference, before the bound the loaded first cut's sync grew from 0.12 ms at 64 GiB to 4.75 ms at 256 GiB, and a
+build with the bound measured 0.14 ms at 64 GiB. In `--run` mode a run's calibration is a file among its summaries
+(`check: "flush-calibration"`); `--row1-gate` reads each run's `artifacts/flush-calibration.json`.
+
+**The flush calibration.** `scenarios/v3block/flush-calibration.sh DIR OUT [N]` times N runs (50 in `chunk-lifecycle`)
+of `dd if=/dev/zero of=DIR/flushcal bs=1M count=1 oflag=direct conv=fdatasync`, each around the dd (so a sample also
+holds starting dd), and writes OUT: `n`, `block_bytes`, `path`, `device` (from `df`), `p50_ns`, `p99_ns`, `max_ns`
+(nearest rank), every sample (`samples_ns`) and dd's own seconds (`dd_seconds`). No product is involved; a failed write
+fails the step. `chunk-lifecycle` runs it after the master starts and before any volume is created, on `work/io` (the
+work directory's filesystem, where the WAL lives), into `artifacts/flush-calibration.json`. Its controls
+(`test_flush_calibration.py`, skipped where no POSIX bash exists) run it with a recording dd and check the step's
+place in the scenario.
 
 A summary that records its run (`run.size_bytes`) and contradicts the `--run SIZE_BYTES` it is given is a relabelled
 run: the `cohort` check FAILs.
@@ -484,9 +501,11 @@ UNKNOWN, the growing-sync finding (present when the sync grows, absent when it i
 and the command line; an incomplete twin of a measured class UNKNOWN, an unread window at the smallest size leaving a
 growth unproven, one at the largest size not hiding a FAIL; the row-1 gate on one build at 64/256/1024 GiB PASS, mixed
 builds FAIL, a relabelled size FAIL, a missing 256 GiB run UNKNOWN, a size outside the row FAIL, a run without its
-records UNKNOWN, and the generic mode refusing a label its records contradict; `--sync-flat` failing the measured
-0.12 -> 4.75 ms sync growth, passing a flat sync, its 1 ms boundary, the default mode keeping the finding, and an
-unread window leaving the sync check UNKNOWN.
+records UNKNOWN, and the generic mode refusing a label its records contradict; `--sync-flat` with calibrations (p99
+0.9 ms and a 1.0 ms growth PASS, p99 0.8 or 0.5 ms FAIL, the largest p99 of the cohort counting, the measured 0.12 ->
+4.75 ms growth FAIL) and without (a growth over 1 ms UNKNOWN, one run missing or holding an invalid calibration
+uncalibrated), a flat sync PASS, the default mode keeping the finding, an unread window leaving the sync check
+UNKNOWN, and the gate reading each run's calibration.
 
 ## format_level.py
 
