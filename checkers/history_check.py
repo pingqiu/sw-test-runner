@@ -409,8 +409,11 @@ code is 0 only when every checker passes.
       volume.
       4. Each start of the old build on a volume with a HEAD of version 1
       or more, or with a v1.1 local store, must never serve: an ok start
-      FAILS (the old holder served); a refused one, or one that exited
-      before serving (its exit status recorded), passes, its status noted:
+      FAILS (the old holder served); a refused one passes; one that exited
+      (its exit status recorded) passes when the observations bracketing it
+      show HEAD's gen unchanged and no I/O served (start_effect), FAILS
+      when they show it took effect, and is UNKNOWN unbracketed (an exit
+      record alone shows no absence of effect); the status is noted:
       by design a v1.0.x holder refuses the volume, writes nothing (item
       3) and exits with a status its unit treats as retryable (75 at the
       grant gate, 1 at the store marker; docs/releases/v1.1.md), not
@@ -2622,6 +2625,48 @@ def after_store_fault(recs):
     return f, notes
 
 
+def start_effect(recs, ops_, inv, comp):
+    """(effect, why) of one holder start whose process exited, by the
+    observations bracketing it: an exit record alone shows no absence of
+    effect (the launcher polls readiness; a HEAD claim, a brief serve or a
+    fence can lie between its polls). The last observation of the volume
+    with a readable HEAD before the start and the first after its
+    completion: 'none' when HEAD's gen is unchanged between them and no
+    read or write of the volume answered ok between them; 'changed' when
+    the gen moved, or a read or write was served, and no other start of the
+    volume, commit or write lies between to explain it; None when the start
+    is not bracketed, or another operation could explain the change."""
+    key = PRODUCT.launch_key(inv)
+    vol = key[0] if key is not None else None
+    if vol is None or comp is None:
+        return None, 'not a holder start with an answer'
+    gen_of, rec = PRODUCT.observed_gen, PRODUCT.UPGRADE_RECORD
+    seen = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol and gen_of(r) is not None]
+    before = next((r for r in reversed(seen) if r['seq'] < inv['seq']), None)
+    after = next((r for r in seen if r['seq'] > comp['seq']), None)
+    if before is None or after is None:
+        return None, 'no observation of %s with a readable %s %s it' % (vol, rec, 'before' if before is None else 'after')
+    io, others = [], []
+    for i2, c2 in ops_:
+        if not (before['seq'] < i2['seq'] < after['seq']) or i2 is inv:
+            continue
+        k2 = PRODUCT.launch_key(i2)
+        if i2['verb'] in ('read', 'write') and i2.get('volume') == vol and c2 is not None and c2['outcome'] == 'ok':
+            io.append(i2['seq'])
+        if (k2 is not None and k2[0] == vol and k2[1] == PRODUCT.UPGRADE_HOLDER and c2 is not None and c2['outcome'] == 'ok') \
+                or (i2['verb'] in tuple(PRODUCT.UPGRADE_COMMIT_VERBS) + ('write',) and i2.get('volume') == vol):
+            others.append(i2['seq'])
+    ga, gb = gen_of(before), gen_of(after)
+    span = 'observations seq %d and %d' % (before['seq'], after['seq'])
+    if ga == gb and not io:
+        return 'none', '%s gen %d unchanged and no I/O served (%s)' % (rec, ga, span)
+    if others:
+        return None, 'seq %s could explain the change between %s' % (', '.join(map(str, others)), span)
+    if ga != gb:
+        return 'changed', '%s gen %d -> %d (%s)' % (rec, ga, gb, span)
+    return 'changed', 'I/O served at seq %s (%s)' % (', '.join(map(str, io)), span)
+
+
 def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     """The resolution of one unknown operation: the ONE function C6 and C0
     both call, so they cannot disagree. A lifecycle verb (NEEDS_SETTLED) by
@@ -2635,8 +2680,9 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     'resolved' (it took effect or it did not, or it settled), 'third',
     'unresolved', 'unsettled' or 'unruled' (no rule for its verb); resolved
     the count of resolutions (0 or 1). A holder start (attach, restart)
-    whose completion records the launcher's exit status is resolved first:
-    its process exited before serving, so it did not take effect."""
+    whose completion records the launcher's exit status is resolved first
+    when its bracketing observations show nothing changed (start_effect):
+    it did not take effect; the exit record alone is no such evidence."""
     name = 'seq %d %s %s' % (inv['seq'], inv['verb'], inv.get('volume', ''))
     replaced = inv['seq'] in earlier
     if replaced:
@@ -2644,13 +2690,17 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     notes = []
     settled_ok = False
     # A holder start whose completion records the launcher's exit status
-    # (the process's own exit record, typed): it exited before serving, so
-    # it did not take effect, whatever else its verb's rule would read.
+    # (the process's own exit record, typed) and whose bracketing
+    # observations show nothing changed (start_effect): it did not take
+    # effect. The exit record alone is no such evidence: otherwise judged
+    # by its verb's rule below.
     key = PRODUCT.launch_key(inv)
     st = ((comp or {}).get('result') or {}).get('exit_status')
     if comp is not None and key is not None and key[1] == PRODUCT.UPGRADE_HOLDER and isinstance(st, int) and not isinstance(st, bool):
-        notes.append('%s placed: did not take effect: its process exited (exit status %d) before serving' % (name, st))
-        return name, 'resolved', [], notes, 1
+        effect, why = start_effect(recs, ops_, inv, comp)
+        if effect == 'none':
+            notes.append('%s placed: did not take effect: its process exited (exit status %d) and %s' % (name, st, why))
+            return name, 'resolved', [], notes, 1
     if inv['verb'] in PRODUCT.NEEDS_SETTLED:
         # An unknown lifecycle operation is resolved by the settled record;
         # a verb with its own placement rule is still checked by it below
@@ -4857,9 +4907,16 @@ def up(recs):
                 # the volume and writes nothing, exiting with a status its unit
                 # treats as retryable (75 at the grant gate, 1 at the store
                 # marker); v1.1's own final exits (FINAL_START_STATUSES) do not
-                # apply to it. Never served: noted; zero writes is item 3's.
-                notes.append(Note('%s: exited with exit status %d before serving: never served%s'
-                                  % (name, st, ' (a final refusal)' if st in final else ' (retryable: its unit restarts it until its start limit)')))
+                # apply to it. The exit alone does not show it never served:
+                # the observations bracketing it must show nothing changed.
+                effect, why = start_effect(recs, ops_, inv, comp)
+                if effect == 'none':
+                    notes.append(Note('%s: exited with exit status %d, %s: never served%s'
+                                      % (name, st, why, ' (a final refusal)' if st in final else ' (retryable: its unit restarts it until its start limit)')))
+                elif effect == 'changed':
+                    f.append('%s: exited with exit status %d, but took effect before it exited: %s' % (name, st, why))
+                else:
+                    unknown.append(Coverage('%s: exited with exit status %d; whether it took effect is not known: %s' % (name, st, why), 'unknown_unobserved'))
             else:
                 unknown.append(Coverage('%s: no exit status recorded: whether it never served is not known' % name, 'unknown_unobserved'))
 

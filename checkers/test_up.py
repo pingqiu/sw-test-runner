@@ -19,6 +19,8 @@ from pathlib import Path
 import history_check as hc
 import product_block as pb
 
+ZERO = hc.ZERO
+
 REAL = Path(__file__).resolve().parent / 'testdata' / 'v11-back-history.jsonl'
 OLD = '2a91bfee9909871da2a52961c767e712992f707d'
 NEW = '39bcac400827d471c3c9ed1bcea354340675e04a'
@@ -376,6 +378,19 @@ class Fail(unittest.TestCase):
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertTrue(any('v1' in f and 'exit status 1' in f and 'never served' in f for f in v['findings']), v['findings'])
 
+    def test_red_an_old_start_that_changed_head_then_exited(self):
+        # The old holder on v2 exited 78, but HEAD's gen moved across it
+        # (the new CLI reads gen 7 where it read 6): it took effect.
+        v = self.fails(back(seed=lambda h, step: step == 'new cli v2' and bool(h.obs('v2', 7, 1, state='detached'))), 'took effect before it exited')
+        self.assertTrue(any('v2' in f and 'took effect' in f for f in v['findings']), v['findings'])
+
+    def test_an_old_start_with_an_exit_and_no_bracketing_observation_is_unknown(self):
+        # No new-CLI observation of v2 after the old attempts: only the
+        # exit, not the effect, is known: UNKNOWN.
+        v = up(back(seed=lambda h, step: step == 'new cli v2').lines())
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('v2' in f and 'start seq' in f and 'whether it took effect is not known' in f for f in v['findings']), v['findings'])
+
     def test_old_holder_serving(self):
         self.fails(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), 'the old holder served')
 
@@ -387,7 +402,7 @@ class Fail(unittest.TestCase):
         h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
         h.install('blockvolume', NEW).install('sw-block', NEW).finalize('ok').attach('v1', 'a-v1', NEW).obs('v1', 5, 0)
         h.op('kill', 'v1').install('blockvolume', OLD).install('sw-block', OLD).obs('v1', 5, 0)
-        h.restart('v1', None, 'unknown', detail='blockvolume exited before serving', exit_status=1, exit_ns=1)
+        h.restart('v1', None, 'unknown', detail='blockvolume exited before serving', exit_status=1, exit_ns=1).obs('v1', 5, 0)
         v = up(h.lines())
         self.assertFalse(any(hc.kind_of(f) == 'violation' and 'start seq' in f for f in v['findings']), v['findings'])
         self.assertTrue(any('exit status 1' in f and 'never served' in f for f in v['findings']), v['findings'])
@@ -430,11 +445,14 @@ class RowTwoOnly(unittest.TestCase):
 
 
 class StartWithExitRecord(unittest.TestCase):
-    """C0 (and C6, one resolution): an unknown holder start whose completion
-    records the launcher's exit status exited before serving: resolved,
-    did not take effect; without an exit status it stays unresolved."""
+    """C0 (and C6, one resolution): an exit record alone does not show a
+    start had no effect (the launcher polls; a HEAD claim, a brief serve or
+    a fence can lie between its polls). An unknown holder start with an
+    exit record is resolved only when the observations bracketing it show
+    HEAD's gen unchanged and no read or write served between them; else it
+    is judged as before (unresolved)."""
 
-    def c0(self, exit_status):
+    def c0(self, exit_status=1, after=None):
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
         h.op('kill', 'v1').install('blockvolume', OLD)
@@ -442,16 +460,31 @@ class StartWithExitRecord(unittest.TestCase):
         if exit_status is not None:
             res.update(exit_status=exit_status, exit_ns=1)
         h.restart('v1', None, 'unknown', **res)
+        if after:
+            after(h)
         return hc.check(h.lines())['C0']
 
-    def test_an_exited_start_is_resolved(self):
+    def unresolved(self, v):
+        return any('outcome unknown: restart' in f for f in v['findings'])
+
+    def test_an_exited_start_with_nothing_changed_is_resolved(self):
         for st in (1, 75):
-            v = self.c0(st)
-            self.assertFalse(any('outcome unknown: restart' in f for f in v['findings']), (st, v['findings']))
+            v = self.c0(st, after=lambda h: h.obs('v1', 2, 0))
+            self.assertFalse(self.unresolved(v), (st, v['findings']))
+
+    def test_an_exit_record_alone_is_not_resolved(self):
+        self.assertTrue(self.unresolved(self.c0(1)))
+
+    def test_red_a_claim_then_exit_is_not_resolved(self):
+        self.assertTrue(self.unresolved(self.c0(1, after=lambda h: h.obs('v1', 3, 0))))
+
+    def test_red_a_read_served_then_exit_is_not_resolved(self):
+        def after(h):
+            h.op('read', 'v1', {'lba': 0}, 'ok', {'sha256': ZERO}).obs('v1', 2, 0)
+        self.assertTrue(self.unresolved(self.c0(1, after=after)))
 
     def test_no_exit_status_stays_unresolved(self):
-        v = self.c0(None)
-        self.assertTrue(any('outcome unknown: restart' in f for f in v['findings']), v['findings'])
+        self.assertTrue(self.unresolved(self.c0(None, after=lambda h: h.obs('v1', 2, 0))))
 
 
 class Unknown(unittest.TestCase):
@@ -551,10 +584,14 @@ class RealRun(unittest.TestCase):
         # each noted with its status, no violation (item 1b's unknowns keep
         # it UNKNOWN); the restarts' build is the installed old blockvolume
         # (they carry no build: the launcher failed before the runner read it).
+        # v1's two restarts are bracketed by the new CLI's observations with
+        # HEAD gen 15 unchanged: never served. v2's attach is not (that run
+        # has no new-CLI observation of v2 before the new holder's attach):
+        # its exit is known, its effect not: UNKNOWN.
         v = up(self.lines(exits=(75, 1, 1)))
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertEqual([f for f in v['findings'] if hc.kind_of(f) == 'violation'], [])
-        self.assertEqual(sum('v2' in f and 'exit status 75' in f and 'never served' in f for f in v['findings']), 1, v['findings'])
+        self.assertEqual(sum('v2' in f and 'exit status 75' in f and 'whether it took effect is not known' in f for f in v['findings']), 1, v['findings'])
         self.assertEqual(sum('v1' in f and 'exit status 1' in f and 'never served' in f for f in v['findings']), 2, v['findings'])
 
 
