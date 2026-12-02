@@ -4065,12 +4065,16 @@ def wp(recs):
         # those is a cut whose pause nobody measured. Never a PASS by silence.
         base = p[2] if p is not None and proc is not None and p[1] == proc else 0
         measured = sum(1 for e in between if e['cut'] is not None)
-        skipped = (seq - base) - measured - 1
+        # The reading's own last cut counts as a further measurement only when
+        # no answered cut lies between the readings: otherwise it may be that
+        # answer's cut, already counted (UNKNOWN rather than a false PASS).
+        own = 0 if measured else 1
+        skipped = (seq - base) - measured - own
         if skipped > 0:
-            unknown.append(Coverage('%s: the cut count rose by %d since %s, %d measured by answers and 1 by this reading: '
+            unknown.append(Coverage('%s: the cut count rose by %d since %s, %d measured by answers and %d by this reading: '
                                     '%d cut(s) whose write pause nobody measured'
                                     % (oname, seq - base, 'observation seq %d' % p[0]['seq'] if base else 'the process start',
-                                       measured, skipped), 'unknown_unobserved'))
+                                       measured, own, skipped), 'unknown_unobserved'))
         if ns is None:
             unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, why), 'unknown_unobserved'))
             continue

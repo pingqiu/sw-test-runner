@@ -247,9 +247,9 @@ class Count(unittest.TestCase):
 
     def test_red_cuts_the_count_skipped_are_unknown(self):
         # A capture interval's cuts: the count rose 1 -> 4 (three cuts) with
-        # one cut operation between (measured by its answer) and this reading
-        # showing the last: one cut's pause is measured by nobody: UNKNOWN,
-        # never PASS.
+        # one cut operation between (measured by its answer); the reading's
+        # last cut may be that answer's, so it adds no measurement: two cuts'
+        # pauses are measured by nobody: UNKNOWN, never PASS.
         h = Hist()
         h.observe('v1', 0)
         h.cut('v1', 3 * MS)
@@ -258,17 +258,29 @@ class Count(unittest.TestCase):
         h.observe('v1', 4, 1 * MS)
         v = judge(h.end())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('2 cut(s) whose write pause nobody measured' in str(x) for x in v['findings']), v['findings'])
+
+    def test_red_a_scheduled_cut_then_an_answered_cut_is_unknown(self):
+        # Between two readings: a scheduled cut (no answer), then an answered
+        # cut; the reading's LastCut is the answered one's, already counted,
+        # so the scheduled cut is measured by nobody: UNKNOWN.
+        h = Hist()
+        h.observe('v1', 1, 1 * MS)
+        h.cut('v1', 2 * MS)
+        h.observe('v1', 3, 2 * MS)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue(any('1 cut(s) whose write pause nobody measured' in str(x) for x in v['findings']), v['findings'])
 
     def test_red_a_first_reading_after_several_cuts_is_unknown(self):
         # No earlier reading: the count says three cuts since the process
-        # started, one answered and one read: one unmeasured.
+        # started, one answered (the reading's last may be it): two unmeasured.
         h = Hist()
         h.cut('v1', 3 * MS)
         h.observe('v1', 3, 2 * MS)
         v = judge(h.end())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertTrue(any('1 cut(s) whose write pause nobody measured' in str(x) for x in v['findings']), v['findings'])
+        self.assertTrue(any('2 cut(s) whose write pause nobody measured' in str(x) for x in v['findings']), v['findings'])
 
     def test_a_skipped_cut_over_w_still_fails(self):
         # FAIL wins over the unmeasured cuts' UNKNOWN.
