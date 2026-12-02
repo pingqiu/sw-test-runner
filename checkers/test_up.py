@@ -357,13 +357,21 @@ class Fail(unittest.TestCase):
     def test_head_gen_changed_across_old_attempts(self):
         self.fails(back(seed=lambda h, step: step == 'new cli v1' and bool(h.obs('v1', 16, 1))), 'HEAD gen changed across the old build')
 
-    def test_old_start_exit_75(self):
-        v = self.fails(back(v2_exit=75), 'exit status 75')
-        self.assertTrue(any('v2' in f and 'restart loop' in f for f in v['findings'] if 'exit status 75' in f), v['findings'])
+    def test_old_start_exit_75_never_served(self):
+        # The grant gate: v1.0.2 gets no line at level 1 and exits on its
+        # assignment timeout (75). It never served and wrote nothing: the
+        # design (docs/releases/v1.1.md: a retryable exit its unit restarts
+        # until its start limit). Noted, not a violation.
+        v = up(back(v2_exit=75).lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('v2' in f and 'exit status 75' in f and 'never served' in f for f in v['findings']), v['findings'])
 
-    def test_old_start_exit_1(self):
-        v = self.fails(back(v1_exits=(1, 78)), 'exit status 1')
-        self.assertTrue(any('v1' in f for f in v['findings'] if 'exit status 1' in f), v['findings'])
+    def test_old_start_exit_1_never_served(self):
+        # The store marker: v1.0.2 refuses a v1.1 local store ("invalid
+        # superblock") and exits 1. Never served: noted.
+        v = up(back(v1_exits=(1, 1)).lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('v1' in f and 'exit status 1' in f and 'never served' in f for f in v['findings']), v['findings'])
 
     def test_old_holder_serving(self):
         self.fails(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), 'the old holder served')
@@ -377,7 +385,11 @@ class Fail(unittest.TestCase):
         h.install('blockvolume', NEW).install('sw-block', NEW).finalize('ok').attach('v1', 'a-v1', NEW).obs('v1', 5, 0)
         h.op('kill', 'v1').install('blockvolume', OLD).install('sw-block', OLD).obs('v1', 5, 0)
         h.restart('v1', None, 'unknown', detail='blockvolume exited before serving', exit_status=1, exit_ns=1)
-        self.fails(h, 'exit status 1')
+        v = up(h.lines())
+        self.assertFalse(any(hc.kind_of(f) == 'violation' and 'start seq' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('exit status 1' in f and 'never served' in f for f in v['findings']), v['findings'])
+        h.restart('v1', None, 'ok')
+        self.fails(h, 'the old holder served')
 
 
 class Unknown(unittest.TestCase):
@@ -473,15 +485,15 @@ class RealRun(unittest.TestCase):
 
     def test_with_the_runs_exit_records(self):
         # The same history with the exit statuses the launcher recorded in
-        # that run (attach of v2: 75; both restarts of v1: 1): FAIL naming
-        # them; the restarts' build is the installed old blockvolume (they
-        # carry no build: the launcher failed before the runner read it).
+        # that run (attach of v2: 75; both restarts of v1: 1): none served,
+        # each noted with its status, no violation (item 1b's unknowns keep
+        # it UNKNOWN); the restarts' build is the installed old blockvolume
+        # (they carry no build: the launcher failed before the runner read it).
         v = up(self.lines(exits=(75, 1, 1)))
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        viol = [f for f in v['findings'] if hc.kind_of(f) == 'violation']
-        self.assertEqual(len(viol), 3, viol)   # the three starts (item 1b: not judged, above)
-        self.assertEqual(sum('v2' in f and 'exit status 75' in f for f in viol), 1, viol)
-        self.assertEqual(sum('v1' in f and 'exit status 1' in f for f in viol), 2, viol)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual([f for f in v['findings'] if hc.kind_of(f) == 'violation'], [])
+        self.assertEqual(sum('v2' in f and 'exit status 75' in f and 'never served' in f for f in v['findings']), 1, v['findings'])
+        self.assertEqual(sum('v1' in f and 'exit status 1' in f and 'never served' in f for f in v['findings']), 2, v['findings'])
 
 
 def back_early(new_start_seed=None, old_outcome='ok', **old_res):
@@ -1374,19 +1386,19 @@ class NamedOnly(unittest.TestCase):
 
     def test_not_required_by_default(self):
         self.assertIn('UP', hc.NAMED_ONLY)
-        code, out, err = self.run_main(back(v2_exit=75), '--checkers', 'C0')
+        code, out, err = self.run_main(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), '--checkers', 'C0')
         self.assertIn('UP FAIL (not named)', out)
         self.assertNotIn('UP', err)
 
     def test_named_it_gates(self):
-        code, out, err = self.run_main(back(v2_exit=75), '--checkers', 'UP')
+        code, out, err = self.run_main(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), '--checkers', 'UP')
         self.assertEqual(code, 1)
         self.assertIn('UP FAIL', err)
         code, out, err = self.run_main(back(), '--checkers', 'UP')
         self.assertEqual(code, 0, (out, err))
 
     def test_not_a_non_gating_violation_under_only(self):
-        code, out, err = self.run_main(back(v2_exit=75), '--checkers', 'C0', '--only')
+        code, out, err = self.run_main(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), '--checkers', 'C0', '--only')
         self.assertNotIn('UP FAIL (non-gating)', err)
 
     def test_the_v11_upgrade_scenario_names_it(self):

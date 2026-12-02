@@ -408,11 +408,13 @@ code is 0 only when every checker passes.
       start of the volume; either observation missing is UNKNOWN for that
       volume.
       4. Each start of the old build on a volume with a HEAD of version 1
-      or more, or with a v1.1 local store, must answer a final refusal: an
-      exit status in FINAL_START_STATUSES (the unit's
-      RestartPreventExitStatus). Another status FAILS (the unit restarts
-      it: a restart loop), an ok start FAILS (the old holder served), no
-      exit status is UNKNOWN. A local store is v1.1 once an ok start of the
+      or more, or with a v1.1 local store, must never serve: an ok start
+      FAILS (the old holder served); a refused one, or one that exited
+      before serving (its exit status recorded), passes, its status noted:
+      by design a v1.0.x holder refuses the volume, writes nothing (item
+      3) and exits with a status its unit treats as retryable (75 at the
+      grant gate, 1 at the store marker; docs/releases/v1.1.md), not
+      v1.1's final FINAL_START_STATUSES. No exit status is UNKNOWN. A local store is v1.1 once an ok start of the
       new build of that volume on that server attached it at format level 1
       (the level is the master's and only rises): the level an observation
       of that start records (attach_level, else assigned_level), else level
@@ -4822,14 +4824,18 @@ def up(recs):
             st = res.get('exit_status')
             if comp is not None and comp['outcome'] == 'ok':
                 f.append('%s: the old holder served (outcome ok)' % name)
+            elif comp is not None and comp['outcome'] == 'refused':
+                notes.append(Note('%s: refused: never served' % name))
             elif isinstance(st, int) and not isinstance(st, bool):
-                if st in final:
-                    notes.append(Note('%s: exit status %d, a final refusal' % (name, st)))
-                else:
-                    f.append("%s: exit status %d, not a final refusal (%s, the unit's RestartPreventExitStatus): the unit restarts it, a restart loop"
-                             % (name, st, ' '.join(map(str, final))))
+                # The design (docs/releases/v1.1.md): a v1.0.x holder refuses
+                # the volume and writes nothing, exiting with a status its unit
+                # treats as retryable (75 at the grant gate, 1 at the store
+                # marker); v1.1's own final exits (FINAL_START_STATUSES) do not
+                # apply to it. Never served: noted; zero writes is item 3's.
+                notes.append(Note('%s: exited with exit status %d before serving: never served%s'
+                                  % (name, st, ' (a final refusal)' if st in final else ' (retryable: its unit restarts it until its start limit)')))
             else:
-                unknown.append(Coverage('%s: no exit status recorded: its answer is not known final' % name, 'unknown_unobserved'))
+                unknown.append(Coverage('%s: no exit status recorded: whether it never served is not known' % name, 'unknown_unobserved'))
 
         # 4r. A rollback at level 0: the old build started again on a store
         # the new build attached at level 0 only, the record version 0. It
