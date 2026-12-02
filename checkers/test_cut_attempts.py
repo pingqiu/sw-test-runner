@@ -749,6 +749,34 @@ def judge_cmd(text):
     return "\n".join(l[cut:] for l in body) + "\n"
 
 
+def run_bash(bash, cmd, env, timeout=120):
+    """bash -c CMD in a process group of its own; at the timeout the whole group is killed (the step's python and
+    anything else it started), not bash alone, and the test fails."""
+    if os.name == "nt":
+        p = subprocess.Popen([bash, "-c", cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        p = subprocess.Popen([bash, "-c", cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            # Git bash's own children are not in the Windows process tree: bash is killed, and the pipes are not
+            # waited on past a short grace (a child still holding them ends on its own)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            try:
+                p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            import signal
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+        raise AssertionError("the judge step did not end within %d s: its process group was killed" % timeout)
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
 def git_bash():
     """A POSIX bash; on Windows only Git's (the System32 one is the WSL launcher, never used here)."""
     b = shutil.which("bash")
@@ -767,8 +795,15 @@ def posix(p):
 S = T0 + 100  # the stops' baseline
 
 
+SHA = "0123456789abcdef0123456789abcdef01234567"  # the product commit the seeded build receipt names
+SIZE = 64 * (1 << 30)  # the size the seeded source was created at
+
+
 def stop_history():
-    recs = []
+    recs = [{"seq": 1, "kind": "invoke", "verb": "create", "volume": "src", "args": {"size_bytes": SIZE}},
+            {"seq": 2, "kind": "complete", "of": 1, "verb": "create", "volume": "src", "outcome": "ok"},
+            {"seq": 3, "kind": "invoke", "verb": "restore", "volume": "tgt", "args": {"source": "src", "snapshot": "s1"}},
+            {"seq": 4, "kind": "complete", "of": 3, "verb": "restore", "volume": "tgt", "outcome": "ok"}]
     for vol in ("tgt", "src"):
         n = len(recs)
         recs += [{"seq": n + 1, "kind": "observe", "verb": "observe", "volume": vol, "result": {"head": LIVE}},
@@ -794,6 +829,7 @@ def judge_files(work, src_first, tgt_first):
                   '%s layout: HEAD write level=INFO volume="%s-1234abcd" gen=8->9 head_write=commit epoch=1' % (logt(S + 1.1), v)]
         (vol / ("a-%s.r1.log" % v)).write_text("\n".join(holder) + "\n", encoding="utf-8")
     (io_ / "src.pace.log").write_text(LOADED + "\n", encoding="utf-8")
+    (io_ / "build.txt").write_text("product %s dirty=0\nrunner %s dirty=0\np0 none\n" % (SHA, SHA[::-1]), encoding="utf-8")
 
 
 @unittest.skipIf(git_bash() is None, "no POSIX bash to run the scenario's judge step")
@@ -821,7 +857,7 @@ class ScenarioJudge(unittest.TestCase):
             env = dict(os.environ, WORK=posix(work), ART=posix(art), HIST=posix(d / "history.jsonl"), CHECK=posix(wrapper))
             env["PATH"] = str(shim) + os.pathsep + env.get("PATH", "")
             cmd = judge_cmd(yaml_text if yaml_text is not None else SCENARIO.read_text(encoding="utf-8"))
-            p = subprocess.run([git_bash(), "-c", cmd], env=env, capture_output=True, text=True, timeout=120)
+            p = run_bash(git_bash(), cmd, env)
             argv = [json.loads(l) for l in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
             # the CA5 summaries the step left in its artifacts (pause_flatness.py's input)
             self.summaries = {f.name: json.loads(f.read_text(encoding="utf-8")) for f in art.glob("*.pause.json")}
@@ -844,6 +880,10 @@ class ScenarioJudge(unittest.TestCase):
             self.assertTrue(calls[k][i + 1].endswith("/%s.first.pause.json" % v), calls[k])
         self.assertEqual({n: (x["class"], x["verdict"], x["complete"]) for n, x in self.summaries.items()},
                          {"src.first.pause.json": ("loaded", "PASS", True), "tgt.first.pause.json": ("idle", "PASS", True)})
+        # each summary carries the run's own size and product, from its history and its build receipt (the row-1 gate's
+        # cohort evidence)
+        for n, x in self.summaries.items():
+            self.assertEqual((x["run"]["size_bytes"], x["run"]["product"], x["run"]["product_dirty"]), (SIZE, SHA, 0), (n, x["run"]))
 
     def test_a_ca5_that_does_not_pass_fails_the_step(self):
         ok = paused(W, before=1)
@@ -853,7 +893,11 @@ class ScenarioJudge(unittest.TestCase):
                                      ("tgt CutSeq jump", ok, paused(100, rise=2), "CA5 UNKNOWN"),
                                      ("tgt pause-sync over W", ok, paused(7 * MS, sync=2 * MS), "CA5 FAIL"),
                                      ("src PauseCandidateOps", paused(100, pops=3), ok, "CA5 FAIL"),
-                                     ("src SyncNs absent", paused(100, sync=None), ok, "CA5 UNKNOWN")):
+                                     ("src SyncNs absent", paused(100, sync=None), ok, "CA5 UNKNOWN"),
+                                     # one cut, one field absent: only its own predicate is unknown
+                                     ("src timing over W, no ops", paused(7 * MS, sync=2 * MS, pops=None), ok, "CA5 FAIL"),
+                                     ("tgt ops 3, no sync", ok, paused(100, sync=None, pops=3), "CA5 FAIL"),
+                                     ("src timing within W, no ops", paused(MS, sync=MS // 2, pops=None), ok, "CA5 UNKNOWN")):
             rc, out, _ = self.judge(src, tgt)
             self.assertNotEqual(rc, 0, (name, out))
             self.assertIn(want, out, name)
@@ -869,7 +913,8 @@ class ScenarioJudge(unittest.TestCase):
     def test_without_the_flag_line_the_control_is_red(self):
         # the control's own check: the scenario with its --write-pause line removed judges no CA5 at all
         text = SCENARIO.read_text(encoding="utf-8")
-        flag = '            [ "$2" = first ] && pace="$pace --write-pause --write-pause-out $ART/$1.first.pause.json"\n'
+        flag = ('            [ "$2" = first ] && pace="$pace --write-pause --write-pause-out $ART/$1.first.pause.json '
+                '--history $HIST --build $WORK/io/build.txt"\n')
         self.assertEqual(text.count(flag), 1)
         rc, out, calls = self.judge(paused(W + 1), paused(W + 1), text.replace(flag, ""))
         self.assertEqual(rc, 0, out)
@@ -976,6 +1021,106 @@ class WritePauseSync(unittest.TestCase):
             # without --write-pause there is no CA5 to summarize: the option is refused
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause-out", str(d / "x.json")])
+
+
+
+class WritePausePartialFields(unittest.TestCase):
+    """CA5's two predicates of one cut are judged apart: the timing (BarrierPauseNs and SyncNs) and the candidate work
+    (PauseCandidateOps). A field absent makes only its own predicate unknown (kept as a finding); either proven FAIL
+    wins."""
+
+    def test_a_timing_fail_is_not_hidden_by_absent_ops(self):
+        _, v = run_wp(paused(7 * MS, sync=2 * MS, pops=None))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("barrier pause 7000000 ns minus in-pause sync 2000000 ns = 5000000 ns > 4000000 ns", v["CA5"][1][0])
+        self.assertTrue(any("cut CutSeq 6 (attempt 1): no LastCut.PauseCandidateOps" in f for f in v["CA5"][1]), v["CA5"])
+
+    def test_an_in_budget_timing_without_ops_is_unknown(self):
+        _, v = run_wp(paused(MS, sync=MS // 2, pops=None))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("no LastCut.PauseCandidateOps", v["CA5"][1][0])
+
+    def test_a_candidate_work_fail_is_not_hidden_by_an_unread_timing(self):
+        for name, s in (("no sync", paused(100, sync=None, pops=3)), ("no pause", paused(None, pops=3)),
+                        ("sync above the pause", paused(100, sync=200, pops=3))):
+            _, v = run_wp(s)
+            self.assertEqual(v["CA5"][0], "FAIL", (name, v["CA5"]))
+            self.assertIn("cut CutSeq 6 (attempt 1), idle: PauseCandidateOps 3 > 0", v["CA5"][1][0], name)
+            self.assertTrue(any("cut CutSeq 6" in f and ("no LastCut." in f or "above its BarrierPauseNs" in f)
+                                for f in v["CA5"][1][1:]), (name, v["CA5"]))
+
+    def test_partial_fields_through_the_command_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for name, s, rc, want in (("timing over W, no ops", paused(7 * MS, sync=2 * MS, pops=None), 1, "CA5 FAIL"),
+                                      ("timing within W, no ops", paused(MS, sync=MS // 2, pops=None), 1, "CA5 UNKNOWN"),
+                                      ("ops 3, no sync", paused(100, sync=None, pops=3), 1, "CA5 FAIL")):
+                for n, text in (("s", "\n".join(s)), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE))):
+                    (d / n).write_text(text, encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause"]), rc, name)
+                self.assertIn(want, out.getvalue(), name)
+
+
+class RunIdentity(unittest.TestCase):
+    """--history and --build put the run's own size and product into the CA5 summary: the size the volume was created
+    at (its one create with outcome ok; a restore target's is its source's), and the product commit of the run's build
+    receipt (io/build.txt: "product <sha> dirty=<n>")."""
+
+    def summary_of(self, hist, build, volume="v"):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for n, text in (("s", "\n".join(paused(W))), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE)),
+                            ("hist", hist), ("build", build)):
+                (d / n).write_text(text, encoding="utf-8")
+            argv = [str(d / "s"), str(d / "c"), str(d / "h"), volume, "--write-pause", "--write-pause-out", str(d / "o.json"),
+                    "--history", str(d / "hist"), "--build", str(d / "build")]
+            with contextlib.redirect_stdout(io.StringIO()):
+                ca.main(argv)
+            return json.loads((d / "o.json").read_text(encoding="utf-8"))["run"]
+
+    @staticmethod
+    def hist(*ops):
+        recs = []
+        for verb, vol, args, outcome in ops:
+            recs.append({"seq": len(recs) + 1, "kind": "invoke", "verb": verb, "volume": vol, "args": args})
+            recs.append({"seq": len(recs) + 1, "kind": "complete", "of": len(recs), "verb": verb, "volume": vol, "outcome": outcome})
+        recs.append({"seq": len(recs) + 1, "kind": "end"})
+        return "\n".join(json.dumps(r) for r in recs)
+
+    BUILD = "product %s dirty=0\nrunner %s dirty=0\n" % (SHA, SHA)
+
+    def test_the_summary_records_the_runs_size_and_product(self):
+        run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok")), self.BUILD)
+        self.assertEqual((run["volume"], run["size_bytes"], run["product"], run["product_dirty"]), ("v", SIZE, SHA, 0), run)
+        self.assertEqual(run["errors"], [])
+
+    def test_a_restore_targets_size_is_its_sources(self):
+        h = self.hist(("create", "src", {"size_bytes": SIZE}, "ok"), ("restore", "tgt", {"source": "src", "snapshot": "s1"}, "ok"))
+        run = self.summary_of(h, self.BUILD, volume="tgt")
+        self.assertEqual(run["size_bytes"], SIZE, run)
+
+    def test_missing_or_ambiguous_records_leave_the_identity_unset(self):
+        for name, h in (("no create", self.hist()),
+                        ("only a refused create", self.hist(("create", "v", {"size_bytes": SIZE}, "refused"))),
+                        ("two ok creates", self.hist(("create", "v", {"size_bytes": SIZE}, "ok"), ("create", "v", {"size_bytes": 2 * SIZE}, "ok"))),
+                        ("no size", self.hist(("create", "v", {}, "ok")))):
+            run = self.summary_of(h, self.BUILD)
+            self.assertIsNone(run["size_bytes"], name)
+            self.assertTrue(run["errors"], name)
+        # a refused create beside the ok one (chunk-lifecycle's reserved-name step) does not count
+        run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok"), ("create", "v", {"size_bytes": SIZE}, "refused")), self.BUILD)
+        self.assertEqual(run["size_bytes"], SIZE, run)
+        for build in ("runner %s dirty=0\n" % SHA, "product nothex dirty=0\n", "product %s dirty=0\nproduct %s dirty=0\n" % (SHA, SHA)):
+            run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok")), build)
+            self.assertIsNone(run["product"], build)
+            self.assertTrue(run["errors"], build)
+        run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok")), "product %s dirty=3\n" % SHA)
+        self.assertEqual((run["product"], run["product_dirty"]), (SHA, 3))
+
+    def test_the_records_need_the_summary(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ca.main(["s", "c", "h", "v", "--write-pause", "--history", "x"])
 
 
 if __name__ == "__main__":
