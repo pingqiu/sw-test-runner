@@ -1045,8 +1045,9 @@ type Executor struct {
 	Process func(ctx context.Context, actx *tr.ActionContext, act tr.Action, node Runner, name string) (Subject, string)
 	// BeforeStart, when set, checks a process's argv on its node before the
 	// launch: an error refuses the start with nothing launched; the values
-	// it returns join the step's result.
-	BeforeStart func(ctx context.Context, node Runner, argv []string) (map[string]string, error)
+	// it returns join the step's result. actx is the action's context (the
+	// run's configuration, such as its build directories).
+	BeforeStart func(ctx context.Context, actx *tr.ActionContext, node Runner, argv []string) (map[string]string, error)
 }
 
 // Handlers returns one handler per declared action, by its name.
@@ -1074,6 +1075,7 @@ func (x *Executor) Handler(name string) tr.ActionHandlerFunc {
 // scope holds what templates may name for one step.
 type scope struct {
 	ctx      context.Context
+	actx     *tr.ActionContext // the action's context (nil in a resolver's scope)
 	node     Runner
 	vals     map[string]string
 	subjects map[string]Subject
@@ -1296,7 +1298,7 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	s := &scope{ctx: ctx, node: node, vals: map[string]string{}, subjects: map[string]Subject{}, params: act.Params, scripts: x.File.scripts}
+	s := &scope{ctx: ctx, actx: actx, node: node, vals: map[string]string{}, subjects: map[string]Subject{}, params: act.Params, scripts: x.File.scripts}
 	expect := act.Params["expect"]
 	if expect != "" && expect != tr.OutcomeRefused && expect != ExpectNotOK {
 		return nil, fmt.Errorf("%s: expect %q; a step may declare only %q or %q", name, expect, tr.OutcomeRefused, ExpectNotOK)
