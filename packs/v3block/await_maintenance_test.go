@@ -39,12 +39,13 @@ func lastPass(at int64, errText string) map[string]any {
 }
 
 // The product's wall clock in these controls: a pass that started after the delete's invoke (after) or long before it
-// (before); old is a pass that ended before the run.
+// (before); old is a pass that ended before the run. A day apart from the package's start, so the order holds however
+// late in a test run these controls run.
 var (
 	wallNow = time.Now().UnixNano()
-	after   = wallNow + int64(5*time.Second)
-	before  = wallNow - int64(time.Hour)
-	old     = wallNow - int64(2*time.Hour)
+	after   = wallNow + int64(24*time.Hour)
+	before  = wallNow - int64(24*time.Hour)
+	old     = wallNow - int64(48*time.Hour)
 )
 
 func idle(passes int64, at int64, errText string) map[string]any {
@@ -319,7 +320,9 @@ func TestAwaitMaintenanceHolderIdentity(t *testing.T) {
 }
 
 func TestAwaitMaintenanceSinceAndParams(t *testing.T) {
-	n := (&fakeNode{}).on("status/durable", maintStatus("P1", idle(4, after, "")))
+	// since names the trigger; the baseline is then the last observation at or before it, or (as here, the history's
+	// observation being later than 5 ns) the first poll, after which a pass ends
+	n := (&fakeNode{}).on("status/durable", maintStatus("P1", idle(4, old, "")), maintStatus("P1", idle(5, after, "")))
 	out, r, err := probeRun(t, n, map[string]string{"since": "5"}, nil)
 	if err != nil || out["value"] != tr.OutcomeOK || r["trigger"] != "since" || r["trigger_mono_ns"] != 5.0 {
 		t.Fatalf("%v %v %v", out, err, r)
