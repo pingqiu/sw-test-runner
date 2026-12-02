@@ -25,7 +25,8 @@ NEW = '39bcac400827d471c3c9ed1bcea354340675e04a'
 NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary '
          '(version %d; this binary reads only the v1.0 format)')
 OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
-       'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean'}
+       'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean',
+       'finalize_format': 'FormatGate.Finalize', 'retire_host': 'FormatGate.RetireHost', 'force_move': 'HolderInterface.ForcedMove'}
 
 
 class H:
@@ -42,9 +43,9 @@ class H:
 
     def op(self, verb, vol, args=None, outcome='ok', result=None):
         """An operation of verb on vol (a restart names its volume in args)."""
-        v = '' if verb in ('restart', 'kill') else vol
+        v = '' if verb in ('restart', 'kill', 'finalize_format', 'retire_host') else vol
         a = dict(args or {})
-        if verb in ('restart', 'kill'):
+        if verb in ('restart', 'kill') and vol != 'blockmaster':
             a.setdefault('process', 'blockvolume:0')
             a.setdefault('volume', vol)
         inv = self.add({'kind': 'invoke', 'client': 'c1', 'op': OPS[verb], 'verb': verb, 'volume': v, 'args': a})
@@ -65,10 +66,17 @@ class H:
                   'result': {'name': name, 'product_sha': sha, 'from': '/work/bin/' + ('new' if sha == NEW else 'old')}})
         return self
 
-    def obs(self, vol, gen=None, version=None, refusal=None, show_error=None, state=''):
+    def obs(self, vol, gen=None, version=None, refusal=None, show_error=None, state='', level=None, behind=False, assigned=None, epoch=1):
+        """An observation of vol; level (0 or 1) records the holder's layer
+        as the format gate's build reports it (chunk_stats FormatV11 and
+        FormatLevelBehindVolume), assigned its /status FormatLevel."""
         res = {}
+        if level is not None:
+            res['chunk_stats'] = {'CutSeq': 1, 'FormatV11': bool(level) or behind, 'FormatLevelBehindVolume': behind}
+        if assigned is not None:
+            res['format_level'] = assigned
         if gen is not None:
-            res['head'] = {'gen': gen, 'epoch': 1, 'holder': 'a-%s/r1' % vol, 'state': state}
+            res['head'] = {'gen': gen, 'epoch': epoch, 'holder': 'a-%s/r1' % vol, 'state': state}
         if version is not None:
             res['head_version'] = version
         if refusal is not None:
@@ -77,6 +85,29 @@ class H:
             res['show_error'] = show_error
         self.add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'result': res})
         return self
+
+    def header(self, cell):
+        self.add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': {'product_loop_interval': '', 'upgrade_cell': cell}})
+        return self
+
+    def finalize(self, outcome='ok', level=1, already=False, hosts=None, detail=None):
+        if outcome == 'ok':
+            res = {'exit': 0, 'format_level': level, 'already': already}
+        elif hosts is not None:
+            res = {'exit': 1, 'reason': 'hosts_too_old', 'hosts_too_old': list(hosts), 'hosts_no_report': [],
+                   'detail': 'format finalize refused: registered hosts do not read format level 1: ' + ', '.join('%s (no report)' % x for x in hosts)}
+        else:
+            res = {'exit': 1, 'detail': detail or 'sw-block: cluster finalize-format: dial: refused'}
+        return self.op('finalize_format', '', {}, outcome, res)
+
+    def retire(self, server, outcome='ok'):
+        return self.op('retire_host', '', {'server': server}, outcome, {'exit': 0 if outcome == 'ok' else 1})
+
+    def force_move(self, vol, target, dry=True, outcome='refused', detail=None):
+        res = {'exit': 0 if dry else 1}
+        if detail is not None:
+            res['detail'] = detail
+        return self.op('force_move', vol, {'target_host': target, 'target_server': target, 'dry_run': dry, 'request': vol + '-force-1', 'confirm': vol + '@1'}, outcome, res)
 
     def lines(self):
         return [json.dumps(r) for r in self.recs + [{'seq': len(self.recs) + 1, 'kind': 'end', 'mono_ns': (len(self.recs) + 1) * 1000000}]]
@@ -88,14 +119,15 @@ def upgraded(v1_commit='ok', v2_restart_after_cut=False):
     version 1 at a snapshot (answered v1_commit); v2 made under v1.1,
     version 1 at its first cut (with v2_restart_after_cut, its holder
     restarted between that cut and the next observation); v2 moved to host
-    slot 1; v1's holder stopped."""
+    slot 1; v1's holder stopped. Each new-build holder is observed attached
+    at format level 1 (the level UP judges a commit by)."""
     h = H()
     h.op('create', 'v1').attach('v1', 'a-v1', OLD)
     h.obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
     h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', NEW)
     h.install('sw-block', NEW).install('v3ctl', NEW)
-    h.obs('v1', 11, 0).op('snapshot', 'v1', {'name': 's4'}, v1_commit).obs('v1', 15, 1)
-    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0).op('cut', 'v2')
+    h.obs('v1', 11, 0, level=1).op('snapshot', 'v1', {'name': 's4'}, v1_commit).obs('v1', 15, 1)
+    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=1).op('cut', 'v2')
     if v2_restart_after_cut:
         h.op('kill', 'v2').restart('v2', NEW)
     h.obs('v2', 4, 1)
@@ -142,17 +174,39 @@ def up(lines):
 
 
 class FirstChangedCommit(unittest.TestCase):
-    """Every record the new build commits is version 1: the first changed
-    commit (a delta cut) on an upgraded volume included."""
+    """A record the new build commits follows the level its holder attached
+    at: version 1 at level 1 (the first changed commit, a delta cut, on an
+    upgraded volume included), version 0 at level 0; no level recorded is
+    UNKNOWN, never PASS."""
 
-    def history(self, version_after, gen_after=13, holder=NEW, verb='cut'):
+    def history(self, version_after, gen_after=13, holder=NEW, verb='cut', level=1, behind=False):
         h = H()
         h.op('create', 'v1').attach('v1', 'a-v1', OLD)
         h.obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
         h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', holder)
-        h.install('sw-block', NEW).obs('v1', 11, 0)
+        h.install('sw-block', NEW).obs('v1', 11, 1 if behind else 0, level=level, behind=behind)
         h.op(verb, 'v1', {'name': 's3'} if verb == 'snapshot' else None).obs('v1', gen_after, version_after)
         return h
+
+    def test_red_a_version_1_head_committed_at_level_0(self):
+        r = up(self.history(1, level=0).lines())
+        self.assertEqual(r['verdict'], 'FAIL', r)
+        self.assertTrue(any('cut seq' in x and 'attached at format level 0' in x and 'not version 0' in x for x in r['findings']), r['findings'])
+
+    def test_a_version_0_head_committed_at_level_0_passes_this_rule(self):
+        r = up(self.history(0, level=0).lines())
+        self.assertFalse(any('not version 0' in x or 'not version 1' in x for x in r['findings']), r['findings'])
+
+    def test_no_level_recorded_is_unknown_never_pass(self):
+        for version in (0, 1):
+            r = up(self.history(version, level=None).lines())
+            self.assertFalse(any('not version' in x for x in r['findings']), r['findings'])
+            self.assertTrue(any('records the format level it attached at: not judged' in x for x in r['findings']), r['findings'])
+
+    def test_behind_a_version_1_head_is_noted_not_judged_as_level_0(self):
+        r = up(self.history(1, level=0, behind=True).lines())
+        self.assertFalse(any('not version' in x for x in r['findings']), r['findings'])
+        self.assertTrue(any('behind a version-1' in x for x in r['findings']), r['findings'])
 
     def test_red_a_changed_delta_cut_left_version_0(self):
         r = up(self.history(0).lines())
@@ -172,7 +226,7 @@ class FirstChangedCommit(unittest.TestCase):
         self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
 
     def test_the_old_builds_commit_is_not_judged(self):
-        r = up(self.history(0, holder=OLD).lines())
+        r = up(self.history(0, holder=OLD, level=None).lines())
         self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
 
 
@@ -358,16 +412,19 @@ class RealRun(unittest.TestCase):
         # v1's HEAD gen is 15 before and after, v2 has no new-CLI observation
         # between the CLI's reinstall and the new holder's attach (UNKNOWN,
         # named); item 4: the three old starts carry no exit status (the
-        # history predates it): UNKNOWN each. Item 1b: the run's v1.1
-        # candidate predates the fix that makes every v1.1 HEAD write version
-        # 1, so snapshot s3 under the new build advanced v1's HEAD and left
-        # it version 0: FAIL, the one violation. So FAIL, never PASS.
+        # history predates it): UNKNOWN each. Item 1b: the run's builds
+        # predate the format gate, so no observation records the level a
+        # holder attached at: each of the new build's three changed commits
+        # (snapshots s3 and s4 of v1, v2's first cut) is UNKNOWN, named, and
+        # none is judged (s3 left v1's HEAD version 0, which judged at level
+        # 1 was this history's one violation before the gate). So UNKNOWN,
+        # never PASS.
         v = up(self.lines())
-        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
         viol = [f for f in v['findings'] if hc.kind_of(f) == 'violation']
-        self.assertEqual(len(viol), 1, viol)
-        self.assertTrue('v1' in viol[0] and 'snapshot seq' in viol[0] and 'not version 1' in viol[0], viol)
+        self.assertEqual(viol, [])
         unknown = [f for f in v['findings'] if getattr(f, 'case', None) == 'unknown_unobserved']
+        self.assertEqual(sum('records the format level it attached at: not judged' in f for f in unknown), 3, unknown)
         self.assertEqual(sum('no exit status recorded' in f for f in unknown), 3, unknown)
         self.assertEqual(sum('v2' in f and 'HEAD gen across the old build' in f for f in unknown), 1, unknown)
         self.assertFalse(any('v1' in f and 'HEAD gen across the old build' in f for f in unknown), unknown)
@@ -380,10 +437,250 @@ class RealRun(unittest.TestCase):
         v = up(self.lines(exits=(75, 1, 1)))
         self.assertEqual(v['verdict'], 'FAIL', v)
         viol = [f for f in v['findings'] if hc.kind_of(f) == 'violation']
-        self.assertEqual(len(viol), 4, viol)   # the three starts, and item 1b's snapshot (above)
-        self.assertEqual(sum('not version 1' in f for f in viol), 1, viol)
+        self.assertEqual(len(viol), 3, viol)   # the three starts (item 1b: not judged, above)
         self.assertEqual(sum('v2' in f and 'exit status 75' in f for f in viol), 1, viol)
         self.assertEqual(sum('v1' in f and 'exit status 1' in f for f in viol), 2, viol)
+
+
+TOO_OLD = ('move target node "%s" reads format level 0 (the lowest of its processes); '
+           "the cluster's format level is 1 (binary_too_old)")
+NO_REPORT = "move target node \"%s\" has not reported its format read level; the cluster's format level is 1"
+
+
+def rolling(seed=None):
+    """The rolling cell (gate row 5), as the scenario runs it: slot 0 (a-*)
+    keeps the old build, the master, CLI and slot 1 (b-*) the new; v1 made
+    by the old build, moved to slot 1 (the new build at level 0 commits a
+    version-0 HEAD) and back to slot 0 on the old build; v2 made on slot 0
+    by the old build, moved to slot 1, then failed over to slot 0 and
+    started there by the old build. No finalize. seed(h, step) may replace
+    a step."""
+    seed = seed or (lambda h, step: False)
+    h = H().header('rolling')
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+    h.install('blockmaster', NEW).install('sw-block', NEW).install('v3ctl', NEW)
+    h.op('create', 'v2').attach('v2', 'a-v2', OLD).obs('v2', 2, 0).op('cut', 'v2').obs('v2', 4, 0)
+    h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', NEW).obs('v1', 6, 0, level=0, assigned=0, epoch=2)
+    if not seed(h, 'v1 new cut'):
+        h.op('cut', 'v1').obs('v1', 8, 0, level=0, assigned=0, epoch=2)
+    h.op('move', 'v1', {'from': 'b-v1', 'to': 'a-v1'})
+    if not seed(h, 'v1 old start'):
+        h.attach('v1', 'a-v1', OLD)
+    h.obs('v1', 10, 0, epoch=3)
+    h.op('move', 'v2', {'from': 'a-v2', 'to': 'b-v2'}).attach('v2', 'b-v2', NEW).obs('v2', 6, 0, level=0, assigned=0, epoch=2)
+    h.op('cut', 'v2').obs('v2', 8, 0, level=0, assigned=0, epoch=2)
+    h.op('kill', 'v2')
+    if not seed(h, 'failover preview'):
+        h.force_move('v2', 'a-v2', True, 'refused', detail='forced move not admitted: the holder lease has not expired; admissible at 2026-12-01T00:00:00Z, master clock')
+    h.force_move('v2', 'a-v2', True, 'ok').force_move('v2', 'a-v2', False, 'ok')
+    h.attach('v2', 'a-v2', OLD).obs('v2', 9, 0, epoch=3)
+    return h
+
+
+def finalize_cell(seed=None):
+    """The finalize cell (gate row 6), as the scenario runs it: v1 made by
+    the old build on a-v1 and moved to b-v1 on the old build; v2 made on
+    a-v2 by the new build (level 0); the finalize refused naming the old
+    hosts; b-v2 (never used) retired; refused again; v1's holder upgraded in
+    place on b-v1 (level 0, a version-0 cut); a-v1 retired; the finalize ok,
+    then already; v1 and v2 attached again at level 1 and cut (version 1);
+    the master restarted (every host registered again), the finalize
+    already; then a-v1, a late old host, as v1's move target: a dry run and
+    a failover (its holder killed), each refused by the format gate, and
+    v1's holder started again where it was."""
+    seed = seed or (lambda h, step: False)
+    h = H().header('finalize')
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+    h.install('blockmaster', NEW).install('sw-block', NEW).install('v3ctl', NEW)
+    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=0, assigned=0).op('cut', 'v2').obs('v2', 4, 0, level=0, assigned=0)
+    h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', OLD).obs('v1', 6, 0, epoch=2)
+    if not seed(h, 'first finalize'):
+        h.finalize('refused', hosts=['a-v1', 'b-v1', 'b-v2'])
+    h.retire('b-v2').finalize('refused', hosts=['a-v1', 'b-v1'])
+    h.op('move', 'v1', {'from': 'b-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', NEW).obs('v1', 8, 0, level=0, assigned=0, epoch=3)
+    h.op('cut', 'v1').obs('v1', 10, 0, level=0, assigned=0, epoch=3)
+    if not seed(h, 'retire a-v1'):
+        h.retire('a-v1')
+    if not seed(h, 'ok finalize'):
+        h.finalize('ok')
+    h.finalize('ok', already=True)
+    h.op('move', 'v1', {'from': 'b-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', NEW)
+    if not seed(h, 'v1 level obs'):
+        h.obs('v1', 12, 0, level=1, assigned=1, epoch=4)
+    h.op('cut', 'v1')
+    if not seed(h, 'v1 cut obs'):
+        h.obs('v1', 14, 1, level=1, assigned=1, epoch=4)
+    h.op('move', 'v2', {'from': 'a-v2', 'to': 'a-v2'}).attach('v2', 'a-v2', NEW).obs('v2', 6, 0, level=1, assigned=1, epoch=2)
+    h.op('cut', 'v2').obs('v2', 8, 1, level=1, assigned=1, epoch=2)
+    h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW})
+    if not seed(h, 'after restart'):
+        h.finalize('ok', already=True)
+    h.obs('v1', 14, 1, level=1, assigned=1, epoch=4)
+    if not seed(h, 'preview'):
+        h.force_move('v1', 'a-v1', True, 'refused', detail='forced move not admitted: ' + NO_REPORT % 'a-v1')
+    if not seed(h, 'after preview'):
+        h.obs('v1', 14, 1, level=1, assigned=1, epoch=4)
+    if not seed(h, 'failover'):
+        h.op('kill', 'v1').force_move('v1', 'a-v1', False, 'refused', detail='sw-block ops workspace force-move: ' + NO_REPORT % 'a-v1')
+    h.restart('v1', NEW).obs('v1', 14, 1, level=1, assigned=1, epoch=4)
+    return h
+
+
+class FormatGateRefusal(unittest.TestCase):
+    """The format gate's move-target refusal (product #933): the two texts,
+    naming the server; nothing else. And the levels an observation records."""
+
+    def test_the_two_forms(self):
+        self.assertEqual(pb.format_refusal('forced move not admitted: ' + TOO_OLD % 'b-v1'), ('binary_too_old', 'b-v1', 1))
+        self.assertEqual(pb.format_refusal('x: ' + NO_REPORT % 'a-v1'), ('no_report', 'a-v1', 1))
+
+    def test_not_that_refusal(self):
+        for t in (None, 1, '', 'forced move not admitted: the lease has not expired', 'binary_too_old',
+                  'move target node "b-v1" shares the authority store\'s file system (strict journal isolation)',
+                  TOO_OLD.replace('(binary_too_old)', '')):
+            self.assertIsNone(pb.format_refusal(t), t)
+
+    def test_attach_level(self):
+        def o(st):
+            return {'result': {'chunk_stats': st}}
+        self.assertEqual(pb.attach_level(o({'FormatV11': True})), (1, False))
+        self.assertEqual(pb.attach_level(o({'FormatV11': True, 'FormatLevelBehindVolume': True})), (0, True))
+        self.assertEqual(pb.attach_level(o({'FormatV11': False})), (0, False))
+        for st in ({}, {'FormatV11': 1}, {'FormatV11': None}, None):
+            self.assertIsNone(pb.attach_level(o(st)), st)
+        self.assertEqual(pb.assigned_level({'result': {'format_level': 1}}), 1)
+        for v in (None, True, -1, '1'):
+            self.assertIsNone(pb.assigned_level({'result': {'format_level': v}}), v)
+
+
+class GateRow5(unittest.TestCase):
+    """Row 5, the rolling upgrade before any finalize: no version-1 HEAD,
+    no level above 0, no format gate refusal, no stranded volume."""
+
+    def fails(self, h, text):
+        v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(text in f for f in v['findings']), (text, v['findings']))
+        return v
+
+    def test_the_rolling_cell_passes(self):
+        v = up(rolling().lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('row 5: ' in f and '2 old-build start(s)' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_version_1_head_at_level_0(self):
+        v = self.fails(rolling(seed=lambda h, s: s == 'v1 new cut' and bool(h.op('cut', 'v1').obs('v1', 8, 1, level=0, assigned=0, epoch=2))),
+                       'a version-1 HEAD at format level 0')
+        self.assertTrue(any('not version 0' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_level_above_0_before_any_finalize(self):
+        self.fails(rolling(seed=lambda h, s: s == 'v1 new cut' and bool(h.op('cut', 'v1').obs('v1', 8, 0, level=0, assigned=1, epoch=2))),
+                   'assigned format level 1 before any finalize')
+
+    def test_red_a_stranded_volume(self):
+        self.fails(rolling(seed=lambda h, s: s == 'v1 old start' and bool(h.attach('v1', 'a-v1', OLD, 'refused', detail='refused'))),
+                   'a stranded volume before the finalize')
+
+    def test_an_old_start_answered_unknown_is_unknown(self):
+        v = up(rolling(seed=lambda h, s: s == 'v1 old start' and bool(h.attach('v1', 'a-v1', OLD, 'unknown', detail='timeout'))).lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('its answer is unknown' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_format_gate_refusal_before_any_finalize(self):
+        self.fails(rolling(seed=lambda h, s: s == 'failover preview' and bool(
+            h.force_move('v2', 'a-v2', True, 'refused', detail='forced move not admitted: ' + TOO_OLD % 'a-v2'))),
+            "answered the format gate's refusal before any finalize")
+
+    def test_not_exercised_without_an_old_start_after_a_new_commit(self):
+        h = H().header('rolling')
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0).install('blockmaster', NEW)
+        v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['fail_kind'], 'coverage', v)
+        self.assertTrue(any('row 5 (no stranded volume before the finalize) not exercised' in f for f in v['findings']), v['findings'])
+
+    def test_the_back_cells_items_are_not_the_gate_cells(self):
+        v = up(rolling().lines())
+        self.assertFalse(any('no back cell' in f for f in v['findings']), v['findings'])
+
+
+class GateRow6(unittest.TestCase):
+    """Row 6, the finalize: refused naming each old host while one is
+    registered; once ok, the level is 1 and never lower; a move or failover
+    to an old host is refused by the format gate and the volume stays."""
+
+    def fails(self, h, text):
+        v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(text in f for f in v['findings']), (text, v['findings']))
+        return v
+
+    def test_the_finalize_cell_passes(self):
+        v = up(finalize_cell().lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('row 6: 2 refused finalize(s) naming an old host, 3 start(s) after the finalize, 2 move(s) to an old host' in f
+                            for f in v['findings']), v['findings'])
+
+    def test_red_finalize_ok_with_an_old_host_registered(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'first finalize' and bool(h.finalize('ok'))),
+                   'answered ok with the old host(s) a-v1, b-v1 registered')
+
+    def test_red_finalize_ok_before_the_old_host_is_retired(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'retire a-v1'), 'answered ok with the old host(s) a-v1 registered')
+
+    def test_red_a_refusal_that_does_not_name_the_old_host(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'first finalize' and bool(h.finalize('refused', hosts=['b-v2']))),
+                   'refused without naming the old host(s) a-v1, b-v1')
+
+    def test_red_level_lowered_a_later_finalize_refused(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'after restart' and bool(h.finalize('refused', hosts=['a-v1']))),
+                   'the format level dropped below 1')
+
+    def test_red_level_lowered_then_raised_again(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'after restart' and bool(h.finalize('ok'))), 'raised the format level again')
+
+    def test_red_level_lowered_a_holder_after_the_finalize_at_level_0(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'v1 level obs' and bool(h.obs('v1', 12, 0, level=0, assigned=0, epoch=4))),
+                   'attached at format level 0')
+
+    def test_red_a_version_0_commit_at_level_1(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'v1 cut obs' and bool(h.obs('v1', 14, 0, level=1, assigned=1, epoch=4))),
+                   'a HEAD committed at level 1 is not version 1')
+
+    def test_red_a_move_to_an_old_host_accepted(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'preview' and bool(h.force_move('v1', 'a-v1', True, 'ok'))), 'was accepted')
+
+    def test_red_a_refusal_that_is_not_the_typed_one(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'preview' and bool(
+            h.force_move('v1', 'a-v1', True, 'refused', detail='forced move not admitted: the lease has not expired'))),
+            "not by the format gate's typed refusal")
+
+    def test_red_a_refusal_naming_another_host(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'preview' and bool(
+            h.force_move('v1', 'a-v1', True, 'refused', detail='forced move not admitted: ' + TOO_OLD % 'b-v9'))),
+            'naming b-v9, not its target')
+
+    def test_red_the_volume_did_not_stay(self):
+        self.fails(finalize_cell(seed=lambda h, s: s == 'after preview' and bool(h.obs('v1', 15, 1, level=1, assigned=1, epoch=5))),
+                   'did not stay where it was')
+
+    def test_the_binary_too_old_form_is_judged(self):
+        v = up(finalize_cell(seed=lambda h, s: s == 'preview' and bool(
+            h.force_move('v1', 'a-v1', True, 'refused', detail='forced move not admitted: ' + TOO_OLD % 'a-v1'))).lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('refused (binary_too_old)' in f for f in v['findings']), v['findings'])
+
+    def test_an_unknown_finalize_is_never_pass(self):
+        v = up(finalize_cell(seed=lambda h, s: s == 'ok finalize' and bool(h.finalize('unknown'))).lines())
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('answered unknown: the format level after it is not known' in f for f in v['findings']), v['findings'])
+
+    def test_not_exercised_without_a_move_to_an_old_host(self):
+        # The same cell with no dry run and no failover to a-v1.
+        v = up(finalize_cell(seed=lambda h, s: s in ('preview', 'failover')).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['fail_kind'], 'coverage', v)
+        self.assertTrue(any('no a move or failover to an old host' in f for f in v['findings']), v['findings'])
 
 
 class NamedOnly(unittest.TestCase):

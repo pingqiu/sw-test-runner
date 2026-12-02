@@ -67,6 +67,12 @@ of a kill. Numbers and names a page states live in checks.json, not here.
                                 UP: the versioned record's name and its version's result field, for findings
   newer_version_refusal(obs)    UP: N when the show answered the typed newer-version refusal, else None
   FINAL_START_STATUSES          UP: the holder's exit statuses its unit never restarts
+  attach_level(obs)             UP: (level, behind) the observed holder's layer attached at, or None
+  assigned_level(obs)           UP: the format level of the observed holder's latest assignment, or None
+  FINALIZE_VERB, RETIRE_VERB    UP: the format gate's operator operations
+  GATE_CELLS                    UP: the upgrade cells of the format gate's rows (run_header upgrade_cell)
+  format_refusal(text)          UP: (form, server, level) of the format gate's move-target refusal in an answer, or None
+  BINARY_TOO_OLD                UP: the token every binary_too_old refusal text carries
 """
 import json
 import os
@@ -1826,6 +1832,65 @@ def newer_version_refusal(obs):
         return None
     m = NEWER_VERSION_MESSAGE.fullmatch(se['message'])
     return int(m.group(1)) if m else None
+
+
+# The format gate (product #933, read at its head f78d55a8): the cluster's
+# format level (0 until the operator's finalize, then 1, never lower), the
+# level each assignment carries, and the level a holder's layer attached at.
+# The layer decides once at attach (core/storage/chunk_v11_format.go:10-38,
+# chunk_layer.go:346-375): at level 1 it runs the v1.1 format; at level 0 it
+# runs v1.0, unless HEAD is already version 1, when it runs v1.1 "behind"
+# the volume; /status/durable Chunk.Stats says which (chunk_seam.go:535-540:
+# FormatV11, FormatLevelBehindVolume), recorded in the observation's
+# chunk_stats. /status FormatLevel is the latest assignment's level
+# (frontend/types.go:39-42), recorded as format_level.
+FINALIZE_VERB = 'finalize_format'
+RETIRE_VERB = 'retire_host'
+GATE_CELLS = ('rolling', 'finalize')
+BINARY_TOO_OLD = '(binary_too_old)'
+# The master's refusal of a move, placement or failover target that does
+# not read the cluster's level (core/host/master/format_gate.go:152-162,
+# workspace_service.go:458-459): the target reported a lower read level
+# (binary_too_old), or has reported none (unknown counts as old). Neither
+# carries a typed reason code: the text is the only answer.
+FORMAT_REFUSAL = re.compile(r'move target node "(?P<server>[^"]+)" (?:reads format level \d+ \(the lowest of its processes\); '
+                            r"the cluster's format level is (?P<level>\d+) \(binary_too_old\)"
+                            r"|has not reported its format read level; the cluster's format level is (?P<level2>\d+))")
+
+
+def attach_level(obs):
+    """(level, behind) of the observed holder's layer: level 1 when it runs
+    v1.1 and not behind (attached at level 1), else 0; behind when it runs
+    v1.1 at level 0 over a version-1 HEAD. None when the observation records
+    no FormatV11 (a build before the gate, or no holder answer)."""
+    st = (obs.get('result') or {}).get('chunk_stats')
+    if not isinstance(st, dict) or not isinstance(st.get('FormatV11'), bool):
+        return None
+    behind = st.get('FormatLevelBehindVolume') is True
+    return (1 if st['FormatV11'] and not behind else 0), behind
+
+
+def assigned_level(obs):
+    """The format level of the observed holder's latest assignment (its
+    /status FormatLevel, format_level), or None when not recorded."""
+    v = (obs.get('result') or {}).get('format_level')
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        return None
+    return v
+
+
+def format_refusal(text):
+    """(form, server, level) of the format gate's move-target refusal in an
+    answer's text: form binary_too_old or no_report; None when the text
+    carries neither."""
+    if not isinstance(text, str):
+        return None
+    m = FORMAT_REFUSAL.search(text)
+    if m is None:
+        return None
+    if m.group('level') is not None:
+        return 'binary_too_old', m.group('server'), int(m.group('level'))
+    return 'no_report', m.group('server'), int(m.group('level2'))
 
 
 # The head_commit cases on which the checker reads the next observation.
