@@ -26,12 +26,12 @@ package v3block
 //
 // The product's answers (cmd/sw-block/workspace.go at the runner's pin):
 // a move issued prints "forced move issued: volume V request R: r@E on H ->
-// r@E2 on H2 (kept HEAD gen G, remote LSN L)" (:215) and exits 0, or exits
-// 4 when the move is issued but its lost range is not proven (:171-177); a
+// r@E2 on H2 (kept HEAD gen G, remote LSN L)" (:274) and exits 0, or exits
+// 4 when the move is issued but its lost range is not proven (:225-235); a
 // refusal exits 1 and prints "admissible at <RFC3339Nano>, master clock" when
-// the barrier is the reason (:179-183); 2 refused locally, nothing sent; 3
-// unknown; 5 not authorized, nothing done (:15-22). The --dry-run preview
-// exits 0 whatever its verdict (:219-255): "forced move admitted" or "forced
+// the barrier is the reason (:236-242); 2 refused locally, nothing sent; 3
+// unknown; 5 not authorized, nothing done (:16-23). The --dry-run preview
+// exits 0 whatever its verdict (:278-330): "forced move admitted" or "forced
 // move not admitted[: reason]", and "admissible at ..., master clock" while
 // the barrier holds. A preview that is not admitted is recorded REFUSED (the
 // master would refuse the move now): FM fails a move answered ok before the
@@ -127,14 +127,15 @@ func forceMoveOutcome(dryRun bool, volume, request string, exit int, stdout, std
 
 // forceMoveJSON is the typed answer of `force-move --json` (product #768,
 // cmd/sw-block/workspace.go workspaceForceMoveAnswer and
-// workspaceForceMoveLoss): admitted, until, code, move_id, kept_gen,
+// workspaceForceMoveLoss): admitted, until, code, reason (the master's
+// typed refusal reason, recorded as typed_reason), move_id, kept_gen,
 // kept_lsn and lost_range {proven, after_lsn, until (RFC3339Nano, master
 // clock)}; new_epoch, new_host and new_replica once the product adds them.
 type forceMoveJSON struct {
 	Admitted  bool    `json:"admitted"`
 	Until     string  `json:"until"`
 	Code      string  `json:"code"`
-	Reason    string  `json:"reason"` // the master's typed reason (product #939), e.g. BINARY_TOO_OLD
+	Reason    string  `json:"reason"` // the master's typed reason (product #939; cmd/sw-block/workspace.go:130, :214 at the pin), e.g. BINARY_TOO_OLD
 	MoveID    string  `json:"move_id"`
 	KeptGen   *uint64 `json:"kept_gen"`
 	KeptLSN   *uint64 `json:"kept_lsn"`
@@ -197,7 +198,7 @@ func forceMoveTyped(request string, exit int, stdout, stderr string, textBarrier
 		if a.LostRange != nil {
 			res["lost_range_typed"] = true
 			// Exit 4 is the product's "the lost range is not proven"
-			// (cmd/sw-block/workspace.go:15-22): it wins over the answer's
+			// (cmd/sw-block/workspace.go:16-23): it wins over the answer's
 			// proven, so a contradicting answer never enables an exclusion.
 			res["lost_range_proven"] = a.LostRange.Proven && exit == 0
 			if a.LostRange.AfterLSN != nil {

@@ -79,9 +79,10 @@ func TestChunkOutcomePerOperation(t *testing.T) {
 	// and the HEAD update refused after the reservation committed.
 	const beforeReservation = "layout: delete reservation: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = reserve volume deletion: workspace: deletion refused before persistence: workspace delete: live until 2026-11-26T10:00:00Z: lease live"
 	const afterReservation = "layout: a holder is acting on the volume: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = workspace delete: live until 2026-11-26T10:00:00Z: lease live"
-	// Restore's not_admitted: the foreign-source refusal #710 answers before
-	// any write (its record removed), and the forms that follow the record
-	// write (the "layout store not ready: " wrap).
+	// Restore: the foreign-source refusal answers before any write (its
+	// record removed) with its own code, restore_source_not_own; the
+	// not_admitted forms follow the record write (the "layout store not
+	// ready: " wrap).
 	const foreignRefused = `rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume's chunks: \"v10-s1\"`
 	const foreignAfterRecord = `rpc error: code = FailedPrecondition desc = restore target: layout store not ready: layout: snapshot names another volume's chunks: \"v10-s1\"`
 	const deletingAfterRecord = "rpc error: code = FailedPrecondition desc = restore target: layout store not ready: layout: volume is being deleted"
@@ -93,7 +94,8 @@ func TestChunkOutcomePerOperation(t *testing.T) {
 		"conflict":                {chunkSnapDelStore: "layout: HEAD generation moved"},
 		"target_exists":           {chunkRestore: "create volume: t is bound to another restore request"},
 		"target_live":             {chunkRelease: "layout: the dependent's target is live"},
-		"not_admitted":            {chunkVolumeDelete: beforeReservation, chunkRestore: foreignRefused},
+		"not_admitted":            {chunkVolumeDelete: beforeReservation},
+		"restore_source_not_own":  {chunkRestore: foreignRefused},
 		"snapshot_exists":         {},
 		"snapshot_deleting":       {},
 		"internal":                {},
@@ -128,7 +130,8 @@ func TestChunkOutcomePerOperation(t *testing.T) {
 		{"restore not admitted for another reason after the record write", chunkRestore, body("not_admitted", deletingAfterRecord), tr.OutcomeUnknown},
 		{"restore not admitted with no text", chunkRestore, body("not_admitted", "x"), tr.OutcomeUnknown},
 		{"the foreign-source refusal under another code", chunkRestore, body("internal", foreignRefused), tr.OutcomeUnknown},
-		{"the foreign-source refusal from another operation", chunkVolumeDelete, body("not_admitted", foreignRefused), tr.OutcomeUnknown},
+		{"the foreign-source text under not_admitted: no text is matched", chunkRestore, body("not_admitted", foreignRefused), tr.OutcomeUnknown},
+		{"the foreign-source refusal from another operation", chunkVolumeDelete, body("restore_source_not_own", foreignRefused), tr.OutcomeUnknown},
 		{"release lost its update after the tombstone", chunkRelease, body("conflict", "layout: HEAD generation moved"), tr.OutcomeUnknown},
 		{"eleventh snapshot: the cut committed", chunkSnapshot, body("internal", "layout: at most 10 per volume"), tr.OutcomeUnknown},
 		{"snapshot answered layout_refused: the cut may have committed", chunkSnapshot, body("layout_refused", "x"), tr.OutcomeUnknown},
@@ -374,46 +377,47 @@ func mutant(t *testing.T, f func(*outcomeTable)) []byte {
 	return b
 }
 
-// restoreNotAdmitted is the behaviour a table must give: restore's
-// not_admitted after the target's record write (the "layout store not
-// ready: " form) is unknown; only #710's foreign-source refusal is refused.
-func restoreNotAdmitted(tab outcomeTable) (after, foreign string) {
-	after, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"not_admitted","message":"rpc error: code = FailedPrecondition desc = restore target: layout store not ready: layout: snapshot names another volume's chunks: \"s1\"","retryable":false}`, 1)
-	foreign, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"not_admitted","message":"rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume's chunks: \"s1\"","retryable":false}`, 1)
-	return after, foreign
+// restoreRefusals is the behaviour a table must give: restore's
+// not_admitted (the forms after the target's record write) is unknown,
+// whatever its text; the typed foreign-source refusal, restore_source_not_own,
+// is refused by its code alone.
+func restoreRefusals(tab outcomeTable) (notAdmitted, typed string) {
+	notAdmitted, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"not_admitted","message":"rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume's chunks: \"s1\"","retryable":false}`, 1)
+	typed, _ = chunkOutcomeIn(tab, chunkRestore, `{"code":"restore_source_not_own","message":"x","retryable":false}`, 1)
+	return notAdmitted, typed
 }
 
-// Red control: a table whose restore not_admitted row refuses without its
-// message rule (every FailedPrecondition text) fails, and so does one that
-// keeps the row unknown (the #710 refusal not recognised).
-func TestOutcomeTableRedControlRestoreNotAdmitted(t *testing.T) {
-	if a, f := restoreNotAdmitted(outcomes); a != tr.OutcomeUnknown || f != tr.OutcomeRefused {
-		t.Fatalf("the embedded table: restore not_admitted after the record %s (want unknown), the #710 refusal %s (want refused)", a, f)
+// Red control: a table that refuses restore's not_admitted (by any text)
+// fails, and so does one that keeps restore_source_not_own unknown.
+func TestOutcomeTableRedControlRestoreRefusal(t *testing.T) {
+	if a, f := restoreRefusals(outcomes); a != tr.OutcomeUnknown || f != tr.OutcomeRefused {
+		t.Fatalf("the embedded table: restore not_admitted %s (want unknown), restore_source_not_own %s (want refused)", a, f)
 	}
-	for name, change := range map[string]func(*outcomeRow){
-		"no message rule": func(r *outcomeRow) { r.MessageContains = "" },
-		"kept unknown":    func(r *outcomeRow) { r.MessageContains, r.Outcome = "", tr.OutcomeUnknown },
-	} {
-		b := mutant(t, func(tab *outcomeTable) {
+	for name, change := range map[string]func(*outcomeTable){
+		"the typed refusal kept unknown": func(tab *outcomeTable) {
 			for i, r := range tab.Rows {
-				if r.Action == "restore" && r.Code == "not_admitted" {
-					change(&tab.Rows[i])
+				if r.Action == "restore" && r.Code == "restore_source_not_own" {
+					tab.Rows[i].Outcome = tr.OutcomeUnknown
 				}
 			}
-		})
-		tab, err := loadOutcomes(b)
+		},
+		"not_admitted refused": func(tab *outcomeTable) {
+			tab.Rows = append(tab.Rows, outcomeRow{Action: "restore", Path: "ops chunk restore", Code: "not_admitted", Outcome: tr.OutcomeRefused, Cite: "x.go:1"})
+		},
+	} {
+		tab, err := loadOutcomes(mutant(t, change))
 		if err != nil {
 			t.Fatalf("%s: the changed table should load (its rules hold) and fail on behaviour: %v", name, err)
 		}
-		if a, f := restoreNotAdmitted(tab); a == tr.OutcomeUnknown && f == tr.OutcomeRefused {
-			t.Fatalf("%s: the mutant table passes the restore not_admitted check", name)
+		if a, f := restoreRefusals(tab); a == tr.OutcomeUnknown && f == tr.OutcomeRefused {
+			t.Fatalf("%s: the mutant table passes the restore refusal check", name)
 		}
 	}
 	added := mutant(t, func(tab *outcomeTable) {
-		tab.Rows = append(tab.Rows, outcomeRow{Action: "restore", Path: "ops chunk restore", Code: "not_admitted", Outcome: "unknown", Cite: "x.go:1"})
+		tab.Rows = append(tab.Rows, outcomeRow{Action: "restore", Path: "ops chunk restore", Code: "restore_source_not_own", Outcome: "unknown", Cite: "x.go:1"})
 	})
 	if _, err := loadOutcomes(added); err == nil {
-		t.Fatal("a second restore not_admitted row loaded")
+		t.Fatal("a second restore restore_source_not_own row loaded")
 	}
 }
 

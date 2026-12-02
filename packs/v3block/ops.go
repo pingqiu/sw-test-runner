@@ -79,7 +79,7 @@ func (e opEnv) v3ctl() string { return e.bin + "/v3ctl" }
 
 // cliEnv is the shell prefix that gives sw-block and v3ctl the runner's
 // client certificate for blockmaster's mutual TLS (SW_BLOCK_TLS_CERT, _KEY,
-// _CA: cmd/sw-block/failover.go:28, docs/operator-guide.md:95-96
+// _CA: cmd/sw-block/failover.go:28, docs/operator-guide.md:222-223
 // at the pin; v3ctl dials as the CLI does), from tls_dir's runner.crt,
 // runner.key and ca.crt; "" when tls_dir is unset (a plaintext master).
 func (e opEnv) cliEnv() string {
