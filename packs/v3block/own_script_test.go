@@ -909,7 +909,11 @@ time.sleep(60)`
 // launched" and prints the gone child's pid as its last line of output, so
 // a caller reads its exit status from the waiter's own record
 // (WORK/log/NAME.PID.exit), the status the child exited with. The
-// publication is delayed so the child is gone before spawn reads it.
+// publication is delayed so the child is gone before spawn reads it. The
+// child lives 0.3 s first: the waiter reads its identity and records it
+// before it exits (bash reaps a finished background child on its own, so a
+// child that exits within the identity read leaves nothing to read, and
+// spawn then refuses it as not owned, the other path, with no pid).
 func TestOwnSpawnNamesTheChildThatExitedAtOnce(t *testing.T) {
 	needLinux(t)
 	dir := t.TempDir()
@@ -917,7 +921,7 @@ func TestOwnSpawnNamesTheChildThatExitedAtOnce(t *testing.T) {
 	tok, _ := own(t, nil, "claim", work)
 	tok = strings.TrimSpace(tok)
 	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
-	cmd := exec.Command("bash", ownScript, "spawn", work, tok, "gone", "--log", filepath.Join(work, "log", "gone.log"), "--", "sh", "-c", "exit 75")
+	cmd := exec.Command("bash", ownScript, "spawn", work, tok, "gone", "--log", filepath.Join(work, "log", "gone.log"), "--", "sh", "-c", "sleep 0.3; exit 75")
 	cmd.Env = append(os.Environ(), "OWN_TEST_PUBLISH_DELAY=1")
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
