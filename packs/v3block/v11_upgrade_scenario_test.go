@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -537,5 +538,43 @@ func TestV11RollingAttachesOnlyOnFreshHosts(t *testing.T) {
 				lastOn[vol] = a.Action
 			}
 		}
+	}
+}
+
+// The finalize cell's ok finalize comes past the master's freshness window
+// after the last old-build holder ended (a process holding a volume
+// blocks while its level-0 report is fresh; product finalizeCheck), by a
+// declared wait, and retires no host (a host the volume moved away from is
+// still counted as holding it, so its retire is refused): the step just
+// before the first finalize expected ok is the wait, and the wait's run var
+// exceeds the master's default window (blockmaster --freshness-window,
+// 30 s; the scenario sets no flag).
+func TestV11FinalizeCellWaitsOutTheFreshnessWindow(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := v11Steps(s, "finalize", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fin := -1
+	for i, st := range steps {
+		if st.phase == "gate-finalize" && st.a.Action == "v3_op_retire_host" {
+			t.Errorf("gate-finalize step %d retires %s", i, st.a.Params["server"])
+		}
+		if fin < 0 && st.a.Action == "v3_op_finalize_format" && st.a.Params["expect"] == "" {
+			fin = i
+		}
+	}
+	if fin < 1 {
+		t.Fatal("no finalize expected ok in the finalize cell")
+	}
+	prev := steps[fin-1].a
+	if prev.Action != "exec" || strings.TrimSpace(prev.Params["cmd"]) != "sleep {{ freshness_wait_seconds }}" {
+		t.Errorf("the step before the ok finalize is %s %q, not the wait past the freshness window", prev.Action, prev.Params["cmd"])
+	}
+	if w, err := strconv.Atoi(s.Env["freshness_wait_seconds"]); err != nil || w <= 30 {
+		t.Errorf("freshness_wait_seconds %q: more than the master's 30 s freshness window", s.Env["freshness_wait_seconds"])
 	}
 }

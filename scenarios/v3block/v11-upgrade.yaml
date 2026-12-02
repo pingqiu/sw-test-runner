@@ -26,9 +26,10 @@
 #            after a failover, each onto a host the volume has not run on
 #            (phase gate-rolling).
 #   finalize gate row 6: the finalize refused while a host serving a
-#            volume runs the old build, that host upgraded and the idle
-#            old one retired, the finalize, the store upgrade at the next
-#            attach and cut, and a master restart (phase gate-finalize).
+#            volume runs the old build, that host upgraded, a wait past the
+#            master's freshness window, the finalize, the store upgrade at
+#            the next attach and cut, and a master restart (phase
+#            gate-finalize).
 # clean and unclean run the phases holder-upgrade, finalize-upgrade and
 # after-upgrade (and back-early or back, with run var back); rolling and
 # finalize run their own phase and no other cell's. The run header records
@@ -116,6 +117,11 @@ env:
   # The wait before a forced move (a failover) past the dead holder's lease
   # barrier: the re-grant plus a margin, as T8's.
   move_wait_seconds: "70"
+  # The finalize cell's wait before its ok finalize: the master's freshness
+  # window (blockmaster --freshness-window, 30 s by default; not set here),
+  # past which an ended holder's read-level report no longer counts, plus a
+  # 10 s margin.
+  freshness_wait_seconds: "40"
   # How long the old holder's start on a newer HEAD is given before its
   # restart answers. At level 1 its process is not granted (it reports level
   # 0), so it may wait for its assignment until its own timeout rather than
@@ -368,30 +374,29 @@ phases:
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: rolling}}
 
   # Cell finalize (gate row 6), on the typed answers (product #939: the
-  # finalize's exit code and --json fields) and #952 (the finalize counts
-  # the hosts that hold a placement, a lease or an assignment, or have
-  # reported; an idle unreported host does not block it). The runner's
-  # server ids are per volume and slot (a-<vol>, b-<vol>). v2 is made on
-  # a-v2 by the new build (level 0); v1 moves to b-v1 on the old build. The
-  # finalize is refused (exit 2, reason FORMAT_HOSTS_TOO_OLD), naming b-v1,
-  # which serves v1 on the old build and reports level 0, and a-v1, idle
-  # since v1 moved off it, whose last reported level 0 the master keeps on
-  # its node record; the idle b-v2 never reported and is not counted. v1's
+  # finalize's exit code and --json fields). The runner's server ids are
+  # per volume and slot (a-<vol>, b-<vol>). v2 is made on a-v2 by the new
+  # build (level 0); v1 moves to b-v1 on the old build. The finalize is
+  # refused (exit 2, reason FORMAT_HOSTS_TOO_OLD), naming b-v1, which serves
+  # v1 on the old build, and a-v1 while its ended old holder's report is
+  # still fresh; the idle b-v2 never reported and is not counted. v1's
   # holder is upgraded in place on b-v1 (the seal and move to its own host,
-  # then the new build: still level 0, a version-0 cut); a-v1, idle and
-  # last run by the old build, is retired, which removes its kept level
-  # (an ok finalize with it still registered would be wrong);
-  # the finalize passes, and again answers already. v1 and v2 attach again
-  # (at level 1: the store upgrade) and cut (version 1). The master
-  # restarts (the level is durable) and the finalize answers already. Then
-  # a dry run (typed) of a move of v1 to a-v1, recorded: registered again by
-  # the restart and with no report, a-v1 is placeable at level 1 (product
-  # #942: only a host that reported a lower level is refused, typed
-  # BINARY_TOO_OLD; the grant waits for the process's report), so a forced
-  # move there would be admitted past the barrier and strand v1. A move to
-  # a host that reported an old level is not part of this cell (UP judges
-  # one if a history holds it): the product's own test of placement and
-  # move onto an old host, the grant gate (an old binary's process refused,
+  # then the new build: still level 0, a version-0 cut). The finalize
+  # blocks only on a fresh level-0 report of a process holding a volume
+  # (product finalizeCheck): the cell waits past the master's freshness
+  # window after the last old-build holder ended, retiring no host (a host
+  # the volume moved away from is still counted as holding it, so its
+  # retire is refused); the finalize passes, and again answers already. v1
+  # and v2 attach again (at level 1: the store upgrade) and cut (version 1).
+  # The master restarts (the level is durable) and the finalize answers
+  # already. Then a dry run (typed) of a move of v1 to a-v1, recorded:
+  # registered again by the restart and with no report, a-v1 is placeable
+  # at level 1 (product #942: only a host that reported a lower level is
+  # refused, typed BINARY_TOO_OLD; the grant waits for the process's
+  # report), refused here by the barrier, v1's lease alive. A move to a
+  # host that reported an old level is not part of this cell (UP judges one
+  # if a history holds it): the product's own test of placement and move
+  # onto an old host, the grant gate (an old binary's process refused,
   # typed) and row 3 (an old binary on a v1.1 store refused at the store
   # marker, zero writes) cover it.
   - name: gate-finalize
@@ -420,7 +425,14 @@ phases:
       - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: f0, when: {var: cell, equals: finalize}}
       - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, equals: finalize}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
-      - {action: v3_op_retire_host, node: host, server: a-v1, when: {var: cell, equals: finalize}}
+      # Past the master's freshness window after the last old-build holder
+      # ended (b-v1's, at the in-place upgrade above): no fresh level-0
+      # report of a process holding a volume is left to block the finalize.
+      - action: exec
+        node: host
+        timeout: 3m
+        cmd: sleep {{ freshness_wait_seconds }}
+        when: {var: cell, equals: finalize}
       # The finalize, and a second one: already.
       - {action: v3_op_finalize_format, node: host, when: {var: cell, equals: finalize}}
       - {action: v3_op_finalize_format, node: host, when: {var: cell, equals: finalize}}
