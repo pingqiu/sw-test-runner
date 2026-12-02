@@ -4079,6 +4079,18 @@ def wp(recs):
                 notes.append(Note('%s: its answer says %d ns, %s says %d ns: the larger is judged' % (c['name'], c['ns'], oname, ns)))
                 c['ns'] = max(c['ns'], ns)
             continue
+        # The count may have risen by more cuts than the answers between the
+        # readings and this reading's last cut account for (a capture
+        # interval's cuts, or cuts between readings of a new process): each of
+        # those is a cut whose pause nobody measured. Never a PASS by silence.
+        base = p[2] if p is not None and proc is not None and p[1] == proc else 0
+        measured = sum(1 for e in between if e['cut'] is not None)
+        skipped = (seq - base) - measured - 1
+        if skipped > 0:
+            unknown.append(Coverage('%s: the cut count rose by %d since %s, %d measured by answers and 1 by this reading: '
+                                    '%d cut(s) whose write pause nobody measured'
+                                    % (oname, seq - base, 'observation seq %d' % p[0]['seq'] if base else 'the process start',
+                                       measured, skipped), 'unknown_unobserved'))
         if ns is None:
             unknown.append(Coverage('%s: a cut, its write pause not measured: %s' % (oname, why), 'unknown_unobserved'))
             continue

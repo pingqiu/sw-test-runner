@@ -245,6 +245,39 @@ class Count(unittest.TestCase):
         v = judge(h.end())
         self.assertEqual((v['verdict'], v['judged']), ('PASS', 2), v)
 
+    def test_red_cuts_the_count_skipped_are_unknown(self):
+        # A capture interval's cuts: the count rose 1 -> 4 (three cuts) with
+        # one cut operation between (measured by its answer) and this reading
+        # showing the last: one cut's pause is measured by nobody: UNKNOWN,
+        # never PASS.
+        h = Hist()
+        h.observe('v1', 0)
+        h.cut('v1', 3 * MS)
+        h.observe('v1', 1, 3 * MS)
+        h.cut('v1', 2 * MS)
+        h.observe('v1', 4, 1 * MS)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('1 cut(s) whose write pause nobody measured' in str(x) for x in v['findings']), v['findings'])
+
+    def test_red_a_first_reading_after_several_cuts_is_unknown(self):
+        # No earlier reading: the count says three cuts since the process
+        # started, one answered and one read: one unmeasured.
+        h = Hist()
+        h.cut('v1', 3 * MS)
+        h.observe('v1', 3, 2 * MS)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('1 cut(s) whose write pause nobody measured' in str(x) for x in v['findings']), v['findings'])
+
+    def test_a_skipped_cut_over_w_still_fails(self):
+        # FAIL wins over the unmeasured cuts' UNKNOWN.
+        h = Hist()
+        h.observe('v1', 0)
+        h.cut('v1', 5 * MS)
+        h.observe('v1', 3, 1 * MS)
+        self.assertEqual(judge(h.end())['verdict'], 'FAIL')
+
     def test_a_new_holder_process_restarts_the_count(self):
         h = Hist()
         h.observe('v1', 0)
