@@ -49,9 +49,10 @@ class Hist:
         self.recs.append(r)
         return r['seq']
 
-    def header(self, pattern='perchunk', tags='swblock_lab_bigvol'):
-        self._add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header',
-                   'result': {'product_loop_interval': '', 'scale_pattern': pattern, 'build_tags': tags}})
+    def header(self, pattern='perchunk', tags='swblock_lab_bigvol', **extra):
+        res = {'product_loop_interval': '', 'scale_pattern': pattern, 'build_tags': tags}
+        res.update(extra)
+        self._add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': res})
 
     def launch(self, vol, pid, process_id):
         self.holders[vol] = {'pid': pid, 'start': str(self.ticks()), 'process_id': process_id, 'passes': 0, 'last_pass': None}
@@ -524,11 +525,12 @@ class Peaks(unittest.TestCase):
         self.assertEqual(self.peak(dict(self.A, pid=41, start='100'), dict(self.A, start='801')), 900.0)
 
 
-def small(size, cut_outcome='ok', cut_ms=2000, verify_exit=0, n=0, tags='t1', complete=True, v=1, mem=None):
+def small(size, cut_outcome='ok', cut_ms=2000, verify_exit=0, n=0, tags='t1', complete=True, v=1, mem=None, header=None):
     """A short history: create, attach (holder_memory_limit_mib mem, None:
-    not passed), one cut (its outcome), one verify."""
+    not passed), one cut (its outcome), one verify. header: more run
+    header fields (a product_sha, a runner_sha)."""
     h = Hist()
-    h.header('perchunk', tags)
+    h.header('perchunk', tags, **(header or {}))
     for i in range(1, v):
         h.op('create', 'x%d' % i, {'size_bytes': size})
     h.observe('v1')
@@ -914,6 +916,225 @@ class Main(unittest.TestCase):
             self.assertIn('| projected | 10995116277760 |', md)
             self.assertIn('Fits (projected values are labelled projected; r2 below 0.99 is WEAK):', md)
             self.assertIn(NR, md)
+
+
+def with_write(h):
+    """h with one more operation at its end: a write between observations."""
+    h.op('write', 'v1', {'lba': 0, 'round': 'c9'})
+    h.observe('v1', cut_seq=1, last_cut=LC, dirty=1)
+    return h
+
+
+class BeforeAfter(unittest.TestCase):
+    """The COST-TABLE after column: --before takes the JSON table an earlier
+    invocation wrote (runs on an older build) and prints, per row and size,
+    its value beside this invocation's, their ratio, each side's fits (power
+    and a + b*S) and each side's builds. A row on one side only is shown,
+    never dropped or matched to another."""
+
+    def table(self, d, name, hists, *extra):
+        """The JSON and markdown main() writes for these histories."""
+        paths = []
+        for i, h in enumerate(hists):
+            sub = Path(d, '%s-%d' % (name, i))
+            sub.mkdir()
+            paths.append(h.write(sub))
+        out_j, out_m = str(Path(d, name + '.json')), str(Path(d, name + '.md'))
+        self.assertEqual(vt.main(paths + ['--json', out_j, '--md', out_m] + list(extra)), 0)
+        return out_j, json.loads(Path(out_j).read_text(encoding='utf-8')), Path(out_m).read_text(encoding='utf-8')
+
+    def compare(self, before, after, *extra):
+        with tempfile.TemporaryDirectory() as d:
+            bj, _, _ = self.table(d, 'before', before)
+            return self.table(d, 'after', after, '--before', bj, *extra)[1:]
+
+    @staticmethod
+    def entry(j, op, measure, S=SIZES[0], basis='measured'):
+        es = [e for e in j['comparison'] if (e['op'], e['measure'], e['S'], e['basis']) == (op, measure, S, basis)]
+        assert len(es) == 1, (op, measure, es)
+        return es[0]
+
+    def test_a_before_table_beside_the_after_runs_with_the_ratio(self):
+        j, md = self.compare([small(SIZES[0], cut_ms=2000)], [small(SIZES[0], cut_ms=3000, tags='t2')])
+        e = self.entry(j, 'cut#1', 'wall_ms')
+        self.assertEqual((e['before_value'], e['after_value'], e['ratio_after_before']), (2000.0, 3000.0, 1.5))
+        self.assertEqual((e['before_n'], e['after_n'], e['after'], e['volume'], e['C']), (1, 1, 'attach', 'v1', 'C = S/4MiB'))
+        # The rows' existing fields keep their meaning: the after runs only.
+        self.assertEqual(j['columns'], list(vt.COLUMNS))
+        self.assertEqual({r['run'] for r in j['rows']}, {'r1'})
+        self.assertEqual({r['build_tags'] for r in j['rows']}, {'t2'})
+        line = [l for l in md.splitlines() if l.startswith('| perchunk | cut#1 | attach | v1 |') and '| wall_ms |' in l]
+        self.assertEqual(len(line), 1, md)
+        self.assertIn('| 2000.0 | 3000.0 | 1.5 |', line[0])
+        self.assertEqual(self.entry(j, 'cut#1', 'candidates')['ratio_after_before'], 1.0)
+        # A before value of 0 has no ratio, never an infinity.
+        self.assertEqual((vt.ratio_of(0, 5.0), vt.ratio_of(0.0, 0)), ('before is 0', 'before is 0'))
+        self.assertEqual(vt.ratio_of(NR, 5.0), 'not comparable')
+
+    def test_red_a_row_only_in_before(self):
+        j, md = self.compare([with_write(small(SIZES[0]))], [small(SIZES[0])])
+        e = self.entry(j, 'write#1', 'wall_ms')
+        self.assertEqual((e['before_value'], e['after_value'], e['ratio_after_before'], e['after_fit']), (5.0, 'not in after', 'not in after', 'not in after'))
+        self.assertEqual(e['before_n'], 1)
+        self.assertIn('| write#1 |', md)
+        self.assertIn('not in after', md)
+        # The rows both sides have are still paired.
+        self.assertEqual(self.entry(j, 'cut#1', 'wall_ms')['ratio_after_before'], 1.0)
+
+    def test_red_a_row_only_in_after(self):
+        j, md = self.compare([small(SIZES[0])], [with_write(small(SIZES[0]))])
+        e = self.entry(j, 'write#1', 'wall_ms')
+        self.assertEqual((e['before_value'], e['after_value'], e['ratio_after_before'], e['before_fit']), ('not in before', 5.0, 'not in before', 'not in before'))
+        self.assertIn('not in before', md)
+
+    def test_red_rows_of_another_cohort_are_never_paired(self):
+        # The same cut at another size or another holder memory limit is not
+        # the same row: each side shows it alone.
+        j, _ = self.compare([small(SIZES[0])], [small(SIZES[1])])
+        self.assertEqual(self.entry(j, 'cut#1', 'wall_ms', S=SIZES[0])['after_value'], 'not in after')
+        self.assertEqual(self.entry(j, 'cut#1', 'wall_ms', S=SIZES[1])['before_value'], 'not in before')
+        j, _ = self.compare([small(SIZES[0])], [small(SIZES[0], mem=2048)])
+        es = [e for e in j['comparison'] if (e['op'], e['measure']) == ('cut#1', 'wall_ms')]
+        self.assertEqual(sorted((e['holder_memory_limit_mib'] == 2048, e['before_value'] == 'not in before', e['after_value'] == 'not in after') for e in es),
+                         [(False, False, True), (True, True, False)])
+
+    def test_red_a_shared_or_failed_row_is_not_compared_as_a_value(self):
+        # A refused cut on one side: its timing is not the operation's cost.
+        j, _ = self.compare([small(SIZES[0])], [small(SIZES[0], cut_outcome='refused', cut_ms=1)])
+        e = self.entry(j, 'cut#1', 'wall_ms')
+        self.assertEqual(e['before_value'], 2000.0)
+        self.assertTrue(str(e['after_value']).startswith('not eligible (outcome refused'), e['after_value'])
+        self.assertEqual(e['ratio_after_before'], 'not comparable')
+
+    def test_fits_of_each_side_power_and_affine(self):
+        # After: 500 ms + 2 ms per GiB over three sizes: a + b*S recovers
+        # both; before: one size, nothing fitted.
+        after = [small(s, cut_ms=500 + 2 * (s >> 30)) for s in SIZES]
+        j, md = self.compare([small(SIZES[0])], after)
+        e = self.entry(j, 'cut#1', 'wall_ms', S=SIZES[1])
+        af = e['after_fit']
+        self.assertAlmostEqual(af['affine']['a'], 500.0, places=3)
+        self.assertAlmostEqual(af['affine']['b'] * (1 << 30), 2.0, places=6)
+        self.assertAlmostEqual(af['affine']['r2'], 1.0, places=6)
+        self.assertEqual(af['sizes'], list(SIZES))
+        self.assertLess(af['power']['exponent'], 1.0)   # the floor flattens the power fit
+        self.assertEqual(e['before_fit'], 'not in before')
+        e = self.entry(j, 'cut#1', 'wall_ms', S=SIZES[0])
+        self.assertEqual(e['before_fit']['power'], 'not fitted (1 points)')
+        self.assertEqual(e['before_fit']['affine'], 'not fitted (1 points)')
+        self.assertIn('a 500, b 1.863e-09 (r2 1.000)', md)
+        # Sizes in numeric order, never string order.
+        self.assertEqual([e['S'] for e in j['comparison'] if (e['op'], e['measure']) == ('cut#1', 'wall_ms')], list(SIZES))
+
+    def test_the_affine_fit_on_exact_data(self):
+        a, b, r2 = vt.affine_fit([(s, 2.3 + 0.05 * s) for s in (10, 20, 40, 80)])
+        self.assertAlmostEqual(a, 2.3, places=9)
+        self.assertAlmostEqual(b, 0.05, places=9)
+        self.assertAlmostEqual(r2, 1.0, places=9)
+        a, b, _ = vt.affine_fit([(s, 2.3 + 0.05 * s) for s in SIZES])
+        self.assertAlmostEqual(a, 2.3, places=3)
+        self.assertAlmostEqual(b, 0.05, places=9)
+        # A constant floor: b 0, a the floor (a power fit reads S^0 too).
+        self.assertEqual(vt.affine_fit([(1, 7.0), (2, 7.0), (4, 7.0)])[:2], (7.0, 0.0))
+
+    def test_red_fewer_than_three_points_are_not_fitted(self):
+        self.assertIsNone(vt.affine_fit([(1, 3.0), (2, 4.0)]))
+        self.assertIsNone(vt.affine_fit([(1, 3.0), (1, 4.0), (2, 5.0)]))   # three points, two sizes
+        self.assertEqual(vt.fit_summary([(1, 3.0), (2, 4.0)], ['t1'])['affine'], 'not fitted (2 points)')
+        # Through the projection: two sizes, the power fit and no affine one.
+        rows = vt.rows_of(small(SIZES[0]).recs, 'r1') + vt.rows_of(small(SIZES[1], cut_ms=8000).recs, 'r2')
+        _, fits = vt.project(rows, 10 << 40, 'perchunk')
+        f = [f for f in fits if f['op'] == 'cut#1' and f['measure'] == 'wall_ms'][0]
+        self.assertAlmostEqual(f['exponent'], 1.0, places=6)
+        self.assertEqual(f['affine'], 'not fitted (2 points)')
+        rows += vt.rows_of(small(SIZES[2], cut_ms=32000).recs, 'r3')
+        _, fits = vt.project(rows, 10 << 40, 'perchunk')
+        f = [f for f in fits if f['op'] == 'cut#1' and f['measure'] == 'wall_ms'][0]
+        self.assertAlmostEqual(f['affine']['a'], 0.0, delta=1e-6)
+        self.assertAlmostEqual(f['affine']['b'] * (64 << 30), 2000.0, places=3)
+        self.assertIn('| a + b*S |', vt.markdown(rows, fits))
+
+    def test_the_provenance_of_both_sides(self):
+        before = [small(SIZES[0], header={'product_sha': 'aaa1111', 'runner_sha': 'bbb2222'})]
+        after = [small(SIZES[0], tags='t2', header={'product_sha': 'ccc3333', 'runner_sha': 'ddd4444'})]
+        j, md = self.compare(before, after)
+        self.assertEqual(j['provenance'], [{'run': 'r1', 'product_sha': 'ccc3333', 'runner_sha': 'ddd4444', 'build_tags': 't2', 'from': 'run header'}])
+        self.assertEqual(j['before_provenance'], [{'run': 'r1', 'product_sha': 'aaa1111', 'runner_sha': 'bbb2222', 'build_tags': 't1', 'from': 'run header'}])
+        self.assertIn('| before | r1 | aaa1111 | bbb2222 | t1 | run header |', md)
+        self.assertIn('| after | r1 | ccc3333 | ddd4444 | t2 | run header |', md)
+        # A header without them: not reported, never a guess.
+        j, md = self.compare([small(SIZES[0])], [small(SIZES[0])])
+        self.assertEqual(j['provenance'][0]['product_sha'], NR)
+        self.assertEqual(j['before_provenance'][0]['runner_sha'], NR)
+
+    def test_a_before_table_that_records_no_provenance(self):
+        # A table written before provenance was recorded: its builds come
+        # from its rows' build_tags, its shas are not reported.
+        with tempfile.TemporaryDirectory() as d:
+            bj, b, _ = self.table(d, 'before', [small(SIZES[0], header={'product_sha': 'aaa1111'})])
+            del b['provenance']
+            Path(bj).write_text(json.dumps(b), encoding='utf-8')
+            _, j, md = self.table(d, 'after', [small(SIZES[0])], '--before', bj)
+        self.assertEqual(j['before_provenance'], [{'run': 'r1', 'product_sha': NR, 'runner_sha': NR, 'build_tags': 't1',
+                                                   'from': 'rows (the before table records no provenance)'}])
+        self.assertEqual(self.entry(j, 'cut#1', 'wall_ms')['ratio_after_before'], 1.0)
+
+    def old_table(self, d, hist):
+        """A before table written before the holder memory limit column
+        (the runner set no limit then): the column gone from it."""
+        bj, b, _ = self.table(d, 'before', [hist])
+        b['columns'].remove('holder_memory_limit_mib')
+        for r in b['rows']:
+            del r['holder_memory_limit_mib']
+        Path(bj).write_text(json.dumps(b), encoding='utf-8')
+        return bj
+
+    def test_a_table_without_the_limit_column_pairs_with_a_limit_not_set(self):
+        # The column absent: the runner set no limit, the product default.
+        # An after attach that passed none records "default" (no holder
+        # before it): both are "not set by the runner", one key.
+        with tempfile.TemporaryDirectory() as d:
+            bj = self.old_table(d, small(SIZES[0], cut_ms=2000))
+            _, j, md = self.table(d, 'after', [small(SIZES[0], cut_ms=3000)], '--before', bj)
+        for op, ratio in (('cut#1', 1.5), ('create#1', 1.0), ('attach#1', 1.0)):
+            e = self.entry(j, op, 'wall_ms')
+            self.assertEqual((e['holder_memory_limit_mib'], e['ratio_after_before']), ('not set by the runner', ratio), op)
+        self.assertEqual({e['holder_memory_limit_mib'] for e in j['comparison']}, {'not set by the runner'})
+        self.assertIn('| not set by the runner |', md)
+        # The rows keep their own column: what the attach passed.
+        self.assertEqual({r['holder_memory_limit_mib'] for r in j['rows']}, {'no holder', 'default'})
+
+    def test_red_a_limit_set_never_pairs_with_one_not_set(self):
+        with tempfile.TemporaryDirectory() as d:
+            bj = self.old_table(d, small(SIZES[0]))
+            _, j, _ = self.table(d, 'after', [small(SIZES[0], mem=2048)], '--before', bj)
+        es = [e for e in j['comparison'] if (e['op'], e['measure']) == ('cut#1', 'wall_ms')]
+        self.assertEqual(sorted((str(e['holder_memory_limit_mib']), e['before_value'] == 'not in before', e['after_value'] == 'not in after') for e in es),
+                         [('2048', True, False), ('not set by the runner', False, True)])
+        # A before table WITH the column, its limit "not reported" (a limit
+        # the record did not hold as a number): not the unset key, never paired.
+        h = small(SIZES[0], mem='2048')
+        j, _ = self.compare([h], [small(SIZES[0])])
+        e = [e for e in j['comparison'] if (e['op'], e['measure'], e['holder_memory_limit_mib']) == ('cut#1', 'wall_ms', NR)]
+        self.assertEqual([x['after_value'] for x in e], ['not in after'])
+
+    def test_without_before_only_provenance_is_added(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, j, md = self.table(d, 'only', [small(SIZES[0], header={'product_sha': 'aaa1111'})])
+        self.assertEqual(sorted(j), ['columns', 'fits', 'measures', 'provenance', 'rows'])
+        self.assertTrue(md.startswith('Pattern perchunk'), md[:40])
+        self.assertIn('| this table | r1 | aaa1111 | not reported | t1 | run header |', md)
+        self.assertNotIn('not in before', md)
+
+    def test_red_a_file_that_is_not_a_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            bad = Path(d, 'bad.json')
+            bad.write_text(json.dumps({'fits': []}), encoding='utf-8')
+            sub = Path(d, 'h')
+            sub.mkdir()
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(vt.main([small(SIZES[0]).write(sub), '--before', str(bad)]), 2)
+            self.assertIn('not a v0-table JSON', err.getvalue())
 
 
 class Checkers(unittest.TestCase):

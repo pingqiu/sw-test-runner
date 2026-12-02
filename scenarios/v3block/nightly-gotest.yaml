@@ -1,0 +1,135 @@
+# The nightly row of the product's process-level tests that run on every
+# CI job but do not gate it, because they fail under shared-runner load
+# (.github/process-level-tests.txt marks them nongating): here they run on
+# a quiet lab box, count times each, and gate the row (checker GT).
+#
+# One step, v3_go_test (packs/v3block/gotest.go), builds the package's test
+# binary once with the CI's build tags and runs each named test count
+# times, round by round, each run its own process of that binary in the
+# package directory (-test.count=1 -test.run '^Name$', its own
+# -test.timeout, under timeout -k), as the product CI's
+# .github/scripts/run-named-tests.sh runs a named process-level test, so one
+# run's panic or hang cannot taint the next. Each run is also its own
+# session and process group with its own TMPDIR, and a member of its group
+# still alive after the test binary exits (a leaked child) is signaled by
+# group id, TERM then KILL, and counted in the run's record
+# (leftover_signaled), so a shared box keeps no daemon of a run; a group a
+# cancelled step left is ended from the runner, and the teardown phase ends
+# any recorded group still alive. Each run is read
+# from go tool test2json's events and recorded as it ends; the step's
+# go_test record holds the product commit, the go version and every run.
+# No daemon and no store here: the tests start their own processes (the
+# fencing round tests build blockmaster and blockvolume themselves and need
+# go on PATH, Linux, and nothing else of the CI's job environment).
+#
+# The run timeout, run_timeout_seconds (the test binary's -test.timeout;
+# the outer kill fires 60 s later): 900, the product CI's own per-process
+# bound for these tests (TEST_TIMEOUT 15m in .github/workflows/test.yml).
+# Read from the tests (cmd/blockvolume/fence_heal_integration_test.go and
+# the harness in planned_handoff_integration_test.go), their bounded waits
+# on the longer path (the rejoin) sum to 576 s of polls (30 lock, 60
+# primary at 1, 90 peers healthy, 30 gate, 60 + 30 + 30 fencing round, 60
+# heal, 60 primary at 2, 6 pause, 120 rejoin); with every NVMe command at
+# its 60 s deadline and every daemon at its 15 s stop the worst passing path
+# is longer (about 20 minutes), but such a run fails at its first late
+# command anyway. The CI measures 13.4 s and 17.0 s
+# (.github/process-level-seconds.txt). K = 20 runs each: about 15 minutes in
+# all when they pass; at most 2 x 20 x (900 + 60 + 30 + 10) s, 11 h, when every
+# run hangs, inside the run's 12h timeout.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     scenarios/v3block/nightly-gotest.yaml
+#
+# The judge writes GT's verdict (checks.json) and an issue comment's text
+# (gotest-report.md, scenarios/v3block/gotest-report.py) into the bundle.
+name: v3block-nightly-gotest
+timeout: 12h
+always_timeout: 10m
+
+env:
+  product_src: ""
+  runner_src: ""
+  pkg: "./cmd/blockvolume"
+  tests: "TestFencingRoundHealContinuesThePrimary TestFencingRoundSurvivorRejoins"
+  count: "20"
+  run_timeout_seconds: "900"
+  # The CI's tags of the process-level test binary (go test -c -tags).
+  build_tags: "subprocess chunkstore_integration"
+  checkers: "GT"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: header
+    actions:
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+      # The product checkout and the runner checkout are given, and the
+      # tools every run calls are on PATH, before anything is built.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.PKG: "{{ pkg }}"
+        cmd: |
+          set -eu
+          [ -n "$SRC" ] && [ -d "$SRC/$PKG" ] || { echo "product_src $SRC has no package $PKG" >&2; exit 2; }
+          [ -n "$RUNNER" ] && [ -f "$RUNNER/checkers/history_check.py" ] || { echo "runner_src $RUNNER is not a runner checkout" >&2; exit 2; }
+          missing=""
+          for t in go git timeout setsid pgrep; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          command -v python3 >/dev/null || missing="$missing python3"
+          [ -z "$missing" ] || { echo "not on PATH:$missing" >&2; exit 2; }
+
+  - name: gotest
+    actions:
+      - action: v3_go_test
+        node: host
+        product_src: "{{ product_src }}"
+        runner_src: "{{ runner_src }}"
+        pkg: "{{ pkg }}"
+        tests: "{{ tests }}"
+        count: "{{ count }}"
+        run_timeout_seconds: "{{ run_timeout_seconds }}"
+        tags: "{{ build_tags }}"
+        # Each run's events, raw output, the failed test's whole daemon logs
+        # (SWBLOCK_TEST_LOG_DIR) and its TMPDIR and GOTMPDIR (tmp/<test>-<n>:
+        # a killed run's t.TempDir stays there, nothing is removed), and the
+        # test binary: in the bundle.
+        out_dir: "{{ artifacts_dir }}/gotest"
+
+  # Always, before the judge: every process group a run recorded
+  # (gotest/runs/*.pgid) whose end is not recorded (a cancelled or crashed
+  # runner) is ended by group id only, TERM then KILL; its record
+  # go_test_teardown lists each group and the residue, and the step fails
+  # when any member is alive after the KILL.
+  - name: teardown
+    always: true
+    actions:
+      - action: v3_go_test_teardown
+        node: host
+        out_dir: "{{ artifacts_dir }}/gotest"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/gotest-report.md"
+        env.REPORT: "{{ runner_src }}/scenarios/v3block/gotest-report.py"
+        cmd: python3 -I "$REPORT" "$HIST" >"$OUT"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only

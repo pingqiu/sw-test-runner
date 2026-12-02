@@ -2,6 +2,7 @@
 
     v0-table.py HISTORY [HISTORY ...] [--json OUT] [--md OUT]
                 [--project-size BYTES] [--project-pattern PATTERN]
+                [--before TABLE.json]
 
 One row per operation of each history (an invoke and its complete), one per
 verify (an observation timed from its start to its record) and one per
@@ -115,6 +116,36 @@ constant) with the successive ratios over increasing S (so curvature
 shows) and WEAK when r2 is below 0.99, and evaluated at BYTES; the row's
 basis says "projected" and the sizes it came from. A measure with a value
 of 0 or less is not fitted. A projected row never replaces a measured one.
+Beside each power fit the same points are fitted as a + b*S (least squares,
+at three or more sizes; fewer: "not fitted (k points)"), because a power fit
+of points sitting on a constant floor reads flat: a is the floor, b the
+slope above it.
+
+Each history's builds are its run header's product_sha, runner_sha and
+build_tags ("not reported" when the header does not hold one): the JSON's
+provenance, one entry per run, and the markdown's Builds table.
+
+--before takes the JSON table an earlier invocation wrote, as it is (runs on
+an earlier build), and prints it beside this invocation's rows (the after
+runs): the JSON's comparison and the markdown's Before and after table. One
+comparison row is every field that makes two rows the same work at the same
+size (pattern, op, after, volume, N, V, holder memory limit, C relationship,
+S, measured or projected), all but the build. A limit the runner did not
+set is one key, "not set by the runner": an attach that passed none
+("default"), no holder yet, and a before table written before the
+holder_memory_limit_mib column (its runs set none: the product default);
+a limit that was set (2048, 0) never pairs with it. Per row and numeric measure:
+each side's value (measured: the mean of its eligible rows, the ones the
+fits take; "not eligible (why)" when none is; projected: the projected
+value), the ratio after/before ("before is 0", "not comparable" when either
+is not a number), and each side's power and affine fits of that cohort over
+its own sizes ("not fitted (builds differ: ...)" when one side's points come
+from more than one build). A row on one side only shows "not in before" or
+"not in after" on the other, never dropped, never paired with another row.
+Each side keeps its own builds: the before table's provenance (or, for a
+table that records none, its rows' build_tags with the shas not reported)
+and this invocation's. The rows, fits and their fields are this
+invocation's alone, as without --before.
 """
 
 import argparse
@@ -141,10 +172,17 @@ STORE = 'SeaweedFS_filerStore_request_total'
 HTTP = 'SeaweedFS_filer_request_total'
 CHUNK = 4 << 20
 WEAK_R2 = 0.99
+MIN_AFFINE = 3
+NOT_IN_BEFORE = 'not in before'
+NOT_IN_AFTER = 'not in after'
 PROVED = 'proved'
 DEFAULT_LIMIT = 'default'
 NO_HOLDER = 'no holder'
 UNKNOWN_LIMIT = 'unknown'
+# The comparison's key for a limit the runner did not set: an attach that
+# passed none ("default"), no holder yet, or a before table written before
+# the column existed (the runner set no limit then).
+NOT_SET = 'not set by the runner'
 
 
 def _int(v):
@@ -394,8 +432,26 @@ def intervals(recs):
     return out
 
 
+def _header(recs):
+    """The run header's result, or None when the history has none."""
+    return next((_res(r) for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'run_header'), None)
+
+
+def provenance_of(recs, run):
+    """The builds one history ran: the run header's product_sha, runner_sha
+    and build_tags, each "not reported" when the header does not hold it
+    as a non-empty string."""
+    header = _header(recs)
+    out = {'run': run}
+    for k in ('product_sha', 'runner_sha', 'build_tags'):
+        v = (header or {}).get(k)
+        out[k] = v if isinstance(v, str) and v else NR
+    out['from'] = 'run header' if header is not None else 'no run header'
+    return out
+
+
 def rows_of(recs, run):
-    header = next((_res(r) for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'run_header'), {})
+    header = _header(recs) or {}
     pattern = header.get('scale_pattern') or None
     tags = header.get('build_tags')
     comps = {r['of']: r for r in recs if r.get('kind') == 'complete'}
@@ -569,6 +625,56 @@ def power_fit(pts):
     return b, math.exp(a), r2
 
 
+def affine_fit(pts):
+    """(a, b, r2) of y = a + b*S by least squares over every point; None
+    when the points are at fewer than MIN_AFFINE distinct sizes. Beside the
+    power fit because a power fit of points sitting on a constant floor
+    reads flat: a is the floor, b the slope above it."""
+    if len({x for x, _ in pts}) < MIN_AFFINE:
+        return None
+    n = float(len(pts))
+    mx, my = sum(x for x, _ in pts) / n, sum(y for _, y in pts) / n
+    sxx = sum((x - mx) ** 2 for x, _ in pts)
+    sxy = sum((x - mx) * (y - my) for x, y in pts)
+    syy = sum((y - my) ** 2 for _, y in pts)
+    b = sxy / sxx
+    r2 = 1.0 if syy == 0 else (sxy * sxy) / (sxx * syy)
+    return my - b * mx, b, r2
+
+
+def _sig(x):
+    """x to nine significant digits (a slope per byte is far below 1e-4,
+    so a fixed number of decimals would erase it)."""
+    return float('%.9g' % x)
+
+
+def _affine(pts):
+    """The affine fit as recorded: {a, b, r2}, or "not fitted (k points)"."""
+    f = affine_fit(pts)
+    if f is None:
+        return 'not fitted (%d points)' % len({x for x, _ in pts})
+    return {'a': _sig(f[0]), 'b': _sig(f[1]), 'r2': round(f[2], 4)}
+
+
+def fit_summary(pts, tags):
+    """One side's fits of one measure of one cohort, over its (S, value)
+    points: the power fit (exponent, r2, weak) and the affine one (a, b,
+    r2), each "not fitted (...)" when it cannot be; points from more than
+    one build are not one S slope."""
+    k = len({x for x, _ in pts})
+    if len(tags) > 1:
+        why = 'not fitted (builds differ: %s)' % ', '.join(tags)
+        return {'power': why, 'affine': why, 'sizes': sorted({x for x, _ in pts})}
+    p = power_fit(pts)
+    if p is not None:
+        power = {'exponent': round(p[0], 4), 'r2': round(p[2], 4), 'weak': p[2] < WEAK_R2}
+    elif k < 2:
+        power = 'not fitted (%d points)' % k
+    else:
+        power = 'not fitted (a value of 0 or less)'
+    return {'power': power, 'affine': _affine(pts), 'sizes': sorted({x for x, _ in pts})}
+
+
 def ratios(pts):
     """Successive ratios over increasing S, of the per-size mean values:
     ["x<size ratio>: x<value ratio>", ...], so curvature shows."""
@@ -644,11 +750,156 @@ def project(rows, size, pattern):
             notes.append('%s ~ S^%.2f (r2 %.3f%s, %d sizes; %s)' % (col, b, r2, ', WEAK' if weak else '', len({x for x, _ in pts}), ', '.join(rat)))
             fits.append({'pattern': pattern, 'op': op, 'after': after, 'N': n, 'V': v, 'build_tags': tags, 'holder_memory_limit_mib': limit, 'C': crel,
                          'measure': col, 'exponent': round(b, 4), 'r2': round(r2, 4), 'weak': weak, 'ratios': rat,
-                         'sizes': sorted({x for x, _ in pts}), 'projected_at': size, 'projected': row[col]})
+                         'sizes': sorted({x for x, _ in pts}), 'projected_at': size, 'projected': row[col], 'affine': _affine(pts)})
         row['basis'] = 'projected: power fit over sizes %s' % ', '.join(str(s) for s in sizes)
         row['fit'] = '; '.join(notes) or None
         out.append(finish(row))
     return out, fits
+
+
+# One comparison row: what makes two rows the same work at the same size,
+# all but the build (the one thing the two sides differ in by design).
+KEY_FIELDS = ('pattern', 'op', 'after', 'volume', 'N', 'V', 'holder_memory_limit_mib', 'C', 'S', 'basis')
+
+
+def _key(r):
+    basis = 'projected' if str(r['basis']).startswith('projected') else 'measured'
+    limit = r['holder_memory_limit_mib']
+    if limit in (DEFAULT_LIMIT, NO_HOLDER, NOT_SET):
+        limit = NOT_SET
+    return tuple(str(x) if isinstance(x, (dict, list)) else x for x in (
+        r['pattern'], r['op'], r['after'], r['volume'], r['N'], r['V'], limit, c_relation(r), r['S'], basis))
+
+
+def _before_row(r):
+    """A before table's row with every column: one written before the
+    holder memory limit column existed ran with no limit set by the runner
+    (the product's default), so its limit is NOT_SET, not "not reported"."""
+    n = finish(r)
+    if 'holder_memory_limit_mib' not in r:
+        n['holder_memory_limit_mib'] = NOT_SET
+    return n
+
+
+def _why(r):
+    """Why a measured row is not eligible, in a few words."""
+    if r['outcome'] not in ('ok', 'exit 0'):
+        return 'outcome %s' % r['outcome']
+    if _num(r['wall_ms']) is None:
+        return 'no timing'
+    if r['window'] != PROVED:
+        return 'window %s' % r['window']
+    if r['holder_memory_limit_mib'] in (UNKNOWN_LIMIT, NR):
+        return 'holder memory limit %s' % r['holder_memory_limit_mib']
+    return 'cleaning pass not proved'
+
+
+def side_value(rows, col):
+    """(value, n) of one side's rows of one comparison row, for measure col.
+    Measured rows count only when eligible (the rows the fits take: ok work
+    in a proved window); several (runs at the same size) give their mean, n
+    of them. A projected row gives its projected value. No eligible row:
+    "not eligible (why)"; values that are not all numbers: the value when
+    they agree (a "no cut", a "not reported"), else "mixed: ..."."""
+    use = [r for r in rows if r['basis'] != 'measured' or eligible(r)]
+    if not use:
+        return 'not eligible (%s)' % '; '.join(sorted({_why(r) for r in rows})), 0
+    nums = [r[col] for r in use if _num(r[col]) is not None]
+    if len(nums) == len(use):
+        return round(sum(nums) / float(len(nums)), 3), len(nums)
+    vals = sorted({_cell(r[col]) for r in use})
+    if len(vals) == 1:
+        return use[0][col], 0
+    return 'mixed: ' + ', '.join(vals), 0
+
+
+def ratio_of(before, after):
+    """after / before when both are numbers and before is not 0."""
+    if _num(before) is None or _num(after) is None:
+        return 'not comparable'
+    if before == 0:
+        return 'before is 0'
+    return round(after / float(before), 3)
+
+
+def side_fits(rows):
+    """{(cohort, measure): fit_summary} of one side: its eligible measured
+    rows grouped by every comparison field but S (and basis)."""
+    groups = {}
+    for r in rows:
+        if eligible(r) and _int(r['S']) is not None:
+            groups.setdefault(_key(r)[:-2], []).append(r)
+    out = {}
+    for k, rs in groups.items():
+        tags = sorted({_cell(r['build_tags']) for r in rs})
+        for col in NUMERIC:
+            out[(k, col)] = fit_summary([(r['S'], r[col]) for r in rs if _num(r[col]) is not None], tags)
+    return out
+
+
+def compare(before_rows, after_rows):
+    """One entry per comparison row and measure: each side's value (or
+    "not in before" / "not in after"), the ratio after/before, and each
+    side's fits of the row's cohort. Rows on one side only are kept."""
+    bs = [_before_row(r) for r in before_rows]
+    bg, ag = {}, {}
+    for r in bs:
+        bg.setdefault(_key(r), []).append(r)
+    for r in after_rows:
+        ag.setdefault(_key(r), []).append(r)
+    bf, af = side_fits(bs), side_fits(after_rows)
+    out = []
+    def order(k):
+        # Sizes in numeric order within a cohort, measured before projected.
+        s = k[-2]
+        return tuple(str(x) for x in k[:-2]) + ((0, s, '') if _int(s) is not None else (1, 0, str(s)), k[-1])
+    for k in sorted(set(bg) | set(ag), key=order):
+        for col in NUMERIC:
+            e = dict(zip(KEY_FIELDS, k))
+            e['measure'] = col
+            sides = []
+            for rows, fits, missing in ((bg.get(k), bf, NOT_IN_BEFORE), (ag.get(k), af, NOT_IN_AFTER)):
+                if not rows:
+                    sides.append((missing, 0, missing))
+                    continue
+                v, n = side_value(rows, col)
+                sides.append((v, n, fits.get((k[:-2], col)) or fit_summary([], [])))
+            (bv, bn, bfit), (av, an, afit) = sides
+            missing = [m for m, rows in ((NOT_IN_BEFORE, bg.get(k)), (NOT_IN_AFTER, ag.get(k))) if not rows]
+            e.update({'before_value': bv, 'before_n': bn, 'after_value': av, 'after_n': an,
+                      'ratio_after_before': missing[0] if missing else ratio_of(bv, av),
+                      'before_fit': bfit, 'after_fit': afit})
+            out.append(e)
+    return out
+
+
+def before_provenance(table):
+    """The before table's builds: its own provenance when it records one,
+    else its runs' build_tags from its rows, the shas not reported."""
+    p = table.get('provenance')
+    if isinstance(p, list) and p:
+        return p
+    runs = {}
+    for r in table['rows']:
+        if isinstance(r, dict) and r.get('run') not in (None, 'projected'):
+            runs.setdefault(r['run'], r.get('build_tags') or NR)
+    return [{'run': run, 'product_sha': NR, 'runner_sha': NR, 'build_tags': tags,
+             'from': 'rows (the before table records no provenance)'} for run, tags in sorted(runs.items())]
+
+
+def _fit_text(f, kind):
+    if not isinstance(f, dict):
+        return str(f)
+    g = f[kind]
+    if not isinstance(g, dict):
+        return str(g)
+    if kind == 'power':
+        return 'S^%.2f (r2 %.3f%s)' % (g['exponent'], g['r2'], ', WEAK' if g['weak'] else '')
+    return 'a %.4g, b %.4g (r2 %.3f)' % (g['a'], g['b'], g['r2'])
+
+
+def _side_cell(v, n):
+    return '%s (mean of %d)' % (v, n) if n > 1 else _cell(v)
 
 
 def _cell(v):
@@ -657,7 +908,7 @@ def _cell(v):
     return str(v)
 
 
-def markdown(rows, fits):
+def markdown(rows, fits, provenance=None, comparison=None, before_prov=()):
     lines = []
     for p in sorted({r['pattern'] for r in rows if isinstance(r['pattern'], str) and r['pattern'] in MEASURES}):
         lines.append('Pattern %s: %s.' % (p, MEASURES[p]))
@@ -668,12 +919,31 @@ def markdown(rows, fits):
         lines.append('| ' + ' | '.join(_cell(r[c]).replace('|', '/') for c in COLUMNS) + ' |')
     if fits:
         lines += ['', 'Fits (projected values are labelled projected; r2 below %.2f is WEAK):' % WEAK_R2, '',
-                  '| pattern | op | after | N | V | build_tags | holder_memory_limit_mib | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected |',
-                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+                  '| pattern | op | after | N | V | build_tags | holder_memory_limit_mib | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected | a + b*S |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         for f in fits:
-            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s |' % (
+            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s | %s |' % (
                 f['pattern'], f['op'], f['after'], f['N'], f['V'], f['build_tags'], f['holder_memory_limit_mib'], f['C'], f['measure'], f['exponent'], f['r2'],
-                ' WEAK' if f['weak'] else '', ', '.join(f['ratios']), ', '.join(map(str, f['sizes'])), f['projected_at'], f['projected']))
+                ' WEAK' if f['weak'] else '', ', '.join(f['ratios']), ', '.join(map(str, f['sizes'])), f['projected_at'], f['projected'],
+                _fit_text({'affine': f.get('affine', NR)}, 'affine')))
+    if comparison is not None:
+        lines += ['', 'Before and after: the --before table (runs on an earlier build) beside this table\'s runs, per row and size. '
+                  'A measured value is the mean of the eligible rows (ok work in a proved window); a ratio is after/before; '
+                  'each side\'s fits are over its own sizes (power: the exponent; affine: a + b*S, from %d sizes).' % MIN_AFFINE, '',
+                  '| ' + ' | '.join(KEY_FIELDS) + ' | measure | value before | value after | after/before | before S^b | after S^b | before a + b*S | after a + b*S |',
+                  '|' + '---|' * (len(KEY_FIELDS) + 9)]
+        for e in comparison:
+            cells = [_cell(e[k]) for k in KEY_FIELDS] + [e['measure'], _side_cell(e['before_value'], e['before_n']), _side_cell(e['after_value'], e['after_n']),
+                                                         _cell(e['ratio_after_before']), _fit_text(e['before_fit'], 'power'), _fit_text(e['after_fit'], 'power'),
+                                                         _fit_text(e['before_fit'], 'affine'), _fit_text(e['after_fit'], 'affine')]
+            lines.append('| ' + ' | '.join(c.replace('|', '/') for c in cells) + ' |')
+    if provenance is not None:
+        sides = ([('before', p) for p in before_prov] + [('after', p) for p in provenance]) if comparison is not None else [('this table', p) for p in provenance]
+        lines += ['', 'Builds (each run\'s header: product sha, runner sha, build tags):', '',
+                  '| side | run | product_sha | runner_sha | build_tags | from |', '|---|---|---|---|---|---|']
+        for side, p in sides:
+            p = p if isinstance(p, dict) else {}
+            lines.append('| ' + ' | '.join([side] + [_cell(p.get(k, NR)).replace('|', '/') for k in ('run', 'product_sha', 'runner_sha', 'build_tags', 'from')]) + ' |')
     return '\n'.join(lines) + '\n'
 
 
@@ -684,18 +954,32 @@ def main(argv):
     p.add_argument('--md')
     p.add_argument('--project-size', type=int)
     p.add_argument('--project-pattern', default='perchunk')
+    p.add_argument('--before', help='the JSON table an earlier invocation wrote (runs on an earlier build), printed beside these runs')
     a = p.parse_args(argv)
-    rows = []
+    before = None
+    if a.before:
+        with open(a.before, encoding='utf-8') as f:
+            before = json.load(f)
+        if not isinstance(before, dict) or not isinstance(before.get('rows'), list) or not all(isinstance(r, dict) for r in before['rows']):
+            sys.stderr.write('%s: not a v0-table JSON (no list of rows)\n' % a.before)
+            return 2
+    rows, prov = [], []
     for i, h in enumerate(a.histories):
-        rows += rows_of(load(h), 'r%d' % (i + 1))
+        recs = load(h)
+        rows += rows_of(recs, 'r%d' % (i + 1))
+        prov.append(provenance_of(recs, 'r%d' % (i + 1)))
     fits = []
     if a.project_size:
         proj, fits = project(rows, a.project_size, a.project_pattern)
         rows += proj
-    md = markdown(rows, fits)
+    out = {'columns': list(COLUMNS), 'measures': MEASURES, 'rows': rows, 'fits': fits, 'provenance': prov}
+    if before is not None:
+        out['before_provenance'] = before_provenance(before)
+        out['comparison'] = compare(before['rows'], rows)
+    md = markdown(rows, fits, prov, out.get('comparison'), out.get('before_provenance', ()))
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as f:
-            json.dump({'columns': list(COLUMNS), 'measures': MEASURES, 'rows': rows, 'fits': fits}, f, indent=1)
+            json.dump(out, f, indent=1)
     if a.md:
         with open(a.md, 'w', encoding='utf-8') as f:
             f.write(md)
