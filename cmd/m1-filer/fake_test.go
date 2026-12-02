@@ -21,6 +21,8 @@ type fakeProduct struct {
 	okCreates int             // chunk creates that succeed before every later one is lost (unknown); < 0: all
 	lose      map[uint64]bool // chunk indexes (of volume 0) whose create is lost: unknown, not stored
 	creates   int
+	refuseUpd map[int]bool // HEAD updates (1-based, in call order) refused as a precondition whatever their gen: a seeded refusal
+	updates   int
 	tick      int64
 	spin      time.Duration // each call spins this long (durations never 0)
 }
@@ -103,7 +105,8 @@ func (f *fakeProduct) UpdateHead(_ context.Context, k int, _ headView, expected 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	v := f.vols[k]
-	if expected != v.gen && !f.blind {
+	f.updates++
+	if (expected != v.gen && !f.blind) || f.refuseUpd[f.updates] {
 		return answer{Outcome: outRefused, Reason: "precondition", Sub: f.sub("Filer.UpdateEntry", outRefused, "precondition")}
 	}
 	v.gen++

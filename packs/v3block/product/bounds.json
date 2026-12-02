@@ -595,6 +595,96 @@
     "basis": "unmeasured"
   },
   {
+    "id": "fixture-snapshots.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[3] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[6] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: build[7] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env cut_timeout",
+    "value": "300",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: env fill_io_seconds",
+    "value": "7200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/v0-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "fixture-snapshots.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
     "id": "g5-soak.yaml: always_timeout",
     "value": "25m",
     "basis": "unmeasured"
