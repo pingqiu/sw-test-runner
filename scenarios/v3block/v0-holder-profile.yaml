@@ -99,6 +99,9 @@ env:
   # holder_memory_limit_mib column).
   holder_memory_limit_mib: ""
   holder_cpu_profile_dir: ""
+  # The volume names the run plan and the cluster spec declare (v0-scale's
+  # phases, shared step for step; this scenario adds none).
+  spec_volumes: "v1 v2"
   # The profile's wait: the file's appearance after the start, the complete
   # gzip stream after the stop (v3_op_cpu_profile wait_seconds).
   cpu_profile_wait: "30"
@@ -128,12 +131,32 @@ topology:
       is_local: true
 
 phases:
+  # The builds of record, for the run header's product_sha and runner_sha:
+  # the product checkout's HEAD (the commit build-bins.sh builds and writes
+  # as product.sha; a prebuilt directory must name the same) and the runner
+  # checkout's HEAD. Empty when not a git checkout: the header then records
+  # none and the table reads "not reported". Its own phase, before the
+  # build, so the build's step indices stay as they are.
+  - name: provenance
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: product_sha
+        env.SRC: "{{ product_src }}"
+        cmd: git -C "$SRC" rev-parse HEAD 2>/dev/null || true
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: runner_sha
+        env.RUNNER: "{{ runner_src }}"
+        cmd: git -C "$RUNNER" rev-parse HEAD 2>/dev/null || true
   - name: build
     actions:
       - action: v3_run_plan
         node: host
         port_base: "{{ port_base }}"
-        volumes: "v1 v2"
+        volumes: "{{ spec_volumes }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
       - action: v3_run_header
@@ -141,6 +164,8 @@ phases:
         product_loop_interval: ""
         scale_pattern: "{{ pattern }}"
         build_tags: "{{ build_tags }}"
+        product_sha: "{{ product_sha }}"
+        runner_sha: "{{ runner_sha }}"
       # The volume's three sizes agree, before anything is claimed or built.
       - action: exec
         node: host
@@ -229,7 +254,7 @@ phases:
     actions:
       - action: v3_op_spec
         node: host
-        volumes: "v1 v2"
+        volumes: "{{ spec_volumes }}"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
