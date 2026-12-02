@@ -141,6 +141,41 @@ def up(lines):
     return hc.check(lines)['UP']
 
 
+class FirstChangedCommit(unittest.TestCase):
+    """Every record the new build commits is version 1: the first changed
+    commit (a delta cut) on an upgraded volume included."""
+
+    def history(self, version_after, gen_after=13, holder=NEW, verb='cut'):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD)
+        h.obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+        h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', holder)
+        h.install('sw-block', NEW).obs('v1', 11, 0)
+        h.op(verb, 'v1', {'name': 's3'} if verb == 'snapshot' else None).obs('v1', gen_after, version_after)
+        return h
+
+    def test_red_a_changed_delta_cut_left_version_0(self):
+        r = up(self.history(0).lines())
+        self.assertEqual(r['verdict'], 'FAIL', r)
+        self.assertTrue(any('cut seq' in x and 'left head_version 0' in x and 'not version 1' in x for x in r['findings']), r['findings'])
+
+    def test_red_a_changed_snapshot_left_version_0(self):
+        r = up(self.history(0, verb='snapshot').lines())
+        self.assertEqual(r['verdict'], 'FAIL', r)
+
+    def test_a_changed_cut_at_version_1_passes_this_rule(self):
+        r = up(self.history(1).lines())
+        self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
+
+    def test_an_unchanged_cut_is_not_judged(self):
+        r = up(self.history(0, gen_after=11).lines())
+        self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
+
+    def test_the_old_builds_commit_is_not_judged(self):
+        r = up(self.history(0, holder=OLD).lines())
+        self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
+
+
 def up_pass_history():
     """UP's PASS history (for the checker-wide corpus)."""
     return back()
@@ -323,9 +358,15 @@ class RealRun(unittest.TestCase):
         # v1's HEAD gen is 15 before and after, v2 has no new-CLI observation
         # between the CLI's reinstall and the new holder's attach (UNKNOWN,
         # named); item 4: the three old starts carry no exit status (the
-        # history predates it): UNKNOWN each. So UNKNOWN, never PASS.
+        # history predates it): UNKNOWN each. Item 1b: the run's v1.1
+        # candidate predates the fix that makes every v1.1 HEAD write version
+        # 1, so snapshot s3 under the new build advanced v1's HEAD and left
+        # it version 0: FAIL, the one violation. So FAIL, never PASS.
         v = up(self.lines())
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        viol = [f for f in v['findings'] if hc.kind_of(f) == 'violation']
+        self.assertEqual(len(viol), 1, viol)
+        self.assertTrue('v1' in viol[0] and 'snapshot seq' in viol[0] and 'not version 1' in viol[0], viol)
         unknown = [f for f in v['findings'] if getattr(f, 'case', None) == 'unknown_unobserved']
         self.assertEqual(sum('no exit status recorded' in f for f in unknown), 3, unknown)
         self.assertEqual(sum('v2' in f and 'HEAD gen across the old build' in f for f in unknown), 1, unknown)
@@ -339,7 +380,8 @@ class RealRun(unittest.TestCase):
         v = up(self.lines(exits=(75, 1, 1)))
         self.assertEqual(v['verdict'], 'FAIL', v)
         viol = [f for f in v['findings'] if hc.kind_of(f) == 'violation']
-        self.assertEqual(len(viol), 3, viol)
+        self.assertEqual(len(viol), 4, viol)   # the three starts, and item 1b's snapshot (above)
+        self.assertEqual(sum('not version 1' in f for f in viol), 1, viol)
         self.assertEqual(sum('v2' in f and 'exit status 75' in f for f in viol), 1, viol)
         self.assertEqual(sum('v1' in f and 'exit status 1' in f for f in viol), 2, viol)
 

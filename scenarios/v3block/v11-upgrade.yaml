@@ -302,6 +302,11 @@ phases:
       - {action: v3_op_cut, node: host, volume: v1}
       - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      # The first changed (delta) cut under the new build: every HEAD the
+      # new build commits is the v1.1 record, this one included.
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n0}
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
       - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n1}
       - {action: v3_op_snapshot, node: host, volume: v1, name: s3}
       - {action: v3_op_observe, node: host, volume: v1}

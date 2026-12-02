@@ -4117,6 +4117,36 @@ def up(recs):
             else:
                 notes.append(Note('%s, at commit seq %s' % (rise, ', '.join(map(str, okc)))))
 
+    # 1b. Every record the new build commits is the newer version: an ok
+    # commit of a volume whose serving holder is the new build, after which
+    # the record's gen advanced, leaves it at version 1 or later (the first
+    # changed commit on an upgraded volume included).
+    def serving_build(vol, seq):
+        b = None
+        for v, i, c in starts:
+            if v == vol and i['seq'] < seq and c is not None and c['outcome'] == 'ok':
+                b = start_build(i, c)
+        return b
+    if new is not None:
+        for inv, comp in ops_:
+            vol = inv.get('volume')
+            if inv['verb'] not in commits or not vol or comp is None or comp['outcome'] != 'ok':
+                continue
+            if serving_build(vol, inv['seq']) != new:
+                continue
+            seq_ = by_vol.get(vol, [])
+            a = next((o for o in reversed(seq_) if o['seq'] < inv['seq']), None)
+            b = next((o for o in seq_ if o['seq'] > comp['seq']), None)
+            if a is None or b is None or gen_of(a) is None or gen_of(b) is None or gen_of(b) <= gen_of(a):
+                continue
+            if any(v == vol and comp['seq'] < i['seq'] < b['seq'] for v, i, _ in starts):
+                continue   # a start between the commit and the reading: the reading is not the commit's alone
+            judged[0] += 1
+            if hv(b) < 1:
+                f.append('%s: %s seq %d by the new build advanced %s gen %d -> %d (observations seq %d, %d) and left %s %d: '
+                         'a %s the new build commits is not version 1'
+                         % (vol, inv['verb'], inv['seq'], rec, gen_of(a), gen_of(b), a['seq'], b['seq'], vf, hv(b), rec))
+
     # 2. The old CLI on a newer record: the typed newer-version refusal.
     unclassified = 0
     for o in obs:
