@@ -2634,8 +2634,10 @@ def start_effect(recs, ops_, inv, comp):
     completion: 'none' when HEAD's gen is unchanged between them and no
     read or write of the volume answered ok between them; 'changed' when
     the gen moved, or a read or write was served, and no other start of the
-    volume, commit or write lies between to explain it; None when the start
-    is not bracketed, or another operation could explain the change."""
+    volume (any not refused: an unknown or unanswered one may have claimed
+    the record before timing out), commit or write lies between to explain
+    it; None when the start is not bracketed, or another operation could
+    explain the change."""
     key = PRODUCT.launch_key(inv)
     vol = key[0] if key is not None else None
     if vol is None or comp is None:
@@ -2653,7 +2655,10 @@ def start_effect(recs, ops_, inv, comp):
         k2 = PRODUCT.launch_key(i2)
         if i2['verb'] in ('read', 'write') and i2.get('volume') == vol and c2 is not None and c2['outcome'] == 'ok':
             io.append(i2['seq'])
-        if (k2 is not None and k2[0] == vol and k2[1] == PRODUCT.UPGRADE_HOLDER and c2 is not None and c2['outcome'] == 'ok') \
+        # A competing holder launch of the volume explains a change unless it
+        # is proven effect-free: one answered ok, unknown or never may have
+        # claimed the record before timing out; only a refused one did not.
+        if (k2 is not None and k2[0] == vol and k2[1] == PRODUCT.UPGRADE_HOLDER and not (c2 is not None and c2['outcome'] == 'refused')) \
                 or (i2['verb'] in tuple(PRODUCT.UPGRADE_COMMIT_VERBS) + ('write',) and i2.get('volume') == vol):
             others.append(i2['seq'])
     ga, gb = gen_of(before), gen_of(after)

@@ -391,6 +391,25 @@ class Fail(unittest.TestCase):
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertTrue(any('v2' in f and 'start seq' in f and 'whether it took effect is not known' in f for f in v['findings']), v['findings'])
 
+    def test_a_competing_new_start_not_proven_effect_free_is_unknown(self):
+        # The old holder on v2 exited, then a new-build start of v2 answered
+        # unknown (it may have claimed HEAD before timing out), then the
+        # record's gen is higher: the change is not attributed to the old
+        # start: UNKNOWN, no violation.
+        def seed(h, step):
+            if step == 'old attach v2':
+                h.attach('v2', 'b-v2', OLD, 'unknown', detail='blockvolume exited before serving', exit_status=78, exit_ns=1)
+                h.attach('v2', 'b-v2', NEW, 'unknown', detail='timeout')
+                return True
+            if step == 'new cli v2':
+                h.obs('v2', 7, 1, state='detached')
+                return True
+            return False
+        v = up(back(seed=seed).lines())
+        self.assertFalse(any('took effect before it exited' in f for f in v['findings']), v['findings'])
+        self.assertEqual([f for f in v['findings'] if hc.kind_of(f) == 'violation'], [], v['findings'])
+        self.assertTrue(any('v2' in f and 'whether it took effect is not known' in f for f in v['findings']), v['findings'])
+
     def test_old_holder_serving(self):
         self.fails(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), 'the old holder served')
 
