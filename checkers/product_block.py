@@ -1485,14 +1485,18 @@ def format_levels(recs):
     cite); a finalize's span is its invocation to its completion (to the
     end when it never completed), and a refused one changes nothing. The
     evidence: the master's own answer (master_format_level), the level at
-    its record exactly; a holder's attach level (attach_level, on an
+    some moment of its reading, which began after the last record stamped
+    before its from_mono_ns (its record comes when the read ends; with no
+    from_mono_ns it counts as a holder's); a holder's attach level (attach_level, on an
     observation of format_level's verb) and
     its latest assignment's level (assigned_level), each the master's level
     at some moment at or before its record. Then:
       - level 1 shown at record S holds at every T >= S, and at T < S when
         no finalize's span reaches into (T, S];
-      - the master's level 0 at S holds at every T <= S, and at T > S when
-        no finalize's span reaches into (S, T];
+      - the master's level 0 read after record B (the last record before
+        its reading began) holds at every T <= B, and at T > B when no
+        finalize's span reaches into (B, T]: a finalize overlapping the
+        reading may have raised the level before the answer was recorded;
       - a holder's level 0 at S holds at T when no finalize began at or
         before T (its moment is unknown, at or before S);
     both levels holding at T is no level (they contradict), neither is no
@@ -1506,21 +1510,28 @@ def format_levels(recs):
     fl = _format_level
     if fl is None:
         return lambda seq: (None, 'the description states no format_level')
-    ev = []   # (seq, level, exact)
+    ev = []   # (seq, level, began, why): began, the last record before a master read began (None: not known)
     for r in recs:
         if r.get('kind') != 'observe':
             continue
         lv = master_format_level(r)
         if lv is not None:
-            ev.append((r['seq'], lv, True, 'the master answered level %d at seq %d' % (lv, r['seq'])))
+            # The answer is recorded after the read ends: the level held at a
+            # moment of the reading (from_mono_ns to mono_ns), so it is
+            # placed after the last record stamped before the reading began.
+            start = _int(r.get('from_mono_ns'))
+            began = None
+            if start is not None:
+                began = max((x['seq'] for x in recs if x['seq'] < r['seq'] and _int(x.get('mono_ns')) is not None and x['mono_ns'] < start), default=0)
+            ev.append((r['seq'], lv, began, 'the master answered level %d in its reading recorded at seq %d' % (lv, r['seq'])))
             continue
         got = attach_level(r) if r.get('verb') == fl['verb'] else None
         if got is not None:
             a = got[0]
-            ev.append((r['seq'], a, False, 'a holder attached at level %d by seq %d' % (a, r['seq'])))
+            ev.append((r['seq'], a, None, 'a holder attached at level %d by seq %d' % (a, r['seq'])))
         g = assigned_level(r) if r.get('verb') == fl['verb'] else None
         if g is not None and g in (0, 1):
-            ev.append((r['seq'], g, False, "a holder's latest assignment carried level %d by seq %d" % (g, r['seq'])))
+            ev.append((r['seq'], g, None, "a holder's latest assignment carried level %d by seq %d" % (g, r['seq'])))
     comp = {r['of']: r for r in recs if r.get('kind') == 'complete'}
     spans = []
     for r in recs:
@@ -1539,11 +1550,11 @@ def format_levels(recs):
 
     def at(t):
         says = {}
-        for s, lv, exact, why in ev:
+        for s, lv, began, why in ev:
             if lv == 1:
                 ok = s <= t or not changed(t, s)
-            elif exact:
-                ok = t <= s or not changed(s, t)
+            elif began is not None:
+                ok = t <= began or not changed(began, t)
             else:
                 ok = not any(i <= t for i, _ in spans)
             if ok:
@@ -1856,7 +1867,18 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
     if across is False:
         return False
     if across == UNDECIDED:
-        return None
+        # Only the expiry's ceiling waits on the level. A kept fact that
+        # differs even if the expiry holds (the most it can explain) is a
+        # change at either level; otherwise the pair is undecided.
+        return False if kept_same(part, before, after, True, outage) is False else None
+    return kept_same(part, before, after, across is True, outage)
+
+
+def kept_same(part, before, after, fact_compared, outage=None):
+    """same_part past the expiry: equal values, or a workspace answer whose
+    only difference is one time_derived step that time or a recorded outage
+    explains (fact_compared: the expiry already compared and within its
+    bound), every other kept fact equal."""
     if before == after:
         return True
     if part != 'workspace' or not isinstance(before, Workspace) or not isinstance(after, Workspace):
@@ -1868,7 +1890,7 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, across is True) or outage_explains(bk, bv, av, before, after, outage)):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, fact_compared) or outage_explains(bk, bv, av, before, after, outage)):
             stepped = True
             continue
         return False

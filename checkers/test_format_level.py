@@ -384,14 +384,16 @@ class DefiniteChangeWithUndecidedExpiry(unittest.TestCase):
         NEG = {'expect': 'refused'}
         clean = {'workspace': {'exit': 0, 'text': self.ws(self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
         before = {'workspace': {'exit': 0, 'text': self.ws(self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
-        later = {'workspace': {'exit': 0, 'text': self.ws(self.R + 40 * self.S, 5)}, 'dirs': WS['dirs'], 'snapshots': []}
-        recs = history(('obs', 'v0', 1, FILES, clean), ('obs', 'v0', 1, FILES, clean),
-                       ('obs', 'v1', 4, FILES, clean), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES, clean),
-                       ('obs', 'v2', 4, FILES, before), ('write', 'v2', NEG, 'refused'), ('obs', 'v2', 5, FILES, later))
-        self.wall(recs, 'v2')
-        v = hc.check(dump(recs))['C5']
-        self.assertNotEqual(v['verdict'], 'PASS', v)
-        self.assertTrue(any('v2' in x and 'head changed' in x for x in v['findings']), v)
+        for gen, snaps, want, text in ((4, ['s9'], 'FAIL', 'snapshots changed'),   # a definite change: a violation
+                                       (5, [], 'UNKNOWN', 'HEAD generation +1')):    # a HEAD rise the counters must explain
+            later = {'workspace': {'exit': 0, 'text': self.ws(self.R + 40 * self.S, 5)}, 'dirs': WS['dirs'], 'snapshots': snaps}
+            recs = history(('obs', 'v0', 1, FILES, clean), ('obs', 'v0', 1, FILES, clean),
+                           ('obs', 'v1', 4, FILES, clean), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES, clean),
+                           ('obs', 'v2', 4, FILES, before), ('write', 'v2', NEG, 'refused'), ('obs', 'v2', gen, FILES, later))
+            self.wall(recs, 'v2')
+            v = hc.check(dump(recs))['C5']
+            self.assertEqual(v['verdict'], want, v)
+            self.assertTrue(any('v2' in x and text in x for x in v['findings']), v)
 
 
 class FreshAndLegacyTwins(unittest.TestCase):

@@ -1711,16 +1711,21 @@ def state_diff(a, b, restart_wall_ns=None, released=0, outage=None):
     # `a` is the earlier observation: the product reader decides whether the
     # later value is the same state (it may allow a step that time alone
     # makes), or that it cannot decide (None: the pair is not compared).
-    diff = []
+    # A definite change in any part stands, whatever another part leaves
+    # undecided; only a pair with no definite change and an undecided part
+    # is not compared.
+    diff, undecided = [], []
     for p in STATE_PARTS:
         if p not in sa:
             continue
         same = PRODUCT.same_part(p, sa[p], sb[p], restart_wall_ns, released, outage=outage)
         if same is None:
             why = PRODUCT.undecided_why(p, sa[p], sb[p], restart_wall_ns) if hasattr(PRODUCT, 'undecided_why') else None
-            return None, '%s: %s' % (p, why or 'the product reader cannot decide it')
-        if not same:
+            undecided.append('%s: %s' % (p, why or 'the product reader cannot decide it'))
+        elif not same:
             diff.append(p)
+    if undecided and not diff:
+        return None, '; '.join(undecided)
     return diff, [p for p in STATE_PARTS if p not in sa]
 
 
