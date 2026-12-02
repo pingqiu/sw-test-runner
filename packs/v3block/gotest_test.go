@@ -281,6 +281,17 @@ func TestSkip(t *testing.T) { t.Skip("Linux only") }
 		t.Fatal(err)
 	}
 	actx.History.Close()
+	// V3_GO_TEST_KEEP=<file> keeps the history, for the checker and the
+	// report to be run on a real one.
+	if keep := os.Getenv("V3_GO_TEST_KEEP"); keep != "" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keep, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	recs := goTestHistory(t, p)
 	s := recs[len(recs)-2]
 	if s.Verb != "go_test" || s.Result["import_path"] != "example.com/gt/p" || len(fmt.Sprint(s.Result["product_sha"])) != 40 {

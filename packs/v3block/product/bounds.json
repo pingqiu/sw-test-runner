@@ -1335,6 +1335,37 @@
     "basis": "unmeasured"
   },
   {
+    "id": "nightly-gotest.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: env run_timeout_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+
+  {
+    "id": "nightly-gotest.yaml: header[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: judge[2] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "nightly-gotest.yaml: timeout",
+    "value": "12h",
+    "basis": "unmeasured"
+  },
+  {
     "id": "ops.go: (opEnv).launchHolder 20 * time.Second",
     "value": "20s",
     "basis": "unmeasured"
