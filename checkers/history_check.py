@@ -5111,7 +5111,11 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             server_of[vol] = (inv.get('args') or {}).get('server')
         ext.append((vol, inv, comp, server_of.get(vol), start_build(inv, comp)))
     # The master's starts: every launch whose process is not a holder.
-    master_starts = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder]
+    # The master's starts: every launch whose process is not a holder that
+    # answered ok (a proven new incarnation); a refused or unknown restart
+    # proves none, and keeps whatever the master held.
+    master_starts = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder
+                     and c is not None and c['outcome'] == 'ok']
     retires = [(i['seq'], (i.get('args') or {}).get('server')) for i, c in ops_
                if i['verb'] == retire_verb and c is not None and c['outcome'] == 'ok']
 
@@ -5162,9 +5166,12 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
           blocking;
         - an end answered unknown (or not at all) may not have ended it:
           maybe;
-        - an old-build start that failed or answered unknown may have
+        - an old-build start that failed (its exit recorded) may have
           reported before it exited: maybe within the window after its
-          completion, else not blocking;
+          completion, else not blocking; one that answered unknown with no
+          exit record may still run and report: maybe, however long ago;
+        - only an ok master start (a proven new incarnation) clears the
+          reports; a refused or unknown restart clears nothing;
         - an ok retire of the server after the start clears its reports.
         A new-build process reports level 1 and never blocks."""
         t_of = {r['seq']: r.get('mono_ns') for r in recs}
@@ -5180,10 +5187,16 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
                 continue
             started_ok = comp is not None and comp['outcome'] == 'ok' and comp['seq'] < seq
             if not started_ok:
-                t_end = t_of.get(comp['seq']) if comp is not None and comp['seq'] < seq else None
-                if t_end is None or t_fin is None or t_fin - t_end < window:
-                    if not (t_end is not None and last_master > comp['seq']):
-                        maybe.add(server)
+                # Only a proven end (the launcher's exit record) starts the
+                # freshness clock; with none the process may still run and
+                # report: maybe, however long ago.
+                st = ((comp or {}).get('result') or {}).get('exit_status') if comp is not None and comp['seq'] < seq else None
+                if not isinstance(st, int) or isinstance(st, bool):
+                    maybe.add(server)
+                    continue
+                t_end = t_of.get(comp['seq'])
+                if (t_end is None or t_fin is None or t_fin - t_end < window) and not last_master > comp['seq']:
+                    maybe.add(server)
                 continue
             # The process's end, if the history shows one before seq.
             end, end_maybe = None, False

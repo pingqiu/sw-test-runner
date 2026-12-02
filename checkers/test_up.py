@@ -1465,6 +1465,29 @@ class FinalizeBlockers(unittest.TestCase):
         v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA').retire('node-b')))
         self.assertFalse(self.has(v, self.BLOCKS) or self.has(v, self.MAYBE), v['findings'])
 
+    def test_an_unknown_old_start_with_no_exit_stays_maybe(self):
+        # No exit record: the process may still run and report. Only a
+        # proven end starts the freshness clock: past 30 s it is still maybe.
+        h = H().header('finalize')
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).install('blockmaster', NEW).install('sw-block', NEW)
+        h.op('create', 'vA').attach('vA', 'node-b', OLD, 'unknown', detail='timeout').wait(40).finalize('ok')
+        v = up(h.lines())
+        self.assertTrue(self.has(v, self.MAYBE), v['findings'])
+
+    def test_a_refused_or_unknown_master_restart_clears_no_report(self):
+        # Only an ok master start (a proven new incarnation) clears the
+        # reports: the old holder killed moments before, then a restart of
+        # the master answered refused or unknown: still maybe.
+        for outcome in ('refused', 'unknown'):
+            def after(h, o=outcome):
+                h.op('kill', 'vA').op('restart', 'blockmaster', {'process': 'blockmaster'}, o, {'detail': 'x'})
+            v = self.v(siblings('AB', after=after))
+            self.assertTrue(self.has(v, self.MAYBE), (outcome, v['findings']))
+
+    def test_red_a_refused_master_restart_leaves_a_running_old_holder_blocking(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('restart', 'blockmaster', {'process': 'blockmaster'}, 'refused', {'detail': 'x'})))
+        self.assertTrue(self.has(v, self.BLOCKS), v['findings'])
+
     def test_the_lab_runs_shape_passes_row_6a(self):
         # The lab's finalize cell: v1 moved off a-v1 (ok), the finalize
         # refused within the window naming a-v1 (its ended holder's report
