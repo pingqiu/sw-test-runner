@@ -699,7 +699,7 @@
       "io": {
         "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
         "runner_deadline_seconds": 120, "within_param": "io_seconds",
-        "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); oflag=direct and conv=fsync,notrunc are dd(1)'s",
+        "cite": "declared/detached.go:100-195 (the I/O runs detached under its runner deadline); oflag=direct and conv=fsync,notrunc are dd(1)'s",
         "failure": "dd exit {{exit}}: {{stderr_first_line}}",
         "after_ok": {
           "netns": "{{volume.netns}}",
@@ -711,9 +711,10 @@
           "netns": "{{volume.netns}}",
           "runner_deadline_seconds": 10,
           "cite": "core/host/volume/status_server.go:378 (the holder's GET /status/durable), docs/status-schema.md:85, :88 (Volumes[].FrontierKnown, HeadLSN: the newest LSN written); read right after the acknowledged write: FM's net_cut.write_lsn (T8 G3b), recorded as lsn_after (an upper bound of the write's own LSN: a guest flush's barrier records, trims and batched writes count too) with the same read right before the write as lsn_before, so the write's LSN lies in (lsn_before, lsn_after] (FM's net_cut.write_lsn_before, write_lsn_after); each unreadable one recorded as <name>_unread with why, never changing the write's outcome"
-        }
+        },
+        "parts": {"resolve": "resolve_ns", "before": "status_before_ns", "io": "write_ns", "io_wait": "write_wait_ns", "after": "status_after_ns"}
       },
-      "note": "one operation per lba (lbas: a list, or written: every lba a write was attempted on); ok on dd's exit 0, unknown otherwise. flush=false issues the write without the fsync and records flush: false, so it is durable only after a later acknowledged flush. The I/O runner deadline lies above fast_io_fail_tmo of every guest connect variant and below the kernel's default ctrl_loss_tmo (600 s), under which I/O to a dead controller stays blocked"
+      "note": "one operation per lba (lbas: a list, or written: every lba a write was attempted on); ok on dd's exit 0, unknown otherwise. The operation's wall (invoke to complete) is a composite, so an ok write also records each part's time in ns, measured by the runner around it (declared/device.go IOParts), never read from a log: resolve_ns the device lookup, status_before_ns the status read before (lsn_before), write_ns the dd's own run time on the node (the detached waiter's clock around the command, declared/detached.go RunTime; write_ns_unread with why when the node does not report it), write_wait_ns the runner's wait for the dd from its launch to the poll that saw it end (the poll interval included), status_after_ns the status read after (lsn_after); a read's time is recorded whether or not it read a value. A write that is not ok records no parts. flush=false issues the write without the fsync and records flush: false, so it is durable only after a later acknowledged flush. The I/O runner deadline lies above fast_io_fail_tmo of every guest connect variant and below the kernel's default ctrl_loss_tmo (600 s), under which I/O to a dead controller stays blocked"
     },
     {
       "action": "v3_op_fill", "verb": "fill", "op": "HolderInterface.Write", "kind": "device", "runs_on": "step_node",
@@ -731,7 +732,7 @@
       "io": {
         "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/chunk_fill.py"}, "{{device}}", "{{chunks}}", "1024", "{{volume.name}}", "{{round}}"], "as_root": true,
         "runner_deadline_seconds": 7200, "within_param": "io_seconds",
-        "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); the chunk is 1024 blocks of 4096 bytes: core/frontend/durable/provider.go:74-75 (DefaultChunkBlocks), cmd/blockvolume/main.go:710 (the holder's), at the pin; packs/v3block/scripts/chunk_fill.py (one process: the device's size checked first, one write per chunk, one fsync(2) last)",
+        "cite": "declared/detached.go:100-195 (the I/O runs detached under its runner deadline); the chunk is 1024 blocks of 4096 bytes: core/frontend/durable/provider.go:74-75 (DefaultChunkBlocks), cmd/blockvolume/main.go:710 (the holder's), at the pin; packs/v3block/scripts/chunk_fill.py (one process: the device's size checked first, one write per chunk, one fsync(2) last)",
         "ok_stdout": "^[0-9a-f]{64}$",
         "failure": "fill exit {{exit}}: {{stderr_first_line}}",
         "result": {"digest": "{{io.stdout}}"}
@@ -753,7 +754,7 @@
       "io": {
         "command": ["bash", "-c", "set -o pipefail; dd if={{device}} bs=4096 skip={{item}} count=1 iflag=direct status=none | sha256sum | cut -c1-64"], "as_root": true,
         "runner_deadline_seconds": 120, "within_param": "io_seconds",
-        "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); iflag=direct is dd(1)'s",
+        "cite": "declared/detached.go:100-195 (the I/O runs detached under its runner deadline); iflag=direct is dd(1)'s",
         "ok_stdout": "^[0-9a-f]{64}$",
         "failure": "read exit {{exit}}: {{stderr_first_line}}",
         "result": {"sha256": "{{io.stdout}}"}
@@ -771,7 +772,7 @@
       "io": {
         "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/device_fsync.py"}, "{{device}}"], "as_root": true,
         "runner_deadline_seconds": 120,
-        "cite": "declared/detached.go:89-174 (the I/O runs detached under its runner deadline); fsync(2) of the block device",
+        "cite": "declared/detached.go:100-195 (the I/O runs detached under its runner deadline); fsync(2) of the block device",
         "failure": "fsync exit {{exit}}: {{stderr_first_line}}",
         "result": {"device": "{{device}}"},
         "result_unanswered": {"device": "{{device}}"}

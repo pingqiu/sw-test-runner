@@ -397,7 +397,17 @@ func TestDeclaredWriteRecordsItsParts(t *testing.T) {
 	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
 	head := eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":4711}]}`}}}
 	run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "ok", params: one, rules: append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{}}}, head)}})
-	done := run.records[len(run.records)-1]
+	var done tr.HistoryRecord
+	completeOf := func(rs []tr.HistoryRecord) tr.HistoryRecord {
+		for _, r := range rs {
+			if r.Kind == tr.HistoryComplete {
+				return r
+			}
+		}
+		t.Fatalf("no complete: %+v", rs)
+		return tr.HistoryRecord{}
+	}
+	done = completeOf(run.records)
 	if done.Kind != tr.HistoryComplete || done.Outcome != tr.OutcomeOK {
 		t.Fatalf("the write: %+v", done)
 	}
@@ -410,7 +420,7 @@ func TestDeclaredWriteRecordsItsParts(t *testing.T) {
 		t.Errorf("write_ns %v beyond write_wait_ns %v", w, ww)
 	}
 	run = runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "dd fails", params: one, rules: append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{errOut: "dd: error writing", code: 1}}}, head)}})
-	done = run.records[len(run.records)-1]
+	done = completeOf(run.records)
 	if done.Outcome != tr.OutcomeUnknown || len(done.Result) != 1 {
 		t.Fatalf("the failed write: %+v", done)
 	}

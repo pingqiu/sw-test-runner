@@ -1244,14 +1244,18 @@ class WriteParts(unittest.TestCase):
 
     def test_red_the_write_alone_and_the_composite_never_share_a_fit(self):
         # An older history at one size (composite) and a newer one at
-        # another (write alone): no wall_ms fit spans the two; the
-        # composite, recorded by both, is fitted over both sizes.
+        # another (write alone): no write fit spans the two (the wall
+        # measure is part of the cohort); two newer ones are fitted.
         rows = vt.rows_of(with_parts_write(small(SIZES[0]), ms=200, parts={}).recs, 'r1') + \
             vt.rows_of(with_parts_write(small(SIZES[1]), ms=800).recs, 'r2')
         _, fits = vt.project(rows, SIZES[2], 'perchunk')
-        self.assertEqual([f for f in fits if f['op'] == 'write#1' and f['measure'] == 'wall_ms'], [], fits)
-        comp = [f for f in fits if f['op'] == 'write#1' and f['measure'] == 'composite_ms']
-        self.assertEqual([f['sizes'] for f in comp], [[SIZES[0], SIZES[1]]], fits)
+        self.assertEqual([f for f in fits if f['op'] == 'write#1'], [], fits)
+        rows = vt.rows_of(with_parts_write(small(SIZES[0]), ms=200).recs, 'r1') + \
+            vt.rows_of(with_parts_write(small(SIZES[1]), ms=800).recs, 'r2')
+        _, fits = vt.project(rows, SIZES[2], 'perchunk')
+        wall = [f for f in fits if f['op'] == 'write#1' and f['measure'] == 'wall_ms']
+        self.assertEqual([(f['wall_measure'], f['sizes']) for f in wall], [(vt.WALL_WRITE_ALONE, [SIZES[0], SIZES[1]])], fits)
+        self.assertEqual(len([f for f in fits if f['op'] == 'write#1' and f['measure'] == 'composite_ms']), 1, fits)
 
     def test_red_the_write_alone_is_never_paired_with_a_composite(self):
         ba = BeforeAfter()
@@ -1259,10 +1263,10 @@ class WriteParts(unittest.TestCase):
         es = sorted(((e['wall_measure'], e['before_value'], e['after_value']) for e in j['comparison']
                      if (e['op'], e['measure']) == ('write#1', 'wall_ms')), key=str)
         self.assertEqual(es, sorted([(vt.WALL_COMPOSITE, 279.0, 'not in after'), (vt.WALL_WRITE_ALONE, 'not in before', 2.0)], key=str), j['comparison'])
-        # The composite itself pairs across the two.
-        e = [e for e in j['comparison'] if (e['op'], e['measure']) == ('write#1', 'composite_ms') and e['before_value'] != 'not in before'
-             and e['after_value'] != 'not in after']
-        self.assertEqual([(x['before_value'], x['after_value']) for x in e], [(279.0, 279.0)], j['comparison'])
+        # Each side keeps its composite in its own row, never paired.
+        e = sorted(((x['wall_measure'], x['before_value'], x['after_value']) for x in j['comparison']
+                    if (x['op'], x['measure']) == ('write#1', 'composite_ms')), key=str)
+        self.assertEqual(e, sorted([(vt.WALL_COMPOSITE, 279.0, 'not in after'), (vt.WALL_WRITE_ALONE, 'not in before', 279.0)], key=str))
 
     def test_red_a_before_table_without_the_column_holds_composites(self):
         # A table written before the parts existed: its write rows' wall_ms

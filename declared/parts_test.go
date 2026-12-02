@@ -90,6 +90,29 @@ func partsNode(dd answer) *ruleNode {
 		on("subsysnqn", answer{out: oneNS}).on("dd ", dd).on("status/durable", durable(4700), durable(4711))
 }
 
+// completeOf and invokeOf are a one-operation history's two records.
+func completeOf(t *testing.T, rs []tr.HistoryRecord) tr.HistoryRecord {
+	t.Helper()
+	for _, r := range rs {
+		if r.Kind == tr.HistoryComplete {
+			return r
+		}
+	}
+	t.Fatalf("no complete: %+v", rs)
+	return tr.HistoryRecord{}
+}
+
+func invokeOf(t *testing.T, rs []tr.HistoryRecord) tr.HistoryRecord {
+	t.Helper()
+	for _, r := range rs {
+		if r.Kind == tr.HistoryInvoke {
+			return r
+		}
+	}
+	t.Fatalf("no invoke: %+v", rs)
+	return tr.HistoryRecord{}
+}
+
 func nsOf(t *testing.T, res map[string]any, k string) time.Duration {
 	t.Helper()
 	v, ok := res[k].(float64)
@@ -112,7 +135,7 @@ func TestDeviceIOPartsTimed(t *testing.T) {
 	}
 	_ = actx.History.Close()
 	rs := readRecords(t, p)
-	done := rs[len(rs)-1]
+	done := completeOf(t, rs)
 	if done.Kind != tr.HistoryComplete || done.Outcome != tr.OutcomeOK || done.Result["lsn_before"] != float64(4700) || done.Result["lsn_after"] != float64(4711) {
 		t.Fatalf("the write: %+v", done)
 	}
@@ -126,7 +149,7 @@ func TestDeviceIOPartsTimed(t *testing.T) {
 	if wait < write {
 		t.Fatalf("write_wait_ns %v < write_ns %v", wait, write)
 	}
-	if span := time.Duration(done.MonoNs - rs[0].MonoNs); resolve+before+wait+after > span {
+	if span := time.Duration(done.MonoNs - invokeOf(t, rs).MonoNs); resolve+before+wait+after > span {
 		t.Fatalf("the parts %v exceed the operation %v", resolve+before+wait+after, span)
 	}
 	if _, has := res["write_ns_unread"]; has {
@@ -143,7 +166,7 @@ func TestDeviceIOPartsOnlyOnOK(t *testing.T) {
 	}
 	_ = actx.History.Close()
 	rs := readRecords(t, p)
-	done := rs[len(rs)-1]
+	done := completeOf(t, rs)
 	if done.Outcome != tr.OutcomeUnknown || len(done.Result) != 1 || done.Result["detail"] != "dd exit 1: dd: error writing" {
 		t.Fatalf("the failed write: %+v", done)
 	}
@@ -159,9 +182,9 @@ func TestDeviceIOPartsNodeTimeUnread(t *testing.T) {
 	}
 	_ = actx.History.Close()
 	rs := readRecords(t, p)
-	res := rs[len(rs)-1].Result
-	if rs[len(rs)-1].Outcome != tr.OutcomeOK {
-		t.Fatalf("the write: %+v", rs[len(rs)-1])
+	res := completeOf(t, rs).Result
+	if completeOf(t, rs).Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", completeOf(t, rs))
 	}
 	if _, has := res["write_ns"]; has {
 		t.Fatalf("a write time the node did not report: %v", res)

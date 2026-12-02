@@ -81,12 +81,30 @@ func procStartShell(prefix, p string) string {
 	return fmt.Sprintf(`s=$(cat /proc/%[2]s/stat 2>/dev/null); s=${s##*) }; set -- $s; echo "%[1]s %[2]s ${20}"`, prefix, p)
 }
 
+// RunTime is a detached command's own run time on its node: the waiter's
+// wall clock (date +%s%N) from just before it starts the command's session
+// to just after it reaps the command, so it holds the session's start
+// (setsid, bash) and the command, and none of the runner's launch or
+// polling. Ns is valid only when Why is empty: Why says why the node did
+// not report it (a waiter from before the timing, a date without %N).
+type RunTime struct {
+	Ns  int64
+	Why string
+}
+
 // RunDetached runs cmd detached under dir on node (as root with asRoot) and
 // waits for it until deadline, polling every poll. It answers as Run does;
 // at the deadline (or the context's end) it kills the command's session and
 // returns a *Detached error naming what was abandoned. A launch that fails
 // returns its error: the command did not run.
 func RunDetached(ctx context.Context, node Runner, asRoot bool, dir, cmd string, deadline, poll time.Duration) (string, string, int, error) {
+	stdout, stderr, code, _, err := RunDetachedTimed(ctx, node, asRoot, dir, cmd, deadline, poll)
+	return stdout, stderr, code, err
+}
+
+// RunDetachedTimed is RunDetached that also answers the command's own run
+// time on the node (RunTime), read with its exit code.
+func RunDetachedTimed(ctx context.Context, node Runner, asRoot bool, dir, cmd string, deadline, poll time.Duration) (string, string, int, RunTime, error) {
 	run := node.Run
 	if asRoot {
 		run = node.RunRoot
@@ -103,30 +121,33 @@ func RunDetached(ctx context.Context, node Runner, asRoot bool, dir, cmd string,
 	// and waits for it: a kill at the deadline ends the command's session
 	// only, so the waiter lives on and writes the exit status of the
 	// command's process (cpid) to rc when it is reaped, however late. The
-	// abandoned-child watcher reads it.
-	inner := fmt.Sprintf("(exec setsid bash -c %s >%s 2>%s </dev/null) & c=$!; echo $c >%s; wait $c; echo $? >%s; mv %s %s",
-		q(cmd), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/rc.tmp"), q(d+"/rc.tmp"), q(d+"/rc"))
+	// abandoned-child watcher reads it. Before rc it writes ns: its clock
+	// just before the start and just after the reaping (RunTime), raw, so
+	// no arithmetic can fail in the waiter.
+	inner := fmt.Sprintf("t0=$(date +%%s%%N); (exec setsid bash -c %s >%s 2>%s </dev/null) & c=$!; echo $c >%s; wait $c; r=$?; t1=$(date +%%s%%N); echo \"$t0 $t1\" >%s; echo $r >%s; mv %s %s",
+		q(cmd), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d+"/rc.tmp"), q(d+"/rc.tmp"), q(d+"/rc"))
 	launch := fmt.Sprintf(": runner-io launch %s %s; mkdir -p %s || exit 1; setsid bash -c %s >/dev/null 2>&1 </dev/null & p=$!; %s",
 		q(d), base64.StdEncoding.EncodeToString([]byte(cmd)), q(d), q(inner), procStartShell("launched", "$p"))
+	none := RunTime{Why: "the command did not complete"}
 	out, errOut, code, err := short(launch)
 	if err != nil {
 		// The command did not run: the launch's own answer.
-		return out, errOut, code, err
+		return out, errOut, code, none, err
 	}
 	f := strings.Fields(strings.TrimSpace(out))
 	if code != 0 || len(f) < 2 || f[0] != "launched" {
-		return "", "", -1, fmt.Errorf("launch exit %d: %s", code, FirstLine(out+" "+errOut))
+		return "", "", -1, none, fmt.Errorf("launch exit %d: %s", code, FirstLine(out+" "+errOut))
 	}
 	pid := f[1]
 	if _, err := strconv.Atoi(pid); err != nil {
-		return "", "", -1, fmt.Errorf("launch answered pid %q", pid)
+		return "", "", -1, none, fmt.Errorf("launch answered pid %q", pid)
 	}
-	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; rm -f %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
-		q(d), q(d+"/rc"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d))
+	fetch := fmt.Sprintf(": runner-io poll %s; if [ -e %s ]; then echo done; cat %s; base64 -w0 %s; echo; base64 -w0 %s; echo; cat %s 2>/dev/null || echo -; rm -f %s %s %s %s %s; rmdir %s 2>/dev/null; exit 0; else echo running; fi",
+		q(d), q(d+"/rc"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/ns"), q(d+"/rc"), q(d+"/out"), q(d+"/err"), q(d+"/cpid"), q(d+"/ns"), q(d))
 	for {
 		if o, _, c, err := short(fetch); err == nil && c == 0 {
 			if done, so, se, rc, ok := parseFetch(o); ok && done {
-				return so, se, rc, nil
+				return so, se, rc, parseRunTime(o), nil
 			}
 		}
 		if time.Now().After(end) || ctx.Err() != nil {
@@ -147,7 +168,7 @@ func RunDetached(ctx context.Context, node Runner, asRoot bool, dir, cmd string,
 	if kerr == nil && strings.TrimSpace(o) == "done" {
 		if fo, _, c, err := short(fetch); err == nil && c == 0 {
 			if done, so, se, rc, ok := parseFetch(fo); ok && done {
-				return so, se, rc, nil
+				return so, se, rc, parseRunTime(fo), nil
 			}
 		}
 	}
@@ -170,7 +191,7 @@ func RunDetached(ctx context.Context, node Runner, asRoot bool, dir, cmd string,
 		// The kill's answer is unknown: the whole session may survive.
 		t.Abandoned = append(t.Abandoned, Proc{PID: pid, Start: f2(f)})
 	}
-	return "", "", -1, t
+	return "", "", -1, none, t
 }
 
 func f2(f []string) string {
@@ -200,6 +221,25 @@ func parseFetch(o string) (done bool, stdout, stderr string, code int, ok bool) 
 		return false, "", "", 0, false
 	}
 	return true, string(so), string(se), rc, true
+}
+
+// parseRunTime reads a done poll's fifth line, the waiter's "t0 t1" (ns,
+// its wall clock around the command): their difference, or why there is
+// none (no line: a waiter from before the timing; not two counts in order).
+func parseRunTime(o string) RunTime {
+	lines := strings.Split(o, "\n")
+	if len(lines) < 5 || strings.TrimSpace(lines[4]) == "" {
+		return RunTime{Why: "the node did not report the command's run time"}
+	}
+	f := strings.Fields(lines[4])
+	if len(f) == 2 {
+		t0, e0 := strconv.ParseInt(f[0], 10, 64)
+		t1, e1 := strconv.ParseInt(f[1], 10, 64)
+		if e0 == nil && e1 == nil && t0 > 0 && t1 >= t0 {
+			return RunTime{Ns: t1 - t0}
+		}
+	}
+	return RunTime{Why: fmt.Sprintf("the node's run time %q is not two clock readings in order", strings.TrimSpace(lines[4]))}
 }
 
 // AsDetached reports whether err is a detached command's timeout.
