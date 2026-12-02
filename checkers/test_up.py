@@ -1171,6 +1171,28 @@ class GateRow6(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue(any('no observation records the level it was assigned' in f for f in v['findings']), v['findings'])
 
+    def test_red_attached_at_level_0_after_the_finalize_with_no_assigned_level(self):
+        # The attach evidence is judged on its own: a level-0 attach after the
+        # ok finalize FAILS even with no assigned level recorded (that is
+        # UNKNOWN beside it, not a reason to skip the attach judgement).
+        h = finalize_cell(seed=lambda h, s: s == 'v1 level obs' and bool(h.obs('v1', 12, 0, level=0, epoch=4)))
+        fin = next(r['seq'] for r in h.recs if r['kind'] == 'complete' and r.get('verb') == 'finalize_format' and r['outcome'] == 'ok')
+        for r in h.recs:
+            if r['kind'] == 'observe' and r.get('volume') == 'v1' and r['seq'] > fin:
+                r['result'].pop('format_level', None)
+        v = self.fails(h, 'attached at format level 0')
+        self.assertTrue(any('no observation records the level it was assigned' in f for f in v['findings']), v['findings'])
+
+    def test_red_assigned_level_0_with_no_attach_level(self):
+        # And conversely: an assigned level 0 FAILS with no attach level recorded.
+        h = finalize_cell(seed=lambda h, s: s == 'v1 level obs' and bool(h.obs('v1', 12, 0, assigned=0, epoch=4)))
+        fin = next(r['seq'] for r in h.recs if r['kind'] == 'complete' and r.get('verb') == 'finalize_format' and r['outcome'] == 'ok')
+        for r in h.recs:
+            if r['kind'] == 'observe' and r.get('volume') == 'v1' and r['seq'] > fin:
+                (r['result'].get('chunk_stats') or {}).pop('FormatV11', None)
+        v = self.fails(h, 'was assigned format level 0')
+        self.assertTrue(any('records the level its holder attached at' in f for f in v['findings']), v['findings'])
+
     def test_red_a_version_0_commit_at_level_1(self):
         self.fails(finalize_cell(seed=lambda h, s: s == 'v1 cut obs' and bool(h.obs('v1', 14, 0, level=1, assigned=1, epoch=4))),
                    'a HEAD committed at level 1 is not version 1')

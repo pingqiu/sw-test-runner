@@ -5197,13 +5197,14 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
         lv = [(o['seq'], PRODUCT.attach_level(o)) for o in seen if PRODUCT.attach_level(o) is not None]
         asl = [(o['seq'], PRODUCT.assigned_level(o)) for o in seen if PRODUCT.assigned_level(o) is not None]
+        # The attach and the assigned level are judged independently: a
+        # missing one is UNKNOWN beside the other's judgement.
         if not lv:
             unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level its holder attached at' % (vol, inv['seq']), 'unknown_unobserved'))
-            continue
         if not asl:
             unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level it was assigned' % (vol, inv['seq']), 'unknown_unobserved'))
-            continue
-        judged6[1] += 1
+        if lv and asl:
+            judged6[1] += 1
         for q, (level, behind) in lv:
             if level < 1:
                 f.append('%s: start seq %d of the new build after the ok finalize seq %d attached at format level 0 (observation seq %d): the level dropped'
