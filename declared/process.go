@@ -18,7 +18,10 @@ package declared
 // fails before readiness, or after it, ends the operation unknown with its
 // detail (a self-reported command passes its own outcome on); a ready probe
 // that fails only means "not ready yet". A process that exits before it is
-// ready is unknown, whatever made it exit.
+// ready is unknown, whatever made it exit; its exit status, when its exit
+// file holds one, is recorded as result exit_status (an int) and exit_ns
+// (when it exited, unix ns), read from the file the launch wrapper or the
+// launcher writes (ReadExitRecord); with no record there is no field.
 //
 // Op "kill" sends SIGKILL to the subject's recorded process (fields pid,
 // pid_start) in one shell that first checks the identity: nothing is sent
@@ -91,7 +94,10 @@ type BuildStep struct {
 // answer (a launch call cut by its deadline, a later identity read that
 // fails), the child is either in the ledger, which the teardown reads, or
 // already reaped. ExitFile (a template; {{launched.pid}} is the child's
-// pid) is where the launcher writes the child's exit status. The Owned
+// pid) is where the launcher writes the child's exit status. A launcher
+// that fails because the child it launched and recorded is already gone
+// prints that child's pid as its last line of output before it fails: its
+// exit status is then read from ExitFile like any other exit's. The Owned
 // probes are not run for such a launch: the launcher did that.
 type LaunchStep struct {
 	// Netns, when it expands to a name, runs the step's commands inside that
@@ -958,6 +964,48 @@ func atoi(s string) int {
 	return n
 }
 
+// ExitRecordWait bounds the wait for an exit record once the process is
+// known gone: the wrapper (or the launcher's waiter), the child's parent,
+// writes it right after its wait returns, whole, by a rename.
+const ExitRecordWait = 2 * time.Second
+
+// ExitRecordCmd reads the exit record "<wait status> <unix ns>" at file,
+// waiting up to ExitRecordWait for it in one shell; "absent" when none
+// was written by then.
+func ExitRecordCmd(file string) string {
+	n := int(ExitRecordWait / (100 * time.Millisecond))
+	return fmt.Sprintf(`exitrec=%s; i=0; while [ $i -lt %d ]; do if [ -s "$exitrec" ]; then cat "$exitrec"; exit 0; fi; sleep 0.1; i=$((i+1)); done; echo absent`, ShellQuote(file), n)
+}
+
+// ReadExitRecord is a gone process's exit record: its wait status (the
+// exit code, or 128+signal) and when it exited (unix ns), from the file
+// its launch wrapper or launcher writes. ok is false when there is no
+// record, or one that is not two whole numbers: never a guess.
+func ReadExitRecord(ctx context.Context, node Runner, file string) (status int, ns int64, ok bool) {
+	if file == "" {
+		return 0, 0, false
+	}
+	out, _, code, err := Call(ctx, node.Run, ExitRecordCmd(file))
+	f := strings.Fields(out)
+	if err != nil || code != 0 || len(f) != 2 || !digitsRe.MatchString(f[0]) || !digitsRe.MatchString(f[1]) {
+		return 0, 0, false
+	}
+	st, err1 := strconv.Atoi(f[0])
+	at, err2 := strconv.ParseInt(f[1], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return st, at, true
+}
+
+// exitInto records a gone process's exit record in res (exit_status,
+// exit_ns), or nothing when there is none.
+func exitInto(ctx context.Context, node Runner, file string, res map[string]any) {
+	if st, at, ok := ReadExitRecord(ctx, node, file); ok {
+		res["exit_status"], res["exit_ns"] = st, at
+	}
+}
+
 func (x *Executor) restart(s *scope, ctx context.Context, p *ProcessStep, set func(f, val string) error, setAny func(k, val string) error) (string, map[string]any) {
 	name := s.vals[p.Subject]
 	if why := s.unresolved[p.Subject]; why != "" {
@@ -1057,7 +1105,18 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		if owning {
 			detail += " (the launcher records a child in the run's ledger before it answers, or reaps it: none is left unowned)"
 		}
-		return tr.OutcomeUnknown, map[string]any{"detail": detail}, false
+		res := map[string]any{"detail": detail}
+		if owning && err == nil && code != 0 && digitsRe.MatchString(pid) {
+			// The launcher failed because the child it launched and
+			// recorded is already gone, and named it (LaunchStep): its exit
+			// status is the launcher's exit file's.
+			s.vals["launched.pid"] = pid
+			if f, ferr := s.expand(p.Launcher.ExitFile); ferr == nil {
+				res["pid"] = pid
+				exitInto(octx, s.node, f, res)
+			}
+		}
+		return tr.OutcomeUnknown, res, false
 	}
 	exitFile := logPath + ".exit"
 	if owning {
@@ -1079,6 +1138,9 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		res["detail"] = p.Name + " exited at once, or its identity could not be read"
 		if owning {
 			res["detail"] = res["detail"].(string) + " (the launcher recorded it in the run's ledger: the teardown stops it)"
+		}
+		if state == ProcGone {
+			exitInto(octx, s.node, exitFile, res)
 		}
 		return tr.OutcomeUnknown, res, false
 	}
@@ -1140,6 +1202,7 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 		switch ProcState(ctx, s.node, pid, start) {
 		case ProcGone:
 			res["detail"] = p.Name + " exited before serving"
+			exitInto(ctx, s.node, exitFile, res)
 			return tr.OutcomeUnknown, res, true
 		case ProcRunning:
 			ready = true

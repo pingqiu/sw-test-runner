@@ -1,0 +1,427 @@
+"""Controls of UP, the native upgrade v1.0 -> v1.1 and the old build put back
+(history_check.up): a PASS history shaped like the v11-upgrade scenario's
+back=after_cut cell, one seeded defect per FAIL rule, each UNKNOWN case, the
+answers that are NOT the newer-version refusal, the coverage of a run with
+no back cell, and a real run's history (testdata/v11-back-history.jsonl).
+
+The real history: a v11-upgrade run, cell clean, back=after_cut, product
+v1.0.2 (2a91bfe) and a v1.1 candidate (39bcac4). Trimmed for size: its read
+and write operations are dropped (renumbered), each observation keeps only
+head, head_version and show_error, and the run's work directory is
+/work/w. It predates the holder starts' exit_status: the launcher's exit
+records of that run said 75 for the old holder on v2 (no local store) and 1
+for both old holder starts on v1 (a v1.1 local store)."""
+import copy
+import json
+import unittest
+from pathlib import Path
+
+import history_check as hc
+import product_block as pb
+
+REAL = Path(__file__).resolve().parent / 'testdata' / 'v11-back-history.jsonl'
+OLD = '2a91bfee9909871da2a52961c767e712992f707d'
+NEW = '39bcac400827d471c3c9ed1bcea354340675e04a'
+NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary '
+         '(version %d; this binary reads only the v1.0 format)')
+OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
+       'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean'}
+
+
+class H:
+    """A synthetic history: records in order, seq and the clock assigned."""
+
+    def __init__(self):
+        self.recs = []
+
+    def add(self, r):
+        r['seq'] = len(self.recs) + 1
+        r['mono_ns'] = r['seq'] * 1000000
+        self.recs.append(r)
+        return r
+
+    def op(self, verb, vol, args=None, outcome='ok', result=None):
+        """An operation of verb on vol (a restart names its volume in args)."""
+        v = '' if verb in ('restart', 'kill') else vol
+        a = dict(args or {})
+        if verb in ('restart', 'kill'):
+            a.setdefault('process', 'blockvolume:0')
+            a.setdefault('volume', vol)
+        inv = self.add({'kind': 'invoke', 'client': 'c1', 'op': OPS[verb], 'verb': verb, 'volume': v, 'args': a})
+        self.add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': OPS[verb], 'verb': verb, 'volume': v,
+                  'outcome': outcome, 'result': dict(result or {})})
+        return self
+
+    def attach(self, vol, server, build, outcome='ok', **res):
+        return self.op('attach', vol, {'server': server}, outcome, dict(res, build=build, pid='100'))
+
+    def restart(self, vol, build=None, outcome='ok', **res):
+        if build is not None:
+            res['build'] = build
+        return self.op('restart', vol, None, outcome, res)
+
+    def install(self, name, sha):
+        self.add({'kind': 'observe', 'client': 'runner', 'verb': 'binary_install',
+                  'result': {'name': name, 'product_sha': sha, 'from': '/work/bin/' + ('new' if sha == NEW else 'old')}})
+        return self
+
+    def obs(self, vol, gen=None, version=None, refusal=None, show_error=None, state=''):
+        res = {}
+        if gen is not None:
+            res['head'] = {'gen': gen, 'epoch': 1, 'holder': 'a-%s/r1' % vol, 'state': state}
+        if version is not None:
+            res['head_version'] = version
+        if refusal is not None:
+            res['show_error'] = {'exit': 1, 'code': 'internal', 'message': NEWER % refusal}
+        if show_error is not None:
+            res['show_error'] = show_error
+        self.add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'result': res})
+        return self
+
+    def lines(self):
+        return [json.dumps(r) for r in self.recs + [{'seq': len(self.recs) + 1, 'kind': 'end', 'mono_ns': (len(self.recs) + 1) * 1000000}]]
+
+
+def upgraded(v1_commit='ok', v2_restart_after_cut=False):
+    """The upgrade and the first v1.1 commits, as the scenario runs them:
+    v1 made by the old build, the master, holder and CLI upgraded, HEAD
+    version 1 at a snapshot (answered v1_commit); v2 made under v1.1,
+    version 1 at its first cut (with v2_restart_after_cut, its holder
+    restarted between that cut and the next observation); v2 moved to host
+    slot 1; v1's holder stopped."""
+    h = H()
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD)
+    h.obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+    h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', NEW)
+    h.install('sw-block', NEW).install('v3ctl', NEW)
+    h.obs('v1', 11, 0).op('snapshot', 'v1', {'name': 's4'}, v1_commit).obs('v1', 15, 1)
+    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0).op('cut', 'v2')
+    if v2_restart_after_cut:
+        h.op('kill', 'v2').restart('v2', NEW)
+    h.obs('v2', 4, 1)
+    h.op('move', 'v2', {'from': 'a-v2', 'to': 'b-v2'}).obs('v2', 6, 1, state='detached')
+    h.op('kill', 'v1', {'signal': 'TERM'}).obs('v1', 15, 1)
+    return h
+
+
+def back(v2_exit=78, v1_exits=(78, 79), seed=None, **kw):
+    """The back=after_cut cell on the upgraded history: the old holder and
+    CLI installed; the old CLI refused on both version-1 HEADs; the old
+    holder started on v2 (host slot 1, no local store) and twice on v1 (a
+    v1.1 local store), each answer its exit status; the new CLI and holder
+    reinstalled. seed(h, step) may replace a step."""
+    seed = seed or (lambda h, step: False)
+    h = upgraded(**kw)
+    h.install('blockvolume', OLD).install('sw-block', OLD)
+    if not seed(h, 'old cli v1'):
+        h.obs('v1', refusal=1)
+    h.obs('v2', refusal=1)
+    if not seed(h, 'old attach v2'):
+        h.attach('v2', 'b-v2', OLD, 'unknown', detail='blockvolume exited before serving', exit_status=v2_exit, exit_ns=1)
+    h.obs('v2', refusal=1)
+    for st in v1_exits:
+        if not seed(h, 'old restart v1'):
+            res = {'detail': 'start: m0-own: blockvolume-a-v1 (pid 7, start 8) is not running as launched', 'pid': '7'}
+            if st is not None:
+                res.update(exit_status=st, exit_ns=1)
+            h.restart('v1', None, 'unknown', **res)
+        h.obs('v1', refusal=1)
+    h.op('kill', 'v1', {'signal': 'KILL'}, 'refused')
+    h.install('sw-block', NEW)
+    if not seed(h, 'new cli v1'):
+        h.obs('v1', 15, 1)
+    if not seed(h, 'new cli v2'):
+        h.obs('v2', 6, 1, state='detached')
+    h.install('blockvolume', NEW).restart('v1', NEW).obs('v1', 15, 1)
+    h.attach('v2', 'b-v2', NEW).obs('v2', 7, 1)
+    return h
+
+
+def up(lines):
+    return hc.check(lines)['UP']
+
+
+class FirstChangedCommit(unittest.TestCase):
+    """Every record the new build commits is version 1: the first changed
+    commit (a delta cut) on an upgraded volume included."""
+
+    def history(self, version_after, gen_after=13, holder=NEW, verb='cut'):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD)
+        h.obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+        h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', holder)
+        h.install('sw-block', NEW).obs('v1', 11, 0)
+        h.op(verb, 'v1', {'name': 's3'} if verb == 'snapshot' else None).obs('v1', gen_after, version_after)
+        return h
+
+    def test_red_a_changed_delta_cut_left_version_0(self):
+        r = up(self.history(0).lines())
+        self.assertEqual(r['verdict'], 'FAIL', r)
+        self.assertTrue(any('cut seq' in x and 'left head_version 0' in x and 'not version 1' in x for x in r['findings']), r['findings'])
+
+    def test_red_a_changed_snapshot_left_version_0(self):
+        r = up(self.history(0, verb='snapshot').lines())
+        self.assertEqual(r['verdict'], 'FAIL', r)
+
+    def test_a_changed_cut_at_version_1_passes_this_rule(self):
+        r = up(self.history(1).lines())
+        self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
+
+    def test_an_unchanged_cut_is_not_judged(self):
+        r = up(self.history(0, gen_after=11).lines())
+        self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
+
+    def test_the_old_builds_commit_is_not_judged(self):
+        r = up(self.history(0, holder=OLD).lines())
+        self.assertFalse(any('not version 1' in x for x in r['findings']), r['findings'])
+
+
+def up_pass_history():
+    """UP's PASS history (for the checker-wide corpus)."""
+    return back()
+
+
+class Refusal(unittest.TestCase):
+    """The newer-version refusal: code internal and exactly the product's
+    text, any version N >= 1; nothing else is that refusal."""
+
+    def obs(self, se):
+        return {'kind': 'observe', 'verb': 'observe', 'volume': 'v1', 'result': {'show_error': se}}
+
+    def test_the_refusal(self):
+        for n in (1, 2, 17):
+            self.assertEqual(pb.newer_version_refusal(self.obs({'exit': 1, 'code': 'internal', 'message': NEWER % n})), n)
+
+    def test_not_that_refusal(self):
+        for label, se in {
+            'another code': {'exit': 1, 'code': 'not_found', 'message': NEWER % 1},
+            'no code': {'exit': 1, 'message': NEWER % 1},
+            'another internal message': {'exit': 1, 'code': 'internal', 'message': 'layout: malformed: HEAD: unexpected end of JSON input'},
+            'no message': {'exit': 1, 'code': 'internal'},
+            'a message not a string': {'exit': 1, 'code': 'internal', 'message': 1},
+            'version 0': {'exit': 1, 'code': 'internal', 'message': NEWER % 0},
+            'a prefix of the text': {'exit': 1, 'code': 'internal', 'message': 'layout: malformed: HEAD written by a newer version: use a newer binary'},
+            'the text with more after it': {'exit': 1, 'code': 'internal', 'message': NEWER % 1 + '; retry'},
+            'the text inside another': {'exit': 1, 'code': 'internal', 'message': 'show: ' + NEWER % 1},
+            'a version not a number': {'exit': 1, 'code': 'internal', 'message': NEWER.replace('%d', 'x')},
+        }.items():
+            self.assertIsNone(pb.newer_version_refusal(self.obs(se)), label)
+        self.assertIsNone(pb.newer_version_refusal({'kind': 'observe', 'verb': 'observe', 'volume': 'v1', 'result': {'head': {'gen': 1}}}))
+
+    def test_each_negative_is_a_finding_where_the_refusal_is_due(self):
+        for label, se in {'another code': {'exit': 1, 'code': 'not_found', 'message': NEWER % 1},
+                          'another internal message': {'exit': 1, 'code': 'internal', 'message': 'layout: malformed: HEAD: bad'},
+                          'no message': {'exit': 1, 'code': 'internal'}}.items():
+            v = up(back(seed=lambda h, step: step == 'old cli v1' and bool(h.obs('v1', show_error=se))).lines())
+            self.assertEqual(v['verdict'], 'FAIL', (label, v))
+            self.assertTrue(any('not the newer-version refusal' in f for f in v['findings']), (label, v['findings']))
+
+
+class Pass(unittest.TestCase):
+    def test_the_back_cell_with_final_refusals_passes(self):
+        v = up(back().lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertGreater(v['judged'], 0)
+
+    def test_a_start_of_the_old_build_before_the_upgrade_is_not_judged(self):
+        # The setup's attach by the old build (HEAD version 0, no v1.1 local
+        # store) is no start item 4 judges.
+        v = up(back().lines())
+        setup = [r['seq'] for r in json.loads('[' + ','.join(back().lines()) + ']') if r.get('verb') == 'attach' and r['kind'] == 'invoke'][0]
+        self.assertFalse(any('start seq %d (' % setup in f for f in v['findings']), v['findings'])
+
+
+class Fail(unittest.TestCase):
+    """One seeded defect per FAIL rule; each must name it."""
+
+    def fails(self, h, text):
+        v = up(h.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['fail_kind'], 'violation', v)
+        self.assertTrue(any(text in f for f in v['findings']), (text, v['findings']))
+        return v
+
+    def test_version_1_at_attach(self):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 3, 1)
+        self.fails(h, 'across start seq')
+
+    def test_version_1_with_no_commit_between(self):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).obs('v1', 3, 1)
+        self.fails(h, 'no ok cut or snapshot of v1 between')
+
+    def test_version_decreasing(self):
+        h = upgraded()
+        h.obs('v1', 16, 0)
+        self.fails(h, 'head_version decreased')
+
+    def test_old_cli_reading_a_version_1_head(self):
+        self.fails(back(seed=lambda h, step: step == 'old cli v1' and bool(h.obs('v1', 15, 1))), 'the old build read a newer HEAD')
+
+    def test_head_gen_changed_across_old_attempts(self):
+        self.fails(back(seed=lambda h, step: step == 'new cli v1' and bool(h.obs('v1', 16, 1))), 'HEAD gen changed across the old build')
+
+    def test_old_start_exit_75(self):
+        v = self.fails(back(v2_exit=75), 'exit status 75')
+        self.assertTrue(any('v2' in f and 'restart loop' in f for f in v['findings'] if 'exit status 75' in f), v['findings'])
+
+    def test_old_start_exit_1(self):
+        v = self.fails(back(v1_exits=(1, 78)), 'exit status 1')
+        self.assertTrue(any('v1' in f for f in v['findings'] if 'exit status 1' in f), v['findings'])
+
+    def test_old_holder_serving(self):
+        self.fails(back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD))), 'the old holder served')
+
+    def test_old_holder_on_a_v11_local_store_with_a_version_0_head(self):
+        # back=early: HEAD still version 0, the local store already v1.1.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+        h.install('blockvolume', NEW).install('sw-block', NEW).attach('v1', 'a-v1', NEW).obs('v1', 5, 0)
+        h.op('kill', 'v1').install('blockvolume', OLD).install('sw-block', OLD).obs('v1', 5, 0)
+        h.restart('v1', None, 'unknown', detail='blockvolume exited before serving', exit_status=1, exit_ns=1)
+        self.fails(h, 'exit status 1')
+
+
+class Unknown(unittest.TestCase):
+    def unknown(self, h, text):
+        v = up(h.lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any(text in f for f in v['findings']), (text, v['findings']))
+        return v
+
+    def test_a_start_without_its_exit_status(self):
+        self.unknown(back(v1_exits=(None, 78)), 'no exit status recorded')
+
+    def test_no_new_cli_observation_after_the_reinstall_before_the_new_start(self):
+        v = self.unknown(back(seed=lambda h, step: step == 'new cli v2'), 'v2')
+        self.assertTrue(any('HEAD gen across the old build' in f and 'v2' in f for f in v['findings']), v['findings'])
+
+    def test_no_new_cli_observation_before_the_old_install(self):
+        # The CLI never renamed in before the old build came back: the
+        # observations before are by a CLI whose build the history does not
+        # name, so none is the new CLI's.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+        h.install('blockvolume', NEW).attach('v1', 'a-v1', NEW).op('snapshot', 'v1').obs('v1', 6, 1)
+        h.op('kill', 'v1').install('blockvolume', OLD).install('sw-block', OLD).obs('v1', refusal=1)
+        h.restart('v1', None, 'unknown', detail='x', exit_status=78, exit_ns=1).obs('v1', refusal=1)
+        h.install('sw-block', NEW).obs('v1', 6, 1).install('blockvolume', NEW).restart('v1', NEW).obs('v1', 6, 1)
+        self.unknown(h, 'no observation by the new CLI before')
+
+    def test_no_observation_with_head_version(self):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2).op('cut', 'v1').obs('v1', 4)
+        self.unknown(h, 'no observation records head_version')
+
+    def test_a_rise_bracketing_only_an_unknown_commit(self):
+        self.unknown(back(v1_commit='unknown'), 'not placed')
+
+    def test_a_rise_across_a_commit_then_a_start(self):
+        self.unknown(back(v2_restart_after_cut=True), 'not placed')
+
+    def test_an_old_cli_observation_that_answered_nothing(self):
+        self.unknown(back(seed=lambda h, step: step == 'old cli v1' and bool(h.obs('v1'))), 'answered neither')
+
+
+class Coverage(unittest.TestCase):
+    def test_no_back_cell_is_not_exercised_never_pass(self):
+        v = up(upgraded().lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['fail_kind'], 'coverage', v)
+        for item in ('newer-version refusal', 'zero writes', 'start answer'):
+            self.assertTrue(any(item in f and 'not exercised' in f for f in v['findings']), (item, v['findings']))
+
+    def test_no_observation_at_all(self):
+        h = H()
+        self.assertEqual(up(h.lines())['verdict'], 'UNKNOWN')
+
+
+class RealRun(unittest.TestCase):
+    """The real back=after_cut run (see the module docstring)."""
+
+    def lines(self, exits=None):
+        recs = [json.loads(l) for l in REAL.read_text(encoding='utf-8').splitlines() if l.strip()]
+        if exits:
+            # The launcher's exit records of that run, by the start they answer.
+            inv = {r['seq']: r for r in recs if r['kind'] == 'invoke'}
+            starts = [r for r in recs if r['kind'] == 'complete' and r['outcome'] != 'ok' and r['verb'] in ('attach', 'restart')]
+            for r, st in zip(starts, exits):
+                r['result'] = dict(r['result'], exit_status=st, exit_ns=1)
+                self.assertIn(inv[r['of']]['verb'], ('attach', 'restart'))
+        return [json.dumps(r) for r in recs]
+
+    def test_as_recorded(self):
+        # Item 1 passes (v1 rose at snapshot s4, v2 at its first cut); item 2
+        # passes (five old-CLI shows refused with the typed answer); item 3:
+        # v1's HEAD gen is 15 before and after, v2 has no new-CLI observation
+        # between the CLI's reinstall and the new holder's attach (UNKNOWN,
+        # named); item 4: the three old starts carry no exit status (the
+        # history predates it): UNKNOWN each. Item 1b: the run's v1.1
+        # candidate predates the fix that makes every v1.1 HEAD write version
+        # 1, so snapshot s3 under the new build advanced v1's HEAD and left
+        # it version 0: FAIL, the one violation. So FAIL, never PASS.
+        v = up(self.lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        viol = [f for f in v['findings'] if hc.kind_of(f) == 'violation']
+        self.assertEqual(len(viol), 1, viol)
+        self.assertTrue('v1' in viol[0] and 'snapshot seq' in viol[0] and 'not version 1' in viol[0], viol)
+        unknown = [f for f in v['findings'] if getattr(f, 'case', None) == 'unknown_unobserved']
+        self.assertEqual(sum('no exit status recorded' in f for f in unknown), 3, unknown)
+        self.assertEqual(sum('v2' in f and 'HEAD gen across the old build' in f for f in unknown), 1, unknown)
+        self.assertFalse(any('v1' in f and 'HEAD gen across the old build' in f for f in unknown), unknown)
+
+    def test_with_the_runs_exit_records(self):
+        # The same history with the exit statuses the launcher recorded in
+        # that run (attach of v2: 75; both restarts of v1: 1): FAIL naming
+        # them; the restarts' build is the installed old blockvolume (they
+        # carry no build: the launcher failed before the runner read it).
+        v = up(self.lines(exits=(75, 1, 1)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        viol = [f for f in v['findings'] if hc.kind_of(f) == 'violation']
+        self.assertEqual(len(viol), 4, viol)   # the three starts, and item 1b's snapshot (above)
+        self.assertEqual(sum('not version 1' in f for f in viol), 1, viol)
+        self.assertEqual(sum('v2' in f and 'exit status 75' in f for f in viol), 1, viol)
+        self.assertEqual(sum('v1' in f and 'exit status 1' in f for f in viol), 2, viol)
+
+
+class NamedOnly(unittest.TestCase):
+    """UP decides the exit code only where a scenario names it."""
+
+    def run_main(self, h, *args):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.NamedTemporaryFile('w', suffix='.jsonl', delete=False, encoding='utf-8') as fh:
+            fh.write('\n'.join(h.lines()) + '\n')
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = hc.main([fh.name] + list(args))
+        Path(fh.name).unlink()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_not_required_by_default(self):
+        self.assertIn('UP', hc.NAMED_ONLY)
+        code, out, err = self.run_main(back(v2_exit=75), '--checkers', 'C0')
+        self.assertIn('UP FAIL (not named)', out)
+        self.assertNotIn('UP', err)
+
+    def test_named_it_gates(self):
+        code, out, err = self.run_main(back(v2_exit=75), '--checkers', 'UP')
+        self.assertEqual(code, 1)
+        self.assertIn('UP FAIL', err)
+        code, out, err = self.run_main(back(), '--checkers', 'UP')
+        self.assertEqual(code, 0, (out, err))
+
+    def test_not_a_non_gating_violation_under_only(self):
+        code, out, err = self.run_main(back(v2_exit=75), '--checkers', 'C0', '--only')
+        self.assertNotIn('UP FAIL (non-gating)', err)
+
+    def test_the_v11_upgrade_scenario_names_it(self):
+        text = (Path(__file__).resolve().parent.parent / 'scenarios' / 'v3block' / 'v11-upgrade.yaml').read_text(encoding='utf-8')
+        self.assertTrue('checkers: "C0,C1,DUR,UP"' in text, 'v11-upgrade.yaml does not name UP in its checkers')
+
+
+if __name__ == '__main__':
+    unittest.main()

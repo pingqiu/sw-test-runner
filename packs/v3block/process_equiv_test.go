@@ -423,7 +423,12 @@ func TestProcessEquivalenceRedControls(t *testing.T) {
 }
 
 // withoutReadback sets aside a declared run's connect read-back: its
-// command, its result field and the run's guest_connect record.
+// command, its result field and the run's guest_connect record. And the
+// fourth deliberate addition: a start that finds its holder gone reads
+// that launch's exit record (declared.ExitRecordCmd, "exitrec=..."); the
+// frozen handlers read none. Only the command is set aside: the cases
+// answer it with no rule (no record), so a recorded exit_status would
+// still differ here. Tested on its own (exit_status_test.go).
 // maintenanceFlag is the attach's --chunk-maintenance-interval and its
 // value in a recorded command, quoted or not.
 var maintenanceFlag = regexp.MustCompile(` '?--chunk-maintenance-interval'? '?[0-9a-z]+'?`)
@@ -435,6 +440,9 @@ var maintenanceArgv = regexp.MustCompile(`,\\?"--chunk-maintenance-interval\\?",
 func withoutReadback(r eqRun) eqRun {
 	var calls []string
 	for _, c := range r.calls {
+		if strings.HasPrefix(c, "exitrec=") {
+			continue
+		}
 		if !strings.Contains(c, "fast_io_fail_tmo kato") {
 			// The third deliberate addition: the holder's maintenance
 			// interval on its command line (the frozen handler passes none,

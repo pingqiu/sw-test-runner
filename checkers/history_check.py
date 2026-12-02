@@ -360,6 +360,46 @@ code is 0 only when every checker passes.
       first error lines. UNKNOWN when the history holds no go_test record.
       GT gates a run only where a scenario names it in --checkers
       (NAMED_ONLY).
+  UP  the native upgrade v1.0 -> v1.1 and the old build put back (the
+      product reader's record_version, newer_version_refusal, UPGRADE_*,
+      FINAL_START_STATUSES). The builds: old is the build of the last ok
+      start before the first binary install, new the first install's build
+      that is not it; a back cell is an install of the old build after one
+      of the new. The CLI that answers an observation is the build of the
+      last UPGRADE_CLI install before it (none recorded: not classified); a
+      start's build is its recorded build, else that of the last
+      UPGRADE_HOLDER install before it.
+      1. Per volume, over the observations with a readable HEAD and its
+      head_version, the version never decreases, and each rise lies
+      between two observations that bracket an ok cut or snapshot of the
+      volume (UPGRADE_COMMIT_VERBS) after any start between them: a rise
+      across a start with no commit, or with no commit at all, FAILS (HEAD
+      turned version 1 at a start); one bracketing only an unknown commit,
+      or a commit then a start, is UNKNOWN (not placed).
+      2. Every observation by the old CLI of a volume whose last known
+      head_version is 1 or more must answer the newer-version refusal
+      (code internal and exactly the product's text, any version N >= 1):
+      a readable HEAD there FAILS (the old build read a newer HEAD), any
+      other error FAILS (not the refusal), no answer is UNKNOWN.
+      3. Zero writes by the old build: for each volume the old build
+      started after it was installed again, HEAD's gen at the last new-CLI
+      observation before that install equals the gen at the first new-CLI
+      observation after the new CLI's reinstall, made before any new-build
+      start of the volume; either observation missing is UNKNOWN for that
+      volume.
+      4. Each start of the old build on a volume with a HEAD of version 1
+      or more, or with a v1.1 local store (an ok start of the new build of
+      that volume on that server before), must answer a final refusal: an
+      exit status in FINAL_START_STATUSES (the unit's
+      RestartPreventExitStatus). Another status FAILS (the unit restarts
+      it: a restart loop), an ok start FAILS (the old holder served), no
+      exit status is UNKNOWN.
+      5. No back cell: items 2-4 not exercised (coverage), never PASS by
+      absence; so is an item a back cell gives nothing to judge. No
+      observation with head_version: UNKNOWN.
+      FAIL on any violation or coverage finding; else UNKNOWN on any
+      unknown; else PASS. UP gates a run only where a scenario names it in
+      --checkers (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
 args fault_key, resource, vm_id), never a record kind of its own. A fault is
@@ -4313,14 +4353,283 @@ def gt(recs):
     return {'verdict': 'PASS', 'judged': judged, 'findings': notes}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt}
+UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VERBS', 'FINAL_START_STATUSES',
+             'UPGRADE_RECORD', 'UPGRADE_VERSION_FIELD', 'record_version', 'newer_version_refusal', 'observed_gen', 'launch_key')
+
+
+def up(recs):
+    """UP, the native upgrade v1.0 -> v1.1 and the old build put back (see
+    UP above)."""
+    if not all(hasattr(PRODUCT, n) for n in UP_READER):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': ['the product names no upgrade reader: UP not judged']}
+    iverb, cli, holder = PRODUCT.INSTALL_VERB, PRODUCT.UPGRADE_CLI, PRODUCT.UPGRADE_HOLDER
+    commits, final = tuple(PRODUCT.UPGRADE_COMMIT_VERBS), tuple(PRODUCT.FINAL_START_STATUSES)
+    hv, gen_of = PRODUCT.record_version, PRODUCT.observed_gen
+    rec, vf = PRODUCT.UPGRADE_RECORD, PRODUCT.UPGRADE_VERSION_FIELD   # the versioned record's name and its version's field, for the findings
+    commit_names = ' or '.join(commits)
+    obs = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume')]
+    if not any(hv(o) is not None for o in obs):
+        return {'verdict': 'UNKNOWN', 'judged': 0,
+                'findings': [Coverage("no observation records %s (%s's format version): UP not judged" % (vf, rec), 'unknown_unobserved')]}
+    ops_ = operations(recs)
+    installs = [(r['seq'], (r.get('result') or {}).get('name'), (r.get('result') or {}).get('product_sha'))
+                for r in recs if r['kind'] == 'observe' and r.get('verb') == iverb]
+
+    def recorded_build(comp):
+        b = (comp.get('result') or {}).get('build') if comp is not None else None
+        return b if isinstance(b, str) and b and b != 'unknown' else None
+
+    # The builds: old, the one the run started with (its last ok start
+    # before the first install); new, the first other one renamed in.
+    first_install = installs[0][0] if installs else float('inf')
+    old = None
+    for inv, comp in ops_:
+        if inv['seq'] < first_install and PRODUCT.launch_key(inv) is not None and comp is not None \
+                and comp['outcome'] == 'ok' and recorded_build(comp):
+            old = recorded_build(comp)
+    shas = []
+    for _, _, sha in installs:
+        if isinstance(sha, str) and sha and sha not in shas:
+            shas.append(sha)
+    if old is None and len(shas) == 2:
+        old = shas[1]
+    new = next((sha for sha in shas if sha != old), None)
+    notes, f, unknown, cov = [], [], [], []
+    others = [sha for sha in shas if sha not in (old, new)]
+    if others:
+        unknown.append(Coverage('a third build renamed in (%s): its records not classified old or new' % ', '.join(others), 'unknown_unobserved'))
+    back_at = None   # seq of the first install of the old build after one of the new
+    seen_new = False
+    for seq, _, sha in installs:
+        seen_new = seen_new or (new is not None and sha == new)
+        if seen_new and old is not None and sha == old:
+            back_at = seq
+            break
+    notes.append(Note('builds: old %s, new %s; back cell: %s' % (old, new, 'from install seq %d' % back_at if back_at else 'none')))
+
+    # The CLI's build at each observation and the installed holder's at
+    # each invocation: the last install of that binary before it.
+    cli_at, holder_at, cur = {}, {}, {cli: None, holder: None}
+    for r in recs:
+        if r['kind'] == 'observe' and r.get('verb') == iverb:
+            res = r.get('result') or {}
+            if res.get('name') in cur:
+                cur[res['name']] = res.get('product_sha')
+        cli_at[r['seq']], holder_at[r['seq']] = cur[cli], cur[holder]
+
+    def start_build(inv, comp):
+        # A start that failed before the runner read the launched
+        # executable records no build: the installed holder is the one it ran.
+        b = recorded_build(comp)
+        return b if b is not None else holder_at.get(inv['seq'])
+
+    versions = {}   # volume -> [(seq, version)] of each readable record with its version
+    for o in obs:
+        v = hv(o)
+        if v is not None:
+            versions.setdefault(o['volume'], []).append((o['seq'], v))
+
+    def version_before(vol, seq):
+        last = None
+        for s, v in versions.get(vol, ()):
+            if s >= seq:
+                break
+            last = (s, v)
+        return last
+
+    starts = []   # (volume, invoke, complete) of each holder start
+    for inv, comp in ops_:
+        k = PRODUCT.launch_key(inv)
+        if k is not None and k[1] == holder:
+            starts.append((k[0], inv, comp))
+    judged = [0, 0, 0, 0]
+
+    # 1. The version never decreases, and rises at a commit.
+    by_vol = {}
+    for o in obs:
+        if hv(o) is not None:
+            by_vol.setdefault(o['volume'], []).append(o)
+    for vol, seq_ in sorted(by_vol.items()):
+        for a, b in zip(seq_, seq_[1:]):
+            va, vb = hv(a), hv(b)
+            judged[0] += 1
+            if vb < va:
+                f.append('%s: %s decreased from %d (observation seq %d) to %d (observation seq %d)' % (vol, vf, va, a['seq'], vb, b['seq']))
+                continue
+            if vb == va:
+                continue
+            inside = [(i, c) for i, c in ops_ if i['verb'] in commits and i.get('volume') == vol and a['seq'] < i['seq'] < b['seq']]
+            okc = [i['seq'] for i, c in inside if c is not None and c['seq'] < b['seq'] and c['outcome'] == 'ok']
+            unk = [i['seq'] for i, c in inside if c is None or c['seq'] > b['seq'] or c['outcome'] == 'unknown']
+            sts = [i['seq'] for v, i, _ in starts if v == vol and a['seq'] < i['seq'] < b['seq']]
+            rise = '%s: %s rose %d -> %d between observations seq %d and %d' % (vol, vf, va, vb, a['seq'], b['seq'])
+            if not okc and unk:
+                unknown.append(Coverage('%s, bracketing only the unknown commit seq %s: not placed' % (rise, ', '.join(map(str, unk))), 'unknown_unobserved'))
+            elif not okc and sts:
+                f.append('%s across start seq %s with no ok %s of %s between: %s turned version %d at a start'
+                         % (rise, ', '.join(map(str, sts)), commit_names, vol, rec, vb))
+            elif not okc:
+                f.append('%s with no ok %s of %s between observations seq %d and %d' % (rise, commit_names, vol, a['seq'], b['seq']))
+            elif sts and not any(c > max(sts) for c in okc):
+                unknown.append(Coverage('%s across commit seq %s then start seq %s: not placed'
+                                        % (rise, ', '.join(map(str, okc)), ', '.join(map(str, sts))), 'unknown_unobserved'))
+            else:
+                notes.append(Note('%s, at commit seq %s' % (rise, ', '.join(map(str, okc)))))
+
+    # 1b. Every record the new build commits is the newer version: an ok
+    # commit of a volume whose serving holder is the new build, after which
+    # the record's gen advanced, leaves it at version 1 or later (the first
+    # changed commit on an upgraded volume included).
+    def serving_build(vol, seq):
+        b = None
+        for v, i, c in starts:
+            if v == vol and i['seq'] < seq and c is not None and c['outcome'] == 'ok':
+                b = start_build(i, c)
+        return b
+    if new is not None:
+        for inv, comp in ops_:
+            vol = inv.get('volume')
+            if inv['verb'] not in commits or not vol or comp is None or comp['outcome'] != 'ok':
+                continue
+            if serving_build(vol, inv['seq']) != new:
+                continue
+            seq_ = by_vol.get(vol, [])
+            a = next((o for o in reversed(seq_) if o['seq'] < inv['seq']), None)
+            b = next((o for o in seq_ if o['seq'] > comp['seq']), None)
+            if a is None or b is None or gen_of(a) is None or gen_of(b) is None or gen_of(b) <= gen_of(a):
+                continue
+            if any(v == vol and comp['seq'] < i['seq'] < b['seq'] for v, i, _ in starts):
+                continue   # a start between the commit and the reading: the reading is not the commit's alone
+            judged[0] += 1
+            if hv(b) < 1:
+                f.append('%s: %s seq %d by the new build advanced %s gen %d -> %d (observations seq %d, %d) and left %s %d: '
+                         'a %s the new build commits is not version 1'
+                         % (vol, inv['verb'], inv['seq'], rec, gen_of(a), gen_of(b), a['seq'], b['seq'], vf, hv(b), rec))
+
+    # 2. The old CLI on a newer record: the typed newer-version refusal.
+    unclassified = 0
+    for o in obs:
+        last = version_before(o['volume'], o['seq'])
+        if last is None or last[1] < 1:
+            continue
+        if cli_at.get(o['seq']) is None:
+            unclassified += 1
+            continue
+        if old is None or cli_at[o['seq']] != old:
+            continue
+        judged[1] += 1
+        vol, n = o['volume'], PRODUCT.newer_version_refusal(o)
+        where = '%s: observation seq %d by the old CLI (%s %s), %s version %d at observation seq %d' % (vol, o['seq'], cli, old, rec, last[1], last[0])
+        se = (o.get('result') or {}).get('show_error')
+        if n is not None:
+            if n != last[1]:
+                notes.append(Note('%s: refused as newer, naming version %d' % (where, n)))
+        elif gen_of(o) is not None:
+            f.append('%s: read %s gen %d: the old build read a newer %s' % (where, rec, gen_of(o), rec))
+        elif isinstance(se, dict):
+            f.append('%s: answered code %r message %r: not the newer-version refusal' % (where, se.get('code'), se.get('message')))
+        else:
+            unknown.append(Coverage('%s: answered neither a %s nor an error' % (where, rec), 'unknown_unobserved'))
+    if unclassified:
+        notes.append(Note('observations of a version-1 %s by a CLI whose build no install names: %d, not judged' % (rec, unclassified)))
+
+    # 3. Zero writes by the old build.
+    old_vols = sorted({v for v, i, c in starts if back_at is not None and i['seq'] > back_at and start_build(i, c) == old})
+    reinstall = next((s for s, name, sha in installs if back_at is not None and s > back_at and name == cli and sha == new), None)
+    for vol in old_vols:
+        pre = None
+        for o in obs:
+            if o['volume'] == vol and o['seq'] < back_at and new is not None and cli_at.get(o['seq']) == new and gen_of(o) is not None:
+                pre = o
+        nstart = next((i['seq'] for v, i, c in starts if v == vol and i['seq'] > back_at and start_build(i, c) == new), None)
+        post = next((o for o in obs if reinstall is not None and o['volume'] == vol and o['seq'] > reinstall
+                     and cli_at.get(o['seq']) == new and gen_of(o) is not None), None)
+        not_cmp = "%s: %s gen across the old build's attempts not compared: " % (vol, rec)
+        if pre is None:
+            unknown.append(Coverage(not_cmp + 'no observation by the new CLI before the old build was installed (seq %d)' % back_at, 'unknown_unobserved'))
+        elif reinstall is None:
+            unknown.append(Coverage(not_cmp + 'the new CLI was not installed again after the old build (seq %d)' % back_at, 'unknown_unobserved'))
+        elif post is None or (nstart is not None and nstart < post['seq']):
+            unknown.append(Coverage(not_cmp + "no observation by the new CLI between its reinstall (seq %d) and the new build's start of %s (seq %s)"
+                                    % (reinstall, vol, nstart if nstart is not None else 'none'), 'unknown_unobserved'))
+        else:
+            judged[2] += 1
+            if gen_of(pre) != gen_of(post):
+                f.append("%s: %s gen changed across the old build's attempts: gen %d at observation seq %d (before the old install, seq %d), "
+                         "gen %d at observation seq %d (after the new CLI's reinstall, seq %d)"
+                         % (vol, rec, gen_of(pre), pre['seq'], back_at, gen_of(post), post['seq'], reinstall))
+            else:
+                notes.append(Note("%s: %s gen %d unchanged across the old build's attempts (observations seq %d and %d)"
+                                  % (vol, rec, gen_of(pre), pre['seq'], post['seq'])))
+
+    # 4. The old holder's start on a newer record or a v1.1 local store.
+    server_of, stores = {}, {}   # volume -> server of its last attach; (volume, server) -> the new build's first ok start seq
+    for vol, inv, comp in starts:
+        args = inv.get('args') or {}
+        if inv['verb'] == 'attach':
+            server_of[vol] = args.get('server')
+        server = server_of.get(vol)
+        b = start_build(inv, comp)
+        last, store = version_before(vol, inv['seq']), stores.get((vol, server))
+        if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
+            stores.setdefault((vol, server), inv['seq'])
+        newer = last is not None and last[1] >= 1
+        if not newer and store is None:
+            continue
+        if newer:
+            why = '%s version %d (observation seq %d)' % (rec, last[1], last[0])
+        else:
+            why = 'a v1.1 local store on %s (the new build served it at start seq %d)' % (server, store)
+        if b is None and back_at is not None and inv['seq'] > back_at:
+            unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded' % (vol, inv['seq'], inv['verb'], why), 'unknown_unobserved'))
+            continue
+        if old is None or b != old:
+            continue
+        judged[3] += 1
+        name = '%s: start seq %d (%s) of the old build on %s' % (vol, inv['seq'], inv['verb'], why)
+        res = (comp.get('result') or {}) if comp is not None else {}
+        st = res.get('exit_status')
+        if comp is not None and comp['outcome'] == 'ok':
+            f.append('%s: the old holder served (outcome ok)' % name)
+        elif isinstance(st, int) and not isinstance(st, bool):
+            if st in final:
+                notes.append(Note('%s: exit status %d, a final refusal' % (name, st)))
+            else:
+                f.append("%s: exit status %d, not a final refusal (%s, the unit's RestartPreventExitStatus): the unit restarts it, a restart loop"
+                         % (name, st, ' '.join(map(str, final))))
+        else:
+            unknown.append(Coverage('%s: no exit status recorded: its answer is not known final' % name, 'unknown_unobserved'))
+
+    # 5. Never PASS by absence: an item with nothing to judge is not exercised.
+    items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
+             ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
+             ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
+    for label, i, none, owns in items:
+        if back_at is None:
+            cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
+        elif not judged[i] and not any(o in u for o in owns for u in unknown):
+            cov.append(Coverage('%s not exercised: %s' % (label, none)))
+    n = sum(judged)
+    notes.append(Note('judged: %d version step(s), %d old-CLI observation(s), %d volume(s) across the old attempts, %d old start(s)' % tuple(judged)))
+    if f:
+        return {'verdict': 'FAIL', 'judged': n, 'findings': f + unknown + cov + notes}
+    if cov:
+        return {'verdict': 'FAIL', 'judged': n, 'findings': cov + unknown + notes}
+    if unknown:
+        return {'verdict': 'UNKNOWN', 'judged': n, 'findings': unknown + notes}
+    return {'verdict': 'PASS', 'judged': n, 'findings': notes}
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up}
 # The --only rule keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
 # violation is not a non-gating one under --only. WP, a budget ruled for a
 # named run shape (the v1.1 cost table), is selectable, required of no scenario
-# that does not name it. GT judges a nightly row's named product tests:
-# selectable, required of no scenario that does not name it.
-NAMED_ONLY = ('GT', 'WP')
+# that does not name it. GT judges a nightly row's named product tests: UP
+# judges the upgrade and the old build put back, which only an upgrade
+# scenario exercises: each selectable, required of no scenario that does not
+# name it.
+NAMED_ONLY = ('GT', 'UP', 'WP')
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 
