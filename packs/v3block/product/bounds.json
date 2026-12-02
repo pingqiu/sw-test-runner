@@ -45,6 +45,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_delete param sweep_timeout_seconds",
+    "value": "25s",
+    "basis": "progress: the delete's --timeout is its no-progress window; each confirmed removal extends it and a sweep ends at the last progress + it"
+  },
+  {
     "id": "actions.json:v3_op_delete/retry/every_seconds",
     "value": "3s",
     "basis": "unmeasured"
@@ -76,6 +81,16 @@
   },
   {
     "id": "actions.json:v3_op_fault_restore_store/variants[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_format_level/steps[0]/command words --timeout {{config.bin_dir}}/sw-block cluster format-level --master {{config.master}} --timeout 20s",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_format_level/steps[0]/runner_deadline_seconds",
     "value": "30s",
     "basis": "unmeasured"
   },
@@ -2190,17 +2205,17 @@
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: sequence[19] exec timeout",
+    "id": "t8-netcut.yaml: sequence[20] exec timeout",
     "value": "2m",
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: sequence[33] exec timeout",
+    "id": "t8-netcut.yaml: sequence[34] exec timeout",
     "value": "30s",
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: sequence[34] exec timeout",
+    "id": "t8-netcut.yaml: sequence[35] exec timeout",
     "value": "10s",
     "basis": "unmeasured"
   },
@@ -2393,6 +2408,11 @@
     "id": "v0-scale.yaml: env delete_extra_deadline_seconds",
     "value": "0s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "v0-scale.yaml: env delete_sweep_timeout_seconds",
+    "value": "25s",
+    "basis": "param: sweep_timeout_seconds"
   },
   {
     "id": "v0-scale.yaml: env fill_io_seconds",

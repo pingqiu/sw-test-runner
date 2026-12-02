@@ -3,15 +3,15 @@ package v3block
 // The format gate's operator commands (product #933, the v1.1 format
 // switched on by the operator): v3_op_finalize_format, one `sw-block cluster
 // finalize-format --json`, and v3_op_retire_host, one `sw-block cluster
-// retire-host`. Each is a Go handler (an exception in actions.json): the
-// pinned product predates the typed answers, so neither is declarable yet;
-// once the pin holds #939 the finalize is declarable with an exit_code judge
-// and a JSON result decode.
+// retire-host`. Each is a Go handler (an exception in actions.json). The
+// pin (e974f966) holds the typed answers (#939), so the finalize could now be
+// declared with an exit_code judge and a JSON result decode; it is not yet.
 //
 // Only typed fields decide (the rows 5-6 rule): the exit code and the
 // --json answer, never the message text, which is recorded as detail.
 //
-// The answers, read at seaweed-block main fc08b24d (#939):
+// The answers, read at the pin e974f966 (cluster_format.go unchanged there
+// since #939's merge fc08b24d but for the added format-level subcommand):
 //   finalize-format (cmd/sw-block/cluster_format.go runClusterFinalizeFormat,
 //   finalizeExit*): exit 0 finalized or already, 2 the master refused, 75
 //   transient (the master unreachable, a deadline), 1 any other failure (a
