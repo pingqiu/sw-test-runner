@@ -15,6 +15,19 @@
 #   unclean  SIGKILL on v1.0.2 with acknowledged writes not yet cut, then the
 #            same holder relaunched as the new build: every local chunk is
 #            left to the compare pass.
+#   rolling  gate row 5 (the format gate, product #933): host slot 0 kept on
+#            the old build, slot 1 and the master on the new; volumes on
+#            both, moves both ways and a failover to slot 0, before any
+#            finalize (phase gate-rolling).
+#   finalize gate row 6: the finalize refused while an old host is
+#            registered, the old hosts upgraded or retired, the finalize,
+#            the store upgrade at the next attach and cut, a master
+#            restart, and a late old host refused as a move target
+#            (phase gate-finalize).
+# clean and unclean run the phases holder-upgrade and after-upgrade (and
+# back, with run var back); rolling and finalize run their own phase and no
+# other cell's. The run header records the cell (upgrade_cell): UP judges a
+# gate cell by its rows (checkers/history_check.py UP).
 # Run var back puts v1.0.2 back on the volume:
 #   after_cut  after the new build's first cut (HEAD version 1): gate row 3.
 #              The old CLI's show answers the typed newer-version refusal
@@ -33,6 +46,9 @@
 # rise at commits, the old CLI's refusal, HEAD unchanged across the old
 # build's attempts and the old holder's start answer (a final exit status,
 # recorded by the start); a run without back leaves those not exercised.
+#
+# A gate cell runs a candidate with the format gate; move_wait_seconds is
+# the forced move's wait past the barrier (as T8's).
 #
 #   SW_STORE_FORMAT=by-build swblock run -env product_src_old=/src/v1.0.2 -env product_src_new=/src/candidate \
 #     -env runner_src=$PWD -env weed=/path/weed -env port_base=21000 \
@@ -75,6 +91,9 @@ env:
   product_loop_interval: ""
   cell: "clean"
   back: ""
+  # The wait before a forced move (a failover) past the dead holder's lease
+  # barrier: the re-grant plus a margin, as T8's.
+  move_wait_seconds: "70"
   # How long the old holder's start on a newer HEAD is given before its
   # restart answers: it is expected to refuse at once.
   back_ready_seconds: "60"
@@ -93,7 +112,7 @@ env:
   own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
 
 env_enums:
-  cell: ["clean", "unclean"]
+  cell: ["clean", "unclean", "rolling", "finalize"]
   back: ["", "after_cut", "early"]
 
 topology:
@@ -116,6 +135,7 @@ phases:
       - action: v3_run_header
         node: host
         product_loop_interval: "{{ product_loop_interval }}"
+        upgrade_cell: "{{ cell }}"
       - action: exec
         node: host
         timeout: 30s
@@ -256,6 +276,158 @@ phases:
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_op_read, node: host, volume: v1, lbas: written}
 
+  # Cell rolling (gate row 5, before any finalize): host slot 0 (servers
+  # a-*) keeps the old build, slot 1 (b-*) and the master run the new one,
+  # each holder launched from its build's directory (swap_bin_dir). The
+  # CLI is the new build's (it reads both HEAD versions). v2 is made on
+  # slot 0 by the old build; v1 (the setup's) moves to slot 1, where the
+  # new build at format level 0 commits a version-0 HEAD, and back to slot
+  # 0 on the old build; v2 moves to slot 1, then fails over to slot 0 (its
+  # holder killed, a forced move past the barrier) and the old build starts
+  # it there. UP judges no version-1 HEAD, no level above 0, no format gate
+  # refusal and no stranded volume.
+  - name: gate-rolling
+    actions:
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: cell, equals: rolling}}
+      - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new", when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}", when: {var: cell, equals: rolling}}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/old", when: {var: cell, equals: rolling}}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_cut, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      # v1 to slot 1: the new build serves the old build's volume at level 0.
+      - {action: v3_op_move, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_attach, node: host, volume: v1, host: "1", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: rolling}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: rolling}}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: r1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      # v1 back to slot 0: the old build serves what the new build committed.
+      - {action: v3_op_move, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_attach, node: host, volume: v1, host: "0", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/old", when: {var: cell, equals: rolling}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: rolling}}
+      # v2 to slot 1 on the new build, a commit there.
+      - {action: v3_op_move, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_attach, node: host, volume: v2, host: "1", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: rolling}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_cut, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      # The failover to slot 0: v2's holder killed; a dry run before the
+      # barrier (refused, expected), the wait, a dry run and the forced
+      # move; the guest drops its path to slot 1; the old build starts v2.
+      - {action: v3_op_kill, node: host, process: "blockvolume:1", when: {var: cell, equals: rolling}}
+      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "true", expect: refused, when: {var: cell, equals: rolling}}
+      - action: exec
+        node: host
+        timeout: 3m
+        cmd: sleep {{ move_wait_seconds }}
+        when: {var: cell, equals: rolling}
+      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "true", when: {var: cell, equals: rolling}}
+      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "false", when: {var: cell, equals: rolling}}
+      - {action: v3_op_guest_disconnect, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_attach, node: host, volume: v2, host: "0", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/old", when: {var: cell, equals: rolling}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: rolling}}
+      - {action: v3_op_read, node: host, volume: v2, lbas: written, when: {var: cell, equals: rolling}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: rolling}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: rolling}}
+
+  # Cell finalize (gate row 6). The runner's server ids are per volume and
+  # slot (a-<vol>, b-<vol>): a registered server that runs no holder has no
+  # read level, which the master counts as old, so an idle one is retired
+  # before the finalize can pass. v2 is made on a-v2 by the new build (level
+  # 0); v1 moves to b-v1 on the old build. The finalize is refused, naming
+  # the old hosts (a-v1, b-v1) and the idle b-v2; b-v2 is retired and the
+  # finalize refused again; v1's holder is upgraded in place on b-v1 (the
+  # seal and move to its own host, then the new build: still level 0, a
+  # version-0 cut); a-v1, now idle on the old build, is retired; the
+  # finalize passes, and again answers already. v1 and v2 attach again (at
+  # level 1: the store upgrade) and cut (version 1). The master restarts
+  # (the level is durable; the spec registers a-v1 and b-v2 again) and the
+  # finalize answers already. Then a-v1, a late old host, as v1's target: a
+  # dry run, and a failover (v1's holder killed, past the barrier), each
+  # refused by the format gate (expected); v1's holder restarts where it
+  # was and serves the same data.
+  - name: gate-finalize
+    actions:
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_cut, node: host, volume: v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_move, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_attach, node: host, volume: v1, host: "1", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/old", when: {var: cell, equals: finalize}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
+      # Refused while old hosts are registered: it names them.
+      - {action: v3_op_finalize_format, node: host, expect: refused, when: {var: cell, equals: finalize}}
+      - {action: v3_op_retire_host, node: host, server: b-v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_finalize_format, node: host, expect: refused, when: {var: cell, equals: finalize}}
+      # v1's holder upgraded in place: the new build at level 0 keeps v1.0.
+      - {action: v3_op_move_same, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_attach, node: host, volume: v1, host: "1", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: f0, when: {var: cell, equals: finalize}}
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_retire_host, node: host, server: a-v1, when: {var: cell, equals: finalize}}
+      # The finalize, and a second one: already.
+      - {action: v3_op_finalize_format, node: host, when: {var: cell, equals: finalize}}
+      - {action: v3_op_finalize_format, node: host, when: {var: cell, equals: finalize}}
+      # Each holder attached again at level 1, then cut: version 1.
+      - {action: v3_op_move_same, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_attach, node: host, volume: v1, host: "1", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: f1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
+      - {action: v3_op_move_same, node: host, volume: v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_attach, node: host, volume: v2, host: "0", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_cut, node: host, volume: v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}
+      - {action: v3_op_read, node: host, volume: v2, lbas: written, when: {var: cell, equals: finalize}}
+      # The level survives a master restart; every spec host registers again.
+      - {action: v3_op_stop_master, node: host, when: {var: cell, equals: finalize}}
+      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_finalize_format, node: host, when: {var: cell, equals: finalize}}
+      # a-v1, the late old host, as v1's target: refused, v1 stays.
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true", expect: refused, when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: finalize}}
+      - action: exec
+        node: host
+        timeout: 3m
+        cmd: sleep {{ move_wait_seconds }}
+        when: {var: cell, equals: finalize}
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "false", expect: refused, when: {var: cell, equals: finalize}}
+      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}
+
   # The holder, one cell per run.
   # clean: the documented clean stop, the seal and move back to its own host
   #   (v3_op_move_same: detach, revoke and the ACK; T5's seal_return), so the
@@ -269,18 +441,18 @@ phases:
     actions:
       - {action: v3_op_move_same, node: host, volume: v1, when: {var: cell, equals: clean}}
       - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: unclean}}
-      - {action: v3_op_observe, node: host, volume: v1}
-      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new"}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_install, node: host, name: blockvolume, from: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: clean}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: unclean}}
-      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, in: [clean, unclean]}}
       # The CLI last: from here every observation reads HEAD with the new
       # build (an old CLI cannot read a v1.1 HEAD once one is written).
-      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new"}
-      - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new"}
+      - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_install, node: host, name: v3ctl, from: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
       # Attached, not yet cut: HEAD is still the v1.0 record (head_version 0).
-      - {action: v3_op_observe, node: host, volume: v1}
-      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
 
   # back early (Q3): the old build put back after the new one attached and
   # before its first cut: HEAD is still version 0, the local store already
@@ -306,34 +478,34 @@ phases:
   # snapshot and a data verify of every root.
   - name: after-upgrade
     actions:
-      - {action: v3_op_observe, node: host, volume: v1}
-      - {action: v3_op_cut, node: host, volume: v1}
-      - {action: v3_op_observe, node: host, volume: v1}
-      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
       # The first changed (delta) cut under the new build: every HEAD the
       # new build commits is the v1.1 record, this one included.
-      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n0}
-      - {action: v3_op_cut, node: host, volume: v1}
-      - {action: v3_op_observe, node: host, volume: v1}
-      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n1}
-      - {action: v3_op_snapshot, node: host, volume: v1, name: s3}
-      - {action: v3_op_observe, node: host, volume: v1}
-      - {action: v3_op_verify, node: host, volume: v1, depth: data}
-      - {action: v3_op_read, node: host, volume: v1, lbas: written}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n0, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "{{ v1_lbas }}", round: n1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s3, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_verify, node: host, volume: v1, depth: data, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
       # An explicit version-1 HEAD on the upgraded volume: a snapshot with
       # nothing changed writes a whole root, whose size makes HEAD the v1.1
       # record (until the delta-cut fix lands, a delta commit on an
       # upgraded volume leaves HEAD at version 0).
-      - {action: v3_op_snapshot, node: host, volume: v1, name: s4}
-      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s4, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       # A volume created under v1.1: its first commit has no base, so its
       # HEAD is version 1 from the start.
-      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}"}
-      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new"}
-      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w1}
-      - {action: v3_op_observe, node: host, volume: v2}
-      - {action: v3_op_cut, node: host, volume: v2}
-      - {action: v3_op_observe, node: host, volume: v2}
+      - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_write, node: host, volume: v2, lbas: "{{ v1_lbas }}", round: w1, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_cut, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
+      - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
 
   # back (gate row 3): v1.0.2 put back on a v1.1 HEAD. The old CLI's show is
   # refused with the typed newer-version answer (show_error.newer_version);
