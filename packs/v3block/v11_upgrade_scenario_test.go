@@ -403,3 +403,41 @@ func TestV11EveryWriteIsReadAfterwards(t *testing.T) {
 		}
 	}
 }
+
+// The refusals the model makes certain are declared (C0 judges an
+// undeclared refusal a violation): in the back phase the old holder on the
+// v1.1 store exits at once (the store marker), so the kill after its starts
+// finds nothing; in the finalize cell the dry run comes while v1's lease is
+// alive (the barrier).
+func TestV11CertainRefusalsAreDeclared(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, p := range s.Phases {
+		oldRestarts := 0
+		for i, a := range p.Actions {
+			if p.Name == "back" && a.Action == "v3_op_restart_holder" && strings.HasSuffix(a.Params["check_bin_dir"], "/bin/old") {
+				oldRestarts++
+			}
+			if p.Name == "back" && a.Action == "v3_op_kill" && oldRestarts > 0 {
+				found["back kill"] = true
+				if a.Params["expect"] != "refused" {
+					t.Errorf("back[%d]: the kill after the old holder's starts declares no refusal (expect %q)", i, a.Params["expect"])
+				}
+			}
+			if p.Name == "gate-finalize" && a.Action == "v3_op_force_move" && a.Params["dry_run"] == "true" {
+				found["finalize dry run"] = true
+				if a.Params["expect"] != "refused" {
+					t.Errorf("gate-finalize[%d]: the dry run declares no refusal (expect %q)", i, a.Params["expect"])
+				}
+			}
+		}
+	}
+	for _, k := range []string{"back kill", "finalize dry run"} {
+		if !found[k] {
+			t.Errorf("no %s step", k)
+		}
+	}
+}

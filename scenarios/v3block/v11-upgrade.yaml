@@ -442,9 +442,10 @@ phases:
       - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
       - {action: v3_op_finalize_format, node: host, when: {var: cell, equals: finalize}}
-      # A dry run of a move of v1 to a-v1 (no report: placeable), recorded.
+      # A dry run of a move of v1 to a-v1 (no report: placeable), recorded:
+      # refused by the barrier, v1's lease alive.
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
-      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true", typed_answer: all, when: {var: cell, equals: finalize}}
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true", typed_answer: all, expect: refused, when: {var: cell, equals: finalize}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}
@@ -615,7 +616,9 @@ phases:
       # status starts it again on the same HEAD; the answer must not change.
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/old", ready_seconds: "{{ back_ready_seconds }}", when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
-      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
+      # The old holder on the v1.1 store exits at once (the store marker):
+      # nothing is left to kill.
+      - {action: v3_op_kill, node: host, process: "blockvolume:0", expect: refused, when: {var: back, equals: after_cut}}
       - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: back, equals: after_cut}}
       # The new CLI on both volumes before any new-build start: HEAD as the
       # old build's attempts left it (UP compares its gen with the last one
