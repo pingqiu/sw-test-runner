@@ -85,6 +85,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_format_level/steps[0]/command words --timeout {{config.bin_dir}}/sw-block cluster format-level --master {{config.master}} --timeout 20s",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_format_level/steps[0]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_fill param io_seconds",
     "value": "7200s",
     "basis": "unmeasured"
@@ -2195,17 +2205,17 @@
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: sequence[19] exec timeout",
+    "id": "t8-netcut.yaml: sequence[20] exec timeout",
     "value": "2m",
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: sequence[33] exec timeout",
+    "id": "t8-netcut.yaml: sequence[34] exec timeout",
     "value": "30s",
     "basis": "unmeasured"
   },
   {
-    "id": "t8-netcut.yaml: sequence[34] exec timeout",
+    "id": "t8-netcut.yaml: sequence[35] exec timeout",
     "value": "10s",
     "basis": "unmeasured"
   },

@@ -13,6 +13,8 @@ of a kill. Numbers and names a page states live in checks.json, not here.
                                 cluster's format level then, format_levels)
   holder_attach_level(obs)      the observed holder's attach level (0 or 1) from
                                 its typed chunk stats, or None
+  master_format_level(obs)      the cluster's format level the master answered
+                                (sw-block cluster format-level), or None
   format_levels(recs)           seq -> (the cluster's format level at that record
                                 or None, why) (checks.json format_level)
   wall_fit(observations)        a history's wall clock minus its own clock,
@@ -789,7 +791,7 @@ RESTART_LEVEL_KEYS = {'ttl_factor', 'cite'}
 FORMAT_LEVELS = (0, 1)
 # checks.json format_level: how a history shows the cluster's format level.
 _format_level = None
-FORMAT_LEVEL_KEYS = {'verb', 'part', 'v11_field', 'behind_field', 'finalize_verbs', 'cite', 'why'}
+FORMAT_LEVEL_KEYS = {'verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'finalize_verbs', 'cite', 'why'}
 RESTART_STATE_KEYS = {'state', 'renews', 'cite'}
 # checks.json observation.release_on_delete: the row, or None. A delete of
 # a restore target releases it from its source's dependents, which moves the
@@ -892,9 +894,9 @@ def bind(checks):
     if fl is not None:
         fins = fl.get('finalize_verbs') if isinstance(fl, dict) else None
         if (not isinstance(fl, dict) or set(fl) != FORMAT_LEVEL_KEYS
-                or not all(isinstance(fl[k], str) and fl[k] for k in ('verb', 'part', 'v11_field', 'behind_field', 'cite', 'why'))
+                or not all(isinstance(fl[k], str) and fl[k] for k in ('verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'cite', 'why'))
                 or not isinstance(fins, list) or not fins or not all(isinstance(v, str) and v for v in fins)):
-            raise ValueError('format_level: keys %s; verb, part, the two fields, cite and why non-empty strings; finalize_verbs a non-empty list of verbs'
+            raise ValueError('format_level: keys %s; verb, part, the two fields, master_verb, master_part, cite and why non-empty strings; finalize_verbs a non-empty list of verbs'
                              % sorted(FORMAT_LEVEL_KEYS))
         _format_level = dict(fl, finalize_verbs=frozenset(fins))
     _restart_allow = {}
@@ -1456,64 +1458,108 @@ def attach_writes(obs, attach, census):
 
 
 def holder_attach_level(obs):
-    """The format level the observed holder attached at, from its typed chunk
-    stats (checks.json format_level: v11_field FormatV11, behind_field
-    FormatLevelBehindVolume), both present as booleans and consistent: 1
-    when it runs v1.1 and is not behind (attached at level 1); 0 when it
-    does not run v1.1 (level 0 over a v1.0 HEAD) or runs it behind (level 0
-    over a v1.1 HEAD). None otherwise: no row, another verb, no stats, a
-    field missing or not a boolean, or behind without v1.1 (no attach
-    gives that)."""
+    """The format level the observed holder attached at (0 or 1), or None:
+    attach_level's reading of its typed chunk stats (FormatV11 and
+    FormatLevelBehindVolume, both booleans and consistent), on an
+    observation of checks.json format_level's verb only."""
     fl = _format_level
     if fl is None or obs.get('kind') not in (None, 'observe') or obs.get('verb') != fl['verb']:
         return None
-    st = (obs.get('result') or {}).get(fl['part'])
-    if not isinstance(st, dict):
+    got = attach_level(obs)
+    return None if got is None else got[0]
+
+
+MASTER_LEVEL_LINE = re.compile(r'format level ([01])')
+
+
+def master_format_level(obs):
+    """The cluster's format level the master answered (0 or 1), or None: an
+    observation of checks.json format_level's master_verb whose master_part
+    is {exit 0, text: exactly one line "format level N"}, the whole answer
+    of `sw-block cluster format-level` (cmd/sw-block/cluster_format.go:64-84:
+    that line and exit 0, else exit 1 or 2 with nothing on stdout). Any other
+    shape, exit or line is no evidence."""
+    fl = _format_level
+    if fl is None or obs.get('kind') not in (None, 'observe') or obs.get('verb') != fl['master_verb']:
         return None
-    v11, behind = st.get(fl['v11_field']), st.get(fl['behind_field'])
-    if not isinstance(v11, bool) or not isinstance(behind, bool) or (behind and not v11):
+    a = (obs.get('result') or {}).get(fl['master_part'])
+    if not isinstance(a, dict) or a.get('exit') != 0 or isinstance(a.get('exit'), bool):
         return None
-    return 1 if v11 and not behind else 0
+    text = a.get('text')
+    if not isinstance(text, list) or len([x for x in text if x != '']) != 1 or not isinstance(text[0], str):
+        return None
+    m = MASTER_LEVEL_LINE.fullmatch(text[0])
+    return int(m.group(1)) if m else None
 
 
 def format_levels(recs):
     """seq -> (the cluster's format level at that record, or None, why).
-    The holders' attach levels (holder_attach_level) are the evidence: a
-    holder attaches at the level of the newest assignment it holds, which
-    the master stamps with its own level; the master's level only rises,
-    and only by a finalize (checks.json format_level cite). So: level 1
-    shown at a record holds from there on; with no finalize invoked in the
-    history the level is the same throughout, and every attach level shown
-    names it (both levels shown: no level); with a finalize, level 0 shown
-    before the first finalize's invocation holds before it. Anything else:
-    None (no level), with why."""
+
+    The level only rises, and only by a finalize (checks.json format_level
+    cite); a finalize's span is its invocation to its completion (to the
+    end when it never completed), and a refused one changes nothing. The
+    evidence: the master's own answer (master_format_level), the level at
+    its record exactly; a holder's attach level (holder_attach_level) and
+    its latest assignment's level (assigned_level), each the master's level
+    at some moment at or before its record. Then:
+      - level 1 shown at record S holds at every T >= S, and at T < S when
+        no finalize's span reaches into (T, S];
+      - the master's level 0 at S holds at every T <= S, and at T > S when
+        no finalize's span reaches into (S, T];
+      - a holder's level 0 at S holds at T when no finalize began at or
+        before T (its moment is unknown, at or before S);
+    both levels holding at T is no level (they contradict), neither is no
+    level."""
     fl = _format_level
     if fl is None:
         return lambda seq: (None, 'the description states no format_level')
-    ev = [(r['seq'], lv) for r in recs if r.get('kind') == 'observe' for lv in [holder_attach_level(r)] if lv is not None]
-    fins = [r['seq'] for r in recs if r.get('kind') == 'invoke' and r.get('verb') in fl['finalize_verbs']]
-    ones = [s for s, lv in ev if lv == 1]
+    ev = []   # (seq, level, exact)
+    for r in recs:
+        if r.get('kind') != 'observe':
+            continue
+        lv = master_format_level(r)
+        if lv is not None:
+            ev.append((r['seq'], lv, True, 'the master answered level %d at seq %d' % (lv, r['seq'])))
+            continue
+        a = holder_attach_level(r)
+        if a is not None:
+            ev.append((r['seq'], a, False, 'a holder attached at level %d by seq %d' % (a, r['seq'])))
+        g = assigned_level(r) if r.get('verb') == fl['verb'] else None
+        if g is not None and g in (0, 1):
+            ev.append((r['seq'], g, False, "a holder's latest assignment carried level %d by seq %d" % (g, r['seq'])))
+    comp = {r['of']: r for r in recs if r.get('kind') == 'complete'}
+    spans = []
+    for r in recs:
+        if r.get('kind') == 'invoke' and r.get('verb') in fl['finalize_verbs']:
+            c = comp.get(r['seq'])
+            if c is not None and c.get('outcome') == 'refused':
+                continue
+            spans.append((r['seq'], c['seq'] if c is not None else float('inf')))
     if not ev:
-        return lambda seq: (None, 'no observation records a holder\'s %s and %s' % (fl['v11_field'], fl['behind_field']))
-    if not fins:
-        shown = {lv for _, lv in ev}
-        if len(shown) == 1:
-            lv = shown.pop()
-            why = 'level %d: the holders attached at it (observation seq %d) and no finalize is recorded, so it is the level throughout' % (lv, ev[0][0])
-            return lambda seq: (lv, why)
-        why = 'holders attached at both levels (level 0 at seq %d, level 1 at seq %d) with no finalize recorded' % (
-            next(s for s, lv in ev if lv == 0), ones[0])
-        return lambda seq: (None, why)
-    first = min(fins)
-    zeros_before = [s for s, lv in ev if lv == 0 and s < first]
-    ones_before = [s for s in ones if s < first]
+        return lambda seq: (None, "no record shows the format level (no master answer, no holder's %s and %s, no assignment level)"
+                            % (fl['v11_field'], fl['behind_field']))
 
-    def at(seq):
-        if ones and ones[0] <= seq:
-            return 1, 'level 1: a holder attached at it at observation seq %d, and the level never goes down' % ones[0]
-        if seq < first and zeros_before and not ones_before:
-            return 0, 'level 0: a holder attached at it at observation seq %d, before the first finalize (seq %d)' % (zeros_before[0], first)
-        return None, 'no attach level shows the level at seq %d (finalize invoked at seq %s)' % (seq, ', '.join(map(str, fins)))
+    def changed(a, b):
+        """A finalize's span reaches into (a, b]."""
+        return any(i <= b and c > a for i, c in spans)
+
+    def at(t):
+        says = {}
+        for s, lv, exact, why in ev:
+            if lv == 1:
+                ok = s <= t or not changed(t, s)
+            elif exact:
+                ok = t <= s or not changed(s, t)
+            else:
+                ok = not any(i <= t for i, _ in spans)
+            if ok:
+                says.setdefault(lv, why)
+        if len(says) == 2:
+            return None, 'both levels are shown for seq %d: %s; %s' % (t, says[0], says[1])
+        if says:
+            lv, why = next(iter(says.items()))
+            return lv, 'level %d: %s' % (lv, why)
+        return None, 'no evidence holds at seq %d across the finalize(s) at seq %s' % (t, ', '.join(str(i) for i, _ in spans))
     return at
 
 
@@ -2257,15 +2303,14 @@ def upgrade_pass(obs):
 
 def upgrade_pass_held(comp):
     """Whether a commit's answer is the compare pass's typed hold: the
-    product's error body with code in_progress. The declared executor records
-    a failed error-body answer's detail as "<code>: <message>"
-    (declared.DecodeErrorBody); the pinned outcome table has no row for this
-    code yet (the pin predates it), so the outcome is unknown and the code is
-    read from that detail, never from a log."""
+    product's error body with code in_progress, as the declared executor
+    records it, the result's typed code (result.code, declared.DecodeErrorBody)
+    and never the "<code>: <message>" detail beside it. The outcome table has
+    no row for the code, so the answer decodes unknown; an ok answer is
+    never a hold."""
     if comp is None or comp.get('outcome') == 'ok':
         return False
-    d = (comp.get('result') or {}).get('detail')
-    return isinstance(d, str) and d.startswith(UPGRADE_PASS_HELD_CODE + ': ')
+    return (comp.get('result') or {}).get('code') == UPGRADE_PASS_HELD_CODE
 
 
 def assigned_level(obs):
