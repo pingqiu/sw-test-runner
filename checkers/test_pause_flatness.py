@@ -451,6 +451,9 @@ class CalibrationBinding(unittest.TestCase):
 
     def test_no_recorded_root_is_unbound(self):
         self.assertEqual(self.judged(bound_rows(calibration(500000), [])), "UNKNOWN")
+        # and the report names why: no durable root was identified (not a mismatch of one)
+        report, _ = pf.run(bound_rows(calibration(500000), []), sync_flat=True)
+        self.assertTrue(any("64 GiB" in l and "identified no durable root" in l for l in report), report)
         for k in ("st_dev", "device", "dir"):
             c = {x: y for x, y in calibration(500000).items() if x != k}
             self.assertEqual(self.judged(bound_rows(c, [durable_root()])), "UNKNOWN", k)
