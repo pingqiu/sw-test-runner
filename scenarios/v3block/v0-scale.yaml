@@ -29,6 +29,13 @@
 #   restart (a graceful stop, then the start), delete at N = 0 (v2) and at
 #   N = 10 (v1, released from v2 first), each followed by a create of the
 #   deleted name, declared refused (the master keeps the name's reservation).
+# With loaded_cuts, after those (see the env below): a third volume v3,
+# created at size_bytes, attached, filled (v3_op_fill, as pattern perchunk
+# fills v1, whatever the pattern) and cut once idle, then three phases that
+# each run one long guest write of v3 and one cut of v3 at once: the cuts
+# under load the v1.1 cost table's write-pause budget is judged over (WP:
+# a cut is under load when a guest I/O operation on its volume overlaps its
+# invoke-to-complete interval).
 # Nothing here decides a result: C0 (every outcome resolved) and C7 (the
 # deletes) judge the history, and scenarios/v3block/v0-table.py turns the
 # same history into the baseline table (one row per operation, typed sources
@@ -40,8 +47,9 @@
 # -tags, and recorded in the run header and in the build's build.tags. Such
 # a build must say its store format (store_format): v1.1 adds the product's
 # separate swblock_v11_format tag, and build-bins.sh refuses the build unless
-# every daemon reports that format's marker (v1.0: unless none does). One
-# host, run as root (kernel NVMe/TCP).
+# every daemon reports that format's marker (v1.0: unless none does). The
+# run header also records the product and runner commits (the provenance
+# phase). One host, run as root (kernel NVMe/TCP).
 #
 # The run's format is the runner's SW_STORE_FORMAT environment, which every
 # daemon start checks (the build reads it too); store_format, if given, must
@@ -114,6 +122,22 @@ env:
   # holder_memory_limit_mib column).
   holder_memory_limit_mib: ""
   holder_cpu_profile_dir: ""
+  # Loaded cuts: "true" adds v3 and its phases after the operations (see the
+  # header); "false" (the default) runs none of it: every step it adds is
+  # gated on it, and the run is the ruled list above, step for step.
+  loaded_cuts: "false"
+  # A loaded phase's cut starts this long after its write (the engine's
+  # delay), so the write's stream of blocks is running when the cut's
+  # barrier comes: started together, the cut's own work could end before
+  # the write's first block is issued (the write makes each block's input
+  # before its dd), while the cut's recorded interval, its answer polled
+  # every 200 ms, still overlaps that block.
+  loaded_cut_delay: "1s"
+  # The volume names the run plan and the cluster spec declare: v1 v2, and
+  # v3 only with loaded_cuts (the loaded-plan phase sets it; never by hand:
+  # a v3 in the spec of a run without loaded cuts would change what the
+  # master holds at its start and restart).
+  spec_volumes: "v1 v2"
   checkers: "C0,C7"
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"
@@ -129,6 +153,7 @@ env:
 env_enums:
   pattern: ["zero", "perchunk"]
   verify_depth: ["data", "bindings", "meta"]
+  loaded_cuts: ["false", "true"]
 
 topology:
   nodes:
@@ -136,12 +161,47 @@ topology:
       is_local: true
 
 phases:
+  # The builds of record, for the run header's product_sha and runner_sha:
+  # the product checkout's HEAD (the commit build-bins.sh builds and writes
+  # as product.sha; a prebuilt directory must name the same) and the runner
+  # checkout's HEAD. Empty when not a git checkout: the header then records
+  # none and the table reads "not reported". Its own phase, before the
+  # build, so the build's step indices stay as they are.
+  - name: provenance
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: product_sha
+        env.SRC: "{{ product_src }}"
+        cmd: git -C "$SRC" rev-parse HEAD 2>/dev/null || true
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: runner_sha
+        env.RUNNER: "{{ runner_src }}"
+        cmd: git -C "$RUNNER" rev-parse HEAD 2>/dev/null || true
+  # Loaded cuts only: v3 joins the run plan's and the cluster spec's volumes
+  # (its holder's ports P+30..P+37 and its NQN, after v1's and v2's, which
+  # keep theirs). Its own phase, so the build's step indices stay as they are.
+  - name: loaded-plan
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: spec_volumes
+        env.SV: "{{ spec_volumes }}"
+        when: {var: loaded_cuts, equals: "true"}
+        cmd: |
+          set -eu
+          [ "$SV" = "v1 v2" ] || { echo "spec_volumes is the run's own (v1 v2; v3 added by loaded_cuts), not set by hand: '$SV'" >&2; exit 2; }
+          echo "v1 v2 v3"
   - name: build
     actions:
       - action: v3_run_plan
         node: host
         port_base: "{{ port_base }}"
-        volumes: "v1 v2"
+        volumes: "{{ spec_volumes }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
       - action: v3_run_header
@@ -149,6 +209,8 @@ phases:
         product_loop_interval: ""
         scale_pattern: "{{ pattern }}"
         build_tags: "{{ build_tags }}"
+        product_sha: "{{ product_sha }}"
+        runner_sha: "{{ runner_sha }}"
       # The volume's three sizes agree, before anything is claimed or built.
       - action: exec
         node: host
@@ -237,7 +299,7 @@ phases:
     actions:
       - action: v3_op_spec
         node: host
-        volumes: "v1 v2"
+        volumes: "{{ spec_volumes }}"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
@@ -395,6 +457,95 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, peaks: reset}
       - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}", expect: refused}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+
+  # Loaded cuts only (every step gated on loaded_cuts). v3, a new volume (v1
+  # and v2 are deleted, and the master keeps their names): created, attached,
+  # filled (one block in every chunk, as perchunk fills v1) and cut once
+  # idle, each between observations of v3.
+  - name: loaded-setup
+    actions:
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_create, node: host, volume: v3, size_bytes: "{{ size_bytes }}", when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_attach, node: host, volume: v3, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}", when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_fill, node: host, volume: v3, chunks: "{{ chunks }}", round: p2, io_seconds: "{{ fill_io_seconds }}", when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_cut, node: host, volume: v3, timeout_seconds: "{{ cut_timeout }}", when: {var: loaded_cuts, equals: "true"}}
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
+  # Three loaded phases, each one write and one cut of v3 at once (a parallel
+  # phase), then an observation of v3. The write is one block per dd (oflag
+  # direct, fsync), about 75 ms a block measured (about 45-55 ms each dd and
+  # 20-25 ms between them, V0 and M1 histories), so 128 blocks are about 10 s
+  # of guest writes; the cut starts loaded_cut_delay into it and its answer
+  # came in about 214 ms for a one-chunk cut at 16 and 64 GiB. The blocks are
+  # distinct across the phases (each its own round), in the first chunk of
+  # the smallest volume, none the fill's block (lba 0).
+  - name: loaded-1
+    parallel: true
+    actions:
+      - action: v3_op_write
+        node: host
+        volume: v3
+        round: lc1
+        when: {var: loaded_cuts, equals: "true"}
+        lbas: >-
+          16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+          32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+          48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+          64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79
+          80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95
+          96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111
+          112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127
+          128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143
+      - {action: v3_op_cut, node: host, volume: v3, timeout_seconds: "{{ cut_timeout }}", delay: "{{ loaded_cut_delay }}", when: {var: loaded_cuts, equals: "true"}}
+  - name: loaded-1-observe
+    actions:
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
+
+  - name: loaded-2
+    parallel: true
+    actions:
+      - action: v3_op_write
+        node: host
+        volume: v3
+        round: lc2
+        when: {var: loaded_cuts, equals: "true"}
+        lbas: >-
+          144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159
+          160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175
+          176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191
+          192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207
+          208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223
+          224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239
+          240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255
+          256 257 258 259 260 261 262 263 264 265 266 267 268 269 270 271
+      - {action: v3_op_cut, node: host, volume: v3, timeout_seconds: "{{ cut_timeout }}", delay: "{{ loaded_cut_delay }}", when: {var: loaded_cuts, equals: "true"}}
+  - name: loaded-2-observe
+    actions:
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
+
+  - name: loaded-3
+    parallel: true
+    actions:
+      - action: v3_op_write
+        node: host
+        volume: v3
+        round: lc3
+        when: {var: loaded_cuts, equals: "true"}
+        lbas: >-
+          272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287
+          288 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303
+          304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319
+          320 321 322 323 324 325 326 327 328 329 330 331 332 333 334 335
+          336 337 338 339 340 341 342 343 344 345 346 347 348 349 350 351
+          352 353 354 355 356 357 358 359 360 361 362 363 364 365 366 367
+          368 369 370 371 372 373 374 375 376 377 378 379 380 381 382 383
+          384 385 386 387 388 389 390 391 392 393 394 395 396 397 398 399
+      - {action: v3_op_cut, node: host, volume: v3, timeout_seconds: "{{ cut_timeout }}", delay: "{{ loaded_cut_delay }}", when: {var: loaded_cuts, equals: "true"}}
+  - name: loaded-3-observe
+    actions:
+      - {action: v3_op_observe, node: host, volume: v3, files: skipped, peaks: reset, when: {var: loaded_cuts, equals: "true"}}
 
   - name: teardown
     always: true
