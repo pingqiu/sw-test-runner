@@ -381,9 +381,12 @@ phases:
   # the restart and with no report, a-v1 is placeable at level 1 (product
   # #942: only a host that reported a lower level is refused, typed
   # BINARY_TOO_OLD; the grant waits for the process's report), so a forced
-  # move there would be admitted past the barrier and strand v1; the move
-  # to an old host is not exercised here until a host that reported an old
-  # level can be made a move target.
+  # move there would be admitted past the barrier and strand v1. A move to
+  # a host that reported an old level is not part of this cell (UP judges
+  # one if a history holds it): the product's own test of placement and
+  # move onto an old host, the grant gate (an old binary's process refused,
+  # typed) and row 3 (an old binary on a v1.1 store refused at the store
+  # marker, zero writes) cover it.
   - name: gate-finalize
     actions:
       - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}

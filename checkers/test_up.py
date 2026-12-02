@@ -1091,19 +1091,30 @@ class GateRow6(unittest.TestCase):
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertTrue(any('answered unknown: the format level after it is not known' in f for f in v['findings']), v['findings'])
 
-    def test_not_exercised_without_a_move_to_an_old_host(self):
+    def test_no_move_to_an_old_host_is_not_required(self):
+        # Ruled: row 6 (c) is covered by the product's own test, the grant
+        # gate and row 3's cell; a finalize cell with no move to a host that
+        # reported an old level passes, with a note, never FAIL(coverage).
         v = up(finalize_cell(seed=lambda h, s: s in ('preview', 'failover')).lines())
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        self.assertEqual(v['fail_kind'], 'coverage', v)
-        self.assertTrue(any('no a move or failover to an old host' in f for f in v['findings']), v['findings'])
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertFalse(any('no a move or failover to an old host' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('row 6 (c) not required' in f for f in v['findings']), v['findings'])
 
     def test_an_old_host_that_has_not_reported_is_not_judged(self):
         # Product #942: an old host registered again by the master's restart,
-        # with no report, is placeable: a move there is not judged here.
-        v = up(finalize_cell(reported=False).lines())
+        # with no report, is placeable: a move there is not judged here, and
+        # the cell as the scenario runs it (a typed dry run to a-v1, no
+        # report) passes.
+        def seed(h, s):
+            if s == 'failover':
+                return True
+            if s == 'preview':
+                h.force_move('v1', 'a-v1', True, 'refused', detail='forced move not admitted')
+                return True
+            return False
+        v = up(finalize_cell(seed=seed, reported=False).lines())
         self.assertTrue(any('has not reported to this master: placeable (product #942), not judged' in f for f in v['findings']), v['findings'])
-        self.assertEqual(v['fail_kind'], 'coverage', v)
-        self.assertTrue(any('no a move or failover to an old host' in f for f in v['findings']), v['findings'])
+        self.assertEqual(v['verdict'], 'PASS', v)
 
 
 class NamedOnly(unittest.TestCase):

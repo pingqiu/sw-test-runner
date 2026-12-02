@@ -463,10 +463,15 @@ code is 0 only when every checker passes.
       preview), so a refused dry run is noted, an admitted one FAILS. After
       a refusal HEAD's epoch at the first observation after equals the last
       before (else the volume did not stay: FAIL). A move to an old host
-      that has not reported to this master is not judged. A finalize answered unknown leaves the rows after it
+      that has not reported to this master is not judged. Moves are judged
+      when the history holds them and are not required: a finalize cell
+      with none is not unexercised for them (the product's
+      TestFormatGateRefusesPlacementAndMoveOntoAnOldHost, the grant gate
+      refusing an old binary typed, and row 3's cell, an old binary on a
+      v1.1 store refused at the store marker with zero writes, cover it). A finalize answered unknown leaves the rows after it
       UNKNOWN. Not exercised: no refused finalize naming an old host, no ok
-      finalize, no new-build start after it with its level, no move to an
-      old host, or no commit judged at level 1.
+      finalize, no new-build start after it with its level, or no commit
+      judged at level 1.
       FAIL on any violation or coverage finding; else UNKNOWN on any
       unknown; else PASS. UP gates a run only where a scenario names it in
       --checkers (NAMED_ONLY).
@@ -5175,10 +5180,17 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
                      % (what, fr[0], PRODUCT.UPGRADE_RECORD, epoch_of(before), epoch_of(after), before['seq'], after['seq']))
         else:
             notes.append(Note('%s: refused (%s), %s epoch %d unchanged' % (what, fr[0], PRODUCT.UPGRADE_RECORD, epoch_of(after))))
-    for i, label in ((0, 'a finalize refused naming an old host'), (1, 'a holder the new build started after the ok finalize, its level recorded'),
-                     (2, 'a move or failover to an old host after the ok finalize')):
+    for i, label in ((0, 'a finalize refused naming an old host'), (1, 'a holder the new build started after the ok finalize, its level recorded')):
         if not judged6[i]:
             cov.append(Coverage('row 6 not exercised: no %s' % label))
+    # (c) is judged when the history holds such a move, and not required:
+    # the product's TestFormatGateRefusesPlacementAndMoveOntoAnOldHost covers
+    # it, the grant gate refuses an old binary's process (typed), and row 3's
+    # cell has an old binary on a v1.1 store refuse at the store marker with
+    # zero writes.
+    if not judged6[2]:
+        notes.append(Note('row 6 (c) not required: no move or failover to a host that reported an old level after the ok finalize '
+                          '(covered by the product test TestFormatGateRefusesPlacementAndMoveOntoAnOldHost, the grant gate, and row 3)'))
     if not level_commits[1]:
         cov.append(Coverage('row 6 not exercised: no commit by the new build at format level 1 judged'))
     notes.append(Note('row 6: %d refused finalize(s) naming an old host, %d start(s) after the finalize, %d move(s) to an old host' % tuple(judged6)))
