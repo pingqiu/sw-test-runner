@@ -749,6 +749,34 @@ def judge_cmd(text):
     return "\n".join(l[cut:] for l in body) + "\n"
 
 
+def run_bash(bash, cmd, env, timeout=120):
+    """bash -c CMD in a process group of its own; at the timeout the whole group is killed (the step's python and
+    anything else it started), not bash alone, and the test fails."""
+    if os.name == "nt":
+        p = subprocess.Popen([bash, "-c", cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        p = subprocess.Popen([bash, "-c", cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            # Git bash's own children are not in the Windows process tree: bash is killed, and the pipes are not
+            # waited on past a short grace (a child still holding them ends on its own)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            try:
+                p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            import signal
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+        raise AssertionError("the judge step did not end within %d s: its process group was killed" % timeout)
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
 def git_bash():
     """A POSIX bash; on Windows only Git's (the System32 one is the WSL launcher, never used here)."""
     b = shutil.which("bash")
@@ -829,7 +857,7 @@ class ScenarioJudge(unittest.TestCase):
             env = dict(os.environ, WORK=posix(work), ART=posix(art), HIST=posix(d / "history.jsonl"), CHECK=posix(wrapper))
             env["PATH"] = str(shim) + os.pathsep + env.get("PATH", "")
             cmd = judge_cmd(yaml_text if yaml_text is not None else SCENARIO.read_text(encoding="utf-8"))
-            p = subprocess.run([git_bash(), "-c", cmd], env=env, capture_output=True, text=True, timeout=120)
+            p = run_bash(git_bash(), cmd, env)
             argv = [json.loads(l) for l in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
             # the CA5 summaries the step left in its artifacts (pause_flatness.py's input)
             self.summaries = {f.name: json.loads(f.read_text(encoding="utf-8")) for f in art.glob("*.pause.json")}

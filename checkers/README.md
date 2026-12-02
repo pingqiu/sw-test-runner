@@ -317,7 +317,7 @@ mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
 
 ## cut_attempts.py
 
-`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause [--write-pause-out PAUSE.json]] [--table OUT.md] [--json OUT.json]` judges one chunk
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause [--write-pause-out PAUSE.json [--history HISTORY] [--build BUILD.txt]]] [--table OUT.md] [--json OUT.json]` judges one chunk
 volume's cut attempt by attempt, inside the cut's own window. Its inputs:
 - the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`, with
   `CutSeq` and four numbers of the last successful cut's own record `LastCut`: `BarrierPauseNs`, `SyncNs`,
@@ -373,12 +373,17 @@ unsampled row and still counts.
     is not a FAIL: it is the finding "total over W by the in-pause sync only: pause X, sync Y, pause-sync Z".
 
   A FAIL names the cut's CutSeq, its attempt (the one last sampled in progress before it) and the class, and wins over
-  any unknown. Otherwise it is UNKNOWN, never PASS, when a cut cannot be read: no baseline or terminal sample, `CutSeq`
+  any unknown. (a) and (b) are judged apart on their own fields: a cut without `PauseCandidateOps` still FAILs on a
+  proven timing, and one without `SyncNs` still FAILs on `PauseCandidateOps > 0`; the absent field is an unknown
+  finding. Otherwise it is UNKNOWN, never PASS, when a cut cannot be read: no baseline or terminal sample, `CutSeq`
   absent or falling, a rise whose sample lacks `BarrierPauseNs`, `SyncNs` or `PauseCandidateOps` (or has a `SyncNs`
   above its pause), a rise of more than one between two samples (cuts the samples never read), or no rise at all. PASS
   reports the maxima per class (pause minus sync, sync, pause, `CandidateVisits`) and each cut's line. With `--stop` it
   is UNKNOWN: the stop's holder exits after its commit. `--write-pause-out PAUSE.json` writes the window's summary
-  (its class, whether every cut was read, those maxima and each cut's record): the input of `pause_flatness.py`.
+  (its class, whether every cut was read, those maxima and each cut's record): the input of `pause_flatness.py`. With
+  `--history HISTORY --build BUILD.txt` the summary also records the run (`run`): the size its volume was created at
+  (the one create with outcome ok in the history; a restore target's is its source's) and the product commit of its
+  build receipt (`io/build.txt`: `product <sha> dirty=<n>`); `chunk-lifecycle` passes both.
   `chunk-lifecycle` judges it on both first snapshots: the source's (under load, the first cut after the fill) and the
   target's (idle).
 
@@ -409,7 +414,7 @@ unsampled row and still counts.
 ## pause_flatness.py
 
 `pause_flatness.py --run SIZE_BYTES PAUSE.json [PAUSE.json ...] --run SIZE_BYTES PAUSE.json [...] [--json OUT.json]`
-judges, across runs, that a cut's guest write pause is flat in the volume's size and candidates, idle and loaded: the
+or `pause_flatness.py --row1-gate RUN_DIR RUN_DIR RUN_DIR [--json OUT.json]` judges, across runs, that a cut's guest write pause is flat in the volume's size and candidates, idle and loaded: the
 primary of the write-pause rule (CA5 judges each run's cuts against the absolute budget). It judges across runs, so no
 scenario runs it; it is run on the bundles of two or more runs at different sizes (the 64 and 256 GiB rows, or more).
 
@@ -428,9 +433,29 @@ class; only a window whose every cut was read (`complete`) has a value. Per clas
 - FAIL when the value at the largest size exceeds the value at the smallest size by more than `FLAT_TOLERANCE_NS`,
   500,000 ns: the allowed growth once per-candidate work is out of the pause (a constant, not an input). On one product
   build from before the pause did O(1) work, the idle pause was 1.0 / 1.4 / 2.85 ms at 64 GiB / 256 GiB / 1 TiB, its
-  in-pause sync 0.9 to 1.05 ms; the band covers that sync's run-to-run spread at one size;
-- UNKNOWN when any run has no value of the class, or the runs span fewer than two sizes;
+  in-pause sync 0.9 to 1.05 ms; the band is set from those numbers and the run-to-run spread of that sync at one size.
+  A FAIL needs every run at the smallest size measured with no incomplete window of the class (an unread window there
+  may hold a larger value, which would shrink the growth; one at a larger size can only raise it);
+- UNKNOWN when any run has no complete window of the class, any run has an incomplete window of it (not every cut
+  read: it may hold the largest pause; a window whose class is not known counts for every class), or the runs span
+  fewer than two sizes;
 - PASS otherwise.
+
+A summary that records its run (`run.size_bytes`) and contradicts the `--run SIZE_BYTES` it is given is a relabelled
+run: the `cohort` check FAILs.
+
+**The row-1 gate.** `--row1-gate RUN_DIR...` binds the cohort to the runs' own records instead of the command line:
+each RUN_DIR is a run's results directory (or its `artifacts`), holding its `*.pause.json` summaries, and each
+summary's `run` block gives the run's size and product (`chunk-lifecycle` writes it from the history and
+`io/build.txt`). The `cohort` check is
+- FAIL when the records prove the cohort is not the row's: two product commits (mixed builds), a size outside
+  `ROW1_SIZES_GIB` (64, 256, 1024 GiB), or one size in two runs (a relabelled run shows up this way);
+- UNKNOWN when they cannot bind it: a run with no summary, a summary without its `run` block, a size or product not
+  established by the records, a dirty product build (no identity), one run's summaries disagreeing, or a row size with
+  no run;
+- PASS for exactly 64, 256 and 1024 GiB, one run each, of one clean product commit.
+
+The flatness of each class is then judged on the recorded sizes (64 against 1024 GiB; 256 printed).
 
 Several runs at one size count with their largest value; sizes between the end rows are printed, not compared. Each
 run's numbers are printed: pause minus sync, sync, pause and `CandidateVisits` (also per GiB). When a class's in-pause sync
@@ -441,4 +466,7 @@ read (absent, not JSON, not a CA5 summary, a number that is not a non-negative i
 **Controls.** `python -m unittest discover -s checkers -p 'test_pause_flatness.py'`: growth 1.0 -> 2.85 ms is FAIL,
 1.0 -> 1.3 ms PASS, the 0.5 ms boundary, a missing or incomplete class UNKNOWN, one size UNKNOWN, malformed summaries
 UNKNOWN, the growing-sync finding (present when the sync grows, absent when it is flat or falls), the printed numbers
-and the command line.
+and the command line; an incomplete twin of a measured class UNKNOWN, an unread window at the smallest size leaving a
+growth unproven, one at the largest size not hiding a FAIL; the row-1 gate on one build at 64/256/1024 GiB PASS, mixed
+builds FAIL, a relabelled size FAIL, a missing 256 GiB run UNKNOWN, a size outside the row FAIL, a run without its
+records UNKNOWN, and the generic mode refusing a label its records contradict.

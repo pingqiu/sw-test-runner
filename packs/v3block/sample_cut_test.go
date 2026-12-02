@@ -1,12 +1,14 @@
 package v3block
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // The sampler's one read of /status/durable (samplePy), run by the interpreter the sampler uses: each sample carries
@@ -40,7 +42,10 @@ func TestSampleRecordsTheLastCutsWritePause(t *testing.T) {
 				_, _ = w.Write([]byte(`{"Volumes":[{"VolumeID":"v1","Chunk":{"CurrentCut":null,"Stats":` + c.stats + `}}]}`))
 			}))
 			defer srv.Close()
-			out, err := exec.Command(py, "-c", samplePy, srv.URL+"/status/durable?volume=v1").Output()
+			// the read bounds itself (urlopen timeout=3); the process gets a deadline of its own all the same
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, py, "-c", samplePy, srv.URL+"/status/durable?volume=v1").Output()
 			if err != nil {
 				t.Fatalf("the sampler's read failed: %v", err)
 			}

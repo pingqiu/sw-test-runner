@@ -1,7 +1,8 @@
 """Checker of one chunk volume's cut, attempt by attempt, inside the cut's own window.
 
 python3 -I cut_attempts.py SAMPLES.jsonl CLI.progress HOLDER.log VOLUME [--pace-log LOG] [--stop HISTORY.jsonl]
-                           [--write-pause [--write-pause-out PAUSE.json]] [--table OUT.md] [--json OUT.json]
+                           [--write-pause [--write-pause-out PAUSE.json [--history HISTORY] [--build BUILD.txt]]]
+                           [--table OUT.md] [--json OUT.json]
 
 Inputs, each validated whole; anything that does not parse makes every check UNKNOWN:
   CLI.progress   the cut command's bracket (v3block withProgress): exactly one "<unix s> BEGIN", the command's stderr
@@ -73,13 +74,18 @@ Checks, each PASS, FAIL or UNKNOWN:
        SyncNs is a named finding ("total over W by the in-pause sync only"), not a FAIL.
        The window is "loaded" when the pace log holds an acknowledged write inside [BEGIN, END], else "idle" (no pace
        log: no guest load ran). FAIL when any cut read breaks (a) or (b) (naming the cut's CutSeq, its attempt and the
-       class); otherwise UNKNOWN, never PASS, when a cut cannot be read: no baseline or terminal sample, CutSeq absent
-       or falling (a restart) on any sample between them, a rise whose sample lacks BarrierPauseNs, SyncNs or
-       PauseCandidateOps (or has a SyncNs above its pause), a rise of more than one between two samples (the cuts
-       before the last one are unmeasured), or no rise at all; PASS otherwise, with the maxima per class. With --stop
-       it is UNKNOWN: the holder exits after its commit, so no sample can read the stop's own cut.
+       class). The two predicates of a cut are judged apart, each on its own fields: (b) needs BarrierPauseNs and
+       SyncNs, (a) needs PauseCandidateOps; a field absent leaves only its own predicate unknown, and a FAIL the other
+       proves still stands. Otherwise UNKNOWN, never PASS, when a cut cannot be read: no baseline or terminal sample,
+       CutSeq absent or falling (a restart) on any sample between them, a rise whose sample lacks BarrierPauseNs,
+       SyncNs or PauseCandidateOps (or has a SyncNs above its pause), a rise of more than one between two samples (the
+       cuts before the last one are unmeasured), or no rise at all; PASS otherwise, with the maxima per class. With
+       --stop it is UNKNOWN: the holder exits after its commit, so no sample can read the stop's own cut.
        --write-pause-out writes the window's CA5 summary (its class, its maxima of BarrierPauseNs - SyncNs, SyncNs,
-       BarrierPauseNs, PauseCandidateOps and CandidateVisits, each cut's record), the input of pause_flatness.py
+       BarrierPauseNs, PauseCandidateOps and CandidateVisits, each cut's record), the input of pause_flatness.py. With
+       --history and --build it also records the run: "run": {"size_bytes" (VOLUME's one create with outcome ok in
+       the history; a restore target's, its source's), "product" and "product_dirty" (the build receipt's one line
+       "product <sha> dirty=<n>"), "errors"}; a record missing or ambiguous leaves its field null with the reason
 The exit code is 0 only when every check passes.
 """
 import argparse
@@ -486,20 +492,21 @@ def write_pause_check(samples, baseline, terminal, window, acks):
             # the cut this sample reads: the attempt last seen in progress before it (none: no sample saw it run)
             name = "cut CutSeq %d (attempt %s)" % (b["seq"], last_att or "unsampled")
             last_att = None
-            absent = [k for k, f in (("BarrierPauseNs", "pause"), ("SyncNs", "sync"), ("PauseCandidateOps", "pops")) if b[f] is None]
+            # two predicates, each on its own fields: the timing (b) on BarrierPauseNs and SyncNs, the candidate work
+            # (a) on PauseCandidateOps. A field absent leaves only its own predicate unknown; the other is still judged
+            absent = [k for k, f in (("BarrierPauseNs", "pause"), ("SyncNs", "sync")) if b[f] is None]
+            timed = not absent and b["sync"] <= b["pause"]
             if absent:
-                unknown.append("%s: no LastCut.%s (a non-negative integer) on the sample at %s" % (
+                unknown.append("%s: no LastCut.%s (a non-negative integer) on the sample at %s: its timing is unread" % (
                     name, " or LastCut.".join(absent), utc(b["t"])))
-            elif b["sync"] > b["pause"]:
+            elif not timed:
                 unknown.append("%s: SyncNs %d ns above its BarrierPauseNs %d ns on the sample at %s: the sync is inside the "
                                "pause, so this is no reading of it" % (name, b["sync"], b["pause"], utc(b["t"])))
-            if not absent and b["sync"] <= b["pause"]:
-                cuts.append({"cut": name, "pause_ns": b["pause"], "sync_ns": b["sync"], "pause_candidate_ops": b["pops"],
-                             "candidate_visits": b["visits"]})
-            elif b["pops"]:
-                # (a) needs no pause: per-candidate work in the pause is read on its own
-                cuts.append({"cut": name, "pause_ns": None, "sync_ns": None, "pause_candidate_ops": b["pops"],
-                             "candidate_visits": b["visits"]})
+            if b["pops"] is None:
+                unknown.append("%s: no LastCut.PauseCandidateOps (a non-negative integer) on the sample at %s: its candidate "
+                               "work is unread" % (name, utc(b["t"])))
+            cuts.append({"cut": name, "pause_ns": b["pause"] if timed else None, "sync_ns": b["sync"] if timed else None,
+                         "pause_candidate_ops": b["pops"], "candidate_visits": b["visits"]})
         if b["seq"] is not None:
             a = b
         if b["cut"] is not None:
@@ -523,8 +530,9 @@ def pause_verdict(cls, why, cuts, unknown):
     sync_only = ["%s, %s: total over W by the in-pause sync only: pause %d ns, sync %d ns, pause-sync %d ns (W %d ns)" % (
         c["cut"], cls, c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"], PAUSE_BUDGET_NS)
         for c in read if c["pause_ns"] > PAUSE_BUDGET_NS >= c["pause_ns"] - c["sync_ns"]]
-    per_cut = ["%s: pause %d ns, sync %d ns, pause-sync %d ns, PauseCandidateOps %d, CandidateVisits %s" % (
-        c["cut"], c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"], c["pause_candidate_ops"],
+    per_cut = ["%s: pause %d ns, sync %d ns, pause-sync %d ns, PauseCandidateOps %s, CandidateVisits %s" % (
+        c["cut"], c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"],
+        "-" if c["pause_candidate_ops"] is None else c["pause_candidate_ops"],
         "-" if c["candidate_visits"] is None else c["candidate_visits"]) for c in read]
     complete = not unknown and bool(read)
     summary = {"check": "CA5", "class": cls, "complete": complete, "budget_ns": PAUSE_BUDGET_NS, "classes": {}, "cuts": cuts}
@@ -685,6 +693,72 @@ def checks(paced, write_pause):
     return CHECKS + (("CA4",) if paced else ()) + (("CA5",) if write_pause else ())
 
 
+def read_text(path):
+    """A file's text, or the reason it cannot be read (an Unreadable), or None when no path was given."""
+    if path is None:
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        return Unreadable("%s: %s" % (path, e))
+
+
+PRODUCT = re.compile(r"product ([0-9a-f]{40}) dirty=\s*(\d+)$")
+
+
+def run_identity(history_text, build_text, volume):
+    """The run's own records of what it ran, for the cross-run cohort (pause_flatness.py --row1-gate): the size VOLUME
+    was created at (its one create with outcome ok in the history: the size the action passed to the product; a restore
+    target's is its source's) and the product commit of the run's build receipt (exactly one line "product <sha>
+    dirty=<n>"). A record that is missing, ambiguous or unreadable leaves its field None and says why in errors."""
+    run = {"volume": volume, "size_bytes": None, "size_from": None, "product": None, "product_dirty": None, "errors": []}
+    if history_text is None or isinstance(history_text, Unreadable):
+        run["errors"].append("no history: %s" % (history_text or "not given"))
+    else:
+        recs = []
+        for n, line in enumerate(history_text.splitlines(), 1):
+            if line.strip():
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    r = None
+                if not isinstance(r, dict):
+                    run["errors"].append("history line %d: not a record" % n)
+                    recs = None
+                    break
+                recs.append(r)
+        if recs is not None:
+            done = {r.get("of"): r for r in recs if r.get("kind") == "complete"}
+            ok = lambda verb, vol: [r for r in recs if r.get("kind") == "invoke" and r.get("verb") == verb and r.get("volume") == vol
+                                    and (done.get(r.get("seq")) or {}).get("outcome") == "ok"]
+            source, how = volume, "create of %s" % volume
+            if not ok("create", volume):
+                restores = ok("restore", volume)
+                if len(restores) == 1 and isinstance((restores[0].get("args") or {}).get("source"), str):
+                    source = restores[0]["args"]["source"]
+                    how = "restore of %s from %s, create of %s" % (volume, source, source)
+            creates = ok("create", source)
+            size = (creates[0].get("args") or {}).get("size_bytes") if len(creates) == 1 else None
+            if len(creates) != 1:
+                run["errors"].append("%d creates of %s with outcome ok (exactly one gives the size)" % (len(creates), source))
+            elif not posint(size):
+                run["errors"].append("the create of %s records no size (a positive integer): %r" % (source, size))
+            else:
+                run["size_bytes"], run["size_from"] = size, how
+    if build_text is None or isinstance(build_text, Unreadable):
+        run["errors"].append("no build receipt: %s" % (build_text or "not given"))
+    else:
+        lines = [l.strip() for l in build_text.splitlines() if l.startswith("product ")]
+        m = PRODUCT.match(lines[0]) if len(lines) == 1 else None
+        if m is None:
+            run["errors"].append("the build receipt has %s, not one line \"product <40-hex sha> dirty=<n>\"" % (
+                "%d product lines" % len(lines) if len(lines) != 1 else repr(lines[0])))
+        else:
+            run["product"], run["product_dirty"] = m.group(1), int(m.group(2))
+    return run
+
+
 def main(argv):
     p = argparse.ArgumentParser(description="per-attempt table and checks of one chunk volume's cut")
     p.add_argument("samples")
@@ -695,17 +769,24 @@ def main(argv):
     p.add_argument("--stop", metavar="HISTORY", help="the cut was a stop: judge its completion from the HEAD read after it")
     p.add_argument("--write-pause", action="store_true", help="judge CA5: every cut's guest write pause within PAUSE_BUDGET_NS")
     p.add_argument("--write-pause-out", metavar="PAUSE.json", help="with --write-pause: write CA5's summary (pause_flatness.py's input)")
+    p.add_argument("--history", metavar="HISTORY", help="with --write-pause-out: the run's history, for the size its volume was created at")
+    p.add_argument("--build", metavar="BUILD.txt", help="with --write-pause-out: the run's build receipt, for its product commit")
     p.add_argument("--table")
     p.add_argument("--json")
     a = p.parse_args(argv)
     if a.write_pause_out and not a.write_pause:
         p.error("--write-pause-out needs --write-pause")
+    if (a.history or a.build) and not a.write_pause_out:
+        p.error("--history and --build record the run in CA5's summary: they need --write-pause-out")
     summary = {}
 
     def write_summary():
         if a.write_pause_out:
+            out = dict(summary or unread_summary())
+            if a.history or a.build:
+                out["run"] = run_identity(read_text(a.history), read_text(a.build), a.volume)
             with open(a.write_pause_out, "w", encoding="utf-8", newline="\n") as fh:
-                json.dump(summary or unread_summary(), fh, indent=1)
+                json.dump(out, fh, indent=1)
     texts = []
     for f in [a.samples, a.cli, a.holder] + ([a.pace_log] if a.pace_log else []) + ([a.stop] if a.stop else []):
         try:
