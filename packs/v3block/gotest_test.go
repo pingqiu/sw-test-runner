@@ -132,8 +132,8 @@ func TestGoTestStepRecords(t *testing.T) {
 	fail := `{"Action":"run","Test":"TestB"}` + "\n" + `{"Action":"output","Test":"TestB","Output":"    b_test.go:7: no quorum\n"}` + "\n" + `{"Action":"fail","Test":"TestB","Elapsed":2}` + "\n"
 	n := (&fakeNode{}).on("rev-parse HEAD", ok("abc123\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
 		on("go list", ok("example.com/p/cmd/blockvolume\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
-		on("TestA-01.pgid && if", ok("0 4242 0 0\n")).on("TestA-02.pgid && if", ok("0 4245 0 0\n")).
-		on("TestB-01.pgid && if", ok("1 4243 0 0\n")).on("TestB-02.pgid && if", ok("0 4244 1 0\n")).
+		on("TestA-01.pgid; } || exit 97; if", ok("0 4242 0 0\n")).on("TestA-02.pgid; } || exit 97; if", ok("0 4245 0 0\n")).
+		on("TestB-01.pgid; } || exit 97; if", ok("1 4243 0 0\n")).on("TestB-02.pgid; } || exit 97; if", ok("0 4244 1 0\n")).
 		on("TestA-0", ok(pass)).on("TestB-01.out", ok(fail)).on("TestB-02.out", ok(strings.Replace(fail, `"fail"`, `"pass"`, 1)))
 	actx, p := deadlineCtx(t, n)
 	params := map[string]string{"product_src": "/p", "pkg": "./cmd/blockvolume", "tests": "TestA TestB", "count": "2", "run_timeout_seconds": "900",
@@ -153,7 +153,7 @@ func TestGoTestStepRecords(t *testing.T) {
 			// The group's leader writes its pid before it execs the test.
 			// The slot first; the leader records its pid, then starts the
 			// test only when the run's cancel marker is absent.
-			for _, w := range []string{": >/o/runs/Test", ".launch && cd /p/cmd/blockvolume &&", "setsid sh -c 'echo $$ >/o/runs/Test", ".pgid && if [ -e /o/runs/Test",
+			for _, w := range []string{": >/o/runs/Test", ".launch && cd /p/cmd/blockvolume &&", "setsid sh -c '{ echo $$ >/o/runs/Test", ".pgid; } || exit 97; if [ -e /o/runs/Test",
 				".cancel ]; then echo ", "ended: cancelled before start", "; exit 0; fi; exec timeout -k 30 960 /o/bin/blockvolume.test",
 				"-test.v=test2json -test.count=1 -test.timeout 900s",
 				"SWBLOCK_TEST_LOG_DIR=/o/logs/", ">/o/runs/", "TMPDIR=/o/tmp/Test", "GOTMPDIR=/o/tmp/Test", "</dev/null & p=$!; wait $p; rc=$?;",
@@ -479,7 +479,7 @@ type cancelDuringRun struct {
 }
 
 func (c cancelDuringRun) Run(ctx context.Context, cmd string) (string, string, int, error) {
-	if strings.Contains(cmd, "TestA-02.pgid && if") {
+	if strings.Contains(cmd, "TestA-02.pgid; } || exit 97; if") {
 		c.fakeNode.Run(ctx, cmd)
 		c.cancel()
 		return "", "", -1, fmt.Errorf("command timed out: %w", context.Canceled)
@@ -498,7 +498,7 @@ func TestGoTestStepCancelledDuringARun(t *testing.T) {
 	pass := `{"Action":"pass","Test":"TestA","Elapsed":1}` + "\n"
 	n := (&fakeNode{}).on("rev-parse HEAD", ok("abc\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
 		on("go list", ok("example.com/p\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
-		on("head -n1 /o/runs/TestA-02.pgid", ok("4242 3 0\n")).on("TestA-01.pgid && if", ok("0 4241 0 0\n")).on("go tool test2json", ok(pass))
+		on("head -n1 /o/runs/TestA-02.pgid", ok("4242 3 0\n")).on("TestA-01.pgid; } || exit 97; if", ok("0 4241 0 0\n")).on("go tool test2json", ok(pass))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	node := cancelDuringRun{fakeNode: n, cancel: cancel, errs: map[string]error{}}
@@ -554,7 +554,7 @@ func TestGoTestStepCancelledBeforeStart(t *testing.T) {
 		pass := `{"Action":"pass","Test":"TestA","Elapsed":1}` + "\n"
 		n := (&fakeNode{}).on("rev-parse HEAD", ok("abc\n")).on("status --porcelain", ok("")).on("go env GOVERSION", ok("go1.25.6\n")).
 			on("go list", ok("example.com/p\n")).on("mkdir -p /o/bin", ok("")).on("go test -c", ok("")).
-			on("head -n1 /o/runs/TestA-02.pgid", ok(answer)).on("TestA-01.pgid && if", ok("0 4241 0 0\n")).on("go tool test2json", ok(pass))
+			on("head -n1 /o/runs/TestA-02.pgid", ok(answer)).on("TestA-01.pgid; } || exit 97; if", ok("0 4241 0 0\n")).on("go tool test2json", ok(pass))
 		ctx, cancel := context.WithCancel(context.Background())
 		node := cancelDuringRun{fakeNode: n, cancel: cancel, errs: map[string]error{}}
 		actx, p := deadlineCtx(t, node)
@@ -871,5 +871,52 @@ func TestStart(t *testing.T) {
 	}
 	if td == nil || td["residue"] != float64(0) {
 		t.Errorf("the teardown's record %v", td)
+	}
+}
+
+// Red control, for real (a receipt that cannot be written): the run's .pgid
+// path is a directory, so the leader's receipt write fails. The leader must
+// exit before the cancel check and before exec: the test never starts, and
+// the run is recorded unknown, "not started", exit 97 (never a pass).
+func TestGoTestReceiptWriteFailureNeverStartsForReal(t *testing.T) {
+	linuxGroups(t)
+	dir := filepath.ToSlash(t.TempDir())
+	src := goTestModule(t, dir, `//go:build gtcase
+
+package p
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestStart(t *testing.T) {
+	if err := os.WriteFile(filepath.Join(os.TempDir(), "started"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+`)
+	out := dir + "/out"
+	if err := os.MkdirAll(out+"/runs/TestStart-01.pgid", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	actx, p := deadlineCtx(t, bashNode{})
+	params := map[string]string{"product_src": src, "pkg": "./p", "tests": "TestStart", "count": "1", "run_timeout_seconds": "60",
+		"out_dir": out, "tags": "gtcase", "group_grace_seconds": "1"}
+	_, _ = v3GoTest(context.Background(), actx, tr.Action{Node: "host", Params: params})
+	actx.History.Close()
+	time.Sleep(time.Second)
+	if _, err := os.Stat(out + "/tmp/TestStart-01/started"); err == nil {
+		t.Fatal("the test started although its receipt could not be written")
+	}
+	var run map[string]any
+	for _, r := range goTestHistory(t, p) {
+		if r.Verb == "go_test_run" {
+			run = r.Result["run"].(map[string]any)
+		}
+	}
+	if run == nil || run["outcome"] == "pass" || run["exit"] != float64(goTestReceiptFailedExit) || !strings.Contains(fmt.Sprint(run["reason"]), "not started") {
+		t.Fatalf("the run's record %v", run)
 	}
 }

@@ -43,6 +43,10 @@ const (
 	// goTestOuterSlackSeconds: the outer kill fires this long after the test
 	// binary's own -test.timeout, so the binary's timeout fires first.
 	goTestOuterSlackSeconds = 60
+	// goTestReceiptFailedExit: the leader could not write its pgid receipt
+	// and exited without starting the test (fail closed: no member of a run
+	// may exist whose group id is not on disk).
+	goTestReceiptFailedExit = 97
 	// goTestSetupSeconds bounds each setup command (git rev-parse, go env,
 	// go list, mkdir) and each test2json conversion.
 	goTestSetupSeconds = 120
@@ -165,6 +169,8 @@ func classifyGoTestRun(evs []goTestEvent, name string, exit int, wall, binTimeou
 		}
 	}
 	switch {
+	case exit == goTestReceiptFailedExit && term == "":
+		r.Outcome, r.Reason = goTestUnknown, fmt.Sprintf("not started: the run's pgid receipt could not be written (exit %d)", exit)
 	case exit == 124 || exit == 137:
 		r.Outcome, r.Reason = goTestTimeout, fmt.Sprintf("killed by the run timeout (exit %d)", exit)
 	case term == "fail":
@@ -484,7 +490,10 @@ func goTestOneRun(ctx context.Context, node runner, g goTestParams, bin, importP
 	if g.holdUntil != "" {
 		hold = ": >" + shellQuote(g.holdUntil+".waiting") + "; while [ ! -e " + shellQuote(g.holdUntil) + " ]; do sleep 1; done; "
 	}
-	leader := hold + "echo $$ >" + shellQuote(pgidFile) + " && if [ -e " + shellQuote(base+".cancel") + " ]; then echo 'ended: cancelled before start' >>" + shellQuote(pgidFile) +
+	// A receipt that cannot be written stops the leader before the cancel
+	// check and before exec: the test never starts unowned.
+	leader := hold + "{ echo $$ >" + shellQuote(pgidFile) + "; } || exit " + strconv.Itoa(goTestReceiptFailedExit) +
+		"; if [ -e " + shellQuote(base+".cancel") + " ]; then echo 'ended: cancelled before start' >>" + shellQuote(pgidFile) +
 		"; exit 0; fi; exec" + fmt.Sprintf(" timeout -k %d %d ", goTestKillGraceSeconds, outer) + shellQuote(bin) +
 		fmt.Sprintf(" -test.v=test2json -test.count=1 -test.timeout %ds -test.run ", sec) + shellQuote("^"+name+"$")
 	// The product test keeps a failed test's whole daemon logs in
