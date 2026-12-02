@@ -158,6 +158,7 @@ phases:
         node: host
         product_loop_interval: "{{ product_loop_interval }}"
         upgrade_cell: "{{ cell }}"
+        upgrade_back: "{{ back }}"
       - action: exec
         node: host
         timeout: 30s

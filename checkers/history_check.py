@@ -445,7 +445,9 @@ code is 0 only when every checker passes.
       history in which no observation records a new-build holder's attach
       level (a build before the gate) leaves it UNKNOWN.
       5. No back cell: items 2-4 not exercised (coverage), never PASS by
-      absence; so is an item a back cell gives nothing to judge. No
+      absence; so is an item a back cell gives nothing to judge. A run
+      whose header declares no back cell (run_header upgrade_back "", gate
+      row 2) and holds none: items 2-4 not applicable (noted). No
       observation with head_version: UNKNOWN.
       Items 2-5 are the back cell's: a run whose header names a gate cell
       (run_header upgrade_cell rolling or finalize, GATE_CELLS) is judged
@@ -4464,6 +4466,18 @@ UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VE
              'UPGRADE_PASS_SEEDED', 'UPGRADE_PASS_COMPARED', 'UPGRADE_PASS_ENDED', 'UPGRADE_PASS_FAILED', 'FRESHNESS_WINDOW_NS')
 
 
+def upgrade_back(recs):
+    """The upgrade scenario's back cell the run header declares
+    (upgrade_back: "" for none, gate row 2), or None when not declared."""
+    back = None
+    for r in recs:
+        if r.get('kind') == 'observe' and r.get('verb') == 'run_header':
+            b = (r.get('result') or {}).get('upgrade_back')
+            if isinstance(b, str):
+                back = b
+    return back
+
+
 def upgrade_cell(recs):
     """The upgrade scenario's cell the run header records (upgrade_cell),
     or None."""
@@ -4900,8 +4914,11 @@ def up(recs):
         items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
                  ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
                  ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
+        declared_none = upgrade_back(recs) == ''
         for label, i, none, owns in items:
-            if back_at is None:
+            if back_at is None and declared_none:
+                notes.append(Note('%s not applicable: the run declares no back cell (run header upgrade_back "", gate row 2)' % label))
+            elif back_at is None:
                 cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
             elif not judged[i] and level0:
                 notes.append(Note('%s not applicable at level 0: the old build came back on what the new build left at level 0 (item 4r)' % label))

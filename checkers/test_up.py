@@ -97,8 +97,11 @@ class H:
         self.add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'result': res})
         return self
 
-    def header(self, cell):
-        self.add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': {'product_loop_interval': '', 'upgrade_cell': cell}})
+    def header(self, cell, back=None):
+        res = {'product_loop_interval': '', 'upgrade_cell': cell}
+        if back is not None:
+            res['upgrade_back'] = back
+        self.add({'kind': 'observe', 'client': 'runner', 'verb': 'run_header', 'result': res})
         return self
 
     def finalize(self, outcome='ok', level=1, already=False, hosts=None, detail=None):
@@ -390,6 +393,40 @@ class Fail(unittest.TestCase):
         self.assertTrue(any('exit status 1' in f and 'never served' in f for f in v['findings']), v['findings'])
         h.restart('v1', None, 'ok')
         self.fails(h, 'the old holder served')
+
+
+class RowTwoOnly(unittest.TestCase):
+    """A run whose header declares no back cell (upgrade_back "", gate row
+    2): items 2-4 are not applicable, not unexercised, so the row-2 cell can
+    PASS; no declaration keeps them coverage."""
+
+    def model(self, back):
+        h = upgraded()
+        h.recs[0]['result']['upgrade_back'] = back
+        return h
+
+    def test_a_declared_row_2_run_passes(self):
+        v = up(self.model('').lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        for item in ('item 2', 'item 3', 'item 4'):
+            self.assertTrue(any(item in f and 'not applicable: the run declares no back cell' in f for f in v['findings']), (item, v['findings']))
+
+    def test_no_declaration_stays_coverage(self):
+        v = up(upgraded().lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['fail_kind'], 'coverage', v)
+
+    def test_a_declared_back_cell_without_one_stays_coverage(self):
+        v = up(self.model('after_cut').lines())
+        self.assertEqual(v['fail_kind'], 'coverage', v)
+
+    def test_a_declared_row_2_run_that_holds_a_back_cell_is_judged(self):
+        # The declaration does not excuse a back cell the history holds: the
+        # old holder serving still FAILS.
+        h = back(seed=lambda h, step: step == 'old attach v2' and bool(h.attach('v2', 'b-v2', OLD)))
+        h.recs[0]['result']['upgrade_back'] = ''
+        v = up(h.lines())
+        self.assertTrue(any('the old holder served' in f for f in v['findings']), v['findings'])
 
 
 class Unknown(unittest.TestCase):
