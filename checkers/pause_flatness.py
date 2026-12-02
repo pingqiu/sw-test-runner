@@ -11,7 +11,9 @@ did not is no value of its class.
 Per class: FAIL when the value at the largest size exceeds the value at the smallest size by more than
 FLAT_TOLERANCE_NS; UNKNOWN when any run has no value of the class, or the runs span fewer than two sizes; PASS
 otherwise. Several runs at one size: the largest value there. Sizes between the end rows are printed, not compared.
-Each run's numbers are printed: pause minus sync, sync, pause and CandidateVisits (also per GiB of the size).
+Each run's numbers are printed: pause minus sync, sync, pause and CandidateVisits (also per GiB of the size). When a
+class's in-pause sync max grows from the smallest size to the largest, a finding says so ("sync grows with size in
+<class>: ..."): the sync is the device's, outside the rule, so it is never a FAIL.
 An input that does not read (absent, not JSON, not a CA5 summary, a value that is not a non-negative integer) makes
 every class UNKNOWN. The exit code is 0 only when every class passes.
 """
@@ -19,8 +21,11 @@ import argparse
 import json
 import sys
 
-# The noise band of the measured idle pause (BarrierPauseNs - SyncNs) at 64 GiB to 1 TiB: a pause that grows by more
-# than this from the smallest size to the largest is not flat. A fixed bound of the rule, not an input.
+# The allowed growth of pause minus sync (BarrierPauseNs - SyncNs) from the smallest size to the largest, once
+# per-candidate work is out of the pause: more is not flat. Its measurements: on one product build from before the
+# pause did O(1) work, the idle barrier pause was 1.0 ms at 64 GiB, 1.4 ms at 256 GiB and 2.85 ms at 1 TiB, of which
+# the in-pause sync was 0.9 to 1.05 ms; the band is set from those numbers and from the run-to-run spread of the
+# in-pause sync at one size. A fixed bound of the rule, not an input.
 FLAT_TOLERANCE_NS = 500000
 GIB = 1 << 30
 FIELDS = ("max_pause_minus_sync_ns", "max_sync_ns", "max_pause_ns")
@@ -101,13 +106,18 @@ def run(runs):
             verdicts[cls] = ("UNKNOWN", ["the runs span one size (%s GiB): flatness needs two" % gib(sizes[0]) if sizes else
                                          "no run"])
             continue
-        at = lambda size: max(classes[cls]["max_pause_minus_sync_ns"] for s, classes in rows if s == size)
+        at = lambda size, k="max_pause_minus_sync_ns": max(classes[cls][k] for s, classes in rows if s == size)
         lo, hi = at(sizes[0]), at(sizes[-1])
         note = "%d ns at %s GiB -> %d ns at %s GiB: %+d ns" % (lo, gib(sizes[0]), hi, gib(sizes[-1]), hi - lo)
         if hi - lo > FLAT_TOLERANCE_NS:
             verdicts[cls] = ("FAIL", [note + " > %d ns: the pause grows with the size" % FLAT_TOLERANCE_NS])
         else:
             verdicts[cls] = ("PASS", [note + " <= %d ns" % FLAT_TOLERANCE_NS])
+        # the in-pause sync is reported, never judged: its growth with the size is a finding
+        slo, shi = at(sizes[0], "max_sync_ns"), at(sizes[-1], "max_sync_ns")
+        if shi > slo:
+            verdicts[cls][1].append("sync grows with size in %s: %d ns at %s GiB -> %d ns at %s GiB" % (
+                cls, slo, gib(sizes[0]), shi, gib(sizes[-1])))
     return report, verdicts
 
 

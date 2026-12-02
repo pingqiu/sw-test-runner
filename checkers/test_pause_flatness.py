@@ -81,6 +81,27 @@ class Flatness(unittest.TestCase):
                       "CandidateVisits 16 (0.25 per GiB)", text)
         self.assertIn("256 GiB (274877906944 B) idle", text)
 
+    def test_a_growing_sync_is_a_finding_not_a_fail(self):
+        # the in-pause sync max of a class grows from the smallest size to the largest: a named finding, the verdict
+        # stays that of pause minus sync
+        rows = [(64 * GIB, [summary("loaded", MS, sync=900000), summary("idle", MS, sync=900000)]),
+                (256 * GIB, [summary("loaded", MS, sync=1050000), summary("idle", MS, sync=900000)])]
+        _, v = pf.run(rows)
+        self.assertEqual(verdicts(v), {"loaded": "PASS", "idle": "PASS"})
+        self.assertIn("sync grows with size in loaded: 900000 ns at 64 GiB -> 1050000 ns at 256 GiB", v["loaded"][1])
+        # flat or falling sync: no such line
+        self.assertFalse([f for f in v["idle"][1] if "sync grows" in f], v["idle"])
+        falling = [(64 * GIB, [summary("loaded", MS, sync=1050000), summary("idle", MS)]),
+                   (256 * GIB, [summary("loaded", MS, sync=900000), summary("idle", MS)])]
+        _, v = pf.run(falling)
+        self.assertFalse([f for k in v for f in v[k][1] if "sync grows" in f], v)
+        # beside a FAIL the line is still given, and the FAIL stays
+        grown = [(64 * GIB, [summary("loaded", MS, sync=900000), summary("idle", MS)]),
+                 (256 * GIB, [summary("loaded", 3 * MS, sync=1000000), summary("idle", MS)])]
+        _, v = pf.run(grown)
+        self.assertEqual(v["loaded"][0], "FAIL")
+        self.assertIn("sync grows with size in loaded: 900000 ns at 64 GiB -> 1000000 ns at 256 GiB", v["loaded"][1])
+
     def test_the_command_line(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

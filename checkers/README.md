@@ -426,14 +426,19 @@ python3 -I checkers/pause_flatness.py \
 A run's value of a class is the largest `max_pause_minus_sync_ns` (`BarrierPauseNs - SyncNs`) of its windows of that
 class; only a window whose every cut was read (`complete`) has a value. Per class:
 - FAIL when the value at the largest size exceeds the value at the smallest size by more than `FLAT_TOLERANCE_NS`,
-  500,000 ns (the noise band of the measured idle pause at 64 GiB to 1 TiB; a constant, not an input);
+  500,000 ns: the allowed growth once per-candidate work is out of the pause (a constant, not an input). On one product
+  build from before the pause did O(1) work, the idle pause was 1.0 / 1.4 / 2.85 ms at 64 GiB / 256 GiB / 1 TiB, its
+  in-pause sync 0.9 to 1.05 ms; the band covers that sync's run-to-run spread at one size;
 - UNKNOWN when any run has no value of the class, or the runs span fewer than two sizes;
 - PASS otherwise.
 
 Several runs at one size count with their largest value; sizes between the end rows are printed, not compared. Each
-run's numbers are printed: pause minus sync, sync, pause and `CandidateVisits` (also per GiB). An input that does not
+run's numbers are printed: pause minus sync, sync, pause and `CandidateVisits` (also per GiB). When a class's in-pause sync
+max grows from the smallest size to the largest, the finding "sync grows with size in <class>: X ns at <size> -> Y ns
+at <size>" is printed; the sync is the device's, so it is never a FAIL. An input that does not
 read (absent, not JSON, not a CA5 summary, a number that is not a non-negative integer) makes every class UNKNOWN.
 
 **Controls.** `python -m unittest discover -s checkers -p 'test_pause_flatness.py'`: growth 1.0 -> 2.85 ms is FAIL,
 1.0 -> 1.3 ms PASS, the 0.5 ms boundary, a missing or incomplete class UNKNOWN, one size UNKNOWN, malformed summaries
-UNKNOWN, the printed numbers and the command line.
+UNKNOWN, the growing-sync finding (present when the sync grows, absent when it is flat or falls), the printed numbers
+and the command line.
