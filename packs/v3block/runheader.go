@@ -30,6 +30,12 @@ var runHeaderFields = []string{"product_loop_interval"}
 // rows the run exercises (rolling, finalize: the format gate's).
 var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "product_sha", "runner_sha", "upgrade_cell"}
 
+// runHeaderGiven are the settings recorded whenever a step gives the param,
+// empty included: upgrade_back, the v1.1 upgrade scenario's back cell, where
+// "" declares a run with no back cell (gate row 2), so UP reads the back
+// cell's items as not applicable rather than unexercised.
+var runHeaderGiven = []string{"upgrade_back"}
+
 // runHeaderSHAs are the optional fields that must be a commit id when set.
 var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
 
@@ -70,6 +76,11 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			if runHeaderSHAs[k] && !commitID.MatchString(v) {
 				return nil, fmt.Errorf("v3_run_header: %s %q is not a commit id (7 to 64 lowercase hex digits)", k, v)
 			}
+			res[k] = v
+		}
+	}
+	for _, k := range runHeaderGiven {
+		if v, ok := act.Params[k]; ok {
 			res[k] = v
 		}
 	}

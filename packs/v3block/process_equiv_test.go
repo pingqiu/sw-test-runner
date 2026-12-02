@@ -854,6 +854,22 @@ func TestRunHeaderRecordsTheProductLoop(t *testing.T) {
 	} else if _, ok := recs[0].Result["upgrade_cell"]; ok {
 		t.Errorf("an upgrade cell recorded that no step gave: %+v", recs[0].Result)
 	}
+	// The upgrade scenario's back cell, recorded whenever a step gives it,
+	// empty included: "" declares a run with no back cell (gate row 2), and
+	// UP reads items 2-4 as not applicable there; no param, no field.
+	if recs, err := run(map[string]string{"product_loop_interval": "", "upgrade_back": ""}); err != nil || len(recs) != 1 {
+		t.Errorf("a header with an empty upgrade back: %+v %v", recs, err)
+	} else if v, ok := recs[0].Result["upgrade_back"]; !ok || v != "" {
+		t.Errorf("an empty upgrade back not recorded as given: %+v", recs[0].Result)
+	}
+	if recs, err := run(map[string]string{"product_loop_interval": "", "upgrade_back": "after_cut"}); err != nil || len(recs) != 1 || recs[0].Result["upgrade_back"] != "after_cut" {
+		t.Errorf("a header with an upgrade back: %+v %v", recs, err)
+	}
+	if recs, _ := run(map[string]string{"product_loop_interval": ""}); len(recs) != 1 {
+		t.Fatalf("a header: %+v", recs)
+	} else if _, ok := recs[0].Result["upgrade_back"]; ok {
+		t.Errorf("an upgrade back recorded that no step gave: %+v", recs[0].Result)
+	}
 	// The master's clock against the runner's, typed.
 	recs, err := run(map[string]string{"product_loop_interval": "", "master_same_host": "false", "master_clock_offset_ns": "-1500", "master_clock_offset_err_ns": "200"})
 	if err != nil || len(recs) != 1 || recs[0].Result["master_same_host"] != false || recs[0].Result["master_clock_offset_ns"] != float64(-1500) || recs[0].Result["master_clock_offset_err_ns"] != float64(200) {

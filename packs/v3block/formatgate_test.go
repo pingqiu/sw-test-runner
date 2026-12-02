@@ -78,30 +78,55 @@ func TestFinalizeFormatOutcomeIgnoresTheMessageText(t *testing.T) {
 	}
 }
 
-// The retire's answers by exit code alone (cmd/sw-block/cluster_format.go
-// runClusterRetireHost, clusterExit: 0 retired; 2 a usage error or a request
-// the master calls malformed, nothing removed; 1 a refusal and an
-// unreachable master alike, so unknown: no typed field tells them apart).
-// Red controls: an exit 1 whose text says "retire refused" is still unknown;
-// an exit 0 is ok whatever it prints.
+// The retire's typed answers (cmd/sw-block/cluster_format.go
+// runClusterRetireHost at seaweed-block main 00916176: exit 0 retired, 2
+// refused, 75 unavailable, 1 any other failure, usage included; one --json
+// shape {result, reason, server, volumes, message}). Only the exit code and
+// the typed fields decide; the message is recorded, never matched. Red
+// controls: an exit 0 without the retired answer naming this server is
+// unknown; exit 75 and a failure are unknown; a usage failure is refused
+// locally.
 func TestRetireHostOutcomeMapsTheProductsAnswers(t *testing.T) {
 	for name, c := range map[string]struct {
-		exit           int
-		stdout, stderr string
-		want           string
-		res            map[string]any
+		exit   int
+		stdout string
+		want   string
+		res    map[string]any
 	}{
-		"retired":      {0, "host b-v1 retired\n", "", tr.OutcomeOK, map[string]any{"exit": 0}},
-		"other words":  {0, "done\n", "", tr.OutcomeOK, map[string]any{"exit": 0}},
-		"refused text": {1, "", "sw-block: cluster retire-host: retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1; move them first\n", tr.OutcomeUnknown, map[string]any{"exit": 1, "detail": "sw-block: cluster retire-host: retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1; move them first"}},
-		"unreachable":  {1, "", "sw-block: cluster retire-host: dial m:1: refused\n", tr.OutcomeUnknown, map[string]any{"exit": 1, "detail": "sw-block: cluster retire-host: dial m:1: refused"}},
-		"usage":        {2, "", "usage: x\n", tr.OutcomeRefused, map[string]any{"exit": 2, "reason": "refused_locally", "detail": "usage: x"}},
-		"another exit": {3, "", "x\n", tr.OutcomeUnknown, map[string]any{"exit": 3, "detail": "x"}},
+		"retired": {0, `{"result":"retired","reason":"","server":"b-v1","volumes":[],"message":"host retired from the node inventory"}`, tr.OutcomeOK,
+			map[string]any{"exit": 0, "result": "retired"}},
+		"retired, another server": {0, `{"result":"retired","reason":"","server":"b-v2","volumes":[],"message":""}`, tr.OutcomeUnknown, nil},
+		"ok, no JSON":             {0, "host b-v1 retired\n", tr.OutcomeUnknown, nil},
+		"holds work": {2, `{"result":"refused","reason":"HOST_HOLDS_WORK","server":"b-v1","volumes":["v1","v2"],"message":"retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1, v2; move them first"}`, tr.OutcomeRefused,
+			map[string]any{"exit": 2, "result": "refused", "typed_reason": "HOST_HOLDS_WORK", "reason": "holds_work", "volumes": []string{"v1", "v2"},
+				"detail": "retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1, v2; move them first"}},
+		"refused, another reason": {2, `{"result":"refused","reason":"FailedPrecondition","server":"b-v1","volumes":[],"message":"retire refused: host \"b-v1\" is not registered"}`, tr.OutcomeRefused,
+			map[string]any{"exit": 2, "result": "refused", "typed_reason": "FailedPrecondition", "reason": "refused", "detail": "retire refused: host \"b-v1\" is not registered"}},
+		"unavailable": {75, `{"result":"unavailable","reason":"Unavailable","server":"b-v1","volumes":[],"message":"dial m:1: refused"}`, tr.OutcomeUnknown,
+			map[string]any{"exit": 75, "result": "unavailable", "typed_reason": "Unavailable", "detail": "dial m:1: refused"}},
+		"failed": {1, `{"result":"failed","reason":"Internal","server":"b-v1","volumes":[],"message":"retire: write: disk full"}`, tr.OutcomeUnknown,
+			map[string]any{"exit": 1, "result": "failed", "typed_reason": "Internal", "detail": "retire: write: disk full"}},
+		"usage": {1, `{"result":"failed","reason":"usage","server":"","volumes":[],"message":"--master, --server and --confirm are required"}`, tr.OutcomeRefused,
+			map[string]any{"exit": 1, "result": "failed", "typed_reason": "usage", "reason": "refused_locally", "detail": "--master, --server and --confirm are required"}},
+		"refused, no JSON": {2, "", tr.OutcomeRefused, map[string]any{"exit": 2, "reason": "refused"}},
+		"another exit":     {3, "", tr.OutcomeUnknown, map[string]any{"exit": 3}},
 	} {
-		out, res := retireHostOutcome("b-v1", c.exit, c.stdout, c.stderr)
-		if out != c.want || !reflect.DeepEqual(res, c.res) {
-			t.Errorf("%s: %s %#v, want %s %#v", name, out, res, c.want, c.res)
+		out, res := retireHostOutcome("b-v1", c.exit, c.stdout, "")
+		if out != c.want {
+			t.Errorf("%s: outcome %s, want %s (%v)", name, out, c.want, res)
+			continue
 		}
+		if c.res != nil && !reflect.DeepEqual(res, c.res) {
+			t.Errorf("%s: result\n %#v\nwant\n %#v", name, res, c.res)
+		}
+	}
+	// The message text decides nothing.
+	_, r1 := retireHostOutcome("b-v1", 2, `{"result":"refused","reason":"HOST_HOLDS_WORK","server":"b-v1","volumes":["v1"],"message":"one text"}`, "x")
+	_, r2 := retireHostOutcome("b-v1", 2, `{"result":"refused","reason":"HOST_HOLDS_WORK","server":"b-v1","volumes":["v1"],"message":"other words"}`, "y")
+	delete(r1, "detail")
+	delete(r2, "detail")
+	if !reflect.DeepEqual(r1, r2) {
+		t.Errorf("the message changed the fields: %v vs %v", r1, r2)
 	}
 }
 
