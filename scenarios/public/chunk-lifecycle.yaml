@@ -358,7 +358,9 @@ phases:
       # guest write pause is within the fixed budget (--write-pause, CA5: the source's first under load, the target's
       # first idle), its summary kept in the artifacts (<volume>.first.pause.json) for checkers/pause_flatness.py, which
       # compares runs at different sizes and so is not run here; each summary records the run's own size (the source's
-      # create in the history) and product commit (io/build.txt), the cohort evidence of its --row1-gate
+      # create in the history) and product commit (io/build.txt), the cohort evidence of its --row1-gate; and each cut's
+      # pre-barrier tail (what the pause's own sync flushes) is within the product's 1 MiB bound (--tail-bound: a build
+      # without the bounded pre-barrier sync reports no tail, so the check is UNKNOWN there, never PASS)
       - action: exec
         node: host
         timeout: 3m
@@ -372,7 +374,7 @@ phases:
             set -- $c
             cat "$WORK"/vol/a-"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
             pace=""; [ "$1 $2" = "src first" ] && pace="--pace-log $WORK/io/src.pace.log"
-            [ "$2" = first ] && pace="$pace --write-pause --write-pause-out $ART/$1.first.pause.json --history $HIST --build $WORK/io/build.txt"
+            [ "$2" = first ] && pace="$pace --write-pause --tail-bound --write-pause-out $ART/$1.first.pause.json --history $HIST --build $WORK/io/build.txt"
             [ "$2" = detach ] && pace="--stop $HIST"
             python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" $pace \
               --table "$ART/$1.$2.cut-attempts.md" --json "$ART/$1.$2.cut-attempts.json" || rc=1

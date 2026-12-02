@@ -317,7 +317,7 @@ mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
 
 ## cut_attempts.py
 
-`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause [--write-pause-out PAUSE.json [--history HISTORY] [--build BUILD.txt]]] [--table OUT.md] [--json OUT.json]` judges one chunk
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause [--tail-bound] [--write-pause-out PAUSE.json [--history HISTORY] [--build BUILD.txt]]] [--table OUT.md] [--json OUT.json]` judges one chunk
 volume's cut attempt by attempt, inside the cut's own window. Its inputs:
 - the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`, with
   `CutSeq` and four numbers of the last successful cut's own record `LastCut`: `BarrierPauseNs`, `SyncNs`,
@@ -371,6 +371,13 @@ unsampled row and still counts.
     More is FAIL, idle and loaded.
   - (c) `SyncNs` is reported per cut and as the class max. A total pause over the budget whose excess is all `SyncNs`
     is not a FAIL: it is the finding "total over W by the in-pause sync only: pause X, sync Y, pause-sync Z".
+  - (d) with `--tail-bound`: the pre-barrier tail. The product's pre-barrier sync repeats until a pass dirties at most
+    its `preSyncTailBound` (1 MiB); `LastCut.TailBytes` is what the pause's own sync then flushes and
+    `LastCut.TailOverBound` its own over-bound flag. `TailBytes > TAIL_BOUND_BYTES` (1,048,576, a constant) or
+    `TailOverBound` true is FAIL; a cut without either field (a build without the bounded pre-barrier sync) is UNKNOWN,
+    never PASS. `PreSyncRounds` and `TailBytes` are reported per cut and as the class max, and written to the summary
+    (`max_tail_bytes`, `any_tail_over_bound`, `max_pre_sync_rounds`). An unread tail leaves the window complete for
+    flatness. `chunk-lifecycle` passes the flag on both first windows.
 
   A FAIL names the cut's CutSeq, its attempt (the one last sampled in progress before it) and the class, and wins over
   any unknown. (a) and (b) are judged apart on their own fields: a cut without `PauseCandidateOps` still FAILs on a
@@ -441,6 +448,14 @@ class; only a window whose every cut was read (`complete`) has a value. Per clas
   fewer than two sizes;
 - PASS otherwise.
 
+With `--sync-flat` (the rerun after the product bounds the pre-barrier tail, so the in-pause sync must not grow with
+the size) a check `<class>-sync` judges each class's in-pause sync max the same way, against `SYNC_FLAT_TOLERANCE_NS`,
+1,000,000 ns, instead of the growing-sync finding: FAIL above it (proven as for the pause), UNKNOWN on the same unread
+or missing windows, PASS otherwise. Its basis: before the bound the loaded first cut's sync grew from 0.12 ms at 64 GiB
+to 4.75 ms at 256 GiB, the idle sync stayed within 0.71 to 0.82 ms at every size, and a build with the bound measured
+0.14 ms at 64 GiB; a tail anywhere between 0 and 1 MiB is legal at any size, and flushing 1 MiB takes about 1 ms on an
+NVMe device writing about 1 GB/s (an assumption of the device class, not a measurement).
+
 A summary that records its run (`run.size_bytes`) and contradicts the `--run SIZE_BYTES` it is given is a relabelled
 run: the `cohort` check FAILs.
 
@@ -469,7 +484,9 @@ UNKNOWN, the growing-sync finding (present when the sync grows, absent when it i
 and the command line; an incomplete twin of a measured class UNKNOWN, an unread window at the smallest size leaving a
 growth unproven, one at the largest size not hiding a FAIL; the row-1 gate on one build at 64/256/1024 GiB PASS, mixed
 builds FAIL, a relabelled size FAIL, a missing 256 GiB run UNKNOWN, a size outside the row FAIL, a run without its
-records UNKNOWN, and the generic mode refusing a label its records contradict.
+records UNKNOWN, and the generic mode refusing a label its records contradict; `--sync-flat` failing the measured
+0.12 -> 4.75 ms sync growth, passing a flat sync, its 1 ms boundary, the default mode keeping the finding, and an
+unread window leaving the sync check UNKNOWN.
 
 ## format_level.py
 

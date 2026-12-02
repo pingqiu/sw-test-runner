@@ -2,6 +2,7 @@
 
 python3 -I pause_flatness.py --run SIZE_BYTES PAUSE.json [PAUSE.json ...] --run SIZE_BYTES PAUSE.json [...] [--json OUT]
 python3 -I pause_flatness.py --row1-gate RUN_DIR RUN_DIR RUN_DIR [--json OUT]
+(either with --sync-flat: the in-pause sync judged too)
 
 Each run is one run of a scenario at one size, with the CA5 summaries its windows wrote (cut_attempts.py --write-pause
 --write-pause-out PAUSE.json; one per window, each of one class, "idle" or "loaded"). A run's value of a class is the
@@ -16,7 +17,10 @@ the largest pause; a window whose class is not known counts for every class), or
 PASS otherwise. Several runs at one size: the largest value there. Sizes between the end rows are printed, not
 compared. Each run's numbers are printed: pause minus sync, sync, pause and CandidateVisits (also per GiB of the size).
 When a class's in-pause sync max grows from the smallest size to the largest, a finding says so ("sync grows with size
-in <class>: ..."): the sync is the device's, outside the rule, so it is never a FAIL.
+in <class>: ..."): the sync is the device's, outside the rule, so it is never a FAIL. With --sync-flat (the rerun after
+the product bounds the pre-barrier tail, so the in-pause sync must not grow with the size) a check "<class>-sync" judges
+the in-pause sync max the same way against SYNC_FLAT_TOLERANCE_NS: FAIL above it (proven as for the pause), UNKNOWN on
+the same unread or missing windows, PASS otherwise; the finding line is then not given.
 
 --run SIZE_BYTES names a run's size on the command line. A summary that records its run (cut_attempts.py --history
 --build: "run": {"size_bytes", "product", ...}) and contradicts that size is a relabelled run: the "cohort" check FAILs.
@@ -47,6 +51,14 @@ import sys
 # the in-pause sync was 0.9 to 1.05 ms; the band is set from those numbers and from the run-to-run spread of the
 # in-pause sync at one size. A fixed bound of the rule, not an input.
 FLAT_TOLERANCE_NS = 500000
+# --sync-flat: the allowed growth of the in-pause sync max (SyncNs) from the smallest size to the largest, once the
+# pre-barrier sync bounds what the pause flushes to the product's 1 MiB tail. Its basis: before that bound the loaded
+# first cut's sync grew from 0.12 ms at 64 GiB to 4.75 ms at 256 GiB (+4.63 ms, the defect), while the idle sync stayed
+# within 0.71 to 0.82 ms at every size (0.11 ms apart) and a build with the bound measured 0.14 ms at 64 GiB. A tail
+# anywhere between 0 and 1 MiB is within the bound at any size, so the sync may differ by the flush of up to 1 MiB,
+# about 1 ms on an NVMe device writing about 1 GB/s (an assumption of the device class, not a measurement), plus the
+# idle spread: 1 ms, well below the defect's growth. A fixed bound of the rule, not an input.
+SYNC_FLAT_TOLERANCE_NS = 1000000
 GIB = 1 << 30
 FIELDS = ("max_pause_minus_sync_ns", "max_sync_ns", "max_pause_ns")
 CLASSES = ("idle", "loaded")
@@ -103,9 +115,10 @@ def gib(size):
     return ("%d" % (size // GIB)) if size % GIB == 0 else ("%.2f" % (size / GIB))
 
 
-def run(runs):
+def run(runs, sync_flat=False):
     """runs: [(size_bytes, [summary dict, ...]), ...]. Returns (report lines, {check: (verdict, findings)}): one check
-    per class, and "cohort" when a summary's recorded size contradicts its run's size."""
+    per class, "<class>-sync" per class with sync_flat, and "cohort" when a summary's recorded size contradicts its
+    run's size."""
     try:
         if any(not nonneg(size) or size == 0 for size, _ in runs):
             raise Unreadable("a size is not a positive integer")
@@ -142,9 +155,12 @@ def run(runs):
         if unread:
             unknown.append("an incomplete %s window (not every cut read) in the run%s at %s GiB: it may hold the largest "
                            "pause" % (cls, "" if len(unread) == 1 else "s", ", ".join(gib(s) for s in unread)))
+        key = cls + "-sync"
         if len(sizes) < 2:
             verdicts[cls] = ("UNKNOWN", unknown + ["the runs span one size (%s GiB): flatness needs two" % gib(sizes[0])
                                                    if sizes else "no run"])
+            if sync_flat:
+                verdicts[key] = ("UNKNOWN", list(verdicts[cls][1]))
             continue
         lo_size, hi_size = sizes[0], sizes[-1]
         at = lambda size, k="max_pause_minus_sync_ns": max([classes[cls][k] for s, classes, _ in rows if s == size and cls in classes],
@@ -152,6 +168,8 @@ def run(runs):
         lo, hi = at(lo_size), at(hi_size)
         if lo is None or hi is None:
             verdicts[cls] = ("UNKNOWN", unknown)
+            if sync_flat:
+                verdicts[key] = ("UNKNOWN", list(unknown))
             continue
         note = "%d ns at %s GiB -> %d ns at %s GiB: %+d ns" % (lo, gib(lo_size), hi, gib(hi_size), hi - lo)
         # proven only when no unread value can lower the growth: every run at the smallest size measured, none unread
@@ -162,9 +180,18 @@ def run(runs):
             verdicts[cls] = ("UNKNOWN", unknown + ["measured: " + note])
         else:
             verdicts[cls] = ("PASS", [note + " <= %d ns" % FLAT_TOLERANCE_NS])
-        # the in-pause sync is reported, never judged: its growth with the size is a finding
         slo, shi = at(lo_size, "max_sync_ns"), at(hi_size, "max_sync_ns")
-        if shi > slo:
+        if sync_flat:
+            # --sync-flat: the in-pause sync is judged like the pause minus sync, against its own tolerance
+            snote = "%d ns at %s GiB -> %d ns at %s GiB: %+d ns" % (slo, gib(lo_size), shi, gib(hi_size), shi - slo)
+            if shi - slo > SYNC_FLAT_TOLERANCE_NS and lo_whole:
+                verdicts[key] = ("FAIL", [snote + " > %d ns: the in-pause sync grows with the size" % SYNC_FLAT_TOLERANCE_NS] + unknown)
+            elif unknown:
+                verdicts[key] = ("UNKNOWN", unknown + ["measured: " + snote])
+            else:
+                verdicts[key] = ("PASS", [snote + " <= %d ns" % SYNC_FLAT_TOLERANCE_NS])
+        # by default the in-pause sync is reported, never judged: its growth with the size is a finding
+        elif shi > slo:
             verdicts[cls][1].append("sync grows with size in %s: %d ns at %s GiB -> %d ns at %s GiB" % (
                 cls, slo, gib(lo_size), shi, gib(hi_size)))
     if relabelled:
@@ -177,7 +204,7 @@ def load(path):
         return json.load(fh)
 
 
-def gate(dirs):
+def gate(dirs, sync_flat=False):
     """--row1-gate: the cohort from each run's own records, then the flatness on the recorded sizes."""
     fails, unknown, runs, report = [], [], [], []
     products, by_size = {}, {}
@@ -232,7 +259,7 @@ def gate(dirs):
         cohort = ("UNKNOWN", unknown)
     else:
         cohort = ("PASS", ["%s GiB, one run each, product %s" % ("/".join(map(str, ROW1_SIZES_GIB)), next(iter(products))[:12])])
-    flat_report, verdicts = run(runs) if runs else ([], {c: ("UNKNOWN", ["no run with its records"]) for c in CLASSES})
+    flat_report, verdicts = run(runs, sync_flat) if runs else ([], {c: ("UNKNOWN", ["no run with its records"]) for c in CLASSES})
     verdicts["cohort"] = cohort
     return report + flat_report, verdicts
 
@@ -244,10 +271,12 @@ def main(argv):
                       help="one run: its size_bytes, then the CA5 summaries of its windows")
     mode.add_argument("--row1-gate", nargs="+", metavar="RUN_DIR",
                       help="the row-1 cohort: each run's results directory; sizes and product from the runs' own records")
+    p.add_argument("--sync-flat", action="store_true",
+                   help="judge the in-pause sync's growth too (SYNC_FLAT_TOLERANCE_NS): the rerun after the bounded pre-barrier sync")
     p.add_argument("--json")
     a = p.parse_args(argv)
     if a.row1_gate:
-        report, verdicts = gate(a.row1_gate)
+        report, verdicts = gate(a.row1_gate, a.sync_flat)
     else:
         runs, err = [], None
         for r in a.run:
@@ -263,7 +292,7 @@ def main(argv):
         if err:
             report, verdicts = ["input: " + err], {c: ("UNKNOWN", [err]) for c in CLASSES}
         else:
-            report, verdicts = run(runs)
+            report, verdicts = run(runs, a.sync_flat)
     for line in report:
         print(line)
     for k in sorted(verdicts):
