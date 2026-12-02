@@ -579,6 +579,8 @@ phases:
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_cut, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
+      # Every write is read back (C1), also in a run with no back cell.
+      - {action: v3_op_read, node: host, volume: v2, lbas: written, when: {var: cell, in: [clean, unclean]}}
 
   # back (gate row 3): v1.0.2 put back on a v1.1 HEAD, the cluster at level
   # 1. The old CLI's show is refused with the typed newer-version answer

@@ -371,3 +371,35 @@ func TestV11GateCellsAskForTypedAnswers(t *testing.T) {
 		t.Errorf("a gate move without its typed answer not caught: %q", v11UntypedGateMoves(m))
 	}
 }
+
+// Every volume a run writes is read afterwards (C1: a write never read is
+// unjudged), in every cell and back value.
+func TestV11EveryWriteIsReadAfterwards(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cell := range []string{"clean", "unclean", "rolling", "finalize"} {
+		for _, back := range []string{"", "after_cut", "early"} {
+			steps, err := v11Steps(s, cell, back)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, st := range steps {
+				if st.a.Action != "v3_op_write" {
+					continue
+				}
+				vol, read := st.a.Params["volume"], false
+				for _, later := range steps[i+1:] {
+					if later.a.Action == "v3_op_read" && later.a.Params["volume"] == vol {
+						read = true
+						break
+					}
+				}
+				if !read {
+					t.Errorf("%s/back=%s: %s written at step %d (phase %s), never read afterwards", cell, back, vol, i, st.phase)
+				}
+			}
+		}
+	}
+}
