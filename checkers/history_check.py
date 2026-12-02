@@ -2632,13 +2632,23 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     it reads). Returns (name, state, findings, notes, resolved): state is
     'resolved' (it took effect or it did not, or it settled), 'third',
     'unresolved', 'unsettled' or 'unruled' (no rule for its verb); resolved
-    the count of resolutions (0 or 1)."""
+    the count of resolutions (0 or 1). A holder start (attach, restart)
+    whose completion records the launcher's exit status is resolved first:
+    its process exited before serving, so it did not take effect."""
     name = 'seq %d %s %s' % (inv['seq'], inv['verb'], inv.get('volume', ''))
     replaced = inv['seq'] in earlier
     if replaced:
         name += ' (attempt %s, replaced by a later attempt)' % (inv.get('args') or {}).get('attempt')
     notes = []
     settled_ok = False
+    # A holder start whose completion records the launcher's exit status
+    # (the process's own exit record, typed): it exited before serving, so
+    # it did not take effect, whatever else its verb's rule would read.
+    key = PRODUCT.launch_key(inv)
+    st = ((comp or {}).get('result') or {}).get('exit_status')
+    if comp is not None and key is not None and key[1] == PRODUCT.UPGRADE_HOLDER and isinstance(st, int) and not isinstance(st, bool):
+        notes.append('%s placed: did not take effect: its process exited (exit status %d) before serving' % (name, st))
+        return name, 'resolved', [], notes, 1
     if inv['verb'] in PRODUCT.NEEDS_SETTLED:
         # An unknown lifecycle operation is resolved by the settled record;
         # a verb with its own placement rule is still checked by it below

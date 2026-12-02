@@ -429,6 +429,31 @@ class RowTwoOnly(unittest.TestCase):
         self.assertTrue(any('the old holder served' in f for f in v['findings']), v['findings'])
 
 
+class StartWithExitRecord(unittest.TestCase):
+    """C0 (and C6, one resolution): an unknown holder start whose completion
+    records the launcher's exit status exited before serving: resolved,
+    did not take effect; without an exit status it stays unresolved."""
+
+    def c0(self, exit_status):
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+        h.op('kill', 'v1').install('blockvolume', OLD)
+        res = {'detail': 'start: m0-own: blockvolume-a-v1 (pid 7, start 8) is not running as launched'}
+        if exit_status is not None:
+            res.update(exit_status=exit_status, exit_ns=1)
+        h.restart('v1', None, 'unknown', **res)
+        return hc.check(h.lines())['C0']
+
+    def test_an_exited_start_is_resolved(self):
+        for st in (1, 75):
+            v = self.c0(st)
+            self.assertFalse(any('outcome unknown: restart' in f for f in v['findings']), (st, v['findings']))
+
+    def test_no_exit_status_stays_unresolved(self):
+        v = self.c0(None)
+        self.assertTrue(any('outcome unknown: restart' in f for f in v['findings']), v['findings'])
+
+
 class Unknown(unittest.TestCase):
     def unknown(self, h, text):
         v = up(h.lines())
