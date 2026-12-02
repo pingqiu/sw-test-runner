@@ -16,7 +16,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +31,9 @@ type devCase struct {
 	// stuck never answers a command holding it (a dead device).
 	stuck      string
 	unkillable bool
+	// wrap, when set, stands between the runner and the sim host (a node
+	// that answers the detached protocol its own way).
+	wrap func(runner) runner
 }
 
 // squeeze drops consecutive repeats of one command, and of one poll round
@@ -60,7 +65,11 @@ func runDev(t *testing.T, h tr.ActionHandlerFunc, c devCase) eqRun {
 	}
 	old := opNode
 	opNode = func(*tr.ActionContext, string) (runner, error) {
-		return &declared.SimHost{Inner: inner, Unkillable: c.unkillable}, nil
+		var host runner = &declared.SimHost{Inner: inner, Unkillable: c.unkillable}
+		if c.wrap != nil {
+			host = c.wrap(host)
+		}
+		return host, nil
 	}
 	defer func() { opNode = old }()
 	vars := eqBaseVars()
@@ -423,6 +432,81 @@ func TestDeclaredWriteRecordsItsParts(t *testing.T) {
 	done = completeOf(run.records)
 	if done.Outcome != tr.OutcomeUnknown || len(done.Result) != 1 {
 		t.Fatalf("the failed write: %+v", done)
+	}
+}
+
+// heldHost is a node whose waiter reports a FIXED run time (ns) for each
+// detached command while the runner's polls see it end only after hold
+// (done answers before then read "running"): the node's run time and the
+// runner's wait differ by construction.
+type heldHost struct {
+	inner runner
+	ns    int64
+	hold  time.Duration
+	mu    sync.Mutex
+	first map[string]time.Time
+}
+
+func (h *heldHost) answer(cmd, out string) string {
+	if !strings.HasPrefix(cmd, ": runner-io poll ") {
+		return out
+	}
+	dir := strings.Fields(strings.SplitN(cmd, ";", 2)[0])[3]
+	h.mu.Lock()
+	if h.first == nil {
+		h.first = map[string]time.Time{}
+	}
+	if _, ok := h.first[dir]; !ok {
+		h.first[dir] = time.Now()
+	}
+	held := time.Since(h.first[dir]) < h.hold
+	h.mu.Unlock()
+	lines := strings.SplitAfter(out, "\n")
+	if len(lines) < 5 || strings.TrimSpace(lines[0]) != "done" {
+		return out
+	}
+	if held {
+		return "running\n"
+	}
+	const t0 = int64(1_700_000_000_000_000_000)
+	lines[4] = strconv.FormatInt(t0, 10) + " " + strconv.FormatInt(t0+h.ns, 10) + "\n"
+	return strings.Join(lines, "")
+}
+
+func (h *heldHost) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := h.inner.Run(ctx, cmd)
+	return h.answer(cmd, out), e, c, err
+}
+
+func (h *heldHost) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := h.inner.RunRoot(ctx, cmd)
+	return h.answer(cmd, out), e, c, err
+}
+
+// The declared v3_op_write records the node's run time of its dd as
+// write_ns, never the runner's wait: with the node reporting a run of
+// exactly 3 ms and the polls seeing the dd end only after 250 ms, the
+// history holds write_ns 3000000 and write_wait_ns >= 250 ms.
+func TestDeclaredWriteNsIsTheNodesRunNotTheWait(t *testing.T) {
+	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
+	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
+	rules := append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{}}})
+	run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "held", params: one, rules: rules},
+		wrap: func(h runner) runner { return &heldHost{inner: h, ns: 3_000_000, hold: 250 * time.Millisecond} }})
+	var done tr.HistoryRecord
+	for _, r := range run.records {
+		if r.Kind == tr.HistoryComplete {
+			done = r
+		}
+	}
+	if done.Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", done)
+	}
+	if w, _ := done.Result["write_ns"].(float64); w != 3_000_000 {
+		t.Fatalf("write_ns %v, the node reported a run of 3ms (write_wait_ns %v)", done.Result["write_ns"], done.Result["write_wait_ns"])
+	}
+	if wait, _ := done.Result["write_wait_ns"].(float64); time.Duration(wait) < 250*time.Millisecond {
+		t.Fatalf("write_wait_ns %v below the held polls' 250ms", done.Result["write_wait_ns"])
 	}
 }
 

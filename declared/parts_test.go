@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -144,8 +145,12 @@ func TestDeviceIOPartsTimed(t *testing.T) {
 	if resolve < 20*time.Millisecond || before < 30*time.Millisecond || after < 30*time.Millisecond || write < 60*time.Millisecond {
 		t.Fatalf("a part shorter than its work: resolve %v before %v write %v after %v", resolve, before, write, after)
 	}
-	// The node's time of the command is inside the runner's wait for it, and
-	// the parts lie inside the operation.
+	// The sim host derives the node's run time from its own monotonic clock,
+	// so here it lies inside the runner's wait; on a real node write_ns is
+	// the node's wall clock and this containment is not guaranteed. This
+	// check and the lower bounds above would also pass with the wait recorded
+	// as write_ns: TestDeviceIOPartsWriteIsTheNodesRunNotTheWait tells the
+	// two apart. The parts lie inside the operation.
 	if wait < write {
 		t.Fatalf("write_wait_ns %v < write_ns %v", wait, write)
 	}
@@ -154,6 +159,82 @@ func TestDeviceIOPartsTimed(t *testing.T) {
 	}
 	if _, has := res["write_ns_unread"]; has {
 		t.Fatalf("an unread write time beside one read: %v", res)
+	}
+}
+
+// heldNode stands in for a node whose waiter reports a FIXED run time for
+// each detached command while the runner's polls see it end only after
+// hold: every done poll answer before hold (since the command's first poll)
+// reads "running", and the done answer's run-time line is rewritten to a
+// run of exactly ns. So the node's run time (ns) and the runner's wait
+// (>= hold) differ by construction: a write_ns that is the wait, or that
+// holds any of the polling, cannot equal ns.
+type heldNode struct {
+	inner Runner
+	ns    int64
+	hold  time.Duration
+	mu    sync.Mutex
+	first map[string]time.Time
+}
+
+func (h *heldNode) answer(cmd, out string) string {
+	if !strings.HasPrefix(cmd, ": runner-io poll ") {
+		return out
+	}
+	dir := strings.Fields(strings.SplitN(cmd, ";", 2)[0])[3]
+	h.mu.Lock()
+	if h.first == nil {
+		h.first = map[string]time.Time{}
+	}
+	if _, ok := h.first[dir]; !ok {
+		h.first[dir] = time.Now()
+	}
+	held := time.Since(h.first[dir]) < h.hold
+	h.mu.Unlock()
+	lines := strings.SplitAfter(out, "\n")
+	if len(lines) < 5 || strings.TrimSpace(lines[0]) != "done" {
+		return out
+	}
+	if held {
+		return "running\n"
+	}
+	const t0 = int64(1_700_000_000_000_000_000)
+	lines[4] = strconv.FormatInt(t0, 10) + " " + strconv.FormatInt(t0+h.ns, 10) + "\n"
+	return strings.Join(lines, "")
+}
+
+func (h *heldNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := h.inner.Run(ctx, cmd)
+	return h.answer(cmd, out), e, c, err
+}
+
+func (h *heldNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := h.inner.RunRoot(ctx, cmd)
+	return h.answer(cmd, out), e, c, err
+}
+
+// write_ns is the node's run time of the I/O, never the runner's wait for
+// it: with the node reporting a run of exactly 3 ms and the polls seeing it
+// end only after 250 ms, the history records write_ns 3000000 exactly and
+// write_wait_ns at least 250 ms. (The containment and lower-bound checks of
+// TestDeviceIOPartsTimed hold for the wait too, so they cannot tell the two
+// apart; this witness does.)
+func TestDeviceIOPartsWriteIsTheNodesRunNotTheWait(t *testing.T) {
+	node := &heldNode{inner: &SimHost{Inner: partsNode(answer{})}, ns: 3_000_000, hold: 250 * time.Millisecond}
+	x, actx, p := deviceSetupDesc(t, partsDesc(t, ""), node, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+	if _, err := x.Handler("p_write")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "0"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	done := completeOf(t, readRecords(t, p))
+	if done.Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", done)
+	}
+	if w := nsOf(t, done.Result, "write_ns"); w != 3*time.Millisecond {
+		t.Fatalf("write_ns %v, the node reported a run of 3ms (write_wait_ns %v)", w, done.Result["write_wait_ns"])
+	}
+	if wait := nsOf(t, done.Result, "write_wait_ns"); wait < 250*time.Millisecond {
+		t.Fatalf("write_wait_ns %v below the held polls' 250ms", wait)
 	}
 }
 
