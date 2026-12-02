@@ -122,10 +122,10 @@ def upgraded(v1_commit='ok', v2_restart_after_cut=False):
     runs them (products #933, #942: an upgraded cluster stays at format
     level 0 until the finalize; a holder runs the level it attached at): v1
     made by the old build; the master, holder and CLI upgraded, v1's holder
-    attached at level 0 (HEAD version 0); v2 made at level 0 on a-v2; the
-    idle b-v1 and b-v2 retired; the finalize, v1 observed before and after
-    it (HEAD unchanged); the master restarted, the finalize already; v1 and
-    v2 each sealed and attached again at level 1; HEAD version 1 at v1's
+    attached at level 0 (HEAD version 0); v2 made at level 0 on a-v2 (its
+    placement counts for the finalize, product #952); the finalize, v1
+    observed before and after it (HEAD unchanged; no host retired, no
+    master restart); v1 and v2 each sealed and attached again at level 1; HEAD version 1 at v1's
     snapshot (answered v1_commit) and at v2's first cut (with
     v2_restart_after_cut, its holder restarted between that cut and the
     next observation); v2 moved to host slot 1; v1's holder stopped. The
@@ -138,10 +138,7 @@ def upgraded(v1_commit='ok', v2_restart_after_cut=False):
     h.install('sw-block', NEW).install('v3ctl', NEW)
     h.obs('v1', 6, 0, level=0, upass='')
     h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=0, upass='')
-    h.retire('b-v1').retire('b-v2')
     h.obs('v1', 6, 0, level=0, upass='').finalize('ok').obs('v1', 6, 0, level=0, upass='')
-    h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW})
-    h.finalize('ok', already=True)
     h.op('move', 'v1', {'from': 'a-v1', 'to': 'a-v1'}).attach('v1', 'a-v1', NEW).obs('v1', 8, 0, level=1, upass='seeded')
     h.op('move', 'v2', {'from': 'a-v2', 'to': 'a-v2'}).attach('v2', 'a-v2', NEW).obs('v2', 4, 0, level=1, upass='seeded')
     h.obs('v1', 11, 0, level=1, upass='seeded').op('snapshot', 'v1', {'name': 's4'}, v1_commit).obs('v1', 15, 1)

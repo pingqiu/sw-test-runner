@@ -103,6 +103,27 @@ func v11FinalizeFindings(s *tr.Scenario) []string {
 			if fin < newHolder {
 				f = append(f, fmt.Sprintf("%s: the finalize (step %d) before the new holder's install (step %d): an old host is registered", name, fin, newHolder))
 			}
+			// The simple shape (product #952: the finalize counts only hosts
+			// with work or a report): no host retired and no master restart
+			// in these cells. v2 is started by the new build before the
+			// finalize: the spec's placement of v2 holds a-v2, so #952 still
+			// counts a-v2 and refuses the finalize until its process reports.
+			v2before := false
+			for i, st := range steps {
+				a := st.a
+				if a.Action == "v3_op_retire_host" {
+					f = append(f, fmt.Sprintf("%s: step %d retires host %s: with #952 an idle host does not block the finalize", name, i, a.Params["server"]))
+				}
+				if i > newHolder && (a.Action == "v3_op_stop_master" || a.Action == "v3_op_restart" && a.Params["process"] == "blockmaster") {
+					f = append(f, fmt.Sprintf("%s: step %d (%s) restarts the master after the holder's upgrade: not part of the simple shape", name, i, a.Action))
+				}
+				if i > newHolder && i < fin && v11HolderStart(a, "v2") {
+					v2before = true
+				}
+			}
+			if !v2before {
+				f = append(f, name+": v2 not started by the new build before the finalize: a-v2 holds v2's placement and has not reported, so the finalize is refused")
+			}
 			for i, st := range steps {
 				if st.phase == "back-early" && i > fin {
 					f = append(f, fmt.Sprintf("%s: back-early step %d (%s) after the finalize (step %d): it runs at level 0", name, i, st.a.Action, fin))
@@ -263,6 +284,16 @@ func TestV11UpgradeFinalizeControlCatchesItsMutants(t *testing.T) {
 		{"unclean: no cut at once after the relaunch", func(p string, a tr.Action) bool {
 			return inFinalizePhase(p) && v11Commit(a, "v1")
 		}, "no cut of v1 at once after its relaunch"},
+		{"v2 not started before the finalize", func() func(string, tr.Action) bool {
+			dropped := false
+			return func(p string, a tr.Action) bool {
+				if !dropped && inFinalizePhase(p) && v11HolderStart(a, "v2") {
+					dropped = true
+					return true
+				}
+				return false
+			}
+		}(), "v2 not started by the new build before the finalize"},
 	}
 	for _, c := range cases {
 		f := v11FinalizeFindings(v11Mutant(t, c.drop))
@@ -275,6 +306,18 @@ func TestV11UpgradeFinalizeControlCatchesItsMutants(t *testing.T) {
 		if hit == 0 {
 			t.Errorf("%s: no finding %q (findings %q)", c.name, c.want, f)
 		}
+	}
+	// A retired idle host in the clean and unclean cells: the shape before
+	// #952.
+	r := v11Mutant(t, func(string, tr.Action) bool { return false })
+	for i := range r.Phases {
+		if r.Phases[i].Name == "finalize-upgrade" {
+			r.Phases[i].Actions = append([]tr.Action{{Action: "v3_op_retire_host", Node: "host", Params: map[string]string{"server": "b-v1"},
+				When: &tr.StepWhen{Var: "cell", In: []string{"clean", "unclean"}}}}, r.Phases[i].Actions...)
+		}
+	}
+	if f := v11FinalizeFindings(r); len(f) != 6 || !strings.Contains(f[0], "retires host b-v1") {
+		t.Errorf("a retired host: findings %q", f)
 	}
 	s := v11Mutant(t, func(string, tr.Action) bool { return false })
 	for i := range s.Phases {

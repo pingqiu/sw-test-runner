@@ -46,10 +46,11 @@
 #              new build does not upgrade it): recorded, not judged, until
 #              its expected answer is ruled.
 #
-# The format level (products #933, #942): a master that starts on existing
-# state keeps level 0 until `sw-block cluster finalize-format`, which is
-# refused while a registered host does not read level 1; a holder runs the
-# level it attached at, and the store upgrade (the seed after a clean stop,
+# The format level (products #933, #942, #952): a master that starts on
+# existing state keeps level 0 until `sw-block cluster finalize-format`,
+# which is refused while a host with a placement, a lease or an
+# assignment, or a report, does not read level 1 (an idle unreported host
+# does not count); a holder runs the level it attached at, and the store upgrade (the seed after a clean stop,
 # else the compare pass) runs at its first attach at level 1. HEAD's format
 # version is recorded by every observation (head_version: 0 for the v1.0
 # record, 1 for v1.1); it changes at the first commit by a holder attached
@@ -498,15 +499,15 @@ phases:
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: back, equals: early}}
 
   # The finalize (clean and unclean). Up to here the new build has served v1
-  # at format level 0 on the v1.0 format. The finalize is refused while a
-  # registered host does not read level 1, and a host that runs no holder
-  # has no report: v2 is made now on a-v2 by the new build (the spec's
-  # placement of v2 holds a-v2, so it cannot be retired; at level 0 v2 is a
-  # v1.0 store), and b-v1 and b-v2, idle, are retired. Then the finalize,
-  # with v1 observed before and after it (HEAD unchanged: the finalize
-  # writes the master's level, not HEAD). The master restarts: the level is
-  # durable (the finalize answers already) and the spec registers b-v1 and
-  # b-v2 again (the back cell moves v2 to b-v2). Then each holder attaches
+  # at format level 0 on the v1.0 format. The finalize counts the hosts that
+  # hold a placement, a lease or an assignment, or have reported (product
+  # #952), and is refused while one of them does not read level 1. An idle
+  # host with no report (b-v1, b-v2) does not block it. a-v2 does: the
+  # spec's placement of v2 holds it, and it reports only once a holder runs
+  # there, so v2 is made now on a-v2 by the new build (at level 0 a v1.0
+  # store). Then the finalize, with v1 observed before and after it (HEAD
+  # unchanged: the finalize writes the master's level, not HEAD); no host is
+  # retired and the master is not restarted. Then each holder attaches
   # again, at level 1, where the store upgrade runs: v1 after the cell's
   # stop again (clean: the seal and move to its own host, so the upgrade
   # seeds every whole local chunk from HEAD, product #880, and the compare
@@ -523,16 +524,9 @@ phases:
       - {action: v3_op_create, node: host, volume: v2, size_bytes: "{{ size_bytes }}", when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_attach, node: host, volume: v2, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
-      - {action: v3_op_retire_host, node: host, server: b-v1, when: {var: cell, in: [clean, unclean]}}
-      - {action: v3_op_retire_host, node: host, server: b-v2, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_finalize_format, node: host, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
-      # The level survives a master restart; every spec host registers again.
-      - {action: v3_op_stop_master, node: host, when: {var: cell, in: [clean, unclean]}}
-      - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new", when: {var: cell, in: [clean, unclean]}}
-      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, in: [clean, unclean]}}
-      - {action: v3_op_finalize_format, node: host, when: {var: cell, in: [clean, unclean]}}
       # v1 at level 1: the store upgrade, after the cell's stop.
       - {action: v3_op_move_same, node: host, volume: v1, when: {var: cell, equals: clean}}
       - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: clean}}
@@ -597,8 +591,8 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       # v2 is moved off its holder first (the seal and revoke under the new
-      # build), so the old build later starts it on host slot 1 (b-v2,
-      # registered again by the master's restart) with no local store.
+      # build), so the old build later starts it on host slot 1 (b-v2, idle
+      # and unreported until then) with no local store.
       - {action: v3_op_move, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: back, equals: after_cut}}
       - {action: v3_op_kill_term, node: host, process: "blockvolume:0", when: {var: back, equals: after_cut}}
