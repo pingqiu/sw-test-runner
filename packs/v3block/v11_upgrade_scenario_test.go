@@ -494,3 +494,48 @@ func TestV11JudgeNamesDURExactlyWhereAHolderIsKilled(t *testing.T) {
 		}
 	}
 }
+
+// In the rolling cell every attach of a volume lands on a host that volume
+// has not run on, unless right after the seal and move to its own host
+// (move_same: the same local root, its claim continuing): a planned move
+// away and back leaves the returning host a local root from an earlier
+// claim, which the layout start refuses by design (a fresh root is the
+// cure), so the old build would never be shown serving the new build's
+// commit (row 5).
+func TestV11RollingAttachesOnlyOnFreshHosts(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := v11Steps(s, "rolling", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := map[string]map[string]bool{}
+	lastOn := map[string]string{}
+	for i, st := range steps {
+		a := st.a
+		vol := a.Params["volume"]
+		switch a.Action {
+		case "v3_op_move_same":
+			lastOn[vol] = "move_same"
+		case "v3_op_attach":
+			host := a.Params["host"]
+			if host == "" {
+				host = "0"
+			}
+			if used[vol] == nil {
+				used[vol] = map[string]bool{}
+			}
+			if used[vol][host] && lastOn[vol] != "move_same" {
+				t.Errorf("rolling step %d (phase %s): %s attached again on host %s, which it ran on before, with no move_same: a local root from an earlier claim", i, st.phase, vol, host)
+			}
+			used[vol][host] = true
+			lastOn[vol] = "attach"
+		default:
+			if vol != "" && a.Action != "v3_op_observe" && a.Action != "v3_op_read" {
+				lastOn[vol] = a.Action
+			}
+		}
+	}
+}

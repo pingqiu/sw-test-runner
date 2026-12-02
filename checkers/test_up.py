@@ -897,32 +897,32 @@ NO_REPORT = "move target node \"%s\" has not reported its format read level; the
 
 
 def rolling(seed=None):
-    """The rolling cell (gate row 5), as the scenario runs it: slot 0 (a-*)
-    keeps the old build, the master, CLI and slot 1 (b-*) the new; v1 made
-    by the old build, moved to slot 1 (the new build at level 0 commits a
-    version-0 HEAD) and back to slot 0 on the old build; v2 made on slot 0
-    by the old build, moved to slot 1, then failed over to slot 0 and
-    started there by the old build. No finalize. seed(h, step) may replace
-    a step."""
+    """The rolling cell (gate row 5), as the scenario runs it: the master
+    and the CLI on the new build; v1 made by the old build on a-v1, its
+    holder upgraded in place (the seal and move to its own host, the new
+    build at level 0), a version-0 commit, then a clean move to b-v1 on the
+    old build; v2 made on a-v2 by the new build (level 0), a commit, then a
+    failover to b-v2 where the old build starts it. The old build starts
+    only on hosts the volume has not run on. No finalize. seed(h, step) may
+    replace a step."""
     seed = seed or (lambda h, step: False)
     h = H().header('rolling')
     h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
     h.install('blockmaster', NEW).install('sw-block', NEW).install('v3ctl', NEW)
-    h.op('create', 'v2').attach('v2', 'a-v2', OLD).obs('v2', 2, 0).op('cut', 'v2').obs('v2', 4, 0)
-    h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', NEW).obs('v1', 6, 0, level=0, assigned=0, epoch=2)
+    h.op('move', 'v1', {'from': 'a-v1', 'to': 'a-v1'}).attach('v1', 'a-v1', NEW).obs('v1', 6, 0, level=0, assigned=0, epoch=2)
     if not seed(h, 'v1 new cut'):
         h.op('cut', 'v1').obs('v1', 8, 0, level=0, assigned=0, epoch=2)
-    h.op('move', 'v1', {'from': 'b-v1', 'to': 'a-v1'})
+    h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'})
     if not seed(h, 'v1 old start'):
-        h.attach('v1', 'a-v1', OLD)
+        h.attach('v1', 'b-v1', OLD)
     h.obs('v1', 10, 0, epoch=3)
-    h.op('move', 'v2', {'from': 'a-v2', 'to': 'b-v2'}).attach('v2', 'b-v2', NEW).obs('v2', 6, 0, level=0, assigned=0, epoch=2)
-    h.op('cut', 'v2').obs('v2', 8, 0, level=0, assigned=0, epoch=2)
+    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=0, assigned=0)
+    h.op('cut', 'v2').obs('v2', 4, 0, level=0, assigned=0)
     h.op('kill', 'v2')
     if not seed(h, 'failover preview'):
-        h.force_move('v2', 'a-v2', True, 'refused', detail='forced move not admitted: the holder lease has not expired; admissible at 2026-12-01T00:00:00Z, master clock')
-    h.force_move('v2', 'a-v2', True, 'ok').force_move('v2', 'a-v2', False, 'ok')
-    h.attach('v2', 'a-v2', OLD).obs('v2', 9, 0, epoch=3)
+        h.force_move('v2', 'b-v2', True, 'refused', detail='forced move not admitted')
+    h.force_move('v2', 'b-v2', True, 'ok').force_move('v2', 'b-v2', False, 'ok')
+    h.attach('v2', 'b-v2', OLD).obs('v2', 5, 0, epoch=2)
     return h
 
 
@@ -1069,24 +1069,24 @@ class GateRow5(unittest.TestCase):
                    'assigned format level 1 before any finalize')
 
     def test_red_a_stranded_volume(self):
-        self.fails(rolling(seed=lambda h, s: s == 'v1 old start' and bool(h.attach('v1', 'a-v1', OLD, 'refused', detail='refused'))),
+        self.fails(rolling(seed=lambda h, s: s == 'v1 old start' and bool(h.attach('v1', 'b-v1', OLD, 'refused', detail='refused'))),
                    'a stranded volume before the finalize')
 
     def test_an_old_start_answered_unknown_is_unknown(self):
-        v = up(rolling(seed=lambda h, s: s == 'v1 old start' and bool(h.attach('v1', 'a-v1', OLD, 'unknown', detail='timeout'))).lines())
+        v = up(rolling(seed=lambda h, s: s == 'v1 old start' and bool(h.attach('v1', 'b-v1', OLD, 'unknown', detail='timeout'))).lines())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue(any('its answer is unknown' in f for f in v['findings']), v['findings'])
 
     def test_red_a_format_gate_refusal_before_any_finalize(self):
         self.fails(rolling(seed=lambda h, s: s == 'failover preview' and bool(
-            h.force_move('v2', 'a-v2', True, 'refused', detail='forced move not admitted', typed='BINARY_TOO_OLD'))),
+            h.force_move('v2', 'b-v2', True, 'refused', detail='forced move not admitted', typed='BINARY_TOO_OLD'))),
             "answered the format gate's typed refusal BINARY_TOO_OLD before any finalize")
 
     def test_a_refusal_text_alone_is_not_the_gates_refusal(self):
         # Only the typed reason decides: the old text with no typed reason
         # is a barrier refusal like any other, row 5 passes.
         v = up(rolling(seed=lambda h, s: s == 'failover preview' and bool(
-            h.force_move('v2', 'a-v2', True, 'refused', detail='forced move not admitted: ' + TOO_OLD % 'a-v2'))).lines())
+            h.force_move('v2', 'b-v2', True, 'refused', detail='forced move not admitted: ' + TOO_OLD % 'b-v2'))).lines())
         self.assertEqual(v['verdict'], 'PASS', v)
 
     def test_not_exercised_without_an_old_start_after_a_new_commit(self):
