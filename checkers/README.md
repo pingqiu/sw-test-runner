@@ -317,9 +317,10 @@ mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
 
 ## cut_attempts.py
 
-`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--table OUT.md] [--json OUT.json]` judges one chunk
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause] [--table OUT.md] [--json OUT.json]` judges one chunk
 volume's cut attempt by attempt, inside the cut's own window. Its inputs:
-- the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`);
+- the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`, with
+  `CutSeq` and the last successful cut's guest write pause `LastCut.BarrierPauseNs`, left out when the status has none);
 - the cut command's bracket (`progress` of `v3_op_snapshot` or a stop's detach: `BEGIN`, the timestamped stderr,
   `END exit=N`);
 - the holder's `storage: cut phases` lines;
@@ -357,6 +358,18 @@ unsampled row and still counts.
   v3_op_stop read from its own progress file), and exactly one `sealed HEAD generation` line must lie inside
   [BEGIN, END]. A HEAD read that contradicts the proof is FAIL. With no HEAD read on either side the verdict is
   UNKNOWN and says "stop judged without HEAD". The holder's own `head_write=commit` line is detail only.
+- **CA4** (with `--pace-log`): the guest load acknowledged at least one write inside [BEGIN, END].
+- **CA5** (with `--write-pause`): every cut's guest write pause is at most `PAUSE_BUDGET_NS`, 4,000,000 ns (the v1.1
+  cost table's write-pause budget; a constant of the checker, no scenario or flag changes it). Each rise of `CutSeq`
+  by one from one sample to the next, between the baseline and the terminal sample, is one cut; its pause is that
+  sample's `LastCut.BarrierPauseNs` (the product sets both when a cut succeeds, a no-op cut included). The window is
+  `loaded` when the pace log has an acknowledged write inside [BEGIN, END], else `idle`. It is FAIL when any pause read
+  is over the budget, naming the cut's CutSeq, its attempt (the one last sampled in progress before it) and the class.
+  Otherwise it is UNKNOWN, never PASS, when a pause cannot be read: no baseline or terminal sample, `CutSeq` absent or
+  falling, a rise without its pause, a rise of more than one between two samples (cuts the samples never read), or no
+  rise at all. PASS reports the max per class. With `--stop` it is UNKNOWN: the stop's holder exits after its commit.
+  `chunk-lifecycle` judges it on both first snapshots: the source's (under load, the first cut after the fill) and the
+  target's (idle).
 
 **Controls.** `python -m unittest discover -s checkers -p 'test_cut_attempts.py'` runs on:
 - a real 1 TiB restore target's first cut after a restart (`testdata/cut-attempts`; its bracket lines were added from
@@ -368,6 +381,8 @@ unsampled row and still counts.
 **Limits.**
 - Candidates are sampled DirtyChunks, not a census of the set the cut captured.
 - A stop has no terminal sample: an attempt that neither a sample nor a holder line saw is not detectable there.
+- CA5's class is the window's: a write acknowledged somewhere in [BEGIN, END] makes it `loaded`, not a write proven to
+  wait at the barrier itself. A stop's own cut has no write-pause reading.
 - Phase times, attempt boundaries and stage times are sampled (every `interval_seconds`).
 - A request's "time left" comes from the CLI's line; the actual per-request invocation and deadline are not recorded.
 - The identity check before a signal (`killOwned`) shares one shell command with the signal. That narrows the gap; it

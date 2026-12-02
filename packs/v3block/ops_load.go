@@ -354,7 +354,8 @@ func restartOutcome(out map[string]string, err error, verb, vol string) (map[str
 }
 
 // v3SampleCut starts or stops a sampler of the volume's GET /status/durable on its node: one JSON line every
-// interval_seconds (default 2) of Chunk.CurrentCut and the Chunk.Stats cut counters, appended to out (an absolute
+// interval_seconds (default 2) of Chunk.CurrentCut, the Chunk.Stats cut counters and the last cut's guest write
+// pause (LastCut.BarrierPauseNs), appended to out (an absolute
 // path), the input of checkers/cut_attempts.py. It is not a product operation (no history record). The sampler
 // bounds itself (sampleLoop), so a run that dies leaves no sampler behind.
 // Params: mode (start|stop), out, interval_seconds, max_seconds (default 14400); with mode stop, after: stop when
@@ -484,12 +485,17 @@ func awaitSample(ctx context.Context, node runner, out string, since float64, bo
 	}
 }
 
-// samplePy reads one /status/durable answer and prints the sample line the checker reads.
+// samplePy reads one /status/durable answer and prints the sample line the checker reads. Beside the counters it
+// keeps the last successful cut's guest write pause (Chunk.Stats.LastCut.BarrierPauseNs) as {"LastCut":
+// {"BarrierPauseNs": n}}, read with CutSeq (the cut it belongs to); a status that gives no pause leaves the key out.
 const samplePy = `import json,sys,time,urllib.request
 d=json.load(urllib.request.urlopen(sys.argv[1],timeout=3))
 c=((d.get("Volumes") or [{}])[0].get("Chunk") or {});s=c.get("Stats") or {}
 k=("Hydration","DirtyChunks","StagedChunks","AbsentChunks","KnownZeroChunks","CutsOK","CutsNoop","CutsFailed","CutsAborted","CutsRefused","CutSeq","PendingUnresolved","Reconciling","ReconcileDone","ReconcileTotal")
-r={"t":time.time(),"CurrentCut":c.get("CurrentCut")};r.update({x:s.get(x) for x in k});print(json.dumps(r,separators=(",",":")))`
+r={"t":time.time(),"CurrentCut":c.get("CurrentCut")};r.update({x:s.get(x) for x in k})
+l=s.get("LastCut")
+if isinstance(l,dict) and "BarrierPauseNs" in l:r["LastCut"]={"BarrierPauseNs":l["BarrierPauseNs"]}
+print(json.dumps(r,separators=(",",":")))`
 
 // sampleLoop is the sampler's shell loop: it ends at out+".stop", after maxS seconds, or after 30 failed reads in
 // a row (the holder gone).
