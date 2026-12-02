@@ -377,6 +377,9 @@ unsampled row and still counts.
 - small synthetic cuts, one defect each;
 - a real stop on product main at 64 MiB (`testdata/cut-attempts-stop`: its holder's lines and its stop record, trimmed
   from the run). That run read no HEAD around the stop, so its CA3 is UNKNOWN by design.
+- `chunk-lifecycle`'s own judge step, its `cmd` read from the scenario file and run with bash (skipped where no POSIX
+  bash exists) over seeded windows: both first snapshots carry `--write-pause`, the stops do not, and a CA5 FAIL or
+  UNKNOWN makes the step exit non-zero.
 
 **Limits.**
 - Candidates are sampled DirtyChunks, not a census of the set the cut captured.

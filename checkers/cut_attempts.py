@@ -462,31 +462,33 @@ def write_pause_check(samples, baseline, terminal, window, acks):
     i0 = next(i for i, s in enumerate(samples) if s is baseline)
     i1 = next(i for i, s in enumerate(samples) if s is terminal)
     span = samples[i0:i1 + 1]
-    gone = [s for s in span if s["seq"] is None]
-    if gone:
-        return "UNKNOWN", ["CutSeq absent on the sample at %s: the cuts of the window cannot be counted" % utc(gone[0]["t"])]
-    cuts, unknown, last_att = [], [], None
-    for a, b in zip(span, span[1:]):
-        if a["cut"] is not None:
-            last_att = str(a["cut"]["attempt"])
-        d = b["seq"] - a["seq"]
-        if d == 0:
-            continue
-        if d < 0:
+    # every sample is read, and every finding kept: an unreadable sample or pair never stops the scan, so a pause over
+    # the budget read anywhere in the span is a FAIL, and an earlier unknown is never forgotten by a later reading
+    cuts, unknown, last_att, a = [], [], None, None
+    for b in span:
+        if b["seq"] is None:
+            # compared across: the next readable sample is judged against the last readable one
+            unknown.append("CutSeq absent on the sample at %s: the cuts of the window cannot all be counted" % utc(b["t"]))
+        elif a is not None and b["seq"] < a["seq"]:
             unknown.append("CutSeq fell %d -> %d at %s: a counter reset (a restart), its cuts unmeasured" % (a["seq"], b["seq"], utc(b["t"])))
-            continue
-        if d > 1:
-            unknown.append("CutSeq rose %d -> %d between the samples at %s and %s: %d cuts the samples never read" % (
-                a["seq"], b["seq"], utc(a["t"]), utc(b["t"]), d - 1))
-        # the cut this sample reads: the attempt last seen in progress before it (none: no sample saw it run)
-        name = "cut CutSeq %d (attempt %s)" % (b["seq"], last_att or "unsampled")
-        last_att = None
-        if b["pause"] is None:
-            unknown.append("%s: no LastCut.BarrierPauseNs (a non-negative integer) on the sample at %s" % (name, utc(b["t"])))
-        else:
-            cuts.append((name, b["pause"]))
+        elif a is not None and b["seq"] > a["seq"]:
+            d = b["seq"] - a["seq"]
+            if d > 1:
+                unknown.append("CutSeq rose %d -> %d between the samples at %s and %s: %d cuts the samples never read" % (
+                    a["seq"], b["seq"], utc(a["t"]), utc(b["t"]), d - 1))
+            # the cut this sample reads: the attempt last seen in progress before it (none: no sample saw it run)
+            name = "cut CutSeq %d (attempt %s)" % (b["seq"], last_att or "unsampled")
+            last_att = None
+            if b["pause"] is None:
+                unknown.append("%s: no LastCut.BarrierPauseNs (a non-negative integer) on the sample at %s" % (name, utc(b["t"])))
+            else:
+                cuts.append((name, b["pause"]))
+        if b["seq"] is not None:
+            a = b
+        if b["cut"] is not None:
+            last_att = str(b["cut"]["attempt"])
     if not cuts and not unknown:
-        unknown.append("CutSeq did not rise from the baseline to the terminal sample (%d): no cut's pause was measured" % span[0]["seq"])
+        unknown.append("CutSeq did not rise from the baseline to the terminal sample (%d): no cut's pause was measured" % a["seq"])
     over = [(n, p) for n, p in cuts if p > PAUSE_BUDGET_NS]
     if over:
         return "FAIL", ["%s, %s: barrier pause %d ns > %d ns (%s)" % (n, cls, p, PAUSE_BUDGET_NS, why) for n, p in over] + unknown

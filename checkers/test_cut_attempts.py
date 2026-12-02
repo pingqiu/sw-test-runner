@@ -10,6 +10,10 @@ import contextlib
 import datetime as dt
 import io
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -666,6 +670,185 @@ class WritePause(unittest.TestCase):
             Path(files["s"]).write_text("\n".join(paused(W)), encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(ca.main(argv), 0)
+
+
+def span(*readings):
+    """The baseline (CutSeq 5, an older pause), the attempt in progress, then one sample per reading (cut_seq, pause;
+    None leaves that field out), the last one the terminal sample."""
+    s = [sample(T0, 0, 8, cut_seq=5, pause=1), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=5, pause=1)]
+    for i, (seq, p) in enumerate(readings):
+        s.append(sample(T0 + 3 + i * 0.1 if i + 1 < len(readings) else T0 + 4, 6 if i + 1 < len(readings) else 8,
+                        8 if i + 1 < len(readings) else 0, cut_seq=seq, pause=p))
+    return s
+
+
+class WritePauseEveryCut(unittest.TestCase):
+    """CA5 judges every cut of the span, not only the last reading, and keeps every unknown it met."""
+
+    def test_an_earlier_cut_over_w_fails_though_the_last_is_within(self):
+        _, v = run_wp(span((6, W + 1), (7, 10)))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertEqual(len(v["CA5"][1]), 1)
+        self.assertIn("cut CutSeq 6 (attempt 1), idle: barrier pause %d ns" % (W + 1), v["CA5"][1][0])
+
+    def test_the_reported_max_is_an_earlier_cut(self):
+        _, v = run_wp(span((6, W), (7, 10)))
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        self.assertIn("idle: max %d ns over 2 cuts (cut CutSeq 6 (attempt 1))" % W, v["CA5"][1][0])
+
+    def test_an_earlier_unreadable_cut_is_not_forgotten(self):
+        cases = {
+            "a missing pause": (span((6, None), (7, 10)), "cut CutSeq 6 (attempt 1): no LastCut.BarrierPauseNs"),
+            "a CutSeq gap": (span((7, 10), (8, 10)), "CutSeq rose 5 -> 7"),
+            "an absent CutSeq": (span((None, 10), (6, 10), (7, 10)), "CutSeq absent on the sample"),
+        }
+        for name, (s, want) in cases.items():
+            _, v = run_wp(s)
+            self.assertEqual(v["CA5"][0], "UNKNOWN", (name, v["CA5"]))
+            self.assertIn(want, v["CA5"][1][0], name)
+
+    def test_an_absent_cut_seq_does_not_hide_a_fail(self):
+        # one sample lost its CutSeq; a cut read elsewhere in the span paused over W: the proven FAIL wins, the unknown
+        # is still listed
+        _, v = run_wp(span((None, 10), (6, W + 1), (6, W + 1)))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6", v["CA5"][1][0])
+        self.assertTrue(any("CutSeq absent" in f for f in v["CA5"][1][1:]), v["CA5"])
+        # and the cut read across the lost sample is judged against the last readable one
+        _, v = run_wp(span((6, 10), (None, 10), (7, W + 1)))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 7", v["CA5"][1][0])
+
+
+SCENARIO = Path(__file__).resolve().parent.parent / "scenarios" / "public" / "chunk-lifecycle.yaml"
+CHECKER = Path(__file__).resolve().parent / "cut_attempts.py"
+
+
+def judge_cmd(text):
+    """The chunk-lifecycle judge step that runs cut_attempts.py: its cmd block, dedented (the scenario's own text)."""
+    lines = text.splitlines()
+    at = [i for i, l in enumerate(lines) if l.strip() == 'env.CHECK: "{{ runner_src }}/checkers/cut_attempts.py"']
+    assert len(at) == 1, "exactly one judge step runs cut_attempts.py, found %d" % len(at)
+    i = next(j for j in range(at[0], len(lines)) if lines[j].strip() == "cmd: |")
+    indent = len(lines[i]) - len(lines[i].lstrip())
+    body = []
+    for l in lines[i + 1:]:
+        if l.strip() and len(l) - len(l.lstrip()) <= indent:
+            break
+        body.append(l)
+    cut = min(len(l) - len(l.lstrip()) for l in body if l.strip())
+    return "\n".join(l[cut:] for l in body) + "\n"
+
+
+def git_bash():
+    """A POSIX bash; on Windows only Git's (the System32 one is the WSL launcher, never used here)."""
+    b = shutil.which("bash")
+    if b is None or (os.name == "nt" and "system32" in b.lower()):
+        return None
+    return b
+
+
+def posix(p):
+    return str(p).replace("\\", "/")
+
+
+# The four windows as the scenario judges them, each passing every check: the source's and the target's first
+# snapshot (the source's beside the guest load), then each one's stop, 100 s later. The holder log of a volume holds
+# its snapshot's and its stop's lines.
+S = T0 + 100  # the stops' baseline
+
+
+def stop_history():
+    recs = []
+    for vol in ("tgt", "src"):
+        n = len(recs)
+        recs += [{"seq": n + 1, "kind": "observe", "verb": "observe", "volume": vol, "result": {"head": LIVE}},
+                 {"seq": n + 2, "kind": "invoke", "verb": "stop", "volume": vol, "args": {"server": "a-" + vol, "epoch": 1}},
+                 {"seq": n + 3, "kind": "complete", "of": n + 2, "verb": "stop", "volume": vol, "outcome": "ok",
+                  "result": {"sealed_gen": 9, "bracket_begin": "%f" % (S + 1)}},
+                 {"seq": n + 4, "kind": "observe", "verb": "observe", "volume": vol, "result": {"head": DETACHED}}]
+    recs.append({"seq": len(recs) + 1, "kind": "end"})
+    return "\n".join(json.dumps(r) for r in recs)
+
+
+def judge_files(work, src_first, tgt_first):
+    io_, vol = work / "io", work / "vol"
+    io_.mkdir()
+    vol.mkdir()
+    for v, first in (("src", src_first), ("tgt", tgt_first)):
+        (io_ / ("%s.first.jsonl" % v)).write_text("\n".join(first) + "\n", encoding="utf-8")
+        (io_ / ("%s.first.progress" % v)).write_text("\n".join(CLEAN_CLI) + "\n", encoding="utf-8")
+        (io_ / ("%s.detach.jsonl" % v)).write_text(sample(S, 0, 8) + "\n", encoding="utf-8")
+        stop_cli = bracket(S + 1, S + 1.2, middle=["%f sealed HEAD generation: 9" % (S + 1.15)])
+        (io_ / ("%s.detach.progress" % v)).write_text("\n".join(stop_cli) + "\n", encoding="utf-8")
+        holder = [line(T0 + 3, 8, "", volume=v), stop_line(S + 1.05, 8).replace('volume="v"', 'volume="%s"' % v),
+                  '%s layout: HEAD write level=INFO volume="%s-1234abcd" gen=8->9 head_write=commit epoch=1' % (logt(S + 1.1), v)]
+        (vol / ("a-%s.r1.log" % v)).write_text("\n".join(holder) + "\n", encoding="utf-8")
+    (io_ / "src.pace.log").write_text(LOADED + "\n", encoding="utf-8")
+
+
+@unittest.skipIf(git_bash() is None, "no POSIX bash to run the scenario's judge step")
+class ScenarioJudge(unittest.TestCase):
+    """chunk-lifecycle's judge step, run as the scenario writes it: both first snapshots are judged with --write-pause
+    (CA5), the stops without it, and a CA5 that does not pass fails the step."""
+
+    def judge(self, src_first, tgt_first, yaml_text=None):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            work, art, shim = d / "work", d / "art", d / "bin"
+            for p in (work, art, shim):
+                p.mkdir()
+            judge_files(work, src_first, tgt_first)
+            (d / "history.jsonl").write_text(stop_history() + "\n", encoding="utf-8")
+            # python3 is this interpreter; the checker is a recording wrapper of the real one (same arguments, its exit)
+            (shim / "python3").write_text('#!/bin/sh\nexec "%s" "$@"\n' % posix(sys.executable), encoding="utf-8")
+            os.chmod(shim / "python3", 0o755)
+            calls = d / "calls.jsonl"
+            wrapper = d / "check.py"
+            wrapper.write_text(
+                "import json, sys\nsys.path.insert(0, %r)\nimport cut_attempts\n"
+                "open(%r, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(cut_attempts.main(sys.argv[1:]))\n" % (posix(CHECKER.parent), posix(calls)), encoding="utf-8")
+            env = dict(os.environ, WORK=posix(work), ART=posix(art), HIST=posix(d / "history.jsonl"), CHECK=posix(wrapper))
+            env["PATH"] = str(shim) + os.pathsep + env.get("PATH", "")
+            cmd = judge_cmd(yaml_text if yaml_text is not None else SCENARIO.read_text(encoding="utf-8"))
+            p = subprocess.run([git_bash(), "-c", cmd], env=env, capture_output=True, text=True, timeout=120)
+            argv = [json.loads(l) for l in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
+            return p.returncode, p.stdout + p.stderr, {" ".join(a[3:4] + [Path(a[0]).name.split(".")[1]]): a for a in argv}
+
+    def test_the_first_snapshots_carry_write_pause_and_the_stops_do_not(self):
+        rc, out, calls = self.judge(paused(W, before=1), paused(W, before=1))
+        self.assertEqual(sorted(calls), ["src detach", "src first", "tgt detach", "tgt first"], out)
+        for k in ("src first", "tgt first"):
+            self.assertIn("--write-pause", calls[k], k)
+        for k in ("src detach", "tgt detach"):
+            self.assertNotIn("--write-pause", calls[k], k)
+            self.assertIn("--stop", calls[k], k)
+        self.assertIn("--pace-log", calls["src first"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("CA5 PASS"), 2, out)
+
+    def test_a_ca5_that_does_not_pass_fails_the_step(self):
+        ok = paused(W, before=1)
+        for name, src, tgt, want in (("src over W", paused(W + 1), ok, "CA5 FAIL"),
+                                     ("tgt over W", ok, paused(W + 1), "CA5 FAIL"),
+                                     ("src pause absent", paused(None), ok, "CA5 UNKNOWN"),
+                                     ("tgt CutSeq jump", ok, paused(100, rise=2), "CA5 UNKNOWN")):
+            rc, out, _ = self.judge(src, tgt)
+            self.assertNotEqual(rc, 0, (name, out))
+            self.assertIn(want, out, name)
+            self.assertEqual([l.split(":")[0] for l in out.splitlines() if l.startswith("CA") and "PASS" not in l.split(":")[0]],
+                             [want], (name, out))
+
+    def test_without_the_flag_line_the_control_is_red(self):
+        # the control's own check: the scenario with its --write-pause line removed judges no CA5 at all
+        text = SCENARIO.read_text(encoding="utf-8")
+        flag = '            [ "$2" = first ] && pace="$pace --write-pause"\n'
+        self.assertEqual(text.count(flag), 1)
+        rc, out, calls = self.judge(paused(W + 1), paused(W + 1), text.replace(flag, ""))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("CA5", out)
+        self.assertNotIn("--write-pause", calls["src first"])
 
 
 if __name__ == "__main__":
