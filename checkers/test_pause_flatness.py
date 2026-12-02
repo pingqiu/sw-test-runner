@@ -272,5 +272,64 @@ class Row1Gate(unittest.TestCase):
                 self.assertEqual(pf.main(["--run", str(64 * GIB)] + arts(a) + ["--run", str(256 * GIB)] + arts(b)), 0, out.getvalue())
 
 
+
+def sync_rows(lo_sync, hi_sync, idle_lo=710000, idle_hi=820000):
+    """64 and 256 GiB runs whose pause minus sync is flat; the loaded sync max lo_sync -> hi_sync, idle as measured."""
+    return [(64 * GIB, [summary("loaded", MS, sync=lo_sync), summary("idle", MS, sync=idle_lo)]),
+            (256 * GIB, [summary("loaded", MS, sync=hi_sync), summary("idle", MS, sync=idle_hi)])]
+
+
+class SyncFlatness(unittest.TestCase):
+    """--sync-flat (the rerun after the bounded pre-barrier sync): the in-pause sync max of a class growing from the
+    smallest size to the largest by more than SYNC_FLAT_TOLERANCE_NS is a FAIL of that class's sync check, not a
+    finding. The default mode is unchanged."""
+
+    def test_the_tolerance_is_fixed(self):
+        self.assertEqual(pf.SYNC_FLAT_TOLERANCE_NS, 1000000)
+
+    def test_the_measured_growth_fails(self):
+        # the loaded first cut before the fix: 0.12 ms at 64 GiB, 4.75 ms at 256 GiB
+        _, v = pf.run(sync_rows(120000, 4750000), sync_flat=True)
+        self.assertEqual(verdicts(v), {"loaded": "PASS", "idle": "PASS", "loaded-sync": "FAIL", "idle-sync": "PASS"})
+        self.assertIn("120000 ns at 64 GiB -> 4750000 ns at 256 GiB: +4630000 ns > 1000000 ns", v["loaded-sync"][1][0])
+
+    def test_a_flat_sync_passes(self):
+        _, v = pf.run(sync_rows(120000, 140000), sync_flat=True)
+        self.assertEqual(set(verdicts(v).values()), {"PASS"}, v)
+
+    def test_the_boundary(self):
+        self.assertEqual(verdicts(pf.run(sync_rows(120000, 1120000), sync_flat=True)[1])["loaded-sync"], "PASS")
+        self.assertEqual(verdicts(pf.run(sync_rows(120000, 1120001), sync_flat=True)[1])["loaded-sync"], "FAIL")
+
+    def test_the_default_mode_keeps_the_finding(self):
+        _, v = pf.run(sync_rows(120000, 4750000))
+        self.assertEqual(verdicts(v), {"loaded": "PASS", "idle": "PASS"})
+        self.assertTrue(any("sync grows with size in loaded" in f for f in v["loaded"][1]))
+
+    def test_an_unread_window_leaves_the_sync_check_unknown(self):
+        rows = [(64 * GIB, [summary("loaded", MS, sync=120000), incomplete("loaded"), summary("idle", MS)]),
+                (256 * GIB, [summary("loaded", MS, sync=4750000), summary("idle", MS)])]
+        self.assertEqual(verdicts(pf.run(rows, sync_flat=True)[1])["loaded-sync"], "UNKNOWN")
+        rows = [run_of(64, MS, MS), (256 * GIB, [summary("idle", MS)])]
+        self.assertEqual(verdicts(pf.run(rows, sync_flat=True)[1])["loaded-sync"], "UNKNOWN")
+
+    def test_the_command_line_and_the_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = []
+            for i, x in enumerate([summary("loaded", MS, sync=120000), summary("idle", MS), summary("loaded", MS, sync=4750000), summary("idle", MS)]):
+                (Path(d) / str(i)).write_text(json.dumps(x), encoding="utf-8")
+                files.append(str(Path(d) / str(i)))
+            argv = ["--run", str(64 * GIB)] + files[:2] + ["--run", str(256 * GIB)] + files[2:]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(pf.main(argv), 0)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pf.main(argv + ["--sync-flat"]), 1)
+            self.assertIn("loaded-sync FAIL", out.getvalue())
+            a, b, c = run_dir(Path(d) / "g", "a", 64), run_dir(Path(d) / "g", "b", 256), run_dir(Path(d) / "g", "c", 1024)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pf.main(["--row1-gate", a, b, c, "--sync-flat"]), 0, out.getvalue())
+            self.assertIn("idle-sync PASS", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
