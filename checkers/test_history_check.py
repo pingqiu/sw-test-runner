@@ -1605,6 +1605,7 @@ def live(files=('HEAD', 'VOLUME'), holder='a-v1/r1', epoch=1, state=''):
 
 ROOT1, ROOT2 = 'root/' + '1' * 64, 'root/' + '2' * 64
 KILL = ('kill', '', {'process': 'blockvolume:0', 'pid': 42, 'signal': 'KILL'}, 'ok', {})
+VNF = {'exit': 1, 'code': 'volume_not_found'}   # ops chunk show: no such volume (typed)
 RESTART = ('restart', '', {'process': 'blockvolume:0'}, 'ok', {})
 MOVE = {'from': 'a-v1', 'to': 'b-v1', 'epoch': 1, 'request': 'v1-move-1'}
 
@@ -2019,34 +2020,54 @@ class C6(unittest.TestCase):
 
     # restores
     def test_an_unknown_restore_placed_by_the_target_passes(self):
-        for after in (live(holder='a-v2/r1'), {'show_error': {'exit': 1, 'code': 'volume_not_found'}}):
+        for after in (live(holder='a-v2/r1'), {'show_error': VNF, 'dirs': []}):
             self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
                            ('obs', 'v2', after))
 
-    # `ops chunk show` of a name the master has no record of (the CLI's
-    # bad_request with the master's NotFound, product_block.NO_SUCH_VOLUME)
+    # At the pin `ops chunk show` answers the typed volume_not_found (exit 1)
+    # both for a name the master has no record of (cmd/sw-block/chunk_b.go
+    # :143-146) and for an absent HEAD of a name it knows (:361): the checker judges
+    # on that code only, never on a message text, and where the two cases
+    # would place the restore differently it does not place it.
     NO_V2 = {'exit': 2, 'code': 'bad_request',
              'message': 'resolve --volume "v2" at the master: rpc error: code = NotFound desc = volume not found'}
 
-    def test_an_unknown_restore_whose_target_the_master_does_not_know_did_not_take_effect(self):
-        v = self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
-                           ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': []}))
-        self.assertIn('unknowns resolved: 1', v['findings'])
+    def test_volume_not_found_and_no_directory_of_the_name_did_not_take_effect(self):
+        for files in (None, []):
+            obs = dict({'show_error': VNF, 'dirs': []}, **({} if files is None else {'files': files}))
+            v = self.assert_c6('PASS', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                               ('obs', 'v2', obs))
+            self.assertIn('unknowns resolved: 1', v['findings'])
+
+    def test_red_the_old_text_form_is_not_read(self):
+        # bad_request with the master's NotFound message: the text is never
+        # read, so it places nothing (the product answers volume_not_found).
+        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': []}), contains='no status')
 
     def test_red_a_bad_request_for_another_reason_does_not_resolve(self):
         for se, why in ((dict(self.NO_V2, message='--chunk-filer is required'), 'another bad request'),
                         (dict(self.NO_V2, message='resolve --volume "v2" at the master: rpc error: code = Unavailable desc = connection refused'), 'the master did not answer'),
-                        (dict(self.NO_V2, message='resolve --volume "v3" at the master: rpc error: code = NotFound desc = volume not found'), 'another name'),
                         ({'exit': 2, 'code': 'bad_request'}, 'no message recorded (histories before it was)'),
                         (dict(self.NO_V2, code='internal'), 'the text under another code')):
             self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
                            ('obs', 'v2', {'show_error': se, 'dirs': []}), contains='no status')
 
-    def test_red_an_unknown_target_the_master_does_not_know_with_a_directory_left(self):
-        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
-                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs': ['v2-0123abcd']}), contains='no HEAD but objects')
-        self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
-                       ('obs', 'v2', {'show_error': self.NO_V2, 'dirs_error': 'listing: down'}), contains='no directory listing')
+    def test_red_volume_not_found_without_a_directory_listing_is_not_placed(self):
+        # The name the master may not know has no file listing: only the
+        # directories can show it left nothing.
+        for obs in ({'show_error': VNF}, {'show_error': VNF, 'dirs_error': 'listing: down'}):
+            self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                           ('obs', 'v2', obs), contains='no directory listing')
+
+    def test_red_volume_not_found_with_a_directory_and_no_files_is_not_placed(self):
+        # An empty directory of a name the master knows (did not take
+        # effect) and a directory left by a name it has no record of (a
+        # third state) answer the same code: not placed, either way.
+        for files in ([], None):
+            obs = dict({'show_error': VNF, 'dirs': ['v2-0123abcd']}, **({} if files is None else {'files': files}))
+            self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
+                           ('obs', 'v2', obs), contains='cannot tell')
 
     def test_red_an_unknown_restore_leaving_volume_without_head(self):
         self.assert_c6('FAIL', ('restore', 'v2', {'source': 'v1', 'snapshot': 's1'}, 'unknown', {}), KILL, RESTART, ('healthy', True),
