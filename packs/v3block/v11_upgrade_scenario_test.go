@@ -2,6 +2,9 @@ package v3block
 
 import (
 	"fmt"
+	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -369,5 +372,209 @@ func TestV11GateCellsAskForTypedAnswers(t *testing.T) {
 	}
 	if len(v11UntypedGateMoves(m)) != 3 {
 		t.Errorf("a gate move without its typed answer not caught: %q", v11UntypedGateMoves(m))
+	}
+}
+
+// Every volume a run writes is read afterwards (C1: a write never read is
+// unjudged), in every cell and back value.
+func TestV11EveryWriteIsReadAfterwards(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cell := range []string{"clean", "unclean", "rolling", "finalize"} {
+		for _, back := range []string{"", "after_cut", "early"} {
+			steps, err := v11Steps(s, cell, back)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, st := range steps {
+				if st.a.Action != "v3_op_write" {
+					continue
+				}
+				vol, read := st.a.Params["volume"], false
+				for _, later := range steps[i+1:] {
+					if later.a.Action == "v3_op_read" && later.a.Params["volume"] == vol {
+						read = true
+						break
+					}
+				}
+				if !read {
+					t.Errorf("%s/back=%s: %s written at step %d (phase %s), never read afterwards", cell, back, vol, i, st.phase)
+				}
+			}
+		}
+	}
+}
+
+// The refusals the model makes certain are declared (C0 judges an
+// undeclared refusal a violation): in the back phase the old holder on the
+// v1.1 store exits at once (the store marker), so the kill after its starts
+// finds nothing; in the finalize cell the dry run comes while v1's lease is
+// alive (the barrier).
+func TestV11CertainRefusalsAreDeclared(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, p := range s.Phases {
+		oldRestarts := 0
+		for i, a := range p.Actions {
+			if p.Name == "back" && a.Action == "v3_op_restart_holder" && strings.HasSuffix(a.Params["check_bin_dir"], "/bin/old") {
+				oldRestarts++
+			}
+			if p.Name == "back" && a.Action == "v3_op_kill" && oldRestarts > 0 {
+				found["back kill"] = true
+				if a.Params["expect"] != "refused" {
+					t.Errorf("back[%d]: the kill after the old holder's starts declares no refusal (expect %q)", i, a.Params["expect"])
+				}
+			}
+			if p.Name == "gate-finalize" && a.Action == "v3_op_force_move" && a.Params["dry_run"] == "true" {
+				found["finalize dry run"] = true
+				if a.Params["expect"] != "refused" {
+					t.Errorf("gate-finalize[%d]: the dry run declares no refusal (expect %q)", i, a.Params["expect"])
+				}
+			}
+		}
+	}
+	for _, k := range []string{"back kill", "finalize dry run"} {
+		if !found[k] {
+			t.Errorf("no %s step", k)
+		}
+	}
+}
+
+// DUR is judged exactly in the runs that kill a holder (its precondition: a
+// kill of a holder or an unflushed write; the clean stop and the finalize
+// cell have neither): the judge's per-run checker set, chosen by cell and
+// back when the checkers run var is empty, names DUR iff the run's steps
+// kill a holder; UP and C0, C1 always.
+func TestV11JudgeNamesDURExactlyWhereAHolderIsKilled(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Env["checkers"] != "" {
+		t.Fatalf("checkers run var %q: empty selects the run's own set", s.Env["checkers"])
+	}
+	var judge string
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if a.Action == "exec" && strings.Contains(a.Params["cmd"], "--checkers") {
+				judge = a.Params["cmd"]
+			}
+		}
+	}
+	m := regexp.MustCompile(`case "\$CELL/\$BACK" in ([^)]*)\) C=C0,C1,UP ;; \*\) C=C0,C1,DUR,UP ;; esac`).FindStringSubmatch(judge)
+	if m == nil {
+		t.Fatalf("the judge chooses no per-run checker set: %q", judge)
+	}
+	noDUR := strings.Split(m[1], "|")
+	for _, cell := range []string{"clean", "unclean", "rolling", "finalize"} {
+		for _, back := range []string{"", "after_cut", "early"} {
+			steps, err := v11Steps(s, cell, back)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kills := false
+			for _, st := range steps {
+				if (st.a.Action == "v3_op_kill" || st.a.Action == "v3_op_kill_term") && strings.HasPrefix(st.a.Params["process"], "blockvolume") {
+					kills = true
+				}
+			}
+			dur := true
+			for _, pat := range noDUR {
+				if ok, _ := path.Match(pat, cell+"/"+back); ok {
+					dur = false
+				}
+			}
+			if dur != kills {
+				t.Errorf("%s/back=%s: DUR judged %v, a holder killed %v", cell, back, dur, kills)
+			}
+		}
+	}
+}
+
+// In the rolling cell every attach of a volume lands on a host that volume
+// has not run on, unless right after the seal and move to its own host
+// (move_same: the same local root, its claim continuing): a planned move
+// away and back leaves the returning host a local root from an earlier
+// claim, which the layout start refuses by design (a fresh root is the
+// cure), so the old build would never be shown serving the new build's
+// commit (row 5).
+func TestV11RollingAttachesOnlyOnFreshHosts(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := v11Steps(s, "rolling", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := map[string]map[string]bool{}
+	lastOn := map[string]string{}
+	for i, st := range steps {
+		a := st.a
+		vol := a.Params["volume"]
+		switch a.Action {
+		case "v3_op_move_same":
+			lastOn[vol] = "move_same"
+		case "v3_op_attach":
+			host := a.Params["host"]
+			if host == "" {
+				host = "0"
+			}
+			if used[vol] == nil {
+				used[vol] = map[string]bool{}
+			}
+			if used[vol][host] && lastOn[vol] != "move_same" {
+				t.Errorf("rolling step %d (phase %s): %s attached again on host %s, which it ran on before, with no move_same: a local root from an earlier claim", i, st.phase, vol, host)
+			}
+			used[vol][host] = true
+			lastOn[vol] = "attach"
+		default:
+			if vol != "" && a.Action != "v3_op_observe" && a.Action != "v3_op_read" {
+				lastOn[vol] = a.Action
+			}
+		}
+	}
+}
+
+// The finalize cell's ok finalize comes past the master's freshness window
+// after the last old-build holder ended (a process holding a volume
+// blocks while its level-0 report is fresh; product finalizeCheck), by a
+// declared wait, and retires no host (a host the volume moved away from is
+// still counted as holding it, so its retire is refused): the step just
+// before the first finalize expected ok is the wait, and the wait's run var
+// exceeds the master's default window (blockmaster --freshness-window,
+// 30 s; the scenario sets no flag).
+func TestV11FinalizeCellWaitsOutTheFreshnessWindow(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := v11Steps(s, "finalize", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fin := -1
+	for i, st := range steps {
+		if st.phase == "gate-finalize" && st.a.Action == "v3_op_retire_host" {
+			t.Errorf("gate-finalize step %d retires %s", i, st.a.Params["server"])
+		}
+		if fin < 0 && st.a.Action == "v3_op_finalize_format" && st.a.Params["expect"] == "" {
+			fin = i
+		}
+	}
+	if fin < 1 {
+		t.Fatal("no finalize expected ok in the finalize cell")
+	}
+	prev := steps[fin-1].a
+	if prev.Action != "exec" || strings.TrimSpace(prev.Params["cmd"]) != "sleep {{ freshness_wait_seconds }}" {
+		t.Errorf("the step before the ok finalize is %s %q, not the wait past the freshness window", prev.Action, prev.Params["cmd"])
+	}
+	if w, err := strconv.Atoi(s.Env["freshness_wait_seconds"]); err != nil || w <= 30 {
+		t.Errorf("freshness_wait_seconds %q: more than the master's 30 s freshness window", s.Env["freshness_wait_seconds"])
 	}
 }
