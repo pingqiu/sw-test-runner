@@ -66,13 +66,17 @@ class H:
                   'result': {'name': name, 'product_sha': sha, 'from': '/work/bin/' + ('new' if sha == NEW else 'old')}})
         return self
 
-    def obs(self, vol, gen=None, version=None, refusal=None, show_error=None, state='', level=None, behind=False, assigned=None, epoch=1):
+    def obs(self, vol, gen=None, version=None, refusal=None, show_error=None, state='', level=None, behind=False, assigned=None, epoch=1,
+            upass=None):
         """An observation of vol; level (0 or 1) records the holder's layer
         as the format gate's build reports it (chunk_stats FormatV11 and
-        FormatLevelBehindVolume), assigned its /status FormatLevel."""
+        FormatLevelBehindVolume), assigned its /status FormatLevel, upass
+        its upgrade compare pass state (chunk_stats UpgradePass.State)."""
         res = {}
         if level is not None:
             res['chunk_stats'] = {'CutSeq': 1, 'FormatV11': bool(level) or behind, 'FormatLevelBehindVolume': behind}
+        if upass is not None:
+            res.setdefault('chunk_stats', {})['UpgradePass'] = {'State': upass, 'Compared': 0, 'Total': 4}
         if assigned is not None:
             res['format_level'] = assigned
         if gen is not None:
@@ -124,22 +128,24 @@ def upgraded(v1_commit='ok', v2_restart_after_cut=False):
     v2 each sealed and attached again at level 1; HEAD version 1 at v1's
     snapshot (answered v1_commit) and at v2's first cut (with
     v2_restart_after_cut, its holder restarted between that cut and the
-    next observation); v2 moved to host slot 1; v1's holder stopped."""
-    h = H()
+    next observation); v2 moved to host slot 1; v1's holder stopped. The
+    holders at level 0 show no compare pass (State ""); each attach at
+    level 1 after the seal shows the seeded upgrade."""
+    h = H().header('clean')
     h.op('create', 'v1').attach('v1', 'a-v1', OLD)
     h.obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
     h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', NEW)
     h.install('sw-block', NEW).install('v3ctl', NEW)
-    h.obs('v1', 6, 0, level=0)
-    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=0)
+    h.obs('v1', 6, 0, level=0, upass='')
+    h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=0, upass='')
     h.retire('b-v1').retire('b-v2')
-    h.obs('v1', 6, 0, level=0).finalize('ok').obs('v1', 6, 0, level=0)
+    h.obs('v1', 6, 0, level=0, upass='').finalize('ok').obs('v1', 6, 0, level=0, upass='')
     h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW})
     h.finalize('ok', already=True)
-    h.op('move', 'v1', {'from': 'a-v1', 'to': 'a-v1'}).attach('v1', 'a-v1', NEW).obs('v1', 8, 0, level=1)
-    h.op('move', 'v2', {'from': 'a-v2', 'to': 'a-v2'}).attach('v2', 'a-v2', NEW).obs('v2', 4, 0, level=1)
-    h.obs('v1', 11, 0, level=1).op('snapshot', 'v1', {'name': 's4'}, v1_commit).obs('v1', 15, 1)
-    h.obs('v2', 4, 0, level=1).op('cut', 'v2')
+    h.op('move', 'v1', {'from': 'a-v1', 'to': 'a-v1'}).attach('v1', 'a-v1', NEW).obs('v1', 8, 0, level=1, upass='seeded')
+    h.op('move', 'v2', {'from': 'a-v2', 'to': 'a-v2'}).attach('v2', 'a-v2', NEW).obs('v2', 4, 0, level=1, upass='seeded')
+    h.obs('v1', 11, 0, level=1, upass='seeded').op('snapshot', 'v1', {'name': 's4'}, v1_commit).obs('v1', 15, 1)
+    h.obs('v2', 4, 0, level=1, upass='seeded').op('cut', 'v2')
     if v2_restart_after_cut:
         h.op('kill', 'v2').restart('v2', NEW)
     h.obs('v2', 4, 1)
@@ -468,6 +474,137 @@ class RealRun(unittest.TestCase):
         self.assertEqual(len(viol), 3, viol)   # the three starts (item 1b: not judged, above)
         self.assertEqual(sum('v2' in f and 'exit status 75' in f for f in viol), 1, viol)
         self.assertEqual(sum('v1' in f and 'exit status 1' in f for f in viol), 2, viol)
+
+
+HELD = 'in_progress: in_progress: upgrade_compare compared 1 of 4 chunks (cursor 1); kept: true'
+
+
+def unclean_cell(seed=None):
+    """The unclean cell's store upgrade, as the scenario runs it: v1 made by
+    the old build with a write not cut, killed; the new build relaunched at
+    level 0 (no pass); the finalize; round d2 written, the holder killed and
+    relaunched at level 1: the compare pass runs; the cut at once is held
+    (in_progress); the pass done; the next cut ok (version 1). seed(h, step)
+    may replace a step."""
+    seed = seed or (lambda h, step: False)
+    h = H().header('unclean')
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+    h.op('kill', 'v1').install('blockmaster', NEW).install('blockvolume', NEW).restart('v1', NEW)
+    h.install('sw-block', NEW).install('v3ctl', NEW)
+    if not seed(h, 'level 0 obs'):
+        h.obs('v1', 4, 0, level=0, upass='')
+    h.finalize('ok')
+    h.op('kill', 'v1').restart('v1', NEW)
+    if not seed(h, 'held cut'):
+        h.op('cut', 'v1', None, 'unknown', {'detail': HELD})
+    if not seed(h, 'running obs'):
+        h.obs('v1', 4, 0, level=1, upass='running')
+    if not seed(h, 'done obs'):
+        h.obs('v1', 4, 0, level=1, upass='done')
+    h.op('cut', 'v1')
+    if not seed(h, 'cut obs'):
+        h.obs('v1', 6, 1, level=1, upass='done')
+    return h
+
+
+class UpgradePass(unittest.TestCase):
+    """1c: no compare pass at level 0; at level 1 after the finalize the
+    seeded upgrade (clean) or the compare pass (unclean), which holds every
+    commit until it ends, typed in_progress."""
+
+    PASS_TEXTS = ('no pass runs', 'a commit while the pass runs', 'held by the upgrade compare pass (in_progress) after',
+                  'compare pass failed', 'row 2 (clean)', 'row 2 (unclean)')
+
+    def findings(self, h):
+        return up(h.lines())['findings']
+
+    def has(self, h, text):
+        f = self.findings(h)
+        self.assertTrue(any(text in x for x in f), (text, f))
+        return f
+
+    def test_the_unclean_cell_passes_1c(self):
+        f = self.findings(unclean_cell())
+        self.assertFalse(any(t in x for t in self.PASS_TEXTS for x in f), f)
+        self.assertTrue(any('held by the upgrade compare pass (in_progress)' in x for x in f), f)
+        self.assertTrue(any('1c: 0 observation(s) at level 1 with the seeded upgrade, 3 with the compare pass; 1 commit(s) held by it' in x
+                            for x in f), f)
+
+    def test_the_clean_cell_passes_1c(self):
+        f = self.findings(back())
+        self.assertFalse(any(t in x for t in self.PASS_TEXTS for x in f), f)
+
+    def test_red_a_pass_at_level_0(self):
+        v = up(unclean_cell(seed=lambda h, s: s == 'level 0 obs' and bool(h.obs('v1', 4, 0, level=0, upass='running'))).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('attached at format level 0 with the upgrade compare pass running' in x for x in v['findings']), v['findings'])
+
+    def test_red_an_ok_commit_while_the_pass_runs(self):
+        self.has(unclean_cell(seed=lambda h, s: s == 'cut obs' and bool(h.obs('v1', 6, 1, level=1, upass='running'))),
+                 'a commit while the pass runs')
+
+    def test_red_held_after_the_pass_ended(self):
+        def seed(h, s):
+            if s == 'held cut':
+                h.obs('v1', 4, 0, level=1, upass='done').op('cut', 'v1', None, 'unknown', {'detail': HELD})
+                return True
+            return False
+        self.has(unclean_cell(seed=seed), 'after observation seq')
+
+    def test_red_held_at_level_0(self):
+        def seed(h, s):
+            if s == 'level 0 obs':
+                h.obs('v1', 4, 0, level=0, upass='').op('cut', 'v1', None, 'unknown', {'detail': HELD})
+                return True
+            return False
+        self.has(unclean_cell(seed=seed), 'its holder attached at format level 0 (started seq')
+
+    def test_red_a_failed_pass(self):
+        self.has(unclean_cell(seed=lambda h, s: s == 'done obs' and bool(h.obs('v1', 4, 0, level=1, upass='failed'))),
+                 'compare pass failed')
+
+    def test_red_unclean_without_the_compare_pass(self):
+        def seed(h, s):
+            if s in ('running obs', 'done obs'):
+                h.obs('v1', 4, 0, level=1, upass='seeded')
+                return True
+            if s == 'cut obs':
+                h.obs('v1', 6, 1, level=1, upass='seeded')
+                return True
+            return False
+        v = up(unclean_cell(seed=seed).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('row 2 (unclean) not exercised' in x for x in v['findings']), v['findings'])
+
+    def test_red_clean_without_the_seeded_upgrade(self):
+        h = upgraded()
+        for r in h.recs:
+            p = ((r.get('result') or {}).get('chunk_stats') or {}).get('UpgradePass')
+            if p and p['State'] == 'seeded':
+                p['State'] = 'none'
+        self.has(h, 'row 2 (clean) not exercised')
+
+    def test_a_held_commit_with_no_observation_of_the_pass_is_unknown(self):
+        def seed(h, s):
+            if s in ('running obs', 'done obs'):
+                return True
+            if s == 'cut obs':
+                h.obs('v1', 6, 1)
+                return True
+            return False
+        f = self.has(unclean_cell(seed=seed), 'shows the pass: not judged')
+        self.assertFalse(any('after observation seq' in x for x in f), f)
+
+    def test_the_reader(self):
+        self.assertEqual(pb.upgrade_pass({'result': {'chunk_stats': {'UpgradePass': {'State': 'running'}}}}), 'running')
+        self.assertEqual(pb.upgrade_pass({'result': {'chunk_stats': {'UpgradePass': {'State': ''}}}}), '')
+        for st in (None, {}, {'UpgradePass': None}, {'UpgradePass': {'State': 1}}, {'UpgradePass': {}}):
+            self.assertIsNone(pb.upgrade_pass({'result': {'chunk_stats': st}}), st)
+        self.assertTrue(pb.upgrade_pass_held({'outcome': 'unknown', 'result': {'detail': HELD}}))
+        for c in (None, {'outcome': 'ok', 'result': {'detail': HELD}}, {'outcome': 'unknown', 'result': {'detail': 'host_slot_busy: x'}},
+                  {'outcome': 'unknown', 'result': {'detail': 'exit 1 without an error body in_progress: '}},
+                  {'outcome': 'unknown', 'result': {}}):
+            self.assertFalse(pb.upgrade_pass_held(c), c)
 
 
 TOO_OLD = ('move target node "%s" reads format level 0 (the lowest of its processes); '

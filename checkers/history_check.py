@@ -367,6 +367,19 @@ code is 0 only when every checker passes.
       record's gen leaves version 1 or more at level 1, version 0 at level
       0; at level 0 behind a version-1 record it is noted. No level
       recorded is UNKNOWN, never PASS.
+      1c. The store upgrade follows the attach level (upgrade_pass, the
+      holder's compare pass state as an observation records it): a holder
+      observed attached at level 0 (not behind) shows no pass (UPGRADE_PASS_NONE),
+      else FAIL; a failed pass FAILS. Per new-build start (until the
+      volume's next start): an ok commit whose next observation shows the
+      pass running FAILS (committed while it ran: the pass holds every
+      commit until it ends); a commit answered with the pass's typed hold
+      (upgrade_pass_held) by a holder attached at level 0, or after an
+      observation of that start showed the pass ended, FAILS; one with no
+      observation of the pass before or after it is UNKNOWN. Cells clean
+      and unclean (run_header upgrade_cell): no observation of a holder
+      attached at level 1 showing the seeded upgrade (clean), or the compare
+      pass running or done (unclean), is not exercised.
       2. Every observation by the old CLI of a volume whose last known
       head_version is 1 or more must answer the newer-version refusal
       (code internal and exactly the product's text, any version N >= 1):
@@ -4301,7 +4314,8 @@ def gt(recs):
 UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VERBS', 'FINAL_START_STATUSES',
              'UPGRADE_RECORD', 'UPGRADE_VERSION_FIELD', 'record_version', 'newer_version_refusal', 'observed_gen', 'launch_key',
              'attach_level', 'assigned_level', 'FINALIZE_VERB', 'RETIRE_VERB', 'GATE_CELLS', 'format_refusal', 'BINARY_TOO_OLD',
-             'observed_epoch')
+             'observed_epoch', 'upgrade_pass', 'upgrade_pass_held', 'UPGRADE_PASS_RUNNING', 'UPGRADE_PASS_NONE',
+             'UPGRADE_PASS_SEEDED', 'UPGRADE_PASS_COMPARED', 'UPGRADE_PASS_ENDED', 'UPGRADE_PASS_FAILED')
 
 
 def upgrade_cell(recs):
@@ -4497,6 +4511,7 @@ def up(recs):
                              % (what, lq, rec))
 
     cell = upgrade_cell(recs)
+    pass_rows(obs, ops_, starts, start_build, new, commits, cell, f, unknown, cov, notes)
     gate = cell in PRODUCT.GATE_CELLS
     if gate:
         gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commits, f, unknown, cov, notes)
@@ -4616,6 +4631,87 @@ def up(recs):
     if unknown:
         return {'verdict': 'UNKNOWN', 'judged': n, 'findings': unknown + notes}
     return {'verdict': 'PASS', 'judged': n, 'findings': notes}
+
+
+def pass_rows(obs, ops_, starts, start_build, new, commits, cell, f, unknown, cov, notes):
+    """UP 1c: the store upgrade's compare pass follows the attach level
+    (see UP above)."""
+    ps = PRODUCT.upgrade_pass
+    if new is None:
+        return
+    # Each ok start of the new build: (volume, its complete's seq, the
+    # volume's next start's invoke seq).
+    spans = []
+    for v, i, c in starts:
+        if c is None or c['outcome'] != 'ok' or start_build(i, c) != new:
+            continue
+        nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == v and i2['seq'] > i['seq']), default=float('inf'))
+        spans.append((v, c['seq'], nxt, i['seq']))
+
+    def span_of(vol, seq):
+        return next((s for s in reversed(spans) if s[0] == vol and s[1] < seq < s[2]), None)
+
+    def in_span(sp):
+        return [o for o in obs if o['volume'] == sp[0] and sp[1] < o['seq'] < sp[2]]
+
+    def level_of(sp):
+        lv = {PRODUCT.attach_level(o) for o in in_span(sp) if PRODUCT.attach_level(o) is not None}
+        return lv.pop() if len(lv) == 1 else None
+    ran = {'seeded': 0, 'compared': 0}
+    for o in obs:
+        st = ps(o)
+        if st is None:
+            continue
+        al = PRODUCT.attach_level(o)
+        if st == PRODUCT.UPGRADE_PASS_FAILED:
+            f.append('%s: observation seq %d shows the upgrade compare pass failed (%s)'
+                     % (o['volume'], o['seq'], ((o['result'].get('chunk_stats') or {}).get('UpgradePass') or {}).get('Outcome')))
+        if al == (0, False) and st not in PRODUCT.UPGRADE_PASS_NONE:
+            f.append('%s: observation seq %d shows its holder attached at format level 0 with the upgrade compare pass %s: '
+                     'at level 0 the store is not upgraded and no pass runs' % (o['volume'], o['seq'], st))
+        if al is not None and al[0] >= 1 and not al[1] and span_of(o['volume'], o['seq']) is not None:
+            if st == PRODUCT.UPGRADE_PASS_SEEDED:
+                ran['seeded'] += 1
+            elif st in PRODUCT.UPGRADE_PASS_COMPARED:
+                ran['compared'] += 1
+    held = 0
+    for inv, comp in ops_:
+        vol = inv.get('volume')
+        if inv['verb'] not in commits or not vol or comp is None:
+            continue
+        sp = span_of(vol, inv['seq'])
+        if sp is None:
+            continue
+        seen = [o for o in in_span(sp) if ps(o) is not None]
+        before = next((o for o in reversed(seen) if o['seq'] < inv['seq']), None)
+        after = next((o for o in seen if o['seq'] > comp['seq']), None)
+        what = '%s: %s seq %d' % (vol, inv['verb'], inv['seq'])
+        if comp['outcome'] == 'ok':
+            if after is not None and ps(after) == PRODUCT.UPGRADE_PASS_RUNNING:
+                f.append('%s answered ok, and observation seq %d after it shows the upgrade compare pass running: '
+                         'a commit while the pass runs' % (what, after['seq']))
+            continue
+        if not PRODUCT.upgrade_pass_held(comp):
+            continue
+        held += 1
+        lv = level_of(sp)
+        if lv == (0, False):
+            f.append('%s was held by the upgrade compare pass (in_progress), its holder attached at format level 0 '
+                     '(started seq %d): no pass runs at level 0' % (what, sp[3]))
+        elif before is not None and ps(before) in PRODUCT.UPGRADE_PASS_ENDED:
+            f.append('%s was held by the upgrade compare pass (in_progress) after observation seq %d showed it %s'
+                     % (what, before['seq'], ps(before) or 'never prepared'))
+        elif before is None and after is None:
+            unknown.append(Coverage('%s was held by the upgrade compare pass (in_progress): no observation of its holder '
+                                    '(started seq %d) shows the pass: not judged' % (what, sp[3]), 'unknown_unobserved'))
+        else:
+            notes.append(Note('%s held by the upgrade compare pass (in_progress)' % what))
+    if cell == 'clean' and not ran['seeded']:
+        cov.append(Coverage('row 2 (clean) not exercised: no observation of a holder attached at format level 1 shows the seeded upgrade'))
+    if cell == 'unclean' and not ran['compared']:
+        cov.append(Coverage('row 2 (unclean) not exercised: no observation of a holder attached at format level 1 shows the upgrade compare pass running or done'))
+    notes.append(Note('1c: %d observation(s) at level 1 with the seeded upgrade, %d with the compare pass; %d commit(s) held by it'
+                      % (ran['seeded'], ran['compared'], held)))
 
 
 def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commits, f, unknown, cov, notes):

@@ -87,6 +87,11 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   GATE_CELLS                    UP: the upgrade cells of the format gate's rows (run_header upgrade_cell)
   format_refusal(text)          UP: (form, server, level) of the format gate's move-target refusal in an answer, or None
   BINARY_TOO_OLD                UP: the token every binary_too_old refusal text carries
+  upgrade_pass(obs)             UP: the state of the observed holder's upgrade compare pass, or None
+  upgrade_pass_held(comp)       UP: whether a commit's answer is the pass's typed hold (in_progress)
+  UPGRADE_PASS_RUNNING, UPGRADE_PASS_NONE, UPGRADE_PASS_SEEDED, UPGRADE_PASS_COMPARED,
+  UPGRADE_PASS_ENDED, UPGRADE_PASS_FAILED
+                                UP: the pass's states (none at level 0; seeded or compared at level 1)
 """
 import json
 import os
@@ -2045,6 +2050,51 @@ def attach_level(obs):
         return None
     behind = st.get('FormatLevelBehindVolume') is True
     return (1 if st['FormatV11'] and not behind else 0), behind
+
+
+# The upgrade compare pass (product UpgradePass r2, seaweed-block main
+# 89d96aca): a store upgraded at an attach at format level 1 runs it unless
+# the start proves a clean stop (seeded) or nothing is unknown (none); at
+# level 0 the store is not upgraded and no pass runs. The holder's
+# /status/durable Chunk.Stats.UpgradePass (core/storage/chunk_seam.go:549,
+# chunk_upgrade_wire.go:23-36: State none, seeded, running, done or failed;
+# Compared, Total, Outcome), recorded whole in chunk_stats; a layer that
+# never prepared a pass (level 0) reports the zero State "". While the pass
+# has not ended every cut, snapshot, backup or sealing detach is answered at
+# once with code in_progress (HTTP 409, retryable; chunk_control.go:276-280,
+# :316-318; chunk_upgrade_pass.go:25-37), before anything is written
+# (chunk_layer.go:1526-1530, admitUpgradePass before the cut starts).
+UPGRADE_PASS_RUNNING = 'running'
+UPGRADE_PASS_NONE = ('', 'none')
+UPGRADE_PASS_SEEDED = 'seeded'
+UPGRADE_PASS_COMPARED = ('running', 'done')
+UPGRADE_PASS_ENDED = ('', 'none', 'seeded', 'done')
+UPGRADE_PASS_FAILED = 'failed'
+UPGRADE_PASS_HELD_CODE = 'in_progress'
+
+
+def upgrade_pass(obs):
+    """The state of the observed holder's upgrade compare pass
+    (chunk_stats UpgradePass.State), or None when the observation records
+    none (a build before the pass, or no holder answer)."""
+    st = (obs.get('result') or {}).get('chunk_stats')
+    p = st.get('UpgradePass') if isinstance(st, dict) else None
+    if not isinstance(p, dict) or not isinstance(p.get('State'), str):
+        return None
+    return p['State']
+
+
+def upgrade_pass_held(comp):
+    """Whether a commit's answer is the compare pass's typed hold: the
+    product's error body with code in_progress. The declared executor records
+    a failed error-body answer's detail as "<code>: <message>"
+    (declared.DecodeErrorBody); the pinned outcome table has no row for this
+    code yet (the pin predates it), so the outcome is unknown and the code is
+    read from that detail, never from a log."""
+    if comp is None or comp.get('outcome') == 'ok':
+        return False
+    d = (comp.get('result') or {}).get('detail')
+    return isinstance(d, str) and d.startswith(UPGRADE_PASS_HELD_CODE + ': ')
 
 
 def assigned_level(obs):

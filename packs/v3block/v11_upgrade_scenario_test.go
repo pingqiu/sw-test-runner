@@ -134,6 +134,46 @@ func v11FinalizeFindings(s *tr.Scenario) []string {
 					lastCommit = commit
 				}
 			}
+			// v1's start at level 1 repeats the cell's stop, so the store
+			// upgrade at that attach is the cell's: clean, the seal and move
+			// just before it (the start proves a clean stop: the seeded
+			// upgrade); unclean, a write after the finalize, then SIGKILL and
+			// the relaunch (no clean stop: the compare pass), and a cut of v1
+			// at once after the relaunch (only the readiness wait between):
+			// the cut the pass holds, typed in_progress, while it runs.
+			start := -1
+			for i := fin + 1; i < len(steps); i++ {
+				if v11HolderStart(steps[i].a, "v1") {
+					start = i
+					break
+				}
+			}
+			if start > 0 {
+				prev := steps[start-1].a
+				switch cell {
+				case "clean":
+					if steps[start].a.Action != "v3_op_attach" || prev.Action != "v3_op_move_same" || prev.Params["volume"] != "v1" {
+						f = append(f, fmt.Sprintf("%s: v1's start at level 1 (step %d, %s) does not follow the seal and move of v1: no clean stop, no seeded upgrade", name, start, steps[start].a.Action))
+					}
+				case "unclean":
+					wrote := false
+					for i := fin + 1; i < start-1; i++ {
+						if steps[i].a.Action == "v3_op_write" && steps[i].a.Params["volume"] == "v1" {
+							wrote = true
+						}
+					}
+					if steps[start].a.Action != "v3_op_restart_holder" || prev.Action != "v3_op_kill" || prev.Params["process"] != "blockvolume:0" || !wrote {
+						f = append(f, fmt.Sprintf("%s: v1's start at level 1 (step %d, %s) does not follow a write after the finalize and SIGKILL of its holder: no unclean upgrade", name, start, steps[start].a.Action))
+					}
+					j := start + 1
+					for j < len(steps) && steps[j].a.Action == "v3_op_healthy" {
+						j++
+					}
+					if j >= len(steps) || !v11Commit(steps[j].a, "v1") {
+						f = append(f, fmt.Sprintf("%s: no cut of v1 at once after its relaunch at level 1 (step %d): no commit the compare pass can hold", name, start))
+					}
+				}
+			}
 			if back == "after_cut" {
 				for i, st := range steps {
 					if st.phase == "back" && st.a.Action == "v3_op_install" && strings.HasSuffix(st.a.Params["from"], "/bin/old") && i < lastCommit {
@@ -214,6 +254,15 @@ func TestV11UpgradeFinalizeControlCatchesItsMutants(t *testing.T) {
 		{"no start at level 1", func(p string, a tr.Action) bool {
 			return inFinalizePhase(p) && (v11HolderStart(a, "v1") || v11HolderStart(a, "v2"))
 		}, "follows no start by the new build after it"},
+		{"clean: no seal before the start at level 1", func(p string, a tr.Action) bool {
+			return inFinalizePhase(p) && a.Action == "v3_op_move_same" && a.Params["volume"] == "v1"
+		}, "does not follow the seal and move of v1"},
+		{"unclean: no SIGKILL before the relaunch at level 1", func(p string, a tr.Action) bool {
+			return inFinalizePhase(p) && a.Action == "v3_op_kill"
+		}, "no unclean upgrade"},
+		{"unclean: no cut at once after the relaunch", func(p string, a tr.Action) bool {
+			return inFinalizePhase(p) && v11Commit(a, "v1")
+		}, "no cut of v1 at once after its relaunch"},
 	}
 	for _, c := range cases {
 		f := v11FinalizeFindings(v11Mutant(t, c.drop))

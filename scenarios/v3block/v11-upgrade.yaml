@@ -53,11 +53,16 @@
 # else the compare pass) runs at its first attach at level 1. HEAD's format
 # version is recorded by every observation (head_version: 0 for the v1.0
 # record, 1 for v1.1); it changes at the first commit by a holder attached
-# at level 1, never at an attach or at the finalize. The compare pass has
-# no typed state yet: the cells that judge it wait for one. Nothing here
-# decides a result: the checkers judge the history. UP (named in
-# checkers) judges the version's rise at commits, the old CLI's refusal,
-# HEAD unchanged across the old build's attempts and the old holder's start
+# at level 1, never at an attach or at the finalize. Every observation
+# records the compare pass's state (chunk_stats UpgradePass: none at level
+# 0; at the attach at level 1, seeded after a clean stop, else running
+# until done), and a commit while the pass runs is answered at once with
+# the typed in_progress (recorded as the commit's answer: unknown, its code
+# in the detail, until the pinned outcome table carries that code). Nothing
+# here decides a result: the checkers judge the history. UP (named in
+# checkers) judges the version's rise at commits, the store upgrade and
+# its compare pass by the attach level, the old CLI's refusal, HEAD
+# unchanged across the old build's attempts and the old holder's start
 # answer (a final exit status, recorded by the start); a run without back
 # leaves those not exercised.
 #
@@ -507,8 +512,11 @@ phases:
   # seeds every whole local chunk from HEAD, product #880, and the compare
   # pass has nothing to do; unclean: SIGKILL with round d2 acknowledged and
   # not cut, then the relaunch, so every local chunk is left to the compare
-  # pass), and v2 after the seal and move, nothing written to it yet. HEAD
-  # stays version 0 until the first commit at level 1 (after-upgrade).
+  # pass, and a cut at once after it, which the pass holds (in_progress)
+  # while it runs; on a small volume the pass may have ended and the cut
+  # commits d2), and v2 after the seal and move, nothing written to it yet.
+  # No pass runs before this attach: at level 0 the store is not upgraded.
+  # HEAD stays version 0 until the first commit at level 1.
   - name: finalize-upgrade
     actions:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
@@ -532,6 +540,8 @@ phases:
       - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: unclean}}
       - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: unclean}}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, in: [clean, unclean]}}
+      # unclean: the cut at once, held while the compare pass runs.
+      - {action: v3_op_cut, node: host, volume: v1, when: {var: cell, equals: unclean}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, in: [clean, unclean]}}
       # v2 at level 1, nothing written to it yet.
@@ -540,11 +550,12 @@ phases:
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, in: [clean, unclean]}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, in: [clean, unclean]}}
 
-  # The first commits at level 1: HEAD becomes the v1.1 record (head_version
-  # 1) at the first commit that changes it (the first cut in the unclean
-  # cell, which takes round d2; in the clean cell, with nothing written
-  # since the seal, at the latest the delta cut of round n0) and not before.
-  # Then new writes, a snapshot and a data verify of every root.
+  # The commits at level 1: HEAD becomes the v1.1 record (head_version 1)
+  # at the first commit that changes it (in the unclean cell the cut that
+  # takes round d2, once the compare pass let it through; in the clean cell,
+  # with nothing written since the seal, at the latest the delta cut of
+  # round n0) and not before. Then new writes, a snapshot and a data verify
+  # of every root.
   - name: after-upgrade
     actions:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, in: [clean, unclean]}}
