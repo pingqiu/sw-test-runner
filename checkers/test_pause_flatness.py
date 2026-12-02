@@ -414,10 +414,10 @@ class SyncFlatness(unittest.TestCase):
 
 
 
-def bound_rows(cal_src, roots, lo=100000, hi=1100000, p99=500000):
+def bound_rows(cal_src, roots, lo=100000, hi=1200000, p99=500000):
     """64 and 256 GiB runs, the 256 GiB one calibrated with p99 0.5 ms; the 64 GiB run's calibration is cal_src (a
-    dict or None) and its durable-root records roots. The loaded sync grows by 1.0 ms: FAIL when both runs are bound
-    (tolerance 0.61 ms), UNKNOWN when the 64 GiB run is not."""
+    dict or None) and its durable-root records roots. The loaded sync grows by 1.1 ms: FAIL when both runs are bound
+    (tolerance 0.61 ms), UNKNOWN when the 64 GiB run is not (uncalibrated, over 1 ms)."""
     rows = sync_rows(lo, hi, cal=(None, p99))
     rows[0][1].extend(([cal_src] if cal_src is not None else []) + list(roots))
     return rows

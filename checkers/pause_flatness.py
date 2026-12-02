@@ -22,7 +22,9 @@ the product bounds the pre-barrier tail, so the in-pause sync must not grow with
 the in-pause sync max the same way, instead of the finding line. With every run carrying a valid flush calibration (in
 --run mode a file among its summaries with check "flush-calibration"; with --row1-gate its artifacts'
 flush-calibration.json), the tolerance is the cohort's largest p99 + IDLE_SYNC_SPREAD_NS: FAIL above it (proven as for
-the pause). With any run uncalibrated, a growth above SYNC_FLAT_TOLERANCE_NS is UNKNOWN, never FAIL. UNKNOWN on the
+the pause). A calibration counts only bound to the WAL's filesystem: the run's identified durable roots (check
+"durable-root"; with --row1-gate its artifacts' durable-root.*.json) must all be on the calibrated filesystem (st_dev
+and device), the calibrated directory one of them, and it must have measured 1 MiB blocks. With any run uncalibrated, a growth above SYNC_FLAT_TOLERANCE_NS is UNKNOWN, never FAIL. UNKNOWN on the
 same unread or missing windows; PASS otherwise.
 
 --run SIZE_BYTES names a run's size on the command line. A summary that records its run (cut_attempts.py --history
@@ -67,6 +69,8 @@ SYNC_FLAT_TOLERANCE_NS = 1000000
 IDLE_SYNC_SPREAD_NS = 110000
 # A calibration counts only with at least this many timed runs (the scenario takes 50).
 CALIBRATION_MIN_RUNS = 50
+# A calibration measures the flush of the pre-barrier tail bound: blocks of the product's preSyncTailBound, 1 MiB.
+CALIBRATION_BLOCK_BYTES = 1 << 20
 GIB = 1 << 30
 FIELDS = ("max_pause_minus_sync_ns", "max_sync_ns", "max_pause_ns")
 CLASSES = ("idle", "loaded")
@@ -104,20 +108,39 @@ def read_summary(s, where):
     return out, set(), run
 
 
-def read_calibration(c):
-    """A run's flush calibration (check "flush-calibration"): its p99 in ns, recomputed from its samples (nearest
-    rank), or None when it is not one: fewer than CALIBRATION_MIN_RUNS samples, a sample that is not a positive integer,
-    a count or a recorded p99 its samples do not give."""
-    samples = c.get("samples_ns") if isinstance(c, dict) and c.get("check") == "flush-calibration" else None
+def read_calibration(c, roots):
+    """(p99 in ns, None) of a run's flush calibration (check "flush-calibration"), its p99 recomputed from its samples
+    (nearest rank), or (None, why) when it does not count: not CALIBRATION_BLOCK_BYTES blocks, fewer than
+    CALIBRATION_MIN_RUNS samples, a sample that is not a positive integer, a count or a recorded p99 its samples do not
+    give; or not bound to the WAL's filesystem: roots are the durable roots the run identified after each holder's
+    start (check "durable-root": path, st_dev, device), and every one must be on the calibrated filesystem (the same
+    st_dev and device), the calibrated directory one of them."""
+    if not isinstance(c, dict) or c.get("check") != "flush-calibration":
+        return None, "no flush calibration"
+    if c.get("block_bytes") != CALIBRATION_BLOCK_BYTES:
+        return None, "the calibration's blocks are %r bytes, not %d" % (c.get("block_bytes"), CALIBRATION_BLOCK_BYTES)
+    samples = c.get("samples_ns")
     if not isinstance(samples, list) or len(samples) < CALIBRATION_MIN_RUNS or c.get("n") != len(samples) or \
             not all(nonneg(x) and x > 0 for x in samples):
-        return None
+        return None, "the calibration's samples are not at least %d positive integers counted by n" % CALIBRATION_MIN_RUNS
     p99 = sorted(samples)[(len(samples) * 99 + 99) // 100 - 1]
-    return p99 if c.get("p99_ns") == p99 else None
+    if c.get("p99_ns") != p99:
+        return None, "the calibration's p99 %r is not its samples' %d" % (c.get("p99_ns"), p99)
+    ident = (c.get("st_dev"), c.get("device"))
+    if not isinstance(c.get("dir"), str) or not nonneg(ident[0]) or not isinstance(ident[1], str) or not ident[1]:
+        return None, "the calibration records no filesystem identity (dir, st_dev, device)"
+    if not roots:
+        return None, "the run identified no durable root: the calibration is not bound to the WAL's filesystem"
+    off = [r.get("path") for r in roots if (r.get("st_dev"), r.get("device")) != ident]
+    if off:
+        return None, "the calibration (st_dev %s, %s) is not on the durable root's filesystem of %s" % (ident[0], ident[1], ", ".join(map(str, off)))
+    if c["dir"] not in [r.get("path") for r in roots]:
+        return None, "the calibration measured %s, not a durable root of the run (%s)" % (c["dir"], ", ".join(str(r.get("path")) for r in roots))
+    return p99, None
 
 
 def is_calibration(x):
-    return isinstance(x, dict) and x.get("check") == "flush-calibration"
+    return isinstance(x, dict) and x.get("check") in ("flush-calibration", "durable-root")
 
 
 def merge(classes_list):
@@ -149,8 +172,10 @@ def run(runs, sync_flat=False):
         rows, relabelled, p99s = [], [], []
         for i, (size, sums) in enumerate(runs):
             # a run's flush calibration travels with its summaries: exactly one valid one calibrates it
-            cals = [read_calibration(x) for x in sums if is_calibration(x)]
-            p99s.append((size, cals[0] if len(cals) == 1 else None))
+            cals = [x for x in sums if isinstance(x, dict) and x.get("check") == "flush-calibration"]
+            roots = [x for x in sums if isinstance(x, dict) and x.get("check") == "durable-root"]
+            p99, why = read_calibration(cals[0], roots) if len(cals) == 1 else (None, "%d flush calibrations" % len(cals))
+            p99s.append((size, p99, why))
             sums = [x for x in sums if not is_calibration(x)]
             read = [read_summary(s, "run %d (%s GiB) summary %d" % (i + 1, gib(size), j + 1)) for j, s in enumerate(sums)]
             rows.append((size, merge(c for c, _, _ in read), set().union(*[u for _, u, _ in read]) if read else set()))
@@ -171,10 +196,10 @@ def run(runs, sync_flat=False):
             report.append("%s GiB (%d B) %s: an incomplete window (not every cut read)" % (gib(size), size, cls))
         if not classes and not unread:
             report.append("%s GiB (%d B): no complete window" % (gib(size), size))
-    for size, p99 in sorted(p99s, key=lambda r: r[0]):
-        report.append("%s GiB (%d B): flush calibration %s" % (gib(size), size, "p99 %d ns" % p99 if p99 is not None else "none (or not valid)"))
-    uncalibrated = [size for size, p99 in p99s if p99 is None]
-    sync_tol = max(p99 for _, p99 in p99s) + IDLE_SYNC_SPREAD_NS if p99s and not uncalibrated else None
+    for size, p99, why in sorted(p99s, key=lambda r: r[0]):
+        report.append("%s GiB (%d B): flush calibration %s" % (gib(size), size, "p99 %d ns" % p99 if p99 is not None else "not counted: " + why))
+    uncalibrated = [size for size, p99, _ in p99s if p99 is None]
+    sync_tol = max(p99 for _, p99, _ in p99s) + IDLE_SYNC_SPREAD_NS if p99s and not uncalibrated else None
     verdicts = {}
     sizes = sorted({size for size, _, _ in rows})
     for cls in CLASSES:
@@ -283,12 +308,13 @@ def gate(dirs, sync_flat=False):
             continue
         products.setdefault(product, []).append(d)
         by_size.setdefault(size, []).append(d)
-        cal = os.path.join(art, "flush-calibration.json")
-        if os.path.isfile(cal):
-            try:
-                sums = sums + [load(cal)]
-            except (OSError, UnicodeDecodeError, ValueError) as e:
-                report.append("%s: flush-calibration.json does not read (%s): the run is uncalibrated" % (d, e))
+        # the run's flush calibration and the durable roots it identified, from its artifacts
+        for n in ["flush-calibration.json"] + sorted(x for x in os.listdir(art) if x.startswith("durable-root.") and x.endswith(".json")):
+            if os.path.isfile(os.path.join(art, n)):
+                try:
+                    sums = sums + [load(os.path.join(art, n))]
+                except (OSError, UnicodeDecodeError, ValueError) as e:
+                    report.append("%s: %s does not read (%s): the run is uncalibrated" % (d, n, e))
         runs.append((size, sums))
         report.append("%s: %s GiB (%d B), product %s" % (d, gib(size), size, product))
     if len(products) > 1:

@@ -452,11 +452,13 @@ With `--sync-flat` (the rerun after the product bounds the pre-barrier tail, so 
 the size) a check `<class>-sync` judges each class's in-pause sync max the same way, instead of the growing-sync
 finding. A tail anywhere between 0 and 1 MiB is legal at any size, so the sync may grow by the device's flush of 1 MiB
 plus the idle sync's own spread, and the flush is measured, not assumed:
-- with every run carrying a valid flush calibration (below), the tolerance is the cohort's largest p99 +
-  `IDLE_SYNC_SPREAD_NS` (110,000 ns: the measured idle sync, 0.71 to 0.82 ms at every size): FAIL above it (proven as
-  for the pause);
-- with any run uncalibrated (none, or not valid: fewer than 50 samples, a count or recorded p99 its samples do not
-  give), a growth above `SYNC_FLAT_TOLERANCE_NS` (1,000,000 ns) is UNKNOWN, never FAIL (a slower device flushes a legal
+- with every run carrying a valid flush calibration bound to its WAL's filesystem (below), the tolerance is the
+  cohort's largest p99 + `IDLE_SYNC_SPREAD_NS` (110,000 ns: the measured idle sync, 0.71 to 0.82 ms at every size):
+  FAIL above it (proven as for the pause);
+- with any run uncalibrated (none, or not counted: blocks other than `CALIBRATION_BLOCK_BYTES` (1 MiB), fewer than 50
+  samples, a count or recorded p99 its samples do not give, or not bound: the run identified no durable root, a
+  durable root on another filesystem (st_dev or device), or a calibrated directory that is not one of the run's durable
+  roots), a growth above `SYNC_FLAT_TOLERANCE_NS` (1,000,000 ns) is UNKNOWN, never FAIL (a slower device flushes a legal
   1 MiB tail in about 5 ms); a smaller one PASSes;
 - UNKNOWN on the same unread or missing windows; PASS otherwise.
 
@@ -465,13 +467,24 @@ build with the bound measured 0.14 ms at 64 GiB. In `--run` mode a run's calibra
 (`check: "flush-calibration"`); `--row1-gate` reads each run's `artifacts/flush-calibration.json`.
 
 **The flush calibration.** `scenarios/v3block/flush-calibration.sh DIR OUT [N]` times N runs (50 in `chunk-lifecycle`)
-of `dd if=/dev/zero of=DIR/flushcal bs=1M count=1 oflag=direct conv=fdatasync`, each around the dd (so a sample also
-holds starting dd), and writes OUT: `n`, `block_bytes`, `path`, `device` (from `df`), `p50_ns`, `p99_ns`, `max_ns`
-(nearest rank), every sample (`samples_ns`) and dd's own seconds (`dd_seconds`). No product is involved; a failed write
-fails the step. `chunk-lifecycle` runs it after the master starts and before any volume is created, on `work/io` (the
-work directory's filesystem, where the WAL lives), into `artifacts/flush-calibration.json`. Its controls
-(`test_flush_calibration.py`, skipped where no POSIX bash exists) run it with a recording dd and check the step's
-place in the scenario.
+of `dd if=/dev/zero of=DIR/flushcal bs=1M count=1 oflag=direct conv=fdatasync` and writes OUT: `n`, `block_bytes`,
+`dir`, `path`, the directory's filesystem identity (`st_dev` from `stat`, `device` from `df`), `p50_ns`, `p99_ns`,
+`max_ns` (nearest rank), the samples (`samples_ns`, `samples_from`), the runner's timing around each dd (`wall_ns`) and
+dd's own seconds (`dd_seconds`). The samples are dd's own report of each run (`samples_from: "dd"`); where dd reported
+none for a run, every sample is the runner's timing instead (`"runner"`, which also holds starting dd); the runner's
+timing is always kept as the cross-check. `--identify-only DIR OUT` records a directory's identity only
+(`check: "durable-root"`, path, st_dev, device), for a directory that exists. No product is involved; a failed write
+fails the step.
+
+`chunk-lifecycle` runs it through `v3_flush_calibration`, in the directory the holder's `--durable-root` names (the
+scenario's `root` and the holder's server directory, by the one derivation the start uses, `opEnv.durableRoot`):
+`mode: calibrate` for the source after the master starts and before any volume is created (the directory made as the
+start makes it), into `artifacts/flush-calibration.json`; `mode: identify` right after the source's and the target's
+attach, into `artifacts/durable-root.<volume>.json`. A root overridden to another filesystem, or a separately mounted
+holder directory, then shows as a durable root off the calibrated filesystem, and the calibration does not count. Its
+controls (`test_flush_calibration.py`, skipped where no POSIX bash exists) run the script with a recording dd and
+check the steps' places in the scenario; `flush_calibration_test.go` checks the action's directory is the holder's
+`--durable-root`.
 
 A summary that records its run (`run.size_bytes`) and contradicts the `--run SIZE_BYTES` it is given is a relabelled
 run: the `cohort` check FAILs.
