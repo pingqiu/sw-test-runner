@@ -440,23 +440,28 @@ code is 0 only when every checker passes.
       build committed answers ok (no stranded volume: refused or failed
       FAILS, unknown is UNKNOWN). The rolling cell with no such start, or
       with no new-build commit judged at level 0, is not exercised.
-      Row 6 (cell finalize). Only typed fields decide (product #939). A
-      serving old host at a point is the server of a volume's latest holder
-      start (any answer but refused) when that start ran the old build and
-      the server was not retired (RETIRE_VERB, ok) after it: it holds the
-      volume's placement or lease and reports level 0, so the finalize
-      counts it (product #952: hosts with work or a report). A finalize
-      refused with the typed hosts refusal (finalize_refused_hosts,
-      FORMAT_HOSTS_TOO_OLD) must name every serving old host (another old
-      host it names is noted); one answering ok with a serving old host
-      FAILS; the first ok must not say already. After it, a hosts refusal or
+      Row 6 (cell finalize). Only typed fields decide (product #939). An
+      old host at a point is a server whose latest holder start (any
+      volume, any answer but refused) ran the old build and that was not
+      retired (RETIRE_VERB, ok) after it: its last reported level is 0,
+      kept durably on its node record across a master restart (product
+      #952), so the finalize counts it, serving or idle. A finalize refused
+      with the typed hosts refusal (finalize_refused_hosts,
+      FORMAT_HOSTS_TOO_OLD) must name every old host (another host it names
+      is noted); one answering ok with an old host FAILS (a host that never
+      ran a holder never reported and is not counted); the first ok must
+      not say already. After it, a hosts refusal or
       a fresh raise FAILS (the level dropped), and every holder the new
-      build starts must be observed attached and assigned at level 1. A
-      reported old host at a point is a server where the old build was
-      started (any answer but refused) after the master's last start and
-      not retired since: the master holds its level-0 report, and only such
-      a host is refused as a placement or move target (#942: an unreported
-      host is placeable). A move or forced move to it after the ok finalize
+      build starts must be observed attached and assigned at level 1.
+      Placement reads only live reports: a host is refused as a placement
+      or move target while an old holder runs there, by the history (the
+      latest start of a volume on it ran the old build and answered ok,
+      after the master's last start, with no kill, stop, move or forced
+      move of that volume and no retire since); an emptied host's report
+      expires after the freshness window (blockmaster --freshness-window,
+      30 s by default) and one not reported to this master is placeable
+      (#942), so a move to such a host is noted, not judged. A move or
+      forced move to a host running an old holder after the ok finalize
       must be refused with typed_reason BINARY_TOO_OLD: accepted FAILS,
       refused without that typed reason FAILS, unknown is UNKNOWN; a dry
       run's preview carries no typed reason (#939 types the move, not the
@@ -4945,17 +4950,20 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             out.add(server)
         return out
 
-    def serving_old(seq):
-        """The servers of each volume's latest holder start before seq (any
-        answer but a refusal) that ran the old build, not retired after that
-        start: they hold the volume's placement or lease, so the finalize
-        counts them (product #952)."""
+    def last_old(seq):
+        """The servers whose last reported level is 0 at seq: the latest
+        holder start on the server before seq (any volume, any answer but a
+        refusal) ran the old build, and no ok retire of it followed. The
+        product keeps a host's last reported level durably on its node
+        record (product #952, readsLevels last and RecordReadsLevel): it
+        survives a master restart, a retire removes it, and the finalize
+        counts the host while it says level 0, idle or not."""
         latest = {}
         for vol, inv, comp, server, build in ext:
             if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
-                latest[vol] = (inv['seq'], server, build)
+                latest[server] = (inv['seq'], build)
         out = set()
-        for vol, (s0, server, build) in latest.items():
+        for server, (s0, build) in latest.items():
             if old is None or build != old:
                 continue
             if any(r_server == server and s0 < r_seq < seq for r_seq, r_server in retires):
@@ -4963,27 +4971,37 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             out.add(server)
         return out
 
-    def reported_old(seq):
-        """The servers whose latest holder start of some volume (any answer
-        but a refusal) after the master's last start before seq ran the old
-        build, not retired since: the master holds that process's level-0
-        report (a server's report is per volume, and a later start of the
-        same volume there replaces it)."""
+    def running_old(seq):
+        """The servers where an old holder runs at seq, by the history:
+        the latest start of some volume on that server ran the old build
+        and answered ok, after the master's last start, and no kill, stop,
+        move or forced move of that volume (any answer but a refusal) and
+        no ok retire of the server followed. Its process reports level 0
+        live, the only report placement reads (an emptied host's entry
+        expires after the freshness window, so a move to it is accepted by
+        design and the grant refuses it later)."""
         last_master = max([m for m in master_starts if m < seq], default=0)
         latest = {}
         for vol, inv, comp, server, build in ext:
-            if not server or not (last_master < inv['seq'] < seq):
-                continue
-            if comp is not None and comp['outcome'] == 'refused':
-                continue
-            latest[(server, vol)] = (inv['seq'], build)
+            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
+                latest[(server, vol)] = (inv, comp, build)
         out = set()
-        for (server, vol), (s0, build) in latest.items():
-            if old is None or build != old:
+        for (server, vol), (inv, comp, build) in latest.items():
+            if old is None or build != old or comp is None or comp['outcome'] != 'ok' or inv['seq'] < last_master:
                 continue
-            if any(r_server == server and s0 < r_seq < seq for r_seq, r_server in retires):
+            if any(r_server == server and inv['seq'] < r_seq < seq for r_seq, r_server in retires):
                 continue
-            out.add(server)
+            ended = False
+            for i2, c2 in ops_:
+                if not (comp['seq'] < i2['seq'] < seq) or i2['verb'] not in ('kill', 'stop', 'move', 'force_move'):
+                    continue
+                if c2 is not None and c2['outcome'] == 'refused':
+                    continue
+                if i2.get('volume') == vol or (i2.get('args') or {}).get('volume') == vol:
+                    ended = True
+                    break
+            if not ended:
+                out.add(server)
         return out
 
     def committed_by_new(vol, seq):
@@ -5082,32 +5100,29 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             elif comp['outcome'] == 'ok':
                 notes.append(Note('finalize seq %d: already at level 1' % inv['seq']))
             continue
-        olds, serving = old_servers(inv['seq']), serving_old(inv['seq'])
+        olds = last_old(inv['seq'])
         if named_hosts is not None:
             named = set(named_hosts)
-            missing = sorted(serving - named)
+            missing = sorted(olds - named)
             if missing:
-                f.append('finalize seq %d refused without naming the serving old host(s) %s (it named %s)'
+                f.append('finalize seq %d refused without naming the old host(s) %s, last reported at level 0 (it named %s)'
                          % (inv['seq'], ', '.join(missing), ', '.join(sorted(named)) or 'none'))
-            elif serving:
+            elif olds:
                 judged6[0] += 1
-                notes.append(Note('finalize seq %d refused, naming the serving old host(s) %s%s' % (
-                    inv['seq'], ', '.join(sorted(serving)),
-                    '; also %s' % ', '.join(sorted(named - serving)) if named - serving else '')))
+                notes.append(Note('finalize seq %d refused, naming the old host(s) %s%s' % (
+                    inv['seq'], ', '.join(sorted(olds)),
+                    '; also %s' % ', '.join(sorted(named - olds)) if named - olds else '')))
             else:
-                notes.append(Note('finalize seq %d refused naming %s; none of them serves a volume on the old build'
+                notes.append(Note('finalize seq %d refused naming %s; no old build was the last to run there'
                                   % (inv['seq'], ', '.join(sorted(named)))))
         elif comp['outcome'] == 'ok':
             if res.get('format_level') != 1:
                 f.append('finalize seq %d answered format level %r, not 1' % (inv['seq'], res.get('format_level')))
             if res.get('already') is True:
                 f.append('finalize seq %d answered already at level 1 before any finalize of this run raised it' % inv['seq'])
-            if serving:
-                f.append('finalize seq %d answered ok with the serving old host(s) %s: a host that does not read level 1 kept'
-                         % (inv['seq'], ', '.join(sorted(serving))))
-            elif olds:
-                notes.append(Note('finalize seq %d answered ok; old host(s) %s serve no volume (product #952 does not count them)'
-                                  % (inv['seq'], ', '.join(sorted(olds)))))
+            if olds:
+                f.append('finalize seq %d answered ok with the old host(s) %s, last reported at level 0 (serving or idle, not retired): '
+                         'a host that does not read level 1 kept' % (inv['seq'], ', '.join(sorted(olds))))
     if fin_ok is None:
         cov.append(Coverage('row 6 not exercised: no finalize answered ok'))
         return
@@ -5139,12 +5154,13 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         target = args.get('target_server') if inv['verb'] == 'force_move' else args.get('to')
         vol = inv.get('volume')
         dry = args.get('dry_run') is True
-        if target not in reported_old(inv['seq']):
-            if target in old_servers(inv['seq']):
-                notes.append(Note('%s seq %d of %s to %s, an old host that has not reported to this master: placeable (product #942), not judged'
-                                  % (inv['verb'], inv['seq'], vol, target)))
+        if target not in running_old(inv['seq']):
+            if target in old_servers(inv['seq']) or target in last_old(inv['seq']):
+                notes.append(Note('%s seq %d of %s to %s, an old host with no old holder running there by the history: placement reads only '
+                                  'live reports (an emptied host\'s expire; one not reported to this master is placeable, product #942), '
+                                  'not judged' % (inv['verb'], inv['seq'], vol, target)))
             continue
-        what = '%s seq %d of %s to the reported old host %s after the ok finalize seq %d' % (inv['verb'], inv['seq'], vol, target, fin_ok['seq'])
+        what = '%s seq %d of %s to the old host %s, an old holder running there, after the ok finalize seq %d' % (inv['verb'], inv['seq'], vol, target, fin_ok['seq'])
         if dry:
             what += ' (a dry run)'
         if comp is None:
@@ -5189,7 +5205,7 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
     # cell has an old binary on a v1.1 store refuse at the store marker with
     # zero writes.
     if not judged6[2]:
-        notes.append(Note('row 6 (c) not required: no move or failover to a host that reported an old level after the ok finalize '
+        notes.append(Note('row 6 (c) not required: no move or failover to a host running an old holder after the ok finalize '
                           '(covered by the product test TestFormatGateRefusesPlacementAndMoveOntoAnOldHost, the grant gate, and row 3)'))
     if not level_commits[1]:
         cov.append(Coverage('row 6 not exercised: no commit by the new build at format level 1 judged'))

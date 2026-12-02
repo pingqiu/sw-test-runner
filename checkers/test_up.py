@@ -846,21 +846,18 @@ def rolling(seed=None):
     return h
 
 
-def finalize_cell(seed=None, reported=True):
+def finalize_cell(seed=None):
     """The finalize cell (gate row 6), as the scenario runs it on product
     #939 (typed answers) and #952 (the finalize counts hosts with work or a
-    report): v1 made by the old build on a-v1 and moved to b-v1 on the old
-    build; v2 made on a-v2 by the new build (level 0); the finalize refused
-    with the typed hosts refusal naming b-v1 (serving v1 on the old build)
-    and a-v1 (its recent report); v1's holder upgraded in place on b-v1
-    (level 0, a version-0 cut); a-v1 retired; the finalize ok, then
-    already; v1 and v2 attached again at level 1 and cut (version 1); the
-    master restarted, the finalize already. With reported (the default) the
-    old build is started on a-v1 after the restart (not granted), so the
-    master holds a-v1's level-0 report; then a-v1 as v1's move target: a dry
-    run refused (a preview carries no typed reason) and a failover (v1's
-    holder killed) refused with the typed reason BINARY_TOO_OLD, and v1's
-    holder started again where it was. seed(h, step) may replace a step."""
+    last reported level, kept durably): v1 made by the old build on a-v1 and
+    moved to b-v1 on the old build; v2 made on a-v2 by the new build (level
+    0); the finalize refused with the typed hosts refusal naming b-v1
+    (serving v1 on the old build) and a-v1 (idle, last reported level 0);
+    v1's holder upgraded in place on b-v1 (level 0, a version-0 cut); a-v1
+    retired; the finalize ok, then already; v1 and v2 attached again at
+    level 1 and cut (version 1); the master restarted, the finalize already;
+    a typed dry run of a move of v1 to a-v1 (no old holder runs there),
+    refused with no typed reason. seed(h, step) may replace a step."""
     seed = seed or (lambda h, step: False)
     h = H().header('finalize')
     h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
@@ -888,18 +885,27 @@ def finalize_cell(seed=None, reported=True):
     if not seed(h, 'after restart'):
         h.finalize('ok', already=True)
     h.obs('v1', 14, 1, level=1, assigned=1, epoch=4)
-    if reported:
-        h.attach('v1', 'a-v1', OLD, 'unknown', detail='not granted', exit_status=75, exit_ns=1)
     if not seed(h, 'preview'):
         h.force_move('v1', 'a-v1', True, 'refused', detail='forced move not admitted')
-    if not seed(h, 'after preview'):
-        h.obs('v1', 14, 1, level=1, assigned=1, epoch=4)
-    h.op('kill', 'v1')
-    if not seed(h, 'failover'):
-        h.force_move('v1', 'a-v1', False, 'refused', detail='sw-block ops workspace force-move: refused by the master (nothing moved)', typed='BINARY_TOO_OLD')
-    if not seed(h, 'after failover'):
-        h.obs('v1', 14, 1, level=1, assigned=1, epoch=4)
-    h.restart('v1', NEW).obs('v1', 14, 1, level=1, assigned=1, epoch=4)
+    h.obs('v1', 14, 1, level=1, assigned=1, epoch=4).obs('v2', 8, 1, level=1, assigned=1, epoch=2)
+    return h
+
+
+def old_holder_move(outcome='refused', typed='BINARY_TOO_OLD', detail='refused by the master (nothing moved)', end_old=False, after_epoch=1):
+    """A forced move after the ok finalize to a host where an old holder
+    runs (a-v1, v1 started there by the old build, ok, not stopped), or,
+    with end_old, to the same host after v1's holder was killed (emptied:
+    its live report expires; the move is not judged). v2 is the volume
+    moved; its HEAD's epoch after the move is after_epoch."""
+    h = H().header('finalize')
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)
+    h.install('blockmaster', NEW).install('sw-block', NEW)
+    h.op('create', 'v2').attach('v2', 'b-v2', NEW).obs('v2', 2, 0, level=0, assigned=0)
+    if end_old:
+        h.op('kill', 'v1')
+    h.finalize('ok').obs('v2', 2, 0, level=0, assigned=1)
+    h.force_move('v2', 'a-v1', False, outcome, detail=detail, typed=typed)
+    h.obs('v2', 2, 0, epoch=after_epoch)
     return h
 
 
@@ -997,9 +1003,11 @@ class GateRow5(unittest.TestCase):
 
 class GateRow6(unittest.TestCase):
     """Row 6, the finalize, on typed fields only: the typed hosts refusal
-    names each serving old host; once ok, the level is 1 and never lower; a
-    move or failover to a host that reported an old level is refused with
-    the typed reason BINARY_TOO_OLD and the volume stays."""
+    names each old host (serving or idle, last reported level 0); an ok
+    finalize with one FAILS; once ok, the level is 1 and never lower; a
+    move to a host running an old holder is refused with the typed reason
+    BINARY_TOO_OLD and the volume stays; a move to an emptied old host is
+    not judged."""
 
     def fails(self, h, text):
         v = up(h.lines())
@@ -1007,27 +1015,49 @@ class GateRow6(unittest.TestCase):
         self.assertTrue(any(text in f for f in v['findings']), (text, v['findings']))
         return v
 
+    def has_not(self, h, text):
+        v = up(h.lines())
+        self.assertFalse(any(text in f for f in v['findings']), (text, v['findings']))
+        return v
+
     def test_the_finalize_cell_passes(self):
         v = up(finalize_cell().lines())
         self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertTrue(any('row 6: 1 refused finalize(s) naming an old host, 3 start(s) after the finalize, 1 move(s) to an old host' in f
+        self.assertTrue(any('row 6: 1 refused finalize(s) naming an old host, 2 start(s) after the finalize, 0 move(s) to an old host' in f
                             for f in v['findings']), v['findings'])
-        self.assertTrue(any('naming the serving old host(s) b-v1; also a-v1' in f for f in v['findings']), v['findings'])
-        self.assertTrue(any('a preview carries no typed reason' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('row 6 (c) not required' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('no old holder running there by the history' in f for f in v['findings']), v['findings'])
 
     def test_red_finalize_ok_with_a_serving_old_host(self):
         self.fails(finalize_cell(seed=lambda h, s: s == 'first finalize' and bool(h.finalize('ok'))),
-                   'answered ok with the serving old host(s) b-v1')
+                   'answered ok with the old host(s) a-v1, b-v1, last reported at level 0')
 
-    def test_an_idle_old_host_does_not_fail_the_ok_finalize(self):
-        # Product #952: a-v1 serves no volume once v1 moved to b-v1; not retired, it is not counted.
-        v = up(finalize_cell(seed=lambda h, s: s == 'retire a-v1').lines())
-        self.assertFalse(any('answered ok with the serving old host' in f for f in v['findings']), v['findings'])
-        self.assertTrue(any('serve no volume (product #952 does not count them)' in f for f in v['findings']), v['findings'])
+    def test_red_finalize_ok_with_an_idle_old_host(self):
+        # a-v1 idle (v1 moved off it), its last report level 0, not retired.
+        self.fails(finalize_cell(seed=lambda h, s: s == 'retire a-v1'), 'answered ok with the old host(s) a-v1, last reported at level 0')
 
-    def test_red_a_refusal_that_does_not_name_the_serving_old_host(self):
+    def test_red_the_last_level_survives_a_master_restart(self):
+        def seed(h, s):
+            if s == 'retire a-v1':
+                return True
+            if s == 'ok finalize':
+                h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW}).finalize('ok')
+                return True
+            return False
+        self.fails(finalize_cell(seed=seed), 'answered ok with the old host(s) a-v1, last reported at level 0')
+
+    def test_a_host_that_never_ran_a_holder_is_not_counted(self):
+        def seed(h, s):
+            if s == 'ok finalize':
+                h.attach('v9', 'b-v9', OLD, 'refused', detail='refused locally').finalize('ok')
+                return True
+            return False
+        v = self.has_not(finalize_cell(seed=seed), 'answered ok with the old host')
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_a_refusal_that_does_not_name_an_old_host(self):
         self.fails(finalize_cell(seed=lambda h, s: s == 'first finalize' and bool(h.finalize('refused', hosts=['a-v1']))),
-                   'refused without naming the serving old host(s) b-v1')
+                   'refused without naming the old host(s) b-v1')
 
     def test_a_hosts_refusal_without_its_typed_reason_is_not_judged(self):
         def seed(h, s):
@@ -1060,61 +1090,45 @@ class GateRow6(unittest.TestCase):
         self.fails(finalize_cell(seed=lambda h, s: s == 'v1 cut obs' and bool(h.obs('v1', 14, 0, level=1, assigned=1, epoch=4))),
                    'a HEAD committed at level 1 is not version 1')
 
-    def test_red_a_move_to_a_reported_old_host_accepted(self):
-        self.fails(finalize_cell(seed=lambda h, s: s == 'preview' and bool(h.force_move('v1', 'a-v1', True, 'ok'))), 'was accepted')
-
-    def test_red_a_refusal_without_the_typed_reason(self):
-        # The old text, even with "(binary_too_old)" in it, is no typed reason.
-        self.fails(finalize_cell(seed=lambda h, s: s == 'failover' and bool(
-            h.force_move('v1', 'a-v1', False, 'refused', detail='forced move not admitted: ' + TOO_OLD % 'a-v1'))),
-            'without the typed reason BINARY_TOO_OLD')
-
-    def test_red_another_typed_reason(self):
-        self.fails(finalize_cell(seed=lambda h, s: s == 'failover' and bool(
-            h.force_move('v1', 'a-v1', False, 'refused', detail='x', typed='COLOCATED_TARGET'))),
-            'with the typed reason COLOCATED_TARGET, not BINARY_TOO_OLD')
-
-    def test_the_move_message_text_does_not_change_the_verdict(self):
-        def cell(text):
-            return up(finalize_cell(seed=lambda h, s: s == 'failover' and bool(
-                h.force_move('v1', 'a-v1', False, 'refused', detail=text, typed='BINARY_TOO_OLD'))).lines())
-        a, b = cell('refused by the master: move target node "a-v1" reads format level 0'), cell('entirely different words')
-        self.assertEqual(a['verdict'], 'PASS', a)
-        self.assertEqual((a['verdict'], a['findings']), (b['verdict'], b['findings']))
-
-    def test_red_the_volume_did_not_stay(self):
-        self.fails(finalize_cell(seed=lambda h, s: s == 'after failover' and bool(h.obs('v1', 15, 1, level=1, assigned=1, epoch=5))),
-                   'did not stay where it was')
-
     def test_an_unknown_finalize_is_never_pass(self):
         v = up(finalize_cell(seed=lambda h, s: s == 'ok finalize' and bool(h.finalize('unknown'))).lines())
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertTrue(any('answered unknown: the format level after it is not known' in f for f in v['findings']), v['findings'])
 
+    # Moves (c): judged only while an old holder runs on the target.
+    def test_a_move_while_the_old_holder_runs_refused_typed(self):
+        v = self.has_not(old_holder_move(), 'was accepted')
+        self.assertTrue(any('an old holder running there' in f and 'refused (BINARY_TOO_OLD)' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('1 move(s) to an old host' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_move_while_the_old_holder_runs_accepted(self):
+        self.fails(old_holder_move(outcome='ok', typed=None), 'was accepted: a host that does not read level 1 given work')
+
+    def test_red_a_refusal_without_the_typed_reason(self):
+        # The old text, even with "(binary_too_old)" in it, is no typed reason.
+        self.fails(old_holder_move(typed=None, detail='forced move not admitted: ' + TOO_OLD % 'a-v1'), 'without the typed reason BINARY_TOO_OLD')
+
+    def test_red_another_typed_reason(self):
+        self.fails(old_holder_move(typed='COLOCATED_TARGET'), 'with the typed reason COLOCATED_TARGET, not BINARY_TOO_OLD')
+
+    def test_the_move_message_text_does_not_change_the_verdict(self):
+        a, b = up(old_holder_move(detail='refused: move target node "a-v1" reads format level 0').lines()), up(old_holder_move(detail='other words').lines())
+        self.assertEqual((a['verdict'], a['findings']), (b['verdict'], b['findings']))
+
+    def test_red_the_volume_did_not_stay(self):
+        self.fails(old_holder_move(after_epoch=2), 'did not stay where it was')
+
+    def test_a_move_to_an_emptied_old_host_is_not_judged(self):
+        # v1's old holder killed before the move: its live report expires,
+        # placement accepts by design and the grant refuses later.
+        v = self.has_not(old_holder_move(outcome='ok', typed=None, end_old=True), 'was accepted')
+        self.assertTrue(any('no old holder running there by the history' in f and 'not judged' in f for f in v['findings']), v['findings'])
+
     def test_no_move_to_an_old_host_is_not_required(self):
-        # Ruled: row 6 (c) is covered by the product's own test, the grant
-        # gate and row 3's cell; a finalize cell with no move to a host that
-        # reported an old level passes, with a note, never FAIL(coverage).
-        v = up(finalize_cell(seed=lambda h, s: s in ('preview', 'failover')).lines())
+        v = up(finalize_cell(seed=lambda h, s: s == 'preview').lines())
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertFalse(any('no a move or failover to an old host' in f for f in v['findings']), v['findings'])
         self.assertTrue(any('row 6 (c) not required' in f for f in v['findings']), v['findings'])
-
-    def test_an_old_host_that_has_not_reported_is_not_judged(self):
-        # Product #942: an old host registered again by the master's restart,
-        # with no report, is placeable: a move there is not judged here, and
-        # the cell as the scenario runs it (a typed dry run to a-v1, no
-        # report) passes.
-        def seed(h, s):
-            if s == 'failover':
-                return True
-            if s == 'preview':
-                h.force_move('v1', 'a-v1', True, 'refused', detail='forced move not admitted')
-                return True
-            return False
-        v = up(finalize_cell(seed=seed, reported=False).lines())
-        self.assertTrue(any('has not reported to this master: placeable (product #942), not judged' in f for f in v['findings']), v['findings'])
-        self.assertEqual(v['verdict'], 'PASS', v)
 
 
 class NamedOnly(unittest.TestCase):

@@ -369,11 +369,13 @@ phases:
   # server ids are per volume and slot (a-<vol>, b-<vol>). v2 is made on
   # a-v2 by the new build (level 0); v1 moves to b-v1 on the old build. The
   # finalize is refused (exit 2, reason FORMAT_HOSTS_TOO_OLD), naming b-v1,
-  # which serves v1 on the old build and reports level 0 (and a-v1 while
-  # its old process's report is fresh); the idle b-v2 is not counted. v1's
+  # which serves v1 on the old build and reports level 0, and a-v1, idle
+  # since v1 moved off it, whose last reported level 0 the master keeps on
+  # its node record; the idle b-v2 never reported and is not counted. v1's
   # holder is upgraded in place on b-v1 (the seal and move to its own host,
   # then the new build: still level 0, a version-0 cut); a-v1, idle and
-  # last run by the old build, is retired, so its report no longer counts;
+  # last run by the old build, is retired, which removes its kept level
+  # (an ok finalize with it still registered would be wrong);
   # the finalize passes, and again answers already. v1 and v2 attach again
   # (at level 1: the store upgrade) and cut (version 1). The master
   # restarts (the level is durable) and the finalize answers already. Then
