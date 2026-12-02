@@ -1779,7 +1779,8 @@ class RestoreReplay(unittest.TestCase):
     that attempt's record, so every checker reads it as unknown and places
     it by the observation (product_block.replay_refusals)."""
     TEXT = 'restore_source_not_own: rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume\'s chunks: "v10-s1"'
-    NONE = {'show_error': {'exit': 2, 'code': 'bad_request',
+    # the target's show at the pin: the typed volume_not_found (the message is not read)
+    NONE = {'show_error': {'exit': 1, 'code': 'volume_not_found',
                            'message': 'resolve --volume "v2" at the master: rpc error: code = NotFound desc = volume not found'},
             'dirs': [], 'workspace': {'exit': 1, 'text': [''], 'stderr': ['workspace show: workspace show: workspace move requires an existing RF1 volume']}}
     RESTORE = {'source': 'v1', 'snapshot': 's1', 'expect': 'refused'}
