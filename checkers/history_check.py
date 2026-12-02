@@ -332,6 +332,18 @@ code is 0 only when every checker passes.
       history holds guest I/O and no cut under load is measured; else PASS.
       The per-class maxima are reported. WP gates a run only where a
       scenario names it in --checkers (NAMED_ONLY).
+  GT  named product tests, each run K times in its own process (the reader's
+      GO_TEST_VERB summary of a v3_go_test step, and its GO_TEST_RUN_VERB
+      record of each run): per test, FAIL when any run did not pass (a
+      failed, skipped, timed-out or unknown run: pass is the test's own
+      pass event and exit 0), when it ran fewer times than asked (a test
+      that never ran, a failed build, an interrupted step: never read as a
+      pass) or when the record contradicts itself; a step with run records
+      and no summary is judged from those records. Each test's finding names
+      "k/K failed (r%)" (K the runs made) and its failing runs with their
+      first error lines. UNKNOWN when the history holds no go_test record.
+      GT gates a run only where a scenario names it in --checkers
+      (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
 args fault_key, resource, vm_id), never a record kind of its own. A fault is
@@ -4131,13 +4143,94 @@ def wp(recs):
     return {'verdict': 'PASS', 'judged': len(cuts), 'findings': notes}
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp}
+def _gt_rate(k, n):
+    """k of n runs failed, as "k/n failed (r%)"."""
+    return '%d/%d failed (%d%%)' % (k, n, int(100.0 * k / n + 0.5)) if n else '0/0 failed'
+
+
+GT_LISTED_RUNS = 5   # the failing runs a test's finding names one by one
+
+
+def gt(recs):
+    """GT, named product tests run K times each in their own process (see GT above)."""
+    need = ('GO_TEST_VERB', 'GO_TEST_RUN_VERB', 'GO_TEST_PASS', 'go_test_tests', 'go_test_run_of', 'go_test_error')
+    if not all(hasattr(PRODUCT, n) for n in need):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('the product names no go test reader: GT not judged')]}
+    obs = [r for r in recs if r['kind'] == 'observe']
+    summaries = [r for r in obs if r['verb'] == PRODUCT.GO_TEST_VERB]
+    with_summary = {(r.get('result') or {}).get('group') for r in summaries}
+    orphans = {}   # group -> {test: [asked, [runs]]}: run records whose step wrote no summary
+    unreadable = []
+    for r in obs:
+        if r['verb'] != PRODUCT.GO_TEST_RUN_VERB:
+            continue
+        got = PRODUCT.go_test_run_of(r)
+        if got is None:
+            unreadable.append(r['seq'])
+            continue
+        group, test, asked, run = got
+        if group in with_summary:
+            continue
+        t = orphans.setdefault(group, {}).setdefault(test, [asked, []])
+        t[0] = max(t[0], asked)
+        t[1].append(run)
+    steps = []   # (what, why it ran short, [{test, asked, runs, problems}], problems of the record)
+    for r in summaries:
+        res = r.get('result') or {}
+        tests, why = PRODUCT.go_test_tests(r)
+        short = ''
+        if res.get('build_error'):
+            short = 'the test binary did not build: %s' % res['build_error']
+        elif res.get('interrupted'):
+            short = 'the step was interrupted: %s' % res['interrupted']
+        what = 'go_test seq %d (product %s, %s)' % (r['seq'], str(res.get('product_sha', '?'))[:12], res.get('go_version', '?'))
+        steps.append((what, short, tests, [why] if why else []))
+    for group, tests in sorted(orphans.items(), key=lambda kv: str(kv[0])):
+        steps.append(('go_test_run records of step %s' % group,
+                      'no go_test summary: the step did not finish, judged from its per-run records',
+                      [{'test': name, 'asked': a, 'runs': runs, 'problems': [] if a else ['no count asked']}
+                       for name, (a, runs) in sorted(tests.items())], []))
+    if unreadable:
+        steps.append(('go_test_run records', '', [], ['seq %s cannot be read' % ', '.join(map(str, unreadable))]))
+    if not steps:
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no go_test record: GT not exercised')]}
+    bad, notes, judged = [], [], 0
+    for what, short, tests, problems in steps:
+        bad += ['%s: %s' % (what, p) for p in problems]
+        for t in tests:
+            name, asked, runs = t['test'], t['asked'], t['runs']
+            judged += len(runs)
+            failing = [x for x in runs if x['outcome'] != PRODUCT.GO_TEST_PASS]
+            line = '%s: %s' % (name, _gt_rate(len(failing), len(runs)))
+            if failing:
+                kinds = {}
+                for x in failing:
+                    kinds[x['outcome']] = kinds.get(x['outcome'], 0) + 1
+                listed = ['run %d %s, %.1f s: %s' % (x['n'], x['outcome'], (x.get('elapsed_ms') or 0) / 1000.0, PRODUCT.go_test_error(x))
+                          for x in failing[:GT_LISTED_RUNS]]
+                more = '; and %d more' % (len(failing) - GT_LISTED_RUNS) if len(failing) > GT_LISTED_RUNS else ''
+                bad.append('%s (%s): %s%s' % (line, ', '.join('%s %d' % kv for kv in sorted(kinds.items())), '; '.join(listed), more))
+            else:
+                notes.append(Note(line))
+            if len(runs) < asked:
+                bad.append('%s: ran %d of %d asked%s' % (name, len(runs), asked, ': ' + short if short else ''))
+            bad += ['%s: %s' % (name, p) for p in t['problems']]
+        if short and not any(len(t['runs']) < t['asked'] for t in tests):
+            notes.append(Note('%s: %s' % (what, short)))
+        notes.append(Note('%s: %d test(s)' % (what, len(tests))))
+    if bad:
+        return {'verdict': 'FAIL', 'judged': judged, 'findings': bad + notes}
+    return {'verdict': 'PASS', 'judged': judged, 'findings': notes}
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt}
 # The --only rule keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
 # violation is not a non-gating one under --only. WP, a budget ruled for a
 # named run shape (the v1.1 cost table), is selectable, required of no scenario
-# that does not name it.
-NAMED_ONLY = ('WP',)
+# that does not name it. GT judges a nightly row's named product tests:
+# selectable, required of no scenario that does not name it.
+NAMED_ONLY = ('GT', 'WP')
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

@@ -68,6 +68,11 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_run_header", tr.TierBlock, v3RunHeader)
 	// FM's HEAD-write cause lists against the census of the product under test (census.go).
 	r.RegisterFunc("v3_census_check", tr.TierDevOps, v3CensusCheck)
+	// Named product tests, each run count times in its own process, read from
+	// the toolchain's test2json events (gotest.go): one go_test record GT judges.
+	r.RegisterFunc("v3_go_test", tr.TierDevOps, v3GoTest)
+	// The always-run teardown of the groups v3_go_test steps recorded (gotest.go).
+	r.RegisterFunc("v3_go_test_teardown", tr.TierDevOps, v3GoTestTeardown)
 	r.AddScenarioCheck(netCutNeedsCensus)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
