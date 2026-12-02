@@ -908,24 +908,86 @@ time.sleep(60)`
 // A child that exits before spawn answers: spawn fails "is not running as
 // launched" and prints the gone child's pid as its last line of output, so
 // a caller reads its exit status from the waiter's own record
-// (WORK/log/NAME.PID.exit), the status the child exited with. The
-// publication is delayed so the child is gone before spawn reads it. The
-// child lives 0.3 s first: the waiter reads its identity and records it
-// before it exits (bash reaps a finished background child on its own, so a
-// child that exits within the identity read leaves nothing to read, and
-// spawn then refuses it as not owned, the other path, with no pid).
+// (WORK/log/NAME.PID.exit), the status the child exited with. The order is
+// a handshake, never a timing: the child waits on a gate file; the test sees
+// the waiter's ledger record of the child (identity recorded), opens the
+// gate, sees the child gone (its recorded identity no longer in /proc), and
+// only then releases the held publication (OWN_TEST_PUBLISH_WAIT). A control
+// delays the identity read (OWN_TEST_IDENTITY_DELAY): the child still waits,
+// so the same owned-but-gone branch is reached.
 func TestOwnSpawnNamesTheChildThatExitedAtOnce(t *testing.T) {
 	needLinux(t)
+	for _, idDelay := range []string{"", "0.5"} {
+		t.Run("identity_delay="+idDelay, func(t *testing.T) { spawnGoneChild(t, idDelay) })
+	}
+}
+
+func spawnGoneChild(t *testing.T, idDelay string) {
 	dir := t.TempDir()
 	work := filepath.Join(dir, "work")
 	tok, _ := own(t, nil, "claim", work)
 	tok = strings.TrimSpace(tok)
 	_ = os.MkdirAll(filepath.Join(work, "log"), 0o755)
-	cmd := exec.Command("bash", ownScript, "spawn", work, tok, "gone", "--log", filepath.Join(work, "log", "gone.log"), "--", "sh", "-c", "sleep 0.3; exit 75")
-	cmd.Env = append(os.Environ(), "OWN_TEST_PUBLISH_DELAY=1")
+	gate, pubGate := filepath.Join(dir, "gate"), filepath.Join(dir, "pubgate")
+	// the child: wait for the gate (bounded: 2000 x 10 ms), then exit 75
+	child := fmt.Sprintf(`i=0; while [ ! -e %q ] && [ $i -lt 2000 ]; do sleep 0.01; i=$((i+1)); done; exit 75`, gate)
+	cmd := exec.Command("bash", ownScript, "spawn", work, tok, "gone", "--log", filepath.Join(work, "log", "gone.log"), "--", "sh", "-c", child)
+	cmd.Env = append(os.Environ(), "OWN_TEST_PUBLISH_WAIT="+pubGate)
+	if idDelay != "" {
+		cmd.Env = append(cmd.Env, "OWN_TEST_IDENTITY_DELAY="+idDelay)
+	}
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = os.WriteFile(gate, nil, 0o644)
+			_ = os.WriteFile(pubGate, nil, 0o644)
+			_ = cmd.Wait()
+		}
+	}()
+	poll := func(what string, ok func() bool) {
+		for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if ok() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s: stdout %q stderr %q", what, stdout.String(), stderr.String())
+	}
+	// 1. the waiter recorded the child's identity in the ledger: "PID START gone"
+	var rec []string
+	poll("the ledger record of the child", func() bool {
+		b, _ := os.ReadFile(filepath.Join(work, "owned"))
+		for _, l := range strings.Split(string(b), "\n") {
+			if f := strings.Fields(l); len(f) == 3 && f[2] == "gone" {
+				rec = f
+				return true
+			}
+		}
+		return false
+	})
+	// 2. the child exits, and its recorded identity is gone from /proc
+	if err := os.WriteFile(gate, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	poll("the child gone", func() bool {
+		b, err := os.ReadFile("/proc/" + rec[0] + "/stat")
+		if err != nil {
+			return true
+		}
+		s := string(b)
+		f := strings.Fields(s[strings.LastIndex(s, ")")+1:])
+		return len(f) < 20 || f[19] != rec[1] || f[0] == "Z"
+	})
+	// 3. only now is the publication released
+	if err := os.WriteFile(pubGate, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := cmd.Wait()
+	waited = true
 	if err == nil || !strings.Contains(stderr.String(), "is not running as launched") {
 		t.Fatalf("spawn of a child that exits at once: %v stdout %q stderr %q", err, stdout.String(), stderr.String())
 	}
@@ -934,8 +996,8 @@ func TestOwnSpawnNamesTheChildThatExitedAtOnce(t *testing.T) {
 		t.Fatalf("no pid printed: stderr %q", stderr.String())
 	}
 	pid := lines[len(lines)-1]
-	if !strings.Contains(stderr.String(), "(pid "+pid+", ") {
-		t.Fatalf("printed pid %s, the refusal names another: %q", pid, stderr.String())
+	if pid != rec[0] || !strings.Contains(stderr.String(), "(pid "+pid+", ") {
+		t.Fatalf("printed pid %s (ledger %s), the refusal names another: %q", pid, rec[0], stderr.String())
 	}
 	var got string
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {

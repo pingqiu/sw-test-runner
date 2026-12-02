@@ -658,14 +658,20 @@ spawn)
   # The exit status "<wait status> <unix ns>" goes to WORK/log/NAME.PID.exit
   # (each file written whole, by a rename). Test controls:
   # OWN_TEST_PUBLISH_DELAY (seconds) delays the publication;
+  # OWN_TEST_IDENTITY_DELAY (seconds) delays the identity read;
+  # OWN_TEST_PUBLISH_WAIT (a path) holds the publication until that path
+  # exists (bounded, 20 s), so a test orders identity recorded -> child
+  # gone -> publication by handshake, not by time;
   # OWN_TEST_FAIL=identity|append fails that step.
   nonce=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
   pidf="$w/log/$name.$nonce.pid"
   (
     setsid "$@" > "$log" 2>&1 < /dev/null &
     c=$!
+    [ -n "${OWN_TEST_IDENTITY_DELAY:-}" ] && sleep "$OWN_TEST_IDENTITY_DELAY"
     if [ "${OWN_TEST_FAIL:-}" != identity ] && cs=$(start_of "$c") && [ "${OWN_TEST_FAIL:-}" != append ] && echo "$c $cs $name" >> "$w/owned"; then
       [ -n "${OWN_TEST_PUBLISH_DELAY:-}" ] && sleep "$OWN_TEST_PUBLISH_DELAY"
+      if [ -n "${OWN_TEST_PUBLISH_WAIT:-}" ]; then for _ in $(seq 1 400); do [ -e "$OWN_TEST_PUBLISH_WAIT" ] && break; sleep 0.05; done; fi
       echo "$c ${OWN_TEST_PUBLISH_START:-$cs}" > "$pidf.tmp" && mv "$pidf.tmp" "$pidf"
     else
       kill -KILL "$c" 2>/dev/null
