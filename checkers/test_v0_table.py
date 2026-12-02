@@ -102,7 +102,8 @@ class Hist:
                           'from_mono_ns': self.t - ms * 1000000, 'mono_ns': self.t,
                           'result': {'verify': {'exit': code, 'text': ['{"Complete":true}']}, 'verify_depth': depth}})
 
-    def probe(self, vol, outcome='ok', elapsed_ns=1234567890, pass_ns=987654321, attributed=True, baseline_from='observe before the trigger'):
+    def probe(self, vol, outcome='ok', elapsed_ns=1234567890, pass_ns=987654321, attributed=True, baseline_from='observe before the trigger',
+              counts=None, deadline=False):
         """The runner-timed probe of the pass a snapshot delete kicked (v3_op_await_maintenance): one observe record
         await_maintenance; elapsed_ns its upper bound (from the delete's invoke to the poll that saw the pass), pass_ns
         the product's own start-to-end when a poll saw the pass running (None: not seen)."""
@@ -114,7 +115,10 @@ class Hist:
                 res['attribution_why'] = 'the baseline is the first poll, which showed no pass running'
         if outcome == 'ok':
             res.update(trigger_mono_ns=self.t - 20000000, observed_mono_ns=self.t + elapsed_ns - 20000000, elapsed_ns=elapsed_ns,
-                       pass_at_ns=9, pass_start_ns=None if pass_ns is None else 9 - pass_ns, pass_ns=pass_ns, error='', planned=4, removed=4)
+                       pass_at_ns=9, pass_start_ns=None if pass_ns is None else 9 - pass_ns, pass_ns=pass_ns, error='', planned=4, removed=4,
+                       pass_deadline_hit=deadline)
+            res.update(counts if counts is not None else
+                       {'planned_chunks': 2, 'removed_chunks': 2, 'removed_roots': 1, 'removed_segments': 1})
         else:
             res['why'] = 'no new pass within 1800s'
         self._add({'kind': 'observe', 'client': 'runner', 'verb': 'await_maintenance', 'volume': vol, 'result': res}, dt=0)
@@ -379,6 +383,37 @@ class MaintenanceProbe(unittest.TestCase):
         self.assertEqual((by[('v1', 'maintenance#2')]['pass_ms'], by[('v1', 'maintenance#2')]['after']), (NR, 'snapshot_delete'))
         others = [r for r in rows if not r['op'].startswith('maintenance#')]
         self.assertEqual(others, [r for r in vt.rows_of(hist(False), 'r1') if not r['op'].startswith('maintenance#')])
+
+    def test_the_passes_counts_compare_two_probes(self):
+        # F12: two passes, each its own kick; the first ends on its deadline having removed part, the second the rest
+        h = v0_history(probe=None)
+        h.op('snapshot_delete', 'v1', {'name': 's1x', 'via': 'holder'}, ms=20)
+        h.probe('v1', counts={'planned_chunks': 9000, 'removed_chunks': 5000, 'removed_roots': 1, 'removed_segments': 40}, deadline=True)
+        h.observe('v1')
+        h.op('snapshot_delete', 'v1', {'name': 's11', 'via': 'holder'}, ms=20)
+        h.probe('v1', counts={'planned_chunks': 4000, 'removed_chunks': 4000, 'removed_roots': 2, 'removed_segments': 30}, deadline=False)
+        h.observe('v1')
+        rows = vt.rows_of(h.recs, 'r1')
+        by = rows_by_op(rows)
+        cols = ('planned_chunks', 'removed_chunks', 'removed_roots', 'removed_segments', 'pass_deadline_hit')
+        self.assertEqual(tuple(by[('v1', 'maintenance#1')][c] for c in cols), (9000, 5000, 1, 40, True))
+        self.assertEqual(tuple(by[('v1', 'maintenance#2')][c] for c in cols), (4000, 4000, 2, 30, False))
+        # never fitted; no other row carries them
+        for c in cols:
+            self.assertIn(c, vt.COLUMNS)
+            self.assertNotIn(c, vt.NUMERIC)
+            self.assertEqual({r[c] for r in rows if not r['op'].startswith('maintenance#')}, {NR}, c)
+        # an unattributed probe's counts may be the next pass's: shown unattributed; an unknown one: not reported
+        h = Hist()
+        h.header()
+        h.op('create', 'v1', {'size_bytes': 1 << 30})
+        h.op('snapshot_delete', 'v1', {'name': 's1'})
+        h.probe('v1', attributed=False, baseline_from='first poll')
+        h.op('snapshot_delete', 'v1', {'name': 's2'})
+        h.probe('v1', outcome='unknown')
+        by = rows_by_op(vt.rows_of(h.recs, 'r1'))
+        self.assertEqual({by[('v1', 'maintenance#1')][c] for c in cols}, {'unattributed'})
+        self.assertEqual({by[('v1', 'maintenance#2')][c] for c in cols}, {NR})
 
     def test_an_unknown_probe_reports_no_measure(self):
         r = rows_by_op(vt.rows_of(v0_history(probe='unknown').recs, 'r1'))[('v1', 'maintenance#1')]
