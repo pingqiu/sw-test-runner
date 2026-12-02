@@ -395,6 +395,43 @@ class DefiniteChangeWithUndecidedExpiry(unittest.TestCase):
             self.assertEqual(v['verdict'], want, v)
             self.assertTrue(any('v2' in x and text in x for x in v['findings']), v)
 
+    def refusals(self, gen, counters):
+        """The history above with v2's HEAD at `gen` after its refusal and,
+        when counters, the holder's typed HEAD-write counters bracketing
+        both v2 observations (holder_pre and holder, the same process, no
+        unknown outcome): before nothing counted, after one clean-end."""
+        NEG = {'expect': 'refused'}
+        clean = {'workspace': {'exit': 0, 'text': self.ws(self.E, 2)}, 'dirs': WS['dirs'], 'snapshots': []}
+        before = dict(clean)
+        later = {'workspace': {'exit': 0, 'text': self.ws(self.R + 40 * self.S, 5)}, 'dirs': WS['dirs'], 'snapshots': []}
+        if counters:
+            zero = {'process_id': 'p1', 'head_writes': {}, 'unknown_outcome': {}, 'last_pass': None, 'passes_ok': 0}
+            before = dict(before, holder=dict(zero), holder_pre=dict(zero))
+            one = dict(zero, head_writes={'clean-end': 1})
+            later = dict(later, holder=dict(one), holder_pre=dict(one))
+        recs = history(('obs', 'v0', 1, FILES, clean), ('obs', 'v0', 1, FILES, clean),
+                       ('obs', 'v1', 4, FILES, clean), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 4, FILES, clean),
+                       ('obs', 'v2', 4, FILES, before), ('write', 'v2', NEG, 'refused'), ('obs', 'v2', gen, FILES, later))
+        self.wall(recs, 'v2')
+        return hc.check(dump(recs))['C5']
+
+    def test_red_a_change_explained_away_leaves_the_expiry_undecided(self):
+        # HEAD 4 -> 5 that the holder's own clean-end explains: the HEAD
+        # difference leaves as explained, the expiry stays level-ambiguous:
+        # the pair is not judged, adds no coverage, and C5 is not PASS.
+        v = self.refusals(5, True)
+        self.assertTrue(any('HEAD generation +1 explained' in x for x in v['findings']), v)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('limit ordinary write: 1 of 2 refusal(s) judged', v['findings'])
+        self.assertTrue(any('v2' in x and 'format level' in x for x in v['findings']), v)
+
+    def test_red_an_expiry_only_refusal_is_unknown_not_a_pass(self):
+        v = self.refusals(4, False)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('limit ordinary write: 1 of 2 refusal(s) judged', v['findings'])
+        self.assertTrue(any('v2' in x and 'format level' in x for x in v['findings']), v)
+
 
 class FreshAndLegacyTwins(unittest.TestCase):
     """The same history twice, once a fresh cluster (the master answers
