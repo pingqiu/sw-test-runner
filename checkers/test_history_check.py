@@ -1771,18 +1771,19 @@ class HeadCounters(unittest.TestCase):
 
 class RestoreReplay(unittest.TestCase):
     """The architect's ruling on #201: a restore refused with the
-    foreign-source text (outcomes.json, product #710) is a refusal only the
+    foreign-source code (outcomes.json restore_source_not_own, product #710;
+    the result's typed code, never the detail's text) is a refusal only the
     first time; after an earlier attempt of the same target answered
     unknown (Unavailable among them) or never completed, the refusal removes
     that attempt's record, so every checker reads it as unknown and places
     it by the observation (product_block.replay_refusals)."""
-    TEXT = 'not_admitted: rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume\'s chunks: "v10-s1"'
+    TEXT = 'restore_source_not_own: rpc error: code = FailedPrecondition desc = restore target: layout: snapshot names another volume\'s chunks: "v10-s1"'
     NONE = {'show_error': {'exit': 2, 'code': 'bad_request',
                            'message': 'resolve --volume "v2" at the master: rpc error: code = NotFound desc = volume not found'},
             'dirs': [], 'workspace': {'exit': 1, 'text': [''], 'stderr': ['workspace show: workspace show: workspace move requires an existing RF1 volume']}}
     RESTORE = {'source': 'v1', 'snapshot': 's1', 'expect': 'refused'}
 
-    def check(self, earlier=None, target='v2', text=None):
+    def check(self, earlier=None, target='v2', text=None, code='restore_source_not_own'):
         steps = list(BASE)
         if earlier:
             steps += [('obs', 'v2', 4, None), ('restore', earlier[0], self.RESTORE, earlier[1])]
@@ -1792,7 +1793,8 @@ class RestoreReplay(unittest.TestCase):
             if r['kind'] == 'observe' and r['volume'] == 'v2':
                 r['result'] = dict(self.NONE)
             if r['kind'] == 'complete' and r['verb'] == 'restore':
-                r['result'] = {'detail': (text or self.TEXT) if r['outcome'] == 'refused' else 'remote_unavailable: create volume: created, store not ready; retry'}
+                r['result'] = ({'detail': text or self.TEXT, 'code': code} if r['outcome'] == 'refused'
+                               else {'detail': 'remote_unavailable: create volume: created, store not ready; retry', 'code': 'remote_unavailable'})
         return hc.check(dump(recs))
 
     def test_a_first_refusal_of_a_target_is_judged_a_refusal(self):
@@ -1817,8 +1819,15 @@ class RestoreReplay(unittest.TestCase):
             self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), (earlier, v['C5']))
 
     def test_another_refusal_text_after_an_unknown_attempt_is_not_reread(self):
-        v = self.check(earlier=('v2', 'unknown'), text='not_admitted: rpc error: code = FailedPrecondition desc = something else')
+        v = self.check(earlier=('v2', 'unknown'), text='not_admitted: rpc error: code = FailedPrecondition desc = something else', code='not_admitted')
         self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), v['C5'])
+
+    def test_red_the_foreign_source_text_without_its_code_is_not_reread(self):
+        # The text alone (the generic not_admitted the product answered before
+        # its typed code, or a record without a code) is never matched.
+        for code in ('not_admitted', None):
+            v = self.check(earlier=('v2', 'unknown'), code=code)
+            self.assertTrue(any('refusal(s) judged' in x for x in v['C5']['findings']), (code, v['C5']))
 
 
 class C6(unittest.TestCase):
@@ -2082,8 +2091,8 @@ class C6(unittest.TestCase):
         return hc.check(dump(recs))['C6']
 
     def test_the_recovery_terms_are_the_pages_two_constants(self):
-        self.assertEqual(hc.RECOVERY['regrant'], (65, 'docs/volume-lifecycle.md:352-356'))
-        self.assertEqual(hc.RECOVERY['start_wait'], (30, 'docs/volume-lifecycle.md:368-370'))
+        self.assertEqual(hc.RECOVERY['regrant'], (65, 'docs/volume-lifecycle.md:364-368'))
+        self.assertEqual(hc.RECOVERY['start_wait'], (30, 'docs/volume-lifecycle.md:385-387'))
 
     def timed(self, restart_at, healthy_at, *between):
         """Kill completed at t=0, restart completed at t=restart_at, the
@@ -3697,9 +3706,9 @@ class AcrossMasterRestart(unittest.TestCase):
         self.assertEqual({s['state']: s['renews'] for s in row['states']}, {'granted': True, 'revoking': False, 'expired': False})
         self.assertEqual((row['no_restart_ttl_factor'], row['skew_seconds'], row['expired_state'], row['validity']),
                          (1.5, 20, 'expired', 'host validity_ns at query'))
-        for cite in ('core/authority/workspace_lease_view.go:306', ':455', 'core/authority/authority.go:257'):
+        for cite in ('core/authority/workspace_lease_v100.go:123', ':166', 'core/authority/authority.go:270'):
             self.assertIn(cite, row['no_restart_cite'])
-        for cite in ('core/authority/workspace_lease_view.go:154-157', 'cmd/blockmaster/main.go:138'):
+        for cite in ('core/authority/workspace_lease_view.go:176-179', 'cmd/blockmaster/main.go:141'):
             self.assertIn(cite, row['skew_cite'])
         for seed in (lambda r: r.update(ttl_seconds='30'), lambda r: r.update(slack_seconds=-1), lambda r: r.update(ceiling='none'),
                      lambda r: r['states'][0].update(renews='yes'), lambda r: r['states'].append(dict(r['states'][1])),
@@ -3791,7 +3800,7 @@ class ReleaseOnDelete(unittest.TestCase):
         checks = json.loads((Path(hc.__file__).resolve().parent.parent / 'packs' / 'v3block' / 'product' / 'checks.json').read_text(encoding='utf-8'))
         row = checks['observation']['release_on_delete']
         self.assertEqual((row['verb'], row['restored_by'], row['part'], row['moves'], row['per_release']), ('delete', 'restore', 'head', 'gen', 1))
-        for cite in ('delete.go:176-183', 'head.go:519-539', 'INV-SNAPK-RELEASE-001'):
+        for cite in ('delete.go:184-191', 'head.go:699-734', 'INV-SNAPK-RELEASE-001'):
             self.assertIn(cite, row['cite'])
         for seed in (lambda r: r.update(part='files'), lambda r: r.update(moves='epoch'), lambda r: r.update(per_release=0),
                      lambda r: r.update(outcomes=['ok', 'refused']), lambda r: r.update(restored_outcomes=['ok', 'unknown']),
@@ -4135,7 +4144,7 @@ class ExpiredLeaseObservation(unittest.TestCase):
         got = hc.PRODUCT.observation_findings(self.obs('expired', self.END + 10 * self.S + 1))
         self.assertEqual(len(got), 1, got)
         self.assertIn('lease state expired, but its printed expiry', got[0])
-        self.assertIn('workspace_lease_view.go:154-157', got[0])
+        self.assertIn('workspace_lease_view.go:176-179', got[0])
 
     def test_the_rule_reads_the_end_not_the_start_and_needs_from_wall_ns(self):
         # 3 s between start and end: an expiry 2 s past start + skew/2 is fine

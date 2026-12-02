@@ -768,6 +768,12 @@ func TestGeneratorShadowFollowsTheDocumentedRefusals(t *testing.T) {
 	if !has(g.negatives(), "v3_op_restore", "g2", limRestoreTarget, "target_volume", "g3") {
 		t.Error("no negative restore from a restore target's snapshot")
 	}
+	// Refused (restore_source_not_own): nothing changed, the name stays free.
+	before := g.vols["g3"].state
+	g.Learn(neg(op("v3_op_restore", "g2", "snapshot", "g2-s1", "target_volume", "g3"), limRestoreTarget), tr.OutcomeRefused)
+	if g.vols["g3"].state != before || before == stBound {
+		t.Errorf("a refused restore from a target's snapshot bound the name: %q (was %q)", g.vols["g3"].state, before)
+	}
 	drive(g, neg(op("v3_op_restore", "g2", "snapshot", "g2-s1", "target_volume", "g3"), limRestoreTarget))
 	if g.vols["g3"].state != stBound || g.vols["g2"].state != stServing || has(g.ordinary(), "v3_op_create", "g3", "") {
 		t.Errorf("a restore from a target's snapshot answered unknown: target %q (want bound), source %q (want serving)",

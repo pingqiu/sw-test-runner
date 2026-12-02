@@ -1730,10 +1730,13 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		if action == "" {
 			action = a.Verb
 		}
-		out, detail, effect := DecodeErrorBody(x.Lookup, action, d.Path, stdout, code)
+		out, errCode, detail, effect := DecodeErrorBody(x.Lookup, action, d.Path, stdout, code)
 		res := map[string]any{}
 		if detail != "" {
 			res["detail"] = detail
+		}
+		if errCode != "" {
+			res["code"] = errCode // the body's typed code: a checker reads it, never the detail's text
 		}
 		if effect != nil {
 			res["effect"] = effect
@@ -1908,10 +1911,11 @@ func decodeSelf(d Decode, s *scope, stdout string, code int) (map[string]any, st
 // DecodeErrorBody maps one call's exit code and JSON error body to an
 // outcome: exit 0 ok; a code the table refuses for (action, path), refused,
 // or refused_effect with its documented effect; every other answer
-// unknown. The detail is "code: message", or why there is no code.
-func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (string, string, map[string]any) {
+// unknown. The detail is "code: message", or why there is no code; the
+// body's code is also returned as it is ("" when there is no body).
+func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (string, string, string, map[string]any) {
 	if code == 0 {
-		return tr.OutcomeOK, "", nil
+		return tr.OutcomeOK, "", "", nil
 	}
 	var e struct {
 		Code      string `json:"code"`
@@ -1919,13 +1923,13 @@ func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (
 		Retryable bool   `json:"retryable"`
 	}
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &e) != nil || e.Code == "" {
-		return tr.OutcomeUnknown, fmt.Sprintf("exit %d without an error body", code), nil
+		return tr.OutcomeUnknown, "", fmt.Sprintf("exit %d without an error body", code), nil
 	}
 	out, effect := lookup(action, path, e.Code, e.Message)
 	if out != tr.OutcomeRefusedEffect {
 		effect = nil
 	}
-	return out, e.Code + ": " + e.Message, effect
+	return out, e.Code, e.Code + ": " + e.Message, effect
 }
 
 // ShellQuote leaves s bare only when every byte is plainly safe for a POSIX

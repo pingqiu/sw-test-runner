@@ -379,7 +379,7 @@ func chunkOutcome(op opPath, stdout string, code int) (string, string) {
 }
 
 func chunkOutcomeIn(t outcomeTable, op opPath, stdout string, code int) (string, string) {
-	out, detail, _ := declared.DecodeErrorBody(t.lookupFunc(), op.action, op.path, stdout, code)
+	out, _, detail, _ := declared.DecodeErrorBody(t.lookupFunc(), op.action, op.path, stdout, code)
 	return out, detail
 }
 

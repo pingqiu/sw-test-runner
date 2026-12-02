@@ -609,7 +609,7 @@ func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep
 				outcome = tr.OutcomeUnknown
 			}
 		case "error_body":
-			outcome, detail, _ = DecodeErrorBody(x.Lookup, action, j.Path, stdout, code)
+			outcome, _, detail, _ = DecodeErrorBody(x.Lookup, action, j.Path, stdout, code)
 		case "exit_code":
 			if code != 0 {
 				outcome, _ = x.Lookup(action, j.Path, strconv.Itoa(code), "")

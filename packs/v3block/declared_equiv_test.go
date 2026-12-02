@@ -164,6 +164,7 @@ func checkEquivalentAs(t *testing.T, action string, frozen tr.ActionHandlerFunc,
 	h := blockActions.Handler(action)
 	for _, c := range cases {
 		want, got := runEq(t, frozen, c, false), runEq(t, h, c, true)
+		withErrorCode(c, &want)
 		if expect != nil {
 			expect(c, &want)
 		}
@@ -186,6 +187,33 @@ func checkEquivalentAs(t *testing.T, action string, frozen tr.ActionHandlerFunc,
 		}
 		if len(want.calls) == 0 && want.err == nil {
 			t.Errorf("%s %s: the case issued no command", action, c.name)
+		}
+	}
+}
+
+// withErrorCode is the deliberate change every declared error_body action
+// makes since the frozen handlers: a failed answer's complete also records
+// the error body's typed code as code, beside its "code: message" detail.
+// The code is one an answer of the case sent in its JSON body (an exit
+// code's body, or the body before an HTTP status line).
+func withErrorCode(c eqCase, r *eqRun) {
+	sent := map[string]bool{}
+	for _, rule := range c.rules {
+		for _, a := range rule.answers {
+			line, _, _ := strings.Cut(strings.TrimSpace(a.out), "\n")
+			var body struct {
+				Code string `json:"code"`
+			}
+			if json.Unmarshal([]byte(line), &body) == nil && body.Code != "" {
+				sent[body.Code] = true
+			}
+		}
+	}
+	for i := range r.records {
+		rec := &r.records[i]
+		d, _ := rec.Result["detail"].(string)
+		if code, _, ok := strings.Cut(d, ": "); rec.Kind == tr.HistoryComplete && ok && sent[code] {
+			rec.Result["code"] = code
 		}
 	}
 }
@@ -272,7 +300,7 @@ func TestDeclaredSnapshotEquivalent(t *testing.T) {
 	}
 	cases = append(cases, commonErrorCases(p, on(eqAnswer{}))...)
 	// The deliberate change since the frozen handler: the snapshot is a
-	// retried action (docs/operator-guide.md:220-225), so its invocation
+	// retried action (docs/operator-guide.md:411-416), so its invocation
 	// names its request and its attempt, and its log line the attempt.
 	checkEquivalentAs(t, "v3_op_snapshot", v3OpSnapshotFrozen, cases, asSnapshotAttempt)
 }

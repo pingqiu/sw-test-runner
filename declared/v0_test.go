@@ -146,10 +146,19 @@ func TestErrorBodyRecordsTheOKAnswer(t *testing.T) {
 	if out != tr.OutcomeOK || !strings.HasPrefix(res["ok_body_unread"].(string), "the ok answer is not a JSON object") || len(res) != 1 {
 		t.Fatalf("unreadable body: %s %v", out, res)
 	}
-	// A refusal records only its detail: no ok fields from an error body.
+	// A refusal records its detail and the body's typed code (what a checker
+	// reads, never the detail's text): no ok fields from an error body.
 	out, res = run(answer{out: `{"code":"nope","message":"m","stats":{"candidateChunks":1}}`, code: 1})
-	if out != tr.OutcomeRefused || len(res) != 1 || res["detail"] != "nope: m" {
+	if out != tr.OutcomeRefused || len(res) != 2 || res["detail"] != "nope: m" || res["code"] != "nope" {
 		t.Fatalf("refusal: %s %v", out, res)
+	}
+	// An unknown answer's code is recorded too (in_progress has no row).
+	if out, res = run(answer{out: `{"code":"in_progress","message":"upgrade_compare compared 3 of 16 chunks","retryable":true}`, code: 1}); out != tr.OutcomeUnknown || res["code"] != "in_progress" {
+		t.Fatalf("unknown code: %s %v", out, res)
+	}
+	// No body, no code.
+	if out, res = run(answer{out: "boom", code: 1}); out != tr.OutcomeUnknown || res["code"] != nil {
+		t.Fatalf("no body: %s %v", out, res)
 	}
 }
 
