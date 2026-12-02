@@ -41,6 +41,10 @@ jobs:
         env:
           PRODUCT_SRC: ${{ github.workspace }}/product-src
         run: go test ./packs/v3block/ -run 'TestCitations|TestConnectMatchesThePageAtThePin' -count=1 -v
+      - name: the M1 filer driver's product side, built and tested inside the product checkout
+        env:
+          PRODUCT_SRC: ${{ github.workspace }}/product-src
+        run: go test ./cmd/m1-filer/ -run 'TestProductSide' -count=1 -v
 
   build-matrix:
     strategy:

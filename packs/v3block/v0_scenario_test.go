@@ -31,6 +31,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			}
 			s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
 			s.Env["pattern"], s.Env["build_tags"], s.Env["verify_timeout_minutes"] = pattern, "swblock_lab_bigvol", "120"
+			s.Env["delete_extra_deadline_seconds"] = "1800"
 			s.Env["size_bytes"], s.Env["durable_blocks"], s.Env["chunks"] = "1099511627776", "268435456", "262144"
 			s.Env["bundle_dir"], s.Env["artifacts_dir"], s.Env["run_id"] = "/bundle", "/bundle/artifacts", "run-1"
 			var mu sync.Mutex
@@ -208,6 +209,10 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				case "v3_op_fill":
 					if st.params["chunks"] != "262144" || st.params["round"] != "p2" || st.params["io_seconds"] != "7200" {
 						t.Errorf("fill params %v", st.params)
+					}
+				case "v3_op_delete":
+					if st.params["extra_deadline_seconds"] != "1800" {
+						t.Errorf("delete params %v: the lab cohort's extra deadline not passed", st.params)
 					}
 				case "v3_op_cut":
 					if st.params["timeout_seconds"] != "300" {
