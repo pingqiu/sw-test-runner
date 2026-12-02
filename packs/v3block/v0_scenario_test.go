@@ -116,7 +116,8 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			r := tr.NewRegistry()
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_run_header", "v3_op_spec", "v3_op_create", "v3_op_attach",
 				"v3_op_fill", "v3_op_write", "v3_op_cut", "v3_op_snapshot", "v3_op_kill_term", "v3_op_restart_holder", "v3_op_restore", "v3_op_verify",
-				"v3_op_stop_master", "v3_op_restart", "v3_op_healthy", "v3_op_stop", "v3_op_delete", "v3_op_release", "v3_op_snapshot_delete", "v3_op_observe", "v3_op_await"} {
+				"v3_op_stop_master", "v3_op_restart", "v3_op_healthy", "v3_op_stop", "v3_op_delete", "v3_op_release", "v3_op_snapshot_delete", "v3_op_observe", "v3_op_await",
+				"v3_op_await_maintenance"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -165,7 +166,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			}
 			want = append(want, "v3_op_cut v1", "v3_op_write v1", "v3_op_cut v1", "v3_op_verify v1", "v3_op_snapshot v1",
 				"v3_op_kill_term blockvolume:0", "v3_op_restart_holder blockvolume:0", "v3_op_cut v1",
-				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1")
+				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await_maintenance v1", "v3_op_await v1")
 			for k := 2; k <= 11; k++ {
 				want = append(want, "v3_op_write v1", "v3_op_snapshot v1")
 			}
@@ -207,11 +208,16 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				n++
 				before := i - 1
 				if st.action == "v3_op_await" {
-					// A cleaning: the snapshot delete that kicks the pass, then its wait.
-					if steps[i-1].action != "v3_op_snapshot_delete" || steps[i-1].params["volume"] != vol {
+					// A cleaning: the snapshot delete that kicks the pass, then its wait (the first one with the
+					// runner's probe of that pass between them).
+					d := i - 1
+					if steps[d].action == "v3_op_await_maintenance" {
+						d--
+					}
+					if steps[d].action != "v3_op_snapshot_delete" || steps[d].params["volume"] != vol {
 						t.Errorf("await %d does not follow a snapshot delete of %s", i, vol)
 					}
-					before = i - 2
+					before = d - 1
 				}
 				if pairedCut(i) {
 					before = i - 2 // the loaded write beside it comes first
@@ -234,7 +240,8 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			// window of each holds that operation alone; a cleaning's
 			// snapshot delete is followed by its await instead.
 			for i, st := range steps {
-				if !strings.HasPrefix(st.action, "v3_op_") || st.action == "v3_op_spec" || st.action == "v3_op_observe" || st.action == "v3_op_healthy" || st.action == "v3_op_await" {
+				if !strings.HasPrefix(st.action, "v3_op_") || st.action == "v3_op_spec" || st.action == "v3_op_observe" || st.action == "v3_op_healthy" || st.action == "v3_op_await" ||
+					st.action == "v3_op_await_maintenance" {
 					continue
 				}
 				vol := st.params["volume"]
@@ -246,10 +253,14 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				}
 				before, after := i-1, i+1
 				if st.action == "v3_op_snapshot_delete" {
-					if steps[i+1].action != "v3_op_await" {
+					a := i + 1
+					if steps[a].action == "v3_op_await_maintenance" {
+						a++
+					}
+					if steps[a].action != "v3_op_await" {
 						t.Errorf("snapshot delete %d is not followed by its await", i)
 					}
-					after = i + 2
+					after = a + 1
 				}
 				// A loaded pair, the write and the cut that ran beside it, lies
 				// between observations as one.
@@ -317,6 +328,13 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 					afterDelete := i > 0 && steps[i-1].action == "v3_op_delete"
 					if (st.params["files"] == "skipped") == afterDelete || st.params["peaks"] != "reset" {
 						t.Errorf("observe %d of %s: files %q, peaks %q (after a delete: %v)", i, st.params["volume"], st.params["files"], st.params["peaks"], afterDelete)
+					}
+				case "v3_op_await_maintenance":
+					// the runner-timed probe of the one pass the first snapshot delete (s1) kicks: right after it,
+					// 100 ms polls bounded by the cleaning wait, timed from the delete's invoke
+					if i < 1 || steps[i-1].action != "v3_op_snapshot_delete" || steps[i-1].params["name"] != "s1" || st.params["volume"] != "v1" ||
+						st.params["every_ms"] != "100" || st.params["within_seconds"] != s.Env["cleaning_wait"] || st.params["since"] != "" {
+						t.Errorf("maintenance probe %d: %v (after %v)", i, st.params, steps[i-1])
 					}
 				case "v3_op_await":
 					if st.params["field"] != "holder.passes_ok" || st.params["start"] != "last" || st.params["observe_files"] != "skipped" || st.params["observe_peaks"] != "read" || st.params["every_seconds"] != "1" {

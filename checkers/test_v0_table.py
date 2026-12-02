@@ -102,6 +102,19 @@ class Hist:
                           'from_mono_ns': self.t - ms * 1000000, 'mono_ns': self.t,
                           'result': {'verify': {'exit': code, 'text': ['{"Complete":true}']}, 'verify_depth': depth}})
 
+    def probe(self, vol, outcome='ok', elapsed_ns=1234567890, pass_ns=987654321):
+        """The runner-timed probe of the pass a snapshot delete kicked (v3_op_await_maintenance): one observe record
+        await_maintenance; elapsed_ns its upper bound (from the delete's invoke to the poll that saw the pass), pass_ns
+        the product's own start-to-end when a poll saw the pass running (None: not seen)."""
+        res = {'volume': vol, 'outcome': outcome, 'trigger': 'snapshot_delete', 'every_ms': 100, 'within_seconds': 1800, 'polls': 12,
+               'passes_ok_before': 0, 'passes_ok_after': 1 if outcome == 'ok' else 0}
+        if outcome == 'ok':
+            res.update(trigger_mono_ns=self.t - 20000000, observed_mono_ns=self.t + elapsed_ns - 20000000, elapsed_ns=elapsed_ns,
+                       pass_at_ns=9, pass_start_ns=None if pass_ns is None else 9 - pass_ns, pass_ns=pass_ns, error='', planned=4, removed=4)
+        else:
+            res['why'] = 'no new pass within 1800s'
+        self._add({'kind': 'observe', 'client': 'runner', 'verb': 'await_maintenance', 'volume': vol, 'result': res}, dt=0)
+
     def await_pass(self, vol, outcome='ok'):
         self._add({'kind': 'observe', 'client': 'runner', 'verb': 'await', 'volume': vol,
                    'result': {'volume': vol, 'field': 'holder.passes_ok', 'from': '0', 'to': '1', 'tries': 2, 'outcome': outcome, 'start': 'last'}}, dt=30 * 1000000)
@@ -119,8 +132,9 @@ LC = {'CandidateChunks': 7, 'UploadedChunks': 6, 'BarrierPauseNs': 2500000}
 PASS = {'atNs': 9, 'planned': 4, 'plannedChunks': 2, 'plannedRoots': 1, 'plannedSegments': 1}
 
 
-def v0_history(size=1 << 40, pattern='perchunk', wall=1.0, tags='swblock_lab_bigvol'):
-    """The scenario's ruled operations, each between observations."""
+def v0_history(size=1 << 40, pattern='perchunk', wall=1.0, tags='swblock_lab_bigvol', probe='ok'):
+    """The scenario's ruled operations, each between observations; probe: the first cleaning's maintenance probe
+    outcome (None: no probe)."""
     h = Hist()
     h.header(pattern, tags)
     chunks = size // (4 * MIB)
@@ -154,6 +168,8 @@ def v0_history(size=1 << 40, pattern='perchunk', wall=1.0, tags='swblock_lab_big
     h.observe('v1', cut_seq=1, last_cut=LC, head=420, heap=95 * MIB, rss=310 * MIB, snaps=['s1'], hwm=320 * MIB)
     # Cleaning at N = 1: the snapshot delete, then the await of the pass.
     h.op('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, ms=20, finds=1)
+    if probe:
+        h.probe('v1', outcome=probe)
     h.observe('v1', cut_seq=1, last_cut=LC, head=330, hwm=330 * MIB, peaks='read')
     h.holders['v1'].update(passes=1, last_pass=PASS)
     h.observe('v1', cut_seq=1, last_cut=LC, head=330, hwm=350 * MIB, peaks='read')
@@ -192,11 +208,12 @@ class Rows(unittest.TestCase):
             ('v1', 'create#1', '-'), ('v1', 'attach#1', 'create'), ('v1', 'fill#1', 'attach'), ('v1', 'cut#1', 'fill'),
             ('v1', 'write#1', 'cut'), ('v1', 'cut#2', 'write'), ('v1', 'verify(bindings)#1', 'cut'), ('v1', 'snapshot#1', 'verify(bindings)'),
             ('v1', 'kill#1', 'snapshot'), ('v1', 'restart#1', 'kill'), ('v1', 'cut#3', 'restart'), ('v1', 'snapshot_delete#1', 'cut'),
-            ('v1', 'clean#1', 'snapshot_delete'), ('v2', 'restore#1', '-'), ('v2', 'attach#1', 'restore'),
+            ('v1', 'maintenance#1', 'snapshot_delete'), ('v1', 'clean#1', 'snapshot_delete'), ('v2', 'restore#1', '-'), ('v2', 'attach#1', 'restore'),
             ('v1', 'kill#2', 'clean'), ('v1', 'restart#2', 'kill'), ('v2', 'stop#1', 'attach'), ('v2', 'delete#1', 'stop')])
         # Every window is proved but the snapshot delete's: the await of the
         # pass it kicked starts in it (its first try is that window's end).
-        self.assertEqual([(r['op'], r['window']) for r in self.rows if r['window'] != 'proved'], [('snapshot_delete#1', 'shared with: await')])
+        self.assertEqual([(r['op'], r['window']) for r in self.rows if r['window'] != 'proved'],
+                         [('snapshot_delete#1', 'shared with: await'), ('maintenance#1', NR)])
 
     def test_s_pattern_measures_and_tags(self):
         for r in self.rows:
@@ -289,6 +306,53 @@ class Rows(unittest.TestCase):
         for r in self.rows:
             for k in ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes'):
                 self.assertEqual(r[k], NR, (r['op'], k))
+
+
+class MaintenanceProbe(unittest.TestCase):
+    """The runner-timed probe of the first cleaning's pass is its own row (op maintenance#N, measure pass_elapsed_ms:
+    the probe's elapsed_ns, an upper bound on the pass, and pass_ms: the product's own start-to-end when seen), and
+    changes no other row: no window, no fit, no 'after'."""
+
+    def test_the_probe_row(self):
+        rows = vt.rows_of(v0_history().recs, 'r1')
+        r = rows_by_op(rows)[('v1', 'maintenance#1')]
+        self.assertEqual((r['outcome'], r['pass_elapsed_ms'], r['pass_ms'], r['after'], r['S']), ('ok', 1234.568, 987.654, 'snapshot_delete', 1 << 40))
+        for k in ('wall_ms', 'window', 'candidates', 'pause_ms', 'cleaning', 'filer_store_total', 'holder_peak_mib', 'C', 'N'):
+            self.assertEqual(r[k], NR, k)
+        self.assertFalse(vt.eligible(r))
+        # every other row carries no pass measure
+        self.assertEqual({x['pass_elapsed_ms'] for x in rows if x['op'] != 'maintenance#1'}, {NR})
+        self.assertEqual({x['pass_ms'] for x in rows if x['op'] != 'maintenance#1'}, {NR})
+
+    def test_a_pass_not_seen_running_has_no_product_duration(self):
+        h = v0_history(probe=None)
+        rows = vt.rows_of(h.recs, 'r1')
+        self.assertNotIn(('v1', 'maintenance#1'), rows_by_op(rows))
+        h2 = Hist()
+        h2.header()
+        h2.observe('v1')
+        h2.op('create', 'v1', {'size_bytes': 1 << 30})
+        h2.op('snapshot_delete', 'v1', {'name': 's1'})
+        h2.probe('v1', pass_ns=None)
+        r = rows_by_op(vt.rows_of(h2.recs, 'r1'))[('v1', 'maintenance#1')]
+        self.assertEqual((r['pass_elapsed_ms'], r['pass_ms']), (1234.568, NR))
+
+    def test_an_unknown_probe_reports_no_measure(self):
+        r = rows_by_op(vt.rows_of(v0_history(probe='unknown').recs, 'r1'))[('v1', 'maintenance#1')]
+        self.assertEqual((r['outcome'], r['pass_elapsed_ms'], r['pass_ms']), ('unknown', NR, NR))
+
+    def test_red_the_probe_changes_no_other_row(self):
+        with_probe = [r for r in vt.rows_of(v0_history().recs, 'r1') if r['op'] != 'maintenance#1']
+        without = vt.rows_of(v0_history(probe=None).recs, 'r1')
+        self.assertEqual(len(with_probe), len(without))
+        for a, b in zip(with_probe, without):
+            for k in vt.COLUMNS:
+                self.assertEqual(a[k], b[k], (a['op'], k))
+
+    def test_the_columns(self):
+        self.assertIn('pass_elapsed_ms', vt.COLUMNS)
+        self.assertIn('pass_ms', vt.COLUMNS)
+        self.assertIn('pass_elapsed_ms', vt.NUMERIC)
 
 
 class NotReportedNeverZero(unittest.TestCase):
