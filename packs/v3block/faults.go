@@ -268,6 +268,12 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	if swapDir != "" {
 		argv = append([]string{strings.TrimRight(swapDir, "/") + "/" + path.Base(p.Argv[0])}, p.Argv[1:]...)
 	}
+	// The store format the run asked, against the binary this restart runs
+	// (a swapped one included: store_format.go).
+	storeFormat, version, ferr := startStoreFormat(ctx, node, argv[0])
+	if ferr != nil {
+		return tr.OutcomeRefused, map[string]any{"detail": ferr.Error() + ": nothing started"}
+	}
 	watch := ""
 	if stall > 0 {
 		watch = fmt.Sprintf("--stall %d ", stall)
@@ -281,6 +287,9 @@ func (e opEnv) restartMaster(ctx context.Context, actx *tr.ActionContext, node r
 	// across_master_restart).
 	startedWall := nowFn().UnixNano()
 	res := map[string]any{"name": name}
+	for k, v := range storeFormatValues(storeFormat, version) {
+		res[k] = v
+	}
 	// The identity spawn recorded, whatever its exit: it records before it waits.
 	after, lwhy := ledger(ctx, node, e.work)
 	started, found := latest(after, func(s string) bool { return s == name })
