@@ -186,6 +186,50 @@ func TestAwaitMaintenanceWithoutABaselineCountsFromTheFirstPoll(t *testing.T) {
 	if out["value"] != tr.OutcomeOK || r["baseline_from"] != "first poll" || r["pass_ns"] != 4000.0 {
 		t.Fatalf("%v %v", out, r)
 	}
+	// the first poll showed the pass running: the pass seen ending is that one, attributed to the delete
+	if r["attributed"] != true || r["attribution_why"] != nil {
+		t.Errorf("a pass running at the first poll is not attributed: %v", r)
+	}
+}
+
+// With no observation before the trigger, the baseline is the first poll. When it shows no pass running, a pass the
+// delete kicked that already ended is inside that baseline, and the pass the probe then sees may be the NEXT one: the
+// record says unattributed (attributed false, with why), whatever it times.
+func TestAwaitMaintenanceAFirstPollBaselineWithNoPassRunningIsUnattributed(t *testing.T) {
+	seed := func(h *tr.History) {
+		seq, _ := h.Invoke(tr.HistoryRecord{Client: "c1", Op: "SnapshotRemoval.DeleteSnap", Verb: "snapshot_delete", Volume: "v1"})
+		_ = h.Complete(seq, tr.OutcomeOK, nil)
+	}
+	n := (&fakeNode{}).on("status/durable",
+		maintStatus("P1", map[string]any{"passesOk": 4, "inProgress": false, "currentStartNs": 0, "lastPass": lastPass(900, "")}),
+		maintStatus("P1", map[string]any{"passesOk": 5, "inProgress": false, "currentStartNs": 0, "lastPass": lastPass(9000, "")}))
+	out, r, _ := probeRun(t, n, nil, seed)
+	if out["value"] != tr.OutcomeOK || r["baseline_from"] != "first poll" || r["attributed"] != false {
+		t.Fatalf("%v %v", out, r)
+	}
+	if why, _ := r["attribution_why"].(string); why == "" {
+		t.Errorf("no attribution_why: %v", r)
+	}
+	// a baseline from the observation before the delete is attributed
+	_, r, _ = probeRun(t, (&fakeNode{}).on("status/durable", maintStatus("P1", map[string]any{"passesOk": 4, "inProgress": false, "currentStartNs": 0, "lastPass": lastPass(900, "")})), nil, nil)
+	if r["attributed"] != true {
+		t.Errorf("an observation baseline is not attributed: %v", r)
+	}
+}
+
+// A pass that ended on the product's own pass deadline (its error the context's deadline) is marked: its removed
+// counts are what one bounded pass did, not the whole cleaning.
+func TestAwaitMaintenanceAPassThatHitItsDeadlineIsMarked(t *testing.T) {
+	for errText, want := range map[string]bool{"cleaning: context deadline exceeded": true, "": false, "busy: a cut session is open": false} {
+		n := (&fakeNode{}).on("status/durable", maintStatus("P1", map[string]any{"passesOk": 3, "inProgress": false, "currentStartNs": 0, "lastPass": lastPass(700, errText)}))
+		if errText == "" {
+			n = (&fakeNode{}).on("status/durable", maintStatus("P1", map[string]any{"passesOk": 4, "inProgress": false, "currentStartNs": 0, "lastPass": lastPass(700, "")}))
+		}
+		_, r, _ := probeRun(t, n, nil, nil)
+		if r["pass_deadline_hit"] != want {
+			t.Errorf("error %q: pass_deadline_hit %v, want %v", errText, r["pass_deadline_hit"], want)
+		}
+	}
 }
 
 func TestAwaitMaintenanceSinceAndParams(t *testing.T) {

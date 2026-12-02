@@ -102,12 +102,16 @@ class Hist:
                           'from_mono_ns': self.t - ms * 1000000, 'mono_ns': self.t,
                           'result': {'verify': {'exit': code, 'text': ['{"Complete":true}']}, 'verify_depth': depth}})
 
-    def probe(self, vol, outcome='ok', elapsed_ns=1234567890, pass_ns=987654321):
+    def probe(self, vol, outcome='ok', elapsed_ns=1234567890, pass_ns=987654321, attributed=True, baseline_from='observe before the trigger'):
         """The runner-timed probe of the pass a snapshot delete kicked (v3_op_await_maintenance): one observe record
         await_maintenance; elapsed_ns its upper bound (from the delete's invoke to the poll that saw the pass), pass_ns
         the product's own start-to-end when a poll saw the pass running (None: not seen)."""
         res = {'volume': vol, 'outcome': outcome, 'trigger': 'snapshot_delete', 'every_ms': 100, 'within_seconds': 1800, 'polls': 12,
-               'passes_ok_before': 0, 'passes_ok_after': 1 if outcome == 'ok' else 0}
+               'passes_ok_before': 0, 'passes_ok_after': 1 if outcome == 'ok' else 0, 'baseline_from': baseline_from}
+        if attributed is not None:
+            res['attributed'] = attributed
+            if not attributed:
+                res['attribution_why'] = 'the baseline is the first poll, which showed no pass running'
         if outcome == 'ok':
             res.update(trigger_mono_ns=self.t - 20000000, observed_mono_ns=self.t + elapsed_ns - 20000000, elapsed_ns=elapsed_ns,
                        pass_at_ns=9, pass_start_ns=None if pass_ns is None else 9 - pass_ns, pass_ns=pass_ns, error='', planned=4, removed=4)
@@ -336,6 +340,25 @@ class MaintenanceProbe(unittest.TestCase):
         h2.probe('v1', pass_ns=None)
         r = rows_by_op(vt.rows_of(h2.recs, 'r1'))[('v1', 'maintenance#1')]
         self.assertEqual((r['pass_elapsed_ms'], r['pass_ms']), (1234.568, NR))
+
+    def test_an_unattributed_probe_shows_no_pass_value(self):
+        # the first poll was the baseline and showed no pass running: the pass timed may be the next one
+        for kw in (dict(attributed=False, baseline_from='first poll'), dict(attributed=None, baseline_from='first poll')):
+            h = Hist()
+            h.header()
+            h.op('create', 'v1', {'size_bytes': 1 << 30})
+            h.op('snapshot_delete', 'v1', {'name': 's1'})
+            h.probe('v1', **kw)
+            r = rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'maintenance#1')]
+            self.assertEqual((r['outcome'], r['pass_elapsed_ms'], r['pass_ms']), ('ok', 'unattributed', 'unattributed'), kw)
+        # a first-poll baseline that saw the pass running is attributed: its values stand
+        h = Hist()
+        h.header()
+        h.op('create', 'v1', {'size_bytes': 1 << 30})
+        h.op('snapshot_delete', 'v1', {'name': 's1'})
+        h.probe('v1', attributed=True, baseline_from='first poll')
+        r = rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'maintenance#1')]
+        self.assertEqual((r['pass_elapsed_ms'], r['pass_ms']), (1234.568, 987.654))
 
     def test_an_unknown_probe_reports_no_measure(self):
         r = rows_by_op(vt.rows_of(v0_history(probe='unknown').recs, 'r1'))[('v1', 'maintenance#1')]
