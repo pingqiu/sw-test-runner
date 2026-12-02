@@ -154,6 +154,20 @@ type forceMoveJSON struct {
 // "typed" only when new_epoch, new_host and new_replica are all present;
 // lost_range_typed when lost_range is.
 func forceMoveTypedOutcome(request string, exit int, stdout, stderr string) (string, map[string]any) {
+	return forceMoveTyped(request, exit, stdout, stderr, true)
+}
+
+// forceMoveTypedOnly is forceMoveTypedOutcome for typed_answer all (rows 5
+// and 6: only typed fields decide): the barrier comes from the typed until
+// alone; an absent or invalid until records no barrier, and no printed
+// "admissible at" sentence is read.
+func forceMoveTypedOnly(request string, exit int, stdout, stderr string) (string, map[string]any) {
+	return forceMoveTyped(request, exit, stdout, stderr, false)
+}
+
+// forceMoveTyped maps a typed answer; textBarrier keeps the legacy
+// fallback to the printed barrier sentence (typed_answer true).
+func forceMoveTyped(request string, exit int, stdout, stderr string, textBarrier bool) (string, map[string]any) {
 	res := map[string]any{"exit": exit, "answer": "json"}
 	detail := strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
 	var a forceMoveJSON
@@ -214,12 +228,18 @@ func forceMoveTypedOutcome(request string, exit int, stdout, stderr string) (str
 	// typed until when the answer decodes and carries it, else from the
 	// printed "admissible at" text, as for the text answer.
 	both := stdout + "\n" + stderr
+	if !textBarrier {
+		both = ""
+	}
 	barrier := func() {
 		if decoded && a.Until != "" {
 			if t, err := time.Parse(time.RFC3339Nano, a.Until); err == nil {
 				res["reason"], res["admissible_at_ns"] = forceBarrierReason, t.UnixNano()
 				return
 			}
+		}
+		if !textBarrier {
+			return
 		}
 		if m := forceAdmissibleRE.FindStringSubmatch(both); m != nil {
 			res["reason"] = forceBarrierReason
@@ -351,7 +371,9 @@ func v3OpForceMove(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 		}
 		var out string
 		var res map[string]any
-		if typed && !dryRun {
+		if typed && !dryRun && typedPreview {
+			out, res = forceMoveTypedOnly(request, code, stdout, stderr)
+		} else if typed && !dryRun {
 			out, res = forceMoveTypedOutcome(request, code, stdout, stderr)
 		} else if dryRun && typedPreview {
 			out, res = forcePreviewTypedOutcome(code, stdout, stderr)

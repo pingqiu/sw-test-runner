@@ -171,3 +171,44 @@ func TestForcePreviewTypedNeedsABooleanAdmission(t *testing.T) {
 		t.Errorf("admitted false: %s, want refused", out)
 	}
 }
+
+// typed_answer all takes no barrier evidence from text: a refused move
+// whose typed until is absent or invalid records no barrier, whatever the
+// "admissible at" sentence says, and a rewritten barrier sentence changes
+// neither outcome nor fields (detail aside). A valid typed until is the
+// barrier. The legacy typed_answer true keeps its text fallback.
+func TestForceMoveTypedAllTakesNoBarrierFromText(t *testing.T) {
+	const body = `{"admitted":false,"until":"","code":"FailedPrecondition"}`
+	errs := []string{
+		"sw-block ops workspace force-move: refused by the master (nothing moved): lease\nsw-block ops workspace force-move: admissible at 2026-12-01T00:00:00Z, master clock (the lease horizon plus clock skew); wait, there is no bypass\n",
+		"sw-block ops workspace force-move: refused by the master (nothing moved): lease\nsw-block ops workspace force-move: admissible at 2027-01-01T09:30:00.5Z, master clock\n",
+		"sw-block ops workspace force-move: refused\nadmissible at not-a-time, master clock\n",
+		"sw-block ops workspace force-move: refused\n",
+	}
+	var first map[string]any
+	for i, e := range errs {
+		for _, body := range []string{body, `{"admitted":false,"until":"garbage","code":"FailedPrecondition"}`} {
+			out, res := forceMoveTypedOnly("v1-force-3", 1, body, e)
+			if out != tr.OutcomeRefused {
+				t.Fatalf("case %d: %s %v", i, out, res)
+			}
+			if _, ok := res["admissible_at_ns"]; ok || res["reason"] != "refused" {
+				t.Errorf("case %d %s: barrier evidence from text in typed mode: %v", i, body, res)
+			}
+			delete(res, "detail")
+			if first == nil {
+				first = res
+			} else if !reflect.DeepEqual(first, res) {
+				t.Errorf("case %d: the barrier sentence changed the fields: %v vs %v", i, first, res)
+			}
+		}
+	}
+	_, res := forceMoveTypedOnly("v1-force-3", 1, `{"admitted":false,"until":"2026-12-01T00:00:00Z","code":"FailedPrecondition"}`, errs[1])
+	if res["reason"] != "barrier" || res["admissible_at_ns"] != int64(1796083200000000000) {
+		t.Errorf("a valid typed until: %v", res)
+	}
+	_, legacy := forceMoveTypedOutcome("v1-force-3", 1, body, errs[0])
+	if legacy["reason"] != "barrier" {
+		t.Errorf("the legacy typed mode lost its text fallback: %v", legacy)
+	}
+}
