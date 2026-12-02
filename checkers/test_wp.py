@@ -271,7 +271,7 @@ class Count(unittest.TestCase):
 
 
 class Gating(unittest.TestCase):
-    """WP runs and is written always (r2.527 drops nothing) but decides a
+    """WP runs and is written always (the --only rule drops nothing) but decides a
     run's exit code only where a scenario names it."""
 
     def run_main(self, h, *args):
