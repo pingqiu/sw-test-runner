@@ -35,12 +35,18 @@ class H:
 
     def __init__(self):
         self.recs = []
+        self.offset = 0
 
     def add(self, r):
         r['seq'] = len(self.recs) + 1
-        r['mono_ns'] = r['seq'] * 1000000
+        r['mono_ns'] = r['seq'] * 1000000 + self.offset
         self.recs.append(r)
         return r
+
+    def wait(self, seconds):
+        """Let seconds pass on the history's clock before the next record."""
+        self.offset += int(seconds * 1000000000)
+        return self
 
     def op(self, verb, vol, args=None, outcome='ok', result=None):
         """An operation of verb on vol (a restart names its volume in args)."""
@@ -117,7 +123,7 @@ class H:
         return self.op('force_move', vol, {'target_host': target, 'target_server': target, 'dry_run': dry, 'request': vol + '-force-1', 'confirm': vol + '@1'}, outcome, res)
 
     def lines(self):
-        return [json.dumps(r) for r in self.recs + [{'seq': len(self.recs) + 1, 'kind': 'end', 'mono_ns': (len(self.recs) + 1) * 1000000}]]
+        return [json.dumps(r) for r in self.recs + [{'seq': len(self.recs) + 1, 'kind': 'end', 'mono_ns': (len(self.recs) + 1) * 1000000 + self.offset}]]
 
 
 def upgraded(v1_commit='ok', v2_restart_after_cut=False):
@@ -852,9 +858,10 @@ def finalize_cell(seed=None):
     last reported level, kept durably): v1 made by the old build on a-v1 and
     moved to b-v1 on the old build; v2 made on a-v2 by the new build (level
     0); the finalize refused with the typed hosts refusal naming b-v1
-    (serving v1 on the old build) and a-v1 (idle, last reported level 0);
-    v1's holder upgraded in place on b-v1 (level 0, a version-0 cut); a-v1
-    retired; the finalize ok, then already; v1 and v2 attached again at
+    (serving v1 on the old build) and a-v1 (its old holder ended moments
+    before); v1's holder upgraded in place on b-v1 (level 0, a version-0
+    cut); a wait past the freshness window (no retire); the finalize ok,
+    then already; v1 and v2 attached again at
     level 1 and cut (version 1); the master restarted, the finalize already;
     a typed dry run of a move of v1 to a-v1 (no old holder runs there),
     refused with no typed reason. seed(h, step) may replace a step."""
@@ -868,8 +875,8 @@ def finalize_cell(seed=None):
         h.finalize('refused', hosts=['a-v1', 'b-v1'])
     h.op('move', 'v1', {'from': 'b-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', NEW).obs('v1', 8, 0, level=0, assigned=0, epoch=3)
     h.op('cut', 'v1').obs('v1', 10, 0, level=0, assigned=0, epoch=3)
-    if not seed(h, 'retire a-v1'):
-        h.retire('a-v1')
+    if not seed(h, 'wait'):
+        h.wait(35)   # past the freshness window: the old holders' reports are stale
     if not seed(h, 'ok finalize'):
         h.finalize('ok')
     h.finalize('ok', already=True)
@@ -1049,34 +1056,40 @@ class GateRow6(unittest.TestCase):
         self.assertTrue(any('no old holder running there by the history' in f for f in v['findings']), v['findings'])
 
     def test_red_finalize_ok_with_a_serving_old_host(self):
+        # b-v1 serves v1 on the old build at the first finalize: answered ok
+        # it FAILS (a-v1's holder ended moments before: maybe, not judged).
         self.fails(finalize_cell(seed=lambda h, s: s == 'first finalize' and bool(h.finalize('ok'))),
-                   'answered ok with the old host(s) a-v1, b-v1, last reported at level 0')
+                   'answered ok with the host(s) b-v1, whose old holder serves a volume there')
 
-    def test_red_finalize_ok_with_an_idle_old_host(self):
-        # a-v1 idle (v1 moved off it), its last report level 0, not retired.
-        self.fails(finalize_cell(seed=lambda h, s: s == 'retire a-v1'), 'answered ok with the old host(s) a-v1, last reported at level 0')
+    def test_an_ok_finalize_within_the_window_after_the_old_holder_ended_is_unknown(self):
+        # No wait: b-v1's old holder ended at the in-place upgrade moments
+        # before the ok finalize; its level-0 report may still be fresh.
+        v = up(finalize_cell(seed=lambda h, s: s == 'wait').lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertFalse(any('answered ok with the host' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('whether its level-0 report was still fresh is not known' in f for f in v['findings']), v['findings'])
 
-    def test_red_the_last_level_survives_a_master_restart(self):
+    def test_a_master_restart_clears_an_ended_holders_report(self):
         def seed(h, s):
-            if s == 'retire a-v1':
+            if s == 'wait':
                 return True
             if s == 'ok finalize':
                 h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW}).finalize('ok')
                 return True
             return False
-        self.fails(finalize_cell(seed=seed), 'answered ok with the old host(s) a-v1, last reported at level 0')
+        v = up(finalize_cell(seed=seed).lines())
+        self.assertFalse(any('answered ok with the host' in f or 'still fresh is not known' in f for f in v['findings']), v['findings'])
 
-    def host_with_one_old_start(self, outcome, exited=False):
+    def host_with_one_old_start(self, outcome, exited=False, wait=0):
         # b-v9, a host with no earlier start: its only start, of v9 by the
-        # old build, answered outcome just before the ok finalize; exited:
-        # the start failed (its process exited, the exit status recorded;
-        # the history's outcome is unknown). A failed or unknown start may
-        # never have sent the heartbeat that records level 0.
+        # old build, answered outcome just before the ok finalize (after
+        # wait seconds); exited: the start failed (its process exited, the
+        # exit status recorded; the history's outcome is unknown).
         def seed(h, s):
             if s == 'ok finalize':
                 res = {'detail': 'blockvolume exited before serving', 'exit_status': 1, 'exit_ns': 1} if exited else {'detail': 'timeout'}
                 h.attach('v9', 'b-v9', OLD, outcome, **res)
-                h.finalize('ok')
+                h.wait(wait).finalize('ok')
                 return True
             return False
         return finalize_cell(seed=seed)
@@ -1084,27 +1097,20 @@ class GateRow6(unittest.TestCase):
     def test_an_ok_finalize_with_a_host_whose_latest_old_start_answered_unknown_is_unknown(self):
         v = up(self.host_with_one_old_start('unknown').lines())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertFalse(any('answered ok with the old host' in f for f in v['findings']), v['findings'])
-        self.assertTrue(any('whether it reported level 0 is not known' in f and 'b-v9' in f for f in v['findings']), v['findings'])
+        self.assertFalse(any('answered ok with the host' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('still fresh is not known' in f and 'b-v9' in f for f in v['findings']), v['findings'])
 
     def test_an_ok_finalize_with_a_host_whose_latest_old_start_failed_is_unknown(self):
         v = up(self.host_with_one_old_start('unknown', exited=True).lines())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertTrue(any('whether it reported level 0 is not known' in f and 'b-v9' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('still fresh is not known' in f and 'b-v9' in f for f in v['findings']), v['findings'])
+
+    def test_a_failed_old_start_long_before_does_not_block(self):
+        v = up(self.host_with_one_old_start('unknown', exited=True, wait=40).lines())
+        self.assertFalse(any('b-v9' in f and ('answered ok with the host' in f or 'still fresh' in f) for f in v['findings']), v['findings'])
 
     def test_red_an_ok_finalize_with_a_host_whose_latest_old_start_answered_ok(self):
-        self.fails(self.host_with_one_old_start('ok'), 'answered ok with the old host(s) b-v9, last reported at level 0')
-
-    def test_an_earlier_ok_old_start_keeps_the_host_old(self):
-        # a-v1's first old start (ok) reported level 0; a later failed old
-        # start there changes nothing: still old, the ok finalize FAILS.
-        def seed(h, s):
-            if s == 'retire a-v1':
-                h.op('move', 'v1', {'from': 'b-v1', 'to': 'b-v1'}).attach('v1', 'a-v1', OLD).attach('v1', 'a-v1', OLD, 'unknown', detail='x')
-                h.attach('v1', 'b-v1', NEW).obs('v1', 10, 0, level=0, assigned=0, epoch=3)
-                return True
-            return False
-        self.fails(finalize_cell(seed=seed), 'answered ok with the old host(s) a-v1')
+        self.fails(self.host_with_one_old_start('ok'), 'answered ok with the host(s) b-v9, whose old holder serves a volume there')
 
     def test_naming_a_host_whose_old_start_is_unknown_is_not_judged(self):
         # The first refusal: b-v9's only old start answered unknown, so
@@ -1124,12 +1130,12 @@ class GateRow6(unittest.TestCase):
                 h.attach('v9', 'b-v9', OLD, 'refused', detail='refused locally').finalize('ok')
                 return True
             return False
-        v = self.has_not(finalize_cell(seed=seed), 'answered ok with the old host')
+        v = self.has_not(finalize_cell(seed=seed), 'answered ok with the host')
         self.assertEqual(v['verdict'], 'PASS', v)
 
     def test_red_a_refusal_that_does_not_name_an_old_host(self):
         self.fails(finalize_cell(seed=lambda h, s: s == 'first finalize' and bool(h.finalize('refused', hosts=['a-v1']))),
-                   'refused without naming the old host(s) b-v1')
+                   'refused without naming the host(s) b-v1')
 
     def test_a_hosts_refusal_without_its_typed_reason_is_not_judged(self):
         def seed(h, s):
@@ -1241,8 +1247,8 @@ class GateRow6(unittest.TestCase):
 def siblings(order, restart=False, after=None):
     """Two holders on one server, node-b: vA by the old build and vB by the
     new build, started in order ('AB' or 'BA'); restart: the master
-    restarted after both; after(h): more steps (kills, moves, reports).
-    Then an ok finalize."""
+    restarted after both; after(h): more steps (kills, moves, waits). Then
+    an ok finalize."""
     h = H().header('finalize')
     h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)   # the run's first start: the old build
     h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'}).retire('a-v1')
@@ -1260,149 +1266,95 @@ def siblings(order, restart=False, after=None):
     return h
 
 
-class HostLevels(unittest.TestCase):
-    """Row 6's old hosts by their reports: a host is old while a report of
-    level 0 stands for a volume it still serves, and an idle host by the
-    level it last reported. Process cessation alone never promotes a host:
-    a kill or stop leaves the volume's placement and its report; only an
-    ok move away, an ok replacement start or a typed level observation
-    changes a report, and the host's last level changes only on a report.
-    A start whose build is not known proves no level."""
+class FinalizeBlockers(unittest.TestCase):
+    """Row 6's finalize blockers as the merged product decides them
+    (finalizeCheck): only a fresh report below 1 of a process holding a
+    volume blocks. A running old holder blocks (whatever its siblings run,
+    across a master restart); one that ended within the freshness window
+    may (UNKNOWN); one that ended earlier, or before a master start, an
+    idle host and a retired host do not."""
 
-    OLD_HOST = 'answered ok with the old host(s) node-b'
+    BLOCKS = 'answered ok with the host(s) node-b, whose old holder serves a volume there'
+    MAYBE = 'still fresh is not known'
 
     def v(self, h):
         return up(h.lines())
 
-    def hit(self, h, text=None):
-        v = self.v(h)
-        return v, any((text or self.OLD_HOST) in f for f in v['findings'])
+    def has(self, v, text):
+        return any(text in f and 'node-b' in f for f in v['findings'])
 
-    def test_red_old_then_new_sibling(self):
-        v, hit = self.hit(siblings('AB'))
-        self.assertTrue(hit, v['findings'])
-
-    def test_red_new_then_old_sibling(self):
-        v, hit = self.hit(siblings('BA'))
-        self.assertTrue(hit, v['findings'])
-
-    def test_red_the_old_sibling_survives_a_master_restart(self):
+    def test_red_a_running_old_holder_beside_a_new_one(self):
         for order in ('AB', 'BA'):
-            v, hit = self.hit(siblings(order, restart=True))
-            self.assertTrue(hit, (order, v['findings']))
+            v = self.v(siblings(order))
+            self.assertTrue(self.has(v, self.BLOCKS), (order, v['findings']))
 
-    def test_red_the_old_holder_killed_with_no_later_report(self):
-        # A kill leaves vA's placement and its level-0 report: still old.
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA')))
-        self.assertTrue(hit, v['findings'])
+    def test_red_a_running_old_holder_across_a_master_restart(self):
+        for order in ('AB', 'BA'):
+            v = self.v(siblings(order, restart=True))
+            self.assertTrue(self.has(v, self.BLOCKS), (order, v['findings']))
 
-    def test_red_both_killed_then_idle(self):
-        for ends in (('vA', 'vB'), ('vB', 'vA')):
-            def after(h, ends=ends):
-                for vol in ends:
-                    h.op('kill', vol)
-            v, hit = self.hit(siblings('AB', after=after))
-            self.assertTrue(hit, (ends, v['findings']))
+    def test_the_old_holder_killed_moments_before_is_unknown(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA')))
+        self.assertFalse(self.has(v, self.BLOCKS), v['findings'])
+        self.assertTrue(self.has(v, self.MAYBE), v['findings'])
 
-    def test_red_a_failed_or_unknown_kill_clears_nothing(self):
-        # A kill answered refused (nothing killed) or unknown (perhaps
-        # killed) is no certain end, and a kill clears no report anyway:
-        # FAIL, the old report standing.
-        for outcome in ('refused', 'unknown'):
-            v, hit = self.hit(siblings('AB', after=lambda h, o=outcome: h.op('kill', 'vA', None, o)))
-            self.assertTrue(hit, (outcome, v['findings']))
+    def test_the_old_holder_killed_past_the_window_does_not_block(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA').wait(31)))
+        self.assertFalse(self.has(v, self.BLOCKS) or self.has(v, self.MAYBE), v['findings'])
 
-    def test_an_unknown_move_away_makes_the_report_maybe(self):
-        # A move of the old vA answered unknown may have landed (then its
-        # report expires and the product rightly finalizes): node-b is maybe,
-        # the ok finalize UNKNOWN, not FAIL.
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'}, 'unknown')))
-        self.assertFalse(hit, v['findings'])
-        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+    def test_the_old_holder_killed_then_a_master_restart_does_not_block(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA').op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW})))
+        self.assertFalse(self.has(v, self.BLOCKS) or self.has(v, self.MAYBE), v['findings'])
 
-    def test_an_unknown_forced_move_away_makes_the_report_maybe(self):
-        v, hit = self.hit(siblings('AB', after=lambda h: h.force_move('vA', 'node-c', False, 'unknown')))
-        self.assertFalse(hit, v['findings'])
-        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+    def test_a_kill_answered_unknown_may_not_have_ended_it(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA', None, 'unknown').wait(40)))
+        self.assertFalse(self.has(v, self.BLOCKS), v['findings'])
+        self.assertTrue(self.has(v, self.MAYBE), v['findings'])
 
-    def test_an_ok_delete_removes_the_report(self):
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('delete', 'vA')))
-        self.assertFalse(hit, v['findings'])
-        self.assertFalse(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+    def test_red_a_kill_refused_ended_nothing(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA', None, 'refused').wait(40)))
+        self.assertTrue(self.has(v, self.BLOCKS), v['findings'])
 
-    def test_an_unknown_delete_makes_the_report_maybe(self):
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('delete', 'vA', None, 'unknown')))
-        self.assertFalse(hit, v['findings'])
-        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+    def test_an_ok_move_away_within_the_window_is_unknown_past_it_nothing(self):
+        mv = lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'})
+        v = self.v(siblings('AB', after=mv))
+        self.assertTrue(self.has(v, self.MAYBE), v['findings'])
+        v = self.v(siblings('AB', after=lambda h: mv(h).wait(31)))
+        self.assertFalse(self.has(v, self.BLOCKS) or self.has(v, self.MAYBE), v['findings'])
 
-    def test_red_a_refused_delete_keeps_the_report(self):
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('delete', 'vA', None, 'refused')))
-        self.assertTrue(hit, v['findings'])
-
-    def test_red_an_ok_move_away_with_no_later_report(self):
-        # vA's report leaves with its placement, but the host's last level
-        # changes only on a report: still old.
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'})))
-        self.assertTrue(hit, v['findings'])
-
-    def test_an_ok_move_away_then_a_new_report(self):
-        # vA moved away (ok), then vB started again by the new build: the
-        # host's report now holds only level 1.
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'}).attach('vB', 'node-b', NEW)))
-        self.assertFalse(hit, v['findings'])
-
-    def test_a_new_build_replacement_of_the_old_holder(self):
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA').attach('vA', 'node-b', NEW)))
-        self.assertFalse(hit, v['findings'])
-
-    def test_an_unknown_build_replacement_is_unknown(self):
-        # vA started again on node-b with no build recorded: no proven
-        # level 1 for vA: UNKNOWN, never PASS, never FAIL.
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA').attach('vA', 'node-b', None)))
-        self.assertFalse(hit, v['findings'])
-        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
-
-    def start_elsewhere(self, outcome, build=OLD):
-        # vA attempted on node-c (answered outcome; 'open' never answered),
-        # then vB's typed new level observed on node-b, the unused node-c
-        # retired.
+    def test_an_idle_host_does_not_block(self):
+        # Both holders killed long ago: the host's last report was level 0,
+        # but an idle host is listed, never blocking.
         def after(h):
-            if outcome == 'open':
-                h.add({'kind': 'invoke', 'client': 'c1', 'op': OPS['attach'], 'verb': 'attach', 'volume': 'vA', 'args': {'server': 'node-c'}})
-            elif outcome == 'failed':
-                h.attach('vA', 'node-c', build, 'unknown', detail='blockvolume exited before serving', exit_status=1, exit_ns=1)
-            else:
-                h.attach('vA', 'node-c', build, outcome, **({'detail': 'timeout'} if outcome != 'ok' else {}))
-            h.obs('vB', 3, 0, level=1)
-            if outcome != 'ok':
-                h.retire('node-c')
-        return siblings('AB', after=after)
+            h.op('kill', 'vB').op('kill', 'vA').wait(60)
+        v = self.v(siblings('AB', after=after))
+        self.assertEqual([f for f in v['findings'] if hc.kind_of(f) == 'violation' and 'node-b' in f], [], v['findings'])
+        self.assertFalse(self.has(v, self.MAYBE), v['findings'])
 
-    def test_red_an_unknown_start_elsewhere_keeps_the_report(self):
-        v, hit = self.hit(self.start_elsewhere('unknown'))
-        self.assertTrue(hit, v['findings'])
+    def test_a_new_build_replacement_ends_the_old_holder(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA').attach('vA', 'node-b', NEW).wait(31)))
+        self.assertFalse(self.has(v, self.BLOCKS) or self.has(v, self.MAYBE), v['findings'])
 
-    def test_red_a_failed_start_elsewhere_keeps_the_report(self):
-        v, hit = self.hit(self.start_elsewhere('failed'))
-        self.assertTrue(hit, v['findings'])
+    def test_a_retire_clears_the_host(self):
+        v = self.v(siblings('AB', after=lambda h: h.op('kill', 'vA').retire('node-b')))
+        self.assertFalse(self.has(v, self.BLOCKS) or self.has(v, self.MAYBE), v['findings'])
 
-    def test_red_an_open_start_elsewhere_keeps_the_report(self):
-        v, hit = self.hit(self.start_elsewhere('open'))
-        self.assertTrue(hit, v['findings'])
-
-    def test_an_ok_relocation_takes_the_report_away(self):
-        # vA started ok on node-c by the new build: it left node-b; vB's new
-        # level then reports for node-b: no FAIL for node-b.
-        v, hit = self.hit(self.start_elsewhere('ok', build=NEW))
-        self.assertFalse(hit, v['findings'])
-
-    def test_a_typed_level_observation_reports_the_new_level(self):
-        # The unknown-build replacement observed with FormatV11 (a v1.1
-        # build): the typed observation reports its level: no FAIL, no
-        # UNKNOWN for node-b.
-        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA').attach('vA', 'node-b', None).obs('vA', 3, 0, level=1)))
-        self.assertFalse(hit, v['findings'])
-        self.assertFalse(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+    def test_the_lab_runs_shape_passes_row_6a(self):
+        # The lab's finalize cell: v1 moved off a-v1 (ok), the finalize
+        # refused within the window naming a-v1 (its ended holder's report
+        # still fresh) and b-v1 (serving v1 on the old build); b-v1 upgraded
+        # in place; the master restarted; the finalize ok: no row 6 (a)
+        # finding.
+        h = H().header('finalize')
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).install('blockmaster', NEW).install('sw-block', NEW)
+        h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', OLD).obs('v1', 4, 0, epoch=2)
+        h.wait(3).finalize('refused', hosts=['a-v1', 'b-v1'])
+        h.op('move', 'v1', {'from': 'b-v1', 'to': 'b-v1'}).attach('v1', 'b-v1', NEW).obs('v1', 6, 0, level=0, assigned=0, epoch=3)
+        h.wait(10).finalize('refused', hosts=['a-v1'])
+        h.wait(25).op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW}).finalize('ok')
+        v = up(h.lines())
+        self.assertEqual([f for f in v['findings'] if hc.kind_of(f) == 'violation'], [], v['findings'])
+        self.assertFalse(any('still fresh is not known' in f for f in v['findings']), v['findings'])
 
 
 class NamedOnly(unittest.TestCase):

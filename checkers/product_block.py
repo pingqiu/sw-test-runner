@@ -89,6 +89,7 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   typed_reason(comp)            UP: the product's typed reason an answer carried (result typed_reason), or None
   finalize_refused_hosts(comp)  UP: the hosts a finalize's typed hosts refusal names, or None
   BINARY_TOO_OLD, FORMAT_HOSTS_TOO_OLD
+  FRESHNESS_WINDOW_NS           UP: how long a read-level report stays fresh after its last heartbeat
                                 UP: the format gate's typed reasons (a move or placement; the finalize)
   upgrade_pass(obs)             UP: the state of the observed holder's upgrade compare pass, or None
   upgrade_pass_held(comp)       UP: whether a commit's answer is the pass's typed hold (in_progress)
@@ -2081,6 +2082,12 @@ GATE_CELLS = ('rolling', 'finalize')
 # reason as typed_reason (the finalize's --json reason, a force-move --json
 # reason); nothing reads a message text.
 BINARY_TOO_OLD = 'BINARY_TOO_OLD'
+# How long a process's read-level report stays fresh after its last
+# heartbeat: blockmaster --freshness-window, default 30 s
+# (cmd/blockmaster/main.go:113 at seaweed-block main 00916176; the
+# observation store's own fallback, 10 s, applies only to a zero value). The
+# v11-upgrade scenario starts blockmaster without the flag.
+FRESHNESS_WINDOW_NS = 30 * 1000000000
 FORMAT_HOSTS_TOO_OLD = 'FORMAT_HOSTS_TOO_OLD'
 
 
