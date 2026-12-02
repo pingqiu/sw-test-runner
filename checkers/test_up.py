@@ -26,7 +26,8 @@ NEWER = ('layout: malformed: HEAD written by a newer version: use a newer binary
          '(version %d; this binary reads only the v1.0 format)')
 OPS = {'create': 'VolumeCreate.MarkReady', 'attach': 'HolderInterface.Start', 'restart': 'Env.Restart', 'kill': 'Env.Kill',
        'cut': 'HolderInterface.Commit', 'snapshot': 'SnapshotRemoval.Commit', 'move': 'MoveAdmission.IssueClean',
-       'finalize_format': 'FormatGate.Finalize', 'retire_host': 'FormatGate.RetireHost', 'force_move': 'HolderInterface.ForcedMove'}
+       'finalize_format': 'FormatGate.Finalize', 'retire_host': 'FormatGate.RetireHost', 'force_move': 'HolderInterface.ForcedMove',
+       'write': 'Guest.Write', 'read': 'Guest.Read'}
 
 
 class H:
@@ -573,6 +574,110 @@ class NoRiseWithoutTheGate(unittest.TestCase):
         h.op('create', 'v2').attach('v2', 'a-v2', NEW).obs('v2', 2, 0, level=1).op('cut', 'v2').obs('v2', 4, 1)
         v = up(h.lines())
         self.assertFalse(any('v2' in f and 'gate' in f for f in v['findings']), v['findings'])
+
+
+A1, A2 = 'a' * 64, 'b' * 64
+
+
+def rollback(old_outcome='ok', level=0, cli=('read',), read=A2, **old_res):
+    """back=early as the scenario runs it, at level 0: v1 made and written
+    by the old build (cut); the master and holder upgraded, the new build
+    attached at level 0 (level: what an observation of that start records;
+    None: no level evidence), a write by it; the holder stopped; the old
+    holder and CLI installed again; the old CLI observes v1 (cli: 'read' a
+    readable version-0 HEAD, 'newer' the newer-version refusal, 'error'
+    another error); the old holder starts (old_outcome) and v1 is read
+    (read: the content returned); the new build back, v1 read again."""
+    h = H()
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD).op('write', 'v1', {'lba': 0, 'sha256': A1}).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+    h.install('blockmaster', NEW).install('blockvolume', NEW).attach('v1', 'a-v1', NEW).install('sw-block', NEW)
+    h.obs('v1', 5, 0, level=level) if level is not None else h.obs('v1', 5, 0)
+    h.op('write', 'v1', {'lba': 0, 'sha256': A2})
+    h.op('kill', 'v1', {'signal': 'TERM'}).install('blockvolume', OLD).install('sw-block', OLD)
+    for c in cli:
+        if c == 'read':
+            h.obs('v1', 5)
+        elif c == 'newer':
+            h.obs('v1', refusal=1)
+        else:
+            h.obs('v1', show_error={'exit': 1, 'code': 'internal', 'message': 'layout: malformed: HEAD: bad'})
+    h.restart('v1', None, old_outcome, **old_res)
+    if old_outcome == 'ok':
+        h.op('read', 'v1', {'lba': 0}, 'ok', {'sha256': read})
+    h.op('kill', 'v1').install('blockvolume', NEW).install('sw-block', NEW).restart('v1', NEW).obs('v1', 6, 0)
+    h.op('read', 'v1', {'lba': 0}, 'ok', {'sha256': A2})
+    return h
+
+
+class RollbackLevel0(unittest.TestCase):
+    """4r: the old build back on what the new build left at level 0 is a
+    rollback, judged positively: it serves, the old CLI reads the version-0
+    HEAD, the reads after it match; items 2-4 are then not applicable."""
+
+    def test_a_level_0_rollback_passes_overall(self):
+        v = up(rollback().lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('a rollback: served; the old CLI read the version-0 HEAD' in f for f in v['findings']), v['findings'])
+        for item in ('item 2', 'item 3', 'item 4'):
+            self.assertTrue(any(item in f and 'not applicable at level 0' in f for f in v['findings']), (item, v['findings']))
+
+    def test_red_the_old_start_refused(self):
+        v = up(rollback(old_outcome='refused', detail='refused').lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['fail_kind'], 'violation', v)
+        self.assertTrue(any('a rollback: answered refused' in f for f in v['findings']), v['findings'])
+
+    def test_no_level_evidence_is_unknown(self):
+        v = up(rollback(level=None).lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('whose format level the history does not tell' in f for f in v['findings']), v['findings'])
+
+    def test_red_the_old_cli_refuses_the_version_0_head(self):
+        v = up(rollback(cli=('newer',)).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('refused the version-0 HEAD as newer' in f for f in v['findings']), v['findings'])
+
+    def test_red_the_old_cli_cannot_read_the_head(self):
+        v = up(rollback(cli=('error',)).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('it must read the version-0 HEAD' in f for f in v['findings']), v['findings'])
+
+    def test_red_a_read_after_the_rollback_does_not_match(self):
+        v = up(rollback(read='c' * 64).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('not an acknowledged content' in f for f in v['findings']), v['findings'])
+
+    def test_not_exercised_without_an_old_cli_read(self):
+        v = up(rollback(cli=()).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertEqual(v['fail_kind'], 'coverage', v)
+        self.assertTrue(any('item 4r) not exercised' in f and 'no observation by the old CLI' in f for f in v['findings']), v['findings'])
+
+    def test_the_back_early_clean_run_passes_end_to_end(self):
+        # As the scenario runs back=early in cell clean: the rollback at
+        # level 0, then the finalize, v1 sealed and attached at level 1 (the
+        # seeded upgrade), a snapshot: HEAD version 1.
+        h = H().header('clean')
+        h.recs.extend(rollback().recs)
+        for i, r in enumerate(h.recs):
+            r['seq'], r['mono_ns'] = i + 1, (i + 1) * 1000000
+        # The rollback's records were renumbered: re-point each complete at its invoke.
+        invs = [r for r in h.recs if r['kind'] == 'invoke']
+        comps = [r for r in h.recs if r['kind'] == 'complete']
+        for inv, comp in zip(invs, comps):
+            comp['of'] = inv['seq']
+        h.finalize('ok').op('move', 'v1', {'from': 'a-v1', 'to': 'a-v1'}).attach('v1', 'a-v1', NEW)
+        h.obs('v1', 7, 0, level=1, upass='seeded').op('snapshot', 'v1', {'name': 's4'}).obs('v1', 9, 1, level=1, upass='seeded')
+        v = up(h.lines())
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_at_level_1_it_is_no_rollback(self):
+        # The same history with the new build's start at level 1: a v1.1
+        # local store, the old start must refuse (item 4).
+        v = up(rollback(level=1).lines())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any('the old holder served' in f for f in v['findings']), v['findings'])
+        self.assertFalse(any('a rollback' in f for f in v['findings']), v['findings'])
 
 
 HELD = 'in_progress: in_progress: upgrade_compare compared 1 of 4 chunks (cursor 1); kept: true'

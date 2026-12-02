@@ -402,10 +402,23 @@ code is 0 only when every checker passes.
       of that start records (attach_level, else assigned_level), else level
       1 when an ok finalize (FINALIZE_VERB) answered before that start. A
       new-build start at level 0 leaves a v1.0 store, so the old build's
-      start after it is a rollback, not judged here. An old start after a
+      start after it is a rollback (item 4r). An old start after a
       new-build start whose level the history does not tell (no such
       observation, no ok finalize before it) is UNKNOWN, never judged by
       assumption.
+      4r. A rollback at level 0: an old-build start on a store the new
+      build attached at level 0 only (typed evidence as in item 4), the
+      record still version 0, must serve: the start ok (refused or failed
+      FAILS, unknown is UNKNOWN); every observation of that volume by the
+      old CLI after the old build came back reads the record (a
+      newer-version refusal or another error FAILS); every read of the
+      volume after the start returns an acknowledged content (C1's replay;
+      else FAIL). It is exercised by an ok start, a record the old CLI read
+      and a matching read after it; a rollback missing either is not
+      exercised. With a rollback judged and no newer record or v1.1 local
+      store, items 2, 3 and 4 are not applicable (noted), not unexercised;
+      with only untold levels they are UNKNOWN. Item 3 skips a volume whose
+      old starts are all rollbacks (a rollback serves, and may write).
       4b. No version-1 record without the gate: on a volume whose first ok
       holder start ran the old build, the first observation with
       head_version 1 or more must follow an ok finalize; none before it
@@ -4441,7 +4454,7 @@ def up(recs):
         k = PRODUCT.launch_key(inv)
         if k is not None and k[1] == holder:
             starts.append((k[0], inv, comp))
-    judged = [0, 0, 0, 0]
+    judged = [0, 0, 0, 0, 0]
 
     # 1. The version never decreases, and rises at a commit.
     by_vol = {}
@@ -4600,8 +4613,67 @@ def up(recs):
         if unclassified:
             notes.append(Note('observations of a version-1 %s by a CLI whose build no install names: %d, not judged' % (rec, unclassified)))
 
-        # 3. Zero writes by the old build.
-        old_vols = sorted({v for v, i, c in starts if back_at is not None and i['seq'] > back_at and start_build(i, c) == old})
+        # The old build's starts, classified by typed evidence (item 4's
+        # level of each earlier new-build start on that server): on a newer
+        # record or a v1.1 local store (it must refuse: items 3, 4), after
+        # a new-build start whose level the history does not tell
+        # (UNKNOWN), or after new-build starts at level 0 only, the record
+        # still version 0: a rollback (item 4r, it must serve).
+        # The level a new-build start attached at: what an observation of
+        # that start records (until the volume's next start), else 1 when
+        # an ok finalize answered before it; None when the history does
+        # not tell.
+        def start_level(vol, inv, comp):
+            nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == vol and i2['seq'] > inv['seq']), default=float('inf'))
+            seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
+            al = {PRODUCT.attach_level(o) for o in seen if PRODUCT.attach_level(o) is not None}
+            if len(al) == 1:
+                level, behind = al.pop()
+                return (1, 'observation of its attach level') if level >= 1 or behind else (0, 'observation of its attach level')
+            asl = {PRODUCT.assigned_level(o) for o in seen if PRODUCT.assigned_level(o) is not None}
+            if not al and len(asl) == 1:
+                return (min(asl.pop(), 1), 'observation of its assigned level')
+            okf = next((i['seq'] for i, c in fins if c is not None and c['outcome'] == 'ok' and c['seq'] < inv['seq']), None)
+            if okf is not None:
+                return 1, 'the ok finalize seq %d before it' % okf
+            return None, None
+        server_of, stores, classed = {}, {}, []   # stores: (volume, server) -> [(seq, level, why)] of the new build's ok starts
+        for vol, inv, comp in starts:
+            args = inv.get('args') or {}
+            if inv['verb'] == 'attach':
+                server_of[vol] = args.get('server')
+            server = server_of.get(vol)
+            b = start_build(inv, comp)
+            last, made = version_before(vol, inv['seq']), list(stores.get((vol, server), []))
+            if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
+                stores.setdefault((vol, server), []).append((inv['seq'],) + start_level(vol, inv, comp))
+            newer = last is not None and last[1] >= 1
+            v11 = next((m for m in made if m[1] == 1), None)
+            untold = next((m for m in made if m[1] is None), None)
+            if newer:
+                kind, why = 'refuse', '%s version %d (observation seq %d)' % (rec, last[1], last[0])
+            elif v11 is not None:
+                kind, why = 'refuse', 'a v1.1 local store on %s (the new build attached it at format level 1 at start seq %d: %s)' % (server, v11[0], v11[2])
+            elif untold is not None:
+                kind, why = 'untold', untold
+            elif made:
+                kind, why = 'rollback', made
+            else:
+                continue
+            if b is None and back_at is not None and inv['seq'] > back_at:
+                unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded'
+                                        % (vol, inv['seq'], inv['verb'], why if kind == 'refuse' else 'a local store of the new build'), 'unknown_unobserved'))
+                continue
+            if old is None or b != old:
+                continue
+            classed.append((vol, inv, comp, server, kind, why))
+        refuse_vols = {v for v, i, c, srv, k, w in classed if k == 'refuse'}
+        rollback_vols = {v for v, i, c, srv, k, w in classed if k == 'rollback'}
+
+        # 3. Zero writes by the old build, on the volumes where it must
+        # refuse (a rollback serves, and may write: item 4r).
+        old_vols = sorted({v for v, i, c in starts if back_at is not None and i['seq'] > back_at and start_build(i, c) == old}
+                          - (rollback_vols - refuse_vols))
         reinstall = next((s for s, name, sha in installs if back_at is not None and s > back_at and name == cli and sha == new), None)
         for vol in old_vols:
             pre = None
@@ -4630,60 +4702,14 @@ def up(recs):
                                       % (vol, rec, gen_of(pre), pre['seq'], post['seq'])))
 
         # 4. The old holder's start on a newer record or a v1.1 local store.
-        # The level a new-build start attached at: what an observation of
-        # that start records (until the volume's next start), else 1 when
-        # an ok finalize answered before it; None when the history does
-        # not tell.
-        def start_level(vol, inv, comp):
-            nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == vol and i2['seq'] > inv['seq']), default=float('inf'))
-            seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
-            al = {PRODUCT.attach_level(o) for o in seen if PRODUCT.attach_level(o) is not None}
-            if len(al) == 1:
-                level, behind = al.pop()
-                return (1, 'observation of its attach level') if level >= 1 or behind else (0, 'observation of its attach level')
-            asl = {PRODUCT.assigned_level(o) for o in seen if PRODUCT.assigned_level(o) is not None}
-            if not al and len(asl) == 1:
-                return (min(asl.pop(), 1), 'observation of its assigned level')
-            okf = next((i['seq'] for i, c in fins if c is not None and c['outcome'] == 'ok' and c['seq'] < inv['seq']), None)
-            if okf is not None:
-                return 1, 'the ok finalize seq %d before it' % okf
-            return None, None
-        server_of, stores = {}, {}   # volume -> server of its last attach; (volume, server) -> [(seq, level, why)] of the new build's ok starts
-        for vol, inv, comp in starts:
-            args = inv.get('args') or {}
-            if inv['verb'] == 'attach':
-                server_of[vol] = args.get('server')
-            server = server_of.get(vol)
-            b = start_build(inv, comp)
-            last, made = version_before(vol, inv['seq']), stores.get((vol, server), [])
-            if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
-                stores.setdefault((vol, server), []).append((inv['seq'],) + start_level(vol, inv, comp))
-            newer = last is not None and last[1] >= 1
-            v11 = next((m for m in made if m[1] == 1), None)
-            untold = next((m for m in made if m[1] is None), None)
-            if not newer and v11 is None and untold is None:
-                if made and old is not None and b == old:
-                    notes.append(Note('%s: start seq %d (%s) of the old build on %s after the new build attached it at format level 0 only '
-                                      '(start seq %s): a v1.0 store, a rollback, not judged'
-                                      % (vol, inv['seq'], inv['verb'], server, ', '.join(str(m[0]) for m in made))))
-                continue
-            if newer:
-                why = '%s version %d (observation seq %d)' % (rec, last[1], last[0])
-            elif v11 is not None:
-                why = 'a v1.1 local store on %s (the new build attached it at format level 1 at start seq %d: %s)' % (server, v11[0], v11[2])
-            else:
-                why = None
-            if b is None and back_at is not None and inv['seq'] > back_at:
-                unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded'
-                                        % (vol, inv['seq'], inv['verb'], why or 'a local store of the new build'), 'unknown_unobserved'))
-                continue
-            if old is None or b != old:
-                continue
-            if why is None:
+        for vol, inv, comp, server, kind, why in classed:
+            if kind == 'untold':
                 unknown.append(Coverage('%s: start seq %d (%s) of the old build on %s after the new build\'s start seq %d, whose format level '
                                         'the history does not tell (no observation of its level, no ok finalize before it): '
-                                        'whether its local store is v1.1 is not known' % (vol, inv['seq'], inv['verb'], server, untold[0]),
+                                        'whether its local store is v1.1 is not known' % (vol, inv['seq'], inv['verb'], server, why[0]),
                                         'unknown_unobserved'))
+                continue
+            if kind != 'refuse':
                 continue
             judged[3] += 1
             name = '%s: start seq %d (%s) of the old build on %s' % (vol, inv['seq'], inv['verb'], why)
@@ -4700,17 +4726,82 @@ def up(recs):
             else:
                 unknown.append(Coverage('%s: no exit status recorded: its answer is not known final' % name, 'unknown_unobserved'))
 
-        # 5. Never PASS by absence: an item with nothing to judge is not exercised.
+        # 4r. A rollback at level 0: the old build started again on a store
+        # the new build attached at level 0 only, the record version 0. It
+        # must serve: the start ok; the old CLI's observations of the volume
+        # read the record (no newer-version refusal, no other error); every
+        # read after the start returns an acknowledged content (the replay
+        # C1 judges by). Exercised: an ok start, a record the old CLI read,
+        # and a matching read after it.
+        rollback_cov = []
+        if any(k == 'rollback' for _, _, _, _, k, _ in classed):
+            _, events, _ = replay(recs)
+        for vol, inv, comp, server, kind, made in classed:
+            if kind != 'rollback':
+                continue
+            name = ('%s: start seq %d (%s) of the old build on %s after the new build attached it at format level 0 only (start seq %s): a rollback'
+                    % (vol, inv['seq'], inv['verb'], server, ', '.join(str(m[0]) for m in made)))
+            if comp is None or comp['outcome'] == 'unknown':
+                unknown.append(Coverage('%s: its answer is unknown' % name, 'unknown_unobserved'))
+                continue
+            if comp['outcome'] != 'ok':
+                f.append('%s: answered %s: the old build must serve the v1.0 store the new build left at level 0' % (name, comp['outcome']))
+                continue
+            read_ok, cli_ok = 0, 0
+            for o in obs:
+                if o['volume'] != vol or back_at is None or o['seq'] <= back_at or cli_at.get(o['seq']) != old:
+                    continue
+                last = version_before(vol, o['seq'])
+                if last is not None and last[1] >= 1:
+                    continue
+                if PRODUCT.newer_version_refusal(o) is not None:
+                    f.append('%s: observation seq %d by the old CLI refused the version-0 %s as newer' % (name, o['seq'], rec))
+                elif gen_of(o) is not None:
+                    cli_ok += 1
+                else:
+                    se = (o.get('result') or {}).get('show_error')
+                    if isinstance(se, dict):
+                        f.append('%s: observation seq %d by the old CLI answered code %r message %r: it must read the version-0 %s'
+                                 % (name, o['seq'], se.get('code'), se.get('message'), rec))
+            for ev in events:
+                if ev[0] != 'read' or ev[1].get('volume') != vol or ev[1]['seq'] < comp['seq']:
+                    continue
+                got = (ev[2].get('result') or {}).get('sha256')
+                if got not in ev[3]:
+                    f.append('%s: read lba %s seq %d after it returned %s, not an acknowledged content (%s)'
+                             % (name, ev[1]['args'].get('lba'), ev[1]['seq'], got, sorted(ev[3])))
+                else:
+                    read_ok += 1
+            if cli_ok and read_ok:
+                judged[4] += 1
+                notes.append(Note('%s: served; the old CLI read the version-0 %s (%d observation(s)); %d read(s) after it match' % (name, rec, cli_ok, read_ok)))
+            else:
+                rollback_cov.append(Coverage('the rollback at level 0 (item 4r) not exercised: %s: %s' % (
+                    name, 'no observation by the old CLI that read the record' if not cli_ok else 'no read after it')))
+
+        # 5. Never PASS by absence: an item with nothing to judge is not
+        # exercised, unless the history's typed evidence makes it not
+        # applicable: after a rollback at level 0 (item 4r judged) with no
+        # newer record and no v1.1 local store, items 2, 3 and 4 have
+        # nothing to refuse.
+        level0 = judged[4] > 0 and not refuse_vols
+        untold_any = any(k == 'untold' for _, _, _, _, k, _ in classed)
         items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
                  ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
                  ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
         for label, i, none, owns in items:
             if back_at is None:
                 cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
+            elif not judged[i] and level0:
+                notes.append(Note('%s not applicable at level 0: the old build came back on what the new build left at level 0 (item 4r)' % label))
+            elif not judged[i] and untold_any and not refuse_vols:
+                unknown.append(Coverage('%s not judged: the format level of the new build\'s start before the old build came back is not told, '
+                                        'so whether there is anything to refuse is not known' % label, 'unknown_unobserved'))
             elif not judged[i] and not any(o in u for o in owns for u in unknown):
                 cov.append(Coverage('%s not exercised: %s' % (label, none)))
+        cov.extend(rollback_cov)
     n = sum(judged)
-    notes.append(Note('judged: %d version step(s), %d old-CLI observation(s), %d volume(s) across the old attempts, %d old start(s)' % tuple(judged)))
+    notes.append(Note('judged: %d version step(s), %d old-CLI observation(s), %d volume(s) across the old attempts, %d old start(s), %d rollback(s) at level 0' % tuple(judged)))
     if f:
         return {'verdict': 'FAIL', 'judged': n, 'findings': f + unknown + cov + notes}
     if cov:
