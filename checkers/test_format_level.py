@@ -50,16 +50,16 @@ class Reader(unittest.TestCase):
     v1.1 HEAD. Anything else is no evidence."""
 
     def test_the_three_consistent_forms(self):
-        self.assertEqual(hc.PRODUCT.holder_attach_level(obs(1, LEVEL1)), 1)
-        self.assertEqual(hc.PRODUCT.holder_attach_level(obs(1, LEVEL0)), 0)
-        self.assertEqual(hc.PRODUCT.holder_attach_level(obs(1, LEVEL0_V11_HEAD)), 0)
+        self.assertEqual(hc.PRODUCT.attach_level(obs(1, LEVEL1))[0], 1)
+        self.assertEqual(hc.PRODUCT.attach_level(obs(1, LEVEL0))[0], 0)
+        self.assertEqual(hc.PRODUCT.attach_level(obs(1, LEVEL0_V11_HEAD))[0], 0)
 
     def test_red_inconsistent_missing_or_untyped_is_no_evidence(self):
         for st in ({'FormatV11': False, 'FormatLevelBehindVolume': True},   # behind a v1.1 HEAD it does not run
                    {'FormatV11': True}, {'FormatLevelBehindVolume': False}, {},
                    {'FormatV11': 'true', 'FormatLevelBehindVolume': False}, {'FormatV11': 1, 'FormatLevelBehindVolume': 0}, None):
-            self.assertIsNone(hc.PRODUCT.holder_attach_level(obs(1, st)), st)
-        self.assertIsNone(hc.PRODUCT.holder_attach_level({'seq': 1, 'kind': 'observe', 'verb': 'observe', 'result': {'chunk_stats': None}}))
+            self.assertIsNone(hc.PRODUCT.attach_level(obs(1, st)), st)
+        self.assertIsNone(hc.PRODUCT.attach_level({'seq': 1, 'kind': 'observe', 'verb': 'observe', 'result': {'chunk_stats': None}}))
 
 
 class Levels(unittest.TestCase):

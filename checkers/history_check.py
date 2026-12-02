@@ -1557,7 +1557,10 @@ def format_levels(recs):
 def level_terms(term, level):
     """[(level or None, seconds, cite)] of a recovery term at a known level
     (one) or, with none known, at every level it names. A term not keyed on
-    the level is one entry with level None."""
+    the level is one entry with level None. The unknown-level reading: a
+    caller judges against every entry, and keeps a verdict only when all
+    give the same one (inside every bound: holds; past every bound: a
+    violation); otherwise the case is UNKNOWN or not judged, never a PASS."""
     t = RECOVERY[term]
     if isinstance(t, tuple):
         return [(None, t[0], t[1])]

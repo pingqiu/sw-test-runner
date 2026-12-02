@@ -11,8 +11,6 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   observed_state(obs, parts, wall_fit=None, level=None)
                                 an observation's comparable parts (level: the
                                 cluster's format level then, format_levels)
-  holder_attach_level(obs)      the observed holder's attach level (0 or 1) from
-                                its typed chunk stats, or None
   master_format_level(obs)      the cluster's format level the master answered
                                 (sw-block cluster format-level), or None
   format_levels(recs)           seq -> (the cluster's format level at that record
@@ -1457,18 +1455,6 @@ def attach_writes(obs, attach, census):
     return 'counted', sum(writes.values()), ', '.join('%s %d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
 
 
-def holder_attach_level(obs):
-    """The format level the observed holder attached at (0 or 1), or None:
-    attach_level's reading of its typed chunk stats (FormatV11 and
-    FormatLevelBehindVolume, both booleans and consistent), on an
-    observation of checks.json format_level's verb only."""
-    fl = _format_level
-    if fl is None or obs.get('kind') not in (None, 'observe') or obs.get('verb') != fl['verb']:
-        return None
-    got = attach_level(obs)
-    return None if got is None else got[0]
-
-
 MASTER_LEVEL_LINE = re.compile(r'format level ([01])')
 
 
@@ -1499,7 +1485,8 @@ def format_levels(recs):
     cite); a finalize's span is its invocation to its completion (to the
     end when it never completed), and a refused one changes nothing. The
     evidence: the master's own answer (master_format_level), the level at
-    its record exactly; a holder's attach level (holder_attach_level) and
+    its record exactly; a holder's attach level (attach_level, on an
+    observation of format_level's verb) and
     its latest assignment's level (assigned_level), each the master's level
     at some moment at or before its record. Then:
       - level 1 shown at record S holds at every T >= S, and at T < S when
@@ -1509,7 +1496,13 @@ def format_levels(recs):
       - a holder's level 0 at S holds at T when no finalize began at or
         before T (its moment is unknown, at or before S);
     both levels holding at T is no level (they contradict), neither is no
-    level."""
+    level.
+
+    The rows keyed on the level read it here, and with no level they keep a
+    verdict only where both levels give the same one (restart_expiry; the
+    checker's level_terms for master_barrier): within the bound at both
+    levels holds, past it at both is a violation, between the two is never
+    a PASS (not compared, UNKNOWN or not judged)."""
     fl = _format_level
     if fl is None:
         return lambda seq: (None, 'the description states no format_level')
@@ -1521,8 +1514,9 @@ def format_levels(recs):
         if lv is not None:
             ev.append((r['seq'], lv, True, 'the master answered level %d at seq %d' % (lv, r['seq'])))
             continue
-        a = holder_attach_level(r)
-        if a is not None:
+        got = attach_level(r) if r.get('verb') == fl['verb'] else None
+        if got is not None:
+            a = got[0]
             ev.append((r['seq'], a, False, 'a holder attached at level %d by seq %d' % (a, r['seq'])))
         g = assigned_level(r) if r.get('verb') == fl['verb'] else None
         if g is not None and g in (0, 1):
