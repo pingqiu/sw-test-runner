@@ -76,6 +76,10 @@ last before it of that volume.
                 pass, the probe's every_ms its resolution); pass_ms its pass_ns,
                 the product's own start (a poll saw the pass running) to its
                 end (lastPass.atNs), not reported when no poll saw it running.
+                planned_chunks, removed_chunks, removed_roots, removed_segments
+                and pass_deadline_hit: the probe's pass as its record states it
+                (its counts, and whether it ended on the product's own pass
+                deadline), to compare a run's passes; not in any fit.
                 Not reported when the probe saw no pass; "unattributed" when the
                 pass it saw may not be the delete's (attributed false: a
                 first-poll baseline that showed no pass running). The row carries no
@@ -177,7 +181,8 @@ MEASURES = {
 COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'holder_memory_limit_mib', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
            'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
-           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'pass_elapsed_ms', 'pass_ms', 'basis', 'fit')
+           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'pass_elapsed_ms', 'pass_ms', 'planned_chunks', 'removed_chunks', 'removed_roots',
+           'removed_segments', 'pass_deadline_hit', 'basis', 'fit')
 NUMERIC = ('wall_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'filer_store_total', 'filer_http_total')
 NEVER_REPORTED = ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes')
@@ -198,6 +203,8 @@ UNKNOWN_LIMIT = 'unknown'
 NOT_SET = 'not set by the runner'
 # A maintenance probe whose pass may not be the one its snapshot delete kicked (await_maintenance attributed false).
 UNATTRIBUTED = 'unattributed'
+# A maintenance probe's pass, as its record states it: compared across the passes of a run, never fitted.
+PASS_COUNTS = ('planned_chunks', 'removed_chunks', 'removed_roots', 'removed_segments', 'pass_deadline_hit')
 
 
 def _int(v):
@@ -241,6 +248,14 @@ def _process(obs):
     h = _res(obs).get('holder')
     p = h.get('process_id') if isinstance(h, dict) else None
     return p if isinstance(p, str) and p else None
+
+
+def _pass_value(res, c):
+    """A maintenance probe's pass column from its record: pass_deadline_hit a boolean, a count an integer; else None."""
+    v = res.get(c)
+    if c == 'pass_deadline_hit':
+        return v if isinstance(v, bool) else None
+    return _int(v)
 
 
 def _ms(ns):
@@ -586,6 +601,8 @@ def rows_of(recs, run):
                 'outcome': res.get('outcome') or NR,
                 'pass_elapsed_ms': (UNATTRIBUTED if not attributed else _ms(res.get('elapsed_ns'))) if seen else None,
                 'pass_ms': (UNATTRIBUTED if not attributed else _ms(res.get('pass_ns'))) if seen else None,
+                # the pass's own counts and whether it ended on its deadline: the passes compared (F12), never fitted
+                **{c: (UNATTRIBUTED if not attributed else _pass_value(res, c)) if seen else None for c in PASS_COUNTS},
                 'basis': 'measured', 'fit': None,
             }))
             continue
