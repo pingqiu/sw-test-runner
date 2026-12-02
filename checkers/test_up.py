@@ -1362,9 +1362,24 @@ class FinalizeBlockers(unittest.TestCase):
             v = self.v(siblings(order))
             self.assertTrue(self.has(v, self.BLOCKS), (order, v['findings']))
 
-    def test_red_a_running_old_holder_across_a_master_restart(self):
+    def test_a_running_old_holder_across_a_master_restart_is_unknown(self):
+        # The restarted master holds no report of the old holder until its
+        # next heartbeat; finalizeCheck lists a held volume with no report,
+        # not blocking: an ok finalize with no evidence that the new master
+        # has the report is UNKNOWN, not FAIL.
         for order in ('AB', 'BA'):
             v = self.v(siblings(order, restart=True))
+            self.assertFalse(self.has(v, self.BLOCKS), (order, v['findings']))
+            self.assertTrue(self.has(v, self.MAYBE), (order, v['findings']))
+            self.assertTrue(any('node-b' in f and 'the restarted master may not hold' in f for f in v['findings']), (order, v['findings']))
+            self.assertEqual([f for f in v['findings'] if hc.kind_of(f) == 'violation'], [], (order, v['findings']))
+
+    def test_red_a_running_old_holder_reported_to_the_restarted_master(self):
+        # The old holder started again (ok) after the master's restart: it
+        # got its assignment from the new master, which so holds its report:
+        # it blocks again, the ok finalize FAILS.
+        for order in ('AB', 'BA'):
+            v = self.v(siblings(order, restart=True, after=lambda h: h.restart('vA', OLD)))
             self.assertTrue(self.has(v, self.BLOCKS), (order, v['findings']))
 
     def test_the_old_holder_killed_moments_before_is_unknown(self):

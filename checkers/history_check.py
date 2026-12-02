@@ -466,7 +466,9 @@ code is 0 only when every checker passes.
       held volume with no report or a stale one, a host with no report,
       and an old process holding nothing are listed and do not block. By
       the history (finalize_blockers): a host where an old-build holder
-      runs (an ok start not ended since) blocks; one whose old holder
+      runs (an ok start not ended since, after the master's last start)
+      blocks; one whose running old holder started before a master
+      restart may (the new master holds no report until a heartbeat); one whose old holder
       ended within the freshness window (FRESHNESS_WINDOW_NS) before the
       finalize, or whose end or start answered unknown, may; one whose old
       holder ended earlier, or before a master start, an idle host, and a
@@ -5090,8 +5092,11 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         window after the process's last heartbeat (FRESHNESS_WINDOW_NS).
         Per volume, its old-build holder processes:
         - an ok old-build start whose process the history does not end
-          runs and reports level 0 fresh: definite (a master restart
-          changes nothing: the running process reports again);
+          runs and reports level 0 fresh: definite when the start lies
+          after the master's last start (it got its assignment from that
+          master, which so holds its report); a master started since holds
+          no report of it until its next heartbeat, and no typed record
+          shows that report arriving: maybe;
         - such a process ended (an ok kill, stop, move, forced move that is
           not a dry run, delete, or a later ok start of the volume) stops
           reporting at the end's completion: maybe while the finalize lies
@@ -5143,7 +5148,13 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             if end is None and nxt is not None:
                 end = next((c2 for i2, c2 in ops_ if i2 is nxt), None)
             if end is None:
-                (maybe if end_maybe else definite).add(server)
+                # Running. A master started since the old holder's start holds
+                # no report of it until its next heartbeat (finalizeCheck lists
+                # a held volume with no report, not blocking), and no typed
+                # record shows that report arriving: maybe. An ok start after
+                # the master's last start got its assignment from that master,
+                # which so holds its report: definite.
+                (maybe if end_maybe or last_master > inv['seq'] else definite).add(server)
                 continue
             if last_master > end['seq']:
                 continue
@@ -5306,7 +5317,8 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
                          'a process that does not read level 1 kept' % (inv['seq'], ', '.join(sorted(olds))))
             for m in sorted(maybes):
                 unknown.append(Coverage('finalize seq %d answered ok with %s, whose old-build holder ended (or may have) within the '
-                                        'freshness window, or answered unknown: whether its level-0 report was still fresh is not known'
+                                        'freshness window, answered unknown, or runs since before a master restart (the restarted '
+                                        'master may not hold its report yet): whether its level-0 report was still fresh is not known'
                                         % (inv['seq'], m), 'unknown_unobserved'))
     if fin_ok is None:
         cov.append(Coverage('row 6 not exercised: no finalize answered ok'))
