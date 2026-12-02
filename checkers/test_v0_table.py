@@ -352,7 +352,9 @@ class MaintenanceProbe(unittest.TestCase):
     def test_the_columns(self):
         self.assertIn('pass_elapsed_ms', vt.COLUMNS)
         self.assertIn('pass_ms', vt.COLUMNS)
-        self.assertIn('pass_elapsed_ms', vt.NUMERIC)
+        # the probe's measures enter no comparison or fit of the other rows' measures
+        self.assertNotIn('pass_elapsed_ms', vt.NUMERIC)
+        self.assertNotIn('pass_ms', vt.NUMERIC)
 
 
 class NotReportedNeverZero(unittest.TestCase):
@@ -972,7 +974,7 @@ class Main(unittest.TestCase):
             self.assertEqual(vt.main(hs + ['--json', out_j, '--md', out_m, '--project-size', str(10 << 40)]), 0)
             j = json.loads(Path(out_j).read_text(encoding='utf-8'))
             self.assertEqual(j['columns'], list(vt.COLUMNS))
-            self.assertEqual(len([r for r in j['rows'] if r['basis'] == 'measured']), 38)
+            self.assertEqual(len([r for r in j['rows'] if r['basis'] == 'measured']), 40)  # 19 rows and one maintenance probe per run
             self.assertTrue(j['fits'])
             md = Path(out_m).read_text(encoding='utf-8')
             self.assertTrue(md.startswith('Pattern perchunk: workload pattern perchunk'), md[:80])

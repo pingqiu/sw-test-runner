@@ -5,9 +5,10 @@
                 [--before TABLE.json]
 
 One row per operation of each history (an invoke and its complete), one per
-verify (an observation timed from its start to its record) and one per
+verify (an observation timed from its start to its record), one per
 cleaning (a snapshot delete through the holder and the await of the pass it
-kicks). Every value comes from a typed record of that history, never from a
+kicks) and one per maintenance probe (op maintenance#N: the runner's timing
+of the pass a snapshot delete kicked, v3_op_await_maintenance). Every value comes from a typed record of that history, never from a
 log. The observations are the scenario's v3_op_observe of the row's volume
 right before and right after the operation; an operation with no volume (a
 master restart) takes the first observation after it, of any volume, and the
@@ -68,6 +69,16 @@ last before it of that volume.
                 observation after it, when its CutSeq rose from the
                 observation before it in the same holder process; "no cut"
                 when CutSeq did not move
+  pass_elapsed_ms, pass_ms
+                a maintenance probe's row only (every other row: not reported):
+                pass_elapsed_ms its elapsed_ns, from the snapshot delete's
+                invoke to the poll that saw the new pass (an upper bound on the
+                pass, the probe's every_ms its resolution); pass_ms its pass_ns,
+                the product's own start (a poll saw the pass running) to its
+                end (lastPass.atNs), not reported when no poll saw it running.
+                Not reported when the probe saw no pass. The row carries no
+                other measure, no window and enters no fit or comparison; the
+                probe is no work interval of the other rows (a status read)
   head_bytes    the observation after: HEAD's FileSize in the filer listing
   heap_mib, rss_mib
                 the observation after: the holder's /status Memory
@@ -164,7 +175,7 @@ MEASURES = {
 COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'holder_memory_limit_mib', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
            'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
-           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'basis', 'fit')
+           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'pass_elapsed_ms', 'pass_ms', 'basis', 'fit')
 NUMERIC = ('wall_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'filer_store_total', 'filer_http_total')
 NEVER_REPORTED = ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes')
@@ -556,6 +567,21 @@ def rows_of(recs, run):
             cand, upl, pause, src = _cut_columns('verify', None, before, after)
             own = {r['seq']}
             lim_seq = r['seq']
+        elif r.get('kind') == 'observe' and r.get('verb') == 'await_maintenance':
+            # The runner's probe of one maintenance pass: its own row, its own measures, nothing else.
+            vol, res = r.get('volume') or '', _res(r)
+            key = (vol, 'maintenance')
+            count[key] = count.get(key, 0) + 1
+            seen = res.get('outcome') == 'ok'
+            out.append(finish({
+                'run': run, 'S': sizes.get(vol), 'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags,
+                'holder_memory_limit_mib': limit_at(vol, r['seq']), 'op': 'maintenance#%d' % count[key], 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
+                'outcome': res.get('outcome') or NR,
+                'pass_elapsed_ms': _ms(res.get('elapsed_ns')) if seen else None,
+                'pass_ms': _ms(res.get('pass_ns')) if seen else None,
+                'basis': 'measured', 'fit': None,
+            }))
+            continue
         elif r.get('kind') == 'observe' and r.get('verb') == 'await' and _res(r).get('field') == 'holder.passes_ok':
             # A cleaning: the snapshot delete that kicked the pass, then its wait.
             vol, verb = r.get('volume') or '', 'clean'
@@ -697,6 +723,8 @@ def eligible(r):
         return False
     if r['holder_memory_limit_mib'] in (UNKNOWN_LIMIT, NR):
         return False
+    if str(r['op']).startswith('maintenance#'):
+        return False  # the probe's row: its own measures, never a fit
     if str(r['op']).startswith('clean#'):
         return isinstance(r['cleaning'], dict)
     return True
