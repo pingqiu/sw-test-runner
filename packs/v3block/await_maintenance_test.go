@@ -292,6 +292,15 @@ func TestAwaitMaintenanceHolderIdentity(t *testing.T) {
 			}
 		})
 	}
+	// with no baseline observation the first poll is the baseline: polls naming no process are still refused (else
+	// the polls would agree with each other on an empty identity)
+	for _, proc := range []string{"-", "null", ""} {
+		n := (&fakeNode{}).on("status/durable", maintStatus(proc, running(3, after, old, "")), maintStatus(proc, idle(4, after+4000, "")))
+		out, r, _ := probeRun(t, n, nil, func(h *tr.History) { deleteV1(h) })
+		if out["value"] != tr.OutcomeUnknown || r["pass_ns"] != nil {
+			t.Errorf("first-poll baseline, ProcessID %q: %v %v", proc, out, r)
+		}
+	}
 	// a pass seen running, then the end, from a process that changes in between: unknown, no duration
 	n := (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P2", idle(1, after+4000, "")))
 	out, r, _ := probeRun(t, n, nil, nil)
