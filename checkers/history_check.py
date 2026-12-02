@@ -651,7 +651,15 @@ def c0(recs):
     points = healthy_points(recs)
     # C6 places nothing where it does not judge (an unknown environment, or
     # overlapping operations): there no unknown is resolved for C0 either.
-    placing = unknown_environment(recs) is None and not overlaps(recs)
+    # The shadow is per (volume, block), so an overlap withholds placement
+    # only on the volumes it touched (a restore: its source and its target).
+    environment_known = unknown_environment(recs) is None
+    overlapped = overlaps(recs)
+
+    def placing_for(inv):
+        vols = {inv.get('volume'), (inv.get('args') or {}).get('source') if inv['verb'] == 'restore' else None}
+        vols.discard(None)
+        return environment_known and not (vols & overlapped)
     for inv, comp in ops_:
         name = '%s %s seq %d' % (inv['verb'], inv.get('volume', ''), inv['seq'])
         if inv['seq'] in earlier:
@@ -718,7 +726,7 @@ def c0(recs):
                                      % (name, res.get('pid'), res.get('start'), stalled['seq']), 'restart_harness_ended'))
                     continue
             state, why = 'not placed: C6 does not judge this history', []
-            if placing:
+            if placing_for(inv):
                 _, state, why, _, _ = resolve_unknown(recs, ops_, inv, comp, points, earlier)
             if state == 'resolved':
                 judged += 1   # placed (took effect or did not) or settled: resolved, not unknown
@@ -889,16 +897,28 @@ class Shadow:
         return {lba for (v, lba) in list(self.allowed) + list(self.pending) if v == vol} | set(self.base.get(vol, {}))
 
 
+# Verbs with no data effect in the data checkers' shadow: a plain cut (one
+# naming no snapshot) is only appended as an event; snapshots are frozen by
+# the snapshot verb, restores by restore, durability by flush and kill. So a
+# cut overlapping a write cannot change a C1, C2, C3, C5, DUR or C6 verdict.
+# An allowlist: every other verb (snapshot, restore, detach, move, delete...)
+# keeps counting as an overlap.
+NO_DATA_VERBS = ('cut',)
+
+
 def overlaps(recs):
     """Volumes on which two operations were open at once. The data checkers
     apply operations at their completion and freeze a snapshot as its
     invoke set plus the writes completed during it: right only when the
     operations on a volume never overlap (M0 issues them one at a time). On
     an overlap they answer UNKNOWN rather than judge. A restore touches its
-    source and its target."""
+    source and its target. A plain cut (NO_DATA_VERBS, naming no snapshot)
+    is not counted."""
     open_on, found = {}, set()
     for r in recs:
         if r['kind'] == 'invoke':
+            if r['verb'] in NO_DATA_VERBS and not any((r.get('args') or {}).get(k) for k in ('snapshot', 'name')):
+                continue   # a plain cut changes no state the data checkers keep: its order against a write changes no verdict
             vols = {r.get('volume')}
             if r['verb'] == 'restore':
                 vols.add((r.get('args') or {}).get('source'))

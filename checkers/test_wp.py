@@ -342,14 +342,15 @@ class LoadedCuts(unittest.TestCase):
         self.assertIn('no cut under load', text(v))
 
     def test_the_other_checkers_on_the_loaded_shape(self):
-        # C0 judges every outcome (all resolved: nothing to place); the data
-        # checkers answer UNKNOWN on an overlap rather than judge (they apply
-        # operations at their completion: right only one at a time).
+        # C0 judges every outcome (all resolved: nothing to place). A plain
+        # cut is not an overlap (NO_DATA_VERBS: it changes no state the data
+        # checkers keep), so the data checkers judge the loaded shape.
         out = hc.check(loaded_cuts_history().lines())
         self.assertEqual(out['C0']['verdict'], 'PASS', out['C0'])
+        self.assertEqual(hc.overlaps(hc.read_history(loaded_cuts_history().lines())), set())
         for name in ('C1', 'DUR'):
-            self.assertEqual(out[name]['verdict'], 'UNKNOWN', out[name])
-            self.assertIn('operations overlap on v3', '\n'.join(out[name]['findings']))
+            self.assertNotEqual(out[name]['verdict'], 'UNKNOWN', out[name])
+            self.assertNotIn('operations overlap', '\n'.join(map(str, out[name]['findings'])))
 
 
 class Gating(unittest.TestCase):
