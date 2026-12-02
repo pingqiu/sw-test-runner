@@ -36,15 +36,19 @@ def logt(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y/%m/%d %H:%M:%S.%f")
 
 
-def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None, cuts_ok=None, cut_seq=None, pause=None):
+def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None, cuts_ok=None, cut_seq=None, pause=None,
+           sync=None, pops=None, visits=None):
     cut = None if attempt is None else {"attempt": attempt, "phase": phase, "attempt_started_at": iso(start), "started_at": iso(start)}
     r = {"t": t, "CurrentCut": cut, "StagedChunks": staged, "DirtyChunks": dirty}
     if noop is not None:
         r["CutsNoop"], r["CutsOK"] = noop, cuts_ok
     if cut_seq is not None:
         r["CutSeq"] = cut_seq
-    if pause is not None:  # the sampler's LastCut.BarrierPauseNs; absent when the status gave none
-        r["LastCut"] = {"BarrierPauseNs": pause}
+    # the sampler's LastCut fields, each absent when the status gave none
+    lc = {k: x for k, x in (("BarrierPauseNs", pause), ("SyncNs", sync), ("PauseCandidateOps", pops), ("CandidateVisits", visits))
+          if x is not None}
+    if lc:
+        r["LastCut"] = lc
     return json.dumps(r)
 
 
@@ -533,11 +537,11 @@ class SnapshotUnchanged(unittest.TestCase):
 W = 4000000  # the write-pause budget the gate states, in ns
 
 
-def paused(pause, rise=1, seq=5, before=111):
+def paused(pause, rise=1, seq=5, before=111, sync=0, pops=0, visits=None):
     """CLEAN with the cut counter: baseline CutSeq seq (its LastCut paused before), the attempt, then the terminal
     sample with CutSeq seq + rise and that cut's pause."""
-    return [sample(T0, 0, 8, cut_seq=seq, pause=before), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=seq, pause=before),
-            sample(T0 + 4, 8, 0, cut_seq=seq + rise, pause=pause)]
+    return [sample(T0, 0, 8, cut_seq=seq, pause=before, sync=0, pops=0), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=seq, pause=before, sync=0, pops=0),
+            sample(T0 + 4, 8, 0, cut_seq=seq + rise, pause=pause, sync=sync, pops=pops, visits=visits)]
 
 
 def run_wp(samples, cli=CLEAN_CLI, holder=CLEAN_LINE, pace_log=None, history=None):
@@ -632,13 +636,13 @@ class WritePause(unittest.TestCase):
 
     def test_every_counted_cut_is_judged(self):
         # two cuts in the window, each seen by a sample: the larger pause decides
-        two = [sample(T0, 0, 8, cut_seq=5, pause=1), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=5, pause=1),
-               sample(T0 + 3, 6, 8, cut_seq=6, pause=300), sample(T0 + 4, 8, 0, cut_seq=7, pause=W + 7)]
+        two = [sample(T0, 0, 8, cut_seq=5, pause=1, sync=0, pops=0), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=5, pause=1, sync=0, pops=0),
+               sample(T0 + 3, 6, 8, cut_seq=6, pause=300, sync=0, pops=0), sample(T0 + 4, 8, 0, cut_seq=7, pause=W + 7, sync=0, pops=0)]
         _, v = run_wp(two)
         self.assertEqual(v["CA5"][0], "FAIL")
         self.assertEqual(len(v["CA5"][1]), 1)
         self.assertIn("CutSeq 7", v["CA5"][1][0])
-        ok = two[:-1] + [sample(T0 + 4, 8, 0, cut_seq=7, pause=900)]
+        ok = two[:-1] + [sample(T0 + 4, 8, 0, cut_seq=7, pause=900, sync=0, pops=0)]
         _, v = run_wp(ok)
         self.assertEqual(v["CA5"][0], "PASS")
         self.assertIn("idle: max 900 ns over 2 cuts", v["CA5"][1][0])
@@ -675,10 +679,10 @@ class WritePause(unittest.TestCase):
 def span(*readings):
     """The baseline (CutSeq 5, an older pause), the attempt in progress, then one sample per reading (cut_seq, pause;
     None leaves that field out), the last one the terminal sample."""
-    s = [sample(T0, 0, 8, cut_seq=5, pause=1), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=5, pause=1)]
+    s = [sample(T0, 0, 8, cut_seq=5, pause=1, sync=0, pops=0), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=5, pause=1, sync=0, pops=0)]
     for i, (seq, p) in enumerate(readings):
         s.append(sample(T0 + 3 + i * 0.1 if i + 1 < len(readings) else T0 + 4, 6 if i + 1 < len(readings) else 8,
-                        8 if i + 1 < len(readings) else 0, cut_seq=seq, pause=p))
+                        8 if i + 1 < len(readings) else 0, cut_seq=seq, pause=p, sync=0, pops=0))
     return s
 
 
@@ -833,12 +837,21 @@ class ScenarioJudge(unittest.TestCase):
         for name, src, tgt, want in (("src over W", paused(W + 1), ok, "CA5 FAIL"),
                                      ("tgt over W", ok, paused(W + 1), "CA5 FAIL"),
                                      ("src pause absent", paused(None), ok, "CA5 UNKNOWN"),
-                                     ("tgt CutSeq jump", ok, paused(100, rise=2), "CA5 UNKNOWN")):
+                                     ("tgt CutSeq jump", ok, paused(100, rise=2), "CA5 UNKNOWN"),
+                                     ("tgt pause-sync over W", ok, paused(7 * MS, sync=2 * MS), "CA5 FAIL"),
+                                     ("src PauseCandidateOps", paused(100, pops=3), ok, "CA5 FAIL"),
+                                     ("src SyncNs absent", paused(100, sync=None), ok, "CA5 UNKNOWN")):
             rc, out, _ = self.judge(src, tgt)
             self.assertNotEqual(rc, 0, (name, out))
             self.assertIn(want, out, name)
             self.assertEqual([l.split(":")[0] for l in out.splitlines() if l.startswith("CA") and "PASS" not in l.split(":")[0]],
                              [want], (name, out))
+
+    def test_a_total_over_w_by_the_sync_only_passes_the_step(self):
+        rc, out, _ = self.judge(paused(7 * MS, sync=5 * MS), paused(W, before=1))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("CA5 PASS"), 2, out)
+        self.assertIn("total over W by the in-pause sync only", out)
 
     def test_without_the_flag_line_the_control_is_red(self):
         # the control's own check: the scenario with its --write-pause line removed judges no CA5 at all
@@ -849,6 +862,107 @@ class ScenarioJudge(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertNotIn("CA5", out)
         self.assertNotIn("--write-pause", calls["src first"])
+
+
+MS = 1000000
+
+
+class WritePauseSync(unittest.TestCase):
+    """CA5 per cut, on its own LastCut: (b) BarrierPauseNs - SyncNs <= W, idle and loaded; (c) SyncNs reported on its
+    own, and a total over W whose excess is all SyncNs is a named finding, not a FAIL; (a) PauseCandidateOps 0 on every
+    cut. A counted cut without SyncNs or PauseCandidateOps is UNKNOWN."""
+
+    def test_a_total_over_w_by_the_in_pause_sync_only_passes_with_its_finding(self):
+        _, v = run_wp(paused(7 * MS, sync=5 * MS), pace_log=LOADED)
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        lines = [f for f in v["CA5"][1] if "total over W by the in-pause sync only" in f]
+        self.assertEqual(len(lines), 1, v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), loaded: total over W by the in-pause sync only: pause 7000000 ns, "
+                      "sync 5000000 ns, pause-sync 2000000 ns", lines[0])
+
+    def test_pause_minus_sync_over_w_fails(self):
+        for pace_log, cls in ((LOADED, "loaded"), (None, "idle")):
+            _, v = run_wp(paused(7 * MS, sync=2 * MS), pace_log=pace_log)
+            self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+            self.assertIn("cut CutSeq 6 (attempt 1), %s: barrier pause 7000000 ns minus in-pause sync 2000000 ns = 5000000 ns > "
+                          "4000000 ns" % cls, v["CA5"][1][0])
+        # the boundary: pause - sync exactly W passes, with the sync-only finding
+        _, v = run_wp(paused(W + 3 * MS, sync=3 * MS))
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        self.assertTrue(any("in-pause sync only" in f for f in v["CA5"][1]))
+        self.assertEqual(run_wp(paused(W + 3 * MS + 1, sync=3 * MS))[1]["CA5"][0], "FAIL")
+
+    def test_per_candidate_work_in_the_pause_fails(self):
+        _, v = run_wp(paused(100, pops=3))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), idle: PauseCandidateOps 3 > 0", v["CA5"][1][0])
+
+    def test_an_absent_sync_is_unknown(self):
+        _, v = run_wp(paused(100, sync=None))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("no LastCut.SyncNs", v["CA5"][1][0])
+
+    def test_absent_pause_candidate_ops_is_unknown(self):
+        _, v = run_wp(paused(100, pops=None))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("no LastCut.PauseCandidateOps", v["CA5"][1][0])
+
+    def test_a_sync_longer_than_its_pause_is_unknown(self):
+        # the sync is measured inside the pause: a larger one is no reading of this pause
+        _, v = run_wp(paused(100, sync=200))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("SyncNs 200 ns above its BarrierPauseNs 100 ns", v["CA5"][1][0])
+
+    def test_sync_is_reported_per_cut_and_as_the_class_max(self):
+        two = span((6, 2 * MS), (7, 3 * MS))
+        r6, r7 = json.loads(two[2]), json.loads(two[3])
+        r6["LastCut"].update(SyncNs=1500000, CandidateVisits=40)
+        r7["LastCut"].update(SyncNs=500000, CandidateVisits=64)
+        _, v = run_wp(two[:2] + [json.dumps(r6), json.dumps(r7)])
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        f = v["CA5"][1]
+        self.assertIn("idle: max 2500000 ns over 2 cuts (cut CutSeq 7 (attempt unsampled)), pause minus in-pause sync", f[0])
+        self.assertIn("max in-pause sync 1500000 ns (cut CutSeq 6 (attempt 1))", f[0])
+        self.assertIn("max CandidateVisits 64", f[0])
+        self.assertIn("cut CutSeq 6 (attempt 1): pause 2000000 ns, sync 1500000 ns, pause-sync 500000 ns, PauseCandidateOps 0, "
+                      "CandidateVisits 40", f)
+
+    def test_fail_wins_over_an_unknown_elsewhere(self):
+        s = span((6, None), (7, 100))
+        r = json.loads(s[3])
+        r["LastCut"]["PauseCandidateOps"] = 2
+        _, v = run_wp(s[:3] + [json.dumps(r)])
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("PauseCandidateOps 2 > 0", v["CA5"][1][0])
+        self.assertTrue(any("no LastCut.BarrierPauseNs" in x for x in v["CA5"][1]))
+
+    def test_the_summary_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            def cli(samples, extra=()):
+                files = []
+                for name, text in (("s", "\n".join(samples)), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE)), ("p", LOADED)):
+                    (d / name).write_text(text, encoding="utf-8")
+                    files.append(str(d / name))
+                argv = files[:3] + ["v", "--pace-log", files[3], "--write-pause", "--write-pause-out", str(d / "pause.json")] + list(extra)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = ca.main(argv)
+                return rc, json.loads((d / "pause.json").read_text(encoding="utf-8"))
+            rc, out = cli(paused(7 * MS, sync=5 * MS, visits=12))
+            self.assertEqual(rc, 0)
+            self.assertEqual((out["check"], out["verdict"], out["class"], out["complete"], out["budget_ns"]), ("CA5", "PASS", "loaded", True, W))
+            self.assertEqual(out["classes"], {"loaded": {"cuts": 1, "max_pause_minus_sync_ns": 2 * MS, "max_sync_ns": 5 * MS,
+                                                         "max_pause_ns": 7 * MS, "max_pause_candidate_ops": 0, "max_candidate_visits": 12}})
+            # a FAIL still carries its numbers; an UNKNOWN carries none (no class to compare)
+            rc, out = cli(paused(7 * MS, sync=2 * MS))
+            self.assertEqual((rc, out["verdict"], out["complete"], out["classes"]["loaded"]["max_pause_minus_sync_ns"]), (1, "FAIL", True, 5 * MS))
+            self.assertEqual(out["classes"]["loaded"]["max_candidate_visits"], None)
+            rc, out = cli(paused(100, sync=None))
+            self.assertEqual((rc, out["verdict"], out["complete"], out["classes"]), (1, "UNKNOWN", False, {}))
+            rc, out = cli(paused(100), extra=())
+            # without --write-pause there is no CA5 to summarize: the option is refused
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause-out", str(d / "x.json")])
 
 
 if __name__ == "__main__":

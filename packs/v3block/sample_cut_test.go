@@ -5,13 +5,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"reflect"
 	"testing"
 )
 
 // The sampler's one read of /status/durable (samplePy), run by the interpreter the sampler uses: each sample carries
-// the holder's Chunk.Stats.CutSeq and Chunk.Stats.LastCut.BarrierPauseNs (the last successful cut's guest write
-// pause) as the status gives them; a pause the status does not give stays absent, never 0. The counters it sampled
-// before are kept.
+// the holder's Chunk.Stats.CutSeq and, from Chunk.Stats.LastCut (the last successful cut's own record), its guest write
+// pause BarrierPauseNs, the in-pause device sync SyncNs, the per-candidate operations done in the pause
+// PauseCandidateOps and the candidate visits CandidateVisits, each as the status gives it: a field the status does not
+// give stays absent, never 0. The counters it sampled before are kept.
 func TestSampleRecordsTheLastCutsWritePause(t *testing.T) {
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -21,13 +23,17 @@ func TestSampleRecordsTheLastCutsWritePause(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name, stats string
-		pause       any // the sample's LastCut.BarrierPauseNs; nil: no LastCut key at all
-		seq         any // the sample's CutSeq (the existing field: null when the status has none)
+		lastCut     map[string]any // the sample's LastCut; nil: no LastCut key at all
+		seq         any            // the sample's CutSeq (the existing field: null when the status has none)
 	}{
-		{"a cut's pause", `{"CutSeq":3,"CutsOK":3,"StagedChunks":9,"DirtyChunks":1,"LastCut":{"BarrierPauseNs":1234567,"TotalNs":9}}`, float64(1234567), float64(3)},
-		{"a zero pause is the status's own value", `{"CutSeq":1,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":0}}`, float64(0), float64(1)},
+		{"a cut's record", `{"CutSeq":3,"CutsOK":3,"StagedChunks":9,"DirtyChunks":1,"LastCut":{"BarrierPauseNs":1234567,"SyncNs":900000,"PauseCandidateOps":0,"CandidateVisits":17,"TotalNs":9}}`,
+			map[string]any{"BarrierPauseNs": float64(1234567), "SyncNs": float64(900000), "PauseCandidateOps": float64(0), "CandidateVisits": float64(17)}, float64(3)},
+		{"zeros are the status's own values", `{"CutSeq":1,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":0,"SyncNs":0,"PauseCandidateOps":0,"CandidateVisits":0}}`,
+			map[string]any{"BarrierPauseNs": float64(0), "SyncNs": float64(0), "PauseCandidateOps": float64(0), "CandidateVisits": float64(0)}, float64(1)},
+		{"only the fields the status gives", `{"CutSeq":4,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":5,"PauseCandidateOps":2}}`,
+			map[string]any{"BarrierPauseNs": float64(5), "PauseCandidateOps": float64(2)}, float64(4)},
 		{"no LastCut", `{"CutSeq":2,"StagedChunks":0,"DirtyChunks":0}`, nil, float64(2)},
-		{"a LastCut without the pause", `{"StagedChunks":0,"DirtyChunks":0,"LastCut":{"TotalNs":5}}`, nil, nil},
+		{"a LastCut without any of them", `{"StagedChunks":0,"DirtyChunks":0,"LastCut":{"TotalNs":5}}`, nil, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -51,15 +57,14 @@ func TestSampleRecordsTheLastCutsWritePause(t *testing.T) {
 				t.Errorf("CutSeq %v, want %v", r["CutSeq"], c.seq)
 			}
 			lc, has := r["LastCut"]
-			if c.pause == nil {
+			if c.lastCut == nil {
 				if has {
-					t.Errorf("a pause the status does not give is recorded: %s", out)
+					t.Errorf("a LastCut the status does not give is recorded: %s", out)
 				}
 				return
 			}
-			m, ok := lc.(map[string]any)
-			if !ok || m["BarrierPauseNs"] != c.pause {
-				t.Errorf("LastCut %v, want BarrierPauseNs %v", lc, c.pause)
+			if m, ok := lc.(map[string]any); !ok || !reflect.DeepEqual(m, c.lastCut) {
+				t.Errorf("LastCut %v, want %v", lc, c.lastCut)
 			}
 		})
 	}
