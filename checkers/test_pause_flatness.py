@@ -373,9 +373,14 @@ class SyncFlatness(unittest.TestCase):
         self.assertTrue(any("sync grows with size in loaded" in f for f in v["loaded"][1]))
 
     def test_an_unread_window_leaves_the_sync_check_unknown(self):
-        rows = [(64 * GIB, [summary("loaded", MS, sync=120000), incomplete("loaded"), summary("idle", MS), calibration(300000)]),
-                (256 * GIB, [summary("loaded", MS, sync=4750000), summary("idle", MS), calibration(300000)])]
-        self.assertEqual(verdicts(pf.run(rows, sync_flat=True)[1])["loaded-sync"], "UNKNOWN")
+        # both runs calibrated and bound to their durable roots: the complete twin FAILs on the measured growth, so
+        # only the incomplete window turns it UNKNOWN
+        def rows(unread):
+            return [(64 * GIB, [summary("loaded", MS, sync=120000)] + ([incomplete("loaded")] if unread else []) +
+                     [summary("idle", MS), calibration(300000), durable_root()]),
+                    (256 * GIB, [summary("loaded", MS, sync=4750000), summary("idle", MS), calibration(300000), durable_root()])]
+        self.assertEqual(verdicts(pf.run(rows(False), sync_flat=True)[1])["loaded-sync"], "FAIL")
+        self.assertEqual(verdicts(pf.run(rows(True), sync_flat=True)[1])["loaded-sync"], "UNKNOWN")
         rows = [run_of(64, MS, MS), (256 * GIB, [summary("idle", MS)])]
         self.assertEqual(verdicts(pf.run(rows, sync_flat=True)[1])["loaded-sync"], "UNKNOWN")
 
@@ -467,6 +472,70 @@ class CalibrationBinding(unittest.TestCase):
     def test_the_reason_is_reported(self):
         report, _ = pf.run(bound_rows(calibration(500000), [durable_root(st_dev=2050)]), sync_flat=True)
         self.assertTrue(any("64 GiB" in l and "not on the durable root's filesystem" in l for l in report), report)
+
+
+
+class GateIdentityRecords(unittest.TestCase):
+    """--row1-gate reads each run's durable-root.*.json: one that does not read, or is not a durable-root identity,
+    leaves that run's filesystem unknown, so the run is uncalibrated, whatever its other records say."""
+
+    def gate(self, tgt_text):
+        """64, 256 and 1024 GiB runs of one build, each calibrated (p99 0.5 ms) with a matching source root; the 256 GiB
+        run's target root file is tgt_text (None: none written). The loaded sync grows 1.1 ms from 64 to 1024 GiB."""
+        with tempfile.TemporaryDirectory() as d:
+            dirs = []
+            for n, size, sync in (("a", 64, 100000), ("b", 256, 100000), ("c", 1024, 1200000)):
+                r = run_dir(d, n, size)
+                art = Path(r) / "artifacts"
+                x = json.loads((art / "src.first.pause.json").read_text(encoding="utf-8"))
+                x["classes"]["loaded"]["max_sync_ns"] = sync
+                (art / "src.first.pause.json").write_text(json.dumps(x), encoding="utf-8")
+                (art / "flush-calibration.json").write_text(json.dumps(calibration(500000)), encoding="utf-8")
+                (art / "durable-root.src.json").write_text(json.dumps(durable_root()), encoding="utf-8")
+                if n == "b" and tgt_text is not None:
+                    (art / "durable-root.tgt.json").write_text(tgt_text, encoding="utf-8")
+                dirs.append(r)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = pf.main(["--row1-gate"] + dirs + ["--sync-flat"])
+            text = out.getvalue()
+            v = [l.split(":")[0] for l in text.splitlines() if l.startswith("loaded-sync ")]
+            return rc, v[0] if v else None, text
+
+    def test_a_readable_matching_target_keeps_the_calibration(self):
+        for tgt in (None, json.dumps(durable_root(path="/w/vol/a-tgt"))):
+            rc, v, text = self.gate(tgt)
+            self.assertEqual((rc, v), (1, "loaded-sync FAIL"), text)
+
+    def test_a_target_on_another_filesystem_is_unknown(self):
+        rc, v, text = self.gate(json.dumps(durable_root(path="/mnt/b/a-tgt", st_dev=2050, device="/dev/y")))
+        self.assertEqual((rc, v), (1, "loaded-sync UNKNOWN"), text)
+
+    def test_an_unreadable_or_corrupt_target_makes_the_run_uncalibrated(self):
+        for name, tgt in (("not JSON", "{not json"), ("an empty object", "{}"), ("another record", json.dumps({"check": "flush-calibration"})),
+                          ("a list", "[1]"), ("no st_dev", json.dumps({"check": "durable-root", "path": "/w/vol/a-tgt", "device": "/dev/x"})),
+                          ("no path", json.dumps({"check": "durable-root", "st_dev": 2049, "device": "/dev/x"}))):
+            rc, v, text = self.gate(tgt)
+            self.assertEqual((rc, v), (1, "loaded-sync UNKNOWN"), (name, text))
+            self.assertIn("256 GiB", [l for l in text.splitlines() if l.startswith("loaded-sync ")][0], name)
+
+    def test_the_run_mode_too(self):
+        # --run: a durable-root record among a run's files that is not a whole identity unbinds its calibration
+        with tempfile.TemporaryDirectory() as d:
+            def files(name, root):
+                out = []
+                for i, x in enumerate([summary("loaded", MS, sync=100000 if name == "a" else 1200000), summary("idle", MS), calibration(500000),
+                                       durable_root(), root]):
+                    f = Path(d) / ("%s%d" % (name, i))
+                    f.write_text(json.dumps(x), encoding="utf-8")
+                    out.append(str(f))
+                return out
+            good = durable_root(path="/w/vol/a-tgt")
+            bad = {"check": "durable-root", "path": "/w/vol/a-tgt"}
+            for root, want in ((good, "loaded-sync FAIL"), (bad, "loaded-sync UNKNOWN")):
+                argv = ["--run", str(64 * GIB)] + files("a", good) + ["--run", str(256 * GIB)] + files("b", root) + ["--sync-flat"]
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(pf.main(argv), 1)
+                self.assertIn(want, out.getvalue(), root)
 
 
 if __name__ == "__main__":
