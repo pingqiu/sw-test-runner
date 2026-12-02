@@ -442,15 +442,19 @@ code is 0 only when every checker passes.
       with no new-build commit judged at level 0, is not exercised.
       Row 6 (cell finalize). Only typed fields decide (product #939). An
       old host at a point is a server whose latest holder start (any
-      volume, any answer but refused) ran the old build and that was not
-      retired (RETIRE_VERB, ok) after it: its last reported level is 0,
+      volume) that answered ok ran the old build and that was not retired
+      (RETIRE_VERB, ok) after it: its last reported level is 0,
       kept durably on its node record across a master restart (product
       #952), so the finalize counts it, serving or idle. A finalize refused
       with the typed hosts refusal (finalize_refused_hosts,
       FORMAT_HOSTS_TOO_OLD) must name every old host (another host it names
       is noted); one answering ok with an old host FAILS (a host that never
       ran a holder never reported and is not counted); the first ok must
-      not say already. After it, a hosts refusal or
+      not say already. Only an ok old-build start makes a host old: one
+      whose latest old start failed or answered unknown, with no earlier
+      ok old start standing, may never have reported level 0, so an ok
+      finalize with it is UNKNOWN and naming it in a refusal is not
+      judged (last_levels). After it, a hosts refusal or
       a fresh raise FAILS (the level dropped), and every holder the new
       build starts must be observed attached and assigned at level 1.
       Placement reads only live reports: a host is refused as a placement
@@ -4950,26 +4954,42 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             out.add(server)
         return out
 
-    def last_old(seq):
-        """The servers whose last reported level is 0 at seq: the latest
-        holder start on the server before seq (any volume, any answer but a
-        refusal) ran the old build, and no ok retire of it followed. The
-        product keeps a host's last reported level durably on its node
-        record (product #952, readsLevels last and RecordReadsLevel): it
-        survives a master restart, a retire removes it, and the finalize
-        counts the host while it says level 0, idle or not."""
-        latest = {}
+    def last_levels(seq):
+        """Each server's last reported level at seq, by the history, as
+        (old, maybe): old the servers known to have last reported level 0,
+        maybe those that may have. Walking the holder starts on a server
+        before seq in order (a refused start never ran): an ok start of the
+        old build reported level 0 (old), an ok start of the new build
+        level 1 (neither); a start that failed or answered unknown may
+        never have sent the heartbeat that records its level, so after an
+        old one the server is old only if it already was, and otherwise
+        maybe; after a new one, an old server becomes maybe. An ok retire
+        removes the level (neither). The product keeps the level durably on
+        the node record (product #952): a master restart changes nothing,
+        and the finalize counts the host, idle or not."""
+        state, events = {}, []
         for vol, inv, comp, server, build in ext:
             if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
-                latest[server] = (inv['seq'], build)
-        out = set()
-        for server, (s0, build) in latest.items():
-            if old is None or build != old:
-                continue
-            if any(r_server == server and s0 < r_seq < seq for r_seq, r_server in retires):
-                continue
-            out.add(server)
-        return out
+                events.append((inv['seq'], 'start', server, build, comp is not None and comp['outcome'] == 'ok'))
+        for r_seq, r_server in retires:
+            if r_seq < seq:
+                events.append((r_seq, 'retire', r_server, None, True))
+        for _, kind, server, build, ok in sorted(events, key=lambda e: e[0]):
+            cur = state.get(server)
+            if kind == 'retire':
+                state[server] = None
+            elif ok:
+                state[server] = 'old' if old is not None and build == old else None
+            elif old is not None and build == old:
+                state[server] = 'old' if cur == 'old' else 'maybe'
+            elif cur == 'old':
+                state[server] = 'maybe'
+        return ({x for x, v in state.items() if v == 'old'}, {x for x, v in state.items() if v == 'maybe'})
+
+    def last_old(seq):
+        """The servers known to have last reported level 0 at seq
+        (last_levels)."""
+        return last_levels(seq)[0]
 
     def running_old(seq):
         """The servers where an old holder runs at seq, by the history:
@@ -5100,7 +5120,7 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             elif comp['outcome'] == 'ok':
                 notes.append(Note('finalize seq %d: already at level 1' % inv['seq']))
             continue
-        olds = last_old(inv['seq'])
+        olds, maybes = last_levels(inv['seq'])
         if named_hosts is not None:
             named = set(named_hosts)
             missing = sorted(olds - named)
@@ -5123,6 +5143,9 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             if olds:
                 f.append('finalize seq %d answered ok with the old host(s) %s, last reported at level 0 (serving or idle, not retired): '
                          'a host that does not read level 1 kept' % (inv['seq'], ', '.join(sorted(olds))))
+            for m in sorted(maybes):
+                unknown.append(Coverage('finalize seq %d answered ok with %s registered, whose latest old-build start failed or answered '
+                                        'unknown: whether it reported level 0 is not known' % (inv['seq'], m), 'unknown_unobserved'))
     if fin_ok is None:
         cov.append(Coverage('row 6 not exercised: no finalize answered ok'))
         return

@@ -1046,6 +1046,58 @@ class GateRow6(unittest.TestCase):
             return False
         self.fails(finalize_cell(seed=seed), 'answered ok with the old host(s) a-v1, last reported at level 0')
 
+    def host_with_one_old_start(self, outcome, exited=False):
+        # b-v9, a host with no earlier start: its only start, of v9 by the
+        # old build, answered outcome just before the ok finalize; exited:
+        # the start failed (its process exited, the exit status recorded;
+        # the history's outcome is unknown). A failed or unknown start may
+        # never have sent the heartbeat that records level 0.
+        def seed(h, s):
+            if s == 'ok finalize':
+                res = {'detail': 'blockvolume exited before serving', 'exit_status': 1, 'exit_ns': 1} if exited else {'detail': 'timeout'}
+                h.attach('v9', 'b-v9', OLD, outcome, **res)
+                h.finalize('ok')
+                return True
+            return False
+        return finalize_cell(seed=seed)
+
+    def test_an_ok_finalize_with_a_host_whose_latest_old_start_answered_unknown_is_unknown(self):
+        v = up(self.host_with_one_old_start('unknown').lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertFalse(any('answered ok with the old host' in f for f in v['findings']), v['findings'])
+        self.assertTrue(any('whether it reported level 0 is not known' in f and 'b-v9' in f for f in v['findings']), v['findings'])
+
+    def test_an_ok_finalize_with_a_host_whose_latest_old_start_failed_is_unknown(self):
+        v = up(self.host_with_one_old_start('unknown', exited=True).lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('whether it reported level 0 is not known' in f and 'b-v9' in f for f in v['findings']), v['findings'])
+
+    def test_red_an_ok_finalize_with_a_host_whose_latest_old_start_answered_ok(self):
+        self.fails(self.host_with_one_old_start('ok'), 'answered ok with the old host(s) b-v9, last reported at level 0')
+
+    def test_an_earlier_ok_old_start_keeps_the_host_old(self):
+        # a-v1's first old start (ok) reported level 0; a later failed old
+        # start there changes nothing: still old, the ok finalize FAILS.
+        def seed(h, s):
+            if s == 'retire a-v1':
+                h.op('move', 'v1', {'from': 'b-v1', 'to': 'b-v1'}).attach('v1', 'a-v1', OLD).attach('v1', 'a-v1', OLD, 'unknown', detail='x')
+                h.attach('v1', 'b-v1', NEW).obs('v1', 10, 0, level=0, assigned=0, epoch=3)
+                return True
+            return False
+        self.fails(finalize_cell(seed=seed), 'answered ok with the old host(s) a-v1')
+
+    def test_naming_a_host_whose_old_start_is_unknown_is_not_judged(self):
+        # The first refusal: b-v9's only old start answered unknown, so
+        # naming it or not is not judged; a-v1 and b-v1 (ok old starts) are.
+        def seed(h, s):
+            if s == 'first finalize':
+                h.attach('v9', 'b-v9', OLD, 'unknown', detail='x')
+                h.finalize('refused', hosts=['a-v1', 'b-v1'])
+                return True
+            return False
+        v = up(finalize_cell(seed=seed).lines())
+        self.assertFalse(any('refused without naming' in f for f in v['findings']), v['findings'])
+
     def test_a_host_that_never_ran_a_holder_is_not_counted(self):
         def seed(h, s):
             if s == 'ok finalize':
