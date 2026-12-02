@@ -2,9 +2,11 @@
 
 python3 -I format_level.py HISTORY.jsonl [--json OUT.json]
 
-The run reads the level with v3_op_format_level (`sw-block cluster format-level --master ADDR`) at its start and at
-its end; each reading is an observation of the history: {"kind": "observe", "verb": "format_level", "result": {"at":
-"start" | "end", "answer": "ok" | "unknown", "format_level": N (ok only), "exit": code, "detail": ...}}.
+The run reads the level with v3_op_format_level (`sw-block cluster format-level --master ADDR`) at its start (after
+the master is up, before any volume is created: the level the stores are created at) and at its end. Each reading is
+an observation of the model's state FormatGate.level (the master's durable, raise-only cluster level), not an action:
+{"kind": "observe", "verb": "format_level", "result": {"observes": "FormatGate.level", "at": "start" | "end",
+"answer": "ok" | "unknown", "format_level": N (ok only), "exit": code, "detail": ...}}, with no op.
 
   FL1  the level read at the start and at the end is EXPECTED_FORMAT_LEVEL on every reading. FAIL when an ok reading
        names another level (FAIL wins); UNKNOWN, never PASS, when a point has no reading, a reading is unknown or its

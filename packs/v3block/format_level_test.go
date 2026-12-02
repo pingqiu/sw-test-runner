@@ -81,8 +81,9 @@ func TestFormatLevelIsAnObservation(t *testing.T) {
 	if err := json.Unmarshal([]byte(strings.SplitN(string(b), "\n", 2)[0]), &r); err != nil {
 		t.Fatal(err)
 	}
-	if r.Kind != tr.HistoryObserve || r.Verb != "format_level" || r.Volume != "" || r.Result["at"] != "end" ||
-		r.Result["answer"] != tr.OutcomeOK || r.Result["format_level"] != float64(1) {
+	// an observation of the model's state FormatGate.level, not an action: no op, the state named as observed
+	if r.Kind != tr.HistoryObserve || r.Verb != "format_level" || r.Volume != "" || r.Op != "" || r.Result["observes"] != "FormatGate.level" ||
+		r.Result["at"] != "end" || r.Result["answer"] != tr.OutcomeOK || r.Result["format_level"] != float64(1) {
 		t.Fatalf("record %+v", r)
 	}
 	// the point in the run is required: a reading names where it was taken

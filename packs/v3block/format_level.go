@@ -12,14 +12,20 @@ import (
 	"github.com/pingqiu/sw-test-runner/actions"
 )
 
+// formatLevelObserves is the model state the reading observes: FormatGate.level, the master's durable, raise-only
+// cluster format level. A reading is an observation of that state, not an action, so its record carries no op (op is
+// the Module.Action of an operation, opIDs); the state is named in its result as "observes".
+const formatLevelObserves = "FormatGate.level"
+
 // formatLevelLine is the product's whole answer on success: `sw-block cluster format-level` prints "format level N"
 // and exits 0.
 var formatLevelLine = regexp.MustCompile(`^format level (0|[1-9][0-9]*)$`)
 
 // v3OpFormatLevel reads the cluster's store format level from the master with the product's command, `sw-block
-// cluster format-level --master ADDR`, and records it in the history as an observation (verb format_level, no
-// volume): a fact for the checkers (checkers/format_level.py), never a verdict. Params: at (start or end: the point
-// in the run the reading is taken); bin_dir, master and client from params or vars.
+// cluster format-level --master ADDR`, and records it in the history as an observation of FormatGate.level (verb
+// format_level, no volume, no op; result observes FormatGate.level): a fact for the checkers
+// (checkers/format_level.py), never a verdict. Params: at (start: after the master is up, before any volume is
+// created; end: after the last operation); bin_dir, master and client from params or vars.
 func v3OpFormatLevel(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	if actx.History == nil {
 		return nil, errors.New("v3_op_format_level: no history (typed operations run only with a run bundle)")
@@ -49,6 +55,7 @@ func observeFormatLevel(ctx context.Context, actx *tr.ActionContext, node runner
 		return nil, fmt.Errorf("v3_op_format_level: at %q (start or end)", at)
 	}
 	res := readFormatLevel(ctx, node, e, at)
+	res["observes"] = formatLevelObserves
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: e.client, Verb: "format_level", Result: res}); err != nil {
 		return nil, err
 	}

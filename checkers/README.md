@@ -448,8 +448,10 @@ and the command line.
 `format_level.py HISTORY.jsonl [--json OUT.json]` judges the cluster's store format level over one run, from the run's
 history. The run reads it with `v3_op_format_level` (the product's `sw-block cluster format-level --master ADDR`,
 which prints `format level N` and exits 0, or exits non-zero when the master does not answer) at its start and at its
-end. Each reading is an observation (verb `format_level`, no volume) with its point (`at`: `start` or `end`), its
-answer (`ok` only on exit 0 with exactly that line, else `unknown`), the level (ok only), the exit code and the output.
+end. Each reading is an observation of the model's state `FormatGate.level` (the master's durable, raise-only cluster
+level), not an action: verb `format_level`, no volume and no op, `observes: FormatGate.level` in its result, with its
+point (`at`: `start` or `end`), its answer (`ok` only on exit 0 with exactly that line, else `unknown`), the level (ok
+only), the exit code and the output.
 
 - **FL1:** every reading at the start and at the end is level 1 (`EXPECTED_FORMAT_LEVEL`: a new cluster starts at
   level 1; a constant of the checker, no scenario or flag changes it). It is FAIL when an ok reading names another
@@ -457,10 +459,12 @@ answer (`ok` only on exit 0 with exactly that line, else `unknown`), the level (
   integer level, a reading names another point, or the history does not read (a line that is not JSON, or no end
   record).
 
-`chunk-lifecycle` reads the level after the source is attached and before its first snapshot, and again after its
+`chunk-lifecycle` reads the level as soon as the master listens and before any volume is created (the level the
+stores are created at; a reading after a create or attach would also pass a finalize in between), and again after its
 last operation before the teardown; its judge step runs FL1 and fails unless it passes.
 
 **Controls.** `python -m unittest discover -s checkers -p 'test_format_level.py'`: level 1 at both points PASS, level 0
 or 2 at either point FAIL, unknown, missing or malformed readings UNKNOWN, FAIL over UNKNOWN, the command line; and on
-`chunk-lifecycle` itself, the two readings in place and its judge step, run with bash (skipped where no POSIX bash
+`chunk-lifecycle` itself, the two readings in place (the start one after the master starts and before the source's
+create, no volume operation before it) and its judge step, run with bash (skipped where no POSIX bash
 exists) over seeded histories, failing unless both are level 1.

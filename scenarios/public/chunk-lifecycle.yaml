@@ -212,6 +212,10 @@ phases:
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+      # the cluster's store format level (the master's FormatGate.level, observed), read as soon as the master listens
+      # and before any volume is created: the level the stores are created at (FL1 in the judge: a new cluster starts at
+      # level 1). A reading after a create or attach would also pass a finalize in between.
+      - {action: v3_op_format_level, node: host, at: start}
 
   - name: load
     actions:
@@ -224,9 +228,6 @@ phases:
 
   - name: first-cut
     actions:
-      # the cluster's store format level, read from the master once the source is attached and before its first
-      # snapshot (FL1 in the judge: a new cluster starts at level 1)
-      - {action: v3_op_format_level, node: host, at: start}
       - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_pace, node: host, volume: src, mode: start, lbas: "{{ pace_first_lba }}-{{ last_lba }}", log: "{{ work }}/io/src.pace.log",
          journal: "{{ work }}/journal/src.pace.jsonl", interval_ms: "{{ pace_interval_ms }}"}
@@ -287,7 +288,7 @@ phases:
       # here, at this step only (C7)
       - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}", expect: refused}
       - {action: v3_op_observe, node: host, volume: src}
-      # the format level again at the run's end, while the master still runs (FL1)
+      # the format level (FormatGate.level) again at the run's end, while the master still runs (FL1)
       - {action: v3_op_format_level, node: host, at: end}
 
   - name: teardown

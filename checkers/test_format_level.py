@@ -143,8 +143,8 @@ def git_bash():
 
 
 class ScenarioFormatLevel(unittest.TestCase):
-    """chunk-lifecycle reads the format level after the source is attached and before its first snapshot, again at
-    the end before the teardown, and its judge step fails unless both are level 1."""
+    """chunk-lifecycle reads the format level (FormatGate.level, observed) after the master starts and before the
+    source's create, again at the end before the teardown, and its judge step fails unless both are level 1."""
 
     def test_the_two_readings_are_in_place(self):
         ls = lines()
@@ -152,12 +152,16 @@ class ScenarioFormatLevel(unittest.TestCase):
         start = idx(lambda l: "action: v3_op_format_level" in l and "at: start" in l)
         end = idx(lambda l: "action: v3_op_format_level" in l and "at: end" in l)
         self.assertEqual((len(start), len(end)), (1, 1), "one reading at the start and one at the end")
-        attach = idx(lambda l: "action: v3_op_attach" in l and "volume: src" in l)
-        snap = idx(lambda l: "action: v3_op_snapshot," in l)
+        # the start reading shows the level the stores are created at: after the master is up, before the source's
+        # create (a reading after the create or attach would pass a finalize in between)
+        master = idx(lambda l: 'spawn "$WORK" "$TOK" blockmaster' in l)
+        create = idx(lambda l: "action: v3_op_create" in l and "volume: src" in l)
         teardown = idx(lambda l: l.strip() == "- name: teardown")
         last_op = idx(lambda l: "action: v3_op_" in l and "v3_op_format_level" not in l and "volume:" in l)
-        self.assertTrue(attach and snap and teardown)
-        self.assertTrue(attach[0] < start[0] < snap[0], "the start reading is after the source's attach and before its first snapshot")
+        self.assertTrue(master and create and teardown)
+        self.assertTrue(master[0] < start[0] < create[0], "the start reading is after the master starts and before the source's create")
+        self.assertFalse([i for i in idx(lambda l: "action: v3_op_" in l and "volume:" in l) if i < start[0]],
+                         "no volume operation before the start reading")
         self.assertTrue(max(i for i in last_op if i < teardown[0]) < end[0] < teardown[0],
                         "the end reading is after the last operation and before the teardown")
 
