@@ -371,7 +371,11 @@ func TestV0BuildTags(t *testing.T) {
 			}
 		}
 		out := filepath.Join(t.TempDir(), "bin")
-		o, err := exec.Command(bash, script, src, runner, out, pre, tags).CombinedOutput()
+		cmd := exec.Command(bash, script, src, runner, out, pre, tags)
+		// A lab build must say its store format; these stand-ins report
+		// no format marker, so v1.0.
+		cmd.Env = append(os.Environ(), "STORE_FORMAT=v1.0")
+		o, err := cmd.CombinedOutput()
 		return out, string(o), err
 	}
 	const lab = "swblock_lab_bigvol"
