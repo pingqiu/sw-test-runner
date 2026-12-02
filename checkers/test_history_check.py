@@ -6270,6 +6270,48 @@ class CleaningPass(unittest.TestCase):
         {'kind': 'observe', 'verb': 'observe', 'volume': 'v0', 'from_mono_ns': 0,
          'result': {'workspace': {'exit': 0, 'text': ws_text(volume='v0')}, 'head': {'gen': 4, 'epoch': 1, 'holder': 'a/r1', 'state': ''}, 'files': FILES}})
 
+    # A lease expiry only the format level would decide, beside the pass:
+    # both observations print the lease revoking, the later expiry 40 s past
+    # its reading's end in wall time (within level 0's ceiling, 47 s, past
+    # level 1's, 32 s), and the history shows no format level.
+    UE, UR, US = 1795836866594534158, 1795836850000000000, 10**9
+
+    def undecided(self, head_edit=None):
+        def edit(b, a):
+            for res, expiry, validity in ((b, self.UE, 2), (a, self.UR + 40 * self.US, 5)):
+                res['workspace']['text'] = [('lease state: revoking' if x.startswith('lease state:') else
+                                             'lease expiry_ns: %d; host validity_ns at query: %d' % (expiry, validity) if x.startswith('lease expiry_ns:') else x)
+                                            for x in res['workspace']['text']]
+            if head_edit:
+                head_edit(b, a)
+        return edit
+
+    def with_wall(self, recs):
+        obs = [r for r in recs if r['kind'] == 'observe' and r.get('volume') == 'v1']
+        obs[0]['from_wall_ns'] = self.UR - 10 * self.US
+        obs[-1]['from_wall_ns'] = self.UR - (obs[-1]['mono_ns'] - obs[-1]['from_mono_ns'])
+        return recs
+
+    def test_red_a_pass_beside_an_undecided_expiry_adds_no_baseline(self):
+        # The cleaning pass explains HEAD and the listing, the expiry stays
+        # level-ambiguous: the pair is not established (no coverage, no
+        # finding), and as the only baseline C5 cannot PASS beside a judged
+        # refusal elsewhere.
+        cleaned = {}
+        checked, f = hc.baseline(hc.read_history(dump(self.with_wall(self.records(edit=self.undecided())))), None, cleaned)
+        self.assertEqual((checked, f), (0, []), cleaned)
+        v = hc.check(dump(self.with_wall(self.records(edit=self.undecided(), extra=self.REFUSAL))))['C5']
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('baseline not established' in x for x in v['findings']), v)
+
+    def test_an_unexplained_change_beside_an_undecided_expiry_is_still_a_finding(self):
+        def epoch(b, a):
+            a['head']['epoch'] = b['head']['epoch'] + 1
+        checked, f = hc.baseline(hc.read_history(dump(self.with_wall(self.records(edit=self.undecided(epoch))))))
+        self.assertEqual(checked, 1)
+        self.assertTrue(f and f[0].startswith('baseline: v1 changed with no operation on it (') and 'head' in f[0], f)
+
     def test_green_c5_judges_the_run_and_reports_the_count(self):
         # A refusal elsewhere, judged; the pass on v1 is reported, not silent.
         v = hc.check(dump(self.records(extra=self.REFUSAL)))['C5']
