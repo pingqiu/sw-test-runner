@@ -2043,15 +2043,21 @@ FORMAT_HOSTS_TOO_OLD = 'FORMAT_HOSTS_TOO_OLD'
 
 
 def attach_level(obs):
-    """(level, behind) of the observed holder's layer: level 1 when it runs
-    v1.1 and not behind (attached at level 1), else 0; behind when it runs
-    v1.1 at level 0 over a version-1 HEAD. None when the observation records
-    no FormatV11 (a build before the gate, or no holder answer)."""
+    """(level, behind) of the observed holder's layer, from its two typed
+    flags (chunk_stats FormatV11 and FormatLevelBehindVolume, both always
+    sent by a build with the gate): level 1 when it runs v1.1 and is not
+    behind (attached at level 1); (0, True) behind (attached at level 0 over
+    a version-1 HEAD, also running v1.1); (0, False) on v1.0. Both must be
+    booleans and consistent (behind runs v1.1): a missing, null or
+    non-boolean flag, or behind without v1.1, is no evidence (None), so
+    FormatV11 alone never proves level 1."""
     st = (obs.get('result') or {}).get('chunk_stats')
-    if not isinstance(st, dict) or not isinstance(st.get('FormatV11'), bool):
+    if not isinstance(st, dict):
         return None
-    behind = st.get('FormatLevelBehindVolume') is True
-    return (1 if st['FormatV11'] and not behind else 0), behind
+    v11, behind = st.get('FormatV11'), st.get('FormatLevelBehindVolume')
+    if not isinstance(v11, bool) or not isinstance(behind, bool) or (behind and not v11):
+        return None
+    return (1 if v11 and not behind else 0), behind
 
 
 # The upgrade compare pass (product UpgradePass r2, seaweed-block main

@@ -931,13 +931,33 @@ class FormatGateRefusal(unittest.TestCase):
             self.assertIsNone(pb.finalize_refused_hosts(c), c)
 
     def test_attach_level(self):
+        # Both booleans, consistent: level 1 needs FormatV11 true and
+        # FormatLevelBehindVolume false, since a level-0 attach behind a
+        # version-1 HEAD also runs v1.1. A missing, null or non-boolean
+        # field, or behind without v1.1, is no evidence.
         def o(st):
             return {'result': {'chunk_stats': st}}
-        self.assertEqual(pb.attach_level(o({'FormatV11': True})), (1, False))
+        self.assertEqual(pb.attach_level(o({'FormatV11': True, 'FormatLevelBehindVolume': False})), (1, False))
         self.assertEqual(pb.attach_level(o({'FormatV11': True, 'FormatLevelBehindVolume': True})), (0, True))
-        self.assertEqual(pb.attach_level(o({'FormatV11': False})), (0, False))
-        for st in ({}, {'FormatV11': 1}, {'FormatV11': None}, None):
+        self.assertEqual(pb.attach_level(o({'FormatV11': False, 'FormatLevelBehindVolume': False})), (0, False))
+        for st in ({}, {'FormatV11': 1}, {'FormatV11': None}, None, {'FormatV11': True}, {'FormatV11': False},
+                   {'FormatV11': True, 'FormatLevelBehindVolume': None}, {'FormatV11': True, 'FormatLevelBehindVolume': 0},
+                   {'FormatV11': False, 'FormatLevelBehindVolume': True}, {'FormatLevelBehindVolume': False}):
             self.assertIsNone(pb.attach_level(o(st)), st)
+
+    def test_v11_alone_proves_no_level_1_through_up(self):
+        # A new-build commit judged by an observation that records FormatV11
+        # true and no FormatLevelBehindVolume: not judged at level 1
+        # (UNKNOWN), never PASS on FormatV11 alone.
+        h = H()
+        h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0).op('cut', 'v1').obs('v1', 4, 0)
+        h.install('blockmaster', NEW).install('blockvolume', NEW).finalize('ok').attach('v1', 'a-v1', NEW).install('sw-block', NEW)
+        h.add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1',
+               'result': {'chunk_stats': {'CutSeq': 1, 'FormatV11': True}, 'head': {'gen': 11, 'epoch': 1, 'holder': 'a-v1/r1', 'state': ''}, 'head_version': 0}})
+        h.op('cut', 'v1').obs('v1', 13, 1)
+        v = up(h.lines())
+        self.assertTrue(any('records the format level it attached at: not judged' in f for f in v['findings']), v['findings'])
+        self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertEqual(pb.assigned_level({'result': {'format_level': 1}}), 1)
         for v in (None, True, -1, '1'):
             self.assertIsNone(pb.assigned_level({'result': {'format_level': v}}), v)
@@ -1137,6 +1157,19 @@ class GateRow6(unittest.TestCase):
     def test_red_level_lowered_a_holder_after_the_finalize_at_level_0(self):
         self.fails(finalize_cell(seed=lambda h, s: s == 'v1 level obs' and bool(h.obs('v1', 12, 0, level=0, assigned=0, epoch=4))),
                    'attached at format level 0')
+
+    def test_a_start_after_the_finalize_with_no_assigned_level_is_unknown(self):
+        # Row 6 needs every new-build start after the ok finalize attached AND
+        # assigned at level 1: no observation of its assigned level is
+        # UNKNOWN, not silently passed.
+        h = finalize_cell()
+        fin = next(r['seq'] for r in h.recs if r['kind'] == 'complete' and r.get('verb') == 'finalize_format' and r['outcome'] == 'ok')
+        for r in h.recs:
+            if r['kind'] == 'observe' and r.get('volume') == 'v1' and r['seq'] > fin:
+                r['result'].pop('format_level', None)
+        v = up(h.lines())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('no observation records the level it was assigned' in f for f in v['findings']), v['findings'])
 
     def test_red_a_version_0_commit_at_level_1(self):
         self.fails(finalize_cell(seed=lambda h, s: s == 'v1 cut obs' and bool(h.obs('v1', 14, 0, level=1, assigned=1, epoch=4))),

@@ -456,7 +456,8 @@ code is 0 only when every checker passes.
       finalize with it is UNKNOWN and naming it in a refusal is not
       judged (last_levels). After it, a hosts refusal or
       a fresh raise FAILS (the level dropped), and every holder the new
-      build starts must be observed attached and assigned at level 1.
+      build starts must be observed attached and assigned at level 1 (no
+      observation of either level is UNKNOWN).
       Placement reads only live reports: a host is refused as a placement
       or move target while an old holder runs there, by the history (the
       latest start of a volume on it ran the old build and answered ok,
@@ -5159,6 +5160,9 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         asl = [(o['seq'], PRODUCT.assigned_level(o)) for o in seen if PRODUCT.assigned_level(o) is not None]
         if not lv:
             unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level its holder attached at' % (vol, inv['seq']), 'unknown_unobserved'))
+            continue
+        if not asl:
+            unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level it was assigned' % (vol, inv['seq']), 'unknown_unobserved'))
             continue
         judged6[1] += 1
         for q, (level, behind) in lv:
