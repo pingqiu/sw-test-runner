@@ -453,8 +453,9 @@ code is 0 only when every checker passes.
       not say already. A host's level is judged by its reports
       (last_levels): a report of level 0 stands for a volume while the
       host serves it, whatever its sibling volumes run (a kill or stop
-      leaves the placement and the report; only an ok move away, an ok
-      start elsewhere, an ok replacement start or a typed observation of
+      leaves the placement and the report, and so does a failed, unknown
+      or open start elsewhere; only an ok move away, an ok start
+      elsewhere, an ok replacement start or a typed observation of
       the v1.1 build changes it), and the host's last level changes only
       on a report, never on a process ending, across a master restart.
       Only an ok old-build start reports level 0: one that failed or
@@ -4980,7 +4981,9 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
           v1.1 build (attach_level: v1.1 running, attached at level 1 or
           behind) reports new for it where it is served;
         - an ok move or forced move of the volume (not a dry run), or its
-          start on another server, takes its report off the server it left;
+          ok start on another server, takes its report off the server it
+          left (a failed, unknown or open start elsewhere does not: the
+          report stays, and the attempt's target holds a maybe);
           a kill or stop leaves it (the placement and the report stay), and
           a move answered unknown changes nothing.
         The server's last reported level is the lowest of its reports when
@@ -5023,9 +5026,14 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
                         rep[vol] = 'new'
                         last[srv] = combine(rep.values())
             else:
-                for srv, rep in reports.items():
-                    if srv != server and vol in rep:
-                        del rep[vol]   # started elsewhere: it left that server
+                if ok:
+                    # An ok start elsewhere relocated the volume: its report
+                    # left the server it ran on. A failed, unknown or open
+                    # attempt proves no relocation: the report stays there
+                    # and the attempt's target gets its own (maybe) below.
+                    for srv, rep in reports.items():
+                        if srv != server and vol in rep:
+                            del rep[vol]
                 rep = reports.setdefault(server, {})
                 prev = rep.get(vol)
                 if ok and old is not None and build == old:

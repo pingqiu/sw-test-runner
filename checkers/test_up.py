@@ -1339,6 +1339,40 @@ class HostLevels(unittest.TestCase):
         self.assertFalse(hit, v['findings'])
         self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
 
+    def start_elsewhere(self, outcome, build=OLD):
+        # vA attempted on node-c (answered outcome; 'open' never answered),
+        # then vB's typed new level observed on node-b, the unused node-c
+        # retired.
+        def after(h):
+            if outcome == 'open':
+                h.add({'kind': 'invoke', 'client': 'c1', 'op': OPS['attach'], 'verb': 'attach', 'volume': 'vA', 'args': {'server': 'node-c'}})
+            elif outcome == 'failed':
+                h.attach('vA', 'node-c', build, 'unknown', detail='blockvolume exited before serving', exit_status=1, exit_ns=1)
+            else:
+                h.attach('vA', 'node-c', build, outcome, **({'detail': 'timeout'} if outcome != 'ok' else {}))
+            h.obs('vB', 3, 0, level=1)
+            if outcome != 'ok':
+                h.retire('node-c')
+        return siblings('AB', after=after)
+
+    def test_red_an_unknown_start_elsewhere_keeps_the_report(self):
+        v, hit = self.hit(self.start_elsewhere('unknown'))
+        self.assertTrue(hit, v['findings'])
+
+    def test_red_a_failed_start_elsewhere_keeps_the_report(self):
+        v, hit = self.hit(self.start_elsewhere('failed'))
+        self.assertTrue(hit, v['findings'])
+
+    def test_red_an_open_start_elsewhere_keeps_the_report(self):
+        v, hit = self.hit(self.start_elsewhere('open'))
+        self.assertTrue(hit, v['findings'])
+
+    def test_an_ok_relocation_takes_the_report_away(self):
+        # vA started ok on node-c by the new build: it left node-b; vB's new
+        # level then reports for node-b: no FAIL for node-b.
+        v, hit = self.hit(self.start_elsewhere('ok', build=NEW))
+        self.assertFalse(hit, v['findings'])
+
     def test_a_typed_level_observation_reports_the_new_level(self):
         # The unknown-build replacement observed with FormatV11 (a v1.1
         # build): the typed observation reports its level: no FAIL, no
