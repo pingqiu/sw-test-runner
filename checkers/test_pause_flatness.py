@@ -280,9 +280,17 @@ def calibration(p99_ns, n=50, max_ns=None):
     samples = [p99_ns // 2] * (k - 1) + [p99_ns] * (n - k + 1)
     if max_ns is not None:
         samples[-1] = max_ns
-    return {"check": "flush-calibration", "n": n, "block_bytes": 1 << 20, "path": "/w/io/flushcal", "device": "/dev/x",
-            "p50_ns": sorted(samples)[(n * 50 + 99) // 100 - 1], "p99_ns": sorted(samples)[k - 1], "max_ns": max(samples),
-            "samples_ns": samples}
+    return {"check": "flush-calibration", "n": n, "block_bytes": 1 << 20, "dir": ROOT_DIR, "path": ROOT_DIR + "/flushcal",
+            "st_dev": 2049, "device": "/dev/x", "p50_ns": sorted(samples)[(n * 50 + 99) // 100 - 1],
+            "p99_ns": sorted(samples)[k - 1], "max_ns": max(samples), "samples_ns": samples, "samples_from": "dd"}
+
+
+ROOT_DIR = "/w/vol/a-src"  # the source holder's durable root
+
+
+def durable_root(path=ROOT_DIR, st_dev=2049, device="/dev/x"):
+    """The identity of a holder's durable root, as flush-calibration.sh --identify-only records it after the start."""
+    return {"check": "durable-root", "path": path, "st_dev": st_dev, "device": device}
 
 
 def sync_rows(lo_sync, hi_sync, idle_lo=710000, idle_hi=820000, cal=(None, None)):
@@ -293,6 +301,7 @@ def sync_rows(lo_sync, hi_sync, idle_lo=710000, idle_hi=820000, cal=(None, None)
     for (_, sums), c in zip(rows, cal):
         if c is not None:
             sums.append(calibration(c) if isinstance(c, int) else c)
+            sums.append(durable_root())  # the holder's root, on the calibrated filesystem
     return rows
 
 
@@ -373,11 +382,11 @@ class SyncFlatness(unittest.TestCase):
     def test_the_command_line_and_the_gate(self):
         with tempfile.TemporaryDirectory() as d:
             files = []
-            for i, x in enumerate([summary("loaded", MS, sync=120000), summary("idle", MS), calibration(300000),
-                                   summary("loaded", MS, sync=4750000), summary("idle", MS), calibration(300000)]):
+            for i, x in enumerate([summary("loaded", MS, sync=120000), summary("idle", MS), calibration(300000), durable_root(),
+                                   summary("loaded", MS, sync=4750000), summary("idle", MS), calibration(300000), durable_root()]):
                 (Path(d) / str(i)).write_text(json.dumps(x), encoding="utf-8")
                 files.append(str(Path(d) / str(i)))
-            argv = ["--run", str(64 * GIB)] + files[:3] + ["--run", str(256 * GIB)] + files[3:]
+            argv = ["--run", str(64 * GIB)] + files[:4] + ["--run", str(256 * GIB)] + files[4:]
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(pf.main(argv), 0)
             with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -396,11 +405,65 @@ class SyncFlatness(unittest.TestCase):
             self.assertIn("loaded-sync UNKNOWN", out.getvalue())  # uncalibrated: a 4.63 ms growth is not judged
             for r in dirs:
                 (art(r) / "flush-calibration.json").write_text(json.dumps(calibration(300000)), encoding="utf-8")
+                (art(r) / "durable-root.src.json").write_text(json.dumps(durable_root()), encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(pf.main(["--row1-gate"] + dirs + ["--sync-flat"]), 1)
             self.assertIn("loaded-sync FAIL", out.getvalue())
             self.assertIn("idle-sync PASS", out.getvalue())
             self.assertIn("cohort PASS", out.getvalue())
+
+
+
+def bound_rows(cal_src, roots, lo=100000, hi=1100000, p99=500000):
+    """64 and 256 GiB runs, the 256 GiB one calibrated with p99 0.5 ms; the 64 GiB run's calibration is cal_src (a
+    dict or None) and its durable-root records roots. The loaded sync grows by 1.0 ms: FAIL when both runs are bound
+    (tolerance 0.61 ms), UNKNOWN when the 64 GiB run is not."""
+    rows = sync_rows(lo, hi, cal=(None, p99))
+    rows[0][1].extend(([cal_src] if cal_src is not None else []) + list(roots))
+    return rows
+
+
+class CalibrationBinding(unittest.TestCase):
+    """A calibration counts only for the filesystem the run's WAL is on: the run records each holder's durable root
+    identity after its start (path, st_dev, device), and the calibration (made in the source holder's durable root)
+    must be on that filesystem for every root, its directory one of them. And it measured 1 MiB writes."""
+
+    def judged(self, rows):
+        return verdicts(pf.run(rows, sync_flat=True)[1])["loaded-sync"]
+
+    def test_the_same_root_is_accepted(self):
+        self.assertEqual(self.judged(bound_rows(calibration(500000), [durable_root()])), "FAIL")
+        # a second holder's root (the target's) on the same filesystem keeps it bound
+        self.assertEqual(self.judged(bound_rows(calibration(500000), [durable_root(), durable_root(path="/w/vol/a-tgt")])), "FAIL")
+
+    def test_a_root_on_another_filesystem_is_not(self):
+        for name, roots in (("another st_dev", [durable_root(st_dev=2050)]),
+                            ("another device", [durable_root(device="/dev/y")]),
+                            ("the target's root elsewhere", [durable_root(), durable_root(path="/mnt/b/a-tgt", st_dev=2050, device="/dev/y")])):
+            _, v = pf.run(bound_rows(calibration(500000), roots), sync_flat=True)
+            self.assertEqual(verdicts(v)["loaded-sync"], "UNKNOWN", (name, v["loaded-sync"]))
+
+    def test_an_overridden_root_is_not(self):
+        # the calibration measured a directory that is not a holder's durable root of the run
+        self.assertEqual(self.judged(bound_rows(calibration(500000), [durable_root(path="/srv/other/a-src")])), "UNKNOWN")
+        c = dict(calibration(500000), dir="/w/io", path="/w/io/flushcal")
+        self.assertEqual(self.judged(bound_rows(c, [durable_root()])), "UNKNOWN")
+
+    def test_no_recorded_root_is_unbound(self):
+        self.assertEqual(self.judged(bound_rows(calibration(500000), [])), "UNKNOWN")
+        for k in ("st_dev", "device", "dir"):
+            c = {x: y for x, y in calibration(500000).items() if x != k}
+            self.assertEqual(self.judged(bound_rows(c, [durable_root()])), "UNKNOWN", k)
+
+    def test_the_block_must_be_1_mib(self):
+        for name, c in (("4096", dict(calibration(500000), block_bytes=4096)),
+                        ("missing", {x: y for x, y in calibration(500000).items() if x != "block_bytes"})):
+            self.assertEqual(self.judged(bound_rows(c, [durable_root()])), "UNKNOWN", name)
+        self.assertEqual(pf.CALIBRATION_BLOCK_BYTES, 1 << 20)
+
+    def test_the_reason_is_reported(self):
+        report, _ = pf.run(bound_rows(calibration(500000), [durable_root(st_dev=2050)]), sync_flat=True)
+        self.assertTrue(any("64 GiB" in l and "not on the durable root's filesystem" in l for l in report), report)
 
 
 if __name__ == "__main__":
