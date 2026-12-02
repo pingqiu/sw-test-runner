@@ -99,6 +99,9 @@ env:
   # holder_memory_limit_mib column).
   holder_memory_limit_mib: ""
   holder_cpu_profile_dir: ""
+  # The volume names the run plan and the cluster spec declare (v0-scale's
+  # phases, shared step for step; this scenario adds none).
+  spec_volumes: "v1 v2"
   # The profile's wait: the file's appearance after the start, the complete
   # gzip stream after the stop (v3_op_cpu_profile wait_seconds).
   cpu_profile_wait: "30"
@@ -153,7 +156,7 @@ phases:
       - action: v3_run_plan
         node: host
         port_base: "{{ port_base }}"
-        volumes: "v1 v2"
+        volumes: "{{ spec_volumes }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
       - action: v3_run_header
@@ -251,7 +254,7 @@ phases:
     actions:
       - action: v3_op_spec
         node: host
-        volumes: "v1 v2"
+        volumes: "{{ spec_volumes }}"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
