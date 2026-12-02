@@ -34,9 +34,10 @@
 # build's attempts and the old holder's start answer (a final exit status,
 # recorded by the start); a run without back leaves those not exercised.
 #
-#   swblock run -env product_src_old=/src/v1.0.2 -env product_src_new=/src/candidate \
+#   SW_STORE_FORMAT=by-build swblock run -env product_src_old=/src/v1.0.2 -env product_src_new=/src/candidate \
 #     -env runner_src=$PWD -env weed=/path/weed -env port_base=21000 \
-#     -env build_tags_new=swblock_lab_bigvol -env cell=clean -env back=after_cut \
+#     -env build_tags_new=swblock_lab_bigvol,swblock_v11_format -env store_format_new=v1.1 \
+#     -env cell=clean -env back=after_cut \
 #     scenarios/v3block/v11-upgrade.yaml
 name: v3block-v11-upgrade
 timeout: 4h
@@ -65,6 +66,12 @@ env:
   # that tag is split off); the run of record builds without tags. The old
   # build is a release build and takes none.
   build_tags_new: ""
+  # The new build's store format (build-bins.sh STORE_FORMAT): v1.1 for a lab
+  # build of the draft format, "" for the release build of record. The old
+  # build is a release build: "". A lab run sets the runner's
+  # SW_STORE_FORMAT=by-build, so every launch is checked against the format of
+  # the build it belongs to.
+  store_format_new: ""
   product_loop_interval: ""
   cell: "clean"
   back: ""
@@ -145,10 +152,11 @@ phases:
         env.OLDPRE: "{{ prebuilt_bin_old }}"
         env.NEWPRE: "{{ prebuilt_bin_new }}"
         env.NEWTAGS: "{{ build_tags_new }}"
+        env.NEWFMT: "{{ store_format_new }}"
         cmd: |
           set -eu
           mkdir -p "$WORK/log" "$WORK/bin/host"
-          bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE" "" "$NEWTAGS"
+          bash "$PAIR" "$RUNNER" "$WORK" "$OLD" "$NEW" "$OLDPRE" "$NEWPRE" "" "$NEWTAGS" "" "$NEWFMT"
           for b in blockmaster blockvolume sw-block v3ctl; do cp "$WORK/bin/old/$b" "$WORK/bin/host/$b"; done
           cp "$WORK/bin/old/product.sha" "$WORK/product.sha"
 

@@ -791,12 +791,8 @@ func checkDir(s *scope, p *ProcessStep) string {
 // and the first matching dir's product.sha. build is "unknown" when no dir
 // matches or the hash cannot be read.
 func ExeBuild(ctx context.Context, node Runner, pid string, dirs []string, exe string) (got, build, dir string) {
-	q := make([]string, len(dirs))
-	for i, d := range dirs {
-		q[i] = ShellQuote(strings.TrimRight(d, "/"))
-	}
-	cmd := fmt.Sprintf(`g=$(sha256sum < /proc/%[1]s/exe | cut -c1-64) || exit 3; for d in %[2]s; do w=$(awk -v n=%[3]s '$2 == n || $2 == "*" n { print $1 }' "$d/SHA256SUMS" 2>/dev/null); if [ -n "$w" ] && [ "$w" = "$g" ]; then echo "$g $(cat "$d/product.sha") $d"; exit 0; fi; done; echo "$g"`,
-		pid, strings.Join(q, " "), ShellQuote(path.Base(exe)))
+	cmd := fmt.Sprintf(`g=$(sha256sum < /proc/%[1]s/exe | cut -c1-64) || exit 3; for d in %[2]s; do %[3]s; if [ -n "$w" ] && [ "$w" = "$g" ]; then echo "$g $(cat "$d/product.sha") $d"; exit 0; fi; done; echo "$g"`,
+		pid, quotedDirs(dirs), sumsLine(exe))
 	stdout, _, code, err := Call(ctx, node.Run, cmd)
 	f := strings.Fields(stdout)
 	switch {
@@ -806,6 +802,50 @@ func ExeBuild(ctx context.Context, node Runner, pid string, dirs []string, exe s
 		return f[0], "unknown", ""
 	}
 	return f[0], f[1], f[2]
+}
+
+// sumsLine is the shell that sets w to the sha256 that the build directory
+// $d's SHA256SUMS lists for exe's file name (empty when it lists none): the
+// one mapping from a binary to a build, by its hash, that ExeBuild (a running
+// process) and FileBuilds (a binary before its launch) share.
+func sumsLine(exe string) string {
+	return `w=$(awk -v n=` + ShellQuote(path.Base(exe)) + ` '$2 == n || $2 == "*" n { print $1 }' "$d/SHA256SUMS" 2>/dev/null)`
+}
+
+func quotedDirs(dirs []string) string {
+	q := make([]string, len(dirs))
+	for i, d := range dirs {
+		q[i] = ShellQuote(strings.TrimRight(d, "/"))
+	}
+	return strings.Join(q, " ")
+}
+
+// BuildMatch is one build directory whose SHA256SUMS lists a binary's hash,
+// with the first line of the file FileBuilds was asked to read there ("" when
+// the file is absent or empty).
+type BuildMatch struct {
+	Dir   string
+	Value string
+}
+
+// FileBuilds is ExeBuild for a binary before it is launched: the sha256 of
+// file looked up, the same way (sumsLine), in every dir, not only the first,
+// so a hash two builds list is seen as such. Each match carries the first
+// line of dir/read. why is "" only when the hash was read; no match is an
+// empty matches.
+func FileBuilds(ctx context.Context, run func(context.Context, string) (string, string, int, error), file string, dirs []string, read string) (got string, matches []BuildMatch, why string) {
+	cmd := fmt.Sprintf(`g=$(sha256sum < %[1]s | cut -c1-64) && [ -n "$g" ] || exit 3; echo "$g"; for d in %[2]s; do %[3]s; if [ -n "$w" ] && [ "$w" = "$g" ]; then printf '%%s\t%%s\n' "$d" "$(head -n 1 "$d"/%[4]s 2>/dev/null)"; fi; done`,
+		ShellQuote(file), quotedDirs(dirs), sumsLine(file), ShellQuote(read))
+	stdout, stderr, code, err := Call(ctx, run, cmd)
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	if err != nil || code != 0 || len(lines[0]) != 64 {
+		return "", nil, fmt.Sprintf("the sha256 of %s could not be read (exit %d, %v): %s", file, code, err, FirstLine(stderr))
+	}
+	for _, l := range lines[1:] {
+		d, v, _ := strings.Cut(l, "\t")
+		matches = append(matches, BuildMatch{Dir: d, Value: strings.TrimSpace(v)})
+	}
+	return lines[0], matches, ""
 }
 
 // swapped is argv with argv[0] taken from the step's swap directory (its
@@ -1018,6 +1058,17 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	if err := ctx.Err(); err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": "start: not run: " + err.Error()}, false
 	}
+	var before map[string]string
+	if x.BeforeStart != nil {
+		if before, err = x.BeforeStart(ctx, s.actx, s.node, argv); err != nil {
+			return tr.OutcomeUnknown, map[string]any{"detail": "start: not run: " + err.Error()}, false
+		}
+		// The launch below runs in a context of its own: a step cancelled
+		// during the check does not launch.
+		if err := ctx.Err(); err != nil {
+			return tr.OutcomeUnknown, map[string]any{"detail": "start: not run: " + err.Error()}, false
+		}
+	}
 	// The launch, the identity and the ownership run in a context of their
 	// own, not the step's deadline: a child once launched is always read and
 	// owned (a launch answered after the step's deadline would lose its pid).
@@ -1076,6 +1127,9 @@ func (x *Executor) start(s *scope, ctx context.Context, p *ProcessStep, argvOf f
 	}
 	start, state := ProcStart(octx, s.node, pid)
 	res := map[string]any{"pid": pid, "pid_start": start, "log": logPath}
+	for k, v := range before {
+		res[k] = v
+	}
 	if err := x.values(s, res, p.ResultLaunched); err != nil {
 		res["detail"] = err.Error()
 		return tr.OutcomeUnknown, res, false

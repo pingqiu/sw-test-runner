@@ -62,25 +62,28 @@ func quoteAll(args []string) []string {
 // v3StartBlockmaster spawns cmd/blockmaster as a background process.
 //
 // Required params:
-//   bin           absolute path to the blockmaster binary on the node
-//   listen        listen address (e.g. 127.0.0.1:9333 or 0.0.0.0:9333)
-//   authority_dir directory for the durable authority store
+//
+//	bin           absolute path to the blockmaster binary on the node
+//	listen        listen address (e.g. 127.0.0.1:9333 or 0.0.0.0:9333)
+//	authority_dir directory for the durable authority store
 //
 // Optional params:
-//   topology              path to a topology YAML file (--topology)
-//   cluster_spec          path to a cluster-spec YAML (--cluster-spec)
-//   lifecycle_store       directory for G9D lifecycle store (--lifecycle-store);
-//                         REQUIRED when cluster_spec is set
-//   product_loop_interval product loop interval (--lifecycle-product-loop-interval),
-//                         e.g. "100ms"; required to drive cluster-spec → assignment
-//   expected_slots        --expected-slots-per-volume (defaults to blockmaster's own default of 3)
-//   extra_args            free-form whitespace-separated extra flags appended verbatim
-//   log_path              where to redirect stderr (default: <run_dir>/blockmaster.log)
-//   ready_timeout         seconds to wait for "lock acquired" log line (default 15)
+//
+//	topology              path to a topology YAML file (--topology)
+//	cluster_spec          path to a cluster-spec YAML (--cluster-spec)
+//	lifecycle_store       directory for G9D lifecycle store (--lifecycle-store);
+//	                      REQUIRED when cluster_spec is set
+//	product_loop_interval product loop interval (--lifecycle-product-loop-interval),
+//	                      e.g. "100ms"; required to drive cluster-spec → assignment
+//	expected_slots        --expected-slots-per-volume (defaults to blockmaster's own default of 3)
+//	extra_args            free-form whitespace-separated extra flags appended verbatim
+//	log_path              where to redirect stderr (default: <run_dir>/blockmaster.log)
+//	ready_timeout         seconds to wait for "lock acquired" log line (default 15)
 //
 // SaveAs writes:
-//   <save_as>_pid    process id
-//   <save_as>_addr   the address the daemon ended up listening on (echo of listen)
+//
+//	<save_as>_pid    process id
+//	<save_as>_addr   the address the daemon ended up listening on (echo of listen)
 func v3StartBlockmaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := actions.GetNode(actx, act.Node)
 	if err != nil {
@@ -89,6 +92,10 @@ func v3StartBlockmaster(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	bin := requireParam(act, actx, "bin")
 	if bin == "" {
 		return nil, fmt.Errorf("v3_start_blockmaster: bin param required")
+	}
+	checked, err := startStoreFormat(ctx, node, bin, runBuilds(actx))
+	if err != nil {
+		return nil, fmt.Errorf("v3_start_blockmaster: %w", err)
 	}
 	listen := requireParam(act, actx, "listen")
 	if listen == "" {
@@ -155,31 +162,38 @@ func v3StartBlockmaster(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		actx.Vars[act.SaveAs+"_addr"] = listen
 		actx.Vars[act.SaveAs+"_log"] = logPath
 	}
-	return map[string]string{"value": pid}, nil
+	res := map[string]string{"value": pid}
+	for k, v := range checked {
+		res[k] = v
+	}
+	return res, nil
 }
 
 // v3StartBlockvolume spawns cmd/blockvolume as a background process.
 //
 // Required params:
-//   bin            absolute path to the blockvolume binary
-//   master         master gRPC address (e.g. 127.0.0.1:9333)
-//   server_id      server id (e.g. s1)
-//   replica_id     replica id (e.g. r1, r2)
-//   volume_id      volume id (e.g. v1)
-//   data_addr      data plane listen (e.g. 127.0.0.1:19101)
-//   ctrl_addr      control plane listen (e.g. 127.0.0.1:19102)
-//   durable_root   directory for durable storage
+//
+//	bin            absolute path to the blockvolume binary
+//	master         master gRPC address (e.g. 127.0.0.1:9333)
+//	server_id      server id (e.g. s1)
+//	replica_id     replica id (e.g. r1, r2)
+//	volume_id      volume id (e.g. v1)
+//	data_addr      data plane listen (e.g. 127.0.0.1:19101)
+//	ctrl_addr      control plane listen (e.g. 127.0.0.1:19102)
+//	durable_root   directory for durable storage
 //
 // Optional params:
-//   iscsi_listen   if set, expose iSCSI target on this address
-//   iscsi_iqn      IQN string when iscsi_listen is set
-//   recovery_mode  legacy | dual-lane (default dual-lane)
-//   log_path       where to redirect stderr (default: <run_dir>/blockvolume-<replica_id>.log)
-//   ready_timeout  seconds to wait for "durable recovered" log line (default 15)
+//
+//	iscsi_listen   if set, expose iSCSI target on this address
+//	iscsi_iqn      IQN string when iscsi_listen is set
+//	recovery_mode  legacy | dual-lane (default dual-lane)
+//	log_path       where to redirect stderr (default: <run_dir>/blockvolume-<replica_id>.log)
+//	ready_timeout  seconds to wait for "durable recovered" log line (default 15)
 //
 // SaveAs writes:
-//   <save_as>_pid    process id
-//   <save_as>_log    log path
+//
+//	<save_as>_pid    process id
+//	<save_as>_log    log path
 func v3StartBlockvolume(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := actions.GetNode(actx, act.Node)
 	if err != nil {
@@ -200,6 +214,10 @@ func v3StartBlockvolume(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		if v == "" {
 			return nil, fmt.Errorf("v3_start_blockvolume: %s param required", k)
 		}
+	}
+	checked, err := startStoreFormat(ctx, node, bin, runBuilds(actx))
+	if err != nil {
+		return nil, fmt.Errorf("v3_start_blockvolume: %w", err)
 	}
 	iscsiListen := optionalParam(act, "iscsi_listen")
 	iscsiIQN := optionalParam(act, "iscsi_iqn")
@@ -255,25 +273,32 @@ func v3StartBlockvolume(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		actx.Vars[act.SaveAs+"_pid"] = pid
 		actx.Vars[act.SaveAs+"_log"] = logPath
 	}
-	return map[string]string{"value": pid}, nil
+	res := map[string]string{"value": pid}
+	for k, v := range checked {
+		res[k] = v
+	}
+	return res, nil
 }
 
 // v3StartBlockcsi spawns cmd/blockcsi as a background process.
 //
 // Required params:
-//   bin       absolute path to the blockcsi binary
-//   endpoint  CSI endpoint (e.g. tcp://127.0.0.1:0 or unix:///tmp/csi.sock)
-//   master    blockmaster gRPC address for status lookup
+//
+//	bin       absolute path to the blockcsi binary
+//	endpoint  CSI endpoint (e.g. tcp://127.0.0.1:0 or unix:///tmp/csi.sock)
+//	master    blockmaster gRPC address for status lookup
 //
 // Optional params:
-//   node_id        CSI node ID (default hostname)
-//   iqn_prefix     fallback IQN prefix (default iqn.2026-05.io.seaweedfs)
-//   log_path       where to redirect stderr (default: <run_dir>/blockcsi.log)
-//   ready_timeout  seconds to wait for "csi: ready" log line (default 15)
+//
+//	node_id        CSI node ID (default hostname)
+//	iqn_prefix     fallback IQN prefix (default iqn.2026-05.io.seaweedfs)
+//	log_path       where to redirect stderr (default: <run_dir>/blockcsi.log)
+//	ready_timeout  seconds to wait for "csi: ready" log line (default 15)
 //
 // SaveAs writes:
-//   <save_as>_pid  process id
-//   <save_as>_log  log path
+//
+//	<save_as>_pid  process id
+//	<save_as>_log  log path
 func v3StartBlockcsi(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, err := actions.GetNode(actx, act.Node)
 	if err != nil {
