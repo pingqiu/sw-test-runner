@@ -330,3 +330,44 @@ func TestV11UpgradeFinalizeControlCatchesItsMutants(t *testing.T) {
 		t.Errorf("a finalize in the rolling cell: findings %q", f)
 	}
 }
+
+// v11UntypedGateMoves lists the forced moves of the gate cells (rows 5 and
+// 6) that do not ask for the typed answer: the rows judge only typed fields
+// (product #939: force-move --json carries the master's typed reason), so
+// each sends --json on the move and the dry run alike (typed_answer all).
+func v11UntypedGateMoves(s *tr.Scenario) []string {
+	var out []string
+	for _, p := range s.Phases {
+		if p.Name != "gate-rolling" && p.Name != "gate-finalize" {
+			continue
+		}
+		for i, a := range p.Actions {
+			if a.Action == "v3_op_force_move" && a.Params["typed_answer"] != "all" {
+				out = append(out, fmt.Sprintf("%s[%d] (dry_run %s): typed_answer %q", p.Name, i, a.Params["dry_run"], a.Params["typed_answer"]))
+			}
+		}
+	}
+	return out
+}
+
+func TestV11GateCellsAskForTypedAnswers(t *testing.T) {
+	s, err := tr.ParseFile(v11Scenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range v11UntypedGateMoves(s) {
+		t.Error(x)
+	}
+	// Red: the same scenario with the typed answer dropped from one move.
+	m := v11Mutant(t, func(string, tr.Action) bool { return false })
+	for i := range m.Phases {
+		for j := range m.Phases[i].Actions {
+			if m.Phases[i].Name == "gate-rolling" && m.Phases[i].Actions[j].Action == "v3_op_force_move" {
+				delete(m.Phases[i].Actions[j].Params, "typed_answer")
+			}
+		}
+	}
+	if len(v11UntypedGateMoves(m)) != 3 {
+		t.Errorf("a gate move without its typed answer not caught: %q", v11UntypedGateMoves(m))
+	}
+}

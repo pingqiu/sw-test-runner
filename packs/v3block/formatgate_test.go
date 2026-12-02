@@ -2,44 +2,48 @@ package v3block
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// The finalize's answers as the product's CLI prints them (product #933,
-// cmd/sw-block/cluster_format.go runClusterFinalizeFormat; the refusal's
-// text from core/host/master/format_gate.go errFormatHostsTooOld): ok raised
-// now, ok already, the typed refusal naming each host, and every other
-// answer unknown or refused locally. Red controls: an exit 1 whose text is
-// not the hosts refusal (an unreachable master, a failed write) is unknown,
-// never refused; an exit 0 that names no level is unknown; a refusal line
-// with extra text after it is not the refusal.
+// The finalize's typed answers (product #939, cmd/sw-block/cluster_format.go
+// runClusterFinalizeFormat: exit 0 finalized or already, 2 refused, 75
+// unavailable, 1 any other failure; one --json shape {result, reason,
+// hosts [{server, reported}], format_level, message}). Only the exit code
+// and the typed fields decide; the message is recorded, never matched. Red
+// controls: an exit 0 whose JSON does not decode, or names another result,
+// is unknown; exit 75 and a failed write (exit 1) are unknown, never
+// refused; a usage failure (exit 1, reason usage: nothing sent) is refused
+// locally.
 func TestFinalizeFormatOutcomeMapsTheProductsAnswers(t *testing.T) {
-	const refused = "sw-block: cluster finalize-format: format finalize refused: registered hosts do not read format level 1: " +
-		"a-v1 (process 127.0.0.1:21021 of v1 (reads level 0)), b-v1 (no report), b-v2 (process inc-1 of v2 (reads level 0), inc-2 of v9 (reads level 0)); " +
-		"upgrade each one, or retire it (sw-block cluster retire-host)\n"
+	const refusedJSON = `{"result":"refused","reason":"FORMAT_HOSTS_TOO_OLD","hosts":[{"server":"a-v1","reported":"process 127.0.0.1:21021 of v1 (reads level 0)"},{"server":"b-v1","reported":"no report"}],"format_level":0,"message":"format finalize refused: hosts with a volume or a report do not read format level 1: a-v1 (...), b-v1 (no report); upgrade each one, or retire it (sw-block cluster retire-host)"}` + "\n"
 	for name, c := range map[string]struct {
 		exit           int
 		stdout, stderr string
 		want           string
 		res            map[string]any
 	}{
-		"raised": {0, "format level 1 finalized: v1.0.x binaries now refuse this cluster's stores\n", "", tr.OutcomeOK,
-			map[string]any{"exit": 0, "format_level": 1, "already": false}},
-		"already": {0, "format level 1 (already finalized; nothing written)\n", "", tr.OutcomeOK,
-			map[string]any{"exit": 0, "format_level": 1, "already": true}},
-		"hosts too old": {1, "", refused, tr.OutcomeRefused,
-			map[string]any{"exit": 1, "reason": "hosts_too_old", "hosts_too_old": []string{"a-v1", "b-v1", "b-v2"}, "hosts_no_report": []string{"b-v1"},
-				"detail": "format finalize refused: registered hosts do not read format level 1: a-v1 (process 127.0.0.1:21021 of v1 (reads level 0)), b-v1 (no report), b-v2 (process inc-1 of v2 (reads level 0), inc-2 of v9 (reads level 0)); upgrade each one, or retire it (sw-block cluster retire-host)"}},
-		"unreachable": {1, "", "sw-block: cluster finalize-format: dial m:1: connection refused\n", tr.OutcomeUnknown,
-			map[string]any{"exit": 1, "detail": "sw-block: cluster finalize-format: dial m:1: connection refused"}},
-		"write failed": {1, "", "sw-block: cluster finalize-format: format finalize: attestation: disk full\n", tr.OutcomeUnknown,
-			map[string]any{"exit": 1, "detail": "sw-block: cluster finalize-format: format finalize: attestation: disk full"}},
-		"refusal with a tail": {1, "", refused[:len(refused)-1] + " and more\n", tr.OutcomeUnknown, nil},
-		"no level":            {0, "done\n", "", tr.OutcomeUnknown, map[string]any{"exit": 0, "detail": "the answer names no format level: done"}},
-		"usage": {2, "", "usage: sw-block cluster finalize-format --master host:port [--timeout 30s]\n", tr.OutcomeRefused,
-			map[string]any{"exit": 2, "reason": "refused_locally", "detail": "usage: sw-block cluster finalize-format --master host:port [--timeout 30s]"}},
+		"raised": {0, `{"result":"finalized","reason":"","hosts":[],"format_level":1,"message":"v1.0.x binaries now refuse this cluster's stores"}` + "\n", "", tr.OutcomeOK,
+			map[string]any{"exit": 0, "result": "finalized", "format_level": 1, "already": false}},
+		"already": {0, `{"result":"already","reason":"","hosts":[],"format_level":1,"message":"already finalized; nothing written"}` + "\n", "", tr.OutcomeOK,
+			map[string]any{"exit": 0, "result": "already", "format_level": 1, "already": true}},
+		"hosts too old": {2, refusedJSON, "sw-block: cluster finalize-format: format finalize refused: ...\n", tr.OutcomeRefused,
+			map[string]any{"exit": 2, "result": "refused", "typed_reason": "FORMAT_HOSTS_TOO_OLD", "reason": "hosts_too_old", "hosts_too_old": []string{"a-v1", "b-v1"},
+				"hosts_reported": map[string]string{"a-v1": "process 127.0.0.1:21021 of v1 (reads level 0)", "b-v1": "no report"},
+				"detail":         "format finalize refused: hosts with a volume or a report do not read format level 1: a-v1 (...), b-v1 (no report); upgrade each one, or retire it (sw-block cluster retire-host)"}},
+		"unavailable": {75, `{"result":"unavailable","reason":"Unavailable","hosts":[],"format_level":0,"message":"dial m:1: connection refused"}` + "\n", "sw-block: cluster finalize-format: dial\n", tr.OutcomeUnknown,
+			map[string]any{"exit": 75, "result": "unavailable", "typed_reason": "Unavailable", "detail": "dial m:1: connection refused"}},
+		"write failed": {1, `{"result":"failed","reason":"Internal","hosts":[],"format_level":0,"message":"format finalize: attestation: disk full"}` + "\n", "", tr.OutcomeUnknown,
+			map[string]any{"exit": 1, "result": "failed", "typed_reason": "Internal", "detail": "format finalize: attestation: disk full"}},
+		"usage": {1, `{"result":"failed","reason":"usage","hosts":[],"format_level":0,"message":"--master is required"}` + "\n", "usage: ...\n", tr.OutcomeRefused,
+			map[string]any{"exit": 1, "result": "failed", "typed_reason": "usage", "reason": "refused_locally", "detail": "--master is required"}},
+		"ok, no JSON":        {0, "format level 1 finalized: v1.0.x binaries now refuse this cluster's stores\n", "", tr.OutcomeUnknown, nil},
+		"ok, another result": {0, `{"result":"refused","reason":"","hosts":[],"format_level":1,"message":""}` + "\n", "", tr.OutcomeUnknown, nil},
+		"ok, no level":       {0, `{"result":"finalized","reason":"","hosts":[]}` + "\n", "", tr.OutcomeUnknown, nil},
+		"refused, no JSON": {2, "", "sw-block: cluster finalize-format: refused\n", tr.OutcomeRefused,
+			map[string]any{"exit": 2, "reason": "refused", "detail": "sw-block: cluster finalize-format: refused"}},
 		"other exit": {3, "", "boom\n", tr.OutcomeUnknown, map[string]any{"exit": 3, "detail": "boom"}},
 	} {
 		out, res := finalizeFormatOutcome(c.exit, c.stdout, c.stderr)
@@ -53,13 +57,33 @@ func TestFinalizeFormatOutcomeMapsTheProductsAnswers(t *testing.T) {
 	}
 }
 
-// The retire's answers (product #933, cmd/sw-block/cluster_format.go
-// runClusterRetireHost; core/host/master/format_gate.go RetireHost): ok only
-// when the answer names this server; every "retire refused: " answer is
-// refused (the master refuses before it removes anything), the one for a
-// host that holds work with its volumes; anything else unknown. Red
-// controls: an ok naming another host is unknown; an exit 1 that is not a
-// retire refusal is unknown.
+// A change of the product's message text changes no outcome and no typed
+// field: the same answers with every message rewritten map to the same
+// outcome, reason and hosts.
+func TestFinalizeFormatOutcomeIgnoresTheMessageText(t *testing.T) {
+	for _, exit := range []int{0, 1, 2, 75} {
+		for _, body := range []string{
+			`{"result":"finalized","reason":"","hosts":[],"format_level":1,"message":"%s"}`,
+			`{"result":"refused","reason":"FORMAT_HOSTS_TOO_OLD","hosts":[{"server":"b-v1","reported":"x"}],"format_level":0,"message":"%s"}`,
+			`{"result":"failed","reason":"usage","hosts":[],"format_level":0,"message":"%s"}`,
+		} {
+			a1, r1 := finalizeFormatOutcome(exit, strings.Replace(body, "%s", "format finalize refused: registered hosts do not read format level 1", 1)+"\n", "one text\n")
+			a2, r2 := finalizeFormatOutcome(exit, strings.Replace(body, "%s", "completely different words", 1)+"\n", "another text\n")
+			delete(r1, "detail")
+			delete(r2, "detail")
+			if a1 != a2 || !reflect.DeepEqual(r1, r2) {
+				t.Errorf("exit %d %s: %s %v vs %s %v", exit, body, a1, r1, a2, r2)
+			}
+		}
+	}
+}
+
+// The retire's answers by exit code alone (cmd/sw-block/cluster_format.go
+// runClusterRetireHost, clusterExit: 0 retired; 2 a usage error or a request
+// the master calls malformed, nothing removed; 1 a refusal and an
+// unreachable master alike, so unknown: no typed field tells them apart).
+// Red controls: an exit 1 whose text says "retire refused" is still unknown;
+// an exit 0 is ok whatever it prints.
 func TestRetireHostOutcomeMapsTheProductsAnswers(t *testing.T) {
 	for name, c := range map[string]struct {
 		exit           int
@@ -67,16 +91,56 @@ func TestRetireHostOutcomeMapsTheProductsAnswers(t *testing.T) {
 		want           string
 		res            map[string]any
 	}{
-		"retired":        {0, "host b-v1 retired\n", "", tr.OutcomeOK, map[string]any{"exit": 0}},
-		"another host":   {0, "host b-v2 retired\n", "", tr.OutcomeUnknown, map[string]any{"exit": 0, "detail": "the answer does not name b-v1: host b-v2 retired"}},
-		"holds work":     {1, "", "sw-block: cluster retire-host: retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1; move them first\n", tr.OutcomeRefused, map[string]any{"exit": 1, "reason": "holds_work", "volumes": []string{"v1"}, "detail": "retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1; move them first"}},
-		"not registered": {1, "", "sw-block: cluster retire-host: retire refused: host \"b-v1\" is not registered\n", tr.OutcomeRefused, map[string]any{"exit": 1, "reason": "refused", "detail": "retire refused: host \"b-v1\" is not registered"}},
-		"unreachable":    {1, "", "sw-block: cluster retire-host: dial m:1: refused\n", tr.OutcomeUnknown, map[string]any{"exit": 1, "detail": "sw-block: cluster retire-host: dial m:1: refused"}},
-		"usage":          {2, "", "usage: x\n", tr.OutcomeRefused, map[string]any{"exit": 2, "reason": "refused_locally", "detail": "usage: x"}},
+		"retired":      {0, "host b-v1 retired\n", "", tr.OutcomeOK, map[string]any{"exit": 0}},
+		"other words":  {0, "done\n", "", tr.OutcomeOK, map[string]any{"exit": 0}},
+		"refused text": {1, "", "sw-block: cluster retire-host: retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1; move them first\n", tr.OutcomeUnknown, map[string]any{"exit": 1, "detail": "sw-block: cluster retire-host: retire refused: host \"b-v1\" holds a lease or an assignment for volumes v1; move them first"}},
+		"unreachable":  {1, "", "sw-block: cluster retire-host: dial m:1: refused\n", tr.OutcomeUnknown, map[string]any{"exit": 1, "detail": "sw-block: cluster retire-host: dial m:1: refused"}},
+		"usage":        {2, "", "usage: x\n", tr.OutcomeRefused, map[string]any{"exit": 2, "reason": "refused_locally", "detail": "usage: x"}},
+		"another exit": {3, "", "x\n", tr.OutcomeUnknown, map[string]any{"exit": 3, "detail": "x"}},
 	} {
 		out, res := retireHostOutcome("b-v1", c.exit, c.stdout, c.stderr)
 		if out != c.want || !reflect.DeepEqual(res, c.res) {
 			t.Errorf("%s: %s %#v, want %s %#v", name, out, res, c.want, c.res)
 		}
+	}
+}
+
+// The typed preview (force-move --dry-run --json, product #939): admitted
+// ok; not admitted refused, the barrier from the typed until, the master's
+// typed reason recorded when the answer carries one (typed_reason); the
+// preview's reason text is never read. A failed preview call is judged by
+// its exit code. And the typed move records the master's reason the same
+// way (typed_reason BINARY_TOO_OLD on a refused move).
+func TestForceMoveTypedPreviewAndReason(t *testing.T) {
+	for name, c := range map[string]struct {
+		exit   int
+		stdout string
+		want   string
+		res    map[string]any
+	}{
+		"admitted":     {0, `{"admitted":true,"until":"","code":""}`, tr.OutcomeOK, map[string]any{"exit": 0, "answer": "json", "code": ""}},
+		"barrier":      {0, `{"admitted":false,"until":"2026-12-01T00:00:00Z","code":"FailedPrecondition"}`, tr.OutcomeRefused, map[string]any{"exit": 0, "answer": "json", "code": "FailedPrecondition", "reason": "barrier", "admissible_at_ns": int64(1796083200000000000)}},
+		"not admitted": {0, `{"admitted":false,"until":"","code":"FailedPrecondition"}`, tr.OutcomeRefused, map[string]any{"exit": 0, "answer": "json", "code": "FailedPrecondition", "reason": "refused"}},
+		"typed reason": {0, `{"admitted":false,"until":"","code":"FailedPrecondition","reason":"BINARY_TOO_OLD"}`, tr.OutcomeRefused, map[string]any{"exit": 0, "answer": "json", "code": "FailedPrecondition", "reason": "refused", "typed_reason": "BINARY_TOO_OLD"}},
+		"call refused": {1, `{"admitted":false,"until":"","code":"FailedPrecondition","reason":"BINARY_TOO_OLD"}`, tr.OutcomeRefused, map[string]any{"exit": 1, "answer": "json", "code": "FailedPrecondition", "reason": "refused", "typed_reason": "BINARY_TOO_OLD", "detail": ""}},
+		"no JSON":      {0, "forced move not admitted: move target node \"a-v1\" reads format level 0 (binary_too_old)", tr.OutcomeUnknown, nil},
+		"unknown":      {3, `{"admitted":false,"code":"Unavailable"}`, tr.OutcomeUnknown, nil},
+	} {
+		out, res := forcePreviewTypedOutcome(c.exit, c.stdout, "")
+		if out != c.want {
+			t.Errorf("%s: outcome %s, want %s (%v)", name, out, c.want, res)
+			continue
+		}
+		if c.res != nil && !reflect.DeepEqual(res, c.res) {
+			t.Errorf("%s: result\n %#v\nwant\n %#v", name, res, c.res)
+		}
+	}
+	out, res := forceMoveTypedOutcome("v1-force-3", 1, `{"admitted":false,"until":"","code":"FailedPrecondition","reason":"BINARY_TOO_OLD"}`, "sw-block ops workspace force-move: refused by the master (nothing moved): any words\n")
+	if out != tr.OutcomeRefused || res["typed_reason"] != "BINARY_TOO_OLD" {
+		t.Errorf("a refused typed move: %s %v", out, res)
+	}
+	_, res2 := forceMoveTypedOutcome("v1-force-3", 1, `{"admitted":false,"until":"","code":"FailedPrecondition","reason":"BINARY_TOO_OLD"}`, "sw-block ops workspace force-move: other words entirely\n")
+	if res2["typed_reason"] != res["typed_reason"] || res2["reason"] != res["reason"] {
+		t.Errorf("the message text changed the typed fields: %v vs %v", res, res2)
 	}
 }

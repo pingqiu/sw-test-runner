@@ -85,8 +85,10 @@ of a kill. Numbers and names a page states live in checks.json, not here.
   assigned_level(obs)           UP: the format level of the observed holder's latest assignment, or None
   FINALIZE_VERB, RETIRE_VERB    UP: the format gate's operator operations
   GATE_CELLS                    UP: the upgrade cells of the format gate's rows (run_header upgrade_cell)
-  format_refusal(text)          UP: (form, server, level) of the format gate's move-target refusal in an answer, or None
-  BINARY_TOO_OLD                UP: the token every binary_too_old refusal text carries
+  typed_reason(comp)            UP: the product's typed reason an answer carried (result typed_reason), or None
+  finalize_refused_hosts(comp)  UP: the hosts a finalize's typed hosts refusal names, or None
+  BINARY_TOO_OLD, FORMAT_HOSTS_TOO_OLD
+                                UP: the format gate's typed reasons (a move or placement; the finalize)
   upgrade_pass(obs)             UP: the state of the observed holder's upgrade compare pass, or None
   upgrade_pass_held(comp)       UP: whether a commit's answer is the pass's typed hold (in_progress)
   UPGRADE_PASS_RUNNING, UPGRADE_PASS_NONE, UPGRADE_PASS_SEEDED, UPGRADE_PASS_COMPARED,
@@ -2029,15 +2031,15 @@ def newer_version_refusal(obs):
 FINALIZE_VERB = 'finalize_format'
 RETIRE_VERB = 'retire_host'
 GATE_CELLS = ('rolling', 'finalize')
-BINARY_TOO_OLD = '(binary_too_old)'
-# The master's refusal of a move, placement or failover target that does
-# not read the cluster's level (core/host/master/format_gate.go:152-162,
-# workspace_service.go:458-459): the target reported a lower read level
-# (binary_too_old), or has reported none (unknown counts as old). Neither
-# carries a typed reason code: the text is the only answer.
-FORMAT_REFUSAL = re.compile(r'move target node "(?P<server>[^"]+)" (?:reads format level \d+ \(the lowest of its processes\); '
-                            r"the cluster's format level is (?P<level>\d+) \(binary_too_old\)"
-                            r"|has not reported its format read level; the cluster's format level is (?P<level2>\d+))")
+# The format gate's typed reasons (product #939, core/rpc/lifecycleclient
+# reason.go): BINARY_TOO_OLD on a move or placement refused because the
+# target reported a read level below the cluster's (only for a host that
+# reported: an unreported host is placeable, #942), FORMAT_HOSTS_TOO_OLD on
+# the finalize's hosts refusal. The runner records the answer's typed
+# reason as typed_reason (the finalize's --json reason, a force-move --json
+# reason); nothing reads a message text.
+BINARY_TOO_OLD = 'BINARY_TOO_OLD'
+FORMAT_HOSTS_TOO_OLD = 'FORMAT_HOSTS_TOO_OLD'
 
 
 def attach_level(obs):
@@ -2106,18 +2108,21 @@ def assigned_level(obs):
     return v
 
 
-def format_refusal(text):
-    """(form, server, level) of the format gate's move-target refusal in an
-    answer's text: form binary_too_old or no_report; None when the text
-    carries neither."""
-    if not isinstance(text, str):
+def typed_reason(comp):
+    """The product's typed reason an answer carried (result typed_reason),
+    or None."""
+    v = ((comp or {}).get('result') or {}).get('typed_reason')
+    return v if isinstance(v, str) and v else None
+
+
+def finalize_refused_hosts(comp):
+    """The hosts a finalize refused with the typed hosts refusal
+    (FORMAT_HOSTS_TOO_OLD) names (result hosts_too_old, from the answer's
+    typed hosts), or None when the answer is not that refusal."""
+    if comp is None or comp.get('outcome') != 'refused' or typed_reason(comp) != FORMAT_HOSTS_TOO_OLD:
         return None
-    m = FORMAT_REFUSAL.search(text)
-    if m is None:
-        return None
-    if m.group('level') is not None:
-        return 'binary_too_old', m.group('server'), int(m.group('level'))
-    return 'no_report', m.group('server'), int(m.group('level2'))
+    h = (comp.get('result') or {}).get('hosts_too_old')
+    return list(h) if isinstance(h, list) and all(isinstance(x, str) for x in h) else None
 
 
 # The head_commit cases on which the checker reads the next observation.

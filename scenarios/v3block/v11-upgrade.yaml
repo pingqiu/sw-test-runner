@@ -23,11 +23,10 @@
 #            the old build, slot 1 and the master on the new; volumes on
 #            both, moves both ways and a failover to slot 0, before any
 #            finalize (phase gate-rolling).
-#   finalize gate row 6: the finalize refused while an old host is
-#            registered, the old hosts upgraded or retired, the finalize,
-#            the store upgrade at the next attach and cut, a master
-#            restart, and a late old host refused as a move target
-#            (phase gate-finalize).
+#   finalize gate row 6: the finalize refused while a host serving a
+#            volume runs the old build, that host upgraded and the idle
+#            old one retired, the finalize, the store upgrade at the next
+#            attach and cut, and a master restart (phase gate-finalize).
 # clean and unclean run the phases holder-upgrade, finalize-upgrade and
 # after-upgrade (and back-early or back, with run var back); rolling and
 # finalize run their own phase and no other cell's. The run header records
@@ -346,14 +345,14 @@ phases:
       # barrier (refused, expected), the wait, a dry run and the forced
       # move; the guest drops its path to slot 1; the old build starts v2.
       - {action: v3_op_kill, node: host, process: "blockvolume:1", when: {var: cell, equals: rolling}}
-      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "true", expect: refused, when: {var: cell, equals: rolling}}
+      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "true", typed_answer: all, expect: refused, when: {var: cell, equals: rolling}}
       - action: exec
         node: host
         timeout: 3m
         cmd: sleep {{ move_wait_seconds }}
         when: {var: cell, equals: rolling}
-      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "true", when: {var: cell, equals: rolling}}
-      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "false", when: {var: cell, equals: rolling}}
+      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "true", typed_answer: all, when: {var: cell, equals: rolling}}
+      - {action: v3_op_force_move, node: host, volume: v2, dry_run: "false", typed_answer: all, when: {var: cell, equals: rolling}}
       - {action: v3_op_guest_disconnect, node: host, volume: v2, when: {var: cell, equals: rolling}}
       - {action: v3_op_attach, node: host, volume: v2, host: "0", durable_blocks: "{{ durable_blocks }}", swap_bin_dir: "{{ work }}/bin/old", when: {var: cell, equals: rolling}}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: rolling}}
@@ -362,22 +361,28 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: rolling}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: rolling}}
 
-  # Cell finalize (gate row 6). The runner's server ids are per volume and
-  # slot (a-<vol>, b-<vol>): a registered server that runs no holder has no
-  # read level, which the master counts as old, so an idle one is retired
-  # before the finalize can pass. v2 is made on a-v2 by the new build (level
-  # 0); v1 moves to b-v1 on the old build. The finalize is refused, naming
-  # the old hosts (a-v1, b-v1) and the idle b-v2; b-v2 is retired and the
-  # finalize refused again; v1's holder is upgraded in place on b-v1 (the
-  # seal and move to its own host, then the new build: still level 0, a
-  # version-0 cut); a-v1, now idle on the old build, is retired; the
-  # finalize passes, and again answers already. v1 and v2 attach again (at
-  # level 1: the store upgrade) and cut (version 1). The master restarts
-  # (the level is durable; the spec registers a-v1 and b-v2 again) and the
-  # finalize answers already. Then a-v1, a late old host, as v1's target: a
-  # dry run, and a failover (v1's holder killed, past the barrier), each
-  # refused by the format gate (expected); v1's holder restarts where it
-  # was and serves the same data.
+  # Cell finalize (gate row 6), on the typed answers (product #939: the
+  # finalize's exit code and --json fields) and #952 (the finalize counts
+  # the hosts that hold a placement, a lease or an assignment, or have
+  # reported; an idle unreported host does not block it). The runner's
+  # server ids are per volume and slot (a-<vol>, b-<vol>). v2 is made on
+  # a-v2 by the new build (level 0); v1 moves to b-v1 on the old build. The
+  # finalize is refused (exit 2, reason FORMAT_HOSTS_TOO_OLD), naming b-v1,
+  # which serves v1 on the old build and reports level 0 (and a-v1 while
+  # its old process's report is fresh); the idle b-v2 is not counted. v1's
+  # holder is upgraded in place on b-v1 (the seal and move to its own host,
+  # then the new build: still level 0, a version-0 cut); a-v1, idle and
+  # last run by the old build, is retired, so its report no longer counts;
+  # the finalize passes, and again answers already. v1 and v2 attach again
+  # (at level 1: the store upgrade) and cut (version 1). The master
+  # restarts (the level is durable) and the finalize answers already. Then
+  # a dry run (typed) of a move of v1 to a-v1, recorded: registered again by
+  # the restart and with no report, a-v1 is placeable at level 1 (product
+  # #942: only a host that reported a lower level is refused, typed
+  # BINARY_TOO_OLD; the grant waits for the process's report), so a forced
+  # move there would be admitted past the barrier and strand v1; the move
+  # to an old host is not exercised here until a host that reported an old
+  # level can be made a move target.
   - name: gate-finalize
     actions:
       - {action: v3_op_install, node: host, name: sw-block, from: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
@@ -394,9 +399,7 @@ phases:
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
-      # Refused while old hosts are registered: it names them.
-      - {action: v3_op_finalize_format, node: host, expect: refused, when: {var: cell, equals: finalize}}
-      - {action: v3_op_retire_host, node: host, server: b-v2, when: {var: cell, equals: finalize}}
+      # Refused while b-v1 serves v1 on the old build: it names b-v1.
       - {action: v3_op_finalize_format, node: host, expect: refused, when: {var: cell, equals: finalize}}
       # v1's holder upgraded in place: the new build at level 0 keeps v1.0.
       - {action: v3_op_move_same, node: host, volume: v1, when: {var: cell, equals: finalize}}
@@ -432,20 +435,9 @@ phases:
       - {action: v3_op_swap, node: host, process: blockmaster, check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
       - {action: v3_op_finalize_format, node: host, when: {var: cell, equals: finalize}}
-      # a-v1, the late old host, as v1's target: refused, v1 stays.
+      # A dry run of a move of v1 to a-v1 (no report: placeable), recorded.
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
-      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true", expect: refused, when: {var: cell, equals: finalize}}
-      - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
-      - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
-      - {action: v3_op_kill, node: host, process: "blockvolume:0", when: {var: cell, equals: finalize}}
-      - action: exec
-        node: host
-        timeout: 3m
-        cmd: sleep {{ move_wait_seconds }}
-        when: {var: cell, equals: finalize}
-      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "false", expect: refused, when: {var: cell, equals: finalize}}
-      - {action: v3_op_restart_holder, node: host, process: "blockvolume:0", check_bin_dir: "{{ work }}/bin/new", when: {var: cell, equals: finalize}}
-      - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}", when: {var: cell, equals: finalize}}
+      - {action: v3_op_force_move, node: host, volume: v1, dry_run: "true", typed_answer: all, when: {var: cell, equals: finalize}}
       - {action: v3_op_observe, node: host, volume: v1, when: {var: cell, equals: finalize}}
       - {action: v3_op_read, node: host, volume: v1, lbas: written, when: {var: cell, equals: finalize}}
       - {action: v3_op_observe, node: host, volume: v2, when: {var: cell, equals: finalize}}

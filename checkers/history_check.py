@@ -422,25 +422,35 @@ code is 0 only when every checker passes.
       Row 5 (cells rolling and finalize), before the first finalize that
       answered ok or unknown: no observation reads a version-1 record; no
       holder is observed attached at, or assigned, a level above 0; no
-      answer carries the format gate's refusal (BINARY_TOO_OLD or
-      format_refusal); every start of the old build on a volume the new
+      answer carries the format gate's typed refusal (typed_reason
+      BINARY_TOO_OLD); every start of the old build on a volume the new
       build committed answers ok (no stranded volume: refused or failed
       FAILS, unknown is UNKNOWN). The rolling cell with no such start, or
       with no new-build commit judged at level 0, is not exercised.
-      Row 6 (cell finalize). An old host at a point is a server whose latest
-      holder start (any answer but refused) ran the old build and that was
-      not retired (RETIRE_VERB, ok) after that start and after the master's
-      last start (which registers every host again). A finalize refused
-      (hosts_too_old) must name every old host; one answering ok with an
-      old host registered FAILS; the first ok must not say already. After
-      it, a refused finalize or a fresh raise FAILS (the level dropped), and
-      every holder the new build starts must be observed attached and
-      assigned at level 1. A move or forced move (a dry run included) to an
-      old host after it must be refused with the format gate's refusal
-      naming that host (either form); accepted FAILS, another refusal
-      FAILS, unknown without it is UNKNOWN; and HEAD's epoch at the first
-      observation after equals the last before (else the volume did not
-      stay: FAIL). A finalize answered unknown leaves the rows after it
+      Row 6 (cell finalize). Only typed fields decide (product #939). A
+      serving old host at a point is the server of a volume's latest holder
+      start (any answer but refused) when that start ran the old build and
+      the server was not retired (RETIRE_VERB, ok) after it: it holds the
+      volume's placement or lease and reports level 0, so the finalize
+      counts it (product #952: hosts with work or a report). A finalize
+      refused with the typed hosts refusal (finalize_refused_hosts,
+      FORMAT_HOSTS_TOO_OLD) must name every serving old host (another old
+      host it names is noted); one answering ok with a serving old host
+      FAILS; the first ok must not say already. After it, a hosts refusal or
+      a fresh raise FAILS (the level dropped), and every holder the new
+      build starts must be observed attached and assigned at level 1. A
+      reported old host at a point is a server where the old build was
+      started (any answer but refused) after the master's last start and
+      not retired since: the master holds its level-0 report, and only such
+      a host is refused as a placement or move target (#942: an unreported
+      host is placeable). A move or forced move to it after the ok finalize
+      must be refused with typed_reason BINARY_TOO_OLD: accepted FAILS,
+      refused without that typed reason FAILS, unknown is UNKNOWN; a dry
+      run's preview carries no typed reason (#939 types the move, not the
+      preview), so a refused dry run is noted, an admitted one FAILS. After
+      a refusal HEAD's epoch at the first observation after equals the last
+      before (else the volume did not stay: FAIL). A move to an old host
+      that has not reported to this master is not judged. A finalize answered unknown leaves the rows after it
       UNKNOWN. Not exercised: no refused finalize naming an old host, no ok
       finalize, no new-build start after it with its level, no move to an
       old host, or no commit judged at level 1.
@@ -4328,7 +4338,8 @@ def gt(recs):
 
 UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VERBS', 'FINAL_START_STATUSES',
              'UPGRADE_RECORD', 'UPGRADE_VERSION_FIELD', 'record_version', 'newer_version_refusal', 'observed_gen', 'launch_key',
-             'attach_level', 'assigned_level', 'FINALIZE_VERB', 'RETIRE_VERB', 'GATE_CELLS', 'format_refusal', 'BINARY_TOO_OLD',
+             'attach_level', 'assigned_level', 'FINALIZE_VERB', 'RETIRE_VERB', 'GATE_CELLS', 'typed_reason', 'BINARY_TOO_OLD',
+             'FORMAT_HOSTS_TOO_OLD', 'finalize_refused_hosts',
              'observed_epoch', 'upgrade_pass', 'upgrade_pass_held', 'UPGRADE_PASS_RUNNING', 'UPGRADE_PASS_NONE',
              'UPGRADE_PASS_SEEDED', 'UPGRADE_PASS_COMPARED', 'UPGRADE_PASS_ENDED', 'UPGRADE_PASS_FAILED')
 
@@ -4838,6 +4849,47 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             out.add(server)
         return out
 
+    def serving_old(seq):
+        """The servers of each volume's latest holder start before seq (any
+        answer but a refusal) that ran the old build, not retired after that
+        start: they hold the volume's placement or lease, so the finalize
+        counts them (product #952)."""
+        latest = {}
+        for vol, inv, comp, server, build in ext:
+            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
+                latest[vol] = (inv['seq'], server, build)
+        out = set()
+        for vol, (s0, server, build) in latest.items():
+            if old is None or build != old:
+                continue
+            if any(r_server == server and s0 < r_seq < seq for r_seq, r_server in retires):
+                continue
+            out.add(server)
+        return out
+
+    def reported_old(seq):
+        """The servers whose latest holder start of some volume (any answer
+        but a refusal) after the master's last start before seq ran the old
+        build, not retired since: the master holds that process's level-0
+        report (a server's report is per volume, and a later start of the
+        same volume there replaces it)."""
+        last_master = max([m for m in master_starts if m < seq], default=0)
+        latest = {}
+        for vol, inv, comp, server, build in ext:
+            if not server or not (last_master < inv['seq'] < seq):
+                continue
+            if comp is not None and comp['outcome'] == 'refused':
+                continue
+            latest[(server, vol)] = (inv['seq'], build)
+        out = set()
+        for (server, vol), (s0, build) in latest.items():
+            if old is None or build != old:
+                continue
+            if any(r_server == server and s0 < r_seq < seq for r_seq, r_server in retires):
+                continue
+            out.add(server)
+        return out
+
     def committed_by_new(vol, seq):
         """An ok commit of vol before seq while the new build served it."""
         for inv, comp in ops_:
@@ -4879,10 +4931,9 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
     for inv, comp in ops_:
         if comp is None or comp['seq'] >= window_end:
             continue
-        t = text_of(comp)
-        if PRODUCT.BINARY_TOO_OLD in t or PRODUCT.format_refusal(t) is not None:
-            f.append('%s seq %d of %s answered the format gate\'s refusal before any finalize (%s): at level 0 every host reads the level'
-                     % (inv['verb'], inv['seq'], inv.get('volume') or '-', t))
+        if PRODUCT.typed_reason(comp) == PRODUCT.BINARY_TOO_OLD:
+            f.append('%s seq %d of %s answered the format gate\'s typed refusal %s before any finalize: at level 0 every host reads the level'
+                     % (inv['verb'], inv['seq'], inv.get('volume') or '-', PRODUCT.BINARY_TOO_OLD))
     for vol, inv, comp, server, build in ext:
         if inv['seq'] >= window_end or old is None or build != old:
             continue
@@ -4922,10 +4973,11 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         if comp is None:
             continue
         res = comp.get('result') or {}
+        named_hosts = PRODUCT.finalize_refused_hosts(comp)
         if fin_ok_seq is not None and inv['seq'] > decisive[0]['seq'] and comp is not fin_ok:
-            if comp['outcome'] == 'refused' and res.get('reason') == 'hosts_too_old':
+            if named_hosts is not None:
                 f.append('finalize seq %d refused (%s) after the ok finalize seq %d: the format level dropped below 1'
-                         % (inv['seq'], ', '.join(res.get('hosts_too_old') or []), decisive[0]['seq']))
+                         % (inv['seq'], ', '.join(named_hosts), decisive[0]['seq']))
             elif comp['outcome'] == 'ok' and res.get('already') is not True:
                 f.append('finalize seq %d raised the format level again after the ok finalize seq %d: it was lowered between'
                          % (inv['seq'], decisive[0]['seq']))
@@ -4934,27 +4986,32 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             elif comp['outcome'] == 'ok':
                 notes.append(Note('finalize seq %d: already at level 1' % inv['seq']))
             continue
-        olds = old_servers(inv['seq'])
-        if comp['outcome'] == 'refused' and res.get('reason') == 'hosts_too_old':
-            named = set(res.get('hosts_too_old') or [])
-            missing = sorted(olds - named)
+        olds, serving = old_servers(inv['seq']), serving_old(inv['seq'])
+        if named_hosts is not None:
+            named = set(named_hosts)
+            missing = sorted(serving - named)
             if missing:
-                f.append('finalize seq %d refused without naming the old host(s) %s (it named %s)'
+                f.append('finalize seq %d refused without naming the serving old host(s) %s (it named %s)'
                          % (inv['seq'], ', '.join(missing), ', '.join(sorted(named)) or 'none'))
-            elif olds:
+            elif serving:
                 judged6[0] += 1
-                notes.append(Note('finalize seq %d refused, naming the old host(s) %s' % (inv['seq'], ', '.join(sorted(olds)))))
+                notes.append(Note('finalize seq %d refused, naming the serving old host(s) %s%s' % (
+                    inv['seq'], ', '.join(sorted(serving)),
+                    '; also %s' % ', '.join(sorted(named - serving)) if named - serving else '')))
             else:
-                notes.append(Note('finalize seq %d refused naming %s; no old build ran there (hosts that have not reported)'
+                notes.append(Note('finalize seq %d refused naming %s; none of them serves a volume on the old build'
                                   % (inv['seq'], ', '.join(sorted(named)))))
         elif comp['outcome'] == 'ok':
             if res.get('format_level') != 1:
                 f.append('finalize seq %d answered format level %r, not 1' % (inv['seq'], res.get('format_level')))
             if res.get('already') is True:
                 f.append('finalize seq %d answered already at level 1 before any finalize of this run raised it' % inv['seq'])
-            if olds:
-                f.append('finalize seq %d answered ok with the old host(s) %s registered: a host that does not read level 1 kept'
-                         % (inv['seq'], ', '.join(sorted(olds))))
+            if serving:
+                f.append('finalize seq %d answered ok with the serving old host(s) %s: a host that does not read level 1 kept'
+                         % (inv['seq'], ', '.join(sorted(serving))))
+            elif olds:
+                notes.append(Note('finalize seq %d answered ok; old host(s) %s serve no volume (product #952 does not count them)'
+                                  % (inv['seq'], ', '.join(sorted(olds)))))
     if fin_ok is None:
         cov.append(Coverage('row 6 not exercised: no finalize answered ok'))
         return
@@ -4985,27 +5042,34 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         args = inv.get('args') or {}
         target = args.get('target_server') if inv['verb'] == 'force_move' else args.get('to')
         vol = inv.get('volume')
-        if target not in old_servers(inv['seq']):
+        dry = args.get('dry_run') is True
+        if target not in reported_old(inv['seq']):
+            if target in old_servers(inv['seq']):
+                notes.append(Note('%s seq %d of %s to %s, an old host that has not reported to this master: placeable (product #942), not judged'
+                                  % (inv['verb'], inv['seq'], vol, target)))
             continue
-        what = '%s seq %d of %s to the old host %s after the ok finalize seq %d' % (inv['verb'], inv['seq'], vol, target, fin_ok['seq'])
-        if args.get('dry_run') is True:
+        what = '%s seq %d of %s to the reported old host %s after the ok finalize seq %d' % (inv['verb'], inv['seq'], vol, target, fin_ok['seq'])
+        if dry:
             what += ' (a dry run)'
         if comp is None:
             unknown.append(Coverage('%s: never answered' % what, 'unknown_unobserved'))
             continue
-        fr = PRODUCT.format_refusal(text_of(comp))
+        tr_ = PRODUCT.typed_reason(comp)
         if comp['outcome'] == 'ok':
             f.append('%s was accepted: a host that does not read level 1 given work' % what)
             continue
-        if fr is not None and fr[1] != target:
-            f.append('%s was refused naming %s, not its target' % (what, fr[1]))
+        if tr_ is not None and tr_ != PRODUCT.BINARY_TOO_OLD:
+            f.append('%s was refused with the typed reason %s, not %s' % (what, tr_, PRODUCT.BINARY_TOO_OLD))
             continue
-        if fr is None:
+        if tr_ is None:
             if comp['outcome'] == 'unknown':
-                unknown.append(Coverage('%s: answered unknown without the format gate\'s refusal' % what, 'unknown_unobserved'))
+                unknown.append(Coverage('%s: answered unknown, no typed reason' % what, 'unknown_unobserved'))
+            elif dry:
+                notes.append(Note('%s: refused; a preview carries no typed reason' % what))
             else:
-                f.append('%s was refused, but not by the format gate\'s typed refusal: %s' % (what, text_of(comp)))
+                f.append('%s was refused without the typed reason %s: not the format gate\'s refusal' % (what, PRODUCT.BINARY_TOO_OLD))
             continue
+        fr = (PRODUCT.BINARY_TOO_OLD,)
         # The volume stays where it was: HEAD's epoch after equals before.
         epoch_of = PRODUCT.observed_epoch
         before = next((o for o in reversed(obs) if o['volume'] == vol and o['seq'] < inv['seq'] and epoch_of(o) is not None), None)

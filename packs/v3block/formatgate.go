@@ -2,39 +2,40 @@ package v3block
 
 // The format gate's operator commands (product #933, the v1.1 format
 // switched on by the operator): v3_op_finalize_format, one `sw-block cluster
-// finalize-format`, and v3_op_retire_host, one `sw-block cluster
-// retire-host`. Each is a Go handler (an exception in actions.json) because
-// the refusal is told from the other answers of the same exit only by the
-// product's text, which the pinned product does not have yet: once the pin
-// holds #933 both are declarable with an exit_code judge whose table row
-// matches that text (message_contains) and refused_before_change.
+// finalize-format --json`, and v3_op_retire_host, one `sw-block cluster
+// retire-host`. Each is a Go handler (an exception in actions.json): the
+// pinned product predates the typed answers, so neither is declarable yet;
+// once the pin holds #939 the finalize is declarable with an exit_code judge
+// and a JSON result decode.
 //
-// The answers, read at #933's head (f78d55a8):
-//   finalize-format (cmd/sw-block/cluster_format.go:48-76, :109-114):
-//     exit 0 "format level N finalized: v1.0.x binaries now refuse this
-//     cluster's stores" (raised now) or "format level N (already finalized;
-//     nothing written)"; exit 1 "sw-block: cluster finalize-format: <the
-//     master's message>" for a refusal, a failed durable write
-//     (Unavailable) and an unreachable master alike; exit 2 usage or a bad
-//     level (InvalidArgument), nothing sent or written.
-//     The refusal's message (core/host/master/format_gate.go:187-189,
-//     :166-180) names each registered host that does not read level 1:
-//     "<server> (no report)" or "<server> (process <p> of <vol> (reads
-//     level N)[, ...])", sorted, joined by ", ". It is refused before any
-//     write (format_gate.go:222-224, before attest.finalize at :225).
-//   retire-host (cmd/sw-block/cluster_format.go:80-105): exit 0 "host <id>
-//     retired"; exit 1 "sw-block: cluster retire-host: <message>", every
-//     master refusal beginning "retire refused: " (format_gate.go:240-253),
-//     each before RemoveNode (:254); exit 2 usage.
+// Only typed fields decide (the rows 5-6 rule): the exit code and the
+// --json answer, never the message text, which is recorded as detail.
+//
+// The answers, read at seaweed-block main fc08b24d (#939):
+//   finalize-format (cmd/sw-block/cluster_format.go runClusterFinalizeFormat,
+//   finalizeExit*): exit 0 finalized or already, 2 the master refused, 75
+//   transient (the master unreachable, a deadline), 1 any other failure (a
+//   failed durable write, Internal; a usage error, reason "usage", nothing
+//   sent). --json prints one shape for every outcome: {result (finalized,
+//   already, refused, unavailable, failed), reason (the master's typed
+//   reason, FORMAT_HOSTS_TOO_OLD for the hosts refusal; else the gRPC code,
+//   "" on success), hosts [{server, reported}] (the refused hosts, from the
+//   refusal's typed metadata), format_level, message}. The refusal is given
+//   before any write (core/host/master/format_gate.go FinalizeFormat).
+//   retire-host (runClusterRetireHost, clusterExit): exit 0 retired; 2 a
+//   usage error or a request the master calls malformed (InvalidArgument),
+//   nothing removed; 1 a master refusal and an unreachable master alike. It
+//   has no typed answer: exit 1 is unknown, the text recorded, never read.
 // A typed action maps the answer to ok / refused / unknown; it never reads
 // a log. Nothing here judges: the checkers (UP) read the recorded fields.
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -44,132 +45,153 @@ func init() {
 	opIDs["retire_host"] = "FormatGate.RetireHost"
 }
 
-var (
-	finalizeRaisedRE  = regexp.MustCompile(`^format level (\d+) finalized: v1\.0\.x binaries now refuse this cluster's stores\r?$`)
-	finalizeAlreadyRE = regexp.MustCompile(`^format level (\d+) \(already finalized; nothing written\)\r?$`)
-	finalizeRefusedRE = regexp.MustCompile(`^sw-block: cluster finalize-format: (format finalize refused: registered hosts do not read format level 1: (.+); upgrade each one, or retire it \(sw-block cluster retire-host\))\r?$`)
-	retireOKRE        = regexp.MustCompile(`^host (\S+) retired\r?$`)
-	retireRefusedRE   = regexp.MustCompile(`^sw-block: cluster retire-host: (retire refused: .*?)\r?$`)
-	retireHoldsRE     = regexp.MustCompile(`^retire refused: host "([^"]+)" holds a lease or an assignment for volumes (.+); move them first$`)
-	serverIDRE        = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-)
+var serverIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
-// splitHosts splits the refusal's host list at the commas outside
-// parentheses: each item is "<server> (...)".
-func splitHosts(list string) []string {
-	var out []string
-	depth, from := 0, 0
-	for i := 0; i < len(list); i++ {
-		switch list[i] {
-		case '(':
-			depth++
-		case ')':
-			depth--
-		case ',':
-			if depth == 0 && strings.HasPrefix(list[i:], ", ") {
-				out = append(out, list[from:i])
-				from = i + 2
-			}
-		}
-	}
-	return append(out, list[from:])
+// finalizeJSON is finalize-format's --json answer (cmd/sw-block/
+// cluster_format.go finalizeAnswer).
+type finalizeJSON struct {
+	Result string `json:"result"`
+	Reason string `json:"reason"`
+	Hosts  []struct {
+		Server   string `json:"server"`
+		Reported string `json:"reported"`
+	} `json:"hosts"`
+	FormatLevel *int   `json:"format_level"`
+	Message     string `json:"message"`
 }
 
-// finalizeFormatOutcome maps one finalize-format answer to the history's
-// outcome and result: ok with format_level and already; refused with
-// reason hosts_too_old and the servers it names (hosts_too_old, and those
-// with no report, hosts_no_report), or reason refused_locally (exit 2);
-// every other answer unknown.
+// finalizeTypedReason is the master's typed reason of the hosts refusal
+// (core/rpc/lifecycleclient ReasonFormatHostsTooOld).
+const finalizeTypedReason = "FORMAT_HOSTS_TOO_OLD"
+
+// finalizeFormatOutcome maps one finalize-format --json answer: exit 0 ok
+// with format_level and already (result finalized or already, a level in
+// the answer); exit 2 refused, reason hosts_too_old with the hosts named
+// (hosts_too_old) and what each reported (hosts_reported, data only) when
+// the typed reason is FORMAT_HOSTS_TOO_OLD, else reason refused; exit 1
+// with reason usage refused locally (nothing sent); every other answer
+// unknown. result and typed_reason record the answer's own fields.
 func finalizeFormatOutcome(exit int, stdout, stderr string) (string, map[string]any) {
 	res := map[string]any{"exit": exit}
-	errLine := strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
+	var a finalizeJSON
+	decoded := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &a) == nil && a.Result != ""
+	if decoded {
+		res["result"] = a.Result
+		if a.Reason != "" {
+			res["typed_reason"] = a.Reason
+		}
+		if a.Message != "" {
+			res["detail"] = a.Message
+		}
+	} else if d := strings.TrimSpace(firstLine(strings.TrimSpace(stderr))); d != "" {
+		res["detail"] = d
+	}
 	switch exit {
 	case 0:
-		first := firstLine(stdout)
-		for _, c := range []struct {
-			re      *regexp.Regexp
-			already bool
-		}{{finalizeRaisedRE, false}, {finalizeAlreadyRE, true}} {
-			if m := c.re.FindStringSubmatch(first); m != nil {
-				if n, err := strconv.Atoi(m[1]); err == nil {
-					res["format_level"], res["already"] = n, c.already
-					return tr.OutcomeOK, res
-				}
-			}
-		}
-		res["detail"] = "the answer names no format level: " + strings.TrimSpace(first)
-		return tr.OutcomeUnknown, res
-	case 1:
-		m := finalizeRefusedRE.FindStringSubmatch(strings.TrimRight(strings.TrimSpace(stderr), "\r"))
-		if m == nil {
-			res["detail"] = errLine
+		if !decoded || (a.Result != "finalized" && a.Result != "already") || a.FormatLevel == nil {
+			delete(res, "detail")
+			res["detail"] = "the --json answer is not a finalized or already answer with a level: " + firstLine(stdout)
 			return tr.OutcomeUnknown, res
 		}
-		hosts, none := []string{}, []string{}
-		for _, item := range splitHosts(m[2]) {
-			server, rest, ok := strings.Cut(item, " (")
-			if !ok || !serverIDRE.MatchString(server) || !strings.HasSuffix(rest, ")") {
-				res["detail"] = "the refusal names a host that does not parse: " + item
-				return tr.OutcomeUnknown, res
-			}
-			hosts = append(hosts, server)
-			if rest == "no report)" {
-				none = append(none, server)
-			}
-		}
-		res["reason"], res["hosts_too_old"], res["hosts_no_report"], res["detail"] = "hosts_too_old", hosts, none, m[1]
-		return tr.OutcomeRefused, res
+		delete(res, "detail")
+		res["format_level"], res["already"] = *a.FormatLevel, a.Result == "already"
+		return tr.OutcomeOK, res
 	case 2:
-		res["reason"], res["detail"] = "refused_locally", errLine
+		res["reason"] = "refused"
+		if decoded && a.Reason == finalizeTypedReason {
+			hosts, reported := []string{}, map[string]string{}
+			for _, h := range a.Hosts {
+				hosts = append(hosts, h.Server)
+				reported[h.Server] = h.Reported
+			}
+			res["reason"], res["hosts_too_old"], res["hosts_reported"] = "hosts_too_old", hosts, reported
+		}
 		return tr.OutcomeRefused, res
+	case 1:
+		if decoded && a.Result == "failed" && a.Reason == "usage" {
+			res["reason"] = "refused_locally"
+			return tr.OutcomeRefused, res
+		}
 	}
-	res["detail"] = errLine
 	return tr.OutcomeUnknown, res
 }
 
-// retireHostOutcome maps one retire-host answer of server: ok when the
-// answer names server; refused for every master "retire refused: " answer
-// (reason holds_work with its volumes, else refused) and for exit 2
-// (refused_locally); every other answer unknown.
+// retireHostOutcome maps one retire-host answer by its exit code alone:
+// 0 ok; 2 refused locally (usage, or a request the master calls malformed:
+// nothing removed); every other exit unknown, 1 included (a refusal and an
+// unreachable master share it, and nothing typed tells them apart).
 func retireHostOutcome(server string, exit int, stdout, stderr string) (string, map[string]any) {
 	res := map[string]any{"exit": exit}
-	errLine := strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
-	switch exit {
-	case 0:
-		first := strings.TrimSpace(firstLine(stdout))
-		if m := retireOKRE.FindStringSubmatch(first); m != nil && m[1] == server {
-			return tr.OutcomeOK, res
-		}
-		res["detail"] = "the answer does not name " + server + ": " + first
-		return tr.OutcomeUnknown, res
-	case 1:
-		m := retireRefusedRE.FindStringSubmatch(errLine)
-		if m == nil {
-			res["detail"] = errLine
-			return tr.OutcomeUnknown, res
-		}
-		res["reason"], res["detail"] = "refused", m[1]
-		if h := retireHoldsRE.FindStringSubmatch(m[1]); h != nil && h[1] == server {
-			res["reason"], res["volumes"] = "holds_work", strings.Split(h[2], ", ")
-		}
-		return tr.OutcomeRefused, res
-	case 2:
-		res["reason"], res["detail"] = "refused_locally", errLine
+	if exit == 0 {
+		return tr.OutcomeOK, res
+	}
+	res["detail"] = strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
+	if exit == 2 {
+		res["reason"] = "refused_locally"
 		return tr.OutcomeRefused, res
 	}
-	res["detail"] = errLine
+	return tr.OutcomeUnknown, res
+}
+
+// forcePreviewTypedOutcome maps one `force-move --dry-run --json` answer
+// (cmd/sw-block/workspace.go workspacePreview with an answer, product #939):
+// exit 0 with the typed answer: admitted ok; not admitted refused (the
+// master would refuse the move now), the barrier (reason barrier,
+// admissible_at_ns) from the typed until, else reason refused; a failed
+// preview call by its exit code (1 refused, 2 refused locally, 5 not
+// authorized, else unknown). The master's typed reason, when the answer
+// carries one, is typed_reason; the preview's reason text is never read.
+func forcePreviewTypedOutcome(exit int, stdout, stderr string) (string, map[string]any) {
+	res := map[string]any{"exit": exit, "answer": "json"}
+	var a forceMoveJSON
+	decoded := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &a) == nil
+	if decoded {
+		res["code"] = a.Code
+		if a.Reason != "" {
+			res["typed_reason"] = a.Reason
+		}
+	}
+	if exit == 0 {
+		if !decoded {
+			res["detail"] = "the --json answer does not decode: " + firstLine(stdout)
+			return tr.OutcomeUnknown, res
+		}
+		if a.Admitted {
+			return tr.OutcomeOK, res
+		}
+		res["reason"] = "refused"
+		if a.Until != "" {
+			if t, err := time.Parse(time.RFC3339Nano, a.Until); err == nil {
+				res["reason"], res["admissible_at_ns"] = forceBarrierReason, t.UnixNano()
+			}
+		}
+		return tr.OutcomeRefused, res
+	}
+	res["detail"] = strings.TrimSpace(firstLine(strings.TrimSpace(stderr)))
+	switch exit {
+	case 1:
+		res["reason"] = "refused"
+		return tr.OutcomeRefused, res
+	case 2:
+		res["reason"] = "refused_locally"
+		return tr.OutcomeRefused, res
+	case 5:
+		res["reason"] = "not_authorized"
+		return tr.OutcomeRefused, res
+	}
 	return tr.OutcomeUnknown, res
 }
 
 // v3OpFinalizeFormat is v3_op_finalize_format: one `sw-block cluster
-// finalize-format --master <master>`, recorded as verb finalize_format.
+// finalize-format --master <master> --json`, recorded as verb
+// finalize_format.
 func v3OpFinalizeFormat(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, e, err := opConfig(actx, act, "v3_op_finalize_format")
 	if err != nil {
 		return nil, err
 	}
 	return recordBounded(ctx, actx, e, "finalize_format", "", map[string]any{}, func(ctx context.Context) (string, map[string]any) {
-		argv := []string{"cluster", "finalize-format", "--master", e.master}
+		argv := []string{"cluster", "finalize-format", "--master", e.master, "--json"}
 		stdout, stderr, code, err := node.Run(ctx, e.cliEnv()+shellQuote(e.cli())+" "+strings.Join(quoteAll(argv), " "))
 		if err != nil {
 			return tr.OutcomeUnknown, map[string]any{"detail": "the command did not run to an answer: " + err.Error()}
