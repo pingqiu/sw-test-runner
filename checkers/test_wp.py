@@ -270,6 +270,88 @@ class Count(unittest.TestCase):
         self.assertIn('idle: 1 cut(s), max 0 ns', text(v))
 
 
+def loaded_cuts_history(gap=False):
+    """The shape of v0-scale's loaded cuts: v3 created, attached, filled and
+    cut once idle, each between observations; then three phases, each one
+    guest write of many blocks (one invocation per block, one after another)
+    and one cut of v3 issued beside it by the same client, the cut invoked
+    while a block is in flight and answered while later blocks are written;
+    an observation of v3 after each phase. gap: the last phase's cut falls
+    between two blocks instead (one completed, the next not yet invoked)."""
+    h = Hist()
+    h.observe('v3', 0)
+    for verb in ('create', 'attach', 'fill'):
+        h.op(verb, 'v3')
+        h.observe('v3', 0)
+    h.cut('v3', 1 * MS)
+    h.observe('v3', 1, 1 * MS)
+    lba = 16
+    for k in (1, 2, 3):
+        cut = None
+        for i in range(8):
+            w = h.invoke('write', 'v3', args={'lba': lba, 'sha256': '%064x' % lba, 'round': 'lc%d' % k})
+            lba += 1
+            if i == 2 and not (gap and k == 3):
+                cut = h.invoke('cut', 'v3', args={'timeout_seconds': 300})
+            h.complete(w)
+            if i == 2 and gap and k == 3:
+                cut = h.invoke('cut', 'v3', args={'timeout_seconds': 300})
+                h.complete(cut, 'ok', {'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 3 * MS}, 'noop': False})
+            elif i == 4 and cut is not None and not (gap and k == 3):
+                h.complete(cut, 'ok', {'stats': {'candidateChunks': 1, 'uploadedChunks': 1, 'barrierPauseNs': 2 * MS + k}, 'noop': False})
+        h.observe('v3', 1 + k, (3 * MS) if gap and k == 3 else (2 * MS + k))
+    return h.end()
+
+
+class LoadedCuts(unittest.TestCase):
+    """v0-scale's loaded cuts (loaded_cuts true): a write and a cut of the
+    same volume from the same client at once give WP its cut under load."""
+
+    def test_a_cut_beside_a_long_write_is_under_load(self):
+        h = loaded_cuts_history()
+        v = judge(h)
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 4), v)
+        self.assertIn('idle: 1 cut(s), max 1000000 ns', text(v))
+        self.assertIn('under load: 3 cut(s), max 2000003 ns', text(v))
+        # Each loaded cut names the block in flight over it, of its own phase.
+        loaded = [r for r in h.recs if r['kind'] == 'invoke' and r['verb'] == 'cut'][1:]
+        self.assertEqual(len(loaded), 3)
+        top = 'cut seq %d v3' % loaded[2]['seq']
+        self.assertIn(top, text(v))
+
+    def test_red_a_cut_between_two_blocks_is_idle(self):
+        # The cut's interval overlaps no block's: idle, however long the
+        # write around it (classed by the history, never by the step that
+        # issued it); with no loaded cut at all, the load case is not
+        # exercised. (Why the scenario's write outlasts its cut many times
+        # over and the cut starts into it.)
+        v = judge(loaded_cuts_history(gap=True))
+        self.assertEqual((v['verdict'], v['judged']), ('PASS', 4), v)
+        self.assertIn('idle: 2 cut(s), max 3000000 ns', text(v))
+        self.assertIn('under load: 2 cut(s), max 2000002 ns', text(v))
+        h = Hist()
+        h.observe('v3', 0)
+        h.cut('v3', 1 * MS)
+        h.observe('v3', 1, 1 * MS)
+        w = h.invoke('write', 'v3', args={'lba': 16, 'sha256': '0' * 64, 'round': 'lc1'})
+        h.complete(w)
+        h.cut('v3', 1 * MS)
+        h.observe('v3', 2, 1 * MS)
+        v = judge(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('no cut under load', text(v))
+
+    def test_the_other_checkers_on_the_loaded_shape(self):
+        # C0 judges every outcome (all resolved: nothing to place); the data
+        # checkers answer UNKNOWN on an overlap rather than judge (they apply
+        # operations at their completion: right only one at a time).
+        out = hc.check(loaded_cuts_history().lines())
+        self.assertEqual(out['C0']['verdict'], 'PASS', out['C0'])
+        for name in ('C1', 'DUR'):
+            self.assertEqual(out[name]['verdict'], 'UNKNOWN', out[name])
+            self.assertIn('operations overlap on v3', '\n'.join(out[name]['findings']))
+
+
 class Gating(unittest.TestCase):
     """WP runs and is written always (r2.527 drops nothing) but decides a
     run's exit code only where a scenario names it."""
