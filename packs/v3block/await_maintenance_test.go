@@ -191,9 +191,9 @@ func TestAwaitMaintenanceAnotherAttemptSeenIsUnpaired(t *testing.T) {
 // (an earlier attempt succeeded, then this one failed): more than one attempt ended between the polls: unpaired.
 func TestAwaitMaintenanceCountersOfMoreThanOneAttemptAreUnpaired(t *testing.T) {
 	for name, endPoll := range map[string]map[string]any{
-		"clean, passesOk +2":   idle(5, after+4000, ""),
-		"failed, passesOk +1":  idle(4, after+4000, "busy: a cut session is open"),
-		"one failed attempt":   idle(3, after+4000, "busy: a cut session is open"), // passesOk unchanged: consistent
+		"clean, passesOk +2":  idle(5, after+4000, ""),
+		"failed, passesOk +1": idle(4, after+4000, "busy: a cut session is open"),
+		"one failed attempt":  idle(3, after+4000, "busy: a cut session is open"), // passesOk unchanged: consistent
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P1", endPoll))
@@ -211,9 +211,9 @@ func TestAwaitMaintenanceCountersOfMoreThanOneAttemptAreUnpaired(t *testing.T) {
 func TestAwaitMaintenanceAttribution(t *testing.T) {
 	firstPoll := func(h *tr.History) { deleteV1(h) }
 	for name, c := range map[string]struct {
-		polls []fakeAnswer
-		seed  func(*tr.History)
-		want  any // true or nil (unknown)
+		polls  []fakeAnswer
+		seed   func(*tr.History)
+		want   any // true or nil (unknown)
 		paired bool
 	}{
 		"idle after the delete, then the pass": {[]fakeAnswer{maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true, false},

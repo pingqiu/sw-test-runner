@@ -23,8 +23,9 @@
 #   SIGTERM, started again, then a cut), cleaning at N = 1 (a snapshot delete
 #   through the holder, which kicks one maintenance pass, timed by the
 #   runner's probe of the holder's maintenance status (v3_op_await_maintenance:
-#   the pass's upper-bound duration from the delete's invoke, at a 100 ms
-#   resolution, and the product's own start and end when a poll saw it run)
+#   the span from the delete's invoke to the pass end observed, at a 100 ms
+#   resolution, and the product's own start and end of one attempt when the
+#   polls bind them)
 #   and awaited by its completed passes: the pass runs at N = 0), snapshots up to N = 10 (the
 #   product's limit, core/frontend/chunkstore/layout/head.go:25 MaxSnapshots),
 #   verify at N = 10, restore into a new volume v2 and its attach, cleaning at
@@ -373,8 +374,9 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_snapshot_delete, node: host, volume: v1, name: s1}
       # the runner's timing of that one pass (the product records no pass duration): the holder's maintenance
-      # status polled every 100 ms from the delete's invoke until the new pass is seen (elapsed_ns, an upper bound;
-      # the product's own start and end when a poll saw it running), then the await as before
+      # status polled every 100 ms from the delete's invoke until a pass end is seen (the span from the invoke to
+      # that observation; the product's own start and end when the polls bind them to one attempt; attributed to
+      # the delete only on evidence), then the await as before
       - {action: v3_op_await_maintenance, node: host, volume: v1, every_ms: "100", within_seconds: "{{ cleaning_wait }}"}
       - {action: v3_op_await, node: host, volume: v1, field: holder.passes_ok, start: last, every_seconds: "1", within_seconds: "{{ cleaning_wait }}", observe_files: skipped, observe_peaks: read}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
