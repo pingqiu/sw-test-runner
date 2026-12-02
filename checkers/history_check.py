@@ -4096,7 +4096,7 @@ def wp(recs):
 
 
 CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp}
-# r2.527 keeps every checker run and written. A checker named here gates a
+# The --only rule keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
 # violation is not a non-gating one under --only. WP, a budget ruled for a
 # named run shape (the v1.1 cost table), is selectable, required of no scenario
