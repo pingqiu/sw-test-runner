@@ -171,7 +171,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				want = append(want, "v3_op_write v1", "v3_op_snapshot v1")
 			}
 			want = append(want, "v3_op_verify v1", "v3_op_restore v1 v2", "v3_op_attach v2",
-				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
+				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await_maintenance v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
 				"v3_op_stop_master", "v3_op_restart blockmaster", "v3_op_stop v2", "v3_op_delete v2", "v3_op_create v2",
 				"v3_op_release v1 v2", "v3_op_stop v1", "v3_op_delete v1", "v3_op_create v1")
 			if loaded {
@@ -280,6 +280,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 
 			// Parameters: the sizes, the bounds, the listing skipped.
 			recreated := 0
+			probes := 0 // the maintenance probes, one after each snapshot delete
 			for i, st := range steps {
 				switch st.action {
 				case "v3_op_create":
@@ -330,11 +331,13 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 						t.Errorf("observe %d of %s: files %q, peaks %q (after a delete: %v)", i, st.params["volume"], st.params["files"], st.params["peaks"], afterDelete)
 					}
 				case "v3_op_await_maintenance":
-					// the runner-timed probe of the one pass the first snapshot delete (s1) kicks: right after it,
-					// 100 ms polls bounded by the cleaning wait, timed from the delete's invoke
-					if i < 1 || steps[i-1].action != "v3_op_snapshot_delete" || steps[i-1].params["name"] != "s1" || st.params["volume"] != "v1" ||
+					// the runner-timed probe of the one pass each snapshot delete (s1, then s11: its own kick) starts:
+					// right after it, 100 ms polls bounded by the cleaning wait, timed from the delete's invoke
+					probes++
+					want := map[int]string{1: "s1", 2: "s11"}[probes]
+					if i < 1 || steps[i-1].action != "v3_op_snapshot_delete" || steps[i-1].params["name"] != want || st.params["volume"] != "v1" ||
 						st.params["every_ms"] != "100" || st.params["within_seconds"] != s.Env["cleaning_wait"] || st.params["since"] != "" {
-						t.Errorf("maintenance probe %d: %v (after %v)", i, st.params, steps[i-1])
+						t.Errorf("maintenance probe %d (#%d, want after the %s delete): %v (after %v)", i, probes, want, st.params, steps[i-1])
 					}
 				case "v3_op_await":
 					if st.params["field"] != "holder.passes_ok" || st.params["start"] != "last" || st.params["observe_files"] != "skipped" || st.params["observe_peaks"] != "read" || st.params["every_seconds"] != "1" {
@@ -356,6 +359,9 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 						t.Errorf("collects %q: only the logs, never a store", p)
 					}
 				}
+			}
+			if probes != 2 {
+				t.Errorf("%d maintenance probes, want 2 (after the s1 and the s11 snapshot deletes)", probes)
 			}
 			// The volume list of the run plan and the cluster spec: v3 only
 			// with loaded_cuts. The loaded writes: 128 blocks each (about 75 ms

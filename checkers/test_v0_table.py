@@ -360,6 +360,26 @@ class MaintenanceProbe(unittest.TestCase):
         r = rows_by_op(vt.rows_of(h.recs, 'r1'))[('v1', 'maintenance#1')]
         self.assertEqual((r['pass_elapsed_ms'], r['pass_ms']), (1234.568, 987.654))
 
+    def test_each_cleanings_probe_is_its_own_row(self):
+        # two snapshot deletes, each followed by its probe (F12: two passes, each with its own kick): maintenance#1
+        # and maintenance#2, each from its own record, and no other row changes
+        def hist(second):
+            h = v0_history()
+            recs = h.recs
+            h2 = Hist()
+            h2.recs, h2.t, h2.holders, h2.master = recs, h.t, h.holders, h.master
+            h2.op('snapshot_delete', 'v1', {'name': 's11', 'via': 'holder'}, ms=20)
+            if second:
+                h2.probe('v1', elapsed_ns=2500000000, pass_ns=None)
+            h2.observe('v1')
+            return h2.recs
+        rows = vt.rows_of(hist(True), 'r1')
+        by = rows_by_op(rows)
+        self.assertEqual((by[('v1', 'maintenance#1')]['pass_elapsed_ms'], by[('v1', 'maintenance#2')]['pass_elapsed_ms']), (1234.568, 2500.0))
+        self.assertEqual((by[('v1', 'maintenance#2')]['pass_ms'], by[('v1', 'maintenance#2')]['after']), (NR, 'snapshot_delete'))
+        others = [r for r in rows if not r['op'].startswith('maintenance#')]
+        self.assertEqual(others, [r for r in vt.rows_of(hist(False), 'r1') if not r['op'].startswith('maintenance#')])
+
     def test_an_unknown_probe_reports_no_measure(self):
         r = rows_by_op(vt.rows_of(v0_history(probe='unknown').recs, 'r1'))[('v1', 'maintenance#1')]
         self.assertEqual((r['outcome'], r['pass_elapsed_ms'], r['pass_ms']), ('unknown', NR, NR))
