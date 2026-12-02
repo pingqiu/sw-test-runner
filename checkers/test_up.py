@@ -1238,12 +1238,11 @@ class GateRow6(unittest.TestCase):
         self.assertTrue(any('row 6 (c) not required' in f for f in v['findings']), v['findings'])
 
 
-def siblings(order, restart=False, ends=(), unknown_build=False):
+def siblings(order, restart=False, after=None):
     """Two holders on one server, node-b: vA by the old build and vB by the
     new build, started in order ('AB' or 'BA'); restart: the master
-    restarted after both; ends: the volumes whose holders are then killed,
-    in that order; unknown_build: vB's start records no build (and no
-    holder install names one). Then an ok finalize."""
+    restarted after both; after(h): more steps (kills, moves, reports).
+    Then an ok finalize."""
     h = H().header('finalize')
     h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)   # the run's first start: the old build
     h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'}).retire('a-v1')
@@ -1252,58 +1251,101 @@ def siblings(order, restart=False, ends=(), unknown_build=False):
         if x == 'A':
             h.op('create', 'vA').attach('vA', 'node-b', OLD).obs('vA', 2, 0)
         else:
-            h.op('create', 'vB').attach('vB', 'node-b', None if unknown_build else NEW)
+            h.op('create', 'vB').attach('vB', 'node-b', NEW)
     if restart:
         h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW})
-    for vol in ends:
-        h.op('kill', vol)
+    if after:
+        after(h)
     h.finalize('ok')
     return h
 
 
 class HostLevels(unittest.TestCase):
-    """Row 6's old hosts by process: a host is old while an old holder
-    serves on it (whatever its siblings run), and an idle host by the level
-    it last reported (its live processes then); a start whose build is not
-    known proves no level."""
+    """Row 6's old hosts by their reports: a host is old while a report of
+    level 0 stands for a volume it still serves, and an idle host by the
+    level it last reported. Process cessation alone never promotes a host:
+    a kill or stop leaves the volume's placement and its report; only an
+    ok move away, an ok replacement start or a typed level observation
+    changes a report, and the host's last level changes only on a report.
+    A start whose build is not known proves no level."""
 
-    def finding(self, h, text):
-        v = up(h.lines())
-        return v, any(text in f for f in v['findings'])
+    OLD_HOST = 'answered ok with the old host(s) node-b'
+
+    def v(self, h):
+        return up(h.lines())
+
+    def hit(self, h, text=None):
+        v = self.v(h)
+        return v, any((text or self.OLD_HOST) in f for f in v['findings'])
 
     def test_red_old_then_new_sibling(self):
-        v, hit = self.finding(siblings('AB'), 'answered ok with the old host(s) node-b')
+        v, hit = self.hit(siblings('AB'))
         self.assertTrue(hit, v['findings'])
 
     def test_red_new_then_old_sibling(self):
-        v, hit = self.finding(siblings('BA'), 'answered ok with the old host(s) node-b')
+        v, hit = self.hit(siblings('BA'))
         self.assertTrue(hit, v['findings'])
 
     def test_red_the_old_sibling_survives_a_master_restart(self):
         for order in ('AB', 'BA'):
-            v, hit = self.finding(siblings(order, restart=True), 'answered ok with the old host(s) node-b')
+            v, hit = self.hit(siblings(order, restart=True))
             self.assertTrue(hit, (order, v['findings']))
 
-    def test_the_old_holder_killed_the_new_one_serving(self):
-        v, hit = self.finding(siblings('AB', ends=('vA',)), 'answered ok with the old host(s) node-b')
-        self.assertFalse(hit, v['findings'])
-
-    def test_red_idle_host_last_reported_with_its_old_holder(self):
-        # vB killed first, then vA: the host's last report was vA's level 0.
-        v, hit = self.finding(siblings('AB', ends=('vB', 'vA')), 'answered ok with the old host(s) node-b')
+    def test_red_the_old_holder_killed_with_no_later_report(self):
+        # A kill leaves vA's placement and its level-0 report: still old.
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA')))
         self.assertTrue(hit, v['findings'])
 
-    def test_idle_host_last_reported_with_only_its_new_holder(self):
-        # vA killed first, then vB: the host's last report was vB's level 1.
-        v, hit = self.finding(siblings('AB', ends=('vA', 'vB')), 'answered ok with the old host(s) node-b')
+    def test_red_both_killed_then_idle(self):
+        for ends in (('vA', 'vB'), ('vB', 'vA')):
+            def after(h, ends=ends):
+                for vol in ends:
+                    h.op('kill', vol)
+            v, hit = self.hit(siblings('AB', after=after))
+            self.assertTrue(hit, (ends, v['findings']))
+
+    def test_red_a_failed_or_unknown_kill_clears_nothing(self):
+        # A kill answered refused (nothing killed) or unknown (perhaps
+        # killed) is no certain end, and a kill clears no report anyway:
+        # FAIL, the old report standing.
+        for outcome in ('refused', 'unknown'):
+            v, hit = self.hit(siblings('AB', after=lambda h, o=outcome: h.op('kill', 'vA', None, o)))
+            self.assertTrue(hit, (outcome, v['findings']))
+
+    def test_red_an_unknown_move_away_clears_nothing(self):
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'}, 'unknown')))
+        self.assertTrue(hit, v['findings'])
+
+    def test_red_an_ok_move_away_with_no_later_report(self):
+        # vA's report leaves with its placement, but the host's last level
+        # changes only on a report: still old.
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'})))
+        self.assertTrue(hit, v['findings'])
+
+    def test_an_ok_move_away_then_a_new_report(self):
+        # vA moved away (ok), then vB started again by the new build: the
+        # host's report now holds only level 1.
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('move', 'vA', {'from': 'node-b', 'to': 'node-c'}).attach('vB', 'node-b', NEW)))
         self.assertFalse(hit, v['findings'])
 
-    def test_an_unknown_build_proves_no_new_level(self):
-        # vA (old) killed; vB serves with no build recorded: not a proven
-        # level 1, the host's level is not known: UNKNOWN, never PASS.
-        v, hit = self.finding(siblings('AB', ends=('vA',), unknown_build=True), 'whether it reported level 0 is not known')
-        self.assertTrue(hit, v['findings'])
-        self.assertFalse(any('answered ok with the old host(s) node-b' in f for f in v['findings']), v['findings'])
+    def test_a_new_build_replacement_of_the_old_holder(self):
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA').attach('vA', 'node-b', NEW)))
+        self.assertFalse(hit, v['findings'])
+
+    def test_an_unknown_build_replacement_is_unknown(self):
+        # vA started again on node-b with no build recorded: no proven
+        # level 1 for vA: UNKNOWN, never PASS, never FAIL.
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA').attach('vA', 'node-b', None)))
+        self.assertFalse(hit, v['findings'])
+        self.assertTrue(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
+
+    def test_a_typed_level_observation_reports_the_new_level(self):
+        # The unknown-build replacement observed with FormatV11 (a v1.1
+        # build): the typed observation reports its level: no FAIL, no
+        # UNKNOWN for node-b.
+        v, hit = self.hit(siblings('AB', after=lambda h: h.op('kill', 'vA').attach('vA', 'node-b', None).obs('vA', 3, 0, level=1)))
+        self.assertFalse(hit, v['findings'])
+        self.assertFalse(any('whether it reported level 0 is not known' in f and 'node-b' in f for f in v['findings']), v['findings'])
 
 
 class NamedOnly(unittest.TestCase):
