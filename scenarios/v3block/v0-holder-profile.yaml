@@ -32,8 +32,13 @@
 # and v0-table.py partitions by the limit. C0 judges every outcome; there is
 # no delete, so C7 is not run.
 #
-#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
-#     -env weed=/path/weed -env port_base=22000 -env build_tags=swblock_lab_bigvol \
+# A lab build must say its store format, as in v0-scale: the runner's
+# SW_STORE_FORMAT environment, which every daemon start checks (the build
+# reads it too); store_format, if given, must agree with it.
+#
+#   SW_STORE_FORMAT=v1.1 swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env port_base=22000 \
+#     -env build_tags=swblock_lab_bigvol,swblock_v11_format \
 #     -env size_bytes=1099511627776 -env durable_blocks=268435456 -env chunks=262144 \
 #     -env pattern=perchunk -env holder_memory_limit_mib=2048 \
 #     scenarios/v3block/v0-holder-profile.yaml
@@ -60,6 +65,11 @@ env:
   # go build tags of the product binaries ("": none; the lab build lifts the
   # create cap and the headroom guard).
   build_tags: ""
+  # The store format the run is for (v1.1, v1.0 or ""; a lab build must say
+  # it): checked against the daemons' -version markers by build-bins.sh. The
+  # runner's SW_STORE_FORMAT environment, which every daemon start is checked
+  # against, fills it and must agree with it.
+  store_format: ""
   # Bounds a large volume needs, each the runner's or the CLI's, never a
   # checker's: the cut's --timeout, the holder's start wait, the fill's I/O.
   cut_timeout: "300"
@@ -179,6 +189,7 @@ phases:
         env.SRC: "{{ product_src }}"
         env.PRE: "{{ prebuilt_bin }}"
         env.TAGS: "{{ build_tags }}"
+        env.STORE_FORMAT: "{{ store_format }}"
         cmd: |
           set -eu
           mkdir -p "$WORK/log"

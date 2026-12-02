@@ -283,7 +283,8 @@ var blockActions = func() *declared.Executor {
 			}
 			return &volumeSubject{actx: actx, v: v}, nil
 		},
-		Lookup: outcomes.lookupFunc(),
+		Lookup:      outcomes.lookupFunc(),
+		BeforeStart: daemonStoreFormat,
 		OpDeadline: func(d time.Duration) time.Duration {
 			if exceptionDeadlineOverride > 0 {
 				return exceptionDeadlineOverride

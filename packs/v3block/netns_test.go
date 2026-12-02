@@ -494,7 +494,8 @@ func TestHost0HolderDialsTheRelayAndBindsNVMeOutside(t *testing.T) {
 			t.Fatalf("attach %q: %v", netns, r.err)
 		}
 		for _, c := range r.calls {
-			if strings.Contains(c, "/blockvolume ") {
+			// The launch, not the store-format check's -version read before it.
+			if strings.Contains(c, "/blockvolume ") && !strings.HasSuffix(c, " -version") {
 				return c
 			}
 		}
