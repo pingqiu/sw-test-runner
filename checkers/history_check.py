@@ -441,20 +441,24 @@ code is 0 only when every checker passes.
       FAILS, unknown is UNKNOWN). The rolling cell with no such start, or
       with no new-build commit judged at level 0, is not exercised.
       Row 6 (cell finalize). Only typed fields decide (product #939). An
-      old host at a point is a server whose latest holder start (any
-      volume) that answered ok ran the old build and that was not retired
-      (RETIRE_VERB, ok) after it: its last reported level is 0,
-      kept durably on its node record across a master restart (product
-      #952), so the finalize counts it, serving or idle. A finalize refused
+      old host at a point is a server where an old holder serves, or, idle,
+      whose last reported level was 0, not retired (RETIRE_VERB, ok)
+      since: the product keeps that level on its node record across a
+      master restart (product #952), so the finalize counts it, serving or
+      idle. A finalize refused
       with the typed hosts refusal (finalize_refused_hosts,
       FORMAT_HOSTS_TOO_OLD) must name every old host (another host it names
       is noted); one answering ok with an old host FAILS (a host that never
       ran a holder never reported and is not counted); the first ok must
-      not say already. Only an ok old-build start makes a host old: one
-      whose latest old start failed or answered unknown, with no earlier
-      ok old start standing, may never have reported level 0, so an ok
-      finalize with it is UNKNOWN and naming it in a refusal is not
-      judged (last_levels). After it, a hosts refusal or
+      not say already. A host's level is judged per process
+      (last_levels): it is old while an old holder serves on it, whatever
+      its sibling volumes run, and an idle host by the level it last
+      reported (its serving processes then), kept across a master restart.
+      Only an ok old-build start makes a process old: one that failed or
+      answered unknown may never have reported level 0 (unless it replaced
+      an old process of the same volume), and an ok start whose build is
+      not known proves no level, so such a host makes an ok finalize
+      UNKNOWN and naming it in a refusal is not judged. After it, a hosts refusal or
       a fresh raise FAILS (the level dropped), and every holder the new
       build starts must be observed attached and assigned at level 1 (no
       observation of either level is UNKNOWN).
@@ -4956,35 +4960,70 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         return out
 
     def last_levels(seq):
-        """Each server's last reported level at seq, by the history, as
-        (old, maybe): old the servers known to have last reported level 0,
-        maybe those that may have. Walking the holder starts on a server
-        before seq in order (a refused start never ran): an ok start of the
-        old build reported level 0 (old), an ok start of the new build
-        level 1 (neither); a start that failed or answered unknown may
-        never have sent the heartbeat that records its level, so after an
-        old one the server is old only if it already was, and otherwise
-        maybe; after a new one, an old server becomes maybe. An ok retire
-        removes the level (neither). The product keeps the level durably on
-        the node record (product #952): a master restart changes nothing,
-        and the finalize counts the host, idle or not."""
-        state, events = {}, []
+        """Each server's level at seq, by the history, as (old, maybe): old
+        the servers known to read level 0 to the finalize, maybe those that
+        may. Per process (the product judges every volume a host serves by
+        its own process and a host by the lowest of its live processes,
+        and an idle host by the level it last reported, kept on its node
+        record across a master restart; product #952): each holder start
+        (a refused one never ran) runs a process of its volume on its
+        server, classed old (an ok start of the old build: it reports level
+        0), new (an ok start of the new build: level 1), or maybe (a start
+        that failed or answered unknown, which may never have reported, but
+        an old one replacing an old process of the same volume stays old;
+        and an ok start whose build is not known, which proves no level).
+        A process serves until the volume is killed, stopped, moved or
+        forced away (any answer but a refusal) or started elsewhere or
+        again. A host with processes serving is old if one is old, else
+        maybe if one is maybe, else new; whenever its serving set changes,
+        that is its last reported level. An idle host keeps its last
+        level. An ok retire clears the host."""
+        def combine(classes):
+            return 'old' if 'old' in classes else ('maybe' if 'maybe' in classes else 'new')
+        events = []
         for vol, inv, comp, server, build in ext:
             if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
-                events.append((inv['seq'], 'start', server, build, comp is not None and comp['outcome'] == 'ok'))
+                events.append((inv['seq'], 'start', server, vol, build, comp is not None and comp['outcome'] == 'ok'))
+        for i2, c2 in ops_:
+            if i2['seq'] >= seq or i2['verb'] not in ('kill', 'stop', 'move', 'force_move'):
+                continue
+            if c2 is not None and c2['outcome'] == 'refused':
+                continue
+            if i2['verb'] == 'force_move' and (i2.get('args') or {}).get('dry_run') is True:
+                continue
+            v2 = i2.get('volume') or (i2.get('args') or {}).get('volume')
+            if v2:
+                events.append((i2['seq'], 'end', None, v2, None, True))
         for r_seq, r_server in retires:
             if r_seq < seq:
-                events.append((r_seq, 'retire', r_server, None, True))
-        for _, kind, server, build, ok in sorted(events, key=lambda e: e[0]):
-            cur = state.get(server)
+                events.append((r_seq, 'retire', r_server, None, None, True))
+        serving, last = {}, {}   # server -> {volume: class}; server -> class it last reported
+        for _, kind, server, vol, build, ok in sorted(events, key=lambda e: e[0]):
             if kind == 'retire':
-                state[server] = None
-            elif ok:
-                state[server] = 'old' if old is not None and build == old else None
-            elif old is not None and build == old:
-                state[server] = 'old' if cur == 'old' else 'maybe'
-            elif cur == 'old':
-                state[server] = 'maybe'
+                serving[server], last[server] = {}, None
+                continue
+            touched = []
+            for srv, procs in serving.items():
+                if vol in procs and (kind == 'end' or srv != server):
+                    del procs[vol]
+                    touched.append(srv)
+            if kind == 'start':
+                procs = serving.setdefault(server, {})
+                prev = procs.get(vol)
+                if ok and old is not None and build == old:
+                    cls = 'old'
+                elif ok and new is not None and build == new:
+                    cls = 'new'
+                elif not ok and old is not None and build == old and prev == 'old':
+                    cls = 'old'
+                else:
+                    cls = 'maybe'
+                procs[vol] = cls
+                touched.append(server)
+            for srv in touched:
+                if serving.get(srv):
+                    last[srv] = combine(serving[srv].values())
+        state = {srv: (combine(serving[srv].values()) if serving.get(srv) else last.get(srv)) for srv in set(serving) | set(last)}
         return ({x for x, v in state.items() if v == 'old'}, {x for x, v in state.items() if v == 'maybe'})
 
     def last_old(seq):

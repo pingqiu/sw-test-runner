@@ -1216,6 +1216,74 @@ class GateRow6(unittest.TestCase):
         self.assertTrue(any('row 6 (c) not required' in f for f in v['findings']), v['findings'])
 
 
+def siblings(order, restart=False, ends=(), unknown_build=False):
+    """Two holders on one server, node-b: vA by the old build and vB by the
+    new build, started in order ('AB' or 'BA'); restart: the master
+    restarted after both; ends: the volumes whose holders are then killed,
+    in that order; unknown_build: vB's start records no build (and no
+    holder install names one). Then an ok finalize."""
+    h = H().header('finalize')
+    h.op('create', 'v1').attach('v1', 'a-v1', OLD).obs('v1', 2, 0)   # the run's first start: the old build
+    h.op('move', 'v1', {'from': 'a-v1', 'to': 'b-v1'}).retire('a-v1')
+    h.install('blockmaster', NEW).install('sw-block', NEW)
+    for x in order:
+        if x == 'A':
+            h.op('create', 'vA').attach('vA', 'node-b', OLD).obs('vA', 2, 0)
+        else:
+            h.op('create', 'vB').attach('vB', 'node-b', None if unknown_build else NEW)
+    if restart:
+        h.op('restart', 'blockmaster', {'process': 'blockmaster'}, result={'build': NEW})
+    for vol in ends:
+        h.op('kill', vol)
+    h.finalize('ok')
+    return h
+
+
+class HostLevels(unittest.TestCase):
+    """Row 6's old hosts by process: a host is old while an old holder
+    serves on it (whatever its siblings run), and an idle host by the level
+    it last reported (its live processes then); a start whose build is not
+    known proves no level."""
+
+    def finding(self, h, text):
+        v = up(h.lines())
+        return v, any(text in f for f in v['findings'])
+
+    def test_red_old_then_new_sibling(self):
+        v, hit = self.finding(siblings('AB'), 'answered ok with the old host(s) node-b')
+        self.assertTrue(hit, v['findings'])
+
+    def test_red_new_then_old_sibling(self):
+        v, hit = self.finding(siblings('BA'), 'answered ok with the old host(s) node-b')
+        self.assertTrue(hit, v['findings'])
+
+    def test_red_the_old_sibling_survives_a_master_restart(self):
+        for order in ('AB', 'BA'):
+            v, hit = self.finding(siblings(order, restart=True), 'answered ok with the old host(s) node-b')
+            self.assertTrue(hit, (order, v['findings']))
+
+    def test_the_old_holder_killed_the_new_one_serving(self):
+        v, hit = self.finding(siblings('AB', ends=('vA',)), 'answered ok with the old host(s) node-b')
+        self.assertFalse(hit, v['findings'])
+
+    def test_red_idle_host_last_reported_with_its_old_holder(self):
+        # vB killed first, then vA: the host's last report was vA's level 0.
+        v, hit = self.finding(siblings('AB', ends=('vB', 'vA')), 'answered ok with the old host(s) node-b')
+        self.assertTrue(hit, v['findings'])
+
+    def test_idle_host_last_reported_with_only_its_new_holder(self):
+        # vA killed first, then vB: the host's last report was vB's level 1.
+        v, hit = self.finding(siblings('AB', ends=('vA', 'vB')), 'answered ok with the old host(s) node-b')
+        self.assertFalse(hit, v['findings'])
+
+    def test_an_unknown_build_proves_no_new_level(self):
+        # vA (old) killed; vB serves with no build recorded: not a proven
+        # level 1, the host's level is not known: UNKNOWN, never PASS.
+        v, hit = self.finding(siblings('AB', ends=('vA',), unknown_build=True), 'whether it reported level 0 is not known')
+        self.assertTrue(hit, v['findings'])
+        self.assertFalse(any('answered ok with the old host(s) node-b' in f for f in v['findings']), v['findings'])
+
+
 class NamedOnly(unittest.TestCase):
     """UP decides the exit code only where a scenario names it."""
 
