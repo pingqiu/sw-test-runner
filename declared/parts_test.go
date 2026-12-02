@@ -1,0 +1,216 @@
+package declared
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// slowOn delays every command holding match by d before its inner node
+// answers it: a part of a device operation that takes measurable time.
+type slowOn struct {
+	match string
+	d     time.Duration
+	inner Runner
+}
+
+func (s slowOn) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, s.match) {
+		time.Sleep(s.d)
+	}
+	return s.inner.Run(ctx, cmd)
+}
+
+func (s slowOn) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, s.match) {
+		time.Sleep(s.d)
+	}
+	return s.inner.RunRoot(ctx, cmd)
+}
+
+// oldNode answers the detached protocol as a node did before the waiter
+// timed the command: a poll's done answer without its run-time line.
+type oldNode struct{ inner Runner }
+
+func (o oldNode) trim(out string) string {
+	lines := strings.SplitAfter(out, "\n")
+	if len(lines) > 4 && strings.TrimSpace(lines[0]) == "done" {
+		return strings.Join(lines[:4], "")
+	}
+	return out
+}
+
+func (o oldNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := o.inner.Run(ctx, cmd)
+	if strings.HasPrefix(cmd, ": runner-io poll ") {
+		out = o.trim(out)
+	}
+	return out, e, c, err
+}
+
+func (o oldNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := o.inner.RunRoot(ctx, cmd)
+	if strings.HasPrefix(cmd, ": runner-io poll ") {
+		out = o.trim(out)
+	}
+	return out, e, c, err
+}
+
+const partsAfterOK = `"failure": "dd exit {{exit}}: {{stderr_first_line}}",
+     "after_ok": {"command": ["curl", "status/durable"], "pick": "durable_head_lsn", "volume": "{{volume.name}}", "result": "lsn_after", "before": "lsn_before", "runner_deadline_seconds": 5, "cite": "x.go:13"},
+     "parts": {"resolve": "resolve_ns", "before": "status_before_ns", "io": "write_ns", "io_wait": "write_wait_ns", "after": "status_after_ns"}}},`
+
+// partsDesc is the device description whose write times its parts: the
+// device lookup, the status read before, the I/O (on the node, and the
+// runner's wait for it) and the status read after.
+func partsDesc(t *testing.T, parts string) string {
+	t.Helper()
+	old := `"failure": "dd exit {{exit}}: {{stderr_first_line}}"}},`
+	repl := partsAfterOK
+	if parts != "" {
+		repl = strings.Replace(repl, `"parts": {"resolve": "resolve_ns", "before": "status_before_ns", "io": "write_ns", "io_wait": "write_wait_ns", "after": "status_after_ns"}`, parts, 1)
+	}
+	desc := strings.Replace(deviceDesc, old, repl, 1)
+	if desc == deviceDesc {
+		t.Fatal("the description was not rewritten")
+	}
+	return desc
+}
+
+func durable(lsn int) answer {
+	return answer{out: `{"ReplicaID":"r1","Volumes":[{"VolumeID":"v1",` + storeA + `,"FrontierKnown":true,"HeadLSN":` + strconv.Itoa(lsn) + `}]}`}
+}
+
+func partsNode(dd answer) *ruleNode {
+	return (&ruleNode{}).on("gen 'v1|0|'", answer{out: RepeatSHA("v1|0|", 64) + "\n"}).
+		on("subsysnqn", answer{out: oneNS}).on("dd ", dd).on("status/durable", durable(4700), durable(4711))
+}
+
+func nsOf(t *testing.T, res map[string]any, k string) time.Duration {
+	t.Helper()
+	v, ok := res[k].(float64)
+	if !ok || v < 0 || v != float64(int64(v)) {
+		t.Fatalf("%s is not a count of ns: %#v (%v)", k, res[k], res)
+	}
+	return time.Duration(int64(v))
+}
+
+// An ok write records each part's time as its own typed field, measured by
+// the runner around the part (the I/O: by the node's waiter around the
+// command, and by the runner from the launch to the poll that saw it end);
+// the outcome and every other field are as before.
+func TestDeviceIOPartsTimed(t *testing.T) {
+	slow := slowOn{"subsysnqn", 20 * time.Millisecond, slowOn{"status/durable", 30 * time.Millisecond, slowOn{"dd ", 60 * time.Millisecond, partsNode(answer{})}}}
+	x, actx, p := deviceSetupDesc(t, partsDesc(t, ""), &SimHost{Inner: slow}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+	out, err := x.Handler("p_write")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "0"}})
+	if err != nil || out["value"] != tr.OutcomeOK {
+		t.Fatalf("%v %v", out, err)
+	}
+	_ = actx.History.Close()
+	rs := readRecords(t, p)
+	done := rs[len(rs)-1]
+	if done.Kind != tr.HistoryComplete || done.Outcome != tr.OutcomeOK || done.Result["lsn_before"] != float64(4700) || done.Result["lsn_after"] != float64(4711) {
+		t.Fatalf("the write: %+v", done)
+	}
+	res := done.Result
+	resolve, before, write, wait, after := nsOf(t, res, "resolve_ns"), nsOf(t, res, "status_before_ns"), nsOf(t, res, "write_ns"), nsOf(t, res, "write_wait_ns"), nsOf(t, res, "status_after_ns")
+	if resolve < 20*time.Millisecond || before < 30*time.Millisecond || after < 30*time.Millisecond || write < 60*time.Millisecond {
+		t.Fatalf("a part shorter than its work: resolve %v before %v write %v after %v", resolve, before, write, after)
+	}
+	// The node's time of the command is inside the runner's wait for it, and
+	// the parts lie inside the operation.
+	if wait < write {
+		t.Fatalf("write_wait_ns %v < write_ns %v", wait, write)
+	}
+	if span := time.Duration(done.MonoNs - rs[0].MonoNs); resolve+before+wait+after > span {
+		t.Fatalf("the parts %v exceed the operation %v", resolve+before+wait+after, span)
+	}
+	if _, has := res["write_ns_unread"]; has {
+		t.Fatalf("an unread write time beside one read: %v", res)
+	}
+}
+
+// The outcome rules are unchanged: a failed I/O is unknown with its detail
+// alone, no part recorded; an unanswered one keeps its unanswered result.
+func TestDeviceIOPartsOnlyOnOK(t *testing.T) {
+	x, actx, p := deviceSetupDesc(t, partsDesc(t, ""), &SimHost{Inner: partsNode(answer{errOut: "dd: error writing\n", code: 1})}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+	if _, err := x.Handler("p_write")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "0"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	rs := readRecords(t, p)
+	done := rs[len(rs)-1]
+	if done.Outcome != tr.OutcomeUnknown || len(done.Result) != 1 || done.Result["detail"] != "dd exit 1: dd: error writing" {
+		t.Fatalf("the failed write: %+v", done)
+	}
+}
+
+// A node that does not report the command's run time (a waiter from before
+// the timing): write_ns is not invented; write_ns_unread says why, the
+// write still ok and its other parts recorded.
+func TestDeviceIOPartsNodeTimeUnread(t *testing.T) {
+	x, actx, p := deviceSetupDesc(t, partsDesc(t, ""), oldNode{&SimHost{Inner: partsNode(answer{})}}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+	if _, err := x.Handler("p_write")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "0"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	rs := readRecords(t, p)
+	res := rs[len(rs)-1].Result
+	if rs[len(rs)-1].Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", rs[len(rs)-1])
+	}
+	if _, has := res["write_ns"]; has {
+		t.Fatalf("a write time the node did not report: %v", res)
+	}
+	if why, _ := res["write_ns_unread"].(string); !strings.Contains(why, "run time") {
+		t.Fatalf("write_ns_unread %#v", res["write_ns_unread"])
+	}
+	for _, k := range []string{"resolve_ns", "status_before_ns", "write_wait_ns", "status_after_ns"} {
+		nsOf(t, res, k)
+	}
+}
+
+// Red controls of the declaration: parts needs its io name; a status part
+// needs the read it times; no part name may collide with a result, an
+// after_ok name, another part or a generated _unread.
+func TestDeviceIOPartsParseRefusals(t *testing.T) {
+	if _, err := Parse([]byte(partsDesc(t, ""))); err != nil {
+		t.Fatal(err)
+	}
+	only := `"parts": {"io": "write_ns"}`
+	if _, err := Parse([]byte(partsDesc(t, only))); err != nil {
+		t.Fatalf("parts with its io name alone: %v", err)
+	}
+	for name, parts := range map[string]string{
+		"no io name":                  `"parts": {"resolve": "resolve_ns", "io_wait": "write_wait_ns"}`,
+		"a part equals an after_ok":   `"parts": {"io": "lsn_after"}`,
+		"a part is an after's unread": `"parts": {"io": "write_ns", "after": "lsn_before_unread"}`,
+		"two parts share a name":      `"parts": {"io": "write_ns", "io_wait": "write_ns"}`,
+		"a part is io's unread":       `"parts": {"io": "write_ns", "resolve": "write_ns_unread"}`,
+		"an unknown part":             `"parts": {"io": "write_ns", "flush": "flush_ns"}`,
+	} {
+		if _, err := Parse([]byte(partsDesc(t, parts))); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// A status part with no read to time: before needs after_ok's before,
+	// after needs after_ok.
+	noBefore := strings.Replace(partsDesc(t, ""), `"result": "lsn_after", "before": "lsn_before",`, `"result": "lsn_after",`, 1)
+	if _, err := Parse([]byte(noBefore)); err == nil {
+		t.Error("parts.before without after_ok's before: accepted")
+	}
+	noAfter := strings.Replace(deviceDesc, `"failure": "dd exit {{exit}}: {{stderr_first_line}}"}},`,
+		`"failure": "dd exit {{exit}}: {{stderr_first_line}}", "parts": {"io": "write_ns", "after": "status_after_ns"}}},`, 1)
+	if _, err := Parse([]byte(noAfter)); err == nil {
+		t.Error("parts.after without after_ok: accepted")
+	}
+	// The read's own result names collide too.
+	read := strings.Replace(deviceDesc, `"result": {"sha256": "{{io.stdout}}"},`, `"result": {"sha256": "{{io.stdout}}"}, "parts": {"io": "sha256"},`, 1)
+	if _, err := Parse([]byte(read)); err == nil {
+		t.Error("a part named as an io result: accepted")
+	}
+}

@@ -124,9 +124,20 @@ func checkDevEquivalent(t *testing.T, action string, frozen tr.ActionHandlerFunc
 
 func checkDevEquivalentTo(t *testing.T, rep reporter, action string, frozen tr.ActionHandlerFunc, cases []devCase) {
 	t.Helper()
+	checkDevEquivalentAs(t, rep, action, frozen, cases, nil)
+}
+
+// checkDevEquivalentAs is checkDevEquivalentTo with a deliberate change:
+// fix checks what the declared run adds and turns it into the frozen
+// handler's run (a measured value cannot be predicted, only checked).
+func checkDevEquivalentAs(t *testing.T, rep reporter, action string, frozen tr.ActionHandlerFunc, cases []devCase, fix func(reporter, string, *eqRun)) {
+	t.Helper()
 	h := blockActions.Handler(action)
 	for _, c := range cases {
 		want, got := runDev(t, frozen, c), runDev(t, h, c)
+		if fix != nil {
+			fix(rep, c.name, &got)
+		}
 		if (want.err == nil) != (got.err == nil) {
 			rep.Errorf("%s %s: error %v, frozen %v", action, c.name, got.err, want.err)
 			continue
@@ -216,16 +227,16 @@ func TestDeclaredWriteEquivalent(t *testing.T) {
 		{name: "lsn read fails", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{errOut: "connection refused", code: 7}}})},
 	})
 	cases = append(cases, devCases(commonErrorCases(one, ok))...)
-	checkDevEquivalent(t, "v3_op_write", v3OpWriteFrozen, cases)
+	checkDevEquivalentAs(t, t, "v3_op_write", v3OpWriteFrozen, cases, asWriteParts)
 
 	// A dd that never answers: its deadline, with and without a survivor.
 	blockActions.Deadline = func(time.Duration) time.Duration { return 150 * time.Millisecond }
 	deviceDeadlineFrozen = 150 * time.Millisecond
 	stuck := append(genOK("v1", "r1", 0, 7), scan)
-	checkDevEquivalent(t, "v3_op_write", v3OpWriteFrozen, []devCase{
+	checkDevEquivalentAs(t, t, "v3_op_write", v3OpWriteFrozen, []devCase{
 		{eqCase: eqCase{name: "dd stuck", params: p, rules: stuck}, stuck: "dd if="},
 		{eqCase: eqCase{name: "dd stuck, survives", params: p, rules: stuck}, stuck: "dd if=", unkillable: true},
-	})
+	}, asWriteParts)
 }
 
 func TestDeclaredReadEquivalent(t *testing.T) {
@@ -372,6 +383,36 @@ func TestDeclaredWriteRecordsItsLSN(t *testing.T) {
 		if bu != c.beforeUnread || au != c.unread {
 			t.Fatalf("%s: unread before %v after %v (%v)", c.name, bu, au, done.Result)
 		}
+	}
+}
+
+// The declared write times its parts, each a typed field measured by the
+// runner around it: the device lookup (resolve_ns), the status read before
+// (status_before_ns), the I/O's own run time on the node (write_ns, the
+// detached waiter around dd) and the runner's wait for it from the launch
+// to the poll that saw it end (write_wait_ns), and the status read after
+// (status_after_ns). Only on ok; the outcome rules are unchanged.
+func TestDeclaredWriteRecordsItsParts(t *testing.T) {
+	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
+	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
+	head := eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":4711}]}`}}}
+	run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "ok", params: one, rules: append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{}}}, head)}})
+	done := run.records[len(run.records)-1]
+	if done.Kind != tr.HistoryComplete || done.Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", done)
+	}
+	for _, k := range writeParts {
+		if v, ok := done.Result[k].(float64); !ok || v < 0 || v != float64(int64(v)) {
+			t.Errorf("%s is not a count of ns: %#v (%v)", k, done.Result[k], done.Result)
+		}
+	}
+	if w, ww := done.Result["write_ns"], done.Result["write_wait_ns"]; w == nil || ww == nil || w.(float64) > ww.(float64) {
+		t.Errorf("write_ns %v beyond write_wait_ns %v", w, ww)
+	}
+	run = runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "dd fails", params: one, rules: append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{errOut: "dd: error writing", code: 1}}}, head)}})
+	done = run.records[len(run.records)-1]
+	if done.Outcome != tr.OutcomeUnknown || len(done.Result) != 1 {
+		t.Fatalf("the failed write: %+v", done)
 	}
 }
 
