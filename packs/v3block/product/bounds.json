@@ -2500,6 +2500,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v11-upgrade.yaml: env move_wait_seconds",
+    "value": "70s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: gate-rolling[31] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
     "id": "v11-upgrade.yaml: judge[3] exec timeout",
     "value": "2m",
     "basis": "unmeasured"

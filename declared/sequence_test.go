@@ -195,3 +195,61 @@ func TestStepsOfIsOneLevel(t *testing.T) {
 		t.Errorf("red control: a chain of two steps_of: %v", err)
 	}
 }
+
+const exitMessageDesc = head + `
+ "actions": [
+  {"action": "p_finalize", "verb": "finalize", "op": "Svc.Finalize", "kind": "sequence", "runs_on": "step_node",
+   "params": [], "runner_deadline_seconds": 30, "record": {"volume": "", "args": {}},
+   "sequence": {"changes_from": "finalize",
+    "steps": [{"name": "finalize", "kind": "command", "command": ["finalize"], "judge": {"kind": "exit_code", "path": "finalize"},
+      "failure": "finalize: {{stderr_first_line}}", "result_failure": {"answer_line": "{{stderr_first_line}}"},
+      "refused_before_change": "x.go:8 (the refusal precedes the write)",
+      "answer": {"kind": "first_line", "pattern": "^level ([0-9]+)( already)?$", "failure": "not a level", "capture": {"level": "1", "already": "2"}},
+      "result": {"level": {"template": "{{step.finalize.level}}", "type": "int"}, "already": "{{step.finalize.already}}"},
+      "cite": "x.go:7"}]}}
+ ]}`
+
+// An exit_code judge hands the table the command's stderr as the answer's
+// message, so a row may refuse one exit only for the product's exact text:
+// exit 1 with the named refusal is refused, exit 1 with any other text is
+// unknown (red control), and the failure's own stderr line is recorded. The
+// changing step's refusal stands only where the step declares
+// refused_before_change (red control: without it, the same answer is
+// unknown); the field is refused on any step but the changing one.
+func TestExitCodeJudgeGivesTheTableTheMessage(t *testing.T) {
+	plain := strings.Replace(exitMessageDesc, `"refused_before_change": "x.go:8 (the refusal precedes the write)",`, "", 1)
+	n := &ruleNode{}
+	n.on("finalize", answer{errOut: "cli: refused: hosts too old: a (no report)", code: 1})
+	x, actx, _ := deviceSetupDesc(t, plain, n, &subject{f: map[string]string{}})
+	if out, err := x.Handler("p_finalize")(context.Background(), actx, tr.Action{Params: map[string]string{}}); err != nil || out["value"] != tr.OutcomeUnknown {
+		t.Fatalf("without refused_before_change: %v %v", out, err)
+	}
+	if _, err := Parse([]byte(strings.Replace(sequenceDesc, `"failure": "check: {{detail}}",`, `"failure": "check: {{detail}}", "refused_before_change": "x.go:9",`, 1))); err == nil {
+		t.Fatal("refused_before_change on a step that is not the changing one loaded")
+	}
+	for name, c := range map[string]struct {
+		a    answer
+		want string
+		line string
+	}{
+		"the named refusal": {answer{errOut: "cli: refused: hosts too old: a (no report)", code: 1}, tr.OutcomeRefused, "cli: refused: hosts too old: a (no report)"},
+		"another exit 1":    {answer{errOut: "cli: master unreachable", code: 1}, tr.OutcomeUnknown, "cli: master unreachable"},
+		"ok":                {answer{out: "level 1 already\n"}, tr.OutcomeOK, ""},
+	} {
+		n := &ruleNode{}
+		n.on("finalize", c.a)
+		x, actx, p := deviceSetupDesc(t, exitMessageDesc, n, &subject{f: map[string]string{}})
+		out, err := x.Handler("p_finalize")(context.Background(), actx, tr.Action{Params: map[string]string{}})
+		if err != nil || out["value"] != c.want {
+			t.Errorf("%s: %v %v", name, out, err)
+			continue
+		}
+		res := readRecords(t, p)[1].Result
+		if c.want != tr.OutcomeOK && res["answer_line"] != c.line {
+			t.Errorf("%s: answer_line %v", name, res["answer_line"])
+		}
+		if c.want == tr.OutcomeOK && (res["level"] != float64(1) || res["already"] != " already") {
+			t.Errorf("%s: result %+v", name, res)
+		}
+	}
+}

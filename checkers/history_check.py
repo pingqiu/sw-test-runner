@@ -376,6 +376,26 @@ code is 0 only when every checker passes.
       across a start with no commit, or with no commit at all, FAILS (HEAD
       turned version 1 at a start); one bracketing only an unknown commit,
       or a commit then a start, is UNKNOWN (not placed).
+      1b. A record the new build commits follows the level its holder
+      attached at (the format gate: attach_level, from the holder's
+      FormatV11 and FormatLevelBehindVolume as an observation between its
+      start and the reading records them): an ok commit that advanced the
+      record's gen leaves version 1 or more at level 1, version 0 at level
+      0; at level 0 behind a version-1 record it is noted. No level
+      recorded is UNKNOWN, never PASS.
+      1c. The store upgrade follows the attach level (upgrade_pass, the
+      holder's compare pass state as an observation records it): a holder
+      observed attached at level 0 (not behind) shows no pass (UPGRADE_PASS_NONE),
+      else FAIL; a failed pass FAILS. Per new-build start (until the
+      volume's next start): an ok commit whose next observation shows the
+      pass running FAILS (committed while it ran: the pass holds every
+      commit until it ends); a commit answered with the pass's typed hold
+      (upgrade_pass_held) by a holder attached at level 0, or after an
+      observation of that start showed the pass ended, FAILS; one with no
+      observation of the pass before or after it is UNKNOWN. Cells clean
+      and unclean (run_header upgrade_cell): no observation of a holder
+      attached at level 1 showing the seeded upgrade (clean), or the compare
+      pass running or done (unclean), is not exercised.
       2. Every observation by the old CLI of a volume whose last known
       head_version is 1 or more must answer the newer-version refusal
       (code internal and exactly the product's text, any version N >= 1):
@@ -388,15 +408,106 @@ code is 0 only when every checker passes.
       start of the volume; either observation missing is UNKNOWN for that
       volume.
       4. Each start of the old build on a volume with a HEAD of version 1
-      or more, or with a v1.1 local store (an ok start of the new build of
-      that volume on that server before), must answer a final refusal: an
+      or more, or with a v1.1 local store, must answer a final refusal: an
       exit status in FINAL_START_STATUSES (the unit's
       RestartPreventExitStatus). Another status FAILS (the unit restarts
       it: a restart loop), an ok start FAILS (the old holder served), no
-      exit status is UNKNOWN.
+      exit status is UNKNOWN. A local store is v1.1 once an ok start of the
+      new build of that volume on that server attached it at format level 1
+      (the level is the master's and only rises): the level an observation
+      of that start records (attach_level, else assigned_level), else level
+      1 when an ok finalize (FINALIZE_VERB) answered before that start. A
+      new-build start at level 0 leaves a v1.0 store, so the old build's
+      start after it is a rollback (item 4r). An old start after a
+      new-build start whose level the history does not tell (no such
+      observation, no ok finalize before it) is UNKNOWN, never judged by
+      assumption.
+      4r. A rollback at level 0: an old-build start on a store the new
+      build attached at level 0 only (typed evidence as in item 4), the
+      record still version 0, must serve: the start ok (refused or failed
+      FAILS, unknown is UNKNOWN); every observation of that volume by the
+      old CLI after the old build came back reads the record (a
+      newer-version refusal or another error FAILS); every read of the
+      volume after the start returns an acknowledged content (C1's replay;
+      else FAIL). It is exercised by an ok start, a record the old CLI read
+      and a matching read after it; a rollback missing either is not
+      exercised. With a rollback judged and no newer record or v1.1 local
+      store, items 2, 3 and 4 are not applicable (noted), not unexercised;
+      with only untold levels they are UNKNOWN. Item 3 skips a volume whose
+      old starts are all rollbacks (a rollback serves, and may write).
+      4b. No version-1 record without the gate: on a volume whose first ok
+      holder start ran the old build, the first observation with
+      head_version 1 or more must follow an ok finalize; none before it
+      FAILS (the format moved without the gate); a finalize answered
+      unknown (or not at all) before it, and no ok one, is UNKNOWN; a
+      history in which no observation records a new-build holder's attach
+      level (a build before the gate) leaves it UNKNOWN.
       5. No back cell: items 2-4 not exercised (coverage), never PASS by
       absence; so is an item a back cell gives nothing to judge. No
       observation with head_version: UNKNOWN.
+      Items 2-5 are the back cell's: a run whose header names a gate cell
+      (run_header upgrade_cell rolling or finalize, GATE_CELLS) is judged
+      by rows 5 and 6 instead.
+      Row 5 (cells rolling and finalize), before the first finalize that
+      answered ok or unknown: no observation reads a version-1 record; no
+      holder is observed attached at, or assigned, a level above 0; no
+      answer carries the format gate's typed refusal (typed_reason
+      BINARY_TOO_OLD); every start of the old build on a volume the new
+      build committed answers ok (no stranded volume: refused or failed
+      FAILS, unknown is UNKNOWN). The rolling cell with no such start, or
+      with no new-build commit judged at level 0, is not exercised.
+      Row 6 (cell finalize). Only typed fields decide (product #939). An
+      old host at a point is a server where an old holder serves, or, idle,
+      whose last reported level was 0, not retired (RETIRE_VERB, ok)
+      since: the product keeps that level on its node record across a
+      master restart (product #952), so the finalize counts it, serving or
+      idle. A finalize refused
+      with the typed hosts refusal (finalize_refused_hosts,
+      FORMAT_HOSTS_TOO_OLD) must name every old host (another host it names
+      is noted); one answering ok with an old host FAILS (a host that never
+      ran a holder never reported and is not counted); the first ok must
+      not say already. A host's level is judged by its reports
+      (last_levels): a report of level 0 stands for a volume while the
+      host serves it, whatever its sibling volumes run (a kill or stop
+      leaves the placement and the report, and so does a failed, unknown
+      or open start elsewhere; a move away or a volume delete answered
+      unknown makes the report maybe (UNKNOWN), an ok delete removes it;
+      only an ok move away, an ok start elsewhere, an ok delete, an ok
+      replacement start or a typed observation of
+      the v1.1 build changes it), and the host's last level changes only
+      on a report, never on a process ending, across a master restart.
+      Only an ok old-build start reports level 0: one that failed or
+      answered unknown may never have reported (unless it replaced an old
+      report), and an ok start whose build is not known proves no level,
+      so such a host makes an ok finalize UNKNOWN and naming it in a
+      refusal is not judged. After it, a hosts refusal or
+      a fresh raise FAILS (the level dropped), and every holder the new
+      build starts must be observed attached and assigned at level 1 (no
+      observation of either level is UNKNOWN).
+      Placement reads only live reports: a host is refused as a placement
+      or move target while an old holder runs there, by the history (the
+      latest start of a volume on it ran the old build and answered ok,
+      after the master's last start, with no kill, stop, move or forced
+      move of that volume and no retire since); an emptied host's report
+      expires after the freshness window (blockmaster --freshness-window,
+      30 s by default) and one not reported to this master is placeable
+      (#942), so a move to such a host is noted, not judged. A move or
+      forced move to a host running an old holder after the ok finalize
+      must be refused with typed_reason BINARY_TOO_OLD: accepted FAILS,
+      refused without that typed reason FAILS, unknown is UNKNOWN; a dry
+      run's preview carries no typed reason (#939 types the move, not the
+      preview), so a refused dry run is noted, an admitted one FAILS. After
+      a refusal HEAD's epoch at the first observation after equals the last
+      before (else the volume did not stay: FAIL). A move to an old host
+      that has not reported to this master is not judged. Moves are judged
+      when the history holds them and are not required: a finalize cell
+      with none is not unexercised for them (the product's
+      TestFormatGateRefusesPlacementAndMoveOntoAnOldHost, the grant gate
+      refusing an old binary typed, and row 3's cell, an old binary on a
+      v1.1 store refused at the store marker with zero writes, cover it). A finalize answered unknown leaves the rows after it
+      UNKNOWN. Not exercised: no refused finalize naming an old host, no ok
+      finalize, no new-build start after it with its level, or no commit
+      judged at level 1.
       FAIL on any violation or coverage finding; else UNKNOWN on any
       unknown; else PASS. UP gates a run only where a scenario names it in
       --checkers (NAMED_ONLY).
@@ -4354,7 +4465,23 @@ def gt(recs):
 
 
 UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VERBS', 'FINAL_START_STATUSES',
-             'UPGRADE_RECORD', 'UPGRADE_VERSION_FIELD', 'record_version', 'newer_version_refusal', 'observed_gen', 'launch_key')
+             'UPGRADE_RECORD', 'UPGRADE_VERSION_FIELD', 'record_version', 'newer_version_refusal', 'observed_gen', 'launch_key',
+             'attach_level', 'assigned_level', 'FINALIZE_VERB', 'RETIRE_VERB', 'GATE_CELLS', 'typed_reason', 'BINARY_TOO_OLD',
+             'FORMAT_HOSTS_TOO_OLD', 'finalize_refused_hosts',
+             'observed_epoch', 'upgrade_pass', 'upgrade_pass_held', 'UPGRADE_PASS_RUNNING', 'UPGRADE_PASS_NONE',
+             'UPGRADE_PASS_SEEDED', 'UPGRADE_PASS_COMPARED', 'UPGRADE_PASS_ENDED', 'UPGRADE_PASS_FAILED')
+
+
+def upgrade_cell(recs):
+    """The upgrade scenario's cell the run header records (upgrade_cell),
+    or None."""
+    cell = None
+    for r in recs:
+        if r.get('kind') == 'observe' and r.get('verb') == 'run_header':
+            c = (r.get('result') or {}).get('upgrade_cell')
+            if isinstance(c, str) and c:
+                cell = c
+    return cell
 
 
 def up(recs):
@@ -4442,7 +4569,7 @@ def up(recs):
         k = PRODUCT.launch_key(inv)
         if k is not None and k[1] == holder:
             starts.append((k[0], inv, comp))
-    judged = [0, 0, 0, 0]
+    judged = [0, 0, 0, 0, 0]
 
     # 1. The version never decreases, and rises at a commit.
     by_vol = {}
@@ -4476,22 +4603,33 @@ def up(recs):
             else:
                 notes.append(Note('%s, at commit seq %s' % (rise, ', '.join(map(str, okc)))))
 
-    # 1b. Every record the new build commits is the newer version: an ok
-    # commit of a volume whose serving holder is the new build, after which
-    # the record's gen advanced, leaves it at version 1 or later (the first
-    # changed commit on an upgraded volume included).
-    def serving_build(vol, seq):
-        b = None
+    # 1b. A record the new build commits follows the level its holder
+    # attached at: an ok commit of a volume whose serving holder is the new
+    # build, after which the record's gen advanced, leaves it at version 1
+    # or later when that holder attached at format level 1, and at version 0
+    # when it attached at level 0 (not behind a version-1 record). The level
+    # is the one an observation of that holder recorded (attach_level),
+    # between its start and the reading after the commit; none recorded is
+    # UNKNOWN, never PASS.
+    def serving_start(vol, seq):
+        s_ = None
         for v, i, c in starts:
             if v == vol and i['seq'] < seq and c is not None and c['outcome'] == 'ok':
-                b = start_build(i, c)
-        return b
+                s_ = (i, c)
+        return s_
+
+    def recorded_levels(vol, after, until):
+        """The attach levels observations of vol recorded in (after, until]."""
+        return [(o['seq'], PRODUCT.attach_level(o)) for o in obs
+                if o['volume'] == vol and after < o['seq'] <= until and PRODUCT.attach_level(o) is not None]
+    level_commits = [0, 0]   # commits judged at level 0, at level 1
     if new is not None:
         for inv, comp in ops_:
             vol = inv.get('volume')
             if inv['verb'] not in commits or not vol or comp is None or comp['outcome'] != 'ok':
                 continue
-            if serving_build(vol, inv['seq']) != new:
+            st = serving_start(vol, inv['seq'])
+            if st is None or start_build(*st) != new:
                 continue
             seq_ = by_vol.get(vol, [])
             a = next((o for o in reversed(seq_) if o['seq'] < inv['seq']), None)
@@ -4500,117 +4638,285 @@ def up(recs):
                 continue
             if any(v == vol and comp['seq'] < i['seq'] < b['seq'] for v, i, _ in starts):
                 continue   # a start between the commit and the reading: the reading is not the commit's alone
+            what = ('%s: %s seq %d by the new build advanced %s gen %d -> %d (observations seq %d, %d) and left %s %d'
+                    % (vol, inv['verb'], inv['seq'], rec, gen_of(a), gen_of(b), a['seq'], b['seq'], vf, hv(b)))
+            lv = recorded_levels(vol, st[1]['seq'], b['seq'])
+            if not lv:
+                unknown.append(Coverage('%s: no observation of its holder (started seq %d) records the format level it attached at: not judged'
+                                        % (what, st[0]['seq']), 'unknown_unobserved'))
+                continue
+            if len({x for _, x in lv}) > 1:
+                unknown.append(Coverage('%s: the observations of its holder record different attach levels (%s): not judged'
+                                        % (what, ', '.join('%s at seq %d' % (x, q) for q, x in lv)), 'unknown_unobserved'))
+                continue
             judged[0] += 1
-            if hv(b) < 1:
-                f.append('%s: %s seq %d by the new build advanced %s gen %d -> %d (observations seq %d, %d) and left %s %d: '
-                         'a %s the new build commits is not version 1'
-                         % (vol, inv['verb'], inv['seq'], rec, gen_of(a), gen_of(b), a['seq'], b['seq'], vf, hv(b), rec))
+            (lq, (level, behind)) = lv[0]
+            if behind:
+                notes.append(Note('%s: its holder attached at level 0 behind a version-1 %s (observation seq %d)' % (what, rec, lq)))
+            elif level >= 1:
+                level_commits[1] += 1
+                if hv(b) < 1:
+                    f.append('%s: its holder attached at format level %d (observation seq %d): a %s committed at level 1 is not version 1'
+                             % (what, level, lq, rec))
+            else:
+                level_commits[0] += 1
+                if hv(b) != 0:
+                    f.append('%s: its holder attached at format level 0 (observation seq %d): a %s committed at level 0 is not version 0'
+                             % (what, lq, rec))
 
-    # 2. The old CLI on a newer record: the typed newer-version refusal.
-    unclassified = 0
-    for o in obs:
-        last = version_before(o['volume'], o['seq'])
-        if last is None or last[1] < 1:
+    # 4b. No version-1 record without the gate: on a volume the old build
+    # started first, the first version-1 reading follows an ok finalize.
+    fins = [(i, c) for i, c in ops_ if i['verb'] == PRODUCT.FINALIZE_VERB]
+    gated = any(PRODUCT.attach_level(o) is not None for o in obs)
+    for vol, seq_ in sorted(by_vol.items()):
+        first_ok = next(((i, c) for v, i, c in starts if v == vol and c is not None and c['outcome'] == 'ok'), None)
+        if first_ok is None or old is None or start_build(*first_ok) != old:
             continue
-        if cli_at.get(o['seq']) is None:
-            unclassified += 1
+        rise = next((o for o in seq_ if hv(o) >= 1), None)
+        if rise is None:
             continue
-        if old is None or cli_at[o['seq']] != old:
-            continue
-        judged[1] += 1
-        vol, n = o['volume'], PRODUCT.newer_version_refusal(o)
-        where = '%s: observation seq %d by the old CLI (%s %s), %s version %d at observation seq %d' % (vol, o['seq'], cli, old, rec, last[1], last[0])
-        se = (o.get('result') or {}).get('show_error')
-        if n is not None:
-            if n != last[1]:
-                notes.append(Note('%s: refused as newer, naming version %d' % (where, n)))
-        elif gen_of(o) is not None:
-            f.append('%s: read %s gen %d: the old build read a newer %s' % (where, rec, gen_of(o), rec))
-        elif isinstance(se, dict):
-            f.append('%s: answered code %r message %r: not the newer-version refusal' % (where, se.get('code'), se.get('message')))
+        judged[0] += 1
+        before = [(i, c) for i, c in fins if i['seq'] < rise['seq']]
+        okf = [i['seq'] for i, c in before if c is not None and c['seq'] < rise['seq'] and c['outcome'] == 'ok']
+        what = '%s: %s %d at observation seq %d' % (vol, vf, hv(rise), rise['seq'])
+        if okf:
+            notes.append(Note('%s, after the ok finalize seq %d' % (what, okf[0])))
+        elif before:
+            unknown.append(Coverage('%s: no ok finalize before it, finalize seq %s answered %s: whether the format moved without the gate is not known'
+                                    % (what, ', '.join(str(i['seq']) for i, _ in before),
+                                       ', '.join((c['outcome'] if c is not None and c['seq'] < rise['seq'] else 'nothing') for _, c in before)),
+                                    'unknown_unobserved'))
+        elif not gated:
+            unknown.append(Coverage('%s: no finalize before it, and no observation records a new-build holder\'s attach level '
+                                    '(a build before the format gate): not judged' % what, 'unknown_unobserved'))
         else:
-            unknown.append(Coverage('%s: answered neither a %s nor an error' % (where, rec), 'unknown_unobserved'))
-    if unclassified:
-        notes.append(Note('observations of a version-1 %s by a CLI whose build no install names: %d, not judged' % (rec, unclassified)))
+            f.append('%s with no ok finalize before it: the format moved without the gate' % what)
 
-    # 3. Zero writes by the old build.
-    old_vols = sorted({v for v, i, c in starts if back_at is not None and i['seq'] > back_at and start_build(i, c) == old})
-    reinstall = next((s for s, name, sha in installs if back_at is not None and s > back_at and name == cli and sha == new), None)
-    for vol in old_vols:
-        pre = None
+    cell = upgrade_cell(recs)
+    pass_rows(obs, ops_, starts, start_build, new, commits, cell, f, unknown, cov, notes)
+    gate = cell in PRODUCT.GATE_CELLS
+    if gate:
+        gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commits, f, unknown, cov, notes)
+
+    # Items 2-5 are the back cell's: a gate cell (rolling, finalize) puts
+    # no old build back after the new one, and is judged by its own rows.
+    if not gate:
+        # 2. The old CLI on a newer record: the typed newer-version refusal.
+        unclassified = 0
         for o in obs:
-            if o['volume'] == vol and o['seq'] < back_at and new is not None and cli_at.get(o['seq']) == new and gen_of(o) is not None:
-                pre = o
-        nstart = next((i['seq'] for v, i, c in starts if v == vol and i['seq'] > back_at and start_build(i, c) == new), None)
-        post = next((o for o in obs if reinstall is not None and o['volume'] == vol and o['seq'] > reinstall
-                     and cli_at.get(o['seq']) == new and gen_of(o) is not None), None)
-        not_cmp = "%s: %s gen across the old build's attempts not compared: " % (vol, rec)
-        if pre is None:
-            unknown.append(Coverage(not_cmp + 'no observation by the new CLI before the old build was installed (seq %d)' % back_at, 'unknown_unobserved'))
-        elif reinstall is None:
-            unknown.append(Coverage(not_cmp + 'the new CLI was not installed again after the old build (seq %d)' % back_at, 'unknown_unobserved'))
-        elif post is None or (nstart is not None and nstart < post['seq']):
-            unknown.append(Coverage(not_cmp + "no observation by the new CLI between its reinstall (seq %d) and the new build's start of %s (seq %s)"
-                                    % (reinstall, vol, nstart if nstart is not None else 'none'), 'unknown_unobserved'))
-        else:
-            judged[2] += 1
-            if gen_of(pre) != gen_of(post):
-                f.append("%s: %s gen changed across the old build's attempts: gen %d at observation seq %d (before the old install, seq %d), "
-                         "gen %d at observation seq %d (after the new CLI's reinstall, seq %d)"
-                         % (vol, rec, gen_of(pre), pre['seq'], back_at, gen_of(post), post['seq'], reinstall))
+            last = version_before(o['volume'], o['seq'])
+            if last is None or last[1] < 1:
+                continue
+            if cli_at.get(o['seq']) is None:
+                unclassified += 1
+                continue
+            if old is None or cli_at[o['seq']] != old:
+                continue
+            judged[1] += 1
+            vol, n = o['volume'], PRODUCT.newer_version_refusal(o)
+            where = '%s: observation seq %d by the old CLI (%s %s), %s version %d at observation seq %d' % (vol, o['seq'], cli, old, rec, last[1], last[0])
+            se = (o.get('result') or {}).get('show_error')
+            if n is not None:
+                if n != last[1]:
+                    notes.append(Note('%s: refused as newer, naming version %d' % (where, n)))
+            elif gen_of(o) is not None:
+                f.append('%s: read %s gen %d: the old build read a newer %s' % (where, rec, gen_of(o), rec))
+            elif isinstance(se, dict):
+                f.append('%s: answered code %r message %r: not the newer-version refusal' % (where, se.get('code'), se.get('message')))
             else:
-                notes.append(Note("%s: %s gen %d unchanged across the old build's attempts (observations seq %d and %d)"
-                                  % (vol, rec, gen_of(pre), pre['seq'], post['seq'])))
+                unknown.append(Coverage('%s: answered neither a %s nor an error' % (where, rec), 'unknown_unobserved'))
+        if unclassified:
+            notes.append(Note('observations of a version-1 %s by a CLI whose build no install names: %d, not judged' % (rec, unclassified)))
 
-    # 4. The old holder's start on a newer record or a v1.1 local store.
-    server_of, stores = {}, {}   # volume -> server of its last attach; (volume, server) -> the new build's first ok start seq
-    for vol, inv, comp in starts:
-        args = inv.get('args') or {}
-        if inv['verb'] == 'attach':
-            server_of[vol] = args.get('server')
-        server = server_of.get(vol)
-        b = start_build(inv, comp)
-        last, store = version_before(vol, inv['seq']), stores.get((vol, server))
-        if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
-            stores.setdefault((vol, server), inv['seq'])
-        newer = last is not None and last[1] >= 1
-        if not newer and store is None:
-            continue
-        if newer:
-            why = '%s version %d (observation seq %d)' % (rec, last[1], last[0])
-        else:
-            why = 'a v1.1 local store on %s (the new build served it at start seq %d)' % (server, store)
-        if b is None and back_at is not None and inv['seq'] > back_at:
-            unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded' % (vol, inv['seq'], inv['verb'], why), 'unknown_unobserved'))
-            continue
-        if old is None or b != old:
-            continue
-        judged[3] += 1
-        name = '%s: start seq %d (%s) of the old build on %s' % (vol, inv['seq'], inv['verb'], why)
-        res = (comp.get('result') or {}) if comp is not None else {}
-        st = res.get('exit_status')
-        if comp is not None and comp['outcome'] == 'ok':
-            f.append('%s: the old holder served (outcome ok)' % name)
-        elif isinstance(st, int) and not isinstance(st, bool):
-            if st in final:
-                notes.append(Note('%s: exit status %d, a final refusal' % (name, st)))
+        # The old build's starts, classified by typed evidence (item 4's
+        # level of each earlier new-build start on that server): on a newer
+        # record or a v1.1 local store (it must refuse: items 3, 4), after
+        # a new-build start whose level the history does not tell
+        # (UNKNOWN), or after new-build starts at level 0 only, the record
+        # still version 0: a rollback (item 4r, it must serve).
+        # The level a new-build start attached at: what an observation of
+        # that start records (until the volume's next start), else 1 when
+        # an ok finalize answered before it; None when the history does
+        # not tell.
+        def start_level(vol, inv, comp):
+            nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == vol and i2['seq'] > inv['seq']), default=float('inf'))
+            seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
+            al = {PRODUCT.attach_level(o) for o in seen if PRODUCT.attach_level(o) is not None}
+            if len(al) == 1:
+                level, behind = al.pop()
+                return (1, 'observation of its attach level') if level >= 1 or behind else (0, 'observation of its attach level')
+            asl = {PRODUCT.assigned_level(o) for o in seen if PRODUCT.assigned_level(o) is not None}
+            if not al and len(asl) == 1:
+                return (min(asl.pop(), 1), 'observation of its assigned level')
+            okf = next((i['seq'] for i, c in fins if c is not None and c['outcome'] == 'ok' and c['seq'] < inv['seq']), None)
+            if okf is not None:
+                return 1, 'the ok finalize seq %d before it' % okf
+            return None, None
+        server_of, stores, classed = {}, {}, []   # stores: (volume, server) -> [(seq, level, why)] of the new build's ok starts
+        for vol, inv, comp in starts:
+            args = inv.get('args') or {}
+            if inv['verb'] == 'attach':
+                server_of[vol] = args.get('server')
+            server = server_of.get(vol)
+            b = start_build(inv, comp)
+            last, made = version_before(vol, inv['seq']), list(stores.get((vol, server), []))
+            if b == new and new is not None and comp is not None and comp['outcome'] == 'ok':
+                stores.setdefault((vol, server), []).append((inv['seq'],) + start_level(vol, inv, comp))
+            newer = last is not None and last[1] >= 1
+            v11 = next((m for m in made if m[1] == 1), None)
+            untold = next((m for m in made if m[1] is None), None)
+            if newer:
+                kind, why = 'refuse', '%s version %d (observation seq %d)' % (rec, last[1], last[0])
+            elif v11 is not None:
+                kind, why = 'refuse', 'a v1.1 local store on %s (the new build attached it at format level 1 at start seq %d: %s)' % (server, v11[0], v11[2])
+            elif untold is not None:
+                kind, why = 'untold', untold
+            elif made:
+                kind, why = 'rollback', made
             else:
-                f.append("%s: exit status %d, not a final refusal (%s, the unit's RestartPreventExitStatus): the unit restarts it, a restart loop"
-                         % (name, st, ' '.join(map(str, final))))
-        else:
-            unknown.append(Coverage('%s: no exit status recorded: its answer is not known final' % name, 'unknown_unobserved'))
+                continue
+            if b is None and back_at is not None and inv['seq'] > back_at:
+                unknown.append(Coverage('%s: start seq %d (%s) on %s: its build is not recorded'
+                                        % (vol, inv['seq'], inv['verb'], why if kind == 'refuse' else 'a local store of the new build'), 'unknown_unobserved'))
+                continue
+            if old is None or b != old:
+                continue
+            classed.append((vol, inv, comp, server, kind, why))
+        refuse_vols = {v for v, i, c, srv, k, w in classed if k == 'refuse'}
+        rollback_vols = {v for v, i, c, srv, k, w in classed if k == 'rollback'}
 
-    # 5. Never PASS by absence: an item with nothing to judge is not exercised.
-    items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
-             ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
-             ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
-    for label, i, none, owns in items:
-        if back_at is None:
-            cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
-        elif not judged[i] and not any(o in u for o in owns for u in unknown):
-            cov.append(Coverage('%s not exercised: %s' % (label, none)))
+        # 3. Zero writes by the old build, on the volumes where it must
+        # refuse (a rollback serves, and may write: item 4r).
+        old_vols = sorted({v for v, i, c in starts if back_at is not None and i['seq'] > back_at and start_build(i, c) == old}
+                          - (rollback_vols - refuse_vols))
+        reinstall = next((s for s, name, sha in installs if back_at is not None and s > back_at and name == cli and sha == new), None)
+        for vol in old_vols:
+            pre = None
+            for o in obs:
+                if o['volume'] == vol and o['seq'] < back_at and new is not None and cli_at.get(o['seq']) == new and gen_of(o) is not None:
+                    pre = o
+            nstart = next((i['seq'] for v, i, c in starts if v == vol and i['seq'] > back_at and start_build(i, c) == new), None)
+            post = next((o for o in obs if reinstall is not None and o['volume'] == vol and o['seq'] > reinstall
+                         and cli_at.get(o['seq']) == new and gen_of(o) is not None), None)
+            not_cmp = "%s: %s gen across the old build's attempts not compared: " % (vol, rec)
+            if pre is None:
+                unknown.append(Coverage(not_cmp + 'no observation by the new CLI before the old build was installed (seq %d)' % back_at, 'unknown_unobserved'))
+            elif reinstall is None:
+                unknown.append(Coverage(not_cmp + 'the new CLI was not installed again after the old build (seq %d)' % back_at, 'unknown_unobserved'))
+            elif post is None or (nstart is not None and nstart < post['seq']):
+                unknown.append(Coverage(not_cmp + "no observation by the new CLI between its reinstall (seq %d) and the new build's start of %s (seq %s)"
+                                        % (reinstall, vol, nstart if nstart is not None else 'none'), 'unknown_unobserved'))
+            else:
+                judged[2] += 1
+                if gen_of(pre) != gen_of(post):
+                    f.append("%s: %s gen changed across the old build's attempts: gen %d at observation seq %d (before the old install, seq %d), "
+                             "gen %d at observation seq %d (after the new CLI's reinstall, seq %d)"
+                             % (vol, rec, gen_of(pre), pre['seq'], back_at, gen_of(post), post['seq'], reinstall))
+                else:
+                    notes.append(Note("%s: %s gen %d unchanged across the old build's attempts (observations seq %d and %d)"
+                                      % (vol, rec, gen_of(pre), pre['seq'], post['seq'])))
+
+        # 4. The old holder's start on a newer record or a v1.1 local store.
+        for vol, inv, comp, server, kind, why in classed:
+            if kind == 'untold':
+                unknown.append(Coverage('%s: start seq %d (%s) of the old build on %s after the new build\'s start seq %d, whose format level '
+                                        'the history does not tell (no observation of its level, no ok finalize before it): '
+                                        'whether its local store is v1.1 is not known' % (vol, inv['seq'], inv['verb'], server, why[0]),
+                                        'unknown_unobserved'))
+                continue
+            if kind != 'refuse':
+                continue
+            judged[3] += 1
+            name = '%s: start seq %d (%s) of the old build on %s' % (vol, inv['seq'], inv['verb'], why)
+            res = (comp.get('result') or {}) if comp is not None else {}
+            st = res.get('exit_status')
+            if comp is not None and comp['outcome'] == 'ok':
+                f.append('%s: the old holder served (outcome ok)' % name)
+            elif isinstance(st, int) and not isinstance(st, bool):
+                if st in final:
+                    notes.append(Note('%s: exit status %d, a final refusal' % (name, st)))
+                else:
+                    f.append("%s: exit status %d, not a final refusal (%s, the unit's RestartPreventExitStatus): the unit restarts it, a restart loop"
+                             % (name, st, ' '.join(map(str, final))))
+            else:
+                unknown.append(Coverage('%s: no exit status recorded: its answer is not known final' % name, 'unknown_unobserved'))
+
+        # 4r. A rollback at level 0: the old build started again on a store
+        # the new build attached at level 0 only, the record version 0. It
+        # must serve: the start ok; the old CLI's observations of the volume
+        # read the record (no newer-version refusal, no other error); every
+        # read after the start returns an acknowledged content (the replay
+        # C1 judges by). Exercised: an ok start, a record the old CLI read,
+        # and a matching read after it.
+        rollback_cov = []
+        if any(k == 'rollback' for _, _, _, _, k, _ in classed):
+            _, events, _ = replay(recs)
+        for vol, inv, comp, server, kind, made in classed:
+            if kind != 'rollback':
+                continue
+            name = ('%s: start seq %d (%s) of the old build on %s after the new build attached it at format level 0 only (start seq %s): a rollback'
+                    % (vol, inv['seq'], inv['verb'], server, ', '.join(str(m[0]) for m in made)))
+            if comp is None or comp['outcome'] == 'unknown':
+                unknown.append(Coverage('%s: its answer is unknown' % name, 'unknown_unobserved'))
+                continue
+            if comp['outcome'] != 'ok':
+                f.append('%s: answered %s: the old build must serve the v1.0 store the new build left at level 0' % (name, comp['outcome']))
+                continue
+            read_ok, cli_ok = 0, 0
+            for o in obs:
+                if o['volume'] != vol or back_at is None or o['seq'] <= back_at or cli_at.get(o['seq']) != old:
+                    continue
+                last = version_before(vol, o['seq'])
+                if last is not None and last[1] >= 1:
+                    continue
+                if PRODUCT.newer_version_refusal(o) is not None:
+                    f.append('%s: observation seq %d by the old CLI refused the version-0 %s as newer' % (name, o['seq'], rec))
+                elif gen_of(o) is not None:
+                    cli_ok += 1
+                else:
+                    se = (o.get('result') or {}).get('show_error')
+                    if isinstance(se, dict):
+                        f.append('%s: observation seq %d by the old CLI answered code %r message %r: it must read the version-0 %s'
+                                 % (name, o['seq'], se.get('code'), se.get('message'), rec))
+            for ev in events:
+                if ev[0] != 'read' or ev[1].get('volume') != vol or ev[1]['seq'] < comp['seq']:
+                    continue
+                got = (ev[2].get('result') or {}).get('sha256')
+                if got not in ev[3]:
+                    f.append('%s: read lba %s seq %d after it returned %s, not an acknowledged content (%s)'
+                             % (name, ev[1]['args'].get('lba'), ev[1]['seq'], got, sorted(ev[3])))
+                else:
+                    read_ok += 1
+            if cli_ok and read_ok:
+                judged[4] += 1
+                notes.append(Note('%s: served; the old CLI read the version-0 %s (%d observation(s)); %d read(s) after it match' % (name, rec, cli_ok, read_ok)))
+            else:
+                rollback_cov.append(Coverage('the rollback at level 0 (item 4r) not exercised: %s: %s' % (
+                    name, 'no observation by the old CLI that read the record' if not cli_ok else 'no read after it')))
+
+        # 5. Never PASS by absence: an item with nothing to judge is not
+        # exercised, unless the history's typed evidence makes it not
+        # applicable: after a rollback at level 0 (item 4r judged) with no
+        # newer record and no v1.1 local store, items 2, 3 and 4 have
+        # nothing to refuse.
+        level0 = judged[4] > 0 and not refuse_vols
+        untold_any = any(k == 'untold' for _, _, _, _, k, _ in classed)
+        items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
+                 ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
+                 ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
+        for label, i, none, owns in items:
+            if back_at is None:
+                cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
+            elif not judged[i] and level0:
+                notes.append(Note('%s not applicable at level 0: the old build came back on what the new build left at level 0 (item 4r)' % label))
+            elif not judged[i] and untold_any and not refuse_vols:
+                unknown.append(Coverage('%s not judged: the format level of the new build\'s start before the old build came back is not told, '
+                                        'so whether there is anything to refuse is not known' % label, 'unknown_unobserved'))
+            elif not judged[i] and not any(o in u for o in owns for u in unknown):
+                cov.append(Coverage('%s not exercised: %s' % (label, none)))
+        cov.extend(rollback_cov)
     n = sum(judged)
-    notes.append(Note('judged: %d version step(s), %d old-CLI observation(s), %d volume(s) across the old attempts, %d old start(s)' % tuple(judged)))
+    notes.append(Note('judged: %d version step(s), %d old-CLI observation(s), %d volume(s) across the old attempts, %d old start(s), %d rollback(s) at level 0' % tuple(judged)))
     if f:
         return {'verdict': 'FAIL', 'judged': n, 'findings': f + unknown + cov + notes}
     if cov:
@@ -4618,6 +4924,500 @@ def up(recs):
     if unknown:
         return {'verdict': 'UNKNOWN', 'judged': n, 'findings': unknown + notes}
     return {'verdict': 'PASS', 'judged': n, 'findings': notes}
+
+
+def pass_rows(obs, ops_, starts, start_build, new, commits, cell, f, unknown, cov, notes):
+    """UP 1c: the store upgrade's compare pass follows the attach level
+    (see UP above)."""
+    ps = PRODUCT.upgrade_pass
+    if new is None:
+        return
+    # Each ok start of the new build: (volume, its complete's seq, the
+    # volume's next start's invoke seq).
+    spans = []
+    for v, i, c in starts:
+        if c is None or c['outcome'] != 'ok' or start_build(i, c) != new:
+            continue
+        nxt = min((i2['seq'] for v2, i2, _ in starts if v2 == v and i2['seq'] > i['seq']), default=float('inf'))
+        spans.append((v, c['seq'], nxt, i['seq']))
+
+    def span_of(vol, seq):
+        return next((s for s in reversed(spans) if s[0] == vol and s[1] < seq < s[2]), None)
+
+    def in_span(sp):
+        return [o for o in obs if o['volume'] == sp[0] and sp[1] < o['seq'] < sp[2]]
+
+    def level_of(sp):
+        lv = {PRODUCT.attach_level(o) for o in in_span(sp) if PRODUCT.attach_level(o) is not None}
+        return lv.pop() if len(lv) == 1 else None
+    ran = {'seeded': 0, 'compared': 0}
+    for o in obs:
+        st = ps(o)
+        if st is None:
+            continue
+        al = PRODUCT.attach_level(o)
+        if st == PRODUCT.UPGRADE_PASS_FAILED:
+            f.append('%s: observation seq %d shows the upgrade compare pass failed (%s)'
+                     % (o['volume'], o['seq'], ((o['result'].get('chunk_stats') or {}).get('UpgradePass') or {}).get('Outcome')))
+        if al == (0, False) and st not in PRODUCT.UPGRADE_PASS_NONE:
+            f.append('%s: observation seq %d shows its holder attached at format level 0 with the upgrade compare pass %s: '
+                     'at level 0 the store is not upgraded and no pass runs' % (o['volume'], o['seq'], st))
+        if al is not None and al[0] >= 1 and not al[1] and span_of(o['volume'], o['seq']) is not None:
+            if st == PRODUCT.UPGRADE_PASS_SEEDED:
+                ran['seeded'] += 1
+            elif st in PRODUCT.UPGRADE_PASS_COMPARED:
+                ran['compared'] += 1
+    held = 0
+    for inv, comp in ops_:
+        vol = inv.get('volume')
+        if inv['verb'] not in commits or not vol or comp is None:
+            continue
+        sp = span_of(vol, inv['seq'])
+        if sp is None:
+            continue
+        seen = [o for o in in_span(sp) if ps(o) is not None]
+        before = next((o for o in reversed(seen) if o['seq'] < inv['seq']), None)
+        after = next((o for o in seen if o['seq'] > comp['seq']), None)
+        what = '%s: %s seq %d' % (vol, inv['verb'], inv['seq'])
+        if comp['outcome'] == 'ok':
+            if after is not None and ps(after) == PRODUCT.UPGRADE_PASS_RUNNING:
+                f.append('%s answered ok, and observation seq %d after it shows the upgrade compare pass running: '
+                         'a commit while the pass runs' % (what, after['seq']))
+            continue
+        if not PRODUCT.upgrade_pass_held(comp):
+            continue
+        held += 1
+        lv = level_of(sp)
+        if lv == (0, False):
+            f.append('%s was held by the upgrade compare pass (in_progress), its holder attached at format level 0 '
+                     '(started seq %d): no pass runs at level 0' % (what, sp[3]))
+        elif before is not None and ps(before) in PRODUCT.UPGRADE_PASS_ENDED:
+            f.append('%s was held by the upgrade compare pass (in_progress) after observation seq %d showed it %s'
+                     % (what, before['seq'], ps(before) or 'never prepared'))
+        elif before is None and after is None:
+            unknown.append(Coverage('%s was held by the upgrade compare pass (in_progress): no observation of its holder '
+                                    '(started seq %d) shows the pass: not judged' % (what, sp[3]), 'unknown_unobserved'))
+        else:
+            notes.append(Note('%s held by the upgrade compare pass (in_progress)' % what))
+    if cell == 'clean' and not ran['seeded']:
+        cov.append(Coverage('row 2 (clean) not exercised: no observation of a holder attached at format level 1 shows the seeded upgrade'))
+    if cell == 'unclean' and not ran['compared']:
+        cov.append(Coverage('row 2 (unclean) not exercised: no observation of a holder attached at format level 1 shows the upgrade compare pass running or done'))
+    notes.append(Note('1c: %d observation(s) at level 1 with the seeded upgrade, %d with the compare pass; %d commit(s) held by it'
+                      % (ran['seeded'], ran['compared'], held)))
+
+
+def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commits, f, unknown, cov, notes):
+    """UP's rows of the format gate (cells rolling and finalize; see UP
+    above): row 5 before the first finalize that may have raised the level,
+    row 6 from it (cell finalize)."""
+    hv, gen_of = PRODUCT.record_version, PRODUCT.observed_gen
+    fin_verb, retire_verb = PRODUCT.FINALIZE_VERB, PRODUCT.RETIRE_VERB
+    holder = PRODUCT.UPGRADE_HOLDER
+    commits = tuple(PRODUCT.UPGRADE_COMMIT_VERBS)
+    big = float('inf')
+
+    def text_of(comp):
+        res = (comp or {}).get('result') or {}
+        return ' '.join(str(res[k]) for k in ('detail', 'reason') if isinstance(res.get(k), str))
+
+    # Each holder start with the server it ran on (an attach names it; a
+    # restart runs where the volume's last attach did) and its build.
+    server_of, ext = {}, []
+    for vol, inv, comp in starts:
+        if inv['verb'] == 'attach':
+            server_of[vol] = (inv.get('args') or {}).get('server')
+        ext.append((vol, inv, comp, server_of.get(vol), start_build(inv, comp)))
+    # The master's starts: every launch whose process is not a holder.
+    master_starts = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder]
+    retires = [(i['seq'], (i.get('args') or {}).get('server')) for i, c in ops_
+               if i['verb'] == retire_verb and c is not None and c['outcome'] == 'ok']
+
+    def old_servers(seq):
+        """The servers registered at seq whose latest holder start before
+        it (any answer but a refusal) ran the old build: an old binary, to
+        the master a host that does not read level 1 (it reports level 0,
+        or nothing once its process is gone). A server retired after that
+        start, and after the master's last start before seq (a start
+        imports the cluster spec, registering every host again), is not
+        registered."""
+        latest = {}
+        for vol, inv, comp, server, build in ext:
+            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
+                latest[server] = (inv['seq'], build)
+        last_master = max([m for m in master_starts if m < seq], default=0)
+        out = set()
+        for server, (s0, build) in latest.items():
+            if old is None or build != old:
+                continue
+            if any(r_server == server and max(s0, last_master) < r_seq < seq for r_seq, r_server in retires):
+                continue
+            out.add(server)
+        return out
+
+    def last_levels(seq):
+        """Each server's level at seq, by the history, as (old, maybe): old
+        the servers known to read level 0 to the finalize, maybe those that
+        may. By reports, not processes (the product judges every volume a
+        host serves by its own process's report, which stays while the
+        volume is served, and an idle host by the level it last reported,
+        kept on its node record across a master restart; product #952).
+        Each server holds a report per volume:
+        - a holder start (a refused one never ran) reports for its volume
+          there: old (an ok start of the old build: level 0), new (an ok
+          start of the new build: level 1), else maybe (a start that failed
+          or answered unknown may never have reported, unless an old one
+          replaces an old report; an ok start whose build is not known
+          proves no level);
+        - a typed level observation of the volume's holder that shows the
+          v1.1 build (attach_level: v1.1 running, attached at level 1 or
+          behind) reports new for it where it is served;
+        - an ok move or forced move of the volume (not a dry run), or its
+          ok start on another server, takes its report off the server it
+          left (a failed, unknown or open start elsewhere does not: the
+          report stays, and the attempt's target holds a maybe); a move or
+          forced move answered unknown (or not at all) makes an old report
+          on its source maybe (if it landed, the report expires);
+        - an ok volume delete removes the volume's report and the server's
+          level is that of its other reports (none: no level); a delete
+          answered unknown (or not at all) makes an old report maybe;
+          a kill or stop leaves it (the placement and the report stay), and
+          a move answered unknown changes nothing.
+        The server's last reported level is the lowest of its reports when
+        one is made (old, else maybe, else new), and it changes only on a
+        report: a report leaving (a move) never promotes the server. An ok
+        retire clears the server."""
+        def combine(classes):
+            return 'old' if 'old' in classes else ('maybe' if 'maybe' in classes else 'new')
+        events = []
+        for vol, inv, comp, server, build in ext:
+            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
+                events.append((inv['seq'], 'start', server, vol, build, comp is not None and comp['outcome'] == 'ok'))
+        for i2, c2 in ops_:
+            if i2['seq'] >= seq or not i2.get('volume'):
+                continue
+            answered = c2 is not None and c2['seq'] < seq
+            if c2 is not None and c2['outcome'] == 'refused':
+                continue
+            at = c2['seq'] if answered else i2['seq']
+            certain = answered and c2['outcome'] == 'ok'
+            if i2['verb'] == 'delete':
+                events.append((at, 'delete' if certain else 'delete_maybe', None, i2['volume'], None, True))
+                continue
+            if i2['verb'] not in ('move', 'force_move'):
+                continue
+            args = i2.get('args') or {}
+            if i2['verb'] == 'force_move' and args.get('dry_run') is not False:
+                continue
+            frm = args.get('from') if i2['verb'] == 'move' else None
+            if i2['verb'] == 'force_move' or frm != args.get('to'):
+                events.append((at, 'leave' if certain else 'leave_maybe', frm, i2['volume'], None, True))
+        for o in obs:
+            al = PRODUCT.attach_level(o)
+            if o['seq'] < seq and al is not None and (al[0] >= 1 or al[1]):
+                events.append((o['seq'], 'report_new', None, o['volume'], None, True))
+        for r_seq, r_server in retires:
+            if r_seq < seq:
+                events.append((r_seq, 'retire', r_server, None, None, True))
+        reports, last = {}, {}   # server -> {volume: class}; server -> the class it last reported
+        for _, kind, server, vol, build, ok in sorted(events, key=lambda e: e[0]):
+            if kind == 'retire':
+                reports[server], last[server] = {}, None
+            elif kind == 'leave':
+                for srv, rep in reports.items():
+                    if vol in rep and (server is None or srv == server):
+                        del rep[vol]
+            elif kind in ('leave_maybe', 'delete_maybe'):
+                # Perhaps landed: an old report there may be gone (expired
+                # or deleted), so it is no longer known old.
+                for srv, rep in reports.items():
+                    if rep.get(vol) == 'old' and (server is None or srv == server):
+                        rep[vol] = 'maybe'
+                        last[srv] = combine(rep.values())
+            elif kind == 'delete':
+                for srv, rep in reports.items():
+                    if vol in rep:
+                        del rep[vol]
+                        last[srv] = combine(rep.values()) if rep else None
+            elif kind == 'report_new':
+                for srv, rep in reports.items():
+                    if vol in rep:
+                        rep[vol] = 'new'
+                        last[srv] = combine(rep.values())
+            else:
+                if ok:
+                    # An ok start elsewhere relocated the volume: its report
+                    # left the server it ran on. A failed, unknown or open
+                    # attempt proves no relocation: the report stays there
+                    # and the attempt's target gets its own (maybe) below.
+                    for srv, rep in reports.items():
+                        if srv != server and vol in rep:
+                            del rep[vol]
+                rep = reports.setdefault(server, {})
+                prev = rep.get(vol)
+                if ok and old is not None and build == old:
+                    cls = 'old'
+                elif ok and new is not None and build == new:
+                    cls = 'new'
+                elif not ok and old is not None and build == old and prev == 'old':
+                    cls = 'old'
+                else:
+                    cls = 'maybe'
+                rep[vol] = cls
+                last[server] = combine(rep.values())
+        return ({x for x, v in last.items() if v == 'old'}, {x for x, v in last.items() if v == 'maybe'})
+
+    def last_old(seq):
+        """The servers known to have last reported level 0 at seq
+        (last_levels)."""
+        return last_levels(seq)[0]
+
+    def running_old(seq):
+        """The servers where an old holder runs at seq, by the history:
+        the latest start of some volume on that server ran the old build
+        and answered ok, after the master's last start, and no kill, stop,
+        move or forced move of that volume (any answer but a refusal) and
+        no ok retire of the server followed. Its process reports level 0
+        live, the only report placement reads (an emptied host's entry
+        expires after the freshness window, so a move to it is accepted by
+        design and the grant refuses it later)."""
+        last_master = max([m for m in master_starts if m < seq], default=0)
+        latest = {}
+        for vol, inv, comp, server, build in ext:
+            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
+                latest[(server, vol)] = (inv, comp, build)
+        out = set()
+        for (server, vol), (inv, comp, build) in latest.items():
+            if old is None or build != old or comp is None or comp['outcome'] != 'ok' or inv['seq'] < last_master:
+                continue
+            if any(r_server == server and inv['seq'] < r_seq < seq for r_seq, r_server in retires):
+                continue
+            ended = False
+            for i2, c2 in ops_:
+                if not (comp['seq'] < i2['seq'] < seq) or i2['verb'] not in ('kill', 'stop', 'move', 'force_move'):
+                    continue
+                if c2 is not None and c2['outcome'] == 'refused':
+                    continue
+                if i2.get('volume') == vol or (i2.get('args') or {}).get('volume') == vol:
+                    ended = True
+                    break
+            if not ended:
+                out.add(server)
+        return out
+
+    def committed_by_new(vol, seq):
+        """An ok commit of vol before seq while the new build served it."""
+        for inv, comp in ops_:
+            if inv['verb'] in commits and inv.get('volume') == vol and comp is not None and comp['outcome'] == 'ok' and comp['seq'] < seq:
+                srv = None
+                for v, i, c in starts:
+                    if v == vol and i['seq'] < inv['seq'] and c is not None and c['outcome'] == 'ok':
+                        srv = start_build(i, c)
+                if srv == new and new is not None:
+                    return inv['seq']
+        return None
+
+    fins = [(i, c) for i, c in ops_ if i['verb'] == fin_verb]
+    decisive = next(((i, c) for i, c in fins if c is None or c['outcome'] in ('ok', 'unknown')), None)
+    window_end = decisive[0]['seq'] if decisive else big
+    fin_ok = decisive[1] if decisive is not None and decisive[1] is not None and decisive[1]['outcome'] == 'ok' else None
+    if decisive is not None and fin_ok is None:
+        unknown.append(Coverage('finalize seq %d answered unknown: the format level after it is not known; the rows after it not judged'
+                                % decisive[0]['seq'], 'unknown_unobserved'))
+    judged5 = [0, 0]   # observations judged at level 0; old-build starts after a new-build commit
+    # Row 5, before the finalize: the level is 0 everywhere and nothing is
+    # refused for it. (a) no version-1 HEAD; (b) no holder attached at, or
+    # assigned, level 1; (c) no answer carries the format gate's refusal;
+    # (d) no stranded volume: every start of the old build on a volume the
+    # new build committed answers ok.
+    for o in obs:
+        if o['seq'] >= window_end:
+            continue
+        v, al, asl = hv(o), PRODUCT.attach_level(o), PRODUCT.assigned_level(o)
+        if v is not None:
+            judged5[0] += 1
+            if v >= 1:
+                f.append('%s: %s %d at observation seq %d, before any finalize: a version-1 %s at format level 0'
+                         % (o['volume'], PRODUCT.UPGRADE_VERSION_FIELD, v, o['seq'], PRODUCT.UPGRADE_RECORD))
+        if al is not None and al[0] >= 1:
+            f.append('%s: observation seq %d shows its holder attached at format level %d before any finalize' % (o['volume'], o['seq'], al[0]))
+        if asl is not None and asl >= 1:
+            f.append('%s: observation seq %d shows its holder assigned format level %d before any finalize' % (o['volume'], o['seq'], asl))
+    for inv, comp in ops_:
+        if comp is None or comp['seq'] >= window_end:
+            continue
+        if PRODUCT.typed_reason(comp) == PRODUCT.BINARY_TOO_OLD:
+            f.append('%s seq %d of %s answered the format gate\'s typed refusal %s before any finalize: at level 0 every host reads the level'
+                     % (inv['verb'], inv['seq'], inv.get('volume') or '-', PRODUCT.BINARY_TOO_OLD))
+    for vol, inv, comp, server, build in ext:
+        if inv['seq'] >= window_end or old is None or build != old:
+            continue
+        c_seq = committed_by_new(vol, inv['seq'])
+        if c_seq is None:
+            continue
+        what = '%s: start seq %d (%s) of the old build on %s after the new build\'s commit seq %d' % (vol, inv['seq'], inv['verb'], server, c_seq)
+        if comp is None or comp['outcome'] == 'unknown':
+            unknown.append(Coverage('%s: its answer is unknown' % what, 'unknown_unobserved'))
+            continue
+        judged5[1] += 1
+        if comp['outcome'] != 'ok':
+            f.append('%s answered %s: a stranded volume before the finalize (%s)' % (what, comp['outcome'], text_of(comp)))
+        else:
+            notes.append(Note('%s served' % what))
+    # The rolling cell exercises row 5 whole; the finalize cell judges its
+    # part before the finalize as it comes.
+    if cell == 'rolling' and not judged5[1]:
+        cov.append(Coverage('row 5 (no stranded volume before the finalize) not exercised: no start of the old build on a volume the new build committed'))
+    if cell == 'rolling' and not level_commits[0]:
+        cov.append(Coverage('row 5 not exercised: no commit by the new build at format level 0 judged'))
+    notes.append(Note('row 5: %d observation(s) before the finalize, %d old-build start(s) after a new-build commit' % tuple(judged5)))
+    if cell != 'finalize':
+        return
+
+    # Row 6, the finalize. (a) A finalize refused while an old host is
+    # registered names it, and changes nothing; once a finalize answered ok
+    # every later one answers already at level 1 (a refusal, or a fresh
+    # raise, says the level dropped); an ok raise with an old host
+    # registered fails. (b) Every holder the new build starts after the ok
+    # finalize attaches, and is assigned, at level 1. (c) A move or
+    # failover to an old host after it is refused with the format gate's
+    # answer naming that host, and the volume stays where it was.
+    judged6 = [0, 0, 0]
+    fin_ok_seq = fin_ok['seq'] if fin_ok is not None else None
+    for inv, comp in fins:
+        if comp is None:
+            continue
+        res = comp.get('result') or {}
+        named_hosts = PRODUCT.finalize_refused_hosts(comp)
+        if fin_ok_seq is not None and inv['seq'] > decisive[0]['seq'] and comp is not fin_ok:
+            if named_hosts is not None:
+                f.append('finalize seq %d refused (%s) after the ok finalize seq %d: the format level dropped below 1'
+                         % (inv['seq'], ', '.join(named_hosts), decisive[0]['seq']))
+            elif comp['outcome'] == 'ok' and res.get('already') is not True:
+                f.append('finalize seq %d raised the format level again after the ok finalize seq %d: it was lowered between'
+                         % (inv['seq'], decisive[0]['seq']))
+            elif comp['outcome'] == 'ok' and res.get('format_level') != 1:
+                f.append('finalize seq %d answered format level %r after the ok finalize' % (inv['seq'], res.get('format_level')))
+            elif comp['outcome'] == 'ok':
+                notes.append(Note('finalize seq %d: already at level 1' % inv['seq']))
+            continue
+        olds, maybes = last_levels(inv['seq'])
+        if named_hosts is not None:
+            named = set(named_hosts)
+            missing = sorted(olds - named)
+            if missing:
+                f.append('finalize seq %d refused without naming the old host(s) %s, last reported at level 0 (it named %s)'
+                         % (inv['seq'], ', '.join(missing), ', '.join(sorted(named)) or 'none'))
+            elif olds:
+                judged6[0] += 1
+                notes.append(Note('finalize seq %d refused, naming the old host(s) %s%s' % (
+                    inv['seq'], ', '.join(sorted(olds)),
+                    '; also %s' % ', '.join(sorted(named - olds)) if named - olds else '')))
+            else:
+                notes.append(Note('finalize seq %d refused naming %s; no old build was the last to run there'
+                                  % (inv['seq'], ', '.join(sorted(named)))))
+        elif comp['outcome'] == 'ok':
+            if res.get('format_level') != 1:
+                f.append('finalize seq %d answered format level %r, not 1' % (inv['seq'], res.get('format_level')))
+            if res.get('already') is True:
+                f.append('finalize seq %d answered already at level 1 before any finalize of this run raised it' % inv['seq'])
+            if olds:
+                f.append('finalize seq %d answered ok with the old host(s) %s, last reported at level 0 (serving or idle, not retired): '
+                         'a host that does not read level 1 kept' % (inv['seq'], ', '.join(sorted(olds))))
+            for m in sorted(maybes):
+                unknown.append(Coverage('finalize seq %d answered ok with %s registered, whose latest old-build start failed or answered '
+                                        'unknown: whether it reported level 0 is not known' % (inv['seq'], m), 'unknown_unobserved'))
+    if fin_ok is None:
+        cov.append(Coverage('row 6 not exercised: no finalize answered ok'))
+        return
+    # (b) holders started by the new build after the ok finalize.
+    for idx, (vol, inv, comp, server, build) in enumerate(ext):
+        if inv['seq'] <= fin_ok['seq'] or comp is None or comp['outcome'] != 'ok' or build != new:
+            continue
+        nxt = next((i['seq'] for v, i, c, _, _ in ext[idx + 1:] if v == vol), big)
+        seen = [o for o in obs if o['volume'] == vol and comp['seq'] < o['seq'] < nxt]
+        lv = [(o['seq'], PRODUCT.attach_level(o)) for o in seen if PRODUCT.attach_level(o) is not None]
+        asl = [(o['seq'], PRODUCT.assigned_level(o)) for o in seen if PRODUCT.assigned_level(o) is not None]
+        # The attach and the assigned level are judged independently: a
+        # missing one is UNKNOWN beside the other's judgement.
+        if not lv:
+            unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level its holder attached at' % (vol, inv['seq']), 'unknown_unobserved'))
+        if not asl:
+            unknown.append(Coverage('%s: start seq %d after the finalize: no observation records the level it was assigned' % (vol, inv['seq']), 'unknown_unobserved'))
+        if lv and asl:
+            judged6[1] += 1
+        for q, (level, behind) in lv:
+            if level < 1:
+                f.append('%s: start seq %d of the new build after the ok finalize seq %d attached at format level 0 (observation seq %d): the level dropped'
+                         % (vol, inv['seq'], fin_ok['seq'], q))
+        for q, a_ in asl:
+            if a_ < 1:
+                f.append('%s: start seq %d after the ok finalize seq %d was assigned format level %d (observation seq %d): the level dropped'
+                         % (vol, inv['seq'], fin_ok['seq'], a_, q))
+    # (c) moves and failovers to an old host after the ok finalize.
+    for inv, comp in ops_:
+        if inv['seq'] <= fin_ok['seq'] or inv['verb'] not in ('force_move', 'move'):
+            continue
+        args = inv.get('args') or {}
+        target = args.get('target_server') if inv['verb'] == 'force_move' else args.get('to')
+        vol = inv.get('volume')
+        dry = args.get('dry_run') is True
+        if target not in running_old(inv['seq']):
+            if target in old_servers(inv['seq']) or target in last_old(inv['seq']):
+                notes.append(Note('%s seq %d of %s to %s, an old host with no old holder running there by the history: placement reads only '
+                                  'live reports (an emptied host\'s expire; one not reported to this master is placeable, product #942), '
+                                  'not judged' % (inv['verb'], inv['seq'], vol, target)))
+            continue
+        what = '%s seq %d of %s to the old host %s, an old holder running there, after the ok finalize seq %d' % (inv['verb'], inv['seq'], vol, target, fin_ok['seq'])
+        if dry:
+            what += ' (a dry run)'
+        if comp is None:
+            unknown.append(Coverage('%s: never answered' % what, 'unknown_unobserved'))
+            continue
+        tr_ = PRODUCT.typed_reason(comp)
+        if comp['outcome'] == 'ok':
+            f.append('%s was accepted: a host that does not read level 1 given work' % what)
+            continue
+        if tr_ is not None and tr_ != PRODUCT.BINARY_TOO_OLD:
+            f.append('%s was refused with the typed reason %s, not %s' % (what, tr_, PRODUCT.BINARY_TOO_OLD))
+            continue
+        if tr_ is None:
+            if comp['outcome'] == 'unknown':
+                unknown.append(Coverage('%s: answered unknown, no typed reason' % what, 'unknown_unobserved'))
+            elif dry:
+                notes.append(Note('%s: refused; a preview carries no typed reason' % what))
+            else:
+                f.append('%s was refused without the typed reason %s: not the format gate\'s refusal' % (what, PRODUCT.BINARY_TOO_OLD))
+            continue
+        fr = (PRODUCT.BINARY_TOO_OLD,)
+        # The volume stays where it was: HEAD's epoch after equals before.
+        epoch_of = PRODUCT.observed_epoch
+        before = next((o for o in reversed(obs) if o['volume'] == vol and o['seq'] < inv['seq'] and epoch_of(o) is not None), None)
+        after = next((o for o in obs if o['volume'] == vol and o['seq'] > comp['seq'] and epoch_of(o) is not None), None)
+        if before is None or after is None:
+            unknown.append(Coverage('%s: refused (%s), but no observation of %s %s it to show where the volume stayed'
+                                    % (what, fr[0], vol, 'before' if before is None else 'after'), 'unknown_unobserved'))
+            continue
+        judged6[2] += 1
+        if epoch_of(after) != epoch_of(before):
+            f.append("%s: refused (%s), yet the %s's epoch went %d -> %d (observations seq %d, %d): the volume did not stay where it was"
+                     % (what, fr[0], PRODUCT.UPGRADE_RECORD, epoch_of(before), epoch_of(after), before['seq'], after['seq']))
+        else:
+            notes.append(Note('%s: refused (%s), %s epoch %d unchanged' % (what, fr[0], PRODUCT.UPGRADE_RECORD, epoch_of(after))))
+    for i, label in ((0, 'a finalize refused naming an old host'), (1, 'a holder the new build started after the ok finalize, its level recorded')):
+        if not judged6[i]:
+            cov.append(Coverage('row 6 not exercised: no %s' % label))
+    # (c) is judged when the history holds such a move, and not required:
+    # the product's TestFormatGateRefusesPlacementAndMoveOntoAnOldHost covers
+    # it, the grant gate refuses an old binary's process (typed), and row 3's
+    # cell has an old binary on a v1.1 store refuse at the store marker with
+    # zero writes.
+    if not judged6[2]:
+        notes.append(Note('row 6 (c) not required: no move or failover to a host running an old holder after the ok finalize '
+                          '(covered by the product test TestFormatGateRefusesPlacementAndMoveOntoAnOldHost, the grant gate, and row 3)'))
+    if not level_commits[1]:
+        cov.append(Coverage('row 6 not exercised: no commit by the new build at format level 1 judged'))
+    notes.append(Note('row 6: %d refused finalize(s) naming an old host, %d start(s) after the finalize, %d move(s) to an old host' % tuple(judged6)))
 
 
 CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up}

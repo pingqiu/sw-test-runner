@@ -26,7 +26,9 @@ var runHeaderFields = []string{"product_loop_interval"}
 // product_sha and runner_sha, the builds of record: the product commit the
 // run's binaries were built from and the runner checkout's commit, each a
 // lowercase hex commit id (7 to 64 digits, as git prints it) or refused.
-var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "product_sha", "runner_sha"}
+// upgrade_cell, the v1.1 upgrade scenario's cell, from which UP reads which
+// rows the run exercises (rolling, finalize: the format gate's).
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "product_sha", "runner_sha", "upgrade_cell"}
 
 // runHeaderSHAs are the optional fields that must be a commit id when set.
 var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
