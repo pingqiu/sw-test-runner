@@ -273,7 +273,7 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			// The store format the run asked, against the binary this attempt
 			// launches, read again for every attempt (store_format.go): a binary
 			// replaced between attempts is checked before its launch.
-			storeFormat, version, ferr := startStoreFormat(ctx, node, p.Argv[0])
+			checked, ferr := startStoreFormat(ctx, node, p.Argv[0], runBuilds(actx))
 			if ferr != nil {
 				res["detail"] = fmt.Sprintf("attempt %d: %s: nothing started", n, ferr.Error())
 				if n == 1 {
@@ -282,7 +282,6 @@ func v3OpKillStarting(ctx context.Context, actx *tr.ActionContext, act tr.Action
 				res["misses"] = misses
 				return tr.OutcomeUnknown, res
 			}
-			checked := storeFormatValues(storeFormat, version)
 			for k, v := range checked {
 				res[k] = v
 			}

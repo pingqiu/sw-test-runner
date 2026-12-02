@@ -67,6 +67,9 @@ type vsSet struct {
 	Parallel  int        `json:"parallel"`
 	LockDirs  bool       `json:"lock_dirs_test_only"`
 	Volumes   []vsVolume `json:"volumes"`
+	// builds: the run's build directories (config builds), read at every
+	// action, not saved: a launch's store format by its build (by-build).
+	builds []string
 }
 
 func loadSet(actx *tr.ActionContext) (*vsSet, error) {
@@ -345,6 +348,7 @@ func vsBegin(actx *tr.ActionContext, act tr.Action, name string) (setRunner, *vs
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", name, err)
 	}
+	s.builds = runBuilds(actx)
 	return node, s, nil
 }
 
@@ -436,11 +440,10 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 	// The store format the run asked, against the binary (store_format.go).
 	// Every outcome after the check carries what it checked: the launch's
 	// evidence, also when a later step fails.
-	format, version, err := startStoreFormat(ctx, node, s.Bin+"/blockvolume")
+	checked, err := startStoreFormat(ctx, node, s.Bin+"/blockvolume", s.builds)
 	if err != nil {
 		return outcome{Result: "refused", Detail: "not started: " + err.Error()}
 	}
-	checked := storeFormatValues(format, version)
 	// Start in the background and print the child's own pid: no ps grep.
 	cmd := fmt.Sprintf("setsid %s %s >%s 2>&1 </dev/null & echo $!", shellQuote(s.Bin+"/blockvolume"), strings.Join(quoteAll(s.volumeArgs(v, h)), " "), shellQuote(logPath))
 	stdout, stderr, code, err := node.Run(ctx, cmd)
