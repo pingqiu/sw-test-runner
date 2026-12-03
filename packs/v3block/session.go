@@ -118,6 +118,8 @@ const (
 	sessionWaitGraceSeconds = 30
 	// sessionProbeTimeoutSeconds bounds each run of the network probe (inside the step's namespace and outside).
 	sessionProbeTimeoutSeconds = 10
+	// sessionCacheTimeoutSeconds bounds each listing of the staged npm cache for its content hash.
+	sessionCacheTimeoutSeconds = 300
 	// sessionKeepLastDefault is keep_last's default; sessionKeepLastMax its largest value (the product's 10
 	// snapshots per volume, one place left for the next checkpoint).
 	sessionKeepLastDefault = 8
@@ -166,7 +168,7 @@ var (
 	sessionEnvName  = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 	sessionPrefix   = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
 	// sessionReserved are the environment names the step sets itself.
-	sessionReserved = map[string]bool{"MOUNT": true, "WORKSPACE": true, "ROUND": true, "STEP": true, "COMMIT": true, "PROBE_HOST": true, "PROBE_PORT": true}
+	sessionReserved = map[string]bool{"MOUNT": true, "WORKSPACE": true, "ROUND": true, "STEP": true, "COMMIT": true, "PROBE_HOST": true, "PROBE_PORT": true, "NPM_CACHE": true}
 	// sessionCommitID is a full commit id: the pin a branch or a short id is not.
 	sessionCommitID = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	sessionProbe    = regexp.MustCompile(`^([A-Za-z0-9.-]+):([0-9]{1,5})$`)
@@ -188,6 +190,8 @@ type sessionConfig struct {
 	exclude                                                []string
 	stepBound, syncBound, sessionBound                     time.Duration
 	commit                                                 string   // the workspace's pinned commit ("" when the step names none)
+	npmCache                                               string   // the staged npm cache, hashed before and after ("" when none)
+	userEnv                                                []string // the env.NAME params, as recorded
 	probeHost, probePort                                   string   // isolation_probe
 	setupSteps, roundSteps                                 []string // as declared
 }
@@ -317,9 +321,20 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 			continue
 		}
 		if !sessionEnvName.MatchString(name) || sessionReserved[name] {
-			return c, fmt.Errorf("env.%s: an environment name [A-Z_][A-Z0-9_]* other than MOUNT, WORKSPACE, ROUND and STEP", name)
+			return c, fmt.Errorf("env.%s: an environment name [A-Z_][A-Z0-9_]* other than those the step sets (MOUNT, WORKSPACE, ROUND, STEP, COMMIT, PROBE_HOST, PROBE_PORT, NPM_CACHE)", name)
 		}
 		c.env = append(c.env, name+"="+v)
+	}
+	c.userEnv = append([]string{}, c.env...)
+	sort.Strings(c.userEnv)
+	if raw, given := act.Params["npm_cache"]; given {
+		if c.npmCache = opParam(act, actx, "npm_cache"); c.npmCache == "" {
+			c.npmCache = raw
+		}
+		if !sessionAbsPath.MatchString(c.npmCache) || c.npmCache == "/" {
+			return c, fmt.Errorf("npm_cache %q: an absolute path below /", c.npmCache)
+		}
+		c.env = append(c.env, "NPM_CACHE="+c.npmCache)
 	}
 	// The pinned commit: a full id, never a branch or a short id.
 	if raw, given := act.Params["commit"]; given {
@@ -952,6 +967,10 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	if err := s.isolation(actionCtx); err != nil {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
+	before, err := s.inputs(actionCtx, "before", "")
+	if err != nil {
+		return nil, fmt.Errorf("v3_op_session: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(actionCtx, s.c.sessionBound)
 	defer cancel()
 	sessionDone, tickDone := make(chan struct{}), make(chan struct{})
@@ -1018,6 +1037,20 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
+	// The staged npm cache again: an offline session must not have changed
+	// its content (refused when it did, unknown when it cannot be read).
+	after, err := s.inputs(actionCtx, "after", before.Hash)
+	if err != nil {
+		return nil, fmt.Errorf("v3_op_session: %w", err)
+	}
+	if s.c.npmCache != "" {
+		switch a := after.outcome; {
+		case a != tr.OutcomeOK && sessionWorse(tr.OutcomeUnknown, outcome):
+			outcome, why = tr.OutcomeUnknown, "the npm cache could not be read after the session"
+		case a == tr.OutcomeOK && after.Hash != before.Hash && sessionWorse(tr.OutcomeRefused, outcome):
+			outcome, why = tr.OutcomeRefused, "the npm cache's content changed during the session"
+		}
+	}
 	// A checkpoint not taken for its sync is in the step's value: the worst
 	// of the steps' outcome and the incomplete syncs' answers.
 	s.mu.Lock()
@@ -1046,6 +1079,11 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		"checkpoints_incomplete": len(s.incomplete), "setup_steps": s.c.setupSteps, "round_steps": s.c.roundSteps, "network": "isolated"}
 	if s.c.commit != "" {
 		res["commit"] = s.c.commit
+	}
+	res["env"] = s.c.userEnv
+	if s.c.npmCache != "" {
+		res["npm_cache"], res["npm_cache_hash"], res["npm_cache_hash_after"] = s.c.npmCache, before.Hash, after.Hash
+		res["npm_cache_changed"] = after.outcome == tr.OutcomeOK && after.Hash != before.Hash
 	}
 	s.mu.Unlock()
 	if why != "" {
@@ -1207,14 +1245,125 @@ func (s *sessionRun) tree(ctx context.Context) (string, error) {
 	return outcome, nil
 }
 
-// sessionCache is the staged npm cache's content hash (not implemented yet).
+// sessionCacheMethod names the npm cache's content hash in its records.
+const sessionCacheMethod = "sha256 over each _cacache/content-v2 file's sha256 by its path, and each _cacache/index-v5 key with the integrity it resolves to; times, access times, npm's logs and temporary files not read"
+
+// sessionCacheCommand lists a staged npm cache for its content hash: every
+// content file's sha256 (sha256sum -z, by its path under _cacache), then
+// every index bucket's lines, each list closed by its marker. Only the
+// content-addressed store and its index are read: npm's own logs (_logs)
+// and temporary files change with every run and are not the cache's
+// content.
+func sessionCacheCommand(cache string) string {
+	return "cd " + shellQuote(cache+"/_cacache") + ` && find content-v2 -type f -exec sha256sum -z {} + && printf 'END-CONTENT\0' && find index-v5 -type f -exec cat {} + && printf '\0END-INDEX\0'`
+}
+
 type sessionCache struct {
 	Hash        string
 	Files, Keys int
+	outcome     string
 }
 
-func sessionCacheCommand(cache string) string { return "" }
+var sessionCacheSHA = regexp.MustCompile(`^([0-9a-f]{64}) [ *](content-v2/.+)$`)
 
+// sessionCacheHash is the content hash of a sessionCacheCommand listing:
+// the sha256 of each content file, by its path, and each index key with
+// the integrity its bucket's last line for it gives (cacache appends; a
+// line whose integrity is null deletes the key), in byte order. A line's
+// time and size, and any access time, are not in it: npm rewriting an
+// entry's time leaves the hash.
 func sessionCacheHash(listing string) (sessionCache, error) {
-	return sessionCache{}, errors.New("not implemented")
+	content, rest, ok := strings.Cut(listing, "END-CONTENT\x00")
+	if !ok {
+		return sessionCache{}, errors.New("no end of the content list")
+	}
+	index, ok := strings.CutSuffix(rest, "\x00END-INDEX\x00")
+	if !ok {
+		return sessionCache{}, errors.New("no end of the index")
+	}
+	var entries []string
+	for _, f := range strings.Split(content, "\x00") {
+		if f == "" {
+			continue
+		}
+		m := sessionCacheSHA.FindStringSubmatch(f)
+		if m == nil {
+			return sessionCache{}, fmt.Errorf("content hash %q does not parse", f)
+		}
+		entries = append(entries, "c\x00"+m[2]+"\x00"+m[1])
+	}
+	keys := map[string]string{}
+	for _, line := range strings.Split(index, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		_, body, ok := strings.Cut(line, "\t")
+		var e struct {
+			Key       *string `json:"key"`
+			Integrity *string `json:"integrity"`
+		}
+		if !ok || json.Unmarshal([]byte(body), &e) != nil || e.Key == nil {
+			return sessionCache{}, fmt.Errorf("index line %q does not parse", line)
+		}
+		if e.Integrity == nil {
+			delete(keys, *e.Key)
+			continue
+		}
+		keys[*e.Key] = *e.Integrity
+	}
+	for k, v := range keys {
+		entries = append(entries, "k\x00"+k+"\x00"+v)
+	}
+	sort.Strings(entries)
+	h := sha256.New()
+	for _, e := range entries {
+		h.Write([]byte(e))
+		h.Write([]byte{0})
+	}
+	return sessionCache{Hash: hex.EncodeToString(h.Sum(nil)), Files: len(entries) - len(keys), Keys: len(keys), outcome: tr.OutcomeOK}, nil
+}
+
+// inputs hashes the staged npm cache (when the step names one) and records
+// it: one observe record session_inputs, before the first step and after
+// the session (with changed, against prior). Before the session, a cache
+// that cannot be hashed is an error: the session does not start.
+func (s *sessionRun) inputs(ctx context.Context, when, prior string) (sessionCache, error) {
+	if s.c.npmCache == "" {
+		return sessionCache{outcome: tr.OutcomeOK}, nil
+	}
+	bound := sessionCacheTimeoutSeconds * time.Second
+	cctx, cancel := context.WithTimeout(ctx, bound)
+	start := time.Now()
+	stdout, stderr, code, err := s.node.RunRoot(cctx, sessionCacheCommand(s.c.npmCache))
+	cancel()
+	o, detail := sessionOutcome(code, err, time.Since(start), bound)
+	c := sessionCache{outcome: o}
+	if o == tr.OutcomeOK {
+		var herr error
+		if c, herr = sessionCacheHash(stdout); herr != nil {
+			c, detail = sessionCache{outcome: tr.OutcomeUnknown}, "listing: "+herr.Error()
+		}
+	}
+	res := map[string]any{"when": when, "npm_cache": s.c.npmCache, "method": sessionCacheMethod, "outcome": c.outcome}
+	if c.outcome == tr.OutcomeOK {
+		res["npm_cache_hash"], res["content_files"], res["index_keys"] = c.Hash, c.Files, c.Keys
+	} else {
+		res["detail"] = detail
+		if l := firstLine(stderr); l != "" {
+			res["stderr_first_line"] = l
+		}
+	}
+	if when == "after" {
+		res["changed"] = c.outcome == tr.OutcomeOK && c.Hash != prior
+		if c.outcome != tr.OutcomeOK {
+			res["changed"] = nil
+		}
+	}
+	if err := s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "session_inputs", Volume: s.c.volume, Result: res}); err != nil {
+		return c, err
+	}
+	if when == "before" && c.outcome != tr.OutcomeOK {
+		return c, fmt.Errorf("the npm cache %s could not be hashed before the session (%s %s): the session does not start", s.c.npmCache, c.outcome, detail)
+	}
+	return c, nil
 }

@@ -1930,6 +1930,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "session.go: (*sessionRun).inputs sessionCacheTimeoutSeconds * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "session.go: (*sessionRun).isolation bound + (sessionKillAfterSeconds + sessionWaitGraceSeconds) * time.Second",
     "value": "derived",
     "basis": "unmeasured"
@@ -1977,6 +1982,11 @@
   {
     "id": "session.go: sessionParse time.Duration(n) * time.Second #2",
     "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionCacheTimeoutSeconds",
+    "value": "300s",
     "basis": "unmeasured"
   },
   {

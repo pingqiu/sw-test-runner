@@ -13,9 +13,11 @@
 #   ROUND      0 in the setup steps, 1..rounds in the round steps
 #   STEP       the step's name (STEP is also the first argument)
 #   COMMIT     the full commit id the clone is pinned at (the step's commit param)
+#   NPM_CACHE  a LOCAL npm cache holding every package the lockfile names (the step's
+#              npm_cache param, its content hashed before and after the session)
 # and the scenario's env.NAME params:
 #   MIRROR     a LOCAL bare git mirror of the repository (no network)
-#   NPM_CACHE  a LOCAL npm cache holding every package the lockfile names
+#   HUSKY      0: git hooks a husky install would add do not run
 #   EDIT_FILE  the file each round edits, relative to the workspace
 # The step's exit status is its answer (0 ok, any other refused); nothing
 # reads its output to decide. Its output goes to the step's log.
