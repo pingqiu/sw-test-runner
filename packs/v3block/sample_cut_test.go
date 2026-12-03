@@ -35,6 +35,9 @@ func TestSampleRecordsTheLastCutsWritePause(t *testing.T) {
 		{"the pre-barrier tail", `{"CutSeq":7,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":5,"SyncNs":1,"PauseCandidateOps":0,"CandidateVisits":2,"PreSyncNs":800,"PreSyncRounds":3,"TailBytes":65536,"TailOverBound":false}}`,
 			map[string]any{"BarrierPauseNs": float64(5), "SyncNs": float64(1), "PauseCandidateOps": float64(0), "CandidateVisits": float64(2),
 				"PreSyncNs": float64(800), "PreSyncRounds": float64(3), "TailBytes": float64(65536), "TailOverBound": false}, float64(7)},
+		// a product that reports the barrier's release apart from the guest pause (outside it)
+		{"the barrier's release", `{"CutSeq":9,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":5,"SyncNs":1,"PauseCandidateOps":0,"BarrierReleaseNs":250000}}`,
+			map[string]any{"BarrierPauseNs": float64(5), "SyncNs": float64(1), "PauseCandidateOps": float64(0), "BarrierReleaseNs": float64(250000)}, float64(9)},
 		{"a tail over the bound", `{"CutSeq":8,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"TailBytes":2097152,"TailOverBound":true}}`,
 			map[string]any{"TailBytes": float64(2097152), "TailOverBound": true}, float64(8)},
 		{"zeros are the status's own values", `{"CutSeq":1,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":0,"SyncNs":0,"PauseCandidateOps":0,"CandidateVisits":0}}`,
