@@ -25,13 +25,14 @@
 # volume: keep_last is 0..9 (refused at load otherwise), and no checkpoint
 # starts that could pass 10 (checkpoint_skipped, reason "snapshot cap").
 #
-# The holder's own periodic cut and scheduled snapshots are off
-# (chunk_capture_interval 0, chunk_snapshot_schedule off, passed to the
-# attach and recorded in its invocation): every cut in the run is a
-# checkpoint or the step's own. The holder's maintenance pass cannot be
-# turned off by the runner (the attach offers 30s, 1m and 1h): at 1h, a
-# session longer than an hour sees a pass, which applies the same stored
-# retention and the cleaning.
+# The holder's own periodic cut, scheduled snapshots and maintenance pass
+# are off (chunk_capture_interval 0, chunk_snapshot_schedule off,
+# chunk_maintenance_interval 0, passed to the attach and recorded in its
+# invocation): every cut in the run is a checkpoint or the step's own, and
+# every retirement is the step's (no periodic retention). With the pass
+# off, the holder's cleaning of chunks no root reaches does not run either
+# (it runs in the pass): the object store keeps what retired checkpoints
+# alone referenced.
 # Each session step is an observe record session_step (name, round, start
 # and end on the runner's clock, exit status, outcome); the workspace's tree
 # hash at the end is session_tree (tree_exclude: what it leaves out, a
@@ -171,6 +172,8 @@ phases:
           for v in "$S" "$B" "$C"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and chunks are whole numbers: $S $B $C" >&2; exit 2 ;; esac; done
           [ "$((B * 4096))" -eq "$S" ] && [ "$((C * 4194304))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096 and chunks $C x 4194304" >&2; exit 2; }
           for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
+          # the tree hash reads each file's sha256 NUL-terminated, names unescaped (GNU coreutils sha256sum --zero)
+          printf x | sha256sum -z >/dev/null 2>&1 || { echo "this host's sha256sum does not support -z (the session's tree hash needs it)" >&2; exit 2; }
           [ -n "$MIRROR" ] && [ -n "$COMMIT" ] && [ -n "$NPM_CACHE" ] && [ -n "$EDIT_FILE" ] || { echo "mirror, commit, npm_cache and edit_file are required" >&2; exit 2; }
           git -C "$MIRROR" cat-file -e "$COMMIT^{commit}" || { echo "commit $COMMIT is not in the mirror $MIRROR" >&2; exit 2; }
           [ -d "$NPM_CACHE" ] || { echo "npm_cache $NPM_CACHE is not a directory" >&2; exit 2; }
@@ -269,9 +272,9 @@ phases:
     actions:
       - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
       - {action: v3_op_observe, node: host, volume: v1}
-      # The holder's periodic cut and scheduled snapshots off, explicitly.
+      # The holder's periodic cut, scheduled snapshots and maintenance pass off, explicitly.
       - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
-         chunk_capture_interval: "0", chunk_snapshot_schedule: "off"}
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "0"}
       - {action: v3_op_observe, node: host, volume: v1}
       # The guest's block device of v1: the one namespace of its subsystem (the NQN the holder serves), read from sysfs.
       - action: exec
