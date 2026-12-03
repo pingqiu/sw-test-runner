@@ -101,7 +101,8 @@ func (n *sessionNode) RunRoot(ctx context.Context, cmd string) (string, string, 
 // that answers ok leaves it; a retention pass that answers ok keeps the
 // newest keep_newest (of the stored policy) and answers its decisions and
 // deletions, unless its mode for the call is "noop" (it deletes nothing) or
-// "bare" (no decisions in its answer). A snapshot answering "late" answers
+// "bare" (no decisions in its answer), or "drop:NAME" (it deletes NAME
+// alone). A snapshot answering "late" answers
 // unknown and joins HEAD only after the next retention pass has read HEAD
 // (it published after that inventory); "landed" answers unknown and joins
 // HEAD at once. maxHead is the most snapshots HEAD ever held. A snapshot
@@ -229,8 +230,12 @@ func (f *sessionFakes) install(t *testing.T) {
 			}
 			var decisions, deleted []any
 			var kept []string
+			drop, dropOnly := strings.CutPrefix(mode, "drop:")
 			for i, n := range f.head {
 				keep := mode == "noop" || i >= len(f.head)-f.keepNewest
+				if dropOnly {
+					keep = n != drop
+				}
 				decisions = append(decisions, map[string]any{"name": n, "keep": keep})
 				if keep {
 					kept = append(kept, n)
@@ -617,7 +622,7 @@ func TestSessionNotOKCheckpointIsRecordedAndTheDriverGoesOn(t *testing.T) {
 		t.Fatalf("value %v end %v", out, end)
 	}
 	// cp3 stays reserved: the retention inventory did not name it.
-	if fmt.Sprint(end["own_live"]) != "[cp4]" || end["live"] != float64(2) || end["live_exact"] != false || fmt.Sprint(end["pending"]) != "[cp3]" {
+	if fmt.Sprint(end["own_live"]) != "[cp4]" || end["live"] != float64(2) || end["live_exact"] != false || fmt.Sprint(end["pending"]) != "map[cp3:not named by any inventory]" {
 		t.Fatalf("end %v", end)
 	}
 	// The live count after each checkpoint: cp3 unknown counts (a bound).
@@ -1100,20 +1105,39 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 	}
 	sessionWant(t, lines, []string{"snapshot cp1 ok", "snapshot cp9 unknown", "snapshot cp10 ok", "retired retention ok live 9",
 		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
-	// Named by a later inventory: settled, exact again.
-	f = &sessionFakes{snap: map[string][]string{"cp2": {"landed"}}}
-	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c", "rounds": "0", "keep_last": "1"}))
+	cycles := func(recs []tr.HistoryRecord) []string {
+		var lives []string
+		for _, r := range recs {
+			if r.Verb == "checkpoint_cycle" {
+				lives = append(lives, fmt.Sprint(r.Result["name"], "=", r.Result["live_after"], "/", r.Result["live_exact"]))
+			}
+		}
+		return lives
+	}
+	// Named by a later inventory and KEPT: settled (it landed; a name lands
+	// once), exact again.
+	f = &sessionFakes{snap: map[string][]string{"cp3": {"landed"}}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d", "rounds": "0", "keep_last": "2"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var lives []string
-	for _, r := range recs {
-		if r.Verb == "checkpoint_cycle" {
-			lives = append(lives, fmt.Sprint(r.Result["name"], "=", r.Result["live_after"], "/", r.Result["live_exact"]))
-		}
+	sessionWant(t, cycles(recs), []string{"cp1=1/true", "cp2=2/true", "cp3=3/false", "cp4=2/true"})
+	// Named and DELETED by that pass: not settled (a request still in flight
+	// could make it again), reserved for the rest of the session, and the
+	// cap counts it: the next checkpoint is not taken at 10.
+	f = &sessionFakes{snap: map[string][]string{"cp1": {"landed"}}, retain: []string{"drop:cp1"},
+		initial: []string{"old1", "old2", "old3", "old4", "old5", "old6", "old7"}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d", "rounds": "0", "keep_last": "8"}))
+	if err != nil {
+		t.Fatal(err)
 	}
-	// cp3's retention inventory names cp2 (then deletes it with cp1): settled.
-	sessionWant(t, lives, []string{"cp1=1/true", "cp2=2/false", "cp3=1/true"})
+	sessionWant(t, cycles(recs), []string{"cp1=8/false", "cp2=9/false", "cp3=10/false"})
+	if l := sessionTrace(recs, false); l[len(l)-1] != "skip 4 snapshot cap" {
+		t.Fatalf("history %v", l)
+	}
+	if end := sessionLast(t, recs, "session_end"); fmt.Sprint(end["pending"]) != "map[cp1:deleted while unknown]" || end["live_exact"] != false {
+		t.Fatalf("end %v", end)
+	}
 }
 
 // [P2-3] The session pins its workspace at commit, a full 40-hex commit
