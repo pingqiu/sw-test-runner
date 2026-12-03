@@ -47,6 +47,15 @@ type sessionNode struct {
 
 var sessionStepEnv = regexp.MustCompile(`STEP=([a-z0-9-]+)`)
 
+// sessionCacheUnreadable, as one of a sessionNode's caches, makes that read fail.
+const sessionCacheUnreadable = "(unreadable)"
+
+// sessionNull says m holds key with a null value (not measured), not a default.
+func sessionNull(m map[string]any, key string) bool {
+	v, ok := m[key]
+	return ok && v == nil
+}
+
 func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
 	n.mu.Lock()
 	n.cmds = append(n.cmds, cmd)
@@ -67,6 +76,9 @@ func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int,
 		}
 		l := n.caches[min(n.ncache, len(n.caches)-1)]
 		n.ncache++
+		if l == sessionCacheUnreadable {
+			return "", "find: 'index-v5': Input/output error", 1, nil
+		}
 		return l, "", 0, nil
 	case strings.Contains(cmd, " find . -mindepth 1 "):
 		return n.listing, "", 0, nil
@@ -1535,5 +1547,46 @@ func TestSessionCacheDroppedAfterTheHash(t *testing.T) {
 	if before["cache_state"] != "warm" || !strings.Contains(reason, "Permission denied") || end["cache_state"] != "warm" || end["cache_state_reason"] != reason ||
 		out["value"] != tr.OutcomeOK || end["steps_run"] != float64(1) {
 		t.Fatalf("value %v before %v end %v", out, before, end)
+	}
+}
+
+// A value the session did not measure is null, with why, never a default
+// (false, 0, ""): an npm cache that cannot be read after the session
+// leaves changed and the after-hash null in session_inputs and session_end
+// (the session unknown); with no checkpoint driver, the live count and its
+// exactness, the step's live and pending checkpoints and the retention
+// policy are null; interval_seconds is null outside the every mode. Each
+// null field is named in unmeasured with its why.
+func TestSessionUnmeasuredIsNullNotADefault(t *testing.T) {
+	same := sessionCacheListing(sessionCacheBase, nil)
+	out, recs, err := sessionRunWith(t, &sessionNode{caches: []string{same, sessionCacheUnreadable}}, nil, nil, nil,
+		sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionLast(t, recs, "session_inputs")
+	if after["when"] != "after" || !sessionNull(after, "changed") || !sessionNull(after, "npm_cache_hash") || after["why"] == nil || out["value"] != tr.OutcomeUnknown {
+		t.Fatalf("value %v after %v", out, after)
+	}
+	end := sessionLast(t, recs, "session_end")
+	un, _ := end["unmeasured"].(map[string]any)
+	if !sessionNull(end, "npm_cache_changed") || !sessionNull(end, "npm_cache_hash_after") || un["npm_cache_changed"] == nil || un["npm_cache_hash_after"] == nil {
+		t.Fatalf("end %v", end)
+	}
+	for _, k := range []string{"live", "live_exact", "own_live", "pending", "retention_policy", "interval_seconds"} {
+		if !sessionNull(end, k) || un[k] == nil {
+			t.Errorf("checkpoint none: %s is %v (unmeasured %v), want null with why", k, end[k], un[k])
+		}
+	}
+	// per_step: the live count is measured; the interval is not.
+	_, recs, err = sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"setup_steps": "a", "rounds": "0", "keep_last": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end = sessionLast(t, recs, "session_end")
+	un, _ = end["unmeasured"].(map[string]any)
+	if end["live"] != float64(1) || end["live_exact"] != true || !sessionNull(end, "interval_seconds") || un["interval_seconds"] == nil ||
+		!sessionNull(end, "retention_policy") || un["retention_policy"] == nil {
+		t.Fatalf("per_step end %v", end)
 	}
 }
