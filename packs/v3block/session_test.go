@@ -267,43 +267,124 @@ func TestSessionPerStepCheckpointsOnceAfterEachStep(t *testing.T) {
 	sessionWant(t, sessionTrace(recs, false), []string{"step clone", "step npm-ci", "step edit", "step build", "step test", "step edit", "step build", "step test"})
 }
 
+// sessionLive runs v3_op_session in the every mode beside the test, which
+// drives its clock: every wait ends with the step's own end (or a guard),
+// so a step that ends early fails the test instead of hanging it.
+type sessionLive struct {
+	t        *testing.T
+	ticks    chan time.Time
+	interval chan time.Duration
+	events   chan string
+	called   chan string
+	done     chan sessionResult
+}
+
+type sessionResult struct {
+	out  map[string]string
+	recs []tr.HistoryRecord
+	err  error
+}
+
+func sessionStart(t *testing.T, node *sessionNode, f *sessionFakes, params map[string]string) *sessionLive {
+	l := &sessionLive{t: t, ticks: make(chan time.Time), interval: make(chan time.Duration, 1), events: make(chan string, 16), done: make(chan sessionResult, 1)}
+	if f == nil {
+		f = &sessionFakes{}
+	}
+	f.called = make(chan string, 16)
+	l.called = f.called
+	prev := sessionEvent
+	t.Cleanup(func() { sessionEvent = prev })
+	sessionEvent = func(kind, what string) { l.events <- kind + " " + what }
+	go func() {
+		out, recs, err := sessionRunWith(t, node, f, l.ticks, l.interval, params)
+		l.done <- sessionResult{out, recs, err}
+	}()
+	return l
+}
+
+// ended fails the test: the step ended (or the guard passed) while the test still waited for what.
+func (l *sessionLive) ended(what string, r sessionResult, ok bool) {
+	l.t.Helper()
+	if !ok {
+		l.t.Fatalf("waiting for %s: no answer in 10 s", what)
+	}
+	l.t.Fatalf("waiting for %s: the step ended: value %v, error %v", what, r.out, r.err)
+}
+
+func (l *sessionLive) recv(what string, ch <-chan string) string {
+	l.t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case r := <-l.done:
+		l.ended(what, r, true)
+	case <-time.After(10 * time.Second):
+		l.ended(what, sessionResult{}, false)
+	}
+	return ""
+}
+
+func (l *sessionLive) tick() {
+	l.t.Helper()
+	select {
+	case l.ticks <- time.Now():
+	case r := <-l.done:
+		l.ended("a tick taken", r, true)
+	case <-time.After(10 * time.Second):
+		l.ended("a tick taken", sessionResult{}, false)
+	}
+}
+
+func (l *sessionLive) expect(want string) {
+	l.t.Helper()
+	if e := l.recv(want, l.events); e != want {
+		l.t.Fatalf("event %q, want %q", e, want)
+	}
+}
+
+func (l *sessionLive) period() time.Duration {
+	l.t.Helper()
+	select {
+	case d := <-l.interval:
+		return d
+	case r := <-l.done:
+		l.ended("the clock", r, true)
+	case <-time.After(10 * time.Second):
+		l.ended("the clock", sessionResult{}, false)
+	}
+	return 0
+}
+
+func (l *sessionLive) wait() sessionResult {
+	l.t.Helper()
+	select {
+	case r := <-l.done:
+		if r.err != nil {
+			l.t.Fatal(r.err)
+		}
+		return r
+	case <-time.After(10 * time.Second):
+		l.ended("the step's end", sessionResult{}, false)
+	}
+	return sessionResult{}
+}
+
 // Mode every: each tick of interval_seconds starts one checkpoint beside
 // the session, in tick order, never two at once.
 func TestSessionEveryTicksCheckpointInOrder(t *testing.T) {
 	release := make(chan struct{})
 	node := &sessionNode{block: map[string]chan struct{}{"clone": release}}
-	ticks, interval := make(chan time.Time), make(chan time.Duration, 1)
-	events := make(chan string, 16)
-	defer func(e func(string, string)) { sessionEvent = e }(sessionEvent)
-	sessionEvent = func(kind, what string) { events <- kind + " " + what }
-	type result struct {
-		out  map[string]string
-		recs []tr.HistoryRecord
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		out, recs, err := sessionRunWith(t, node, nil, ticks, interval, sessionParams(map[string]string{"checkpoint": "every", "interval_seconds": "10",
-			"setup_steps": "clone", "rounds": "0"}))
-		done <- result{out, recs, err}
-	}()
-	if d := <-interval; d != 10*time.Second {
+	l := sessionStart(t, node, nil, sessionParams(map[string]string{"checkpoint": "every", "interval_seconds": "10", "setup_steps": "clone", "rounds": "0"}))
+	if d := l.period(); d != 10*time.Second {
 		t.Fatalf("interval %v", d)
 	}
 	for i := 1; i <= 3; i++ {
-		ticks <- time.Now()
-		if e := <-events; e != fmt.Sprintf("started %d", i) {
-			t.Fatalf("tick %d: %s", i, e)
-		}
-		if e := <-events; e != fmt.Sprintf("done cp%d", i) {
-			t.Fatalf("tick %d: %s", i, e)
-		}
+		l.tick()
+		l.expect(fmt.Sprintf("started %d", i))
+		l.expect(fmt.Sprintf("done cp%d", i))
 	}
 	close(release)
-	r := <-done
-	if r.err != nil {
-		t.Fatal(r.err)
-	}
+	r := l.wait()
 	sessionWant(t, sessionTrace(r.recs, true), []string{"sync cp1", "+snapshot cp1", "snapshot cp1 ok", "sync cp2", "+snapshot cp2", "snapshot cp2 ok",
 		"sync cp3", "+snapshot cp3", "snapshot cp3 ok", "step clone"})
 	if end := sessionLast(t, r.recs, "session_end"); end["checkpoints_ok"] != float64(3) || end["ticks_skipped"] != float64(0) || r.out["value"] != tr.OutcomeOK {
@@ -317,47 +398,26 @@ func TestSessionEveryTicksCheckpointInOrder(t *testing.T) {
 func TestSessionEveryTickInFlightIsSkipped(t *testing.T) {
 	release, hold := make(chan struct{}), make(chan struct{})
 	node := &sessionNode{block: map[string]chan struct{}{"clone": release}}
-	f := &sessionFakes{hold: map[string]chan struct{}{"cp1": hold}, called: make(chan string, 4)}
-	ticks := make(chan time.Time)
-	events := make(chan string, 16)
-	defer func(e func(string, string)) { sessionEvent = e }(sessionEvent)
-	sessionEvent = func(kind, what string) { events <- kind + " " + what }
-	type result struct {
-		recs []tr.HistoryRecord
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		_, recs, err := sessionRunWith(t, node, f, ticks, nil, sessionParams(map[string]string{"checkpoint": "every", "interval_seconds": "30",
-			"setup_steps": "clone", "rounds": "0"}))
-		done <- result{recs, err}
-	}()
-	expect := func(want string) {
-		t.Helper()
-		if e := <-events; e != want {
-			t.Fatalf("event %q, want %q", e, want)
-		}
-	}
-	ticks <- time.Now()
-	expect("started 1")
-	if n := <-f.called; n != "cp1" {
+	f := &sessionFakes{hold: map[string]chan struct{}{"cp1": hold}}
+	l := sessionStart(t, node, f, sessionParams(map[string]string{"checkpoint": "every", "interval_seconds": "30", "setup_steps": "clone", "rounds": "0"}))
+	l.period()
+	l.tick()
+	l.expect("started 1")
+	if n := l.recv("cp1 called", l.called); n != "cp1" {
 		t.Fatalf("called %s", n)
 	}
-	ticks <- time.Now()
-	expect("skipped 2")
-	ticks <- time.Now()
-	expect("skipped 3")
+	l.tick()
+	l.expect("skipped 2")
+	l.tick()
+	l.expect("skipped 3")
 	close(hold)
-	expect("done cp1")
-	ticks <- time.Now()
-	expect("started 4")
-	<-f.called
-	expect("done cp2")
+	l.expect("done cp1")
+	l.tick()
+	l.expect("started 4")
+	l.recv("cp2 called", l.called)
+	l.expect("done cp2")
 	close(release)
-	r := <-done
-	if r.err != nil {
-		t.Fatal(r.err)
-	}
+	r := l.wait()
 	sessionWant(t, sessionTrace(r.recs, true), []string{"sync cp1", "+snapshot cp1", "skip 2 cp1", "skip 3 cp1", "snapshot cp1 ok",
 		"sync cp2", "+snapshot cp2", "snapshot cp2 ok", "step clone"})
 	if end := sessionLast(t, r.recs, "session_end"); end["checkpoints_ok"] != float64(2) || end["ticks_skipped"] != float64(2) {
