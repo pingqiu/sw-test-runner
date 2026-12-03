@@ -1206,3 +1206,15 @@ func (s *sessionRun) tree(ctx context.Context) (string, error) {
 	}
 	return outcome, nil
 }
+
+// sessionCache is the staged npm cache's content hash (not implemented yet).
+type sessionCache struct {
+	Hash        string
+	Files, Keys int
+}
+
+func sessionCacheCommand(cache string) string { return "" }
+
+func sessionCacheHash(listing string) (sessionCache, error) {
+	return sessionCache{}, errors.New("not implemented")
+}
