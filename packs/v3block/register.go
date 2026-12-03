@@ -55,7 +55,11 @@ func RegisterPack(r *tr.Registry) {
 	// recording invoke and complete in the run's history; they decide nothing.
 	r.RegisterFunc("v3_op_spec", tr.TierDevOps, v3OpSpec)
 	r.RegisterFunc("v3_history_end", tr.TierBlock, v3HistoryEnd)
+	// the cluster's store format level, read from the master: an observation, no volume (format_level.go)
+	r.RegisterFunc("v3_op_format_level", tr.TierBlock, v3OpFormatLevel)
 	r.RegisterFunc("v3_sample_cut", tr.TierBlock, v3SampleCut)
+	// the device's 1 MiB flush, measured in the holder's durable root (flush_calibration.go)
+	r.RegisterFunc("v3_flush_calibration", tr.TierBlock, v3FlushCalibration)
 	r.RegisterFunc("v3_pace", tr.TierBlock, v3Pace)
 	r.RegisterFunc("v3_reap_owned", tr.TierBlock, v3ReapOwned)
 	for name, f := range map[string]tr.ActionHandlerFunc{

@@ -212,11 +212,22 @@ phases:
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+      # the cluster's store format level (the master's FormatGate.level, observed), read as soon as the master listens
+      # and before any volume is created: the level the stores are created at (FL1 in the judge: a new cluster starts at
+      # level 1). A reading after a create or attach would also pass a finalize in between.
+      - {action: v3_op_format_level, node: host, at: start}
+      # the device's flush cost, measured before any volume in the source holder's durable root (the directory its
+      # --durable-root names, where its WAL will live): 50 timed runs of a 1 MiB O_DIRECT write with fdatasync, their
+      # samples, p99 and the directory's filesystem identity in the artifacts. No product is involved; the p99
+      # calibrates checkers/pause_flatness.py --sync-flat across runs, bound to the roots identified after each start
+      - {action: v3_flush_calibration, node: host, volume: src, mode: calibrate, script: "{{ runner_src }}/scenarios/v3block/flush-calibration.sh", out: "{{ artifacts_dir }}/flush-calibration.json", runs: "50"}
 
   - name: load
     actions:
       - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}"}
       - {action: v3_op_attach, node: host, volume: src, blocks: "{{ blocks }}", ready_seconds: "300"}
+      # the source holder's durable root, identified now it runs: the calibration counts only on its filesystem
+      - {action: v3_flush_calibration, node: host, volume: src, mode: identify, script: "{{ runner_src }}/scenarios/v3block/flush-calibration.sh", out: "{{ artifacts_dir }}/durable-root.src.json"}
       - {action: v3_op_load, node: host, volume: src, mode: write, lbas: "0-{{ load_last_lba }}", journal: "{{ work }}/journal/src.jsonl",
          seed: "7", gen: "1", flush_every: "256", timeout_seconds: "{{ load_seconds }}"}
       # refused (a runner failure, nothing killed) if a cut has published by now
@@ -245,6 +256,8 @@ phases:
     actions:
       - {action: v3_op_restore, node: host, volume: src, snapshot: s1, target_volume: tgt}
       - {action: v3_op_attach, node: host, volume: tgt, blocks: "{{ blocks }}", ready_seconds: "300"}
+      # the target holder's durable root too: its cuts are judged by the same calibration
+      - {action: v3_flush_calibration, node: host, volume: tgt, mode: identify, script: "{{ runner_src }}/scenarios/v3block/flush-calibration.sh", out: "{{ artifacts_dir }}/durable-root.tgt.json"}
       # the cut of a freshly restored volume before anything is read: the candidate scan over absent chunks
       - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
       - {action: v3_op_snapshot, node: host, volume: tgt, name: t0, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/tgt.first.progress"}
@@ -284,6 +297,8 @@ phases:
       # here, at this step only (C7)
       - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}", expect: refused}
       - {action: v3_op_observe, node: host, volume: src}
+      # the format level (FormatGate.level) again at the run's end, while the master still runs (FL1)
+      - {action: v3_op_format_level, node: host, at: end}
 
   - name: teardown
     always: true
@@ -338,12 +353,23 @@ phases:
         # content correctness here is the load ops' VERIFY (each block's journaled content): this row's writes are
         # not block-by-block history records, so C1-C3 are reported NOT_RUN, never PASS
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --checkers C0,C7
+      # the cluster's store format level read at the run's start and at its end is 1 on both (FL1): a new cluster
+      # starts at level 1, fixed in the checker; another level is FAIL, a missing or unknown reading UNKNOWN
+      - action: exec
+        node: host
+        timeout: 1m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/format-level.json"
+        env.CHECK: "{{ runner_src }}/checkers/format_level.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
       # every cut, attempt by attempt, inside its own BEGIN/END window; the first cut ran beside the guest load, whose
       # acknowledged writes are CA2's allowance; a stop's completion is the HEAD read after it (--stop); each snapshot's
       # guest write pause is within the fixed budget (--write-pause, CA5: the source's first under load, the target's
       # first idle), its summary kept in the artifacts (<volume>.first.pause.json) for checkers/pause_flatness.py, which
       # compares runs at different sizes and so is not run here; each summary records the run's own size (the source's
-      # create in the history) and product commit (io/build.txt), the cohort evidence of its --row1-gate
+      # create in the history) and product commit (io/build.txt), the cohort evidence of its --row1-gate; and each cut's
+      # pre-barrier tail (what the pause's own sync flushes) is within the product's 1 MiB bound (--tail-bound: a build
+      # without the bounded pre-barrier sync reports no tail, so the check is UNKNOWN there, never PASS)
       - action: exec
         node: host
         timeout: 3m
@@ -357,7 +383,7 @@ phases:
             set -- $c
             cat "$WORK"/vol/a-"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
             pace=""; [ "$1 $2" = "src first" ] && pace="--pace-log $WORK/io/src.pace.log"
-            [ "$2" = first ] && pace="$pace --write-pause --write-pause-out $ART/$1.first.pause.json --history $HIST --build $WORK/io/build.txt"
+            [ "$2" = first ] && pace="$pace --write-pause --tail-bound --write-pause-out $ART/$1.first.pause.json --history $HIST --build $WORK/io/build.txt"
             [ "$2" = detach ] && pace="--stop $HIST"
             python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" $pace \
               --table "$ART/$1.$2.cut-attempts.md" --json "$ART/$1.$2.cut-attempts.json" || rc=1
