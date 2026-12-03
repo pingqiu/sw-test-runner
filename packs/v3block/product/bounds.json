@@ -280,6 +280,31 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_retain param timeout_seconds",
+    "value": "300s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain/variants[0]/runner_deadline_seconds",
+    "value": "330s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy param keep_younger_seconds",
+    "value": "3600s",
+    "basis": "param: keep_younger_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy param timeout_seconds",
+    "value": "30s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy/variants[0]/runner_deadline_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_snapshot/retry/every_seconds",
     "value": "1s",
     "basis": "unmeasured"

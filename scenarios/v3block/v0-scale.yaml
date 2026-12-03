@@ -29,7 +29,10 @@
 #   and awaited by its completed passes: the pass runs at N = 0), snapshots up to N = 10 (the
 #   product's limit, core/frontend/chunkstore/layout/head.go:25 MaxSnapshots),
 #   verify at N = 10, restore into a new volume v2 and its attach, cleaning at
-#   N = 10 (the pass runs at N = 9; its own kick, timed by a second probe) and a snapshot back to N = 10, master
+#   N = 10 (the pass runs at N = 9; its own kick, timed by a second probe) and a snapshot back to N = 10, retention at
+#   N = 10 (v3_op_retain: one pass dropping the two oldest under a stored policy,
+#   one of them refused for its restore target, then the default policy back and
+#   a snapshot back to N = 10), master
 #   restart (a graceful stop, then the start), delete at N = 0 (v2) and at
 #   N = 10 (v1, released from v2 first), each followed by a create of the
 #   deleted name, declared refused (the master keeps the name's reservation).
@@ -445,6 +448,21 @@ phases:
       - {action: v3_op_write, node: host, volume: v1, lbas: "13", round: n12}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_snapshot, node: host, volume: v1, name: s12}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      # retention at the cap (N = 10: s2..s10 and s12; the product's retain has a fixed 5 min bound): the policy keeps
+      # the newest 8 with no age keep, so the one pass plans two expired, the oldest: s2 (the restore target v2
+      # depends on it: the snapshot delete refuses it, recorded under refused) and s3 (deleted); then the product's
+      # default policy back (newest 10, younger than 1 h), so the holder's own retention keeps all ten for the deletes
+      # after, and one block written and s13 taken bring N back to 10
+      - {action: v3_op_retain_policy, node: host, volume: v1, keep_newest: "8", keep_younger_seconds: "0"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_retain, node: host, volume: v1, timeout_seconds: "300"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_retain_policy, node: host, volume: v1, keep_newest: "10", keep_younger_seconds: "3600"}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_write, node: host, volume: v1, lbas: "14", round: n13}
+      - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
+      - {action: v3_op_snapshot, node: host, volume: v1, name: s13}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       # master restart: a graceful stop, then the start; the holders serve again
       - {action: v3_op_stop_master, node: host}

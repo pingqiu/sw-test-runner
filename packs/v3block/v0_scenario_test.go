@@ -117,7 +117,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_run_header", "v3_op_spec", "v3_op_create", "v3_op_attach",
 				"v3_op_fill", "v3_op_write", "v3_op_cut", "v3_op_snapshot", "v3_op_kill_term", "v3_op_restart_holder", "v3_op_restore", "v3_op_verify",
 				"v3_op_stop_master", "v3_op_restart", "v3_op_healthy", "v3_op_stop", "v3_op_delete", "v3_op_release", "v3_op_snapshot_delete", "v3_op_observe", "v3_op_await",
-				"v3_op_await_maintenance"} {
+				"v3_op_await_maintenance", "v3_op_retain", "v3_op_retain_policy"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -172,6 +172,8 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			}
 			want = append(want, "v3_op_verify v1", "v3_op_restore v1 v2", "v3_op_attach v2",
 				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await_maintenance v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
+				// retention at the cap: the policy that drops two, the pass, the default policy back, and a snapshot back to N = 10
+				"v3_op_retain_policy v1", "v3_op_retain v1", "v3_op_retain_policy v1", "v3_op_write v1", "v3_op_snapshot v1",
 				"v3_op_stop_master", "v3_op_restart blockmaster", "v3_op_stop v2", "v3_op_delete v2", "v3_op_create v2",
 				"v3_op_release v1 v2", "v3_op_stop v1", "v3_op_delete v1", "v3_op_create v1")
 			if loaded {
@@ -226,9 +228,10 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 					t.Errorf("%s is not between observations of %s", name(st), vol)
 				}
 			}
-			// create x3 (two refused re-creates), attach x2, [fill], cut x5, snapshot x12, restart, restore,
-			// verify x2, delete x2, cleaning x2; loaded: v3's create, attach, fill and cut, and three loaded cuts.
-			wantN := map[string]int{"zero": 30, "perchunk": 31}[pattern]
+			// create x3 (two refused re-creates), attach x2, [fill], cut x5, snapshot x13 (s13 after the retention),
+			// restart, restore, verify x2, delete x2, cleaning x2; loaded: v3's create, attach, fill and cut, and
+			// three loaded cuts.
+			wantN := map[string]int{"zero": 31, "perchunk": 32}[pattern]
 			if loaded {
 				wantN += 7
 			}
@@ -280,7 +283,8 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 
 			// Parameters: the sizes, the bounds, the listing skipped.
 			recreated := 0
-			probes := 0 // the maintenance probes, one after each snapshot delete
+			probes := 0                     // the maintenance probes, one after each snapshot delete
+			retainPolicies, retains := 0, 0 // the retention steps, after s12
 			for i, st := range steps {
 				switch st.action {
 				case "v3_op_create":
@@ -347,6 +351,20 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 					if st.params["name"] != "s1" && st.params["name"] != "s11" {
 						t.Errorf("snapshot delete %v", st.params)
 					}
+				case "v3_op_retain_policy":
+					// first the policy that keeps the newest 8 with no age keep (the pass then drops two of the ten),
+					// then the product's default back (newest 10, younger than 1 h), so the holder's own retention
+					// keeps all ten for the deletes after
+					retainPolicies++
+					want := map[int][2]string{1: {"8", "0"}, 2: {"10", "3600"}}[retainPolicies]
+					if st.params["volume"] != "v1" || st.params["keep_newest"] != want[0] || st.params["keep_younger_seconds"] != want[1] {
+						t.Errorf("retention policy %d: %v, want keep_newest %s keep_younger_seconds %s", retainPolicies, st.params, want[0], want[1])
+					}
+				case "v3_op_retain":
+					retains++
+					if st.params["volume"] != "v1" || st.params["timeout_seconds"] != "300" || i < 2 || steps[i-2].action != "v3_op_retain_policy" {
+						t.Errorf("retain %d: %v", i, st.params)
+					}
 				case "exec":
 					if c := st.params["cmd"]; strings.Contains(c, " weed-filer ") && !strings.Contains(c, "weed-filer $FP $FG $FM -- ") || strings.Contains(c, " weed-filer ") && !strings.Contains(c, "-metricsPort=$FM") {
 						t.Errorf("the filer is not started with its metrics port: %s", c)
@@ -362,6 +380,9 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			}
 			if probes != 2 {
 				t.Errorf("%d maintenance probes, want 2 (after the s1 and the s11 snapshot deletes)", probes)
+			}
+			if retainPolicies != 2 || retains != 1 {
+				t.Errorf("%d retention policies and %d retains, want 2 and 1", retainPolicies, retains)
 			}
 			// The volume list of the run plan and the cluster spec: v3 only
 			// with loaded_cuts. The loaded writes: 128 blocks each (about 75 ms
