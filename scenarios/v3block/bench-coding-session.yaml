@@ -91,6 +91,7 @@ env:
   commit: ""
   npm_cache: ""
   edit_file: ""
+  # Step names joined by single spaces (refused at load otherwise).
   setup_steps: "clone npm-ci"
   round_steps: "edit build test"
   rounds: "50"
@@ -189,8 +190,14 @@ phases:
           # every npm script a round step runs is the repository's own: none is skipped as absent
           git -C "$MIRROR" show "$COMMIT:package.json" > /dev/null || { echo "no package.json at $COMMIT" >&2; exit 2; }
           has_script() { git -C "$MIRROR" show "$COMMIT:package.json" | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(p.scripts && p.scripts[process.argv[1]] ? 0 : 1)' "$1"; }
-          case " $ROUND_STEPS " in *" build "*) has_script build || { echo "round_steps names build and package.json at $COMMIT has no scripts.build: drop build from round_steps (not applicable)" >&2; exit 2; } ;; esac
-          case " $ROUND_STEPS " in *" test "*) has_script test || { echo "round_steps names test and package.json at $COMMIT has no scripts.test: drop test from round_steps (not applicable)" >&2; exit 2; } ;; esac
+          # the list's words, each matched whole (the session splits it on whitespace too; a list that is not
+          # single-space separated is refused at load)
+          for st in $ROUND_STEPS; do
+            case "$st" in
+              build) has_script build || { echo "round_steps names build and package.json at $COMMIT has no scripts.build: drop build from round_steps (not applicable)" >&2; exit 2; } ;;
+              test) has_script test || { echo "round_steps names test and package.json at $COMMIT has no scripts.test: drop test from round_steps (not applicable)" >&2; exit 2; } ;;
+            esac
+          done
       - action: exec
         node: host
         timeout: 30s

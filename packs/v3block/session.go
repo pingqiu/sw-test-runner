@@ -341,22 +341,40 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 }
 
 // sessionCommitCheck refuses at load a v3_op_session step whose commit,
-// resolved from the scenario's env, is not a full 40-hex commit id.
+// resolved from the scenario's env, is not a full 40-hex commit id; and
+// one whose setup_steps or round_steps is not its names joined by single
+// spaces. The session splits a list on any whitespace; a scenario's own
+// check of the list (the build phase's check of the repository's scripts)
+// reads it as the shell's words: with single spaces both see the same
+// names, so a tab, a newline, a doubled or an edge space, or any other
+// space character is refused before anything is provisioned.
 func sessionCommitCheck(s *tr.Scenario) []error {
 	var out []error
 	ref := regexp.MustCompile(`^\{\{\s*(\w+)\s*\}\}$`)
+	resolve := func(v string) string {
+		if m := ref.FindStringSubmatch(strings.TrimSpace(v)); m != nil {
+			return s.Env[m[1]]
+		}
+		return v
+	}
 	for _, ph := range s.Phases {
 		for i, act := range ph.Actions {
-			v, given := act.Params["commit"]
-			if act.Action != "v3_op_session" || !given {
+			if act.Action != "v3_op_session" {
 				continue
 			}
-			v = strings.TrimSpace(v)
-			if m := ref.FindStringSubmatch(v); m != nil {
-				v = strings.TrimSpace(s.Env[m[1]])
+			if v, given := act.Params["commit"]; given {
+				if v = strings.TrimSpace(resolve(v)); !sessionCommitID.MatchString(v) {
+					out = append(out, fmt.Errorf("scenario %q: phase %q, action %d: v3_op_session commit %q is not a full 40-hex commit id (a branch, a tag or a short id is no pin)", s.Name, ph.Name, i, v))
+				}
 			}
-			if !sessionCommitID.MatchString(v) {
-				out = append(out, fmt.Errorf("scenario %q: phase %q, action %d: v3_op_session commit %q is not a full 40-hex commit id (a branch, a tag or a short id is no pin)", s.Name, ph.Name, i, v))
+			for _, k := range []string{"setup_steps", "round_steps"} {
+				v, given := act.Params[k]
+				if !given {
+					continue
+				}
+				if v = resolve(v); v != strings.Join(strings.Fields(v), " ") {
+					out = append(out, fmt.Errorf("scenario %q: phase %q, action %d: v3_op_session %s %q: the step names joined by single spaces, nothing else", s.Name, ph.Name, i, k, v))
+				}
 			}
 		}
 	}
