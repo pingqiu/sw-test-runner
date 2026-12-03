@@ -332,3 +332,54 @@ subtracting zero; so is a sync longer than its pause. `SyncNs` is reported
 per cut and as a maximum per class. A product build that sends no
 `pauseCandidateOps` is noted; the value is never invented. Controls:
 `test_wp.py` (class `PauseMinusSync` holds the controls of this rule).
+
+## Upload amplification replay (a measurement)
+
+`bench_amplify.py` replays a `blkparse` default-format text trace against
+the history's ok checkpoints (the `snapshot` verb by default). The trace
+point is the guest/initiator block device (the NVMe/TCP namespace on the
+initiator), i.e. after the page cache and the filesystem journal. It
+reports, per checkpoint interval and per chunk size (64 KiB, 256 KiB, 1 MiB,
+4 MiB by default): bytes written, distinct bytes after merging overlaps,
+distinct chunks touched, would-upload bytes (chunks x chunk size) and
+amplification (would-upload / distinct bytes); also totals over the
+intervals and the whole trace without intervals. It writes a markdown table
+and a JSON file and gives no verdict. Only completed writes are used (action
+C, RWBS with W, error 0); every other line is counted by category.
+
+blkparse times are relative to blkparse's time zero, its earliest record
+(its genesis), which is the trace start only when the capture keeps the
+kernel's per-CPU start timestamp notes: a capture must keep them, so a long
+idle lead-in before the first write does not shift every interval. The
+alignment flag gives that time zero: `--trace-start-mono-ns` on the
+history's clock, or `--trace-start-wall-ns`, converted through the nearest
+observation that records both clocks. Without it every per-interval value
+is UNKNOWN.
+
+Intervals follow the chosen boundary (`--boundary invoke`, the default, or
+`complete`) in its own order, so each completed write is counted in exactly
+one interval or in the tail after the latest boundary, also when a
+checkpoint is invoked before the previous one completes; such overlapping
+checkpoints are flagged per interval (`checkpoints_overlap`), since the side
+of the writes between them is not known. A ratio over zero changed bytes is
+"not defined". The measured column is the checkpoint
+answer's `stats.uploadedChunks` x the product chunk size, labelled "measured,
+count x chunk size"; an answer without it (the snapshot answer carries no
+stats) reads "not reported".
+
+The holder's own cuts (a periodic cut, a scheduled snapshot) are no runner
+operation, and a chunk written on both sides of one uploads twice. The
+required `--holder-cuts` flag names how they are handled. `observed`: the
+typed evidence is the observed `chunk_stats.CutSeq` of one holder process
+(`holder.process_id`) rising beyond the runner's own cut operations
+(`--runner-cut-verbs`, default snapshot, cut, stop; each ok one counted as
+one cut) between two observations; each interval is flagged
+`holder_cut_inside` true, false or UNKNOWN (no bracketing pair of one
+process, or a count that may be 0), and a "with holder cuts" view splits it
+at those cuts, with low/high bounds for writes inside a cut's window. `off`:
+the run states the periodic cut and scheduled snapshots were off; an
+observed holder cut is then reported as a contradiction. Controls:
+`test_bench_amplify.py`.
+
+    python3 -I checkers/bench_amplify.py --trace trace.txt --history history.jsonl \
+        --trace-start-mono-ns N --holder-cuts off --out-json amp.json --out-md amp.md
