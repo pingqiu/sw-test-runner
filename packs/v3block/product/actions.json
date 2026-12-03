@@ -1251,6 +1251,42 @@
         }
       ],
       "note": "the holder's maintenance loop, observed (T5 C1): Volumes[].Chunk.Maintenance of GET /status/durable?volume=V, passesOk (completed passes since this holder process started) and lastPass (atNs, planned and removed by kind, error), as product PR #737 (branch feat/maintenance-status, not merged: docs/status-schema.md, core/frontend/durable/maintenance_status.go there) states them; until it merges the field is absent and the observation records present false. Read by v3_op_await (observe v3_op_maintenance, field maintenance.passesOk) to wait for a completed pass, and by the backlog checker (BL) to judge the first new-build cleaning. No log read"
+    },
+    {
+      "action": "v3_op_retain", "verb": "retain", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_seconds", "kind": "int", "default": "300", "min": 1, "max": 300}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"timeout_seconds": {"template": "{{timeout_seconds}}", "type": "int"}}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "retain", "--volume", "{{volume.name}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--timeout", "{{timeout_seconds}}s"],
+        "runner_deadline_seconds": 330,
+        "cite": "cmd/sw-block/chunk.go:95-96 (dispatch); cmd/sw-block/chunk_b.go:379-385 (what it does: applies the volume's retention policy, deleting each expired snapshot by the automatic snapshot delete, which refuses a pinned one or one a restore target depends on), :386-424 (chunkRetain: --volume through bindVolume, no --dry-run and no --set-policy, so a pass that writes and passes the single-filer start check; --timeout 5 min by default, here at most 300 s, under the 330 s runner deadline), :119-124 (--chunk-filer, --chunk-path, --master: the master resolves the layout id), :138-170 (run: a volume the master does not know is volume_not_found at :144-146, before the catalog opens), core/frontend/chunkstore/retain_b.go:100-108 (the ok answer RetainResult: policy, decisions, deleted, refused, dryRun), :114-151 (Retain: plans over HEAD's snapshots, each expired one through layout.RunRetireSnapshot; a pinned or depended-on one goes to refused, any other failure ends the pass with what it deleted so far), cmd/sw-block/chunk.go:311-342 (chunkResult: the answer as JSON and exit 0, a failure as the error body and exit 1); all at the pin (read_at)",
+        "decode": {"kind": "error_body", "path": "ops chunk retain", "result_ok": {"policy": "policy", "decisions": "decisions", "deleted": "deleted", "refused": "refused", "dry_run": "dryRun"}}
+      }],
+      "note": "a retention pass of one volume by the operator surface (filer and master, no holder): V0's measure at the snapshot cap (scenarios/v3block/v0-scale.yaml). Its op is the snapshot transition it commits: the automatic snapshot delete is Head.RetireSnapshot in core/frontend/chunkstore/layout/snapshots.go, the file the model-to-code trace maps to SnapshotRemoval.DeleteSnap"
+    },
+    {
+      "action": "v3_op_retain_policy", "verb": "retain_policy", "op": "Retention.SetPolicy", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "keep_newest", "kind": "int", "default": "10", "min": 0},
+        {"name": "keep_younger_seconds", "kind": "int", "default": "3600", "min": 0},
+        {"name": "keep_hourly", "kind": "int", "default": "0", "min": 0},
+        {"name": "keep_daily", "kind": "int", "default": "0", "min": 0},
+        {"name": "keep_weekly", "kind": "int", "default": "0", "min": 0},
+        {"name": "timeout_seconds", "kind": "int", "default": "30", "min": 1, "max": 50}
+      ],
+      "record": {"volume": "{{volume.name}}", "args": {"keep_newest": {"template": "{{keep_newest}}", "type": "int"}, "keep_younger_seconds": {"template": "{{keep_younger_seconds}}", "type": "int"},
+        "keep_hourly": {"template": "{{keep_hourly}}", "type": "int"}, "keep_daily": {"template": "{{keep_daily}}", "type": "int"}, "keep_weekly": {"template": "{{keep_weekly}}", "type": "int"}}},
+      "variants": [{
+        "command": [{"when": {"field": "config.tls_dir", "not_equals": ""}, "words": ["env", "SW_BLOCK_TLS_CERT={{config.tls_dir}}/runner.crt", "SW_BLOCK_TLS_KEY={{config.tls_dir}}/runner.key", "SW_BLOCK_TLS_CA={{config.tls_dir}}/ca.crt"]}, "{{config.bin_dir}}/sw-block", "ops", "chunk", "retain", "--volume", "{{volume.name}}", "--set-policy", "--keep-newest", "{{keep_newest}}", "--keep-younger", "{{keep_younger_seconds}}s", "--keep-hourly", "{{keep_hourly}}", "--keep-daily", "{{keep_daily}}", "--keep-weekly", "{{keep_weekly}}", "--master", "{{config.master}}", "--chunk-filer", "{{config.filer}}", "--chunk-path", "{{config.chunk_path}}", "--timeout", "{{timeout_seconds}}s"],
+        "runner_deadline_seconds": 60,
+        "cite": "cmd/sw-block/chunk.go:95-96 (dispatch); cmd/sw-block/chunk_b.go:386-424 (chunkRetain --set-policy: the --keep-newest, --keep-younger, --keep-hourly, --keep-daily and --keep-weekly flags, each passed here; it stores the policy in the volume's RETENTION entry instead of applying it, the change applying from the next pass), core/frontend/chunkstore/retain_b.go:70-85 (SetRetention: no HEAD is volume_not_found before any write), core/frontend/chunkstore/retain/retain.go:24-29 (the product's default policy: newest 10, younger than 1 h); all at the pin (read_at)",
+        "decode": {"kind": "error_body", "path": "ops chunk retain", "result_ok": {"policy": "policy", "policy_set": "policySet"}}
+      }],
+      "note": "the volume's retention policy, stored by the operator surface: no model has an action for it (the RETENTION entry); v0-scale sets the policy its one retain pass applies, then the product's default back"
     }
   ],
   "runner_setup": [
