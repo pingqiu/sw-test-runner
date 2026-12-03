@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,6 +76,17 @@ func deleteV1(h *tr.History) {
 // probeRun seeds a history (by default the observation of v1 before the delete, then the delete's invoke and
 // completion), runs v3_op_await_maintenance against node, and answers its record.
 func probeRun(t *testing.T, node *fakeNode, params map[string]string, seed func(h *tr.History)) (map[string]string, map[string]any, error) {
+	t.Helper()
+	return probeRunWith(t, node, params, seed)
+}
+
+// probeRunNode is probeRun against any runner, with the default seed.
+func probeRunNode(t *testing.T, node runner, params map[string]string) (map[string]string, map[string]any, error) {
+	t.Helper()
+	return probeRunWith(t, node, params, nil)
+}
+
+func probeRunWith(t *testing.T, node runner, params map[string]string, seed func(h *tr.History)) (map[string]string, map[string]any, error) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "history.jsonl")
 	h, err := tr.OpenHistory(path)
@@ -173,8 +185,12 @@ func TestAwaitMaintenanceRecordsTheObservations(t *testing.T) {
 	if tr0 != r["_delete_invoke"] || r["delete_complete_mono_ns"] != r["_delete_complete"] || span != obs-tr0 || span <= 0 || obs > r["_mono_ns"].(float64) {
 		t.Errorf("trigger %v (invoke %v), span %v, observed %v, record %v", tr0, r["_delete_invoke"], span, obs, r["_mono_ns"])
 	}
-	if tw, _ := r["trigger_wall_ns"].(float64); tw <= ns64(old) || tw > ns64(after) {
-		t.Errorf("trigger_wall_ns %v", r["trigger_wall_ns"])
+	// the trigger in the runner's wall clock, never labelled the holder's
+	if tw, _ := r["trigger_runner_wall_ns"].(float64); tw <= ns64(old) || tw > ns64(after) {
+		t.Errorf("trigger_runner_wall_ns %v", r["trigger_runner_wall_ns"])
+	}
+	if _, ok := r["trigger_wall_ns"]; ok {
+		t.Errorf("trigger_wall_ns is recorded: a runner time under a name that does not say whose clock (%v)", r)
 	}
 }
 
@@ -199,9 +215,10 @@ func TestAwaitMaintenanceNeverClaimsOnePass(t *testing.T) {
 	}
 }
 
-// started_after_invoke is ORDER, not cause: whether the pass that ended began after the delete's invoke. True when a
-// poll after the invoke saw the holder idle with nothing ended, or saw a pass running that started after it; false when
-// the end seen is before the invoke; else null with why.
+// started_after_invoke is ORDER, not cause: whether the pass that ended began after the delete's invoke. True only on
+// runner order: a poll after the invoke saw the holder idle with nothing ended, then a later poll saw the end. The
+// holder's start and end times are in its own clock (the holder may run on another node), not proven common with the
+// runner's, so an order read from them alone is null with why, never true or false.
 func TestAwaitMaintenanceStartedAfterInvoke(t *testing.T) {
 	firstPoll := func(h *tr.History) { deleteV1(h) }
 	for name, c := range map[string]struct {
@@ -210,24 +227,162 @@ func TestAwaitMaintenanceStartedAfterInvoke(t *testing.T) {
 		want  any
 	}{
 		"idle after the invoke, then the end":   {[]fakeAnswer{maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
-		"a pass started after the invoke":       {[]fakeAnswer{maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
+		"a pass started after the invoke":       {[]fakeAnswer{maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, nil},
 		"first-poll baseline idle, then an end": {[]fakeAnswer{maintStatus("P1", idle(4, old, "")), maintStatus("P1", idle(5, after+4000, ""))}, firstPoll, true},
-		"first-poll baseline, a start after":    {[]fakeAnswer{maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, firstPoll, true},
+		"first-poll baseline, a start after":    {[]fakeAnswer{maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, firstPoll, nil},
 		"already running before the invoke":     {[]fakeAnswer{maintStatus("P1", maintRunning(3, before, old, "")), maintStatus("P1", idle(4, after, ""))}, nil, nil},
 		"ended before the first poll":           {[]fakeAnswer{maintStatus("P1", idle(4, after, ""))}, nil, nil},
-		"an end before the invoke":              {[]fakeAnswer{maintStatus("P1", idle(4, before, ""))}, nil, false},
+		"an end before the invoke":              {[]fakeAnswer{maintStatus("P1", idle(4, before, ""))}, nil, nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", c.polls...), nil, c.seed)
 			if out["value"] != tr.OutcomeOK || r["started_after_invoke"] != c.want {
 				t.Fatalf("started_after_invoke %v, want %v: %v", r["started_after_invoke"], c.want, r)
 			}
-			if why, _ := r["started_after_invoke_why"].(string); why == "" {
-				t.Errorf("no started_after_invoke_why: %v", r)
+			why, _ := r["started_after_invoke_why"].(string)
+			if why == "" || c.want == nil && !strings.Contains(why, "not proven common") {
+				t.Errorf("started_after_invoke_why %q: %v", why, r)
 			}
 		})
 	}
 }
+
+// Offset-clock twins: the same causal order (a pass that starts and ends after the invoke) seen through a holder clock
+// 10 s behind or 10 s ahead of the runner's gives the same verdict: null with no runner-observed idle poll, true with
+// one (and an end that a slow clock puts before the invoke never beats it).
+func TestAwaitMaintenanceClockOffsetTwins(t *testing.T) {
+	for _, withIdle := range []bool{false, true} {
+		got := map[time.Duration]any{}
+		for _, off := range []time.Duration{-10 * time.Second, 10 * time.Second} {
+			// in real time the pass starts 2 s after now (after the delete's invoke, which the probe's seed records
+			// within milliseconds) and ends 4 us later; the holder reports both in its own clock, off from the runner's
+			start := time.Now().Add(2*time.Second).UnixNano() + int64(off)
+			polls := []fakeAnswer{maintStatus("P1", maintRunning(3, start, old, "")), maintStatus("P1", idle(4, start+4000, ""))}
+			if withIdle {
+				polls = append([]fakeAnswer{maintStatus("P1", idle(3, old, ""))}, polls...)
+			}
+			out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", polls...), nil, nil)
+			if out["value"] != tr.OutcomeOK {
+				t.Fatalf("offset %v: %v %v", off, out, r)
+			}
+			got[off] = r["started_after_invoke"]
+		}
+		want := any(nil)
+		if withIdle {
+			want = true
+		}
+		for off, v := range got {
+			if v != want {
+				t.Errorf("idle poll %v, holder clock %v: started_after_invoke %v, want %v (twins %v)", withIdle, off, v, want, got)
+			}
+		}
+	}
+}
+
+// A poll is an idle witness only with a valid boolean inProgress false (and currentStartNs 0, the product's idle), and a
+// running witness only with inProgress true and a positive currentStartNs. A poll without that is neither: it decides
+// no order and gives no start seen.
+func TestAwaitMaintenanceAPollWithoutAValidStateIsNoWitness(t *testing.T) {
+	bad := func(edit func(m map[string]any)) map[string]any {
+		m := idle(3, old, "")
+		edit(m)
+		return m
+	}
+	end := maintStatus("P1", idle(4, after+4000, ""))
+	// green reference: a valid idle poll, then the end
+	if out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", maintStatus("P1", idle(3, old, "")), end), nil, nil); out["value"] != tr.OutcomeOK || r["started_after_invoke"] != true {
+		t.Fatalf("the valid idle poll: %v %v", out, r)
+	}
+	for name, m := range map[string]map[string]any{
+		"inProgress missing":            bad(func(m map[string]any) { delete(m, "inProgress") }),
+		"inProgress null":               bad(func(m map[string]any) { m["inProgress"] = nil }),
+		"inProgress a string":           bad(func(m map[string]any) { m["inProgress"] = "false" }),
+		"inProgress a number":           bad(func(m map[string]any) { m["inProgress"] = 0 }),
+		"idle with a start":             bad(func(m map[string]any) { m["currentStartNs"] = after }),
+		"idle without currentStartNs":   bad(func(m map[string]any) { delete(m, "currentStartNs") }),
+		"running without a start":       bad(func(m map[string]any) { m["inProgress"] = true; delete(m, "currentStartNs") }),
+		"running with a zero start":     bad(func(m map[string]any) { m["inProgress"] = true }),
+		"running with a negative start": bad(func(m map[string]any) { m["inProgress"] = true; m["currentStartNs"] = -5 }),
+		"running with a string start":   bad(func(m map[string]any) { m["inProgress"] = true; m["currentStartNs"] = "7" }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", maintStatus("P1", m), end), nil, nil)
+			if out["value"] != tr.OutcomeOK || r["started_after_invoke"] != nil || r["observed_start_ns"] != nil || r["polls_without_state"] != 1.0 {
+				t.Fatalf("%v %v", out, r)
+			}
+			if why, _ := r["started_after_invoke_why"].(string); !strings.Contains(why, "no valid inProgress") {
+				t.Errorf("started_after_invoke_why %q", why)
+			}
+		})
+	}
+}
+
+// slowNode answers the status reads in turn, each after its delay; a stalled read answers only when its context ends
+// (or after 10 s, the control's own stop); ignoreCtx answers after the delay whatever the context.
+type slowRead struct {
+	delay            time.Duration
+	stall, ignoreCtx bool
+	a                fakeAnswer
+}
+
+type slowNode struct {
+	mu    sync.Mutex
+	reads []slowRead
+	n     int
+}
+
+func (s *slowNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	s.mu.Lock()
+	r := s.reads[min(s.n, len(s.reads)-1)]
+	s.n++
+	s.mu.Unlock()
+	switch {
+	case r.stall:
+		select {
+		case <-ctx.Done():
+			return "", "", -1, ctx.Err()
+		case <-time.After(10 * time.Second):
+			return "", "", -1, context.DeadlineExceeded
+		}
+	case r.ignoreCtx:
+		time.Sleep(r.delay)
+	default:
+		select {
+		case <-ctx.Done():
+			return "", "", -1, ctx.Err()
+		case <-time.After(r.delay):
+		}
+	}
+	return r.a.out, r.a.errOut, r.a.code, nil
+}
+
+func (s *slowNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return s.Run(ctx, cmd)
+}
+
+// within_seconds bounds every read: a read gets the time left to the bound, and an answer that comes after the bound
+// is not accepted (a late positive stays unknown); a stalled read ends at the bound.
+func TestAwaitMaintenanceReadsAreBoundedByTheProbeDeadline(t *testing.T) {
+	run := func(reads ...slowRead) (map[string]string, map[string]any, time.Duration) {
+		t0 := time.Now()
+		out, r, _ := probeRunNode(t, &slowNode{reads: reads}, map[string]string{"within_seconds": "1"})
+		return out, r, time.Since(t0)
+	}
+	quick := slowRead{a: maintStatus("P1", idle(3, old, ""))}
+	if out, r, _ := run(quick, slowRead{delay: 300 * time.Millisecond, a: maintStatus("P1", idle(4, after, ""))}); out["value"] != tr.OutcomeOK {
+		t.Errorf("a positive before the bound: %v %v", out, r)
+	}
+	if out, r, _ := run(slowRead{delay: 1500 * time.Millisecond, ignoreCtx: true, a: maintStatus("P1", idle(4, after, ""))}); out["value"] != tr.OutcomeUnknown ||
+		r["observed_end_ns"] != nil || !strings.Contains(fmtAny(r["why"]), "within 1s") {
+		t.Errorf("a positive read after the bound: %v %v", out, r)
+	}
+	out, r, took := run(slowRead{stall: true})
+	if out["value"] != tr.OutcomeUnknown || took > 5*time.Second || !strings.Contains(fmtAny(r["why"]), "within 1s") {
+		t.Errorf("a stalled read: %v after %v, %v", out, took, r)
+	}
+}
+
+func fmtAny(v any) string { s, _ := v.(string); return s }
 
 // A periodic pass and a delete's kick that the polls see alike are recorded alike: the record claims no cause.
 func TestAwaitMaintenanceAPeriodicPassTwinIsRecordedAlike(t *testing.T) {
