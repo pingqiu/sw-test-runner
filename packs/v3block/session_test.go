@@ -41,6 +41,8 @@ type sessionNode struct {
 	// caches are the npm cache listings, one per read, in order (the last repeats).
 	caches []string
 	ncache int
+	// dropFails makes the page cache drop fail (exit 1, permission denied).
+	dropFails bool
 }
 
 var sessionStepEnv = regexp.MustCompile(`STEP=([a-z0-9-]+)`)
@@ -51,6 +53,11 @@ func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int,
 	n.mu.Unlock()
 	switch {
 	case strings.HasPrefix(cmd, "mkdir -p "):
+		return "", "", 0, nil
+	case strings.Contains(cmd, "/proc/sys/vm/drop_caches"):
+		if n.dropFails {
+			return "", "sh: 1: cannot create /proc/sys/vm/drop_caches: Permission denied", 1, nil
+		}
 		return "", "", 0, nil
 	case strings.Contains(cmd, "/_cacache && "):
 		n.mu.Lock()
@@ -1473,5 +1480,60 @@ func TestSessionNpmCacheCheckedBeforeAndAfter(t *testing.T) {
 	}
 	if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"env.NPM_CACHE": "/x"})); err == nil {
 		t.Fatal("env.NPM_CACHE beside npm_cache: not refused")
+	}
+}
+
+// The before-hash reads every cache file, so npm ci would run warm: after
+// it and before the first step, the node's page cache is dropped (sync,
+// then 3 into /proc/sys/vm/drop_caches) and the run says cache_state cold
+// (session_inputs before, session_end). A drop that fails is not hidden:
+// cache_state warm with its reason, and the session goes on.
+func TestSessionCacheDroppedAfterTheHash(t *testing.T) {
+	node := &sessionNode{}
+	out, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, drop, step := -1, -1, -1
+	for i, c := range node.cmds {
+		switch {
+		case strings.Contains(c, "/_cacache && ") && hash < 0:
+			hash = i
+		case strings.Contains(c, "/proc/sys/vm/drop_caches"):
+			drop = i
+			if !strings.Contains(c, "sync && echo 3 > /proc/sys/vm/drop_caches") {
+				t.Errorf("the drop: %s", c)
+			}
+		case strings.Contains(c, "STEP=a ") && step < 0:
+			step = i
+		}
+	}
+	if !(hash >= 0 && hash < drop && drop < step) {
+		t.Fatalf("hash at %d, drop at %d, first step at %d: %v", hash, drop, step, node.cmds)
+	}
+	var before map[string]any
+	for _, r := range recs {
+		if r.Verb == "session_inputs" && r.Result["when"] == "before" {
+			before = r.Result
+		}
+	}
+	if before["cache_state"] != "cold" || sessionLast(t, recs, "session_end")["cache_state"] != "cold" || out["value"] != tr.OutcomeOK {
+		t.Fatalf("value %v before %v", out, before)
+	}
+	// A failed drop: warm, with its reason; the session still runs.
+	out, recs, err = sessionRunWith(t, &sessionNode{dropFails: true}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Verb == "session_inputs" && r.Result["when"] == "before" {
+			before = r.Result
+		}
+	}
+	end := sessionLast(t, recs, "session_end")
+	reason, _ := before["cache_state_reason"].(string)
+	if before["cache_state"] != "warm" || !strings.Contains(reason, "Permission denied") || end["cache_state"] != "warm" || end["cache_state_reason"] != reason ||
+		out["value"] != tr.OutcomeOK || end["steps_run"] != float64(1) {
+		t.Fatalf("value %v before %v end %v", out, before, end)
 	}
 }
