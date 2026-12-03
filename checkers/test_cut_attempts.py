@@ -992,7 +992,7 @@ class WritePauseSync(unittest.TestCase):
         self.assertIn("max in-pause sync 1500000 ns (cut CutSeq 6 (attempt 1))", f[0])
         self.assertIn("max CandidateVisits 64", f[0])
         self.assertIn("cut CutSeq 6 (attempt 1): pause 2000000 ns, sync 1500000 ns, pause-sync 500000 ns, PauseCandidateOps 0, "
-                      "CandidateVisits 40", f)
+                      "CandidateVisits 40, release not reported", f)
 
     def test_fail_wins_over_an_unknown_elsewhere(self):
         s = span((6, None), (7, 100))
@@ -1227,6 +1227,15 @@ class TailBound(unittest.TestCase):
             ca.main(["s", "c", "h", "v", "--tail-bound"])
 
 
+def run_wps(samples, pace_log=None):
+    """run_wp, with CA5's summary (what --write-pause-out writes) as a third element of its verdict."""
+    summ = {}
+    rows, v = ca.run("\n".join(samples), "\n".join(CLEAN_CLI), "\n".join(CLEAN_LINE), "v", pace_log, None, write_pause=True,
+                     summary=summ)
+    v["CA5"] = (v["CA5"][0], v["CA5"][1], summ)
+    return rows, v
+
+
 class WritePauseRelease(unittest.TestCase):
     """CA5 reports the barrier's release (LastCut.BarrierReleaseNs: the Unlock's wakes, the flusher hold's release and
     the flusher's wake, outside the guest pause) per cut and as the class max, with pause + release as a separate
@@ -1234,7 +1243,7 @@ class WritePauseRelease(unittest.TestCase):
     field (an older build) is "not reported" (null), never 0."""
 
     def test_release_reported_per_cut_and_in_the_summary(self):
-        _, v = run_wp(paused(3 * MS, sync=MS, release=250000), pace_log=LOADED)
+        _, v = run_wps(paused(3 * MS, sync=MS, release=250000), pace_log=LOADED)
         self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
         s = v["CA5"][2]
         self.assertEqual((s["cuts"][0]["barrier_release_ns"], s["cuts"][0]["pause_plus_release_ns"]), (250000, 3 * MS + 250000))
@@ -1244,7 +1253,7 @@ class WritePauseRelease(unittest.TestCase):
                             for f in v["CA5"][1]), v["CA5"][1])
 
     def test_absent_release_is_not_reported_never_zero(self):
-        _, v = run_wp(paused(3 * MS, sync=MS), pace_log=LOADED)
+        _, v = run_wps(paused(3 * MS, sync=MS), pace_log=LOADED)
         s = v["CA5"][2]
         self.assertIsNone(s["cuts"][0]["barrier_release_ns"])
         self.assertIsNone(s["cuts"][0]["pause_plus_release_ns"])
@@ -1258,7 +1267,7 @@ class WritePauseRelease(unittest.TestCase):
             s = paused(3 * MS, sync=MS)
             r = json.loads(s[-1])
             r["LastCut"]["BarrierReleaseNs"] = bad
-            out = run_wp(s[:-1] + [json.dumps(r)])[1]["CA5"]
+            out = run_wps(s[:-1] + [json.dumps(r)])[1]["CA5"]
             self.assertEqual(out[0], "PASS", bad)
             self.assertIsNone(out[2]["cuts"][0]["barrier_release_ns"], bad)
 
@@ -1268,9 +1277,9 @@ class WritePauseRelease(unittest.TestCase):
                  "work in the pause": dict(pause=MS, pops=3), "no sync": dict(pause=MS, sync=None)}
         for name, kw in cases.items():
             for pace_log in (None, LOADED):
-                base = run_wp(paused(**kw), pace_log=pace_log)[1]["CA5"]
+                base = run_wps(paused(**kw), pace_log=pace_log)[1]["CA5"]
                 for release in (0, 1, W, 100 * MS):
-                    got = run_wp(paused(release=release, **kw), pace_log=pace_log)[1]["CA5"]
+                    got = run_wps(paused(release=release, **kw), pace_log=pace_log)[1]["CA5"]
                     self.assertEqual(got[0], base[0], (name, release))
                     self.assertEqual(fails({"CA5": got}), fails({"CA5": base}), (name, release))
                     self.assertEqual(got[2]["complete"], base[2]["complete"], (name, release))
@@ -1288,7 +1297,7 @@ class WritePauseRelease(unittest.TestCase):
                 if rel is not None:
                     r["LastCut"]["BarrierReleaseNs"] = rel
                 out.append(json.dumps(r))
-            return run_wp(out)[1]["CA5"][2]["classes"]["idle"]
+            return run_wps(out)[1]["CA5"][2]["classes"]["idle"]
         m = two(300, 200)
         self.assertEqual((m["max_barrier_release_ns"], m["max_pause_plus_release_ns"]), (300, 310))
         m = two(300, None)

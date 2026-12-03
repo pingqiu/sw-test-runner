@@ -489,15 +489,16 @@ func awaitSample(ctx context.Context, node runner, out string, since float64, bo
 // keeps numbers of the last successful cut's own record (Chunk.Stats.LastCut), read with CutSeq (the cut they
 // belong to): BarrierPauseNs (the guest write pause), SyncNs (the device sync inside it), PauseCandidateOps
 // (per-candidate operations done in it) and CandidateVisits, and the pre-barrier sync's PreSyncNs, PreSyncRounds,
-// TailBytes and TailOverBound, as {"LastCut": {...}}; a field the status does not give is left out (a build without
-// the bounded pre-barrier sync gives no tail), and LastCut too when it gives none of them.
+// TailBytes and TailOverBound, and the barrier's release BarrierReleaseNs (outside the guest pause), as
+// {"LastCut": {...}}; a field the status does not give is left out (a build without the bounded pre-barrier sync
+// gives no tail, an older build no release), and LastCut too when it gives none of them.
 const samplePy = `import json,sys,time,urllib.request
 d=json.load(urllib.request.urlopen(sys.argv[1],timeout=3))
 c=((d.get("Volumes") or [{}])[0].get("Chunk") or {});s=c.get("Stats") or {}
 k=("Hydration","DirtyChunks","StagedChunks","AbsentChunks","KnownZeroChunks","CutsOK","CutsNoop","CutsFailed","CutsAborted","CutsRefused","CutSeq","PendingUnresolved","Reconciling","ReconcileDone","ReconcileTotal")
 r={"t":time.time(),"CurrentCut":c.get("CurrentCut")};r.update({x:s.get(x) for x in k})
 l=s.get("LastCut");l=l if isinstance(l,dict) else {}
-x={f:l[f] for f in ("BarrierPauseNs","SyncNs","PauseCandidateOps","CandidateVisits","PreSyncNs","PreSyncRounds","TailBytes","TailOverBound") if f in l}
+x={f:l[f] for f in ("BarrierPauseNs","SyncNs","PauseCandidateOps","CandidateVisits","PreSyncNs","PreSyncRounds","TailBytes","TailOverBound","BarrierReleaseNs") if f in l}
 if x:r["LastCut"]=x
 print(json.dumps(r,separators=(",",":")))`
 
