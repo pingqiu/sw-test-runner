@@ -52,7 +52,7 @@ func idle(passes int64, at int64, errText string) map[string]any {
 	return map[string]any{"passesOk": passes, "inProgress": false, "currentStartNs": 0, "lastPass": lastPass(at, errText)}
 }
 
-func running(passes int64, start int64, at int64, errText string) map[string]any {
+func maintRunning(passes int64, start int64, at int64, errText string) map[string]any {
 	return map[string]any{"passesOk": passes, "inProgress": true, "currentStartNs": start, "lastPass": lastPass(at, errText)}
 }
 
@@ -139,8 +139,8 @@ func ns64(n int64) float64 { return float64(n) }
 func TestAwaitMaintenanceRecordsTheObservations(t *testing.T) {
 	n := (&fakeNode{}).on("status/durable",
 		maintStatus("P1", idle(3, old, "")),
-		maintStatus("P1", running(3, after, old, "")),
-		maintStatus("P1", running(3, after, old, "")),
+		maintStatus("P1", maintRunning(3, after, old, "")),
+		maintStatus("P1", maintRunning(3, after, old, "")),
 		maintStatus("P1", idle(4, after+4000, "")))
 	out, r, err := probeRun(t, n, nil, nil)
 	if err != nil || out["value"] != tr.OutcomeOK || r == nil {
@@ -182,12 +182,12 @@ func TestAwaitMaintenanceRecordsTheObservations(t *testing.T) {
 // one attempt's, so no observation shows a single pass: never a pass duration, the observations as they are.
 func TestAwaitMaintenanceNeverClaimsOnePass(t *testing.T) {
 	cases := map[string][]fakeAnswer{
-		"one successful attempt (as it may look)":       {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))},
-		"failed A, then successful B between the polls": {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))},
-		"one failed attempt (as it may look)":           {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(3, after+4000, "busy: a cut session is open"))},
-		"failed A, then failed B between the polls":     {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(3, after+4000, "busy: a cut session is open"))},
-		"A running, then the end seen while B runs":     {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", running(3, after+9000, after+5000, "busy"))},
-		"counters of two attempts (clean, passesOk +2)": {maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(5, after+4000, ""))},
+		"one successful attempt (as it may look)":       {maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))},
+		"failed A, then successful B between the polls": {maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))},
+		"one failed attempt (as it may look)":           {maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(3, after+4000, "busy: a cut session is open"))},
+		"failed A, then failed B between the polls":     {maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(3, after+4000, "busy: a cut session is open"))},
+		"A running, then the end seen while B runs":     {maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", maintRunning(3, after+9000, after+5000, "busy"))},
+		"counters of two attempts (clean, passesOk +2)": {maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(5, after+4000, ""))},
 	}
 	for name, polls := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -210,10 +210,10 @@ func TestAwaitMaintenanceStartedAfterInvoke(t *testing.T) {
 		want  any
 	}{
 		"idle after the invoke, then the end":   {[]fakeAnswer{maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
-		"a pass started after the invoke":       {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
+		"a pass started after the invoke":       {[]fakeAnswer{maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, nil, true},
 		"first-poll baseline idle, then an end": {[]fakeAnswer{maintStatus("P1", idle(4, old, "")), maintStatus("P1", idle(5, after+4000, ""))}, firstPoll, true},
-		"first-poll baseline, a start after":    {[]fakeAnswer{maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, firstPoll, true},
-		"already running before the invoke":     {[]fakeAnswer{maintStatus("P1", running(3, before, old, "")), maintStatus("P1", idle(4, after, ""))}, nil, nil},
+		"first-poll baseline, a start after":    {[]fakeAnswer{maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, ""))}, firstPoll, true},
+		"already running before the invoke":     {[]fakeAnswer{maintStatus("P1", maintRunning(3, before, old, "")), maintStatus("P1", idle(4, after, ""))}, nil, nil},
 		"ended before the first poll":           {[]fakeAnswer{maintStatus("P1", idle(4, after, ""))}, nil, nil},
 		"an end before the invoke":              {[]fakeAnswer{maintStatus("P1", idle(4, before, ""))}, nil, false},
 	} {
@@ -232,7 +232,7 @@ func TestAwaitMaintenanceStartedAfterInvoke(t *testing.T) {
 // A periodic pass and a delete's kick that the polls see alike are recorded alike: the record claims no cause.
 func TestAwaitMaintenanceAPeriodicPassTwinIsRecordedAlike(t *testing.T) {
 	polls := func() *fakeNode {
-		return (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, "")))
+		return (&fakeNode{}).on("status/durable", maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, "")))
 	}
 	_, kicked, _ := probeRun(t, polls(), nil, nil)   // the delete's kick, as the run would assume
 	_, periodic, _ := probeRun(t, polls(), nil, nil) // the hourly timer's pass starting just after the delete
@@ -302,14 +302,14 @@ func TestAwaitMaintenanceHolderIdentity(t *testing.T) {
 	// with no baseline observation the first poll is the baseline: polls naming no process are still refused (else
 	// the polls would agree with each other on an empty identity)
 	for _, proc := range []string{"-", "null", ""} {
-		n := (&fakeNode{}).on("status/durable", maintStatus(proc, running(3, after, old, "")), maintStatus(proc, idle(4, after+4000, "")))
+		n := (&fakeNode{}).on("status/durable", maintStatus(proc, maintRunning(3, after, old, "")), maintStatus(proc, idle(4, after+4000, "")))
 		out, r, _ := probeRun(t, n, nil, func(h *tr.History) { deleteV1(h) })
 		if out["value"] != tr.OutcomeUnknown || r["pass_ns"] != nil {
 			t.Errorf("first-poll baseline, ProcessID %q: %v %v", proc, out, r)
 		}
 	}
 	// a pass seen running, then the end, from a process that changes in between: unknown, no duration
-	n := (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P2", idle(1, after+4000, "")))
+	n := (&fakeNode{}).on("status/durable", maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P2", idle(1, after+4000, "")))
 	out, r, _ := probeRun(t, n, nil, nil)
 	if out["value"] != tr.OutcomeUnknown || r["pass_ns"] != nil {
 		t.Fatalf("a replaced holder: %v %v", out, r)
@@ -317,7 +317,7 @@ func TestAwaitMaintenanceHolderIdentity(t *testing.T) {
 	// a baseline observation that names no process is not the baseline
 	for _, proc := range []any{nil, "", 7} {
 		seed := func(h *tr.History) { observeV1(proc)(h); deleteV1(h) }
-		n := (&fakeNode{}).on("status/durable", maintStatus("P1", running(3, after, old, "")), maintStatus("P1", idle(4, after+4000, "")))
+		n := (&fakeNode{}).on("status/durable", maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, "")))
 		out, r, _ := probeRun(t, n, nil, seed)
 		if out["value"] != tr.OutcomeOK || r["baseline_from"] != "first poll" {
 			t.Errorf("baseline process %v: %v %v", proc, out, r)
