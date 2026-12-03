@@ -6,8 +6,15 @@
   ended at 20:26:10Z after 4210.6 s). Its sampler stopped before the detach ended, so it has no terminal sample.
 - Small synthetic cuts, one defect each, and unreadable inputs of every kind.
 Each check must catch its defect, pass when the defect is absent, and answer UNKNOWN on evidence it cannot read."""
+import contextlib
 import datetime as dt
+import io
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -29,11 +36,20 @@ def logt(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y/%m/%d %H:%M:%S.%f")
 
 
-def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None, cuts_ok=None):
+def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None, cuts_ok=None, cut_seq=None, pause=None,
+           sync=None, pops=None, visits=None, tail=None, over=None, rounds=None, presync=None):
     cut = None if attempt is None else {"attempt": attempt, "phase": phase, "attempt_started_at": iso(start), "started_at": iso(start)}
     r = {"t": t, "CurrentCut": cut, "StagedChunks": staged, "DirtyChunks": dirty}
     if noop is not None:
         r["CutsNoop"], r["CutsOK"] = noop, cuts_ok
+    if cut_seq is not None:
+        r["CutSeq"] = cut_seq
+    # the sampler's LastCut fields, each absent when the status gave none
+    lc = {k: x for k, x in (("BarrierPauseNs", pause), ("SyncNs", sync), ("PauseCandidateOps", pops), ("CandidateVisits", visits),
+                            ("TailBytes", tail), ("TailOverBound", over), ("PreSyncRounds", rounds), ("PreSyncNs", presync))
+          if x is not None}
+    if lc:
+        r["LastCut"] = lc
     return json.dumps(r)
 
 
@@ -517,6 +533,696 @@ class SnapshotUnchanged(unittest.TestCase):
         # about that attempt's commit, so it stays UNKNOWN
         v = run(CLEAN, CLEAN_CLI, [head(T0 + 2.5, "snapshot-unchanged", 3, "idle", 1)])[1]
         self.assertEqual((v["CA1"][0], v["CA3"][0]), ("UNKNOWN", "UNKNOWN"))
+
+
+W = 4000000  # the write-pause budget the gate states, in ns
+
+
+def paused(pause, rise=1, seq=5, before=111, sync=0, pops=0, visits=None, tail=4096, over=False, rounds=1, presync=None):
+    """CLEAN with the cut counter: baseline CutSeq seq (its LastCut paused before), the attempt, then the terminal
+    sample with CutSeq seq + rise and that cut's pause."""
+    return [sample(T0, 0, 8, cut_seq=seq, pause=before, sync=0, pops=0), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=seq, pause=before, sync=0, pops=0),
+            sample(T0 + 4, 8, 0, cut_seq=seq + rise, pause=pause, sync=sync, pops=pops, visits=visits, tail=tail, over=over,
+                   rounds=rounds, presync=presync)]
+
+
+def run_wp(samples, cli=CLEAN_CLI, holder=CLEAN_LINE, pace_log=None, history=None):
+    return ca.run("\n".join(samples), "\n".join(cli), "\n".join(holder), "v", pace_log, history, write_pause=True)
+
+
+LOADED = pace((T0 + 2, 1000, "ok"))  # one acknowledged guest write inside [BEGIN, END]
+
+
+def fails(v):
+    """CA5's failing findings (a cut over the budget or with work in its pause), without its per-cut lines."""
+    return [f for f in v["CA5"][1] if " > " in f]
+
+
+class WritePause(unittest.TestCase):
+    """CA5: the guest write pause of each cut the holder counted in the window (Chunk.Stats CutSeq rising by one; that
+    sample's LastCut.BarrierPauseNs) is at most W; the cut is loaded when the guest load acknowledged a write inside
+    [BEGIN, END], else idle. A pause it cannot read is UNKNOWN, never PASS."""
+
+    def test_the_budget_is_the_gates_and_fixed(self):
+        self.assertEqual(ca.PAUSE_BUDGET_NS, W)
+
+    def test_over_w_under_load_fails(self):
+        _, v = run_wp(paused(W + 1), pace_log=LOADED)
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        f = v["CA5"][1][0]
+        for want in ("attempt 1", "loaded", "%d ns" % (W + 1), "CutSeq 6"):
+            self.assertIn(want, f)
+
+    def test_over_w_idle_fails(self):
+        _, v = run_wp(paused(W + 1))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("idle", v["CA5"][1][0])
+        self.assertIn("%d ns" % (W + 1), v["CA5"][1][0])
+
+    def test_exactly_w_passes_and_reports_the_max_per_class(self):
+        for pace_log, cls in ((LOADED, "loaded"), (None, "idle")):
+            _, v = run_wp(paused(W), pace_log=pace_log)
+            self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+            self.assertIn("%s: max %d ns over 1 cut" % (cls, W), v["CA5"][1][0])
+            # the other checks are judged as before
+            self.assertEqual({k: x for k, x in verdicts(v).items() if k != "CA5"},
+                             dict({"CA1": "PASS", "CA2": "PASS", "CA3": "PASS"}, **({"CA4": "PASS"} if pace_log else {})))
+
+    def test_an_absent_pause_is_unknown(self):
+        _, v = run_wp(paused(None))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("BarrierPauseNs", v["CA5"][1][0])
+        # present but not a non-negative integer is no reading either
+        for bad in (-1, "5", True, 1.5):
+            s = paused(5)
+            r = json.loads(s[-1])
+            r["LastCut"]["BarrierPauseNs"] = bad
+            self.assertEqual(run_wp(s[:-1] + [json.dumps(r)])[1]["CA5"][0], "UNKNOWN", bad)
+
+    def test_a_cut_seq_jump_of_two_is_unknown(self):
+        _, v = run_wp(paused(100, rise=2))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("rose 5 -> 7", v["CA5"][1][0])
+        # the cut that sample does show is still judged: over W is a proven FAIL
+        self.assertEqual(run_wp(paused(W + 1, rise=2))[1]["CA5"][0], "FAIL")
+
+    def test_loaded_or_idle_is_read_from_the_pace_log(self):
+        cases = (
+            (LOADED, "loaded"),
+            (pace((T0 - 30, 1000, "ok")), "idle"),        # the guest load acknowledged nothing inside the window
+            (pace((T0 + 2, 1000, "io_error")), "idle"),   # a failed write is no load on the barrier
+            (None, "idle"),                               # no guest load ran
+        )
+        for pace_log, cls in cases:
+            _, v = run_wp(paused(W + 1), pace_log=pace_log)
+            self.assertEqual(v["CA5"][0], "FAIL")
+            self.assertIn(", %s:" % cls, v["CA5"][1][0], pace_log)
+
+    def test_no_counted_cut_is_unknown(self):
+        # the command answered, but CutSeq never rose: no pause was measured
+        _, v = run_wp(paused(100, rise=0))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("did not rise", v["CA5"][1][0])
+
+    def test_an_absent_cut_seq_is_unknown(self):
+        s = paused(100)
+        self.assertEqual(run_wp([sample(T0, 0, 8)] + s[1:])[1]["CA5"][0], "UNKNOWN")
+        r = json.loads(s[-1])
+        r["CutSeq"] = None
+        self.assertEqual(run_wp(s[:-1] + [json.dumps(r)])[1]["CA5"][0], "UNKNOWN")
+
+    def test_a_cut_seq_reset_is_unknown(self):
+        s = paused(100, rise=1, seq=5)
+        r = json.loads(s[-1])
+        r["CutSeq"] = 1
+        self.assertEqual(run_wp(s[:-1] + [json.dumps(r)])[1]["CA5"][0], "UNKNOWN")
+
+    def test_no_terminal_or_baseline_sample_is_unknown(self):
+        self.assertEqual(run_wp(paused(100)[:2])[1]["CA5"][0], "UNKNOWN")
+        self.assertEqual(run_wp(paused(100)[1:])[1]["CA5"][0], "UNKNOWN")
+
+    def test_every_counted_cut_is_judged(self):
+        # two cuts in the window, each seen by a sample: the larger pause decides
+        two = [sample(T0, 0, 8, cut_seq=5, pause=1, sync=0, pops=0), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=5, pause=1, sync=0, pops=0),
+               sample(T0 + 3, 6, 8, cut_seq=6, pause=300, sync=0, pops=0), sample(T0 + 4, 8, 0, cut_seq=7, pause=W + 7, sync=0, pops=0)]
+        _, v = run_wp(two)
+        self.assertEqual(v["CA5"][0], "FAIL")
+        self.assertEqual(len(fails(v)), 1)  # one failing cut; every cut also has its per-cut line
+        self.assertIn("CutSeq 7", v["CA5"][1][0])
+        ok = two[:-1] + [sample(T0 + 4, 8, 0, cut_seq=7, pause=900, sync=0, pops=0)]
+        _, v = run_wp(ok)
+        self.assertEqual(v["CA5"][0], "PASS")
+        self.assertIn("idle: max 900 ns over 2 cuts", v["CA5"][1][0])
+
+    def test_an_unreadable_input_leaves_ca5_unknown(self):
+        _, v = run_wp(paused(100), cli=[])
+        self.assertEqual(v["CA5"][0], "UNKNOWN")
+
+    def test_a_stop_cannot_be_measured(self):
+        # a stop's holder exits after its commit: no sample after the cut can read its LastCut
+        _, v = ca.run("\n".join(STOP_SAMPLES), "\n".join(STOP_CLI), "\n".join(STOP_HOLDER), "v", None, history(), write_pause=True)
+        self.assertEqual(v["CA5"][0], "UNKNOWN")
+        self.assertEqual(v["CA3"][0], "PASS")
+
+    def test_without_the_flag_ca5_is_not_judged(self):
+        self.assertNotIn("CA5", run(paused(W + 1), CLEAN_CLI, CLEAN_LINE)[1])
+
+    def test_the_command_line_gates_on_ca5(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = {}
+            for name, text in (("s", "\n".join(paused(W + 1))), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE))):
+                files[name] = str(Path(d) / name)
+                Path(files[name]).write_text(text, encoding="utf-8")
+            argv = [files["s"], files["c"], files["h"], "v", "--write-pause", "--json", str(Path(d) / "out.json")]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ca.main(argv), 1)
+            self.assertIn("CA5 FAIL", out.getvalue())
+            self.assertEqual(json.loads((Path(d) / "out.json").read_text(encoding="utf-8"))["verdicts"]["CA5"]["verdict"], "FAIL")
+            Path(files["s"]).write_text("\n".join(paused(W)), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ca.main(argv), 0)
+
+
+def span(*readings):
+    """The baseline (CutSeq 5, an older pause), the attempt in progress, then one sample per reading (cut_seq, pause;
+    None leaves that field out), the last one the terminal sample."""
+    s = [sample(T0, 0, 8, cut_seq=5, pause=1, sync=0, pops=0), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=5, pause=1, sync=0, pops=0)]
+    for i, (seq, p) in enumerate(readings):
+        s.append(sample(T0 + 3 + i * 0.1 if i + 1 < len(readings) else T0 + 4, 6 if i + 1 < len(readings) else 8,
+                        8 if i + 1 < len(readings) else 0, cut_seq=seq, pause=p, sync=0, pops=0))
+    return s
+
+
+class WritePauseEveryCut(unittest.TestCase):
+    """CA5 judges every cut of the span, not only the last reading, and keeps every unknown it met."""
+
+    def test_an_earlier_cut_over_w_fails_though_the_last_is_within(self):
+        _, v = run_wp(span((6, W + 1), (7, 10)))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertEqual(len(fails(v)), 1)  # one failing cut; every cut also has its per-cut line
+        self.assertIn("cut CutSeq 6 (attempt 1), idle: barrier pause %d ns" % (W + 1), v["CA5"][1][0])
+
+    def test_the_reported_max_is_an_earlier_cut(self):
+        _, v = run_wp(span((6, W), (7, 10)))
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        self.assertIn("idle: max %d ns over 2 cuts (cut CutSeq 6 (attempt 1))" % W, v["CA5"][1][0])
+
+    def test_an_earlier_unreadable_cut_is_not_forgotten(self):
+        cases = {
+            "a missing pause": (span((6, None), (7, 10)), "cut CutSeq 6 (attempt 1): no LastCut.BarrierPauseNs"),
+            "a CutSeq gap": (span((7, 10), (8, 10)), "CutSeq rose 5 -> 7"),
+            "an absent CutSeq": (span((None, 10), (6, 10), (7, 10)), "CutSeq absent on the sample"),
+        }
+        for name, (s, want) in cases.items():
+            _, v = run_wp(s)
+            self.assertEqual(v["CA5"][0], "UNKNOWN", (name, v["CA5"]))
+            self.assertIn(want, v["CA5"][1][0], name)
+
+    def test_an_absent_cut_seq_does_not_hide_a_fail(self):
+        # one sample lost its CutSeq; a cut read elsewhere in the span paused over W: the proven FAIL wins, the unknown
+        # is still listed
+        _, v = run_wp(span((None, 10), (6, W + 1), (6, W + 1)))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6", v["CA5"][1][0])
+        self.assertTrue(any("CutSeq absent" in f for f in v["CA5"][1][1:]), v["CA5"])
+        # and the cut read across the lost sample is judged against the last readable one
+        _, v = run_wp(span((6, 10), (None, 10), (7, W + 1)))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 7", v["CA5"][1][0])
+
+
+SCENARIO = Path(__file__).resolve().parent.parent / "scenarios" / "public" / "chunk-lifecycle.yaml"
+CHECKER = Path(__file__).resolve().parent / "cut_attempts.py"
+
+
+def judge_cmd(text):
+    """The chunk-lifecycle judge step that runs cut_attempts.py: its cmd block, dedented (the scenario's own text)."""
+    lines = text.splitlines()
+    at = [i for i, l in enumerate(lines) if l.strip() == 'env.CHECK: "{{ runner_src }}/checkers/cut_attempts.py"']
+    assert len(at) == 1, "exactly one judge step runs cut_attempts.py, found %d" % len(at)
+    i = next(j for j in range(at[0], len(lines)) if lines[j].strip() == "cmd: |")
+    indent = len(lines[i]) - len(lines[i].lstrip())
+    body = []
+    for l in lines[i + 1:]:
+        if l.strip() and len(l) - len(l.lstrip()) <= indent:
+            break
+        body.append(l)
+    cut = min(len(l) - len(l.lstrip()) for l in body if l.strip())
+    return "\n".join(l[cut:] for l in body) + "\n"
+
+
+def run_bash(bash, cmd, env, timeout=120):
+    """bash -c CMD in a process group of its own; at the timeout the whole group is killed (the step's python and
+    anything else it started), not bash alone, and the test fails."""
+    if os.name == "nt":
+        p = subprocess.Popen([bash, "-c", cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    else:
+        p = subprocess.Popen([bash, "-c", cmd], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            # Git bash's own children are not in the Windows process tree: bash is killed, and the pipes are not
+            # waited on past a short grace (a child still holding them ends on its own)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            try:
+                p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            import signal
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+        raise AssertionError("the judge step did not end within %d s: its process group was killed" % timeout)
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
+def git_bash():
+    """A POSIX bash; on Windows only Git's (the System32 one is the WSL launcher, never used here)."""
+    b = shutil.which("bash")
+    if b is None or (os.name == "nt" and "system32" in b.lower()):
+        return None
+    return b
+
+
+def posix(p):
+    return str(p).replace("\\", "/")
+
+
+# The four windows as the scenario judges them, each passing every check: the source's and the target's first
+# snapshot (the source's beside the guest load), then each one's stop, 100 s later. The holder log of a volume holds
+# its snapshot's and its stop's lines.
+S = T0 + 100  # the stops' baseline
+
+
+SHA = "0123456789abcdef0123456789abcdef01234567"  # the product commit the seeded build receipt names
+SIZE = 64 * (1 << 30)  # the size the seeded source was created at
+
+
+def stop_history():
+    recs = [{"seq": 1, "kind": "invoke", "verb": "create", "volume": "src", "args": {"size_bytes": SIZE}},
+            {"seq": 2, "kind": "complete", "of": 1, "verb": "create", "volume": "src", "outcome": "ok"},
+            {"seq": 3, "kind": "invoke", "verb": "restore", "volume": "tgt", "args": {"source": "src", "snapshot": "s1"}},
+            {"seq": 4, "kind": "complete", "of": 3, "verb": "restore", "volume": "tgt", "outcome": "ok"}]
+    for vol in ("tgt", "src"):
+        n = len(recs)
+        recs += [{"seq": n + 1, "kind": "observe", "verb": "observe", "volume": vol, "result": {"head": LIVE}},
+                 {"seq": n + 2, "kind": "invoke", "verb": "stop", "volume": vol, "args": {"server": "a-" + vol, "epoch": 1}},
+                 {"seq": n + 3, "kind": "complete", "of": n + 2, "verb": "stop", "volume": vol, "outcome": "ok",
+                  "result": {"sealed_gen": 9, "bracket_begin": "%f" % (S + 1)}},
+                 {"seq": n + 4, "kind": "observe", "verb": "observe", "volume": vol, "result": {"head": DETACHED}}]
+    recs.append({"seq": len(recs) + 1, "kind": "end"})
+    return "\n".join(json.dumps(r) for r in recs)
+
+
+def judge_files(work, src_first, tgt_first):
+    io_, vol = work / "io", work / "vol"
+    io_.mkdir()
+    vol.mkdir()
+    for v, first in (("src", src_first), ("tgt", tgt_first)):
+        (io_ / ("%s.first.jsonl" % v)).write_text("\n".join(first) + "\n", encoding="utf-8")
+        (io_ / ("%s.first.progress" % v)).write_text("\n".join(CLEAN_CLI) + "\n", encoding="utf-8")
+        (io_ / ("%s.detach.jsonl" % v)).write_text(sample(S, 0, 8) + "\n", encoding="utf-8")
+        stop_cli = bracket(S + 1, S + 1.2, middle=["%f sealed HEAD generation: 9" % (S + 1.15)])
+        (io_ / ("%s.detach.progress" % v)).write_text("\n".join(stop_cli) + "\n", encoding="utf-8")
+        holder = [line(T0 + 3, 8, "", volume=v), stop_line(S + 1.05, 8).replace('volume="v"', 'volume="%s"' % v),
+                  '%s layout: HEAD write level=INFO volume="%s-1234abcd" gen=8->9 head_write=commit epoch=1' % (logt(S + 1.1), v)]
+        (vol / ("a-%s.r1.log" % v)).write_text("\n".join(holder) + "\n", encoding="utf-8")
+    (io_ / "src.pace.log").write_text(LOADED + "\n", encoding="utf-8")
+    (io_ / "build.txt").write_text("product %s dirty=0\nrunner %s dirty=0\np0 none\n" % (SHA, SHA[::-1]), encoding="utf-8")
+
+
+@unittest.skipIf(git_bash() is None, "no POSIX bash to run the scenario's judge step")
+class ScenarioJudge(unittest.TestCase):
+    """chunk-lifecycle's judge step, run as the scenario writes it: both first snapshots are judged with --write-pause
+    (CA5), the stops without it, and a CA5 that does not pass fails the step."""
+
+    def judge(self, src_first, tgt_first, yaml_text=None):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            work, art, shim = d / "work", d / "art", d / "bin"
+            for p in (work, art, shim):
+                p.mkdir()
+            judge_files(work, src_first, tgt_first)
+            (d / "history.jsonl").write_text(stop_history() + "\n", encoding="utf-8")
+            # python3 is this interpreter; the checker is a recording wrapper of the real one (same arguments, its exit)
+            (shim / "python3").write_text('#!/bin/sh\nexec "%s" "$@"\n' % posix(sys.executable), encoding="utf-8")
+            os.chmod(shim / "python3", 0o755)
+            calls = d / "calls.jsonl"
+            wrapper = d / "check.py"
+            wrapper.write_text(
+                "import json, sys\nsys.path.insert(0, %r)\nimport cut_attempts\n"
+                "open(%r, 'a', encoding='utf-8').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(cut_attempts.main(sys.argv[1:]))\n" % (posix(CHECKER.parent), posix(calls)), encoding="utf-8")
+            env = dict(os.environ, WORK=posix(work), ART=posix(art), HIST=posix(d / "history.jsonl"), CHECK=posix(wrapper))
+            env["PATH"] = str(shim) + os.pathsep + env.get("PATH", "")
+            cmd = judge_cmd(yaml_text if yaml_text is not None else SCENARIO.read_text(encoding="utf-8"))
+            p = run_bash(git_bash(), cmd, env)
+            argv = [json.loads(l) for l in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
+            # the CA5 summaries the step left in its artifacts (pause_flatness.py's input)
+            self.summaries = {f.name: json.loads(f.read_text(encoding="utf-8")) for f in art.glob("*.pause.json")}
+            return p.returncode, p.stdout + p.stderr, {" ".join(a[3:4] + [Path(a[0]).name.split(".")[1]]): a for a in argv}
+
+    def test_the_first_snapshots_carry_write_pause_and_the_stops_do_not(self):
+        rc, out, calls = self.judge(paused(W, before=1), paused(W, before=1))
+        self.assertEqual(sorted(calls), ["src detach", "src first", "tgt detach", "tgt first"], out)
+        for k in ("src first", "tgt first"):
+            self.assertIn("--write-pause", calls[k], k)
+            self.assertIn("--tail-bound", calls[k], k)
+        for k in ("src detach", "tgt detach"):
+            self.assertNotIn("--write-pause", calls[k], k)
+            self.assertNotIn("--tail-bound", calls[k], k)
+            self.assertIn("--stop", calls[k], k)
+        self.assertIn("--pace-log", calls["src first"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("CA5 PASS"), 2, out)
+        # each first snapshot leaves its CA5 summary in the artifacts, for the cross-run flatness check
+        for k, v in (("src first", "src"), ("tgt first", "tgt")):
+            i = calls[k].index("--write-pause-out")
+            self.assertTrue(calls[k][i + 1].endswith("/%s.first.pause.json" % v), calls[k])
+        self.assertEqual({n: (x["class"], x["verdict"], x["complete"]) for n, x in self.summaries.items()},
+                         {"src.first.pause.json": ("loaded", "PASS", True), "tgt.first.pause.json": ("idle", "PASS", True)})
+        # each summary carries the run's own size and product, from its history and its build receipt (the row-1 gate's
+        # cohort evidence)
+        for n, x in self.summaries.items():
+            self.assertEqual((x["run"]["size_bytes"], x["run"]["product"], x["run"]["product_dirty"]), (SIZE, SHA, 0), (n, x["run"]))
+
+    def test_a_ca5_that_does_not_pass_fails_the_step(self):
+        ok = paused(W, before=1)
+        for name, src, tgt, want in (("src over W", paused(W + 1), ok, "CA5 FAIL"),
+                                     ("tgt over W", ok, paused(W + 1), "CA5 FAIL"),
+                                     ("src pause absent", paused(None), ok, "CA5 UNKNOWN"),
+                                     ("tgt CutSeq jump", ok, paused(100, rise=2), "CA5 UNKNOWN"),
+                                     ("tgt pause-sync over W", ok, paused(7 * MS, sync=2 * MS), "CA5 FAIL"),
+                                     ("src PauseCandidateOps", paused(100, pops=3), ok, "CA5 FAIL"),
+                                     ("src SyncNs absent", paused(100, sync=None), ok, "CA5 UNKNOWN"),
+                                     # one cut, one field absent: only its own predicate is unknown
+                                     ("src timing over W, no ops", paused(7 * MS, sync=2 * MS, pops=None), ok, "CA5 FAIL"),
+                                     ("tgt ops 3, no sync", ok, paused(100, sync=None, pops=3), "CA5 FAIL"),
+                                     ("src timing within W, no ops", paused(MS, sync=MS // 2, pops=None), ok, "CA5 UNKNOWN"),
+                                     # the pre-barrier tail (--tail-bound)
+                                     ("src tail over the bound", paused(100, tail=TAIL + 1), ok, "CA5 FAIL"),
+                                     ("tgt TailOverBound", ok, paused(100, over=True), "CA5 FAIL"),
+                                     ("src no tail fields", paused(100, tail=None, over=None), ok, "CA5 UNKNOWN")):
+            rc, out, _ = self.judge(src, tgt)
+            self.assertNotEqual(rc, 0, (name, out))
+            self.assertIn(want, out, name)
+            self.assertEqual([l.split(":")[0] for l in out.splitlines() if l.startswith("CA") and "PASS" not in l.split(":")[0]],
+                             [want], (name, out))
+
+    def test_a_total_over_w_by_the_sync_only_passes_the_step(self):
+        rc, out, _ = self.judge(paused(7 * MS, sync=5 * MS), paused(W, before=1))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.count("CA5 PASS"), 2, out)
+        self.assertIn("total over W by the in-pause sync only", out)
+
+    def test_without_the_flag_line_the_control_is_red(self):
+        # the control's own check: the scenario with its --write-pause line removed judges no CA5 at all
+        text = SCENARIO.read_text(encoding="utf-8")
+        flag = ('            [ "$2" = first ] && pace="$pace --write-pause --tail-bound --write-pause-out $ART/$1.first.pause.json '
+                '--history $HIST --build $WORK/io/build.txt"\n')
+        self.assertEqual(text.count(flag), 1)
+        rc, out, calls = self.judge(paused(W + 1), paused(W + 1), text.replace(flag, ""))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("CA5", out)
+        self.assertNotIn("--write-pause", calls["src first"])
+
+
+MS = 1000000
+
+
+class WritePauseSync(unittest.TestCase):
+    """CA5 per cut, on its own LastCut: (b) BarrierPauseNs - SyncNs <= W, idle and loaded; (c) SyncNs reported on its
+    own, and a total over W whose excess is all SyncNs is a named finding, not a FAIL; (a) PauseCandidateOps 0 on every
+    cut. A counted cut without SyncNs or PauseCandidateOps is UNKNOWN."""
+
+    def test_a_total_over_w_by_the_in_pause_sync_only_passes_with_its_finding(self):
+        _, v = run_wp(paused(7 * MS, sync=5 * MS), pace_log=LOADED)
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        lines = [f for f in v["CA5"][1] if "total over W by the in-pause sync only" in f]
+        self.assertEqual(len(lines), 1, v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), loaded: total over W by the in-pause sync only: pause 7000000 ns, "
+                      "sync 5000000 ns, pause-sync 2000000 ns", lines[0])
+
+    def test_pause_minus_sync_over_w_fails(self):
+        for pace_log, cls in ((LOADED, "loaded"), (None, "idle")):
+            _, v = run_wp(paused(7 * MS, sync=2 * MS), pace_log=pace_log)
+            self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+            self.assertIn("cut CutSeq 6 (attempt 1), %s: barrier pause 7000000 ns minus in-pause sync 2000000 ns = 5000000 ns > "
+                          "4000000 ns" % cls, v["CA5"][1][0])
+        # the boundary: pause - sync exactly W passes, with the sync-only finding
+        _, v = run_wp(paused(W + 3 * MS, sync=3 * MS))
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        self.assertTrue(any("in-pause sync only" in f for f in v["CA5"][1]))
+        self.assertEqual(run_wp(paused(W + 3 * MS + 1, sync=3 * MS))[1]["CA5"][0], "FAIL")
+
+    def test_per_candidate_work_in_the_pause_fails(self):
+        _, v = run_wp(paused(100, pops=3))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), idle: PauseCandidateOps 3 > 0", v["CA5"][1][0])
+
+    def test_an_absent_sync_is_unknown(self):
+        _, v = run_wp(paused(100, sync=None))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("no LastCut.SyncNs", v["CA5"][1][0])
+
+    def test_absent_pause_candidate_ops_is_unknown(self):
+        _, v = run_wp(paused(100, pops=None))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("no LastCut.PauseCandidateOps", v["CA5"][1][0])
+
+    def test_a_sync_longer_than_its_pause_is_unknown(self):
+        # the sync is measured inside the pause: a larger one is no reading of this pause
+        _, v = run_wp(paused(100, sync=200))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("SyncNs 200 ns above its BarrierPauseNs 100 ns", v["CA5"][1][0])
+
+    def test_sync_is_reported_per_cut_and_as_the_class_max(self):
+        two = span((6, 2 * MS), (7, 3 * MS))
+        r6, r7 = json.loads(two[2]), json.loads(two[3])
+        r6["LastCut"].update(SyncNs=1500000, CandidateVisits=40)
+        r7["LastCut"].update(SyncNs=500000, CandidateVisits=64)
+        _, v = run_wp(two[:2] + [json.dumps(r6), json.dumps(r7)])
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        f = v["CA5"][1]
+        self.assertIn("idle: max 2500000 ns over 2 cuts (cut CutSeq 7 (attempt unsampled)), pause minus in-pause sync", f[0])
+        self.assertIn("max in-pause sync 1500000 ns (cut CutSeq 6 (attempt 1))", f[0])
+        self.assertIn("max CandidateVisits 64", f[0])
+        self.assertIn("cut CutSeq 6 (attempt 1): pause 2000000 ns, sync 1500000 ns, pause-sync 500000 ns, PauseCandidateOps 0, "
+                      "CandidateVisits 40", f)
+
+    def test_fail_wins_over_an_unknown_elsewhere(self):
+        s = span((6, None), (7, 100))
+        r = json.loads(s[3])
+        r["LastCut"]["PauseCandidateOps"] = 2
+        _, v = run_wp(s[:3] + [json.dumps(r)])
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("PauseCandidateOps 2 > 0", v["CA5"][1][0])
+        self.assertTrue(any("no LastCut.BarrierPauseNs" in x for x in v["CA5"][1]))
+
+    def test_the_summary_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            def cli(samples, extra=()):
+                files = []
+                for name, text in (("s", "\n".join(samples)), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE)), ("p", LOADED)):
+                    (d / name).write_text(text, encoding="utf-8")
+                    files.append(str(d / name))
+                argv = files[:3] + ["v", "--pace-log", files[3], "--write-pause", "--write-pause-out", str(d / "pause.json")] + list(extra)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = ca.main(argv)
+                return rc, json.loads((d / "pause.json").read_text(encoding="utf-8"))
+            rc, out = cli(paused(7 * MS, sync=5 * MS, visits=12))
+            self.assertEqual(rc, 0)
+            self.assertEqual((out["check"], out["verdict"], out["class"], out["complete"], out["budget_ns"]), ("CA5", "PASS", "loaded", True, W))
+            self.assertEqual(out["classes"], {"loaded": {"cuts": 1, "max_pause_minus_sync_ns": 2 * MS, "max_sync_ns": 5 * MS,
+                                                         "max_pause_ns": 7 * MS, "max_pause_candidate_ops": 0, "max_candidate_visits": 12}})
+            # a FAIL still carries its numbers; an UNKNOWN carries none (no class to compare)
+            rc, out = cli(paused(7 * MS, sync=2 * MS))
+            self.assertEqual((rc, out["verdict"], out["complete"], out["classes"]["loaded"]["max_pause_minus_sync_ns"]), (1, "FAIL", True, 5 * MS))
+            self.assertEqual(out["classes"]["loaded"]["max_candidate_visits"], None)
+            rc, out = cli(paused(100, sync=None))
+            self.assertEqual((rc, out["verdict"], out["complete"], out["classes"]), (1, "UNKNOWN", False, {}))
+            rc, out = cli(paused(100), extra=())
+            # without --write-pause there is no CA5 to summarize: the option is refused
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause-out", str(d / "x.json")])
+
+
+
+class WritePausePartialFields(unittest.TestCase):
+    """CA5's two predicates of one cut are judged apart: the timing (BarrierPauseNs and SyncNs) and the candidate work
+    (PauseCandidateOps). A field absent makes only its own predicate unknown (kept as a finding); either proven FAIL
+    wins."""
+
+    def test_a_timing_fail_is_not_hidden_by_absent_ops(self):
+        _, v = run_wp(paused(7 * MS, sync=2 * MS, pops=None))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("barrier pause 7000000 ns minus in-pause sync 2000000 ns = 5000000 ns > 4000000 ns", v["CA5"][1][0])
+        self.assertTrue(any("cut CutSeq 6 (attempt 1): no LastCut.PauseCandidateOps" in f for f in v["CA5"][1]), v["CA5"])
+
+    def test_an_in_budget_timing_without_ops_is_unknown(self):
+        _, v = run_wp(paused(MS, sync=MS // 2, pops=None))
+        self.assertEqual(v["CA5"][0], "UNKNOWN", v["CA5"])
+        self.assertIn("no LastCut.PauseCandidateOps", v["CA5"][1][0])
+
+    def test_a_candidate_work_fail_is_not_hidden_by_an_unread_timing(self):
+        for name, s in (("no sync", paused(100, sync=None, pops=3)), ("no pause", paused(None, pops=3)),
+                        ("sync above the pause", paused(100, sync=200, pops=3))):
+            _, v = run_wp(s)
+            self.assertEqual(v["CA5"][0], "FAIL", (name, v["CA5"]))
+            self.assertIn("cut CutSeq 6 (attempt 1), idle: PauseCandidateOps 3 > 0", v["CA5"][1][0], name)
+            self.assertTrue(any("cut CutSeq 6" in f and ("no LastCut." in f or "above its BarrierPauseNs" in f)
+                                for f in v["CA5"][1][1:]), (name, v["CA5"]))
+
+    def test_partial_fields_through_the_command_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for name, s, rc, want in (("timing over W, no ops", paused(7 * MS, sync=2 * MS, pops=None), 1, "CA5 FAIL"),
+                                      ("timing within W, no ops", paused(MS, sync=MS // 2, pops=None), 1, "CA5 UNKNOWN"),
+                                      ("ops 3, no sync", paused(100, sync=None, pops=3), 1, "CA5 FAIL")):
+                for n, text in (("s", "\n".join(s)), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE))):
+                    (d / n).write_text(text, encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause"]), rc, name)
+                self.assertIn(want, out.getvalue(), name)
+
+
+class RunIdentity(unittest.TestCase):
+    """--history and --build put the run's own size and product into the CA5 summary: the size the volume was created
+    at (its one create with outcome ok; a restore target's is its source's), and the product commit of the run's build
+    receipt (io/build.txt: "product <sha> dirty=<n>")."""
+
+    def summary_of(self, hist, build, volume="v"):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for n, text in (("s", "\n".join(paused(W))), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE)),
+                            ("hist", hist), ("build", build)):
+                (d / n).write_text(text, encoding="utf-8")
+            argv = [str(d / "s"), str(d / "c"), str(d / "h"), volume, "--write-pause", "--write-pause-out", str(d / "o.json"),
+                    "--history", str(d / "hist"), "--build", str(d / "build")]
+            with contextlib.redirect_stdout(io.StringIO()):
+                ca.main(argv)
+            return json.loads((d / "o.json").read_text(encoding="utf-8"))["run"]
+
+    @staticmethod
+    def hist(*ops):
+        recs = []
+        for verb, vol, args, outcome in ops:
+            recs.append({"seq": len(recs) + 1, "kind": "invoke", "verb": verb, "volume": vol, "args": args})
+            recs.append({"seq": len(recs) + 1, "kind": "complete", "of": len(recs), "verb": verb, "volume": vol, "outcome": outcome})
+        recs.append({"seq": len(recs) + 1, "kind": "end"})
+        return "\n".join(json.dumps(r) for r in recs)
+
+    BUILD = "product %s dirty=0\nrunner %s dirty=0\n" % (SHA, SHA)
+
+    def test_the_summary_records_the_runs_size_and_product(self):
+        run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok")), self.BUILD)
+        self.assertEqual((run["volume"], run["size_bytes"], run["product"], run["product_dirty"]), ("v", SIZE, SHA, 0), run)
+        self.assertEqual(run["errors"], [])
+
+    def test_a_restore_targets_size_is_its_sources(self):
+        h = self.hist(("create", "src", {"size_bytes": SIZE}, "ok"), ("restore", "tgt", {"source": "src", "snapshot": "s1"}, "ok"))
+        run = self.summary_of(h, self.BUILD, volume="tgt")
+        self.assertEqual(run["size_bytes"], SIZE, run)
+
+    def test_missing_or_ambiguous_records_leave_the_identity_unset(self):
+        for name, h in (("no create", self.hist()),
+                        ("only a refused create", self.hist(("create", "v", {"size_bytes": SIZE}, "refused"))),
+                        ("two ok creates", self.hist(("create", "v", {"size_bytes": SIZE}, "ok"), ("create", "v", {"size_bytes": 2 * SIZE}, "ok"))),
+                        ("no size", self.hist(("create", "v", {}, "ok")))):
+            run = self.summary_of(h, self.BUILD)
+            self.assertIsNone(run["size_bytes"], name)
+            self.assertTrue(run["errors"], name)
+        # a refused create beside the ok one (chunk-lifecycle's reserved-name step) does not count
+        run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok"), ("create", "v", {"size_bytes": SIZE}, "refused")), self.BUILD)
+        self.assertEqual(run["size_bytes"], SIZE, run)
+        for build in ("runner %s dirty=0\n" % SHA, "product nothex dirty=0\n", "product %s dirty=0\nproduct %s dirty=0\n" % (SHA, SHA)):
+            run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok")), build)
+            self.assertIsNone(run["product"], build)
+            self.assertTrue(run["errors"], build)
+        run = self.summary_of(self.hist(("create", "v", {"size_bytes": SIZE}, "ok")), "product %s dirty=3\n" % SHA)
+        self.assertEqual((run["product"], run["product_dirty"]), (SHA, 3))
+
+    def test_the_records_need_the_summary(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ca.main(["s", "c", "h", "v", "--write-pause", "--history", "x"])
+
+
+
+TAIL = 1 << 20  # the product's preSyncTailBound
+
+
+def run_tb(samples, pace_log=None):
+    return ca.run("\n".join(samples), "\n".join(CLEAN_CLI), "\n".join(CLEAN_LINE), "v", pace_log, None, write_pause=True,
+                  tail_bound=True)
+
+
+class TailBound(unittest.TestCase):
+    """CA5 with --tail-bound: per cut, the pre-barrier tail the pause's own sync flushes (LastCut.TailBytes) is at most
+    TAIL_BOUND_BYTES and the product did not flag it over its bound (LastCut.TailOverBound); a cut without either field
+    (a build without the bounded pre-sync) is UNKNOWN, never PASS. Its own predicate: the timing and candidate-work
+    predicates stand beside it, and a FAIL of any wins."""
+
+    def test_the_bound_is_the_products(self):
+        self.assertEqual(ca.TAIL_BOUND_BYTES, TAIL)
+
+    def test_a_tail_over_the_bound_fails(self):
+        _, v = run_tb(paused(100, tail=TAIL + 1), pace_log=LOADED)
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), loaded: TailBytes 1048577 > 1048576", v["CA5"][1][0])
+
+    def test_tail_over_bound_set_fails(self):
+        # the product's own flag fails the cut whatever the bytes say
+        _, v = run_tb(paused(100, tail=1000, over=True))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), idle: TailOverBound set (TailBytes 1000)", v["CA5"][1][0])
+
+    def test_absent_tail_fields_are_unknown(self):
+        for name, kw in (("no fields (a build without the fix)", dict(tail=None, over=None)), ("no TailBytes", dict(tail=None)),
+                         ("no TailOverBound", dict(over=None)), ("a TailOverBound that is not a boolean", dict(over=0))):
+            _, v = run_tb(paused(100, **kw))
+            self.assertEqual(v["CA5"][0], "UNKNOWN", (name, v["CA5"]))
+            self.assertTrue(any("cut CutSeq 6" in f and "tail is unread" in f for f in v["CA5"][1]), (name, v["CA5"]))
+
+    def test_at_the_bound_passes_and_reports_rounds_and_tail(self):
+        _, v = run_tb(paused(100, tail=TAIL, rounds=3), pace_log=LOADED)
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        self.assertIn("max TailBytes 1048576 (cut CutSeq 6 (attempt 1)), max PreSyncRounds 3", v["CA5"][1][0])
+        self.assertTrue(any(f.startswith("cut CutSeq 6 (attempt 1): ") and "PreSyncRounds 3, TailBytes 1048576" in f
+                            for f in v["CA5"][1]), v["CA5"])
+
+    def test_the_tail_is_its_own_predicate(self):
+        # a timing FAIL stands with the tail unread, and a tail FAIL stands with the timing or candidate work unread
+        _, v = run_tb(paused(7 * MS, sync=2 * MS, tail=None, over=None))
+        self.assertEqual(v["CA5"][0], "FAIL")
+        self.assertIn("minus in-pause sync", v["CA5"][1][0])
+        for kw in (dict(sync=None), dict(pops=None), dict(pause=None)):
+            args = dict(pause=100, tail=TAIL + 1)
+            args.update(kw)
+            pause = args.pop("pause")
+            _, v = run_tb(paused(pause, **args))
+            self.assertEqual(v["CA5"][0], "FAIL", (kw, v["CA5"]))
+            self.assertTrue(any("TailBytes 1048577 > 1048576" in f for f in v["CA5"][1]), (kw, v["CA5"]))
+
+    def test_without_the_flag_the_tail_is_not_judged(self):
+        self.assertEqual(run_wp(paused(100, tail=None, over=None))[1]["CA5"][0], "PASS")
+        self.assertEqual(run_wp(paused(100, tail=TAIL + 1, over=True))[1]["CA5"][0], "PASS")
+
+    def test_the_tail_does_not_make_the_window_incomplete(self):
+        # flatness reads the timing: a cut whose timing and candidate work were read is complete even with no tail
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for n, text in (("s", "\n".join(paused(100, tail=None, over=None))), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE))):
+                (d / n).write_text(text, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause", "--tail-bound",
+                                          "--write-pause-out", str(d / "o.json")]), 1)
+            self.assertIn("CA5 UNKNOWN", out.getvalue())
+            o = json.loads((d / "o.json").read_text(encoding="utf-8"))
+            self.assertEqual((o["complete"], o["classes"]["idle"]["max_tail_bytes"], o["classes"]["idle"]["any_tail_over_bound"]),
+                             (True, None, None))
+
+    def test_the_summary_carries_the_tail(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for n, text in (("s", "\n".join(paused(100, tail=5000, rounds=2, presync=900))), ("c", "\n".join(CLEAN_CLI)),
+                            ("h", "\n".join(CLEAN_LINE))):
+                (d / n).write_text(text, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause", "--tail-bound",
+                                          "--write-pause-out", str(d / "o.json")]), 0)
+            o = json.loads((d / "o.json").read_text(encoding="utf-8"))
+            m = o["classes"]["idle"]
+            self.assertEqual((m["max_tail_bytes"], m["any_tail_over_bound"], m["max_pre_sync_rounds"]), (5000, False, 2))
+            self.assertEqual((o["cuts"][0]["tail_bytes"], o["cuts"][0]["tail_over_bound"], o["cuts"][0]["pre_sync_rounds"],
+                              o["cuts"][0]["pre_sync_ns"]), (5000, False, 2, 900))
+
+    def test_the_flag_needs_write_pause(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ca.main(["s", "c", "h", "v", "--tail-bound"])
 
 
 if __name__ == "__main__":
