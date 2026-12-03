@@ -59,6 +59,14 @@ class Hist:
         self._add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': 'v1', 'mono_ns': mono_ns,
                    'from_mono_ns': from_mono_ns, 'from_wall_ns': from_wall_ns, 'result': {}})
 
+    def holder(self, from_ns, mono_ns, cut_seq, proc='p1', vol='v1'):
+        """An observation of the holder's status: chunk_stats.CutSeq (the
+        layer's successful cuts, in-process) and holder.process_id."""
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'observe', 'volume': vol, 'mono_ns': mono_ns,
+                   'from_mono_ns': from_ns, 'from_wall_ns': 1700000000 * S + from_ns,
+                   'result': {'chunk_stats': {'CutSeq': cut_seq, 'CutsOK': cut_seq, 'CutsNoop': 0},
+                              'holder': {'process_id': proc}}})
+
     def lines(self):
         return [json.dumps(r) for r in self.recs]
 
@@ -66,10 +74,12 @@ class Hist:
 S = 1000000000  # one second in ns
 
 
-def run(trace_lines, hist, sizes=(64 * KIB, 256 * KIB, 1 * MIB, 4 * MIB), start=0, **kw):
+def run(trace_lines, hist, sizes=(64 * KIB, 256 * KIB, 1 * MIB, 4 * MIB), start=0, holder_cuts='off', **kw):
     tr = ba.parse_trace(trace_lines, device=kw.pop('device', None))
-    cps = ba.read_checkpoints(hist.lines(), verb=kw.pop('verb', 'snapshot'), volume=kw.pop('volume', None))
-    return ba.replay(tr, cps, list(sizes), trace_start_mono_ns=start, **kw)
+    verb = kw.pop('verb', 'snapshot')
+    cps = ba.read_checkpoints(hist.lines(), verb=verb, volume=kw.pop('volume', None))
+    hev = ba.read_holder_cuts(hist.lines(), volume=cps['volume'], cut_verbs=kw.pop('cut_verbs', ba.RUNNER_CUT_VERBS) + (verb,))
+    return ba.replay(tr, cps, list(sizes), trace_start_mono_ns=start, holder_cuts=holder_cuts, holder_evidence=hev, **kw)
 
 
 class DistinctBytes(unittest.TestCase):
@@ -398,7 +408,7 @@ class Cli(unittest.TestCase):
             Path(tp).write_text('\n'.join([wr(1.0, 0, 4 * KIB), wr(12.0, 4 * MIB, 4 * KIB), 'junk']) + '\n')
             Path(hp).write_text('\n'.join(h.lines()) + '\n')
             p = subprocess.run([sys.executable, '-I', str(TOOL), '--trace', tp, '--history', hp,
-                                '--trace-start-mono-ns', '0', '--out-json', jp, '--out-md', mp],
+                                '--trace-start-mono-ns', '0', '--out-json', jp, '--out-md', mp, '--holder-cuts', 'off'],
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
             rep = json.loads(Path(jp).read_text())
@@ -417,7 +427,7 @@ class Cli(unittest.TestCase):
             tp, hp = os.path.join(d, 'trace.txt'), os.path.join(d, 'history.jsonl')
             Path(tp).write_text(wr(1.0, 0, 4 * KIB) + '\n')
             Path(hp).write_text('\n'.join(h.lines()) + '\n')
-            p = subprocess.run([sys.executable, '-I', str(TOOL), '--trace', tp, '--history', hp],
+            p = subprocess.run([sys.executable, '-I', str(TOOL), '--trace', tp, '--history', hp, '--holder-cuts', 'off'],
                                capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('UNKNOWN', p.stdout)
@@ -430,9 +440,150 @@ class Cli(unittest.TestCase):
             Path(tp).write_text('\n'.join([ev(0.1, 0, 8, dev='8,16'), ev(0.2, 0, 8, dev='8,32')]) + '\n')
             Path(hp).write_text('\n'.join(h.lines()) + '\n')
             p = subprocess.run([sys.executable, '-I', str(TOOL), '--trace', tp, '--history', hp,
-                                '--trace-start-mono-ns', '0'], capture_output=True, text=True)
+                                '--trace-start-mono-ns', '0', '--holder-cuts', 'off'], capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
         self.assertIn('--device', p.stderr)
+
+
+class HolderCuts(unittest.TestCase):
+    """The holder's own cuts (a periodic cut, a scheduled snapshot) are no
+    runner operation: they show only as a rise of the observed CutSeq
+    (successful cuts of the layer, in-process) beyond the runner's own cuts
+    between two observations of one holder process. A chunk written on both
+    sides of one uploads twice, which the plain replay cannot see."""
+
+    def two_checkpoints_one_holder_cut(self):
+        # s1 (cut 1) at 10 s; the holder cuts once between the readings at
+        # 12 s and 20 s (CutSeq 1 -> 2, no runner operation between); s2 at 30 s.
+        h = Hist()
+        h.snapshot('s1', 10 * S, 11 * S)
+        h.holder(12 * S, 12 * S + 100, 1)
+        h.holder(20 * S, 20 * S + 100, 2)
+        h.snapshot('s2', 30 * S, 31 * S)
+        h.holder(32 * S, 32 * S + 100, 3)
+        return h
+
+    def test_observed_holder_cut_inside_is_flagged_and_split(self):
+        h = self.two_checkpoints_one_holder_cut()
+        # chunk 0 written before the holder's cut window and again after it.
+        trace = [wr(11.5, 0, 4 * KIB), wr(25.0, 0, 4 * KIB)]
+        rep = run(trace, h, sizes=(4 * MIB,), holder_cuts='observed')
+        a, b = rep['intervals']
+        self.assertEqual(b['holder_cut_inside'], True)
+        self.assertEqual(b['per_chunk'][str(4 * MIB)]['chunks'], 1)   # the plain replay: one chunk
+        v = b['with_holder_cuts']
+        self.assertEqual((v['holder_cuts_min'], v['holder_cuts_max']), (1, 1))
+        pc = v['per_chunk'][str(4 * MIB)]
+        # Split at the holder's cut: the chunk uploads in both sub-epochs.
+        self.assertEqual((pc['chunks_low'], pc['chunks_high']), (2, 2))
+        self.assertEqual((pc['would_upload_bytes_low'], pc['would_upload_bytes_high']), (8 * MIB, 8 * MIB))
+        self.assertEqual(v['ambiguous_writes'], 0)
+        ev = [e for e in rep['holder_cuts']['evidence'] if e['holder_cuts_min'] == 1]
+        self.assertEqual(len(ev), 1)
+        self.assertEqual((ev[0]['window_start_ns'], ev[0]['window_end_ns']), (12 * S, 20 * S + 100))
+        self.assertEqual(rep['holder_cuts']['contradictions'], [])
+        md = ba.render_markdown(rep)
+        self.assertIn('With holder cuts', md)
+
+    def test_write_inside_the_holder_cut_window_gives_bounds(self):
+        h = self.two_checkpoints_one_holder_cut()
+        # chunk 1 written while the holder's cut may or may not have happened.
+        trace = [wr(11.5, 0, 4 * KIB), wr(15.0, 4 * MIB, 4 * KIB), wr(25.0, 0, 4 * KIB)]
+        rep = run(trace, h, sizes=(4 * MIB,), holder_cuts='observed')
+        v = rep['intervals'][1]['with_holder_cuts']
+        pc = v['per_chunk'][str(4 * MIB)]
+        self.assertEqual(v['ambiguous_writes'], 1)
+        self.assertEqual((pc['chunks_low'], pc['chunks_high']), (2, 4))
+        self.assertLessEqual(pc['chunks_low'], 3)   # the true value at any cut time in the window is 3
+        self.assertGreaterEqual(pc['chunks_high'], 3)
+
+    def test_no_bracketing_observation_is_unknown(self):
+        h = self.two_checkpoints_one_holder_cut()
+        rep = run([wr(1.0, 0, 4 * KIB)], h, holder_cuts='observed')
+        # The first interval (trace start -> s1) has no observation before it.
+        self.assertEqual(rep['intervals'][0]['holder_cut_inside'], ba.UNKNOWN)
+        self.assertEqual(rep['intervals'][0]['with_holder_cuts'], ba.UNKNOWN)
+
+    def test_bracketed_interval_without_holder_cut_is_false(self):
+        h = Hist()
+        h.holder(S // 2, S // 2 + 100, 0)
+        h.snapshot('s1', 10 * S, 11 * S)
+        h.holder(12 * S, 12 * S + 100, 1)          # s1's own cut only
+        rep = run([wr(2.0, 0, 4 * KIB)], h, start=S, sizes=(4 * MIB,), holder_cuts='observed')
+        iv = rep['intervals'][0]
+        self.assertEqual(iv['holder_cut_inside'], False)
+        v = iv['with_holder_cuts']
+        self.assertEqual((v['holder_cuts_min'], v['holder_cuts_max']), (0, 0))
+        pc = v['per_chunk'][str(4 * MIB)]
+        self.assertEqual((pc['chunks_low'], pc['chunks_high']), (1, 1))
+
+    def test_another_holder_process_is_unknown(self):
+        h = Hist()
+        h.holder(S // 2, S // 2 + 100, 5, proc='p1')
+        h.snapshot('s1', 10 * S, 11 * S)
+        h.holder(12 * S, 12 * S + 100, 1, proc='p2')   # a restart: CutSeq is in-process
+        rep = run([wr(2.0, 0, 4 * KIB)], h, start=S, holder_cuts='observed')
+        self.assertEqual(rep['intervals'][0]['holder_cut_inside'], ba.UNKNOWN)
+
+    def test_not_ok_runner_cut_in_the_bracket_makes_a_range(self):
+        # One extra cut between the readings, and a refused snapshot attempt
+        # there too: the extra cut may be the refused attempt's or the holder's.
+        h = Hist()
+        h.holder(S // 2, S // 2 + 100, 0)
+        h.snapshot('s1', 5 * S, 6 * S, outcome='refused', result={'code': 'head_conflict'})
+        h.snapshot('s1', 10 * S, 11 * S)
+        h.holder(12 * S, 12 * S + 100, 2)
+        rep = run([wr(2.0, 0, 4 * KIB)], h, start=S, holder_cuts='observed')
+        e = rep['holder_cuts']['evidence'][0]
+        self.assertEqual((e['holder_cuts_min'], e['holder_cuts_max']), (0, 1))
+        self.assertEqual(rep['intervals'][0]['holder_cut_inside'], ba.UNKNOWN)
+
+    def test_fewer_cuts_than_runner_checkpoints_is_unknown(self):
+        h = Hist()
+        h.holder(S // 2, S // 2 + 100, 3)
+        h.snapshot('s1', 10 * S, 11 * S)
+        h.holder(12 * S, 12 * S + 100, 3)
+        rep = run([], h, start=S, holder_cuts='observed')
+        e = rep['holder_cuts']['evidence'][0]
+        self.assertEqual((e['holder_cuts_min'], e['holder_cuts_max']), (ba.UNKNOWN, ba.UNKNOWN))
+        self.assertIn('fewer', e['note'])
+        self.assertEqual(rep['intervals'][0]['holder_cut_inside'], ba.UNKNOWN)
+
+    def test_off_with_an_observed_holder_cut_is_a_contradiction(self):
+        h = self.two_checkpoints_one_holder_cut()
+        rep = run([wr(11.5, 0, 4 * KIB), wr(25.0, 0, 4 * KIB)], h, holder_cuts='off')
+        self.assertEqual(rep['holder_cuts']['mode'], 'off')
+        c = rep['holder_cuts']['contradictions']
+        self.assertEqual(len(c), 1)
+        self.assertEqual(c[0]['holder_cuts_min'], 1)
+        self.assertEqual(rep['intervals'][1]['holder_cut_inside'], True)
+        self.assertEqual(rep['intervals'][1]['with_holder_cuts'], ba.NOT_COMPUTED_OFF)
+        self.assertIn('contradiction', ba.render_markdown(rep).lower())
+
+    def test_off_without_holder_cuts_has_no_contradiction(self):
+        h = Hist()
+        h.holder(S // 2, S // 2 + 100, 0)
+        h.snapshot('s1', 10 * S, 11 * S)
+        h.holder(12 * S, 12 * S + 100, 1)
+        rep = run([wr(2.0, 0, 4 * KIB)], h, start=S, holder_cuts='off')
+        self.assertEqual(rep['holder_cuts']['contradictions'], [])
+
+    def test_cli_requires_holder_cuts(self):
+        h = Hist()
+        h.snapshot('s1', 10 * S, 11 * S)
+        with tempfile.TemporaryDirectory() as d:
+            tp, hp = os.path.join(d, 'trace.txt'), os.path.join(d, 'history.jsonl')
+            Path(tp).write_text(wr(1.0, 0, 4 * KIB) + '\n')
+            Path(hp).write_text('\n'.join(h.lines()) + '\n')
+            p = subprocess.run([sys.executable, '-I', str(TOOL), '--trace', tp, '--history', hp,
+                                '--trace-start-mono-ns', '0'], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn('--holder-cuts', p.stderr)
+            p = subprocess.run([sys.executable, '-I', str(TOOL), '--trace', tp, '--history', hp,
+                                '--trace-start-mono-ns', '0', '--holder-cuts', 'observed'],
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn('With holder cuts', p.stdout)
 
 
 if __name__ == '__main__':

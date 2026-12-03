@@ -60,6 +60,9 @@ COV_OPENS_AT_TRACE = 'opens at the trace start'
 COV_BEFORE_TRACE = 'before the trace'
 COV_AFTER_TRACE_END = 'ends after the last trace event'
 
+RUNNER_CUT_VERBS = ('snapshot', 'cut', 'stop')
+NOT_COMPUTED_OFF = 'not computed: --holder-cuts off'
+
 COUNT_KEYS = ('write_completions', 'blank', 'other_event', 'write_error', 'write_no_length',
               'other_device', 'summary', 'unparsed')
 
@@ -297,8 +300,12 @@ def _measured(cp, mcs, distinct):
             'reported_bytes': cp['uploaded_bytes'], 'amplification': amp}
 
 
+def read_holder_cuts(lines, volume, cut_verbs=RUNNER_CUT_VERBS):
+    return None  # stub: the holder-cut controls come first
+
+
 def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='invoke',
-           measured_chunk_size=PRODUCT_CHUNK_SIZE):
+           measured_chunk_size=PRODUCT_CHUNK_SIZE, holder_cuts=None, holder_evidence=None):
     if boundary not in ('invoke', 'complete'):
         raise ValueError('boundary is invoke or complete, not %r' % boundary)
     sizes = []
