@@ -88,6 +88,8 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_cpu_profile": v3OpCpuProfile,
 		// A heap profile of a volume's holder (heapprofile.go): a GET of its lab route on the status listener.
 		"v3_op_heap_profile": v3OpHeapProfile,
+		// Benchmark 1's scripted guest session with its checkpoint driver (session.go).
+		"v3_op_session": v3OpSession,
 		// Store faults (actions.json): a pause of the store process and its continue.
 		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
 		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).

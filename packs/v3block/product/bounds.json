@@ -455,6 +455,151 @@
     "basis": "unmeasured"
   },
   {
+    "id": "bench-coding-session.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[2] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
+    "value": "4,256,2,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: build[5] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env interval_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env session_seconds",
+    "value": "14400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env step_timeout_seconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: env sync_timeout_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: release[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: session[0] v3_op_session timeout",
+    "value": "5h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/bench-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: teardown[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: timeout",
+    "value": "6h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[4] exec cmd poll for i in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[4] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "bench-coding-session.yaml: volume[5] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cloud-pack.py: deadline end = time.monotonic()+300",
     "value": "300s",
     "basis": "unmeasured"
@@ -1737,6 +1882,91 @@
   {
     "id": "r4.sh: unclassified while kill -0 \"$pid\" 2\u003e/dev/null \u0026\u0026 (( SECONDS \u003c end )); do sleep 0.2; done",
     "value": "0,2,0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).guest \"cd \" + shellQuote(s.c.mount) + \" \u0026\u0026 env \" + strings.Join(quoteAll(env), \" \") + fmt.Sprintf(\" timeout -k %ds %ds \", sessionKillAfterSeconds, int(bound / time.Second)) + strings.Join(quoteAll(words), \" \") + \" \u003e \" + shellQuote(log) + \" 2\u003e\u00261\"",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).guest bound + (sessionKillAfterSeconds + sessionWaitGraceSeconds) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).guest bound / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).onTick s.c.interval / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).run s.c.interval / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).run s.c.sessionBound / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).tree sessionTreeTimeoutSeconds * time.Second",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).tree sessionTreeTimeoutSeconds * time.Second #2",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionOutcome bound / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionParse time.Duration(n) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionParse time.Duration(n) * time.Second #2",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionKillAfterSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionSecondsDefault",
+    "value": "14400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionStepTimeoutSeconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionSyncTimeoutSeconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionTreeTimeoutSeconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionWaitGraceSeconds",
+    "value": "30s",
     "basis": "unmeasured"
   },
   {
