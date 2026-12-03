@@ -74,6 +74,9 @@ func RegisterPack(r *tr.Registry) {
 	// The always-run teardown of the groups v3_go_test steps recorded (gotest.go).
 	r.RegisterFunc("v3_go_test_teardown", tr.TierDevOps, v3GoTestTeardown)
 	r.AddScenarioCheck(netCutNeedsCensus)
+	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
+	// refused at load otherwise (session.go).
+	r.AddScenarioCheck(sessionCommitCheck)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
 		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),
@@ -88,6 +91,8 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_cpu_profile": v3OpCpuProfile,
 		// A heap profile of a volume's holder (heapprofile.go): a GET of its lab route on the status listener.
 		"v3_op_heap_profile": v3OpHeapProfile,
+		// Benchmark 1's scripted guest session with its checkpoint driver (session.go).
+		"v3_op_session": v3OpSession,
 		// Store faults (actions.json): a pause of the store process and its continue.
 		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
 		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).

@@ -1,0 +1,422 @@
+# Benchmark 1, first piece: a scripted coding session on one volume, with checkpoints.
+#
+# One volume v1 of size_bytes, ext4, mounted on the host; the session of
+# bench-coding-session.sh runs on it (v3_op_session): a clone of a LOCAL
+# bare mirror pinned at a commit, npm ci from a LOCAL npm cache, then rounds
+# rounds of round_steps. Every step runs in a network namespace of its own
+# (unshare --net); before the first, v3_op_session proves it (session_isolation:
+# a connect to the master's address succeeds from the host and fails inside).
+# The commit is a full 40-hex id (refused at load otherwise); the clone step
+# checks HEAD is it, and session_end records it.
+#
+# The checkpoint (checkpoint, a run var):
+#   per_step  after each session step (a checkpoint per tool call);
+#   every     every interval_seconds beside the session; a tick while a
+#             checkpoint is in flight is skipped and recorded
+#             (checkpoint_skipped), never queued, never overlapped;
+#   none      the session alone (the baseline wall).
+# A checkpoint is a guest `sync -f` of the mount (its own timed record),
+# then the declared v3_op_snapshot (a normal operation in the history: ok
+# only once its commit is in HEAD, so its wall includes the upload), then,
+# after an ok one that leaves more than keep_last live, the retirements: the
+# product's retention first (v3_op_retain under the policy keep_newest =
+# keep_last, keep_younger 0, which the session step stores once before the
+# session), the live count read from its typed answer; the delete of the
+# oldest own checkpoint (v3_op_snapshot_delete) only as the fallback. Each
+# retirement is a checkpoint_retire record with its retirement_path
+# (retention or delete-fallback); each checkpoint a checkpoint_cycle record
+# with the live count after it. The product holds at most 10 snapshots per
+# volume: keep_last is 0..9 (refused at load otherwise), and no checkpoint
+# starts that could pass 10 (checkpoint_skipped, reason "snapshot cap").
+#
+# The holder's own periodic cut, scheduled snapshots and maintenance pass
+# are off (chunk_capture_interval 0, chunk_snapshot_schedule off,
+# chunk_maintenance_interval 0, passed to the attach and recorded in its
+# invocation): every cut in the run is a checkpoint or the step's own, and
+# every retirement is the step's (no periodic retention). With the pass
+# off, the holder's cleaning of chunks no root reaches does not run either
+# (it runs in the pass): the object store keeps what retired checkpoints
+# alone referenced.
+# Each session step is an observe record session_step (name, round, start
+# and end on the runner's clock, exit status, outcome); the workspace's tree
+# hash at the end is session_tree (tree_exclude: what it leaves out, a
+# declared list); session_end sums it up.
+#
+# The filesystem is made with its inode tables and journal written at mkfs
+# time (lazy_itable_init=0, lazy_journal_init=0): no kernel thread zeroes
+# them in the background during the session. A plain cut after the mount
+# uploads what mkfs wrote, so the first checkpoint carries the session's
+# writes only.
+#
+# Judged: C0 (every outcome resolved; a refusal only where declared) and C7
+# (the delete) over the history; the session's typed value must be ok (a
+# session that did not finish fails the run: no checker reads session_step).
+# v0-table.py turns the same history into the operation table (each
+# checkpoint's wall from its own invoke and complete). No timing verdict here.
+#
+# Inputs staged on the host before the run (never fetched by it): mirror (a
+# bare git mirror), commit (in the mirror), npm_cache (every package the
+# lockfile at commit names), edit_file (a file of the repository each round
+# appends a line to). The repository at commit must have the build and test
+# scripts round_steps names (checked before the run): one with no build
+# script drops build from round_steps (not applicable; session_end records
+# the steps). One host, run as root (kernel NVMe/TCP).
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
+#     -env mirror=/srv/bench/repo.git -env commit=<sha> -env npm_cache=/srv/bench/npm-cache \
+#     -env edit_file=src/index.js -env checkpoint=every -env interval_seconds=10 \
+#     scenarios/v3block/bench-coding-session.yaml
+name: v3block-bench-coding-session
+timeout: 6h
+always_timeout: 10m
+
+env:
+  product_src: ""
+  prebuilt_bin: ""
+  runner_src: ""
+  weed: ""
+  port_base: "23000"
+  run_tag: ""
+  exclusive: "true"
+  work_prefix: "/root/bench-run-"
+  # The volume: size_bytes = durable_blocks x 4096 = chunks x 4 MiB (checked before anything starts).
+  size_bytes: "34359738368"
+  durable_blocks: "8388608"
+  chunks: "8192"
+  build_tags: ""
+  store_format: ""
+  attach_ready_seconds: "600"
+  # The session's inputs, staged on the host.
+  mirror: ""
+  commit: ""
+  npm_cache: ""
+  edit_file: ""
+  # Step names joined by single spaces (refused at load otherwise).
+  setup_steps: "clone npm-ci"
+  round_steps: "edit build test"
+  rounds: "50"
+  # The checkpoint driver.
+  checkpoint: "per_step"
+  interval_seconds: "10"
+  checkpoint_prefix: "cp"
+  # The checkpoints kept live (0: none retired, and the cap stops checkpoints at 10 snapshots).
+  keep_last: "8"
+  # What the tree hash leaves out, each pruned whole ("none": nothing): npm's and the build tools' caches.
+  tree_exclude: "node_modules/.cache"
+  # Bounds, each the runner's own: one session step, the sync before a checkpoint, the whole session.
+  step_timeout_seconds: "1800"
+  sync_timeout_seconds: "120"
+  session_seconds: "14400"
+  weed_volume_size_mb: "1024"
+  weed_volume_max: "0"
+  chunk_path: "/bench"
+  lock_dirs_test_only: "true"
+  holder_memory_limit_mib: ""
+  holder_cpu_profile_dir: ""
+  spec_volumes: "v1"
+  checkers: "C0,C7"
+  # The workspace, relative to the mount ({{ work }}/mnt, written out where a step uses it: the engine expands one level).
+  workspace: "repo"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  checkpoint: ["per_step", "every", "none"]
+  # At most 9: the product holds 10 snapshots per volume (MaxSnapshots), one place for the next checkpoint.
+  keep_last: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: provenance
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: product_sha
+        env.SRC: "{{ product_src }}"
+        cmd: git -C "$SRC" rev-parse HEAD 2>/dev/null || true
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: runner_sha
+        env.RUNNER: "{{ runner_src }}"
+        cmd: git -C "$RUNNER" rev-parse HEAD 2>/dev/null || true
+
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ spec_volumes }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        build_tags: "{{ build_tags }}"
+        product_sha: "{{ product_sha }}"
+        runner_sha: "{{ runner_sha }}"
+      # The volume's three sizes agree; the session's inputs are staged and its tools are here.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.S: "{{ size_bytes }}"
+        env.B: "{{ durable_blocks }}"
+        env.C: "{{ chunks }}"
+        env.MIRROR: "{{ mirror }}"
+        env.COMMIT: "{{ commit }}"
+        env.NPM_CACHE: "{{ npm_cache }}"
+        env.EDIT_FILE: "{{ edit_file }}"
+        env.ROUND_STEPS: "{{ round_steps }}"
+        cmd: |
+          set -eu
+          for v in "$S" "$B" "$C"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and chunks are whole numbers: $S $B $C" >&2; exit 2 ;; esac; done
+          [ "$((B * 4096))" -eq "$S" ] && [ "$((C * 4194304))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096 and chunks $C x 4194304" >&2; exit 2; }
+          for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
+          # the tree hash reads each file's sha256 NUL-terminated, names unescaped (GNU coreutils sha256sum --zero)
+          printf x | sha256sum -z >/dev/null 2>&1 || { echo "this host's sha256sum does not support -z (the session's tree hash needs it)" >&2; exit 2; }
+          [ -n "$MIRROR" ] && [ -n "$COMMIT" ] && [ -n "$NPM_CACHE" ] && [ -n "$EDIT_FILE" ] || { echo "mirror, commit, npm_cache and edit_file are required" >&2; exit 2; }
+          git -C "$MIRROR" cat-file -e "$COMMIT^{commit}" || { echo "commit $COMMIT is not in the mirror $MIRROR" >&2; exit 2; }
+          [ -d "$NPM_CACHE" ] || { echo "npm_cache $NPM_CACHE is not a directory" >&2; exit 2; }
+          git -C "$MIRROR" cat-file -e "$COMMIT:$EDIT_FILE" || { echo "edit_file $EDIT_FILE is not a file at $COMMIT" >&2; exit 2; }
+          # every npm script a round step runs is the repository's own: none is skipped as absent
+          git -C "$MIRROR" show "$COMMIT:package.json" > /dev/null || { echo "no package.json at $COMMIT" >&2; exit 2; }
+          has_script() { git -C "$MIRROR" show "$COMMIT:package.json" | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(p.scripts && p.scripts[process.argv[1]] ? 0 : 1)' "$1"; }
+          # the list's words, each matched whole (the session splits it on whitespace too; a list that is not
+          # single-space separated is refused at load)
+          for st in $ROUND_STEPS; do
+            case "$st" in
+              build) has_script build || { echo "round_steps names build and package.json at $COMMIT has no scripts.build: drop build from round_steps (not applicable)" >&2; exit 2; } ;;
+              test) has_script test || { echo "round_steps names test and package.json at $COMMIT has no scripts.test: drop test from round_steps (not applicable)" >&2; exit 2; } ;;
+            esac
+          done
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        env.TAGS: "{{ build_tags }}"
+        env.STORE_FORMAT: "{{ store_format }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE" "$TAGS"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        env.VMAX: "{{ weed_volume_max }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$VMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/bench-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ spec_volumes }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+
+  # The volume, its filesystem, and the first cut (what mkfs wrote).
+  - name: volume
+    actions:
+      - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      # The holder's periodic cut, scheduled snapshots and maintenance pass off, explicitly.
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "0"}
+      - {action: v3_op_observe, node: host, volume: v1}
+      # The guest's block device of v1: the one namespace of its subsystem (the NQN the holder serves), read from sysfs.
+      - action: exec
+        node: host
+        timeout: 1m
+        save_as: dev
+        env.NQN: "{{ nqn_prefix }}v1"
+        cmd: |
+          set -eu
+          for i in $(seq 1 60); do
+            ns=$(for d in /sys/class/nvme/nvme*; do
+                   [ -e "$d/subsysnqn" ] && [ "$(cat "$d/subsysnqn")" = "$NQN" ] || continue
+                   for n in "$d"/nvme*n*; do [ -e "$n" ] && basename "$n"; done
+                 done | sed -E 's/^(nvme[0-9]+)c[0-9]+(n[0-9]+)$/\1\2/' | sort -u)
+            if [ "$(printf '%s\n' "$ns" | grep -c .)" = 1 ] && [ -b "/dev/$ns" ]; then echo "/dev/$ns"; exit 0; fi
+            sleep 0.5
+          done
+          echo "no single block device of $NQN: '$ns'" >&2; exit 1
+      - action: exec
+        node: host
+        timeout: 10m
+        env.DEV: "{{ dev }}"
+        env.MNT: "{{ work }}/mnt"
+        cmd: |
+          set -eu
+          mkfs.ext4 -F -q -E lazy_itable_init=0,lazy_journal_init=0 "$DEV"
+          mkdir -p "$MNT"
+          mount "$DEV" "$MNT"
+          sync -f "$MNT"
+      - {action: v3_op_cut, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+
+  - name: session
+    actions:
+      - action: v3_op_session
+        node: host
+        timeout: 5h
+        save_as: session
+        volume: v1
+        mount: "{{ work }}/mnt"
+        workspace: "{{ workspace }}"
+        script: "{{ runner_src }}/scenarios/v3block/bench-coding-session.sh"
+        log_dir: "{{ work }}/log/session"
+        setup_steps: "{{ setup_steps }}"
+        round_steps: "{{ round_steps }}"
+        rounds: "{{ rounds }}"
+        checkpoint: "{{ checkpoint }}"
+        interval_seconds: "{{ interval_seconds }}"
+        checkpoint_prefix: "{{ checkpoint_prefix }}"
+        keep_last: "{{ keep_last }}"
+        tree_exclude: "{{ tree_exclude }}"
+        step_timeout_seconds: "{{ step_timeout_seconds }}"
+        sync_timeout_seconds: "{{ sync_timeout_seconds }}"
+        session_seconds: "{{ session_seconds }}"
+        commit: "{{ commit }}"
+        # reachable from the host (the master), not from a step's network namespace
+        isolation_probe: "127.0.0.1:{{ master_port }}"
+        env.MIRROR: "{{ mirror }}"
+        env.NPM_CACHE: "{{ npm_cache }}"
+        env.EDIT_FILE: "{{ edit_file }}"
+      - {action: v3_op_observe, node: host, volume: v1}
+
+  - name: release
+    actions:
+      - action: exec
+        node: host
+        timeout: 2m
+        env.MNT: "{{ work }}/mnt"
+        cmd: umount "$MNT"
+      - {action: v3_op_stop, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      - {action: v3_op_delete, node: host, volume: v1}
+      - {action: v3_op_observe, node: host, volume: v1}
+      # The session's typed value: a session that did not finish is no benchmark.
+      - {action: assert_equal, node: host, actual: "{{ session }}", expected: "ok"}
+
+  - name: teardown
+    always: true
+    actions:
+      # The filesystem first, if this run left it mounted: nothing below may reach into it.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.MNT: "{{ work }}/mnt"
+        cmd: if mountpoint -q "$MNT"; then umount "$MNT"; fi
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      # The holders' logs and the session's step logs; the durable root holds the store file, as large as the volume.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.TABLE: "{{ runner_src }}/scenarios/v3block/v0-table.py"
+        env.OUT: "{{ artifacts_dir }}"
+        cmd: python3 -I "$TABLE" "$HIST" --json "$OUT/v0-table.json" --md "$OUT/v0-table.md"
