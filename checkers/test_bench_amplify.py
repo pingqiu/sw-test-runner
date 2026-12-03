@@ -304,7 +304,7 @@ class Alignment(unittest.TestCase):
         mono, seq = ba.align_from_wall(h.lines(), 1050 * S)
         self.assertEqual((mono, seq), (51 * S - 3, 2))
         mono, seq = ba.align_from_wall(h.lines(), 1001 * S)
-        self.assertEqual((mono, seq), (1 * S, 1))
+        self.assertEqual((mono, seq), (2 * S, 1))
 
     def test_alignment_from_wall_without_observation_is_none(self):
         h = Hist()

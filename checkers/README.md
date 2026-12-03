@@ -332,3 +332,25 @@ subtracting zero; so is a sync longer than its pause. `SyncNs` is reported
 per cut and as a maximum per class. A product build that sends no
 `pauseCandidateOps` is noted; the value is never invented. Controls:
 `test_wp.py` (class `PauseMinusSync` holds the controls of this rule).
+
+## Upload amplification replay (a measurement)
+
+`bench_amplify.py` replays a `blkparse` default-format text trace of a
+volume's device against the history's ok checkpoints (the `snapshot` verb by
+default) and reports, per checkpoint interval and per chunk size (64 KiB,
+256 KiB, 1 MiB, 4 MiB by default): bytes written, distinct bytes after
+merging overlaps, distinct chunks touched, would-upload bytes (chunks x chunk
+size) and amplification (would-upload / distinct bytes); also totals over the
+intervals and the whole trace without intervals. It writes a markdown table
+and a JSON file and gives no verdict. Only completed writes are used (action
+C, RWBS with W, error 0); every other line is counted by category. blkparse
+times are relative to the trace start: without `--trace-start-mono-ns` (or
+`--trace-start-wall-ns`, converted through the nearest observation that
+records both clocks) every per-interval value is UNKNOWN. A ratio over zero
+changed bytes is "not defined". The measured column is the checkpoint
+answer's `stats.uploadedChunks` x the product chunk size, labelled "measured,
+count x chunk size"; an answer without it (the snapshot answer carries no
+stats) reads "not reported". Controls: `test_bench_amplify.py`.
+
+    python3 -I checkers/bench_amplify.py --trace trace.txt --history history.jsonl \
+        --trace-start-mono-ns N --out-json amp.json --out-md amp.md
