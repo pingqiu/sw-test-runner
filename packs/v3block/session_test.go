@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -101,7 +102,7 @@ func (n *sessionNode) RunRoot(ctx context.Context, cmd string) (string, string, 
 // that answers ok leaves it; a retention pass that answers ok keeps the
 // newest keep_newest (of the stored policy) and answers its decisions and
 // deletions, unless its mode for the call is "noop" (it deletes nothing) or
-// "bare" (no decisions in its answer), or "drop:NAME" (it deletes NAME
+// "bare" (no decisions in its answer), or "drop:A,B" (it deletes those
 // alone). A snapshot answering "late" answers
 // unknown and joins HEAD only after the next retention pass has read HEAD
 // (it published after that inventory); "landed" answers unknown and joins
@@ -234,7 +235,7 @@ func (f *sessionFakes) install(t *testing.T) {
 			for i, n := range f.head {
 				keep := mode == "noop" || i >= len(f.head)-f.keepNewest
 				if dropOnly {
-					keep = n != drop
+					keep = !slices.Contains(strings.Split(drop, ","), n)
 				}
 				decisions = append(decisions, map[string]any{"name": n, "keep": keep})
 				if keep {
@@ -1124,17 +1125,24 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 	sessionWant(t, cycles(recs), []string{"cp1=1/true", "cp2=2/true", "cp3=3/false", "cp4=2/true"})
 	// Named and DELETED by that pass: not settled (a request still in flight
 	// could make it again), reserved for the rest of the session, and the
-	// cap counts it: the next checkpoint is not taken at 10.
-	f = &sessionFakes{snap: map[string][]string{"cp1": {"landed"}}, retain: []string{"drop:cp1"},
-		initial: []string{"old1", "old2", "old3", "old4", "old5", "old6", "old7"}}
-	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d", "rounds": "0", "keep_last": "8"}))
+	// cap counts it. cp3's pass deletes cp1 (and old1): 8 known, cp1
+	// reserved, 9; cp4 makes 10; its retirements fail; the fifth checkpoint
+	// is not taken. (Settled on that inventory, the count would be 9 and
+	// the fifth admitted.)
+	f = &sessionFakes{snap: map[string][]string{"cp1": {"landed"}}, retain: []string{"drop:cp1,old1", tr.OutcomeRefused},
+		retire: map[string][]string{"cp2": {tr.OutcomeRefused}}, initial: []string{"old1", "old2", "old3", "old4", "old5", "old6", "old7"}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e", "rounds": "0", "keep_last": "8"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessionWant(t, cycles(recs), []string{"cp1=8/false", "cp2=9/false", "cp3=10/false"})
-	if l := sessionTrace(recs, false); l[len(l)-1] != "skip 4 snapshot cap" {
-		t.Fatalf("history %v", l)
+	sessionWant(t, cycles(recs), []string{"cp1=8/false", "cp2=9/false", "cp3=9/false", "cp4=10/false"})
+	var tail []string
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "retired") || strings.HasPrefix(l, "skip") {
+			tail = append(tail, l)
+		}
 	}
+	sessionWant(t, tail, []string{"retired retention ok live 9", "retired retention refused live 10", "retired delete-fallback refused live 10", "skip 5 snapshot cap"})
 	if end := sessionLast(t, recs, "session_end"); fmt.Sprint(end["pending"]) != "map[cp1:deleted while unknown]" || end["live_exact"] != false {
 		t.Fatalf("end %v", end)
 	}
