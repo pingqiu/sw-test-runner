@@ -673,6 +673,20 @@ func TestSessionSnapshotCapIsNeverPassed(t *testing.T) {
 	if end := sessionLast(t, recs, "session_end"); end["checkpoints_ok"] != float64(10) || end["skipped_snapshot_cap"] != float64(2) {
 		t.Fatalf("end %v", end)
 	}
+	// A refused retention and a refused fallback delete at 10 live: the
+	// next checkpoint is not taken.
+	f = &sessionFakes{retain: []string{tr.OutcomeRefused}, retire: map[string][]string{"cp1": {tr.OutcomeRefused}}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k", "rounds": "0", "keep_last": "9"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	skips = nil
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "skip") || strings.HasPrefix(l, "retired") || strings.HasPrefix(l, "snapshot cp11") {
+			skips = append(skips, l)
+		}
+	}
+	sessionWant(t, skips, []string{"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 11 snapshot cap"})
 }
 
 // A guest command is typed by its exit status alone: 0 ok, any other
@@ -892,7 +906,9 @@ func TestSessionParamsRefused(t *testing.T) {
 
 // The benchmark scenario at load: keep_last above 9 is refused (the
 // product's 10 snapshots per volume), and the attach turns the holder's
-// periodic cut and scheduled snapshots off explicitly.
+// periodic cut, its scheduled snapshots and its maintenance pass off
+// explicitly. The build phase refuses a host whose sha256sum has no -z
+// (the tree hash needs it) before anything starts, by name.
 func TestBenchSessionScenarioAtLoad(t *testing.T) {
 	s, err := tr.ParseFile("../../scenarios/v3block/bench-coding-session.yaml")
 	if err != nil {
@@ -912,13 +928,56 @@ func TestBenchSessionScenarioAtLoad(t *testing.T) {
 		for _, a := range ph.Actions {
 			if a.Action == "v3_op_attach" {
 				attaches++
-				if a.Params["chunk_capture_interval"] != "0" || a.Params["chunk_snapshot_schedule"] != "off" {
-					t.Errorf("attach %v: the holder's periodic cut or scheduled snapshots not off", a.Params)
+				if a.Params["chunk_capture_interval"] != "0" || a.Params["chunk_snapshot_schedule"] != "off" || a.Params["chunk_maintenance_interval"] != "0" {
+					t.Errorf("attach %v: the holder's periodic cut, scheduled snapshots or maintenance pass not off", a.Params)
 				}
 			}
 		}
 	}
 	if attaches != 1 {
 		t.Fatalf("%d attaches", attaches)
+	}
+	var build tr.Phase
+	for _, ph := range s.Phases {
+		if ph.Name == "build" {
+			build = ph
+		}
+	}
+	probe := -1
+	for i, a := range build.Actions {
+		if a.Action == "exec" && strings.Contains(a.Params["cmd"], "sha256sum -z") && strings.Contains(a.Params["cmd"], "does not support -z") {
+			probe = i
+		}
+	}
+	if probe < 0 {
+		t.Fatal("the build phase has no named sha256sum -z check")
+	}
+	for i, a := range build.Actions[:probe] {
+		if a.Action == "v3_op_session" || strings.Contains(a.Params["cmd"], "build-bins.sh") {
+			t.Fatalf("step %d runs before the sha256sum -z check", i)
+		}
+	}
+}
+
+// The attach accepts chunk_maintenance_interval 0 (the product's flag: 0
+// disables the whole maintenance pass), passes it to the holder and
+// records it in its invocation like the periodic cut and the schedule.
+func TestAttachMaintenanceIntervalZero(t *testing.T) {
+	p := map[string]string{"volume": "v1", "guest_connect_variant": "csi_plain", "chunk_maintenance_interval": "0"}
+	r := runEq(t, blockActions.Handler("v3_op_attach"), eqCase{name: "maintenance off", params: p, vars: map[string]string{"guest_connect_variant": "csi_plain"}, rules: attachRules(nil)}, false)
+	var maint any = "(no invoke)"
+	for _, rec := range r.records {
+		if rec.Kind == tr.HistoryInvoke && rec.Verb == "attach" {
+			maint = rec.Args["chunk_maintenance_interval"]
+		}
+	}
+	launched := false
+	for _, c := range r.calls {
+		if strings.Contains(c, "--chunk-maintenance-interval 0 ") || strings.Contains(c, "'--chunk-maintenance-interval' '0'") || strings.Contains(c, `"--chunk-maintenance-interval","0"`) {
+			launched = true
+		}
+	}
+	if r.err != nil || maint != "0" || !launched {
+		t.Fatalf("err %v, recorded %v, launched with 0: %v", r.err, maint, launched)
 	}
 }
