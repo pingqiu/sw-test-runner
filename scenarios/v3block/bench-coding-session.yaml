@@ -76,7 +76,7 @@
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
 #     -env mirror=/srv/bench/prism.git -env commit=97657445e888403b358df98025b940e16b27cfe9 \
-#     -env npm_cache=/srv/bench/npm-cache -env edit_file=<a file of the repository> \
+#     -env npm_cache=/srv/bench/npm-cache -env edit_file=src/shared/util.js \
 #     -env checkpoint=every -env interval_seconds=10 scenarios/v3block/bench-coding-session.yaml
 name: v3block-bench-coding-session
 timeout: 6h
