@@ -1,7 +1,10 @@
 """Upload-amplification replay: a measurement, not a checker.
 
-Reads (a) a block trace of guest writes on a volume's device, as the default
-text output of `blkparse` over a `blktrace` capture, and (b) the runner's
+Reads (a) a block trace of guest writes, as the default text output of
+`blkparse` over a `blktrace` capture taken at the guest/initiator block
+device (the NVMe/TCP namespace on the initiator), i.e. after the page cache
+and the filesystem journal: the bytes the volume is asked to store, not the
+bytes an application wrote; and (b) the runner's
 history.jsonl, whose ok checkpoint completions (the `snapshot` verb by
 default) cut the trace into checkpoint intervals. For each interval and each
 chunk size it reports:
@@ -37,6 +40,21 @@ Rules of the reading:
   default, its completion with --boundary complete. Writes completed inside
   a checkpoint's own invocation-to-completion window are counted beside it,
   since their side of the cut is not known from the history.
+
+- The holder's own cuts (a periodic cut, a scheduled snapshot) are no runner
+  operation; a chunk written on both sides of one uploads twice, which the
+  plain replay does not see. The required --holder-cuts flag says how they
+  are handled. `observed`: their typed evidence is the observed
+  chunk_stats.CutSeq of one holder process (holder.process_id) rising
+  beyond the runner's own cut operations (--runner-cut-verbs, each ok one
+  counted as one cut) between two observations; every interval is flagged
+  holder_cut_inside true / false / UNKNOWN (UNKNOWN when no pair of
+  observations of one process brackets it or the count is a range from 0),
+  and a "with holder cuts" view splits it at those cuts, as low/high bounds
+  since a write inside a cut's window may fall on either side. `off`: the
+  run states the periodic cut and scheduled snapshots were off; the flags
+  are still computed and any observed holder cut is reported as a
+  contradiction.
 
 Standard library only; runs as `python3 -I bench_amplify.py ...`.
 """
@@ -301,11 +319,166 @@ def _measured(cp, mcs, distinct):
 
 
 def read_holder_cuts(lines, volume, cut_verbs=RUNNER_CUT_VERBS):
-    return None  # stub: the holder-cut controls come first
+    """The holder's own cuts, from typed observations only.
+
+    An observation of the holder's status carries chunk_stats.CutSeq (the
+    layer's successful cuts, in-process, noop cuts included) and
+    holder.process_id. Between two consecutive observations of one process,
+    CutSeq rises by the cuts made after the first reading and up to the
+    second; the runner's own cut operations (`cut_verbs`) there are taken
+    out, each an ok one counted as exactly one cut. An operation that is not
+    ok, or whose window overlaps a reading, may or may not be among them, so
+    the holder's count is a range [min, max]. Its window is (the first
+    reading's start, the second reading's end]: the readings lie somewhere in
+    [from_mono_ns, mono_ns]. Another process, a missing process id or a
+    count below the runner's ok cuts gives UNKNOWN, never 0.
+
+    Returns {'evidence': [one entry per consecutive pair], 'observations':
+    n used, 'observations_unusable': n with chunk_stats but no usable CutSeq
+    or reading start}."""
+    recs, _ = _records(lines)
+    vol = volume or ''
+    obs, unusable, inv, ops = [], 0, {}, []
+    for r in recs:
+        if r.get('volume', '') != vol:
+            continue
+        k = r.get('kind')
+        if k == 'observe':
+            res = r.get('result') if isinstance(r.get('result'), dict) else {}
+            st = res.get('chunk_stats')
+            if not isinstance(st, dict):
+                continue
+            cs, fm = st.get('CutSeq'), r.get('from_mono_ns')
+            ok_cs = isinstance(cs, int) and not isinstance(cs, bool) and cs >= 0
+            if not ok_cs or not isinstance(fm, int) or fm > r['mono_ns']:
+                unusable += 1
+                continue
+            h = res.get('holder') if isinstance(res.get('holder'), dict) else {}
+            proc = h.get('process_id') if isinstance(h.get('process_id'), str) and h.get('process_id') else None
+            obs.append({'seq': r.get('seq'), 'from_ns': fm, 'mono_ns': r['mono_ns'], 'cut_seq': cs, 'process': proc})
+        elif r.get('verb') in cut_verbs:
+            if k == 'invoke':
+                inv[r.get('seq')] = r
+            elif k == 'complete' and r.get('of') in inv:
+                i = inv.pop(r['of'])
+                ops.append((i['mono_ns'], r['mono_ns'], r.get('outcome') == 'ok'))
+    ops += [(i['mono_ns'], None, False) for i in inv.values()]   # never completed: its cut may come any time later
+    obs.sort(key=lambda o: (o['mono_ns'], o['seq'] or 0))
+    evidence = []
+    for a, b in zip(obs, obs[1:]):
+        e = {'from_obs_seq': a['seq'], 'to_obs_seq': b['seq'], 'window_start_ns': a['from_ns'],
+             'window_end_ns': b['mono_ns'], 'cut_seq_delta': UNKNOWN, 'runner_cuts_min': UNKNOWN,
+             'runner_cuts_max': UNKNOWN, 'holder_cuts_min': UNKNOWN, 'holder_cuts_max': UNKNOWN, 'note': ''}
+        evidence.append(e)
+        if a['process'] is None or a['process'] != b['process']:
+            e['note'] = 'holder process not recorded or changed (CutSeq is in-process)'
+            continue
+        d = b['cut_seq'] - a['cut_seq']
+        e['cut_seq_delta'] = d
+        if d < 0:
+            e['note'] = 'CutSeq fell within one process'
+            continue
+        rmin = rmax = 0
+        for i_ns, c_ns, ok in ops:
+            if (c_ns is not None and c_ns < a['from_ns']) or i_ns > b['mono_ns']:
+                continue                       # its cut is outside both readings' span
+            if ok and i_ns > a['mono_ns'] and c_ns is not None and c_ns < b['from_ns']:
+                rmin += 1
+            rmax += 1
+        e['runner_cuts_min'], e['runner_cuts_max'] = rmin, rmax
+        if d - rmin < 0:
+            e['note'] = ('fewer cuts (CutSeq +%d) than the runner\'s ok cut operations wholly between the '
+                         'readings (%d)' % (d, rmin))
+            continue
+        e['holder_cuts_min'], e['holder_cuts_max'] = max(d - rmax, 0), d - rmin
+    return {'evidence': evidence, 'observations': len(obs), 'observations_unusable': unusable}
+
+
+def _holder_inside(s, e, evidence):
+    """True / False / UNKNOWN for a holder cut inside (s, e]; s None: the
+    interval's start is not known."""
+    if s is None:
+        return UNKNOWN, []
+    rel = [x for x in evidence if x['window_start_ns'] < e and x['window_end_ns'] > s]
+    for x in rel:
+        if x['holder_cuts_min'] != UNKNOWN and x['holder_cuts_min'] >= 1 and \
+                x['window_start_ns'] >= s and x['window_end_ns'] <= e:
+            return True, rel
+    covered = rel and min(x['window_start_ns'] for x in rel) <= s and max(x['window_end_ns'] for x in rel) >= e
+    if covered and all(x['holder_cuts_max'] == 0 for x in rel):
+        return False, rel
+    return UNKNOWN, rel
+
+
+def _chunks(ranges, cs):
+    return chunks_touched(merge_ranges((s, s + n) for s, n in ranges), cs)
+
+
+def _split_view(s, e, rel, mine_t, sizes, distinct):
+    """Bounds on the would-upload of (s, e] split at the holder's cuts.
+
+    The holder's cuts lie in windows (a, b] whose count is a range; windows
+    that overlap are merged (counts added). Writes outside every window are
+    definite: those between two windows share one sub-epoch, and two groups
+    with a window of at least one cut between are in different sub-epochs.
+    Low = max(sum over groups of their chunks, chunks of all the writes).
+    High = sum over the definite segments of the chunks of the segment and
+    its neighbouring windows, plus (count max - 1) x the chunks of each
+    window. Low = high when no write falls inside a window."""
+    ws = []
+    for x in sorted(rel, key=lambda x: x['window_start_ns']):
+        if x['holder_cuts_max'] == 0:
+            continue
+        if x['holder_cuts_max'] == UNKNOWN or x['window_start_ns'] < s or x['window_end_ns'] > e:
+            return UNKNOWN
+        if ws and x['window_start_ns'] < ws[-1][1]:
+            a, b, kmin, kmax = ws[-1]
+            ws[-1] = (a, max(b, x['window_end_ns']), kmin + x['holder_cuts_min'], kmax + x['holder_cuts_max'])
+        else:
+            ws.append((x['window_start_ns'], x['window_end_ns'], x['holder_cuts_min'], x['holder_cuts_max']))
+    seg = [[] for _ in range(len(ws) + 1)]   # definite segments D_0..D_m
+    amb = [[] for _ in ws]                   # windows A_1..A_m (0-based here)
+    for t, off, n in mine_t:
+        for j, (a, b, _, _) in enumerate(ws):
+            if a < t <= b:
+                amb[j].append((off, n))
+                break
+        else:
+            seg[sum(1 for (_, b, _, _) in ws if b < t)].append((off, n))
+    groups, cur = [], list(seg[0])
+    for j, (_, _, kmin, _) in enumerate(ws):
+        if kmin >= 1:
+            groups.append(cur)
+            cur = []
+        cur += seg[j + 1]
+    groups.append(cur)
+    every = [(off, n) for _, off, n in mine_t]
+    per = {}
+    for cs in sizes:
+        low = max(sum(_chunks(g, cs) for g in groups), _chunks(every, cs))
+        high = 0
+        for j in range(len(seg)):
+            near = list(seg[j]) + (amb[j - 1] if j > 0 else []) + (amb[j] if j < len(ws) else [])
+            high += _chunks(near, cs)
+        high += sum((ws[j][3] - 1) * _chunks(amb[j], cs) for j in range(len(ws)))
+        per[str(cs)] = {'chunks_low': low, 'chunks_high': high, 'would_upload_bytes_low': low * cs,
+                        'would_upload_bytes_high': high * cs, 'amplification_low': ratio(low * cs, distinct),
+                        'amplification_high': ratio(high * cs, distinct)}
+    return {'holder_cuts_min': sum(w[2] for w in ws), 'holder_cuts_max': sum(w[3] for w in ws),
+            'windows': [{'start_ns': a, 'end_ns': b, 'holder_cuts_min': kmin, 'holder_cuts_max': kmax}
+                        for a, b, kmin, kmax in ws],
+            'ambiguous_writes': sum(len(x) for x in amb), 'per_chunk': per}
 
 
 def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='invoke',
            measured_chunk_size=PRODUCT_CHUNK_SIZE, holder_cuts=None, holder_evidence=None):
+    """holder_cuts is required: 'off' (the run states the periodic cut and
+    scheduled snapshots were off; an observed holder cut is reported as a
+    contradiction) or 'observed' (the holder's observed cuts split the
+    intervals in a 'with holder cuts' view). holder_evidence is
+    read_holder_cuts' answer."""
+    if holder_cuts not in ('off', 'observed'):
+        raise ValueError('holder_cuts is off or observed, not %r' % (holder_cuts,))
     if boundary not in ('invoke', 'complete'):
         raise ValueError('boundary is invoke or complete, not %r' % boundary)
     sizes = []
@@ -362,7 +535,9 @@ def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='
         if last_abs is None or end > last_abs:
             cov.append(COV_AFTER_TRACE_END)
         lo_incl = start == trace_start_mono_ns and COV_OPENS_AT_TRACE in cov
-        mine = [(s, n) for t, s, n in abs_writes if (t >= start if lo_incl else t > start) and t <= end]
+        mine_t = [w for w in abs_writes if (w[0] >= start if lo_incl else w[0] > start) and w[0] <= end]
+        mine = [(s, n) for _, s, n in mine_t]
+        iv['_mine_t'] = mine_t
         win = [n for t, _, n in abs_writes if cp['invoke_ns'] < t <= cp['complete_ns']]
         iv.update({'start_ns': start, 'coverage': cov})
         iv.update(_measure(mine, sizes))
@@ -370,6 +545,26 @@ def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='
         iv['measured'] = _measured(cp, measured_chunk_size, iv['distinct_bytes'])
         intervals.append(iv)
     report['intervals'] = intervals
+    hev = holder_evidence or {'evidence': [], 'observations': 0, 'observations_unusable': 0}
+    evidence = hev['evidence']
+    for iv in intervals:
+        inside, rel = _holder_inside(iv['start_ns'], iv['end_ns'], evidence)
+        iv['holder_cut_inside'] = inside
+        mine_t = iv.pop('_mine_t', None)
+        if holder_cuts == 'off':
+            iv['with_holder_cuts'] = NOT_COMPUTED_OFF
+        elif inside == UNKNOWN or mine_t is None:
+            iv['with_holder_cuts'] = UNKNOWN
+        else:
+            iv['with_holder_cuts'] = _split_view(iv['start_ns'], iv['end_ns'], rel, mine_t, sizes,
+                                                 iv['distinct_bytes'])
+    seen = [x for x in evidence if x['holder_cuts_min'] != UNKNOWN and x['holder_cuts_min'] >= 1]
+    report['holder_cuts'] = {
+        'mode': holder_cuts, 'observations': hev['observations'],
+        'observations_unusable': hev['observations_unusable'], 'pairs': len(evidence),
+        'pairs_unknown': sum(1 for x in evidence if x['holder_cuts_max'] == UNKNOWN),
+        'pairs_with_holder_cuts': len(seen), 'evidence': evidence,
+        'contradictions': seen if holder_cuts == 'off' else []}
     if not aligned:
         report['totals'] = UNKNOWN
         report['after_last_checkpoint'] = UNKNOWN
@@ -392,6 +587,21 @@ def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='
     }
     tail = [n for t, _, n in abs_writes if bound and t > bound[-1]] if bound else [n for _, _, n in abs_writes]
     report['after_last_checkpoint'] = {'writes': len(tail), 'bytes_written': sum(tail)}
+    if holder_cuts == 'observed':
+        views = [iv['with_holder_cuts'] for iv in known]
+        if views and all(v != UNKNOWN for v in views):
+            hper = {}
+            for cs in sizes:
+                lo = sum(v['per_chunk'][str(cs)]['chunks_low'] for v in views)
+                hi = sum(v['per_chunk'][str(cs)]['chunks_high'] for v in views)
+                hper[str(cs)] = {'chunks_low': lo, 'chunks_high': hi, 'would_upload_bytes_low': lo * cs,
+                                 'would_upload_bytes_high': hi * cs, 'amplification_low': ratio(lo * cs, distinct),
+                                 'amplification_high': ratio(hi * cs, distinct)}
+            report['totals']['with_holder_cuts'] = {'per_chunk': hper}
+        else:
+            report['totals']['with_holder_cuts'] = UNKNOWN
+    else:
+        report['totals']['with_holder_cuts'] = NOT_COMPUTED_OFF
     return report
 
 
@@ -442,24 +652,24 @@ def render_markdown(rep):
                       tr.get('unparsed_lines', [])[:20] or '-'))
     out += ['', '## Intervals', '',
             '| # | checkpoint | from | to | coverage | writes | bytes written | distinct bytes | '
-            'writes in the checkpoint window | not-ok attempts | %s (%s) | measured amplification |'
-            % (MEASURED_LABEL, size_label(mcs)),
-            '|---|---|---|---|---|---|---|---|---|---|---|---|']
+            'writes in the checkpoint window | not-ok attempts | holder cut inside | %s (%s) | '
+            'measured amplification |' % (MEASURED_LABEL, size_label(mcs)),
+            '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for iv in rep['intervals']:
         w = iv['in_checkpoint_window']
         win = UNKNOWN if w == UNKNOWN else '%d (%d B)' % (w['writes'], w['bytes_written'])
         m = iv['measured']
         meas = m['bytes'] if m['bytes'] == NOT_REPORTED else '%d x %s = %d B' % (
             m['uploaded_chunks'], size_label(mcs), m['bytes'])
-        out.append('| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %s | %s |' % (
+        out.append('| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %s | %s | %s |' % (
             iv['index'], iv['checkpoint']['name'], _secs(iv['start_ns'], start), _secs(iv['end_ns'], start),
             '; '.join(iv['coverage']) or 'full', iv['writes'], iv['bytes_written'], iv['distinct_bytes'], win,
-            iv['not_ok_checkpoints'], meas, _fmt(m['amplification'])))
+            iv['not_ok_checkpoints'], _tf(iv['holder_cut_inside']), meas, _fmt(m['amplification'])))
     t = rep['totals']
     if t == UNKNOWN:
-        out.append('| total | | | | | %s | %s | %s | | | | |' % (UNKNOWN, UNKNOWN, UNKNOWN))
+        out.append('| total | | | | | %s | %s | %s | | | | | |' % (UNKNOWN, UNKNOWN, UNKNOWN))
     else:
-        out.append('| total (%d intervals, %d unknown) | | | | | %d | %d | %d | | | %s | %s |' % (
+        out.append('| total (%d intervals, %d unknown) | | | | | %d | %d | %d | | | | %s | %s |' % (
             t['intervals_counted'], t['intervals_unknown'], t['writes'], t['bytes_written'], t['distinct_bytes'],
             t['measured']['bytes'], _fmt(t['measured']['amplification'])))
     out += ['', '## Replay by chunk size (chunks touched, would-upload bytes, amplification)', '',
@@ -481,8 +691,72 @@ def render_markdown(rep):
     out += ['', 'Writes after the last ok checkpoint (in no interval): %s' % (
         a if a == UNKNOWN else '%d (%d B)' % (a['writes'], a['bytes_written'])),
         'Whole trace: %d writes, %d B written, %d B distinct.' % (wh['writes'], wh['bytes_written'],
-                                                                   wh['distinct_bytes']), '']
+                                                                   wh['distinct_bytes'])]
+    out += _render_holder(rep, sizes, start)
+    out.append('')
     return '\n'.join(out)
+
+
+def _tf(v):
+    return 'true' if v is True else 'false' if v is False else str(v)
+
+
+def _range(lo, hi, fmt=str):
+    return fmt(lo) if lo == hi else '%s-%s' % (fmt(lo), fmt(hi))
+
+
+def _hcell(pc):
+    return '%s ch, %s B, %s' % (_range(pc['chunks_low'], pc['chunks_high']),
+                                 _range(pc['would_upload_bytes_low'], pc['would_upload_bytes_high']),
+                                 _range(pc['amplification_low'], pc['amplification_high'], _fmt))
+
+
+def _render_holder(rep, sizes, start):
+    hc = rep['holder_cuts']
+    out = ['', "## The holder's own cuts (--holder-cuts %s)" % hc['mode'], '',
+           'Evidence: the observed chunk_stats.CutSeq of one holder process rising beyond the runner\'s own cut '
+           'operations between two observations; %d usable observations (%d unusable), %d pairs, %d with a holder '
+           'cut, %d unknown.' % (hc['observations'], hc['observations_unusable'], hc['pairs'],
+                                 hc['pairs_with_holder_cuts'], hc['pairs_unknown'])]
+    if hc['mode'] == 'off':
+        out.append('The run states the periodic cut and scheduled snapshots were off.')
+        if not hc['contradictions']:
+            out.append('No observed holder cut contradicts it.')
+        for x in hc['contradictions']:
+            out.append('- CONTRADICTION: observations seq %s -> %s show %s holder cut(s) between %s and %s.' % (
+                x['from_obs_seq'], x['to_obs_seq'], _range(x['holder_cuts_min'], x['holder_cuts_max']),
+                _secs(x['window_start_ns'], start), _secs(x['window_end_ns'], start)))
+        return out
+    for x in hc['evidence']:
+        if x['holder_cuts_max'] == UNKNOWN or x['holder_cuts_max'] > 0:
+            out.append('- observations seq %s -> %s (%s to %s): holder cuts %s%s' % (
+                x['from_obs_seq'], x['to_obs_seq'], _secs(x['window_start_ns'], start),
+                _secs(x['window_end_ns'], start),
+                UNKNOWN if x['holder_cuts_max'] == UNKNOWN else _range(x['holder_cuts_min'], x['holder_cuts_max']),
+                ('; ' + x['note']) if x['note'] else ''))
+    out += ['', '### With holder cuts (observed): each interval split at the holder\'s cuts', '',
+            'Low and high bounds: a write inside a holder cut\'s window may fall on either side of it.', '',
+            '| # | checkpoint | holder cut inside | holder cuts | writes in a holder-cut window | '
+            + ' | '.join(size_label(cs) for cs in sizes) + ' |',
+            '|---|---|---|---|---|' + '---|' * len(sizes)]
+    for iv in rep['intervals']:
+        v = iv['with_holder_cuts']
+        if v == UNKNOWN:
+            out.append('| %d | %s | %s | %s | %s | %s |' % (iv['index'], iv['checkpoint']['name'],
+                                                         _tf(iv['holder_cut_inside']), UNKNOWN, UNKNOWN,
+                                                         ' | '.join([UNKNOWN] * len(sizes))))
+            continue
+        out.append('| %d | %s | %s | %s | %d | %s |' % (
+            iv['index'], iv['checkpoint']['name'], _tf(iv['holder_cut_inside']),
+            _range(v['holder_cuts_min'], v['holder_cuts_max']), v['ambiguous_writes'],
+            ' | '.join(_hcell(v['per_chunk'][str(cs)]) for cs in sizes)))
+    t = rep['totals']
+    tv = UNKNOWN if t == UNKNOWN else t['with_holder_cuts']
+    if tv == UNKNOWN:
+        out.append('| total | | | | | %s |' % ' | '.join([UNKNOWN] * len(sizes)))
+    else:
+        out.append('| total | | | | | %s |' % ' | '.join(_hcell(tv['per_chunk'][str(cs)]) for cs in sizes))
+    return out
 
 
 def main(argv=None):
@@ -503,6 +777,13 @@ def main(argv=None):
                     help='the product chunk size for the measured column (default 4M)')
     ap.add_argument('--boundary', choices=('invoke', 'complete'), default='invoke',
                     help='which end of a checkpoint closes its interval (default invoke)')
+    ap.add_argument('--holder-cuts', required=True, choices=('off', 'observed'),
+                    help="off: the run had the holder's periodic cut and scheduled snapshots off (an observed "
+                         "holder cut is reported as a contradiction); observed: split the intervals at the "
+                         "holder's cuts seen in the observations ('with holder cuts' view)")
+    ap.add_argument('--runner-cut-verbs', default=','.join(RUNNER_CUT_VERBS),
+                    help='the runner verbs whose ok operation makes one holder cut (default %s; the checkpoint '
+                         'verb is always added)' % ','.join(RUNNER_CUT_VERBS))
     ap.add_argument('--out-json', help='write the JSON report here')
     ap.add_argument('--out-md', help='write the markdown report here (default stdout)')
     a = ap.parse_args(argv)
@@ -527,7 +808,14 @@ def main(argv=None):
         start, seq = align_from_wall(hist_lines, a.trace_start_wall_ns)
         source = ('from the wall clock through observation seq %s' % seq) if seq is not None else \
             'no observation records both clocks'
-    rep = replay(trace, cps, sizes, trace_start_mono_ns=start, boundary=a.boundary, measured_chunk_size=mcs)
+    verbs = tuple(v.strip() for v in a.runner_cut_verbs.split(',') if v.strip()) + (a.verb,)
+    hev = read_holder_cuts(hist_lines, volume=cps['volume'], cut_verbs=verbs)
+    rep = replay(trace, cps, sizes, trace_start_mono_ns=start, boundary=a.boundary, measured_chunk_size=mcs,
+                 holder_cuts=a.holder_cuts, holder_evidence=hev)
+    rep['holder_cuts']['runner_cut_verbs'] = sorted(set(verbs))
+    for x in rep['holder_cuts']['contradictions']:
+        print('bench_amplify: contradiction: --holder-cuts off, but observations seq %s -> %s show a holder cut'
+              % (x['from_obs_seq'], x['to_obs_seq']), file=sys.stderr)
     rep['alignment']['source'] = source if start is not None or a.trace_start_wall_ns is not None else 'not given'
     rep['trace'] = {'counts': trace['counts'], 'unparsed_lines': trace['unparsed_lines'],
                     'write_devices': trace['write_devices'], 'device': a.device,

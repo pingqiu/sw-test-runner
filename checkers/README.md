@@ -335,9 +335,10 @@ per cut and as a maximum per class. A product build that sends no
 
 ## Upload amplification replay (a measurement)
 
-`bench_amplify.py` replays a `blkparse` default-format text trace of a
-volume's device against the history's ok checkpoints (the `snapshot` verb by
-default) and reports, per checkpoint interval and per chunk size (64 KiB,
+`bench_amplify.py` replays a `blkparse` default-format text trace against
+the history's ok checkpoints (the `snapshot` verb by default). The trace
+point is the guest/initiator block device (the NVMe/TCP namespace on the
+initiator), i.e. after the page cache and the filesystem journal. It reports, per checkpoint interval and per chunk size (64 KiB,
 256 KiB, 1 MiB, 4 MiB by default): bytes written, distinct bytes after
 merging overlaps, distinct chunks touched, would-upload bytes (chunks x chunk
 size) and amplification (would-upload / distinct bytes); also totals over the
@@ -350,7 +351,21 @@ records both clocks) every per-interval value is UNKNOWN. A ratio over zero
 changed bytes is "not defined". The measured column is the checkpoint
 answer's `stats.uploadedChunks` x the product chunk size, labelled "measured,
 count x chunk size"; an answer without it (the snapshot answer carries no
-stats) reads "not reported". Controls: `test_bench_amplify.py`.
+stats) reads "not reported".
+
+The holder's own cuts (a periodic cut, a scheduled snapshot) are no runner
+operation, and a chunk written on both sides of one uploads twice. The
+required `--holder-cuts` flag names how they are handled. `observed`: the
+typed evidence is the observed `chunk_stats.CutSeq` of one holder process
+(`holder.process_id`) rising beyond the runner's own cut operations
+(`--runner-cut-verbs`, default snapshot, cut, stop; each ok one counted as
+one cut) between two observations; each interval is flagged
+`holder_cut_inside` true, false or UNKNOWN (no bracketing pair of one
+process, or a count that may be 0), and a "with holder cuts" view splits it
+at those cuts, with low/high bounds for writes inside a cut's window. `off`:
+the run states the periodic cut and scheduled snapshots were off; an
+observed holder cut is then reported as a contradiction. Controls:
+`test_bench_amplify.py`.
 
     python3 -I checkers/bench_amplify.py --trace trace.txt --history history.jsonl \
-        --trace-start-mono-ns N --out-json amp.json --out-md amp.md
+        --trace-start-mono-ns N --holder-cuts off --out-json amp.json --out-md amp.md
