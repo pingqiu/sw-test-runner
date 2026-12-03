@@ -338,17 +338,31 @@ per cut and as a maximum per class. A product build that sends no
 `bench_amplify.py` replays a `blkparse` default-format text trace against
 the history's ok checkpoints (the `snapshot` verb by default). The trace
 point is the guest/initiator block device (the NVMe/TCP namespace on the
-initiator), i.e. after the page cache and the filesystem journal. It reports, per checkpoint interval and per chunk size (64 KiB,
-256 KiB, 1 MiB, 4 MiB by default): bytes written, distinct bytes after
-merging overlaps, distinct chunks touched, would-upload bytes (chunks x chunk
-size) and amplification (would-upload / distinct bytes); also totals over the
+initiator), i.e. after the page cache and the filesystem journal. It
+reports, per checkpoint interval and per chunk size (64 KiB, 256 KiB, 1 MiB,
+4 MiB by default): bytes written, distinct bytes after merging overlaps,
+distinct chunks touched, would-upload bytes (chunks x chunk size) and
+amplification (would-upload / distinct bytes); also totals over the
 intervals and the whole trace without intervals. It writes a markdown table
 and a JSON file and gives no verdict. Only completed writes are used (action
-C, RWBS with W, error 0); every other line is counted by category. blkparse
-times are relative to the trace start: without `--trace-start-mono-ns` (or
-`--trace-start-wall-ns`, converted through the nearest observation that
-records both clocks) every per-interval value is UNKNOWN. A ratio over zero
-changed bytes is "not defined". The measured column is the checkpoint
+C, RWBS with W, error 0); every other line is counted by category.
+
+blkparse times are relative to blkparse's time zero, its earliest record
+(its genesis), which is the trace start only when the capture keeps the
+kernel's per-CPU start timestamp notes: a capture must keep them, so a long
+idle lead-in before the first write does not shift every interval. The
+alignment flag gives that time zero: `--trace-start-mono-ns` on the
+history's clock, or `--trace-start-wall-ns`, converted through the nearest
+observation that records both clocks. Without it every per-interval value
+is UNKNOWN.
+
+Intervals follow the chosen boundary (`--boundary invoke`, the default, or
+`complete`) in its own order, so each completed write is counted in exactly
+one interval or in the tail after the latest boundary, also when a
+checkpoint is invoked before the previous one completes; such overlapping
+checkpoints are flagged per interval (`checkpoints_overlap`), since the side
+of the writes between them is not known. A ratio over zero changed bytes is
+"not defined". The measured column is the checkpoint
 answer's `stats.uploadedChunks` x the product chunk size, labelled "measured,
 count x chunk size"; an answer without it (the snapshot answer carries no
 stats) reads "not reported".

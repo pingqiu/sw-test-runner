@@ -24,10 +24,14 @@ Rules of the reading:
   counted by category (blank, other event, write with an error, write without
   a length, other device, blkparse summary, unparsed); none is dropped
   silently.
-- blkparse times are seconds since the trace started. They are placed on the
-  history's clock (mono_ns) only by an alignment given on the command line:
-  the trace start on the history's monotonic clock, or on the runner's wall
-  clock (converted through the nearest observation that records both).
+- blkparse times are seconds since blkparse's time zero: its earliest record
+  (its genesis), which is the trace start only when the capture keeps the
+  kernel's per-CPU start timestamp notes. A capture must keep those notes,
+  so a long idle lead-in before the first write does not shift every
+  interval. The times are placed on the history's clock (mono_ns) only by
+  an alignment given on the command line for that time zero: on the
+  history's monotonic clock, or on the runner's wall clock (converted
+  through the nearest observation that records both).
   Without an alignment every per-interval value is UNKNOWN; the whole-trace
   values need none.
 - A ratio over zero distinct bytes is "not defined" (never 0 or infinity).
@@ -77,6 +81,7 @@ MEASURED_LABEL = 'measured, count x chunk size'
 COV_OPENS_AT_TRACE = 'opens at the trace start'
 COV_BEFORE_TRACE = 'before the trace'
 COV_AFTER_TRACE_END = 'ends after the last trace event'
+COV_OVERLAP = 'checkpoint windows overlap (side of the writes between them not known)'
 
 RUNNER_CUT_VERBS = ('snapshot', 'cut', 'stop')
 NOT_COMPUTED_OFF = 'not computed: --holder-cuts off'
@@ -504,6 +509,12 @@ def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='
         abs_writes = sorted((trace_start_mono_ns + t, s, n) for t, s, n in writes)
         last_event = trace.get('last_event_ns')
         last_abs = None if last_event is None else trace_start_mono_ns + last_event
+    # Intervals follow the chosen boundary, so they run forward and partition
+    # the clock: each write lands in exactly one interval or in the tail after
+    # the latest boundary, also when one checkpoint was invoked before another
+    # completed. Such overlapping checkpoints are flagged: the side of the
+    # writes between them is not known.
+    cps = sorted(cps, key=lambda c: (c[boundary + '_ns'], c['seq']))
     bound = [c[boundary + '_ns'] for c in cps]
     intervals = []
     for i, cp in enumerate(cps):
@@ -511,9 +522,11 @@ def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='
         end = bound[i]
         between = [c for c in checkpoints['not_ok']
                    if (prev is None or c['invoke_ns'] > prev) and c['invoke_ns'] <= end]
+        overlap = any(o is not cp and o['invoke_ns'] < cp['complete_ns'] and cp['invoke_ns'] < o['complete_ns']
+                      for o in cps)
         iv = {'index': i + 1, 'checkpoint': {'seq': cp['seq'], 'name': cp['name'], 'invoke_ns': cp['invoke_ns'],
                                              'complete_ns': cp['complete_ns']},
-              'end_ns': end, 'not_ok_checkpoints': len(between)}
+              'end_ns': end, 'not_ok_checkpoints': len(between), 'checkpoints_overlap': overlap}
         if not aligned:
             iv.update({'start_ns': prev, 'coverage': [], 'writes': UNKNOWN, 'bytes_written': UNKNOWN,
                        'distinct_bytes': UNKNOWN, 'per_chunk': UNKNOWN, 'in_checkpoint_window': UNKNOWN})
@@ -529,7 +542,7 @@ def replay(trace, checkpoints, chunk_sizes, trace_start_mono_ns=None, boundary='
             intervals.append(iv)
             continue
         start = prev
-        if prev is None or prev < trace_start_mono_ns:
+        if prev is None or prev <= trace_start_mono_ns:   # a write at time zero belongs here
             start = trace_start_mono_ns
             cov.append(COV_OPENS_AT_TRACE)
         if last_abs is None or end > last_abs:
@@ -663,7 +676,7 @@ def render_markdown(rep):
             m['uploaded_chunks'], size_label(mcs), m['bytes'])
         out.append('| %d | %s | %s | %s | %s | %s | %s | %s | %s | %d | %s | %s | %s |' % (
             iv['index'], iv['checkpoint']['name'], _secs(iv['start_ns'], start), _secs(iv['end_ns'], start),
-            '; '.join(iv['coverage']) or 'full', iv['writes'], iv['bytes_written'], iv['distinct_bytes'], win,
+            '; '.join(iv['coverage'] + ([COV_OVERLAP] if iv['checkpoints_overlap'] else [])) or 'full', iv['writes'], iv['bytes_written'], iv['distinct_bytes'], win,
             iv['not_ok_checkpoints'], _tf(iv['holder_cut_inside']), meas, _fmt(m['amplification'])))
     t = rep['totals']
     if t == UNKNOWN:
@@ -688,7 +701,7 @@ def render_markdown(rep):
     out.append('| whole trace (no intervals) | | %d | %s |' % (
         wh['distinct_bytes'], ' | '.join(_cell(wh['per_chunk'][str(cs)]) for cs in sizes)))
     a = rep['after_last_checkpoint']
-    out += ['', 'Writes after the last ok checkpoint (in no interval): %s' % (
+    out += ['', 'Writes after the latest ok checkpoint boundary (in no interval): %s' % (
         a if a == UNKNOWN else '%d (%d B)' % (a['writes'], a['bytes_written'])),
         'Whole trace: %d writes, %d B written, %d B distinct.' % (wh['writes'], wh['bytes_written'],
                                                                    wh['distinct_bytes'])]
@@ -765,10 +778,14 @@ def main(argv=None):
     ap.add_argument('--trace', required=True, help='blkparse default text output of the volume device')
     ap.add_argument('--history', required=True, help='the runner history.jsonl')
     g = ap.add_mutually_exclusive_group()
-    g.add_argument('--trace-start-mono-ns', type=int, help='the trace start on the history\'s mono_ns clock')
+    g.add_argument('--trace-start-mono-ns', type=int,
+                   help='blkparse\'s time zero on the history\'s mono_ns clock. Time zero is blkparse\'s earliest '
+                        'record (its genesis): it is the trace start only when the capture keeps the kernel\'s '
+                        'per-CPU start timestamp notes, so keep them; a long idle lead-in otherwise shifts every '
+                        'interval')
     g.add_argument('--trace-start-wall-ns', type=int,
-                   help='the trace start on the runner\'s wall clock (Unix ns), converted through the nearest '
-                        'observation recording from_wall_ns and from_mono_ns')
+                   help='blkparse\'s time zero (as above) on the runner\'s wall clock (Unix ns), converted through '
+                        'the nearest observation recording from_wall_ns and from_mono_ns')
     ap.add_argument('--verb', default='snapshot', help='the checkpoint verb in the history (default snapshot)')
     ap.add_argument('--volume', help='the volume, when the history has checkpoints on more than one')
     ap.add_argument('--device', help='the blkparse device (major,minor), when the trace holds more than one')
