@@ -987,6 +987,25 @@ func TestBenchSessionScenarioAtLoad(t *testing.T) {
 	if p := tr.ValidateVars(s, r); len(p) != 0 {
 		t.Fatalf("as written with a commit: %v", p)
 	}
+	// The step lists are space separated: the session splits them on any
+	// whitespace, the build phase's script check by the shell's words; a
+	// list in any other form (a tab, a newline, a doubled or edge space) is
+	// refused at load, before anything is provisioned, so the check never
+	// sees other tokens than the session runs.
+	for _, k := range []string{"round_steps", "setup_steps"} {
+		def := s.Env[k]
+		for _, v := range []string{"edit\tbuild\ttest", "edit\nbuild\ntest", "edit  build test", " edit build", "edit\u00a0build"} {
+			s.Env[k] = v
+			if p := tr.ValidateVars(s, r); len(p) != 1 || !strings.Contains(p[0].Error(), k) {
+				t.Errorf("%s %q: %v", k, v, p)
+			}
+		}
+		s.Env[k] = def
+	}
+	s.Env["round_steps"] = "edit build test"
+	if p := tr.ValidateVars(s, r); len(p) != 0 {
+		t.Fatalf("round_steps space separated: %v", p)
+	}
 	s.Env["keep_last"] = "10"
 	if p := tr.ValidateVars(s, r); len(p) != 1 || !strings.Contains(p[0].Error(), "keep_last") {
 		t.Fatalf("keep_last 10: %v", p)
@@ -1023,7 +1042,7 @@ func TestBenchSessionScenarioAtLoad(t *testing.T) {
 	// [P2-4] the repository at commit must have the build and test scripts
 	// the round steps name; [P2-5] the isolation's tools are checked.
 	cmd := build.Actions[probe].Params["cmd"]
-	for _, w := range []string{"scripts.build", "scripts.test", "unshare ip;"} {
+	for _, w := range []string{"scripts.build", "scripts.test", "unshare ip;", "for st in $ROUND_STEPS; do", `case "$st" in`} {
 		if !strings.Contains(cmd, w) {
 			t.Errorf("the build phase's input check lacks %q", w)
 		}
