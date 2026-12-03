@@ -71,15 +71,29 @@ func TestRetainIsDeclared(t *testing.T) {
 	if p, _ := c.Result["policy"].(map[string]any); p["keepNewest"] != float64(8) {
 		t.Errorf("policy %v", c.Result["policy"])
 	}
+	// volume_not_found is unknown: Retain reads HEAD once (core/frontend/chunkstore/retain_b.go:119-125), then retires
+	// each expired snapshot by its own transition (:143, layout/snapshots.go:135-137), each re-reading HEAD
+	// (layout/head.go:699-705). A pass can retire one snapshot, then find HEAD absent: it returns its partial result
+	// with layout.ErrHeadAbsent (retain_b.go:148), the code is volume_not_found (cmd/sw-block/chunk_b.go:361) and
+	// chunkResult prints only the error body (chunk_b.go:160-161, chunk.go:312-322): the same body as a volume
+	// without HEAD before the pass, or one the master does not know (chunk_b.go:144-146). No typed field tells them
+	// apart today, so none is refused; the message text is never read.
+	partial := chunkErr("volume_not_found", "layout: HEAD absent") // one snapshot retired, then HEAD absent
+	initial := chunkErr("volume_not_found", "layout: HEAD absent") // HEAD absent before the pass
+	if partial != initial {
+		t.Fatal("the twins are not the same answer")
+	}
 	for name, c := range map[string]struct {
 		a    eqAnswer
 		want string
 	}{
-		"the master does not know the volume": {chunkErr("volume_not_found", "resolve"), tr.OutcomeRefused},
-		"a HEAD lost mid-pass":                {chunkErr("conflict", "lost"), tr.OutcomeUnknown},
-		"its deadline":                        {chunkErr("deadline_exceeded", "slow"), tr.OutcomeUnknown},
-		"an internal error":                   {chunkErr("internal", "x"), tr.OutcomeUnknown},
-		"no error body":                       {eqAnswer{out: "{}", code: 1}, tr.OutcomeUnknown},
+		"a pass that retired one snapshot, then found HEAD absent": {partial, tr.OutcomeUnknown},
+		"HEAD absent before the pass (the same answer)":            {initial, tr.OutcomeUnknown},
+		"the master does not know the volume (the same code)":      {chunkErr("volume_not_found", "resolve"), tr.OutcomeUnknown},
+		"a HEAD lost mid-pass":                                     {chunkErr("conflict", "lost"), tr.OutcomeUnknown},
+		"its deadline":                                             {chunkErr("deadline_exceeded", "slow"), tr.OutcomeUnknown},
+		"an internal error":                                        {chunkErr("internal", "x"), tr.OutcomeUnknown},
+		"no error body":                                            {eqAnswer{out: "{}", code: 1}, tr.OutcomeUnknown},
 	} {
 		r := retainRun(t, "v3_op_retain", map[string]string{"volume": "v1"}, c.a)
 		if r.err != nil || r.ret["value"] != c.want {
@@ -130,7 +144,10 @@ func TestRetainPolicyIsDeclared(t *testing.T) {
 		a    eqAnswer
 		want string
 	}{
+		// SetRetention refuses an absent HEAD before it writes the RETENTION entry (retain_b.go:77-85), and the
+		// master's NotFound comes before the catalog opens (chunk_b.go:144-146): both refused before any write.
 		"the master does not know the volume": {chunkErr("volume_not_found", "resolve"), tr.OutcomeRefused},
+		"a volume without HEAD":               {chunkErr("volume_not_found", "layout: HEAD absent"), tr.OutcomeRefused},
 		"an invalid policy":                   {chunkErr("invalid_policy", "negative"), tr.OutcomeUnknown},
 		"a lost write":                        {chunkErr("conflict", "lost"), tr.OutcomeUnknown},
 	} {
