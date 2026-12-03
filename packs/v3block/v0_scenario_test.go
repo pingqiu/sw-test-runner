@@ -117,7 +117,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			for _, name := range []string{"exec", "collect_path", "v3_history_end", "v3_run_plan", "v3_run_header", "v3_op_spec", "v3_op_create", "v3_op_attach",
 				"v3_op_fill", "v3_op_write", "v3_op_cut", "v3_op_snapshot", "v3_op_kill_term", "v3_op_restart_holder", "v3_op_restore", "v3_op_verify",
 				"v3_op_stop_master", "v3_op_restart", "v3_op_healthy", "v3_op_stop", "v3_op_delete", "v3_op_release", "v3_op_snapshot_delete", "v3_op_observe", "v3_op_await",
-				"v3_op_retain", "v3_op_retain_policy"} {
+				"v3_op_await_maintenance", "v3_op_retain", "v3_op_retain_policy"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
 			actx := &tr.ActionContext{Scenario: s, Vars: map[string]string{"work": "/w", "master_port": "1", "weed_filer_grpc_port": "2", "nqn_prefix": "nqn.x-", "holder_base_port": "3",
@@ -166,12 +166,12 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			}
 			want = append(want, "v3_op_cut v1", "v3_op_write v1", "v3_op_cut v1", "v3_op_verify v1", "v3_op_snapshot v1",
 				"v3_op_kill_term blockvolume:0", "v3_op_restart_holder blockvolume:0", "v3_op_cut v1",
-				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1")
+				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await_maintenance v1", "v3_op_await v1")
 			for k := 2; k <= 11; k++ {
 				want = append(want, "v3_op_write v1", "v3_op_snapshot v1")
 			}
 			want = append(want, "v3_op_verify v1", "v3_op_restore v1 v2", "v3_op_attach v2",
-				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
+				"v3_op_write v1", "v3_op_cut v1", "v3_op_snapshot_delete v1", "v3_op_await_maintenance v1", "v3_op_await v1", "v3_op_write v1", "v3_op_snapshot v1",
 				// retention at the cap: the policy that drops two, the pass, the default policy back, and a snapshot back to N = 10
 				"v3_op_retain_policy v1", "v3_op_retain v1", "v3_op_retain_policy v1", "v3_op_write v1", "v3_op_snapshot v1",
 				"v3_op_stop_master", "v3_op_restart blockmaster", "v3_op_stop v2", "v3_op_delete v2", "v3_op_create v2",
@@ -210,11 +210,16 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				n++
 				before := i - 1
 				if st.action == "v3_op_await" {
-					// A cleaning: the snapshot delete that kicks the pass, then its wait.
-					if steps[i-1].action != "v3_op_snapshot_delete" || steps[i-1].params["volume"] != vol {
+					// A cleaning: the snapshot delete that kicks the pass, then its wait (the first one with the
+					// runner's probe of that pass between them).
+					d := i - 1
+					if steps[d].action == "v3_op_await_maintenance" {
+						d--
+					}
+					if steps[d].action != "v3_op_snapshot_delete" || steps[d].params["volume"] != vol {
 						t.Errorf("await %d does not follow a snapshot delete of %s", i, vol)
 					}
-					before = i - 2
+					before = d - 1
 				}
 				if pairedCut(i) {
 					before = i - 2 // the loaded write beside it comes first
@@ -238,7 +243,8 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 			// window of each holds that operation alone; a cleaning's
 			// snapshot delete is followed by its await instead.
 			for i, st := range steps {
-				if !strings.HasPrefix(st.action, "v3_op_") || st.action == "v3_op_spec" || st.action == "v3_op_observe" || st.action == "v3_op_healthy" || st.action == "v3_op_await" {
+				if !strings.HasPrefix(st.action, "v3_op_") || st.action == "v3_op_spec" || st.action == "v3_op_observe" || st.action == "v3_op_healthy" || st.action == "v3_op_await" ||
+					st.action == "v3_op_await_maintenance" {
 					continue
 				}
 				vol := st.params["volume"]
@@ -250,10 +256,14 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 				}
 				before, after := i-1, i+1
 				if st.action == "v3_op_snapshot_delete" {
-					if steps[i+1].action != "v3_op_await" {
+					a := i + 1
+					if steps[a].action == "v3_op_await_maintenance" {
+						a++
+					}
+					if steps[a].action != "v3_op_await" {
 						t.Errorf("snapshot delete %d is not followed by its await", i)
 					}
-					after = i + 2
+					after = a + 1
 				}
 				// A loaded pair, the write and the cut that ran beside it, lies
 				// between observations as one.
@@ -273,6 +283,7 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 
 			// Parameters: the sizes, the bounds, the listing skipped.
 			recreated := 0
+			probes := 0                     // the maintenance probes, one after each snapshot delete
 			retainPolicies, retains := 0, 0 // the retention steps, after s12
 			for i, st := range steps {
 				switch st.action {
@@ -323,6 +334,15 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 					if (st.params["files"] == "skipped") == afterDelete || st.params["peaks"] != "reset" {
 						t.Errorf("observe %d of %s: files %q, peaks %q (after a delete: %v)", i, st.params["volume"], st.params["files"], st.params["peaks"], afterDelete)
 					}
+				case "v3_op_await_maintenance":
+					// the runner-timed probe of the one pass each snapshot delete (s1, then s11: its own kick) starts:
+					// right after it, 100 ms polls bounded by the cleaning wait, timed from the delete's invoke
+					probes++
+					want := map[int]string{1: "s1", 2: "s11"}[probes]
+					if i < 1 || steps[i-1].action != "v3_op_snapshot_delete" || steps[i-1].params["name"] != want || st.params["volume"] != "v1" ||
+						st.params["every_ms"] != "100" || st.params["within_seconds"] != s.Env["cleaning_wait"] || st.params["since"] != "" {
+						t.Errorf("maintenance probe %d (#%d, want after the %s delete): %v (after %v)", i, probes, want, st.params, steps[i-1])
+					}
 				case "v3_op_await":
 					if st.params["field"] != "holder.passes_ok" || st.params["start"] != "last" || st.params["observe_files"] != "skipped" || st.params["observe_peaks"] != "read" || st.params["every_seconds"] != "1" {
 						t.Errorf("await params %v", st.params)
@@ -357,6 +377,9 @@ func TestV0ScenarioIsTheRuledList(t *testing.T) {
 						t.Errorf("collects %q: only the logs, never a store", p)
 					}
 				}
+			}
+			if probes != 2 {
+				t.Errorf("%d maintenance probes, want 2 (after the s1 and the s11 snapshot deletes)", probes)
 			}
 			if retainPolicies != 2 || retains != 1 {
 				t.Errorf("%d retention policies and %d retains, want 2 and 1", retainPolicies, retains)

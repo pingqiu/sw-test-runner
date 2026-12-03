@@ -455,6 +455,36 @@
     "basis": "unmeasured"
   },
   {
+    "id": "await_maintenance.go: awaitMaintEveryMS const awaitMaintEveryMS",
+    "value": "100ms",
+    "basis": "param: every_ms"
+  },
+  {
+    "id": "await_maintenance.go: awaitMaintEveryMS const awaitMaintMaxSeconds",
+    "value": "3600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await_maintenance.go: awaitMaintEveryMS const awaitMaintWithinSeconds",
+    "value": "180s",
+    "basis": "param: within_seconds"
+  },
+  {
+    "id": "await_maintenance.go: readMaint string -m curl -s -m 2 %s",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await_maintenance.go: v3OpAwaitMaintenance time.Duration(every) * time.Millisecond",
+    "value": "derived",
+    "basis": "param: every_ms"
+  },
+  {
+    "id": "await_maintenance.go: v3OpAwaitMaintenance time.Duration(within) * time.Second",
+    "value": "derived",
+    "basis": "param: within_seconds"
+  },
+  {
     "id": "bench-coding-session.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"

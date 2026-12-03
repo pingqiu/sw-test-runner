@@ -5,9 +5,10 @@
                 [--before TABLE.json]
 
 One row per operation of each history (an invoke and its complete), one per
-verify (an observation timed from its start to its record) and one per
+verify (an observation timed from its start to its record), one per
 cleaning (a snapshot delete through the holder and the await of the pass it
-kicks). Every value comes from a typed record of that history, never from a
+kicks) and one per maintenance probe (op maintenance#N: the runner's timing
+of the pass a snapshot delete kicked, v3_op_await_maintenance). Every value comes from a typed record of that history, never from a
 log. The observations are the scenario's v3_op_observe of the row's volume
 right before and right after the operation; an operation with no volume (a
 master restart) takes the first observation after it, of any volume, and the
@@ -90,6 +91,35 @@ last before it of that volume.
                 observation after it, when its CutSeq rose from the
                 observation before it in the same holder process; "no cut"
                 when CutSeq did not move
+  delete_to_end_ms, observed_start_to_end_ms, started_after_invoke
+                a maintenance probe's row only (every other row: not reported),
+                its observations, claiming no single pass and no cause:
+                delete_to_end_ms its invoke_to_end_observed_ns, from the
+                snapshot delete's invoke to the poll that saw a pass end (the
+                probe's every_ms its resolution); observed_start_to_end_ms its
+                observed_start_to_end_ns, from a start seen running to an end
+                seen: it may span more than one attempt (the status records no
+                pass start), never a pass's duration, not reported when no poll
+                saw a start; started_after_invoke the record's temporal flag
+                (whether the pass that ended began after the invoke: true on
+                runner order, a poll that saw the holder idle before the end;
+                not reported when unknown, the holder's clock never compared
+                with the runner's), order and never cause: a periodic pass may
+                start after the invoke too.
+                planned_chunks, removed_chunks, removed_roots, removed_segments
+                and pass_error_names_deadline: the pass that ended, as its
+                record states it (its counts, and whether its error names a
+                deadline: the product's pass bound or a per-call deadline
+                inside the pass, never a claim that the pass bound was hit), to
+                compare a run's passes; not in any fit. delete_to_end_ms,
+                observed_start_to_end_ms and these are not reported unless
+                started_after_invoke is true: with no runner evidence that the
+                pass began after the invoke (a periodic pass that ended between
+                the baseline observation and the delete is new at the first
+                poll) they are not the delete's pass's.
+                Not reported when the probe saw no pass end. The row carries no
+                other measure, no window and enters no fit or comparison; the
+                probe is no work interval of the other rows (a status read)
   head_bytes    the observation after: HEAD's FileSize in the filer listing
   heap_mib, rss_mib
                 the observation after: the holder's /status Memory
@@ -190,7 +220,8 @@ COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'hold
            'wall_measure', 'composite_ms', 'resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms',
            'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
-           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'basis', 'fit')
+           'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'delete_to_end_ms', 'observed_start_to_end_ms', 'started_after_invoke', 'planned_chunks', 'removed_chunks', 'removed_roots',
+           'removed_segments', 'pass_error_names_deadline', 'basis', 'fit')
 NUMERIC = ('wall_ms', 'composite_ms', 'resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'filer_store_total', 'filer_http_total')
 NEVER_REPORTED = ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes')
@@ -220,6 +251,8 @@ PART_COLUMNS = ('composite_ms',) + tuple(c for _, c in WRITE_PARTS)
 # passed none ("default"), no holder yet, or a before table written before
 # the column existed (the runner set no limit then).
 NOT_SET = 'not set by the runner'
+# A maintenance probe's pass, as its record states it: compared across the passes of a run, never fitted.
+PASS_COUNTS = ('planned_chunks', 'removed_chunks', 'removed_roots', 'removed_segments', 'pass_error_names_deadline')
 
 
 def _int(v):
@@ -263,6 +296,14 @@ def _process(obs):
     h = _res(obs).get('holder')
     p = h.get('process_id') if isinstance(h, dict) else None
     return p if isinstance(p, str) and p else None
+
+
+def _pass_value(res, c):
+    """A maintenance probe's pass column from its record: pass_error_names_deadline a boolean, a count an integer; else None."""
+    v = res.get(c)
+    if c == 'pass_error_names_deadline':
+        return v if isinstance(v, bool) else None
+    return _int(v)
 
 
 def _ms(ns):
@@ -620,6 +661,26 @@ def rows_of(recs, run):
             cand, upl, pause, src = _cut_columns('verify', None, before, after)
             own = {r['seq']}
             lim_seq = r['seq']
+        elif r.get('kind') == 'observe' and r.get('verb') == 'await_maintenance':
+            # The runner's probe of one maintenance pass: its own row, its own measures, nothing else.
+            vol, res = r.get('volume') or '', _res(r)
+            key = (vol, 'maintenance')
+            count[key] = count.get(key, 0) + 1
+            seen = res.get('outcome') == 'ok'
+            # the pass's values only with runner evidence that it began after the invoke (else not the delete's pass's)
+            ordered = seen and res.get('started_after_invoke') is True
+            out.append(finish({
+                'run': run, 'S': sizes.get(vol), 'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags,
+                'holder_memory_limit_mib': limit_at(vol, r['seq']), 'op': 'maintenance#%d' % count[key], 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
+                'outcome': res.get('outcome') or NR,
+                'delete_to_end_ms': _ms(res.get('invoke_to_end_observed_ns')) if ordered else None,
+                'observed_start_to_end_ms': _ms(res.get('observed_start_to_end_ns')) if ordered else None,
+                'started_after_invoke': res.get('started_after_invoke') if seen and isinstance(res.get('started_after_invoke'), bool) else None,
+                # the pass's own counts and whether it ended on its deadline: the passes compared (F12), never fitted
+                **{c: _pass_value(res, c) if ordered else None for c in PASS_COUNTS},
+                'basis': 'measured', 'fit': None,
+            }))
+            continue
         elif r.get('kind') == 'observe' and r.get('verb') == 'await' and _res(r).get('field') == 'holder.passes_ok':
             # A cleaning: the snapshot delete that kicked the pass, then its wait.
             vol, verb = r.get('volume') or '', 'clean'
@@ -763,6 +824,8 @@ def eligible(r):
         return False
     if r['holder_memory_limit_mib'] in (UNKNOWN_LIMIT, NR):
         return False
+    if str(r['op']).startswith('maintenance#'):
+        return False  # the probe's row: its own measures, never a fit
     if str(r['op']).startswith('clean#'):
         return isinstance(r['cleaning'], dict)
     return True
