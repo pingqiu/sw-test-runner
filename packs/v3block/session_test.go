@@ -21,14 +21,22 @@ import (
 
 // sessionNode is the guest of v3_op_session's tests: each step's exit
 // status by name (0 when not set), a transport failure by name, a step that
-// blocks until its channel closes, and the tree listing.
+// blocks until its channel closes, the tree listing, each guest sync's
+// answer in order (syncs: ok, refused or unknown; ok when not given), and
+// the network probe: inside the step's network namespace it does not
+// connect (exit 1) unless probeConnects, outside it connects unless
+// probeUnreachable.
 type sessionNode struct {
-	mu      sync.Mutex
-	cmds    []string
-	exits   map[string]int
-	broken  map[string]bool
-	block   map[string]chan struct{}
-	listing string
+	mu               sync.Mutex
+	cmds             []string
+	exits            map[string]int
+	broken           map[string]bool
+	block            map[string]chan struct{}
+	listing          string
+	syncs            []string
+	nsync            int
+	probeConnects    bool
+	probeUnreachable bool
 }
 
 var sessionStepEnv = regexp.MustCompile(`STEP=([a-z0-9-]+)`)
@@ -43,11 +51,31 @@ func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int,
 	case strings.Contains(cmd, " find . -mindepth 1 "):
 		return n.listing, "", 0, nil
 	case strings.Contains(cmd, " sync -f "):
+		n.mu.Lock()
+		a := tr.OutcomeOK
+		if n.nsync < len(n.syncs) {
+			a = n.syncs[n.nsync]
+		}
+		n.nsync++
+		n.mu.Unlock()
+		switch a {
+		case tr.OutcomeRefused:
+			return "", "", 1, nil
+		case tr.OutcomeUnknown:
+			return "", "", -1, errors.New("transport: connection lost")
+		}
 		return "", "", 0, nil
 	}
 	m := sessionStepEnv.FindStringSubmatch(cmd)
 	if m == nil {
 		return "", "unexpected command", 2, nil
+	}
+	if m[1] == "net-probe" {
+		inside := strings.Contains(cmd, " unshare --net bash ")
+		if (inside && !n.probeConnects) || (!inside && n.probeUnreachable) {
+			return "", "", 1, nil
+		}
+		return "", "", 0, nil
 	}
 	if ch := n.block[m[1]]; ch != nil {
 		select {
@@ -73,9 +101,13 @@ func (n *sessionNode) RunRoot(ctx context.Context, cmd string) (string, string, 
 // that answers ok leaves it; a retention pass that answers ok keeps the
 // newest keep_newest (of the stored policy) and answers its decisions and
 // deletions, unless its mode for the call is "noop" (it deletes nothing) or
-// "bare" (no decisions in its answer). A snapshot name in hold blocks until
-// its channel closes, after telling called. initial is HEAD before the
-// session (the observation the step reads); noObservation leaves it out.
+// "bare" (no decisions in its answer). A snapshot answering "late" answers
+// unknown and joins HEAD only after the next retention pass has read HEAD
+// (it published after that inventory); "landed" answers unknown and joins
+// HEAD at once. maxHead is the most snapshots HEAD ever held. A snapshot
+// name in hold blocks until its channel closes, after telling called.
+// initial is HEAD before the session (the observation the step reads);
+// noObservation leaves it out.
 type sessionFakes struct {
 	snap, retire  map[string][]string // name -> outcomes, one per call
 	retain        []string            // per pass: ok, refused, unknown, noop or bare
@@ -88,6 +120,8 @@ type sessionFakes struct {
 	mu         sync.Mutex
 	calls      map[string]int
 	head       []string
+	late       []string
+	maxHead    int
 	keepNewest int
 	policyArgs map[string]string
 }
@@ -133,10 +167,17 @@ func (f *sessionFakes) install(t *testing.T) {
 				<-ch
 			}
 			o := sessionPick(f.snap[name], f.nth("snapshot "+name))
-			if o == tr.OutcomeOK {
-				f.mu.Lock()
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			switch o {
+			case tr.OutcomeOK, "landed":
 				f.head = append(f.head, name)
-				f.mu.Unlock()
+			case "late":
+				f.late = append(f.late, name)
+			}
+			f.maxHead = max(f.maxHead, len(f.head))
+			if o == "late" || o == "landed" {
+				o = tr.OutcomeUnknown
 			}
 			return o, nil
 		})
@@ -174,6 +215,11 @@ func (f *sessionFakes) install(t *testing.T) {
 		return f.record(actx, "retain", act, map[string]any{}, func() (string, map[string]any) {
 			mode := sessionPick(f.retain, f.nth("retain"))
 			if mode == tr.OutcomeRefused || mode == tr.OutcomeUnknown {
+				f.mu.Lock()
+				f.head = append(f.head, f.late...)
+				f.late = nil
+				f.maxHead = max(f.maxHead, len(f.head))
+				f.mu.Unlock()
 				return mode, nil
 			}
 			f.mu.Lock()
@@ -192,7 +238,9 @@ func (f *sessionFakes) install(t *testing.T) {
 					deleted = append(deleted, n)
 				}
 			}
-			f.head = kept
+			f.head = append(kept, f.late...) // published after this inventory
+			f.late = nil
+			f.maxHead = max(f.maxHead, len(f.head))
 			if deleted == nil {
 				deleted = []any{}
 			}
@@ -201,10 +249,12 @@ func (f *sessionFakes) install(t *testing.T) {
 	}
 }
 
+const sessionCommit = "0123456789abcdef0123456789abcdef01234567"
+
 func sessionParams(over map[string]string) map[string]string {
 	p := map[string]string{"volume": "v1", "mount": "/mnt/bench", "workspace": "repo", "script": "/r/scenarios/v3block/bench-coding-session.sh",
 		"log_dir": "/w/io/session", "setup_steps": "clone npm-ci", "round_steps": "edit build test", "rounds": "2", "checkpoint": "per_step",
-		"tree_exclude": "node_modules/.cache", "env.MIRROR": "/srv/mirror.git"}
+		"tree_exclude": "node_modules/.cache", "env.MIRROR": "/srv/mirror.git", "commit": sessionCommit, "isolation_probe": "127.0.0.1:19600"}
 	for k, v := range over {
 		if v == "-" {
 			delete(p, k)
@@ -317,6 +367,8 @@ func sessionTrace(recs []tr.HistoryRecord, invokes bool) []string {
 				l += fmt.Sprint(" ", f)
 			}
 			out = append(out, l)
+		case r.Verb == "checkpoint_cycle" && r.Result["outcome"] == "incomplete":
+			out = append(out, fmt.Sprintf("incomplete %v sync %v", r.Result["name"], r.Result["sync"]))
 		case r.Verb == "checkpoint_retire":
 			out = append(out, fmt.Sprintf("retired %v %v live %v", r.Result["retirement_path"], r.Result["outcome"], r.Result["live_after"]))
 		}
@@ -375,8 +427,8 @@ func TestSessionPerStepCheckpointsOnceAfterEachStep(t *testing.T) {
 			step = c
 		}
 	}
-	for _, w := range []string{"cd /mnt/bench && env ", "MIRROR=/srv/mirror.git", "MOUNT=/mnt/bench", "ROUND=0", "WORKSPACE=repo",
-		" timeout -k 10s 1800s bash /r/scenarios/v3block/bench-coding-session.sh clone > /w/io/session/0001-clone.log 2>&1"} {
+	for _, w := range []string{"cd /mnt/bench && env ", "MIRROR=/srv/mirror.git", "COMMIT=" + sessionCommit, "MOUNT=/mnt/bench", "ROUND=0", "WORKSPACE=repo",
+		" timeout -k 10s 1800s unshare --net bash /r/scenarios/v3block/bench-coding-session.sh clone > /w/io/session/0001-clone.log 2>&1"} {
 		if !strings.Contains(step, w) {
 			t.Errorf("the clone's command %q lacks %q", step, w)
 		}
@@ -916,8 +968,17 @@ func TestBenchSessionScenarioAtLoad(t *testing.T) {
 	}
 	r := tr.NewRegistry()
 	RegisterPack(r)
+	// [P2-3] the commit is a full 40-hex id, refused at load otherwise (the
+	// scenario's default "" included: it must be given).
+	for _, c := range []string{"", "main", "0123456", strings.ToUpper(sessionCommit)} {
+		s.Env["commit"] = c
+		if p := tr.ValidateVars(s, r); len(p) != 1 || !strings.Contains(p[0].Error(), "commit") {
+			t.Errorf("commit %q: %v", c, p)
+		}
+	}
+	s.Env["commit"] = sessionCommit
 	if p := tr.ValidateVars(s, r); len(p) != 0 {
-		t.Fatalf("as written: %v", p)
+		t.Fatalf("as written with a commit: %v", p)
 	}
 	s.Env["keep_last"] = "10"
 	if p := tr.ValidateVars(s, r); len(p) != 1 || !strings.Contains(p[0].Error(), "keep_last") {
@@ -952,6 +1013,14 @@ func TestBenchSessionScenarioAtLoad(t *testing.T) {
 	if probe < 0 {
 		t.Fatal("the build phase has no named sha256sum -z check")
 	}
+	// [P2-4] the repository at commit must have the build and test scripts
+	// the round steps name; [P2-5] the isolation's tools are checked.
+	cmd := build.Actions[probe].Params["cmd"]
+	for _, w := range []string{"scripts.build", "scripts.test", "unshare", " ip "} {
+		if !strings.Contains(cmd, w) {
+			t.Errorf("the build phase's input check lacks %q", w)
+		}
+	}
 	for i, a := range build.Actions[:probe] {
 		if a.Action == "v3_op_session" || strings.Contains(a.Params["cmd"], "build-bins.sh") {
 			t.Fatalf("step %d runs before the sha256sum -z check", i)
@@ -979,5 +1048,147 @@ func TestAttachMaintenanceIntervalZero(t *testing.T) {
 	}
 	if r.err != nil || maint != "0" || !launched {
 		t.Fatalf("err %v, recorded %v, launched with 0: %v", r.err, maint, launched)
+	}
+}
+
+// [P1-1] A checkpoint is taken only after its guest sync answered ok: a
+// sync refused or unknown invokes no snapshot; its cycle is recorded
+// incomplete (checkpoint_cycle outcome incomplete, the sync's answer),
+// counted apart from the checkpoints, and the driver goes on. The step's
+// value is the worst of the steps' and the incomplete syncs' outcomes.
+func TestSessionSyncNotOKTakesNoCheckpoint(t *testing.T) {
+	node := &sessionNode{syncs: []string{tr.OutcomeOK, tr.OutcomeRefused, tr.OutcomeUnknown, tr.OutcomeOK}}
+	out, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionWant(t, sessionTrace(recs, false), []string{"retain_policy - ok", "step a", "sync cp1", "snapshot cp1 ok", "step b", "sync cp2", "incomplete cp2 sync refused",
+		"step c", "sync cp3", "incomplete cp3 sync unknown", "step d", "sync cp4", "snapshot cp4 ok"})
+	end := sessionLast(t, recs, "session_end")
+	if out["value"] != tr.OutcomeUnknown || end["outcome"] != tr.OutcomeUnknown || end["checkpoints_ok"] != float64(2) || end["checkpoints_incomplete"] != float64(2) ||
+		end["steps_run"] != float64(4) {
+		t.Fatalf("value %v end %v", out, end)
+	}
+	// A refused sync alone: refused.
+	out, _, err = sessionRunWith(t, &sessionNode{syncs: []string{tr.OutcomeRefused}}, nil, nil, nil, sessionParams(map[string]string{"setup_steps": "a b", "rounds": "0"}))
+	if err != nil || out["value"] != tr.OutcomeRefused {
+		t.Fatalf("value %v %v", out, err)
+	}
+}
+
+// [P1-2] An unknown checkpoint keeps its slot until a typed reading names
+// it: a retention inventory that does not list it does not free it (it
+// may publish after that inventory), so the count stays a bound and no
+// checkpoint is admitted that could pass 10. One that a later inventory
+// names is settled: counted from it, the count exact again.
+func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
+	f := &sessionFakes{snap: map[string][]string{"cp9": {"late"}}, retain: []string{tr.OutcomeOK, tr.OutcomeRefused},
+		retire: map[string][]string{"cp2": {tr.OutcomeRefused}}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l", "rounds": "0", "keep_last": "8"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.maxHead > 10 {
+		t.Fatalf("HEAD held %d snapshots", f.maxHead)
+	}
+	var lines []string
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "retired") || strings.HasPrefix(l, "skip") || strings.HasPrefix(l, "snapshot cp9") || strings.HasPrefix(l, "snapshot cp1") {
+			lines = append(lines, l)
+		}
+	}
+	sessionWant(t, lines, []string{"snapshot cp1 ok", "snapshot cp9 unknown", "snapshot cp10 ok", "retired retention ok live 9", "retired delete-fallback refused live 9",
+		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
+	// Named by a later inventory: settled, exact again.
+	f = &sessionFakes{snap: map[string][]string{"cp2": {"landed"}}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c", "rounds": "0", "keep_last": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lives []string
+	for _, r := range recs {
+		if r.Verb == "checkpoint_cycle" {
+			lives = append(lives, fmt.Sprint(r.Result["name"], "=", r.Result["live_after"], "/", r.Result["live_exact"]))
+		}
+	}
+	sessionWant(t, lives, []string{"cp1=1/true", "cp2=2/false", "cp3=2/true"})
+}
+
+// [P2-3] The session pins its workspace at commit, a full 40-hex commit
+// id: exported as COMMIT, recorded in session_end; anything else refused.
+func TestSessionCommitIsAFullID(t *testing.T) {
+	for _, c := range []string{"", "main", "HEAD", "0123456", strings.ToUpper(sessionCommit)} {
+		if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"commit": c})); err == nil {
+			t.Errorf("commit %q: not refused", c)
+		}
+	}
+	if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"env.COMMIT": sessionCommit})); err == nil {
+		t.Error("env.COMMIT beside commit: not refused")
+	}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end := sessionLast(t, recs, "session_end"); end["commit"] != sessionCommit || fmt.Sprint(end["round_steps"]) != "[edit build test]" {
+		t.Fatalf("end %v", end)
+	}
+}
+
+// [P2-5] Every session step runs in a network namespace of its own
+// (unshare --net): before the first step, the probe (the script's
+// net-probe, to isolation_probe) must connect from the host and must not
+// from inside, recorded as session_isolation (inside refused = isolated);
+// otherwise the session does not start. Each step records network
+// isolated.
+func TestSessionStepsRunWithoutNetwork(t *testing.T) {
+	node := &sessionNode{}
+	_, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	iso := sessionLast(t, recs, "session_isolation")
+	if iso["outcome"] != "isolated" || iso["inside"] != tr.OutcomeRefused || iso["outside"] != tr.OutcomeOK || iso["probe"] != "127.0.0.1:19600" {
+		t.Fatalf("isolation %v", iso)
+	}
+	if st := sessionLast(t, recs, "session_step"); st["network"] != "isolated" {
+		t.Fatalf("step %v", st)
+	}
+	for _, c := range node.cmds {
+		if strings.Contains(c, "STEP=a") && !strings.Contains(c, " unshare --net bash ") {
+			t.Fatalf("step outside a network namespace: %s", c)
+		}
+	}
+	for what, n := range map[string]*sessionNode{"connects inside": {probeConnects: true}, "unreachable from the host": {probeUnreachable: true}} {
+		_, recs, err := sessionRunWith(t, n, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+		if err == nil {
+			t.Errorf("%s: the session started", what)
+		}
+		for _, r := range recs {
+			if r.Verb == "session_step" {
+				t.Errorf("%s: a step ran", what)
+			}
+		}
+	}
+	if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"isolation_probe": "-"})); err == nil {
+		t.Error("no isolation_probe: not refused")
+	}
+}
+
+// [P2-3, P2-4, P2-5] The step script pins and verifies the commit, builds
+// with the repository's own build script (no --if-present: a missing one
+// fails), and raises loopback in the step's network namespace.
+func TestBenchSessionScript(t *testing.T) {
+	b, err := os.ReadFile("../../scenarios/v3block/bench-coding-session.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh := string(b)
+	for _, w := range []string{`git -C "$ws" checkout --detach "$COMMIT"`, `[ "$(git -C "$ws" rev-parse HEAD)" = "$COMMIT" ]`, "npm run build\n", "ip link set lo up", "net-probe)"} {
+		if !strings.Contains(sh, strings.ReplaceAll(w, "\\n", "\n")) {
+			t.Errorf("the script lacks %q", w)
+		}
+	}
+	if strings.Contains(sh, "--if-present") {
+		t.Error("the script builds with --if-present: a repository with no build script would pass as built")
 	}
 }
