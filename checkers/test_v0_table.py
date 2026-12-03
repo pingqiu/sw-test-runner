@@ -114,7 +114,7 @@ class Hist:
                        observed_start_ns=None if start_to_end_ns is None else 9 - start_to_end_ns, observed_end_ns=9,
                        observed_start_to_end_ns=start_to_end_ns, pass_ns=None, paired=False,
                        pairing_why='the status records no pass start', started_after_invoke=started_after,
-                       started_after_invoke_why='fixture', error='', planned=4, removed=4, pass_deadline_hit=deadline)
+                       started_after_invoke_why='fixture', error='', planned=4, removed=4, pass_error_names_deadline=deadline)
             res.update(counts if counts is not None else
                        {'planned_chunks': 2, 'removed_chunks': 2, 'removed_roots': 1, 'removed_segments': 1})
         else:
@@ -345,12 +345,18 @@ class MaintenanceProbe(unittest.TestCase):
         r = self.row(start_to_end_ns=None)
         self.assertEqual((r['delete_to_end_ms'], r['observed_start_to_end_ms']), (1234.568, NR))
 
-    def test_the_temporal_flag_stands_beside_the_values(self):
-        # never a cause, never masking: the values are the observations, the flag says the order known
-        for flag in (True, False, None):
+    def test_the_pass_values_only_when_the_pass_began_after_the_invoke(self):
+        # never a cause: the values are reported only with runner evidence that the pass began after the invoke
+        # (started_after_invoke true); a pass that ended between the baseline and the delete is new at the first poll,
+        # and its values are not the delete's pass's (F12 compares two passes, each with its own kick)
+        cols = ('delete_to_end_ms', 'observed_start_to_end_ms', 'planned_chunks', 'removed_chunks', 'removed_roots', 'removed_segments',
+                'pass_error_names_deadline')
+        r = self.row(started_after=True)
+        self.assertEqual(tuple(r[c] for c in cols) + (r['started_after_invoke'],), (1234.568, 987.654, 2, 2, 1, 1, False, True))
+        for flag in (False, None):
             r = self.row(started_after=flag)
-            self.assertEqual((r['delete_to_end_ms'], r['observed_start_to_end_ms'], r['removed_chunks'], r['started_after_invoke']),
-                             (1234.568, 987.654, 2, NR if flag is None else flag), flag)
+            self.assertEqual({r[c] for c in cols}, {NR}, flag)
+            self.assertEqual(r['started_after_invoke'], NR if flag is None else flag)
 
     def test_each_cleanings_probe_is_its_own_row(self):
         # two snapshot deletes, each followed by its probe (F12: two passes, each with its own kick): maintenance#1
@@ -383,7 +389,7 @@ class MaintenanceProbe(unittest.TestCase):
         h.observe('v1')
         rows = vt.rows_of(h.recs, 'r1')
         by = rows_by_op(rows)
-        cols = ('planned_chunks', 'removed_chunks', 'removed_roots', 'removed_segments', 'pass_deadline_hit')
+        cols = ('planned_chunks', 'removed_chunks', 'removed_roots', 'removed_segments', 'pass_error_names_deadline')
         self.assertEqual(tuple(by[('v1', 'maintenance#1')][c] for c in cols), (9000, 5000, 1, 40, True))
         self.assertEqual(tuple(by[('v1', 'maintenance#2')][c] for c in cols), (4000, 4000, 2, 30, False))
         # never fitted; no other row carries them
@@ -411,8 +417,8 @@ class MaintenanceProbe(unittest.TestCase):
         for c in ('delete_to_end_ms', 'observed_start_to_end_ms', 'started_after_invoke'):
             self.assertIn(c, vt.COLUMNS)
             self.assertNotIn(c, vt.NUMERIC)  # never fitted or compared
-        # never a pass duration, never a cause
-        for c in ('pass_elapsed_ms', 'pass_ms', 'attributed'):
+        # never a pass duration, never a cause, never a claim that the pass bound was hit
+        for c in ('pass_elapsed_ms', 'pass_ms', 'attributed', 'pass_deadline_hit'):
             self.assertNotIn(c, vt.COLUMNS)
 
 

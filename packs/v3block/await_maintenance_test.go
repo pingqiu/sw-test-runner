@@ -207,6 +207,8 @@ func TestAwaitMaintenanceNeverClaimsOnePass(t *testing.T) {
 	}
 	for name, polls := range cases {
 		t.Run(name, func(t *testing.T) {
+			// an idle poll after the invoke first: the order is known, so the observations are reported
+			polls = append([]fakeAnswer{maintStatus("P1", idle(3, old, ""))}, polls...)
 			out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", polls...), nil, nil)
 			if out["value"] != tr.OutcomeOK || r["pass_ns"] != nil || r["paired"] != false || r["observed_start_ns"] != ns64(after) {
 				t.Fatalf("%v %v", out, r)
@@ -387,13 +389,14 @@ func fmtAny(v any) string { s, _ := v.(string); return s }
 // A periodic pass and a delete's kick that the polls see alike are recorded alike: the record claims no cause.
 func TestAwaitMaintenanceAPeriodicPassTwinIsRecordedAlike(t *testing.T) {
 	polls := func() *fakeNode {
-		return (&fakeNode{}).on("status/durable", maintStatus("P1", maintRunning(3, after, old, "")), maintStatus("P1", idle(4, after+4000, "")))
+		return (&fakeNode{}).on("status/durable", maintStatus("P1", idle(3, old, "")), maintStatus("P1", maintRunning(3, after, old, "")),
+			maintStatus("P1", idle(4, after+4000, "")))
 	}
 	_, kicked, _ := probeRun(t, polls(), nil, nil)   // the delete's kick, as the run would assume
 	_, periodic, _ := probeRun(t, polls(), nil, nil) // the hourly timer's pass starting just after the delete
 	for _, k := range []string{"observed_start_ns", "observed_end_ns", "observed_start_to_end_ns", "started_after_invoke", "paired", "pass_ns",
-		"removed_chunks", "planned_chunks", "pass_deadline_hit"} {
-		if kicked[k] != periodic[k] {
+		"removed_chunks", "planned_chunks", "pass_error_names_deadline"} {
+		if kicked[k] != periodic[k] || kicked[k] == nil && k != "pass_ns" {
 			t.Errorf("%s: %v and %v", k, kicked[k], periodic[k])
 		}
 	}
@@ -404,24 +407,58 @@ func TestAwaitMaintenanceAPeriodicPassTwinIsRecordedAlike(t *testing.T) {
 
 func TestAwaitMaintenanceAFailedPassIsSeenWithItsError(t *testing.T) {
 	// a failed pass does not count in passesOk, but its lastPass ends with the error: a pass end, its error as data
-	n := (&fakeNode{}).on("status/durable", maintStatus("P1", idle(3, after, "busy: a cut session is open")))
+	n := (&fakeNode{}).on("status/durable", maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(3, after, "busy: a cut session is open")))
 	out, r, _ := probeRun(t, n, nil, nil)
 	if out["value"] != tr.OutcomeOK || r["error"] != "busy: a cut session is open" || r["passes_ok_after"] != 3.0 || r["observed_end_ns"] != ns64(after) {
 		t.Fatalf("%v %v", out, r)
 	}
 }
 
-// A pass that ended on the product's own pass deadline (its error the context's deadline) is marked.
-func TestAwaitMaintenanceAPassThatHitItsDeadlineIsMarked(t *testing.T) {
+// A pass whose error names a deadline (the context's "deadline exceeded": the pass bound or a per-call deadline inside
+// the pass, which the text cannot tell apart) is marked, under a name that claims no pass bound.
+func TestAwaitMaintenanceAPassErrorNamingADeadlineIsMarked(t *testing.T) {
 	for errText, want := range map[string]bool{"cleaning: context deadline exceeded": true, "": false, "busy: a cut session is open": false} {
 		passes := int64(3)
 		if errText == "" {
 			passes = 4
 		}
-		_, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", maintStatus("P1", idle(passes, after, errText))), nil, nil)
-		if r["pass_deadline_hit"] != want {
-			t.Errorf("error %q: pass_deadline_hit %v, want %v", errText, r["pass_deadline_hit"], want)
+		_, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(passes, after, errText))), nil, nil)
+		if r["pass_error_names_deadline"] != want {
+			t.Errorf("error %q: pass_error_names_deadline %v, want %v", errText, r["pass_error_names_deadline"], want)
 		}
+		if _, ok := r["pass_deadline_hit"]; ok {
+			t.Errorf("pass_deadline_hit is recorded: a claim the error text cannot make (%v)", r)
+		}
+	}
+}
+
+// The pass's values (its counts, error, the deadline mark, the span from the invoke and the observed start and end)
+// are reported only when the runner's order shows the pass began after the invoke: a periodic pass that ended between
+// the baseline observation and the delete is new at the first poll, and its values are not the delete's pass's.
+func TestAwaitMaintenancePassValuesOnlyOnRunnerOrder(t *testing.T) {
+	passValues := []string{"planned", "removed", "planned_chunks", "removed_chunks", "removed_roots", "removed_segments", "error", "head_gen",
+		"pass_error_names_deadline", "invoke_to_end_observed_ns", "observed_start_ns", "observed_end_ns", "observed_start_to_end_ns"}
+	// a pass that ended between the baseline and the invoke: new at the first poll, no idle poll before it
+	out, r, _ := probeRun(t, (&fakeNode{}).on("status/durable", maintStatus("P1", idle(4, after, "cleaning: context deadline exceeded"))), nil, nil)
+	if out["value"] != tr.OutcomeOK || r["started_after_invoke"] != nil {
+		t.Fatalf("%v %v", out, r)
+	}
+	for _, k := range passValues {
+		if v, ok := r[k]; !ok || v != nil {
+			t.Errorf("%s = %v (present %v), want null: no runner evidence the pass started after the invoke", k, v, ok)
+		}
+	}
+	if why, _ := r["pass_values_why"].(string); !strings.Contains(why, "no runner evidence the pass started after the invoke") {
+		t.Errorf("pass_values_why %q", why)
+	}
+	// green: the valid idle poll, then the end: every value reported
+	out, r, _ = probeRun(t, (&fakeNode{}).on("status/durable", maintStatus("P1", idle(3, old, "")), maintStatus("P1", idle(4, after+4000, ""))), nil, nil)
+	if out["value"] != tr.OutcomeOK || r["started_after_invoke"] != true || r["removed_chunks"] != 2.0 || r["planned"] != 4.0 ||
+		r["pass_error_names_deadline"] != false || r["observed_end_ns"] != ns64(after+4000) || r["invoke_to_end_observed_ns"] == nil {
+		t.Fatalf("idle then the end: %v %v", out, r)
+	}
+	if _, ok := r["pass_values_why"]; ok {
+		t.Errorf("pass_values_why on a reported pass: %v", r)
 	}
 }
 
