@@ -60,7 +60,29 @@ last before it of that volume.
                 (a cut's stats) are kept
   wall_ms       the complete's mono_ns minus the invoke's (a verify: its
                 record's mono_ns minus its from_mono_ns; a cleaning: from the
-                snapshot delete's invoke to the await's record, polled)
+                snapshot delete's invoke to the await's record, polled); a
+                guest write whose ok answer records its timed parts: the
+                write alone, write_ns (the dd's own run time on the node)
+  wall_measure  what wall_ms measures: "operation" (as above), "write alone"
+                (a write with its parts), or "composite (parts not
+                recorded)" (a write without them: an older history, or a
+                write that was not ok, keeping the composite under its old
+                name). Rows that differ in it never share a fit or a
+                before/after pair
+  composite_ms, resolve_ms, status_before_ms, write_wait_ms, status_after_ms
+                a guest write only: composite_ms its invoke to its complete
+                (the composite, whatever the history); the parts its ok
+                answer records, each measured by the runner around its part
+                (resolve_ns the device lookup, status_before_ns the holder
+                status read before the write, write_wait_ns the runner's wait
+                for the dd from its launch to the poll that saw it end, the
+                poll interval included, status_after_ns the status read
+                after); "parts not recorded" when the answer has none.
+                Clock domains: write_ns (wall_ms of a "write alone" row) is
+                the node's wall clock (date +%s%N around the dd's session);
+                the other parts and composite_ms are the runner's monotonic
+                clock. A node clock step during a write is not detected, and
+                wall_ms <= write_wait_ms is not guaranteed on a real node
   candidates, uploaded, pause_ms
                 a cut: the ok answer's stats (candidateChunks,
                 uploadedChunks, barrierPauseNs); any operation (a cut without
@@ -106,8 +128,9 @@ window: the window check above finds it.
 
 --project-size adds, for --project-pattern (default perchunk), one row per
 cohort measured at two or more sizes and not at BYTES. A cohort is one
-operation (op, after) at one N, V, build, holder memory limit and C
-relationship to S; only
+operation (op, after) at one N, V, build, holder memory limit, C
+relationship to S and wall measure (a write's composite is never fitted with
+its write alone); only
 completed ok work with a timing enters it (a refusal, an unknown, an open
 invocation or a verify that did not exit 0 stays a diagnostic row). Each
 numeric measure is fitted as a power of S (least squares on log S, log
@@ -130,7 +153,9 @@ an earlier build), and prints it beside this invocation's rows (the after
 runs): the JSON's comparison and the markdown's Before and after table. One
 comparison row is every field that makes two rows the same work at the same
 size (pattern, op, after, volume, N, V, holder memory limit, C relationship,
-S, measured or projected), all but the build. A limit the runner did not
+wall measure, S, measured or projected), all but the build. A before table
+written before the wall_measure column measured each operation's wall, a
+guest write's the composite. A limit the runner did not
 set is one key, "not set by the runner": an attach that passed none
 ("default"), no holder yet, and a before table written before the
 holder_memory_limit_mib column (its runs set none: the product default);
@@ -162,10 +187,11 @@ MEASURES = {
     'perchunk': 'workload pattern perchunk (one block written in every chunk by the fill), not an observed state: present chunks, so manifests, commit checks and HEAD chunk map grow with S, plus the index loops',
 }
 COLUMNS = ('run', 'S', 'C', 'N', 'V', 'pattern', 'measures', 'build_tags', 'holder_memory_limit_mib', 'op', 'after', 'volume', 'outcome', 'window', 'wall_ms',
+           'wall_measure', 'composite_ms', 'resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms',
            'candidates', 'uploaded', 'pause_ms', 'cut_source', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'cleaning', 'filer_store', 'filer_store_total', 'filer_http_total',
            'segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes', 'basis', 'fit')
-NUMERIC = ('wall_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib',
+NUMERIC = ('wall_ms', 'composite_ms', 'resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms', 'candidates', 'uploaded', 'pause_ms', 'head_bytes', 'heap_mib', 'rss_mib',
            'holder_peak_mib', 'master_peak_mib', 'filer_store_total', 'filer_http_total')
 NEVER_REPORTED = ('segment_reads', 'segment_writes', 'manifest_reads', 'manifest_writes')
 STORE = 'SeaweedFS_filerStore_request_total'
@@ -179,6 +205,17 @@ PROVED = 'proved'
 DEFAULT_LIMIT = 'default'
 NO_HOLDER = 'no holder'
 UNKNOWN_LIMIT = 'unknown'
+# What a row's wall_ms measures. A guest write's operation wall is a
+# composite (the device lookup, a status read, the write, a status read);
+# with its parts recorded its wall_ms is the write alone.
+WALL_OPERATION = 'operation'
+WALL_WRITE_ALONE = 'write alone'
+WALL_COMPOSITE = 'composite (parts not recorded)'
+PARTS_NOT_RECORDED = 'parts not recorded'
+# A write's timed parts: (result field, table column).
+WRITE_PARTS = (('resolve_ns', 'resolve_ms'), ('status_before_ns', 'status_before_ms'),
+               ('write_wait_ns', 'write_wait_ms'), ('status_after_ns', 'status_after_ms'))
+PART_COLUMNS = ('composite_ms',) + tuple(c for _, c in WRITE_PARTS)
 # The comparison's key for a limit the runner did not set: an attach that
 # passed none ("default"), no holder yet, or a before table written before
 # the column existed (the runner set no limit then).
@@ -236,6 +273,31 @@ def _ms(ns):
 def _mib(b):
     n = _int(b)
     return None if n is None else round(n / 1048576.0, 1)
+
+
+def _write_columns(verb, comp, wall):
+    """(wall_ms, wall_measure, {part column: value}) of an operation whose
+    operation wall is wall. A guest write whose ok answer records its parts:
+    wall_ms the write alone (write_ns; its write_ns_unread when the node did
+    not report it), each part beside it and the composite in composite_ms;
+    a write without them keeps the composite as wall_ms, its parts "parts
+    not recorded". Any other operation: its wall, no parts."""
+    if verb != 'write':
+        return wall, WALL_OPERATION, {}
+    res = (comp or {}).get('result') or {}
+    names = [f for f, _ in WRITE_PARTS] + ['write_ns', 'write_ns_unread']
+    if not isinstance(res, dict) or not any(k in res for k in names):
+        cols = {c: PARTS_NOT_RECORDED for _, c in WRITE_PARTS}
+        cols['composite_ms'] = wall
+        return wall, WALL_COMPOSITE, cols
+    cols = {c: _ms(res.get(f)) if _int(res.get(f)) is not None else None for f, c in WRITE_PARTS}
+    cols['composite_ms'] = wall
+    if _int(res.get('write_ns')) is not None:
+        alone = _ms(res['write_ns'])
+    else:
+        why = res.get('write_ns_unread')
+        alone = 'write_ns not recorded: %s' % (why if isinstance(why, str) and why else 'no reason given')
+    return alone, WALL_WRITE_ALONE, cols
 
 
 def _cut_columns(verb, comp, before, after):
@@ -540,6 +602,7 @@ def rows_of(recs, run):
             wall = None if not comp else _ms(comp.get('mono_ns', 0) - r.get('mono_ns', 0))
             outcome = comp.get('outcome') if comp else 'open'
             cand, upl, pause, src = _cut_columns(verb, comp, before, after)
+            wall, measure, parts = _write_columns(verb, comp, wall)
             own = {r['seq']}
             lim_seq = end
         elif r.get('kind') == 'observe' and r.get('verb') == 'verify':
@@ -552,6 +615,7 @@ def rows_of(recs, run):
                 verb = 'verify(%s)' % depth
             frm = _int(r.get('from_mono_ns'))
             wall = None if frm is None else _ms(r.get('mono_ns', 0) - frm)
+            measure, parts = WALL_OPERATION, {}
             before, after = before_of(vol, r['seq']), after_of(vol, r['seq'])
             cand, upl, pause, src = _cut_columns('verify', None, before, after)
             own = {r['seq']}
@@ -565,6 +629,7 @@ def rows_of(recs, run):
             start = sd[-1]['seq']
             outcome = _res(r).get('outcome') or NR
             wall = _ms(r.get('mono_ns', 0) - sd[-1].get('mono_ns', 0))
+            measure, parts = WALL_OPERATION, {}
             before = before_of(vol, start)
             tries = [o for o in observes if o.get('volume') == vol and start < o['seq'] < r['seq']]
             after = tries[-1] if tries else None
@@ -590,13 +655,14 @@ def rows_of(recs, run):
             'run': run, 'S': sizes.get(vol), 'C': _c(before), 'N': _n(before), 'V': volumes_at(start),
             'pattern': pattern, 'measures': MEASURES.get(pattern), 'build_tags': tags, 'holder_memory_limit_mib': limit_at(vol, lim_seq),
             'op': '%s#%d' % (verb, count[key]), 'after': last_verb.get(vol, '-'), 'volume': vol or '-',
-            'outcome': outcome, 'window': win, 'wall_ms': wall, 'candidates': cand, 'uploaded': upl, 'pause_ms': pause,
+            'outcome': outcome, 'window': win, 'wall_ms': wall, 'wall_measure': measure, 'candidates': cand, 'uploaded': upl, 'pause_ms': pause,
             'cut_source': src, 'head_bytes': _int(ra.get('head_bytes')),
             'heap_mib': _mib(mem.get('HeapAllocBytes')), 'rss_mib': _mib(mem.get('RSSBytes')),
             'holder_peak_mib': hpeak, 'master_peak_mib': mpeak,
             'cleaning': clean, 'filer_store': store_by, 'filer_store_total': store, 'filer_http_total': http,
             'basis': 'measured', 'fit': None,
         }
+        row.update(parts)
         out.append(finish(row))
         last_verb[vol] = verb
     return out
@@ -715,17 +781,19 @@ def c_relation(r):
 
 def project(rows, size, pattern):
     """Projected rows at size, and the fits they came from. A cohort is one
-    operation (op, after) at one N, V, build, holder memory limit and C
-    relationship: rows that differ in any of them are not one S slope."""
+    operation (op, after) at one N, V, build, holder memory limit, C
+    relationship and wall measure: rows that differ in any of them are not
+    one S slope (a write's composite wall is never fitted with its write
+    alone)."""
     groups = {}
     for r in rows:
         if not eligible(r) or r['pattern'] != pattern or _int(r['S']) is None:
             continue
-        key = (r['op'], r['after'], r['N'], r['V'], r['build_tags'], r['holder_memory_limit_mib'], c_relation(r))
+        key = (r['op'], r['after'], r['N'], r['V'], r['build_tags'], r['holder_memory_limit_mib'], c_relation(r), r['wall_measure'])
         groups.setdefault(key, []).append(r)
     out, fits = [], []
     for key in sorted(groups, key=lambda k: tuple(str(x) for x in k)):
-        op, after, n, v, tags, limit, crel = key
+        op, after, n, v, tags, limit, crel, measure = key
         rs = sorted(groups[key], key=lambda r: (r['S'], r['run']))
         sizes = sorted({r['S'] for r in rs})
         if size in sizes or len(sizes) < 2:
@@ -733,7 +801,7 @@ def project(rows, size, pattern):
         c = size // CHUNK if crel == 'C = S/4MiB' else (int(crel.split('= ')[1]) if crel.startswith('C = ') else None)
         row = {'run': 'projected', 'S': size, 'C': c, 'N': n, 'V': v, 'pattern': pattern,
                'measures': MEASURES.get(pattern), 'build_tags': tags, 'holder_memory_limit_mib': limit, 'op': op, 'after': after,
-               'volume': rs[0]['volume'], 'outcome': 'projected', 'window': 'projected', 'cut_source': 'projected'}
+               'volume': rs[0]['volume'], 'outcome': 'projected', 'window': 'projected', 'cut_source': 'projected', 'wall_measure': measure}
         notes = []
         for col in NUMERIC:
             pts = [(r['S'], r[col]) for r in rs if _num(r[col]) is not None]
@@ -749,7 +817,7 @@ def project(rows, size, pattern):
             weak = r2 < WEAK_R2
             notes.append('%s ~ S^%.2f (r2 %.3f%s, %d sizes; %s)' % (col, b, r2, ', WEAK' if weak else '', len({x for x, _ in pts}), ', '.join(rat)))
             fits.append({'pattern': pattern, 'op': op, 'after': after, 'N': n, 'V': v, 'build_tags': tags, 'holder_memory_limit_mib': limit, 'C': crel,
-                         'measure': col, 'exponent': round(b, 4), 'r2': round(r2, 4), 'weak': weak, 'ratios': rat,
+                         'wall_measure': measure, 'measure': col, 'exponent': round(b, 4), 'r2': round(r2, 4), 'weak': weak, 'ratios': rat,
                          'sizes': sorted({x for x, _ in pts}), 'projected_at': size, 'projected': row[col], 'affine': _affine(pts)})
         row['basis'] = 'projected: power fit over sizes %s' % ', '.join(str(s) for s in sizes)
         row['fit'] = '; '.join(notes) or None
@@ -759,7 +827,7 @@ def project(rows, size, pattern):
 
 # One comparison row: what makes two rows the same work at the same size,
 # all but the build (the one thing the two sides differ in by design).
-KEY_FIELDS = ('pattern', 'op', 'after', 'volume', 'N', 'V', 'holder_memory_limit_mib', 'C', 'S', 'basis')
+KEY_FIELDS = ('pattern', 'op', 'after', 'volume', 'N', 'V', 'holder_memory_limit_mib', 'C', 'wall_measure', 'S', 'basis')
 
 
 def _key(r):
@@ -768,16 +836,25 @@ def _key(r):
     if limit in (DEFAULT_LIMIT, NO_HOLDER, NOT_SET):
         limit = NOT_SET
     return tuple(str(x) if isinstance(x, (dict, list)) else x for x in (
-        r['pattern'], r['op'], r['after'], r['volume'], r['N'], r['V'], limit, c_relation(r), r['S'], basis))
+        r['pattern'], r['op'], r['after'], r['volume'], r['N'], r['V'], limit, c_relation(r), r['wall_measure'], r['S'], basis))
 
 
 def _before_row(r):
     """A before table's row with every column: one written before the
     holder memory limit column existed ran with no limit set by the runner
-    (the product's default), so its limit is NOT_SET, not "not reported"."""
+    (the product's default), so its limit is NOT_SET, not "not reported";
+    one written before the wall_measure column measured each operation's
+    wall, a guest write's the composite (its parts not recorded)."""
     n = finish(r)
     if 'holder_memory_limit_mib' not in r:
         n['holder_memory_limit_mib'] = NOT_SET
+    if 'wall_measure' not in r:
+        write = str(r.get('op', '')).startswith('write#')
+        n['wall_measure'] = WALL_COMPOSITE if write else WALL_OPERATION
+        if write:
+            for _, c in WRITE_PARTS:
+                n[c] = PARTS_NOT_RECORDED
+            n['composite_ms'] = r.get('wall_ms', NR)
     return n
 
 
@@ -919,11 +996,11 @@ def markdown(rows, fits, provenance=None, comparison=None, before_prov=()):
         lines.append('| ' + ' | '.join(_cell(r[c]).replace('|', '/') for c in COLUMNS) + ' |')
     if fits:
         lines += ['', 'Fits (projected values are labelled projected; r2 below %.2f is WEAK):' % WEAK_R2, '',
-                  '| pattern | op | after | N | V | build_tags | holder_memory_limit_mib | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected | a + b*S |',
-                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+                  '| pattern | op | wall_measure | after | N | V | build_tags | holder_memory_limit_mib | C | measure | exponent | r2 | successive ratios | sizes | projected at | projected | a + b*S |',
+                  '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         for f in fits:
-            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s | %s |' % (
-                f['pattern'], f['op'], f['after'], f['N'], f['V'], f['build_tags'], f['holder_memory_limit_mib'], f['C'], f['measure'], f['exponent'], f['r2'],
+            lines.append('| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %.2f | %.3f%s | %s | %s | %d | %s | %s |' % (
+                f['pattern'], f['op'], f.get('wall_measure', WALL_OPERATION), f['after'], f['N'], f['V'], f['build_tags'], f['holder_memory_limit_mib'], f['C'], f['measure'], f['exponent'], f['r2'],
                 ' WEAK' if f['weak'] else '', ', '.join(f['ratios']), ', '.join(map(str, f['sizes'])), f['projected_at'], f['projected'],
                 _fit_text({'affine': f.get('affine', NR)}, 'affine')))
     if comparison is not None:

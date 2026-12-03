@@ -1178,5 +1178,112 @@ class Checkers(unittest.TestCase):
         self.assertEqual(v['C0']['verdict'], 'FAIL', v['C0'])
 
 
+# The write's three timed parts (and the device lookup and the runner's wait
+# for the I/O), as v3_op_write records them on an ok answer: ns.
+PARTS = {'resolve_ns': 9000000, 'status_before_ns': 30000000, 'write_ns': 2000000, 'write_wait_ns': 205000000, 'status_after_ns': 31000000}
+
+
+def with_parts_write(h, ms=279, parts=None):
+    """h with one more write at its end, between observations, whose ok
+    answer records the parts (parts None: an older history, none)."""
+    h.op('write', 'v1', {'lba': 0, 'round': 'c9'}, ms=ms, result=dict(PARTS if parts is None else parts) if parts != {} else {})
+    h.observe('v1', cut_seq=1, last_cut=LC, dirty=1)
+    return h
+
+
+class WriteParts(unittest.TestCase):
+    """A guest write's wall is a composite: the device lookup, a holder
+    status read, the direct write with its fsync, another status read. With
+    the parts recorded, the write row's wall_ms is the write alone
+    (write_ns, the I/O's own run time) and each other part is its own
+    column, the composite (invoke to complete) kept in composite_ms. An
+    older history without them says "parts not recorded" and keeps the
+    composite under its old name (wall_ms); the two never meet in a fit or a
+    before/after pair."""
+
+    def write_row(self, h):
+        rows = vt.rows_of(h.recs, 'r1')
+        ws = [r for r in rows if r['op'] == 'write#1']
+        self.assertEqual(len(ws), 1, rows)
+        return ws[0]
+
+    def test_red_the_write_row_measures_the_write_alone(self):
+        r = self.write_row(with_parts_write(small(SIZES[2])))
+        self.assertEqual((r['wall_ms'], r['wall_measure']), (2.0, vt.WALL_WRITE_ALONE), r)
+        self.assertEqual((r['composite_ms'], r['resolve_ms'], r['status_before_ms'], r['write_wait_ms'], r['status_after_ms']),
+                         (279.0, 9.0, 30.0, 205.0, 31.0), r)
+        for col in ('wall_measure', 'composite_ms', 'resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms'):
+            self.assertIn(col, vt.COLUMNS)
+        for col in ('composite_ms', 'resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms'):
+            self.assertIn(col, vt.NUMERIC)
+        md = vt.markdown([r], [])
+        self.assertIn('| 2.0 | write alone | 279.0 | 9.0 | 30.0 | 205.0 | 31.0 |', md)
+        self.assertTrue(vt.eligible(r), r)
+
+    def test_red_an_older_write_says_parts_not_recorded(self):
+        r = self.write_row(with_parts_write(small(SIZES[2]), parts={}))
+        self.assertEqual((r['wall_ms'], r['wall_measure'], r['composite_ms']), (279.0, vt.WALL_COMPOSITE, 279.0), r)
+        self.assertIn('parts not recorded', vt.WALL_COMPOSITE)
+        for col in ('resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms'):
+            self.assertEqual(r[col], 'parts not recorded', (col, r))
+        # Every other operation keeps its wall as before.
+        rows = vt.rows_of(with_parts_write(small(SIZES[2])).recs, 'r1')
+        cut = [x for x in rows if x['op'] == 'cut#1'][0]
+        self.assertEqual((cut['wall_ms'], cut['wall_measure'], cut['composite_ms'], cut['status_before_ms']), (2000.0, vt.WALL_OPERATION, NR, NR))
+
+    def test_red_a_write_time_the_node_did_not_report_is_no_timing(self):
+        parts = dict(PARTS)
+        del parts['write_ns']
+        parts['write_ns_unread'] = 'the node did not report the I/O run time'
+        r = self.write_row(with_parts_write(small(SIZES[2]), parts=parts))
+        self.assertEqual(r['wall_measure'], vt.WALL_WRITE_ALONE)
+        self.assertIsNone(vt._num(r['wall_ms']), r)
+        self.assertIn('the node did not report', r['wall_ms'])
+        self.assertEqual((r['composite_ms'], r['status_before_ms']), (279.0, 30.0))
+        self.assertFalse(vt.eligible(r))
+
+    def test_red_the_write_alone_and_the_composite_never_share_a_fit(self):
+        # An older history at one size (composite) and a newer one at
+        # another (write alone): no write fit spans the two (the wall
+        # measure is part of the cohort); two newer ones are fitted.
+        rows = vt.rows_of(with_parts_write(small(SIZES[0]), ms=200, parts={}).recs, 'r1') + \
+            vt.rows_of(with_parts_write(small(SIZES[1]), ms=800).recs, 'r2')
+        _, fits = vt.project(rows, SIZES[2], 'perchunk')
+        self.assertEqual([f for f in fits if f['op'] == 'write#1'], [], fits)
+        rows = vt.rows_of(with_parts_write(small(SIZES[0]), ms=200).recs, 'r1') + \
+            vt.rows_of(with_parts_write(small(SIZES[1]), ms=800).recs, 'r2')
+        _, fits = vt.project(rows, SIZES[2], 'perchunk')
+        wall = [f for f in fits if f['op'] == 'write#1' and f['measure'] == 'wall_ms']
+        self.assertEqual([(f['wall_measure'], f['sizes']) for f in wall], [(vt.WALL_WRITE_ALONE, [SIZES[0], SIZES[1]])], fits)
+        self.assertEqual(len([f for f in fits if f['op'] == 'write#1' and f['measure'] == 'composite_ms']), 1, fits)
+
+    def test_red_the_write_alone_is_never_paired_with_a_composite(self):
+        ba = BeforeAfter()
+        j, _ = ba.compare([with_parts_write(small(SIZES[0]), parts={})], [with_parts_write(small(SIZES[0]))])
+        es = sorted(((e['wall_measure'], e['before_value'], e['after_value']) for e in j['comparison']
+                     if (e['op'], e['measure']) == ('write#1', 'wall_ms')), key=str)
+        self.assertEqual(es, sorted([(vt.WALL_COMPOSITE, 279.0, 'not in after'), (vt.WALL_WRITE_ALONE, 'not in before', 2.0)], key=str), j['comparison'])
+        # Each side keeps its composite in its own row, never paired.
+        e = sorted(((x['wall_measure'], x['before_value'], x['after_value']) for x in j['comparison']
+                    if (x['op'], x['measure']) == ('write#1', 'composite_ms')), key=str)
+        self.assertEqual(e, sorted([(vt.WALL_COMPOSITE, 279.0, 'not in after'), (vt.WALL_WRITE_ALONE, 'not in before', 279.0)], key=str))
+
+    def test_red_a_before_table_without_the_column_holds_composites(self):
+        # A table written before the parts existed: its write rows' wall_ms
+        # is the composite, its other rows' the operation's.
+        with tempfile.TemporaryDirectory() as d:
+            ba = BeforeAfter()
+            bj, before, _ = ba.table(d, 'before', [with_parts_write(small(SIZES[0]), parts={})])
+            for r in before['rows']:
+                for col in ('wall_measure', 'composite_ms', 'resolve_ms', 'status_before_ms', 'write_wait_ms', 'status_after_ms'):
+                    r.pop(col, None)
+            Path(bj).write_text(json.dumps(before), encoding='utf-8')
+            _, j, _ = ba.table(d, 'after', [with_parts_write(small(SIZES[0]), parts={})], '--before', bj)
+        e = [e for e in j['comparison'] if (e['op'], e['measure']) == ('write#1', 'wall_ms')]
+        self.assertEqual([(x['wall_measure'], x['before_value'], x['after_value']) for x in e], [(vt.WALL_COMPOSITE, 279.0, 279.0)], e)
+        e = [e for e in j['comparison'] if (e['op'], e['measure']) == ('cut#1', 'wall_ms')]
+        self.assertEqual([(x['wall_measure'], x['ratio_after_before']) for x in e], [(vt.WALL_OPERATION, 1.0)], e)
+
+
 if __name__ == '__main__':
     unittest.main()

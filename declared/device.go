@@ -86,6 +86,74 @@ type IO struct {
 	// once the write is acknowledged) into the result. It never changes the
 	// outcome: an unreadable fact is recorded as <result>_unread with why.
 	AfterOK *AfterRead `json:"after_ok,omitempty"`
+	// Parts names the result fields of the operation's timed parts,
+	// recorded on ok only (never changing the outcome).
+	Parts *IOParts `json:"parts,omitempty"`
+}
+
+// IOParts names, for one device operation, the result field of each part's
+// time (ns), each measured by the runner around that part, so the
+// operation's wall (invoke to complete) is never read as one of them:
+//
+//	resolve  the device lookup (the resolver's scan)
+//	before   the after_ok read right before the I/O (its time, read or not)
+//	io       the I/O command's own run time on the node: the detached
+//	         waiter's clock around the command (RunTime); when the node
+//	         does not report it, <io>_unread says why, never a time
+//	io_wait  the runner's wait for the I/O: from its launch to the poll that
+//	         saw it end (the poll interval included)
+//	after    the after_ok read right after the ok I/O (its time, read or not)
+//
+// Clock domains: io is the node's wall clock (RunTime); resolve, before,
+// io_wait and after are the runner's monotonic clock. A node clock step
+// during the I/O is not detected, and io <= io_wait is not guaranteed on a
+// real node.
+//
+// Only io is required; before needs after_ok's before, after needs after_ok.
+type IOParts struct {
+	Resolve string `json:"resolve,omitempty"`
+	Before  string `json:"before,omitempty"`
+	IO      string `json:"io"`
+	IOWait  string `json:"io_wait,omitempty"`
+	After   string `json:"after,omitempty"`
+}
+
+// checkParts refuses parts that time a read the I/O does not make, or whose
+// names (and io's generated _unread) collide with each other, an io result
+// or an after_ok name.
+func checkParts(io *IO) error {
+	p := io.Parts
+	if p.IO == "" {
+		return errors.New("io: parts needs its io name")
+	}
+	if p.Before != "" && (io.AfterOK == nil || io.AfterOK.Before == "") {
+		return errors.New("io: parts.before times after_ok's before read, which is not declared")
+	}
+	if p.After != "" && io.AfterOK == nil {
+		return errors.New("io: parts.after times the after_ok read, which is not declared")
+	}
+	taken := map[string]bool{}
+	for k := range io.Result {
+		taken[k] = true
+	}
+	if r := io.AfterOK; r != nil {
+		for _, n := range []string{r.Result, r.Result + "_unread"} {
+			taken[n] = true
+		}
+		if r.Before != "" {
+			taken[r.Before], taken[r.Before+"_unread"] = true, true
+		}
+	}
+	for _, n := range []string{p.Resolve, p.Before, p.IO, p.IO + "_unread", p.IOWait, p.After} {
+		if n == "" || n == "_unread" {
+			continue
+		}
+		if taken[n] {
+			return fmt.Errorf("io: parts' name %q collides with another result", n)
+		}
+		taken[n] = true
+	}
+	return nil
 }
 
 // AfterRead is one command run after an ok I/O, and the fact it picks from
@@ -319,6 +387,11 @@ func (a *Action) checkDevice(defined func(map[string]bool) func(string) error, s
 			return fmt.Errorf("io: %w", err)
 		}
 	}
+	if io.Parts != nil {
+		if err := checkParts(io); err != nil {
+			return err
+		}
+	}
 	if r := io.AfterOK; r != nil {
 		if len(r.Command) == 0 || r.Pick != "durable_head_lsn" || r.Result == "" || r.Volume == "" || r.RunnerDeadlineSeconds <= 0 || strings.TrimSpace(r.Cite) == "" {
 			return errors.New("io: after_ok needs a command, pick durable_head_lsn, volume, result, runner_deadline_seconds and cite")
@@ -442,7 +515,20 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	if err != nil {
 		return tr.OutcomeUnknown, map[string]any{"detail": "netns: " + err.Error()}
 	}
+	// Each part's time, measured around it (io.parts).
+	parts := map[string]any{}
+	timed := func(name string, t0 time.Time) {
+		if name != "" {
+			parts[name] = time.Since(t0).Nanoseconds()
+		}
+	}
+	var pn IOParts
+	if io.Parts != nil {
+		pn = *io.Parts
+	}
+	t0 := time.Now()
 	dev, why := x.DeviceOf(ctx, lookupNode, d.Resolver, nqn, time.Duration(d.WithinSeconds)*time.Second)
+	timed(pn.Resolve, t0)
 	if why != "" {
 		return tr.OutcomeUnknown, map[string]any{"detail": why}
 	}
@@ -474,9 +560,20 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 	var beforeV uint64
 	var beforeID, beforeWhy string
 	if r := io.AfterOK; r != nil && r.Before != "" {
+		t0 = time.Now()
 		beforeV, beforeID, beforeWhy = x.afterRead(s, ctx, r)
+		timed(pn.Before, t0)
 	}
-	stdout, stderr, code, err := RunDetached(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll())
+	t0 = time.Now()
+	stdout, stderr, code, rt, err := RunDetachedTimed(ctx, ioNode, io.AsRoot, dir, cmd, deadline, x.poll())
+	timed(pn.IOWait, t0)
+	if pn.IO != "" {
+		if rt.Why == "" {
+			parts[pn.IO] = rt.Ns
+		} else {
+			parts[pn.IO+"_unread"] = rt.Why
+		}
+	}
 	if err != nil {
 		// No answer: its deadline ended it (what survived is abandoned and
 		// watched), or it could not be run.
@@ -497,7 +594,7 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		return tr.OutcomeUnknown, map[string]any{"detail": msg}
 	}
 	s.vals["io.stdout"] = out
-	if len(io.Result) == 0 && io.AfterOK == nil {
+	if len(io.Result) == 0 && io.AfterOK == nil && io.Parts == nil {
 		return tr.OutcomeOK, nil
 	}
 	res := map[string]any{}
@@ -506,7 +603,9 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 		res[k] = v
 	}
 	if r := io.AfterOK; r != nil {
+		t0 = time.Now()
 		v, id, why := x.afterRead(s, ctx, r)
+		timed(pn.After, t0)
 		if r.Before != "" && why == "" && beforeWhy == "" && id != beforeID {
 			// Not one store's history: neither bound belongs to this write.
 			why = "the store's identity changed between the reads (" + beforeID + " -> " + id + ")"
@@ -523,6 +622,12 @@ func (x *Executor) deviceIO(s *scope, ctx context.Context, a *Action) (string, m
 			} else {
 				res[r.Before] = beforeV
 			}
+		}
+	}
+	// The parts only on ok: every other outcome's result is as before.
+	if io.Parts != nil {
+		for k, v := range parts {
+			res[k] = v
 		}
 	}
 	return tr.OutcomeOK, res

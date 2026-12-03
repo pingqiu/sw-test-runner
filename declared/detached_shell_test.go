@@ -57,6 +57,16 @@ func realShell(t *testing.T, sh shell) {
 	if err != nil || out != "" || code != 0 {
 		t.Fatalf("empty: %q %d %v", out, code, err)
 	}
+	// The waiter's own clock around the command (RunTime): at least the
+	// command's sleep, and (one host, one clock here) within the runner's
+	// wait for it. This bound alone would also pass with the runner's wait
+	// as the run time: the parts tests' held-poll witness tells them apart.
+	t0 := time.Now()
+	_, _, code, rt, err := RunDetachedTimed(ctx, sh, false, dir, `sleep 0.3`, 10*time.Second, 50*time.Millisecond)
+	wait := time.Since(t0)
+	if err != nil || code != 0 || rt.Why != "" || time.Duration(rt.Ns) < 300*time.Millisecond || time.Duration(rt.Ns) > wait {
+		t.Fatalf("run time: %+v (code %d, %v) within a wait of %s", rt, code, err, wait)
+	}
 	start := time.Now()
 	_, _, _, err = RunDetached(ctx, sh, false, dir, `sleep 300; echo late`, time.Second, 50*time.Millisecond)
 	d, ok := AsDetached(err)
