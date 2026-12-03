@@ -114,6 +114,8 @@ const (
 	sessionKillAfterSeconds = 10
 	// sessionWaitGraceSeconds is how long after a step's bound and kill the runner still waits for its exit status.
 	sessionWaitGraceSeconds = 30
+	// sessionProbeTimeoutSeconds bounds each run of the network probe (inside the step's namespace and outside).
+	sessionProbeTimeoutSeconds = 10
 	// sessionKeepLastDefault is keep_last's default; sessionKeepLastMax its largest value (the product's 10
 	// snapshots per volume, one place left for the next checkpoint).
 	sessionKeepLastDefault = 8
@@ -162,7 +164,10 @@ var (
 	sessionEnvName  = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 	sessionPrefix   = regexp.MustCompile(`^[a-z][a-z0-9]{0,15}$`)
 	// sessionReserved are the environment names the step sets itself.
-	sessionReserved = map[string]bool{"MOUNT": true, "WORKSPACE": true, "ROUND": true, "STEP": true}
+	sessionReserved = map[string]bool{"MOUNT": true, "WORKSPACE": true, "ROUND": true, "STEP": true, "COMMIT": true, "PROBE_HOST": true, "PROBE_PORT": true}
+	// sessionCommitID is a full commit id: the pin a branch or a short id is not.
+	sessionCommitID = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	sessionProbe    = regexp.MustCompile(`^([A-Za-z0-9.-]+):([0-9]{1,5})$`)
 )
 
 type sessionStep struct {
@@ -180,6 +185,9 @@ type sessionConfig struct {
 	keepLast                                               int
 	exclude                                                []string
 	stepBound, syncBound, sessionBound                     time.Duration
+	commit                                                 string   // the workspace's pinned commit ("" when the step names none)
+	probeHost, probePort                                   string   // isolation_probe
+	setupSteps, roundSteps                                 []string // as declared
 }
 
 // sessionInt reads an int param in [lo, hi], def when absent.
@@ -238,6 +246,7 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 		return c, err
 	}
 	setup, round := strings.Fields(get("setup_steps")), strings.Fields(get("round_steps"))
+	c.setupSteps, c.roundSteps = setup, round
 	for _, n := range append(append([]string{}, setup...), round...) {
 		if !sessionStepName.MatchString(n) {
 			return c, fmt.Errorf("step name %q: [a-z][a-z0-9-]{0,31}", n)
@@ -310,8 +319,46 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 		}
 		c.env = append(c.env, name+"="+v)
 	}
+	// The pinned commit: a full id, never a branch or a short id.
+	if raw, given := act.Params["commit"]; given {
+		if c.commit = opParam(act, actx, "commit"); c.commit == "" {
+			c.commit = raw
+		}
+		if !sessionCommitID.MatchString(c.commit) {
+			return c, fmt.Errorf("commit %q: a full 40-hex commit id", c.commit)
+		}
+		c.env = append(c.env, "COMMIT="+c.commit)
+	}
+	m := sessionProbe.FindStringSubmatch(get("isolation_probe"))
+	if m == nil {
+		return c, fmt.Errorf("isolation_probe %q: host:port, an address the host reaches and the steps' network namespace must not", get("isolation_probe"))
+	}
+	c.probeHost, c.probePort = m[1], m[2]
 	sort.Strings(c.env)
 	return c, nil
+}
+
+// sessionCommitCheck refuses at load a v3_op_session step whose commit,
+// resolved from the scenario's env, is not a full 40-hex commit id.
+func sessionCommitCheck(s *tr.Scenario) []error {
+	var out []error
+	ref := regexp.MustCompile(`^\{\{\s*(\w+)\s*\}\}$`)
+	for _, ph := range s.Phases {
+		for i, act := range ph.Actions {
+			v, given := act.Params["commit"]
+			if act.Action != "v3_op_session" || !given {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			if m := ref.FindStringSubmatch(v); m != nil {
+				v = strings.TrimSpace(s.Env[m[1]])
+			}
+			if !sessionCommitID.MatchString(v) {
+				out = append(out, fmt.Errorf("scenario %q: phase %q, action %d: v3_op_session commit %q is not a full 40-hex commit id (a branch, a tag or a short id is no pin)", s.Name, ph.Name, i, v))
+			}
+		}
+	}
+	return out
 }
 
 func v3OpSession(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -332,7 +379,8 @@ func v3OpSession(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	}
 	actionCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
-	s := &sessionRun{c: c, actx: actx, node: boundedNode{inner: inner, bound: deadline}, counts: map[string]int{}, retired: map[string]int{}, ours: map[string]int{}}
+	s := &sessionRun{c: c, actx: actx, node: boundedNode{inner: inner, bound: deadline}, counts: map[string]int{}, retired: map[string]int{}, ours: map[string]int{},
+		pending: map[string]bool{}, incomplete: map[string]string{}}
 	if _, stderr, code, err := s.node.RunRoot(actionCtx, "mkdir -p "+shellQuote(c.logDir)); err != nil || code != 0 {
 		return nil, fmt.Errorf("v3_op_session: mkdir %s: exit %d %v %s", c.logDir, code, err, firstLine(stderr))
 	}
@@ -347,7 +395,7 @@ func v3OpSession(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		if obs == nil || !ok {
 			return nil, fmt.Errorf("v3_op_session: no observation of %s with its snapshots before the session (v3_op_observe first): the snapshot count the cap counts from", c.volume)
 		}
-		s.setLive(names)
+		s.setLive(names, names)
 		if c.keepLast > 0 {
 			// The product's retention keeps the newest keep_last (and no age rule):
 			// stored once, applied by v3_op_retain after a checkpoint.
@@ -384,9 +432,16 @@ type sessionRun struct {
 	// checkpoint counts too (it may hold a slot), and liveExact is then false
 	// (a bound) until the next typed reading. A delete that did not answer ok
 	// frees nothing.
-	live        int
-	liveExact   bool
-	own         []string       // this step's live checkpoints, oldest first
+	live      int
+	liveExact bool
+	own       []string // this step's live checkpoints, oldest first
+	// pending are the checkpoints that answered unknown and no typed reading
+	// has named since: each keeps its slot in live (it may publish after an
+	// inventory that did not list it), for the rest of the session unless a
+	// later reading names it.
+	pending map[string]bool
+	// incomplete are the cycles that took no checkpoint (their sync not ok), by name: the sync's answer.
+	incomplete  map[string]string
 	counts      map[string]int // checkpoint outcomes, "skipped", and "capped" (skipped for the snapshot cap)
 	retired     map[string]int // retirements by "<path> <outcome>"
 	checkpoints []map[string]any
@@ -413,6 +468,21 @@ func sessionNotify(kind, what string) {
 	}
 }
 
+// sessionWorse says a is worse than b: unknown over refused over ok.
+func sessionWorse(a, b string) bool {
+	rank := map[string]int{tr.OutcomeOK: 0, tr.OutcomeRefused: 1, tr.OutcomeUnknown: 2}
+	return rank[a] > rank[b]
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := []string{}
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // sessionOutcome types one guest command by its exit status alone.
 func sessionOutcome(code int, err error, wall, bound time.Duration) (string, string) {
 	switch {
@@ -429,12 +499,7 @@ func sessionOutcome(code int, err error, wall, bound time.Duration) (string, str
 // guest runs one guest command from the mount under timeout(1) at bound,
 // its output into its log, and records it as one session_step.
 func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, words []string, bound time.Duration, extra map[string]any) (string, error) {
-	idx := s.seq.Add(1)
-	log := fmt.Sprintf("%s/%04d-%s.log", s.c.logDir, idx, name)
-	env := append([]string{"MOUNT=" + s.c.mount, "WORKSPACE=" + s.c.workspace, "ROUND=" + strconv.Itoa(round), "STEP=" + name}, s.c.env...)
-	cmd := "cd " + shellQuote(s.c.mount) + " && env " + strings.Join(quoteAll(env), " ") +
-		fmt.Sprintf(" timeout -k %ds %ds ", sessionKillAfterSeconds, int(bound/time.Second)) + strings.Join(quoteAll(words), " ") +
-		" > " + shellQuote(log) + " 2>&1"
+	idx, log, cmd := s.command(name, round, words, bound, nil)
 	h := s.actx.History
 	wctx, cancel := context.WithTimeout(ctx, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*time.Second)
 	start, wall := h.Now(), time.Now()
@@ -461,6 +526,63 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 		return "", err
 	}
 	return outcome, nil
+}
+
+// command is one guest command from the mount under timeout(1) at bound,
+// its environment the step's (and extra), its output into its log.
+func (s *sessionRun) command(name string, round int, words []string, bound time.Duration, extra []string) (int64, string, string) {
+	idx := s.seq.Add(1)
+	log := fmt.Sprintf("%s/%04d-%s.log", s.c.logDir, idx, name)
+	env := append(append([]string{"MOUNT=" + s.c.mount, "WORKSPACE=" + s.c.workspace, "ROUND=" + strconv.Itoa(round), "STEP=" + name}, s.c.env...), extra...)
+	cmd := "cd " + shellQuote(s.c.mount) + " && env " + strings.Join(quoteAll(env), " ") +
+		fmt.Sprintf(" timeout -k %ds %ds ", sessionKillAfterSeconds, int(bound/time.Second)) + strings.Join(quoteAll(words), " ") +
+		" > " + shellQuote(log) + " 2>&1"
+	return idx, log, cmd
+}
+
+// sessionIsolated is the word that runs a session step in a network
+// namespace of its own: no interface but its loopback, no route. The
+// volume's NVMe/TCP connection is the kernel's, in the host's namespace,
+// so the guest's storage is not in it.
+var sessionIsolated = []string{"unshare", "--net"}
+
+// isolation proves the steps' network isolation before the first step: the
+// script's net-probe (a connect to isolation_probe) run in the host's
+// namespace must connect (ok: the target is reachable, the probe can
+// succeed) and run in a step's namespace must not (refused: isolated). One
+// observe record session_isolation; anything else is an error: the session
+// does not start.
+func (s *sessionRun) isolation(ctx context.Context) error {
+	bound := sessionProbeTimeoutSeconds * time.Second
+	probe := func(words []string) string {
+		_, _, cmd := s.command("net-probe", 0, append(words, "bash", s.c.script, "net-probe"), bound, []string{"PROBE_HOST=" + s.c.probeHost, "PROBE_PORT=" + s.c.probePort})
+		pctx, cancel := context.WithTimeout(ctx, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*time.Second)
+		start := time.Now()
+		_, _, code, err := s.node.RunRoot(pctx, cmd)
+		cancel()
+		o, _ := sessionOutcome(code, err, time.Since(start), bound)
+		return o
+	}
+	outside, inside := probe(nil), probe(append([]string{}, sessionIsolated...))
+	outcome := "isolated"
+	switch {
+	case outside != tr.OutcomeOK:
+		outcome = "unproven"
+	case inside != tr.OutcomeRefused:
+		outcome = "not_isolated"
+	}
+	res := map[string]any{"network": "isolated", "by": strings.Join(sessionIsolated, " "), "probe": s.c.probeHost + ":" + s.c.probePort,
+		"outside": outside, "inside": inside, "outcome": outcome}
+	if err := s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "session_isolation", Volume: s.c.volume, Result: res}); err != nil {
+		return err
+	}
+	switch outcome {
+	case "unproven":
+		return fmt.Errorf("the network probe to %s:%s did not connect from the host (%s): the steps' isolation is unproven; the session does not start", s.c.probeHost, s.c.probePort, outside)
+	case "not_isolated":
+		return fmt.Errorf("the network probe to %s:%s answered %s from inside a step's network namespace: the steps are not isolated; the session does not start", s.c.probeHost, s.c.probePort, inside)
+	}
+	return nil
 }
 
 // claim takes the next checkpoint's name when no cycle is in flight and
@@ -588,42 +710,48 @@ func sessionNames(v any) ([]string, bool) {
 }
 
 // retainLive is the volume's snapshots after a retention pass, from its
-// typed answer: every snapshot the pass decided on (HEAD's, at the pass)
-// but those it deleted.
-func retainLive(res map[string]any) ([]string, string) {
+// typed answer: every snapshot the pass decided on (HEAD's, at the pass:
+// its inventory) but those it deleted.
+func retainLive(res map[string]any) (inventory, live []string, why string) {
 	ds, ok := res["decisions"].([]any)
 	if !ok {
-		return nil, "the retain answer has no decisions"
+		return nil, nil, "the retain answer has no decisions"
 	}
 	deleted, ok := sessionNames(res["deleted"])
 	if !ok {
-		return nil, "the retain answer has no deleted list"
+		return nil, nil, "the retain answer has no deleted list"
 	}
 	gone := map[string]bool{}
 	for _, n := range deleted {
 		gone[n] = true
 	}
-	var live []string
 	for _, d := range ds {
 		m, _ := d.(map[string]any)
 		n, ok := m["name"].(string)
 		if !ok {
-			return nil, "a retain decision has no name"
+			return nil, nil, "a retain decision has no name"
 		}
+		inventory = append(inventory, n)
 		if !gone[n] {
 			live = append(live, n)
 		}
 	}
-	return live, ""
+	return inventory, live, ""
 }
 
-// setLive takes a typed reading of the volume's snapshots: the live count
-// is exact again, and this step's own live checkpoints are those named
-// there, oldest first.
-func (s *sessionRun) setLive(names []string) {
+// setLive takes a typed reading of the volume's snapshots: inventory, the
+// snapshots it saw, and names, those live after it. A pending checkpoint
+// the inventory names is settled (it published; counted in names, or gone
+// if the reading deleted it); every other pending one keeps its slot. The
+// live count is exact only with none pending; this step's own live
+// checkpoints are those named, oldest first.
+func (s *sessionRun) setLive(inventory, names []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.live, s.liveExact = len(names), true
+	for _, n := range inventory {
+		delete(s.pending, n)
+	}
+	s.live, s.liveExact = len(names)+len(s.pending), len(s.pending) == 0
 	s.own = s.own[:0]
 	for _, n := range names {
 		if _, ok := s.ours[n]; ok {
@@ -633,7 +761,8 @@ func (s *sessionRun) setLive(names []string) {
 	sort.Slice(s.own, func(a, b int) bool { return s.ours[s.own[a]] < s.ours[s.own[b]] })
 }
 
-// retire brings the live count back to keep_last after an ok checkpoint:
+// retire brings the known live count (the live count less the pending
+// reservations) back to keep_last after an ok checkpoint:
 // the product's retention first (v3_op_retain under the policy keep_newest
 // = keep_last the step stored), its live count read from its typed answer;
 // the delete of the oldest own checkpoint (v3_op_snapshot_delete) only when
@@ -655,7 +784,7 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 	over := func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return s.live > s.c.keepLast
+		return s.live-len(s.pending) > s.c.keepLast
 	}
 	reason := ""
 	if s.policy != tr.OutcomeOK {
@@ -672,10 +801,10 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 			reason = "retention answered " + o
 		} else if res, ok := sessionAnswer(h, from, "retain", s.c.volume); !ok {
 			reason = "the retain answer is not in the history"
-		} else if live, why := retainLive(res); why != "" {
+		} else if inventory, live, why := retainLive(res); why != "" {
 			reason = why
 		} else {
-			s.setLive(live)
+			s.setLive(inventory, live)
 			r["deleted"], r["refused"] = res["deleted"], res["refused"]
 			if over() {
 				reason = "retention left more than keep_last"
@@ -733,6 +862,19 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 		return
 	}
 	entry["sync"] = synced
+	if synced != tr.OutcomeOK {
+		// No checkpoint without its sync: the cycle is incomplete, never a checkpoint.
+		s.mu.Lock()
+		s.incomplete[name] = synced
+		entry["outcome"], entry["reason"] = "incomplete", "the guest sync answered "+synced+": no snapshot invoked"
+		entry["live_after"], entry["live_exact"] = s.live, s.liveExact
+		s.checkpoints = append(s.checkpoints, entry)
+		s.mu.Unlock()
+		if err := s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_cycle", Volume: s.c.volume, Result: entry}); err != nil {
+			s.fail(err)
+		}
+		return
+	}
 	out, err := sessionCheckpoint(ctx, s.actx, tr.Action{Action: "v3_op_snapshot", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": name}})
 	if err != nil {
 		s.fail(fmt.Errorf("checkpoint %s: %w", name, err))
@@ -747,11 +889,14 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 		s.live++
 		s.own = append(s.own, name)
 	case tr.OutcomeUnknown:
-		// It may hold a slot: counted, and the count is a bound from now on.
+		// It may hold a slot: reserved until a typed reading names it.
 		s.live++
 		s.liveExact = false
+		s.pending[name] = true
 	}
-	retire := o == tr.OutcomeOK && s.c.keepLast > 0 && s.live > s.c.keepLast
+	// keep_last counts the snapshots known live: a pending reservation holds
+	// its slot against the cap, but never makes the driver delete a known one.
+	retire := o == tr.OutcomeOK && s.c.keepLast > 0 && s.live-len(s.pending) > s.c.keepLast
 	s.mu.Unlock()
 	if retire {
 		rs, err := s.retire(ctx, name)
@@ -778,6 +923,9 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 }
 
 func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
+	if err := s.isolation(actionCtx); err != nil {
+		return nil, fmt.Errorf("v3_op_session: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(actionCtx, s.c.sessionBound)
 	defer cancel()
 	sessionDone, tickDone := make(chan struct{}), make(chan struct{})
@@ -814,7 +962,8 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 			outcome, why = tr.OutcomeUnknown, fmt.Sprintf("the session bound (%ds) ended it before step %d", int(s.c.sessionBound/time.Second), i+1)
 			break
 		}
-		o, err := s.guest(ctx, "step", st.Name, st.Round, []string{"bash", s.c.script, st.Name}, s.c.stepBound, nil)
+		o, err := s.guest(ctx, "step", st.Name, st.Round, append(append([]string{}, sessionIsolated...), "bash", s.c.script, st.Name), s.c.stepBound,
+			map[string]any{"network": "isolated"})
 		if err != nil {
 			s.fail(err)
 			break
@@ -843,6 +992,21 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
+	// A checkpoint not taken for its sync is in the step's value: the worst
+	// of the steps' outcome and the incomplete syncs' answers.
+	s.mu.Lock()
+	var inc []string
+	for n := range s.incomplete {
+		inc = append(inc, n)
+	}
+	sort.Slice(inc, func(a, b int) bool { return s.ours[inc[a]] < s.ours[inc[b]] })
+	for _, n := range inc {
+		if a := s.incomplete[n]; sessionWorse(a, outcome) {
+			outcome = a
+			why = fmt.Sprintf("checkpoint %s not taken: its guest sync answered %s", n, a)
+		}
+	}
+	s.mu.Unlock()
 	var notRun []string
 	for _, st := range s.c.steps[ran:] {
 		notRun = append(notRun, fmt.Sprintf("%s:%d", st.Name, st.Round))
@@ -852,7 +1016,11 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		"interval_seconds": int(s.c.interval / time.Second), "keep_last": s.c.keepLast, "checkpoints": s.checkpoints,
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
 		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
-		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "tree_outcome": tree}
+		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "pending": sortedKeys(s.pending), "tree_outcome": tree,
+		"checkpoints_incomplete": len(s.incomplete), "setup_steps": s.c.setupSteps, "round_steps": s.c.roundSteps, "network": "isolated"}
+	if s.c.commit != "" {
+		res["commit"] = s.c.commit
+	}
 	s.mu.Unlock()
 	if why != "" {
 		res["why"] = why

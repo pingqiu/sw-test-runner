@@ -428,7 +428,7 @@ func TestSessionPerStepCheckpointsOnceAfterEachStep(t *testing.T) {
 		}
 	}
 	for _, w := range []string{"cd /mnt/bench && env ", "MIRROR=/srv/mirror.git", "COMMIT=" + sessionCommit, "MOUNT=/mnt/bench", "ROUND=0", "WORKSPACE=repo",
-		" timeout -k 10s 1800s unshare --net bash /r/scenarios/v3block/bench-coding-session.sh clone > /w/io/session/0001-clone.log 2>&1"} {
+		" timeout -k 10s 1800s unshare --net bash /r/scenarios/v3block/bench-coding-session.sh clone > /w/io/session/0003-clone.log 2>&1"} {
 		if !strings.Contains(step, w) {
 			t.Errorf("the clone's command %q lacks %q", step, w)
 		}
@@ -611,12 +611,13 @@ func TestSessionNotOKCheckpointIsRecordedAndTheDriverGoesOn(t *testing.T) {
 	}
 	sessionWant(t, sessionTrace(recs, false), []string{"retain_policy - ok", "step clone", "sync cp1", "snapshot cp1 ok", "step npm-ci", "sync cp2",
 		"snapshot cp2 refused", "step edit", "sync cp3", "snapshot cp3 unknown", "step build", "sync cp4", "snapshot cp4 ok", "retain - ok",
-		"retired retention ok live 1"})
+		"retired retention ok live 2"})
 	end := sessionLast(t, recs, "session_end")
 	if out["value"] != tr.OutcomeOK || end["checkpoints_ok"] != float64(2) || end["checkpoints_refused"] != float64(1) || end["checkpoints_unknown"] != float64(1) {
 		t.Fatalf("value %v end %v", out, end)
 	}
-	if fmt.Sprint(end["own_live"]) != "[cp4]" || end["live"] != float64(1) || end["live_exact"] != true {
+	// cp3 stays reserved: the retention inventory did not name it.
+	if fmt.Sprint(end["own_live"]) != "[cp4]" || end["live"] != float64(2) || end["live_exact"] != false || fmt.Sprint(end["pending"]) != "[cp3]" {
 		t.Fatalf("end %v", end)
 	}
 	// The live count after each checkpoint: cp3 unknown counts (a bound).
@@ -626,7 +627,7 @@ func TestSessionNotOKCheckpointIsRecordedAndTheDriverGoesOn(t *testing.T) {
 			lives = append(lives, fmt.Sprint(r.Result["name"], "=", r.Result["live_after"], "/", r.Result["live_exact"]))
 		}
 	}
-	sessionWant(t, lives, []string{"cp1=1/true", "cp2=1/true", "cp3=2/false", "cp4=1/true"})
+	sessionWant(t, lives, []string{"cp1=1/true", "cp2=1/true", "cp3=2/false", "cp4=2/false"})
 }
 
 // Retirement: the product's retention first, under the policy the step
@@ -789,7 +790,7 @@ func TestSessionStepExitStatusTyped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := recs[1].Result; out["value"] != tr.OutcomeUnknown || st["outcome"] != tr.OutcomeUnknown || st["exit"] != nil {
+	if st := sessionLast(t, recs, "session_step"); out["value"] != tr.OutcomeUnknown || st["outcome"] != tr.OutcomeUnknown || st["exit"] != nil {
 		t.Fatalf("value %v step %v", out, st)
 	}
 }
@@ -1016,7 +1017,7 @@ func TestBenchSessionScenarioAtLoad(t *testing.T) {
 	// [P2-4] the repository at commit must have the build and test scripts
 	// the round steps name; [P2-5] the isolation's tools are checked.
 	cmd := build.Actions[probe].Params["cmd"]
-	for _, w := range []string{"scripts.build", "scripts.test", "unshare", " ip "} {
+	for _, w := range []string{"scripts.build", "scripts.test", "unshare ip;"} {
 		if !strings.Contains(cmd, w) {
 			t.Errorf("the build phase's input check lacks %q", w)
 		}
@@ -1097,11 +1098,11 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 			lines = append(lines, l)
 		}
 	}
-	sessionWant(t, lines, []string{"snapshot cp1 ok", "snapshot cp9 unknown", "snapshot cp10 ok", "retired retention ok live 9", "retired delete-fallback refused live 9",
+	sessionWant(t, lines, []string{"snapshot cp1 ok", "snapshot cp9 unknown", "snapshot cp10 ok", "retired retention ok live 9",
 		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
 	// Named by a later inventory: settled, exact again.
 	f = &sessionFakes{snap: map[string][]string{"cp2": {"landed"}}}
-	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c", "rounds": "0", "keep_last": "2"}))
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c", "rounds": "0", "keep_last": "1"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1111,7 +1112,8 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 			lives = append(lives, fmt.Sprint(r.Result["name"], "=", r.Result["live_after"], "/", r.Result["live_exact"]))
 		}
 	}
-	sessionWant(t, lives, []string{"cp1=1/true", "cp2=2/false", "cp3=2/true"})
+	// cp3's retention inventory names cp2 (then deletes it with cp1): settled.
+	sessionWant(t, lives, []string{"cp1=1/true", "cp2=2/false", "cp3=1/true"})
 }
 
 // [P2-3] The session pins its workspace at commit, a full 40-hex commit
@@ -1184,7 +1186,7 @@ func TestBenchSessionScript(t *testing.T) {
 	}
 	sh := string(b)
 	for _, w := range []string{`git -C "$ws" checkout --detach "$COMMIT"`, `[ "$(git -C "$ws" rev-parse HEAD)" = "$COMMIT" ]`, "npm run build\n", "ip link set lo up", "net-probe)"} {
-		if !strings.Contains(sh, strings.ReplaceAll(w, "\\n", "\n")) {
+		if !strings.Contains(sh, w) {
 			t.Errorf("the script lacks %q", w)
 		}
 	}

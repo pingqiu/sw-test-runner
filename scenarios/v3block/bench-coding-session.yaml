@@ -3,7 +3,11 @@
 # One volume v1 of size_bytes, ext4, mounted on the host; the session of
 # bench-coding-session.sh runs on it (v3_op_session): a clone of a LOCAL
 # bare mirror pinned at a commit, npm ci from a LOCAL npm cache, then rounds
-# rounds of round_steps. Nothing reaches the network during a timed step.
+# rounds of round_steps. Every step runs in a network namespace of its own
+# (unshare --net); before the first, v3_op_session proves it (session_isolation:
+# a connect to the master's address succeeds from the host and fails inside).
+# The commit is a full 40-hex id (refused at load otherwise); the clone step
+# checks HEAD is it, and session_end records it.
 #
 # The checkpoint (checkpoint, a run var):
 #   per_step  after each session step (a checkpoint per tool call);
@@ -53,7 +57,10 @@
 # Inputs staged on the host before the run (never fetched by it): mirror (a
 # bare git mirror), commit (in the mirror), npm_cache (every package the
 # lockfile at commit names), edit_file (a file of the repository each round
-# appends a line to). One host, run as root (kernel NVMe/TCP).
+# appends a line to). The repository at commit must have the build and test
+# scripts round_steps names (checked before the run): one with no build
+# script drops build from round_steps (not applicable; session_end records
+# the steps). One host, run as root (kernel NVMe/TCP).
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
 #     -env mirror=/srv/bench/repo.git -env commit=<sha> -env npm_cache=/srv/bench/npm-cache \
@@ -167,17 +174,23 @@ phases:
         env.COMMIT: "{{ commit }}"
         env.NPM_CACHE: "{{ npm_cache }}"
         env.EDIT_FILE: "{{ edit_file }}"
+        env.ROUND_STEPS: "{{ round_steps }}"
         cmd: |
           set -eu
           for v in "$S" "$B" "$C"; do case "$v" in ''|*[!0-9]*) echo "size_bytes, durable_blocks and chunks are whole numbers: $S $B $C" >&2; exit 2 ;; esac; done
           [ "$((B * 4096))" -eq "$S" ] && [ "$((C * 4194304))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096 and chunks $C x 4194304" >&2; exit 2; }
-          for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
+          for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
           # the tree hash reads each file's sha256 NUL-terminated, names unescaped (GNU coreutils sha256sum --zero)
           printf x | sha256sum -z >/dev/null 2>&1 || { echo "this host's sha256sum does not support -z (the session's tree hash needs it)" >&2; exit 2; }
           [ -n "$MIRROR" ] && [ -n "$COMMIT" ] && [ -n "$NPM_CACHE" ] && [ -n "$EDIT_FILE" ] || { echo "mirror, commit, npm_cache and edit_file are required" >&2; exit 2; }
           git -C "$MIRROR" cat-file -e "$COMMIT^{commit}" || { echo "commit $COMMIT is not in the mirror $MIRROR" >&2; exit 2; }
           [ -d "$NPM_CACHE" ] || { echo "npm_cache $NPM_CACHE is not a directory" >&2; exit 2; }
           git -C "$MIRROR" cat-file -e "$COMMIT:$EDIT_FILE" || { echo "edit_file $EDIT_FILE is not a file at $COMMIT" >&2; exit 2; }
+          # every npm script a round step runs is the repository's own: none is skipped as absent
+          git -C "$MIRROR" show "$COMMIT:package.json" > /dev/null || { echo "no package.json at $COMMIT" >&2; exit 2; }
+          has_script() { git -C "$MIRROR" show "$COMMIT:package.json" | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(p.scripts && p.scripts[process.argv[1]] ? 0 : 1)' "$1"; }
+          case " $ROUND_STEPS " in *" build "*) has_script build || { echo "round_steps names build and package.json at $COMMIT has no scripts.build: drop build from round_steps (not applicable)" >&2; exit 2; } ;; esac
+          case " $ROUND_STEPS " in *" test "*) has_script test || { echo "round_steps names test and package.json at $COMMIT has no scripts.test: drop test from round_steps (not applicable)" >&2; exit 2; } ;; esac
       - action: exec
         node: host
         timeout: 30s
@@ -329,8 +342,10 @@ phases:
         step_timeout_seconds: "{{ step_timeout_seconds }}"
         sync_timeout_seconds: "{{ sync_timeout_seconds }}"
         session_seconds: "{{ session_seconds }}"
+        commit: "{{ commit }}"
+        # reachable from the host (the master), not from a step's network namespace
+        isolation_probe: "127.0.0.1:{{ master_port }}"
         env.MIRROR: "{{ mirror }}"
-        env.COMMIT: "{{ commit }}"
         env.NPM_CACHE: "{{ npm_cache }}"
         env.EDIT_FILE: "{{ edit_file }}"
       - {action: v3_op_observe, node: host, volume: v1}

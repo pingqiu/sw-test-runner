@@ -74,6 +74,8 @@ func RegisterPack(r *tr.Registry) {
 	// The always-run teardown of the groups v3_go_test steps recorded (gotest.go).
 	r.RegisterFunc("v3_go_test_teardown", tr.TierDevOps, v3GoTestTeardown)
 	r.AddScenarioCheck(netCutNeedsCensus)
+	// A v3_op_session step pins its workspace at a full commit id, refused at load otherwise (session.go).
+	r.AddScenarioCheck(sessionCommitCheck)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
 		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),

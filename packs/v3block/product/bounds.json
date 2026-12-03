@@ -460,7 +460,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "bench-coding-session.yaml: build[2] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
+    "id": "bench-coding-session.yaml: build[2] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
     "value": "4,256,2,2",
     "basis": "unmeasured"
   },
@@ -1885,7 +1885,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: (*sessionRun).guest \"cd \" + shellQuote(s.c.mount) + \" \u0026\u0026 env \" + strings.Join(quoteAll(env), \" \") + fmt.Sprintf(\" timeout -k %ds %ds \", sessionKillAfterSeconds, int(bound / time.Second)) + strings.Join(quoteAll(words), \" \") + \" \u003e \" + shellQuote(log) + \" 2\u003e\u00261\"",
+    "id": "session.go: (*sessionRun).command \"cd \" + shellQuote(s.c.mount) + \" \u0026\u0026 env \" + strings.Join(quoteAll(env), \" \") + fmt.Sprintf(\" timeout -k %ds %ds \", sessionKillAfterSeconds, int(bound / time.Second)) + strings.Join(quoteAll(words), \" \") + \" \u003e \" + shellQuote(log) + \" 2\u003e\u00261\"",
     "value": "derived",
     "basis": "unmeasured"
   },
@@ -1897,6 +1897,16 @@
   {
     "id": "session.go: (*sessionRun).guest bound / time.Second",
     "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).isolation bound + (sessionKillAfterSeconds + sessionWaitGraceSeconds) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).isolation sessionProbeTimeoutSeconds * time.Second",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {
@@ -1941,6 +1951,11 @@
   },
   {
     "id": "session.go: sessionStepTimeoutSeconds const sessionKillAfterSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionStepTimeoutSeconds const sessionProbeTimeoutSeconds",
     "value": "10s",
     "basis": "unmeasured"
   },
