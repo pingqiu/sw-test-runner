@@ -1068,13 +1068,13 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		}
 	}
 	s.mu.Unlock()
-	var notRun []string
+	notRun := []string{}
 	for _, st := range s.c.steps[ran:] {
 		notRun = append(notRun, fmt.Sprintf("%s:%d", st.Name, st.Round))
 	}
 	s.mu.Lock()
 	res := map[string]any{"outcome": outcome, "steps": len(s.c.steps), "steps_run": ran, "not_run": notRun, "checkpoint": s.c.mode,
-		"interval_seconds": int(s.c.interval / time.Second), "keep_last": s.c.keepLast, "checkpoints": s.checkpoints,
+		"interval_seconds": int(s.c.interval / time.Second), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
 		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
 		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "pending": maps.Clone(s.pending), "tree_outcome": tree,
@@ -1085,12 +1085,33 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	res["env"] = s.c.userEnv
 	if s.c.npmCache != "" {
 		res["npm_cache"], res["npm_cache_hash"], res["npm_cache_hash_after"] = s.c.npmCache, before.Hash, after.Hash
-		res["npm_cache_changed"] = after.outcome == tr.OutcomeOK && after.Hash != before.Hash
+		res["npm_cache_changed"] = after.Hash != before.Hash
 		res["cache_state"] = before.state
 		if before.stateWhy != "" {
 			res["cache_state_reason"] = before.stateWhy
 		}
 	}
+	// What the session did not measure is null, its why in unmeasured:
+	// never a default a reader could take for a measurement.
+	unmeasured := map[string]any{}
+	null := func(why string, keys ...string) {
+		for _, k := range keys {
+			res[k], unmeasured[k] = nil, why
+		}
+	}
+	if s.c.npmCache != "" && after.outcome != tr.OutcomeOK {
+		null("the npm cache could not be read after the session ("+after.outcome+")", "npm_cache_hash_after", "npm_cache_changed")
+	}
+	switch {
+	case s.c.mode == sessionNone:
+		null("no checkpoint driver (checkpoint none)", "live", "live_exact", "own_live", "pending", "retention_policy")
+	case s.policy == "":
+		null("keep_last 0: no retention policy stored", "retention_policy")
+	}
+	if s.c.mode != sessionEvery {
+		null("checkpoint "+s.c.mode+": no interval", "interval_seconds")
+	}
+	res["unmeasured"] = unmeasured
 	s.mu.Unlock()
 	if why != "" {
 		res["why"] = why
@@ -1241,6 +1262,10 @@ func (s *sessionRun) tree(ctx context.Context) (string, error) {
 	} else if l := firstLine(stderr); l != "" {
 		res["stderr_first_line"] = l
 	}
+	if outcome != tr.OutcomeOK {
+		// Not measured: null, never a hash or a count by default.
+		res["tree_hash"], res["entries"], res["files"], res["dirs"], res["symlinks"], res["other"] = nil, nil, nil, nil, nil, nil
+	}
 	res["outcome"] = outcome
 	if detail != "" {
 		res["detail"] = detail
@@ -1376,6 +1401,9 @@ func (s *sessionRun) inputs(ctx context.Context, when, prior string) (sessionCac
 	if c.outcome == tr.OutcomeOK {
 		res["npm_cache_hash"], res["content_files"], res["index_keys"] = c.Hash, c.Files, c.Keys
 	} else {
+		// Not measured: null, with why; never a hash or a count by default.
+		res["npm_cache_hash"], res["content_files"], res["index_keys"] = nil, nil, nil
+		res["why"] = "the npm cache could not be read " + when + " the session"
 		res["detail"] = detail
 		if l := firstLine(stderr); l != "" {
 			res["stderr_first_line"] = l
@@ -1392,7 +1420,7 @@ func (s *sessionRun) inputs(ctx context.Context, when, prior string) (sessionCac
 		}
 	}
 	if when == "after" {
-		res["changed"] = c.outcome == tr.OutcomeOK && c.Hash != prior
+		res["changed"] = c.Hash != prior
 		if c.outcome != tr.OutcomeOK {
 			res["changed"] = nil
 		}
