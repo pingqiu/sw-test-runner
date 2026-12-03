@@ -30,13 +30,24 @@ package v3block
 //     invoke/complete operation whose ok means the snapshot's commit is in
 //     HEAD, so its wall (its own record's invoke to complete) includes the
 //     upload; refused or unknown is recorded so and the driver goes on;
-//   - after an ok snapshot, while more than keep_last of this step's ok
-//     checkpoints remain, the oldest is deleted by the declared
-//     v3_op_snapshot_delete (a normal operation; one that does not answer
-//     ok is kept, tried again after the next ok checkpoint). The product
-//     holds at most 10 snapshots per volume (MaxSnapshots,
-//     core/frontend/chunkstore/layout/head.go:25 at the pin), so keep_last
-//     is at most 9; 0 deletes nothing.
+//   - after an ok snapshot that leaves more than keep_last live, the
+//     retirements (retire): the product's retention first, the declared
+//     v3_op_retain under the policy the step stores once before the session
+//     (v3_op_retain_policy keep_newest = keep_last, keep_younger 0), the
+//     live count after it read from its typed answer; the declared
+//     v3_op_snapshot_delete of the oldest own checkpoint only as the
+//     fallback, each recorded (checkpoint_retire) with its retirement_path
+//     and the fallback's reason. keep_last 0 stores no policy and retires
+//     nothing;
+//   - one observe record checkpoint_cycle: its outcomes and the live count
+//     after it.
+// The retirements are inside the cycle: in flight for the skip rule, never
+// in the checkpoint's wall. The product holds at most 10 snapshots per
+// volume (sessionSnapshotCap): keep_last is at most 9, and no checkpoint
+// starts while the live count the step knows (from the volume's
+// observation before the session, then each typed answer; an unknown
+// snapshot counted, an unknown delete freeing nothing) would pass 10: it is
+// recorded as checkpoint_skipped with the reason "snapshot cap".
 //
 // checkpoint selects when a cycle runs:
 //   - per_step: after each session step that ran, before the next step
@@ -44,9 +55,9 @@ package v3block
 //   - every: once per tick of interval_seconds from the session's first
 //     step, beside the session. A tick that comes while a cycle is in
 //     flight starts nothing: it is ONE observe record checkpoint_skipped
-//     (its tick, the checkpoint in flight), never queued and never run
-//     over the one in flight. No tick is taken after the session's last
-//     step; the cycle in flight then is joined;
+//     (its tick, the reason "in flight", the checkpoint in flight), never
+//     queued and never run over the one in flight. No tick is taken after
+//     the session's last step; the cycle in flight then is joined;
 //   - none: no checkpoint (the session alone, the baseline).
 //
 // After the session (and its last cycle), the workspace's tree hash
@@ -68,12 +79,15 @@ package v3block
 // (1800), sync_timeout_seconds (120), session_seconds (14400), env.NAME.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -83,6 +97,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
 const (
@@ -103,6 +118,9 @@ const (
 	// snapshots per volume, one place left for the next checkpoint).
 	sessionKeepLastDefault = 8
 	sessionKeepLastMax     = 9
+	// sessionSnapshotCap is the product's most snapshots per volume (MaxSnapshots,
+	// core/frontend/chunkstore/layout/head.go:25 at the pin): no checkpoint starts that could pass it.
+	sessionSnapshotCap = 10
 )
 
 // The checkpoint modes.
@@ -121,7 +139,6 @@ var (
 	sessionRetire = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		return driven("v3_op_snapshot_delete")(ctx, actx, act)
 	}
-	// The retention policy and pass (not used yet).
 	sessionPolicy = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		return driven("v3_op_retain_policy")(ctx, actx, act)
 	}
@@ -315,9 +332,32 @@ func v3OpSession(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	}
 	actionCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
-	s := &sessionRun{c: c, actx: actx, node: boundedNode{inner: inner, bound: deadline}, counts: map[string]int{}, retired: map[string]int{}}
+	s := &sessionRun{c: c, actx: actx, node: boundedNode{inner: inner, bound: deadline}, counts: map[string]int{}, retired: map[string]int{}, ours: map[string]int{}}
 	if _, stderr, code, err := s.node.RunRoot(actionCtx, "mkdir -p "+shellQuote(c.logDir)); err != nil || code != 0 {
 		return nil, fmt.Errorf("v3_op_session: mkdir %s: exit %d %v %s", c.logDir, code, err, firstLine(stderr))
+	}
+	if c.mode != sessionNone {
+		// The snapshots the volume holds before the first checkpoint: read from
+		// its last observation, never assumed.
+		obs, err := randomrun.LastObservation(actx.History, c.volume)
+		if err != nil {
+			return nil, fmt.Errorf("v3_op_session: %w", err)
+		}
+		names, ok := sessionNames(obs["snapshots"])
+		if obs == nil || !ok {
+			return nil, fmt.Errorf("v3_op_session: no observation of %s with its snapshots before the session (v3_op_observe first): the snapshot count the cap counts from", c.volume)
+		}
+		s.setLive(names)
+		if c.keepLast > 0 {
+			// The product's retention keeps the newest keep_last (and no age rule):
+			// stored once, applied by v3_op_retain after a checkpoint.
+			out, err := sessionPolicy(actionCtx, actx, tr.Action{Action: "v3_op_retain_policy", Node: c.node,
+				Params: map[string]string{"volume": c.volume, "keep_newest": strconv.Itoa(c.keepLast), "keep_younger_seconds": "0"}})
+			if err != nil {
+				return nil, fmt.Errorf("v3_op_session: retention policy: %w", err)
+			}
+			s.policy = sessionOutcomeOf(out)
+		}
 	}
 	return s.run(actionCtx)
 }
@@ -331,12 +371,24 @@ type sessionRun struct {
 	seq  atomic.Int64 // guest commands started (their log index)
 	wg   sync.WaitGroup
 
-	mu          sync.Mutex
-	inFlight    string // the checkpoint whose cycle runs ("" none)
-	started     int    // checkpoints started
-	live        []string
-	counts      map[string]int // checkpoint outcomes, and "skipped" ticks
-	retired     map[string]int // retirement outcomes
+	// policy is the outcome of storing the retention policy ("" when none was stored: keep_last 0, or no checkpoint).
+	policy string
+
+	mu       sync.Mutex
+	inFlight string         // the checkpoint whose cycle runs ("" none)
+	started  int            // checkpoints started
+	ours     map[string]int // each checkpoint this step started, by its start number
+	// live is the volume's snapshot count as the step knows it: a typed
+	// reading (the observation before the session, a retention pass's
+	// answer) plus each ok checkpoint and each ok delete since; an unknown
+	// checkpoint counts too (it may hold a slot), and liveExact is then false
+	// (a bound) until the next typed reading. A delete that did not answer ok
+	// frees nothing.
+	live        int
+	liveExact   bool
+	own         []string       // this step's live checkpoints, oldest first
+	counts      map[string]int // checkpoint outcomes, "skipped", and "capped" (skipped for the snapshot cap)
+	retired     map[string]int // retirements by "<path> <outcome>"
 	checkpoints []map[string]any
 	err         error // the first failure to record: everything stops
 }
@@ -411,17 +463,42 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 	return outcome, nil
 }
 
-// claim takes the next checkpoint's name when no cycle is in flight; else
-// it returns "" and the one in flight.
-func (s *sessionRun) claim() (name, inFlight string) {
+// claim takes the next checkpoint's name when no cycle is in flight and
+// one more snapshot stays within the product's cap; else it returns "" and
+// why not (with the checkpoint in flight).
+func (s *sessionRun) claim() (name, why, inFlight string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.inFlight != "" {
-		return "", s.inFlight
+		return "", "in flight", s.inFlight
+	}
+	if s.live+1 > sessionSnapshotCap {
+		return "", "snapshot cap", ""
 	}
 	s.started++
 	s.inFlight = s.c.prefix + strconv.Itoa(s.started)
-	return s.inFlight, ""
+	s.ours[s.inFlight] = s.started
+	return s.inFlight, "", ""
+}
+
+// skip records a checkpoint not taken: at a tick or after a step, why
+// ("in flight": a cycle runs, named; "snapshot cap": the next snapshot
+// could pass the product's cap, by the live count the step knows).
+func (s *sessionRun) skip(trigger string, at int, why, inFlight string) error {
+	s.mu.Lock()
+	s.counts["skipped"]++
+	if why == "snapshot cap" {
+		s.counts["capped"]++
+	}
+	res := map[string]any{trigger: at, "reason": why, "live": s.live, "live_exact": s.liveExact}
+	s.mu.Unlock()
+	if inFlight != "" {
+		res["in_flight"] = inFlight
+	}
+	if s.c.mode == sessionEvery {
+		res["interval_seconds"] = int(s.c.interval / time.Second)
+	}
+	return s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_skipped", Volume: s.c.volume, Result: res})
 }
 
 // onTick is one tick of the every mode: a cycle starts, or the tick is
@@ -430,14 +507,9 @@ func (s *sessionRun) onTick(ctx context.Context, tick int) {
 	if s.failed() != nil {
 		return
 	}
-	name, inFlight := s.claim()
+	name, why, inFlight := s.claim()
 	if name == "" {
-		s.mu.Lock()
-		s.counts["skipped"]++
-		s.mu.Unlock()
-		err := s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_skipped", Volume: s.c.volume,
-			Result: map[string]any{"tick": tick, "in_flight": inFlight, "interval_seconds": int(s.c.interval / time.Second)}})
-		if err != nil {
+		if err := s.skip("tick", tick, why, inFlight); err != nil {
 			s.fail(err)
 		}
 		sessionNotify("skipped", strconv.Itoa(tick))
@@ -451,7 +523,202 @@ func (s *sessionRun) onTick(ctx context.Context, tick int) {
 	}()
 }
 
-// cycle is one checkpoint: the guest sync, the snapshot, the retirements.
+// sessionOutcomeOf is a child operation's answer: ok, refused, else unknown.
+func sessionOutcomeOf(out map[string]string) string {
+	if o := out["value"]; o == tr.OutcomeOK || o == tr.OutcomeRefused {
+		return o
+	}
+	return tr.OutcomeUnknown
+}
+
+// sessionAnswer is the result of the last completion, among the history
+// records from byte offset from on, of an operation of verb on vol.
+func sessionAnswer(h *tr.History, from int64, verb, vol string) (map[string]any, bool) {
+	f, err := os.Open(h.Path())
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if _, err := f.Seek(from, 0); err != nil {
+		return nil, false
+	}
+	inv := map[uint64]bool{}
+	var res map[string]any
+	found := false
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		var r tr.HistoryRecord
+		if json.Unmarshal(sc.Bytes(), &r) != nil {
+			continue
+		}
+		switch {
+		case r.Kind == "invoke" && r.Verb == verb && r.Volume == vol:
+			inv[r.Seq] = true
+		case r.Kind == "complete" && inv[r.Of]:
+			res, found = r.Result, true
+		}
+	}
+	return res, found
+}
+
+func sessionHistorySize(h *tr.History) int64 {
+	st, err := os.Stat(h.Path())
+	if err != nil {
+		return 0
+	}
+	return st.Size()
+}
+
+// sessionNames reads a list of names from a typed answer.
+func sessionNames(v any) ([]string, bool) {
+	l, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := make([]string, 0, len(l))
+	for _, x := range l {
+		n, ok := x.(string)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, n)
+	}
+	return out, true
+}
+
+// retainLive is the volume's snapshots after a retention pass, from its
+// typed answer: every snapshot the pass decided on (HEAD's, at the pass)
+// but those it deleted.
+func retainLive(res map[string]any) ([]string, string) {
+	ds, ok := res["decisions"].([]any)
+	if !ok {
+		return nil, "the retain answer has no decisions"
+	}
+	deleted, ok := sessionNames(res["deleted"])
+	if !ok {
+		return nil, "the retain answer has no deleted list"
+	}
+	gone := map[string]bool{}
+	for _, n := range deleted {
+		gone[n] = true
+	}
+	var live []string
+	for _, d := range ds {
+		m, _ := d.(map[string]any)
+		n, ok := m["name"].(string)
+		if !ok {
+			return nil, "a retain decision has no name"
+		}
+		if !gone[n] {
+			live = append(live, n)
+		}
+	}
+	return live, ""
+}
+
+// setLive takes a typed reading of the volume's snapshots: the live count
+// is exact again, and this step's own live checkpoints are those named
+// there, oldest first.
+func (s *sessionRun) setLive(names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.live, s.liveExact = len(names), true
+	s.own = s.own[:0]
+	for _, n := range names {
+		if _, ok := s.ours[n]; ok {
+			s.own = append(s.own, n)
+		}
+	}
+	sort.Slice(s.own, func(a, b int) bool { return s.ours[s.own[a]] < s.ours[s.own[b]] })
+}
+
+// retire brings the live count back to keep_last after an ok checkpoint:
+// the product's retention first (v3_op_retain under the policy keep_newest
+// = keep_last the step stored), its live count read from its typed answer;
+// the delete of the oldest own checkpoint (v3_op_snapshot_delete) only when
+// retention is refused or unknown, its answer unreadable, the policy was not
+// stored, or it leaves more than keep_last. Each retirement is one observe
+// record checkpoint_retire with its retirement_path (retention or
+// delete-fallback); one that is not ok ends the retirements of this cycle
+// (never retried silently; a delete that answered unknown frees no slot).
+func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, error) {
+	h := s.actx.History
+	var done []map[string]any
+	record := func(r map[string]any) error {
+		s.mu.Lock()
+		r["checkpoint"], r["live_after"], r["live_exact"] = cp, s.live, s.liveExact
+		s.mu.Unlock()
+		done = append(done, r)
+		return h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_retire", Volume: s.c.volume, Result: r})
+	}
+	over := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.live > s.c.keepLast
+	}
+	reason := ""
+	if s.policy != tr.OutcomeOK {
+		reason = "the retention policy was not stored (v3_op_retain_policy " + s.policy + ")"
+	} else {
+		from := sessionHistorySize(h)
+		out, err := sessionRetain(ctx, s.actx, tr.Action{Action: "v3_op_retain", Node: s.c.node, Params: map[string]string{"volume": s.c.volume}})
+		if err != nil {
+			return done, fmt.Errorf("retain after %s: %w", cp, err)
+		}
+		o := sessionOutcomeOf(out)
+		r := map[string]any{"retirement_path": "retention", "outcome": o}
+		if o != tr.OutcomeOK {
+			reason = "retention answered " + o
+		} else if res, ok := sessionAnswer(h, from, "retain", s.c.volume); !ok {
+			reason = "the retain answer is not in the history"
+		} else if live, why := retainLive(res); why != "" {
+			reason = why
+		} else {
+			s.setLive(live)
+			r["deleted"], r["refused"] = res["deleted"], res["refused"]
+			if over() {
+				reason = "retention left more than keep_last"
+			}
+		}
+		if reason != "" {
+			r["fallback_reason"] = reason
+		}
+		if err := record(r); err != nil {
+			return done, err
+		}
+	}
+	for reason != "" && over() {
+		s.mu.Lock()
+		if len(s.own) == 0 {
+			s.mu.Unlock()
+			return done, nil
+		}
+		oldest := s.own[0]
+		s.mu.Unlock()
+		out, err := sessionRetire(ctx, s.actx, tr.Action{Action: "v3_op_snapshot_delete", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": oldest}})
+		if err != nil {
+			return done, fmt.Errorf("delete %s: %w", oldest, err)
+		}
+		o := sessionOutcomeOf(out)
+		if o == tr.OutcomeOK {
+			s.mu.Lock()
+			s.live--
+			s.own = s.own[1:]
+			s.mu.Unlock()
+		}
+		if err := record(map[string]any{"retirement_path": "delete-fallback", "reason": reason, "name": oldest, "outcome": o}); err != nil {
+			return done, err
+		}
+		if o != tr.OutcomeOK {
+			return done, nil
+		}
+	}
+	return done, nil
+}
+
+// cycle is one checkpoint: the guest sync, the snapshot, the retirements,
+// and one observe record checkpoint_cycle with the live count after it.
 func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 	defer func() {
 		s.mu.Lock()
@@ -471,47 +738,42 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 		s.fail(fmt.Errorf("checkpoint %s: %w", name, err))
 		return
 	}
-	o := out["value"]
-	if o != tr.OutcomeOK && o != tr.OutcomeRefused {
-		o = tr.OutcomeUnknown
-	}
+	o := sessionOutcomeOf(out)
 	entry["outcome"] = o
 	s.mu.Lock()
 	s.counts[o]++
-	if o == tr.OutcomeOK {
-		s.live = append(s.live, name)
+	switch o {
+	case tr.OutcomeOK:
+		s.live++
+		s.own = append(s.own, name)
+	case tr.OutcomeUnknown:
+		// It may hold a slot: counted, and the count is a bound from now on.
+		s.live++
+		s.liveExact = false
 	}
+	retire := o == tr.OutcomeOK && s.c.keepLast > 0 && s.live > s.c.keepLast
+	s.mu.Unlock()
+	if retire {
+		rs, err := s.retire(ctx, name)
+		if err != nil {
+			s.fail(err)
+			return
+		}
+		paths := make([]string, len(rs))
+		s.mu.Lock()
+		for i, r := range rs {
+			paths[i] = fmt.Sprint(r["retirement_path"], ":", r["outcome"])
+			s.retired[fmt.Sprint(r["retirement_path"], " ", r["outcome"])]++
+		}
+		s.mu.Unlock()
+		entry["retirements"] = paths
+	}
+	s.mu.Lock()
+	entry["live_after"], entry["live_exact"] = s.live, s.liveExact
 	s.checkpoints = append(s.checkpoints, entry)
 	s.mu.Unlock()
-	if o != tr.OutcomeOK {
-		return
-	}
-	for s.c.keepLast > 0 {
-		s.mu.Lock()
-		if len(s.live) <= s.c.keepLast {
-			s.mu.Unlock()
-			return
-		}
-		oldest := s.live[0]
-		s.mu.Unlock()
-		out, err := sessionRetire(ctx, s.actx, tr.Action{Action: "v3_op_snapshot_delete", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": oldest}})
-		if err != nil {
-			s.fail(fmt.Errorf("retire %s: %w", oldest, err))
-			return
-		}
-		r := out["value"]
-		if r != tr.OutcomeOK && r != tr.OutcomeRefused {
-			r = tr.OutcomeUnknown
-		}
-		s.mu.Lock()
-		s.retired[r]++
-		if r == tr.OutcomeOK {
-			s.live = s.live[1:]
-		}
-		s.mu.Unlock()
-		if r != tr.OutcomeOK {
-			return // kept: tried again after the next ok checkpoint
-		}
+	if err := s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_cycle", Volume: s.c.volume, Result: entry}); err != nil {
+		s.fail(err)
 	}
 }
 
@@ -559,8 +821,11 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		}
 		ran++
 		if s.c.mode == sessionPerStep {
-			if name, _ := s.claim(); name != "" {
+			if name, whyNot, _ := s.claim(); name != "" {
 				s.cycle(ctx, name, "step", i+1)
+			} else if err := s.skip("step", i+1, whyNot, ""); err != nil {
+				s.fail(err)
+				break
 			}
 		}
 		if o != tr.OutcomeOK {
@@ -586,8 +851,8 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	res := map[string]any{"outcome": outcome, "steps": len(s.c.steps), "steps_run": ran, "not_run": notRun, "checkpoint": s.c.mode,
 		"interval_seconds": int(s.c.interval / time.Second), "keep_last": s.c.keepLast, "checkpoints": s.checkpoints,
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
-		"ticks_skipped": s.counts["skipped"], "retired_ok": s.retired[tr.OutcomeOK], "retired_not_ok": s.retired[tr.OutcomeRefused] + s.retired[tr.OutcomeUnknown],
-		"live": append([]string{}, s.live...), "tree_outcome": tree}
+		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
+		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "tree_outcome": tree}
 	s.mu.Unlock()
 	if why != "" {
 		res["why"] = why
@@ -596,7 +861,7 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
 	s.actx.Log("  v3_op_session(%s): %s, %d of %d steps, checkpoints ok %d refused %d unknown %d skipped %d, tree %s", s.c.volume, outcome, ran,
-		len(s.c.steps), res["checkpoints_ok"], res["checkpoints_refused"], res["checkpoints_unknown"], res["ticks_skipped"], tree)
+		len(s.c.steps), res["checkpoints_ok"], res["checkpoints_refused"], res["checkpoints_unknown"], res["skipped"], tree)
 	return map[string]string{"value": outcome}, nil
 }
 

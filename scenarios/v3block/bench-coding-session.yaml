@@ -14,8 +14,24 @@
 # A checkpoint is a guest `sync -f` of the mount (its own timed record),
 # then the declared v3_op_snapshot (a normal operation in the history: ok
 # only once its commit is in HEAD, so its wall includes the upload), then,
-# after an ok one, a declared v3_op_snapshot_delete of the oldest while more
-# than keep_last remain (the product holds at most 10 snapshots per volume).
+# after an ok one that leaves more than keep_last live, the retirements: the
+# product's retention first (v3_op_retain under the policy keep_newest =
+# keep_last, keep_younger 0, which the session step stores once before the
+# session), the live count read from its typed answer; the delete of the
+# oldest own checkpoint (v3_op_snapshot_delete) only as the fallback. Each
+# retirement is a checkpoint_retire record with its retirement_path
+# (retention or delete-fallback); each checkpoint a checkpoint_cycle record
+# with the live count after it. The product holds at most 10 snapshots per
+# volume: keep_last is 0..9 (refused at load otherwise), and no checkpoint
+# starts that could pass 10 (checkpoint_skipped, reason "snapshot cap").
+#
+# The holder's own periodic cut and scheduled snapshots are off
+# (chunk_capture_interval 0, chunk_snapshot_schedule off, passed to the
+# attach and recorded in its invocation): every cut in the run is a
+# checkpoint or the step's own. The holder's maintenance pass cannot be
+# turned off by the runner (the attach offers 30s, 1m and 1h): at 1h, a
+# session longer than an hour sees a pass, which applies the same stored
+# retention and the cleaning.
 # Each session step is an observe record session_step (name, round, start
 # and end on the runner's clock, exit status, outcome); the workspace's tree
 # hash at the end is session_tree (tree_exclude: what it leaves out, a
@@ -74,6 +90,7 @@ env:
   checkpoint: "per_step"
   interval_seconds: "10"
   checkpoint_prefix: "cp"
+  # The checkpoints kept live (0: none retired, and the cap stops checkpoints at 10 snapshots).
   keep_last: "8"
   # What the tree hash leaves out, each pruned whole ("none": nothing): npm's and the build tools' caches.
   tree_exclude: "node_modules/.cache"
@@ -100,6 +117,8 @@ env:
 
 env_enums:
   checkpoint: ["per_step", "every", "none"]
+  # At most 9: the product holds 10 snapshots per volume (MaxSnapshots), one place for the next checkpoint.
+  keep_last: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
 
 topology:
   nodes:
@@ -250,7 +269,9 @@ phases:
     actions:
       - {action: v3_op_create, node: host, volume: v1, size_bytes: "{{ size_bytes }}"}
       - {action: v3_op_observe, node: host, volume: v1}
-      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}"}
+      # The holder's periodic cut and scheduled snapshots off, explicitly.
+      - {action: v3_op_attach, node: host, volume: v1, durable_blocks: "{{ durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off"}
       - {action: v3_op_observe, node: host, volume: v1}
       # The guest's block device of v1: the one namespace of its subsystem (the NQN the holder serves), read from sysfs.
       - action: exec

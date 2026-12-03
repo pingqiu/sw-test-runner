@@ -1900,17 +1900,17 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: (*sessionRun).onTick s.c.interval / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
     "id": "session.go: (*sessionRun).run s.c.interval / time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
     "id": "session.go: (*sessionRun).run s.c.sessionBound / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: (*sessionRun).skip s.c.interval / time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
