@@ -62,10 +62,26 @@
 # script drops build from round_steps (not applicable; session_end records
 # the steps). One host, run as root (kernel NVMe/TCP).
 #
+# The staged npm cache's content hash (session_inputs: each content file's
+# sha256 by its path, and each index key with its integrity; times, access
+# times and npm's logs not read) is taken before the first step and again
+# after the session, and recorded in session_end beside the commit; a cache
+# whose content changed during the (offline) session refuses it. The hash
+# reads every cache file, so right after it the node's page cache is dropped
+# (sync, then 3 into /proc/sys/vm/drop_caches): cache_state cold in
+# session_inputs and session_end, or warm with the reason when the drop
+# fails (the run goes on, labelled warm). Every
+# session step runs with HUSKY=0 (git hooks a husky install would add do
+# not run; recorded with the step's environment in session_end).
+#
+# The benchmark's repository (the documented example; commit stays a run
+# input, empty here): PrismJS/prism at 97657445e888403b358df98025b940e16b27cfe9,
+# its bare mirror and npm cache staged on the host.
+#
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
-#     -env mirror=/srv/bench/repo.git -env commit=<sha> -env npm_cache=/srv/bench/npm-cache \
-#     -env edit_file=src/index.js -env checkpoint=every -env interval_seconds=10 \
-#     scenarios/v3block/bench-coding-session.yaml
+#     -env mirror=/srv/bench/prism.git -env commit=97657445e888403b358df98025b940e16b27cfe9 \
+#     -env npm_cache=/srv/bench/npm-cache -env edit_file=src/shared/util.js \
+#     -env checkpoint=every -env interval_seconds=10 scenarios/v3block/bench-coding-session.yaml
 name: v3block-bench-coding-session
 timeout: 6h
 always_timeout: 10m
@@ -352,9 +368,11 @@ phases:
         commit: "{{ commit }}"
         # reachable from the host (the master), not from a step's network namespace
         isolation_probe: "127.0.0.1:{{ master_port }}"
+        # exported as NPM_CACHE; its content hashed before the first step and after the session
+        npm_cache: "{{ npm_cache }}"
         env.MIRROR: "{{ mirror }}"
-        env.NPM_CACHE: "{{ npm_cache }}"
         env.EDIT_FILE: "{{ edit_file }}"
+        env.HUSKY: "0"
       - {action: v3_op_observe, node: host, volume: v1}
 
   - name: release

@@ -38,9 +38,23 @@ type sessionNode struct {
 	nsync            int
 	probeConnects    bool
 	probeUnreachable bool
+	// caches are the npm cache listings, one per read, in order (the last repeats).
+	caches []string
+	ncache int
+	// dropFails makes the page cache drop fail (exit 1, permission denied).
+	dropFails bool
 }
 
 var sessionStepEnv = regexp.MustCompile(`STEP=([a-z0-9-]+)`)
+
+// sessionCacheUnreadable, as one of a sessionNode's caches, makes that read fail.
+const sessionCacheUnreadable = "(unreadable)"
+
+// sessionNull says m holds key with a null value (not measured), not a default.
+func sessionNull(m map[string]any, key string) bool {
+	v, ok := m[key]
+	return ok && v == nil
+}
 
 func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
 	n.mu.Lock()
@@ -49,6 +63,23 @@ func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int,
 	switch {
 	case strings.HasPrefix(cmd, "mkdir -p "):
 		return "", "", 0, nil
+	case strings.Contains(cmd, "/proc/sys/vm/drop_caches"):
+		if n.dropFails {
+			return "", "sh: 1: cannot create /proc/sys/vm/drop_caches: Permission denied", 1, nil
+		}
+		return "", "", 0, nil
+	case strings.Contains(cmd, "/_cacache && "):
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if len(n.caches) == 0 {
+			return "", "no cache", 1, nil
+		}
+		l := n.caches[min(n.ncache, len(n.caches)-1)]
+		n.ncache++
+		if l == sessionCacheUnreadable {
+			return "", "find: 'index-v5': Input/output error", 1, nil
+		}
+		return l, "", 0, nil
 	case strings.Contains(cmd, " find . -mindepth 1 "):
 		return n.listing, "", 0, nil
 	case strings.Contains(cmd, " sync -f "):
@@ -260,7 +291,8 @@ const sessionCommit = "0123456789abcdef0123456789abcdef01234567"
 func sessionParams(over map[string]string) map[string]string {
 	p := map[string]string{"volume": "v1", "mount": "/mnt/bench", "workspace": "repo", "script": "/r/scenarios/v3block/bench-coding-session.sh",
 		"log_dir": "/w/io/session", "setup_steps": "clone npm-ci", "round_steps": "edit build test", "rounds": "2", "checkpoint": "per_step",
-		"tree_exclude": "node_modules/.cache", "env.MIRROR": "/srv/mirror.git", "commit": sessionCommit, "isolation_probe": "127.0.0.1:19600"}
+		"tree_exclude": "node_modules/.cache", "env.MIRROR": "/srv/mirror.git", "commit": sessionCommit, "isolation_probe": "127.0.0.1:19600",
+		"npm_cache": "/srv/npm-cache", "env.HUSKY": "0"}
 	for k, v := range over {
 		if v == "-" {
 			delete(p, k)
@@ -290,6 +322,9 @@ func sessionRunWith(t *testing.T, node *sessionNode, f *sessionFakes, ticks chan
 			return make(chan time.Time), func() {}
 		}
 		return ticks, func() {}
+	}
+	if node.caches == nil {
+		node.caches = []string{sessionCacheListing(sessionCacheBase, nil)}
 	}
 	if node.listing == "" {
 		node.listing = sessionListing(map[string][3]string{"src": {"d", "755", ""}, "src/a.js": {"f", "644", "1"}})
@@ -1024,6 +1059,13 @@ func TestBenchSessionScenarioAtLoad(t *testing.T) {
 	if attaches != 1 {
 		t.Fatalf("%d attaches", attaches)
 	}
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "v3_op_session" && (a.Params["env.HUSKY"] != "0" || a.Params["npm_cache"] != "{{ npm_cache }}" || a.Params["env.NPM_CACHE"] != "") {
+				t.Errorf("session step %v: HUSKY=0 and npm_cache (not env.NPM_CACHE)", a.Params)
+			}
+		}
+	}
 	var build tr.Phase
 	for _, ph := range s.Phases {
 		if ph.Name == "build" {
@@ -1243,5 +1285,308 @@ func TestBenchSessionScript(t *testing.T) {
 	}
 	if strings.Contains(sh, "--if-present") {
 		t.Error("the script builds with --if-present: a repository with no build script would pass as built")
+	}
+}
+
+// sessionCacheBase is a staged npm cache's content files (path under
+// _cacache -> content seed) and index lines (key -> integrity, in order;
+// an empty integrity is cacache's deletion line).
+var sessionCacheBase = map[string]string{
+	"content-v2/sha512/aa/bb/ccdd": "left-pad tarball",
+	"content-v2/sha512/11/22/3344": "prismjs deps tarball",
+}
+
+type sessionIndexLine struct{ key, integrity, time string }
+
+var sessionIndexBase = []sessionIndexLine{
+	{"make-fetch-happen:request-cache:https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz", "sha512-aabbccdd", "1"},
+	{"make-fetch-happen:request-cache:https://registry.npmjs.org/gulp/-/gulp-4.0.2.tgz", "sha512-11223344", "2"},
+}
+
+// sessionCacheListing is a sessionCacheCommand listing of content (path ->
+// seed) and index lines (nil: sessionIndexBase), content in reverse order.
+func sessionCacheListing(content map[string]string, index []sessionIndexLine) string {
+	if index == nil {
+		index = sessionIndexBase
+	}
+	var paths []string
+	for p := range content {
+		paths = append(paths, p)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(paths)))
+	var b strings.Builder
+	for _, p := range paths {
+		fmt.Fprintf(&b, "%064x  %s\x00", []byte(content[p]), p)
+	}
+	b.WriteString("END-CONTENT\x00")
+	for _, l := range index {
+		integ := `null`
+		if l.integrity != "" {
+			integ = `"` + l.integrity + `"`
+		}
+		fmt.Fprintf(&b, "0123abcd\t{\"key\":%q,\"integrity\":%s,\"time\":%s,\"size\":1}\n", l.key, integ, l.time)
+	}
+	b.WriteString("\x00END-INDEX\x00")
+	return b.String()
+}
+
+// The npm cache's content hash: the sha256 of each content file (by its
+// path under _cacache/content-v2) and each index key with the integrity it
+// resolves to (the bucket's last line for the key; a deletion line drops
+// it). Stable across reads and listing orders; a rewritten index line that
+// changes only its time (npm touching an entry) leaves it; an added entry
+// changes it. Access times are not in the listing at all.
+func TestSessionNpmCacheHash(t *testing.T) {
+	hash := func(l string) string {
+		t.Helper()
+		h, err := sessionCacheHash(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Hash
+	}
+	base := hash(sessionCacheListing(sessionCacheBase, nil))
+	if base == "" || hash(sessionCacheListing(sessionCacheBase, nil)) != base {
+		t.Fatal("not stable across two reads")
+	}
+	retimed := []sessionIndexLine{sessionIndexBase[0], sessionIndexBase[1], {sessionIndexBase[0].key, sessionIndexBase[0].integrity, "99"}}
+	if hash(sessionCacheListing(sessionCacheBase, retimed)) != base {
+		t.Error("an index line rewritten with a new time changed the hash")
+	}
+	added := map[string]string{"content-v2/sha512/ee/ff/0011": "new tarball"}
+	for k, v := range sessionCacheBase {
+		added[k] = v
+	}
+	if hash(sessionCacheListing(added, nil)) == base {
+		t.Error("an added content entry did not change the hash")
+	}
+	if hash(sessionCacheListing(sessionCacheBase, append(append([]sessionIndexLine{}, sessionIndexBase...), sessionIndexLine{"k:new", "sha512-ee", "3"}))) == base {
+		t.Error("an added index key did not change the hash")
+	}
+	changed := map[string]string{"content-v2/sha512/aa/bb/ccdd": "left-pad tarball, altered", "content-v2/sha512/11/22/3344": "prismjs deps tarball"}
+	if hash(sessionCacheListing(changed, nil)) == base {
+		t.Error("altered content did not change the hash")
+	}
+	// A deletion line drops its key: the same as never having it.
+	withDel := append(append([]sessionIndexLine{}, sessionIndexBase...), sessionIndexLine{"k:gone", "sha512-99", "4"}, sessionIndexLine{"k:gone", "", "5"})
+	if hash(sessionCacheListing(sessionCacheBase, withDel)) != base {
+		t.Error("a key deleted in its bucket still counts")
+	}
+	for what, l := range map[string]string{"no end": strings.TrimSuffix(sessionCacheListing(sessionCacheBase, nil), "END-INDEX\x00"),
+		"a bad index line": strings.Replace(sessionCacheListing(sessionCacheBase, nil), "0123abcd\t{", "0123abcd\t{x", 1)} {
+		if _, err := sessionCacheHash(l); err == nil {
+			t.Errorf("%s: hashed", what)
+		}
+	}
+	if c := sessionCacheCommand("/srv/npm-cache"); !strings.HasPrefix(c, "cd /srv/npm-cache/_cacache && ") {
+		t.Fatalf("command %s", c)
+	}
+}
+
+// The same over a real cache directory (bash, find, sha256sum): an access
+// time changed (touch -a) leaves the hash; a content file added changes it.
+func TestSessionNpmCacheHashOfARealCache(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("GNU find and sha256sum: Linux only")
+	}
+	for _, tool := range []string{"bash", "find", "sha256sum", "touch"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not on PATH: %v", tool, err)
+		}
+	}
+	dir := t.TempDir()
+	files := map[string]string{"_cacache/content-v2/sha512/aa/bb/ccdd": "tarball", "_cacache/index-v5/12/34/5678": "0123abcd\t{\"key\":\"k:a\",\"integrity\":\"sha512-aa\",\"time\":1}\n",
+		"_logs/2026-12-03-debug.log": "npm log"}
+	for p, c := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() string {
+		t.Helper()
+		out, stderr, code, err := bashNode{}.Run(context.Background(), sessionCacheCommand(dir))
+		if err != nil || code != 0 {
+			t.Fatalf("listing: exit %d %v %s", code, err, stderr)
+		}
+		h, err := sessionCacheHash(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Hash
+	}
+	h := read()
+	if out, err := exec.Command("touch", "-a", "-d", "2001-01-01", filepath.Join(dir, "_cacache/content-v2/sha512/aa/bb/ccdd")).CombinedOutput(); err != nil {
+		t.Fatalf("touch: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "_logs/2026-12-03-debug.log"), []byte("another log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if read() != h {
+		t.Fatal("an access time or npm's own log changed the hash")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "_cacache/content-v2/sha512/aa/bb/eeff"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if read() == h {
+		t.Fatal("an added content file did not change the hash")
+	}
+}
+
+// The staged npm cache (npm_cache, exported as NPM_CACHE) is hashed once
+// before the first step and again after the session: session_inputs
+// records each, session_end the hash beside the commit. A cache whose
+// content changed during the session is recorded changed and the session
+// is refused; a cache that cannot be read before the session stops it.
+// Every step's environment is recorded in session_end (HUSKY=0 among it).
+func TestSessionNpmCacheCheckedBeforeAndAfter(t *testing.T) {
+	same := sessionCacheListing(sessionCacheBase, nil)
+	node := &sessionNode{caches: []string{same, same}}
+	out, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inputs []map[string]any
+	for _, r := range recs {
+		if r.Verb == "session_inputs" {
+			inputs = append(inputs, r.Result)
+		}
+	}
+	end := sessionLast(t, recs, "session_end")
+	if len(inputs) != 2 || inputs[0]["when"] != "before" || inputs[1]["when"] != "after" || inputs[1]["changed"] != false ||
+		inputs[0]["npm_cache_hash"] == nil || end["npm_cache_hash"] != inputs[0]["npm_cache_hash"] || end["npm_cache_changed"] != false || out["value"] != tr.OutcomeOK {
+		t.Fatalf("value %v inputs %v end %v", out, inputs, end)
+	}
+	if fmt.Sprint(end["env"]) != "[HUSKY=0 MIRROR=/srv/mirror.git]" {
+		t.Fatalf("env %v", end["env"])
+	}
+	for _, c := range node.cmds {
+		if strings.Contains(c, "STEP=a ") && (!strings.Contains(c, " HUSKY=0 ") || !strings.Contains(c, " NPM_CACHE=/srv/npm-cache ")) {
+			t.Fatalf("the step's environment: %s", c)
+		}
+	}
+	// Changed during the session: recorded, refused.
+	added := map[string]string{"content-v2/sha512/ee/ff/0011": "fetched"}
+	for k, v := range sessionCacheBase {
+		added[k] = v
+	}
+	out, recs, err = sessionRunWith(t, &sessionNode{caches: []string{same, sessionCacheListing(added, nil)}}, nil, nil, nil,
+		sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := sessionLast(t, recs, "session_inputs"); after["changed"] != true || out["value"] != tr.OutcomeRefused || sessionLast(t, recs, "session_end")["npm_cache_changed"] != true {
+		t.Fatalf("value %v after %v", out, after)
+	}
+	// Unreadable before the session: no step runs.
+	_, recs, err = sessionRunWith(t, &sessionNode{caches: []string{}}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err == nil {
+		t.Fatal("an unreadable cache: the session started")
+	}
+	for _, r := range recs {
+		if r.Verb == "session_step" {
+			t.Fatal("a step ran")
+		}
+	}
+	if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"env.NPM_CACHE": "/x"})); err == nil {
+		t.Fatal("env.NPM_CACHE beside npm_cache: not refused")
+	}
+}
+
+// The before-hash reads every cache file, so npm ci would run warm: after
+// it and before the first step, the node's page cache is dropped (sync,
+// then 3 into /proc/sys/vm/drop_caches) and the run says cache_state cold
+// (session_inputs before, session_end). A drop that fails is not hidden:
+// cache_state warm with its reason, and the session goes on.
+func TestSessionCacheDroppedAfterTheHash(t *testing.T) {
+	node := &sessionNode{}
+	out, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, drop, step := -1, -1, -1
+	for i, c := range node.cmds {
+		switch {
+		case strings.Contains(c, "/_cacache && ") && hash < 0:
+			hash = i
+		case strings.Contains(c, "/proc/sys/vm/drop_caches"):
+			drop = i
+			if !strings.Contains(c, "sync && echo 3 > /proc/sys/vm/drop_caches") {
+				t.Errorf("the drop: %s", c)
+			}
+		case strings.Contains(c, "STEP=a ") && step < 0:
+			step = i
+		}
+	}
+	if !(hash >= 0 && hash < drop && drop < step) {
+		t.Fatalf("hash at %d, drop at %d, first step at %d: %v", hash, drop, step, node.cmds)
+	}
+	var before map[string]any
+	for _, r := range recs {
+		if r.Verb == "session_inputs" && r.Result["when"] == "before" {
+			before = r.Result
+		}
+	}
+	if before["cache_state"] != "cold" || sessionLast(t, recs, "session_end")["cache_state"] != "cold" || out["value"] != tr.OutcomeOK {
+		t.Fatalf("value %v before %v", out, before)
+	}
+	// A failed drop: warm, with its reason; the session still runs.
+	out, recs, err = sessionRunWith(t, &sessionNode{dropFails: true}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Verb == "session_inputs" && r.Result["when"] == "before" {
+			before = r.Result
+		}
+	}
+	end := sessionLast(t, recs, "session_end")
+	reason, _ := before["cache_state_reason"].(string)
+	if before["cache_state"] != "warm" || !strings.Contains(reason, "Permission denied") || end["cache_state"] != "warm" || end["cache_state_reason"] != reason ||
+		out["value"] != tr.OutcomeOK || end["steps_run"] != float64(1) {
+		t.Fatalf("value %v before %v end %v", out, before, end)
+	}
+}
+
+// A value the session did not measure is null, with why, never a default
+// (false, 0, ""): an npm cache that cannot be read after the session
+// leaves changed and the after-hash null in session_inputs and session_end
+// (the session unknown); with no checkpoint driver, the live count and its
+// exactness, the step's live and pending checkpoints and the retention
+// policy are null; interval_seconds is null outside the every mode. Each
+// null field is named in unmeasured with its why.
+func TestSessionUnmeasuredIsNullNotADefault(t *testing.T) {
+	same := sessionCacheListing(sessionCacheBase, nil)
+	out, recs, err := sessionRunWith(t, &sessionNode{caches: []string{same, sessionCacheUnreadable}}, nil, nil, nil,
+		sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a", "rounds": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := sessionLast(t, recs, "session_inputs")
+	if after["when"] != "after" || !sessionNull(after, "changed") || !sessionNull(after, "npm_cache_hash") || after["why"] == nil || out["value"] != tr.OutcomeUnknown {
+		t.Fatalf("value %v after %v", out, after)
+	}
+	end := sessionLast(t, recs, "session_end")
+	un, _ := end["unmeasured"].(map[string]any)
+	if !sessionNull(end, "npm_cache_changed") || !sessionNull(end, "npm_cache_hash_after") || un["npm_cache_changed"] == nil || un["npm_cache_hash_after"] == nil {
+		t.Fatalf("end %v", end)
+	}
+	for _, k := range []string{"live", "live_exact", "own_live", "pending", "retention_policy", "interval_seconds"} {
+		if !sessionNull(end, k) || un[k] == nil {
+			t.Errorf("checkpoint none: %s is %v (unmeasured %v), want null with why", k, end[k], un[k])
+		}
+	}
+	// per_step: the live count is measured; the interval is not.
+	_, recs, err = sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"setup_steps": "a", "rounds": "0", "keep_last": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end = sessionLast(t, recs, "session_end")
+	un, _ = end["unmeasured"].(map[string]any)
+	if end["live"] != float64(1) || end["live_exact"] != true || !sessionNull(end, "interval_seconds") || un["interval_seconds"] == nil ||
+		!sessionNull(end, "retention_policy") || un["retention_policy"] == nil {
+		t.Fatalf("per_step end %v", end)
 	}
 }
