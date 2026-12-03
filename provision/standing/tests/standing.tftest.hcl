@@ -126,3 +126,34 @@ run "rejects_unknown_priority" {
   variables { priority = "Low" }
   expect_failures = [var.priority]
 }
+
+run "other_os_image_passes_through" {
+  command = plan
+  variables {
+    image_publisher = "resf"
+    image_offer     = "rockylinux-x86_64"
+    image_sku       = "9-base"
+    image_version   = "9.5.20241118"
+    smoke_packages  = ["curl", "jq", "fio", "nvme-cli", "python3"]
+  }
+  assert {
+    condition = azurerm_linux_virtual_machine.box.source_image_reference[0].publisher == "resf" && azurerm_linux_virtual_machine.box.source_image_reference[0].offer == "rockylinux-x86_64" && azurerm_linux_virtual_machine.box.source_image_reference[0].sku == "9-base" && azurerm_linux_virtual_machine.box.source_image_reference[0].version == "9.5.20241118"
+    error_message = "the image reference must come from image_publisher/image_offer/image_sku/image_version"
+  }
+  assert {
+    condition     = strcontains(base64decode(azurerm_linux_virtual_machine.box.custom_data), "  - nvme-cli\n") && !strcontains(base64decode(azurerm_linux_virtual_machine.box.custom_data), "build-essential")
+    error_message = "cloud-init must install exactly smoke_packages"
+  }
+}
+
+run "default_image_and_packages_unchanged" {
+  command = plan
+  assert {
+    condition     = azurerm_linux_virtual_machine.box.source_image_reference[0].publisher == "Canonical" && azurerm_linux_virtual_machine.box.source_image_reference[0].offer == "ubuntu-24_04-lts" && azurerm_linux_virtual_machine.box.source_image_reference[0].sku == "server"
+    error_message = "default image must stay Canonical Ubuntu 24.04 server"
+  }
+  assert {
+    condition     = strcontains(base64decode(azurerm_linux_virtual_machine.box.custom_data), "packages:\n  - ca-certificates\n  - curl\n  - jq\n  - fio\n  - nvme-cli\n  - dmsetup\n  - linux-tools-azure\n  - build-essential\n  - python3\nwrite_files:")
+    error_message = "default cloud-init package list must render byte-identical to the previous literal list"
+  }
+}
