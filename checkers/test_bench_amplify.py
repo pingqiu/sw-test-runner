@@ -586,5 +586,87 @@ class HolderCuts(unittest.TestCase):
             self.assertIn('With holder cuts', p.stdout)
 
 
+class Partition(unittest.TestCase):
+    """Every completed write is counted in exactly one interval or in the
+    tail after the latest boundary, whatever the order the checkpoints were
+    invoked and completed in; intervals run forward in the chosen boundary's
+    order; a checkpoint whose window overlaps another's is flagged, since
+    the side of the writes between them is not known."""
+
+    def overlapping(self):
+        # a runs 1-10 s, b runs 2-5 s: b is invoked before a completes.
+        h = Hist()
+        h.snapshot('a', 1 * S, 10 * S)
+        h.snapshot('b', 2 * S, 5 * S)
+        return h, [wr(3.0, 0, 4 * KIB), wr(7.0, 1 * MIB, 4 * KIB), wr(12.0, 2 * MIB, 4 * KIB)]
+
+    def test_overlap_boundary_complete_counts_each_write_once(self):
+        h, trace = self.overlapping()
+        rep = run(trace, h, sizes=(4 * KIB,), boundary='complete')
+        ivs = [(iv['checkpoint']['name'], iv['start_ns'], iv['end_ns'], iv['writes']) for iv in rep['intervals']]
+        self.assertEqual(ivs, [('b', 0, 5 * S, 1), ('a', 5 * S, 10 * S, 1)])
+        self.assertEqual(rep['totals']['writes'], 2)
+        self.assertEqual(rep['after_last_checkpoint']['writes'], 1)
+        self.assertEqual([iv['checkpoints_overlap'] for iv in rep['intervals']], [True, True])
+
+    def test_overlap_boundary_invoke_counts_each_write_once(self):
+        h, trace = self.overlapping()
+        rep = run(trace, h, sizes=(4 * KIB,), boundary='invoke')
+        ivs = [(iv['checkpoint']['name'], iv['start_ns'], iv['end_ns'], iv['writes']) for iv in rep['intervals']]
+        self.assertEqual(ivs, [('a', 0, 1 * S, 0), ('b', 1 * S, 2 * S, 0)])
+        self.assertEqual((rep['totals']['writes'], rep['after_last_checkpoint']['writes']), (0, 3))
+        self.assertEqual([iv['checkpoints_overlap'] for iv in rep['intervals']], [True, True])
+        self.assertIn('overlap', ba.render_markdown(rep))
+
+    def test_separate_checkpoints_do_not_overlap(self):
+        h = Hist()
+        h.snapshot('s1', 10 * S, 11 * S)
+        h.snapshot('s2', 20 * S, 21 * S)
+        rep = run([wr(1.0, 0, 4 * KIB)], h)
+        self.assertEqual([iv['checkpoints_overlap'] for iv in rep['intervals']], [False, False])
+
+    def test_write_at_trace_start_on_a_boundary_counted_once(self):
+        # A checkpoint boundary exactly at the trace start, and a write at time zero.
+        h = Hist()
+        h.snapshot('s0', 5 * S, 6 * S)
+        h.snapshot('s1', 10 * S, 11 * S)
+        rep = run([wr(0.0, 0, 4 * KIB)], h, start=5 * S)
+        self.assertEqual(rep['intervals'][0]['writes'], ba.UNKNOWN)
+        self.assertEqual(rep['totals']['writes'] + rep['after_last_checkpoint']['writes'], 1)
+
+    def test_property_each_write_once_for_generated_orderings(self):
+        import random
+        for seed in range(200):
+            rnd = random.Random(seed)
+            h = Hist()
+            n_cp = rnd.randint(0, 6)
+            for k in range(n_cp):
+                inv = rnd.randint(0, 40) * S // 2
+                h.snapshot('c%d' % k, inv, inv + rnd.randint(0, 20) * S // 2,
+                           outcome=rnd.choice(['ok', 'ok', 'ok', 'refused']))
+            start = rnd.choice([0, 3 * S, 7 * S + 1])
+            # writes on whole and half seconds hit boundaries exactly; some at time zero
+            trace = [wr(rnd.randint(0, 50) / 2, rnd.randint(0, 64) * 4 * KIB, 4 * KIB) for _ in range(rnd.randint(0, 12))]
+            for boundary in ('invoke', 'complete'):
+                rep = run(trace, h, sizes=(64 * KIB,), start=start, boundary=boundary)
+                ivs = rep['intervals']
+                for x, y in zip(ivs, ivs[1:]):
+                    self.assertLessEqual(x['end_ns'], y['end_ns'], (seed, boundary))
+                for iv in ivs:
+                    if iv['start_ns'] is not None:
+                        self.assertLessEqual(iv['start_ns'], iv['end_ns'], (seed, boundary))
+                counted = sum(iv['writes'] for iv in ivs if iv['writes'] != ba.UNKNOWN)
+                self.assertEqual(counted + rep['after_last_checkpoint']['writes'], len(trace), (seed, boundary))
+                self.assertEqual(rep['totals']['writes'], counted)
+
+
+class TimeZero(unittest.TestCase):
+    def test_help_names_blkparse_time_zero(self):
+        p = subprocess.run([sys.executable, '-I', str(TOOL), '--help'], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn('time zero', p.stdout)
+        self.assertIn('timestamp notes', p.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()
