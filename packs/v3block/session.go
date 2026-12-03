@@ -46,7 +46,8 @@ package v3block
 // volume (sessionSnapshotCap): keep_last is at most 9, and no checkpoint
 // starts while the live count the step knows (from the volume's
 // observation before the session, then each typed answer; an unknown
-// snapshot counted, an unknown delete freeing nothing) would pass 10: it is
+// snapshot holding its slot until a reading names it and keeps it, an
+// unknown delete freeing nothing) would pass 10: it is
 // recorded as checkpoint_skipped with the reason "snapshot cap".
 //
 // checkpoint selects when a cycle runs:
@@ -87,6 +88,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"sort"
@@ -380,7 +382,7 @@ func v3OpSession(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	actionCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	s := &sessionRun{c: c, actx: actx, node: boundedNode{inner: inner, bound: deadline}, counts: map[string]int{}, retired: map[string]int{}, ours: map[string]int{},
-		pending: map[string]bool{}, incomplete: map[string]string{}}
+		pending: map[string]string{}, incomplete: map[string]string{}}
 	if _, stderr, code, err := s.node.RunRoot(actionCtx, "mkdir -p "+shellQuote(c.logDir)); err != nil || code != 0 {
 		return nil, fmt.Errorf("v3_op_session: mkdir %s: exit %d %v %s", c.logDir, code, err, firstLine(stderr))
 	}
@@ -435,11 +437,13 @@ type sessionRun struct {
 	live      int
 	liveExact bool
 	own       []string // this step's live checkpoints, oldest first
-	// pending are the checkpoints that answered unknown and no typed reading
-	// has named since: each keeps its slot in live (it may publish after an
-	// inventory that did not list it), for the rest of the session unless a
-	// later reading names it.
-	pending map[string]bool
+	// pending are the checkpoints that answered unknown and are not settled,
+	// by why: each keeps its slot in live. Settled only by a typed reading
+	// that names it and keeps it (it landed, and a name lands once); one an
+	// inventory does not name may publish later, and one a retention pass
+	// named and deleted could be made again by a request still in flight:
+	// both stay reserved for the rest of the session.
+	pending map[string]string
 	// incomplete are the cycles that took no checkpoint (their sync not ok), by name: the sync's answer.
 	incomplete  map[string]string
 	counts      map[string]int // checkpoint outcomes, "skipped", and "capped" (skipped for the snapshot cap)
@@ -474,14 +478,11 @@ func sessionWorse(a, b string) bool {
 	return rank[a] > rank[b]
 }
 
-func sortedKeys(m map[string]bool) []string {
-	out := []string{}
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
+// Why a pending checkpoint keeps its slot.
+const (
+	sessionNotNamed            = "not named by any inventory"
+	sessionDeletedWhileUnknown = "deleted while unknown"
+)
 
 // sessionOutcome types one guest command by its exit status alone.
 func sessionOutcome(code int, err error, wall, bound time.Duration) (string, string) {
@@ -741,15 +742,22 @@ func retainLive(res map[string]any) (inventory, live []string, why string) {
 
 // setLive takes a typed reading of the volume's snapshots: inventory, the
 // snapshots it saw, and names, those live after it. A pending checkpoint
-// the inventory names is settled (it published; counted in names, or gone
-// if the reading deleted it); every other pending one keeps its slot. The
-// live count is exact only with none pending; this step's own live
-// checkpoints are those named, oldest first.
+// named live is settled (counted in names); one the reading saw and
+// deleted stays reserved ("deleted while unknown"); one it did not see
+// keeps its slot. The live count is exact only with none pending; this
+// step's own live checkpoints are those named, oldest first.
 func (s *sessionRun) setLive(inventory, names []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, n := range inventory {
+	kept := map[string]bool{}
+	for _, n := range names {
+		kept[n] = true
 		delete(s.pending, n)
+	}
+	for _, n := range inventory {
+		if _, open := s.pending[n]; open && !kept[n] {
+			s.pending[n] = sessionDeletedWhileUnknown
+		}
 	}
 	s.live, s.liveExact = len(names)+len(s.pending), len(s.pending) == 0
 	s.own = s.own[:0]
@@ -892,7 +900,7 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 		// It may hold a slot: reserved until a typed reading names it.
 		s.live++
 		s.liveExact = false
-		s.pending[name] = true
+		s.pending[name] = sessionNotNamed
 	}
 	// keep_last counts the snapshots known live: a pending reservation holds
 	// its slot against the cap, but never makes the driver delete a known one.
@@ -1016,7 +1024,7 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		"interval_seconds": int(s.c.interval / time.Second), "keep_last": s.c.keepLast, "checkpoints": s.checkpoints,
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
 		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
-		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "pending": sortedKeys(s.pending), "tree_outcome": tree,
+		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "pending": maps.Clone(s.pending), "tree_outcome": tree,
 		"checkpoints_incomplete": len(s.incomplete), "setup_steps": s.c.setupSteps, "round_steps": s.c.roundSteps, "network": "isolated"}
 	if s.c.commit != "" {
 		res["commit"] = s.c.commit
