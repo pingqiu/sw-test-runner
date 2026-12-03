@@ -1,0 +1,391 @@
+# chunk-lifecycle without the restored volume's restart and second read-back: a rerun of the detach and delete path
+# at size. A restored volume is read in full once (the restore's read-fill: every journaled block as the snapshot
+# holds it) and then detached and deleted; the restart and the second read-back that chunk-lifecycle runs between
+# them are left out, so this variant reaches the detach of a fully read restored volume at size in about half the
+# restore phase's time. Everything else is chunk-lifecycle's, action by action (a control,
+# chunk_lifecycle_detach_scenario_test.go, derives this file's actions from it):
+#   - first cut after a restart: the journaled load of the volume (all but a small sub-range), a holder restart
+#     BEFORE any cut (the restart loses what only the process knew), then the first snapshot as that cut while a light
+#     guest load writes the sub-range: a write during staging leaves its chunk a candidate (CA2's bound is the
+#     baseline's dirty set + the guest load's acknowledged writes in the cut's window); the paced range is read back
+#     from its own journal;
+#   - cut of a freshly restored volume before anything is read: a snapshot of the target right after its attach (the
+#     candidate scan over absent chunks, inside the write pause);
+#   - the target's full read-fill, then the documented stop + delete of the target and of the source, each detach
+#     judged per attempt.
+#   - not here: the restart of a restored volume that was only read and its second read-back (chunk-lifecycle runs
+#     them); the known-zero path at size (a creating start that fails before its attach commit), whose shape is
+#     covered by the small acceptance scenario and whose cost at size is unmeasured by this scenario.
+# Every cut is sampled every sample_seconds and judged attempt by attempt by checkers/cut_attempts.py. Each snapshot's
+# guest write pause, less its in-pause sync (the holder's LastCut, sampled), is judged against the gate's fixed
+# budget (CA5): the source's first snapshot is the cut under load and the first after the fill, the target's first
+# snapshot the idle cut. A stop's own cut is not measured (its holder exits, no sample follows it).
+#
+# The size is a parameter; the build refuses unless these agree: size_bytes = blocks x 4096, last_lba = blocks - 1,
+# load_blocks + pace_blocks = blocks, load_last_lba = load_blocks - 1, pace_first_lba = load_blocks, and
+# pace_blocks = pace_chunks x chunk_blocks (the product's chunk, in blocks).
+# p0_commits: the product commits the build must contain (space separated), each checked as an ancestor of the
+# product checkout's HEAD; "none" only for a smoke of the scenario itself.
+#
+# Validate: go run ./cmd/swblock validate scenarios/public/chunk-lifecycle-detach.yaml
+# Run:      swblock run -results-dir <bundle-root> -env product_src=<checkout> -env runner_src=<this checkout> \
+#             -env weed=<stock weed binary> -env p0_commits="<sha> ..." [size env...] scenarios/public/chunk-lifecycle-detach.yaml
+name: chunk-lifecycle-detach
+timeout: 720m
+always_timeout: 10m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  p0_commits: ""
+  work: "/root/chunk-lifecycle"
+  size_bytes: "274877906944"     # 256 GiB
+  blocks: "67108864"             # size_bytes / 4096
+  last_lba: "67108863"           # blocks - 1
+  chunk_blocks: "1024"           # the product's 4 MiB chunk
+  pace_blocks: "4096"            # the guest load's sub-range during the first cut, outside the journaled load
+  pace_chunks: "4"               # pace_blocks / chunk_blocks
+  load_blocks: "67104768"        # blocks - pace_blocks
+  load_last_lba: "67104767"      # load_blocks - 1
+  pace_first_lba: "67104768"     # load_blocks
+  pace_interval_ms: "50"
+  load_seconds: "14400"
+  cut_timeout: "180m"            # the CLI's --timeout of each snapshot and detach (request loop above 5 min)
+  sample_seconds: "2"
+  base_port: "21000"
+  weed_master_port: "19533"
+  weed_volume_port: "19580"
+  weed_filer_port: "19588"
+  weed_filer_grpc_port: "29588"  # the filer port + 10000, SeaweedFS's convention
+  # The volume server's -max (volumes of weed_volume_size_mb each): "auto" (or "") derives it from size_bytes, the
+  # volumes the chunk store needs with a quarter of headroom and 8 spare, at least 600 (the earlier fixed value: a
+  # 256 GiB row keeps it); a number overrides. The value used is in the run's io/build.txt and its log.
+  weed_max_volumes: "auto"
+  weed_volume_size_mb: "1024"
+  master_port: "19600"
+  chunk_path: "/chunks"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        env.SIZE: "{{ size_bytes }}"
+        env.BLOCKS: "{{ blocks }}"
+        env.LAST: "{{ last_lba }}"
+        env.CB: "{{ chunk_blocks }}"
+        env.PB: "{{ pace_blocks }}"
+        env.PC: "{{ pace_chunks }}"
+        env.LB: "{{ load_blocks }}"
+        env.LL: "{{ load_last_lba }}"
+        env.PF: "{{ pace_first_lba }}"
+        cmd: |
+          set -eu
+          no() { echo "size parameters: $*" >&2; exit 2; }
+          [ "$SIZE" -gt 0 ] && [ "$BLOCKS" -gt 0 ] && [ "$CB" -gt 0 ] && [ "$PB" -gt 0 ] && [ "$LB" -gt 0 ] || no "every count must be positive"
+          [ "$SIZE" -eq $(( BLOCKS * 4096 )) ] || no "size_bytes $SIZE is not blocks $BLOCKS x 4096"
+          [ "$LAST" -eq $(( BLOCKS - 1 )) ] || no "last_lba $LAST is not blocks - 1"
+          [ $(( LB + PB )) -eq "$BLOCKS" ] || no "load_blocks + pace_blocks is not blocks"
+          [ "$LL" -eq $(( LB - 1 )) ] && [ "$PF" -eq "$LB" ] || no "load_last_lba or pace_first_lba"
+          [ "$PB" -eq $(( PC * CB )) ] && [ $(( LB % CB )) -eq 0 ] || no "the pace range is not pace_chunks whole chunks"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        cmd: bash "$OWN" claim "$WORK"
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.PACK: "{{ runner_src }}/packs/v3block"
+        env.P0: "{{ p0_commits }}"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$PACK/v3ctl/main.go" ] && [ -f "$PACK/stage2io/main.go" ] || { echo "runner_src is not this checkout: $PACK" >&2; exit 2; }
+          # the build receipt: the product commits it must carry, each an ancestor of HEAD; "none" only for a smoke
+          [ -n "$P0" ] || { echo "p0_commits is required (or none for a smoke of the scenario)" >&2; exit 2; }
+          if [ "$P0" != none ]; then
+            for c in $P0; do
+              git -C "$SRC" merge-base --is-ancestor "$c" HEAD || { echo "the product checkout does not contain $c" >&2; exit 2; }
+            done
+          fi
+          mkdir -p "$WORK/bin" "$WORK/log" "$WORK/io" "$WORK/journal"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          for t in v3ctl stage2io; do
+            d="$SRC/.runner-$t-$$"; mkdir "$d"; tail -n +2 "$PACK/$t/main.go" > "$d/main.go"
+            # stage2io's helpers (its journal and extents) are a package of the runner, tested there; every non-test
+            # file beside main.go builds here as package main
+            if [ "$t" = stage2io ]; then
+              for g in "$PACK/$t"/*.go; do
+                case "$g" in */main.go|*_test.go) ;; *) sed 's/^package stage2io$/package main/' "$g" > "$d/$(basename "$g")" ;; esac
+              done
+            fi
+            (cd "$SRC" && go build -o "$WORK/bin/$t" "./$(basename "$d")"); rm -r "$d"
+          done
+          { echo "product $(git -C "$SRC" rev-parse HEAD) dirty=$(git -C "$SRC" status --porcelain | wc -l)"
+            echo "runner $(git -C "$RUNNER" rev-parse HEAD) dirty=$(git -C "$RUNNER" status --porcelain | wc -l)"
+            echo "p0 $P0"; echo "go $(go version)"
+            (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl stage2io); } | tee "$WORK/io/build.txt"
+
+  - name: store
+    actions:
+      # The volume server's -max: weed_max_volumes, or derived from size_bytes (the engine has no arithmetic).
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: weed_max_volumes_used
+        env.SIZE: "{{ size_bytes }}"
+        env.MAXV: "{{ weed_max_volumes }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        cmd: |
+          set -eu
+          # A positive decimal number, no leading zero (00 is zero; 010 would be octal to the shell), else nothing starts.
+          pos() { case "$1" in [1-9]|[1-9]*[0-9]) case "$1" in *[!0-9]*) return 1 ;; esac; [ "$1" -gt 0 ] ;; *) return 1 ;; esac; }
+          pos "$VMB" || { echo "weed_volume_size_mb '$VMB' is not a positive decimal number" >&2; exit 2; }
+          if [ -z "$MAXV" ] || [ "$MAXV" = auto ]; then
+            unit=$(( VMB * 1048576 )); need=$(( (SIZE + unit - 1) / unit ))
+            MAXV=$(( (need * 125 + 99) / 100 + 8 )); [ "$MAXV" -ge 600 ] || MAXV=600
+          fi
+          pos "$MAXV" || { echo "weed_max_volumes '$MAXV' is not a positive decimal number or auto" >&2; exit 2; }
+          echo "$MAXV"
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.MAXV: "{{ weed_max_volumes_used }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"; sha256sum "$WEED" >> "$WORK/io/build.txt"
+          echo "weed volume -max $MAXV (volumes of $VMB MiB)" | tee -a "$WORK/io/build.txt"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP -- "$WEED" master -ip=127.0.0.1 -port=$MP -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP -- "$WEED" volume -ip=127.0.0.1 -port=$VP -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$MAXV
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/io/build.txt" "http://127.0.0.1:$FP/probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "src tgt"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ base_port }}"
+        nqn_prefix: "nqn.2026-11.io.seaweedfs:op-{{ run_id }}-"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+      # the cluster's store format level (the master's FormatGate.level, observed), read as soon as the master listens
+      # and before any volume is created: the level the stores are created at (FL1 in the judge: a new cluster starts at
+      # level 1). A reading after a create or attach would also pass a finalize in between.
+      - {action: v3_op_format_level, node: host, at: start}
+      # the device's flush cost, measured before any volume in the source holder's durable root (the directory its
+      # --durable-root names, where its WAL will live): 50 timed runs of a 1 MiB O_DIRECT write with fdatasync, their
+      # samples, p99 and the directory's filesystem identity in the artifacts. No product is involved; the p99
+      # calibrates checkers/pause_flatness.py --sync-flat across runs, bound to the roots identified after each start
+      - {action: v3_flush_calibration, node: host, volume: src, mode: calibrate, script: "{{ runner_src }}/scenarios/v3block/flush-calibration.sh", out: "{{ artifacts_dir }}/flush-calibration.json", runs: "50"}
+
+  - name: load
+    actions:
+      - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}"}
+      - {action: v3_op_attach, node: host, volume: src, blocks: "{{ blocks }}", ready_seconds: "300"}
+      # the source holder's durable root, identified now it runs: the calibration counts only on its filesystem
+      - {action: v3_flush_calibration, node: host, volume: src, mode: identify, script: "{{ runner_src }}/scenarios/v3block/flush-calibration.sh", out: "{{ artifacts_dir }}/durable-root.src.json"}
+      - {action: v3_op_load, node: host, volume: src, mode: write, lbas: "0-{{ load_last_lba }}", journal: "{{ work }}/journal/src.jsonl",
+         seed: "7", gen: "1", flush_every: "256", timeout_seconds: "{{ load_seconds }}"}
+      # refused (a runner failure, nothing killed) if a cut has published by now
+      - {action: v3_op_restart_before_cut, node: host, volume: src, blocks: "{{ blocks }}", ready_seconds: "300"}
+
+  - name: first-cut
+    actions:
+      - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_pace, node: host, volume: src, mode: start, lbas: "{{ pace_first_lba }}-{{ last_lba }}", log: "{{ work }}/io/src.pace.log",
+         journal: "{{ work }}/journal/src.pace.jsonl", interval_ms: "{{ pace_interval_ms }}"}
+      - {action: v3_op_snapshot, node: host, volume: src, name: s1, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.first.progress"}
+      - {action: v3_pace, node: host, volume: src, mode: stop, log: "{{ work }}/io/src.pace.log", journal: "{{ work }}/journal/src.pace.jsonl", save_as: pace_acked}
+      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.first.jsonl"}
+      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ load_blocks }}", timeout_seconds: "{{ load_seconds }}"}
+      # the paced range's own read-back: pace cycles over its range in order, so it covered min(acknowledged, pace_blocks)
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: pace_expect
+        env.A: "{{ pace_acked }}"
+        env.B: "{{ pace_blocks }}"
+        cmd: 'set -eu; [ "$A" -gt 0 ]; echo $(( A < B ? A : B ))'
+      - {action: v3_op_load, node: host, volume: src, mode: verify, journal: "{{ work }}/journal/src.pace.jsonl", expect_blocks: "{{ pace_expect }}", timeout_seconds: "600"}
+
+  - name: restore
+    actions:
+      - {action: v3_op_restore, node: host, volume: src, snapshot: s1, target_volume: tgt}
+      - {action: v3_op_attach, node: host, volume: tgt, blocks: "{{ blocks }}", ready_seconds: "300"}
+      # the target holder's durable root too: its cuts are judged by the same calibration
+      - {action: v3_flush_calibration, node: host, volume: tgt, mode: identify, script: "{{ runner_src }}/scenarios/v3block/flush-calibration.sh", out: "{{ artifacts_dir }}/durable-root.tgt.json"}
+      # the cut of a freshly restored volume before anything is read: the candidate scan over absent chunks
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.first.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_snapshot, node: host, volume: tgt, name: t0, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/tgt.first.progress"}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.first.jsonl"}
+      # the full read-fill: every journaled block as the snapshot holds it
+      - {action: v3_op_load, node: host, volume: tgt, mode: verify, journal: "{{ work }}/journal/src.jsonl", expect_blocks: "{{ load_blocks }}", timeout_seconds: "{{ load_seconds }}"}
+
+  - name: delete
+    actions:
+      - {action: v3_op_snapshot_delete, node: host, volume: tgt, name: t0}
+      # HEAD read on each side of the stop: the stop's completion is the read after it (cut_attempts --stop)
+      - {action: v3_op_observe, node: host, volume: tgt}
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: start, out: "{{ work }}/io/tgt.detach.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_stop, node: host, volume: tgt, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/tgt.detach.progress"}
+      # the stopped holder exits, so no terminal sample exists: the sampler ends once that holder is proven gone
+      - {action: v3_sample_cut, node: host, volume: tgt, mode: stop, out: "{{ work }}/io/tgt.detach.jsonl", after: stop}
+      - {action: v3_op_observe, node: host, volume: tgt}
+      - {action: v3_op_delete, node: host, volume: tgt}
+      - {action: v3_op_observe, node: host, volume: tgt}
+      - {action: v3_op_release, node: host, volume: src, target_volume: tgt}
+      - {action: v3_op_snapshot_delete, node: host, volume: src, name: s1}
+      # HEAD read on each side of the stop: the stop's completion is the read after it (cut_attempts --stop)
+      - {action: v3_op_observe, node: host, volume: src}
+      - {action: v3_sample_cut, node: host, volume: src, mode: start, out: "{{ work }}/io/src.detach.jsonl", interval_seconds: "{{ sample_seconds }}"}
+      - {action: v3_op_stop, node: host, volume: src, cut_timeout: "{{ cut_timeout }}", progress: "{{ work }}/io/src.detach.progress"}
+      # the stopped holder exits, so no terminal sample exists: the sampler ends once that holder is proven gone
+      - {action: v3_sample_cut, node: host, volume: src, mode: stop, out: "{{ work }}/io/src.detach.jsonl", after: stop}
+      - {action: v3_op_observe, node: host, volume: src}
+      - {action: v3_op_delete, node: host, volume: src}
+      - {action: v3_op_observe, node: host, volume: src}
+      # the same name again after its delete is refused (the master keeps the name's deletion reservation): declared
+      # here, at this step only (C7)
+      - {action: v3_op_create, node: host, volume: src, size_bytes: "{{ size_bytes }}", expect: refused}
+      - {action: v3_op_observe, node: host, volume: src}
+      # the format level (FormatGate.level) again at the run's end, while the master still runs (FL1)
+      - {action: v3_op_format_level, node: host, at: end}
+
+  - name: teardown
+    always: true
+    actions:
+      # every process this run's launches recorded (samplers, the guest load and its writer child, holders), stopped
+      # by identity on every path; it fails while any remains, before the ownership script's own teardown
+      - action: v3_reap_owned
+        node: host
+        dirs: "{{ work }}/io {{ work }}/vol"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "nqn.2026-11.io.seaweedfs:op-{{ run_id }}-"
+        cmd: |
+          # samplers and the guest load end at their stop files; the teardown then stops whatever the run owns
+          for f in "$WORK"/io/*.jsonl "$WORK"/io/*.pace.log; do [ -e "$f" ] && touch "$f.stop"; done
+          bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/io"
+        name: "cut-samples"
+      # the holders' and services' logs only: work/vol also holds every volume's data (hundreds of GiB at size), which
+      # is never archived
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/vol-logs"
+          find "$WORK/vol" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.id' \) -exec cp -t "$WORK/vol-logs/" {} +
+          du -sh "$WORK/vol-logs"
+      - action: collect_path
+        node: host
+        path: "{{ work }}/vol-logs"
+        name: "volume-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        # content correctness here is the load ops' VERIFY (each block's journaled content): this row's writes are
+        # not block-by-block history records, so C1-C3 are reported NOT_RUN, never PASS
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --checkers C0,C7
+      # the cluster's store format level read at the run's start and at its end is 1 on both (FL1): a new cluster
+      # starts at level 1, fixed in the checker; another level is FAIL, a missing or unknown reading UNKNOWN
+      - action: exec
+        node: host
+        timeout: 1m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/format-level.json"
+        env.CHECK: "{{ runner_src }}/checkers/format_level.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT"
+      # every cut, attempt by attempt, inside its own BEGIN/END window; the first cut ran beside the guest load, whose
+      # acknowledged writes are CA2's allowance; a stop's completion is the HEAD read after it (--stop); each snapshot's
+      # guest write pause is within the fixed budget (--write-pause, CA5: the source's first under load, the target's
+      # first idle), its summary kept in the artifacts (<volume>.first.pause.json) for checkers/pause_flatness.py, which
+      # compares runs at different sizes and so is not run here; each summary records the run's own size (the source's
+      # create in the history) and product commit (io/build.txt), the cohort evidence of its --row1-gate; and each cut's
+      # pre-barrier tail (what the pause's own sync flushes) is within the product's 1 MiB bound (--tail-bound: a build
+      # without the bounded pre-barrier sync reports no tail, so the check is UNKNOWN there, never PASS)
+      - action: exec
+        node: host
+        timeout: 3m
+        env.WORK: "{{ work }}"
+        env.ART: "{{ artifacts_dir }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.CHECK: "{{ runner_src }}/checkers/cut_attempts.py"
+        cmd: |
+          set -u; rc=0
+          for c in "src first" "tgt first" "tgt detach" "src detach"; do
+            set -- $c
+            cat "$WORK"/vol/a-"$1".*.log > "$ART/$1.holder.log" 2>/dev/null
+            pace=""; [ "$1 $2" = "src first" ] && pace="--pace-log $WORK/io/src.pace.log"
+            [ "$2" = first ] && pace="$pace --write-pause --tail-bound --write-pause-out $ART/$1.first.pause.json --history $HIST --build $WORK/io/build.txt"
+            [ "$2" = detach ] && pace="--stop $HIST"
+            python3 -I "$CHECK" "$WORK/io/$1.$2.jsonl" "$WORK/io/$1.$2.progress" "$ART/$1.holder.log" "$1" $pace \
+              --table "$ART/$1.$2.cut-attempts.md" --json "$ART/$1.$2.cut-attempts.json" || rc=1
+          done
+          exit $rc
