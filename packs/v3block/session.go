@@ -120,6 +120,8 @@ const (
 	sessionProbeTimeoutSeconds = 10
 	// sessionCacheTimeoutSeconds bounds each listing of the staged npm cache for its content hash.
 	sessionCacheTimeoutSeconds = 300
+	// sessionDropTimeoutSeconds bounds the page cache drop after the before-hash (a sync, then the drop).
+	sessionDropTimeoutSeconds = 60
 	// sessionKeepLastDefault is keep_last's default; sessionKeepLastMax its largest value (the product's 10
 	// snapshots per volume, one place left for the next checkpoint).
 	sessionKeepLastDefault = 8
@@ -1084,6 +1086,10 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	if s.c.npmCache != "" {
 		res["npm_cache"], res["npm_cache_hash"], res["npm_cache_hash_after"] = s.c.npmCache, before.Hash, after.Hash
 		res["npm_cache_changed"] = after.outcome == tr.OutcomeOK && after.Hash != before.Hash
+		res["cache_state"] = before.state
+		if before.stateWhy != "" {
+			res["cache_state_reason"] = before.stateWhy
+		}
 	}
 	s.mu.Unlock()
 	if why != "" {
@@ -1262,6 +1268,28 @@ type sessionCache struct {
 	Hash        string
 	Files, Keys int
 	outcome     string
+	// state is cold after the page cache drop, warm (with stateWhy) when it failed.
+	state, stateWhy string
+}
+
+// sessionDropCommand writes the dirty pages out, then drops the page cache,
+// dentries and inodes (the kernel's drop_caches 3), as root.
+const sessionDropCommand = "sync && echo 3 > /proc/sys/vm/drop_caches"
+
+// dropCaches drops the node's page cache: "cold", or "warm" and why not.
+func (s *sessionRun) dropCaches(ctx context.Context) (string, string) {
+	bound := sessionDropTimeoutSeconds * time.Second
+	dctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	start := time.Now()
+	_, stderr, code, err := s.node.RunRoot(dctx, sessionDropCommand)
+	if o, detail := sessionOutcome(code, err, time.Since(start), bound); o != tr.OutcomeOK {
+		if l := firstLine(stderr); l != "" {
+			detail += ": " + l
+		}
+		return "warm", "the page cache drop answered " + o + " (" + detail + ")"
+	}
+	return "cold", ""
 }
 
 var sessionCacheSHA = regexp.MustCompile(`^([0-9a-f]{64}) [ *](content-v2/.+)$`)
@@ -1351,6 +1379,16 @@ func (s *sessionRun) inputs(ctx context.Context, when, prior string) (sessionCac
 		res["detail"] = detail
 		if l := firstLine(stderr); l != "" {
 			res["stderr_first_line"] = l
+		}
+	}
+	if when == "before" && c.outcome == tr.OutcomeOK {
+		// The hash just read every file of the cache: drop the node's page
+		// cache, so the first step reads it cold. A drop that fails is
+		// recorded: the run is then labelled warm, and goes on.
+		c.state, c.stateWhy = s.dropCaches(ctx)
+		res["cache_state"] = c.state
+		if c.stateWhy != "" {
+			res["cache_state_reason"] = c.stateWhy
 		}
 	}
 	if when == "after" {

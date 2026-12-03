@@ -66,7 +66,11 @@
 # sha256 by its path, and each index key with its integrity; times, access
 # times and npm's logs not read) is taken before the first step and again
 # after the session, and recorded in session_end beside the commit; a cache
-# whose content changed during the (offline) session refuses it. Every
+# whose content changed during the (offline) session refuses it. The hash
+# reads every cache file, so right after it the node's page cache is dropped
+# (sync, then 3 into /proc/sys/vm/drop_caches): cache_state cold in
+# session_inputs and session_end, or warm with the reason when the drop
+# fails (the run goes on, labelled warm). Every
 # session step runs with HUSKY=0 (git hooks a husky install would add do
 # not run; recorded with the step's environment in session_end).
 #
