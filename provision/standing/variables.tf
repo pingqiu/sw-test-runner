@@ -64,7 +64,7 @@ variable "ssh_user" {
   default = "swtest"
 }
 variable "image_version" {
-  description = "Exact Canonical Ubuntu 24.04 server image version; no latest alias."
+  description = "Exact image version of image_publisher/image_offer/image_sku (default Canonical Ubuntu 24.04 server); no latest alias."
   type        = string
   validation {
     condition     = can(regex("^[0-9]+[.][0-9]+[.][0-9]+$", var.image_version))
@@ -109,4 +109,26 @@ variable "allow_subnet_traffic" {
   description = "Allow all inbound traffic from the subnet to the subnet (two boxes talking over the real network); off by default."
   type        = bool
   default     = false
+}
+variable "image_publisher" {
+  description = "Marketplace image publisher. Default Ubuntu 24.04; other distributions (for example resf/rockylinux-x86_64/9-base, Debian/debian-12/12-gen2) for smoke cells on other operating systems."
+  type        = string
+  default     = "Canonical"
+}
+variable "image_offer" {
+  type    = string
+  default = "ubuntu-24_04-lts"
+}
+variable "image_sku" {
+  type    = string
+  default = "server"
+}
+variable "smoke_packages" {
+  description = "Packages cloud-init installs. The default is the Ubuntu set; a non-Debian image needs its own names (no linux-tools-azure or build-essential on RHEL-family images)."
+  type        = list(string)
+  default     = ["ca-certificates", "curl", "jq", "fio", "nvme-cli", "dmsetup", "linux-tools-azure", "build-essential", "python3"]
+  validation {
+    condition     = length(var.smoke_packages) > 0 && alltrue([for p in var.smoke_packages : can(regex("^[a-z0-9][a-z0-9.+_-]*$", p))])
+    error_message = "List at least one package; plain package names only."
+  }
 }

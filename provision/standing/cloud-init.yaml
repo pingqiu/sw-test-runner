@@ -2,15 +2,9 @@
 # Smoke tool set only. No credentials, no lab or share access, no services beyond the idle guard.
 package_update: true
 packages:
-  - ca-certificates
-  - curl
-  - jq
-  - fio
-  - nvme-cli
-  - dmsetup
-  - linux-tools-azure
-  - build-essential
-  - python3
+%{ for p in packages ~}
+  - ${p}
+%{ endfor ~}
 write_files:
   # needrestart list-only: a late package upgrade must not restart services mid-session (S2 -az lesson)
   - path: /etc/needrestart/conf.d/50-standing.conf

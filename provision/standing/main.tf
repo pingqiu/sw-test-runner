@@ -128,11 +128,11 @@ resource "azurerm_linux_virtual_machine" "box" {
     disk_size_gb         = var.os_disk_gib
   }
   source_image_reference {
-    publisher = "Canonical"
-    offer     = "ubuntu-24_04-lts"
-    sku       = "server"
+    publisher = var.image_publisher
+    offer     = var.image_offer
+    sku       = var.image_sku
     version   = var.image_version
   }
-  custom_data = base64encode(templatefile("${path.module}/cloud-init.yaml", { idle_minutes = var.idle_minutes }))
+  custom_data = base64encode(templatefile("${path.module}/cloud-init.yaml", { idle_minutes = var.idle_minutes, packages = var.smoke_packages }))
   depends_on  = [azurerm_subnet_network_security_group_association.box]
 }
