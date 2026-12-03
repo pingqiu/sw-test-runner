@@ -21,7 +21,7 @@ package v3block
 // observed_end_ns, observed_start_to_end_ns, observed_start_to_end_note,
 // pass_ns (always null), paired (always false), pairing_why,
 // started_after_invoke, started_after_invoke_why, polls_without_state,
-// pass_deadline_hit, error,
+// pass_error_names_deadline, pass_values_why, error,
 // planned/removed counts, head_gen, why}. It claims no single pass and no
 // cause, only observations and their order:
 //   - trigger_mono_ns: the snapshot delete's INVOKE, or the since param, in the
@@ -54,10 +54,17 @@ package v3block
 // The baseline is the holder part of the volume's last observation recorded
 // before the trigger (passes_ok, last_pass.atNs, process_id), so a pass that
 // ends before the first poll still counts; with none, the first poll.
-// pass_deadline_hit: the pass seen ended on the product's own pass deadline
-// (boundedPass's context, provider_chunk.go:1491-1512 at the pin), its removed
-// counts one bounded pass's, not the whole cleaning (the next pass comes an
-// interval later, :1475-1483, so the probe does not wait for it).
+// pass_error_names_deadline: the error of the pass seen names a deadline (the
+// context's "deadline exceeded"): the product's pass bound (boundedPass's
+// context, provider_chunk.go:1491-1512 at the pin) or a per-call deadline
+// inside the pass, which the text cannot tell apart; no claim that the pass
+// bound was hit. A pass that ended early did part of the cleaning (the next
+// pass comes an interval later, :1475-1483, so the probe does not wait for it).
+// The pass's values (its counts, error, head_gen, pass_error_names_deadline,
+// invoke_to_end_observed_ns and the observed start, end and span) are reported
+// only when started_after_invoke is true; otherwise they are null with
+// pass_values_why: a periodic pass that ended between the baseline observation
+// and the delete is new at the first poll, and its values are not the delete's.
 // Every status read is bounded by the time left to within_seconds, and an
 // answer read at or after the bound is not accepted.
 // Outcome ok when a new pass is seen; unknown at the bound with none, or at
@@ -95,6 +102,11 @@ const (
 	// awaitMaintMaxSeconds is the largest bound a step may set (the probe is not the hourly timer's wait).
 	awaitMaintMaxSeconds = 3600
 )
+
+// maintPassValues are the record's values of the pass seen: reported only when started_after_invoke is true.
+var maintPassValues = []string{"error", "planned", "removed", "planned_chunks", "planned_roots", "planned_segments", "planned_lists",
+	"removed_chunks", "removed_roots", "removed_segments", "removed_lists", "head_gen", "pass_error_names_deadline",
+	"invoke_to_end_observed_ns", "observed_start_ns", "observed_end_ns", "observed_start_to_end_ns"}
 
 // maintState is what one poll says of the running pass, when its fields are valid.
 type maintState int
@@ -426,9 +438,9 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		// may have been running before the delete, or the delete may kick a later one)
 		rec["observed_mono_ns"], rec["invoke_to_end_observed_ns"] = observed, observed-trig.triggerMono
 		errText, _ := seen.last["error"].(string)
-		// the product bounds each pass (boundedPass, context.WithTimeout): a pass that ended on that deadline did
-		// part of the cleaning, its removed counts one bounded pass's
-		rec["pass_deadline_hit"] = strings.Contains(errText, context.DeadlineExceeded.Error())
+		// the pass's error names a deadline: the product's pass bound (boundedPass, context.WithTimeout) or a per-call
+		// deadline inside the pass, which the text cannot tell apart, so no claim that the pass bound was hit
+		rec["pass_error_names_deadline"] = strings.Contains(errText, context.DeadlineExceeded.Error())
 		// the observations, under names that claim no single pass: the start a poll saw running, the end a poll saw
 		// (lastPass.atNs), and their difference
 		rec["observed_start_ns"], rec["observed_end_ns"], rec["observed_start_to_end_ns"] = nil, nil, nil
@@ -467,6 +479,15 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 					rec[k] = x
 				}
 			}
+		}
+		// the pass's values only with runner evidence that it began after the invoke: a periodic pass that ended
+		// between the baseline observation and the delete is new at the first poll, and its values are not the
+		// delete's pass's (F12 compares two passes, each with its own kick)
+		if !idleAfter {
+			for _, k := range maintPassValues {
+				rec[k] = nil
+			}
+			rec["pass_values_why"] = "no runner evidence the pass started after the invoke (started_after_invoke not true): the pass seen may have ended before the delete"
 		}
 	}
 	rec["outcome"] = outcome

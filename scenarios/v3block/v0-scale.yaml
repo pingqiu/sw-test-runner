@@ -441,7 +441,7 @@ phases:
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
       - {action: v3_op_snapshot_delete, node: host, volume: v1, name: s11}
       # the second probe, after this delete's own kick (F12: two pass ends observed, each with its removed counts and
-      # whether it ended on the product's own pass deadline)
+      # whether its error names a deadline; reported only when the pass began after the invoke on runner order)
       - {action: v3_op_await_maintenance, node: host, volume: v1, every_ms: "100", within_seconds: "{{ cleaning_wait }}"}
       - {action: v3_op_await, node: host, volume: v1, field: holder.passes_ok, start: last, every_seconds: "1", within_seconds: "{{ cleaning_wait }}", observe_files: skipped, observe_peaks: read}
       - {action: v3_op_observe, node: host, volume: v1, files: skipped, peaks: reset}
