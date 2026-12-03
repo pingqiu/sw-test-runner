@@ -121,6 +121,13 @@ var (
 	sessionRetire = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		return driven("v3_op_snapshot_delete")(ctx, actx, act)
 	}
+	// The retention policy and pass (not used yet).
+	sessionPolicy = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		return driven("v3_op_retain_policy")(ctx, actx, act)
+	}
+	sessionRetain = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		return driven("v3_op_retain")(ctx, actx, act)
+	}
 	// sessionTicks is the every-mode clock: a tick each d.
 	sessionTicks = func(d time.Duration) (<-chan time.Time, func()) {
 		t := time.NewTicker(d)
