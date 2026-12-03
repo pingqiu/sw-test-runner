@@ -538,5 +538,106 @@ class GateIdentityRecords(unittest.TestCase):
                 self.assertIn(want, out.getvalue(), root)
 
 
+class Release(unittest.TestCase):
+    """The barrier's release (CA5's max_barrier_release_ns, outside the guest pause) is printed beside each run's
+    numbers with pause + release, informational only: no verdict reads it, and a summary without it (an older build)
+    prints "not reported", never 0."""
+
+    def with_release(self, rows, release):
+        out = []
+        for size, sums in rows:
+            ss = []
+            for s in sums:
+                s = json.loads(json.dumps(s))
+                for m in s["classes"].values():
+                    if release is not None:
+                        m["max_barrier_release_ns"] = release
+                        m["max_pause_plus_release_ns"] = m["max_pause_ns"] + release
+                ss.append(s)
+            out.append((size, ss))
+        return out
+
+    def test_release_printed_beside_the_figures(self):
+        rows = self.with_release([run_of(64, MS, MS), run_of(256, MS, MS)], 250000)
+        report, _ = pf.run(rows)
+        line = next(l for l in report if l.startswith("64 GiB") and " loaded:" in l)
+        self.assertIn("release 250000 ns", line)
+        self.assertIn("pause+release %d ns" % (MS + 300000 + 250000), line)
+
+    def test_absent_release_is_not_reported(self):
+        report, _ = pf.run([run_of(64, MS, MS), run_of(256, MS, MS)])
+        line = next(l for l in report if l.startswith("64 GiB") and " loaded:" in l)
+        self.assertIn("release not reported", line)
+
+    def test_the_verdicts_are_the_same_with_and_without_release(self):
+        for rows in ([run_of(64, MS, MS), run_of(256, 2.85 * MS, 1.1 * MS)], [run_of(64, MS, MS), run_of(256, 1.3 * MS, MS)],
+                     [run_of(64, MS, MS)]):
+            base = pf.run(rows)[1]
+            for release in (0, 5 * MS, 100 * MS):
+                self.assertEqual(pf.run(self.with_release(rows, release))[1], base, release)
+            bad = self.with_release(rows, 1)
+            for _, sums in bad:
+                for s in sums:
+                    for m in s["classes"].values():
+                        m["max_barrier_release_ns"] = "x"
+            self.assertEqual(pf.run(bad)[1], base)
+
+    def test_a_window_without_release_makes_the_run_not_reported(self):
+        a = self.with_release([run_of(64, MS, MS)], 250000)[0][1]
+        b = [summary("loaded", MS), summary("idle", MS)]
+        report, _ = pf.run([(64 * GIB, a + b), run_of(256, MS, MS)])
+        line = next(l for l in report if l.startswith("64 GiB") and " loaded:" in l)
+        self.assertIn("release not reported", line)
+
+    @staticmethod
+    def line_of(report, size, cls):
+        return next(l for l in report if l.startswith("%d GiB" % size) and " %s: pause-sync" % cls in l)
+
+    @staticmethod
+    def old_part(line):
+        """The line's figures before the release ones: pause-sync, sync, pause, CandidateVisits."""
+        return line.split(", release")[0]
+
+    def test_an_incomplete_window_of_the_class_makes_release_not_reported(self):
+        # 64 GiB: complete loaded and idle windows with release, and one incomplete loaded window (it may hold the
+        # largest release): loaded's release maxima are not reported, with the count; idle's stay numeric.
+        rows = self.with_release([run_of(64, MS, MS), run_of(256, MS, MS)], 250000)
+        mixed = [(rows[0][0], rows[0][1] + [incomplete("loaded")]), rows[1]]
+        report, v = pf.run(mixed)
+        loaded = self.line_of(report, 64, "loaded")
+        self.assertIn("release not reported (1 incomplete loaded window: not every cut read)", loaded)
+        self.assertNotIn("250000", loaded)
+        self.assertIn("release 250000 ns", self.line_of(report, 64, "idle"))
+        self.assertIn("release 250000 ns", self.line_of(report, 256, "loaded"))
+        # the old figures and the verdicts are exactly those without any release field
+        bare = [(rows[0][0], [summary("loaded", MS), summary("idle", MS), incomplete("loaded")]), run_of(256, MS, MS)]
+        report0, v0 = pf.run(bare)
+        self.assertEqual(v, v0)
+        self.assertEqual(self.old_part(loaded), self.old_part(self.line_of(report0, 64, "loaded")))
+        self.assertEqual([l for l in report if ", release" not in l], [l for l in report0 if ", release" not in l])
+
+    def test_two_incomplete_windows_are_counted(self):
+        rows = self.with_release([run_of(64, MS, MS), run_of(256, MS, MS)], 250000)
+        report, _ = pf.run([(rows[0][0], rows[0][1] + [incomplete("idle"), incomplete("idle")]), rows[1]])
+        self.assertIn("release not reported (2 incomplete idle windows: not every cut read)", self.line_of(report, 64, "idle"))
+
+    def test_an_unknown_class_window_makes_both_classes_not_reported(self):
+        rows = self.with_release([run_of(64, MS, MS), run_of(256, MS, MS)], 250000)
+        unknown = summary("loaded", 0, complete=False, verdict="UNKNOWN")
+        unknown["class"] = None   # a window whose class is not known counts for every class
+        report, v = pf.run([(rows[0][0], rows[0][1] + [unknown]), rows[1]])
+        for cls in ("loaded", "idle"):
+            self.assertIn("release not reported (1 incomplete %s window" % cls, self.line_of(report, 64, cls))
+        bare = [(rows[0][0], [summary("loaded", MS), summary("idle", MS), dict(unknown)]), run_of(256, MS, MS)]
+        self.assertEqual(v, pf.run(bare)[1])
+
+    def test_all_complete_windows_keep_release_numeric(self):
+        rows = self.with_release([run_of(64, MS, MS), run_of(256, MS, MS)], 250000)
+        report, _ = pf.run(rows)
+        for size in (64, 256):
+            for cls in ("loaded", "idle"):
+                self.assertIn("release 250000 ns, pause+release %d ns" % (MS + 300000 + 250000), self.line_of(report, size, cls))
+
+
 if __name__ == "__main__":
     unittest.main()

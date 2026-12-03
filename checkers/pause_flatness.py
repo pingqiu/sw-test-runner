@@ -15,7 +15,11 @@ incomplete window of it: an unread window there may hold a larger value, one at 
 Otherwise UNKNOWN when any run has no complete window of the class, any run has an incomplete window of it (it may hold
 the largest pause; a window whose class is not known counts for every class), or the runs span fewer than two sizes;
 PASS otherwise. Several runs at one size: the largest value there. Sizes between the end rows are printed, not
-compared. Each run's numbers are printed: pause minus sync, sync, pause and CandidateVisits (also per GiB of the size).
+compared. Each run's numbers are printed: pause minus sync, sync, pause and CandidateVisits (also per GiB of the size),
+and beside them, informational only, the barrier's release and pause + release (max_barrier_release_ns,
+max_pause_plus_release_ns; "not reported" when a window lacks them or a value is not a non-negative integer, and,
+with the count, when the run has an incomplete window of the class, or one whose class is not known, which may hold
+the largest release): no verdict reads them.
 When a class's in-pause sync max grows from the smallest size to the largest, a finding says so ("sync grows with size
 in <class>: ..."): the sync is the device's, outside the rule, so it is never a FAIL. With --sync-flat (the rerun after
 the product bounds the pre-barrier tail, so the in-pause sync must not grow with the size) a check "<class>-sync" judges
@@ -73,6 +77,8 @@ CALIBRATION_MIN_RUNS = 50
 CALIBRATION_BLOCK_BYTES = 1 << 20
 GIB = 1 << 30
 FIELDS = ("max_pause_minus_sync_ns", "max_sync_ns", "max_pause_ns")
+# CA5's barrier release (outside the guest pause) and pause + release: printed beside the figures, never judged.
+RELEASE_FIELDS = ("max_barrier_release_ns", "max_pause_plus_release_ns")
 CLASSES = ("idle", "loaded")
 # The release gate's row-1 cohort: one run at each of these sizes, of one product build.
 ROW1_SIZES_GIB = (64, 256, 1024)
@@ -105,6 +111,10 @@ def read_summary(s, where):
             raise Unreadable("%s: class %r: max_candidate_visits %r" % (where, cls, v))
         out[cls] = {k: m[k] for k in FIELDS}
         out[cls]["visits"] = v
+        # the barrier's release and pause + release (informational, never judged): a value that is not a
+        # non-negative integer, or absent (an older build), is not reported, and never makes the input unreadable
+        for k in RELEASE_FIELDS:
+            out[cls][k] = m.get(k) if nonneg(m.get(k)) else None
     return out, set(), run
 
 
@@ -161,6 +171,8 @@ def merge(classes_list):
             for k in FIELDS:
                 o[k] = max(o[k], m[k])
             o["visits"] = None if None in (o["visits"], m["visits"]) else max(o["visits"], m["visits"])
+            for k in RELEASE_FIELDS:
+                o[k] = None if None in (o[k], m[k]) else max(o[k], m[k])
     return out
 
 
@@ -175,7 +187,7 @@ def run(runs, sync_flat=False):
     try:
         if any(not nonneg(size) or size == 0 for size, _ in runs):
             raise Unreadable("a size is not a positive integer")
-        rows, relabelled, p99s = [], [], []
+        rows, relabelled, p99s, unread_n = [], [], [], []
         for i, (size, sums) in enumerate(runs):
             # a run's flush calibration travels with its summaries: exactly one valid one calibrates it
             cals = [x for x in sums if isinstance(x, dict) and x.get("check") == "flush-calibration"]
@@ -185,6 +197,9 @@ def run(runs, sync_flat=False):
             sums = [x for x in sums if not is_calibration(x)]
             read = [read_summary(s, "run %d (%s GiB) summary %d" % (i + 1, gib(size), j + 1)) for j, s in enumerate(sums)]
             rows.append((size, merge(c for c, _, _ in read), set().union(*[u for _, u, _ in read]) if read else set()))
+            # per class, how many of the run's windows were not read whole (an unknown class counts for every class):
+            # the release maxima are informational and are not reported for a class with any such window
+            unread_n.append({c: sum(1 for _, u, _ in read if c in u) for c in CLASSES})
             for _, _, r in read:
                 recorded = (r or {}).get("size_bytes")
                 if nonneg(recorded) and recorded > 0 and recorded != size:
@@ -192,12 +207,21 @@ def run(runs, sync_flat=False):
     except Unreadable as e:
         return ["input: %s" % e], {c: ("UNKNOWN", ["input: %s" % e]) for c in CLASSES}
     report = []
-    for size, classes, unread in sorted(rows, key=lambda r: r[0]):
+    for (size, classes, unread), n_unread in sorted(zip(rows, unread_n), key=lambda r: r[0][0]):
         for cls in sorted(classes):
             m = classes[cls]
             visits = "-" if m["visits"] is None else "%d (%.2f per GiB)" % (m["visits"], m["visits"] / (size / GIB))
-            report.append("%s GiB (%d B) %s: pause-sync %d ns, sync %d ns, pause %d ns, CandidateVisits %s" % (
-                gib(size), size, cls, m["max_pause_minus_sync_ns"], m["max_sync_ns"], m["max_pause_ns"], visits))
+            if n_unread[cls]:
+                # an unread window may hold the largest release: its class's release maxima are not reported
+                rel = "release not reported (%d incomplete %s window%s: not every cut read)" % (
+                    n_unread[cls], cls, "" if n_unread[cls] == 1 else "s")
+            elif m["max_barrier_release_ns"] is None or m["max_pause_plus_release_ns"] is None:
+                rel = "release not reported"
+            else:
+                rel = "release %d ns, pause+release %d ns (informational)" % (
+                    m["max_barrier_release_ns"], m["max_pause_plus_release_ns"])
+            report.append("%s GiB (%d B) %s: pause-sync %d ns, sync %d ns, pause %d ns, CandidateVisits %s, %s" % (
+                gib(size), size, cls, m["max_pause_minus_sync_ns"], m["max_sync_ns"], m["max_pause_ns"], visits, rel))
         for cls in sorted(unread):
             report.append("%s GiB (%d B) %s: an incomplete window (not every cut read)" % (gib(size), size, cls))
         if not classes and not unread:

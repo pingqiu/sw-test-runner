@@ -16,7 +16,7 @@ Inputs, each validated whole; anything that does not parse makes every check UNK
                  progress) and a TERMINAL sample (the first at or after END, with no cut in progress). CA5 reads more
                  fields of the holder's status, each optional here (absent is no reading, never 0): CutSeq (the
                  holder's count of successful cuts) and the last successful cut's own record LastCut {"BarrierPauseNs",
-                 "SyncNs", "PauseCandidateOps", "CandidateVisits"}.
+                 "SyncNs", "PauseCandidateOps", "CandidateVisits", "BarrierReleaseNs"}.
   HOLDER.log     the holder's log(s). Only "storage: cut phases" lines of VOLUME inside the window count; each must
                  carry its time, its candidates and a terminated err="...". Its HEAD writes of VOLUME (directory
                  "VOLUME-<layout>") with head_write=snapshot-unchanged inside the window are read too: an unchanged root
@@ -86,6 +86,11 @@ Checks, each PASS, FAIL or UNKNOWN:
        SyncNs or PauseCandidateOps (or has a SyncNs above its pause), a rise of more than one between two samples (the
        cuts before the last one are unmeasured), or no rise at all; PASS otherwise, with the maxima per class. With
        --stop it is UNKNOWN: the holder exits after its commit, so no sample can read the stop's own cut.
+       BarrierReleaseNs (the barrier's release: the Unlock's wakes, the flusher hold's release and the flusher's
+       wake, outside the guest pause, which ends at the Unlock) is reported per cut (barrier_release_ns and
+       pause_plus_release_ns) and per class (max_barrier_release_ns, max_pause_plus_release_ns), informational only:
+       no predicate reads it and it is never added to pause - sync. Absent (an older build) or not a non-negative
+       integer it is null, "not reported", never 0; a class max needs every cut's reading.
        --write-pause-out writes the window's CA5 summary (its class, its maxima of BarrierPauseNs - SyncNs, SyncNs,
        BarrierPauseNs, PauseCandidateOps and CandidateVisits, each cut's record), the input of pause_flatness.py. With
        --history and --build it also records the run: "run": {"size_bytes" (VOLUME's one create with outcome ok in
@@ -170,6 +175,8 @@ def read_samples(text):
                      # CA5's reading, when sampled: the holder's cut count and its last cut's guest write pause
                      "seq": optional_count(r, "CutSeq"), "pause": last_cut(r, "BarrierPauseNs"), "sync": last_cut(r, "SyncNs"),
                      "pops": last_cut(r, "PauseCandidateOps"), "visits": last_cut(r, "CandidateVisits"),
+                     # the barrier's release, outside the guest pause: reported, never judged
+                     "release": last_cut(r, "BarrierReleaseNs"),
                      # the bounded pre-barrier sync (--tail-bound): its passes and the tail the pause flushes
                      "presync": last_cut(r, "PreSyncNs"), "rounds": last_cut(r, "PreSyncRounds"), "tail": last_cut(r, "TailBytes"),
                      "over": last_cut_flag(r, "TailOverBound")})
@@ -532,7 +539,10 @@ def write_pause_check(samples, baseline, terminal, window, acks, tail_bound=Fals
                                                        ("TailOverBound (a boolean)", "over")) if b[f] is None), utc(b["t"])))
             cuts.append({"cut": name, "pause_ns": b["pause"] if timed else None, "sync_ns": b["sync"] if timed else None,
                          "pause_candidate_ops": b["pops"], "candidate_visits": b["visits"], "pre_sync_ns": b["presync"],
-                         "pre_sync_rounds": b["rounds"], "tail_bytes": b["tail"], "tail_over_bound": b["over"]})
+                         "pre_sync_rounds": b["rounds"], "tail_bytes": b["tail"], "tail_over_bound": b["over"],
+                         # a metric only: no predicate reads it, and it is never added to the budget's pause - sync
+                         "barrier_release_ns": b["release"],
+                         "pause_plus_release_ns": b["pause"] + b["release"] if timed and b["release"] is not None else None})
         if b["seq"] is not None:
             a = b
         if b["cut"] is not None:
@@ -564,9 +574,11 @@ def pause_verdict(cls, why, cuts, unknown, tail_unknown=(), tail_bound=False):
         c["cut"], cls, c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"], PAUSE_BUDGET_NS)
         for c in read if c["pause_ns"] > PAUSE_BUDGET_NS >= c["pause_ns"] - c["sync_ns"]]
     dash = lambda x: "-" if x is None else x
-    per_cut = ["%s: pause %d ns, sync %d ns, pause-sync %d ns, PauseCandidateOps %s, CandidateVisits %s%s" % (
+    release = lambda c: ("release not reported" if c["barrier_release_ns"] is None else
+                         "release %d ns, pause+release %d ns (informational)" % (c["barrier_release_ns"], c["pause_plus_release_ns"]))
+    per_cut = ["%s: pause %d ns, sync %d ns, pause-sync %d ns, PauseCandidateOps %s, CandidateVisits %s, %s%s" % (
         c["cut"], c["pause_ns"], c["sync_ns"], c["pause_ns"] - c["sync_ns"], dash(c["pause_candidate_ops"]),
-        dash(c["candidate_visits"]),
+        dash(c["candidate_visits"]), release(c),
         ", PreSyncRounds %s, TailBytes %s" % (dash(c["pre_sync_rounds"]), dash(c["tail_bytes"])) if tail_bound else "") for c in read]
     complete = not unknown and bool(read)
     summary = {"check": "CA5", "class": cls, "complete": complete, "budget_ns": PAUSE_BUDGET_NS, "classes": {}, "cuts": cuts}
@@ -577,6 +589,11 @@ def pause_verdict(cls, why, cuts, unknown, tail_unknown=(), tail_bound=False):
             "max_sync_ns": max(c["sync_ns"] for c in read), "max_pause_ns": max(c["pause_ns"] for c in read),
             "max_pause_candidate_ops": max(c["pause_candidate_ops"] for c in read),
             "max_candidate_visits": None if None in visits else max(visits)}
+        # the barrier's release, informational (never in a predicate): the class max only when every cut gave it
+        rel = [c["barrier_release_ns"] for c in read]
+        summary["classes"][cls].update({
+            "max_barrier_release_ns": None if None in rel else max(rel),
+            "max_pause_plus_release_ns": None if None in rel else max(c["pause_plus_release_ns"] for c in read)})
     if complete and tail_bound:
         # the pre-barrier tail (--tail-bound), when every cut gave it (else null)
         tails, overs, rounds = ([c[k] for c in read] for k in ("tail_bytes", "tail_over_bound", "pre_sync_rounds"))
