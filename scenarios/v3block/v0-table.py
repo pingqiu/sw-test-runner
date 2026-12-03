@@ -101,9 +101,11 @@ last before it of that volume.
                 seen: it may span more than one attempt (the status records no
                 pass start), never a pass's duration, not reported when no poll
                 saw a start; started_after_invoke the record's temporal flag
-                (whether the pass that ended began after the invoke: true,
-                false, or not reported when unknown), order and never cause: a
-                periodic pass may start after the invoke too.
+                (whether the pass that ended began after the invoke: true on
+                runner order, a poll that saw the holder idle before the end;
+                not reported when unknown, the holder's clock never compared
+                with the runner's), order and never cause: a periodic pass may
+                start after the invoke too.
                 planned_chunks, removed_chunks, removed_roots, removed_segments
                 and pass_deadline_hit: the pass that ended, as its record states
                 it (its counts, and whether it ended on the product's own pass

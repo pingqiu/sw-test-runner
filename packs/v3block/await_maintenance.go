@@ -15,17 +15,19 @@ package v3block
 // :58), zero when idle. Lines at the pinned product (actions.json read_at).
 //
 // Its one observe record await_maintenance {volume, outcome, trigger,
-// trigger_mono_ns, trigger_wall_ns, delete_*, observed_mono_ns,
+// trigger_mono_ns, trigger_runner_wall_ns, delete_*, observed_mono_ns,
 // invoke_to_end_observed_ns, every_ms, within_seconds, polls, baseline_from,
 // process_id, passes_ok_before, passes_ok_after, observed_start_ns,
 // observed_end_ns, observed_start_to_end_ns, observed_start_to_end_note,
 // pass_ns (always null), paired (always false), pairing_why,
-// started_after_invoke, started_after_invoke_why, pass_deadline_hit, error,
+// started_after_invoke, started_after_invoke_why, polls_without_state,
+// pass_deadline_hit, error,
 // planned/removed counts, head_gen, why}. It claims no single pass and no
 // cause, only observations and their order:
 //   - trigger_mono_ns: the snapshot delete's INVOKE, or the since param, in the
-//     history's clock; trigger_wall_ns the same instant in the wall clock (one
-//     host: the product's clock too);
+//     history's clock; trigger_runner_wall_ns the same instant in the RUNNER's
+//     wall clock (never the holder's: the holder may run on another node, and
+//     no common clock is proven);
 //   - invoke_to_end_observed_ns = observed - trigger: from the delete's invoke
 //     to the poll that saw a pass END;
 //   - observed_start_ns (the currentStartNs a poll saw running),
@@ -35,12 +37,18 @@ package v3block
 //     (lastPass has none), so a failed attempt and another wholly between two
 //     polls look like one, and a start seen may belong to an earlier attempt.
 //     No pass duration is ever claimed (pass_ns null, paired false);
-//   - started_after_invoke: ORDER, not cause: true when a poll after the
-//     invoke saw no pass running and none ended, or saw a pass running that
-//     began after the invoke; false when the end seen is before the invoke;
-//     null otherwise, each with its why. A periodic pass may start after the
-//     invoke too, and the delete may kick a later pass or coalesce with a
-//     running one, so neither the counts nor the spans are the delete's;
+//   - started_after_invoke: ORDER, not cause, on runner order only: true when a
+//     poll after the invoke saw the holder idle (inProgress false,
+//     currentStartNs 0) and none ended, and a later poll saw the end; null
+//     otherwise, with its why. The holder's start and end times are in its
+//     own clock, not proven common with the runner's, so they decide no order
+//     against the invoke (never true or false from them alone). A poll is an
+//     idle witness only with a boolean inProgress false and currentStartNs 0,
+//     a running witness (its start seen) only with inProgress true and a
+//     positive currentStartNs; any other poll is neither (polls_without_state).
+//     A periodic pass may start after the invoke too, and the delete may kick
+//     a later pass or coalesce with a running one, so neither the counts nor
+//     the spans are the delete's;
 //   - process_id: the holder's ProcessID, required non-empty on every poll and
 //     on the baseline observation (else that observation is no baseline).
 // The baseline is the holder part of the volume's last observation recorded
@@ -50,6 +58,8 @@ package v3block
 // (boundedPass's context, provider_chunk.go:1491-1512 at the pin), its removed
 // counts one bounded pass's, not the whole cleaning (the next pass comes an
 // interval later, :1475-1483, so the probe does not wait for it).
+// Every status read is bounded by the time left to within_seconds, and an
+// answer read at or after the bound is not accepted.
 // Outcome ok when a new pass is seen; unknown at the bound with none, or at
 // once when the status has no maintenance object, does not read, names no
 // holder process, or names another than the baseline's (its passesOk is
@@ -86,15 +96,25 @@ const (
 	awaitMaintMaxSeconds = 3600
 )
 
+// maintState is what one poll says of the running pass, when its fields are valid.
+type maintState int
+
+const (
+	maintStateNone    maintState = iota // no valid inProgress / currentStartNs: no witness
+	maintStateIdle                      // inProgress false, currentStartNs 0
+	maintStateRunning                   // inProgress true, currentStartNs positive
+)
+
 // maintPoll is one read of the holder's maintenance status.
 type maintPoll struct {
-	process    string
-	passes     int64
-	inProgress bool
-	start      int64
-	atNs       int64
-	hasAt      bool
-	last       map[string]any
+	process  string
+	passes   int64
+	state    maintState
+	stateWhy string
+	start    int64
+	atNs     int64
+	hasAt    bool
+	last     map[string]any
 }
 
 // readMaint reads the holder's maintenance object for vol; why is set when it cannot.
@@ -139,8 +159,22 @@ func readMaint(ctx context.Context, node runner, statusAddr, vol string) (maintP
 	if p.passes, ok = jsonInt(m["passesOk"]); !ok {
 		return maintPoll{}, "the maintenance object has no passesOk"
 	}
-	p.inProgress, _ = m["inProgress"].(bool)
-	p.start, _ = jsonInt(m["currentStartNs"])
+	// the running pass, only from valid fields (maintenance_status.go:15-16: inProgress a boolean, currentStartNs the
+	// running pass's unix ns start, zero when idle)
+	inProgress, isBool := m["inProgress"].(bool)
+	start, startOK := jsonInt(m["currentStartNs"])
+	switch {
+	case !isBool:
+		p.stateWhy = "inProgress is not a boolean"
+	case inProgress && startOK && start > 0:
+		p.state, p.start = maintStateRunning, start
+	case inProgress:
+		p.stateWhy = "inProgress true without a positive currentStartNs"
+	case startOK && start == 0:
+		p.state = maintStateIdle
+	default:
+		p.stateWhy = "inProgress false with currentStartNs not 0"
+	}
 	if last, isMap := m["lastPass"].(map[string]any); isMap {
 		p.last = last
 		p.atNs, p.hasAt = jsonInt(last["atNs"])
@@ -310,21 +344,38 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 			rec["baseline_note"] = trig.baseNote
 		}
 	}
-	// the trigger in the product's wall clock (one host: the runner's clock is the holder's), to tell a pass that
-	// started after the delete from one already running
-	triggerWall := nowFn().UnixNano() - (actx.History.Now() - trig.triggerMono)
-	rec["trigger_wall_ns"] = triggerWall
-	// evidence gathered before the end is seen: a poll with no pass running and nothing ended (idleAfter), a pass
-	// seen running that started at or after the trigger (startAfter) or before it (startBefore), and the last poll
-	// that saw a pass running (lastRun)
-	var idleAfter, startAfter, startBefore bool
+	// the trigger in the RUNNER's wall clock, as data only: the holder may run on another node and no common clock is
+	// proven, so it is never compared with the holder's start or end times
+	rec["trigger_runner_wall_ns"] = nowFn().UnixNano() - (actx.History.Now() - trig.triggerMono)
+	// evidence gathered before the end is seen, in runner order only: a poll with the holder idle and nothing ended
+	// (idleAfter), the last poll that saw a pass running (lastRun, its start the holder's clock), and the polls whose
+	// fields name no valid state (noState)
+	var idleAfter bool
 	var lastRun, seen *maintPoll
 	var observed int64
-	why, polls := "", 0
+	why, polls, noState, stateWhy := "", 0, 0, ""
 	end := nowFn().Add(time.Duration(within) * time.Second)
+	noPass := func() string {
+		if base == nil {
+			return fmt.Sprintf("no new pass within %ds (no baseline read)", within)
+		}
+		return fmt.Sprintf("no new pass within %ds (passesOk %d, lastPass.atNs %d at the baseline)", within, base.passes, base.atNs)
+	}
+	// every read gets the time left to the bound
+	pctx, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
 	for {
-		p, bad := readMaint(ctx, node, h.Status, vol)
+		p, bad := readMaint(pctx, node, h.Status, vol)
 		polls++
+		// an answer read at or after the bound (or on a cancelled step) is not accepted: a late positive stays unknown
+		if ctx.Err() != nil {
+			why = "the step was cancelled before a new pass was seen"
+			break
+		}
+		if pctx.Err() != nil || !nowFn().Before(end) {
+			why = noPass() + ": a read that answered at or after the bound is not accepted"
+			break
+		}
 		if bad != "" {
 			why = bad
 			break
@@ -341,22 +392,20 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		if why != "" || ended {
 			break
 		}
-		if p.inProgress && p.start > 0 {
+		switch p.state {
+		case maintStateRunning:
 			run := p
 			lastRun = &run
-			if p.start >= triggerWall {
-				startAfter = true
-			} else {
-				startBefore = true
-			}
-		} else {
-			// every poll is after the invoke: one with no pass running (the baseline poll included) means the pass
-			// that ends later began after it
+		case maintStateIdle:
+			// every poll is after the invoke (runner order): one with no pass running (the baseline poll included)
+			// means the pass that ends later began after it
 			idleAfter = true
+		default:
+			noState, stateWhy = noState+1, p.stateWhy
 		}
 		left := end.Sub(nowFn())
 		if left <= 0 {
-			why = fmt.Sprintf("no new pass within %ds (passesOk %d, lastPass.atNs %d at the baseline)", within, base.passes, base.atNs)
+			why = noPass()
 			break
 		}
 		if !declared.Pause(ctx, min(time.Duration(every)*time.Millisecond, left)) {
@@ -364,7 +413,7 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 			break
 		}
 	}
-	rec["polls"] = polls
+	rec["polls"], rec["polls_without_state"] = polls, noState
 	if base != nil {
 		rec["passes_ok_before"] = base.passes
 	}
@@ -398,18 +447,15 @@ func v3OpAwaitMaintenance(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		rec["pass_ns"], rec["paired"] = nil, false
 		rec["pairing_why"] = "the status records no pass start (lastPass has none): a failed attempt and another wholly between two polls look like one, and a start seen may belong to an earlier attempt, so no observation here is one pass's duration"
 		// order, not cause: whether the pass that ended began after the delete's invoke (a periodic pass may start
-		// after it too, and the delete may kick a later pass or coalesce with a running one)
-		switch {
-		case seen.hasAt && seen.atNs < triggerWall:
-			rec["started_after_invoke"], rec["started_after_invoke_why"] = false, "the end seen is before the delete's invoke"
-		case idleAfter:
-			rec["started_after_invoke"], rec["started_after_invoke_why"] = true, "a poll after the invoke saw no pass running and none ended: the pass that ended began after it"
-		case startAfter:
-			rec["started_after_invoke"], rec["started_after_invoke_why"] = true, "a poll saw a pass running that began after the invoke: the pass that ended is it or a later one"
-		case startBefore:
-			rec["started_after_invoke"], rec["started_after_invoke_why"] = nil, "the pass seen running began before the invoke, and the pass that ended is it or a later one: its start is not known"
-		default:
-			rec["started_after_invoke"], rec["started_after_invoke_why"] = nil, "no poll before the end saw the holder idle or a pass running: when the pass that ended began is not known"
+		// after it too, and the delete may kick a later pass or coalesce with a running one), on runner order only
+		if idleAfter {
+			rec["started_after_invoke"], rec["started_after_invoke_why"] = true, "a poll after the invoke saw the holder idle and none ended, then a later poll saw the end (runner order): the pass that ended began after the invoke"
+		} else {
+			w := "no poll after the invoke saw the holder idle before the end; the holder's start and end times are in its own clock, not proven common with the runner's (the holder may run on another node), so their order against the invoke is not known"
+			if noState > 0 {
+				w += fmt.Sprintf("; %d poll(s) had no valid inProgress/currentStartNs and witness nothing (the last: %s)", noState, stateWhy)
+			}
+			rec["started_after_invoke"], rec["started_after_invoke_why"] = nil, w
 		}
 		for k, src := range map[string]string{"error": "error", "planned": "planned", "removed": "removed", "planned_chunks": "plannedChunks",
 			"planned_roots": "plannedRoots", "planned_segments": "plannedSegments", "planned_lists": "plannedLists", "removed_chunks": "removedChunks",
