@@ -324,17 +324,21 @@ func v3OpCreate(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map
 	})
 }
 
+// durableRoot is the holder's --durable-root on host h, where its WAL lives:
+// the one derivation the start, its directory and the flush calibration use.
+func (e opEnv) durableRoot(h vsHost) string { return e.root + "/" + h.Server }
+
 // blockvolume's command line for v on host h, as the product's own
 // real-process tests run it, with the layout id from the master.
 func (e opEnv) volumeArgs(v *opVolume, h vsHost, blocks uint64) []string {
 	args := []string{"--master", e.master, "--server-id", h.Server, "--volume-id", v.Name, "--replica-id", "r1",
 		"--layout-id", v.LayoutID, "--data-addr", h.Data, "--ctrl-addr", h.Ctrl, "--status-addr", h.Status,
-		"--durable-root", e.root + "/" + h.Server, "--durable-impl", "walstore-chunk",
+		"--durable-root", e.durableRoot(h), "--durable-impl", "walstore-chunk",
 		"--durable-blocks", strconv.FormatUint(blocks, 10), "--durable-blocksize", "4096",
 		"--chunk-filer", e.filer, "--chunk-path", e.chunkPath, "--chunk-control-endpoint", "--workspace-lease",
 		"--nvme-listen", h.NVMe, "--nvme-subsysnqn", v.NQN, "--chunk-capture-interval", "0", "--chunk-snapshot-schedule", "off"}
 	if e.lockDirs {
-		args = append([]string{"--volume-lock-dir-test-only", e.root + "/" + h.Server + ".locks"}, args...)
+		args = append([]string{"--volume-lock-dir-test-only", e.durableRoot(h) + ".locks"}, args...)
 	}
 	return args
 }
@@ -409,9 +413,9 @@ func (e opEnv) startHolderAt(ctx context.Context, node runner, v *opVolume, h vs
 			return fail(fmt.Sprintf("endpoint :%s already listens (pids %v): blockvolume not started", p, held[p]))
 		}
 	}
-	mk := "mkdir -p " + shellQuote(e.root+"/"+h.Server)
+	mk := "mkdir -p " + shellQuote(e.durableRoot(h))
 	if e.lockDirs {
-		mk += " " + shellQuote(e.root+"/"+h.Server+".locks")
+		mk += " " + shellQuote(e.durableRoot(h)+".locks")
 	}
 	if _, _, code, err := node.Run(ctx, mk); err != nil || code != 0 {
 		return fail("mkdir")

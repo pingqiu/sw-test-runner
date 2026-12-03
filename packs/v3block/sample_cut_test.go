@@ -14,8 +14,9 @@ import (
 // The sampler's one read of /status/durable (samplePy), run by the interpreter the sampler uses: each sample carries
 // the holder's Chunk.Stats.CutSeq and, from Chunk.Stats.LastCut (the last successful cut's own record), its guest write
 // pause BarrierPauseNs, the in-pause device sync SyncNs, the per-candidate operations done in the pause
-// PauseCandidateOps and the candidate visits CandidateVisits, each as the status gives it: a field the status does not
-// give stays absent, never 0. The counters it sampled before are kept.
+// PauseCandidateOps, the candidate visits CandidateVisits, and the pre-barrier sync's PreSyncNs, PreSyncRounds,
+// TailBytes and TailOverBound, each as the status gives it: a field the status does not give stays absent, never 0
+// (a build without the bounded pre-sync gives no tail). The counters it sampled before are kept.
 func TestSampleRecordsTheLastCutsWritePause(t *testing.T) {
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -30,6 +31,12 @@ func TestSampleRecordsTheLastCutsWritePause(t *testing.T) {
 	}{
 		{"a cut's record", `{"CutSeq":3,"CutsOK":3,"StagedChunks":9,"DirtyChunks":1,"LastCut":{"BarrierPauseNs":1234567,"SyncNs":900000,"PauseCandidateOps":0,"CandidateVisits":17,"TotalNs":9}}`,
 			map[string]any{"BarrierPauseNs": float64(1234567), "SyncNs": float64(900000), "PauseCandidateOps": float64(0), "CandidateVisits": float64(17)}, float64(3)},
+		// a product with the bounded pre-barrier sync: its passes, the tail the pause flushes, and the over-bound flag
+		{"the pre-barrier tail", `{"CutSeq":7,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":5,"SyncNs":1,"PauseCandidateOps":0,"CandidateVisits":2,"PreSyncNs":800,"PreSyncRounds":3,"TailBytes":65536,"TailOverBound":false}}`,
+			map[string]any{"BarrierPauseNs": float64(5), "SyncNs": float64(1), "PauseCandidateOps": float64(0), "CandidateVisits": float64(2),
+				"PreSyncNs": float64(800), "PreSyncRounds": float64(3), "TailBytes": float64(65536), "TailOverBound": false}, float64(7)},
+		{"a tail over the bound", `{"CutSeq":8,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"TailBytes":2097152,"TailOverBound":true}}`,
+			map[string]any{"TailBytes": float64(2097152), "TailOverBound": true}, float64(8)},
 		{"zeros are the status's own values", `{"CutSeq":1,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":0,"SyncNs":0,"PauseCandidateOps":0,"CandidateVisits":0}}`,
 			map[string]any{"BarrierPauseNs": float64(0), "SyncNs": float64(0), "PauseCandidateOps": float64(0), "CandidateVisits": float64(0)}, float64(1)},
 		{"only the fields the status gives", `{"CutSeq":4,"StagedChunks":0,"DirtyChunks":0,"LastCut":{"BarrierPauseNs":5,"PauseCandidateOps":2}}`,

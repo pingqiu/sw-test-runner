@@ -317,7 +317,7 @@ mutant verify UNKNOWN for both apparently valid and non-prefix guest images.
 
 ## cut_attempts.py
 
-`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause [--write-pause-out PAUSE.json [--history HISTORY] [--build BUILD.txt]]] [--table OUT.md] [--json OUT.json]` judges one chunk
+`cut_attempts.py SAMPLES CLI HOLDER VOLUME [--pace-log LOG] [--stop HISTORY] [--write-pause [--tail-bound] [--write-pause-out PAUSE.json [--history HISTORY] [--build BUILD.txt]]] [--table OUT.md] [--json OUT.json]` judges one chunk
 volume's cut attempt by attempt, inside the cut's own window. Its inputs:
 - the samples `v3_sample_cut` writes (Chunk.CurrentCut and the Chunk.Stats counters of `/status/durable`, with
   `CutSeq` and four numbers of the last successful cut's own record `LastCut`: `BarrierPauseNs`, `SyncNs`,
@@ -371,6 +371,13 @@ unsampled row and still counts.
     More is FAIL, idle and loaded.
   - (c) `SyncNs` is reported per cut and as the class max. A total pause over the budget whose excess is all `SyncNs`
     is not a FAIL: it is the finding "total over W by the in-pause sync only: pause X, sync Y, pause-sync Z".
+  - (d) with `--tail-bound`: the pre-barrier tail. The product's pre-barrier sync repeats until a pass dirties at most
+    its `preSyncTailBound` (1 MiB); `LastCut.TailBytes` is what the pause's own sync then flushes and
+    `LastCut.TailOverBound` its own over-bound flag. `TailBytes > TAIL_BOUND_BYTES` (1,048,576, a constant) or
+    `TailOverBound` true is FAIL; a cut without either field (a build without the bounded pre-barrier sync) is UNKNOWN,
+    never PASS. `PreSyncRounds` and `TailBytes` are reported per cut and as the class max, and written to the summary
+    (`max_tail_bytes`, `any_tail_over_bound`, `max_pre_sync_rounds`). An unread tail leaves the window complete for
+    flatness. `chunk-lifecycle` passes the flag on both first windows.
 
   A FAIL names the cut's CutSeq, its attempt (the one last sampled in progress before it) and the class, and wins over
   any unknown. (a) and (b) are judged apart on their own fields: a cut without `PauseCandidateOps` still FAILs on a
@@ -441,6 +448,44 @@ class; only a window whose every cut was read (`complete`) has a value. Per clas
   fewer than two sizes;
 - PASS otherwise.
 
+With `--sync-flat` (the rerun after the product bounds the pre-barrier tail, so the in-pause sync must not grow with
+the size) a check `<class>-sync` judges each class's in-pause sync max the same way, instead of the growing-sync
+finding. A tail anywhere between 0 and 1 MiB is legal at any size, so the sync may grow by the device's flush of 1 MiB
+plus the idle sync's own spread, and the flush is measured, not assumed:
+- with every run carrying a valid flush calibration bound to its WAL's filesystem (below), the tolerance is the
+  cohort's largest p99 + `IDLE_SYNC_SPREAD_NS` (110,000 ns: the measured idle sync, 0.71 to 0.82 ms at every size):
+  FAIL above it (proven as for the pause);
+- with any run uncalibrated (none, or not counted: blocks other than `CALIBRATION_BLOCK_BYTES` (1 MiB), fewer than 50
+  samples, a count or recorded p99 its samples do not give, or not bound: the run identified no durable root, a
+  durable root on another filesystem (st_dev or device), or a calibrated directory that is not one of the run's durable
+  roots), a growth above `SYNC_FLAT_TOLERANCE_NS` (1,000,000 ns) is UNKNOWN, never FAIL (a slower device flushes a legal
+  1 MiB tail in about 5 ms); a smaller one PASSes;
+- UNKNOWN on the same unread or missing windows; PASS otherwise.
+
+For reference, before the bound the loaded first cut's sync grew from 0.12 ms at 64 GiB to 4.75 ms at 256 GiB, and a
+build with the bound measured 0.14 ms at 64 GiB. In `--run` mode a run's calibration is a file among its summaries
+(`check: "flush-calibration"`); `--row1-gate` reads each run's `artifacts/flush-calibration.json`.
+
+**The flush calibration.** `scenarios/v3block/flush-calibration.sh DIR OUT [N]` times N runs (50 in `chunk-lifecycle`)
+of `dd if=/dev/zero of=DIR/flushcal bs=1M count=1 oflag=direct conv=fdatasync` and writes OUT: `n`, `block_bytes`,
+`dir`, `path`, the directory's filesystem identity (`st_dev` from `stat`, `device` from `df`), `p50_ns`, `p99_ns`,
+`max_ns` (nearest rank), the samples (`samples_ns`, `samples_from`), the runner's timing around each dd (`wall_ns`) and
+dd's own seconds (`dd_seconds`). The samples are dd's own report of each run (`samples_from: "dd"`); where dd reported
+none for a run, every sample is the runner's timing instead (`"runner"`, which also holds starting dd); the runner's
+timing is always kept as the cross-check. `--identify-only DIR OUT` records a directory's identity only
+(`check: "durable-root"`, path, st_dev, device), for a directory that exists. No product is involved; a failed write
+fails the step.
+
+`chunk-lifecycle` runs it through `v3_flush_calibration`, in the directory the holder's `--durable-root` names (the
+scenario's `root` and the holder's server directory, by the one derivation the start uses, `opEnv.durableRoot`):
+`mode: calibrate` for the source after the master starts and before any volume is created (the directory made as the
+start makes it), into `artifacts/flush-calibration.json`; `mode: identify` right after the source's and the target's
+attach, into `artifacts/durable-root.<volume>.json`. A root overridden to another filesystem, or a separately mounted
+holder directory, then shows as a durable root off the calibrated filesystem, and the calibration does not count. Its
+controls (`test_flush_calibration.py`, skipped where no POSIX bash exists) run the script with a recording dd and
+check the steps' places in the scenario; `flush_calibration_test.go` checks the action's directory is the holder's
+`--durable-root`.
+
 A summary that records its run (`run.size_bytes`) and contradicts the `--run SIZE_BYTES` it is given is a relabelled
 run: the `cohort` check FAILs.
 
@@ -469,7 +514,11 @@ UNKNOWN, the growing-sync finding (present when the sync grows, absent when it i
 and the command line; an incomplete twin of a measured class UNKNOWN, an unread window at the smallest size leaving a
 growth unproven, one at the largest size not hiding a FAIL; the row-1 gate on one build at 64/256/1024 GiB PASS, mixed
 builds FAIL, a relabelled size FAIL, a missing 256 GiB run UNKNOWN, a size outside the row FAIL, a run without its
-records UNKNOWN, and the generic mode refusing a label its records contradict.
+records UNKNOWN, and the generic mode refusing a label its records contradict; `--sync-flat` with calibrations (p99
+0.9 ms and a 1.0 ms growth PASS, p99 0.8 or 0.5 ms FAIL, the largest p99 of the cohort counting, the measured 0.12 ->
+4.75 ms growth FAIL) and without (a growth over 1 ms UNKNOWN, one run missing or holding an invalid calibration
+uncalibrated), a flat sync PASS, the default mode keeping the finding, an unread window leaving the sync check
+UNKNOWN, and the gate reading each run's calibration.
 
 ## format_level.py
 

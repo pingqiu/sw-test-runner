@@ -37,7 +37,7 @@ def logt(t):
 
 
 def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None, cuts_ok=None, cut_seq=None, pause=None,
-           sync=None, pops=None, visits=None):
+           sync=None, pops=None, visits=None, tail=None, over=None, rounds=None, presync=None):
     cut = None if attempt is None else {"attempt": attempt, "phase": phase, "attempt_started_at": iso(start), "started_at": iso(start)}
     r = {"t": t, "CurrentCut": cut, "StagedChunks": staged, "DirtyChunks": dirty}
     if noop is not None:
@@ -45,7 +45,8 @@ def sample(t, staged, dirty, attempt=None, start=None, phase="upload", noop=None
     if cut_seq is not None:
         r["CutSeq"] = cut_seq
     # the sampler's LastCut fields, each absent when the status gave none
-    lc = {k: x for k, x in (("BarrierPauseNs", pause), ("SyncNs", sync), ("PauseCandidateOps", pops), ("CandidateVisits", visits))
+    lc = {k: x for k, x in (("BarrierPauseNs", pause), ("SyncNs", sync), ("PauseCandidateOps", pops), ("CandidateVisits", visits),
+                            ("TailBytes", tail), ("TailOverBound", over), ("PreSyncRounds", rounds), ("PreSyncNs", presync))
           if x is not None}
     if lc:
         r["LastCut"] = lc
@@ -537,11 +538,12 @@ class SnapshotUnchanged(unittest.TestCase):
 W = 4000000  # the write-pause budget the gate states, in ns
 
 
-def paused(pause, rise=1, seq=5, before=111, sync=0, pops=0, visits=None):
+def paused(pause, rise=1, seq=5, before=111, sync=0, pops=0, visits=None, tail=4096, over=False, rounds=1, presync=None):
     """CLEAN with the cut counter: baseline CutSeq seq (its LastCut paused before), the attempt, then the terminal
     sample with CutSeq seq + rise and that cut's pause."""
     return [sample(T0, 0, 8, cut_seq=seq, pause=before, sync=0, pops=0), sample(T0 + 2, 4, 8, 1, T0 + 1.5, cut_seq=seq, pause=before, sync=0, pops=0),
-            sample(T0 + 4, 8, 0, cut_seq=seq + rise, pause=pause, sync=sync, pops=pops, visits=visits)]
+            sample(T0 + 4, 8, 0, cut_seq=seq + rise, pause=pause, sync=sync, pops=pops, visits=visits, tail=tail, over=over,
+                   rounds=rounds, presync=presync)]
 
 
 def run_wp(samples, cli=CLEAN_CLI, holder=CLEAN_LINE, pace_log=None, history=None):
@@ -868,8 +870,10 @@ class ScenarioJudge(unittest.TestCase):
         self.assertEqual(sorted(calls), ["src detach", "src first", "tgt detach", "tgt first"], out)
         for k in ("src first", "tgt first"):
             self.assertIn("--write-pause", calls[k], k)
+            self.assertIn("--tail-bound", calls[k], k)
         for k in ("src detach", "tgt detach"):
             self.assertNotIn("--write-pause", calls[k], k)
+            self.assertNotIn("--tail-bound", calls[k], k)
             self.assertIn("--stop", calls[k], k)
         self.assertIn("--pace-log", calls["src first"])
         self.assertEqual(rc, 0, out)
@@ -897,7 +901,11 @@ class ScenarioJudge(unittest.TestCase):
                                      # one cut, one field absent: only its own predicate is unknown
                                      ("src timing over W, no ops", paused(7 * MS, sync=2 * MS, pops=None), ok, "CA5 FAIL"),
                                      ("tgt ops 3, no sync", ok, paused(100, sync=None, pops=3), "CA5 FAIL"),
-                                     ("src timing within W, no ops", paused(MS, sync=MS // 2, pops=None), ok, "CA5 UNKNOWN")):
+                                     ("src timing within W, no ops", paused(MS, sync=MS // 2, pops=None), ok, "CA5 UNKNOWN"),
+                                     # the pre-barrier tail (--tail-bound)
+                                     ("src tail over the bound", paused(100, tail=TAIL + 1), ok, "CA5 FAIL"),
+                                     ("tgt TailOverBound", ok, paused(100, over=True), "CA5 FAIL"),
+                                     ("src no tail fields", paused(100, tail=None, over=None), ok, "CA5 UNKNOWN")):
             rc, out, _ = self.judge(src, tgt)
             self.assertNotEqual(rc, 0, (name, out))
             self.assertIn(want, out, name)
@@ -913,7 +921,7 @@ class ScenarioJudge(unittest.TestCase):
     def test_without_the_flag_line_the_control_is_red(self):
         # the control's own check: the scenario with its --write-pause line removed judges no CA5 at all
         text = SCENARIO.read_text(encoding="utf-8")
-        flag = ('            [ "$2" = first ] && pace="$pace --write-pause --write-pause-out $ART/$1.first.pause.json '
+        flag = ('            [ "$2" = first ] && pace="$pace --write-pause --tail-bound --write-pause-out $ART/$1.first.pause.json '
                 '--history $HIST --build $WORK/io/build.txt"\n')
         self.assertEqual(text.count(flag), 1)
         rc, out, calls = self.judge(paused(W + 1), paused(W + 1), text.replace(flag, ""))
@@ -1121,6 +1129,100 @@ class RunIdentity(unittest.TestCase):
     def test_the_records_need_the_summary(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             ca.main(["s", "c", "h", "v", "--write-pause", "--history", "x"])
+
+
+
+TAIL = 1 << 20  # the product's preSyncTailBound
+
+
+def run_tb(samples, pace_log=None):
+    return ca.run("\n".join(samples), "\n".join(CLEAN_CLI), "\n".join(CLEAN_LINE), "v", pace_log, None, write_pause=True,
+                  tail_bound=True)
+
+
+class TailBound(unittest.TestCase):
+    """CA5 with --tail-bound: per cut, the pre-barrier tail the pause's own sync flushes (LastCut.TailBytes) is at most
+    TAIL_BOUND_BYTES and the product did not flag it over its bound (LastCut.TailOverBound); a cut without either field
+    (a build without the bounded pre-sync) is UNKNOWN, never PASS. Its own predicate: the timing and candidate-work
+    predicates stand beside it, and a FAIL of any wins."""
+
+    def test_the_bound_is_the_products(self):
+        self.assertEqual(ca.TAIL_BOUND_BYTES, TAIL)
+
+    def test_a_tail_over_the_bound_fails(self):
+        _, v = run_tb(paused(100, tail=TAIL + 1), pace_log=LOADED)
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), loaded: TailBytes 1048577 > 1048576", v["CA5"][1][0])
+
+    def test_tail_over_bound_set_fails(self):
+        # the product's own flag fails the cut whatever the bytes say
+        _, v = run_tb(paused(100, tail=1000, over=True))
+        self.assertEqual(v["CA5"][0], "FAIL", v["CA5"])
+        self.assertIn("cut CutSeq 6 (attempt 1), idle: TailOverBound set (TailBytes 1000)", v["CA5"][1][0])
+
+    def test_absent_tail_fields_are_unknown(self):
+        for name, kw in (("no fields (a build without the fix)", dict(tail=None, over=None)), ("no TailBytes", dict(tail=None)),
+                         ("no TailOverBound", dict(over=None)), ("a TailOverBound that is not a boolean", dict(over=0))):
+            _, v = run_tb(paused(100, **kw))
+            self.assertEqual(v["CA5"][0], "UNKNOWN", (name, v["CA5"]))
+            self.assertTrue(any("cut CutSeq 6" in f and "tail is unread" in f for f in v["CA5"][1]), (name, v["CA5"]))
+
+    def test_at_the_bound_passes_and_reports_rounds_and_tail(self):
+        _, v = run_tb(paused(100, tail=TAIL, rounds=3), pace_log=LOADED)
+        self.assertEqual(v["CA5"][0], "PASS", v["CA5"])
+        self.assertIn("max TailBytes 1048576 (cut CutSeq 6 (attempt 1)), max PreSyncRounds 3", v["CA5"][1][0])
+        self.assertTrue(any(f.startswith("cut CutSeq 6 (attempt 1): ") and "PreSyncRounds 3, TailBytes 1048576" in f
+                            for f in v["CA5"][1]), v["CA5"])
+
+    def test_the_tail_is_its_own_predicate(self):
+        # a timing FAIL stands with the tail unread, and a tail FAIL stands with the timing or candidate work unread
+        _, v = run_tb(paused(7 * MS, sync=2 * MS, tail=None, over=None))
+        self.assertEqual(v["CA5"][0], "FAIL")
+        self.assertIn("minus in-pause sync", v["CA5"][1][0])
+        for kw in (dict(sync=None), dict(pops=None), dict(pause=None)):
+            args = dict(pause=100, tail=TAIL + 1)
+            args.update(kw)
+            pause = args.pop("pause")
+            _, v = run_tb(paused(pause, **args))
+            self.assertEqual(v["CA5"][0], "FAIL", (kw, v["CA5"]))
+            self.assertTrue(any("TailBytes 1048577 > 1048576" in f for f in v["CA5"][1]), (kw, v["CA5"]))
+
+    def test_without_the_flag_the_tail_is_not_judged(self):
+        self.assertEqual(run_wp(paused(100, tail=None, over=None))[1]["CA5"][0], "PASS")
+        self.assertEqual(run_wp(paused(100, tail=TAIL + 1, over=True))[1]["CA5"][0], "PASS")
+
+    def test_the_tail_does_not_make_the_window_incomplete(self):
+        # flatness reads the timing: a cut whose timing and candidate work were read is complete even with no tail
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for n, text in (("s", "\n".join(paused(100, tail=None, over=None))), ("c", "\n".join(CLEAN_CLI)), ("h", "\n".join(CLEAN_LINE))):
+                (d / n).write_text(text, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause", "--tail-bound",
+                                          "--write-pause-out", str(d / "o.json")]), 1)
+            self.assertIn("CA5 UNKNOWN", out.getvalue())
+            o = json.loads((d / "o.json").read_text(encoding="utf-8"))
+            self.assertEqual((o["complete"], o["classes"]["idle"]["max_tail_bytes"], o["classes"]["idle"]["any_tail_over_bound"]),
+                             (True, None, None))
+
+    def test_the_summary_carries_the_tail(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for n, text in (("s", "\n".join(paused(100, tail=5000, rounds=2, presync=900))), ("c", "\n".join(CLEAN_CLI)),
+                            ("h", "\n".join(CLEAN_LINE))):
+                (d / n).write_text(text, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ca.main([str(d / "s"), str(d / "c"), str(d / "h"), "v", "--write-pause", "--tail-bound",
+                                          "--write-pause-out", str(d / "o.json")]), 0)
+            o = json.loads((d / "o.json").read_text(encoding="utf-8"))
+            m = o["classes"]["idle"]
+            self.assertEqual((m["max_tail_bytes"], m["any_tail_over_bound"], m["max_pre_sync_rounds"]), (5000, False, 2))
+            self.assertEqual((o["cuts"][0]["tail_bytes"], o["cuts"][0]["tail_over_bound"], o["cuts"][0]["pre_sync_rounds"],
+                              o["cuts"][0]["pre_sync_ns"]), (5000, False, 2, 900))
+
+    def test_the_flag_needs_write_pause(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ca.main(["s", "c", "h", "v", "--tail-bound"])
 
 
 if __name__ == "__main__":
