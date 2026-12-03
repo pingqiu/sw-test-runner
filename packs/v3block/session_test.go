@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -65,41 +66,138 @@ func (n *sessionNode) RunRoot(ctx context.Context, cmd string) (string, string, 
 	return n.Run(ctx, cmd)
 }
 
-// sessionFakes are the checkpoint's and the retirement's fake operations:
-// each records an invoke and a complete as the declared one does, with the
-// outcome given for its name (ok when not set); a name in hold blocks until
-// its channel closes, after telling called.
+// sessionFakes are the child operations' fakes over a fake HEAD (the
+// volume's snapshots, oldest first): each records an invoke and a complete
+// as the declared one does, with the outcome given per call (ok when not
+// set; the last repeats). A snapshot that answers ok joins HEAD; a delete
+// that answers ok leaves it; a retention pass that answers ok keeps the
+// newest keep_newest (of the stored policy) and answers its decisions and
+// deletions, unless its mode for the call is "noop" (it deletes nothing) or
+// "bare" (no decisions in its answer). A snapshot name in hold blocks until
+// its channel closes, after telling called. initial is HEAD before the
+// session (the observation the step reads); noObservation leaves it out.
 type sessionFakes struct {
-	snap, retire map[string][]string // name -> outcomes, one per call (the last repeats)
-	hold         map[string]chan struct{}
-	called       chan string
-	mu           sync.Mutex
-	calls        map[string]int
+	snap, retire  map[string][]string // name -> outcomes, one per call
+	retain        []string            // per pass: ok, refused, unknown, noop or bare
+	policy        string              // the policy's outcome (ok when "")
+	initial       []string
+	noObservation bool
+	hold          map[string]chan struct{}
+	called        chan string
+
+	mu         sync.Mutex
+	calls      map[string]int
+	head       []string
+	keepNewest int
+	policyArgs map[string]string
 }
 
-func (f *sessionFakes) op(verb string, outcomes map[string][]string) tr.ActionHandlerFunc {
-	return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func (f *sessionFakes) nth(k string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := f.calls[k]
+	f.calls[k]++
+	return i
+}
+
+func (f *sessionFakes) record(actx *tr.ActionContext, verb string, act tr.Action, args map[string]any, do func() (string, map[string]any)) (map[string]string, error) {
+	seq, err := actx.History.Invoke(tr.HistoryRecord{Client: "c1", Op: opIDs[verb], Verb: verb, Volume: act.Params["volume"], Args: args})
+	if err != nil {
+		return nil, err
+	}
+	o, res := do()
+	return map[string]string{"value": o}, actx.History.Complete(seq, o, res)
+}
+
+func sessionPick(l []string, i int) string {
+	if len(l) == 0 {
+		return tr.OutcomeOK
+	}
+	return l[min(i, len(l)-1)]
+}
+
+func (f *sessionFakes) install(t *testing.T) {
+	t.Helper()
+	f.calls, f.head = map[string]int{}, append([]string{}, f.initial...)
+	prev := []tr.ActionHandlerFunc{sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain}
+	t.Cleanup(func() {
+		sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain = prev[0], prev[1], prev[2], prev[3]
+	})
+	sessionCheckpoint = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		name := act.Params["name"]
-		seq, err := actx.History.Invoke(tr.HistoryRecord{Client: "c1", Op: opIDs[verb], Verb: verb, Volume: act.Params["volume"], Args: map[string]any{"name": name}})
-		if err != nil {
-			return nil, err
-		}
-		if verb == "snapshot" && f.called != nil {
-			f.called <- name
-		}
-		if ch := f.hold[name]; ch != nil && verb == "snapshot" {
-			<-ch
-		}
-		f.mu.Lock()
-		k := verb + " " + name
-		i := f.calls[k]
-		f.calls[k]++
-		f.mu.Unlock()
-		o := tr.OutcomeOK
-		if l := outcomes[name]; len(l) > 0 {
-			o = l[min(i, len(l)-1)]
-		}
-		return map[string]string{"value": o}, actx.History.Complete(seq, o, nil)
+		return f.record(actx, "snapshot", act, map[string]any{"name": name}, func() (string, map[string]any) {
+			if f.called != nil {
+				f.called <- name
+			}
+			if ch := f.hold[name]; ch != nil {
+				<-ch
+			}
+			o := sessionPick(f.snap[name], f.nth("snapshot "+name))
+			if o == tr.OutcomeOK {
+				f.mu.Lock()
+				f.head = append(f.head, name)
+				f.mu.Unlock()
+			}
+			return o, nil
+		})
+	}
+	sessionRetire = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		name := act.Params["name"]
+		return f.record(actx, "snapshot_delete", act, map[string]any{"name": name}, func() (string, map[string]any) {
+			o := sessionPick(f.retire[name], f.nth("delete "+name))
+			if o == tr.OutcomeOK {
+				f.mu.Lock()
+				for i, n := range f.head {
+					if n == name {
+						f.head = append(f.head[:i:i], f.head[i+1:]...)
+						break
+					}
+				}
+				f.mu.Unlock()
+			}
+			return o, nil
+		})
+	}
+	sessionPolicy = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		return f.record(actx, "retain_policy", act, map[string]any{"keep_newest": act.Params["keep_newest"]}, func() (string, map[string]any) {
+			f.mu.Lock()
+			f.policyArgs = act.Params
+			f.keepNewest, _ = strconv.Atoi(act.Params["keep_newest"])
+			f.mu.Unlock()
+			if f.policy != "" {
+				return f.policy, nil
+			}
+			return tr.OutcomeOK, nil
+		})
+	}
+	sessionRetain = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		return f.record(actx, "retain", act, map[string]any{}, func() (string, map[string]any) {
+			mode := sessionPick(f.retain, f.nth("retain"))
+			if mode == tr.OutcomeRefused || mode == tr.OutcomeUnknown {
+				return mode, nil
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if mode == "bare" {
+				return tr.OutcomeOK, map[string]any{"deleted": []any{}}
+			}
+			var decisions, deleted []any
+			var kept []string
+			for i, n := range f.head {
+				keep := mode == "noop" || i >= len(f.head)-f.keepNewest
+				decisions = append(decisions, map[string]any{"name": n, "keep": keep})
+				if keep {
+					kept = append(kept, n)
+				} else {
+					deleted = append(deleted, n)
+				}
+			}
+			f.head = kept
+			if deleted == nil {
+				deleted = []any{}
+			}
+			return tr.OutcomeOK, map[string]any{"decisions": decisions, "deleted": deleted}
+		})
 	}
 }
 
@@ -123,12 +221,10 @@ func sessionRunWith(t *testing.T, node *sessionNode, f *sessionFakes, ticks chan
 	t.Helper()
 	defer func(n func(*tr.ActionContext, string) (runner, error)) { opNode = n }(opNode)
 	opNode = func(*tr.ActionContext, string) (runner, error) { return node, nil }
-	defer func(c, r tr.ActionHandlerFunc) { sessionCheckpoint, sessionRetire = c, r }(sessionCheckpoint, sessionRetire)
 	if f == nil {
 		f = &sessionFakes{}
 	}
-	f.calls = map[string]int{}
-	sessionCheckpoint, sessionRetire = f.op("snapshot", f.snap), f.op("snapshot_delete", f.retire)
+	f.install(t)
 	defer func(tk func(time.Duration) (<-chan time.Time, func())) { sessionTicks = tk }(sessionTicks)
 	sessionTicks = func(d time.Duration) (<-chan time.Time, func()) {
 		if interval != nil {
@@ -148,6 +244,15 @@ func sessionRunWith(t *testing.T, node *sessionNode, f *sessionFakes, ticks chan
 		t.Fatal(err)
 	}
 	actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	if !f.noObservation {
+		snaps := []any{}
+		for _, n := range f.initial {
+			snaps = append(snaps, n)
+		}
+		if err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: "v1", Result: map[string]any{"snapshots": snaps}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out, err := v3OpSession(context.Background(), actx, tr.Action{Action: "v3_op_session", Node: "host", Params: params})
 	h.Close()
 	return out, records(t, p), err
@@ -193,20 +298,37 @@ func sessionTrace(recs []tr.HistoryRecord, invokes bool) []string {
 		case r.Kind == "invoke":
 			inv[r.Seq] = r
 			if invokes {
-				out = append(out, fmt.Sprintf("+%s %v", r.Verb, r.Args["name"]))
+				out = append(out, fmt.Sprintf("+%s %s", r.Verb, sessionArgName(r)))
 			}
 		case r.Kind == "complete":
 			i := inv[r.Of]
-			out = append(out, fmt.Sprintf("%s %v %s", i.Verb, i.Args["name"], r.Outcome))
+			out = append(out, fmt.Sprintf("%s %s %s", i.Verb, sessionArgName(i), r.Outcome))
 		case r.Verb == "session_step" && r.Result["kind"] == "sync":
 			out = append(out, fmt.Sprintf("sync %v", r.Result["checkpoint"]))
 		case r.Verb == "session_step":
 			out = append(out, fmt.Sprintf("step %v", r.Result["name"]))
 		case r.Verb == "checkpoint_skipped":
-			out = append(out, fmt.Sprintf("skip %v %v", r.Result["tick"], r.Result["in_flight"]))
+			at := r.Result["tick"]
+			if at == nil {
+				at = r.Result["step"]
+			}
+			l := fmt.Sprintf("skip %v %v", at, r.Result["reason"])
+			if f, ok := r.Result["in_flight"]; ok {
+				l += fmt.Sprint(" ", f)
+			}
+			out = append(out, l)
+		case r.Verb == "checkpoint_retire":
+			out = append(out, fmt.Sprintf("retired %v %v live %v", r.Result["retirement_path"], r.Result["outcome"], r.Result["live_after"]))
 		}
 	}
 	return out
+}
+
+func sessionArgName(r tr.HistoryRecord) string {
+	if n, ok := r.Args["name"]; ok {
+		return fmt.Sprint(n)
+	}
+	return "-"
 }
 
 func sessionLast(t *testing.T, recs []tr.HistoryRecord, verb string) map[string]any {
@@ -237,7 +359,7 @@ func TestSessionPerStepCheckpointsOnceAfterEachStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var want []string
+	want := []string{"retain_policy - ok"}
 	for i, s := range []string{"clone", "npm-ci", "edit", "build", "test", "edit", "build", "test"} {
 		cp := fmt.Sprintf("cp%d", i+1)
 		want = append(want, "step "+s, "sync "+cp, "snapshot "+cp+" ok")
@@ -385,9 +507,9 @@ func TestSessionEveryTicksCheckpointInOrder(t *testing.T) {
 	}
 	close(release)
 	r := l.wait()
-	sessionWant(t, sessionTrace(r.recs, true), []string{"sync cp1", "+snapshot cp1", "snapshot cp1 ok", "sync cp2", "+snapshot cp2", "snapshot cp2 ok",
-		"sync cp3", "+snapshot cp3", "snapshot cp3 ok", "step clone"})
-	if end := sessionLast(t, r.recs, "session_end"); end["checkpoints_ok"] != float64(3) || end["ticks_skipped"] != float64(0) || r.out["value"] != tr.OutcomeOK {
+	sessionWant(t, sessionTrace(r.recs, true), []string{"+retain_policy -", "retain_policy - ok", "sync cp1", "+snapshot cp1", "snapshot cp1 ok",
+		"sync cp2", "+snapshot cp2", "snapshot cp2 ok", "sync cp3", "+snapshot cp3", "snapshot cp3 ok", "step clone"})
+	if end := sessionLast(t, r.recs, "session_end"); end["checkpoints_ok"] != float64(3) || end["skipped"] != float64(0) || r.out["value"] != tr.OutcomeOK {
 		t.Fatalf("end %v", end)
 	}
 }
@@ -418,51 +540,137 @@ func TestSessionEveryTickInFlightIsSkipped(t *testing.T) {
 	l.expect("done cp2")
 	close(release)
 	r := l.wait()
-	sessionWant(t, sessionTrace(r.recs, true), []string{"sync cp1", "+snapshot cp1", "skip 2 cp1", "skip 3 cp1", "snapshot cp1 ok",
-		"sync cp2", "+snapshot cp2", "snapshot cp2 ok", "step clone"})
-	if end := sessionLast(t, r.recs, "session_end"); end["checkpoints_ok"] != float64(2) || end["ticks_skipped"] != float64(2) {
+	sessionWant(t, sessionTrace(r.recs, true), []string{"+retain_policy -", "retain_policy - ok", "sync cp1", "+snapshot cp1", "skip 2 in flight cp1",
+		"skip 3 in flight cp1", "snapshot cp1 ok", "sync cp2", "+snapshot cp2", "snapshot cp2 ok", "step clone"})
+	if end := sessionLast(t, r.recs, "session_end"); end["checkpoints_ok"] != float64(2) || end["skipped"] != float64(2) {
 		t.Fatalf("end %v", end)
 	}
 }
 
 // A refused or unknown checkpoint is recorded as such (its own operation)
 // and the driver goes on: every step runs, each later step has its
-// checkpoint, and only ok checkpoints count toward keep_last.
+// checkpoint; an unknown one counts as live (it may hold a slot) until a
+// typed reading, and only an ok one leads to a retirement.
 func TestSessionNotOKCheckpointIsRecordedAndTheDriverGoesOn(t *testing.T) {
 	f := &sessionFakes{snap: map[string][]string{"cp2": {tr.OutcomeRefused}, "cp3": {tr.OutcomeUnknown}}}
 	out, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"rounds": "1", "round_steps": "edit build", "keep_last": "1"}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessionWant(t, sessionTrace(recs, false), []string{"step clone", "sync cp1", "snapshot cp1 ok", "step npm-ci", "sync cp2", "snapshot cp2 refused",
-		"step edit", "sync cp3", "snapshot cp3 unknown", "step build", "sync cp4", "snapshot cp4 ok", "snapshot_delete cp1 ok"})
+	sessionWant(t, sessionTrace(recs, false), []string{"retain_policy - ok", "step clone", "sync cp1", "snapshot cp1 ok", "step npm-ci", "sync cp2",
+		"snapshot cp2 refused", "step edit", "sync cp3", "snapshot cp3 unknown", "step build", "sync cp4", "snapshot cp4 ok", "retain - ok",
+		"retired retention ok live 1"})
 	end := sessionLast(t, recs, "session_end")
 	if out["value"] != tr.OutcomeOK || end["checkpoints_ok"] != float64(2) || end["checkpoints_refused"] != float64(1) || end["checkpoints_unknown"] != float64(1) {
 		t.Fatalf("value %v end %v", out, end)
 	}
-	if live := fmt.Sprint(end["live"]); live != "[cp4]" {
-		t.Fatalf("live %s", live)
+	if fmt.Sprint(end["own_live"]) != "[cp4]" || end["live"] != float64(1) || end["live_exact"] != true {
+		t.Fatalf("end %v", end)
 	}
+	// The live count after each checkpoint: cp3 unknown counts (a bound).
+	var lives []string
+	for _, r := range recs {
+		if r.Verb == "checkpoint_cycle" {
+			lives = append(lives, fmt.Sprint(r.Result["name"], "=", r.Result["live_after"], "/", r.Result["live_exact"]))
+		}
+	}
+	sessionWant(t, lives, []string{"cp1=1/true", "cp2=1/true", "cp3=2/false", "cp4=1/true"})
 }
 
-// keep_last: after each ok checkpoint, the oldest of the step's ok
-// checkpoints is deleted while more than keep_last remain; a delete that
-// does not answer ok keeps its checkpoint, tried again after the next.
-func TestSessionRetiresTheOldestBeyondKeepLast(t *testing.T) {
-	f := &sessionFakes{retire: map[string][]string{"cp2": {tr.OutcomeRefused, tr.OutcomeOK}}}
-	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e", "rounds": "0", "keep_last": "2"}))
+// Retirement: the product's retention first, under the policy the step
+// stores once (keep_newest = keep_last, no age rule), its live count read
+// from its answer; the delete of the oldest own checkpoint only as the
+// fallback (retention refused or unknown, its answer without decisions, or
+// more than keep_last left), each recorded with its path and reason. A
+// fallback delete that is not ok ends the cycle's retirements: never
+// retried silently.
+func TestSessionRetirementIsRetentionThenTheDeleteFallback(t *testing.T) {
+	f := &sessionFakes{retain: []string{tr.OutcomeOK, tr.OutcomeRefused, "noop", "bare", tr.OutcomeOK}, retire: map[string][]string{"cp4": {tr.OutcomeRefused}}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g", "rounds": "0", "keep_last": "2"}))
 	if err != nil {
 		t.Fatal(err)
 	}
+	if f.policyArgs["keep_newest"] != "2" || f.policyArgs["keep_younger_seconds"] != "0" {
+		t.Fatalf("policy %v", f.policyArgs)
+	}
 	var ops []string
-	for _, s := range sessionTrace(recs, false) {
-		if strings.HasPrefix(s, "snapshot") {
-			ops = append(ops, s)
+	for _, l := range sessionTrace(recs, false) {
+		if !strings.HasPrefix(l, "step ") && !strings.HasPrefix(l, "sync ") {
+			ops = append(ops, l)
 		}
 	}
-	sessionWant(t, ops, []string{"snapshot cp1 ok", "snapshot cp2 ok", "snapshot cp3 ok", "snapshot_delete cp1 ok", "snapshot cp4 ok",
-		"snapshot_delete cp2 refused", "snapshot cp5 ok", "snapshot_delete cp2 ok", "snapshot_delete cp3 ok"})
-	if end := sessionLast(t, recs, "session_end"); fmt.Sprint(end["live"]) != "[cp4 cp5]" || end["retired_ok"] != float64(3) || end["retired_not_ok"] != float64(1) {
+	sessionWant(t, ops, []string{"retain_policy - ok",
+		"snapshot cp1 ok", "snapshot cp2 ok",
+		"snapshot cp3 ok", "retain - ok", "retired retention ok live 2", // retention deleted cp1
+		"snapshot cp4 ok", "retain - refused", "retired retention refused live 3", "snapshot_delete cp2 ok", "retired delete-fallback ok live 2",
+		"snapshot cp5 ok", "retain - ok", "retired retention ok live 3", "snapshot_delete cp3 ok", "retired delete-fallback ok live 2", // noop: left 3
+		"snapshot cp6 ok", "retain - ok", "retired retention ok live 3", "snapshot_delete cp4 refused", "retired delete-fallback refused live 3", // bare
+		"snapshot cp7 ok", "retain - ok", "retired retention ok live 2"})
+	var reasons []string
+	for _, r := range recs {
+		if r.Verb == "checkpoint_retire" && r.Result["retirement_path"] == "delete-fallback" {
+			reasons = append(reasons, fmt.Sprint(r.Result["reason"]))
+		}
+	}
+	sessionWant(t, reasons, []string{"retention answered refused", "retention left more than keep_last", "the retain answer has no decisions"})
+	if end := sessionLast(t, recs, "session_end"); fmt.Sprint(end["own_live"]) != "[cp6 cp7]" || end["live"] != float64(2) || end["retention_policy"] != tr.OutcomeOK {
+		t.Fatalf("end %v", end)
+	}
+	// A policy not stored: every retirement is the fallback, saying so.
+	_, recs, err = sessionRunWith(t, &sessionNode{}, &sessionFakes{policy: tr.OutcomeUnknown}, nil, nil,
+		sessionParams(map[string]string{"setup_steps": "a b c", "rounds": "0", "keep_last": "2"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := sessionLast(t, recs, "checkpoint_retire"); r["retirement_path"] != "delete-fallback" || r["name"] != "cp1" ||
+		r["reason"] != "the retention policy was not stored (v3_op_retain_policy unknown)" {
+		t.Fatalf("retire %v", r)
+	}
+	for _, r := range recs {
+		if r.Verb == "retain" {
+			t.Fatal("retention ran without its policy")
+		}
+	}
+}
+
+// No checkpoint starts that could pass the product's 10 snapshots: by the
+// count from the observation before the session and every typed answer
+// since; a delete that answered unknown frees no slot. The checkpoint not
+// taken is recorded, reason "snapshot cap". keep_last 0 stores no policy
+// and retires nothing.
+func TestSessionSnapshotCapIsNeverPassed(t *testing.T) {
+	f := &sessionFakes{initial: []string{"old1", "old2"}}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j", "rounds": "0", "keep_last": "0"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snaps, skips []string
+	for _, l := range sessionTrace(recs, false) {
+		switch {
+		case strings.HasPrefix(l, "snapshot"), strings.HasPrefix(l, "retain"):
+			snaps = append(snaps, l)
+		case strings.HasPrefix(l, "skip"):
+			skips = append(skips, l)
+		}
+	}
+	if len(snaps) != 8 || snaps[7] != "snapshot cp8 ok" {
+		t.Fatalf("operations %v", snaps)
+	}
+	sessionWant(t, skips, []string{"skip 9 snapshot cap", "skip 10 snapshot cap"})
+	// An unknown retention and an unknown fallback delete free nothing.
+	f = &sessionFakes{retain: []string{tr.OutcomeUnknown}, retire: map[string][]string{"cp1": {tr.OutcomeUnknown}}}
+	_, recs, err = sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l", "rounds": "0", "keep_last": "9"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	skips = nil
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "skip") || strings.HasPrefix(l, "retired") {
+			skips = append(skips, l)
+		}
+	}
+	sessionWant(t, skips, []string{"retired retention unknown live 10", "retired delete-fallback unknown live 10", "skip 11 snapshot cap", "skip 12 snapshot cap"})
+	if end := sessionLast(t, recs, "session_end"); end["checkpoints_ok"] != float64(10) || end["skipped_snapshot_cap"] != float64(2) {
 		t.Fatalf("end %v", end)
 	}
 }
@@ -498,7 +706,7 @@ func TestSessionStepExitStatusTyped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessionWant(t, sessionTrace(recs, false), []string{"step clone", "sync cp1", "snapshot cp1 ok", "step npm-ci", "sync cp2", "snapshot cp2 ok"})
+	sessionWant(t, sessionTrace(recs, false), []string{"retain_policy - ok", "step clone", "sync cp1", "snapshot cp1 ok", "step npm-ci", "sync cp2", "snapshot cp2 ok"})
 	var failed map[string]any
 	for _, r := range recs {
 		if r.Verb == "session_step" && r.Result["name"] == "npm-ci" {
@@ -515,7 +723,7 @@ func TestSessionStepExitStatusTyped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st := recs[0].Result; out["value"] != tr.OutcomeUnknown || st["outcome"] != tr.OutcomeUnknown || st["exit"] != nil {
+	if st := recs[1].Result; out["value"] != tr.OutcomeUnknown || st["outcome"] != tr.OutcomeUnknown || st["exit"] != nil {
 		t.Fatalf("value %v step %v", out, st)
 	}
 }
@@ -656,6 +864,9 @@ func TestSessionTreeHashOfARealTree(t *testing.T) {
 // exclusion is never implied), an unknown mode, every without an interval,
 // keep_last above 9, an env name the step sets itself.
 func TestSessionParamsRefused(t *testing.T) {
+	if _, _, err := sessionRunWith(t, &sessionNode{}, &sessionFakes{noObservation: true}, nil, nil, sessionParams(nil)); err == nil {
+		t.Error("no observation before the session: not refused")
+	}
 	for what, over := range map[string]map[string]string{
 		"no tree_exclude":      {"tree_exclude": "-"},
 		"a mode":               {"checkpoint": "sometimes"},
@@ -676,5 +887,38 @@ func TestSessionParamsRefused(t *testing.T) {
 	}
 	if tree := sessionLast(t, recs, "session_tree"); tree["outcome"] != tr.OutcomeOK || fmt.Sprint(tree["exclude"]) != "[]" || tree["tree_hash"] == nil {
 		t.Fatalf("tree %v", tree)
+	}
+}
+
+// The benchmark scenario at load: keep_last above 9 is refused (the
+// product's 10 snapshots per volume), and the attach turns the holder's
+// periodic cut and scheduled snapshots off explicitly.
+func TestBenchSessionScenarioAtLoad(t *testing.T) {
+	s, err := tr.ParseFile("../../scenarios/v3block/bench-coding-session.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := tr.NewRegistry()
+	RegisterPack(r)
+	if p := tr.ValidateVars(s, r); len(p) != 0 {
+		t.Fatalf("as written: %v", p)
+	}
+	s.Env["keep_last"] = "10"
+	if p := tr.ValidateVars(s, r); len(p) != 1 || !strings.Contains(p[0].Error(), "keep_last") {
+		t.Fatalf("keep_last 10: %v", p)
+	}
+	attaches := 0
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "v3_op_attach" {
+				attaches++
+				if a.Params["chunk_capture_interval"] != "0" || a.Params["chunk_snapshot_schedule"] != "off" {
+					t.Errorf("attach %v: the holder's periodic cut or scheduled snapshots not off", a.Params)
+				}
+			}
+		}
+	}
+	if attaches != 1 {
+		t.Fatalf("%d attaches", attaches)
 	}
 }
