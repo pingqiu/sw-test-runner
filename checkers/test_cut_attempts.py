@@ -1303,6 +1303,14 @@ class WritePauseRelease(unittest.TestCase):
         m = two(300, None)
         self.assertEqual((m["max_barrier_release_ns"], m["max_pause_plus_release_ns"]), (None, None))
 
+    def test_an_incomplete_window_carries_no_release_maxima(self):
+        # one window is one class; a cut it could not read leaves the window incomplete, and its summary then has no
+        # class figures at all, so no release maxima either (the cut's own raw reading stays in its record)
+        for s in (paused(3 * MS, sync=None, release=250000), span((6, 10), (8, 20))):
+            _, v = run_wps(s)
+            summ = v["CA5"][2]
+            self.assertEqual((v["CA5"][0], summ["complete"], summ["classes"]), ("UNKNOWN", False, {}))
+
     def test_the_summary_file_carries_the_release_keys(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
