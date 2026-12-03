@@ -46,6 +46,11 @@ var opIDs = map[string]string{
 	"move":            "MoveAdmission.IssueClean",
 	"delete":          "MoveAdmission.DelMark",
 	"cut":             "HolderInterface.Commit", // a holder's cut (.github/model-code-trace.tsv: core/storage/chunk_layer.go)
+	// a retention pass deletes each expired snapshot by the automatic snapshot delete (Head.RetireSnapshot,
+	// .github/model-code-trace.tsv: core/frontend/chunkstore/layout/snapshots.go)
+	"retain": "SnapshotRemoval.DeleteSnap",
+	// the volume's retention policy (its RETENTION entry); no model has an action for it
+	"retain_policy": "Retention.SetPolicy",
 }
 
 // opEnv is the configuration every operation shares, from params or vars.

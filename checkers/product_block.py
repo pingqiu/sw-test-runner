@@ -449,11 +449,14 @@ def _raced(obs, head_gen, require_pre):
 # identity, toggled by the holder itself): it neither relaunches nor changes
 # the process. heap_profile is a GET of the holder's lab heap profile route
 # on its status listener: a read of the process, which it does not replace.
+# retain and retain_policy are the operator surface's retention pass and
+# policy write (filer and master, sw-block ops chunk retain): like release,
+# they never reach the holder's process.
 # Any other operation on the volume (a stop, a move, a delete, a
 # fault, a kill or restart reaching it) leaves the build unknown until the
 # next launch completes ok.
 HOLDER_KEPT = ('write', 'read', 'flush', 'cut', 'snapshot', 'snapshot_delete', 'restore', 'release', 'create',
-               'verify', 'verify_orphans', 'maintenance', 'observe', 'cpu_profile', 'heap_profile')
+               'verify', 'verify_orphans', 'maintenance', 'observe', 'cpu_profile', 'heap_profile', 'retain', 'retain_policy')
 _cleaning = None
 
 

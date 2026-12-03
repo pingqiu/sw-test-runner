@@ -85,16 +85,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "actions.json:v3_op_format_level/steps[0]/command words --timeout {{config.bin_dir}}/sw-block cluster format-level --master {{config.master}} --timeout 20s",
-    "value": "20s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "actions.json:v3_op_format_level/steps[0]/runner_deadline_seconds",
-    "value": "30s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "actions.json:v3_op_fill param io_seconds",
     "value": "7200s",
     "basis": "unmeasured"
@@ -127,6 +117,16 @@
   {
     "id": "actions.json:v3_op_flush/runner_deadline_seconds",
     "value": "150s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_format_level/steps[0]/command words --timeout {{config.bin_dir}}/sw-block cluster format-level --master {{config.master}} --timeout 20s",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_format_level/steps[0]/runner_deadline_seconds",
+    "value": "30s",
     "basis": "unmeasured"
   },
   {
@@ -277,6 +277,31 @@
   {
     "id": "actions.json:v3_op_restore/variants[0]/runner_deadline_seconds",
     "value": "420s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_retain param timeout_seconds",
+    "value": "300s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain/variants[0]/runner_deadline_seconds",
+    "value": "330s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy param keep_younger_seconds",
+    "value": "3600s",
+    "basis": "param: keep_younger_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy param timeout_seconds",
+    "value": "30s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "actions.json:v3_op_retain_policy/variants[0]/runner_deadline_seconds",
+    "value": "60s",
     "basis": "unmeasured"
   },
   {

@@ -291,6 +291,28 @@ class Rows(unittest.TestCase):
                 self.assertEqual(r[k], NR, (r['op'], k))
 
 
+class Retention(unittest.TestCase):
+    """A retention pass at the cap (v3_op_retain, between observations of its volume) is its own row, retain#1, timed
+    by its invoke and completion, in a cohort of its own (never fitted with another operation); its policy steps are
+    rows of their own too."""
+
+    def test_the_retain_row(self):
+        h = v0_history()
+        h.observe('v1', snaps=['s%d' % i for i in range(2, 12)])
+        h.op('retain_policy', 'v1', {'keep_newest': 8, 'keep_younger_seconds': 0}, ms=40)
+        h.observe('v1', snaps=['s%d' % i for i in range(2, 12)])
+        h.op('retain', 'v1', {'timeout_seconds': 300}, ms=900, result={'deleted': ['s3'], 'refused': ['s2']})
+        h.observe('v1', snaps=['s2'] + ['s%d' % i for i in range(4, 12)])
+        rows = vt.rows_of(h.recs, 'r1')
+        by = rows_by_op(rows)
+        r = by[('v1', 'retain#1')]
+        self.assertEqual((r['outcome'], r['wall_ms'], r['window'], r['N'], r['after']), ('ok', 900.0, 'proved', 10, 'retain_policy'))
+        self.assertIn(('v1', 'retain_policy#1'), by)
+        # its cohort is its own op: never fitted with another operation
+        self.assertEqual(vt._key(r)[1], 'retain#1')
+        self.assertNotEqual(vt._key(r)[1], vt._key(by[('v1', 'retain_policy#1')])[1])
+
+
 class NotReportedNeverZero(unittest.TestCase):
     """Red controls: every absent source reads "not reported", never 0."""
 
