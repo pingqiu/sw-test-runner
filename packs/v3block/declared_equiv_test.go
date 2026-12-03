@@ -720,6 +720,47 @@ func wantHeadVersion(t *testing.T, out string) any {
 	return float64(b.Head.Version)
 }
 
+// writeParts are the timed parts the declared write records on an ok
+// answer (actions.json v3_op_write io.parts).
+var writeParts = []string{"resolve_ns", "status_before_ns", "write_ns", "write_wait_ns", "status_after_ns"}
+
+// asWriteParts is the deliberate change of v3_op_write since the frozen
+// handler: an ok write's result also holds its timed parts (writeParts),
+// each a count of ns measured by the runner around its part (write_ns, the
+// I/O's own run time, by the node's waiter around the command; with the
+// node not reporting it, write_ns_unread says why). write_ns is the node's
+// wall clock, the others the runner's monotonic clock, so write_ns within
+// write_wait_ns is not a property of a real node (the sim host derives both
+// from one monotonic clock); this check asserts no ordering between them.
+// They are checked, then dropped: a measured time cannot be predicted. Any
+// other completion holds none of them.
+func asWriteParts(rep reporter, name string, r *eqRun) {
+	for i := range r.records {
+		rec := &r.records[i]
+		if rec.Kind != tr.HistoryComplete {
+			continue
+		}
+		if rec.Outcome != tr.OutcomeOK {
+			for _, k := range append(writeParts, "write_ns_unread") {
+				if _, has := rec.Result[k]; has {
+					rep.Errorf("v3_op_write %s: a %s completion records %s: %v", name, rec.Outcome, k, rec.Result)
+				}
+			}
+			continue
+		}
+		for _, k := range writeParts {
+			v, ok := rec.Result[k].(float64)
+			if !ok || v < 0 || v != float64(int64(v)) {
+				rep.Errorf("v3_op_write %s: %s is not a count of ns: %#v", name, k, rec.Result[k])
+			}
+			delete(rec.Result, k)
+		}
+		if len(rec.Result) == 0 {
+			rec.Result = nil
+		}
+	}
+}
+
 // toAny is a []string as a history record read back holds it.
 func toAny(ss []string) []any {
 	out := make([]any, len(ss))

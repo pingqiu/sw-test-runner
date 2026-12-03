@@ -36,6 +36,7 @@ type simJob struct {
 	err         error
 	pid         int
 	killed      bool
+	t0, t1      int64 // the job's clock around its Inner call (ns, its start's wall clock plus the monotonic run time), as the waiter's date +%s%N
 }
 
 func (h *SimHost) Run(ctx context.Context, cmd string) (string, string, int, error) {
@@ -136,7 +137,9 @@ func (h *SimHost) doIn(ctx context.Context, cmd string, root bool, ns string) (s
 			if root {
 				run = h.Inner.RunRoot
 			}
+			start := time.Now()
 			j.out, j.errOut, j.code, j.err = run(context.WithoutCancel(ctx), inner)
+			j.t0, j.t1 = start.UnixNano(), start.UnixNano()+time.Since(start).Nanoseconds()
 			close(j.done)
 		}()
 		wait := h.LaunchWait
@@ -160,7 +163,7 @@ func (h *SimHost) doIn(ctx context.Context, cmd string, root bool, ns string) (s
 			if j.killed {
 				return "running\n", "", 0, nil
 			}
-			return fmt.Sprintf("done\n%d\n%s\n%s\n", j.code, base64.StdEncoding.EncodeToString([]byte(j.out)), base64.StdEncoding.EncodeToString([]byte(j.errOut))), "", 0, nil
+			return fmt.Sprintf("done\n%d\n%s\n%s\n%d %d\n", j.code, base64.StdEncoding.EncodeToString([]byte(j.out)), base64.StdEncoding.EncodeToString([]byte(j.errOut)), j.t0, j.t1), "", 0, nil
 		default:
 			return "running\n", "", 0, nil
 		}

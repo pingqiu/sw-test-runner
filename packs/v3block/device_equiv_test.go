@@ -16,7 +16,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +31,9 @@ type devCase struct {
 	// stuck never answers a command holding it (a dead device).
 	stuck      string
 	unkillable bool
+	// wrap, when set, stands between the runner and the sim host (a node
+	// that answers the detached protocol its own way).
+	wrap func(runner) runner
 }
 
 // squeeze drops consecutive repeats of one command, and of one poll round
@@ -60,7 +65,11 @@ func runDev(t *testing.T, h tr.ActionHandlerFunc, c devCase) eqRun {
 	}
 	old := opNode
 	opNode = func(*tr.ActionContext, string) (runner, error) {
-		return &declared.SimHost{Inner: inner, Unkillable: c.unkillable}, nil
+		var host runner = &declared.SimHost{Inner: inner, Unkillable: c.unkillable}
+		if c.wrap != nil {
+			host = c.wrap(host)
+		}
+		return host, nil
 	}
 	defer func() { opNode = old }()
 	vars := eqBaseVars()
@@ -124,9 +133,20 @@ func checkDevEquivalent(t *testing.T, action string, frozen tr.ActionHandlerFunc
 
 func checkDevEquivalentTo(t *testing.T, rep reporter, action string, frozen tr.ActionHandlerFunc, cases []devCase) {
 	t.Helper()
+	checkDevEquivalentAs(t, rep, action, frozen, cases, nil)
+}
+
+// checkDevEquivalentAs is checkDevEquivalentTo with a deliberate change:
+// fix checks what the declared run adds and turns it into the frozen
+// handler's run (a measured value cannot be predicted, only checked).
+func checkDevEquivalentAs(t *testing.T, rep reporter, action string, frozen tr.ActionHandlerFunc, cases []devCase, fix func(reporter, string, *eqRun)) {
+	t.Helper()
 	h := blockActions.Handler(action)
 	for _, c := range cases {
 		want, got := runDev(t, frozen, c), runDev(t, h, c)
+		if fix != nil {
+			fix(rep, c.name, &got)
+		}
 		if (want.err == nil) != (got.err == nil) {
 			rep.Errorf("%s %s: error %v, frozen %v", action, c.name, got.err, want.err)
 			continue
@@ -216,16 +236,16 @@ func TestDeclaredWriteEquivalent(t *testing.T) {
 		{name: "lsn read fails", params: one, rules: append(append(genOK("v1", "r1", 7), scan, dd), eqRule{"status/durable", []eqAnswer{{errOut: "connection refused", code: 7}}})},
 	})
 	cases = append(cases, devCases(commonErrorCases(one, ok))...)
-	checkDevEquivalent(t, "v3_op_write", v3OpWriteFrozen, cases)
+	checkDevEquivalentAs(t, t, "v3_op_write", v3OpWriteFrozen, cases, asWriteParts)
 
 	// A dd that never answers: its deadline, with and without a survivor.
 	blockActions.Deadline = func(time.Duration) time.Duration { return 150 * time.Millisecond }
 	deviceDeadlineFrozen = 150 * time.Millisecond
 	stuck := append(genOK("v1", "r1", 0, 7), scan)
-	checkDevEquivalent(t, "v3_op_write", v3OpWriteFrozen, []devCase{
+	checkDevEquivalentAs(t, t, "v3_op_write", v3OpWriteFrozen, []devCase{
 		{eqCase: eqCase{name: "dd stuck", params: p, rules: stuck}, stuck: "dd if="},
 		{eqCase: eqCase{name: "dd stuck, survives", params: p, rules: stuck}, stuck: "dd if=", unkillable: true},
-	})
+	}, asWriteParts)
 }
 
 func TestDeclaredReadEquivalent(t *testing.T) {
@@ -372,6 +392,126 @@ func TestDeclaredWriteRecordsItsLSN(t *testing.T) {
 		if bu != c.beforeUnread || au != c.unread {
 			t.Fatalf("%s: unread before %v after %v (%v)", c.name, bu, au, done.Result)
 		}
+	}
+}
+
+// The declared write times its parts, each a typed field measured by the
+// runner around it: the device lookup (resolve_ns), the status read before
+// (status_before_ns), the I/O's own run time on the node (write_ns, the
+// detached waiter around dd) and the runner's wait for it from the launch
+// to the poll that saw it end (write_wait_ns), and the status read after
+// (status_after_ns). Only on ok; the outcome rules are unchanged.
+func TestDeclaredWriteRecordsItsParts(t *testing.T) {
+	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
+	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
+	head := eqRule{"status/durable", []eqAnswer{{out: `{"Volumes":[{"VolumeID":"v1","ReplicaID":"r1","Path":"/d/v1.bin","Impl":"walstore","StoreID":"aa11","Epoch":3,"EndpointVersion":1,"FrontierKnown":true,"HeadLSN":4711}]}`}}}
+	run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "ok", params: one, rules: append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{}}}, head)}})
+	var done tr.HistoryRecord
+	completeOf := func(rs []tr.HistoryRecord) tr.HistoryRecord {
+		for _, r := range rs {
+			if r.Kind == tr.HistoryComplete {
+				return r
+			}
+		}
+		t.Fatalf("no complete: %+v", rs)
+		return tr.HistoryRecord{}
+	}
+	done = completeOf(run.records)
+	if done.Kind != tr.HistoryComplete || done.Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", done)
+	}
+	for _, k := range writeParts {
+		if v, ok := done.Result[k].(float64); !ok || v < 0 || v != float64(int64(v)) {
+			t.Errorf("%s is not a count of ns: %#v (%v)", k, done.Result[k], done.Result)
+		}
+	}
+	// The sim host's run time comes from the runner's own monotonic clock, so
+	// here it lies within the wait; on a real node write_ns is the node's
+	// wall clock and this containment is not guaranteed (nor shown by this
+	// check). TestDeclaredWriteNsIsTheNodesRunNotTheWait shows write_ns is the
+	// node's report, not the wait.
+	if w, ww := done.Result["write_ns"], done.Result["write_wait_ns"]; w == nil || ww == nil || w.(float64) > ww.(float64) {
+		t.Errorf("write_ns %v beyond write_wait_ns %v", w, ww)
+	}
+	run = runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "dd fails", params: one, rules: append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{errOut: "dd: error writing", code: 1}}}, head)}})
+	done = completeOf(run.records)
+	if done.Outcome != tr.OutcomeUnknown || len(done.Result) != 1 {
+		t.Fatalf("the failed write: %+v", done)
+	}
+}
+
+// heldHost is a node whose waiter reports a FIXED run time (ns) for each
+// detached command while the runner's polls see it end only after hold
+// (done answers before then read "running"): the node's run time and the
+// runner's wait differ by construction.
+type heldHost struct {
+	inner runner
+	ns    int64
+	hold  time.Duration
+	mu    sync.Mutex
+	first map[string]time.Time
+}
+
+func (h *heldHost) answer(cmd, out string) string {
+	if !strings.HasPrefix(cmd, ": runner-io poll ") {
+		return out
+	}
+	dir := strings.Fields(strings.SplitN(cmd, ";", 2)[0])[3]
+	h.mu.Lock()
+	if h.first == nil {
+		h.first = map[string]time.Time{}
+	}
+	if _, ok := h.first[dir]; !ok {
+		h.first[dir] = time.Now()
+	}
+	held := time.Since(h.first[dir]) < h.hold
+	h.mu.Unlock()
+	lines := strings.SplitAfter(out, "\n")
+	if len(lines) < 5 || strings.TrimSpace(lines[0]) != "done" {
+		return out
+	}
+	if held {
+		return "running\n"
+	}
+	const t0 = int64(1_700_000_000_000_000_000)
+	lines[4] = strconv.FormatInt(t0, 10) + " " + strconv.FormatInt(t0+h.ns, 10) + "\n"
+	return strings.Join(lines, "")
+}
+
+func (h *heldHost) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := h.inner.Run(ctx, cmd)
+	return h.answer(cmd, out), e, c, err
+}
+
+func (h *heldHost) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	out, e, c, err := h.inner.RunRoot(ctx, cmd)
+	return h.answer(cmd, out), e, c, err
+}
+
+// The declared v3_op_write records the node's run time of its dd as
+// write_ns, never the runner's wait: with the node reporting a run of
+// exactly 3 ms and the polls seeing the dd end only after 250 ms, the
+// history holds write_ns 3000000 and write_wait_ns >= 250 ms.
+func TestDeclaredWriteNsIsTheNodesRunNotTheWait(t *testing.T) {
+	scan := eqRule{"subsysnqn", []eqAnswer{{out: scanOne}}}
+	one := map[string]string{"volume": "v1", "round": "r1", "lbas": "7"}
+	rules := append(genOK("v1", "r1", 7), scan, eqRule{"dd if=", []eqAnswer{{}}})
+	run := runDev(t, blockActions.Handler("v3_op_write"), devCase{eqCase: eqCase{name: "held", params: one, rules: rules},
+		wrap: func(h runner) runner { return &heldHost{inner: h, ns: 3_000_000, hold: 250 * time.Millisecond} }})
+	var done tr.HistoryRecord
+	for _, r := range run.records {
+		if r.Kind == tr.HistoryComplete {
+			done = r
+		}
+	}
+	if done.Outcome != tr.OutcomeOK {
+		t.Fatalf("the write: %+v", done)
+	}
+	if w, _ := done.Result["write_ns"].(float64); w != 3_000_000 {
+		t.Fatalf("write_ns %v, the node reported a run of 3ms (write_wait_ns %v)", done.Result["write_ns"], done.Result["write_wait_ns"])
+	}
+	if wait, _ := done.Result["write_wait_ns"].(float64); time.Duration(wait) < 250*time.Millisecond {
+		t.Fatalf("write_wait_ns %v below the held polls' 250ms", done.Result["write_wait_ns"])
 	}
 }
 

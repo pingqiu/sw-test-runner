@@ -2550,12 +2550,22 @@
     "basis": "unmeasured"
   },
   {
+    "id": "v11-upgrade.yaml: env freshness_wait_seconds",
+    "value": "40s",
+    "basis": "param: freshness_window"
+  },
+  {
     "id": "v11-upgrade.yaml: env move_wait_seconds",
     "value": "70s",
     "basis": "unmeasured"
   },
   {
-    "id": "v11-upgrade.yaml: gate-rolling[31] exec timeout",
+    "id": "v11-upgrade.yaml: gate-finalize[22] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v11-upgrade.yaml: gate-rolling[24] exec timeout",
     "value": "3m",
     "basis": "unmeasured"
   },

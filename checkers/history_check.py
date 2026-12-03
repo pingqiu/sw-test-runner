@@ -411,11 +411,16 @@ code is 0 only when every checker passes.
       start of the volume; either observation missing is UNKNOWN for that
       volume.
       4. Each start of the old build on a volume with a HEAD of version 1
-      or more, or with a v1.1 local store, must answer a final refusal: an
-      exit status in FINAL_START_STATUSES (the unit's
-      RestartPreventExitStatus). Another status FAILS (the unit restarts
-      it: a restart loop), an ok start FAILS (the old holder served), no
-      exit status is UNKNOWN. A local store is v1.1 once an ok start of the
+      or more, or with a v1.1 local store, must never serve: an ok start
+      FAILS (the old holder served); a refused one passes; one that exited
+      (its exit status recorded) passes when the observations bracketing it
+      show HEAD's gen unchanged and no I/O served (start_effect), FAILS
+      when they show it took effect, and is UNKNOWN unbracketed (an exit
+      record alone shows no absence of effect); the status is noted:
+      by design a v1.0.x holder refuses the volume, writes nothing (item
+      3) and exits with a status its unit treats as retryable (75 at the
+      grant gate, 1 at the store marker; docs/releases/v1.1.md), not
+      v1.1's final FINAL_START_STATUSES. No exit status is UNKNOWN. A local store is v1.1 once an ok start of the
       new build of that volume on that server attached it at format level 1
       (the level is the master's and only rises): the level an observation
       of that start records (attach_level, else assigned_level), else level
@@ -446,7 +451,9 @@ code is 0 only when every checker passes.
       history in which no observation records a new-build holder's attach
       level (a build before the gate) leaves it UNKNOWN.
       5. No back cell: items 2-4 not exercised (coverage), never PASS by
-      absence; so is an item a back cell gives nothing to judge. No
+      absence; so is an item a back cell gives nothing to judge. A run
+      whose header declares no back cell (run_header upgrade_back "", gate
+      row 2) and holds none: items 2-4 not applicable (noted). No
       observation with head_version: UNKNOWN.
       Items 2-5 are the back cell's: a run whose header names a gate cell
       (run_header upgrade_cell rolling or finalize, GATE_CELLS) is judged
@@ -459,31 +466,23 @@ code is 0 only when every checker passes.
       build committed answers ok (no stranded volume: refused or failed
       FAILS, unknown is UNKNOWN). The rolling cell with no such start, or
       with no new-build commit judged at level 0, is not exercised.
-      Row 6 (cell finalize). Only typed fields decide (product #939). An
-      old host at a point is a server where an old holder serves, or, idle,
-      whose last reported level was 0, not retired (RETIRE_VERB, ok)
-      since: the product keeps that level on its node record across a
-      master restart (product #952), so the finalize counts it, serving or
-      idle. A finalize refused
-      with the typed hosts refusal (finalize_refused_hosts,
-      FORMAT_HOSTS_TOO_OLD) must name every old host (another host it names
-      is noted); one answering ok with an old host FAILS (a host that never
-      ran a holder never reported and is not counted); the first ok must
-      not say already. A host's level is judged by its reports
-      (last_levels): a report of level 0 stands for a volume while the
-      host serves it, whatever its sibling volumes run (a kill or stop
-      leaves the placement and the report, and so does a failed, unknown
-      or open start elsewhere; a move away or a volume delete answered
-      unknown makes the report maybe (UNKNOWN), an ok delete removes it;
-      only an ok move away, an ok start elsewhere, an ok delete, an ok
-      replacement start or a typed observation of
-      the v1.1 build changes it), and the host's last level changes only
-      on a report, never on a process ending, across a master restart.
-      Only an ok old-build start reports level 0: one that failed or
-      answered unknown may never have reported (unless it replaced an old
-      report), and an ok start whose build is not known proves no level,
-      so such a host makes an ok finalize UNKNOWN and naming it in a
-      refusal is not judged. After it, a hosts refusal or
+      Row 6 (cell finalize). Only typed fields decide (product #939). The
+      finalize blocks only on a fresh report below level 1 of a process
+      holding a volume (product finalizeCheck, INV-FMT-FINALIZE-001): a
+      held volume with no report or a stale one, a host with no report,
+      and an old process holding nothing are listed and do not block. By
+      the history (finalize_blockers): a host where an old-build holder
+      runs (an ok start not ended since, after the master's last start)
+      blocks; one whose running old holder started before a master
+      restart may (the new master holds no report until a heartbeat); one whose old holder
+      ended within the freshness window (FRESHNESS_WINDOW_NS) before the
+      finalize, or whose end or start answered unknown, may; one whose old
+      holder ended earlier, or before a master start, an idle host, and a
+      host retired since do not. A finalize refused with the typed hosts
+      refusal (finalize_refused_hosts, FORMAT_HOSTS_TOO_OLD) must name
+      every host that blocks (naming another is noted, a maybe one is not
+      judged); one answering ok with a blocking host FAILS, with only
+      maybe ones is UNKNOWN; the first ok must not say already. After it, a hosts refusal or
       a fresh raise FAILS (the level dropped), and every holder the new
       build starts must be observed attached and assigned at level 1 (no
       observation of either level is UNKNOWN).
@@ -2742,6 +2741,53 @@ def after_store_fault(recs):
     return f, notes
 
 
+def start_effect(recs, ops_, inv, comp):
+    """(effect, why) of one holder start whose process exited, by the
+    observations bracketing it: an exit record alone shows no absence of
+    effect (the launcher polls readiness; a HEAD claim, a brief serve or a
+    fence can lie between its polls). The last observation of the volume
+    with a readable HEAD before the start and the first after its
+    completion: 'none' when HEAD's gen is unchanged between them and no
+    read or write of the volume answered ok between them; 'changed' when
+    the gen moved, or a read or write was served, and no other start of the
+    volume (any not refused: an unknown or unanswered one may have claimed
+    the record before timing out), commit or write lies between to explain
+    it; None when the start is not bracketed, or another operation could
+    explain the change."""
+    key = PRODUCT.launch_key(inv)
+    vol = key[0] if key is not None else None
+    if vol is None or comp is None:
+        return None, 'not a holder start with an answer'
+    gen_of, rec = PRODUCT.observed_gen, PRODUCT.UPGRADE_RECORD
+    seen = [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol and gen_of(r) is not None]
+    before = next((r for r in reversed(seen) if r['seq'] < inv['seq']), None)
+    after = next((r for r in seen if r['seq'] > comp['seq']), None)
+    if before is None or after is None:
+        return None, 'no observation of %s with a readable %s %s it' % (vol, rec, 'before' if before is None else 'after')
+    io, others = [], []
+    for i2, c2 in ops_:
+        if not (before['seq'] < i2['seq'] < after['seq']) or i2 is inv:
+            continue
+        k2 = PRODUCT.launch_key(i2)
+        if i2['verb'] in ('read', 'write') and i2.get('volume') == vol and c2 is not None and c2['outcome'] == 'ok':
+            io.append(i2['seq'])
+        # A competing holder launch of the volume explains a change unless it
+        # is proven effect-free: one answered ok, unknown or never may have
+        # claimed the record before timing out; only a refused one did not.
+        if (k2 is not None and k2[0] == vol and k2[1] == PRODUCT.UPGRADE_HOLDER and not (c2 is not None and c2['outcome'] == 'refused')) \
+                or (i2['verb'] in tuple(PRODUCT.UPGRADE_COMMIT_VERBS) + ('write',) and i2.get('volume') == vol):
+            others.append(i2['seq'])
+    ga, gb = gen_of(before), gen_of(after)
+    span = 'observations seq %d and %d' % (before['seq'], after['seq'])
+    if ga == gb and not io:
+        return 'none', '%s gen %d unchanged and no I/O served (%s)' % (rec, ga, span)
+    if others:
+        return None, 'seq %s could explain the change between %s' % (', '.join(map(str, others)), span)
+    if ga != gb:
+        return 'changed', '%s gen %d -> %d (%s)' % (rec, ga, gb, span)
+    return 'changed', 'I/O served at seq %s (%s)' % (', '.join(map(str, io)), span)
+
+
 def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     """The resolution of one unknown operation: the ONE function C6 and C0
     both call, so they cannot disagree. A lifecycle verb (NEEDS_SETTLED) by
@@ -2754,13 +2800,28 @@ def resolve_unknown(recs, ops_, inv, comp, points, earlier):
     it reads). Returns (name, state, findings, notes, resolved): state is
     'resolved' (it took effect or it did not, or it settled), 'third',
     'unresolved', 'unsettled' or 'unruled' (no rule for its verb); resolved
-    the count of resolutions (0 or 1)."""
+    the count of resolutions (0 or 1). A holder start (attach, restart)
+    whose completion records the launcher's exit status is resolved first
+    when its bracketing observations show nothing changed (start_effect):
+    it did not take effect; the exit record alone is no such evidence."""
     name = 'seq %d %s %s' % (inv['seq'], inv['verb'], inv.get('volume', ''))
     replaced = inv['seq'] in earlier
     if replaced:
         name += ' (attempt %s, replaced by a later attempt)' % (inv.get('args') or {}).get('attempt')
     notes = []
     settled_ok = False
+    # A holder start whose completion records the launcher's exit status
+    # (the process's own exit record, typed) and whose bracketing
+    # observations show nothing changed (start_effect): it did not take
+    # effect. The exit record alone is no such evidence: otherwise judged
+    # by its verb's rule below.
+    key = PRODUCT.launch_key(inv)
+    st = ((comp or {}).get('result') or {}).get('exit_status')
+    if comp is not None and key is not None and key[1] == PRODUCT.UPGRADE_HOLDER and isinstance(st, int) and not isinstance(st, bool):
+        effect, why = start_effect(recs, ops_, inv, comp)
+        if effect == 'none':
+            notes.append('%s placed: did not take effect: its process exited (exit status %d) and %s' % (name, st, why))
+            return name, 'resolved', [], notes, 1
     if inv['verb'] in PRODUCT.NEEDS_SETTLED:
         # An unknown lifecycle operation is resolved by the settled record;
         # a verb with its own placement rule is still checked by it below
@@ -4609,7 +4670,19 @@ UP_READER = ('INSTALL_VERB', 'UPGRADE_CLI', 'UPGRADE_HOLDER', 'UPGRADE_COMMIT_VE
              'attach_level', 'assigned_level', 'FINALIZE_VERB', 'RETIRE_VERB', 'GATE_CELLS', 'typed_reason', 'BINARY_TOO_OLD',
              'FORMAT_HOSTS_TOO_OLD', 'finalize_refused_hosts',
              'observed_epoch', 'upgrade_pass', 'upgrade_pass_held', 'UPGRADE_PASS_RUNNING', 'UPGRADE_PASS_NONE',
-             'UPGRADE_PASS_SEEDED', 'UPGRADE_PASS_COMPARED', 'UPGRADE_PASS_ENDED', 'UPGRADE_PASS_FAILED')
+             'UPGRADE_PASS_SEEDED', 'UPGRADE_PASS_COMPARED', 'UPGRADE_PASS_ENDED', 'UPGRADE_PASS_FAILED', 'FRESHNESS_WINDOW_NS')
+
+
+def upgrade_back(recs):
+    """The upgrade scenario's back cell the run header declares
+    (upgrade_back: "" for none, gate row 2), or None when not declared."""
+    back = None
+    for r in recs:
+        if r.get('kind') == 'observe' and r.get('verb') == 'run_header':
+            b = (r.get('result') or {}).get('upgrade_back')
+            if isinstance(b, str):
+                back = b
+    return back
 
 
 def upgrade_cell(recs):
@@ -4972,14 +5045,25 @@ def up(recs):
             st = res.get('exit_status')
             if comp is not None and comp['outcome'] == 'ok':
                 f.append('%s: the old holder served (outcome ok)' % name)
+            elif comp is not None and comp['outcome'] == 'refused':
+                notes.append(Note('%s: refused: never served' % name))
             elif isinstance(st, int) and not isinstance(st, bool):
-                if st in final:
-                    notes.append(Note('%s: exit status %d, a final refusal' % (name, st)))
+                # The design (docs/releases/v1.1.md): a v1.0.x holder refuses
+                # the volume and writes nothing, exiting with a status its unit
+                # treats as retryable (75 at the grant gate, 1 at the store
+                # marker); v1.1's own final exits (FINAL_START_STATUSES) do not
+                # apply to it. The exit alone does not show it never served:
+                # the observations bracketing it must show nothing changed.
+                effect, why = start_effect(recs, ops_, inv, comp)
+                if effect == 'none':
+                    notes.append(Note('%s: exited with exit status %d, %s: never served%s'
+                                      % (name, st, why, ' (a final refusal)' if st in final else ' (retryable: its unit restarts it until its start limit)')))
+                elif effect == 'changed':
+                    f.append('%s: exited with exit status %d, but took effect before it exited: %s' % (name, st, why))
                 else:
-                    f.append("%s: exit status %d, not a final refusal (%s, the unit's RestartPreventExitStatus): the unit restarts it, a restart loop"
-                             % (name, st, ' '.join(map(str, final))))
+                    unknown.append(Coverage('%s: exited with exit status %d; whether it took effect is not known: %s' % (name, st, why), 'unknown_unobserved'))
             else:
-                unknown.append(Coverage('%s: no exit status recorded: its answer is not known final' % name, 'unknown_unobserved'))
+                unknown.append(Coverage('%s: no exit status recorded: whether it never served is not known' % name, 'unknown_unobserved'))
 
         # 4r. A rollback at level 0: the old build started again on a store
         # the new build attached at level 0 only, the record version 0. It
@@ -5044,8 +5128,11 @@ def up(recs):
         items = (('the newer-version refusal (item 2)', 1, 'no observation by the old CLI of a volume whose %s was version 1 or more' % rec, ()),
                  ('zero writes by the old build (item 3)', 2, 'no volume the old build started after it was installed again', ('%s gen across' % rec,)),
                  ("the old holder's start answer (item 4)", 3, 'no start of the old build on a newer %s or a v1.1 local store' % rec, ('of the old build on', 'its build is not recorded')))
+        declared_none = upgrade_back(recs) == ''
         for label, i, none, owns in items:
-            if back_at is None:
+            if back_at is None and declared_none:
+                notes.append(Note('%s not applicable: the run declares no back cell (run header upgrade_back "", gate row 2)' % label))
+            elif back_at is None:
                 cov.append(Coverage('%s not exercised: no back cell (no install of the old build after the new one)' % label))
             elif not judged[i] and level0:
                 notes.append(Note('%s not applicable at level 0: the old build came back on what the new build left at level 0 (item 4r)' % label))
@@ -5169,7 +5256,15 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             server_of[vol] = (inv.get('args') or {}).get('server')
         ext.append((vol, inv, comp, server_of.get(vol), start_build(inv, comp)))
     # The master's starts: every launch whose process is not a holder.
-    master_starts = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder]
+    # The master's starts: every launch whose process is not a holder that
+    # answered ok (a proven new incarnation); a refused or unknown restart
+    # proves none, and keeps whatever the master held.
+    master_starts = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder
+                     and c is not None and c['outcome'] == 'ok']
+    # The master's restarts answered unknown (or never): each may have
+    # installed a new master with no reports, or not.
+    master_uncertain = [i['seq'] for i, c in ops_ if PRODUCT.launch_key(i) is not None and PRODUCT.launch_key(i)[1] != holder
+                        and (c is None or c['outcome'] == 'unknown')]
     retires = [(i['seq'], (i.get('args') or {}).get('server')) for i, c in ops_
                if i['verb'] == retire_verb and c is not None and c['outcome'] == 'ok']
 
@@ -5195,122 +5290,103 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             out.add(server)
         return out
 
-    def last_levels(seq):
-        """Each server's level at seq, by the history, as (old, maybe): old
-        the servers known to read level 0 to the finalize, maybe those that
-        may. By reports, not processes (the product judges every volume a
-        host serves by its own process's report, which stays while the
-        volume is served, and an idle host by the level it last reported,
-        kept on its node record across a master restart; product #952).
-        Each server holds a report per volume:
-        - a holder start (a refused one never ran) reports for its volume
-          there: old (an ok start of the old build: level 0), new (an ok
-          start of the new build: level 1), else maybe (a start that failed
-          or answered unknown may never have reported, unless an old one
-          replaces an old report; an ok start whose build is not known
-          proves no level);
-        - a typed level observation of the volume's holder that shows the
-          v1.1 build (attach_level: v1.1 running, attached at level 1 or
-          behind) reports new for it where it is served;
-        - an ok move or forced move of the volume (not a dry run), or its
-          ok start on another server, takes its report off the server it
-          left (a failed, unknown or open start elsewhere does not: the
-          report stays, and the attempt's target holds a maybe); a move or
-          forced move answered unknown (or not at all) makes an old report
-          on its source maybe (if it landed, the report expires);
-        - an ok volume delete removes the volume's report and the server's
-          level is that of its other reports (none: no level); a delete
-          answered unknown (or not at all) makes an old report maybe;
-          a kill or stop leaves it (the placement and the report stay), and
-          a move answered unknown changes nothing.
-        The server's last reported level is the lowest of its reports when
-        one is made (old, else maybe, else new), and it changes only on a
-        report: a report leaving (a move) never promotes the server. An ok
-        retire clears the server."""
-        def combine(classes):
-            return 'old' if 'old' in classes else ('maybe' if 'maybe' in classes else 'new')
-        events = []
-        for vol, inv, comp, server, build in ext:
-            if server and inv['seq'] < seq and not (comp is not None and comp['outcome'] == 'refused'):
-                events.append((inv['seq'], 'start', server, vol, build, comp is not None and comp['outcome'] == 'ok'))
-        for i2, c2 in ops_:
-            if i2['seq'] >= seq or not i2.get('volume'):
-                continue
-            answered = c2 is not None and c2['seq'] < seq
-            if c2 is not None and c2['outcome'] == 'refused':
-                continue
-            at = c2['seq'] if answered else i2['seq']
-            certain = answered and c2['outcome'] == 'ok'
-            if i2['verb'] == 'delete':
-                events.append((at, 'delete' if certain else 'delete_maybe', None, i2['volume'], None, True))
-                continue
-            if i2['verb'] not in ('move', 'force_move'):
-                continue
-            args = i2.get('args') or {}
-            if i2['verb'] == 'force_move' and args.get('dry_run') is not False:
-                continue
-            frm = args.get('from') if i2['verb'] == 'move' else None
-            if i2['verb'] == 'force_move' or frm != args.get('to'):
-                events.append((at, 'leave' if certain else 'leave_maybe', frm, i2['volume'], None, True))
-        for o in obs:
-            al = PRODUCT.attach_level(o)
-            if o['seq'] < seq and al is not None and (al[0] >= 1 or al[1]):
-                events.append((o['seq'], 'report_new', None, o['volume'], None, True))
-        for r_seq, r_server in retires:
-            if r_seq < seq:
-                events.append((r_seq, 'retire', r_server, None, None, True))
-        reports, last = {}, {}   # server -> {volume: class}; server -> the class it last reported
-        for _, kind, server, vol, build, ok in sorted(events, key=lambda e: e[0]):
-            if kind == 'retire':
-                reports[server], last[server] = {}, None
-            elif kind == 'leave':
-                for srv, rep in reports.items():
-                    if vol in rep and (server is None or srv == server):
-                        del rep[vol]
-            elif kind in ('leave_maybe', 'delete_maybe'):
-                # Perhaps landed: an old report there may be gone (expired
-                # or deleted), so it is no longer known old.
-                for srv, rep in reports.items():
-                    if rep.get(vol) == 'old' and (server is None or srv == server):
-                        rep[vol] = 'maybe'
-                        last[srv] = combine(rep.values())
-            elif kind == 'delete':
-                for srv, rep in reports.items():
-                    if vol in rep:
-                        del rep[vol]
-                        last[srv] = combine(rep.values()) if rep else None
-            elif kind == 'report_new':
-                for srv, rep in reports.items():
-                    if vol in rep:
-                        rep[vol] = 'new'
-                        last[srv] = combine(rep.values())
-            else:
-                if ok:
-                    # An ok start elsewhere relocated the volume: its report
-                    # left the server it ran on. A failed, unknown or open
-                    # attempt proves no relocation: the report stays there
-                    # and the attempt's target gets its own (maybe) below.
-                    for srv, rep in reports.items():
-                        if srv != server and vol in rep:
-                            del rep[vol]
-                rep = reports.setdefault(server, {})
-                prev = rep.get(vol)
-                if ok and old is not None and build == old:
-                    cls = 'old'
-                elif ok and new is not None and build == new:
-                    cls = 'new'
-                elif not ok and old is not None and build == old and prev == 'old':
-                    cls = 'old'
-                else:
-                    cls = 'maybe'
-                rep[vol] = cls
-                last[server] = combine(rep.values())
-        return ({x for x, v in last.items() if v == 'old'}, {x for x, v in last.items() if v == 'maybe'})
+    window = PRODUCT.FRESHNESS_WINDOW_NS
 
-    def last_old(seq):
-        """The servers known to have last reported level 0 at seq
-        (last_levels)."""
-        return last_levels(seq)[0]
+    def finalize_blockers(seq):
+        """The servers that block a finalize invoked at seq, by the
+        history, as (definite, maybe). The product (finalizeCheck,
+        INV-FMT-FINALIZE-001) blocks only on a FRESH report below level 1
+        of a process holding a volume; a held volume with no report or a
+        stale one, a host with no report and an old process holding nothing
+        are listed and do not block. A report is fresh for the freshness
+        window after the process's last heartbeat (FRESHNESS_WINDOW_NS).
+        Per volume, its old-build holder processes:
+        - an ok old-build start whose process the history does not end
+          runs and reports level 0 fresh: definite when the start lies
+          after the master's last start (it got its assignment from that
+          master, which so holds its report); a master started since holds
+          no report of it until its next heartbeat, and no typed record
+          shows that report arriving: maybe;
+        - such a process ended (an ok kill, stop, move, forced move that is
+          not a dry run, delete, or a later ok start of the volume) stops
+          reporting at the end's completion: maybe while the finalize lies
+          within the window after it, else not blocking; a master start
+          between the end and the finalize clears the reports: not
+          blocking;
+        - an end answered unknown (or not at all) may not have ended it:
+          maybe;
+        - an old-build start that failed (its exit recorded) may have
+          reported before it exited: maybe within the window after its
+          completion, else not blocking; one that answered unknown with no
+          exit record may still run and report: maybe, however long ago;
+        - only an ok master start (a proven new incarnation) clears the
+          reports; a refused or unknown restart clears nothing, but an
+          unknown one may have installed a master with no reports: a
+          running old holder started before it is maybe, until a later ok
+          start of it;
+        - an ok retire of the server after the start clears its reports.
+        A new-build process reports level 1 and never blocks."""
+        t_of = {r['seq']: r.get('mono_ns') for r in recs}
+        t_fin = t_of.get(seq)
+        last_master = max([m for m in master_starts if m < seq], default=0)
+        last_uncertain = max([m for m in master_uncertain if m < seq], default=0)
+        definite, maybe = set(), set()
+        for idx, (vol, inv, comp, server, build) in enumerate(ext):
+            if inv['seq'] >= seq or not server or old is None or build != old:
+                continue
+            if comp is not None and comp['outcome'] == 'refused':
+                continue
+            if any(r_server == server and inv['seq'] < r_seq < seq for r_seq, r_server in retires):
+                continue
+            started_ok = comp is not None and comp['outcome'] == 'ok' and comp['seq'] < seq
+            if not started_ok:
+                # Only a proven end (the launcher's exit record) starts the
+                # freshness clock; with none the process may still run and
+                # report: maybe, however long ago.
+                st = ((comp or {}).get('result') or {}).get('exit_status') if comp is not None and comp['seq'] < seq else None
+                if not isinstance(st, int) or isinstance(st, bool):
+                    maybe.add(server)
+                    continue
+                t_end = t_of.get(comp['seq'])
+                if (t_end is None or t_fin is None or t_fin - t_end < window) and not last_master > comp['seq']:
+                    maybe.add(server)
+                continue
+            # The process's end, if the history shows one before seq.
+            end, end_maybe = None, False
+            nxt = next((i2 for v2, i2, c2, _, _ in ext[idx + 1:] if v2 == vol and i2['seq'] < seq and c2 is not None and c2['outcome'] == 'ok'), None)
+            for i2, c2 in ops_:
+                if not (comp['seq'] < i2['seq'] < seq):
+                    continue
+                v2 = i2.get('volume') or (i2.get('args') or {}).get('volume')
+                if v2 != vol or i2['verb'] not in ('kill', 'stop', 'move', 'force_move', 'delete'):
+                    continue
+                if i2['verb'] == 'force_move' and (i2.get('args') or {}).get('dry_run') is not False:
+                    continue
+                if c2 is not None and c2['outcome'] == 'refused':
+                    continue
+                if c2 is not None and c2['outcome'] == 'ok' and c2['seq'] < seq:
+                    end = c2
+                    break
+                end_maybe = True
+            if end is None and nxt is not None:
+                end = next((c2 for i2, c2 in ops_ if i2 is nxt), None)
+            if end is None:
+                # Running. A master started since the old holder's start holds
+                # no report of it until its next heartbeat (finalizeCheck lists
+                # a held volume with no report, not blocking), and no typed
+                # record shows that report arriving: maybe. An ok start after
+                # the master's last start got its assignment from that master,
+                # which so holds its report: definite.
+                # A master restart answered unknown since may likewise have
+                # installed a master with no reports: maybe.
+                (maybe if end_maybe or last_master > inv['seq'] or last_uncertain > inv['seq'] else definite).add(server)
+                continue
+            if last_master > end['seq']:
+                continue
+            t_end = t_of.get(end['seq'])
+            if t_end is None or t_fin is None or t_fin - t_end < window:
+                maybe.add(server)
+        return definite, maybe - definite
 
     def running_old(seq):
         """The servers where an old holder runs at seq, by the history:
@@ -5441,12 +5517,12 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             elif comp['outcome'] == 'ok':
                 notes.append(Note('finalize seq %d: already at level 1' % inv['seq']))
             continue
-        olds, maybes = last_levels(inv['seq'])
+        olds, maybes = finalize_blockers(inv['seq'])
         if named_hosts is not None:
             named = set(named_hosts)
             missing = sorted(olds - named)
             if missing:
-                f.append('finalize seq %d refused without naming the old host(s) %s, last reported at level 0 (it named %s)'
+                f.append('finalize seq %d refused without naming the host(s) %s, whose old holder serves a volume there (it named %s)'
                          % (inv['seq'], ', '.join(missing), ', '.join(sorted(named)) or 'none'))
             elif olds:
                 judged6[0] += 1
@@ -5462,11 +5538,13 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
             if res.get('already') is True:
                 f.append('finalize seq %d answered already at level 1 before any finalize of this run raised it' % inv['seq'])
             if olds:
-                f.append('finalize seq %d answered ok with the old host(s) %s, last reported at level 0 (serving or idle, not retired): '
-                         'a host that does not read level 1 kept' % (inv['seq'], ', '.join(sorted(olds))))
+                f.append('finalize seq %d answered ok with the host(s) %s, whose old holder serves a volume there: '
+                         'a process that does not read level 1 kept' % (inv['seq'], ', '.join(sorted(olds))))
             for m in sorted(maybes):
-                unknown.append(Coverage('finalize seq %d answered ok with %s registered, whose latest old-build start failed or answered '
-                                        'unknown: whether it reported level 0 is not known' % (inv['seq'], m), 'unknown_unobserved'))
+                unknown.append(Coverage('finalize seq %d answered ok with %s, whose old-build holder ended (or may have) within the '
+                                        'freshness window, answered unknown, or runs since before a master restart (the restarted '
+                                        'master may not hold its report yet): whether its level-0 report was still fresh is not known'
+                                        % (inv['seq'], m), 'unknown_unobserved'))
     if fin_ok is None:
         cov.append(Coverage('row 6 not exercised: no finalize answered ok'))
         return
@@ -5503,7 +5581,7 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
         vol = inv.get('volume')
         dry = args.get('dry_run') is True
         if target not in running_old(inv['seq']):
-            if target in old_servers(inv['seq']) or target in last_old(inv['seq']):
+            if target in old_servers(inv['seq']):
                 notes.append(Note('%s seq %d of %s to %s, an old host with no old holder running there by the history: placement reads only '
                                   'live reports (an emptied host\'s expire; one not reported to this master is placeable, product #942), '
                                   'not judged' % (inv['verb'], inv['seq'], vol, target)))
