@@ -23,6 +23,22 @@ class RGHist:
 
     def __init__(self):
         self.recs = []
+        self.started = False
+
+    def start(self):
+        """The sampler's start record (its scope begins here)."""
+        t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start', 'mono_ns': t,
+                   'result': {'until': ['gen_coverage', 'session_end']}})
+        self.started = True
+        return self
+
+    def session(self, stop):
+        """A session_end record (stopped_by stop) at the history's current end."""
+        t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'session_end', 'volume': 'sv', 'mono_ns': t,
+                   'result': {'outcome': 'ok' if stop != 'the session bound' else 'unknown', 'stopped_by': stop}})
+        return self
 
     def _add(self, r):
         r['seq'] = len(self.recs) + 1
@@ -40,6 +56,8 @@ class RGHist:
         alone, and the sample's own fields ('state', 'pid', ...) as f."""
         per_owner = per_owner or {}
         owner = [None]
+        if not self.started:
+            self.start()
 
         def val(name, t, default):
             f = per_owner.get(owner[0], {}).get(name, series.get(name))
@@ -422,6 +440,36 @@ class RGCapped(unittest.TestCase):
         v = rg(RGHist().run(24, **dict(self.base, rss=lambda t: int(30 * MiB + 5 * MiB * t))).end(stopped_by='duration'))
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertIn('capped', ' '.join(v['findings']))
+
+
+class RGCappedOccurrence(unittest.TestCase):
+    """Every awaited activity's end record in the sampler's scope (from its
+    start record) is judged, not only the last of its verb: a hard-bound
+    stop is kept whatever record of the same verb follows. An activity that
+    ended before the sampler started is not one it waited for."""
+
+    base = RGRefined.base
+
+    def capped(self, v):
+        return [f for f in v['findings'] if 'capped' in f and 'session_end' in f]
+
+    def test_red_capped_then_normal_session_stays_capped(self):
+        h = RGHist().run(24, **self.base).session('the session bound').end(session_stop='planned duration')
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(self.capped(v), v)
+
+    def test_normal_then_capped_session_is_capped(self):
+        h = RGHist().run(24, **self.base).session('planned duration').end(session_stop='the session bound')
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(self.capped(v), v)
+
+    def test_an_unrelated_earlier_activity_is_out_of_scope(self):
+        h = RGHist().session('the session bound').start().run(24, **self.base).end()
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
 
 
 class RGUnreadLate(unittest.TestCase):

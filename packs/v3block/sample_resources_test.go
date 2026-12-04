@@ -662,6 +662,16 @@ func TestSampleResourcesVolumeListingsAreBounded(t *testing.T) {
 // itself, through python). It returns RG's result.
 func sampleRG(t *testing.T, node *sampleNode, ticks int, perTick func(node *sampleNode, tick int)) map[string]any {
 	t.Helper()
+	return sampleRGWith(t, node, ticks, perTick, nil, func(h *tr.History) {
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_coverage"})
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv", Result: map[string]any{"outcome": "ok", "stopped_by": "planned duration"}})
+	})
+}
+
+// sampleRGWith is sampleRG with the history's records before the sampler
+// starts (pre) and the activities' end records at the last tick (ends).
+func sampleRGWith(t *testing.T, node *sampleNode, ticks int, perTick func(node *sampleNode, tick int), pre, ends func(h *tr.History)) map[string]any {
+	t.Helper()
 	py := ""
 	for _, c := range []string{"python3", "python"} {
 		if p, err := exec.LookPath(c); err == nil && exec.Command(p, "-c", "print(1)").Run() == nil {
@@ -672,10 +682,9 @@ func sampleRG(t *testing.T, node *sampleNode, ticks int, perTick func(node *samp
 	if py == "" {
 		t.Skip("no python to run the checker")
 	}
-	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "3600"}, nil, func(h *tr.History, tick int) {
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "3600"}, pre, func(h *tr.History, tick int) {
 		if tick == ticks {
-			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_coverage"})
-			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv", Result: map[string]any{"outcome": "ok", "stopped_by": "planned duration"}})
+			ends(h)
 			return
 		}
 		if perTick != nil {
@@ -787,5 +796,65 @@ func TestSampleResourcesFailedEnumerationThroughRG(t *testing.T) {
 	n.ledgerFail = true
 	if v := sampleRG(t, n, 80, nil); v["verdict"] != "UNKNOWN" || !strings.Contains(fmt.Sprint(v["findings"]), "ledger") {
 		t.Fatalf("the ledger never read: %v %v", v["verdict"], v["findings"])
+	}
+}
+
+// The sampler records its start (resource_sampling_start, with the verbs it
+// waits for) before its first sample: RG's scope for the activities it
+// waited for begins there.
+func TestSampleResourcesRecordsItsStart(t *testing.T) {
+	_, recs, err := sampleRun(t, sampleHost(), map[string]string{"duration_seconds": "1"}, func(h *tr.History) {
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv"})
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := -1
+	for i, r := range recs {
+		if r.Verb == "resource_sample" {
+			first = i
+			break
+		}
+	}
+	at := -1
+	for i, r := range recs {
+		if r.Verb == "resource_sampling_start" {
+			at = i
+			if u, _ := r.Result["until"].([]any); len(u) != 2 {
+				t.Errorf("the start record's until: %v", r.Result["until"])
+			}
+			break
+		}
+	}
+	if at < 1 || first < 0 || at > first {
+		t.Fatalf("resource_sampling_start at %d, the first sample at %d: the start is recorded after the earlier records and before any sample", at, first)
+	}
+}
+
+// Through the real sampler and RG: a session ended by its hard bound, then
+// a later normal session_end, stays capped; a session that ended by its
+// bound before the sampler started is not one it waited for.
+func TestSampleResourcesAwaitedCapThroughRG(t *testing.T) {
+	capped := func(v map[string]any) []any {
+		c, _ := v["coverage"].(map[string]any)["capped"].([]any)
+		return c
+	}
+	bound := func(h *tr.History) {
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv", Result: map[string]any{"outcome": "unknown", "stopped_by": "the session bound"}})
+	}
+	normal := func(h *tr.History) {
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_coverage"})
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv", Result: map[string]any{"outcome": "ok", "stopped_by": "planned duration"}})
+	}
+	v := sampleRGWith(t, sampleHost(), 4, nil, nil, func(h *tr.History) { bound(h); normal(h) })
+	if c := capped(v); len(c) == 0 || !strings.Contains(fmt.Sprint(c), "session_end") {
+		t.Errorf("capped then normal: capped %v: a hard-bound stop is kept whatever follows (RG %v)", c, v["verdict"])
+	}
+	if v["verdict"] == "PASS" {
+		t.Errorf("capped then normal: RG PASS")
+	}
+	v = sampleRGWith(t, sampleHost(), 4, nil, bound, normal)
+	if c := capped(v); len(c) != 0 {
+		t.Errorf("an earlier activity, ended before the sampler started: capped %v", c)
 	}
 }
