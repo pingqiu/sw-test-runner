@@ -214,8 +214,9 @@ class RGRefined(unittest.TestCase):
         # Two holders (one judged over 24 h, one only 1.5 h) and two volumes.
         h = RGHist().run(24, holders=('blockvolume-a-sv',), volumes=('sv', 'v01'), **self.base)
         short = RGHist().run(1.5, holders=('blockvolume-a-v02',), volumes=(), **self.base)
-        for r in short.recs:
-            h._add(dict(r))
+        last = h.recs[-1]['mono_ns']
+        for r in short.recs:   # after the long run on the history's clock
+            h._add(dict(r, mono_ns=last + r['mono_ns']))
         v = rg(h.end())
         self.assertEqual(v['verdict'], 'PASS', v)
         cov = v['coverage']

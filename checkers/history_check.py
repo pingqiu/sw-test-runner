@@ -520,21 +520,28 @@ code is 0 only when every checker passes.
       on the history's clock (a null is not a sample). The first hour of a
       series is its warm-up and is not judged; a series is judged with at
       least RG_MIN_POINTS points over RG_MIN_SPAN_H hours after it, else it
-      is noted not judged (too few samples). The judged span is cut into 4 h
-      windows counted back from its last point (a part shorter than 4 h at
-      its start is no window). Rule slope: the least-squares slope per hour
-      and the max are reported; UNBOUNDED (FAIL) when the slope is above
-      the bound AND the last window's mean is above every earlier window's
-      mean (a series that levels off is bounded; with no earlier window the
-      slope alone decides). Rule drain: the floor and top are the judged
-      span's min and max, and every window holds a point within the bound
-      (a fraction of top - floor) above the floor, else FAIL (never
-      drained in that window); a window without a point is not judged.
-      The cap: every sample's allocated bytes at most its apparent bytes,
-      else FAIL. FAIL on any finding; else UNKNOWN when some series name has
-      no judged series at all (or no sample was recorded): never PASS on
-      too few samples; else PASS. judged counts the series judged. RG gates
-      a run only where a scenario names it in --checkers (NAMED_ONLY).
+      is noted not judged (too few samples). Rule slope: the least-squares
+      slope per hour over the judged span, the slope over its last 8 h (two
+      4 h windows) and the max are reported; UNBOUNDED (FAIL) when the
+      whole-span slope is above the bound AND the last 8 h's slope is still
+      above half of it (a series that levels off has a late slope near 0;
+      one early high window cannot excuse a steady leak). Rule drain: the
+      judged span is cut into 4 h windows counted back from its last point
+      (a part shorter than 4 h at its start is no window); the floor and top
+      are the span's min and max, and every window holds a point within the
+      bound (a fraction of top - floor) above the floor, else FAIL (never
+      drained in that window); a window without a point is not judged. The
+      cap: every sample's allocated bytes at most its apparent bytes plus
+      one filesystem block (the sample's block size, else the reader's
+      default, said), else FAIL. The result's coverage gives, per series
+      name, the judged series, their owners and the series too short to
+      judge (a note per name: n = 1 is a claim about one process), and
+      what the run does not sample at all (the reader's
+      RESOURCE_NOT_SAMPLED, named "not covered by this run"). FAIL on any
+      finding; else UNKNOWN when some series name has no judged series at
+      all (or no sample was recorded): never PASS on too few samples; else
+      PASS. judged counts the series judged. RG gates a run only where a
+      scenario names it in --checkers (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
 args fault_key, resource, vm_id), never a record kind of its own. A fault is
@@ -5672,7 +5679,9 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
 RG_WARMUP_H = 1.0    # the first hour of each series: not judged
 RG_MIN_SPAN_H = 2.0  # a series is judged with this many hours after its warm-up
 RG_MIN_POINTS = 8    # and at least this many points
-RG_WINDOW_H = 4.0    # the plateau test's and the drain rule's window
+RG_WINDOW_H = 4.0    # the drain rule's window
+RG_LATE_H = 8.0      # the late slope's span: the last 8 h (two windows)
+RG_LATE_FRACTION = 0.5   # a series still grows when its late slope is above this fraction of the bound
 
 
 def _rg_slope(pts):
@@ -5712,8 +5721,8 @@ def rg(recs):
     f, notes, short = [], [], []
     series = {}   # (name, owner) -> [(hours, value)]
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
-    ckind, cowner, calloc, capp = PRODUCT.RESOURCE_CAP
-    over_cap = {}
+    ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
+    over_cap, assumed_block = {}, set()
     for r in samples:
         res = r.get('result') or {}
         t = r['mono_ns'] / 3.6e12
@@ -5721,14 +5730,23 @@ def rg(recs):
             v = res.get(field)
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
                 series.setdefault((name, res.get(owner_f)), []).append((t, v))
-        a, p = res.get(calloc), res.get(capp)
-        if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)) and a > p:
-            over_cap.setdefault(res.get(cowner), []).append((r['seq'], a, p))
+        a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
+        if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
+            # One filesystem block of slack: the sample's block size, else the default (said).
+            if not (isinstance(b, int) and not isinstance(b, bool) and b > 0):
+                b = cblock_default
+                assumed_block.add(res.get(cowner))
+            if a > p + b:
+                over_cap.setdefault(res.get(cowner), []).append((r['seq'], a, p, b))
     for owner, bad in sorted(over_cap.items(), key=lambda x: str(x[0])):
-        seq, a, p = bad[0]
-        f.append(('%s: the store file allocated beyond its size in %d sample(s), first seq %d: allocated %d bytes, apparent %d'
-                         % (owner, len(bad), seq, a, p)))
-    judged = {name: 0 for name in spec}
+        seq, a, p, b = bad[0]
+        f.append('%s: the store file allocated beyond its size and one %d-byte block in %d sample(s), first seq %d: allocated %d bytes, '
+                 'apparent %d' % (owner, b, len(bad), seq, a, p))
+    if assumed_block:
+        notes.append(Note('the store cap\'s one-block slack: no filesystem block size recorded for %s: %d assumed'
+                          % (', '.join(sorted(str(o) for o in assumed_block)), cblock_default)))
+    judged = {name: [] for name in spec}       # name -> the owners of its judged series
+    not_judged = {name: 0 for name in spec}
     for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
         _, _, _, _, rule, bound, unit = spec[name]
         pts.sort()
@@ -5736,51 +5754,70 @@ def rg(recs):
         span = post[-1][0] - post[0][0] if post else 0.0
         what = '%s %s' % (name, owner)
         if len(post) < RG_MIN_POINTS or span < RG_MIN_SPAN_H - 1e-9:
+            not_judged[name] += 1
             short.append('%s: %d sample(s) over %.1f h after its %g h warm-up: fewer than RG judges (%d over %g h): not judged'
                          % (what, len(post), span, RG_WARMUP_H, RG_MIN_POINTS, RG_MIN_SPAN_H))
             continue
-        windows = _rg_windows(post)
         hours = 'hours %.1f-%.1f' % (post[0][0], post[-1][0])
         if rule == 'slope':
             slope, top = _rg_slope(post), max(v for _, v in post)
-            means = [sum(w) / len(w) for w in windows if w]
-            rising = all(means[0] > m for m in means[1:]) if means else True
-            judged[name] += 1
-            if slope > bound and rising:
-                f.append(('UNBOUNDED: %s: slope %s/h over %s, above %s/h, and the last %g h window\'s mean above every earlier '
-                                 'window\'s (means, last first: %s); max %s' % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit),
-                                                                                RG_WINDOW_H, ', '.join(_rg_amount(m, unit) for m in means),
-                                                                                _rg_amount(top, unit))))
+            late = [(t, v) for t, v in post if t >= post[-1][0] - RG_LATE_H]
+            late_slope = _rg_slope(late) if len(late) > 1 else 0.0
+            judged[name].append(owner)
+            if slope > bound and late_slope > bound * RG_LATE_FRACTION:
+                f.append('UNBOUNDED: %s: slope %s/h over %s, above %s/h, and still %s/h over the last %g h (above %s/h); max %s'
+                         % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
+                            _rg_amount(bound * RG_LATE_FRACTION, unit), _rg_amount(top, unit)))
             else:
-                notes.append(Note('%s: slope %s/h over %s (bound %s/h), max %s%s' % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit),
-                                                                                   _rg_amount(top, unit), '' if slope <= bound else ': levels off')))
+                notes.append(Note('%s: slope %s/h over %s (bound %s/h), %s/h over the last %g h, max %s%s'
+                                  % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
+                                     _rg_amount(top, unit), '' if slope <= bound else ': levels off')))
         elif rule == 'drain':
+            windows = _rg_windows(post)
             vals = [v for _, v in post]
             floor, top = min(vals), max(vals)
             band = floor + bound * (top - floor)
             if not windows or any(not w for w in windows):
+                not_judged[name] += 1
                 short.append('%s: a %g h window without a sample over %s: the drain rule not judged' % (what, RG_WINDOW_H, hours))
                 continue
-            judged[name] += 1
+            judged[name].append(owner)
             stuck = [i for i, w in enumerate(windows) if not any(v <= band for v in w)]
             if stuck:
-                f.append(('%s: never drained to within %g%% of its range above its floor (%s, top %s: at most %.4g %s) in %d of %d '
-                                 '%g h window(s), the last first: %s' % (what, bound * 100, floor, top, band, unit, len(stuck), len(windows),
-                                                                         RG_WINDOW_H, ', '.join(str(i + 1) for i in stuck))))
+                f.append('%s: never drained to within %g%% of its range above its floor (%s, top %s: at most %.4g %s) in %d of %d '
+                         '%g h window(s), the last first: %s' % (what, bound * 100, floor, top, band, unit, len(stuck), len(windows),
+                                                                 RG_WINDOW_H, ', '.join(str(i + 1) for i in stuck)))
             else:
                 notes.append(Note('%s: drained to within %g%% of its range above its floor (%s, top %s) in each of %d %g h window(s) over %s'
                                   % (what, bound * 100, floor, top, len(windows), RG_WINDOW_H, hours)))
-    total = sum(judged.values())
-    notes += [Note(s) for s in short]
+    total = sum(len(o) for o in judged.values())
+    # The coverage behind the verdict: per series name, the judged series and
+    # their owners, and the series too short to judge; and what the run does
+    # not sample at all.
+    not_covered = dict(getattr(PRODUCT, 'RESOURCE_NOT_SAMPLED', ()))
+    coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
+                for name in spec}
+    coverage['not_covered'] = not_covered
+    cov_notes = []
+    for name in spec:
+        c = coverage[name]
+        if c['judged']:
+            cov_notes.append(Note('coverage: %s judged on %d series (%s)%s%s' % (
+                name, c['judged'], ', '.join(c['owners']),
+                ': n = 1, a claim about that one owner' if c['judged'] == 1 else '',
+                '; %d shorter series not judged' % c['not_judged'] if c['not_judged'] else '')))
+    cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
+    notes = cov_notes + notes + [Note(s) for s in short]
     if f:
-        return {'verdict': 'FAIL', 'findings': f + notes, 'judged': total}
+        return {'verdict': 'FAIL', 'findings': f + notes, 'judged': total, 'coverage': coverage}
     if not samples:
-        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')]}
-    missing = [n for n, k in judged.items() if not k]
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
+                'coverage': coverage}
+    missing = [n for n in spec if not judged[n]]
     if missing:
-        return {'verdict': 'UNKNOWN', 'judged': total,
+        return {'verdict': 'UNKNOWN', 'judged': total, 'coverage': coverage,
                 'findings': [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in missing] + notes}
-    return {'verdict': 'PASS', 'findings': notes, 'judged': total}
+    return {'verdict': 'PASS', 'findings': notes, 'judged': total, 'coverage': coverage}
 
 
 CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}

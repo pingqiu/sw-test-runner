@@ -1417,7 +1417,8 @@ _MiB = 1 << 20
 # every 4 h window the series comes back within the bound (a fraction of its
 # range above its floor) at least once. The bounds are the soak's predicted
 # slopes, twice over: RSS and heap in use 2 MiB/h, open FDs 2/h, OS threads
-# 1/h, objects per volume 20/h; the WAL's span drains to within 10% of its
+# 1/h, objects per volume 20/h (a slope rule FAILs only while the last 8 h
+# still grow at half the bound); the WAL's span drains to within 10% of its
 # range above its floor in every 4 h window.
 RESOURCE_SERIES = (
     ('holder', 'holder', 'rss', 'rss_bytes', 'slope', 2 * _MiB, 'bytes'),
@@ -1427,9 +1428,18 @@ RESOURCE_SERIES = (
     ('holder', 'holder', 'wal', 'wal_retained_lsns', 'drain', 0.10, 'LSNs'),
     ('volume', 'volume', 'objects', 'objects', 'slope', 20, 'objects'),
 )
-# A holder's store file is never allocated beyond its apparent size: (record
-# kind, the owner field, the allocated field, the apparent field).
-RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_bytes')
+# A holder's store file is never allocated beyond its apparent size and one
+# filesystem block (a size not block-aligned allocates its last block whole):
+# (record kind, the owner field, the allocated field, the apparent field, the
+# field of the filesystem's block size, the block size assumed when the sample
+# records none).
+RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_bytes', 'store_block_bytes', 4096)
+# What the sampler does not sample, each with why: a growth there goes
+# unseen, and RG names it "not covered by this run".
+RESOURCE_NOT_SAMPLED = (
+    ('blockmaster', 'the sampler records the holders and the volumes only; in a run with master outages it restarts every few '
+                    'minutes, so no incarnation could be judged'),
+)
 
 
 # --- named product tests (GT) ----------------------------------------------
