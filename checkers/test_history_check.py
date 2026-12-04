@@ -6622,9 +6622,12 @@ class C5SnapshotOperationRecords(unittest.TestCase):
         below = FILES + [OPINDEX] + [op(n) for n in range(1, 4096)]
         self.assert_verdict(self.pair(below, [x for x in below if x != op(1)] + [op(4096)]), 'FAIL')   # below capacity: nothing retires
 
-    def test_two_new_ids_between_one_pair_add_two(self):
+    def test_two_new_ids_between_one_pair_add_two_consecutive(self):
         self.assert_verdict(self.run_c5(('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, SD_REFUSED,
                                         ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2, OP3], WS)), 'PASS')
+        for added in ([OP2, op(4)], [OP3, op(4)], [OP2]):
+            self.assert_verdict(self.run_c5(('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, SD_REFUSED,
+                                            ('obs', 'v1', 9, FILES + [OPINDEX, OP1] + added, WS)), 'FAIL', 'a VIOLATION')
 
     # (b) a same-id retry or a refusal before admission: nothing may change
     def test_a_same_id_retry_adds_nothing(self):
@@ -6633,18 +6636,30 @@ class C5SnapshotOperationRecords(unittest.TestCase):
         base = FILES + [OPINDEX, OP1]
         steps = (('obs', 'v1', 9, FILES, WS), first, ('obs', 'v1', 9, base, WS), again)
         self.assert_verdict(self.run_c5(*(steps + (('obs', 'v1', 9, base, WS),)), code='snapshot_limit'), 'PASS')
-        self.assert_verdict(self.run_c5(*(steps + (('obs', 'v1', 9, base + [OP2], WS),)), code='snapshot_limit'), 'FAIL', 'a retry of operation id')
+        # a receipt added beside no admitted new id: a torn admission a retry completed, never a pass
+        v = self.run_c5(*(steps + (('obs', 'v1', 9, base + [OP2], WS),)), code='snapshot_limit')
+        self.assert_verdict(v, 'UNKNOWN', 'no refused request between them admitted a new operation id')
+        self.assertIn('a retry of operation id', json.dumps(v))
+        # a removal beside it is still a violation
+        self.assert_verdict(self.run_c5(*(steps + (('obs', 'v1', 9, FILES + [OPINDEX, OP2], WS),)), code='snapshot_limit'), 'FAIL', 'a VIOLATION')
 
     def test_a_refusal_before_admission_adds_nothing(self):
-        for code in ('volume_deleting', 'bad_request', 'operation_capacity'):
-            self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], code=code), 'FAIL', 'before admission')
+        for code in ('volume_deleting', 'bad_request', 'operation_capacity', 'invalid_name', 'invalid_label', 'invalid_class'):
+            # nothing changed: passes (the old rule); a receipt added: UNKNOWN, never a pass; a removal: FAIL
+            self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1], code=code), 'PASS')
+            v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], code=code)
+            self.assert_verdict(v, 'UNKNOWN', 'no refused request between them admitted a new operation id')
+            self.assertIn('before admission', json.dumps(v))
+            self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX], code=code), 'FAIL', 'a VIOLATION')
 
     def test_layout_refused_on_a_deleting_volume_is_before_admission(self):
         def deleting(recs):
             for r in recs:
                 if r['kind'] == 'observe' and r.get('volume') == 'v1':
                     r['result']['head']['state'] = 'deleting'
-        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], patch=deleting), 'FAIL', 'with HEAD deleting')
+        v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], patch=deleting)
+        self.assert_verdict(v, 'UNKNOWN', 'no refused request between them admitted a new operation id')
+        self.assertIn('with HEAD deleting', json.dumps(v))
 
     # unknown, never a pass
     def test_a_refusal_whose_admission_is_not_known_is_unknown(self):
