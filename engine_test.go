@@ -2,6 +2,7 @@ package testrunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -1310,5 +1311,65 @@ func TestEngine_IgnoredOrCleanupCapIsCapped(t *testing.T) {
 	scenario := &Scenario{Name: "clean", Timeout: Duration{10 * time.Second}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "mark", IgnoreError: true, Timeout: "5s"}}}, {Name: "cleanup", Always: true, Actions: []Action{{Action: "mark", Timeout: "5s"}}}}}
 	if result := NewEngine(capRegistry(&marks), nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}); result.Status != StatusPass || result.Capped {
 		t.Errorf("clean: status %s capped %v error %q", result.Status, result.Capped, result.Error)
+	}
+}
+
+// The cause that ends a bound first decides whether it is the run's own
+// cap, never the parent's state when the step returns: an own cap stays
+// one when the caller cancels afterwards, and a caller's bound that ends
+// first (its deadline, or its own cause) is never labelled the step's or
+// the scenario's cap; such a run is not PASS either.
+func TestEngine_CapCauseIsTheWinningBound(t *testing.T) {
+	errBudget := errors.New("the caller's budget ran out")
+	quiet := func(string, ...interface{}) {}
+	type parentFn func() (context.Context, context.CancelCauseFunc)
+	withCancel := func() (context.Context, context.CancelCauseFunc) {
+		return context.WithCancelCause(context.Background())
+	}
+	withDeadline := func(cause error) parentFn {
+		return func() (context.Context, context.CancelCauseFunc) {
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, cause)
+			return ctx, func(error) { cancel() }
+		}
+	}
+	cases := []struct {
+		name          string
+		scenarioCap   time.Duration
+		stepCap       string
+		parent        parentFn
+		cancelAfter   error // the handler cancels the caller with this cause after its own bound fired
+		capped        bool
+		errorContains string
+	}{
+		{"own step cap, then the caller cancels", 0, "150ms", withCancel, context.Canceled, true, "capped: timed out after 150ms"},
+		{"own step cap, then the caller cancels with its cause", 0, "150ms", withCancel, errBudget, true, "capped: timed out after 150ms"},
+		{"own scenario cap, then the caller cancels", 150 * time.Millisecond, "", withCancel, context.Canceled, true, "capped: the scenario's timeout"},
+		{"the caller's deadline before the step's and the scenario's", 10 * time.Second, "5s", withDeadline(nil), nil, false, "deadline exceeded"},
+		{"the caller's deadline with its cause before the own caps", 10 * time.Second, "5s", withDeadline(errBudget), nil, false, "the caller's budget ran out"},
+	}
+	for _, c := range cases {
+		parent, cancel := c.parent()
+		registry := NewRegistry()
+		registry.Register("swallow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+			select {
+			case <-ctx.Done():
+				if c.cancelAfter != nil {
+					cancel(c.cancelAfter)
+					<-parent.Done()
+				}
+				return map[string]string{"value": "stopped"}, nil
+			case <-time.After(10 * time.Second):
+				return nil, nil
+			}
+		}))
+		scenario := &Scenario{Name: "cause", Timeout: Duration{c.scenarioCap}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "swallow", Timeout: c.stepCap}}}}}
+		result := NewEngine(registry, nil).Run(parent, scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: quiet})
+		cancel(nil)
+		if result.Status == StatusPass || result.Capped != c.capped || !strings.Contains(result.Error, c.errorContains) {
+			t.Errorf("%s: status %s capped %v (want %v) error %q (want it to name %q)", c.name, result.Status, result.Capped, c.capped, result.Error, c.errorContains)
+		}
+		if !c.capped && strings.Contains(result.Error, "capped") {
+			t.Errorf("%s: a caller's bound labelled as the run's own cap: %q", c.name, result.Error)
+		}
 	}
 }
