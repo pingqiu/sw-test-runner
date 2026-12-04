@@ -1,4 +1,4 @@
-import json,os,re,shlex,subprocess,sys,time,urllib.request
+import http.client,json,os,re,shlex,socket,subprocess,sys,time,urllib.parse
 # HOLDERS OUT DURATION INTERVAL [METRICS_URL]: the storm's sampler. Every
 # INTERVAL seconds for DURATION seconds it appends one JSON line to OUT:
 #   host:    CPU busy share since the previous sweep, MemTotal, MemAvailable;
@@ -12,11 +12,14 @@ import json,os,re,shlex,subprocess,sys,time,urllib.request
 # Identity (proc_peak.py's rule): a holder's values are its own only while
 # its pid still has the recorded start time (/proc/PID/stat field 22) and is
 # the process listening on its status port; both are checked before the reads
-# and the start time again after them. Otherwise every value of that holder is
-# null with why. A value not read, not sent, or not valid is null with its why
-# under "absent"; never a zero.
+# and both again after them (a port handed to another process during the read
+# credits nothing). Otherwise, or when the check after cannot be made, every
+# value of that holder is null with why. A value not read, not sent, or not
+# valid is null with its why under "absent"; never a zero.
 # Each sweep (host, holders in order, filer) has the interval as its budget:
-# a read gets at most the budget left (2 s at most), holders not reached are
+# an HTTP read gets at most the budget left (2 s at most) in total, headers and
+# body (a body that keeps dribbling is cut at its deadline, and an answer
+# completed past it is not credited); holders not reached are
 # listed as skipped, and a sweep that overruns makes the next start at the
 # next interval boundary, the ones passed counted as missed (no catch-up).
 # The last line is {"end": true, "samples": N, "missed": M}. Exit 0 once the
@@ -39,6 +42,36 @@ def listener_pids(port,left):
     p=subprocess.run(cmd,capture_output=True,text=True,timeout=max(0.1,min(2.0,left)))
     if p.returncode!=0: raise OSError("listener read exit %d"%p.returncode)
     return set(re.findall(r"pid=([0-9]+)",p.stdout))
+
+def fetch(url,left):
+    """GET url within min(2 s, the budget left) in total: the deadline bounds
+    the connection, the headers and every body read, and an answer completed
+    past it is refused (no late credit)."""
+    end=time.monotonic()+min(2.0,left())
+    rem=lambda: end-time.monotonic()
+    if rem()<=0: raise TimeoutError("sweep budget spent")
+    u=urllib.parse.urlsplit(url)
+    c=http.client.HTTPConnection(u.netloc,timeout=max(0.01,rem()))
+    try:
+        c.request("GET",u.path+("?"+u.query if u.query else ""))
+        sock=c.sock  # the connection drops its reference on a closing answer; the response still reads it
+        if rem()<=0: raise TimeoutError("no answer within its deadline")
+        sock.settimeout(max(0.01,rem()))
+        resp=c.getresponse()
+        if resp.status!=200: raise OSError("HTTP %d"%resp.status)
+        body=[]
+        while True:
+            if rem()<=0: raise TimeoutError("the body did not complete within its deadline")
+            sock.settimeout(max(0.01,rem()))
+            b=resp.read1(65536)
+            if not b: break
+            body.append(b)
+        if rem()<0: raise TimeoutError("the answer completed past its deadline: not credited")
+        return b"".join(body)
+    except socket.timeout as e:
+        raise TimeoutError("not complete within its deadline (%s)"%e)
+    finally:
+        c.close()
 
 def cpu():
     f=[int(x) for x in read("stat").splitlines()[0].split()[1:]]
@@ -97,7 +130,7 @@ def holder(h,left,absent):
         if r[k] is None: absent[k]="not in /proc/%s/status"%pid
     try:
         if left()<=0: raise TimeoutError("sweep budget spent")
-        b=json.load(urllib.request.urlopen("http://%s/status/durable?volume=%s"%(h["status"],vol),timeout=max(0.05,min(2.0,left()))))
+        b=json.loads(fetch("http://%s/status/durable?volume=%s"%(h["status"],urllib.parse.quote(vol)),left))
         mine=[v for v in (b.get("Volumes") or []) if isinstance(v,dict) and v.get("VolumeID")==vol]
         if len(mine)!=1: raise ValueError("%d durable entries of %s"%(len(mine),vol))
         v=mine[0]
@@ -118,8 +151,10 @@ def holder(h,left,absent):
         absent["durable"]=type(e).__name__+": "+str(e)[:160]
     try:
         if start_of(pid)!=start: return none("pid %s changed during the read"%pid)
-    except (OSError,ValueError,IndexError) as e:
-        return none("/proc/%s after the read: %s"%(pid,e))
+        owners=listener_pids(port,max(0.1,left()))
+        if owners!={pid}: return none("status port %s was held by %s after the read, not the holder pid %s"%(port,sorted(owners) or "no process",pid))
+    except (OSError,ValueError,IndexError,subprocess.SubprocessError) as e:
+        return none("/proc/%s or its listener after the read: %s"%(pid,e))
     return r
 
 LINE=re.compile(r"^(SeaweedFS_filer[A-Za-z0-9_]*?)(_total|_bucket|_sum|_count)?(\{[^}]*\})?\s+(\S+)$")
@@ -129,7 +164,7 @@ def filer(left,absent):
         absent["filer"]="no metrics url"; return None
     try:
         if left()<=0: raise TimeoutError("sweep budget spent")
-        text=urllib.request.urlopen(metrics,timeout=max(0.05,min(2.0,left()))).read().decode("utf-8","replace")
+        text=fetch(metrics,left).decode("utf-8","replace")
     except Exception as e:
         absent["filer"]=type(e).__name__+": "+str(e)[:160]; return None
     fams={}

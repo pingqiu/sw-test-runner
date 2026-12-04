@@ -43,8 +43,18 @@ BUDGET_KEYS = {
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
+# Every line the checker answers, in its output.
+CHECKS = ("STORM-INT", "WRITE-P99", "WRITE-P999", "STALL", "CUT-WALL", "REFUSALS", "MASTER-RESTART", "RESTORE-COVERAGE",
+          "RSS", "RSS-GROWTH", "HOST-MEM", "HOST-CPU", "FILER-P99")
+
+
+class Unreadable(Exception):
+    """Evidence that cannot be read whole: every line is UNKNOWN."""
+
 
 def jsonl(path):
+    """The JSON lines of path. Only a last line cut short is dropped; a line
+    that is not JSON anywhere else makes the file unreadable."""
     out = []
     with open(path, encoding="utf-8") as f:
         lines = f.read().split("\n")
@@ -56,19 +66,23 @@ def jsonl(path):
         except ValueError:
             if i >= len(lines) - 2:  # a last line cut short
                 break
-            raise ValueError("%s line %d is not JSON" % (path, i + 1))
+            raise Unreadable("%s line %d is not JSON (a broken line inside the record)" % (path, i + 1))
     return out
 
 
 def by_seq(events):
     """The event record by sequence number: a line written twice (a retried
-    append) is one event; the record's order is the sequence."""
-    seen, out = set(), []
+    append) is one event, and the record's order is the sequence. The same
+    sequence number on two different events makes the record unreadable."""
+    seen, out = {}, []
     for e in events:
         k = e.get("seq")
         if k is not None and k in seen:
+            if json.dumps(e, sort_keys=True) != seen[k]:
+                raise Unreadable("event seq %s was written twice with different content" % k)
             continue
-        seen.add(k)
+        if k is not None:
+            seen[k] = json.dumps(e, sort_keys=True)
         out.append(e)
     return sorted(out, key=lambda e: (e.get("seq") is None, e.get("seq") or 0))
 
@@ -165,11 +179,14 @@ def check_latency(ledgers, window, b):
 def check_stall(ledgers, b):
     """The longest gap from one operation's start to the next one's
     acknowledgement, per guest worker (block writes; file work). A guest the
-    supervisor killed (a killed record), or a ledger ending with an intent
-    that has no outcome, had an operation that never returned: FAIL."""
+    supervisor killed (its end record says killed), or a ledger with an
+    intent that has no outcome, had an operation that never returned: FAIL.
+    A ledger without its end record is not final (its guest may still
+    write): UNKNOWN."""
     worst, at, stuck = 0.0, "", []
+    open_ = [vol for vol, recs in ledgers.items() if not recs or recs[-1].get("k") != "end"]
     for vol, recs in ledgers.items():
-        if any(r.get("k") == "killed" for r in recs):
+        if any(r.get("k") == "end" and r.get("op") == "killed" for r in recs):
             stuck.append("%s (the guest was killed)" % vol)
         resolved = {r.get("id") for r in recs if r.get("k") in ("block", "file", "delete", "failed")}
         stuck += ["%s %s %s" % (vol, r.get("op"), r.get("p")) for r in recs if r.get("k") == "begin" and r.get("id") not in resolved]
@@ -183,6 +200,8 @@ def check_stall(ledgers, b):
         return verdict(False, None, b["stall_s_max"], "operations that never returned: %s" % ", ".join(stuck[:10]))
     if not any(ledgers.values()):
         return unknown("no ledger")
+    if open_:
+        return unknown("ledgers without their end record (not final): %s" % ", ".join(open_[:10]))
     return verdict(worst <= b["stall_s_max"], worst, b["stall_s_max"], at)
 
 
@@ -199,7 +218,10 @@ def check_refusals(events, b):
     codes = {}
     for e in events:
         if e.get("result") == "refused":
-            code = next((c for c in ("cut_busy", "handles_full", "queue_full") if c in (e.get("detail") or "")), "other")
+            d = e.get("detail") or ""
+            # The driver's own refusals lead with their code; the product's are found in the detail.
+            code = next((c for c in ("pinned", "at_limit") if d.startswith(c + ":")), None) or \
+                next((c for c in ("cut_busy", "handles_full", "queue_full") if c in d), "other")
             codes[e.get("kind") + "/" + code] = codes.get(e.get("kind") + "/" + code, 0) + 1
     per = {}
     for e in snaps:
@@ -369,7 +391,11 @@ def main(argv):
     if missing:
         print("budgets lack: " + ", ".join(missing), file=sys.stderr)
         return 2
-    events, samples, ledgers = by_seq(jsonl(a.events)), jsonl(a.samples), ledger_records(a.ledgers)
+    try:
+        events, samples, ledgers = by_seq(jsonl(a.events)), jsonl(a.samples), ledger_records(a.ledgers)
+    except Unreadable as e:
+        print(json.dumps({"step": b.get("step"), "window": None, "checks": {k: unknown(str(e)) for k in CHECKS}}, sort_keys=True))
+        return 3
     window = storm_window(events)
     final = None
     if None not in (a.final_refused, a.final_unknown, a.final_volumes):
