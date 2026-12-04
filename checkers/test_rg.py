@@ -443,3 +443,25 @@ class RGUnreadLate(unittest.TestCase):
         self.assertGreater(got['last_8h']['fraction'], 0.09)
         self.assertLess(got['whole']['fraction'], 0.05)
         self.assertIn('over the last 8 h', ' '.join(v['findings']))
+
+
+class RGModernBlockSize(unittest.TestCase):
+    """A modern sample (one with a state) owes its measured block size: a
+    null is never the assumed 4096. Legacy samples (no state) keep the
+    named fallback."""
+
+    def test_red_modern_samples_without_a_block_size_are_no_cap_evidence(self):
+        h = RGHist().run(24, allocated=lambda t: 512 * MiB + 1024, **RGRefined.base)
+        for r in h.recs:
+            res = r['result']
+            if res.get('kind') == 'holder':
+                res['state'], res['store_block_bytes'], res['unread'] = 'active', None, ['store_block_bytes']
+        v = rg(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual(v['coverage']['store_cap']['judged'], 0)
+        self.assertIn('store_block_bytes', ' '.join(v['findings']))
+
+    def test_legacy_samples_keep_the_named_fallback(self):
+        v = rg(RGHist().run(24, allocated=lambda t: 512 * MiB + 4096, **RGRefined.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('legacy', ' '.join(v['findings']))

@@ -746,3 +746,24 @@ func TestSampleResourcesRecheckThroughRG(t *testing.T) {
 		t.Fatalf("a proven replacement every sample: %v %v", v["verdict"], v["findings"])
 	}
 }
+
+// Through RG: a store file allocated beyond its size by 1 KiB, with the
+// filesystem's block size unread, is no cap evidence: never PASS on an
+// assumed 4096 (UNKNOWN). With the block size read (512) the same sizes
+// FAIL the cap.
+func TestSampleResourcesUnreadBlockSizeThroughRG(t *testing.T) {
+	over := func(n *sampleNode) *sampleNode {
+		n.stats = "/w/vol/a-v01/v01.bin|536870912|1048578|512\n" // allocated = apparent + 1024
+		return n
+	}
+	n := over(sampleHost())
+	n.fsBlock = ""
+	if v := sampleRG(t, n, 80, nil); v["verdict"] != "UNKNOWN" {
+		t.Fatalf("allocated > apparent, the block size unread: %v %v", v["verdict"], v["findings"])
+	}
+	n = over(sampleHost())
+	n.fsBlock = "512\n"
+	if v := sampleRG(t, n, 80, nil); v["verdict"] != "FAIL" {
+		t.Fatalf("allocated > apparent + one 512-byte block: %v %v", v["verdict"], v["findings"])
+	}
+}
