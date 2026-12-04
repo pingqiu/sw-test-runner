@@ -3,11 +3,13 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -101,7 +103,7 @@ func TestStormTimedCommandWrapsAnAnswerWithoutANewline(t *testing.T) {
 // stormRunFor is a run over one volume whose snapshot deletes answer by name.
 func stormRunFor(keep, limit int, answer func(name string) (string, string)) *stormRun {
 	return &stormRun{s: &vsSet{Volumes: []vsVolume{{Name: "v001"}}}, counts: map[string]int{}, keep: keep, limit: limit,
-		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{},
+		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, maybe: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{},
 		deleter: func(_ *vsVolume, name string) (string, string) { return answer(name) }}
 }
 
@@ -567,10 +569,17 @@ func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
 			r.node = h
 			r.s.Volumes[0].Hosts = vsSpecHosts(20000, 1, "v001")
 			r.snapshot(context.Background(), 0, 1)
-			if len(r.pending) != 1 {
-				t.Fatalf("%d events", len(r.pending))
+			// One snapshot event; an unresolved one is then deleted by name.
+			var snaps []stormEvent
+			for _, ev := range r.pending {
+				if ev.Kind == "snapshot" {
+					snaps = append(snaps, ev)
+				}
 			}
-			e := r.pending[0]
+			if len(snaps) != 1 || r.pending[0].Kind != "snapshot" {
+				t.Fatalf("events %+v", r.pending)
+			}
+			e := snaps[0]
 			calls := max(c.attempts, 1)
 			if e.Result != c.result || e.Attempts != c.attempts || len(h.cmds) != calls || !reflect.DeepEqual(e.AttemptNs, c.walls) {
 				t.Fatalf("event %+v after %d calls; want %s, %d attempts, walls %v", e, len(h.cmds), c.result, c.attempts, c.walls)
@@ -590,5 +599,408 @@ func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
 				t.Fatalf("the later answer was not kept: %q", e.Detail)
 			}
 		})
+	}
+}
+
+// fakeOp is one create operation on the fake product: keyed by its volume
+// and request id, with its own durable receipt.
+type fakeOp struct {
+	name     string
+	instance string
+	sequence int
+	state    string // running, succeeded or refused
+	publish  int    // the tick a running create publishes at (0: never; it is refused at refuseAt)
+	refuseAt int    // the tick a running create is refused at (0: never)
+}
+
+// productSnaps is a product's view of one volume (v001, layout id fakeVID):
+// its published snapshots, its create operations by volume + request id, the
+// names a restore depends on, and its per-volume limit. A running create
+// holds its slot until its receipt is terminal, whatever a by-name delete
+// answers meanwhile. For a name in lost, the create's first answer is lost:
+// the CLI's remote_unavailable quotes the operations URL it was polling,
+// unless noHandle (then it quotes nothing).
+type productSnaps struct {
+	exist       map[string]bool
+	ops         map[string]*fakeOp // "volume/request id" -> its operation
+	deps        map[string]bool
+	lost        map[string]bool
+	delay       int               // ticks a lost create stays running before it publishes
+	refuseDelay int               // ticks a lost create in refuse stays running before its refusal
+	refuse      map[string]bool   // lost creates that end refused instead of publishing
+	noHandle    bool              // lost answers quote no operations URL
+	badTarget   map[string]bool   // the receipt of these names names another volume id
+	badID       map[string]bool   // the receipt of these names names another operation id
+	badVerb     map[string]bool   // the receipt of these names names another verb
+	stale       map[string]bool   // the lost answer of these names quotes a stale handle (another sequence)
+	readFail    map[string]int    // receipt reads of these names that fail before one is answered
+	failMode    map[string]string // how they fail: transport, 404, 500, malformed or truncated
+	stuck       map[string]bool   // deletes of these names are not answered
+	downAll     bool              // no delete is answered
+	limit       int
+	refused     int // creates refused at the limit
+	reposts     int // creates sent again for a request id already admitted
+	tick        int
+	seq         int
+}
+
+const fakeVID = "6ea908d055b9af0c78fd2e43d3d9e985"
+
+// opKey is a create's durable lookup key, as the product reads it: its
+// volume, its request id and its verb.
+func opKey(name string) string { return "v001/v001-" + name + "/create" }
+
+func (p *productSnaps) held() int {
+	n := len(p.exist)
+	for _, op := range p.ops {
+		if op.state == "running" {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *productSnaps) advance() {
+	p.tick++
+	for _, op := range p.ops {
+		switch {
+		case op.state != "running":
+		case op.publish > 0 && p.tick >= op.publish:
+			op.state = "succeeded"
+			p.exist[op.name] = true
+		case op.refuseAt > 0 && p.tick >= op.refuseAt:
+			op.state = "refused"
+		}
+	}
+}
+
+func (p *productSnaps) Run(_ context.Context, cmd string) (string, string, int, error) {
+	if strings.HasPrefix(cmd, "curl ") && strings.Contains(cmd, "/chunk/operations?") {
+		out, err := p.receipt(cmd)
+		if err != nil {
+			return "", "", 28, err
+		}
+		return out, "", 0, nil
+	}
+	if !strings.Contains(cmd, "ops chunk snapshot") {
+		return "", "", 0, nil
+	}
+	p.advance()
+	name := cmd[strings.Index(cmd, "--name ")+len("--name "):]
+	name = name[:strings.IndexByte(name, ' ')]
+	inv := int64(1796000000000000000) + int64(p.tick)*1e9
+	timed := func(body string, code int) (string, string, int, error) {
+		return fmt.Sprintf("%d\n%s\n\nSTORM_RC=%d\n%d\n", inv, body, code, inv+5e8), "", 0, nil
+	}
+	if op := p.ops[opKey(name)]; op != nil {
+		p.reposts++
+		return timed(`{"code":"bad_request","message":"refused before admission"}`, 1)
+	}
+	if p.held() >= p.limit {
+		p.refused++
+		return timed(`{"code":"snapshot_limit","message":"at most 10 snapshots per volume"}`, 1)
+	}
+	p.seq++
+	op := &fakeOp{name: name, instance: fmt.Sprintf("inst%d", p.seq), sequence: p.seq, state: "succeeded"}
+	p.ops[opKey(name)] = op
+	if !p.lost[name] {
+		p.exist[name] = true
+		return timed(`{"name":"`+name+`"}`, 0)
+	}
+	op.state = "running"
+	if p.refuse[name] {
+		op.refuseAt = p.tick + max(p.refuseDelay, 1)
+	} else {
+		op.publish = p.tick + p.delay
+		if p.delay == 0 {
+			op.state = "succeeded"
+			p.exist[name] = true
+		}
+	}
+	msg := "context deadline exceeded"
+	if !p.noHandle {
+		seq := op.sequence
+		if p.stale[name] {
+			seq += 100 // a handle of another incarnation
+		}
+		msg = fmt.Sprintf(`Get \"http://127.0.0.1:20012/chunk/operations?instance=%s&request_id=v001-%s&sequence=%d&verb=create&volume=v001&volume_id=%s\": context deadline exceeded`,
+			op.instance, name, seq, fakeVID)
+	}
+	return timed(`{"code":"remote_unavailable","message":"`+msg+`"}`, 1)
+}
+
+// receipt answers a status read: the operation by its handle (request id,
+// instance, sequence, volume id), its body then the HTTP status alone on the
+// last line.
+func (p *productSnaps) receipt(cmd string) (string, error) {
+	p.advance()
+	raw := cmd[strings.Index(cmd, "/chunk/operations?")+len("/chunk/operations?"):]
+	raw = strings.TrimRight(raw, "'")
+	q, _ := url.ParseQuery(raw)
+	op := p.ops[q.Get("volume")+"/"+q.Get("request_id")+"/"+q.Get("verb")]
+	if op != nil && p.readFail[op.name] > 0 {
+		p.readFail[op.name]--
+		switch p.failMode[op.name] {
+		case "transport":
+			return "", fmt.Errorf("ssh: connection reset")
+		case "404":
+			return `{"code":"operation_not_found","message":"snapshot operation is not retained"}` + "\n404", nil
+		case "500":
+			return `{"code":"internal","message":"catalog read failed"}` + "\n500", nil
+		case "malformed":
+			return "<html>bad gateway</html>\n200", nil
+		case "truncated":
+			return `{"operation_id":"v001-` + op.name + `","tar` + "\n200", nil
+		}
+	}
+	if op == nil || q.Get("instance") != op.instance || q.Get("sequence") != strconv.Itoa(op.sequence) || q.Get("volume_id") != fakeVID {
+		return `{"code":"operation_handle_mismatch","message":"operation handle does not match the retained incarnation"}` + "\n404", nil
+	}
+	id, verb, target, state := q.Get("request_id"), "create", fakeVID, op.state
+	// Another operation's receipt: terminal, while this create may still run.
+	if p.badTarget[op.name] {
+		target, state = "0000000000000000000000000000beef", "refused"
+	}
+	if p.badID[op.name] {
+		id, state = "v001-st999999", "refused"
+	}
+	if p.badVerb[op.name] {
+		verb, state = "delete", "refused"
+	}
+	return fmt.Sprintf(`{"operation_id":%q,"target":%q,"verb":%q,"state":%q}`, id, target, verb, state) + "\n200", nil
+}
+
+func (p *productSnaps) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return p.Run(ctx, cmd)
+}
+
+func (p *productSnaps) delete(name string) (string, string) {
+	switch {
+	case p.downAll || p.stuck[name]:
+		return "unknown", "holder not answering (curl exit 28)"
+	case !p.exist[name]: // a running create is not yet a published snapshot
+		return "unknown", "not_found: snapshot was absent at delete admission"
+	case p.deps[name]:
+		return "unknown", `layout_refused: layout: a snapshot has dependents: snapshot "` + name + `" has 1`
+	}
+	delete(p.exist, name)
+	return "ok", ""
+}
+
+func newProduct() *productSnaps {
+	return &productSnaps{exist: map[string]bool{}, ops: map[string]*fakeOp{}, deps: map[string]bool{}, lost: map[string]bool{},
+		refuse: map[string]bool{}, badTarget: map[string]bool{}, badID: map[string]bool{}, badVerb: map[string]bool{}, stale: map[string]bool{},
+		readFail: map[string]int{}, failMode: map[string]string{}, stuck: map[string]bool{}, limit: 10}
+}
+
+// driveProduct runs turns of the driver on volume 0 against p, checking after
+// each that the driver never counts fewer snapshots than the product holds
+// (published, or created and still running); it returns the turns that took a
+// snapshot.
+func driveProduct(t *testing.T, r *stormRun, p *productSnaps, turns int) int {
+	t.Helper()
+	r.node = p
+	r.s.Volumes[0].Hosts = vsSpecHosts(20000, 1, "v001")
+	took := 0
+	for n := 1; n <= turns; n++ {
+		if r.turn(context.Background(), 0, n) {
+			took++
+		}
+		if counted := len(r.snaps[0]) + len(r.pinned[0]) + len(r.maybe[0]); counted < p.held() {
+			t.Fatalf("after turn %d the driver counts %d (kept %s, pinned %s, unresolved %s) but the product holds %d",
+				n, counted, snapNames(r.snaps[0]), snapNames(r.pinned[0]), snapNames(r.maybe[0]), p.held())
+		}
+	}
+	if p.reposts != 0 {
+		t.Fatalf("the driver sent %d creates again to settle them; only the receipt settles", p.reposts)
+	}
+	return took
+}
+
+// An unresolved snapshot holds its slot until its create's own receipt
+// settles it: read by the operation's handle, its id, verb and target this
+// create's. A refused receipt frees it; a succeeded one is then deleted by
+// name. Nothing else frees it: a by-name not_found while the create runs, a
+// receipt not this create's, or no handle at all. The driver never counts
+// fewer snapshots than the product holds, the product never refuses at its
+// limit, and no create is sent again to settle it.
+func TestStormUnresolvedSnapshotsHoldTheirSlotUntilTheirReceipt(t *testing.T) {
+	old := stormRetryEvery
+	stormRetryEvery = 0
+	t.Cleanup(func() { stormRetryEvery = old })
+	newRun := func(p *productSnaps) *stormRun {
+		return stormRunFor(6, 10, func(name string) (string, string) { return p.delete(name) })
+	}
+
+	t.Run("lost answers of creates that published at once", func(t *testing.T) {
+		p := newProduct()
+		p.deps = map[string]bool{"st000002": true, "st000003": true}
+		p.lost = map[string]bool{"st000009": true, "st000012": true, "st000015": true}
+		r := newRun(p)
+		if took := driveProduct(t, r, p, 40); took != 40 || p.refused != 0 || len(r.maybe[0]) != 0 {
+			t.Fatalf("took %d, refused %d, unresolved %s", took, p.refused, snapNames(r.maybe[0]))
+		}
+		for name := range p.lost {
+			if p.exist[name] {
+				t.Fatalf("%s was never deleted", name)
+			}
+		}
+	})
+	t.Run("a create running through an absent-name delete, published later", func(t *testing.T) {
+		// A re-sent create would be refused before admission here; the
+		// driver does not re-send: the reservation stays until the receipt.
+		p := newProduct()
+		p.deps = map[string]bool{"st000002": true, "st000003": true}
+		p.lost = map[string]bool{"st000009": true, "st000012": true}
+		p.delay = 6
+		r := newRun(p)
+		took := driveProduct(t, r, p, 40)
+		if p.refused != 0 || p.exist["st000009"] || p.exist["st000012"] || len(r.maybe[0]) != 0 || took != 40 || r.counts["snapshot_settle/ok"] != 2 {
+			t.Fatalf("took %d, refused %d, unresolved %s, exist %v, counts %v", took, p.refused, snapNames(r.maybe[0]), p.exist, r.counts)
+		}
+	})
+	t.Run("a refused receipt frees only its own reservation", func(t *testing.T) {
+		p := newProduct()
+		p.lost = map[string]bool{"st000005": true, "st000006": true}
+		p.refuse = map[string]bool{"st000005": true}
+		p.delay, p.refuseDelay = 3, 3
+		p.stuck = map[string]bool{"st000006": true} // its delete is not answered: it stays counted after its receipt
+		r := newRun(p)
+		driveProduct(t, r, p, 20)
+		if p.refused != 0 || snapNames(r.maybe[0]) != "st000006" || r.counts["snapshot_settle/refused"] != 1 || p.exist["st000005"] {
+			t.Fatalf("refused %d, unresolved %s, counts %v", p.refused, snapNames(r.maybe[0]), r.counts)
+		}
+	})
+	t.Run("a receipt that is not this create's", func(t *testing.T) {
+		p := newProduct()
+		p.lost = map[string]bool{"st000004": true}
+		p.badTarget = map[string]bool{"st000004": true}
+		r := newRun(p)
+		driveProduct(t, r, p, 20)
+		if snapNames(r.maybe[0]) != "st000004" || r.counts["snapshot_settle/ok"] != 0 || p.refused != 0 {
+			t.Fatalf("unresolved %s, counts %v, refused %d", snapNames(r.maybe[0]), r.counts, p.refused)
+		}
+	})
+	t.Run("no operation handle", func(t *testing.T) {
+		p := newProduct()
+		p.lost = map[string]bool{"st000004": true, "st000007": true}
+		p.noHandle = true
+		r := newRun(p)
+		driveProduct(t, r, p, 30)
+		if snapNames(r.maybe[0]) != "st000004,st000007" || p.refused != 0 {
+			t.Fatalf("unresolved %s, refused %d", snapNames(r.maybe[0]), p.refused)
+		}
+	})
+	t.Run("a terminal receipt that is not this create's, while it runs", func(t *testing.T) {
+		// The read answers another operation's terminal receipt (another id,
+		// verb or target), or the handle is stale (another incarnation): the
+		// running original keeps its reservation, never freed nor deleted. The
+		// twin before it, whose own receipt is refused, is freed.
+		for _, mode := range []string{"id", "verb", "target", "stale"} {
+			t.Run(mode, func(t *testing.T) {
+				p := newProduct()
+				p.lost = map[string]bool{"st000003": true, "st000004": true}
+				p.refuse = map[string]bool{"st000003": true}
+				p.delay = 1000 // st000004 runs through the whole test
+				switch mode {
+				case "id":
+					p.badID["st000004"] = true
+				case "verb":
+					p.badVerb["st000004"] = true
+				case "target":
+					p.badTarget["st000004"] = true
+				case "stale":
+					p.stale["st000004"] = true
+				}
+				r := newRun(p)
+				driveProduct(t, r, p, 20)
+				if snapNames(r.maybe[0]) != "st000004" || r.counts["snapshot_settle/refused"] != 1 || r.counts["snapshot_settle/ok"] != 0 || p.refused != 0 {
+					t.Fatalf("unresolved %s, counts %v, refused %d", snapNames(r.maybe[0]), r.counts, p.refused)
+				}
+			})
+		}
+	})
+	t.Run("receipt reads that fail while the create runs, then answer", func(t *testing.T) {
+		// Each failure keeps the reservation; the later matching receipt
+		// (succeeded) settles it, and the snapshot is then deleted.
+		for _, mode := range []string{"transport", "404", "500", "malformed", "truncated"} {
+			t.Run(mode, func(t *testing.T) {
+				p := newProduct()
+				p.lost = map[string]bool{"st000004": true}
+				p.delay = 8
+				p.readFail["st000004"], p.failMode["st000004"] = 3, mode
+				r := newRun(p)
+				driveProduct(t, r, p, 30)
+				if len(r.maybe[0]) != 0 || r.counts["snapshot_settle/ok"] != 1 || p.exist["st000004"] || p.readFail["st000004"] != 0 || p.refused != 0 {
+					t.Fatalf("unresolved %s, counts %v, failures left %d, refused %d", snapNames(r.maybe[0]), r.counts, p.readFail["st000004"], p.refused)
+				}
+			})
+		}
+	})
+	t.Run("unresolved snapshots whose deletes are stuck", func(t *testing.T) {
+		p := newProduct()
+		p.deps = map[string]bool{"st000002": true, "st000003": true}
+		p.lost = map[string]bool{"st000009": true, "st000012": true}
+		p.stuck = map[string]bool{"st000009": true, "st000012": true}
+		r := newRun(p)
+		if took := driveProduct(t, r, p, 40); took != 40 || p.refused != 0 || snapNames(r.maybe[0]) != "st000009,st000012" {
+			t.Fatalf("took %d, refused %d, unresolved %s", took, p.refused, snapNames(r.maybe[0]))
+		}
+	})
+	t.Run("no delete answered at all", func(t *testing.T) {
+		p := newProduct()
+		p.downAll = true
+		p.lost = map[string]bool{"st000004": true}
+		r := newRun(p)
+		driveProduct(t, r, p, 20)
+		if p.refused != 0 || p.held() != 10 || r.counts["snapshot_skipped/refused"] != 1 {
+			t.Fatalf("refused %d, holds %d, counts %v", p.refused, p.held(), r.counts)
+		}
+	})
+	t.Run("an unresolved snapshot a restore depends on", func(t *testing.T) {
+		// A restore reads only kept snapshots, so an unresolved one cannot gain
+		// a dependent in the storm; if one does, its delete pins it and it stays counted.
+		p := newProduct()
+		p.lost = map[string]bool{"st000005": true}
+		p.deps = map[string]bool{"st000005": true}
+		r := newRun(p)
+		driveProduct(t, r, p, 30)
+		if p.refused != 0 || snapNames(r.pinned[0]) != "st000005" || len(r.maybe[0]) != 0 {
+			t.Fatalf("refused %d, pinned %s, unresolved %s", p.refused, snapNames(r.pinned[0]), snapNames(r.maybe[0]))
+		}
+	})
+	t.Run("a settled snapshot already gone", func(t *testing.T) {
+		// Its receipt said it published, and the snapshot has since gone: the
+		// delete's not_found, after a succeeded receipt, frees the slot.
+		p := newProduct()
+		r := newRun(p)
+		r.maybe[0] = []stormSnap{{Name: "st000098", Settled: true}}
+		r.retain(context.Background(), 0)
+		if len(r.maybe[0]) != 0 || r.counts["delete/ok"] != 1 || !strings.HasPrefix(r.pending[0].Detail, "absent: not_found") {
+			t.Fatalf("unresolved %s, counts %v, events %+v", snapNames(r.maybe[0]), r.counts, r.pending)
+		}
+	})
+}
+
+// The handle is taken only from an operations URL that names this create
+// (its request id, verb create, its volume) with an instance, a sequence and
+// a volume id.
+func TestStormOperationHandleIsThisCreates(t *testing.T) {
+	u := `remote_unavailable: Get "http://127.0.0.1:20092/chunk/operations?instance=I&request_id=v009-st000042&sequence=5&verb=create&volume=v009&volume_id=VID": context deadline exceeded`
+	if h := stormOperationHandle(u, "v009", "v009-st000042"); h == "" {
+		t.Fatal("this create's handle was not taken")
+	}
+	for name, d := range map[string]string{
+		"another request id": strings.Replace(u, "st000042", "st000043", 1),
+		"another verb":       strings.Replace(u, "verb=create", "verb=delete", 1),
+		"another volume":     strings.Replace(u, "volume=v009&", "volume=v010&", 1),
+		"no instance":        strings.Replace(u, "instance=I&", "", 1),
+		"no sequence":        strings.Replace(u, "sequence=5&", "", 1),
+		"no volume id":       strings.Replace(u, "&volume_id=VID", "", 1),
+		"no URL":             "no_progress: no change for 60s",
+	} {
+		if h := stormOperationHandle(d, "v009", "v009-st000042"); h != "" {
+			t.Fatalf("%s: took %q", name, h)
+		}
 	}
 }
