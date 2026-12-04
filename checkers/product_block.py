@@ -1684,8 +1684,21 @@ RESOURCE_LOAD_KINDS = (
     ('session_steps', 'observe', 'session_step'),
     ('checkpoint_cycles', 'observe', 'checkpoint_cycle'),
 )
-# The verbs that name a session's volume (its invokes are not gen_ops).
-RESOURCE_LOAD_SESSION_VERBS = ('session_step', 'checkpoint_cycle')
+# A session on a volume: the observe verbs of its records there (their
+# span, first to last, is its activity on that volume). Its invokes there
+# are told by what the records carry, never by the volume alone: a
+# RESOURCE_SESSION_NAMED_OPS invoke is the session's when its args name a
+# checkpoint one of its checkpoint_cycle records names; a retain invoke is
+# the session's when a later retention record of its claims it
+# (RESOURCE_SESSION_RETAIN: the retain verb, the record's verb, field and
+# value). Every other invoke is the generator's (gen_ops), but a named op
+# without a name, or an unclaimed retain, during the session's span: whose
+# it is cannot be told, and that load is ambiguous (a series held to it is
+# UNKNOWN).
+RESOURCE_SESSION_VERBS = ('session_isolation', 'session_inputs', 'session_step', 'checkpoint_cycle', 'checkpoint_skipped',
+                          'checkpoint_retire', 'session_tree', 'session_end')
+RESOURCE_SESSION_NAMED_OPS = ('snapshot', 'snapshot_delete')
+RESOURCE_SESSION_RETAIN = ('retain', 'checkpoint_retire', 'retirement_path', 'retention')
 RESOURCE_NOT_SAMPLED = (
     ('blockmaster', 'its RSS and its authority store\'s bytes are sampled and reported with their slopes, never judged: in a run '
                     'with master outages it restarts every few minutes, so no incarnation could be judged'),

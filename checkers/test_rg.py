@@ -43,12 +43,26 @@ class RGHist:
         self.started = True
         return self
 
-    def op(self, t_ns, volume, verb='v3_op_write'):
-        """One generator operation on volume: its invoke and completion."""
-        self._add({'kind': 'invoke', 'client': 'gen', 'op': 'Volume.Write', 'verb': verb, 'volume': volume, 'mono_ns': t_ns, 'result': {}})
+    def op(self, t_ns, volume, verb='v3_op_write', args=None):
+        """One operation on volume: its invoke and completion."""
+        inv = {'kind': 'invoke', 'client': 'gen', 'op': 'Volume.Write', 'verb': verb, 'volume': volume, 'mono_ns': t_ns, 'result': {}}
+        if args is not None:
+            inv['args'] = args
+        self._add(inv)
         self._add({'kind': 'complete', 'client': 'gen', 'op': 'Volume.Write', 'verb': verb, 'volume': volume, 'of': self.recs[-1]['seq'],
                    'outcome': 'ok', 'mono_ns': t_ns, 'result': {}})
         return self
+
+    def activity(self, t_ns, verb, volume, result=None):
+        """One session record (observe verb) on volume."""
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': verb, 'volume': volume, 'mono_ns': t_ns, 'result': result or {}})
+        return self
+
+    def checkpoint(self, t_ns, volume, name):
+        """A session checkpoint cycle on volume: its snapshot invoke (args
+        name), then its checkpoint_cycle record naming it."""
+        self.op(t_ns, volume, verb='snapshot', args={'name': name})
+        return self.activity(t_ns, 'checkpoint_cycle', volume, {'name': name})
 
     def session(self, stop):
         """A session_end record (stopped_by stop) at the history's current end."""
@@ -67,7 +81,7 @@ class RGHist:
         return self
 
     def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, ledger_unread=None, t0_h=0.0,
-            load=None, load_volume='v01', master=None, **series):
+            load=None, load_volume='v01', master=None, activity=None, **series):
         """series: name -> f(hours) -> value (None: not measured); names
         rss, heap, fds, threads, wal, objects, allocated, apparent.
         per_owner: holder or volume -> {name: f} over series for that owner
@@ -81,7 +95,10 @@ class RGHist:
         {volume: f} for several volumes: the run's load, which RG reads
         beside the series.
         master: f(hours) -> the blockmaster sample's fields (rss_bytes,
-        authority_apparent_bytes, ...) each tick, or None: no master sample."""
+        authority_apparent_bytes, ...) each tick, or None: no master sample.
+        activity: {verb: f(hours) -> records each tick} of a session on
+        v01 (session_step records; checkpoint_cycle as a full cycle: its
+        snapshot invoke named and its record naming it)."""
         per_owner = per_owner or {}
         owner = [None]
         if not self.started:
@@ -99,6 +116,12 @@ class RGHist:
             for vol, f in (load.items() if isinstance(load, dict) else [(load_volume, load)]):
                 for _ in range(f(t) if f else 1):
                     self.op(ns, vol)
+            for verb, f in sorted((activity or {}).items()):
+                for j in range(f(t)):
+                    if verb == 'checkpoint_cycle':
+                        self.checkpoint(ns, 'v01', 'cp-%d-%d' % (tick0 + i, j))
+                    else:
+                        self.activity(ns, verb, 'v01')
             if master:
                 self.sample(ns, 'master', dict({'name': 'blockmaster', 'tick': tick0 + i + 1, 'state': 'active', 'pid': 5000, 'start': '900',
                                                 'unread': [], 'absent': {}}, **master(t)))
@@ -106,7 +129,7 @@ class RGHist:
                 self.sample(ns, 'ledger', {'tick': tick0 + i + 1, 'state': 'unread', 'why': 'the ownership ledger: exit 1'})
             for h in holders:
                 owner[0] = h
-                extra = {k: f(t) for k, f in per_owner.get(h, {}).items() if k in ('state', 'pid', 'start', 'unread')}
+                extra = {k: f(t) for k, f in per_owner.get(h, {}).items() if k in ('state', 'pid', 'start', 'unread', 'volume')}
                 self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'tick': tick0 + i + 1, 'pid': 4242, 'start': '777',
                                            'rss_bytes': val('rss', t, 40 * MiB), 'heap_inuse_bytes': val('heap', t, 10 * MiB),
                                            'heap_sys_bytes': 16 * MiB, 'fds': val('fds', t, 40), 'threads': val('threads', t, 12),
@@ -720,6 +743,116 @@ class RGReported(unittest.TestCase):
         v = rg(RGHist().run(24, **self.base).end())
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertEqual(v['coverage']['reported'], {}, v['coverage'])
+
+
+class RGLoadAttribution(unittest.TestCase):
+    """Review round 2: the load a series is held to. Every driving kind's
+    stopped-early load is checked on its own; a generator's invokes on a
+    session's volume count as the generator's unless the session owns them
+    (by the records: its checkpoints' names, its retention records), and
+    load whose owner cannot be told is UNKNOWN, never dropped; a lifetime
+    keeps the first volume it was attributed to, a missing volume never
+    broadens its evidence and a conflicting one is UNKNOWN; and the fraction
+    rule's boundary: exactly half is comparable, below half is not."""
+
+    base = RGRefined.base
+    owner = 'blockvolume-a-v01 pid 4242 start 777'
+
+    def rss_load(self, v):
+        return v['coverage']['rss']['load'][self.owner]
+
+    # P1-1: each kind's stopped-early load on its own.
+    def test_red_one_kind_ends_early_while_another_continues_is_unknown(self):
+        v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1 if t < 1 else 0,
+                                                            'checkpoint_cycle': lambda t: 1}, **self.base).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'session_steps' in f and 'late window lighter' in f], v['findings'])
+
+    def test_both_kinds_continuing_pass(self):
+        v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    # P1-2: generator invokes on a session's volume.
+    def test_red_generator_and_session_overlapping_on_one_volume(self):
+        # The generator's load on v01 ends at hour 12 while the session on
+        # v01 goes on: the generator's drop shows (UNKNOWN).
+        v = rg(RGHist().run(24, load=lambda t: 1 if t < 12 else 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1},
+                            **self.base).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'gen_ops' in f and 'late window lighter' in f], v['findings'])
+
+    def test_red_sequential_use_of_one_volume_counts_the_generator(self):
+        # The generator on v01 all run, a session on v01 only in hour 22:
+        # the generator's invokes are never dropped for it.
+        v = rg(RGHist().run(24, activity={'session_step': lambda t: 1 if 22 <= t < 23 else 0,
+                                          'checkpoint_cycle': lambda t: 1 if 22 <= t < 23 else 0}, **self.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['load']['volumes']['v01']['gen_ops'][5], 12, v['coverage']['load'])
+
+    def test_the_sessions_own_checkpoints_are_not_generator_load(self):
+        v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base).end())
+        self.assertEqual(sum(v['coverage']['load']['volumes']['v01']['gen_ops']), 0, v['coverage']['load'])
+
+    def session_with_retain(self, claimed):
+        h = RGHist().run(24, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base)
+        # A retain invoke on the session's volume in hour 13, claimed or not
+        # by the session's retention record.
+        at = int(13.5 * H)
+        recs = h.recs
+        cut = next(i for i, r in enumerate(recs) if r['mono_ns'] > at)
+        tail = recs[cut:]
+        h.recs = recs[:cut]
+        h.op(at, 'v01', verb='retain', args={'timeout_seconds': 60})
+        if claimed:
+            h.activity(at, 'checkpoint_retire', 'v01', {'retirement_path': 'retention', 'outcome': 'ok'})
+        for r in tail:
+            r = dict(r)
+            if r['kind'] == 'complete':
+                r['of'] = h.recs[-1]['seq']
+            h._add(r)
+        return h.end()
+
+    def test_red_an_unowned_retain_during_the_session_is_unknown(self):
+        v = rg(self.session_with_retain(claimed=False))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'ambiguous' in f], v['findings'])
+
+    def test_a_retain_the_session_records_is_its_own(self):
+        v = rg(self.session_with_retain(claimed=True))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    # P2-3: a lifetime's volume, stable and fail-closed.
+    def busy_v02(self, volume):
+        # v01's own load ends at hour 12; v02 is independently busy all run.
+        return RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1 if t < 12 else 0, 'v02': lambda t: 1},
+                            per_owner={'blockvolume-a-v01': {'volume': volume}}, **self.base).end()
+
+    def test_red_a_missing_volume_keeps_the_established_one(self):
+        v = rg(self.busy_v02(lambda t: 'v01' if t < 20 else None))
+        d = self.rss_load(v)
+        self.assertEqual(d['attributed'], 'volume v01', d)
+        self.assertFalse(d['comparable'], d)
+
+    def test_red_a_conflicting_volume_is_unknown_named(self):
+        v = rg(self.busy_v02(lambda t: 'v01' if t < 20 else 'v02'))
+        d = self.rss_load(v)
+        self.assertFalse(d['comparable'], d)
+        self.assertIn('v01', d['attributed'])
+        self.assertIn('v02', d['attributed'])
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'conflict' in f and 'v02' in f], v['findings'])
+
+    # The fraction rule's boundary.
+    def test_exactly_half_of_the_early_median_is_comparable(self):
+        v = rg(RGHist().run(24, load=lambda t: 4 if t < 12 else 2, **self.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(self.rss_load(v)['comparable'], self.rss_load(v))
+
+    def test_just_below_half_of_the_early_median_is_unknown(self):
+        # 48 an hour early; 23 an hour late (one tick an hour with 1, not 2).
+        late = lambda t: 1 if abs(t * 12 - round(t * 12)) < 1e-9 and int(round(t * 12)) % 12 == 0 else 2
+        v = rg(RGHist().run(24, load=lambda t: 4 if t < 12 else late(t), **self.base).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertFalse(self.rss_load(v)['comparable'], self.rss_load(v))
 
 
 class RGUnreadLate(unittest.TestCase):
