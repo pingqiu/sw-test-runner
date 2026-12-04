@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // Window is a snapshot's capture span on the guest's clock: Invoke just
@@ -122,16 +123,23 @@ func Expected(recs []Record, w *Window) (Expectation, error) {
 
 // Verify reads the guest's directory dir (a mounted volume, or a restore of
 // it) and compares it with the ledger's expectation (see Expected): every
-// block of the block file and every path the guest touched.
+// block of the block file and every path the guest touched. Nothing under dir
+// is followed through a symlink: the guest made only directories and regular
+// files, so anything else where it wrote is a finding, never a way to read
+// bytes from outside the image.
 func Verify(dir string, recs []Record, w *Window) (Result, error) {
 	var res Result
 	e, err := Expected(recs, w)
 	if err != nil {
 		return res, err
 	}
-	bf, err := os.Open(filepath.Join(dir, BlockFile))
+	bf, other, err := openInImage(dir, BlockFile)
 	if err != nil {
 		return res, fmt.Errorf("the block file: %w", err)
+	}
+	if bf == nil {
+		res.Findings = append(res.Findings, Finding{Path: BlockFile, Got: other, Want: []string{"a regular file"}})
+		return res, nil
 	}
 	defer bf.Close()
 	if st, err := bf.Stat(); err != nil {
@@ -166,17 +174,64 @@ func Verify(dir string, recs []Record, w *Window) (Result, error) {
 	for _, p := range paths {
 		want := e.Files[p]
 		res.Files++
-		got := Absent
-		if b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p))); err == nil {
-			got = sha(b)
-		} else if !errors.Is(err, os.ErrNotExist) {
+		f, got, err := openInImage(dir, p)
+		if err != nil {
 			return res, err
+		}
+		if f != nil {
+			b, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				return res, fmt.Errorf("%s: %w", p, err)
+			}
+			got = sha(b)
 		}
 		if !want[got] {
 			res.Findings = append(res.Findings, Finding{Path: p, Got: got, Want: sortedKeys(want)})
 		}
 	}
 	return res, nil
+}
+
+// openInImage opens the guest's path rel under dir without following a
+// symlink: each parent must be a directory and the file a regular file. It
+// returns the open file, or nil and what is there instead (Absent: nothing).
+// An error is a path it could not examine.
+func openInImage(dir, rel string) (*os.File, string, error) {
+	parts := strings.Split(rel, "/")
+	p := dir
+	for i, part := range parts {
+		p = filepath.Join(p, part)
+		st, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, Absent, nil
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		at := strings.Join(parts[:i+1], "/")
+		last := i == len(parts)-1
+		switch {
+		case st.Mode()&os.ModeSymlink != 0:
+			return nil, "a symlink at " + at, nil
+		case !last && !st.IsDir():
+			return nil, "not a directory at " + at, nil
+		case last && !st.Mode().IsRegular():
+			return nil, "not a regular file (" + st.Mode().Type().String() + ")", nil
+		case !last:
+			continue
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, "", err
+		}
+		if fst, err := f.Stat(); err != nil || !os.SameFile(st, fst) {
+			f.Close()
+			return nil, "", fmt.Errorf("%s changed while it was opened (%v)", rel, err)
+		}
+		return f, "", nil
+	}
+	return nil, "", fmt.Errorf("empty path %q", rel)
 }
 
 func sortedKeys(m map[string]bool) []string {

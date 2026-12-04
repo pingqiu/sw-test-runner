@@ -58,6 +58,17 @@ func (o OSFS) SyncDir(dir string) error {
 // MaxBlockBytes bounds the block file (64 GiB).
 const MaxBlockBytes = 64 << 30
 
+// MaxDuration bounds a run's duration (a week): every deadline built on it
+// stays representable.
+const MaxDuration = 7 * 24 * time.Hour
+
+// Rates are zero (none) or within [MinRate, MaxRate] per second: the interval
+// between two operations is then a representable duration.
+const (
+	MinRate = 1e-3
+	MaxRate = 1e6
+)
+
 // Config is one guest run.
 type Config struct {
 	Volume     string        // names the volume in every block's content
@@ -77,12 +88,12 @@ func (c Config) Check() error {
 	switch {
 	case c.Volume == "":
 		return errors.New("no volume name")
-	case c.Duration <= 0:
-		return fmt.Errorf("duration %v must be positive", c.Duration)
+	case c.Duration <= 0 || c.Duration > MaxDuration:
+		return fmt.Errorf("duration %v must be positive, at most %v", c.Duration, MaxDuration)
 	case c.Ops < 0:
 		return fmt.Errorf("ops %d", c.Ops)
 	case !validRate(c.BlockIOPS) || !validRate(c.FileOPS):
-		return fmt.Errorf("rates %v and %v must be finite, zero or positive, at most 1e6", c.BlockIOPS, c.FileOPS)
+		return fmt.Errorf("rates %v and %v must each be zero or within [%v, %v]", c.BlockIOPS, c.FileOPS, MinRate, MaxRate)
 	case c.BlockIOPS == 0 && c.FileOPS == 0:
 		return errors.New("both rates are zero: no workload")
 	case c.BlockBytes <= 0 || c.BlockBytes%BlockSize != 0 || c.BlockBytes > MaxBlockBytes:
@@ -93,7 +104,7 @@ func (c Config) Check() error {
 	return nil
 }
 
-func validRate(r float64) bool { return !math.IsNaN(r) && !math.IsInf(r, 0) && r >= 0 && r <= 1e6 }
+func validRate(r float64) bool { return r == 0 || (!math.IsNaN(r) && r >= MinRate && r <= MaxRate) }
 
 func (c Config) now() int64 {
 	if c.Now != nil {
@@ -105,16 +116,21 @@ func (c Config) now() int64 {
 // ErrInterrupted is a run its caller ended before the planned duration.
 var ErrInterrupted = errors.New("interrupted before the planned duration")
 
-// Run runs the guest until Duration has passed and its last operations
+// ErrNoWork is a run whose duration passed without one operation: a workload
+// that never ran is not a finished one.
+var ErrNoWork = errors.New("no operation ran within the duration")
+
+// Run initializes the guest's directory, then runs its workload for Duration
+// (the clock starts after initialization) until its last operations
 // returned. An operation that fails ends the run with its error (recorded as
-// failed); a run its caller cancels ends with ErrInterrupted. Run does not
-// bound an operation that never returns: its supervisor does (the guest's
-// lifetime is a process the supervisor kills and reaps).
+// failed); a run its caller cancels ends with ErrInterrupted; a run with no
+// operation ends with ErrNoWork. Run does not bound an operation that never
+// returns: its supervisor does (the guest's lifetime, initialization
+// included, is a process the supervisor kills and reaps).
 func Run(ctx context.Context, fs FS, led *Ledger, cfg Config) error {
 	if err := cfg.Check(); err != nil {
 		return err
 	}
-	end := time.Now().Add(cfg.Duration)
 	// The block file exists, at its size, before any block write: its zero
 	// blocks are what a never-written block holds.
 	start := cfg.now()
@@ -124,6 +140,10 @@ func Run(ctx context.Context, fs FS, led *Ledger, cfg Config) error {
 	if err := led.Append(Record{Kind: KindCreate, Path: BlockFile, Len: cfg.BlockBytes, SHA: ZeroFileSHA(cfg.BlockBytes), Start: start, Ack: cfg.now()}); err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return ErrInterrupted
+	}
+	end := time.Now().Add(cfg.Duration)
 	g := &guest{fs: fs, led: led, cfg: cfg, exists: map[string]bool{}}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -179,6 +199,9 @@ func Run(ctx context.Context, fs FS, led *Ledger, cfg Config) error {
 	if !finished[0] || !finished[1] {
 		return ErrInterrupted
 	}
+	if g.ops() == 0 {
+		return ErrNoWork
+	}
 	return nil
 }
 
@@ -213,6 +236,13 @@ type guest struct {
 	mu     sync.Mutex
 	id     int64
 	exists map[string]bool // the file work's paths that exist (the guest is their only writer)
+}
+
+// ops is how many operations began (each takes the next ID).
+func (g *guest) ops() int64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.id
 }
 
 func (g *guest) nextID() int64 {
