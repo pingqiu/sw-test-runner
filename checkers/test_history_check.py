@@ -3602,6 +3602,34 @@ class AcrossMasterRestart(unittest.TestCase):
         checked, f = got
         return checked == 1 and bool(f) and f[0].startswith('baseline: v0 changed with no operation on it (workspace')
 
+    # A master restart re-arms every lease: its deadline becomes the restart's now + TTL
+    # (core/authority/authority.go:330-336, reloadFromStore; the model's MasterRestart,
+    # docs/spec/WorkspaceTakeover.tla:238-246: deadline' = now + TTL, the lease record kept, its
+    # revoking flag with it). A lease printed expired (no validity) before the restart is printed
+    # revoking after it when its record is a revoking one (cmd/sw-block/workspace_show.go:54-60).
+    # The fault night's run 4, v05, observations 1535 and 1736: expired (validity 0) -> revoking
+    # (validity 17.98 s), expiry 1796368488870511082 -> 1796368613764792676, a blockmaster kill and
+    # restart (started_wall_ns 1796368583848487846) between them, every kept fact equal.
+    def test_an_expired_lease_re_armed_revoking_by_a_restart_is_no_change(self):
+        self.assertEqual(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0), (1, []))
+        self.assertEqual(self.pair(self.W + 32 * self.S, ('expired', 'revoking'), bvalid=0), (1, []))   # the ceiling itself
+
+    def test_red_expired_to_revoking_without_a_restart_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), restart=False, bvalid=0)))
+        # a restart whose wall time is not recorded: no allowance
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), wall=False, bvalid=0)))
+
+    def test_red_expired_to_revoking_outside_the_restarts_lease_is_a_change(self):
+        for expiry in (self.W + 32 * self.S + 1, self.E - self.S, self.W - self.S):   # past the ceiling, earlier, before the restart
+            self.assertTrue(self.changed(self.pair(expiry, ('expired', 'revoking'), bvalid=0)), expiry)
+
+    def test_red_expired_to_revoking_with_another_kept_fact_changed_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, ack='r1@1 HEAD generation 15')))
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, holder='r2@2')))
+
+    def test_red_expired_to_granted_across_a_restart_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0)))
+
     def test_within_the_ceiling_with_or_without_a_step_is_no_change(self):
         for states in (('revoking', 'expired'), ('revoking', 'revoking'), ('expired', 'expired')):
             self.assertEqual(self.pair(self.W + 31 * self.S, states), (1, []), states)
