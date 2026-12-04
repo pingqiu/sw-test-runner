@@ -5837,17 +5837,6 @@ def rg(recs):
     # Every owner the sampler saw active owes its evidence; one owner's
     # series prove nothing for another's.
     uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp), cblock)
-    # The enumeration of the holders: a sweep whose ledger read failed is
-    # owed too (the holders it could not name).
-    ekind = getattr(PRODUCT, 'RESOURCE_ENUMERATION_KIND', None)
-    sweeps = {(r.get('result') or {}).get('tick') for r in samples}
-    failed_enum = sum(1 for r in samples if ekind and (r.get('result') or {}).get('kind') == ekind)
-    if failed_enum:
-        what = 'the holders\' enumeration (%s) unread in %d of %d sweep(s)' % (ekind, failed_enum, len(sweeps))
-        if failed_enum > RG_MAX_UNREAD_FRACTION * len(sweeps):
-            uncovered.append((ekind, what + ': not covered'))
-        else:
-            tolerated.append(what + ' (tolerated: at most %g%%)' % (RG_MAX_UNREAD_FRACTION * 100))
     # The coverage behind the verdict: per series name, the judged series and
     # their owners, and the series too short to judge; and what the run does
     # not sample at all.
@@ -5926,7 +5915,13 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
     {owner: {value: {whole, last_8h}}} of the values unread: each window's
     unread count, active samples and fraction, the last 8 h being the late
     slope's window, counted back from the owner's last active sample
-    (report only: the rule is the whole span's).
+    (report only: the rule is the whole span's). Every other owed read is
+    reported the same way, with what it is bound to: a holder's identity
+    or a volume's listing unread under its name ({name: {identity or
+    listing: ...}}; a holder's process identity unbound, never assumed),
+    counted back from that name's last sample; and the holders'
+    enumeration (the reader's RESOURCE_ENUMERATION_KIND: {kind:
+    {enumeration: ...}}), by sweep, counted back from the last sweep.
     A holder lifetime seen active owes each holder series' value and the
     cap's in at most RG_MAX_UNREAD_FRACTION of its active samples unread; a
     holder (by name) and a volume owe their identity and listing read in
@@ -5940,9 +5935,17 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
     if ckind in fields:
         fields[ckind][1].extend(cap_fields)
     active, gaps, seen, unread_state, times = {}, {}, {}, {}, {}   # times: owner -> [(hours, [values unread])]
+    name_pts, name_kind, sweep_t = {}, {}, {}   # name -> [(hours, unread)]; tick -> its hours
+    ekind = getattr(PRODUCT, 'RESOURCE_ENUMERATION_KIND', None)
+    failed_ticks = set()
     for r in samples:
         res = r.get('result') or {}
         kind = res.get('kind')
+        t = r['mono_ns'] / 3.6e12
+        tick = res.get('tick')
+        sweep_t[tick] = min(sweep_t.get(tick, t), t)
+        if ekind and kind == ekind:
+            failed_ticks.add(tick)
         if kind not in fields:
             continue
         owner_f, need = fields[kind]
@@ -5952,6 +5955,8 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
         if state is None:   # an older record: active when it names its lifetime or holds its value
             lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
             state = 'active' if (all(res.get(k) is not None for k in lifetime) if lifetime else any(res.get(k) is not None for k in need)) else 'unread'
+        name_pts.setdefault(name, []).append((t, state == 'unread'))
+        name_kind[name] = kind
         if state == 'unread':
             unread_state[name] = unread_state.get(name, 0) + 1
             continue
@@ -5967,15 +5972,40 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
             if res.get(k) is None and (k in listed if isinstance(listed, list) else True):
                 gaps.setdefault(owner, {})[k] = gaps.setdefault(owner, {}).get(k, 0) + 1
                 missed.append(k)
-        times.setdefault(owner, []).append((r['mono_ns'] / 3.6e12, missed))
-    uncovered, tolerated = [], []
-    for name, n in sorted(unread_state.items()):
-        what = '%s: its identity or listing unread in %d of %d sample(s)' % (name, n, seen[name])
-        if n > RG_MAX_UNREAD_FRACTION * seen[name]:
-            uncovered.append((name, what + ': not covered'))
+        times.setdefault(owner, []).append((t, missed))
+    uncovered, tolerated, report = [], [], {}
+
+    def windows(n, total, late):
+        n8 = sum(1 for u in late if u)
+        return {'whole': {'unread': n, 'samples': total, 'fraction': n / float(total) if total else 0.0},
+                'last_8h': {'unread': n8, 'samples': len(late), 'fraction': n8 / float(len(late)) if late else 0.0}}
+
+    def judge(key, what, n, total):
+        if n > RG_MAX_UNREAD_FRACTION * total:
+            uncovered.append((key, what + ': not covered'))
         else:
-            tolerated.append(what + ' (tolerated: at most %g%%)' % (RG_MAX_UNREAD_FRACTION * 100))
-    report = {}
+            tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
+    lifetimes = getattr(PRODUCT, 'RESOURCE_LIFETIME', {})
+    for name, n in sorted(unread_state.items()):
+        pts = sorted(name_pts[name])
+        late = [u for t, u in pts if t >= pts[-1][0] - RG_LATE_H]
+        read = 'identity' if name_kind[name] in lifetimes else 'listing'
+        w = windows(n, seen[name], late)
+        w['bound_to'] = ('the holder name %s; its process identity unbound (not read)' % name if read == 'identity'
+                         else 'the %s %s' % (name_kind[name], name))
+        report.setdefault(name, {})[read] = w
+        judge(name, '%s: its %s unread in %d of %d sample(s), %d of %d over the last %g h' % (
+            name, read, n, seen[name], w['last_8h']['unread'], len(late), RG_LATE_H), n, seen[name])
+    # The enumeration of the holders: a sweep whose ledger read failed is
+    # owed too (the holders it could not name).
+    if failed_ticks:
+        last = max(sweep_t.values())
+        late = [k in failed_ticks for k, t in sweep_t.items() if t >= last - RG_LATE_H]
+        w = windows(len(failed_ticks), len(sweep_t), late)
+        w['bound_to'] = 'the sweep: each sweep\'s enumeration of the holders'
+        report.setdefault(ekind, {})['enumeration'] = w
+        judge(ekind, 'the holders\' enumeration (%s) unread in %d of %d sweep(s), %d of %d over the last %g h' % (
+            ekind, len(failed_ticks), len(sweep_t), w['last_8h']['unread'], len(late), RG_LATE_H), len(failed_ticks), len(sweep_t))
     for owner, per in sorted(gaps.items()):
         pts = times[owner]
         late = [m for t, m in pts if t >= pts[-1][0] - RG_LATE_H]
