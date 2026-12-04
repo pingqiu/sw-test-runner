@@ -5,7 +5,7 @@ package v3block
 // newest few, restores one snapshot at a time into a spare volume and checks
 // the restore against the source's ledger as of that snapshot's window, and
 // restarts the master on a period. Every operation and its typed answer goes
-// to an event record on the host (JSON lines).
+// to an event record on the host (JSON lines, each with its sequence number).
 
 import (
 	"context"
@@ -27,7 +27,8 @@ import (
 
 // stormEvent is one line of the event record.
 type stormEvent struct {
-	Kind     string `json:"kind"` // snapshot | delete | restore | master_restart
+	Seq      int    `json:"seq"`  // the event's number: a line written twice (a retried append) is one event
+	Kind     string `json:"kind"` // snapshot | delete | restore | restore_skipped | spare_cleanup | master_restart
 	Volume   string `json:"volume,omitempty"`
 	Name     string `json:"name,omitempty"`   // the snapshot
 	Target   string `json:"target,omitempty"` // a restore's spare volume
@@ -88,10 +89,11 @@ func stormRetain(snaps []stormSnap, keep int) (kept, drop []stormSnap) {
 }
 
 // stormTimedCommand wraps cmd so the host prints its wall clock before and
-// after it, and its exit code: the window is taken on the clock the guests'
+// after it, and its exit code on a line of its own (the command's output need
+// not end with a newline): the window is taken on the clock the guests'
 // ledgers use.
 func stormTimedCommand(cmd string) string {
-	return "bash -c " + shellQuote("date +%s%N; ("+cmd+"); echo \"STORM_RC=$?\"; date +%s%N")
+	return "bash -c " + shellQuote("date +%s%N; ("+cmd+"); rc=$?; echo; echo \"STORM_RC=$rc\"; date +%s%N")
 }
 
 var stormNS = regexp.MustCompile(`^[0-9]{19}$`)
@@ -106,32 +108,41 @@ func stormTimed(out string) (invoke, complete int64, body string, code int, err 
 	invoke, _ = strconv.ParseInt(lines[0], 10, 64)
 	complete, _ = strconv.ParseInt(lines[len(lines)-1], 10, 64)
 	code, err = strconv.Atoi(strings.TrimPrefix(lines[len(lines)-2], "STORM_RC="))
-	return invoke, complete, strings.Join(lines[1:len(lines)-2], "\n"), code, err
+	return invoke, complete, strings.TrimRight(strings.Join(lines[1:len(lines)-2], "\n"), "\n"), code, err
 }
+
+// stormChunk bounds one append to the event record: one shell argument holds
+// at most 128 KiB on Linux.
+const stormChunk = 64 << 10
 
 // stormRun is one driver run's state.
 type stormRun struct {
-	s         *vsSet
-	node      setRunner
-	actx      *tr.ActionContext
-	act       tr.Action
-	seed      int64
-	keep      int
-	guestBin  string
-	ledgers   string
-	mounts    string
-	eventsAt  string
-	mu        sync.Mutex
-	snaps     map[int][]stormSnap // per volume, completed, oldest first
-	events    []stormEvent        // not yet written
-	counts    map[string]int      // kind/result -> n
-	spareNext int
-	masterPID string
+	s          *vsSet
+	node       setRunner
+	actx       *tr.ActionContext
+	act        tr.Action
+	seed       int64
+	keep       int
+	guestBin   string
+	ledgers    string
+	mounts     string
+	eventsAt   string
+	mu         sync.Mutex
+	snaps      map[int][]stormSnap // per volume, completed, oldest first
+	seq        int
+	pending    []stormEvent   // recorded, not yet written
+	counts     map[string]int // kind/result -> n
+	flushFails int            // appends that failed (their events stayed pending)
+	spareNext  int
+	master     struct{ pid, start string } // the master this run owns now
+	flushMu    sync.Mutex
 }
 
 func (r *stormRun) record(e stormEvent) {
 	r.mu.Lock()
-	r.events = append(r.events, e)
+	r.seq++
+	e.Seq = r.seq
+	r.pending = append(r.pending, e)
 	r.counts[stormCountKey(e)]++
 	r.mu.Unlock()
 }
@@ -148,26 +159,54 @@ func stormCountKey(e stormEvent) string {
 	return k + "/" + e.Result
 }
 
-// flush appends the recorded events to the event record on the host.
-func (r *stormRun) flush(ctx context.Context) error {
-	r.mu.Lock()
-	batch := r.events
-	r.events = nil
-	r.mu.Unlock()
-	if len(batch) == 0 {
-		return nil
-	}
-	var b strings.Builder
-	for _, e := range batch {
+// stormChunks splits events into JSON-lines chunks of at most stormChunk
+// bytes (one event longer than that is a chunk of its own).
+func stormChunks(events []stormEvent) [][]byte {
+	var out [][]byte
+	var cur []byte
+	for _, e := range events {
 		line, _ := json.Marshal(e)
-		b.Write(line)
-		b.WriteByte('\n')
+		line = append(line, '\n')
+		if len(cur) > 0 && len(cur)+len(line) > stormChunk {
+			out = append(out, cur)
+			cur = nil
+		}
+		cur = append(cur, line...)
 	}
-	cmd := fmt.Sprintf("cat >> %s <<'STORM_EVENTS_EOF'\n%sSTORM_EVENTS_EOF\n", shellQuote(r.eventsAt), b.String())
-	if _, stderr, code, err := r.node.Run(ctx, cmd); err != nil || code != 0 {
-		return fmt.Errorf("event record %s: code %d %s %v", r.eventsAt, code, setFirstLine(stderr), err)
+	if len(cur) > 0 {
+		out = append(out, cur)
 	}
-	return nil
+	return out
+}
+
+// flush appends the pending events to the event record, a chunk at a time.
+// A chunk that fails stays pending (a retried chunk may write some events
+// twice: the record is read by sequence number), and the failure is counted;
+// nothing recorded is dropped.
+func (r *stormRun) flush(ctx context.Context) error {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+	r.mu.Lock()
+	batch := append([]stormEvent(nil), r.pending...)
+	r.mu.Unlock()
+	written := 0
+	var err error
+	for _, chunk := range stormChunks(batch) {
+		cmd := fmt.Sprintf("cat >> %s <<'STORM_EVENTS_EOF'\n%sSTORM_EVENTS_EOF\n", shellQuote(r.eventsAt), chunk)
+		_, stderr, code, rerr := r.node.Run(ctx, cmd)
+		if rerr != nil || code != 0 {
+			err = fmt.Errorf("event record %s: code %d %s %v", r.eventsAt, code, setFirstLine(stderr), rerr)
+			break
+		}
+		written += strings.Count(string(chunk), "\n")
+	}
+	r.mu.Lock()
+	r.pending = r.pending[written:]
+	if err != nil {
+		r.flushFails++
+	}
+	r.mu.Unlock()
+	return err
 }
 
 // snapshot takes one snapshot of volume i and drops the ones beyond keep.
@@ -212,13 +251,20 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 
 // restore restores volume i's newest completed snapshot into the next spare,
 // attaches and mounts it, and checks it against i's ledger as of that
-// snapshot's window. The spare is then unmounted and stopped.
+// snapshot's window. The spare is then unmounted and stopped, on contexts of
+// their own (the storm's may have ended), and each cleanup step's result is
+// recorded.
 func (r *stormRun) restore(ctx context.Context, i int) {
 	r.mu.Lock()
 	snaps := r.snaps[i]
 	spare := r.spareNext
 	if len(snaps) == 0 || spare >= len(r.s.Spares) {
 		r.mu.Unlock()
+		why := "no spare left"
+		if len(snaps) == 0 {
+			why = "no completed snapshot of " + r.s.Volumes[i].Name
+		}
+		r.record(stormEvent{Kind: "restore_skipped", Volume: r.s.Volumes[i].Name, Result: "refused", Detail: why})
 		return
 	}
 	snap := snaps[len(snaps)-1]
@@ -252,12 +298,12 @@ func (r *stormRun) restore(ctx context.Context, i int) {
 		return
 	}
 	t.LayoutID = a.LayoutID
-	if o := r.s.attach(ctx, r.node, t, 0, 60*time.Second); o.Result != "ok" {
+	o := r.s.attach(ctx, r.node, t, 0, 60*time.Second)
+	defer r.stopSpare(t) // attach records the holder's pid and start before it waits for it
+	if o.Result != "ok" {
 		fail("attach", o.Result, o.Detail)
-		r.stopSpare(ctx, t)
 		return
 	}
-	defer r.stopSpare(ctx, t)
 	dev, why := setDeviceOf(ctx, r.node, t.NQN, 5*time.Second)
 	if why != "" {
 		fail("mount", "unknown", why)
@@ -267,12 +313,13 @@ func (r *stormRun) restore(ctx context.Context, i int) {
 	// A crash-consistent copy: the mount replays the file system's journal.
 	if _, stderr, code, err := r.node.RunRoot(ctx, fmt.Sprintf("mkdir -p %s && mount %s %s", shellQuote(mnt), shellQuote(dev), shellQuote(mnt))); err != nil || code != 0 {
 		fail("mount", "unknown", fmt.Sprintf("code %d %s %v", code, setFirstLine(stderr), err))
+		r.unmount(mnt, t) // a failed mount may still have mounted
 		return
 	}
-	defer r.node.RunRoot(ctx, "umount "+shellQuote(mnt))
+	defer r.unmount(mnt, t)
 	vout, verr, vcode, err := r.node.RunRoot(ctx, fmt.Sprintf("%s verify --dir %s --ledger %s --invoke %d --complete %d", shellQuote(r.guestBin),
 		shellQuote(mnt), shellQuote(path.Join(r.ledgers, src.Name+".jsonl")), snap.Invoke, snap.Complete))
-	o := guestVerifyOutcome(vout, verr, vcode, err)
+	o = guestVerifyOutcome(vout, verr, vcode, err)
 	e.Result, e.Detail = o.Result, o.Detail
 	if o.Result != "ok" {
 		e.Step = "verify"
@@ -280,28 +327,50 @@ func (r *stormRun) restore(ctx context.Context, i int) {
 	r.record(e)
 }
 
-// stopSpare disconnects and stops a spare's holder (its volume stays: a
-// deleted name cannot be created again, and the spares are the run's own).
-func (r *stormRun) stopSpare(ctx context.Context, t *vsVolume) {
-	_ = setNvmeDisconnect(ctx, r.node, t.NQN)
-	if t.PID != "" {
-		if stopPID(ctx, r.node, t.PID, "TERM", 15*time.Second) != "" {
-			_ = stopPID(ctx, r.node, t.PID, "KILL", 10*time.Second)
-		}
+// unmount unmounts a spare's file system on its own bounded context and
+// records the result (a mount point that stays is evidence for teardown).
+func (r *stormRun) unmount(mnt string, t *vsVolume) {
+	ctx, cancel := cleanupCtx(60 * time.Second)
+	defer cancel()
+	ev := stormEvent{Kind: "spare_cleanup", Target: t.Name, Step: "umount", Result: "ok"}
+	if out, _, code, err := r.node.RunRoot(ctx, fmt.Sprintf("umount %s 2>&1; findmnt -n %s >/dev/null && echo still-mounted || true", shellQuote(mnt), shellQuote(mnt))); err != nil || code != 0 || strings.Contains(out, "still-mounted") {
+		ev.Result, ev.Detail = "unknown", fmt.Sprintf("code %d %s %v", code, setFirstLine(out), err)
 	}
+	r.record(ev)
 }
 
-// restartMaster stops the master (TERM, then KILL) and starts it again with
-// the master_* params, through v3_start_blockmaster.
+// stopSpare disconnects and stops a spare's holder on its own bounded
+// context, signalling only the process it started, and records the result.
+// Its volume stays (a deleted name cannot be created again).
+func (r *stormRun) stopSpare(t *vsVolume) {
+	ctx, cancel := cleanupCtx(90 * time.Second)
+	defer cancel()
+	ev := stormEvent{Kind: "spare_cleanup", Target: t.Name, Step: "stop", Result: "ok"}
+	var whys []string
+	if why := setNvmeDisconnect(ctx, r.node, t.NQN); why != "" {
+		whys = append(whys, why)
+	}
+	if t.PID != "" {
+		if why := stopOwned(ctx, r.node, t.PID, t.PIDStart, 15*time.Second); why != "" {
+			whys = append(whys, why)
+		}
+	}
+	if len(whys) > 0 {
+		ev.Result, ev.Detail = "unknown", strings.Join(whys, "; ")
+	}
+	r.record(ev)
+}
+
+// restartMaster stops the master this run owns (TERM, then KILL, only while
+// its pid still names it) and starts it again with the master_* params,
+// through v3_start_blockmaster; the new master's identity is owned from then.
 func (r *stormRun) restartMaster(ctx context.Context, n int) {
 	e := stormEvent{Kind: "master_restart", Invoke: time.Now().UnixNano()}
-	if r.masterPID != "" {
-		if why := stopPID(ctx, r.node, r.masterPID, "TERM", 30*time.Second); why != "" {
-			if why = stopPID(ctx, r.node, r.masterPID, "KILL", 10*time.Second); why != "" {
-				e.Result, e.Detail = "unknown", "stop: "+why
-				r.record(e)
-				return
-			}
+	if r.master.pid != "" {
+		if why := stopOwned(ctx, r.node, r.master.pid, r.master.start, 30*time.Second); why != "" {
+			e.Result, e.Detail = "unknown", "stop: "+why
+			r.record(e)
+			return
 		}
 	}
 	params := map[string]string{}
@@ -316,11 +385,29 @@ func (r *stormRun) restartMaster(ctx context.Context, n int) {
 	res, err := v3StartBlockmaster(ctx, r.actx, tr.Action{Action: "v3_start_blockmaster", Node: r.act.Node, Params: params})
 	e.Complete = time.Now().UnixNano()
 	if err != nil {
+		r.master.pid, r.master.start = "", ""
 		e.Result, e.Detail = "unknown", err.Error()
-	} else {
-		r.masterPID, e.Result, e.Detail = res["value"], "ok", "pid "+res["value"]
+		r.record(e)
+		return
+	}
+	r.master.pid = res["value"]
+	r.master.start = ownedStart(ctx, r.node, r.master.pid)
+	e.Result, e.Detail = "ok", fmt.Sprintf("pid %s start %s", r.master.pid, r.master.start)
+	if r.master.start == "" {
+		e.Result = "unknown"
+		e.Detail += " (not running right after its start)"
 	}
 	r.record(e)
+}
+
+// stormSparesNeeded is the spares a storm of secs with a restore every
+// period needs: one per period, each attempt using one whether it succeeds
+// or not.
+func stormSparesNeeded(secs int, every time.Duration) int {
+	if every <= 0 {
+		return 0
+	}
+	return int((time.Duration(secs)*time.Second + every - 1) / every)
 }
 
 // v3VsStorm runs the storm for duration_seconds.
@@ -328,17 +415,22 @@ func (r *stormRun) restartMaster(ctx context.Context, n int) {
 // Required: duration_seconds, inflight (snapshots in flight, >= 1),
 // guest_bin, ledger_dir (the guests' ledgers), restore_mount_root,
 // events (the event record's path on the host; appended).
-// Optional: seed (1), keep (6: completed snapshots kept per volume),
-// restore_every_seconds (60; 0: no restores; one at a time, into the set's
-// spares in order), master_restart_seconds (900; 0: none), master_pid (the
-// running master's pid), master_bin, master_listen, master_authority_dir,
-// master_lifecycle_store, master_cluster_spec, master_expected_slots,
-// master_extra_args, master_log_path, master_ready_timeout (passed to
-// v3_start_blockmaster). The new master's pid is saved as <save_as>_master_pid.
+// Optional: start_after_seconds (0: the guests' idle baseline before the
+// storm; duration_seconds counts from the start), seed (1), keep (6:
+// completed snapshots kept per volume), restore_every_seconds (60; 0: no
+// restores; one at a time, into the set's spares in order: the set must hold
+// one spare per period), master_restart_seconds (900; 0: none), master_pid
+// (the running master's pid; its start time is read once, and only that
+// process is ever signalled), master_bin, master_listen,
+// master_authority_dir, master_lifecycle_store, master_cluster_spec,
+// master_expected_slots, master_extra_args, master_log_path,
+// master_ready_timeout (passed to v3_start_blockmaster). The master it owns
+// at the end is saved as <save_as>_master_pid and <save_as>_master_start.
 //
-// It fails when a restore does not hold what its source acknowledged
-// before the snapshot (refused); every other outcome is counted and recorded
-// (<save_as>_<kind>_<result>), for the checkers.
+// It fails when a restore does not hold what its source acknowledged before
+// the snapshot (refused), or when the event record could not be written
+// whole; every other outcome is counted and recorded (<kind>_<result>), for
+// the checkers.
 func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, s, err := vsBegin(actx, act, "v3_vs_storm")
 	if err != nil {
@@ -350,7 +442,7 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		seed: int64(actions.ParseInt(optionalParam(act, "seed"), 1)), keep: actions.ParseInt(optionalParam(act, "keep"), 6),
 		guestBin: requireParam(act, actx, "guest_bin"), ledgers: requireParam(act, actx, "ledger_dir"),
 		mounts: requireParam(act, actx, "restore_mount_root"), eventsAt: requireParam(act, actx, "events"),
-		snaps: map[int][]stormSnap{}, counts: map[string]int{}, masterPID: requireParam(act, actx, "master_pid")}
+		snaps: map[int][]stormSnap{}, counts: map[string]int{}}
 	if secs <= 0 || inflight < 1 || r.guestBin == "" || r.ledgers == "" || r.mounts == "" || r.eventsAt == "" {
 		return nil, errors.New("v3_vs_storm: duration_seconds, inflight (>= 1), guest_bin, ledger_dir, restore_mount_root and events are required")
 	}
@@ -358,6 +450,23 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	restartEvery := time.Duration(actions.ParseInt(optionalParam(act, "master_restart_seconds"), 900)) * time.Second
 	if restartEvery > 0 && optionalParam(act, "master_bin") == "" {
 		return nil, errors.New("v3_vs_storm: master restarts need master_bin and the other master_* params")
+	}
+	if need := stormSparesNeeded(secs, restoreEvery); len(s.Spares) < need {
+		return nil, fmt.Errorf("v3_vs_storm: a restore every %v for %ds needs %d spares; the set has %d", restoreEvery, secs, need, len(s.Spares))
+	}
+	if pid := requireParam(act, actx, "master_pid"); pid != "" {
+		r.master.pid, r.master.start = pid, ownedStart(ctx, node, pid)
+		if r.master.start == "" {
+			return nil, fmt.Errorf("v3_vs_storm: master pid %s is not running", pid)
+		}
+	}
+	if wait := time.Duration(actions.ParseInt(optionalParam(act, "start_after_seconds"), 0)) * time.Second; wait > 0 {
+		actx.Log("  v3_vs_storm: idle baseline, starting in %v", wait)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
 	}
 	end := time.Now().Add(time.Duration(secs) * time.Second)
 	runCtx, cancel := context.WithDeadline(ctx, end)
@@ -412,19 +521,23 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			}
 		}
 		r.mu.Unlock()
-		if len(have) > 0 {
-			sort.Ints(have)
-			r.restore(ctx, have[restorer.Intn(len(have))])
+		if len(have) == 0 {
+			r.record(stormEvent{Kind: "restore_skipped", Result: "refused", Detail: "no completed snapshot yet"})
+			return
 		}
+		sort.Ints(have)
+		r.restore(ctx, have[restorer.Intn(len(have))])
 	})
 	periodic(restartEvery, func(n int) { r.restartMaster(ctx, n) })
 	periodic(30*time.Second, func(int) {
 		if err := r.flush(ctx); err != nil {
-			actx.Log("  v3_vs_storm: %v", err)
+			actx.Log("  v3_vs_storm: %v (kept for the next append)", err)
 		}
 	})
 	wg.Wait()
-	flushErr := r.flush(ctx)
+	fctx, fcancel := cleanupCtx(5 * time.Minute)
+	defer fcancel()
+	flushErr := r.flush(fctx)
 	s.save(actx)
 	out := map[string]string{}
 	refused := 0
@@ -435,12 +548,14 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 	}
 	if act.SaveAs != "" {
-		actx.Vars[act.SaveAs+"_master_pid"] = r.masterPID
+		actx.Vars[act.SaveAs+"_master_pid"] = r.master.pid
+		actx.Vars[act.SaveAs+"_master_start"] = r.master.start
 	}
 	out["value"] = strconv.Itoa(r.counts["snapshot/ok"])
-	actx.Log("  v3_vs_storm: %v", r.counts)
-	if flushErr != nil {
-		return out, fmt.Errorf("v3_vs_storm: %w", flushErr)
+	out["flush_failures"] = strconv.Itoa(r.flushFails)
+	actx.Log("  v3_vs_storm: %v (event appends failed and retried: %d)", r.counts, r.flushFails)
+	if flushErr != nil || len(r.pending) > 0 {
+		return out, fmt.Errorf("v3_vs_storm: the event record %s is incomplete (%d events not written): %v", r.eventsAt, len(r.pending), flushErr)
 	}
 	if refused > 0 {
 		return out, fmt.Errorf("v3_vs_storm: %d restore(s) do not hold what their source acknowledged before the snapshot (events %s)", refused, r.eventsAt)
