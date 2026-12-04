@@ -1930,11 +1930,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "sample_resources.go: (*sampler).volume sampleReadTimeoutSeconds * time.Second",
-    "value": "30s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "sample_resources.go: sampleIntervalSeconds const sampleIntervalSeconds",
     "value": "60s",
     "basis": "unmeasured"

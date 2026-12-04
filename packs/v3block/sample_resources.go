@@ -581,9 +581,10 @@ func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]
 	res := map[string]any{"kind": "volume", "tick": tick, "volume": name, "objects": nil, "store_dir": nil, "state": "unread"}
 	absent := map[string]any{}
 	res["absent"] = absent
-	rctx, cancel := context.WithTimeout(ctx, sampleReadTimeoutSeconds*time.Second)
-	defer cancel()
-	dirs, why := listDirs(rctx, s.node, s.filer, s.chunkPath, name+"-")
+	// The listings run through the sampler's bounded path: cancelled at the
+	// sweep's budget, an answer after it not credited.
+	node := sampleBounded{s: s, inner: s.node}
+	dirs, why := listDirs(ctx, node, s.filer, s.chunkPath, name+"-")
 	switch {
 	case why != "":
 		absent["objects"], absent["store_dir"] = why, why
@@ -594,7 +595,7 @@ func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]
 		absent["objects"], absent["store_dir"] = fmt.Sprintf("%d store directories: %s", len(dirs), strings.Join(dirs, " ")), "several"
 	default:
 		res["store_dir"] = dirs[0]
-		files, why := listFiles(rctx, s.node, s.filer, s.chunkPath, dirs[0])
+		files, why := listFiles(ctx, node, s.filer, s.chunkPath, dirs[0])
 		if why != "" {
 			absent["objects"] = why
 		} else {
@@ -602,5 +603,27 @@ func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]
 			res["state"] = "active"
 		}
 	}
+	if ctx.Err() != nil && res["state"] != "unread" {
+		// An answer that came after the sweep's budget: not credited.
+		late := "the sweep's budget was spent during this listing: not credited"
+		res["state"], res["objects"], res["store_dir"] = "unread", nil, nil
+		absent["objects"], absent["store_dir"] = late, late
+	}
 	return res
+}
+
+// sampleBounded runs a listing's commands through the sampler's bounded
+// path (sampler.run): each bounded by the read bound and the sweep's
+// context, an answer after the context's end not credited.
+type sampleBounded struct {
+	s     *sampler
+	inner runner
+}
+
+func (b sampleBounded) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	return b.s.run(ctx, b.inner, cmd)
+}
+
+func (b sampleBounded) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return b.s.run(ctx, b.inner, cmd)
 }
