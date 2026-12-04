@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -122,6 +123,44 @@ class DribbleDurable:
     def close(self):
         self.srv.shutdown()
         self.srv.server_close()
+
+
+class RawDribble:
+    """A raw TCP server that sends head (complete, at once) and then tail one
+    byte every pause seconds: every socket read returns well within a read
+    timeout while the whole answer takes far longer than the sweep's read
+    budget. It counts the tail bytes sent before the client went away."""
+
+    def __init__(self, head, tail, pause):
+        self.sent = 0
+        self.done = threading.Event()
+        self.lsock = socket.socket()
+        self.lsock.bind(("127.0.0.1", 0))
+        self.lsock.listen(4)
+        self.addr = "127.0.0.1:%d" % self.lsock.getsockname()[1]
+        self.total = len(tail)
+
+        def serve():
+            try:
+                conn, _ = self.lsock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.recv(65536)  # the request
+                    conn.sendall(head)
+                    for i in range(len(tail)):
+                        conn.sendall(tail[i:i + 1])
+                        self.sent += 1
+                        time.sleep(pause)
+                except OSError:
+                    pass
+            self.done.set()
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def close(self):
+        self.lsock.close()
 
 
 class StormSample(unittest.TestCase):
@@ -256,6 +295,33 @@ class StormSample(unittest.TestCase):
         # send all 20 pieces (it would after 5 s to a client reading to the end).
         self.assertTrue(srv.done.wait(10), "the server never finished")
         self.assertLess(srv.sent, 18, "the whole answer was read: %d pieces" % srv.sent)
+
+    def test_red_a_dribbling_status_line_or_chunk_framing_is_cut_at_its_deadline(self):
+        # Each case would take 6 s (30 bytes 0.2 s apart) inside http.client's
+        # own buffered line reads; the watchdog cuts it at the 2 s deadline.
+        self.proc(4242, "777")
+        body = json.dumps(DURABLE).encode()
+        for name, head, tail in [
+            ("status line and headers", b"", b"HTTP/1.1 200 OK\r\nX-Slow: " + b"a" * 30),
+            ("chunk framing", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"0" * 30 + b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n"),
+        ]:
+            with self.subTest(name):
+                srv = RawDribble(head, tail, 0.2)
+                self.addCleanup(srv.close)
+                ticks, _ = self.sample(self.holder(srv.addr))
+                t = ticks[0]
+                self.assertIsNone(t["holders"]["v001"]["frontier_known"], t)
+                self.assertIn("deadline", t["absent"]["v001"]["durable"])
+                self.assertTrue(srv.done.wait(15), "the server never finished")
+                self.assertLess(srv.sent, 25, "the client read on past its deadline: %d of %d bytes" % (srv.sent, srv.total))
+
+    def test_a_chunked_answer_within_its_deadline_is_read(self):
+        self.proc(4242, "777")
+        body = json.dumps(DURABLE).encode()
+        srv = RawDribble(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n", b"", 0)
+        self.addCleanup(srv.close)
+        ticks, _ = self.sample(self.holder(srv.addr))
+        self.assertIs(ticks[0]["holders"]["v001"]["frontier_known"], True, ticks[0])
 
     def test_red_a_slow_sweep_skips_and_counts_missed_ticks(self):
         self.proc(4242, "777")

@@ -1,4 +1,4 @@
-import http.client,json,os,re,shlex,socket,subprocess,sys,time,urllib.parse
+import http.client,json,os,re,shlex,socket,subprocess,sys,threading,time,urllib.parse
 # HOLDERS OUT DURATION INTERVAL [METRICS_URL]: the storm's sampler. Every
 # INTERVAL seconds for DURATION seconds it appends one JSON line to OUT:
 #   host:    CPU busy share since the previous sweep, MemTotal, MemAvailable;
@@ -17,9 +17,10 @@ import http.client,json,os,re,shlex,socket,subprocess,sys,time,urllib.parse
 # value of that holder is null with why. A value not read, not sent, or not
 # valid is null with its why under "absent"; never a zero.
 # Each sweep (host, holders in order, filer) has the interval as its budget:
-# an HTTP read gets at most the budget left (2 s at most) in total, headers and
-# body (a body that keeps dribbling is cut at its deadline, and an answer
-# completed past it is not credited); holders not reached are
+# an HTTP read gets at most the budget left (2 s at most) in total (a
+# watchdog shuts its socket down at that deadline: the status line, headers,
+# chunk framing and body are all inside it, and an answer completed past it
+# is not credited); holders not reached are
 # listed as skipped, and a sweep that overruns makes the next start at the
 # next interval boundary, the ones passed counted as missed (no catch-up).
 # The last line is {"end": true, "samples": N, "missed": M}. Exit 0 once the
@@ -44,33 +45,52 @@ def listener_pids(port,left):
     return set(re.findall(r"pid=([0-9]+)",p.stdout))
 
 def fetch(url,left):
-    """GET url within min(2 s, the budget left) in total: the deadline bounds
-    the connection, the headers and every body read, and an answer completed
-    past it is refused (no late credit)."""
+    """GET url within min(2 s, the budget left) in total. A watchdog shuts
+    the socket down at that deadline, so every stage is bounded: the
+    connection, the status line and headers, chunk framing and every body
+    read (each socket read also gets the time left). An answer completed past
+    the deadline is refused (no late credit)."""
     end=time.monotonic()+min(2.0,left())
     rem=lambda: end-time.monotonic()
     if rem()<=0: raise TimeoutError("sweep budget spent")
     u=urllib.parse.urlsplit(url)
     c=http.client.HTTPConnection(u.netloc,timeout=max(0.01,rem()))
+    held=[]  # the connected socket, once there is one
+    fired=threading.Event()
+    def cut():
+        fired.set()
+        for s in held:
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+    dog=threading.Timer(max(0.0,rem()),cut)
+    dog.daemon=True
+    dog.start()
     try:
         c.request("GET",u.path+("?"+u.query if u.query else ""))
         sock=c.sock  # the connection drops its reference on a closing answer; the response still reads it
-        if rem()<=0: raise TimeoutError("no answer within its deadline")
+        held.append(sock)
+        if fired.is_set() or rem()<=0: raise TimeoutError("no answer within its deadline")
         sock.settimeout(max(0.01,rem()))
         resp=c.getresponse()
         if resp.status!=200: raise OSError("HTTP %d"%resp.status)
         body=[]
         while True:
-            if rem()<=0: raise TimeoutError("the body did not complete within its deadline")
+            if fired.is_set() or rem()<=0: raise TimeoutError("the body did not complete within its deadline")
             sock.settimeout(max(0.01,rem()))
             b=resp.read1(65536)
             if not b: break
             body.append(b)
-        if rem()<0: raise TimeoutError("the answer completed past its deadline: not credited")
+        if fired.is_set() or rem()<0: raise TimeoutError("the answer completed past its deadline: not credited")
         return b"".join(body)
-    except socket.timeout as e:
+    except TimeoutError as e:  # socket.timeout is TimeoutError since 3.10
+        if "deadline" in str(e) or "budget" in str(e): raise
         raise TimeoutError("not complete within its deadline (%s)"%e)
+    except (OSError,http.client.HTTPException) as e:
+        if fired.is_set(): raise TimeoutError("not complete within its deadline (cut at it: %s)"%type(e).__name__)
+        if isinstance(e,socket.timeout): raise TimeoutError("not complete within its deadline (%s)"%e)
+        raise
     finally:
+        dog.cancel()
         c.close()
 
 def cpu():
