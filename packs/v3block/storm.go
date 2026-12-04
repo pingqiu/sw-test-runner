@@ -48,6 +48,7 @@ type stormEvent struct {
 type stormSnap struct {
 	Name             string
 	Invoke, Complete int64
+	Settled          bool // an unresolved snapshot whose create is known to have published
 }
 
 // stormPicker hands out volumes in a seeded order, cycling, never one that
@@ -216,8 +217,7 @@ func (r *stormRun) flush(ctx context.Context) error {
 func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 	v := &r.s.Volumes[i]
 	name := fmt.Sprintf("st%06d", seq)
-	cmd := fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(r.s.cli()),
-		shellQuote(v.Name), shellQuote(v.host().Status), shellQuote(name), shellQuote(v.Name+"-"+name))
+	cmd := r.snapshotCmd(v, name)
 	e := stormEvent{Kind: "snapshot", Volume: v.Name, Name: name}
 	// An answer that authorizes a retry (code remote_unavailable with an
 	// explicit retryable true) is asked again with the same name and request
@@ -269,7 +269,7 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 		// The answer was lost, not a refusal: the snapshot may exist and hold
 		// one of the volume's slots until a delete by name settles it.
 		r.mu.Lock()
-		r.maybe[i] = append(r.maybe[i], stormSnap{name, e.Invoke, e.Complete})
+		r.maybe[i] = append(r.maybe[i], stormSnap{Name: name, Invoke: e.Invoke, Complete: e.Complete})
 		r.mu.Unlock()
 		r.retain(ctx, i)
 		return
@@ -278,7 +278,7 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 		return
 	}
 	r.mu.Lock()
-	r.snaps[i] = append(r.snaps[i], stormSnap{name, e.Invoke, e.Complete})
+	r.snaps[i] = append(r.snaps[i], stormSnap{Name: name, Invoke: e.Invoke, Complete: e.Complete})
 	r.mu.Unlock()
 	r.retain(ctx, i)
 }
@@ -320,10 +320,16 @@ func stormRetryable(result, body string) bool {
 // limit, and ends this pass: it is tried again after the next snapshot.
 func (r *stormRun) retain(ctx context.Context, i int) {
 	v := &r.s.Volumes[i]
-	// First the unresolved snapshots: each is deleted by name. Deleted, or
-	// absent (not_found), frees its slot; a dependents refusal pins it; any
-	// other answer keeps it (and the ones after it) counted until the next
-	// pass, and ordinary retention goes on with room left for them.
+	// First the unresolved snapshots. Each holds its slot until its create
+	// is settled: the same create (same name and request id) is asked again.
+	// A refused create is terminal without a snapshot and frees the slot; a
+	// published one exists and is then deleted by name (deleted, or already
+	// gone, frees the slot; a dependents refusal pins it). A create still
+	// unsettled, or a delete that fails, keeps it (and the ones after it)
+	// counted until the next pass, and ordinary retention goes on with room
+	// left for them. A by-name absence before settlement proves nothing: a
+	// queued create can still publish.
+unresolved:
 	for {
 		r.mu.Lock()
 		if len(r.maybe[i]) == 0 {
@@ -332,6 +338,25 @@ func (r *stormRun) retain(ctx context.Context, i int) {
 		}
 		m := r.maybe[i][0]
 		r.mu.Unlock()
+		if !m.Settled {
+			res, det := r.settleCreate(ctx, v, m.Name)
+			switch res {
+			case "ok":
+				m.Settled = true
+				r.mu.Lock()
+				r.maybe[i][0] = m
+				r.mu.Unlock()
+				r.record(stormEvent{Kind: "snapshot_settle", Volume: v.Name, Name: m.Name, Result: "ok", Detail: "published"})
+			case "refused":
+				r.record(stormEvent{Kind: "snapshot_settle", Volume: v.Name, Name: m.Name, Result: "refused", Detail: det})
+				r.mu.Lock()
+				r.maybe[i] = r.maybe[i][1:]
+				r.mu.Unlock()
+				continue
+			default:
+				break unresolved // not settled: the reservation stays
+			}
+		}
 		res, det := r.deleteSnap(ctx, v, m.Name)
 		absent := res != "ok" && stormAbsent(det)
 		pinned := res != "ok" && !absent && stormPinnedRefusal(det)
@@ -381,6 +406,28 @@ func (r *stormRun) retain(ctx context.Context, i int) {
 		}
 		r.mu.Unlock()
 	}
+}
+
+// snapshotCmd is the create of snapshot name of v; its request id is fixed by
+// the name, so asking it again asks the same operation.
+func (r *stormRun) snapshotCmd(v *vsVolume, name string) string {
+	return fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(r.s.cli()),
+		shellQuote(v.Name), shellQuote(v.host().Status), shellQuote(name), shellQuote(v.Name+"-"+name))
+}
+
+// settleCreate asks an unresolved snapshot's create again (the same
+// operation) once: ok (it published), refused (terminal, no snapshot), or
+// unknown (not settled yet: the caller keeps the reservation).
+func (r *stormRun) settleCreate(ctx context.Context, v *vsVolume, name string) (string, string) {
+	out, _, _, err := r.node.Run(ctx, stormTimedCommand(r.snapshotCmd(v, name)))
+	if err != nil {
+		return "unknown", err.Error()
+	}
+	_, _, body, code, perr := stormTimed(out)
+	if perr != nil {
+		return "unknown", perr.Error()
+	}
+	return setChunkOutcome(body, code)
 }
 
 // deleteSnap deletes one of v's snapshots (a test replaces it).

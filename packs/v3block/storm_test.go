@@ -579,6 +579,9 @@ func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
 			}
 			e := snaps[0]
 			calls := max(c.attempts, 1)
+			if c.result == "unknown" {
+				calls++ // its create is then asked once more to settle it (the unresolved reservation)
+			}
 			if e.Result != c.result || e.Attempts != c.attempts || len(h.cmds) != calls || !reflect.DeepEqual(e.AttemptNs, c.walls) {
 				t.Fatalf("event %+v after %d calls; want %s, %d attempts, walls %v", e, len(h.cmds), c.result, c.attempts, c.walls)
 			}
@@ -601,41 +604,68 @@ func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
 }
 
 // productSnaps is a product's view of one volume's snapshots: the names that
-// exist, the ones a restore depends on, and its per-volume limit. It answers
-// the snapshot command (a timed command) and the delete; for the names in
-// lost, it creates the snapshot but its answer is lost (an unknown the driver
-// cannot resolve).
+// exist, creates still pending (asynchronous: a pending create holds its slot
+// and publishes later, whatever a by-name delete answered meanwhile), the
+// names a restore depends on, and its per-volume limit. A create is keyed by
+// its name (its request id): asking it again asks the same operation. For a
+// name in lost, the first answer is lost (an unknown) while the create goes on.
 type productSnaps struct {
 	exist   map[string]bool
+	pending map[string]int // name -> the tick it publishes at
 	deps    map[string]bool
 	lost    map[string]bool
+	delay   int             // ticks a lost create stays pending (0: it publishes at once)
 	stuck   map[string]bool // deletes of these names are not answered (the holder down for them)
 	downAll bool            // no delete is answered
 	limit   int
-	refused int // snapshots refused at the limit
-	calls   int
+	refused int // creates refused at the limit
+	tick    int
+	asked   map[string]int
+}
+
+func (p *productSnaps) held() int { return len(p.exist) + len(p.pending) }
+
+func (p *productSnaps) advance() {
+	p.tick++
+	for name, at := range p.pending {
+		if p.tick >= at {
+			delete(p.pending, name)
+			p.exist[name] = true
+		}
+	}
 }
 
 func (p *productSnaps) Run(_ context.Context, cmd string) (string, string, int, error) {
 	if !strings.Contains(cmd, "ops chunk snapshot") {
 		return "", "", 0, nil
 	}
-	p.calls++
+	p.advance()
 	name := cmd[strings.Index(cmd, "--name ")+len("--name "):]
 	name = name[:strings.IndexByte(name, ' ')]
-	inv := int64(1796000000000000000) + int64(p.calls)*1e9
-	timed := func(body string, code int) string {
-		return fmt.Sprintf("%d\n%s\n\nSTORM_RC=%d\n%d\n", inv, body, code, inv+5e8)
+	p.asked[name]++
+	inv := int64(1796000000000000000) + int64(p.tick)*1e9
+	timed := func(body string, code int) (string, string, int, error) {
+		return fmt.Sprintf("%d\n%s\n\nSTORM_RC=%d\n%d\n", inv, body, code, inv+5e8), "", 0, nil
 	}
-	if len(p.exist) >= p.limit {
+	lostAnswer := `{"code":"remote_unavailable","message":"Get x: context deadline exceeded"}`
+	switch {
+	case p.exist[name]:
+		return timed(`{"name":"`+name+`"}`, 0) // the same operation, published
+	case p.pending[name] > 0:
+		return timed(lostAnswer, 1) // the same operation, still pending
+	case p.held() >= p.limit:
 		p.refused++
-		return timed(`{"code":"snapshot_limit","message":"at most 10 snapshots per volume"}`, 1), "", 0, nil
+		return timed(`{"code":"snapshot_limit","message":"at most 10 snapshots per volume"}`, 1)
+	case p.lost[name] && p.asked[name] == 1:
+		if p.delay > 0 {
+			p.pending[name] = p.tick + p.delay
+		} else {
+			p.exist[name] = true
+		}
+		return timed(lostAnswer, 1)
 	}
 	p.exist[name] = true
-	if p.lost[name] {
-		return timed(`{"code":"remote_unavailable","message":"Get x: context deadline exceeded"}`, 1), "", 0, nil
-	}
-	return timed(`{"name":"`+name+`"}`, 0), "", 0, nil
+	return timed(`{"name":"`+name+`"}`, 0)
 }
 
 func (p *productSnaps) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
@@ -646,7 +676,7 @@ func (p *productSnaps) delete(name string) (string, string) {
 	switch {
 	case p.downAll || p.stuck[name]:
 		return "unknown", "holder not answering (curl exit 28)"
-	case !p.exist[name]:
+	case !p.exist[name]: // a pending create is not yet a published snapshot
 		return "unknown", "not_found: snapshot was absent at delete admission"
 	case p.deps[name]:
 		return "unknown", `layout_refused: layout: a snapshot has dependents: snapshot "` + name + `" has 1`
@@ -655,80 +685,126 @@ func (p *productSnaps) delete(name string) (string, string) {
 	return "ok", ""
 }
 
-// The failing sequence: two snapshots a restore depends on (pinned), and
-// snapshots whose answers were lost although the product made them. The
-// driver counts each such snapshot against the volume's room and deletes it
-// by name, so the product never refuses a snapshot at its limit; an
-// unresolved name that never came to exist (not_found) frees its slot.
-func TestStormUnresolvedSnapshotsHoldTheirSlotUntilDeleted(t *testing.T) {
-	old := stormRetryEvery
-	stormRetryEvery = 0
-	t.Cleanup(func() { stormRetryEvery = old })
-	p := &productSnaps{exist: map[string]bool{}, limit: 10,
-		deps: map[string]bool{"st000002": true, "st000003": true},
-		lost: map[string]bool{"st000009": true, "st000012": true, "st000015": true}}
-	r := stormRunFor(6, 10, func(name string) (string, string) { return p.delete(name) })
+func newProduct() *productSnaps {
+	return &productSnaps{exist: map[string]bool{}, pending: map[string]int{}, deps: map[string]bool{}, lost: map[string]bool{},
+		stuck: map[string]bool{}, asked: map[string]int{}, limit: 10}
+}
+
+// driveProduct runs turns of the driver on volume 0 against p, checking after
+// each that the driver never counts fewer snapshots than the product holds
+// (published or pending); it returns the turns that took a snapshot.
+func driveProduct(t *testing.T, r *stormRun, p *productSnaps, turns int) int {
+	t.Helper()
 	r.node = p
 	r.s.Volumes[0].Hosts = vsSpecHosts(20000, 1, "v001")
 	took := 0
-	for n := 1; n <= 40; n++ {
+	for n := 1; n <= turns; n++ {
 		if r.turn(context.Background(), 0, n) {
 			took++
 		}
-	}
-	if p.refused != 0 {
-		t.Fatalf("the product refused %d snapshots at its limit (it holds %d; the driver counted kept %s, pinned %s, unresolved %s)",
-			p.refused, len(p.exist), snapNames(r.snaps[0]), snapNames(r.pinned[0]), snapNames(r.maybe[0]))
-	}
-	for name := range p.lost {
-		if p.exist[name] {
-			t.Fatalf("the unresolved %s was never deleted", name)
+		if counted := len(r.snaps[0]) + len(r.pinned[0]) + len(r.maybe[0]); counted < p.held() {
+			t.Fatalf("after turn %d the driver counts %d (kept %s, pinned %s, unresolved %s) but the product holds %d (pending %v)",
+				n, counted, snapNames(r.snaps[0]), snapNames(r.pinned[0]), snapNames(r.maybe[0]), p.held(), p.pending)
 		}
 	}
-	if took != 40 || len(r.maybe[0]) != 0 {
-		t.Fatalf("took %d of 40 snapshots; unresolved left %s", took, snapNames(r.maybe[0]))
+	return took
+}
+
+// An unresolved snapshot holds its slot until its create is settled: the
+// same create is asked again, and only a published (then deleted) or refused
+// create frees the slot. A by-name delete's not_found before settlement does
+// not: a pending create publishes later. The driver never counts fewer
+// snapshots than the product holds, and the product never refuses at its limit.
+func TestStormUnresolvedSnapshotsHoldTheirSlotUntilSettled(t *testing.T) {
+	old := stormRetryEvery
+	stormRetryEvery = 0
+	t.Cleanup(func() { stormRetryEvery = old })
+	newRun := func(p *productSnaps) *stormRun {
+		return stormRunFor(6, 10, func(name string) (string, string) { return p.delete(name) })
 	}
 
-	// The twin: the unresolved snapshots cannot be deleted for now. They stay
-	// counted (ordinary retention keeps room beside them), so the product never
-	// refuses at its limit and the volume keeps taking snapshots.
-	s2 := &productSnaps{exist: map[string]bool{}, limit: 10,
-		deps:  map[string]bool{"st000002": true, "st000003": true},
-		lost:  map[string]bool{"st000009": true, "st000012": true},
-		stuck: map[string]bool{"st000009": true, "st000012": true}}
-	b := stormRunFor(6, 10, func(name string) (string, string) { return s2.delete(name) })
-	b.node = s2
-	b.s.Volumes[0].Hosts = vsSpecHosts(20000, 1, "v001")
-	tookB := 0
-	for n := 1; n <= 40; n++ {
-		if b.turn(context.Background(), 0, n) {
-			tookB++
+	t.Run("lost answers of creates that published at once", func(t *testing.T) {
+		p := newProduct()
+		p.deps = map[string]bool{"st000002": true, "st000003": true}
+		p.lost = map[string]bool{"st000009": true, "st000012": true, "st000015": true}
+		r := newRun(p)
+		if took := driveProduct(t, r, p, 40); took != 40 || p.refused != 0 || len(r.maybe[0]) != 0 {
+			t.Fatalf("took %d, refused %d, unresolved %s", took, p.refused, snapNames(r.maybe[0]))
 		}
-	}
-	if s2.refused != 0 || snapNames(b.maybe[0]) != "st000009,st000012" || tookB != 40 || len(s2.exist) > s2.limit-1 {
-		t.Fatalf("stuck unresolved: product refused %d, holds %d, unresolved %s, took %d, counts %v", s2.refused, len(s2.exist), snapNames(b.maybe[0]), tookB, b.counts)
-	}
-
-	// No delete answered at all: the unresolved snapshot still counts, so the
-	// driver stops at its own limit before the product would refuse.
-	s3 := &productSnaps{exist: map[string]bool{}, limit: 10, downAll: true, lost: map[string]bool{"st000004": true}}
-	c3 := stormRunFor(6, 10, func(name string) (string, string) { return s3.delete(name) })
-	c3.node = s3
-	c3.s.Volumes[0].Hosts = vsSpecHosts(20000, 1, "v001")
-	for n := 1; n <= 20; n++ {
-		c3.turn(context.Background(), 0, n)
-	}
-	if s3.refused != 0 || len(s3.exist) != 10 || c3.counts["snapshot_skipped/refused"] != 1 {
-		t.Fatalf("no deletes answered: product refused %d, holds %d, counts %v", s3.refused, len(s3.exist), c3.counts)
-	}
-
-	// A name whose snapshot never came to exist: its delete answers not_found,
-	// recorded ok (absent), and the slot is free.
-	q := &productSnaps{exist: map[string]bool{}, limit: 10}
-	a := stormRunFor(6, 10, func(name string) (string, string) { return q.delete(name) })
-	a.maybe[0] = []stormSnap{{Name: "st000099"}}
-	a.retain(context.Background(), 0)
-	if len(a.maybe[0]) != 0 || a.counts["delete/ok"] != 1 || !strings.HasPrefix(a.pending[0].Detail, "absent: not_found") {
-		t.Fatalf("unresolved %s, counts %v, events %+v", snapNames(a.maybe[0]), a.counts, a.pending)
-	}
+		for name := range p.lost {
+			if p.exist[name] {
+				t.Fatalf("%s was never deleted", name)
+			}
+		}
+	})
+	t.Run("a create pending through an absent-name delete, published later", func(t *testing.T) {
+		p := newProduct()
+		p.deps = map[string]bool{"st000002": true, "st000003": true}
+		p.lost = map[string]bool{"st000009": true, "st000012": true}
+		p.delay = 6 // pending across several retention passes
+		r := newRun(p)
+		took := driveProduct(t, r, p, 40)
+		if p.refused != 0 || len(p.pending) != 0 || p.exist["st000009"] || p.exist["st000012"] || len(r.maybe[0]) != 0 || took != 40 {
+			t.Fatalf("took %d, refused %d, pending %v, unresolved %s, exist %v", took, p.refused, p.pending, snapNames(r.maybe[0]), p.exist)
+		}
+		if r.counts["snapshot_settle/ok"] != 2 {
+			t.Fatalf("settled %v", r.counts)
+		}
+	})
+	t.Run("unresolved snapshots whose deletes are stuck", func(t *testing.T) {
+		p := newProduct()
+		p.deps = map[string]bool{"st000002": true, "st000003": true}
+		p.lost = map[string]bool{"st000009": true, "st000012": true}
+		p.stuck = map[string]bool{"st000009": true, "st000012": true}
+		r := newRun(p)
+		if took := driveProduct(t, r, p, 40); took != 40 || p.refused != 0 || snapNames(r.maybe[0]) != "st000009,st000012" {
+			t.Fatalf("took %d, refused %d, unresolved %s", took, p.refused, snapNames(r.maybe[0]))
+		}
+	})
+	t.Run("no delete answered at all", func(t *testing.T) {
+		p := newProduct()
+		p.downAll = true
+		p.lost = map[string]bool{"st000004": true}
+		r := newRun(p)
+		driveProduct(t, r, p, 20)
+		if p.refused != 0 || p.held() != 10 || r.counts["snapshot_skipped/refused"] != 1 {
+			t.Fatalf("refused %d, holds %d, counts %v", p.refused, p.held(), r.counts)
+		}
+	})
+	t.Run("an unresolved snapshot a restore depends on", func(t *testing.T) {
+		// A restore reads only kept snapshots, so an unresolved one cannot gain
+		// a dependent in the storm; if one does, its delete pins it and it stays counted.
+		p := newProduct()
+		p.lost = map[string]bool{"st000005": true}
+		p.deps = map[string]bool{"st000005": true}
+		r := newRun(p)
+		driveProduct(t, r, p, 30)
+		if p.refused != 0 || snapNames(r.pinned[0]) != "st000005" || len(r.maybe[0]) != 0 {
+			t.Fatalf("refused %d, pinned %s, unresolved %s", p.refused, snapNames(r.pinned[0]), snapNames(r.maybe[0]))
+		}
+	})
+	t.Run("a settled snapshot already gone", func(t *testing.T) {
+		// Its create is known to have published, and the snapshot has since
+		// gone: the delete's not_found, after settlement, frees the slot.
+		p := newProduct()
+		r := newRun(p)
+		r.maybe[0] = []stormSnap{{Name: "st000098", Settled: true}}
+		r.retain(context.Background(), 0)
+		if len(r.maybe[0]) != 0 || r.counts["delete/ok"] != 1 || !strings.HasPrefix(r.pending[0].Detail, "absent: not_found") {
+			t.Fatalf("unresolved %s, counts %v, events %+v", snapNames(r.maybe[0]), r.counts, r.pending)
+		}
+	})
+	t.Run("a create that never came to exist", func(t *testing.T) {
+		// Its create asked again is answered (made now, as the same operation),
+		// then deleted: the slot is freed only after settlement.
+		p := newProduct()
+		r := newRun(p)
+		r.node = p
+		r.s.Volumes[0].Hosts = vsSpecHosts(20000, 1, "v001")
+		r.maybe[0] = []stormSnap{{Name: "st000099"}}
+		r.retain(context.Background(), 0)
+		if len(r.maybe[0]) != 0 || p.held() != 0 || r.counts["snapshot_settle/ok"] != 1 || r.counts["delete/ok"] != 1 {
+			t.Fatalf("unresolved %s, product holds %d, counts %v", snapNames(r.maybe[0]), p.held(), r.counts)
+		}
+	})
 }
