@@ -246,7 +246,22 @@ type ActionResult struct {
 	YAML     string        `json:"yaml,omitempty"`
 	// Capped: the step's own timeout fired; it FAILs whatever its action answered.
 	Capped bool `json:"capped,omitempty"`
+	// Stopped: the action's error was a RunStopError; it FAILs whatever
+	// its ignore_error, and the run stops.
+	Stopped bool `json:"stopped,omitempty"`
 }
+
+// RunStopError is an action's error that stops the run: its step FAILs
+// whatever its ignore_error, its phase stops, no later normal phase runs
+// (the always phases still do) and the run FAILs. An action returns it
+// when going on would leave a fault of the runner itself unowned (a wait
+// handler's probe that ignored its release and could not be joined): such
+// a fault is never an ignorable step outcome.
+type RunStopError struct{ Err error }
+
+func (e *RunStopError) Error() string { return "run stop: " + e.Err.Error() }
+
+func (e *RunStopError) Unwrap() error { return e.Err }
 
 // ResultStatus is the status of a result.
 type ResultStatus string

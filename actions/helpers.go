@@ -2,6 +2,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -62,20 +63,164 @@ func ParseDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
-// withinContext is a wait handler's own give-up: the step's within param
-// (a duration), the step's ctx when it is not set. The step's timeout is
-// the engine's cap alone and never a handler's wait: within sits below it.
-func withinContext(ctx context.Context, act tr.Action) (context.Context, context.CancelFunc, time.Duration, error) {
-	raw, ok := act.Params["within"]
-	if !ok {
-		return ctx, func() {}, 0, nil
+// probeRunner is what a wait handler's probe runs a command on (a node).
+type probeRunner interface {
+	Run(ctx context.Context, cmd string) (stdout, stderr string, exitCode int, err error)
+}
+
+// probeNode is the node a wait handler's probes run on: the named node
+// (GetNode); tests stand in a runner of their own.
+var probeNode = func(actx *tr.ActionContext, name string) (probeRunner, error) {
+	n, err := GetNode(actx, name)
+	if err != nil {
+		return nil, err
 	}
-	d, err := ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return ctx, func() {}, 0, fmt.Errorf("within %q: a positive duration", raw)
+	return n, nil
+}
+
+// withinParam is a migrated wait handler's own give-up, the same rule for
+// every one: the step's within param, a positive duration, or the
+// handler's stated default def when it is omitted or empty (0: none).
+// Anything else (malformed, zero, negative) is refused at the step, before
+// any probe: never a silent default, never an unbounded wait. The step's
+// timeout is the engine's cap alone and never a handler's wait: within
+// sits below it.
+func withinParam(action string, act tr.Action, def time.Duration) (time.Duration, error) {
+	d := def
+	if raw := act.Params["within"]; raw != "" {
+		v, err := ParseDuration(raw)
+		if err != nil || v <= 0 {
+			return 0, fmt.Errorf("within %q: a positive duration is required", raw)
+		}
+		d = v
 	}
-	wctx, cancel := context.WithTimeout(ctx, d)
-	return wctx, cancel, d, nil
+	if withinSet != nil {
+		withinSet(action, d)
+	}
+	return d, nil
+}
+
+// withinSet, nil but in tests, is told each migrated handler's within as
+// it chose it (0: none).
+var withinSet func(action string, d time.Duration)
+
+// probeJoinGrace bounds how long a wait handler waits at its teardown for
+// a probe its within ended, once released, to return.
+var probeJoinGrace = 2 * time.Second
+
+// errWithinEnded is a probe's answer when the handler's within ended
+// before the probe answered: the probe is abandoned, its answer (if it ever
+// comes) never accepted.
+var errWithinEnded = errors.New("its within ended before the probe answered")
+
+// prober owns a wait handler's probes. Every probe runs under its within
+// context (ctx: the step's when the handler has no within), at most one at
+// a time (single-flight), none dispatched once that context is done. A
+// probe still running when within ends is abandoned for the moment (its
+// answer never accepted) but stays owned: at the handler's teardown
+// (finish) the prober releases it (cancels its context) and joins it, up
+// to probeJoinGrace; one that does not return by then fails the handler
+// stop, named, rather than being left behind silently.
+type prober struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	busy   chan struct{} // closed when the abandoned probe returns; nil when none
+}
+
+// newProber starts a handler's within clock: within 0 is none (the step's
+// context alone).
+func newProber(ctx context.Context, within time.Duration) *prober {
+	p := &prober{}
+	if within > 0 {
+		p.ctx, p.cancel = context.WithTimeout(ctx, within)
+	} else {
+		p.ctx, p.cancel = context.WithCancel(ctx)
+	}
+	return p
+}
+
+// probeWithin runs one blocking probe for p. Its answer counts only when it
+// came while p's context was live; otherwise errWithinEnded.
+func probeWithin[T any](p *prober, f func(context.Context) (T, error)) (T, error) {
+	var zero T
+	if p.busy != nil || p.ctx.Err() != nil {
+		return zero, errWithinEnded
+	}
+	type answer struct {
+		v   T
+		err error
+	}
+	ch := make(chan answer, 1)
+	busy := make(chan struct{})
+	go func() {
+		defer close(busy)
+		v, err := f(p.ctx)
+		ch <- answer{v, err}
+	}()
+	select {
+	case a := <-ch:
+		<-busy
+		if p.ctx.Err() != nil {
+			return zero, errWithinEnded
+		}
+		return a.v, a.err
+	case <-p.ctx.Done():
+		p.busy = busy
+		return zero, errWithinEnded
+	}
+}
+
+// runWithin is probeWithin for a command on a node: exit -1 and
+// errWithinEnded when within ended first.
+func runWithin(p *prober, n probeRunner, cmd string) (string, string, int, error) {
+	type out struct {
+		stdout, stderr string
+		code           int
+	}
+	o, err := probeWithin(p, func(c context.Context) (out, error) {
+		so, se, code, err := n.Run(c, cmd)
+		return out{so, se, code}, err
+	})
+	if errors.Is(err, errWithinEnded) {
+		return "", "", -1, err
+	}
+	return o.stdout, o.stderr, o.code, err
+}
+
+// close releases p's probe (its context ends) and joins it, bounded by
+// probeJoinGrace.
+func (p *prober) close() error {
+	p.cancel()
+	if p.busy == nil {
+		return nil
+	}
+	select {
+	case <-p.busy:
+		p.busy = nil
+		return nil
+	case <-time.After(probeJoinGrace):
+		return fmt.Errorf("a probe outlived its within by %s after its release and was not joined", probeJoinGrace)
+	}
+}
+
+// finish is a handler's deferred teardown: close p, and a probe it could
+// not join fails the handler stop (no answer, the reason named) and stops
+// the run (tr.RunStopError).
+func (p *prober) finish(action string, res *map[string]string, err *error) {
+	cerr := p.close()
+	if cerr == nil {
+		return
+	}
+	// An unjoined probe is a fault of the runner, not a step outcome: it
+	// stops the run whatever the step's ignore_error (tr.RunStopError), so
+	// no later action adds another unjoined probe.
+	*res = nil
+	stop := &tr.RunStopError{Err: cerr}
+	if *err == nil {
+		*err = fmt.Errorf("%s: %w", action, stop)
+	} else {
+		*err = fmt.Errorf("%v; %w", *err, stop)
+	}
 }
 
 // gaveUp names a wait's own give-up: err when the within context ended
