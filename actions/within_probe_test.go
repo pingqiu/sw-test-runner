@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,30 +14,50 @@ import (
 )
 
 // fakeProbe is a node whose probes answer late or never: late answers out
-// after the delay, whatever its context; stalled blocks until the test ends,
-// whatever its context.
+// after the delay, whatever its context (the late success); stalled never
+// answers until it is released: its context ends, or the test ends. Every
+// probe is tracked (wg) so the test joins it before it restores the seams.
 type fakeProbe struct {
 	delay   time.Duration
 	out     string
 	stalled bool
 	done    chan struct{}
+	wg      sync.WaitGroup
 }
 
 func (f *fakeProbe) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	f.wg.Add(1)
+	defer f.wg.Done()
 	if f.stalled {
-		stall(f.done)
-		return "", "", -1, context.Canceled
+		return "", "", -1, stall(ctx, f.done)
 	}
 	time.Sleep(f.delay)
 	return f.out, "", 0, nil
 }
 
-// stall blocks as a probe that never answers would: until the test ends, or
-// past the step's cap at the latest (so an unbounded handler still returns).
-func stall(done chan struct{}) {
+// stall blocks as a probe that never answers would, until it is released
+// (its context ends) or the test ends, or past the step's cap at the latest
+// (so an unbounded handler still returns).
+func stall(ctx context.Context, done chan struct{}) error {
 	select {
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-done:
 	case <-time.After(stepCap + time.Second):
+	}
+	return context.Canceled
+}
+
+// joinWG joins a test's probes, bounded: one still running 3 s on fails
+// the test.
+func joinWG(t *testing.T, wg *sync.WaitGroup) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a probe still running 3 s after its release: not joined")
 	}
 }
 
@@ -80,7 +101,10 @@ func withinCases() []withinCase {
 		f := &fakeProbe{delay: w + 300*time.Millisecond, out: out, stalled: stalled, done: done}
 		old := probeNode
 		probeNode = func(*tr.ActionContext, string) (probeRunner, error) { return f, nil }
-		t.Cleanup(func() { probeNode = old })
+		t.Cleanup(func() {
+			joinWG(t, &f.wg) // join every probe before the seam is restored
+			probeNode = old
+		})
 	}
 	api := func(t *testing.T, w time.Duration, stalled bool, done chan struct{}, body string) *tr.ActionContext {
 		s := slowServer(t, w+300*time.Millisecond, body, stalled, done)
@@ -92,18 +116,23 @@ func withinCases() []withinCase {
 		return tr.Action{Action: name, Params: p}
 	}
 	ha := func(t *testing.T, w time.Duration, stalled bool, done chan struct{}) *tr.ActionContext {
-		wait := func() error {
+		var wg sync.WaitGroup
+		wait := func(ctx context.Context) error {
+			wg.Add(1)
+			defer wg.Done()
 			if stalled {
-				stall(done)
-				return context.Canceled
+				return stall(ctx, done)
 			}
 			time.Sleep(w + 300*time.Millisecond)
 			return nil
 		}
 		oldR, oldL := haWaitRole, haWaitLSN
-		haWaitRole = func(*infra.HATarget, context.Context, string) error { return wait() }
-		haWaitLSN = func(*infra.HATarget, context.Context, uint64) error { return wait() }
-		t.Cleanup(func() { haWaitRole, haWaitLSN = oldR, oldL })
+		haWaitRole = func(_ *infra.HATarget, ctx context.Context, _ string) error { return wait(ctx) }
+		haWaitLSN = func(_ *infra.HATarget, ctx context.Context, _ uint64) error { return wait(ctx) }
+		t.Cleanup(func() {
+			joinWG(t, &wg)
+			haWaitRole, haWaitLSN = oldR, oldL
+		})
 		return &tr.ActionContext{Vars: map[string]string{}, Targets: map[string]tr.TargetRunner{"t1": &infra.HATarget{}}, Log: quiet}
 	}
 	return []withinCase{

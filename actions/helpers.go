@@ -115,6 +115,10 @@ func withinContext(ctx context.Context, action string, act tr.Action) (context.C
 // it chose it (0: none).
 var withinSet func(action string, d time.Duration)
 
+// probeJoinGrace bounds how long a wait handler waits at its teardown for
+// a probe its within ended, once released, to return.
+var probeJoinGrace = 2 * time.Second
+
 // errWithinEnded is a probe's answer when the handler's within ended
 // before the probe answered: the probe is abandoned, its answer (if it ever
 // comes) never accepted.
