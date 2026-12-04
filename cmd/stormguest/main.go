@@ -3,18 +3,25 @@
 //	stormguest run    --dir D --ledger L --volume V [--seed --duration --block-iops --file-ops --block-mib --dirs --max-files --stuck-after]
 //	stormguest verify --dir D --ledger L [--invoke NS --complete NS]
 //
-// run is a supervisor. It refuses a bad configuration, or a ledger on the
-// directory's own file system, before anything is written; creates the ledger;
-// runs the guest as its own process group; and kills and reaps that group if
-// it outlives the duration by --stuck-after, then records the kill in the
-// ledger. Exit codes: 0 the planned duration finished; 1 an operation failed;
-// 2 refused; 4 interrupted by a signal before the planned duration; 5 killed
-// past its bound and reaped; 6 killed but not reaped (its ledger may still
-// grow: nothing may judge it).
+// run is a supervisor, bounded from its start by --duration + --stuck-after
+// (the guest's initialization included). It refuses a bad configuration, or a
+// ledger on the directory's own file system, before anything is written;
+// creates the ledger; runs the guest as its own process group, killing and
+// reaping that group if it outlives the bound; and once the guest's process
+// is reaped, ends the ledger with its end record (an unterminated last line
+// cut off first). Its own file system work (the checks, the ledger's creation
+// and its end) is bounded too. Exit codes: 0 the planned duration finished;
+// 1 an operation failed, or no operation ran; 2 refused; 4 interrupted by a
+// signal before the planned duration; 5 killed past its bound and reaped;
+// 6 not terminal: the guest was not reaped, or the supervisor's own ledger
+// work did not finish in its bound (the ledger has no end record and may
+// still change: nothing may judge it as final).
 //
-// verify prints its result as JSON. Exit codes: 0 the directory holds every
-// acknowledged write; 3 a finding; 1 it could not check (an unreadable or
-// invalid ledger, an unreadable directory).
+// verify prints its result as JSON. Without a window it judges the guest's
+// final state, and only from a ledger with its end record. Exit codes: 0 the
+// directory holds every acknowledged write; 3 a finding; 1 it could not
+// check (an unreadable or invalid ledger, a final verify of a ledger with no
+// end record, an unreadable directory).
 package main
 
 import (
@@ -38,8 +45,12 @@ const (
 	exitFindings    = 3
 	exitInterrupted = 4
 	exitKilled      = 5
-	exitUnreaped    = 6
+	exitNotTerminal = 6
 )
+
+// maxStuckAfter bounds --stuck-after: the supervisor's bound stays
+// representable.
+const maxStuckAfter = 24 * time.Hour
 
 func main() {
 	if len(os.Args) < 2 {
@@ -92,8 +103,8 @@ func parseRun(name string, args []string) (runFlags, error) {
 	if f.dir == "" || f.ledger == "" {
 		return f, errors.New("--dir, --ledger and --volume are required")
 	}
-	if f.stuckAfter <= 0 {
-		return f, fmt.Errorf("--stuck-after %v must be positive", f.stuckAfter)
+	if f.stuckAfter <= 0 || f.stuckAfter > maxStuckAfter {
+		return f, fmt.Errorf("--stuck-after %v must be positive, at most %v", f.stuckAfter, maxStuckAfter)
 	}
 	return f, f.cfg.Check()
 }
@@ -149,6 +160,9 @@ func verify(args []string) int {
 	var w *stormguest.Window
 	if *invoke != 0 {
 		w = &stormguest.Window{Invoke: *invoke, Complete: *complete}
+	} else if !stormguest.Ended(recs) {
+		fmt.Fprintln(os.Stderr, "stormguest verify: the ledger has no end record: its guest was not reaped, or its supervisor has not finished; it is not a final state, nothing judged")
+		return exitFailed
 	}
 	res, err := stormguest.Verify(*dir, recs, w)
 	if err != nil {

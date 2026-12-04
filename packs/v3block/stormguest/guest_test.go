@@ -379,18 +379,32 @@ func TestParseLedgerRefusesAnyInvalidCompleteRecord(t *testing.T) {
 		t.Fatalf("an unterminated tail: %d records, %v; want it dropped", len(recs), err)
 	}
 	mod := func(f func(r *Record)) []byte { r := acked; f(&r); return ledgerBytes([]Record{create, begin, r}) }
+	// after is the good ledger with text after its last record, on its line.
+	after := func(text string) []byte {
+		return append(bytes.TrimSuffix(append([]byte{}, good...), []byte("\n")), []byte(text+"\n")...)
+	}
 	for name, bad := range map[string][]byte{
-		"a malformed complete last line":   append(append([]byte{}, good...), []byte("{\"k\":\"block\"\n")...),
-		"an unknown kind":                  mod(func(r *Record) { r.Kind = "blocks" }),
-		"an unknown field":                 bytes.Replace(good, []byte(`"k":"block"`), []byte(`"k":"block","x":1`), 1),
-		"an acknowledgement without begin": mod(func(r *Record) { r.ID = 7 }),
-		"a hash that does not match":       mod(func(r *Record) { r.SHA = ZeroBlockSHA }),
-		"an acknowledgement before start":  mod(func(r *Record) { r.Ack = 2 }),
-		"a begin without its hash":         ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindBlock, Path: BlockFile, Start: 3}}),
-		"an unaligned offset":              ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindBlock, Path: BlockFile, Off: 100, SHA: h, Start: 3}}),
-		"a path outside the directory":     ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindFile, Path: "../x", SHA: h, Start: 3}}),
-		"no create record first":           ledgerBytes([]Record{begin, acked}),
-		"a second create record":           ledgerBytes([]Record{create, create}),
+		"a malformed complete last line":     append(append([]byte{}, good...), []byte("{\"k\":\"block\"\n")...),
+		"an unknown kind":                    mod(func(r *Record) { r.Kind = "blocks" }),
+		"an unknown field":                   bytes.Replace(good, []byte(`"k":"block"`), []byte(`"k":"block","x":1`), 1),
+		"an acknowledgement without begin":   mod(func(r *Record) { r.ID = 7 }),
+		"a hash that does not match":         mod(func(r *Record) { r.SHA = ZeroBlockSHA }),
+		"an acknowledgement before start":    mod(func(r *Record) { r.Ack = 2 }),
+		"a begin without its hash":           ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindBlock, Path: BlockFile, Start: 3}}),
+		"an unaligned offset":                ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindBlock, Path: BlockFile, Off: 100, SHA: h, Start: 3}}),
+		"a path outside the directory":       ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindFile, Path: "../x", SHA: h, Start: 3}}),
+		"no create record first":             ledgerBytes([]Record{begin, acked}),
+		"a second create record":             ledgerBytes([]Record{create, create}),
+		"a block at the file's end":          ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindBlock, Path: BlockFile, Off: 8192, SHA: h, Start: 3}}),
+		"a block past the file's end":        ledgerBytes([]Record{create, {Kind: KindBegin, ID: 1, Op: KindBlock, Path: BlockFile, Off: 1 << 40, SHA: h, Start: 3}}),
+		"a block file past the maximum":      ledgerBytes([]Record{{Kind: KindCreate, Path: BlockFile, Len: MaxBlockBytes + BlockSize, SHA: create.SHA, Start: 1, Ack: 2}}),
+		"a completed operation's ID again":   ledgerBytes([]Record{create, begin, acked, begin, acked}),
+		"a closing brace after the record":   after("}"),
+		"a closing bracket after the record": after("]"),
+		"junk after the record":              after(" x"),
+		"a second record on the line":        after(`{"k":"killed","s":5}`),
+		"a record after the end":             ledgerBytes([]Record{create, {Kind: KindEnd, Op: EndExited, Start: 5}, begin}),
+		"an end of no known kind":            ledgerBytes([]Record{create, {Kind: KindEnd, Op: "gone", Start: 5}}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if recs, err := ParseLedger(bad); err == nil {
