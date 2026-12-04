@@ -480,14 +480,20 @@ func TestGenRunRecordsWhichNameHoldsEachSlot(t *testing.T) {
 	}
 }
 
-// The soak's predicted spare use: a seeded dry run of the soak's generator
-// (its pool, spares, blocks, gen_ops and operation weights from
-// soak-24h.yaml, negative share as configured, no faults) against the fake
-// product of run (every ordinary operation ok, the documented refusals
-// refused or unknown) loses at most 75% of the spares over gen_ops, for
-// each of five seeds. The fake loses names faster than the product did
-// (32 names in about 1000-1400 proposals here against 1679 operations in
-// the 47 min soak run), so this is a bound from above.
+// rc4cOpsPerHour is the real speed the rc4c soak run showed on the default
+// mix: 1679 operations in 47 minutes.
+const rc4cOpsPerHour = 1679 * 60.0 / 47
+
+// The soak's predicted spare use at the product's real speed: the count
+// the soak's mix reaches in 24 h at the rc4c run's speed (its drawn
+// operations per modeled hour, times the real hours the rc4c run made of a
+// modeled one on the default mix) loses at most 75% of the spares, for
+// each of five seeds (a seeded dry run of the soak's generator from
+// soak-24h.yaml, no faults, the fake product of run). gen_ops is at least
+// 1.25 times that count, so the planned duration (the session's 24 h)
+// ends the generator even at that speed, and the spares last to gen_ops.
+// The fake loses names faster than the product did, so this is a bound
+// from above.
 func TestSoak24hPredictedSpareUse(t *testing.T) {
 	s, err := tr.ParseFile(soak24hScenario)
 	if err != nil {
@@ -514,23 +520,49 @@ func TestSoak24hPredictedSpareUse(t *testing.T) {
 	blocks, _ := strconv.Atoi(env(gen.Params["blocks"]))
 	spares, _ := strconv.Atoi(s.Env["gen_spares"])
 	limit := spares * 3 / 4
-	// The generator lasts the whole soak: a planned duration of the
-	// session's, and a count sized from the spare bound (whichever comes
-	// first ends it).
 	if gen.Params["gen_seconds"] != "{{ gen_seconds }}" || s.Env["gen_seconds"] != s.Env["plan_seconds"] {
 		t.Errorf("v3_gen_run gen_seconds %q (env %q), want {{ gen_seconds }} = plan_seconds %q", gen.Params["gen_seconds"], s.Env["gen_seconds"], s.Env["plan_seconds"])
 	}
-	if c.Ops < 80000 {
-		t.Errorf("gen_ops %d: below the count the spare bound allows (80000)", c.Ops)
+	var dOps, sOps float64
+	for seed := uint64(1); seed <= 3; seed++ {
+		o, _, _ := rateRun(t, seed, nil, 20)
+		dOps += o / 3
+		o, _, _ = rateRun(t, seed, c.Weights, 62)
+		sOps += o / 3
+	}
+	day := int(sOps * rc4cOpsPerHour / dOps * 24)
+	t.Logf("the soak's mix at the rc4c speed: %.0f drawn an hour, %d in 24 h; gen_ops %d", sOps*rc4cOpsPerHour/dOps, day, c.Ops)
+	if float64(c.Ops) < 1.25*float64(day) {
+		t.Errorf("gen_ops %d: below 1.25 x the 24 h count at the rc4c speed (%d): the count would end the generator first", c.Ops, day)
 	}
 	for seed := uint64(1); seed <= 5; seed++ {
-		_, _, _, g := runSpares(t, GenConfig{Seed: seed, Ops: c.Ops, Pool: c.Pool, Blocks: blocks, Negative: c.Negative, Weights: c.Weights,
+		g, err := NewGenerator(GenConfig{Seed: seed, Ops: c.Ops, Pool: c.Pool, Blocks: blocks, Negative: c.Negative, Weights: c.Weights,
 			Spares: spareNames(spares)})
-		lost, drawn := len(g.m.gone), g.Coverage()["drawn"].(int)
-		t.Logf("seed %d: %d names lost over %d drawn operations (%.1f per 1000), %d spares taken, ended %q",
-			seed, lost, drawn, 1000*float64(lost)/float64(drawn), g.m.nextSpare, g.Ended())
-		if g.Ended() != "ops" || lost > limit {
-			t.Errorf("seed %d: %d names lost (limit %d, 75%% of %d spares), ended %q", seed, lost, limit, spares, g.Ended())
+		if err != nil {
+			t.Fatal(err)
+		}
+		atDay, drawn := -1, 0 // drawn: the drawn operations proposed so far
+		for {
+			o, ok := g.Next()
+			if !ok {
+				break
+			}
+			drawn += btoi(o.Forced == "")
+			g.Learn(o, answer(o))
+			if o.Action == "v3_op_observe" {
+				g.m.Observed(leaseRec(o.Volume, "expired"))
+			}
+			if atDay < 0 && drawn >= day {
+				atDay = len(g.m.gone)
+			}
+		}
+		lost := len(g.m.gone)
+		t.Logf("seed %d: %d names lost by hour 24 (%d drawn), %d by gen_ops (%d spares taken), ended %q", seed, atDay, day, lost, g.m.nextSpare, g.Ended())
+		if atDay < 0 || atDay > limit {
+			t.Errorf("seed %d: %d names lost by hour 24 (limit %d, 75%% of %d spares)", seed, atDay, limit, spares)
+		}
+		if g.Ended() != "ops" || g.m.nextSpare >= spares {
+			t.Errorf("seed %d: the spares ran out before gen_ops (%d of %d taken, ended %q)", seed, g.m.nextSpare, spares, g.Ended())
 		}
 	}
 }
