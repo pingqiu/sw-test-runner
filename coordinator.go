@@ -289,10 +289,17 @@ func (c *Coordinator) RunScenario(ctx context.Context, s *Scenario, registry *Re
 		}
 	}
 
-	// Always-phases run on every agent regardless of failure.
+	// Always-phases run on every agent regardless of failure. As in the
+	// engine, an always phase's failure (a run stop that first arises in
+	// cleanup included) FAILs the run, and the later always phases still run.
 	for i, phase := range alwaysPhases {
 		pr := c.runPhase(ctx, s, len(normalPhases)+i, phase, globalVars, nodeToAgent)
 		result.Phases = append(result.Phases, pr)
+		if pr.Status == StatusFail {
+			failed = true
+			result.Status = StatusFail
+			result.Error = strings.TrimSpace(result.Error + " cleanup " + phase.Name + ": " + pr.Error)
+		}
 	}
 
 	result.Duration = time.Since(start)
@@ -390,10 +397,23 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 			hasLocal = true
 		}
 	}
-	if !hasRetry && !hasLocal {
+	// An always phase is settle-all: never batched (an agent's batch stops at
+	// its first failure), every step dispatched whatever an earlier one did.
+	if !hasRetry && !hasLocal && !phase.Always {
 		if agent := c.allSameAgent(s, phase.Actions, nodeToAgent); agent != "" {
 			return c.dispatchBatch(ctx, s, phaseIdx, phase, globalVars, agent)
 		}
+	}
+
+	// fail records a step's failure: a normal phase stops at it; an always
+	// phase records it and goes on with its next step.
+	fail := func(msg string) bool {
+		pr.Status = StatusFail
+		if pr.Error != "" {
+			pr.Error += "; "
+		}
+		pr.Error += msg
+		return !phase.Always
 	}
 
 	// Otherwise, dispatch one action at a time.
@@ -403,9 +423,9 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 			ar := c.runCoordinatorLocalAction(ctx, s, act, globalVars)
 			pr.Actions = append(pr.Actions, ar)
 			if ar.Status == StatusFail && (!act.IgnoreError || ar.Stopped) {
-				pr.Status = StatusFail
-				pr.Error = fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)
-				return pr
+				if fail(fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)) {
+					return pr
+				}
 			}
 			continue
 		}
@@ -419,9 +439,9 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 			}
 			pr.Actions = append(pr.Actions, ar)
 			if !act.IgnoreError {
-				pr.Status = StatusFail
-				pr.Error = fmt.Sprintf("action %d (%s): no agent", i, act.Action)
-				return pr
+				if fail(fmt.Sprintf("action %d (%s): no agent", i, act.Action)) {
+					return pr
+				}
 			}
 			continue
 		}
@@ -430,9 +450,9 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 		pr.Actions = append(pr.Actions, ar)
 
 		if ar.Status == StatusFail && (!act.IgnoreError || ar.Stopped) {
-			pr.Status = StatusFail
-			pr.Error = fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)
-			return pr
+			if fail(fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)) {
+				return pr
+			}
 		}
 	}
 
