@@ -31,7 +31,18 @@ def run_env(env, *args):
     return p.returncode, p.stdout, p.stderr
 
 STAT = "%d (block volume) S 1 2 3 4 5 6 7 8 9 10 300 200 13 14 15 16 17 18 %s 20 21\n"
-SS = "import os,sys\nl=os.environ.get('FAKE_SS_PIDS','')\nprint(' '.join('users:((\"p\",pid=%s,fd=3))' % p for p in l.split()), end='')\n"
+# The fake listener read: FAKE_SS_PIDS, or with FAKE_SS_SEQ (a file of lines)
+# each call takes the next line (the last one repeats): a port handed over.
+SS = """import os
+l = os.environ.get('FAKE_SS_PIDS', '')
+seq = os.environ.get('FAKE_SS_SEQ')
+if seq:
+    lines = open(seq).read().split()
+    l = lines[0]
+    if len(lines) > 1:
+        open(seq, 'w').write(' '.join(lines[1:]))
+print(' '.join('users:(("p",pid=%s,fd=3))' % p for p in l.split()), end='')
+"""
 
 DURABLE = {"Volumes": [{"VolumeID": "v001", "FrontierKnown": True, "HeadLSN": 41, "RetainedLSN": 40,
                         "Chunk": {"Stats": {"CutsOK": 7, "CutsFailed": 0, "CutsRefused": {"cut_busy": 2}, "CutsAborted": {},
@@ -74,6 +85,45 @@ class SlowDurable:
         self.srv.server_close()
 
 
+class DribbleDurable:
+    """A status server that sends its durable answer a few bytes at a time,
+    every pause seconds: each read returns well within a socket timeout while
+    the whole answer takes far longer than a sweep's read budget."""
+
+    def __init__(self, pause, pieces):
+        outer = self
+        self.sent = 0  # pieces written before the client went away
+        self.done = threading.Event()
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                b = json.dumps(DURABLE).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                step = max(1, len(b) // pieces)
+                try:
+                    for i in range(0, len(b), step):
+                        self.wfile.write(b[i:i + step])
+                        self.wfile.flush()
+                        outer.sent += 1
+                        time.sleep(pause)
+                except OSError:
+                    pass
+                outer.done.set()
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addr = "127.0.0.1:%d" % self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
 class StormSample(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -94,13 +144,15 @@ class StormSample(unittest.TestCase):
         for i in range(5):
             wr(os.path.join(d, "fd", str(i)), b"")
 
-    def sample(self, holders, listeners="4242", metrics="", dur="4.0", every="3.0"):
+    def sample(self, holders, listeners="4242", metrics="", dur="6.0", every="6.0", env=None):
+        # One sweep (the next would start past the duration), with an interval
+        # whose budget covers two listener reads on a loaded machine.
         hp, out = os.path.join(self.d, "holders.json"), os.path.join(self.d, "out.jsonl")
         if os.path.exists(out):
             os.remove(out)
         wr(hp, json.dumps(holders).encode())
         args = [hp, out, dur, every] + ([metrics] if metrics else [])
-        code, stdout, err = run_env({"V0_PROC_ROOT": self.root, "V0_SS": self.ss, "FAKE_SS_PIDS": listeners}, *args)
+        code, stdout, err = run_env(dict({"V0_PROC_ROOT": self.root, "V0_SS": self.ss, "FAKE_SS_PIDS": listeners}, **(env or {})), *args)
         self.assertEqual(code, 0, err)
         lines = [json.loads(l) for l in open(out)]
         self.assertTrue(lines[-1].get("end"), lines[-1])
@@ -114,7 +166,7 @@ class StormSample(unittest.TestCase):
         st, m = FakeRoutes({"/status/durable": DURABLE}), FakeText(METRICS)
         self.addCleanup(st.close)
         self.addCleanup(m.close)
-        ticks, end = self.sample(self.holder(st.addr), metrics=m.url)
+        ticks, end = self.sample(self.holder(st.addr), metrics=m.url, dur="7.0")  # two sweeps
         h = ticks[0]["holders"]["v001"]
         self.assertEqual({k: h[k] for k in ("rss_bytes", "threads", "fds", "frontier_known", "wal_span", "cuts_ok", "cuts_refused")},
                          {"rss_bytes": 2048 * 1024, "threads": 12, "fds": 5, "frontier_known": True, "wal_span": 2, "cuts_ok": 7, "cuts_refused": {"cut_busy": 2}})
@@ -177,6 +229,33 @@ class StormSample(unittest.TestCase):
                 ticks, _ = self.sample(self.holder(st.addr), metrics=m.url)
                 m.close()
                 self.assertTrue(check(ticks[0]), ticks[0])
+
+    def test_red_a_port_handed_over_during_the_read_credits_nothing(self):
+        # The holder (pid 4242, start unchanged) holds the port before the
+        # read; another process holds it after: the answer may be the other's.
+        self.proc(4242, "777")
+        srv = SlowDurable(0)
+        self.addCleanup(srv.close)
+        seq = os.path.join(self.d, "ss.seq")
+        wr(seq, b"4242 9999")
+        ticks, _ = self.sample(self.holder(srv.addr), dur="2.0", env={"FAKE_SS_SEQ": seq})
+        h = ticks[0]["holders"]["v001"]
+        self.assertTrue(all(v is None for v in h.values()), h)
+        self.assertIn("after the read", ticks[0]["absent"]["v001"]["identity"])
+
+    def test_red_a_dribbling_answer_is_cut_at_its_deadline_and_not_credited(self):
+        # 20 pieces 0.25 s apart: 5 s for the whole answer, each read 0.25 s.
+        self.proc(4242, "777")
+        srv = DribbleDurable(0.25, 20)
+        self.addCleanup(srv.close)
+        ticks, _ = self.sample(self.holder(srv.addr))
+        t = ticks[0]
+        self.assertIsNone(t["holders"]["v001"]["frontier_known"], t)
+        self.assertIn("deadline", t["absent"]["v001"]["durable"])
+        # The client cut the answer at its 2 s deadline: the server could not
+        # send all 20 pieces (it would after 5 s to a client reading to the end).
+        self.assertTrue(srv.done.wait(10), "the server never finished")
+        self.assertLess(srv.sent, 18, "the whole answer was read: %d pieces" % srv.sent)
 
     def test_red_a_slow_sweep_skips_and_counts_missed_ticks(self):
         self.proc(4242, "777")
