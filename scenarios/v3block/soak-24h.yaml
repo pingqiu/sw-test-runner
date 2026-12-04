@@ -1,0 +1,366 @@
+# The 24 h seeded soak: M2's fault run, a coding session and a resource
+# sampler at once, on one host.
+#
+# Setup: M2's (SeaweedFS, blockmaster, the name pool declared up front) plus
+# one session volume sv, outside the pool and the fault targets: created,
+# attached with the holder's periodic cut, scheduled snapshots and
+# maintenance pass off, ext4 (inode tables and journal written at mkfs),
+# mounted, cut once.
+#
+# Phase soak runs three actions in parallel (the engine starts them together
+# and waits for all; it never stops one for another):
+#   - v3_gen_run: the M2 seeded random run on the pool with every M2 fault
+#     (holder kills between operations and timed into a write and into a
+#     snapshot, a bounded filer pause around a snapshot, short master
+#     outages). gen_ops bounds it (about 29 operations a minute with faults:
+#     41000 is about 24 h); the scenario's timeout is the hard cap. It ends
+#     with gen_coverage;
+#   - v3_op_session: the coding session on sv (the repository at its pinned
+#     commit from a local mirror, npm ci from a staged cache, every step in a
+#     network namespace of its own, HUSKY=0), a checkpoint every
+#     interval_seconds through the checkpoint driver, retention keeping
+#     keep_last; rounds as many as session_seconds allows (a session the
+#     bound ends is recorded unknown, with why). It ends with session_end;
+#   - v3_sample_resources: every sample_interval_seconds, one sample per
+#     holder of the run's ownership ledger and one per volume; it ends when
+#     gen_coverage and session_end are both recorded, else at
+#     sample_duration_seconds.
+#
+# Judged on the history alone: the deciding checkers of M2 plus RG
+# (resource growth over the samples: a slope above its bound with no
+# plateau, a WAL span that stops draining, a store file allocated beyond its
+# size). No step here decides a result.
+#
+# Inputs staged on the host before the run (never fetched by it): mirror (a
+# bare git mirror of the repository), npm_cache (every package its lockfile
+# names at commit). One host, run as root (kernel NVMe/TCP).
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
+#     -env mirror=/srv/bench/prism.git -env npm_cache=/srv/bench/npm-cache -env gen_seed=7 \
+#     scenarios/v3block/soak-24h.yaml
+
+name: v3block-soak-24h
+timeout: 26h
+always_timeout: 15m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  prebuilt_bin: ""
+  port_base: "21000"
+  run_tag: ""
+  # Timing checkers (C6, MO) judge this run: the host is the run's alone.
+  exclusive: "true"
+  work_prefix: "/root/soak24-run-"
+  # The generator: M2's, sized for 24 h.
+  gen_seed: "1"
+  checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"
+  gen_ops: "41000"
+  gen_blocks: "16"
+  nightly_seed: ""
+  faults: "0.05"
+  fault_processes: "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:3"
+  fault_restart_within: "20"
+  fault_healthy_wait: "95"
+  fault_master_outage: "0.02"
+  fault_during: "v3_op_write v3_op_snapshot"
+  fault_store: "weed-filer"
+  fault_store_action: "v3_op_snapshot"
+  fault_store_bound: "75"
+  gen_pool: "v01 v02 v03 v04 v05 v06 v07 v08 v09 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31 v32"
+  # The session's volume: its own name, after the pool's in the cluster
+  # spec (no fault target names it).
+  session_volume: "sv"
+  session_size_bytes: "4294967296"
+  session_durable_blocks: "1048576"
+  attach_ready_seconds: "600"
+  # The session: the benchmark's repository and settings.
+  mirror: ""
+  commit: "97657445e888403b358df98025b940e16b27cfe9"
+  npm_cache: ""
+  edit_file: "src/shared/util.js"
+  setup_steps: "clone npm-ci"
+  round_steps: "edit build test"
+  rounds: "100000"
+  checkpoint: "every"
+  interval_seconds: "30"
+  checkpoint_prefix: "cp"
+  keep_last: "8"
+  tree_exclude: "node_modules/.cache"
+  step_timeout_seconds: "1800"
+  sync_timeout_seconds: "120"
+  session_seconds: "86400"
+  # The sampler.
+  sample_interval_seconds: "60"
+  sample_duration_seconds: "93600"
+  chunk_path: "/soak"
+  lock_dirs_test_only: "true"
+  workspace: "repo"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  checkpoint: ["per_step", "every", "none"]
+  keep_last: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ gen_pool }} {{ session_volume }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The session's inputs are staged and its tools are here.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.MIRROR: "{{ mirror }}"
+        env.COMMIT: "{{ commit }}"
+        env.NPM_CACHE: "{{ npm_cache }}"
+        env.EDIT_FILE: "{{ edit_file }}"
+        env.ROUND_STEPS: "{{ round_steps }}"
+        cmd: |
+          set -eu
+          for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip curl stat; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
+          printf x | sha256sum -z >/dev/null 2>&1 || { echo "this host's sha256sum does not support -z (the session's tree hash needs it)" >&2; exit 2; }
+          [ -n "$MIRROR" ] && [ -n "$COMMIT" ] && [ -n "$NPM_CACHE" ] && [ -n "$EDIT_FILE" ] || { echo "mirror, commit, npm_cache and edit_file are required" >&2; exit 2; }
+          git -C "$MIRROR" cat-file -e "$COMMIT^{commit}" || { echo "commit $COMMIT is not in the mirror $MIRROR" >&2; exit 2; }
+          [ -d "$NPM_CACHE" ] || { echo "npm_cache $NPM_CACHE is not a directory" >&2; exit 2; }
+          git -C "$MIRROR" cat-file -e "$COMMIT:$EDIT_FILE" || { echo "edit_file $EDIT_FILE is not a file at $COMMIT" >&2; exit 2; }
+          git -C "$MIRROR" show "$COMMIT:package.json" > /dev/null || { echo "no package.json at $COMMIT" >&2; exit 2; }
+          has_script() { git -C "$MIRROR" show "$COMMIT:package.json" | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")); process.exit(p.scripts && p.scripts[process.argv[1]] ? 0 : 1)' "$1"; }
+          for st in $ROUND_STEPS; do
+            case "$st" in
+              build) has_script build || { echo "round_steps names build and package.json at $COMMIT has no scripts.build: drop build from round_steps (not applicable)" >&2; exit 2; } ;;
+              test) has_script test || { echo "round_steps names test and package.json at $COMMIT has no scripts.test: drop test from round_steps (not applicable)" >&2; exit 2; } ;;
+            esac
+          done
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 40m
+        env.BINS: "{{ runner_src }}/scenarios/v3block/build-bins.sh"
+        env.RUNNER: "{{ runner_src }}"
+        env.WORK: "{{ work }}"
+        env.SRC: "{{ product_src }}"
+        env.PRE: "{{ prebuilt_bin }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/log"
+          bash "$BINS" "$SRC" "$RUNNER" "$WORK/bin" "$PRE"
+          cp "$WORK/bin/product.sha" "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/soak-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      # Every name of the pool, then the session's, declared before the master starts.
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ gen_pool }} {{ session_volume }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+
+  # The session's volume, its filesystem, and the first cut (what mkfs wrote).
+  - name: session-volume
+    actions:
+      - {action: v3_op_create, node: host, volume: "{{ session_volume }}", size_bytes: "{{ session_size_bytes }}"}
+      - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
+      - {action: v3_op_attach, node: host, volume: "{{ session_volume }}", durable_blocks: "{{ session_durable_blocks }}", ready_seconds: "{{ attach_ready_seconds }}",
+         chunk_capture_interval: "0", chunk_snapshot_schedule: "off", chunk_maintenance_interval: "0"}
+      - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
+      - action: exec
+        node: host
+        timeout: 1m
+        save_as: dev
+        env.NQN: "{{ nqn_prefix }}{{ session_volume }}"
+        cmd: |
+          set -eu
+          for i in $(seq 1 60); do
+            ns=$(for d in /sys/class/nvme/nvme*; do
+                   [ -e "$d/subsysnqn" ] && [ "$(cat "$d/subsysnqn")" = "$NQN" ] || continue
+                   for n in "$d"/nvme*n*; do [ -e "$n" ] && basename "$n"; done
+                 done | sed -E 's/^(nvme[0-9]+)c[0-9]+(n[0-9]+)$/\1\2/' | sort -u)
+            if [ "$(printf '%s\n' "$ns" | grep -c .)" = 1 ] && [ -b "/dev/$ns" ]; then echo "/dev/$ns"; exit 0; fi
+            sleep 0.5
+          done
+          echo "no single block device of $NQN: '$ns'" >&2; exit 1
+      - action: exec
+        node: host
+        timeout: 10m
+        env.DEV: "{{ dev }}"
+        env.MNT: "{{ work }}/mnt"
+        cmd: |
+          set -eu
+          mkfs.ext4 -F -q -E lazy_itable_init=0,lazy_journal_init=0 "$DEV"
+          mkdir -p "$MNT"
+          mount "$DEV" "$MNT"
+          sync -f "$MNT"
+      - {action: v3_op_cut, node: host, volume: "{{ session_volume }}"}
+      - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
+
+  - name: soak
+    parallel: true
+    actions:
+      - action: v3_gen_run
+        node: host
+        seed: "{{ gen_seed }}"
+        ops: "{{ gen_ops }}"
+        blocks: "{{ gen_blocks }}"
+        pool: "{{ gen_pool }}"
+        nightly_seed: "{{ nightly_seed }}"
+        checkers: "{{ checkers }}"
+        faults: "{{ faults }}"
+        fault_processes: "{{ fault_processes }}"
+        fault_restart_within: "{{ fault_restart_within }}"
+        fault_healthy_wait: "{{ fault_healthy_wait }}"
+        fault_master_outage: "{{ fault_master_outage }}"
+        fault_during: "{{ fault_during }}"
+        fault_store: "{{ fault_store }}"
+        fault_store_action: "{{ fault_store_action }}"
+        fault_store_bound: "{{ fault_store_bound }}"
+      - action: v3_op_session
+        node: host
+        timeout: 25h
+        volume: "{{ session_volume }}"
+        mount: "{{ work }}/mnt"
+        workspace: "{{ workspace }}"
+        script: "{{ runner_src }}/scenarios/v3block/bench-coding-session.sh"
+        log_dir: "{{ work }}/log/session"
+        setup_steps: "{{ setup_steps }}"
+        round_steps: "{{ round_steps }}"
+        rounds: "{{ rounds }}"
+        checkpoint: "{{ checkpoint }}"
+        interval_seconds: "{{ interval_seconds }}"
+        checkpoint_prefix: "{{ checkpoint_prefix }}"
+        keep_last: "{{ keep_last }}"
+        tree_exclude: "{{ tree_exclude }}"
+        step_timeout_seconds: "{{ step_timeout_seconds }}"
+        sync_timeout_seconds: "{{ sync_timeout_seconds }}"
+        session_seconds: "{{ session_seconds }}"
+        commit: "{{ commit }}"
+        isolation_probe: "127.0.0.1:{{ master_port }}"
+        npm_cache: "{{ npm_cache }}"
+        env.MIRROR: "{{ mirror }}"
+        env.EDIT_FILE: "{{ edit_file }}"
+        env.HUSKY: "0"
+      - action: v3_sample_resources
+        node: host
+        interval_seconds: "{{ sample_interval_seconds }}"
+        duration_seconds: "{{ sample_duration_seconds }}"
+        until: "gen_coverage session_end"
+
+  - name: teardown
+    always: true
+    actions:
+      # The session's filesystem first, if this run left it mounted.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.MNT: "{{ work }}/mnt"
+        cmd: if mountpoint -q "$MNT"; then umount "$MNT"; fi
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      # The daemons' and the session's logs; the holders' logs only (the durable root holds the store files).
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 10m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"

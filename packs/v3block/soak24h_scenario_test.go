@@ -78,7 +78,7 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	judged := false
 	for _, ph := range s.Phases {
 		for _, a := range ph.Actions {
-			if strings.Contains(a.Params["cmd"], "history_check.py") && strings.Contains(a.Params["cmd"], `--checkers "{{ checkers }}"`) {
+			if strings.HasSuffix(a.Params["env.CHECK"], "/checkers/history_check.py") && strings.Contains(a.Params["cmd"], `--checkers "{{ checkers }}"`) {
 				judged = true
 			}
 		}
