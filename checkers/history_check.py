@@ -5895,9 +5895,9 @@ def _rg_capped(recs):
       hard-bound stop is kept whatever record of the same verb follows;
     - a start with no end of its own is a sampler a cap cut, and the verbs
       it waited for are judged from it on too;
-    - an end whose start cannot be found, or two samplers whose scopes
-      overlap, is capped, and an end without its start is judged on the
-      whole history.
+    - an end whose start cannot be found (with a token or without), or two
+      samplers whose scopes overlap, is capped, and an end without its
+      start is judged on the whole history.
     A record before the first start is in no sampler's scope."""
     verb = getattr(PRODUCT, 'RESOURCE_END_VERB', None)
     if verb is None:
@@ -5937,8 +5937,9 @@ def _rg_capped(recs):
             pairs.append((own[-1], e))
             scope = obs[own[-1] + 1:]
         else:
-            if tok or not starts or any(prev < i < e for i in starts):
-                out.append('%s: no %s of its own (unmatched): judged on the whole history' % (who, sverb))
+            # An end that binds to no start is always capped, a tokenless
+            # one included: never silently judged as if it had a scope.
+            out.append('%s: no %s of its own (unmatched): judged on the whole history' % (who, sverb))
             scope = obs
         if end.get('stopped_by') != 'until':
             out.append('%s stopped by its %s, not at the end of %s' % (who, end.get('stopped_by'), ', '.join(end.get('until') or ()) or 'its activities'))
