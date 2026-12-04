@@ -30,13 +30,16 @@ class RGHist:
         self.started = False
         self.ticks = 0   # sweeps so far: a later sampler's ticks follow them
 
-    def start(self):
+    def start(self, legacy=False):
         """The sampler's start record (its scope begins here), with its
-        start_token; the sampler's end record carries the same token."""
+        start_token; the sampler's end record carries the same token. A
+        legacy sampler's start and end carry none."""
         t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
-        self.token = 'tok-%d' % next(_TOKENS)
-        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start', 'mono_ns': t,
-                   'result': {'until': ['gen_coverage', 'session_end'], 'start_token': self.token}})
+        self.token = None if legacy else 'tok-%d' % next(_TOKENS)
+        res = {'until': ['gen_coverage', 'session_end']}
+        if self.token:
+            res['start_token'] = self.token
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start', 'mono_ns': t, 'result': res})
         self.started = True
         return self
 
@@ -554,6 +557,24 @@ class RGSamplerScopes(unittest.TestCase):
         v = rg(h.end())
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertIn('no resource_sampling_start', ' '.join(v['coverage']['capped']), v['coverage'])
+
+    def test_red_a_trailing_tokenless_end_is_capped(self):
+        # A bound pair, then an end with no token and no start of its own.
+        h = RGHist().run(24, **self.base).end(history_end=False)
+        t = h.recs[-1]['mono_ns'] + 1
+        h._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end', 'mono_ns': t,
+                'result': {'samples': 1, 'stopped_by': 'until', 'until': ['gen_coverage', 'session_end']}})
+        h._add({'kind': 'end', 'mono_ns': t + 1, 'result': {'open_invocations': 0}})
+        v = rg(h)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertIn('unmatched', ' '.join(v['coverage']['capped']), v['coverage'])
+
+    def test_a_matched_tokenless_legacy_pair_passes(self):
+        h = RGHist().start(legacy=True).run(24, **self.base).end()
+        self.assertNotIn('start_token', h.recs[0]['result'])
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
 
     def test_red_a_sampler_started_without_an_end_is_capped(self):
         h = self.two(RGHist())
