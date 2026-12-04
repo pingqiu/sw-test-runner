@@ -2170,6 +2170,61 @@
     "basis": "unmeasured"
   },
   {
+    "id": "storm.go: (*stormRun).restartMaster 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restartMaster 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"master_restart_seconds\"), 900)) * time.Second",
+    "value": "derived",
+    "basis": "param: master_restart_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"restore_every_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(secs) * time.Second",
+    "value": "derived",
+    "basis": "param: duration_seconds"
+  },
+  {
     "id": "storm_guest.go: v3VsMount 5 * time.Second",
     "value": "5s",
     "basis": "unmeasured"
