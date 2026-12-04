@@ -254,8 +254,8 @@ func stopWeed(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 }
 
 // waitClusterReady polls the master until IsLeader is true.
-func waitClusterReady(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-	node, err := GetNode(actx, act.Node)
+func waitClusterReady(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
+	node, err := probeNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("wait_cluster_ready: %w", err)
 	}
@@ -265,15 +265,14 @@ func waitClusterReady(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		return nil, fmt.Errorf("wait_cluster_ready: master_url param required")
 	}
 
-	timeout := 30 * time.Second
-	if t, ok := act.Params["within"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			timeout = d
-		}
+	timeout, err := withinParam("wait_cluster_ready", act, 30 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("wait_cluster_ready: %w", err)
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	p := newProber(ctx, timeout)
+	defer p.finish("wait_cluster_ready", &res, &rerr)
+	timeoutCtx := p.ctx
 
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
@@ -284,7 +283,7 @@ func waitClusterReady(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return nil, fmt.Errorf("wait_cluster_ready: gave up after %s (within)", timeout)
 		case <-ticker.C:
 			cmd := fmt.Sprintf("curl -s %s/cluster/status 2>/dev/null", masterURL)
-			stdout, _, code, err := node.Run(timeoutCtx, cmd)
+			stdout, _, code, err := runWithin(p, node, cmd)
 			if err != nil || code != 0 {
 				continue
 			}
@@ -470,7 +469,7 @@ func deleteBlockVolume(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 
 // waitBlockServers polls master until N block-capable servers are registered.
 // Params: count (default 1), within (its own give-up, default 60s).
-func waitBlockServers(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func waitBlockServers(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	client, err := blockAPIClient(actx, act)
 	if err != nil {
 		return nil, fmt.Errorf("wait_block_servers: %w", err)
@@ -478,15 +477,14 @@ func waitBlockServers(ctx context.Context, actx *tr.ActionContext, act tr.Action
 
 	want := ParseInt(act.Params["count"], 1)
 
-	timeout := 60 * time.Second
-	if t, ok := act.Params["within"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			timeout = d
-		}
+	timeout, err := withinParam("wait_block_servers", act, 60 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("wait_block_servers: %w", err)
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	p := newProber(ctx, timeout)
+	defer p.finish("wait_block_servers", &res, &rerr)
+	timeoutCtx := p.ctx
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -498,7 +496,7 @@ func waitBlockServers(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return nil, fmt.Errorf("wait_block_servers: gave up waiting for %d servers after %s (within; polled %d times)", want, timeout, pollCount)
 		case <-ticker.C:
 			pollCount++
-			servers, err := client.ListServers(timeoutCtx)
+			servers, err := probeWithin(p, func(c context.Context) ([]blockapi.ServerInfo, error) { return client.ListServers(c) })
 			if err != nil {
 				actx.Log("  poll %d: error: %v", pollCount, err)
 				continue
@@ -523,7 +521,7 @@ func waitBlockServers(ctx context.Context, actx *tr.ActionContext, act tr.Action
 // waitBlockPrimary polls lookup until the volume's primary server matches (or differs from) expected.
 // Params: name, expected (server addr to wait for) OR not (server addr to wait to change from), within (its own give-up, default 60s).
 // Sets save_as vars from the final lookup.
-func waitBlockPrimary(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func waitBlockPrimary(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	client, err := blockAPIClient(actx, act)
 	if err != nil {
 		return nil, fmt.Errorf("wait_block_primary: %w", err)
@@ -539,15 +537,14 @@ func waitBlockPrimary(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		return nil, fmt.Errorf("wait_block_primary: expected or not param required")
 	}
 
-	timeout := 60 * time.Second
-	if t, ok := act.Params["within"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			timeout = d
-		}
+	timeout, err := withinParam("wait_block_primary", act, 60 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("wait_block_primary: %w", err)
 	}
 
-	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	p := newProber(ctx, timeout)
+	defer p.finish("wait_block_primary", &res, &rerr)
+	timeoutCtx := p.ctx
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -559,7 +556,7 @@ func waitBlockPrimary(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return nil, fmt.Errorf("wait_block_primary: gave up after %s (within) waiting for primary change on %s", timeout, name)
 		case <-ticker.C:
 			pollCount++
-			info, err := client.LookupVolume(timeoutCtx, name)
+			info, err := probeWithin(p, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 			if err != nil {
 				if pollCount <= 3 {
 					actx.Log("  poll %d: lookup error: %v", pollCount, err)
@@ -754,7 +751,7 @@ func blockPromote(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 //   - poll_interval: poll interval (default: "2s")
 //
 // Returns: value = "healthy" on success
-func waitVolumeHealthy(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func waitVolumeHealthy(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	client, err := blockAPIClient(actx, act)
 	if err != nil {
 		return nil, fmt.Errorf("wait_volume_healthy: %w", err)
@@ -768,13 +765,9 @@ func waitVolumeHealthy(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		return nil, fmt.Errorf("wait_volume_healthy: name param required")
 	}
 
-	timeoutStr := act.Params["within"]
-	if timeoutStr == "" {
-		timeoutStr = "60s"
-	}
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("wait_volume_healthy", act, 60*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("wait_volume_healthy: invalid within %q: %w", timeoutStr, err)
+		return nil, fmt.Errorf("wait_volume_healthy: %w", err)
 	}
 
 	intervalStr := act.Params["poll_interval"]
@@ -786,20 +779,25 @@ func waitVolumeHealthy(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		return nil, fmt.Errorf("wait_volume_healthy: invalid poll_interval %q: %w", intervalStr, err)
 	}
 
-	deadline := time.After(timeout)
+	// Every probe runs under within (probeWithin): a lookup still running
+	// when within ends is abandoned, its answer never a success.
+	p := newProber(ctx, timeout)
+	defer p.finish("wait_volume_healthy", &res, &rerr)
+	wctx := p.ctx
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	poll := 0
 	for {
 		select {
-		case <-deadline:
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("wait_volume_healthy: context cancelled")
+			}
 			return nil, fmt.Errorf("wait_volume_healthy: %q not healthy after %s (within; polled %d times)", name, timeout, poll)
-		case <-ctx.Done():
-			return nil, fmt.Errorf("wait_volume_healthy: context cancelled")
 		case <-ticker.C:
 			poll++
-			info, err := client.LookupVolume(ctx, name)
+			info, err := probeWithin(p, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 			if err != nil {
 				actx.Log("  poll %d: lookup error: %v", poll, err)
 				continue

@@ -365,7 +365,7 @@ func (e *Engine) runPhaseSequential(ctx context.Context, actx *ActionContext, ph
 		}
 		ar := e.runAction(ctx, actx, act)
 		pr.Actions = append(pr.Actions, ar)
-		if ar.Status == StatusFail && !act.IgnoreError {
+		if ar.Status == StatusFail && (!act.IgnoreError || ar.Stopped) {
 			pr.Status = StatusFail
 			pr.Error += fmt.Sprintf("action %d (%s) failed: %s; ", i, act.Action, ar.Error)
 			if !phase.Always {
@@ -402,7 +402,7 @@ func (e *Engine) runPhaseParallel(ctx context.Context, actx *ActionContext, phas
 	var errors []string
 	for i, ar := range results {
 		pr.Actions = append(pr.Actions, ar)
-		if ar.Status == StatusFail && (phase.Always || !phase.Actions[i].IgnoreError) {
+		if ar.Status == StatusFail && (phase.Always || !phase.Actions[i].IgnoreError || ar.Stopped) {
 			pr.Status = StatusFail
 			errors = append(errors, fmt.Sprintf("action %d (%s): %s", i, phase.Actions[i].Action, ar.Error))
 		}
@@ -567,10 +567,12 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	}
 
 	ar.Capped = stepCapped
+	var stop *RunStopError
+	ar.Stopped = errors.As(err, &stop)
 	if err != nil {
 		ar.Status = StatusFail
 		ar.Error = err.Error()
-		if act.IgnoreError {
+		if act.IgnoreError && !ar.Stopped {
 			ar.Status = StatusPass
 			e.log("  [done] %s (ignored error, %s): %v", actionLabel, fmtDuration(elapsed), err)
 		} else {
