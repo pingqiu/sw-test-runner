@@ -6536,3 +6536,135 @@ class CleaningPass(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pb.bind(bad)
         pb.bind(checks)
+
+
+
+# A refused snapshot operation's retained record: the product persists a
+# snapshot operation (create or delete) as a receipt under the volume's
+# operations/<volume id>-0000000000000001/ directory (op-<16 hex> and the
+# directory's INDEX), and keeps a refused one for idempotent replay. The
+# volume's directory in the test observations is v1-0123abcd, so its id
+# begins 0123abcd.
+OPDIR = 'operations/0123abcd' + 'e' * 24 + '-0000000000000001'
+OP1, OP2, OPINDEX = OPDIR + '/op-0000000000000001', OPDIR + '/op-0000000000000002', OPDIR + '/INDEX'
+SD_REFUSED = ('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, 'refused')
+
+
+class C5SnapshotOperationRecords(unittest.TestCase):
+    """C5 for a refused snapshot or snapshot_delete: the only change it may
+    leave is its operation record added under the volume's operations/
+    directory (the product keeps a refused operation's receipt); HEAD and
+    every other entry unchanged. Any other verb keeps the old rule."""
+
+    def c5(self, *steps):
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def test_the_run_shape_one_record_added_passes(self):
+        # A snapshot_delete refused (a snapshot has dependents) adds one record; HEAD as before.
+        for before, after in ((FILES, FILES + [OPINDEX, OP1]), (FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2])):
+            v = self.c5(('obs', 'v1', 9, before, WS), SD_REFUSED, ('obs', 'v1', 9, after, WS))
+            self.assertEqual(v['verdict'], 'PASS', (before, after, v))
+            self.assertIn('operation record', json.dumps(v))
+
+    def test_a_refused_snapshot_create_record_passes(self):
+        v = self.c5(('obs', 'v1', 4, FILES, WS), ('snapshot', 'v1', {'name': 's9'}, 'refused'), ('obs', 'v1', 4, FILES + [OPINDEX, OP1], WS))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_a_record_with_any_other_change_fails(self):
+        for extra in ('pool/0/1-y', 'seg/1-z', 'root/' + '3' * 64, 'RETENTION'):
+            v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1, extra], WS))
+            self.assertEqual(v['verdict'], 'FAIL', (extra, v))
+            self.assertIn('its files changed', v['findings'][0])
+
+    def test_a_record_with_a_head_change_fails(self):
+        v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 10, FILES + [OP1], WS))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        recs = history(*(BASE + (('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1], WS))))
+        recs[-2]['result']['head']['state'] = 'deleting'
+        v = hc.check(dump(recs))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('its head changed', ' '.join(v['findings']))
+
+    def test_a_refusal_that_removes_an_entry_fails(self):
+        for before, after in ((FILES + [OP1], FILES), (FILES + [OP1], FILES[:2] + [OP1, OP2]), (FILES + [OPINDEX, OP1], FILES + [OP1, OP2])):
+            v = self.c5(('obs', 'v1', 9, before, WS), SD_REFUSED, ('obs', 'v1', 9, after, WS))
+            self.assertEqual(v['verdict'], 'FAIL', (before, after, v))
+
+    def test_more_records_than_refusals_fail(self):
+        v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1, OP2], WS))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+
+    def test_two_refusals_between_one_pair_may_add_two_records(self):
+        v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2], WS))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_a_record_of_another_volume_or_a_wrong_name_fails(self):
+        other = 'operations/feedbeef' + 'e' * 24 + '-0000000000000001/op-0000000000000001'
+        for added in (other, OPDIR + '/op-1', OPDIR + '/op-000000000000000g', 'operations/' + '0123abcd' + 'e' * 24 + '-0000000000000002/op-0000000000000001',
+                      OPDIR + '/sub/op-0000000000000001', OPDIR + '/INDEX.tmp', OPINDEX):
+            v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [added], WS))
+            self.assertEqual(v['verdict'], 'FAIL', (added, v))
+
+    def test_other_verbs_keep_the_old_rule(self):
+        for verb in ('write', 'delete', 'cut', 'restore'):
+            v = self.c5(('obs', 'v1', 9, FILES, WS), (verb, 'v1', NEG, 'refused'), ('obs', 'v1', 9, FILES + [OP1], WS))
+            self.assertEqual(v['verdict'], 'FAIL', (verb, v))
+            self.assertIn('its files changed', v['findings'][0])
+
+    def test_refused_effect_keeps_the_old_rule(self):
+        recs = history(*(BASE + (('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1], WS))))
+        for r in recs:
+            if r['kind'] == 'complete' and r.get('verb') == 'snapshot_delete':
+                r['outcome'] = 'refused_effect'
+                r['result'] = {'effect': {'part': 'snapshots', 'to': 'listed', 'cite': 'docs/x.md:1'}}
+        self.assertNotEqual(hc.check(dump(recs))['C5']['verdict'], 'PASS')
+
+
+class SnapshotDeletePlacement(unittest.TestCase):
+    """An unknown snapshot_delete (e.g. layout_busy: another transaction is
+    open, after the holder's bounded resume) is placed by HEAD's snapshot
+    names after it against the observation before it: its name gone, it
+    took effect; still there, it did not; another name lost, a third state;
+    its name absent before it or the names not recorded, not placed. Never
+    'unruled'."""
+
+    BUSY = ('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, 'unknown', {'detail': 'layout_busy: layout: another transaction is open'})
+
+    def check(self, before, after):
+        steps = [('obs', 'v1', dict(live(), snapshots=before)), self.BUSY]
+        if after is not None:
+            steps.append(('obs', 'v1', dict(live(), snapshots=after)))
+        return hc.check(dump(m2(*steps)))
+
+    def text(self, v):
+        return ' '.join(v['C0']['findings'] + v['C6']['findings'])
+
+    def test_still_listed_did_not(self):
+        v = self.check(['s0', 's1'], ['s0', 's1'])
+        self.assertNotIn('unruled', self.text(v))
+        self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
+        self.assertIn('snapshot_delete v1 placed did not', self.text(v))
+
+    def test_gone_took_effect(self):
+        v = self.check(['s0', 's1'], ['s0'])
+        self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
+        self.assertIn('snapshot_delete v1 placed took effect', self.text(v))
+
+    def test_another_name_lost_is_a_third_state(self):
+        v = self.check(['s0', 's1'], [])
+        self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
+        self.assertIn('third state', self.text(v))
+
+    def test_absent_before_or_unrecorded_is_not_placed(self):
+        for before, after in ((['s0'], ['s0']), (None, ['s0', 's1']), (['s0', 's1'], None)):
+            steps = [('obs', 'v1', dict(live(), **({} if before is None else {'snapshots': before}))), self.BUSY,
+                     ('obs', 'v1', dict(live(), **({} if after is None else {'snapshots': after})))]
+            v = hc.check(dump(m2(*steps)))
+            self.assertNotEqual(v['C6']['verdict'], 'PASS', (before, after, v['C6']))
+            self.assertIn('not resolved', self.text(v), (before, after))
+            self.assertNotIn('unruled', self.text(v))
+
+    def test_no_observation_after_it_is_not_resolved(self):
+        v = self.check(['s0', 's1'], None)
+        self.assertIn('not resolved', self.text(v))
+        self.assertNotIn('unruled', self.text(v))
