@@ -1465,3 +1465,30 @@ func TestEngine_CapSnapshotReadsErrBeforeCause(t *testing.T) {
 		t.Fatalf("status %s capped %v error %q: the snapshot is read Err first, its context live at that read", r.Status, r.Capped, r.Error)
 	}
 }
+
+// A RunStopError fails its step whatever its ignore_error and stops the
+// run: no later step or normal phase runs, the always phases do.
+func TestEngine_RunStopIsNotIgnorable(t *testing.T) {
+	var marks atomic.Int32
+	registry := NewRegistry()
+	registry.Register("stop", TierCore, ActionHandlerFunc(func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		return nil, fmt.Errorf("probe: %w", &RunStopError{Err: errors.New("not joined")})
+	}))
+	registry.Register("mark", TierCore, ActionHandlerFunc(func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		marks.Add(1)
+		return nil, nil
+	}))
+	s := &Scenario{Name: "stop", Phases: []Phase{
+		{Name: "work", Actions: []Action{{Action: "stop", IgnoreError: true}, {Action: "mark"}}},
+		{Name: "later", Actions: []Action{{Action: "mark"}}},
+		{Name: "cleanup", Always: true, Actions: []Action{{Action: "mark"}}},
+	}}
+	r := NewEngine(registry, nil).Run(context.Background(), s, &ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+	a := r.Phases[0].Actions[0]
+	if r.Status != StatusFail || a.Status != StatusFail || !a.Stopped || !strings.Contains(r.Error, "run stop: not joined") {
+		t.Fatalf("run %s, step %s stopped %v, error %q: a run stop is never ignorable", r.Status, a.Status, a.Stopped, r.Error)
+	}
+	if marks.Load() != 1 {
+		t.Fatalf("%d mark(s) ran, want 1 (the always phase only)", marks.Load())
+	}
+}

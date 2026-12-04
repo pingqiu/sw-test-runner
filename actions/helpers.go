@@ -204,17 +204,22 @@ func (p *prober) close() error {
 }
 
 // finish is a handler's deferred teardown: close p, and a probe it could
-// not join fails the handler stop (no answer, the reason named).
+// not join fails the handler stop (no answer, the reason named) and stops
+// the run (tr.RunStopError).
 func (p *prober) finish(action string, res *map[string]string, err *error) {
 	cerr := p.close()
 	if cerr == nil {
 		return
 	}
+	// An unjoined probe is a fault of the runner, not a step outcome: it
+	// stops the run whatever the step's ignore_error (tr.RunStopError), so
+	// no later action adds another unjoined probe.
 	*res = nil
+	stop := &tr.RunStopError{Err: cerr}
 	if *err == nil {
-		*err = fmt.Errorf("%s: %w", action, cerr)
+		*err = fmt.Errorf("%s: %w", action, stop)
 	} else {
-		*err = fmt.Errorf("%w; %v", *err, cerr)
+		*err = fmt.Errorf("%v; %w", *err, stop)
 	}
 }
 
