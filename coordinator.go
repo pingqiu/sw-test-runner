@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -516,6 +517,15 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 		err   error
 	}
 
+	// The phase's inputs, frozen before any worker starts: every request
+	// carries the vars as they stood when the phase began, and nothing
+	// writes them while requests are built (the collector publishes only
+	// after the phase settles).
+	inputs := make(map[string]string, len(globalVars))
+	for k, v := range globalVars {
+		inputs[k] = v
+	}
+
 	results := make(chan groupResult, len(groups))
 	for _, g := range groups {
 		go func(aw *agentWork) {
@@ -530,13 +540,14 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 				PhaseIndex: phaseIdx,
 				PhaseName:  phase.Name,
 				Actions:    aw.actions,
-				GlobalVars: globalVars,
+				GlobalVars: inputs,
 				Scenario:   s,
 			})
 			results <- groupResult{agent: aw.agent, resp: resp, err: err}
 		}(g)
 	}
 
+	outputs, conflicts := map[string]string{}, map[string]bool{}
 	for range groups {
 		gr := <-results
 		if gr.err != nil {
@@ -548,9 +559,18 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 		}
 		if gr.resp != nil {
 			pr.Actions = append(pr.Actions, gr.resp.Results...)
-			// Merge new vars.
+			// Collect its exports; they are settled, and published, only
+			// after every response is in: an export equal to the phase's
+			// input is no change, identical exports agree, and two different
+			// values for one key conflict (as the engine's parallel phase).
 			for k, v := range gr.resp.NewVars {
-				globalVars[k] = v
+				if old, ok := inputs[k]; ok && old == v {
+					continue
+				}
+				if prev, ok := outputs[k]; ok && prev != v {
+					conflicts[k] = true
+				}
+				outputs[k] = v
 			}
 			if parallelMergeSeam != nil {
 				parallelMergeSeam()
@@ -564,6 +584,25 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 		}
 	}
 
+	// Publish after settlement: the non-conflicting exports; a conflicting
+	// key FAILs the phase, named, whatever order the responses came in.
+	var keys []string
+	for k := range conflicts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		pr.Status = StatusFail
+		if pr.Error != "" {
+			pr.Error += "; "
+		}
+		pr.Error += fmt.Sprintf("conflicting parallel output %q", k)
+	}
+	for k, v := range outputs {
+		if !conflicts[k] {
+			globalVars[k] = v
+		}
+	}
 	return pr
 }
 
