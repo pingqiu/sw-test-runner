@@ -918,7 +918,13 @@ def background_attribution(before, after, sa, sb, diff):
     with no runner operation on it between them (before, after; compared
     parts sa, sb; changed parts diff) is the holder's own background work,
     proven by the observations. Returns (line, None) when attributed, else
-    (None, why). The product's fields, at seaweed-block 98849ed7: the
+    (None, why). TODAY IT NEVER ATTRIBUTES: the conditions below are
+    necessary, not sufficient. The holder counts a HEAD write after it
+    applies it, so no counter read places a write on either side of a HEAD
+    read (a stable read included), and nothing the observation records ties
+    a generation to its writer: without such publication-bound evidence a
+    covered rise is named ("no publication-bound evidence credits it"),
+    never credited. The product's fields, at seaweed-block 98849ed7: the
     holder's GET /status/durable (core/host/volume/status_server.go:857,
     ProcessID; core/frontend/durable/provider.go:440-441, HeadWrites and
     UnknownOutcome by cause since the holder's catalog start), its chunk
@@ -944,9 +950,9 @@ def background_attribution(before, after, sa, sb, diff):
       coverage, on the INNER bracket: the HEAD writes counted from the
         earlier observation's read after its HEAD (holder; its read before
         HEAD, holder_pre, when its HEAD read was stable: stable_head_read)
-        to the later one's read before its HEAD (holder_pre); the rise is
-        credited when it is that count or one more (a write in flight at a
-        boundary). The outer bracket (the actors' one above) can count
+        to the later one's read before its HEAD (holder_pre); the rise must
+        be that count or one more (a write in flight at a boundary), and
+        even then it is not credited (above). The outer bracket (the actors' one above) can count
         writes the earlier HEAD already showed, a whole pass of slack in
         which another writer's write could hide: with an inner read missing
         it only says "covered at least", UNKNOWN, never credit. Every added
@@ -1047,10 +1053,16 @@ def background_attribution(before, after, sa, sb, diff):
     inner_txt = 'the inner bracket (%s to seq %d before its HEAD) counts %d HEAD write(s) (%s)' % (
         start, after['seq'], inner, ', '.join('%s +%d' % kv for kv in sorted(inner_w.items())) or 'nothing')
     if not inner <= d <= inner + 1:
-        return None, 'not covered: %s proven; %s and %s, for a generation rise of %d: credited only when the rise is the inner count or one more' % (
-            '; '.join(actors), inner_txt, outer, d)
-    return ('attributed to the holder\'s background work: %s; HEAD generation +%d, the holder process %s: %s; %s'
-            % ('; '.join(actors), d, late['process_id'], inner_txt, outer)), None
+        return None, ('not covered: %s proven; %s and %s, for a generation rise of %d (and no publication-bound evidence credits it either)'
+                      % ('; '.join(actors), inner_txt, outer, d))
+    # Even a count that covers the rise credits nothing: the holder applies a HEAD write before it counts
+    # its acknowledgement (seaweed-block 7ed8bc38 core/frontend/chunkstore/layout_store.go:117-130: the
+    # filer update, then headWrites.record; the counters snapshotted on their own lock,
+    # layout_head_counts.go:44-60), so a write applied before the earlier HEAD read can be counted after
+    # it, a stable read included, and stand in for a foreign write; and neither HEAD (layout/head.go:
+    # 181-214, no writer of a generation) nor the observation records which writer made a generation.
+    return None, ('no publication-bound evidence credits it: %s proven; %s and %s, for a generation rise of %d; the holder counts a HEAD write '
+                  'after it applies, and nothing records which writer made a generation' % ('; '.join(actors), inner_txt, outer, d))
 
 
 def cleaning_pass(before, after, sa, sb, diff, builds):

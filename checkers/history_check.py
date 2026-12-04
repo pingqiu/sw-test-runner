@@ -1776,12 +1776,12 @@ def baseline(recs, compared=None, cleaned=None, attributed=None):
     level would decide (state_diff's undecided) is not established: not
     counted, whether nothing else differs or the cleaning pass explains the
     rest; a definite change no pass explains is still a finding. A change
-    the observations prove the holder's own background work made (the
-    product reader's background_attribution: a maintenance pass, a holder
-    cut or a scheduled snapshot between them, its counted HEAD writes
-    covering the change) is no finding either: it is counted in
-    `attributed` {volume: [line]}, which C5 reports per volume as a note;
-    any other change stays a finding, with why it is not attributed."""
+    the product reader attributes to the holder's own background work
+    (background_attribution) would be counted in `attributed` {volume:
+    [line]}, a note per volume; it attributes none today (no
+    publication-bound evidence ties a HEAD generation to its writer), so
+    every other change stays a finding, naming what the observations prove
+    and why it is not attributed."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
     windows = master_outages(recs)
