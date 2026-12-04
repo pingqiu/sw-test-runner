@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -48,6 +49,8 @@ type stormEvent struct {
 type stormSnap struct {
 	Name             string
 	Invoke, Complete int64
+	Settled          bool   // an unresolved snapshot whose create's receipt says it published
+	Handle           string // an unresolved create's operation handle (the query of its status read), or "": none known
 }
 
 // stormPicker hands out volumes in a seeded order, cycling, never one that
@@ -126,6 +129,7 @@ type stormRun struct {
 	mu         sync.Mutex
 	snaps      map[int][]stormSnap                             // per volume, completed, oldest first
 	pinned     map[int][]stormSnap                             // per volume: snapshots a restore depends on (their delete refused); never deleted again
+	maybe      map[int][]stormSnap                             // per volume: snapshots whose answer was unknown; they may exist until a delete settles them
 	limit      int                                             // the product's snapshots per volume
 	full       map[int]bool                                    // volumes whose at-limit skip is recorded
 	deleter    func(v *vsVolume, name string) (string, string) // tests: the snapshot delete
@@ -215,8 +219,7 @@ func (r *stormRun) flush(ctx context.Context) error {
 func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 	v := &r.s.Volumes[i]
 	name := fmt.Sprintf("st%06d", seq)
-	cmd := fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(r.s.cli()),
-		shellQuote(v.Name), shellQuote(v.host().Status), shellQuote(name), shellQuote(v.Name+"-"+name))
+	cmd := r.snapshotCmd(v, name)
 	e := stormEvent{Kind: "snapshot", Volume: v.Name, Name: name}
 	// An answer that authorizes a retry (code remote_unavailable with an
 	// explicit retryable true) is asked again with the same name and request
@@ -264,11 +267,20 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 		e.Attempts, e.AttemptNs = 0, nil // one attempt: the plain record
 	}
 	r.record(e)
+	if e.Result == "unknown" {
+		// The answer was lost, not a refusal: the snapshot may exist and hold
+		// one of the volume's slots until its create's receipt settles it.
+		r.mu.Lock()
+		r.maybe[i] = append(r.maybe[i], stormSnap{Name: name, Invoke: e.Invoke, Complete: e.Complete, Handle: stormOperationHandle(e.Detail, v.Name, v.Name+"-"+name)})
+		r.mu.Unlock()
+		r.retain(ctx, i)
+		return
+	}
 	if e.Result != "ok" {
 		return
 	}
 	r.mu.Lock()
-	r.snaps[i] = append(r.snaps[i], stormSnap{name, e.Invoke, e.Complete})
+	r.snaps[i] = append(r.snaps[i], stormSnap{Name: name, Invoke: e.Invoke, Complete: e.Complete})
 	r.mu.Unlock()
 	r.retain(ctx, i)
 }
@@ -310,9 +322,71 @@ func stormRetryable(result, body string) bool {
 // limit, and ends this pass: it is tried again after the next snapshot.
 func (r *stormRun) retain(ctx context.Context, i int) {
 	v := &r.s.Volumes[i]
+	// First the unresolved snapshots. Each holds its slot until its create's
+	// own durable receipt settles it (read with the operation's handle; its
+	// operation id, verb and target must be this create's). A refused receipt
+	// is terminal without a snapshot and frees the slot; a succeeded one means
+	// the snapshot exists, and it is then deleted by name (deleted, or already
+	// gone, frees the slot; a dependents refusal pins it). Anything else (a
+	// receipt still accepted/running/stalled, not found, unreadable, not this
+	// create's, or no handle at all) keeps it (and the ones after it) counted
+	// until the next pass, and ordinary retention goes on with room left for
+	// them. Neither a by-name absence nor a re-sent create's refusal settles
+	// anything: a queued create can still publish, and a re-sent create can be
+	// refused before its admission reads the receipt.
+unresolved:
 	for {
 		r.mu.Lock()
-		if len(r.snaps[i]) <= stormKeep(r.keep, r.limit, len(r.pinned[i])) {
+		if len(r.maybe[i]) == 0 {
+			r.mu.Unlock()
+			break
+		}
+		m := r.maybe[i][0]
+		r.mu.Unlock()
+		if !m.Settled {
+			res, det := r.settleCreate(ctx, v, m)
+			switch res {
+			case "ok":
+				m.Settled = true
+				r.mu.Lock()
+				r.maybe[i][0] = m
+				r.mu.Unlock()
+				r.record(stormEvent{Kind: "snapshot_settle", Volume: v.Name, Name: m.Name, Result: "ok", Detail: "published"})
+			case "refused":
+				r.record(stormEvent{Kind: "snapshot_settle", Volume: v.Name, Name: m.Name, Result: "refused", Detail: det})
+				r.mu.Lock()
+				r.maybe[i] = r.maybe[i][1:]
+				r.mu.Unlock()
+				continue
+			default:
+				break unresolved // not settled: the reservation stays
+			}
+		}
+		res, det := r.deleteSnap(ctx, v, m.Name)
+		absent := res != "ok" && stormAbsent(det)
+		pinned := res != "ok" && !absent && stormPinnedRefusal(det)
+		switch {
+		case absent:
+			res, det = "ok", "absent: "+det
+		case pinned:
+			res, det = "refused", "pinned: "+det
+		}
+		r.record(stormEvent{Kind: "delete", Volume: v.Name, Name: m.Name, Result: res, Detail: det})
+		r.mu.Lock()
+		if res == "ok" || pinned {
+			r.maybe[i] = r.maybe[i][1:]
+			if pinned {
+				r.pinned[i] = append(r.pinned[i], m)
+			}
+			r.mu.Unlock()
+			continue
+		}
+		r.mu.Unlock()
+		break
+	}
+	for {
+		r.mu.Lock()
+		if len(r.snaps[i]) <= stormKeep(r.keep, r.limit, len(r.pinned[i])+len(r.maybe[i])) {
 			r.mu.Unlock()
 			return
 		}
@@ -339,6 +413,79 @@ func (r *stormRun) retain(ctx context.Context, i int) {
 	}
 }
 
+// snapshotCmd is the create of snapshot name of v; its request id is fixed by
+// the name, so asking it again asks the same operation.
+func (r *stormRun) snapshotCmd(v *vsVolume, name string) string {
+	return fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(r.s.cli()),
+		shellQuote(v.Name), shellQuote(v.host().Status), shellQuote(name), shellQuote(v.Name+"-"+name))
+}
+
+// stormOperationHandle is the status-read query of an unresolved create's
+// operation, taken from the snapshot CLI's lost answer (its remote_unavailable
+// quotes the operations URL it was polling), or "" when the answer quotes
+// none, or one that is not this create's (another request id, verb or
+// volume, or no instance, sequence or volume id).
+func stormOperationHandle(detail, volume, requestID string) string {
+	m := stormOperationURL.FindStringSubmatch(detail)
+	if m == nil {
+		return ""
+	}
+	q, err := url.ParseQuery(m[1])
+	if err != nil || q.Get("request_id") != requestID || q.Get("verb") != "create" || q.Get("volume") != volume ||
+		q.Get("instance") == "" || q.Get("sequence") == "" || q.Get("volume_id") == "" {
+		return ""
+	}
+	return q.Encode()
+}
+
+var stormOperationURL = regexp.MustCompile(`/chunk/operations\?([^"\s]+)`)
+
+// settleCreate reads an unresolved create's durable receipt from its holder
+// with the operation's handle: ok (succeeded: the snapshot exists), refused
+// (terminal: no snapshot), or unknown (no handle, unreadable, not yet
+// terminal, or not this create's receipt: the caller keeps the reservation).
+func (r *stormRun) settleCreate(ctx context.Context, v *vsVolume, m stormSnap) (string, string) {
+	if m.Handle == "" {
+		return "unknown", "no operation handle: the create stays reserved for the run"
+	}
+	q, _ := url.ParseQuery(m.Handle)
+	out, _, code, err := r.node.Run(ctx, fmt.Sprintf("curl -s -m 10 -w '\\n%%{http_code}' %s",
+		shellQuote("http://"+v.host().Status+"/chunk/operations?"+m.Handle)))
+	if err != nil || code != 0 {
+		return "unknown", fmt.Sprintf("receipt unreadable (curl exit %d %v)", code, err)
+	}
+	// The body, then the HTTP status alone on the last line.
+	t := strings.TrimRight(out, "\n")
+	i := strings.LastIndex(t, "\n")
+	if i < 0 {
+		return "unknown", "receipt: no answer"
+	}
+	body, status := t[:i], strings.TrimSpace(t[i+1:])
+	if status != "200" {
+		return "unknown", "receipt: HTTP " + status + " " + setFirstLine(body)
+	}
+	var a struct {
+		ID     string `json:"operation_id"`
+		Target string `json:"target"`
+		Verb   string `json:"verb"`
+		State  string `json:"state"`
+		Code   string `json:"code"`
+	}
+	if json.Unmarshal([]byte(body), &a) != nil {
+		return "unknown", "receipt: not an operation answer"
+	}
+	if a.ID != q.Get("request_id") || a.Verb != "create" || a.Target != q.Get("volume_id") {
+		return "unknown", fmt.Sprintf("receipt of %s/%s on %s is not this create's", a.ID, a.Verb, a.Target)
+	}
+	switch a.State {
+	case "succeeded":
+		return "ok", "receipt: succeeded"
+	case "refused":
+		return "refused", "receipt: refused " + a.Code
+	}
+	return "unknown", "receipt: " + a.State
+}
+
 // deleteSnap deletes one of v's snapshots (a test replaces it).
 func (r *stormRun) deleteSnap(ctx context.Context, v *vsVolume, name string) (string, string) {
 	if r.deleter != nil {
@@ -354,6 +501,10 @@ func stormKeep(keep, limit, pinned int) int {
 	return max(1, min(keep, limit-1-pinned))
 }
 
+// stormAbsent is the product's answer to deleting a snapshot that does not
+// exist (code not_found): the name holds no slot.
+func stormAbsent(detail string) bool { return strings.HasPrefix(detail, "not_found:") }
+
 // stormPinnedRefusal is a delete the product refused because a snapshot
 // has dependents (a restored volume made from it). The holder's answer
 // carries it as layout_refused with that message; the CLI's as its own code.
@@ -367,8 +518,8 @@ func stormPinnedRefusal(detail string) bool {
 func (r *stormRun) stormRoom(i int) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if held := len(r.snaps[i]) + len(r.pinned[i]); held >= r.limit {
-		return fmt.Sprintf("at_limit: %d kept and %d pinned by restores reach the volume's limit %d", len(r.snaps[i]), len(r.pinned[i]), r.limit)
+	if held := len(r.snaps[i]) + len(r.pinned[i]) + len(r.maybe[i]); held >= r.limit {
+		return fmt.Sprintf("at_limit: %d kept, %d pinned by restores and %d unresolved reach the volume's limit %d", len(r.snaps[i]), len(r.pinned[i]), len(r.maybe[i]), r.limit)
 	}
 	return ""
 }
@@ -646,7 +797,7 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		seed: int64(actions.ParseInt(optionalParam(act, "seed"), 1)), keep: actions.ParseInt(optionalParam(act, "keep"), 6),
 		guestBin: requireParam(act, actx, "guest_bin"), ledgers: requireParam(act, actx, "ledger_dir"),
 		mounts: requireParam(act, actx, "restore_mount_root"), eventsAt: requireParam(act, actx, "events"),
-		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{}, counts: map[string]int{},
+		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, maybe: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{}, counts: map[string]int{},
 		limit: actions.ParseInt(optionalParam(act, "snapshot_limit"), 10)}
 	if r.limit < 2 {
 		return nil, fmt.Errorf("v3_vs_storm: snapshot_limit %d (>= 2: one kept and one being taken)", r.limit)

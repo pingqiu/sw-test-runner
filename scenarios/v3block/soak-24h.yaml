@@ -407,6 +407,7 @@ phases:
       - action: v3_sample_resources
         node: host
         volumes: "{{ gen_pool }} {{ session_volume }}"
+        master: "{{ master }}"
         interval_seconds: "{{ sample_interval_seconds }}"
         duration_seconds: "{{ sample_duration_seconds }}"
         until: "gen_coverage session_end"

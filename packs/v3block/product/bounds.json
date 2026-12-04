@@ -2375,6 +2375,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "storm.go: (*stormRun).settleCreate string -m curl -s -m 10 -w '\\n%%{http_code}' %s",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "storm.go: (*stormRun).stopSpare 15 * time.Second",
     "value": "15s",
     "basis": "unmeasured"

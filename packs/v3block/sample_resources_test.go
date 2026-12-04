@@ -40,9 +40,12 @@ type sampleNode struct {
 	listingLate time.Duration
 	// ledgerFail makes the ownership ledger's read fail.
 	ledgerFail bool
-	metrics    map[string]string // status addr -> holder_metrics.py's answer (JSON)
-	durable    map[string]string // status addr -> /status/durable (JSON)
-	stats      string            // stat's answer for the store files
+	// authority answers the listing of the blockmaster's authority store
+	// files ("size|blocks|unit" lines); empty: the listing fails.
+	authority string
+	metrics   map[string]string // status addr -> holder_metrics.py's answer (JSON)
+	durable   map[string]string // status addr -> /status/durable (JSON)
+	stats     string            // stat's answer for the store files
 	// fsBlock is stat -f's answer for the store's filesystem block size (\"\": the read fails).
 	fsBlock string
 	dirs    map[string]string // volume name -> listDirs answer (JSON)
@@ -75,6 +78,11 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 		return "", false
 	}
 	switch {
+	case strings.HasPrefix(cmd, "find "):
+		if n.authority == "" {
+			return "", "find: '/w/master/authority': No such file or directory", 1, nil
+		}
+		return n.authority, "", 0, nil
 	case strings.HasPrefix(cmd, "cat "):
 		if n.ledgerFail {
 			return "", "cat: /w/owned: Permission denied", 1, nil
@@ -691,6 +699,11 @@ func sampleRGWith(t *testing.T, node *sampleNode, ticks int, perTick func(node *
 			ends(h)
 			return
 		}
+		// The run's load: one generator operation on v01 a tick, constant
+		// (RG judges a series only under load comparable to its early hours).
+		if seq, err := h.Invoke(tr.HistoryRecord{Client: "gen", Op: "Volume.Write", Verb: "v3_op_write", Volume: "v01"}); err == nil {
+			h.Complete(seq, tr.OutcomeOK, nil)
+		}
 		if perTick != nil {
 			perTick(node, tick+1)
 		}
@@ -884,5 +897,57 @@ func TestSampleResourcesEndAtTheStartBoundary(t *testing.T) {
 	}
 	if end := sessionLast(t, recs, "resource_sampling_end"); end["stopped_by"] != "until" {
 		t.Fatalf("stopped by %v: the ends written at the start boundary were skipped", end["stopped_by"])
+	}
+}
+
+// Each sweep also records the blockmaster (kind master): its identity the
+// holders' way (the ledger's last record of its name, its start time and
+// the listener of the master's port, through proc_peak.py; never its
+// name alone), its RSS, and the bytes of its authority and lifecycle
+// stores on disk (the sum over their files, apparent and allocated). A
+// blockmaster not running is stopped, its values null with why; a store
+// listing that fails leaves the store bytes null, unread.
+func TestSampleResourcesRecordsTheBlockmaster(t *testing.T) {
+	node := sampleHost()
+	node.ledger += "5000 900 blockmaster\n"
+	node.procs["blockmaster"] = `{"pid": 5000, "start": "900", "VmRSSBytes": 50000000, "FDCount": 20, "Threads": 9, "Unread": {}, "why": "", "state": "owned"}`
+	node.authority = "1000|8|512\n2000|8|512\n"
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-", "master": "127.0.0.1:21003"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := samples(recs, "master")
+	if len(m) != 1 {
+		t.Fatalf("%d master sample(s), want one a sweep: %v", len(m), m)
+	}
+	want := map[string]any{"name": "blockmaster", "state": "active", "pid": float64(5000), "start": "900", "rss_bytes": float64(50000000),
+		"authority_apparent_bytes": float64(3000), "authority_allocated_bytes": float64(8192), "authority_files": float64(2)}
+	for k, v := range want {
+		if m[0][k] != v {
+			t.Errorf("master %s = %v, want %v (%v)", k, m[0][k], v, m[0])
+		}
+	}
+	found := false
+	for _, c := range node.cmds {
+		if strings.Contains(c, "VmHWM") && strings.Contains(c, " blockmaster ") && strings.Contains(c, "127.0.0.1:21003") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("the blockmaster's identity was not read through the ledger and its listener: %v", node.cmds)
+	}
+	// Not running, and the store listing failing.
+	node.procs["blockmaster"] = `{"pid": null, "start": null, "FDCount": null, "Threads": null, "Unread": {}, "why": "pid 5000 is not running", "state": "absent"}`
+	node.authority = ""
+	_, recs, err = sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-", "master": "127.0.0.1:21003"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = samples(recs, "master")
+	if len(m) != 1 || m[0]["state"] != "stopped" || m[0]["rss_bytes"] != nil || m[0]["authority_apparent_bytes"] != nil {
+		t.Fatalf("a stopped blockmaster, its store unread: %v", m)
+	}
+	if a, _ := m[0]["absent"].(map[string]any); a["rss_bytes"] == nil || a["authority_apparent_bytes"] == nil {
+		t.Fatalf("each null value names why: %v", m[0]["absent"])
 	}
 }

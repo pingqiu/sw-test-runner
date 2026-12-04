@@ -1645,7 +1645,7 @@ RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_byt
 # A holder's series is ONE process lifetime: its name and the identity the
 # sampler verified (pid and start time). A restart starts a new series, with
 # its own warm-up: a growth one restart resets is judged per lifetime.
-RESOURCE_LIFETIME = {'holder': ('pid', 'start')}
+RESOURCE_LIFETIME = {'holder': ('pid', 'start'), 'master': ('pid', 'start')}
 # The owners' evidence: a sample's state says what the sampler saw (a holder
 # active, stopped or unread; a volume active, absent or unread), and unread
 # lists an active sample's values null because a read failed. Every active
@@ -1673,9 +1673,34 @@ RESOURCE_ENUMERATION_KIND = 'ledger'
 RESOURCE_CAPPED_STOPS = ('the session bound',)
 # What the sampler does not sample, each with why: a growth there goes
 # unseen, and RG names it "not covered by this run".
+# The run's load, read beside RG's series (a flat series is evidence of a
+# plateau only under load comparable to its early hours): per hour, by
+# kind, (kind, record kind, verb): the generator's operations (every
+# product operation invoked, but on a session's volume: the session's own
+# checkpoints are its cycles), the session's steps and its checkpoint
+# cycles. A record names its volume; one without counts run-wide only.
+RESOURCE_LOAD_KINDS = (
+    ('gen_ops', 'invoke', None),
+    ('session_steps', 'observe', 'session_step'),
+    ('checkpoint_cycles', 'observe', 'checkpoint_cycle'),
+)
+# The verbs that name a session's volume (its invokes are not gen_ops).
+RESOURCE_LOAD_SESSION_VERBS = ('session_step', 'checkpoint_cycle')
 RESOURCE_NOT_SAMPLED = (
-    ('blockmaster', 'the sampler records the holders and the volumes only; in a run with master outages it restarts every few '
-                    'minutes, so no incarnation could be judged'),
+    ('blockmaster', 'its RSS and its authority store\'s bytes are sampled and reported with their slopes, never judged: in a run '
+                    'with master outages it restarts every few minutes, so no incarnation could be judged'),
+)
+# Reported, never judged: series RG records with their slope (the whole
+# span after the warm-up, and the last RG_LATE_H) in coverage.reported, and
+# never turns into a verdict. (record kind, the owner field, [(series
+# name, record field, unit, per process lifetime)]): the blockmaster's RSS
+# (one series per lifetime: pid and start) and its durable stores' bytes on
+# disk, apparent and allocated (one series across its restarts: the stores
+# outlive the process).
+RESOURCE_REPORTED = (
+    ('master', 'name', (('rss', 'rss_bytes', 'bytes', True),
+                        ('authority_apparent', 'authority_apparent_bytes', 'bytes', False),
+                        ('authority_allocated', 'authority_allocated_bytes', 'bytes', False))),
 )
 
 
