@@ -85,6 +85,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sort"
@@ -346,9 +347,12 @@ type slotMap struct {
 
 func newSlotMap() *slotMap { return &slotMap{occupant: map[int]string{}, held: map[string]int{}} }
 
+// slotOpen opens the history for the slot map's reads (a test replaces it).
+var slotOpen = func(path string) (io.ReadSeekCloser, error) { return os.Open(path) }
+
 // poll reads the complete gen_slot records written since the last poll.
 func (m *slotMap) poll(path string) error {
-	f, err := os.Open(path)
+	f, err := slotOpen(path)
 	if err != nil {
 		return err
 	}

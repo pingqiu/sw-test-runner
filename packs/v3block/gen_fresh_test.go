@@ -600,50 +600,147 @@ func rateRun(t *testing.T, seed uint64, w map[string]int, hours float64) (opsPer
 	return float64(g.Coverage()["drawn"].(int)) / h, float64(moves) / h, len(g.m.gone)
 }
 
-// The soak's fault load per hour stays as the default mix's (the rc4c
-// run's mix): the holder kills and master outages are drawn per operation
-// (faults, fault_master_outage), so a mix that draws more operations an
-// hour scales those rates down by the same ratio, and the moves an hour
-// stay near the default's. Measured in modeled hours (the operations'
-// costs) by dry runs of three seeds: the default mix over 20 modeled
-// hours, the soak's over 62 (the 24 h the rc4c run's speed makes of them).
-func TestSoak24hKeepsTheFaultLoadPerHour(t *testing.T) {
+// soakGenRunConfig is the soak's v3_gen_run config, from soak-24h.yaml.
+func soakGenRunConfig(t *testing.T) randomrun.Config {
+	t.Helper()
 	s, err := tr.ParseFile(soak24hScenario)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string {
-		for _, ph := range s.Phases {
-			for _, a := range ph.Actions {
-				if a.Action == "v3_gen_run" {
-					v := a.Params[k]
-					if n, ok := strings.CutPrefix(v, "{{ "); ok {
-						return s.Env[strings.TrimSuffix(n, " }}")]
-					}
-					return v
-				}
+	var gen tr.Action
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "v3_gen_run" {
+				gen = a
 			}
 		}
-		return ""
+	}
+	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string {
+		v := gen.Params[k]
+		if n, ok := strings.CutPrefix(v, "{{ "); ok {
+			return s.Env[strings.TrimSuffix(n, " }}")]
+		}
+		return v
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var dOps, dMoves, sOps, sMoves float64
-	for seed := uint64(1); seed <= 3; seed++ {
-		o, m, _ := rateRun(t, seed, nil, 20)
-		dOps, dMoves = dOps+o/3, dMoves+m/3
-		o, m, _ = rateRun(t, seed, c.Weights, 62)
-		sOps, sMoves = sOps+o/3, sMoves+m/3
+	return c
+}
+
+// faultLoad is a fault run's schedule played over a dry run's operation
+// stream: the generator with its fault config (NewGenerator draws the
+// schedule as the run does: kills with their restart intervals, no kill
+// inside one, master outages outside every kill's interval, in-operation
+// faults first), its proposals (drawn and forced: a scheduled event fires
+// after the proposal its after_op names) learnt from the fake product of
+// run, each taking its cost as modeled time, until hours modeled hours.
+// A scheduled kill counts when it has a target then (KillTarget: a
+// holder serving), a master outage when a volume serves (the run skips it
+// otherwise). The kills do not change the dry run's stream.
+type faultLoadResult struct {
+	hours           float64 // modeled hours run
+	drawn           int
+	kills, outages  int
+	lastHour        int // kills and outages in the last modeled hour of the window
+	proposals       int // the last proposal's number
+	scheduleReaches int // the last scheduled ordinary kill's or outage's after_op
+}
+
+func faultLoad(t *testing.T, cfg GenConfig, hours float64) faultLoadResult {
+	t.Helper()
+	cost := map[string]float64{}
+	for _, o := range genTable.Operations {
+		cost[o.Action] = o.Cost
 	}
-	t.Logf("drawn per modeled hour: default %.0f, soak %.0f; moves per modeled hour: default %.2f, soak %.2f; kills per modeled hour %.1f -> %.1f, outages %.1f -> %.1f",
-		dOps, sOps, dMoves, sMoves, 0.05*dOps, c.Faults*sOps, 0.02*dOps, c.MasterOutage*sOps)
+	g, err := NewGenerator(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := g.Schedule().Events
+	var r faultLoadResult
+	for _, e := range ev {
+		if e.Action == randomrun.FaultKill || e.Action == randomrun.FaultMasterOutage {
+			r.scheduleReaches = max(r.scheduleReaches, e.AfterOp)
+		}
+	}
+	spent, i := 0.0, 0
+	for spent < hours*3600 {
+		o, ok := g.Next()
+		if !ok {
+			break
+		}
+		spent += cost[o.Action]
+		r.drawn += btoi(o.Forced == "")
+		r.proposals = o.No
+		g.Learn(o, answer(o))
+		if o.Action == "v3_op_observe" {
+			g.m.Observed(leaseRec(o.Volume, "expired"))
+		}
+		for ; i < len(ev) && ev[i].AfterOp <= o.No; i++ {
+			fired := false
+			switch ev[i].Action {
+			case randomrun.FaultKill:
+				_, fired = g.m.KillTarget(ev[i].Process)
+				r.kills += btoi(fired)
+			case randomrun.FaultMasterOutage:
+				for _, v := range g.m.vols {
+					fired = fired || v.state == stServing
+				}
+				r.outages += btoi(fired)
+			}
+			if fired && spent >= (hours-1)*3600 {
+				r.lastHour++
+			}
+		}
+	}
+	r.hours = spent / 3600
+	return r
+}
+
+// The soak's fault load per hour stays the rc4c run's (the default mix,
+// faults 0.05, fault_master_outage 0.02, gen_ops 41000), measured on the
+// real schedule (review round 2 P2-5): faultLoad for three seeds, the
+// default mix over its run, the soak's (its pool, spares, count, mix and
+// fault config from soak-24h.yaml) over the modeled hours that make 24 h
+// at the rc4c run's speed. Holder kills and master outages per modeled
+// hour within 0.9 to 1.1 of the default's; the soak's schedule reaches the
+// end of those 24 h, with faults in their last hour; moves per hour at
+// least 0.6 of the default's (rateRun).
+func TestSoak24hKeepsTheFaultLoadPerHour(t *testing.T) {
+	c := soakGenRunConfig(t)
+	conf := func(seed uint64, w map[string]int, faults, outage float64, ops, spares int) GenConfig {
+		return GenConfig{Seed: seed, Ops: ops, Pool: c.Pool, Blocks: 16, Negative: c.Negative, Weights: w, Spares: spareNames(spares),
+			Faults: faults, FaultProcesses: c.FaultProcesses, RestartWithin: c.RestartWithin, MasterOutage: outage, InOp: c.InOp, StoreBound: c.StoreBound}
+	}
+	var dK, dO, sK, sO, dMoves, sMoves, scale float64
+	for seed := uint64(1); seed <= 3; seed++ {
+		d := faultLoad(t, conf(seed, nil, 0.05, 0.02, 41000, 999-33), 1e9)
+		// 24 h at the rc4c run's speed, in this seed's modeled hours.
+		day := 24 * rc4cOpsPerHour / (float64(d.drawn) / d.hours)
+		s := faultLoad(t, conf(seed, c.Weights, c.Faults, c.MasterOutage, c.Ops, len(spareNames(117))), day)
+		t.Logf("seed %d: default %.1f modeled h: kills %.2f, outages %.2f an hour; soak %.1f modeled h (24 h at the rc4c speed): kills %.2f, outages %.2f an hour, %d in its last hour; proposals %d, schedule to %d",
+			seed, d.hours, float64(d.kills)/d.hours, float64(d.outages)/d.hours, s.hours, float64(s.kills)/s.hours, float64(s.outages)/s.hours, s.lastHour, s.proposals, s.scheduleReaches)
+		if s.hours < day-0.01 || s.scheduleReaches < s.proposals || s.lastHour == 0 {
+			t.Errorf("seed %d: the soak's schedule has no runway through 24 h: %.1f of %.1f modeled hours, schedule to %d, proposals %d, %d faults in the last hour",
+				seed, s.hours, day, s.scheduleReaches, s.proposals, s.lastHour)
+		}
+		scale += rc4cOpsPerHour / (float64(d.drawn) / d.hours) / 3 // modeled hours per real hour at the rc4c speed
+		dK, dO = dK+float64(d.kills)/d.hours/3, dO+float64(d.outages)/d.hours/3
+		sK, sO = sK+float64(s.kills)/s.hours/3, sO+float64(s.outages)/s.hours/3
+		_, m, _ := rateRun(t, seed, nil, 20)
+		dMoves += m / 3
+		_, m, _ = rateRun(t, seed, c.Weights, 62)
+		sMoves += m / 3
+	}
+	t.Logf("per modeled hour: kills %.2f -> %.2f (%.2f), outages %.2f -> %.2f (%.2f), moves %.2f -> %.2f; per real hour at the rc4c speed (x%.2f): kills %.0f -> %.0f, outages %.0f -> %.0f",
+		dK, sK, sK/dK, dO, sO, sO/dO, dMoves, sMoves, scale, dK*scale, sK*scale, dO*scale, sO*scale)
 	for _, x := range []struct {
 		what      string
 		def, soak float64
-	}{{"holder kills", 0.05 * dOps, c.Faults * sOps}, {"master outages", 0.02 * dOps, c.MasterOutage * sOps}} {
-		if r := x.soak / x.def; r < 0.85 || r > 1.15 {
-			t.Errorf("%s per hour: %.2f of the default mix's (want 0.85 to 1.15)", x.what, r)
+	}{{"holder kills", dK, sK}, {"master outages", dO, sO}} {
+		if r := x.soak / x.def; r < 0.9 || r > 1.1 {
+			t.Errorf("%s per hour on the real schedule: %.2f of the default mix's (want 0.9 to 1.1)", x.what, r)
 		}
 	}
 	if r := sMoves / dMoves; r < 0.6 {
