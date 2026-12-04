@@ -2230,6 +2230,26 @@
     "basis": "unmeasured"
   },
   {
+    "id": "storm_sample.go: stormSampler string timeout= b=json.load(urllib.request.urlopen(\"http://%s/status/durable?volume=%s\"%(h[\"status\"],h[\"volume\"]),timeout=2))",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm_sample.go: stormSampler string timeout= txt=urllib.request.urlopen(filer,timeout=2).read().decode()",
+    "value": "2s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm_sample.go: stormSampler string unclassified start=time.monotonic(); n=0; c0,i0=cpu()",
+    "value": "0,0,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm_sample.go: stormSampler string unclassified time.sleep(max(0.0,start+n*every-time.monotonic()))",
+    "value": "0.0",
+    "basis": "unmeasured"
+  },
+  {
     "id": "stormguest/guest.go: Run float64(time.Second) / rate",
     "value": "derived",
     "basis": "param: block_iops"
