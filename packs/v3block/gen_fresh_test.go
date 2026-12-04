@@ -394,3 +394,83 @@ func TestGeneratorRefusesBadSpares(t *testing.T) {
 		}
 	}
 }
+
+// The generator records which name holds which pool slot (gen_slot): one
+// per pool name before the first operation, then one each time a spare
+// takes a slot, before the first operation on that spare, naming the
+// occupant it replaces (out of the run for good by then). The sampler's
+// reading of them (slotMap) gives each slot one current occupant. A run
+// without spares records none.
+func TestGenRunRecordsWhichNameHoldsEachSlot(t *testing.T) {
+	run := func(spares string) string {
+		f := &fakeProduct{}
+		f.install(t)
+		actx, p := genRunCtx(t)
+		act := genAct("1500")
+		act.Params["pool"] = strings.Join(pool(8), " ")
+		act.Params["spares"] = spares
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		return p
+	}
+	p := run(strings.Join(spareNames(300), " "))
+	recs := records(t, p)
+	occupant := map[int]string{}
+	firstStep := map[string]int{}
+	slotAt := map[string]int{}
+	gone := map[string]bool{}
+	for i, r := range recs {
+		switch r.Verb {
+		case "gen_step":
+			if _, ok := firstStep[r.Volume]; !ok {
+				firstStep[r.Volume] = i
+			}
+		case "gen_slot":
+			k, name := int(r.Result["slot"].(float64)), r.Result["name"].(string)
+			slotAt[name] = i
+			if rep, ok := r.Result["replaces"].(string); ok {
+				if occupant[k] != rep || gone[rep] {
+					t.Fatalf("record %d: %s replaces %s in slot %d, held by %s", i, name, rep, k, occupant[k])
+				}
+				if s := r.Result["replaced_state"]; !outForGood(fmt.Sprint(s)) {
+					t.Fatalf("record %d: %s replaced while %v", i, rep, s)
+				}
+				gone[rep] = true
+			} else if _, seen := occupant[k]; seen || len(firstStep) > 0 {
+				t.Fatalf("record %d: a start record for slot %d after the run began", i, k)
+			}
+			occupant[k] = name
+		}
+	}
+	if len(slotAt) < 8+20 {
+		t.Fatalf("%d names held a slot: the run took few spares", len(slotAt))
+	}
+	for name, at := range slotAt {
+		if fs, ok := firstStep[name]; ok && fs < at {
+			t.Fatalf("%s's first gen_step (record %d) precedes its gen_slot (record %d)", name, fs, at)
+		}
+	}
+	for n := range firstStep {
+		if _, ok := slotAt[n]; !ok && n != "" {
+			t.Fatalf("an operation on %s, which never held a slot", n)
+		}
+	}
+	m := newSlotMap()
+	if err := m.poll(p); err != nil {
+		t.Fatal(err)
+	}
+	cur, slotOf := m.current(pool(8))
+	if len(cur) != 8 || len(slotOf) != 8 {
+		t.Fatalf("the sampler's reading: %v %v", cur, slotOf)
+	}
+	for k, n := range occupant {
+		if slotOf[n] != k {
+			t.Fatalf("slot %d: the sampler reads %v, the records %s", k, cur, n)
+		}
+	}
+	if strings.Contains(fmt.Sprint(records(t, run(""))), "gen_slot") {
+		t.Fatal("a run without spares records gen_slot")
+	}
+}

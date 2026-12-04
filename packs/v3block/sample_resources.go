@@ -50,17 +50,34 @@ package v3block
 // overran their budget, the ticks skipped). Its reads are read-only, but
 // they still load the host and the filer it measures. It changes nothing.
 //
+// The generator's pool slots: with spares (v3_gen_run spares), a name that
+// leaves the run for good gives its pool slot to a spare, and the generator
+// records it (observe gen_slot {slot, name, replaces}; one per pool name at
+// the run's start). Before each sweep the sampler reads the gen_slot
+// records written since its last read (a cursor of its own from the
+// history's start, since the generator's first records may precede this
+// step's start record in the parallel phase; each record decoded once,
+// only lines naming gen_slot), and a volume of its list that held a slot is
+// replaced by that slot's current occupant: each sweep samples the current
+// occupant of every slot (its volume and the holders of its hosts) and the
+// volumes outside the slots, never every declared spare. A sample of a
+// slot's occupant names its slot. A holder's series stays keyed by its
+// lifetime (name, pid, start); a slot's earlier occupant is no longer
+// sampled once replaced.
+//
 // Params: duration_seconds (required), interval_seconds (60),
 // sweep_budget_seconds (the interval), until (verbs, space separated),
 // volumes (default: the cluster spec's names).
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,7 +158,7 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	}
 	until := strings.Fields(get("until"))
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
-		client: get("client")}
+		client: get("client"), slots: newSlotMap(), cur: names}
 	if s.client == "" {
 		s.client = "c1"
 	}
@@ -293,6 +310,97 @@ type sampler struct {
 	byServer                 map[string]sampleHolder
 	client                   string
 	expected                 []sampleHolder // the holders the last read of the ledger named
+	slots                    *slotMap       // the generator's pool slots (gen_slot records)
+	cur                      []string       // this sweep's volumes (names, each slot's by its occupant)
+	slotOf                   map[string]int // this sweep's volumes: the slot each occupies
+}
+
+// slotMap is the generator's pool slots as its gen_slot records state them:
+// each slot's current occupant, and the slot every name ever held. offset
+// is its cursor into the history; read counts the records decoded.
+type slotMap struct {
+	offset   int64
+	read     int
+	occupant map[int]string
+	held     map[string]int
+}
+
+func newSlotMap() *slotMap { return &slotMap{occupant: map[int]string{}, held: map[string]int{}} }
+
+// poll reads the complete gen_slot records written since the last poll.
+func (m *slotMap) poll(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Seek(m.offset, 0); err != nil {
+		return err
+	}
+	r := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return nil // the end, or a last line not yet complete: left for the next poll
+		}
+		m.offset += int64(len(line))
+		if !bytes.Contains(line, []byte(`"gen_slot"`)) {
+			continue
+		}
+		var rec tr.HistoryRecord
+		if json.Unmarshal(line, &rec) != nil || rec.Kind != tr.HistoryObserve || rec.Verb != "gen_slot" {
+			continue
+		}
+		m.read++
+		k, ok := rec.Result["slot"].(float64)
+		name, _ := rec.Result["name"].(string)
+		if !ok || k < 0 || k != float64(int(k)) || name == "" {
+			continue
+		}
+		m.occupant[int(k)] = name
+		m.held[name] = int(k)
+	}
+}
+
+// current is the sweep's volumes: each of names, or, for a name that held a
+// slot, that slot's current occupant (once each), and the slot of each.
+func (m *slotMap) current(names []string) ([]string, map[string]int) {
+	var out []string
+	slotOf := map[string]int{}
+	for _, n := range names {
+		if k, ok := m.held[n]; ok {
+			n = m.occupant[k]
+			slotOf[n] = k
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out, slotOf
+}
+
+// follow reads the slot records and sets this sweep's volumes and the
+// holders they map to (by server): a volume without a cluster spec record
+// is still sampled, its holders not named.
+func (s *sampler) follow() {
+	if err := s.slots.poll(s.actx.History.Path()); err != nil {
+		return // the map as last read
+	}
+	if len(s.slots.held) == 0 {
+		return
+	}
+	names, slotOf := s.slots.current(s.names)
+	byServer := map[string]sampleHolder{}
+	for _, n := range names {
+		v, err := loadVolume(s.actx, n)
+		if err != nil {
+			continue
+		}
+		for _, h := range v.Hosts {
+			byServer[h.Server] = sampleHolder{name: "blockvolume-" + h.Server, volume: n, host: h}
+		}
+	}
+	s.cur, s.byServer, s.slotOf = names, byServer, slotOf
 }
 
 // run is one bounded command of a sample, under the sweep's context: a
@@ -329,6 +437,7 @@ func (s *sampler) script(ctx context.Context, node runner, name string, out any,
 // sources); one not reached is recorded unread, with why.
 func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 	spent := fmt.Sprintf("not read: the sweep's budget (%d s) was spent before this source", budget)
+	s.follow()
 	stdout, stderr, code, err := s.run(ctx, s.node, "cat "+shellQuote(s.ledger))
 	var holders []sampleHolder
 	seen := map[string]bool{}
@@ -382,7 +491,7 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 			return err
 		}
 	}
-	for _, v := range s.names {
+	for _, v := range s.cur {
 		var res map[string]any
 		if ctx.Err() != nil {
 			res = map[string]any{"kind": "volume", "tick": tick, "volume": v, "objects": nil, "store_dir": nil, "state": "unread",
@@ -398,6 +507,9 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 }
 
 func (s *sampler) observe(vol string, res map[string]any) error {
+	if k, ok := s.slotOf[vol]; ok && res["kind"] != "ledger" {
+		res["slot"] = k
+	}
 	return s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sample", Volume: vol, FromWallNs: time.Now().UnixNano(), Result: res})
 }
 

@@ -24,7 +24,8 @@
 #     "planned duration"; session_seconds, a little above, stays the hard
 #     bound (a session it ends is unknown). It ends with session_end;
 #   - v3_sample_resources: every sample_interval_seconds, one sample per
-#     holder of the run's ownership ledger and one per volume; it ends when
+#     volume (each pool slot's current occupant, and sv) and one per holder
+#     of those volumes in the run's ownership ledger; it ends when
 #     gen_coverage and session_end are both recorded, else at
 #     sample_duration_seconds.
 #
@@ -92,8 +93,9 @@ env:
   # one per 42 drawn operations on average at 41000. Past that the names in
   # play shrink as before and may end the run "pool exhausted" (its
   # coverage note then reads "fresh names: 966 of 966 spares taken"). The
-  # sampler stays on the pool and the session's volume: a sweep of every
-  # declared volume would not fit its interval.
+  # sampler's list is the pool and the session's volume, and it follows each
+  # pool slot's current occupant by the generator's gen_slot records: a
+  # sweep samples 33 volumes and their holders, never every declared spare.
   gen_spares: "966"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).

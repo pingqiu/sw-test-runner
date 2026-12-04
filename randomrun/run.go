@@ -11,6 +11,9 @@ package randomrun
 //     "fault_schedule", and the schedule's kills, restarts, healthy points and
 //     resolving observations between the operations (faultRun below); the
 //     header then names the model's fault-run version;
+//   - the records the driver owes about its own state (Announcer: the block
+//     model's "gen_slot", which name holds which pool slot), after the
+//     header, before each gen_step and before the coverage;
 //   - before each operation, an observe record "gen_step": its number,
 //     action, params and the limit a negative probes. That is the replay
 //     script, and it ties every operation record to its proposal;
@@ -234,6 +237,20 @@ func (r Runner) Step(ctx context.Context, actx *tr.ActionContext, o Op) (string,
 }
 
 // step is Step, also answering the attempts made (exec).
+// announce writes the records the driver owes (Announcer), if any.
+func (r Runner) announce(actx *tr.ActionContext) error {
+	a, ok := r.Driver.(Announcer)
+	if !ok {
+		return nil
+	}
+	for _, x := range a.Announce() {
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: x.Verb, Result: x.Result}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r Runner) step(ctx context.Context, actx *tr.ActionContext, o Op) (string, int, error) {
 	got, n, _, err := r.stepWith(ctx, actx, o, nil)
 	return got, n, err
@@ -252,6 +269,9 @@ func (r Runner) stepWith(ctx context.Context, actx *tr.ActionContext, o Op, hk *
 	}
 	if o.Forced != "" {
 		step["forced"] = o.Forced
+	}
+	if err := r.announce(actx); err != nil {
+		return "", 0, 0, err
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_step", Volume: o.Volume, Result: step}); err != nil {
 		return "", 0, 0, err
@@ -430,6 +450,9 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		fr = newFaultRun(r, s.Events, g, header, nil)
 		fr.stopOnUnhealthy = true
 	}
+	if err := r.announce(actx); err != nil {
+		return nil, err
+	}
 	for {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("%s: %w after %d operations", r.Name, ctx.Err(), g.no)
@@ -513,6 +536,9 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 	}
 	if err := r.sweep(ctx, actx, g.m.Sweep()); err != nil {
 		return nil, fmt.Errorf("%s: end-of-run sweep: %w", r.Name, err)
+	}
+	if err := r.announce(actx); err != nil {
+		return nil, err
 	}
 	cov := g.Coverage()
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_coverage", Result: cov}); err != nil {

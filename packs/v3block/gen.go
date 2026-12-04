@@ -292,12 +292,16 @@ type blockModel struct {
 	// are taken, how many are taken, the pool's size (the names in play
 	// never fall below it while a spare is left), and the names out of the
 	// run for good (gone) and those deleted, each in the order the model
-	// learnt it.
+	// learnt it. slots[k] is pool slot k's occupant: pool name k at the
+	// start, then each spare that took the slot; announced holds the
+	// gen_slot records owed (Announce).
 	spares    []string
 	nextSpare int
 	poolSize  int
 	gone      map[string]bool
 	deleted   []string
+	slots     []string
+	announced []randomrun.Announcement
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -329,8 +333,12 @@ func (m *blockModel) Begin(pool []string, faults bool) error {
 	m.faulty, m.vols, m.order, m.pairReady = faults, map[string]*genVol{}, nil, map[string]int{}
 	m.clock, m.lastW, m.c3, m.wins = 0, map[string]map[int]wrote{}, map[string]*c3Pair{}, nil
 	m.nextSpare, m.poolSize, m.gone, m.deleted = 0, len(pool), map[string]bool{}, nil
-	for _, n := range pool {
+	m.slots, m.announced = slices.Clone(pool), nil
+	for k, n := range pool {
 		m.addName(n)
+		if len(m.spares) > 0 {
+			m.announced = append(m.announced, slotRecord(k, n, "", ""))
+		}
 	}
 	seen := map[string]bool{}
 	for _, n := range m.spares {
@@ -360,36 +368,63 @@ func outForGood(state string) bool { return burnt(state) || state == stUnknown }
 
 // refill keeps the names in play at the pool's size with fresh names: each
 // name newly out of the run for good is noted (and, deleted, kept in the
-// deleted order), and while fewer than the pool's size remain in play the
-// next spare comes in, unborn, last in the order (so a spare's place in the
-// order is its place in the cluster spec, which lists the pool, then the
-// spares). It runs after every learning (Learn, Observed, FaultRan); it
-// draws nothing from the run's random stream, so the fault schedule and
-// every proposal before the first name leaves are those of a run without
-// spares. Without spares it does nothing: such a run is the run as before.
+// deleted order), and each pool slot whose occupant is out of the run for
+// good takes the next spare, in slot order, while one is left: the spare
+// comes in unborn, last in the order (so a spare's place in the order is
+// its place in the cluster spec, which lists the pool, then the spares),
+// and a gen_slot record is owed. It runs after every learning (Learn,
+// Observed, FaultRan); it draws nothing from the run's random stream, so
+// the fault schedule and every proposal before the first name leaves are
+// those of a run without spares. Without spares it does nothing: such a
+// run is the run as before.
 func (m *blockModel) refill() {
 	if len(m.spares) == 0 {
 		return
 	}
-	live := 0
 	for _, n := range m.order {
-		v := m.vols[n]
-		if !outForGood(v.state) {
-			live++
-			continue
-		}
-		if !m.gone[n] {
+		if v := m.vols[n]; outForGood(v.state) && !m.gone[n] {
 			m.gone[n] = true
 			if v.state == stDeleted {
 				m.deleted = append(m.deleted, n)
 			}
 		}
 	}
-	for ; live < m.poolSize && m.nextSpare < len(m.spares); live++ {
-		m.addName(m.spares[m.nextSpare])
-		m.nextSpare++
+	for k, occ := range m.slots {
+		if m.nextSpare >= len(m.spares) {
+			break
+		}
+		if v := m.vols[occ]; outForGood(v.state) {
+			n := m.spares[m.nextSpare]
+			m.nextSpare++
+			m.addName(n)
+			m.slots[k] = n
+			m.announced = append(m.announced, slotRecord(k, n, occ, v.state))
+		}
 	}
 }
+
+// slotRecord is a gen_slot record: pool slot k is held by name from this
+// record on; replaces and its state name the occupant it took over from
+// (none at the run's start, when each pool name holds its own slot). The
+// resource sampler follows each slot's occupant by these records.
+func slotRecord(k int, name, replaces, state string) randomrun.Announcement {
+	r := map[string]any{"slot": k, "name": name}
+	if replaces != "" {
+		r["replaces"], r["replaced_state"] = replaces, state
+	}
+	return randomrun.Announcement{Verb: "gen_slot", Result: r}
+}
+
+// Announce drains the gen_slot records owed (randomrun.Announcer): one per
+// pool name at the start of a run with spares, then one each time a spare
+// takes a slot.
+func (m *blockModel) Announce() []randomrun.Announcement {
+	out := m.announced
+	m.announced = nil
+	return out
+}
+
+var _ randomrun.Announcer = (*blockModel)(nil)
 
 // probeDeleted: "create a deleted name" is offered on deleted name n. With
 // spares, only on the pool's size of names deleted last: the names deleted
