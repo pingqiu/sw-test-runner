@@ -1,9 +1,16 @@
 package v3block
 
 import (
+	"context"
+	"fmt"
+	"os/exec"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/pingqiu/sw-test-runner/declared"
 )
 
 // The storm's schedule replays from its seed: the same seed, the same order
@@ -60,8 +67,31 @@ func TestStormTimedReadsTheWindow(t *testing.T) {
 			t.Fatalf("%q was read as a window", bad)
 		}
 	}
-	if cmd := stormTimedCommand("sw-block ops chunk snapshot --name 'a b'"); !strings.HasPrefix(cmd, "bash -c ") || !strings.Contains(cmd, "STORM_RC") {
-		t.Fatalf("timed command %q", cmd)
+	// An answer glued to the exit code (no newline between) is not a window.
+	if _, _, _, _, err := stormTimed("1733280000000000001\n{\"ok\":true}STORM_RC=0\n1733280000500000002\n"); err == nil {
+		t.Fatal("a glued answer was read as a window")
+	}
+}
+
+// The wrapper itself, through bash: a command whose answer has no trailing
+// newline (sw-block's snapshot answer) still gives its window, body and code.
+func TestStormTimedCommandWrapsAnAnswerWithoutANewline(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash")
+	}
+	for _, c := range []struct {
+		cmd, body string
+		code      int
+	}{{`printf '{"ok":true}'`, `{"ok":true}`, 0}, {`printf 'line\n'; exit 3`, "line", 3}, {`true`, "", 0}} {
+		wrapped := stormTimedCommand(c.cmd)
+		out, err := exec.Command("bash", "-c", wrapped).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, body, code, err := stormTimed(string(out))
+		if err != nil || body != c.body || code != c.code {
+			t.Fatalf("%s: body %q code %d err %v (output %q)", c.cmd, body, code, err, out)
+		}
 	}
 }
 
@@ -121,4 +151,127 @@ func TestClusterSpecPlacesSpares(t *testing.T) {
 			}
 		}
 	}
+}
+
+// fakeHost records appends to the event record and fails the ones it is told to.
+type fakeHost struct {
+	mu      sync.Mutex
+	failAt  map[int]bool // call numbers (1-based) that fail
+	calls   int
+	written strings.Builder
+	procs   map[string]string // pid -> start of a running process
+	signals []string
+}
+
+func (f *fakeHost) Run(_ context.Context, cmd string) (string, string, int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if strings.HasPrefix(cmd, "cat >> ") {
+		f.calls++
+		if f.failAt[f.calls] {
+			return "", "disk full", 1, nil
+		}
+		body := cmd[strings.Index(cmd, "\n")+1:]
+		f.written.WriteString(strings.TrimSuffix(body, "STORM_EVENTS_EOF\n"))
+		return "", "", 0, nil
+	}
+	for pid, start := range f.procs { // declared.ProcStartCmd("/proc", pid)
+		if cmd == declared.ProcStartCmd("/proc", pid) {
+			return "start " + start, "", 0, nil
+		}
+	}
+	return "absent\n", "", 0, nil
+}
+
+func (f *fakeHost) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	f.mu.Lock()
+	f.signals = append(f.signals, cmd)
+	f.mu.Unlock()
+	return "sent", "", 0, nil
+}
+
+// A failed append keeps its events: nothing recorded is dropped, the failure
+// is counted, and a later append writes them (by sequence number, once).
+func TestStormEventRecordKeepsEventsAcrossAFailedAppend(t *testing.T) {
+	host := &fakeHost{failAt: map[int]bool{1: true}}
+	r := &stormRun{node: host, eventsAt: "/w/events.jsonl", counts: map[string]int{}}
+	r.record(stormEvent{Kind: "restore", Result: "refused", Step: "verify", Target: "vr001"})
+	if err := r.flush(context.Background()); err == nil {
+		t.Fatal("the failed append was not reported")
+	}
+	r.record(stormEvent{Kind: "restore", Result: "ok", Target: "vr002"})
+	if err := r.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := host.written.String()
+	if !strings.Contains(got, `"seq":1,`) || !strings.Contains(got, `"target":"vr001"`) || !strings.Contains(got, `"seq":2,`) || r.flushFails != 1 || len(r.pending) != 0 {
+		t.Fatalf("record %q, failures %d, pending %d", got, r.flushFails, len(r.pending))
+	}
+}
+
+// Events go out in chunks one shell argument can hold.
+func TestStormChunksStayUnderTheArgumentLimit(t *testing.T) {
+	var events []stormEvent
+	for i := 0; i < 2000; i++ {
+		events = append(events, stormEvent{Seq: i + 1, Kind: "snapshot", Detail: strings.Repeat("x", 100)})
+	}
+	chunks := stormChunks(events)
+	lines := 0
+	for _, c := range chunks {
+		if len(c) > stormChunk {
+			t.Fatalf("a chunk of %d bytes", len(c))
+		}
+		lines += strings.Count(string(c), "\n")
+	}
+	if len(chunks) < 2 || lines != 2000 {
+		t.Fatalf("%d chunks, %d lines", len(chunks), lines)
+	}
+}
+
+// Every restore period needs its own spare, failed attempts included.
+func TestStormSparesNeededCoversEveryPeriod(t *testing.T) {
+	for _, c := range []struct {
+		secs  int
+		every time.Duration
+		want  int
+	}{{3600, time.Minute, 60}, {600, time.Minute, 10}, {601, time.Minute, 11}, {600, 0, 0}} {
+		if got := stormSparesNeeded(c.secs, c.every); got != c.want {
+			t.Fatalf("%d s every %v: %d, want %d", c.secs, c.every, got, c.want)
+		}
+	}
+}
+
+// A restore with no spare left, or no snapshot to restore, is recorded,
+// never silently skipped.
+func TestStormRestoreRecordsExhaustion(t *testing.T) {
+	r := &stormRun{s: &vsSet{Volumes: []vsVolume{{Name: "v001"}}}, counts: map[string]int{}, snaps: map[int][]stormSnap{0: {{Name: "st1"}}}}
+	r.restore(context.Background(), 0)
+	r.snaps = map[int][]stormSnap{}
+	r.restore(context.Background(), 0)
+	if r.counts["restore_skipped/refused"] != 2 || !strings.Contains(r.pending[0].Detail, "no spare") || !strings.Contains(r.pending[1].Detail, "no completed snapshot") {
+		t.Fatalf("counts %v pending %+v", r.counts, r.pending)
+	}
+}
+
+// A pid that now names another process (its start time differs) is never
+// signalled, and counts as the owned process gone; the owned one is.
+func TestStopOwnedNeverSignalsAReusedPID(t *testing.T) {
+	host := &fakeHost{procs: map[string]string{"4242": "999"}}
+	if why := stopOwned(context.Background(), host, "4242", "123", time.Second); why != "" || len(host.signals) != 0 {
+		t.Fatalf("a reused pid: %q, signals %v", why, host.signals)
+	}
+	host = &fakeHost{procs: map[string]string{"4242": "123"}}
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		host.mu.Lock()
+		delete(host.procs, "4242")
+		host.mu.Unlock()
+	}()
+	if why := stopOwned(context.Background(), host, "4242", "123", 5*time.Second); why != "" || len(host.signals) != 1 || !strings.Contains(host.signals[0], "kill -TERM 4242") {
+		t.Fatalf("the owned pid: %q, signals %v", why, host.signals)
+	}
+	if why := stopOwned(context.Background(), host, "4242", "", time.Second); why == "" {
+		t.Fatal("a pid without its start time was treated as owned")
+	}
+	_ = fmt.Sprint()
 }
