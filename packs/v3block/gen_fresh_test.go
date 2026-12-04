@@ -12,7 +12,9 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -222,5 +224,173 @@ func TestSoak24hDeclaresItsSpares(t *testing.T) {
 	// One bind test per listener: about 8000 need more than the default 2m.
 	if d, err := time.ParseDuration(preflight.Timeout); err != nil || d < 10*time.Minute {
 		t.Errorf("preflight timeout %q for %d listeners", preflight.Timeout, len(strings.Fields(actx.Vars["listeners"])))
+	}
+}
+
+// runSpares drives a generator with spares against the product of run
+// (gen_test.go) and returns the proposals and, for each, the names in play
+// after it was learnt (not out of the run for good) and the order's length.
+func runSpares(t *testing.T, cfg GenConfig) ([]GenOp, []int, []int, *Generator) {
+	t.Helper()
+	g, err := NewGenerator(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ops []GenOp
+	var live, order []int
+	for {
+		o, ok := g.Next()
+		if !ok {
+			break
+		}
+		ops = append(ops, o)
+		g.Learn(o, answer(o))
+		if o.Action == "v3_op_observe" {
+			g.m.Observed(leaseRec(o.Volume, "expired"))
+		}
+		n := 0
+		for _, name := range g.m.order {
+			if !outForGood(g.m.vols[name].state) {
+				n++
+			}
+		}
+		live, order = append(live, n), append(order, len(g.m.order))
+	}
+	return ops, live, order, g
+}
+
+// The model's side: the same seed replays the same run; a spare comes in
+// only when a name leaves the run for good, in the spares' order, last in
+// the order (its place in the cluster spec); the names in play never fall
+// below the pool's size while a spare is left; and everything before the
+// first name leaves is the run without spares (refill draws nothing).
+func TestFreshNamesKeepThePoolAndTheSeed(t *testing.T) {
+	cfg := GenConfig{Seed: 7, Ops: 4000, Pool: pool(32), Blocks: 16, Spares: spareNames(300)}
+	ops, live, order, g := runSpares(t, cfg)
+	again, _, _, _ := runSpares(t, cfg)
+	if !reflect.DeepEqual(ops, again) {
+		t.Fatal("the same seed and spares proposed another run")
+	}
+	if g.Ended() != "ops" {
+		t.Fatalf("ended %q after %d proposals", g.Ended(), len(ops))
+	}
+	if want := append(pool(32), spareNames(300)[:g.m.nextSpare]...); !slices.Equal(g.m.order, want) {
+		t.Fatalf("order %v, want the pool then the spares taken", g.m.order)
+	}
+	if g.m.nextSpare < 50 {
+		t.Fatalf("%d spares taken: the run does not exercise them", g.m.nextSpare)
+	}
+	for i, n := range live {
+		if n < 32 && order[i]-32 < 300 {
+			t.Fatalf("after proposal %d: %d names in play with spares left", i, n)
+		}
+	}
+	base := cfg
+	base.Spares = nil
+	plain, _, _, _ := runSpares(t, base)
+	first := slices.IndexFunc(order, func(n int) bool { return n > 32 })
+	if first < 0 || !reflect.DeepEqual(plain[:first+1], ops[:first+1]) {
+		t.Fatalf("the run differs from the run without spares before its first spare (proposal %d)", first)
+	}
+	// Spares taken are counted in coverage.
+	notes := g.m.Notes()
+	if len(notes) == 0 || notes[len(notes)-1] != fmt.Sprintf("fresh names: %d of 300 spares taken, for names out of the run for good", g.m.nextSpare) {
+		t.Fatalf("notes %v", notes)
+	}
+	// Without spares the model notes nothing of them.
+	if _, g := run(t, base); slices.ContainsFunc(g.m.Notes(), func(s string) bool { return strings.HasPrefix(s, "fresh names") }) {
+		t.Fatal("a run without spares notes fresh names")
+	}
+}
+
+// "create a deleted name" stays a negative on purpose, but with spares only
+// on the pool's size of names deleted last: one per deleted name would
+// crowd out every other limit as the names deleted grow.
+func TestCreateDeletedProbesOnlyTheLatestDeleted(t *testing.T) {
+	cfg := GenConfig{Seed: 7, Ops: 4000, Pool: pool(4), Blocks: 16, Spares: spareNames(600)}
+	g, err := NewGenerator(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxOffered, probes := 0, 0
+	for {
+		o, ok := g.Next()
+		if !ok {
+			break
+		}
+		if o.Negative == limCreateDeleted {
+			probes++
+			if !slices.Contains(g.m.deleted[max(0, len(g.m.deleted)-4):], o.Volume) {
+				t.Fatalf("create of %s, not one of the 4 deleted last %v", o.Volume, g.m.deleted[max(0, len(g.m.deleted)-4):])
+			}
+		}
+		g.Learn(o, answer(o))
+		if o.Action == "v3_op_observe" {
+			g.m.Observed(leaseRec(o.Volume, "expired"))
+		}
+		n := 0
+		for _, c := range g.m.Negatives() {
+			n += btoi(c.Negative == limCreateDeleted)
+		}
+		maxOffered = max(maxOffered, n)
+	}
+	if len(g.m.deleted) <= 8 || probes == 0 || maxOffered > 4 {
+		t.Fatalf("%d deleted, %d probes, at most %d offered at once (want at most 4)", len(g.m.deleted), probes, maxOffered)
+	}
+}
+
+// A fault run with spares draws its schedule as before (the schedule
+// record is the run without spares'), and its holder faults name the
+// spares by their place in the spec.
+func TestFreshNamesKeepTheFaultSchedule(t *testing.T) {
+	sched := func(spares string) (map[string]any, []tr.HistoryRecord) {
+		f := &faultFake{settle: "not_held"} // a product whose observations place an unsettled volume
+		f.install(t)
+		actx, p := genRunCtx(t)
+		act := faultAct("600", "0.05")
+		act.Params["pool"] = strings.Join(pool(8), " ")
+		act.Params["spares"] = spares
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		recs := records(t, p)
+		if recs[1].Verb != "fault_schedule" {
+			t.Fatalf("record 1 %s", recs[1].Verb)
+		}
+		return recs[1].Result, recs
+	}
+	plain, _ := sched("")
+	with, recs := sched(strings.Join(spareNames(300), " "))
+	if !reflect.DeepEqual(plain, with) {
+		t.Fatal("the spares changed the fault schedule")
+	}
+	if cov := lastCoverage(t, recs); cov.Result["ended"] != "ops" {
+		t.Fatalf("the fault run with spares ended %v", cov.Result["ended"])
+	}
+	// A holder fault names the k-th spec volume; the spec lists the pool,
+	// then the spares, and so does the model's order (the test above), so
+	// a kill of a spare's holder names its place among the spares.
+	for _, r := range recs {
+		if p, ok := r.Result["process"].(string); ok && strings.HasPrefix(p, "blockvolume:") {
+			k, err := strconv.Atoi(strings.TrimPrefix(p, "blockvolume:"))
+			if err != nil || k < 0 || k >= 8+300 {
+				t.Fatalf("holder %s outside the pool and the spares", p)
+			}
+		}
+	}
+}
+
+// A spare that is not a volume name, repeated, or a pool name is refused.
+func TestGeneratorRefusesBadSpares(t *testing.T) {
+	for name, spares := range map[string][]string{
+		"a pool name": {"f001", "g2"},
+		"repeated":    {"f001", "f001"},
+		"not a name":  {"F001"},
+		"empty":       {""},
+	} {
+		if _, err := NewGenerator(GenConfig{Ops: 5, Pool: pool(2), Blocks: 4, Spares: spares}); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

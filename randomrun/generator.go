@@ -4,8 +4,9 @@ package randomrun
 // the model's precondition, and learns each outcome. A fixed share of
 // operations are NEGATIVE: ones the product must refuse (the model lists
 // them per state). Names come from a finite pool; the model burns a name it
-// can never use again, and an exhausted pool (no operation possible any more)
-// is a normal end.
+// can never use again (a model may bring fresh names into play for burnt
+// ones: the block model's spares), and an exhausted pool (no operation
+// possible any more) is a normal end.
 //
 // The proposal probability of an operation is its weight divided by its
 // cost, so weights are shares of run TIME: slow operations are not starved

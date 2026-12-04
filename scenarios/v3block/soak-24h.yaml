@@ -1,11 +1,11 @@
 # The 24 h seeded soak: M2's fault run, a coding session and a resource
 # sampler at once, on one host.
 #
-# Setup: M2's (SeaweedFS, blockmaster, the name pool declared up front) plus
-# one session volume sv, outside the pool and the fault targets: created,
-# attached with the holder's periodic cut, scheduled snapshots and
-# maintenance pass off, ext4 (inode tables and journal written at mkfs),
-# mounted, cut once.
+# Setup: M2's (SeaweedFS, blockmaster, the name pool and its spares declared
+# up front) plus one session volume sv, outside the pool and the fault
+# targets: created, attached with the holder's periodic cut, scheduled
+# snapshots and maintenance pass off, ext4 (inode tables and journal written
+# at mkfs), mounted, cut once.
 #
 # Phase soak runs three actions in parallel (the engine starts them together
 # and waits for all; it never stops one for another):
@@ -81,6 +81,20 @@ env:
   fault_store_action: "v3_op_snapshot"
   fault_store_bound: "75"
   gen_pool: "v01 v02 v03 v04 v05 v06 v07 v08 v09 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31 v32"
+  # Fresh names: a committed delete is a permanent tombstone (the id is
+  # never created again), so 32 fixed names ran dry after about 1700
+  # operations. The run plan names this many spares (spare_volumes f001..),
+  # the cluster spec declares them after the pool, and the generator takes
+  # the next one whenever a name leaves the run for good (deleted, reserved,
+  # bound or unknown), so 32 names stay in play. The bound: the run plan's
+  # block holds at most 999 volumes, the pool and the session's take 33, so
+  # 966 spares: 32 names stay in play until 966 names have left the run,
+  # one per 42 drawn operations on average at 41000. Past that the names in
+  # play shrink as before and may end the run "pool exhausted" (its
+  # coverage note then reads "fresh names: 966 of 966 spares taken"). The
+  # sampler stays on the pool and the session's volume: a sweep of every
+  # declared volume would not fit its interval.
+  gen_spares: "966"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -142,6 +156,7 @@ phases:
         node: host
         port_base: "{{ port_base }}"
         volumes: "{{ gen_pool }} {{ session_volume }}"
+        spares: "{{ gen_spares }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
       # The session's inputs are staged and its tools are here.
@@ -178,9 +193,10 @@ phases:
         env.SLOTS: "{{ slots }}"
         env.EXCLUSIVE: "{{ exclusive }}"
         cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # One bind test per listener: with the spares, about 8000.
       - action: exec
         node: host
-        timeout: 2m
+        timeout: 15m
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.WORK: "{{ work }}"
         env.TOK: "{{ owner }}"
@@ -230,10 +246,12 @@ phases:
 
   - name: master
     actions:
-      # Every name of the pool, then the session's, declared before the master starts.
+      # Every name of the pool, then the spares, then the session's, declared
+      # before the master starts (a holder fault names the k-th spec volume:
+      # the generator's order is the pool, then the spares it takes).
       - action: v3_op_spec
         node: host
-        volumes: "{{ gen_pool }} {{ session_volume }}"
+        volumes: "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }}"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
@@ -302,6 +320,7 @@ phases:
         ops: "{{ gen_ops }}"
         blocks: "{{ gen_blocks }}"
         pool: "{{ gen_pool }}"
+        spares: "{{ spare_volumes }}"
         nightly_seed: "{{ nightly_seed }}"
         checkers: "{{ checkers }}"
         faults: "{{ faults }}"
@@ -341,6 +360,7 @@ phases:
         env.HUSKY: "0"
       - action: v3_sample_resources
         node: host
+        volumes: "{{ gen_pool }} {{ session_volume }}"
         interval_seconds: "{{ sample_interval_seconds }}"
         duration_seconds: "{{ sample_duration_seconds }}"
         until: "gen_coverage session_end"
