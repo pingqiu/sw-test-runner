@@ -1765,7 +1765,7 @@ def limits_of(recs):
     return out
 
 
-def baseline(recs, compared=None, cleaned=None):
+def baseline(recs, compared=None, cleaned=None, attributed=None):
     """(pairs checked, findings): every two consecutive observations of a
     volume with no operation touching it invoked between them. compared:
     filled as note_compared does. A changed pair the product reader explains
@@ -1775,7 +1775,13 @@ def baseline(recs, compared=None, cleaned=None):
     silently. A pair left open by a lease expiry only the cluster's format
     level would decide (state_diff's undecided) is not established: not
     counted, whether nothing else differs or the cleaning pass explains the
-    rest; a definite change no pass explains is still a finding."""
+    rest; a definite change no pass explains is still a finding. A change
+    the observations prove the holder's own background work made (the
+    product reader's background_attribution: a maintenance pass, a holder
+    cut or a scheduled snapshot between them, its counted HEAD writes
+    covering the change) is no finding either: it is counted in
+    `attributed` {volume: [line]}, which C5 reports per volume as a note;
+    any other change stays a finding, with why it is not attributed."""
     last, checked, f = {}, 0, []
     restarts = master_restarts(recs)
     windows = master_outages(recs)
@@ -1799,6 +1805,9 @@ def baseline(recs, compared=None, cleaned=None):
                     note_compared(compared, last[vol], r, sa, sb, rw)
                 if diff is not None:
                     line = PRODUCT.cleaning_pass(last[vol], r, sa[0], sb[0], diff, builds)[0] if diff and hasattr(PRODUCT, 'cleaning_pass') else None
+                    bg, bg_why = (None, None)
+                    if line is None and diff and hasattr(PRODUCT, 'background_attribution'):
+                        bg, bg_why = PRODUCT.background_attribution(last[vol], r, sa[0], sb[0], diff)
                     # The pass explains the other changes, but a lease expiry
                     # only the format level would decide stays open: the pair
                     # is not established, as an expiry-only pair (no
@@ -1808,9 +1817,13 @@ def baseline(recs, compared=None, cleaned=None):
                     if line is not None and not und:
                         if cleaned is not None:
                             cleaned.setdefault(vol, []).append(line)
+                    elif line is None and bg is not None and not und:
+                        if attributed is not None:
+                            attributed.setdefault(vol, []).append('observations seq %d, %d: %s' % (last[vol]['seq'], r['seq'], bg))
                     elif line is None and diff:
-                        f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal'
-                                 % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq']))
+                        f.append('baseline: %s changed with no operation on it (%s; observations seq %d, %d): the product works in the background here, C5 cannot lay a change to a refusal%s'
+                                 % (vol, ', '.join(named_parts(diff, sa, sb, outage)), last[vol]['seq'], r['seq'],
+                                    ('; not attributed: %s' % bg_why) if bg_why else ''))
             last[vol] = r
     return checked, f
 
@@ -1990,9 +2003,10 @@ def c5(recs):
     judged = sum(j for _, j in per.values())   # judged: refused attempts judged
     guarded = guard_trips(recs, limit)
     report += [guarded[lim] for lim in sorted(guarded)]
-    cleaned = {}
-    checked, bf = baseline(recs, compared, cleaned)
+    cleaned, attributed = {}, {}
+    checked, bf = baseline(recs, compared, cleaned, attributed)
     notes += [PRODUCT.cleaning_note(vol, cleaned[vol]) for vol in sorted(cleaned)]
+    notes += [PRODUCT.background_note(vol, attributed[vol]) for vol in sorted(attributed)]
     counts = {}
     for rule in compared.values():
         counts[rule] = counts.get(rule, 0) + 1

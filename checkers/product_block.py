@@ -904,6 +904,110 @@ def _head_recorded(res):
     return None
 
 
+def background_attribution(before, after, sa, sb, diff):
+    """C5's baseline: whether the change between two observations of a volume
+    with no runner operation on it between them (before, after; compared
+    parts sa, sb; changed parts diff) is the holder's own background work,
+    proven by the observations. Returns (line, None) when attributed, else
+    (None, why). The product's fields, at seaweed-block 98849ed7: the
+    holder's GET /status/durable (core/host/volume/status_server.go:857,
+    ProcessID; core/frontend/durable/provider.go:440-441, HeadWrites and
+    UnknownOutcome by cause since the holder's catalog start), its chunk
+    layer's CutSeq (core/storage/chunk_seam.go:573, successful cuts, in
+    process) and its maintenance status (core/frontend/durable/
+    maintenance_status.go:13-17: passesOk, inProgress, currentStartNs,
+    lastPass.atNs set when a pass ends, :64, :77, :82), recorded by the
+    observation as holder (read after HEAD), holder_pre (read before HEAD)
+    and chunk_stats. All of:
+      the parts: only HEAD, the file listing and the snapshot names
+        changed, HEAD's epoch, holder and state equal (a background actor
+        moves neither);
+      the counters: one holder process (process_id) from the earlier
+        observation's read before its HEAD (holder_pre; its read after HEAD
+        when that is absent) to the later one's read after its HEAD
+        (holder), its head_writes and unknown_outcome maps of non-negative
+        integers, unknown_outcome unmoved;
+      an actor proven between them: maintenance (passes_ok rose, lastPass
+        ended again, or a pass in progress at either observation), a
+        holder cut (chunk_stats.CutSeq rose), or a scheduled snapshot (a
+        name added whose class, head_diag.snapshots.<name>.Meta.Class, is
+        scheduled, layout/head.go:68);
+      coverage: the counted HEAD writes in that bracket at least the HEAD
+        generation's rise (the bracket starts before the earlier HEAD read,
+        so it can count a write that HEAD already showed: at least, not
+        exactly); every added snapshot name scheduled; every removed one
+        counted by snapshot-retire (retention) with maintenance proven."""
+    if set(diff) - {'head', 'files', 'snapshots'}:
+        return None, 'changed parts %s: not only HEAD, the listing and the snapshot names' % ', '.join(diff)
+    hb, ha = sa.get('head'), sb.get('head')
+    d = 0
+    if 'head' in diff:
+        if not (isinstance(hb, tuple) and isinstance(ha, tuple) and len(hb) == len(ha) == 5 and hb[0] == ha[0] == 'head'):
+            return None, 'HEAD not recorded in both'
+        if hb[2:] != ha[2:]:
+            return None, 'HEAD epoch, holder or state changed (%r -> %r)' % (hb[2:], ha[2:])
+        if _int(hb[1]) is None or _int(ha[1]) is None or ha[1] < hb[1]:
+            return None, 'HEAD generation %r -> %r' % (hb[1], ha[1])
+        d = ha[1] - hb[1]
+    rb, ra = before.get('result') or {}, after.get('result') or {}
+    early = rb.get('holder_pre') if _untyped_counters(rb.get('holder_pre')) is None else rb.get('holder')
+    late = ra.get('holder')
+    for side, h in (('earlier', early), ('later', late)):
+        why = _untyped_counters(h)
+        if why is not None:
+            return None, "the holder's counters are not recorded in the %s observation (%s)" % (side, why)
+    if early['process_id'] != late['process_id']:
+        return None, 'another holder process (%s, then %s): its counters restarted' % (early['process_id'], late['process_id'])
+    moved = {}
+    for key in ('head_writes', 'unknown_outcome'):
+        cb, ca = early[key], late[key]
+        for c in sorted(set(cb) | set(ca)):
+            n = ca.get(c, 0) - cb.get(c, 0)
+            if n:
+                moved[(key, c)] = n
+    if any(n < 0 for n in moved.values()):
+        return None, 'a holder counter went down: %s' % moved
+    unknown = sorted(c for k, c in moved if k == 'unknown_outcome')
+    if unknown:
+        return None, 'unknown-outcome HEAD writes moved (%s): whether they persisted is not known' % ', '.join(unknown)
+    writes = {c: n for (k, c), n in moved.items() if k == 'head_writes'}
+    total = sum(writes.values())
+    counted = ', '.join('%s +%d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
+
+    actors = []
+    pb, pa = _int(early.get('passes_ok')), _int(late.get('passes_ok'))
+    atb = _int((early.get('last_pass') or {}).get('atNs')) if isinstance(early.get('last_pass'), dict) else None
+    ata = _int((late.get('last_pass') or {}).get('atNs')) if isinstance(late.get('last_pass'), dict) else None
+    running = [h for h in (rb.get('holder'), ra.get('holder_pre'), late) if isinstance(h, dict) and isinstance(h.get('running'), dict)
+               and h['running'].get('inProgress') is True]
+    maintenance = (pb is not None and pa is not None and pa > pb) or (ata is not None and ata != atb) or bool(running)
+    if maintenance:
+        actors.append('maintenance (passes_ok %s -> %s%s)' % (pb, pa, ', a pass in progress' if running else ''))
+    cb_, ca_ = _int((rb.get('chunk_stats') or {}).get('CutSeq')), _int((ra.get('chunk_stats') or {}).get('CutSeq'))
+    if cb_ is not None and ca_ is not None and ca_ > cb_:
+        actors.append('a holder cut (CutSeq %d -> %d)' % (cb_, ca_))
+    nb, na = sa.get('snapshots'), sb.get('snapshots')
+    added = sorted(set(na) - set(nb)) if isinstance(nb, tuple) and isinstance(na, tuple) else []
+    removed = sorted(set(nb) - set(na)) if isinstance(nb, tuple) and isinstance(na, tuple) else []
+    if 'snapshots' in diff and not (isinstance(nb, tuple) and isinstance(na, tuple)):
+        return None, 'snapshot names not recorded in both'
+    classes = snapshot_classes(after) or {}
+    unscheduled = [n for n in added if classes.get(n) != SCHEDULED_CLASS]
+    if added and not unscheduled:
+        actors.append('a scheduled snapshot (%s)' % ', '.join(added))
+    if not actors:
+        return None, 'no background actor proven between them (passes_ok %s -> %s, CutSeq %s -> %s, no pass in progress, no scheduled snapshot added; the holder counted %s)' % (
+            pb, pa, cb_, ca_, counted)
+    if unscheduled:
+        return None, 'snapshot(s) %s added, not of class scheduled' % ', '.join(unscheduled)
+    if removed and (not maintenance or writes.get(RETIRE_CAUSE, 0) < len(removed)):
+        return None, 'snapshot(s) %s removed, with snapshot-retire +%d%s' % (', '.join(removed), writes.get(RETIRE_CAUSE, 0), '' if maintenance else ' and no maintenance pass proven')
+    if total < d:
+        return None, 'not covered: %s proven, but the holder counted %d HEAD write(s) (%s) for a generation rise of %d' % ('; '.join(actors), total, counted, d)
+    return ('attributed to the holder\'s background work: %s; HEAD generation +%d, the holder process %s counted %d HEAD write(s) (%s) from observation seq %d (before its HEAD) to seq %d'
+            % ('; '.join(actors), d, late['process_id'], total, counted, before['seq'], after['seq'])), None
+
+
 def cleaning_pass(before, after, sa, sb, diff, builds):
     """Whether the change of a baseline pair (two observations of a volume
     with no operation on it between: before, after; their compared parts
@@ -988,6 +1092,12 @@ def cleaning_pass(before, after, sa, sb, diff, builds):
             return None, 'the listing lost %s, outside %s' % (', '.join(outside), _cleaning['removes_prefix'])
     return ('observations seq %d, %d: HEAD generation +%d (activity %s at the later observation), %d name(s) under %s removed, holder build %s (%s, no maintenance status)'
             % (before['seq'], after['seq'], d, aa.get('kind'), len(removed), _cleaning['removes_prefix'], bb, _cleaning['builds'][bb])), None
+
+
+def background_note(vol, lines):
+    """C5's note for one volume's baseline pairs attributed to the holder's
+    background work (background_attribution): the count and each pair."""
+    return 'baseline: %s changed with no runner operation, attributed to the holder: %d (%s)' % (vol, len(lines), '; '.join(lines))
 
 
 def cleaning_note(vol, lines):
