@@ -184,59 +184,146 @@ def head_gen_step(hb, ha):
     return d if d > 0 else None
 
 
-# A snapshot operation's receipt. At the v1.1.1 release candidate
-# (seaweed-block 98849ed7) a snapshot create with a request id
+# A snapshot operation's receipt, at the v1.1.1 release candidate
+# (seaweed-block 98849ed7). A snapshot create with a request id
 # (core/host/volume/chunk_control.go:937) and a snapshot delete (the holder's
-# route, chunk_control.go:1150; the store's, cmd/sw-block/
-# catalog_snapshot_operation.go:101) admit a durable operation record before
-# their work: createSnapshotOperation (core/frontend/chunkstore/
-# snapshot_operation.go:151-263) writes the directory's INDEX
-# (snapshot_operation_index.go:166-212) and the receipt op-<16 hex>
-# (snapshot_operation.go:353; its name, snapshot_operation_index.go:68) under
-# the volume's operations/<volume id>-0000000000000001/ (:64-66, relative to
-# the volume's directory, where HEAD is). A refused operation is a terminal
-# receipt the product keeps, so a replay of the same request answers the same
-# refusal (snapshot_operation.go:87-113 the refused state, :189-197 a found
-# terminal receipt answered again). So a refused snapshot or snapshot_delete
-# may add its receipt (and the directory's INDEX), and nothing else.
+# route, chunk_control.go:1150, under a fresh id per request,
+# newHolderDeleteID :1196-1203; the store's, cmd/sw-block/
+# catalog_snapshot_operation.go:101, under an id made once per invocation,
+# cmd/sw-block/chunk_b.go:263) are admitted before their work. Admission of a
+# NEW operation id allocates one index slot and writes one receipt op-<16 hex>
+# of the sequence the index's next names (core/frontend/chunkstore/
+# snapshot_operation.go:245-261; the name, snapshot_operation_index.go:68),
+# under the volume's operations/<volume id>-0000000000000001/ (:64-66,
+# relative to the volume's directory, where HEAD is). A volume that never had
+# one has no INDEX: the first admission starts at sequence 1 (:99-120) and
+# creates the INDEX with its slot (:166-212). "refused" is a terminal state
+# the receipt keeps (snapshot_operation.go:111-114), so a retry with the same
+# id finds its slot and replays the answer without a new entry (:177-197).
+# Refusals before admission write nothing: an invalid intent (:161-168), an
+# invalid name or a resolver error (snapshot_delete_operation.go:31-33, :52-55), a
+# deleting or deleted volume (snapshot_operation_index.go:95-97),
+# operation_capacity (snapshot_operation.go:239). At 4096 slots
+# (snapshot_operation_index.go:19) an admission retires the oldest terminal
+# slot in the same index update and deletes its receipt (snapshot_operation.go:
+# 211-219, :255-258). A kill inside an admission can leave a slot without its
+# receipt (a same-id retry then creates it) or one orphan receipt a later repair
+# sweeps (snapshot_operation_index.go:271-304).
 SNAPSHOT_OPERATION_VERBS = ('snapshot', 'snapshot_delete')
-OPERATION_RECORD = re.compile(r'operations/([0-9a-f]+)-0000000000000001/(op-[0-9a-f]{16}|INDEX)')
+OPERATION_RECORD = re.compile(r'operations/([0-9a-f]+)-0000000000000001/(op-([0-9a-f]{16})|INDEX)')
+OPERATION_SLOTS = 4096
+# The refused answers (outcomes.json refused rows of the two verbs) by where
+# they come: ADMITTED after the admission wrote the receipt, BEFORE it (none).
+# layout_refused is both (chunk_control.go:422-423: ErrHasDependents after
+# admission; ErrVolumeDeleting before it, read from HEAD's state, and
+# ErrIdentity before it): it counts as admitted only with HEAD live before it.
+# A refused code in neither is not known: an added receipt beside it is
+# UNKNOWN, never a pass.
+ADMITTED_REFUSALS = {'snapshot': ('snapshot_limit',),   # chunk_control.go:984-990, after CreateSnapshotOperation (:937)
+                     'snapshot_delete': ('layout_refused', 'snapshot_has_dependents')}   # the run step, after AdmitSnapshotDeleteOperation
+BEFORE_ADMISSION = ('bad_request', 'volume_deleting', 'operation_capacity')
+NOT_LIVE = ('deleting', 'deleted', 'purging')
+
+
+def _operation_id(recs, inv):
+    """The operation id an invocation is admitted under, as far as the history
+    shows it: a snapshot's request (args.request, the CLI's --request-id); a
+    snapshot_delete's is new per request (None)."""
+    if inv.get('verb') == 'snapshot':
+        return (inv.get('args') or {}).get('request')
+    return None
+
+
+def _admission(recs, inv, comp, head_before):
+    """How a refused snapshot operation stands to its admission: ('new',
+    why) it admitted a new id; ('none', why) it wrote nothing (a same-id
+    retry, or a refusal before admission); ('unknown', why)."""
+    verb, code = inv.get('verb'), (comp.get('result') or {}).get('code')
+    oid = _operation_id(recs, inv)
+    if oid is not None:
+        earlier = [r['seq'] for r in recs if r['kind'] == 'invoke' and r['seq'] < inv['seq'] and r.get('verb') == verb
+                   and r.get('volume') == inv.get('volume') and (r.get('args') or {}).get('request') == oid]
+        if earlier:
+            return 'none', 'a retry of operation id %r (first invoked at seq %d): its slot exists, nothing is added' % (oid, earlier[0])
+    if code in BEFORE_ADMISSION:
+        return 'none', 'refused %s before admission' % code
+    if code == 'layout_refused' and verb == 'snapshot_delete':
+        state = head_before.get('state') if isinstance(head_before, dict) else None
+        if state in NOT_LIVE:
+            return 'none', 'refused layout_refused with HEAD %s: before admission' % state
+        if not isinstance(head_before, dict):
+            return 'unknown', 'refused layout_refused with no HEAD read before it'
+    if code in ADMITTED_REFUSALS.get(verb, ()):
+        return 'new', 'refused %s after admitting a new operation id' % code
+    return 'unknown', 'refused %r: whether it was admitted is not known' % code
 
 
 def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
-    """C5's hook for a refused snapshot operation's retained receipt: when the
-    only part that changed is the file listing, and the change is only
-    additions of operation records (OPERATION_RECORD: one directory, of the
-    volume's own id when the observation lists its directory, at least one
-    op-<16 hex>, at most one per refused snapshot operation of the volume
-    between the two observations, and maybe the directory's INDEX), the
-    listing leaves the diff, with a note. Anything else (another part
-    changed, an entry removed, another name, more records than refusals, a
-    refused_effect, another verb) returns the diff as it was. Returns
-    (diff, notes)."""
+    """C5's hook for a refused snapshot or snapshot_delete whose only changed
+    part is the file listing, every change under the volume's operations/
+    directory (else the diff is returned as it was and judged as before).
+    The refused snapshot operations of the volume between the two
+    observations (_admission) say what the listing may show: each that
+    admitted a new id adds exactly one receipt, the sequences following the
+    highest receipt listed before (the INDEX only with the first, sequence 1,
+    of a volume that had none); none other is added; nothing is removed,
+    except, at OPERATION_SLOTS receipts, the lowest-sequence receipt per
+    admission. Returns (diff, explained, not explained, violations): the
+    listing leaves the diff when judged; a refusal whose admission is not
+    known, or a mismatch with a kill of a process between them (a torn
+    admission), is not explained (UNKNOWN); any other mismatch is a
+    violation."""
     if comp.get('outcome') != 'refused' or inv.get('verb') not in SNAPSHOT_OPERATION_VERBS or list(diff) != ['files']:
-        return diff, []
+        return diff, [], [], []
     fb, fa, dirs = sa.get('files'), sb.get('files'), sa.get('dirs')
-    if not isinstance(fb, (list, tuple)) or not isinstance(fa, (list, tuple)) or not isinstance(dirs, (list, tuple)):
-        return diff, []
-    added, removed = sorted(set(fa) - set(fb)), set(fb) - set(fa)
-    matched = [OPERATION_RECORD.fullmatch(x) for x in added]
-    if removed or not added or not all(matched):
-        return diff, []
-    ids = {m.group(1) for m in matched}
-    records = [x for x, m in zip(added, matched) if m.group(2) != 'INDEX']
+    if not isinstance(fb, (list, tuple)) or not isinstance(fa, (list, tuple)):
+        return diff, [], [], []
+    added, removed = sorted(set(fa) - set(fb)), sorted(set(fb) - set(fa))
+    if not all(OPERATION_RECORD.fullmatch(x) for x in added + removed):
+        return diff, [], [], []   # a change outside the operation records: judged as before
     vol = inv.get('volume') or ''
-    # the volume's directory is <name>-<the first 8 hex of its id> (layout.VolumeDir, layout/volume.go:59-61)
-    own = [d[len(vol) + 1:] for d in dirs if isinstance(d, str) and d.startswith(vol + '-')]
-    if len(ids) != 1 or not records or not own or not any(next(iter(ids)).startswith(p) for p in own):
-        return diff, []
-    refused = sum(1 for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'refused' and r.get('volume') == vol
-                  and r.get('verb') in SNAPSHOT_OPERATION_VERBS and before['seq'] < r['seq'] < after['seq'])
-    if len(records) > refused:
-        return diff, []
-    return [], ['files +%d: snapshot operation record(s) %s retained for the refused operation(s) (%d refused snapshot operation(s) between '
-                'the observations): the product keeps a refused operation\'s receipt for replay; nothing else changed'
-                % (len(added), ', '.join(added), refused)]
+    own = [d[len(vol) + 1:] for d in (dirs or ()) if isinstance(d, str) and d.startswith(vol + '-')]
+    ids = {OPERATION_RECORD.fullmatch(x).group(1) for x in added + removed}
+    if not own or len(ids) != 1 or not any(next(iter(ids)).startswith(p) for p in own):
+        return [], [], [], ['operation records %s not of the volume\'s own directory (%s)' % (', '.join(added + removed), ', '.join(dirs or ()) or 'no directory listed')]
+
+    def receipts(files):
+        return sorted(int(m.group(3), 16) for m in map(OPERATION_RECORD.fullmatch, files) if m and m.group(3))
+
+    def has_index(files):
+        return any(m and m.group(2) == 'INDEX' for m in map(OPERATION_RECORD.fullmatch, files))
+
+    inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}
+    head_before = ((before.get('result') or {}).get('head'))
+    between = [(inv_of[r['of']], r) for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'refused' and r.get('volume') == vol
+               and r.get('verb') in SNAPSHOT_OPERATION_VERBS and before['seq'] < r['seq'] < after['seq'] and r.get('of') in inv_of]
+    kinds = [(i, _admission(recs, i, c, head_before)) for i, c in between]
+    new = [i for i, (k, _) in kinds if k == 'new']
+    open_ = ['seq %d %s %s' % (i['seq'], i['verb'], why) for i, (k, why) in kinds if k == 'unknown']
+    rb, ra, add_r = receipts(fb), receipts(fa), receipts(added)
+    k = len(new)
+    hi = rb[-1] if rb else 0
+    want_added = list(range(hi + 1, hi + k + 1))
+    retire = max(0, len(rb) + k - OPERATION_SLOTS)
+    want_removed = rb[:retire]
+    index_ok = has_index(added) == (k > 0 and not rb and not has_index(fb))
+    fits = add_r == want_added and receipts(removed) == want_removed and not (has_index(removed)) and index_ok
+    span = 'observations seq %d, %d' % (before['seq'], after['seq'])
+    line = 'operation records +%s -%s (%s); %d refused snapshot operation(s) between: %s' % (
+        ', '.join(added) or 'none', ', '.join(removed) or 'none', span, len(kinds), '; '.join('seq %d %s' % (i['seq'], why) for i, (_, why) in kinds))
+    if open_ and add_r:
+        return [], [], ['NOT explained: ' + line + ' (admission not known: %s)' % '; '.join(open_)], []
+    if fits:
+        return [], ['explained: ' + line + ': exactly the receipt(s) of the new operation id(s), the product keeps a refused operation\'s receipt for replay'], [], []
+    # a kill of a process before the later observation: an admission it tore leaves a slot without its
+    # receipt (the next sequence skips it) or an orphan receipt, anywhere earlier in the volume's history
+    kills = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') == 'kill' and r['seq'] < after['seq']]
+    want = 'want +%s -%s%s' % (', '.join('op-%016x' % n for n in want_added) or 'none', ', '.join('op-%016x' % n for n in want_removed) or 'none',
+                               ' and the INDEX' if k > 0 and not rb and not has_index(fb) else '')
+    if kills and (add_r or receipts(removed)):
+        return [], [], ['NOT explained: %s, %s: a kill of a process at seq %s may have torn an admission (a slot without its receipt, or an orphan receipt a later repair sweeps)'
+                        % (line, want, ', '.join(map(str, kills)))], []
+    return [], [], [], ['a VIOLATION: %s, %s' % (line, want)]
 
 
 def explain_background(before, after, sa, sb, diff, effect_part, alone):
