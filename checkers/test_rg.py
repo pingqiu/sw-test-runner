@@ -583,6 +583,36 @@ class RGUnreadLateReads(unittest.TestCase):
         self.check(v, 'ledger', 'enumeration', 'sweep')
 
 
+class RGFailKeepsDisclosure(unittest.TestCase):
+    """A measured growth FAIL keeps its precedence and still carries the
+    read-gap disclosure computed beside it: coverage.unread with the whole
+    and last-8 h counts, coverage.uncovered, and their notes."""
+
+    leak = dict(RGRefined.base, rss=lambda t: int(30 * MiB + 5 * MiB * t))
+    late = staticmethod(lambda t: t > 23)
+
+    def test_red_growth_fail_keeps_the_late_gaps(self):
+        o = {'state': lambda t: 'unread' if self.late(t) else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), volumes=('v01', 'v02'),
+                            per_owner={'blockvolume-b-v02': o, 'v02': o}, ledger_unread=self.late, **self.leak).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if 'UNBOUNDED' in f], v['findings'])
+        unread = v['coverage'].get('unread', {})
+        for key, read in (('blockvolume-b-v02', 'identity'), ('v02', 'listing'), ('ledger', 'enumeration')):
+            got = unread.get(key, {}).get(read)
+            self.assertTrue(got, (key, read, unread))
+            self.assertEqual(got['last_8h']['unread'], 12, got)
+            self.assertTrue([f for f in v['findings'] if key in f and read in f and '12 of 97 over the last 8 h' in f], (key, v['findings']))
+        self.assertEqual(v['coverage'].get('uncovered'), [], v['coverage'])
+
+    def test_red_growth_fail_keeps_the_uncovered(self):
+        o = {'state': lambda t: 'unread' if t > 20 else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), per_owner={'blockvolume-b-v02': o}, **self.leak).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('blockvolume-b-v02', v['coverage'].get('uncovered', []), v['coverage'])
+        self.assertTrue([f for f in v['findings'] if 'blockvolume-b-v02' in f and 'not covered' in f], v['findings'])
+
+
 class RGModernBlockSize(unittest.TestCase):
     """A modern sample (one with a state) owes its measured block size: a
     null is never the assumed 4096. Legacy samples (no state) keep the
