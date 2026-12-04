@@ -38,15 +38,17 @@ func TestStormScenarioWiring(t *testing.T) {
 				switch {
 				case a.Action == "v3_start_blockmaster" && a.SaveAs != "":
 					actx.Vars[a.SaveAs+"_pid"] = fmt.Sprint(100 + n)
+				case a.Action == "v3_vs_mount":
+					actx.Vars["mount_failed"] = "0"
 				case a.Action == "v3_vs_guest" && a.Params["mode"] == "verify":
-					actx.Vars["final_failed"] = "0"
+					actx.Vars["final_refused"], actx.Vars["final_unknown"], actx.Vars["final_volumes"] = "0", "0", "4"
 				case a.Action == "v3_vs_storm":
 					actx.Vars["storm_master_pid"] = "777"
 				}
 				return map[string]string{"value": "ok"}, nil
 			}
 			r := tr.NewRegistry()
-			for _, name := range []string{"exec", "v3_start_blockmaster", "v3_vs_spec", "v3_vs_create", "v3_vs_attach", "v3_vs_mount", "v3_vs_umount",
+			for _, name := range []string{"exec", "v3_start_blockmaster", "v3_vs_spec", "v3_vs_create", "v3_vs_attach", "v3_vs_mount",
 				"v3_vs_guest", "v3_vs_storm", "v3_vs_sample", "v3_vs_stop"} {
 				r.RegisterFunc(name, tr.TierCore, handler)
 			}
@@ -56,7 +58,7 @@ func TestStormScenarioWiring(t *testing.T) {
 				t.Fatalf("status %s error %q", res.Status, res.Error)
 			}
 			seen := map[string]int{}
-			var guestRun, storm, sample, check tr.Action
+			var guestRun, storm, sample, check, verify tr.Action
 			for _, a := range calls {
 				seen[a.Action]++
 				for k, v := range a.Params {
@@ -67,6 +69,8 @@ func TestStormScenarioWiring(t *testing.T) {
 				switch {
 				case a.Action == "v3_vs_guest" && a.Params["mode"] == "run":
 					guestRun = a
+				case a.Action == "v3_vs_guest" && a.Params["mode"] == "verify":
+					verify = a
 				case a.Action == "v3_vs_storm":
 					storm = a
 				case a.Action == "v3_vs_sample":
@@ -75,12 +79,18 @@ func TestStormScenarioWiring(t *testing.T) {
 					check = a
 				}
 			}
-			if seen["v3_vs_stop"] != 1 || seen["v3_vs_umount"] != 1 {
-				t.Errorf("teardown: stop %d, umount %d", seen["v3_vs_stop"], seen["v3_vs_umount"])
+			if seen["v3_vs_stop"] != 1 {
+				t.Errorf("teardown: stop %d", seen["v3_vs_stop"])
 			}
-			if fail != "" {
-				if check.Action != "" {
-					t.Errorf("the checker ran after a failed phase")
+			switch fail {
+			case "v3_vs_attach": // nothing was mounted: no coverage is claimed
+				if check.Action != "" || verify.Action != "" {
+					t.Errorf("verify %v, checker %v ran although no volume was mounted", verify.Action != "", check.Action != "")
+				}
+				return
+			case "v3_vs_guest": // the guests may have acknowledged writes: they are still checked
+				if check.Action == "" {
+					t.Errorf("a failed guest run skipped the integrity check")
 				}
 				return
 			}
@@ -92,7 +102,7 @@ func TestStormScenarioWiring(t *testing.T) {
 			if storm.Params["master_pid"] == "" || storm.Params["master_bin"] == "" || storm.Params["events"] == "" {
 				t.Errorf("storm params %v", storm.Params)
 			}
-			if check.Params["env.FAILED"] != "0" || check.Params["env.N"] != "4" {
+			if check.Params["env.REFUSED"] != "0" || check.Params["env.UNKNOWN"] != "0" || check.Params["env.VOLS"] != "4" {
 				t.Errorf("checker env %v", check.Params)
 			}
 		})
