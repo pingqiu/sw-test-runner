@@ -1673,6 +1673,19 @@ RESOURCE_ENUMERATION_KIND = 'ledger'
 RESOURCE_CAPPED_STOPS = ('the session bound',)
 # What the sampler does not sample, each with why: a growth there goes
 # unseen, and RG names it "not covered by this run".
+# The run's load, read beside RG's series (a flat series is evidence of a
+# plateau only under load comparable to its early hours): per hour, by
+# kind, (kind, record kind, verb): the generator's operations (every
+# product operation invoked, but on a session's volume: the session's own
+# checkpoints are its cycles), the session's steps and its checkpoint
+# cycles. A record names its volume; one without counts run-wide only.
+RESOURCE_LOAD_KINDS = (
+    ('gen_ops', 'invoke', None),
+    ('session_steps', 'observe', 'session_step'),
+    ('checkpoint_cycles', 'observe', 'checkpoint_cycle'),
+)
+# The verbs that name a session's volume (its invokes are not gen_ops).
+RESOURCE_LOAD_SESSION_VERBS = ('session_step', 'checkpoint_cycle')
 RESOURCE_NOT_SAMPLED = (
     ('blockmaster', 'the sampler records the holders and the volumes only; in a run with master outages it restarts every few '
                     'minutes, so no incarnation could be judged'),
