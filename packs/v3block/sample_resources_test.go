@@ -32,9 +32,14 @@ type sampleNode struct {
 	// context ends; cancelled counts the commands the sampler cancelled.
 	stall     bool
 	cancelled int
-	metrics   map[string]string // status addr -> holder_metrics.py's answer (JSON)
-	durable   map[string]string // status addr -> /status/durable (JSON)
-	stats     string            // stat's answer for the store files
+	// listingHold makes the filer listings block until their context ends;
+	// listingLate makes them answer, successfully, only after that long,
+	// whatever their context (a cancellation-insensitive late answer).
+	listingHold bool
+	listingLate time.Duration
+	metrics     map[string]string // status addr -> holder_metrics.py's answer (JSON)
+	durable     map[string]string // status addr -> /status/durable (JSON)
+	stats       string            // stat's answer for the store files
 	// fsBlock is stat -f's answer for the store's filesystem block size (\"\": the read fails).
 	fsBlock string
 	dirs    map[string]string // volume name -> listDirs answer (JSON)
@@ -45,6 +50,12 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 	n.mu.Lock()
 	n.cmds = append(n.cmds, cmd)
 	n.mu.Unlock()
+	if listing := strings.Contains(cmd, "namePattern") || strings.Contains(cmd, "0o20000000000"); listing && n.listingHold {
+		<-ctx.Done()
+		return "", "", -1, ctx.Err()
+	} else if listing && n.listingLate > 0 {
+		time.Sleep(n.listingLate)
+	}
 	if n.stall && !strings.HasPrefix(cmd, "cat ") {
 		<-ctx.Done()
 		n.mu.Lock()
@@ -606,5 +617,33 @@ func TestSampleResourcesRecordsTheStoreBlockSize(t *testing.T) {
 	absent, _ := a["absent"].(map[string]any)
 	if v, ok := a["store_block_bytes"]; !ok || v != nil || absent["store_block_bytes"] == nil || !strings.Contains(fmt.Sprint(a["unread"]), "store_block_bytes") {
 		t.Fatalf("an unread block size: %v (why %v, unread %v)", a["store_block_bytes"], absent["store_block_bytes"], a["unread"])
+	}
+}
+
+// The volume listings run under the sweep's budget like every other read:
+// a held listing is cancelled at the budget, and a listing that answers
+// after it (whatever its context) is not credited: the volume is unread,
+// never active or absent on a late answer.
+func TestSampleResourcesVolumeListingsAreBounded(t *testing.T) {
+	for what, node := range map[string]*sampleNode{"held": {listingHold: true}, "late success": {listingLate: 1500 * time.Millisecond}} {
+		h := sampleHost()
+		h.listingHold, h.listingLate = node.listingHold, node.listingLate
+		start := time.Now()
+		_, recs, err := sampleRun(t, h, map[string]string{"interval_seconds": "1", "duration_seconds": "2", "until": "-"}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if el := time.Since(start); el > 4*time.Second {
+			t.Errorf("%s: the step ran %v past its 2 s duration", what, el)
+		}
+		vols := samples(recs, "volume")
+		if len(vols) == 0 {
+			t.Fatalf("%s: no volume sample", what)
+		}
+		for _, v := range vols {
+			if v["state"] != "unread" || v["objects"] != nil {
+				t.Errorf("%s: volume %v state %v objects %v: a listing past the budget credited", what, v["volume"], v["state"], v["objects"])
+			}
+		}
 	}
 }
