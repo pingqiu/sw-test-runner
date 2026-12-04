@@ -1590,6 +1590,8 @@ type GenConfig struct {
 	// created): their number bounds the names the run can burn, which the
 	// run plan's port block bounds (v3_run_plan spares).
 	Spares []string
+	// PlanSeconds: the planned duration (randomrun.Config.PlanSeconds).
+	PlanSeconds int
 
 	// M2 process faults (gen_faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
@@ -1631,7 +1633,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 			m.cutVols[v] = true
 		}
 	}
-	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights,
+	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights, PlanSeconds: cfg.PlanSeconds,
 		Faults: cfg.Faults, FaultProcesses: cfg.FaultProcesses, RestartWithin: cfg.RestartWithin, MasterOutage: cfg.MasterOutage,
 		NetCut: cfg.NetCut, NetCutHost: cfg.NetCutHost,
 		InOp: cfg.InOp, StoreBound: cfg.StoreBound}, m)

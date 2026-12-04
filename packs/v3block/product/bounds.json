@@ -2120,6 +2120,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak-24h.yaml: env gen_seconds",
+    "value": "86400s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "soak-24h.yaml: env plan_seconds",
     "value": "86400s",
     "basis": "unmeasured"

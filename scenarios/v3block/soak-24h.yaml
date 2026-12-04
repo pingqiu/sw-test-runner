@@ -13,10 +13,10 @@
 #     (holder kills between operations and timed into a write and into a
 #     snapshot, a bounded filer pause around a snapshot, short master
 #     outages), with the soak's operation mix (gen_weights) and fresh names
-#     (gen_spares). gen_ops bounds it (with the default mix about 29
-#     operations a minute with faults, 41000 about 24 h; with the soak's
-#     mix, by the operations' costs, about 14 h: see gen_weights); the
-#     scenario's timeout is the hard cap. It ends with gen_coverage;
+#     (gen_spares). gen_seconds (the session's planned 24 h) or gen_ops,
+#     whichever comes first, ends it (see gen_weights for the predicted
+#     rates); the scenario's timeout is the hard cap. It ends with
+#     gen_coverage;
 #   - v3_op_session: the coding session on sv (the repository at its pinned
 #     commit from a local mirror, npm ci from a staged cache, every step in a
 #     network namespace of its own, HUSKY=0), a checkpoint every
@@ -71,24 +71,38 @@ env:
   # The generator: M2's, sized for 24 h.
   gen_seed: "1"
   checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"
-  gen_ops: "41000"
+  # The generator lasts the whole soak: gen_seconds (its planned duration,
+  # the session's plan_seconds) or gen_ops, whichever comes first, ends it.
+  # A planned stop lets the operation in progress finish and ends the run
+  # ok, "planned duration" in gen_coverage.
+  gen_seconds: "86400"
+  gen_ops: "80000"
   # The soak's operation mix: the default weights (shares of run time) with
-  # reads 80 and writes 100 (default 20 and 25), so names leave the run
-  # slower and the spares last. Measured by a seeded dry run of this
-  # generator (this pool, these spares, gen_blocks, gen_ops, no faults)
-  # against the generator tests' fake product, five seeds
-  # (TestSoak24hPredictedSpareUse): 384 to 406 names lost over 41000 drawn
-  # operations, 9.4 to 9.9 per 1000, about 42% of the 966 spares (the test
-  # holds it at or below 75%); the default mix loses 31 to 33 per 1000 and
+  # reads 100 and writes 125 (default 20 and 25), so names leave the run
+  # slower and the spares last.
+  #
+  # Spares: a seeded dry run of this generator (this pool, these spares,
+  # gen_blocks, this mix, no faults) against the generator tests' fake
+  # product, five seeds (TestSoak24hPredictedSpareUse, which holds every
+  # seed at or below 724 lost, 75% of 966): at 80000 drawn operations 564
+  # to 661 names lost (7.0 to 8.3 per 1000, 58% to 68% of the spares); the
+  # worst seed passes 724 at 86028 drawn, so gen_ops is 80000, rounded down
+  # for seeds not measured. The default mix loses 31 to 33 per 1000 and
   # runs out of spares near 31000. The fake loses names faster than the
-  # product did (the 47 min run: 32 names in 1679 operations; the fake: in
-  # about 1000 to 1400), so this is a bound from above. Per hour: by the
-  # operations' costs a drawn operation of this mix takes 0.57 of the
-  # default mix's time (2.56 s against 4.46 s in the dry run), so at the
-  # default mix's 41000 in 24 h (about 1700 an hour) this mix draws about
-  # 3000 an hour: about 29 names (spares) an hour, 41000 operations in
-  # about 14 h.
-  gen_weights: "v3_op_attach=10 v3_op_create=6 v3_op_delete=8 v3_op_move=6 v3_op_read=80 v3_op_restore=6 v3_op_snapshot=8 v3_op_snapshot_delete=5 v3_op_stop=6 v3_op_write=100"
+  # product did, so this is a bound from above.
+  #
+  # Per hour: by the operations' costs a drawn operation of this mix takes
+  # 0.53 of the default mix's time (2.37 s against 4.46 s in the dry run).
+  # At the default mix's planning rate (41000 in 24 h, about 1700 an hour)
+  # this mix draws about 3200 an hour: 80000 in about 25 h, so the planned
+  # duration ends the generator, near 77000; about 25 names (spares) an
+  # hour, about 600 over 24 h. The product ran faster than that rate in the
+  # 47 min run (1679 operations: about 2140 an hour on the default mix);
+  # at that speed this mix draws about 4000 an hour, about 31 spares an
+  # hour, and the count ends the generator first, near 20 h. Then the late
+  # window runs lighter (no generator load for its last hours), and by the
+  # load-matched rule RG judges the pool's holders UNKNOWN there, not PASS.
+  gen_weights: "v3_op_attach=10 v3_op_create=6 v3_op_delete=8 v3_op_move=6 v3_op_read=100 v3_op_restore=6 v3_op_snapshot=8 v3_op_snapshot_delete=5 v3_op_stop=6 v3_op_write=125"
   gen_blocks: "16"
   nightly_seed: ""
   faults: "0.05"
@@ -339,6 +353,7 @@ phases:
         node: host
         seed: "{{ gen_seed }}"
         ops: "{{ gen_ops }}"
+        gen_seconds: "{{ gen_seconds }}"
         weights: "{{ gen_weights }}"
         blocks: "{{ gen_blocks }}"
         pool: "{{ gen_pool }}"

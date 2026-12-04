@@ -321,7 +321,8 @@ func (r Runner) observesBefore(o Op) bool {
 }
 
 // ParseConfig reads a run's generic parameters through get: seed, ops, pool,
-// negative, weights ("action=integer ..."), and the fault schedule (faults:
+// negative, weights ("action=integer ..."), gen_seconds (the planned
+// duration, Config.PlanSeconds), and the fault schedule (faults:
 // a rate above 0, or off; fault_processes; fault_restart_within;
 // fault_master_outage: the rate of short master outages, or off;
 // fault_net_cut: the rate of heal cuts of the host fault_net_cut_host, or
@@ -336,6 +337,11 @@ func ParseConfig(name string, get func(string) string) (Config, error) {
 		return c, fmt.Errorf("%s: ops: %w", name, err)
 	}
 	c.Pool = strings.Fields(get("pool"))
+	if s := get("gen_seconds"); s != "" {
+		if c.PlanSeconds, err = strconv.Atoi(s); err != nil || c.PlanSeconds < 0 {
+			return c, fmt.Errorf("%s: gen_seconds %q: a whole number of seconds, 0 or more", name, s)
+		}
+	}
 	if s := get("negative"); s != "" {
 		if c.Negative, err = strconv.ParseFloat(s, 64); err != nil {
 			return c, fmt.Errorf("%s: negative: %w", name, err)
@@ -452,6 +458,15 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 	}
 	if err := r.announce(actx); err != nil {
 		return nil, err
+	}
+	// The planned duration runs from here, the run's start (its header).
+	if g.cfg.PlanSeconds > 0 {
+		now := r.Now
+		if now == nil {
+			now = time.Now
+		}
+		start, plan := now(), time.Duration(g.cfg.PlanSeconds)*time.Second
+		g.planOver = func() bool { return now().Sub(start) >= plan }
 	}
 	for {
 		if ctx.Err() != nil {

@@ -33,6 +33,11 @@ type Config struct {
 	Pool     []string       // subject names, each a resource the model uses up
 	Negative float64        // share of operations that must be refused (default 0.1)
 	Weights  map[string]int // relative share of TIME per operation; default the table's
+	// PlanSeconds is the run's planned duration (param gen_seconds; 0:
+	// none): once that many seconds have passed since the run's start
+	// (Runner.Run's clock), no new operation is proposed, and the run ends
+	// "planned duration". Whichever comes first, it or Ops, ends it.
+	PlanSeconds int
 
 	// Process faults (faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
@@ -70,6 +75,11 @@ type Generator struct {
 	// ordinary counts the operations proposed as ordinary (not negative,
 	// drawn or forced), per action.
 	ordinary map[string]int
+	// planOver says the planned duration has passed (nil: none; set by
+	// Runner.Run from its clock). Asked only where a new operation would
+	// be drawn, it draws nothing: the proposals up to the stop are the
+	// seed's.
+	planOver func() bool
 }
 
 // Tail proposes the next operation of the coverage tail (Model.Tail), or
@@ -122,6 +132,9 @@ func New(cfg Config, m Model) (*Generator, error) {
 	if cfg.Ops <= 0 || len(cfg.Pool) == 0 {
 		return nil, fmt.Errorf("generator: ops and a name pool are required")
 	}
+	if cfg.PlanSeconds < 0 {
+		return nil, fmt.Errorf("generator: gen_seconds %d is negative", cfg.PlanSeconds)
+	}
 	if cfg.Negative == 0 {
 		cfg.Negative = 0.1
 	}
@@ -171,6 +184,9 @@ func (g *Generator) Header() map[string]any {
 	}
 	h := map[string]any{"generator": g.m.Version(false), "seed": strconv.FormatUint(g.cfg.Seed, 10),
 		"ops": g.cfg.Ops, "pool": slices.Clone(g.cfg.Pool), "negative": g.cfg.Negative, "weights": w}
+	if g.cfg.PlanSeconds > 0 {
+		h["gen_seconds"] = g.cfg.PlanSeconds
+	}
 	g.m.Header(h)
 	if g.Faulty() {
 		h["generator"] = g.m.Version(true)
@@ -290,7 +306,8 @@ func (g *Generator) stop(why string) {
 // Ended is why the run stopped proposing ("" while it goes on): "ops" when
 // the operation budget is spent, "pool exhausted" when no operation is
 // possible any more (every name used and nothing left to do with them),
-// "unhealthy" when a healthy point stayed false after its full wait.
+// "unhealthy" when a healthy point stayed false after its full wait,
+// "planned duration" when Config.PlanSeconds passed first.
 func (g *Generator) Ended() string { return g.ended }
 
 // Candidate is one possible next operation with its weight.
@@ -346,6 +363,10 @@ func (g *Generator) Next() (Op, bool) {
 	}
 	if g.drawn >= g.cfg.Ops {
 		g.ended = "ops"
+		return Op{}, false
+	}
+	if g.planOver != nil && g.planOver() {
+		g.ended = "planned duration"
 		return Op{}, false
 	}
 	if due := g.m.Due(); len(due) > 0 {
@@ -507,6 +528,9 @@ func (g *Generator) Coverage() map[string]any {
 	slices.Sort(neverRan)
 	cov := map[string]any{"proposed": g.no, "drawn": g.drawn, "forced": g.forced, "ended": g.ended, "actions": counts, "cells": cells,
 		"cells_never_reached": missed, "ordinary_never_ran": neverRan, "estimated_ops_per_hour": int(perHour)}
+	if g.cfg.PlanSeconds > 0 {
+		cov["gen_seconds"] = g.cfg.PlanSeconds
+	}
 	if fcells != nil {
 		cov["fault_cells"] = fcells
 	}

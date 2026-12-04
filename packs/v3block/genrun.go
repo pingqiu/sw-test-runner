@@ -6,8 +6,10 @@ package v3block
 // back. The history's shape (gen_header, fault_schedule, gen_step, the
 // observations around negatives and refusals, fault events with healthy
 // points and resolutions, gen_coverage) is documented in randomrun/run.go.
-// Params: seed, ops, blocks, pool, spares, negative, weights, nightly_seed,
-// and for faults: faults (a rate above 0), fault_processes,
+// Params: seed, ops, gen_seconds (a planned duration: no new operation
+// after it, the run then ends "planned duration"; whichever of it and ops
+// comes first ends the run), blocks, pool, spares, negative, weights,
+// nightly_seed, and for faults: faults (a rate above 0), fault_processes,
 // fault_restart_within, fault_healthy_wait (v3_op_healthy's wait_seconds),
 // fault_master_outage (the rate of short master outages).
 //
@@ -110,7 +112,7 @@ func genExec(ctx context.Context, actx *tr.ActionContext, node string, o GenOp) 
 // genConfig reads the run's parameters: the generic ones and blocks.
 func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string { return opParam(act, actx, k) })
-	cfg := GenConfig{Seed: c.Seed, Ops: c.Ops, Pool: c.Pool, Negative: c.Negative, Weights: c.Weights,
+	cfg := GenConfig{Seed: c.Seed, Ops: c.Ops, Pool: c.Pool, Negative: c.Negative, Weights: c.Weights, PlanSeconds: c.PlanSeconds,
 		Faults: c.Faults, FaultProcesses: c.FaultProcesses, RestartWithin: c.RestartWithin, MasterOutage: c.MasterOutage,
 		NetCut: c.NetCut, NetCutHost: c.NetCutHost,
 		InOp: c.InOp, StoreBound: c.StoreBound}
