@@ -38,6 +38,10 @@ env:
   runner_head: ""
   weed: ""
   weed_sha256: ""
+  # The released binaries instead of a build: a release tarball holding
+  # blockmaster, blockvolume and sw-block, and its sha256 (both or neither).
+  bins_tarball: ""
+  bins_sha256: ""
   work: "/root/storm-run"
   store: "local"
   store_ip: "127.0.0.1"
@@ -101,6 +105,8 @@ phases:
         env.RUNNER: "{{ runner_src }}"
         env.PRODUCT_HEAD: "{{ product_head }}"
         env.RUNNER_HEAD: "{{ runner_head }}"
+        env.TARBALL: "{{ bins_tarball }}"
+        env.TARBALL_SHA: "{{ bins_sha256 }}"
         cmd: |
           set -eu
           [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
@@ -113,7 +119,18 @@ phases:
           git -C "$RUNNER" archive "$RUNNER_HEAD" | tar -x -C "$WORK/runner"
           printf '%s\n' "$PRODUCT_HEAD" > "$WORK/product.sha"
           printf '%s\n' "$RUNNER_HEAD" > "$WORK/runner.sha"
-          for b in blockmaster blockvolume sw-block; do (cd "$WORK/src" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          if [ -n "$TARBALL" ]; then
+            [ -n "$TARBALL_SHA" ] || { echo "bins_tarball without bins_sha256" >&2; exit 2; }
+            printf '%s  %s\n' "$TARBALL_SHA" "$TARBALL" | sha256sum -c -
+            mkdir "$WORK/release" && tar -xzf "$TARBALL" -C "$WORK/release"
+            for b in blockmaster blockvolume sw-block; do
+              f=$(find "$WORK/release" -type f -name "$b" | head -1); [ -n "$f" ] || { echo "$b not in $TARBALL" >&2; exit 2; }
+              install -m 0755 "$f" "$WORK/bin/$b"
+            done
+            printf '%s\n' "$TARBALL_SHA" > "$WORK/bins.sha256"
+          else
+            for b in blockmaster blockvolume sw-block; do (cd "$WORK/src" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          fi
           mkdir "$WORK/src/.runner-v3ctl"
           tail -n +2 "$WORK/runner/packs/v3block/v3ctl/main.go" > "$WORK/src/.runner-v3ctl/main.go"
           (cd "$WORK/src" && go build -o "$WORK/bin/v3ctl" ./.runner-v3ctl)
