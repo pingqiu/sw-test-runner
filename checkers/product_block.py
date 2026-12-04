@@ -592,6 +592,12 @@ def account_head_writes(before, after, d, retired, alone):
     if total > d:
         if writes.get(RETIRE_CAUSE, 0) < retired:
             return 'unknown', '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        # The later observation's race first, as for an equal count (review round 5 P2-1): a
+        # missing, malformed or moving read before its HEAD keeps its own cause.
+        raced_after = after_raced(after)
+        if raced_after:
+            return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
+                pa, total, counted, d, span, after['seq'], raced_after)
         return 'unknown', consistent_not_bound(pa, total, counted, d, span)
     if total < d:
         why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
@@ -1074,6 +1080,11 @@ def background_attribution(before, after, sa, sb, diff):
     inner = sum(inner_w.values())
     inner_txt = 'the inner bracket (%s to seq %d before its HEAD) counts %d HEAD write(s) (%s)' % (
         start, after['seq'], inner, ', '.join('%s +%d' % kv for kv in sorted(inner_w.items())) or 'nothing')
+    if d == 0:
+        # The listing changed with HEAD's generation unchanged (review round 5 P2-2): no HEAD write to
+        # bind, so the binding is not the cause; the listing change is unexplained.
+        return None, 'unexplained listing change: HEAD generation unchanged (%d), the listing changed; %s proven; %s and %s' % (
+            ha[1] if isinstance(ha, tuple) else (hb[1] if isinstance(hb, tuple) else -1), '; '.join(actors), inner_txt, outer)
     if not inner <= d <= inner + 1:
         return None, ('not covered: %s proven; %s and %s, for a generation rise of %d (and no publication-bound evidence credits it either)'
                       % ('; '.join(actors), inner_txt, outer, d))
