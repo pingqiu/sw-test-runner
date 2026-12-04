@@ -6981,6 +6981,23 @@ class BaselineBackground(unittest.TestCase):
         after = bg_obs(holder_rec(), holder_rec())
         self.unknown(self.c5(before, after), 'inner', '0 HEAD write(s)', 'outer', '8 HEAD write(s)')
 
+    def test_a_stable_earlier_observation_starts_the_inner_bracket_at_its_head(self):
+        # The earlier observation's HEAD read was stable (head_read: its counters read before HEAD equal
+        # to a read right after it, so no write was counted across the HEAD read): its holder_pre is the
+        # count at its HEAD, the exact start. A pass counted after that (its holder, read later, shows it)
+        # lies inside the rise: credited. Unstable, or no head_read: the start is its holder, UNKNOWN.
+        before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec())
+        after = bg_obs(holder_rec(), holder_rec())
+        for head_read, credited in (({'attempts': 1}, True), ({'attempts': 2}, True), ({'attempts': 3, 'unstable': True}, False), (None, False)):
+            b = dict(before)
+            if head_read is not None:
+                b['head_read'] = head_read
+            v = self.c5(b, after)
+            if credited:
+                self.attributed(v, 'maintenance', 'clean-begin +4', 'stable')
+            else:
+                self.unknown(v, 'inner', '0 HEAD write(s)')
+
     def test_a_pass_inside_the_inner_bracket_is_credited(self):
         # the same pass with its writes between 864's read after HEAD and 866's read before it
         before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec(passes=1, clean=5, at=1796351755731564143))
