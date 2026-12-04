@@ -1938,6 +1938,12 @@ def c5(recs):
         # #201): such a part leaves the diff, explained (a note) or not
         # explained (UNKNOWN, named), never a pass on what it cannot count.
         violations = []
+        if hasattr(PRODUCT, 'explain_refusal_records'):
+            # A refusal whose product keeps a record of it (the reader names
+            # which, with its citation): only that record added, the listing
+            # leaves the diff, a note; any other change stays.
+            diff, kept = PRODUCT.explain_refusal_records(recs, inv, comp, before, after, b[0], a[0], diff)
+            notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in kept]
         if hasattr(PRODUCT, 'explain_background'):
             # alone: no operation but this one touched the volume between the two observations
             alone = not any(r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs)

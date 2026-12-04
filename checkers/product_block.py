@@ -184,6 +184,61 @@ def head_gen_step(hb, ha):
     return d if d > 0 else None
 
 
+# A snapshot operation's receipt. At the v1.1.1 release candidate
+# (seaweed-block 98849ed7) a snapshot create with a request id
+# (core/host/volume/chunk_control.go:937) and a snapshot delete (the holder's
+# route, chunk_control.go:1150; the store's, cmd/sw-block/
+# catalog_snapshot_operation.go:101) admit a durable operation record before
+# their work: createSnapshotOperation (core/frontend/chunkstore/
+# snapshot_operation.go:151-263) writes the directory's INDEX
+# (snapshot_operation_index.go:166-212) and the receipt op-<16 hex>
+# (snapshot_operation.go:353; its name, snapshot_operation_index.go:68) under
+# the volume's operations/<volume id>-0000000000000001/ (:64-66, relative to
+# the volume's directory, where HEAD is). A refused operation is a terminal
+# receipt the product keeps, so a replay of the same request answers the same
+# refusal (snapshot_operation.go:87-113 the refused state, :189-197 a found
+# terminal receipt answered again). So a refused snapshot or snapshot_delete
+# may add its receipt (and the directory's INDEX), and nothing else.
+SNAPSHOT_OPERATION_VERBS = ('snapshot', 'snapshot_delete')
+OPERATION_RECORD = re.compile(r'operations/([0-9a-f]+)-0000000000000001/(op-[0-9a-f]{16}|INDEX)')
+
+
+def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
+    """C5's hook for a refused snapshot operation's retained receipt: when the
+    only part that changed is the file listing, and the change is only
+    additions of operation records (OPERATION_RECORD: one directory, of the
+    volume's own id when the observation lists its directory, at least one
+    op-<16 hex>, at most one per refused snapshot operation of the volume
+    between the two observations, and maybe the directory's INDEX), the
+    listing leaves the diff, with a note. Anything else (another part
+    changed, an entry removed, another name, more records than refusals, a
+    refused_effect, another verb) returns the diff as it was. Returns
+    (diff, notes)."""
+    if comp.get('outcome') != 'refused' or inv.get('verb') not in SNAPSHOT_OPERATION_VERBS or list(diff) != ['files']:
+        return diff, []
+    fb, fa, dirs = sa.get('files'), sb.get('files'), sa.get('dirs')
+    if not isinstance(fb, (list, tuple)) or not isinstance(fa, (list, tuple)) or not isinstance(dirs, (list, tuple)):
+        return diff, []
+    added, removed = sorted(set(fa) - set(fb)), set(fb) - set(fa)
+    matched = [OPERATION_RECORD.fullmatch(x) for x in added]
+    if removed or not added or not all(matched):
+        return diff, []
+    ids = {m.group(1) for m in matched}
+    records = [x for x, m in zip(added, matched) if m.group(2) != 'INDEX']
+    vol = inv.get('volume') or ''
+    # the volume's directory is <name>-<the first 8 hex of its id> (layout.VolumeDir, layout/volume.go:59-61)
+    own = [d[len(vol) + 1:] for d in dirs if isinstance(d, str) and d.startswith(vol + '-')]
+    if len(ids) != 1 or not records or not own or not any(next(iter(ids)).startswith(p) for p in own):
+        return diff, []
+    refused = sum(1 for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'refused' and r.get('volume') == vol
+                  and r.get('verb') in SNAPSHOT_OPERATION_VERBS and before['seq'] < r['seq'] < after['seq'])
+    if len(records) > refused:
+        return diff, []
+    return [], ['files +%d: snapshot operation record(s) %s retained for the refused operation(s) (%d refused snapshot operation(s) between '
+                'the observations): the product keeps a refused operation\'s receipt for replay; nothing else changed'
+                % (len(added), ', '.join(added), refused)]
+
+
 def explain_background(before, after, sa, sb, diff, effect_part, alone):
     """C5's hook, rule (b) (the architect's rulings on #201): a HEAD that
     changed in its generation alone (epoch, holder and state equal), with
@@ -757,9 +812,9 @@ def cleaning_note(vol, lines):
 # reservation). C7 requires this reason, not any FailedPrecondition.
 RESERVED_NAME = 'is being deleted or was deleted'
 
-_PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore')
-_NEEDS_BASELINE = ('snapshot',)
-_NOTED = ('snapshot',)   # the note names which rule (names or roots) judged it
+_PLACED_BY_STATUS = ('snapshot', 'delete', 'move', 'restore', 'snapshot_delete')
+_NEEDS_BASELINE = ('snapshot', 'snapshot_delete')
+_NOTED = ('snapshot', 'snapshot_delete')   # the note names which rule (names or roots) judged it
 # bind() adds each verb of a head_commit placement row (a cut) to the three,
 # and sets PLACED_RIGHT_AFTER to them: placed against the observation right
 # before it, from the next observations after it (history_check).
@@ -2388,6 +2443,38 @@ def place_by_next(verb, base, obs, recs=()):
     return case, (None if case is None else place_case(verb, case)), why
 
 
+def place_snapshot_delete(name, base, obs):
+    """An unknown snapshot_delete, placed by HEAD's snapshot names (the
+    observation's snapshots field) after it against the observation before
+    it. Its answer can be unknown after the request was admitted: at the
+    v1.1.1 release candidate (seaweed-block 98849ed7) the holder's route
+    admits a delete operation (core/host/volume/chunk_control.go:1150,
+    AdmitSnapshotDeleteOperation, which writes the operation's receipt:
+    core/frontend/chunkstore/snapshot_delete_operation.go:27-60,
+    snapshot_operation.go:151-263, :353), runs it and resumes it while it
+    answers layout.ErrBusy ("layout: another transaction is open",
+    core/frontend/chunkstore/layout/head.go:575) for up to 30 s
+    (chunk_control.go:1145-1183, holderDeleteResume :1206), then answers
+    that error as layout_busy (:463-464). A run may have staged its intent
+    pages before the busy answer (catalog_snapshot_delete_intent.go:23-60),
+    and the operation stays resumable (stalled), so the product does not
+    prove that nothing was written: the answer stays unknown, and its effect
+    is what HEAD's names show. The name was there before it (else not
+    placed); another name lost is a third state; the name still there: it
+    did not take effect; gone: it took effect. Returns (outcome, why)."""
+    bnames, names = (base.get('result') or {}).get('snapshots'), (obs.get('result') or {}).get('snapshots')
+    if not isinstance(bnames, list) or not isinstance(names, list):
+        return None, 'snapshot names not recorded before and after it (observations seq %d, %d)' % (base['seq'], obs['seq'])
+    if name not in bnames:
+        return None, 'by snapshot names: %r absent before it (observation seq %d): a delete of it cannot be placed' % (name, base['seq'])
+    lost = sorted(set(bnames) - set(names) - {name})
+    if lost:
+        return 'third', 'by snapshot names: other snapshots lost: %s' % ', '.join(lost[:4])
+    if name in names:
+        return 'did not', 'by snapshot names: %r still present' % name
+    return 'took effect', 'by snapshot names: %r gone' % name
+
+
 def place_by_status(inv, obs, base):
     """Placement of a snapshot, delete, move or restore from the observation
     after it (and, for a snapshot, the one before it): (outcome, why), the
@@ -2396,6 +2483,8 @@ def place_by_status(inv, obs, base):
     res = obs.get('result') or {}
     head, files = res.get('head'), res.get('files')
     err = (res.get('show_error') or {}).get('code') if isinstance(res.get('show_error'), dict) else None
+    if verb == 'snapshot_delete':
+        return place_snapshot_delete(args.get('name'), base, obs)
     if verb == 'snapshot':
         # By HEAD's snapshot names when both observations record them (the
         # checks.json placement row: the one definition); by the root/
