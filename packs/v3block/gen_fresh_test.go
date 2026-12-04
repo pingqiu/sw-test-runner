@@ -1,0 +1,226 @@
+package v3block
+
+// Fresh names: a committed delete is a permanent tombstone in the product
+// (core/lifecycle/deletion_reservations.go:22-23: "committed: a delete
+// passed its irreversible boundary. Permanent: the id is never created,
+// placed, bound or assigned again"), so a fixed pool runs dry and a long
+// run ends "pool exhausted" long before its budget. With spares (names the
+// cluster spec declares up front, after the pool), the generator takes the
+// next spare whenever a name leaves the run for good, so the names in play
+// never shrink below the pool's size, and the run reaches its budget.
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// spareNames is n spare names in the run plan's form.
+func spareNames(n int) []string {
+	var out []string
+	for i := 1; i <= n; i++ {
+		out = append(out, fmt.Sprintf("f%03d", i))
+	}
+	return out
+}
+
+// lastCoverage is the run's gen_coverage record.
+func lastCoverage(t *testing.T, recs []tr.HistoryRecord) tr.HistoryRecord {
+	t.Helper()
+	for i := len(recs) - 1; i >= 0; i-- {
+		if recs[i].Verb == "gen_coverage" {
+			return recs[i]
+		}
+	}
+	t.Fatal("no gen_coverage record")
+	return tr.HistoryRecord{}
+}
+
+// The red control and its green: a seeded run of 32 names, long enough to
+// burn every one, ends "pool exhausted" with no spares; the same run with
+// spares runs to its budget, takes spares only for names out of the run,
+// and still probes "create a deleted name".
+func TestGenRunWithSparesRunsToItsBudget(t *testing.T) {
+	const ops = 3000
+	t.Run("no spares: pool exhausted", func(t *testing.T) {
+		f := &fakeProduct{}
+		f.install(t)
+		actx, p := genRunCtx(t)
+		act := genAct(fmt.Sprint(ops))
+		act.Params["pool"] = strings.Join(pool(32), " ")
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		cov := lastCoverage(t, records(t, p))
+		if cov.Result["ended"] != "pool exhausted" || cov.Result["drawn"] == float64(ops) {
+			t.Fatalf("ended %v after %v drawn: the control must exhaust 32 names before %d", cov.Result["ended"], cov.Result["drawn"], ops)
+		}
+	})
+	t.Run("spares: the budget", func(t *testing.T) {
+		f := &fakeProduct{}
+		f.install(t)
+		actx, p := genRunCtx(t)
+		act := genAct(fmt.Sprint(ops))
+		act.Params["pool"] = strings.Join(pool(32), " ")
+		act.Params["spares"] = strings.Join(spareNames(400), " ")
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		recs := records(t, p)
+		cov := lastCoverage(t, recs)
+		if cov.Result["ended"] != "ops" || cov.Result["drawn"] != float64(ops) {
+			t.Fatalf("ended %v after %v drawn, want ops after %d", cov.Result["ended"], cov.Result["drawn"], ops)
+		}
+		hs, _ := recs[0].Result["spares"].([]any)
+		if recs[0].Verb != "gen_header" || len(hs) != 400 || hs[0] != "f001" {
+			t.Fatalf("the header does not record the spares: %v", recs[0].Result["spares"])
+		}
+		// A spare is used, and "create a deleted name" is still probed
+		// after the first spare came into play.
+		firstSpare, probed := -1, false
+		for i, r := range recs {
+			if r.Kind == tr.HistoryInvoke && r.Verb == "create" && strings.HasPrefix(r.Volume, "f") && firstSpare < 0 {
+				firstSpare = i
+			}
+			if firstSpare >= 0 && r.Verb == "gen_step" && r.Result["negative"] == limCreateDeleted {
+				probed = true
+			}
+		}
+		if firstSpare < 0 || !probed {
+			t.Fatalf("first spare created at record %d; create-a-deleted-name probed after it: %v", firstSpare, probed)
+		}
+	})
+}
+
+// The spares' holders are named by their place in the cluster spec
+// ("blockvolume:<k>"), so the spec must list the pool, then the spares, in
+// order; a run whose spec says otherwise is refused before any operation.
+func TestGenRunRefusesASpecOutOfThePoolAndSparesOrder(t *testing.T) {
+	for _, order := range []string{"g2 g1 f001 f002 sv", "g1 g2 sv f001 f002", "g1 g2 f002 f001", "g1 g2 f001"} {
+		f := &fakeProduct{}
+		f.install(t)
+		actx, _ := genRunCtx(t)
+		actx.Vars[specOrderVar] = order
+		act := genAct("20")
+		act.Params["pool"], act.Params["spares"] = "g1 g2", "f001 f002"
+		if _, err := v3GenRun(context.Background(), actx, act); err == nil || !strings.Contains(err.Error(), "cluster spec") {
+			t.Errorf("spec %q: err %v, want a refusal naming the cluster spec", order, err)
+		}
+		if len(f.calls) != 0 {
+			t.Errorf("spec %q: %d operations ran", order, len(f.calls))
+		}
+	}
+	f := &fakeProduct{}
+	f.install(t)
+	actx, _ := genRunCtx(t)
+	actx.Vars[specOrderVar] = "g1 g2 f001 f002 sv"
+	act := genAct("20")
+	act.Params["pool"], act.Params["spares"] = "g1 g2", "f001 f002"
+	if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+		t.Fatalf("the pool, the spares, then the session's volume: %v", err)
+	}
+}
+
+// v3_run_plan declares the spares: spares (a count) names spare_volumes
+// f001.. (three digits), sizes the block and the listeners for the volumes
+// and the spares together, and refuses a spare that is already a volume
+// and a count the block cannot hold.
+func TestRunPlanDeclaresSpares(t *testing.T) {
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	act := tr.Action{Action: "v3_run_plan", Params: map[string]string{"port_base": "21000", "run_tag": "s1", "volumes": "v01 v02 sv", "spares": "3"}}
+	if _, err := v3RunPlan(context.Background(), actx, act); err != nil {
+		t.Fatal(err)
+	}
+	if actx.Vars["spare_volumes"] != "f001 f002 f003" {
+		t.Fatalf("spare_volumes %q", actx.Vars["spare_volumes"])
+	}
+	if n := len(strings.Fields(actx.Vars["listeners"])); n != 7+6*8 {
+		t.Fatalf("%d listeners, want %d (3 volumes and 3 spares)", n, 7+6*8)
+	}
+	vs, err := specVolumes(strings.Fields("v01 v02 "+actx.Vars["spare_volumes"]+" sv"), 21000, actx.Vars["nqn_prefix"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := strings.Fields(actx.Vars["listeners"])
+	for _, v := range vs {
+		for _, h := range v.Hosts {
+			for _, a := range []string{h.Data, h.Ctrl, h.Status, h.NVMe} {
+				if !slices.Contains(ls, "-/127.0.0.1/"+portOf(a)) {
+					t.Fatalf("%s's %s is not a listener", v.Name, a)
+				}
+			}
+		}
+	}
+	for _, bad := range []map[string]string{
+		{"volumes": "v01 f002", "spares": "3"},
+		{"volumes": "v01 sv", "spares": "998"},
+		{"volumes": "v01 sv", "spares": "-1"},
+		{"volumes": "v01 sv", "spares": "x"},
+	} {
+		actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+		act := tr.Action{Action: "v3_run_plan", Params: map[string]string{"port_base": "21000", "run_tag": "s1", "volumes": bad["volumes"], "spares": bad["spares"]}}
+		if _, err := v3RunPlan(context.Background(), actx, act); err == nil {
+			t.Errorf("%v: accepted", bad)
+		}
+	}
+	// No spares: no var, the plan as before.
+	actx = &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	act.Params["spares"] = ""
+	if _, err := v3RunPlan(context.Background(), actx, act); err != nil || actx.Vars["spare_volumes"] != "" {
+		t.Fatalf("no spares: err %v, spare_volumes %q", err, actx.Vars["spare_volumes"])
+	}
+}
+
+// The soak declares its spares in the run plan and the cluster spec (after
+// the pool, before the session's volume), hands them to the generator, and
+// keeps the sampler on the pool and the session's volume; the plan holds
+// the pool, the spares and the session's volume.
+func TestSoak24hDeclaresItsSpares(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[string]tr.Action{}
+	var preflight tr.Action
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action != "exec" {
+				by[a.Action] = a
+			} else if strings.Contains(a.Params["cmd"], " preflight ") {
+				preflight = a
+			}
+		}
+	}
+	for _, c := range []struct{ action, param, want string }{
+		{"v3_run_plan", "volumes", "{{ gen_pool }} {{ session_volume }}"},
+		{"v3_run_plan", "spares", "{{ gen_spares }}"},
+		{"v3_op_spec", "volumes", "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }}"},
+		{"v3_gen_run", "pool", "{{ gen_pool }}"},
+		{"v3_gen_run", "spares", "{{ spare_volumes }}"},
+		{"v3_sample_resources", "volumes", "{{ gen_pool }} {{ session_volume }}"},
+	} {
+		if got := by[c.action].Params[c.param]; got != c.want {
+			t.Errorf("%s %s = %q, want %q", c.action, c.param, got, c.want)
+		}
+	}
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	vols := s.Env["gen_pool"] + " " + s.Env["session_volume"]
+	act := tr.Action{Action: "v3_run_plan", Params: map[string]string{"port_base": s.Env["port_base"], "run_tag": "s1", "volumes": vols, "spares": s.Env["gen_spares"]}}
+	if _, err := v3RunPlan(context.Background(), actx, act); err != nil {
+		t.Fatalf("the soak's plan: %v", err)
+	}
+	if n := len(strings.Fields(actx.Vars["spare_volumes"])); n < 900 {
+		t.Errorf("%d spares", n)
+	}
+	// One bind test per listener: about 8000 need more than the default 2m.
+	if d, err := time.ParseDuration(preflight.Timeout); err != nil || d < 10*time.Minute {
+		t.Errorf("preflight timeout %q for %d listeners", preflight.Timeout, len(strings.Fields(actx.Vars["listeners"])))
+	}
+}
