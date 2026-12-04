@@ -149,6 +149,13 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 				failed = true
 				result.Status = StatusFail
 				result.Error = fmt.Sprintf("phase %q failed: %s", iterPhase.Name, pr.Error)
+				for _, a := range pr.Actions {
+					if a.Capped {
+						result.Capped = true
+						result.Error = "capped: a step's timeout fired; " + result.Error
+						break
+					}
+				}
 				break
 			}
 		}
@@ -447,6 +454,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 
 	// Enforce action-level timeout if specified.
 	var actionTimeout time.Duration
+	parent := ctx
 	if resolved.Timeout != "" {
 		if dur, err := time.ParseDuration(resolved.Timeout); err == nil && dur > 0 {
 			actionTimeout = dur
@@ -468,8 +476,16 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	output, err := handler.Execute(ctx, actx, resolved)
 	elapsed := time.Since(start)
 
-	// Enrich timeout errors with action-specific context.
-	if err != nil && ctx.Err() != nil && actionTimeout > 0 {
+	// A step past its own timeout is capped: it FAILs and says so, also
+	// when its action swallowed the deadline and returned no error (the
+	// scenario's own timeout is the run's cap, said by Run).
+	stepCapped := actionTimeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil
+	switch {
+	case stepCapped && err != nil:
+		err = fmt.Errorf("capped: timed out after %s: action %q: %w", actionTimeout, resolved.Action, err)
+	case stepCapped:
+		err = fmt.Errorf("capped: timed out after %s: action %q answered after its deadline", actionTimeout, resolved.Action)
+	case err != nil && ctx.Err() != nil && actionTimeout > 0:
 		err = fmt.Errorf("action %q timed out after %s: %w", resolved.Action, actionTimeout, err)
 	}
 
@@ -479,6 +495,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 		YAML:     yamlDef,
 	}
 
+	ar.Capped = stepCapped
 	if err != nil {
 		ar.Status = StatusFail
 		ar.Error = err.Error()

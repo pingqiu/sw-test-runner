@@ -244,6 +244,8 @@ type ActionResult struct {
 	Output   string        `json:"output,omitempty"`
 	Error    string        `json:"error,omitempty"`
 	YAML     string        `json:"yaml,omitempty"`
+	// Capped: the step's own timeout fired; it FAILs whatever its action answered.
+	Capped bool `json:"capped,omitempty"`
 }
 
 // ResultStatus is the status of a result.
