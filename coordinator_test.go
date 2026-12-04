@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -679,5 +682,64 @@ func TestAgent_PersistentReRegistration(t *testing.T) {
 	}
 	if !coord2.IsAgentRegistered("n1") {
 		t.Fatal("n1 not registered on coord2 after re-registration")
+	}
+}
+
+// A run stop behaves in coordinator/agent mode as in the engine: an
+// action's RunStopError is never ignored (ignore_error) nor retried
+// (retry), its phase stops, no later normal phase runs, the always phases
+// do, and the run FAILs. Both paths: an action dispatched to an agent (with
+// a retry, so dispatched alone) and a coordinator-local action.
+func TestCoordinatorAgent_RunStopIsNeverIgnoredOrRetried(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	for name, stopAction := range map[string]string{"agent action": "stop_action", "coordinator-local action": "build_deploy"} {
+		t.Run(name, func(t *testing.T) {
+			var stops, counts atomic.Int32
+			registry := NewRegistry()
+			registry.RegisterFunc(stopAction, TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+				stops.Add(1)
+				return nil, fmt.Errorf("probe: %w", &RunStopError{Err: errors.New("not joined")})
+			})
+			registry.RegisterFunc("count", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+				counts.Add(1)
+				return nil, nil
+			})
+			agent := NewAgent(AgentConfig{Port: 0, Token: "tok", Nodes: []string{"n1"}, Registry: registry})
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			go agent.Start(ctx)
+			for i := 0; i < 50 && agent.ListenAddr() == ""; i++ {
+				time.Sleep(20 * time.Millisecond)
+			}
+			coord := NewCoordinator(CoordinatorConfig{Port: 0, Token: "tok", Expected: map[string]string{"n1": agent.ListenAddr()}})
+			coord.Start()
+			defer coord.Stop()
+			coord.RegisterAgent("n1", agent.ListenAddr())
+			s := &Scenario{
+				Name:    "run-stop",
+				Timeout: Duration{30 * time.Second},
+				Topology: Topology{
+					Agents: map[string]string{"n1": agent.ListenAddr()},
+					Nodes:  map[string]NodeSpec{"n1": {Host: "127.0.0.1", Agent: "n1"}},
+				},
+				Phases: []Phase{
+					{Name: "p1", Actions: []Action{{Action: stopAction, Node: "n1", IgnoreError: true, Retry: 2}, {Action: "count", Node: "n1"}}},
+					{Name: "p2", Actions: []Action{{Action: "count", Node: "n1"}}},
+					{Name: "cleanup", Always: true, Actions: []Action{{Action: "count", Node: "n1"}}},
+				},
+			}
+			r := coord.RunScenario(ctx, s, registry)
+			if r.Status != StatusFail || !strings.Contains(r.Error, "run stop: not joined") {
+				t.Errorf("status %s error %q: a run stop FAILs the run, whatever ignore_error", r.Status, r.Error)
+			}
+			if n := stops.Load(); n != 1 {
+				t.Errorf("the stopping action ran %d time(s), want 1: a run stop is never retried", n)
+			}
+			if n := counts.Load(); n != 1 {
+				t.Errorf("%d later or always step(s) ran, want 1 (the always phase only)", n)
+			}
+		})
 	}
 }
