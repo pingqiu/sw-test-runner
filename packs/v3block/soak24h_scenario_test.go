@@ -29,7 +29,7 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	if s.Timeout.Duration != 28*time.Hour {
 		t.Errorf("timeout %v, want 28h", s.Timeout.Duration)
 	}
-	for k, want := range map[string]string{"gen_ops": "80000", "gen_seconds": "86400", "faults": "0.05", "fault_master_outage": "0.02", "fault_during": "v3_op_write v3_op_snapshot",
+	for k, want := range map[string]string{"gen_ops": "135000", "gen_seconds": "86400", "faults": "0.024", "fault_master_outage": "0.0096", "fault_during": "v3_op_write v3_op_snapshot",
 		"fault_store": "weed-filer", "checkers": "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG", "exclusive": "true", "commit": "97657445e888403b358df98025b940e16b27cfe9",
 		"edit_file": "src/shared/util.js", "checkpoint": "every", "interval_seconds": "30", "keep_last": "8", "sample_interval_seconds": "60",
 		"plan_seconds": "86400", "session_seconds": "94800"} {

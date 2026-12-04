@@ -76,40 +76,51 @@ env:
   # A planned stop lets the operation in progress finish and ends the run
   # ok, "planned duration" in gen_coverage.
   gen_seconds: "86400"
-  gen_ops: "80000"
-  # The soak's operation mix: the default weights (shares of run time) with
-  # reads 100 and writes 125 (default 20 and 25), so names leave the run
-  # slower and the spares last.
+  gen_ops: "135000"
+  # The soak's operation mix (shares of run time): the operations that use
+  # names up rare (stop 1, create 1, restore 1, delete 2: a stopped volume
+  # is never attached again, so a stop ends its name), moves kept near the
+  # default mix's rate an hour (32: a name takes one move it can attach
+  # after, and a second move ends it), snapshots under their deletes (40
+  # and 80, so no volume reaches the eleventh snapshot, whose answer takes
+  # it out), and the rest reads, writes and attaches (320, 400, 160).
   #
-  # Spares: a seeded dry run of this generator (this pool, these spares,
+  # Rates, from seeded dry runs of this generator (this pool, these spares,
   # gen_blocks, this mix, no faults) against the generator tests' fake
-  # product, five seeds (TestSoak24hPredictedSpareUse, which holds every
-  # seed at or below 724 lost, 75% of 966): at 80000 drawn operations 564
-  # to 661 names lost (7.0 to 8.3 per 1000, 58% to 68% of the spares); the
-  # worst seed passes 724 at 86028 drawn, so gen_ops is 80000, rounded down
-  # for seeds not measured. The default mix loses 31 to 33 per 1000 and
-  # runs out of spares near 31000. The fake loses names faster than the
-  # product did, so this is a bound from above.
-  #
-  # Per hour: by the operations' costs a drawn operation of this mix takes
-  # 0.53 of the default mix's time (2.37 s against 4.46 s in the dry run).
-  # At the default mix's planning rate (41000 in 24 h, about 1700 an hour)
-  # this mix draws about 3200 an hour: 80000 in about 25 h, so the planned
-  # duration ends the generator, near 77000; about 25 names (spares) an
-  # hour, about 600 over 24 h. The product ran faster than that rate in the
-  # 47 min run (1679 operations: about 2140 an hour on the default mix);
-  # at that speed this mix draws about 4000 an hour, about 31 spares an
-  # hour, and the count ends the generator first, near 20 h. Then the late
-  # window runs lighter (no generator load for its last hours), and by the
-  # load-matched rule RG judges the pool's holders UNKNOWN there, not PASS.
-  gen_weights: "v3_op_attach=10 v3_op_create=6 v3_op_delete=8 v3_op_move=6 v3_op_read=100 v3_op_restore=6 v3_op_snapshot=8 v3_op_snapshot_delete=5 v3_op_stop=6 v3_op_write=125"
+  # product, in modeled hours (the operations' costs):
+  #   - per modeled hour: about 1700 drawn operations (default mix 814),
+  #     1.80 moves (default 1.98: 0.91 of it), about 1.0 to 1.25 names lost
+  #     (default about 25); kills and master outages per hour are the
+  #     default mix's (faults and fault_master_outage above);
+  #   - at the cost table's planning rate (41000 in 24 h on the default
+  #     mix: a real hour 2.1 modeled hours): about 3600 drawn an hour, 2.1
+  #     to 2.6 names (spares) an hour, 51 to 63 by hour 24;
+  #   - at the rc4c run's real speed (1679 operations in 47 min on the
+  #     default mix: a real hour 2.6 modeled hours): about 4500 drawn an
+  #     hour, about 107000 in 24 h, 69 to 78 names lost by hour 24 (59% to
+  #     67% of 117; TestSoak24hPredictedSpareUse holds five seeds at or
+  #     below 87, 75%), about 3 an hour; the spares do not run out within
+  #     24 h (88 to 112 lost by gen_ops, 135000, near hour 30).
+  # gen_ops is 1.25 times the 24 h count at the real speed, so the planned
+  # duration ends the generator even at that speed and the late window
+  # keeps its fault load. The fake loses names faster than the product did
+  # (32 names in about 1000 to 1400 proposals against 1679 operations in
+  # the rc4c run), so the spare use is a bound from above; the faults' own
+  # unknown outcomes are not in the dry run.
+  gen_weights: "v3_op_attach=160 v3_op_create=1 v3_op_delete=2 v3_op_move=32 v3_op_read=320 v3_op_restore=1 v3_op_snapshot=40 v3_op_snapshot_delete=80 v3_op_stop=1 v3_op_write=400"
   gen_blocks: "16"
   nightly_seed: ""
-  faults: "0.05"
+  # The fault load per hour stays the default mix's (the rc4c run's): the
+  # kills and the master outages are drawn per operation, and the soak's mix
+  # (gen_weights) draws 2.09 times the default mix's operations an hour
+  # (1698 against 814 per modeled hour, the dry runs of
+  # TestSoak24hKeepsTheFaultLoadPerHour), so both rates are the default's
+  # divided by that: 0.05 -> 0.024 and 0.02 -> 0.0096.
+  faults: "0.024"
   fault_processes: "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:3"
   fault_restart_within: "20"
   fault_healthy_wait: "95"
-  fault_master_outage: "0.02"
+  fault_master_outage: "0.0096"
   fault_during: "v3_op_write v3_op_snapshot"
   fault_store: "weed-filer"
   fault_store_action: "v3_op_snapshot"
@@ -120,16 +131,14 @@ env:
   # operations. The run plan names this many spares (spare_volumes f001..),
   # the cluster spec declares them after the pool, and the generator takes
   # the next one whenever a name leaves the run for good (deleted, reserved,
-  # bound or unknown), so 32 names stay in play. The bound: the run plan's
-  # block holds at most 999 volumes, the pool and the session's take 33, so
-  # 966 spares: 32 names stay in play until 966 names have left the run,
-  # one per 42 drawn operations on average at 41000. Past that the names in
-  # play shrink as before and may end the run "pool exhausted" (its
-  # coverage note then reads "fresh names: 966 of 966 spares taken"). The
-  # sampler's list is the pool and the session's volume, and it follows each
-  # pool slot's current occupant by the generator's gen_slot records: a
-  # sweep samples 33 volumes and their holders, never every declared spare.
-  gen_spares: "966"
+  # bound or unknown), so 32 names stay in play. The declared set stays at
+  # 150 (the pool, 117 spares, sv): a blockmaster restart reads every
+  # declared volume before it serves, about 34 ms each (999: about 35 s),
+  # so 150 take about 5 s, within the CLI's 10 s default. The sampler's
+  # list is the pool and the session's volume, and it follows each pool
+  # slot's current occupant by the generator's gen_slot records: a sweep
+  # samples 33 volumes and their holders.
+  gen_spares: "117"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -228,10 +237,10 @@ phases:
         env.SLOTS: "{{ slots }}"
         env.EXCLUSIVE: "{{ exclusive }}"
         cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
-      # One bind test per listener: with the spares, about 8000.
+      # One bind test per listener: with the spares, about 1200.
       - action: exec
         node: host
-        timeout: 15m
+        timeout: 5m
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.WORK: "{{ work }}"
         env.TOK: "{{ owner }}"
