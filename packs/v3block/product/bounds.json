@@ -2255,6 +2255,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "stormguest/guest.go: MaxDuration 7 * 24 * time.Hour",
+    "value": "168h0m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "stormguest/guest.go: Run float64(time.Second) / rate",
     "value": "derived",
     "basis": "param: block_iops"
