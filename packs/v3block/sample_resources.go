@@ -447,20 +447,39 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 			PID   *int64  `json:"pid"`
 			Start *string `json:"start"`
 			Why   string  `json:"why"`
+			State string  `json:"state"`
 		} `json:"proc"`
 	}
 	why := s.script(ctx, node, "proc_peak.py", &again, s.ledger, h.name, h.host.Status, "read")
-	same := why == "" && again.Proc.PID != nil && again.Proc.Start != nil && *again.Proc.PID == *p.Proc.PID && *again.Proc.Start == *p.Proc.Start
-	res["crossed"] = !same
-	if !same {
-		now := why
-		if now == "" && again.Proc.PID != nil && again.Proc.Start != nil {
+	read := why == "" && again.Proc.Why == "" && again.Proc.State == "owned" && again.Proc.PID != nil && again.Proc.Start != nil
+	same := read && *again.Proc.PID == *p.Proc.PID && *again.Proc.Start == *p.Proc.Start
+	// A replacement is proven only by a recheck that read: another owned pid
+	// or start, or the owned process positively gone (absent). A recheck
+	// that could not be read leaves the endpoint values unverified: not
+	// credited, and owed (unread), never taken for a replacement.
+	replaced := (read && !same) || (why == "" && again.Proc.State == "absent")
+	res["crossed"] = replaced
+	switch {
+	case same:
+		res["recheck"] = "same"
+	case replaced:
+		res["recheck"] = "replaced"
+		now := again.Proc.Why
+		if again.Proc.PID != nil && again.Proc.Start != nil {
 			now = fmt.Sprintf("pid %d start %s", *again.Proc.PID, *again.Proc.Start)
-		} else if now == "" {
+		}
+		na(fmt.Sprintf("the holder was replaced between the reads (pid %d start %s, then %s): not credited", *p.Proc.PID, *p.Proc.Start, now), sampleEndpointFields...)
+		res["sidecars"] = map[string]any{}
+	default:
+		res["recheck"] = "unread"
+		now := why
+		if now == "" {
 			now = again.Proc.Why
 		}
-		crossed := fmt.Sprintf("the holder was replaced between the reads (pid %d start %s, then %s): not credited", *p.Proc.PID, *p.Proc.Start, now)
-		na(crossed, sampleEndpointFields...)
+		for _, k := range sampleEndpointFields {
+			delete(res, k)
+		}
+		miss(fmt.Sprintf("the identity recheck after the reads was not read (%s): the reads unverified, not credited", now), sampleEndpointFields...)
 		res["sidecars"] = map[string]any{}
 	}
 	return res
