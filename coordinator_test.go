@@ -727,6 +727,12 @@ func startJoinedAgent(t *testing.T, registry *Registry) *Agent {
 // runStopScenario runs phases through a real coordinator and a joined agent.
 func runStopScenario(t *testing.T, registry *Registry, phases []Phase) *ScenarioResult {
 	t.Helper()
+	return runCoordScenario(t, registry, nil, phases)
+}
+
+// runCoordScenario is runStopScenario with the scenario's env.
+func runCoordScenario(t *testing.T, registry *Registry, env map[string]string, phases []Phase) *ScenarioResult {
+	t.Helper()
 	agent := startJoinedAgent(t, registry)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -736,6 +742,7 @@ func runStopScenario(t *testing.T, registry *Registry, phases []Phase) *Scenario
 	coord.RegisterAgent("n1", agent.ListenAddr())
 	s := &Scenario{
 		Name:    "run-stop",
+		Env:     env,
 		Timeout: Duration{30 * time.Second},
 		Topology: Topology{
 			Agents: map[string]string{"n1": agent.ListenAddr()},
@@ -909,5 +916,100 @@ func TestCoordinatorAgent_ParallelCleanupIsSettleAll(t *testing.T) {
 	}
 	if m.get("normal") != 1 || m.get("cleanup_a") != 1 || m.get("cleanup_b") != 1 {
 		t.Errorf("normal %d, cleanup_a %d, cleanup_b %d: every step of the parallel cleanup runs once", m.get("normal"), m.get("cleanup_a"), m.get("cleanup_b"))
+	}
+}
+
+// A parallel phase's requests carry the vars as they stood when the phase
+// began: an output a sibling exported during the phase is never in a later
+// request. The sibling's request is held until the exporting action's
+// response has been taken in (or 1 s, when nothing is taken in before the
+// phase settles).
+func TestCoordinatorAgent_ParallelRequestsCarryThePhasesInputs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	registry := NewRegistry()
+	registry.RegisterFunc("export", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		return map[string]string{"value": "during the phase"}, nil
+	})
+	seen := make(chan string, 2)
+	registry.RegisterFunc("read", TierCore, func(_ context.Context, _ *ActionContext, act Action) (map[string]string, error) {
+		seen <- act.Params["seen"]
+		return nil, nil
+	})
+	merged := make(chan struct{}, 4)
+	defer func(s func([]Action), m func()) { parallelSendSeam, parallelMergeSeam = s, m }(parallelSendSeam, parallelMergeSeam)
+	parallelMergeSeam = func() { merged <- struct{}{} }
+	parallelSendSeam = func(acts []Action) {
+		if len(acts) == 1 && acts[0].Action == "read" {
+			select {
+			case <-merged:
+			case <-time.After(time.Second):
+			}
+		}
+	}
+	r := runCoordScenario(t, registry, map[string]string{"probe": "before the phase"}, []Phase{
+		{Name: "work", Actions: []Action{{Action: "read", Node: "n1", Params: map[string]string{"seen": "{{ probe }}"}}}},
+		{Name: "cleanup", Always: true, Parallel: true, Actions: []Action{
+			{Action: "export", Node: "n1", SaveAs: "probe"},
+			{Action: "read", Node: "n1", Params: map[string]string{"seen": "{{ probe }}"}},
+		}},
+	})
+	if r.Status != StatusPass {
+		t.Fatalf("status %s error %q", r.Status, r.Error)
+	}
+	<-seen // the normal phase's read
+	if got := <-seen; got != "before the phase" {
+		t.Fatalf("the sibling's request carried probe = %q: a request carries the phase's inputs, not an output of the phase", got)
+	}
+}
+
+// A parallel phase settles every output before publishing any: identical
+// exports of a key are accepted, conflicting ones FAIL the phase naming the
+// key, whichever response arrives first.
+func TestCoordinatorAgent_ParallelExportsSettle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	for _, c := range []struct {
+		name   string
+		a, b   string
+		late   string // the action whose request is held 300 ms
+		passes bool
+	}{
+		{"conflict, a answers first", "x", "y", "export_b", false},
+		{"conflict, b answers first", "x", "y", "export_a", false},
+		{"identical", "same", "same", "export_b", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			registry := NewRegistry()
+			for name, v := range map[string]string{"export_a": c.a, "export_b": c.b} {
+				v := v
+				registry.RegisterFunc(name, TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+					return map[string]string{"value": v}, nil
+				})
+			}
+			defer func(s func([]Action)) { parallelSendSeam = s }(parallelSendSeam)
+			parallelSendSeam = func(acts []Action) {
+				if len(acts) == 1 && acts[0].Action == c.late {
+					time.Sleep(300 * time.Millisecond)
+				}
+			}
+			r := runCoordScenario(t, registry, nil, []Phase{
+				{Name: "cleanup", Always: true, Parallel: true, Actions: []Action{
+					{Action: "export_a", Node: "n1", SaveAs: "out"},
+					{Action: "export_b", Node: "n1", SaveAs: "out"},
+				}},
+			})
+			if c.passes {
+				if r.Status != StatusPass || r.Vars["out"] != c.a {
+					t.Fatalf("status %s error %q out %q: identical exports are accepted", r.Status, r.Error, r.Vars["out"])
+				}
+				return
+			}
+			if r.Status != StatusFail || !strings.Contains(r.Error, `conflicting parallel output "out"`) {
+				t.Fatalf("status %s error %q out %q: conflicting exports FAIL, named, whatever arrives first", r.Status, r.Error, r.Vars["out"])
+			}
+		})
 	}
 }
