@@ -6979,12 +6979,12 @@ def bg_obs(pre, post, cut_seq=3, snaps=(), classes=None):
 
 class BaselineBackground(unittest.TestCase):
     """C5's baseline rule: two observations of a volume with no runner operation on it between them whose
-    HEAD changed are attributed (a note) only when the observations prove a background actor ran between
-    them and its counted HEAD writes cover the change: the holder's maintenance (passes_ok rose, lastPass
-    moved, or a pass in progress), a holder cut (chunk_stats.CutSeq rose) or a scheduled snapshot (a new
-    name of class scheduled). The bracket runs from the earlier observation's counters read before its
-    HEAD (holder_pre) to the later one's read after its HEAD (holder), one holder process. Otherwise the
-    change stays an UNKNOWN finding (never a pass)."""
+    HEAD changed stay an UNKNOWN finding. The finding names what the observations prove (the holder's
+    maintenance, a holder cut, a scheduled snapshot; its counted HEAD writes, inner and outer) but never
+    credits the change to the holder: the holder applies a HEAD write before it counts its acknowledgement,
+    so a counter cannot place a write on either side of a HEAD read, a stable read included, and neither
+    the HEAD nor the observation records which writer made a generation (no publication-bound evidence).
+    A change is credited only by such evidence; the product records none today."""
 
     def c5(self, first, second, gen=(20, 28), files=(FILES, FILES)):
         # a refused write on v1 judged unchanged, then the baseline pair under test
@@ -6992,12 +6992,9 @@ class BaselineBackground(unittest.TestCase):
                  ('obs', 'v1', gen[1], files[1], second))
         return hc.check(dump(history(*(BASE + steps))))['C5']
 
-    def attributed(self, v, *words):
-        self.assertEqual(v['verdict'], 'PASS', v)
-        text = json.dumps(v)
-        self.assertIn('attributed to the holder', text)
-        for w in words:
-            self.assertIn(w, text)
+    def not_credited(self, v, *words):
+        """UNKNOWN, the finding naming the proven actor and why it is not credited."""
+        self.unknown(v, 'no publication-bound evidence', *words)
 
     def unknown(self, v, *words):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
@@ -7015,28 +7012,27 @@ class BaselineBackground(unittest.TestCase):
         after = bg_obs(holder_rec(), holder_rec())
         self.unknown(self.c5(before, after), 'inner', '0 HEAD write(s)', 'outer', '8 HEAD write(s)')
 
-    def test_a_stable_earlier_observation_starts_the_inner_bracket_at_its_head(self):
+    def test_a_stable_earlier_read_is_no_publication_boundary(self):
         # The earlier observation's HEAD read was stable (head_read: its counters read before HEAD equal
-        # to a read right after it, so no write was counted across the HEAD read): its holder_pre is the
-        # count at its HEAD, the exact start. A pass counted after that (its holder, read later, shows it)
-        # lies inside the rise: credited. Unstable, or no head_read: the start is its holder, UNKNOWN.
+        # to a read right after it): no write was COUNTED across the HEAD read, but one applied before it
+        # may be counted later (the holder applies a HEAD write before it counts its acknowledgement), so
+        # a stable read is no publication boundary: the pass is named, not credited.
         before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec())
         after = bg_obs(holder_rec(), holder_rec())
-        for head_read, credited in (({'attempts': 1}, True), ({'attempts': 2}, True), ({'attempts': 3, 'unstable': True}, False), (None, False)):
+        for head_read in ({'attempts': 1}, {'attempts': 2}, {'attempts': 3, 'unstable': True}, None):
             b = dict(before)
             if head_read is not None:
                 b['head_read'] = head_read
             v = self.c5(b, after)
-            if credited:
-                self.attributed(v, 'maintenance', 'clean-begin +4', 'stable')
-            else:
-                self.unknown(v, 'inner', '0 HEAD write(s)')
+            # stable or not: counters agreeing around a HEAD read do not show a write applied before it
+            # whose acknowledgement came later, so nothing is credited
+            self.not_credited(v, 'maintenance')
 
-    def test_a_pass_inside_the_inner_bracket_is_credited(self):
+    def test_a_pass_inside_the_inner_bracket_is_not_credited(self):
         # the same pass with its writes between 864's read after HEAD and 866's read before it
         before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec(passes=1, clean=5, at=1796351755731564143))
         after = bg_obs(holder_rec(), holder_rec())
-        self.attributed(self.c5(before, after), 'maintenance', 'clean-begin +4', 'clean-end +4')
+        self.not_credited(self.c5(before, after), 'maintenance', 'clean-begin +4', 'clean-end +4')
 
     def test_a_foreign_write_hidden_in_the_outer_slack_is_unknown(self):
         # 4 holder writes counted across the earlier observation's own reading (before its HEAD read for all
@@ -7050,28 +7046,28 @@ class BaselineBackground(unittest.TestCase):
         after = bg_obs(None, holder_rec())
         self.unknown(self.c5(before, after), 'covered at least')
 
-    def test_one_in_flight_write_per_boundary_is_credited_two_are_not(self):
+    def test_an_in_flight_boundary_write_is_not_credited(self):
         # inner: clean-begin +1, clean-end +1 (2 writes), a pass proven
         before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
         after = bg_obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))
-        self.attributed(self.c5(before, after, gen=(20, 23)), 'maintenance')   # rise 3 = inner + 1
+        self.not_credited(self.c5(before, after, gen=(20, 23)), 'maintenance')   # rise 3 = inner + 1
         self.unknown(self.c5(before, after, gen=(20, 24)), 'inner', '2 HEAD write(s)')   # rise 4 = inner + 2
 
-    def test_a_pass_in_progress_across_the_pair_is_attributed(self):
+    def test_a_pass_in_progress_across_the_pair_is_not_credited(self):
         before = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
         after = bg_obs(holder_rec(passes=2, clean=13, running=True), holder_rec(passes=2, clean=13, running=True))
-        self.attributed(self.c5(before, after), 'maintenance')
+        self.not_credited(self.c5(before, after), 'maintenance')
 
-    def test_a_holder_cut_is_attributed(self):
+    def test_a_holder_cut_is_not_credited(self):
         before = bg_obs(holder_rec(), holder_rec(), cut_seq=3)
         after = bg_obs(holder_rec(commit=3, session=4), holder_rec(commit=3, session=4), cut_seq=4)
-        self.attributed(self.c5(before, after, gen=(20, 22)), 'holder cut', 'CutSeq 3 -> 4')
+        self.not_credited(self.c5(before, after, gen=(20, 22)), 'holder cut', 'CutSeq 3 -> 4')
 
-    def test_a_scheduled_snapshot_is_attributed(self):
+    def test_a_scheduled_snapshot_is_not_credited(self):
         before = bg_obs(holder_rec(), holder_rec(), snaps=['s1'], classes={'s1': ''})
         after = bg_obs(holder_rec(commit=3, session=4), holder_rec(commit=3, session=4), snaps=['s1', 'sched-1'],
                        classes={'s1': '', 'sched-1': 'scheduled'})
-        self.attributed(self.c5(before, after, gen=(20, 22)), 'scheduled snapshot', 'sched-1')
+        self.not_credited(self.c5(before, after, gen=(20, 22)), 'scheduled snapshot', 'sched-1')
 
     def test_nothing_proven_stays_unknown(self):
         same = bg_obs(holder_rec(), holder_rec())
@@ -7109,6 +7105,31 @@ class BaselineBackground(unittest.TestCase):
         post = holder_rec()
         post['unknown_outcome'] = {'clean-end': 1}
         self.unknown(self.c5(before, bg_obs(post, post)), 'unknown-outcome')
+
+    def test_zero_counters_with_maintenance_running_and_one_generation_is_unknown(self):
+        # the review's first control: no counter moved (inner = outer = 0), a pass merely in progress, one
+        # unexplained generation: a foreign write gives exactly these observations
+        before = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        after = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        self.not_credited(self.c5(before, after, gen=(20, 21)), 'maintenance', 'inner', '0 HEAD write(s)')
+
+    def test_a_delayed_acknowledgement_can_mask_a_foreign_write(self):
+        # the review's second control: a holder write applied before the earlier HEAD read (in its HEAD)
+        # whose acknowledgement is counted only after the stable read; a foreign write then raises HEAD by
+        # one: d = 1, inner = 1, a stable earlier read. Nothing tells the two apart: UNKNOWN.
+        before = dict(bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5)), head_read={'attempts': 1})
+        after = bg_obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))
+        post = after['holder_pre']
+        post['head_writes']['clean-end'] = 5   # one write counted: clean-begin +1
+        after['holder'] = dict(post)
+        self.not_credited(self.c5(before, after, gen=(20, 21)), 'maintenance', 'inner', '1 HEAD write(s)')
+
+    def test_the_ordinary_aligned_case_is_not_credited_either(self):
+        # a pass whose two writes lie inside the inner bracket, the rise equal to the count, a stable earlier
+        # read: aligned, and still no evidence which writer made each generation
+        before = dict(bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5)), head_read={'attempts': 1})
+        after = bg_obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))
+        self.not_credited(self.c5(before, after, gen=(20, 22)), 'maintenance', 'inner', '2 HEAD write(s)')
 
 
 class SnapshotDeleteObservedBefore(unittest.TestCase):
