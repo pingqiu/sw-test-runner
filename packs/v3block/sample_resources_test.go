@@ -22,6 +22,11 @@ type sampleNode struct {
 	cmds    []string
 	ledger  string
 	procs   map[string]string // holder name -> proc_peak.py's "proc" object (JSON)
+	// procsAfter, when it names a holder, is proc_peak.py's answer from its
+	// second read in one sample on (the identity read again after the
+	// endpoint reads).
+	procsAfter map[string]string
+	procCalls  map[string]int
 	metrics map[string]string // status addr -> holder_metrics.py's answer (JSON)
 	durable map[string]string // status addr -> /status/durable (JSON)
 	stats   string            // stat's answer for the store files
@@ -46,6 +51,20 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 		return n.ledger, "", 0, nil
 	case strings.Contains(cmd, "VmHWM"):
 		if v, ok := arg(n.procs); ok {
+			for name := range n.procs {
+				if strings.Contains(cmd, " "+name+" ") {
+					n.mu.Lock()
+					if n.procCalls == nil {
+						n.procCalls = map[string]int{}
+					}
+					n.procCalls[name]++
+					k := n.procCalls[name]
+					n.mu.Unlock()
+					if after, ok := n.procsAfter[name]; ok && k%2 == 0 {
+						v = after
+					}
+				}
+			}
 			return `{"proc": ` + v + `}`, "", 0, nil
 		}
 		return `{"proc": {"pid": null, "why": "not in the ownership ledger"}}`, "", 0, nil
@@ -327,6 +346,44 @@ func TestSampleResourcesUnreadableAnswerIsAbsent(t *testing.T) {
 		if v, ok := s["wal_retained_lsns"]; !ok || v != nil || absent["wal_retained_lsns"] == nil {
 			b, _ := json.Marshal(s)
 			t.Fatalf("sample %s", b)
+		}
+	}
+}
+
+// The identity is read again after the holder's endpoint reads: a holder
+// replaced in between (another pid or start time) leaves the memory, the
+// WAL and the store values of that sample null with why (crossed), never
+// credited to the identity read first.
+func TestSampleResourcesIdentityRecheckedAfterTheReads(t *testing.T) {
+	node := sampleHost()
+	node.procsAfter = map[string]string{"blockvolume-a-v01": `{"pid": 5151, "start": "901", "FDCount": 9, "Threads": 3, "Unread": {}, "why": ""}`}
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a map[string]any
+	for _, s := range samples(recs, "holder") {
+		if s["holder"] == "blockvolume-a-v01" {
+			a = s
+		}
+	}
+	absent, _ := a["absent"].(map[string]any)
+	for _, k := range []string{"rss_bytes", "heap_inuse_bytes", "wal_retained_lsns", "store_allocated_bytes", "store_apparent_bytes"} {
+		if v, ok := a[k]; !ok || v != nil || !strings.Contains(fmt.Sprint(absent[k]), "replaced between") {
+			t.Errorf("%s = %v (why %v), want null: the holder was replaced between the reads", k, v, absent[k])
+		}
+	}
+	if a["pid"] != float64(4242) || a["crossed"] != true {
+		t.Errorf("pid %v crossed %v", a["pid"], a["crossed"])
+	}
+	// The same identity on both reads: the values stand.
+	_, recs, err = sampleRun(t, sampleHost(), map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range samples(recs, "holder") {
+		if s["holder"] == "blockvolume-a-v01" && (s["rss_bytes"] != float64(29000000) || s["crossed"] != false) {
+			t.Errorf("an unchanged identity: %v", s)
 		}
 	}
 }

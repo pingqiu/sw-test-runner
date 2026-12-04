@@ -220,10 +220,10 @@ class RGRefined(unittest.TestCase):
         v = rg(h.end())
         self.assertEqual(v['verdict'], 'PASS', v)
         cov = v['coverage']
-        self.assertEqual(cov['rss'], {'judged': 1, 'owners': ['blockvolume-a-sv'], 'not_judged': 1})
+        self.assertEqual(cov['rss'], {'judged': 1, 'owners': ['blockvolume-a-sv pid 4242 start 777'], 'not_judged': 1})
         self.assertEqual(cov['objects'], {'judged': 2, 'owners': ['sv', 'v01'], 'not_judged': 0})
         text = ' '.join(v['findings'])
-        self.assertIn('coverage: rss judged on 1 series (blockvolume-a-sv)', text)
+        self.assertIn('coverage: rss judged on 1 series (blockvolume-a-sv pid 4242 start 777)', text)
         self.assertIn('n = 1', text)
 
     def test_blockmaster_is_named_not_covered(self):
@@ -271,6 +271,48 @@ class RGCapCoverage(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertIn('store cap', ' '.join(v['findings']))
         self.assertEqual(v['coverage']['store_cap']['judged'], 0)
+
+
+def restarted(period_h, f):
+    """Holder samples re-keyed as a process restarted every period_h hours:
+    a new pid each lifetime, f(hours into the lifetime) its value."""
+    def pid(t):
+        return 4000 + int(t // period_h)
+    return pid, lambda t: f(t % period_h)
+
+
+class RGLifetimes(unittest.TestCase):
+    """A holder's series is one process lifetime (name, pid, start): a
+    restart starts a new series with its own warm-up."""
+
+    base = RGRefined.base
+
+    def hist(self, period_h, f):
+        pid, val = restarted(period_h, f)
+        h = RGHist().run(24, **dict(self.base, rss=val))
+        for r in h.recs:
+            res = r['result']
+            if res.get('kind') == 'holder':
+                t = (r['mono_ns'] - 1000) / H
+                res['pid'], res['start'] = pid(t), str(100 + int(t // period_h))
+        return h.end()
+
+    def test_red_a_leak_hidden_by_restarts_fails_per_lifetime(self):
+        # +5 MiB/h within each 6 h lifetime, back to 30 MiB at each restart:
+        # keyed by name alone the sawtooth's slope is near 0; per lifetime it
+        # is 5 MiB/h.
+        v = rg(self.hist(6, lambda u: int(30 * MiB + 5 * MiB * u)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertGreaterEqual(len([f for f in v['findings'] if 'UNBOUNDED: rss blockvolume-a-v01 pid' in f]), 3, v['findings'])
+
+    def test_each_lifetime_has_its_own_warm_up(self):
+        v = rg(self.hist(12, lambda u: int(40 * MiB)))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        owners = v['coverage']['rss']['owners']
+        self.assertEqual(owners, ['blockvolume-a-v01 pid 4000 start 100', 'blockvolume-a-v01 pid 4001 start 101'])
+        # The second lifetime begins at hour 12: its judged span starts at 13.
+        self.assertIn('rss blockvolume-a-v01 pid 4001 start 101: slope', ' '.join(v['findings']))
+        self.assertIn('hours 13.0-24.0', ' '.join(f for f in v['findings'] if 'rss blockvolume-a-v01 pid 4001' in f))
 
 
 if __name__ == '__main__':
