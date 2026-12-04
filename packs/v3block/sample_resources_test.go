@@ -35,8 +35,10 @@ type sampleNode struct {
 	metrics   map[string]string // status addr -> holder_metrics.py's answer (JSON)
 	durable   map[string]string // status addr -> /status/durable (JSON)
 	stats     string            // stat's answer for the store files
-	dirs      map[string]string // volume name -> listDirs answer (JSON)
-	files     map[string]string // store dir -> listFiles answer (JSON)
+	// fsBlock is stat -f's answer for the store's filesystem block size (\"\": the read fails).
+	fsBlock string
+	dirs    map[string]string // volume name -> listDirs answer (JSON)
+	files   map[string]string // store dir -> listFiles answer (JSON)
 }
 
 func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
@@ -90,6 +92,11 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 			return v, "", 0, nil
 		}
 		return "", "", 7, nil
+	case strings.HasPrefix(cmd, "stat -f "):
+		if n.fsBlock == "" {
+			return "", "stat: cannot read file system information", 1, nil
+		}
+		return n.fsBlock, "", 0, nil
 	case strings.HasPrefix(cmd, "stat "):
 		return n.stats, "", 0, nil
 	case strings.Contains(cmd, "namePattern"):
@@ -126,6 +133,7 @@ func sampleHost() *sampleNode {
 		metrics: map[string]string{"127.0.0.1:20012": `{"Memory": {"RSSBytes": 29000000, "HeapInuseBytes": 9000000, "HeapSysBytes": 16000000}, "ChunkStats": null, "FormatLevel": 1, "Unread": {}}`},
 		durable: map[string]string{"127.0.0.1:20012": `{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/a-v01/v01.bin", "FrontierKnown": true, "HeadLSN": 900, "RetainedLSN": 860}]}`},
 		stats:   "/w/vol/a-v01/v01.bin|536870912|20480|512\n/w/vol/a-v01/v01.bin.chunkmap|4096|8|512\n",
+		fsBlock: "4096\n",
 		dirs:    map[string]string{"v01": `["v01-0123abcd"]`},
 		files:   map[string]string{"v01-0123abcd": `["HEAD", "chunks/0", "chunks/1", "snapshots/cp1"]`},
 	}
@@ -561,5 +569,42 @@ func TestSampleResourcesEndDetectionReadsEachRecordOnce(t *testing.T) {
 	// Every record but the end and resource_sampling_end itself was written after the start.
 	if read == 0 || int(read) > len(recs)-2 {
 		t.Fatalf("end detection read %v records of %d: each once", end["end_detection_records_read"], len(recs)-2)
+	}
+}
+
+// The store filesystem's block size (statfs of the store file's
+// filesystem) is recorded as store_block_bytes, the store cap's one-block
+// slack; a read that fails leaves it null, its why recorded and the value
+// unread.
+func TestSampleResourcesRecordsTheStoreBlockSize(t *testing.T) {
+	node := sampleHost()
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holderA := func(recs []tr.HistoryRecord) map[string]any {
+		for _, s := range samples(recs, "holder") {
+			if s["holder"] == "blockvolume-a-v01" {
+				return s
+			}
+		}
+		return nil
+	}
+	if a := holderA(recs); a["store_block_bytes"] != float64(4096) {
+		t.Fatalf("store_block_bytes %v", a["store_block_bytes"])
+	}
+	if !strings.Contains(strings.Join(node.cmds, "\n"), "stat -f -c %S -- /w/vol/a-v01/v01.bin") {
+		t.Fatal("the block size is not read from the store file's filesystem")
+	}
+	node = sampleHost()
+	node.fsBlock = ""
+	_, recs, err = sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := holderA(recs)
+	absent, _ := a["absent"].(map[string]any)
+	if v, ok := a["store_block_bytes"]; !ok || v != nil || absent["store_block_bytes"] == nil || !strings.Contains(fmt.Sprint(a["unread"]), "store_block_bytes") {
+		t.Fatalf("an unread block size: %v (why %v, unread %v)", a["store_block_bytes"], absent["store_block_bytes"], a["unread"])
 	}
 }
