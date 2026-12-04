@@ -25,9 +25,14 @@ type fakeProbe struct {
 	wg      sync.WaitGroup
 }
 
+// probeEntered, set by the matrix for each case, is told when a probe
+// starts (a fake node's command, an HA wait, a master request).
+var probeEntered = func() {}
+
 func (f *fakeProbe) Run(ctx context.Context, cmd string) (string, string, int, error) {
 	f.wg.Add(1)
 	defer f.wg.Done()
+	probeEntered()
 	if f.stalled {
 		return "", "", -1, stall(ctx, f.done)
 	}
@@ -75,6 +80,7 @@ func joinWG(t *testing.T, wg *sync.WaitGroup) {
 func slowServer(t *testing.T, delay time.Duration, body string, stalled bool, done chan struct{}) *httptest.Server {
 	t.Helper()
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeEntered()
 		if stalled {
 			select {
 			case <-done:
@@ -129,6 +135,7 @@ func withinCases() []withinCase {
 		wait := func(ctx context.Context) error {
 			wg.Add(1)
 			defer wg.Done()
+			probeEntered()
 			if stalled {
 				return stall(ctx, done)
 			}
@@ -207,11 +214,22 @@ func TestWithinBoundsEveryProbe(t *testing.T) {
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
 				done := make(chan struct{})
 				defer close(done)
+				entered := make(chan struct{})
+				var once sync.Once
+				probeEntered = func() { once.Do(func() { close(entered) }) }
+				defer func() { probeEntered = func() {} }()
 				ctx, cancel := context.WithTimeout(context.Background(), stepCap)
 				defer cancel()
 				began := time.Now()
 				out, err := c.run(t, ctx, c.within, stalled, done)
 				took := time.Since(began)
+				// The probe ran (entered before the handler answered): the
+				// give-up below is the probe's expiry, not a refusal.
+				select {
+				case <-entered:
+				default:
+					t.Fatalf("no probe entered (answer %v, error %v): the expiry is a probe's", out, err)
+				}
 				if err == nil {
 					t.Fatalf("accepted %v after %s: a probe that answers after within (%s) is not a success", out, took, c.within)
 				}

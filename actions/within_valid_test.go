@@ -149,7 +149,8 @@ func TestWithinRefusedWhenNotAPositiveDuration(t *testing.T) {
 }
 
 // An omitted within is the handler's stated default (none for wait_role
-// and wait_lsn), and a given one is used as given.
+// and wait_lsn), and a given one is used as given; either way a valid wait
+// whose probe answers success succeeds, its probe run.
 func TestWithinOmittedIsTheStatedDefault(t *testing.T) {
 	defer func(f func(string, time.Duration)) { withinSet = f }(withinSet)
 	for name, def := range withinDefaults {
@@ -165,10 +166,15 @@ func TestWithinOmittedIsTheStatedDefault(t *testing.T) {
 				}
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			_, err, _ := callWithin(t, ctx, name, raw)
+			_, err, probes := callWithin(t, ctx, name, raw)
 			cancel()
 			if got != want {
 				t.Errorf("%s within %q: the handler's within %v (err %v), want %v", name, raw, got, err, want)
+			}
+			// A valid wait whose probe answers success at once succeeds,
+			// its probe run, with the default window and an explicit one.
+			if err != nil || probes < 1 {
+				t.Errorf("%s within %q: error %v after %d probe(s): a valid wait succeeds by its probe", name, raw, err, probes)
 			}
 		}
 	}
