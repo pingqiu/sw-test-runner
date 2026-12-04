@@ -6852,7 +6852,7 @@ class SnapshotDeletePlacement(unittest.TestCase):
         self.assertNotIn('placed took effect', self.text(v))
 
     def evidenced(self, cls, retention=False):
-        diag = {'snapshots': {'s0': {'Meta': {'Class': ''}}, 's1': {'Meta': {'Class': cls}}}}
+        diag = {'snapshots': {'s0': {'Meta': {'Class': '', 'ExpiresNs': 0}}, 's1': {'Meta': {'Class': cls, 'ExpiresNs': 0}}}}
         files = ['HEAD', 'VOLUME'] + (['RETENTION'] if retention else [])
         before = dict(live(files), snapshots=['s0', 's1'], head_diag=diag)
         after = dict(live(files), snapshots=['s0'])

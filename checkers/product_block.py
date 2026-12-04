@@ -2670,10 +2670,16 @@ def place_snapshot_delete(name, base, obs):
         return 'did not', 'by snapshot names: %r still present' % name
     classes = snapshot_classes(base)
     cls = classes.get(name) if classes else None
+    # head_diag.snapshots.<name>.Meta.ExpiresNs: 0 is no expiry; any other value is an expiry that may be past
+    # by the time retention plans (the plan reads ExpiresNs, retain_b.go:132), so it does not exclude retention
+    meta = ((((base.get('result') or {}).get('head_diag') or {}).get('snapshots') or {}).get(name) or {})
+    expires = (meta.get('Meta') or {}).get('ExpiresNs') if isinstance(meta, dict) and isinstance(meta.get('Meta'), dict) else None
+    no_expiry = isinstance(expires, int) and not isinstance(expires, bool) and expires == 0
     policy = retention_policy(base, obs)
-    if policy != 'unset' or not isinstance(cls, str) or cls == SCHEDULED_CLASS:
+    if policy != 'unset' or not isinstance(cls, str) or cls == SCHEDULED_CLASS or not no_expiry:
         why = ('a RETENTION entry is listed' if policy == 'set' else 'whether a RETENTION entry exists is not recorded' if policy is None else
-               'its class is not recorded (observation seq %d)' % base['seq'] if not isinstance(cls, str) else 'it is a scheduled snapshot')
+               'its class is not recorded (observation seq %d)' % base['seq'] if not isinstance(cls, str) else 'it is a scheduled snapshot'
+               if cls == SCHEDULED_CLASS else 'its expiry %r is not recorded as none (ExpiresNs 0)' % expires)
         return None, ('by snapshot names: %r gone, but the holder\'s retention may have retired it (%s): not attributable to this request'
                       % (name, why))
     return 'took effect', 'by snapshot names: %r gone; retention excluded (no RETENTION entry, class %r, the default policy keeps it)' % (name, cls)
