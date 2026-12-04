@@ -192,9 +192,13 @@ func sampleRun(t *testing.T, node *sampleNode, params map[string]string, pre fun
 			}
 		}()
 	}
-	vs, _ := specVolumes([]string{"v01", "v02"}, 20000, "nqn.2026-11.io.seaweedfs:op-")
+	spec := []string{"v01", "v02"}
+	if params["_spec"] != "" {
+		spec = strings.Fields(params["_spec"]) // the cluster spec's volumes, in order
+	}
+	vs, _ := specVolumes(spec, 20000, "nqn.2026-11.io.seaweedfs:op-")
 	actx := &tr.ActionContext{History: h, Vars: map[string]string{"work": "/w", "filer": "127.0.0.1:29588", "chunk_path": "/m1",
-		specOrderVar: "v01 v02"}, Log: func(string, ...interface{}) {}}
+		specOrderVar: strings.Join(spec, " ")}, Log: func(string, ...interface{}) {}}
 	for _, v := range vs {
 		saveVolume(actx, v)
 	}
