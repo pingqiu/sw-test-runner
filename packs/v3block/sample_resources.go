@@ -33,7 +33,7 @@ package v3block
 // every value null. Nothing here is found by a process name.
 //
 // The step ends when every verb of until has been recorded after it
-// started (the soak's generator and session write gen_coverage and
+// started (a cursor into the history: each record decoded once) (the soak's generator and session write gen_coverage and
 // session_end at their normal end: the engine's parallel phase waits for
 // all its actions and never stops one), else at duration_seconds, its hard
 // cap. The duration bounds every read, and each sweep has a work budget
@@ -133,7 +133,7 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
 	until := strings.Fields(get("until"))
-	from := sessionHistorySize(actx.History)
+	watch := newSampleWatch(sessionHistorySize(actx.History), until)
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
 		client: get("client")}
 	if s.client == "" {
@@ -183,7 +183,7 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		if sampleTicked != nil {
 			sampleTicked(n)
 		}
-		if len(until) > 0 && sampleSeen(actx.History, from, until) {
+		if len(until) > 0 && watch.poll(actx.History.Path()) {
 			stoppedBy = "until"
 			break
 		}
@@ -198,7 +198,7 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	}
 	res := map[string]any{"samples": n, "stopped_by": stoppedBy, "interval_seconds": interval, "duration_seconds": duration, "until": until,
 		"sweep_budget_seconds": budget, "sweeps_overran": overran, "skipped_ticks": skipped,
-		"sweep_total_ns": sweepTotal.Nanoseconds(), "sweep_max_ns": sweepMax.Nanoseconds()}
+		"sweep_total_ns": sweepTotal.Nanoseconds(), "sweep_max_ns": sweepMax.Nanoseconds(), "end_detection_records_read": watch.read}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_end", Result: res}); err != nil {
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
@@ -206,30 +206,52 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	return map[string]string{"value": strconv.Itoa(n)}, nil
 }
 
-// sampleSeen says every verb has an observe record in the history from
-// byte offset from on.
-func sampleSeen(h *tr.History, from int64, verbs []string) bool {
-	f, err := os.Open(h.Path())
+// sampleWatch is the end detection: a cursor into the history file and the
+// verbs seen so far. Each poll decodes only the records written since the
+// last one, each once; a last line not yet complete is left for the next
+// poll.
+type sampleWatch struct {
+	offset int64
+	want   map[string]bool
+	read   int // records decoded, in all
+}
+
+func newSampleWatch(from int64, verbs []string) *sampleWatch {
+	w := &sampleWatch{offset: from, want: map[string]bool{}}
+	for _, v := range verbs {
+		w.want[v] = true
+	}
+	return w
+}
+
+// poll reads the complete records written since the last poll and says
+// whether every verb has been seen.
+func (w *sampleWatch) poll(path string) bool {
+	if len(w.want) == 0 {
+		return true
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
-	if _, err := f.Seek(from, 0); err != nil {
+	if _, err := f.Seek(w.offset, 0); err != nil {
 		return false
 	}
-	want := map[string]bool{}
-	for _, v := range verbs {
-		want[v] = true
-	}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	for sc.Scan() && len(want) > 0 {
-		var r tr.HistoryRecord
-		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Kind == tr.HistoryObserve {
-			delete(want, r.Verb)
+	r := bufio.NewReaderSize(f, 1<<20)
+	for len(w.want) > 0 {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			break // the end, or a last line not yet complete: left for the next poll
+		}
+		w.offset += int64(len(line))
+		w.read++
+		var rec tr.HistoryRecord
+		if json.Unmarshal(line, &rec) == nil && rec.Kind == tr.HistoryObserve {
+			delete(w.want, rec.Verb)
 		}
 	}
-	return len(want) == 0
+	return len(w.want) == 0
 }
 
 type sampler struct {
@@ -574,13 +596,3 @@ func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]
 	}
 	return res
 }
-
-// sampleWatch is the end detection's cursor (not implemented yet).
-type sampleWatch struct {
-	offset int64
-	read   int
-}
-
-func newSampleWatch(from int64, verbs []string) *sampleWatch { return &sampleWatch{offset: from} }
-
-func (w *sampleWatch) poll(path string) bool { return false }

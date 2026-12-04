@@ -530,8 +530,13 @@ func TestSampleWatchReadsEachRecordOnce(t *testing.T) {
 	}
 	f.WriteString(`erve","verb":"session_end","mono_ns":1}` + "\n" + line("c"))
 	f.Close()
-	if !w.poll(p) || w.read != 5 {
-		t.Fatalf("second poll: read %d (want 5: each record once), both verbs seen", w.read)
+	// The partial line, now complete, is read once; the poll stops at the
+	// last verb it needs (the record after it is not read).
+	if !w.poll(p) || w.read != 4 {
+		t.Fatalf("second poll: read %d (want 4: each record once, none after the last verb needed), both verbs seen", w.read)
+	}
+	if !w.poll(p) || w.read != 4 {
+		t.Fatalf("a poll after the end: read %d", w.read)
 	}
 }
 
