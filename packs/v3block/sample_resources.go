@@ -153,17 +153,21 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		}
 		budget = b
 	}
-	// The start record, then the cursor: every record the end detection
-	// reads comes after it, and RG's scope for the awaited activities
-	// begins at it.
+	// The cursor is bound to the start record itself: it is placed before
+	// the record is written and counts nothing until it has read that very
+	// record (its token), so every record after the start, and only those,
+	// is what the end detection reads, the same boundary as RG's scope.
+	token := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	watch := newSampleWatch(sessionHistorySize(actx.History), until)
+	watch.startToken = token
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_start",
-		Result: map[string]any{"until": until, "interval_seconds": interval, "duration_seconds": duration, "sweep_budget_seconds": budget}}); err != nil {
+		Result: map[string]any{"until": until, "interval_seconds": interval, "duration_seconds": duration, "sweep_budget_seconds": budget,
+			"start_token": token}}); err != nil {
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
 	if sampleStarted != nil {
 		sampleStarted(actx.History)
 	}
-	watch := newSampleWatch(sessionHistorySize(actx.History), until)
 	// The duration bounds every read: each sweep runs under it and under
 	// its own work budget.
 	durCtx, cancelDur := context.WithTimeout(ctx, time.Duration(duration)*time.Second)
@@ -231,6 +235,10 @@ type sampleWatch struct {
 	offset int64
 	want   map[string]bool
 	read   int // records decoded, in all
+	// startToken, when set, is the start record's token: records before
+	// that record (from offset on) are read past, not counted.
+	startToken string
+	started    bool
 }
 
 func newSampleWatch(from int64, verbs []string) *sampleWatch {
@@ -264,9 +272,14 @@ func (w *sampleWatch) poll(path string) bool {
 		w.offset += int64(len(line))
 		w.read++
 		var rec tr.HistoryRecord
-		if json.Unmarshal(line, &rec) == nil && rec.Kind == tr.HistoryObserve {
-			delete(w.want, rec.Verb)
+		if json.Unmarshal(line, &rec) != nil || rec.Kind != tr.HistoryObserve {
+			continue
 		}
+		if w.startToken != "" && !w.started {
+			w.started = rec.Verb == "resource_sampling_start" && rec.Result["start_token"] == w.startToken
+			continue
+		}
+		delete(w.want, rec.Verb)
 	}
 	return len(w.want) == 0
 }
