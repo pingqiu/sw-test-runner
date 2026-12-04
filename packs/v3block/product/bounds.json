@@ -2265,6 +2265,141 @@
     "basis": "unmeasured"
   },
   {
+    "id": "storm.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env host_cpu_minutes",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env idle_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env master_restart_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env restore_every_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env step_seconds",
+    "value": "4500s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env storm_seconds",
+    "value": "3600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: master[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: spec[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec cmd -m curl -fs -m 3 \"$M\" | grep -q '^SeaweedFS_filer_request' || { echo \"no filer metrics at $M\" \u003e\u00262; exit 1; }",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: timeout",
+    "value": "180m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: verify[1] exec cmd unclassified python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))[\"checks\"]; [print(\"%-16s %s %s\" % (k, v[\"verdict\"], json.dumps(v[\"value\"])[:160])) for k, v in sorted(c.items())]' \"$WORK/storm-check.json\"",
+    "value": "3,1,16,160",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: verify[1] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
     "id": "storm_guest.go: v3VsMount 5 * time.Second",
     "value": "5s",
     "basis": "unmeasured"
