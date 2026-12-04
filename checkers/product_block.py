@@ -210,7 +210,10 @@ def head_gen_step(hb, ha):
 # receipt (a same-id retry then creates it) or one orphan receipt a later repair
 # sweeps (snapshot_operation_index.go:271-304).
 SNAPSHOT_OPERATION_VERBS = ('snapshot', 'snapshot_delete')
-OPERATION_RECORD = re.compile(r'operations/([0-9a-f]+)-0000000000000001/(op-([0-9a-f]{16})|INDEX)')
+# the directory is the volume id in full, 32 lowercase hex (layout.VolumeID is 16 bytes, String is hex,
+# layout/volume.go:24, :35), then -0000000000000001 (snapshot_operation_index.go:64-66); anything else is no
+# receipt of the volume (its change is judged by the old rule)
+OPERATION_RECORD = re.compile(r'operations/([0-9a-f]{32})-0000000000000001/(op-([0-9a-f]{16})|INDEX)')
 OPERATION_SLOTS = 4096
 # The refused answers (outcomes.json refused rows of the two verbs) by where
 # they come: ADMITTED after the admission wrote the receipt, BEFORE it (none).
