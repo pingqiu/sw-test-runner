@@ -341,6 +341,7 @@ phases:
         env.HUSKY: "0"
       - action: v3_sample_resources
         node: host
+        master: "{{ master }}"
         interval_seconds: "{{ sample_interval_seconds }}"
         duration_seconds: "{{ sample_duration_seconds }}"
         until: "gen_coverage session_end"

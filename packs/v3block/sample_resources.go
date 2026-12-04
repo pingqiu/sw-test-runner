@@ -50,9 +50,18 @@ package v3block
 // overran their budget, the ticks skipped). Its reads are read-only, but
 // they still load the host and the filer it measures. It changes nothing.
 //
+// Each sweep also records the blockmaster (kind master), reported by RG
+// and never judged: its identity the holders' way (the ledger's last
+// record of master_name, its start time and the listener of the master's
+// address, through proc_peak.py; never its name alone), its RSS (VmRSS),
+// and its durable stores' bytes on disk (authority_dirs: the sum over
+// their files of the apparent and allocated sizes, and their count).
+//
 // Params: duration_seconds (required), interval_seconds (60),
 // sweep_budget_seconds (the interval), until (verbs, space separated),
-// volumes (default: the cluster spec's names).
+// volumes (default: the cluster spec's names), master (the master's
+// address; default the master var), master_name (blockmaster),
+// authority_dirs (default WORK/master/authority WORK/master/lifecycle).
 
 import (
 	"bufio"
@@ -141,7 +150,13 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	}
 	until := strings.Fields(get("until"))
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
-		client: get("client")}
+		client: get("client"), master: get("master"), masterName: get("master_name"), authorityDirs: strings.Fields(get("authority_dirs"))}
+	if s.masterName == "" {
+		s.masterName = "blockmaster"
+	}
+	if len(s.authorityDirs) == 0 {
+		s.authorityDirs = []string{work + "/master/authority", work + "/master/lifecycle"}
+	}
 	if s.client == "" {
 		s.client = "c1"
 	}
@@ -293,6 +308,10 @@ type sampler struct {
 	byServer                 map[string]sampleHolder
 	client                   string
 	expected                 []sampleHolder // the holders the last read of the ledger named
+	// The blockmaster: its address (its listener), its name in the
+	// ownership ledger, and its durable stores' directories.
+	master, masterName string
+	authorityDirs      []string
 }
 
 // run is one bounded command of a sample, under the sweep's context: a
@@ -382,6 +401,21 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 			return err
 		}
 	}
+	// The blockmaster: reported beside the holders, never judged.
+	mres := map[string]any{}
+	if ctx.Err() != nil {
+		mres = map[string]any{"kind": "master", "tick": tick, "name": s.masterName, "state": "unread", "unread": []string{}}
+		absent := map[string]any{}
+		for _, k := range masterFields {
+			mres[k], absent[k] = nil, spent
+		}
+		mres["absent"] = absent
+	} else {
+		mres = s.masterSample(ctx, tick)
+	}
+	if err := s.observe("", mres); err != nil {
+		return err
+	}
 	for _, v := range s.names {
 		var res map[string]any
 		if ctx.Err() != nil {
@@ -395,6 +429,115 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 		}
 	}
 	return nil
+}
+
+// masterFields are a master sample's values: each present, or null with
+// its why in absent.
+var masterFields = []string{"pid", "start", "rss_bytes", "authority_apparent_bytes", "authority_allocated_bytes", "authority_files"}
+
+// masterSample is the blockmaster's sample: its identity the holders' way
+// (proc_peak.py: the ledger's last record of its name, its start time, the
+// listener of the master's port; never its name alone), its RSS (VmRSS),
+// and its durable stores' bytes on disk (the sum over their files,
+// apparent and allocated, and their count). state active, stopped (the
+// owned process positively not there) or unread; a value not read is null
+// with why and, while active, listed unread.
+func (s *sampler) masterSample(ctx context.Context, tick int) map[string]any {
+	res := map[string]any{"kind": "master", "tick": tick, "name": s.masterName, "state": "unread"}
+	absent := map[string]any{}
+	unread := map[string]bool{}
+	set := func(k string, v any) { res[k] = v; delete(absent, k); delete(unread, k) }
+	miss := func(why string, keys ...string) {
+		for _, k := range keys {
+			if _, done := res[k]; !done {
+				absent[k] = why
+				unread[k] = true
+			}
+		}
+	}
+	defer func() {
+		list := []string{}
+		if res["state"] == "active" {
+			for k := range unread {
+				list = append(list, k)
+			}
+			sort.Strings(list)
+		}
+		res["unread"] = list
+		for _, k := range masterFields {
+			if _, ok := res[k]; !ok {
+				res[k] = nil
+				if absent[k] == nil {
+					absent[k] = "not read"
+				}
+			}
+		}
+		res["absent"] = absent
+	}()
+	proc := []string{"pid", "start", "rss_bytes"}
+	if s.master == "" {
+		miss("no master address (the master param or run var)", proc...)
+	} else {
+		var p struct {
+			Proc struct {
+				PID   *int64  `json:"pid"`
+				Start *string `json:"start"`
+				RSS   *int64  `json:"VmRSSBytes"`
+				Why   string  `json:"why"`
+				State string  `json:"state"`
+			} `json:"proc"`
+		}
+		switch why := s.script(ctx, s.node, "proc_peak.py", &p, s.ledger, s.masterName, s.master, "read"); {
+		case why != "":
+			miss("identity: "+why, proc...)
+		case p.Proc.State == "absent":
+			res["state"] = "stopped"
+			for _, k := range proc {
+				absent[k] = "the owned " + s.masterName + " is not running: " + p.Proc.Why
+			}
+		case p.Proc.PID == nil || p.Proc.Start == nil || p.Proc.Why != "" || p.Proc.State != "owned":
+			miss("identity: "+p.Proc.Why, proc...)
+		default:
+			res["state"] = "active"
+			set("pid", *p.Proc.PID)
+			set("start", *p.Proc.Start)
+			if p.Proc.RSS != nil {
+				set("rss_bytes", *p.Proc.RSS)
+			} else {
+				miss("VmRSS not read", "rss_bytes")
+			}
+		}
+	}
+	// The durable stores: every file under them, its size and its blocks.
+	stores := []string{"authority_apparent_bytes", "authority_allocated_bytes", "authority_files"}
+	stdout, stderr, code, err := s.run(ctx, s.node, "find "+strings.Join(quoteAll(s.authorityDirs), " ")+" -type f -exec stat -c '%s|%b|%B' {} +")
+	if err != nil || code != 0 {
+		miss(fmt.Sprintf("the stores' listing (%s): exit %d %v %s", strings.Join(s.authorityDirs, " "), code, err, firstLine(stderr)), stores...)
+		return res
+	}
+	var apparent, allocated, files uint64
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "|")
+		size, e1 := strconv.ParseUint(strings.TrimSpace(f[0]), 10, 64)
+		if len(f) != 3 || e1 != nil {
+			miss("the stores' listing: unreadable line "+strconv.Quote(line), stores...)
+			return res
+		}
+		blocks, e2 := strconv.ParseUint(f[1], 10, 64)
+		unit, e3 := strconv.ParseUint(strings.TrimSpace(f[2]), 10, 64)
+		if e2 != nil || e3 != nil {
+			miss("the stores' listing: unreadable line "+strconv.Quote(line), stores...)
+			return res
+		}
+		apparent, allocated, files = apparent+size, allocated+blocks*unit, files+1
+	}
+	set("authority_apparent_bytes", apparent)
+	set("authority_allocated_bytes", allocated)
+	set("authority_files", files)
+	return res
 }
 
 func (s *sampler) observe(vol string, res map[string]any) error {

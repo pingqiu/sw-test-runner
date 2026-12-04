@@ -5817,6 +5817,43 @@ def _rg_load_matched(t0, t1, counts):
     return True, '', detail
 
 
+def _rg_reported(samples):
+    """The series RG reports and never judges (the reader's
+    RESOURCE_REPORTED): ({label: {samples, hours, slope_per_h,
+    late_slope_per_h, max, unit, unread}}, [notes]). A series' slope is the
+    least-squares slope after its warm-up, its late slope the last
+    RG_LATE_H's; a series too short for one has it null."""
+    series, unread = {}, {}
+    for kind, owner_f, fields in getattr(PRODUCT, 'RESOURCE_REPORTED', ()):
+        for r in samples:
+            res = r.get('result') or {}
+            if res.get('kind') != kind:
+                continue
+            for name, field, unit, per_lifetime in fields:
+                owner = _rg_owner(res, owner_f) if per_lifetime else res.get(owner_f)
+                label = '%s %s %s' % (res.get(owner_f), name, owner)
+                v = res.get(field)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    series.setdefault(label, (unit, []))[1].append((r['mono_ns'] / 3.6e12, v))
+                elif res.get('state') != 'stopped':
+                    unread[(res.get(owner_f), name)] = unread.get((res.get(owner_f), name), 0) + 1
+    out, notes = {}, []
+    for label, (unit, pts) in sorted(series.items()):
+        pts.sort()
+        post = [(t, v) for t, v in pts if t >= pts[0][0] + RG_WARMUP_H]
+        late = [(t, v) for t, v in post if post and t >= post[-1][0] - RG_LATE_H]
+        slope = _rg_slope(post) if len(post) > 1 else None
+        late_slope = _rg_slope(late) if len(late) > 1 else None
+        out[label] = {'samples': len(pts), 'hours': [pts[0][0], pts[-1][0]], 'slope_per_h': slope, 'late_slope_per_h': late_slope,
+                      'max': max(v for _, v in pts), 'unit': unit}
+        notes.append('%s: reported, not judged: slope %s/h over hours %.1f-%.1f, %s/h over the last %g h, max %s' % (
+            label, 'n/a' if slope is None else _rg_amount(slope, unit), pts[0][0], pts[-1][0],
+            'n/a' if late_slope is None else _rg_amount(late_slope, unit), RG_LATE_H, _rg_amount(out[label]['max'], unit)))
+    for (who, name), n in sorted(unread.items(), key=lambda x: str(x[0])):
+        notes.append('%s %s: reported, not judged: %d sample(s) unread' % (who, name, n))
+    return out, notes
+
+
 def _rg_owner(res, owner_f):
     """A series' owner: the record's owner field, and for a kind with a
     lifetime (the reader's RESOURCE_LIFETIME) the identity it was read
@@ -5946,6 +5983,8 @@ def rg(recs):
     coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
                 for name in spec}
     coverage['not_covered'] = not_covered
+    # Reported, never judged: the series' slopes in coverage and notes only.
+    coverage['reported'], reported_notes = _rg_reported(samples)
     for name, per in load_cov.items():
         coverage[name]['load'] = per
     last_h = int(max((r['mono_ns'] for r in recs), default=0) // 3600000000000)
@@ -5966,6 +6005,7 @@ def rg(recs):
     if cap_samples:
         cov_notes.append(Note('coverage: store cap judged on %d sample(s) of %s' % (cap_samples, ', '.join(sorted(cap_owners)))))
     cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
+    cov_notes += [Note(n) for n in reported_notes]
     notes = cov_notes + notes + [Note(s) for s in short]
     capped = _rg_capped(recs)
     coverage['capped'] = capped
