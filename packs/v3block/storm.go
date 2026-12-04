@@ -328,7 +328,9 @@ func (r *stormRun) restartMaster(ctx context.Context, n int) {
 // Required: duration_seconds, inflight (snapshots in flight, >= 1),
 // guest_bin, ledger_dir (the guests' ledgers), restore_mount_root,
 // events (the event record's path on the host; appended).
-// Optional: seed (1), keep (6: completed snapshots kept per volume),
+// Optional: start_after_seconds (0: the guests' idle baseline before the
+// storm; duration_seconds counts from the start), seed (1), keep (6:
+// completed snapshots kept per volume),
 // restore_every_seconds (60; 0: no restores; one at a time, into the set's
 // spares in order), master_restart_seconds (900; 0: none), master_pid (the
 // running master's pid), master_bin, master_listen, master_authority_dir,
@@ -358,6 +360,14 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	restartEvery := time.Duration(actions.ParseInt(optionalParam(act, "master_restart_seconds"), 900)) * time.Second
 	if restartEvery > 0 && optionalParam(act, "master_bin") == "" {
 		return nil, errors.New("v3_vs_storm: master restarts need master_bin and the other master_* params")
+	}
+	if wait := time.Duration(actions.ParseInt(optionalParam(act, "start_after_seconds"), 0)) * time.Second; wait > 0 {
+		actx.Log("  v3_vs_storm: idle baseline, starting in %v", wait)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
 	}
 	end := time.Now().Add(time.Duration(secs) * time.Second)
 	runCtx, cancel := context.WithDeadline(ctx, end)
