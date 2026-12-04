@@ -1,6 +1,7 @@
 package actions
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -59,6 +60,31 @@ func GetTargetHost(actx *tr.ActionContext, targetName string) (string, error) {
 
 func ParseDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
+}
+
+// withinContext is a wait handler's own give-up: the step's within param
+// (a duration), the step's ctx when it is not set. The step's timeout is
+// the engine's cap alone and never a handler's wait: within sits below it.
+func withinContext(ctx context.Context, act tr.Action) (context.Context, context.CancelFunc, time.Duration, error) {
+	raw, ok := act.Params["within"]
+	if !ok {
+		return ctx, func() {}, 0, nil
+	}
+	d, err := ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return ctx, func() {}, 0, fmt.Errorf("within %q: a positive duration", raw)
+	}
+	wctx, cancel := context.WithTimeout(ctx, d)
+	return wctx, cancel, d, nil
+}
+
+// gaveUp names a wait's own give-up: err when the within context ended
+// while the step's own context had not.
+func gaveUp(action string, step, wctx context.Context, within time.Duration, err error) error {
+	if err != nil && within > 0 && wctx.Err() != nil && step.Err() == nil {
+		return fmt.Errorf("%s: gave up after %s (within): %w", action, within, err)
+	}
+	return err
 }
 
 func ParseDurationMs(s string) (uint32, error) {

@@ -80,7 +80,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       # Lookup to get exact replication ports + primary host.
       - action: lookup_block_volume
@@ -157,7 +158,8 @@ phases:
         host: "{{ vol_primary_host }}"
         port: "18480"
         expected_state: degraded
-        timeout: 10s
+        within: 10s
+        timeout: 25s
         save_as: ship_degraded
 
       - action: print
@@ -193,7 +195,8 @@ phases:
         host: "{{ vol_primary_host }}"
         port: "18480"
         expected_state: in_sync
-        timeout: 30s
+        within: 30s
+        timeout: 45s
         save_as: ship_recovered
 
       - action: print

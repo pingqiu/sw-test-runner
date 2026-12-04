@@ -46,7 +46,7 @@ type StateTransition struct {
 // Params:
 //   - name: block volume name (required, or from volume_name var)
 //   - master_url: master API (or from var)
-//   - timeout: max wait (default: 120s)
+//   - within: its own give-up, the max wait (default: 120s)
 //   - poll_interval: polling interval (default: 1s)
 //   - fault_type: crash, kill, partition, failover, restart (for labeling)
 //
@@ -71,10 +71,10 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 		return nil, fmt.Errorf("measure_recovery: name param required")
 	}
 
-	timeoutStr := paramDefault(act.Params, "timeout", "120s")
+	timeoutStr := paramDefault(act.Params, "within", "120s")
 	timeout, err := time.ParseDuration(timeoutStr)
 	if err != nil {
-		return nil, fmt.Errorf("measure_recovery: invalid timeout %q: %w", timeoutStr, err)
+		return nil, fmt.Errorf("measure_recovery: invalid within %q: %w", timeoutStr, err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "1s")
@@ -296,7 +296,7 @@ type ShipperReplicaInfo struct {
 // Params:
 //   - host: VS host (required, or from var)
 //   - port: VS HTTP port (required, or from var)
-//   - timeout: max wait (default: 60s)
+//   - within: its own give-up, the max wait (default: 60s)
 //   - poll_interval: polling interval (default: 1s)
 //   - expected_state: wait until shipper reaches this state (e.g., "in_sync", "degraded")
 //     If empty, returns immediately with current state.
@@ -330,10 +330,10 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	expectedState := act.Params["expected_state"]
 	volumePath := act.Params["volume_path"]
 
-	timeoutStr := paramDefault(act.Params, "timeout", "60s")
+	timeoutStr := paramDefault(act.Params, "within", "60s")
 	timeout, err := time.ParseDuration(timeoutStr)
 	if err != nil {
-		return nil, fmt.Errorf("poll_shipper_state: invalid timeout: %w", err)
+		return nil, fmt.Errorf("poll_shipper_state: invalid within: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "1s")
@@ -474,7 +474,7 @@ type RebuildProfile struct {
 // Params:
 //   - name: block volume name (required)
 //   - master_url: master API (or from var)
-//   - timeout: max wait (default: 300s — rebuilds can be slow)
+//   - within: its own give-up, the max wait (default: 300s — rebuilds can be slow)
 //   - poll_interval: polling interval (default: 2s)
 //
 // save_as outputs:
@@ -496,10 +496,10 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		return nil, fmt.Errorf("measure_rebuild: name param required")
 	}
 
-	timeoutStr := paramDefault(act.Params, "timeout", "300s")
+	timeoutStr := paramDefault(act.Params, "within", "300s")
 	timeout, err := time.ParseDuration(timeoutStr)
 	if err != nil {
-		return nil, fmt.Errorf("measure_rebuild: invalid timeout: %w", err)
+		return nil, fmt.Errorf("measure_rebuild: invalid within: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "2s")

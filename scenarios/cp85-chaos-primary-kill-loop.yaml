@@ -80,7 +80,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: iter1_failover
     actions:
@@ -97,7 +98,8 @@ phases:
       - action: wait_role
         target: replica
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
       - action: iscsi_login
         target: replica
         node: client_node
@@ -133,7 +135,8 @@ phases:
       - action: wait_role
         target: primary
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: replica
         replica: primary
@@ -154,7 +157,8 @@ phases:
       - action: wait_lsn
         target: primary
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: iter2_failover
     actions:
@@ -171,7 +175,8 @@ phases:
       - action: wait_role
         target: primary
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
       - action: iscsi_login
         target: primary
         node: client_node
@@ -207,7 +212,8 @@ phases:
       - action: wait_role
         target: replica
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: primary
         replica: replica
@@ -228,7 +234,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: iter3_failover
     actions:
@@ -245,7 +252,8 @@ phases:
       - action: wait_role
         target: replica
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
       - action: iscsi_login
         target: replica
         node: client_node
@@ -281,7 +289,8 @@ phases:
       - action: wait_role
         target: primary
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: replica
         replica: primary
@@ -302,7 +311,8 @@ phases:
       - action: wait_lsn
         target: primary
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: iter4_failover
     actions:
@@ -319,7 +329,8 @@ phases:
       - action: wait_role
         target: primary
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
       - action: iscsi_login
         target: primary
         node: client_node
@@ -355,7 +366,8 @@ phases:
       - action: wait_role
         target: replica
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: set_replica
         target: primary
         replica: replica
@@ -376,7 +388,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: iter5_failover
     actions:
@@ -393,7 +406,8 @@ phases:
       - action: wait_role
         target: replica
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
       - action: iscsi_login
         target: replica
         node: client_node

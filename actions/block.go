@@ -363,16 +363,12 @@ func waitRole(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		return nil, fmt.Errorf("wait_role: role param required")
 	}
 
-	timeoutCtx := ctx
-	if t, ok := act.Params["timeout"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			var cancel context.CancelFunc
-			timeoutCtx, cancel = context.WithTimeout(ctx, d)
-			defer cancel()
-		}
+	timeoutCtx, cancel, within, err := withinContext(ctx, act)
+	defer cancel()
+	if err != nil {
+		return nil, fmt.Errorf("wait_role: %w", err)
 	}
-
-	return nil, tgt.WaitForRole(timeoutCtx, role)
+	return nil, gaveUp("wait_role", ctx, timeoutCtx, within, tgt.WaitForRole(timeoutCtx, role))
 }
 
 func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -383,16 +379,12 @@ func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 
 	minLSN, _ := strconv.ParseUint(act.Params["min_lsn"], 10, 64)
 
-	timeoutCtx := ctx
-	if t, ok := act.Params["timeout"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			var cancel context.CancelFunc
-			timeoutCtx, cancel = context.WithTimeout(ctx, d)
-			defer cancel()
-		}
+	timeoutCtx, cancel, within, err := withinContext(ctx, act)
+	defer cancel()
+	if err != nil {
+		return nil, fmt.Errorf("wait_lsn: %w", err)
 	}
-
-	return nil, tgt.WaitForLSN(timeoutCtx, minLSN)
+	return nil, gaveUp("wait_lsn", ctx, timeoutCtx, within, tgt.WaitForLSN(timeoutCtx, minLSN))
 }
 
 func statusAction(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {

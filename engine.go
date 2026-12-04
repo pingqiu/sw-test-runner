@@ -457,6 +457,14 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// Resolve variables in the action.
 	resolved := resolveAction(act, actx.Vars)
 
+	// The step's timeout is the engine's cap alone: a step that carries it
+	// as a param (one built in code; a scenario's timeout key is always the
+	// cap) is refused, so no handler waits by the same bound it is capped by.
+	if _, ok := resolved.Params["timeout"]; ok {
+		return ActionResult{Action: resolved.Action, Status: StatusFail, Duration: time.Since(start),
+			Error: fmt.Sprintf("action %q: timeout is the step's cap, never a handler param; a handler's own wait is within", resolved.Action)}
+	}
+
 	// Serialize resolved action to YAML for report display.
 	yamlDef := marshalActionYAML(resolved)
 

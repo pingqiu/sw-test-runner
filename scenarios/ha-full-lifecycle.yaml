@@ -71,7 +71,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: failover_1
     actions:
@@ -88,7 +89,8 @@ phases:
       - action: wait_role
         target: replica
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
 
   - name: write_after_failover_1
     actions:
@@ -123,7 +125,8 @@ phases:
       - action: wait_role
         target: primary
         role: replica
-        timeout: 30s
+        within: 30s
+        timeout: 45s
 
   - name: failover_2
     actions:
@@ -137,7 +140,8 @@ phases:
       - action: wait_role
         target: primary
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
 
   - name: verify_data
     actions:
