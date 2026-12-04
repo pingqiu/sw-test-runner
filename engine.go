@@ -101,8 +101,10 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		}
 	}
 
-	// Execute normal phases sequentially, expanding repeat.
+	// Execute normal phases sequentially, expanding repeat. cappedAt names
+	// every step its own timeout capped, in any phase, ignored or not.
 	failed := false
+	var cappedAt []string
 	for _, phase := range normalPhases {
 		count := phase.Repeat
 		if count <= 0 {
@@ -131,6 +133,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			pr := e.runPhase(ctx, actx, iterPhase)
 			result.Phases = append(result.Phases, pr)
 			e.callPhaseHook("after", iterPhase.Name, string(pr.Status), pr.Error)
+			cappedAt = append(cappedAt, cappedSteps(pr)...)
 
 			// Collect numeric save_as values for aggregation.
 			if iterValues != nil {
@@ -149,13 +152,6 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 				failed = true
 				result.Status = StatusFail
 				result.Error = fmt.Sprintf("phase %q failed: %s", iterPhase.Name, pr.Error)
-				for _, a := range pr.Actions {
-					if a.Capped {
-						result.Capped = true
-						result.Error = "capped: a step's timeout fired; " + result.Error
-						break
-					}
-				}
 				break
 			}
 		}
@@ -247,6 +243,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		pr := e.runPhase(cleanupCtx, actx, phase)
 		result.Phases = append(result.Phases, pr)
 		e.callPhaseHook("after", phase.Name, string(pr.Status), pr.Error)
+		cappedAt = append(cappedAt, cappedSteps(pr)...)
 		if pr.Status == StatusFail {
 			failed = true
 			result.Status = StatusFail
@@ -259,6 +256,14 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			result.Status = StatusFail
 			result.Error = strings.TrimSpace(result.Error + " owned cleanup: " + err.Error())
 		}
+	}
+
+	// A step its own timeout capped makes the run Capped and never PASS,
+	// whatever its phase did next: an ignore_error step lets the run go
+	// on, and a cleanup step's cap is the run's too.
+	if len(cappedAt) > 0 {
+		failed, result.Status, result.Capped = true, StatusFail, true
+		result.Error = strings.TrimSpace(fmt.Sprintf("capped: a step's own timeout fired (%s); %s", strings.Join(cappedAt, ", "), result.Error))
 	}
 
 	result.Duration = time.Since(start)
@@ -275,6 +280,18 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 	}
 
 	return result
+}
+
+// cappedSteps names the steps of a phase that their own timeout capped
+// ("phase/action"), whatever their status after ignore_error.
+func cappedSteps(pr PhaseResult) []string {
+	var out []string
+	for _, a := range pr.Actions {
+		if a.Capped {
+			out = append(out, pr.Name+"/"+a.Action)
+		}
+	}
+	return out
 }
 
 // runPhase executes a single phase (sequential or parallel).
