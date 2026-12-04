@@ -54,7 +54,7 @@ def good_step():
     return {"ledgers": ledgers, "events": events, "samples": samples, "budgets": dict(BUDGETS)}
 
 
-def run(step, final_failed=0, final_volumes=2):
+def run(step, final_refused=0, final_unknown=0, final_volumes=2):
     with tempfile.TemporaryDirectory() as d:
         led = os.path.join(d, "ledgers")
         os.mkdir(led)
@@ -65,8 +65,8 @@ def run(step, final_failed=0, final_volumes=2):
         Path(d, "budgets.json").write_text(json.dumps(step["budgets"]))
         args = [sys.executable, "-I", str(TOOL), "--events", os.path.join(d, "events.jsonl"), "--samples", os.path.join(d, "samples.jsonl"),
                 "--ledgers", led, "--budgets", os.path.join(d, "budgets.json")]
-        if final_failed is not None:
-            args += ["--final-failed", str(final_failed), "--final-volumes", str(final_volumes)]
+        if final_refused is not None:
+            args += ["--final-refused", str(final_refused), "--final-unknown", str(final_unknown), "--final-volumes", str(final_volumes)]
         p = subprocess.run(args, capture_output=True, text=True)
         if p.returncode == 2:
             raise AssertionError(p.stderr)
@@ -131,7 +131,8 @@ class StormCheckTest(unittest.TestCase):
 
         def growth(step):
             for k, s in enumerate(step["samples"]):
-                s["holders"]["v001"]["rss_bytes"] = (40 + k * 0.05) * MIB  # +18 MiB/h, never flat
+                # +18 MiB/h with +-3 MiB noise: a real leak whose quarters overlap.
+                s["holders"]["v001"]["rss_bytes"] = (40 + k * 0.05 + (3 if k % 2 else -3)) * MIB
 
         cases = {
             "WRITE-P99": lambda st: lat(st, 60),
@@ -183,7 +184,7 @@ class StormCheckTest(unittest.TestCase):
         code, checks = run(step)
         self.assertOnly(checks, "STORM-INT")
         self.assertEqual(code, 1)
-        code, checks = run(good_step(), final_failed=1)
+        code, checks = run(good_step(), final_refused=1)
         self.assertOnly(checks, "STORM-INT")
         # A product refusal at an earlier restore step is not an integrity failure.
         step = good_step()
@@ -195,16 +196,42 @@ class StormCheckTest(unittest.TestCase):
         step = good_step()
         step["samples"] = step["samples"][:30]
         step["events"] = [e for e in step["events"] if e["kind"] != "restore"]
-        code, checks = run(step, final_failed=None)
+        code, checks = run(step, final_refused=None)
         for name in ("RSS", "HOST-MEM", "HOST-CPU", "FILER-P99", "RSS-GROWTH", "STORM-INT"):
             self.assertEqual(checks[name]["verdict"], sc.UNKNOWN, (name, checks[name]))
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3, "UNKNOWN exits 3, never 0")
         step = good_step()
         storm0 = T0 + 900 * S
         for v, recs in step["ledgers"].items():
             step["ledgers"][v] = [r for r in recs if r["s"] >= storm0 or r["p"] == "block.dat" and r["k"] == "file"]
         _, checks = run(step)
         self.assertEqual(checks["WRITE-P99"]["verdict"], sc.UNKNOWN)
+
+    def test_a_restore_not_judged_makes_integrity_unknown(self):
+        for st in ("resolve", "attach", "mount", "verify"):
+            with self.subTest(st):
+                step = good_step()
+                step["events"].append({"kind": "restore", "volume": "v002", "name": "st000009", "target": "vr099", "result": "unknown", "step": st, "detail": "EIO"})
+                code, checks = run(step)
+                # Integrity judged nothing for it; the unknown outcome itself is a REFUSALS finding.
+                self.assertEqual(checks["STORM-INT"]["verdict"], sc.UNKNOWN, checks["STORM-INT"])
+                self.assertIn("vr099", checks["STORM-INT"]["detail"])
+                self.assertEqual(checks["REFUSALS"]["verdict"], sc.FAIL, checks["REFUSALS"])
+                self.assertEqual(code, 1)
+
+    def test_the_final_check_must_cover_every_volume(self):
+        code, checks = run(good_step(), final_volumes=1)
+        self.assertOnly(checks, "STORM-INT", sc.UNKNOWN)
+        code, checks = run(good_step(), final_unknown=1)
+        self.assertOnly(checks, "STORM-INT", sc.UNKNOWN)
+        self.assertEqual(code, 3)
+
+    def test_rss_that_grows_then_flattens_passes(self):
+        step = good_step()
+        for k, s in enumerate(step["samples"]):  # +18 MiB/h for the first half, then flat: a warm cache, not a leak
+            s["holders"]["v001"]["rss_bytes"] = (40 + min(k, 180) * 0.05) * MIB
+        code, checks = run(step)
+        self.assertEqual(checks["RSS-GROWTH"]["verdict"], sc.PASS, checks["RSS-GROWTH"])
 
     def test_stuck_operation_fails_the_stall_line(self):
         step = good_step()

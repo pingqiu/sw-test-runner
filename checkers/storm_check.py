@@ -5,12 +5,14 @@ Inputs, all files the storm's actions wrote on the host:
   --samples  v3_vs_sample's samples (JSON lines)
   --ledgers  the directory of the guests' ledgers (<volume>.jsonl)
   --budgets  the step's budget lines (JSON, see BUDGET_KEYS)
-  --final-failed / --final-volumes  v3_vs_guest verify's not-ok and total counts
+  --final-refused / --final-unknown / --final-volumes  v3_vs_guest verify's
+             counts: volumes that returned other data, volumes not checked,
+             volumes checked
 
 Every check answers PASS, FAIL or UNKNOWN. UNKNOWN is never a PASS: a window with
 fewer than min_samples values, or an input that is missing, judges nothing.
-The result is one JSON object on stdout; the exit code is 1 when any check
-FAILs, 2 on a bad invocation, else 0.
+The result is one JSON object on stdout. Exit codes: 0 every check PASSed,
+1 a check FAILed, 3 nothing FAILed but a check is UNKNOWN, 2 a bad invocation.
 
 Standard library only; run with python3 -I.
 """
@@ -82,20 +84,37 @@ def storm_window(events):
     return min(e["invoke"] for e in snaps), max(ends)
 
 
-def check_integrity(events, final_failed, final_volumes):
+# A restore that got past the restore command and then ended unknown judged
+# nothing about its data: a file system too corrupt to mount, or a verify that
+# died, is not a PASS.
+UNJUDGED_RESTORE_STEPS = ("resolve", "attach", "mount", "verify")
+
+
+def check_integrity(events, final, ledgers):
+    """final: the final verify's refused, unknown and volumes counts (None
+    when not given); ledgers: the number of guest ledgers (volumes that
+    acknowledged writes)."""
     restores = [e for e in events if e.get("kind") == "restore"]
     bad = [e for e in restores if e.get("result") == "refused" and e.get("step", "verify") == "verify"]
     ok = [e for e in restores if e.get("result") == "ok"]
+    unjudged = [e for e in restores if e.get("result") == "unknown" and e.get("step", "verify") in UNJUDGED_RESTORE_STEPS]
     if bad:
         return verdict(False, len(bad), 0, "restores that do not hold their source's acknowledged writes: %s" %
                        ", ".join("%s<-%s@%s" % (e.get("target"), e.get("volume"), e.get("name")) for e in bad[:10]))
-    if final_failed is not None and final_failed > 0:
-        return verdict(False, final_failed, 0, "volumes that do not hold their guest's acknowledged writes at the end")
-    if final_failed is None or not final_volumes:
+    if final is not None and final["refused"] > 0:
+        return verdict(False, final["refused"], 0, "volumes that do not hold their guest's acknowledged writes at the end")
+    if unjudged:
+        return unknown("restores not judged: %s" % ", ".join("%s<-%s@%s %s: %s" % (e.get("target"), e.get("volume"), e.get("name"), e.get("step", "verify"),
+                                                                                (e.get("detail") or "")[:80]) for e in unjudged[:10]))
+    if final is None:
         return unknown("the final ledger check's counts were not given")
+    if final["unknown"] > 0:
+        return unknown("%d volumes could not be checked at the end" % final["unknown"])
+    if final["volumes"] != ledgers:
+        return unknown("the final check covered %d volumes; %d guests acknowledged writes" % (final["volumes"], ledgers))
     if not ok:
         return unknown("no restore was verified")
-    return verdict(True, len(ok), 0, "%d restores verified, %d volumes verified at the end" % (len(ok), final_volumes))
+    return verdict(True, len(ok), 0, "%d restores verified, %d volumes verified at the end" % (len(ok), final["volumes"]))
 
 
 def ledger_records(ledgers):
@@ -226,31 +245,35 @@ def check_samples(samples, window, b):
     return out
 
 
+def slope(points):
+    """Least-squares slope of (hours, MiB) points; 0 with fewer than two."""
+    if len(points) < 2:
+        return 0.0
+    mt = sum(t for t, _ in points) / len(points)
+    my = sum(y for _, y in points) / len(points)
+    den = sum((t - mt) ** 2 for t, _ in points)
+    return sum((t - mt) * (y - my) for t, y in points) / den if den else 0.0
+
+
 def rss_growth(rss, b):
     """A holder's RSS is unbounded when, after the first fifth (warm-up), its
-    least-squares slope is above the line AND its last quarter is above every
-    earlier quarter (no plateau)."""
+    least-squares slope is above the line AND its slope over the last quarter
+    is still above half the line (it has not flattened)."""
     worst = None
     for vol, xs in rss.items():
         xs = xs[len(xs) // 5:]
         if len(xs) < 8:
             continue
         t0 = xs[0][0]
-        ts = [(t - t0) / 3.6e12 for t, _ in xs]  # hours
-        ys = [y for _, y in xs]
-        mt, my = sum(ts) / len(ts), sum(ys) / len(ys)
-        den = sum((t - mt) ** 2 for t in ts)
-        slope = sum((t - mt) * (y - my) for t, y in zip(ts, ys)) / den if den else 0.0
-        q = len(ys) // 4
-        last, earlier = ys[3 * q:], [ys[i * q:(i + 1) * q] for i in range(3)]
-        rising = all(min(last) > max(e) for e in earlier if e)
-        if worst is None or slope > worst[1]:
-            worst = (vol, slope, rising)
+        pts = [((t - t0) / 3.6e12, y) for t, y in xs]  # hours, MiB
+        overall, late = slope(pts), slope(pts[3 * len(pts) // 4:])
+        growing = overall > b["rss_slope_mib_h_max"] and late > b["rss_slope_mib_h_max"] / 2
+        if worst is None or (growing, overall) > (worst[3], worst[1]):
+            worst = (vol, overall, late, growing)
     if worst is None:
         return unknown("too few RSS samples after warm-up")
-    vol, slope, rising = worst
-    return verdict(not (slope > b["rss_slope_mib_h_max"] and rising), slope, b["rss_slope_mib_h_max"],
-                   "%s%s" % (vol, " rising past every earlier quarter" if rising else ""))
+    vol, overall, late, growing = worst
+    return verdict(not growing, {"overall_mib_h": overall, "late_mib_h": late}, b["rss_slope_mib_h_max"], vol)
 
 
 def host_cpu(ticks, b):
@@ -290,7 +313,8 @@ def main(argv):
     ap.add_argument("--samples", required=True)
     ap.add_argument("--ledgers", required=True)
     ap.add_argument("--budgets", required=True)
-    ap.add_argument("--final-failed", type=int)
+    ap.add_argument("--final-refused", type=int)
+    ap.add_argument("--final-unknown", type=int)
     ap.add_argument("--final-volumes", type=int)
     a = ap.parse_args(argv)
     with open(a.budgets, encoding="utf-8") as f:
@@ -301,7 +325,10 @@ def main(argv):
         return 2
     events, samples, ledgers = jsonl(a.events), jsonl(a.samples), ledger_records(a.ledgers)
     window = storm_window(events)
-    checks = {"STORM-INT": check_integrity(events, a.final_failed, a.final_volumes)}
+    final = None
+    if None not in (a.final_refused, a.final_unknown, a.final_volumes):
+        final = {"refused": a.final_refused, "unknown": a.final_unknown, "volumes": a.final_volumes}
+    checks = {"STORM-INT": check_integrity(events, final, len(ledgers))}
     if window is None:
         u = unknown("no snapshot in the event record")
         checks.update({"WRITE-P99": u, "WRITE-P999": u})
@@ -313,7 +340,9 @@ def main(argv):
     checks["MASTER-RESTART"] = check_master(events, b)
     checks.update(check_samples(samples, window, b))
     print(json.dumps({"step": b.get("step"), "window": window, "checks": checks}, sort_keys=True))
-    return 1 if any(c["verdict"] == FAIL for c in checks.values()) else 0
+    if any(c["verdict"] == FAIL for c in checks.values()):
+        return 1
+    return 3 if any(c["verdict"] == UNKNOWN for c in checks.values()) else 0
 
 
 if __name__ == "__main__":

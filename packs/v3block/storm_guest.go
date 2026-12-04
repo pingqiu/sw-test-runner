@@ -142,6 +142,13 @@ func v3VsGuest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			stdout, stderr, code, err := node.RunRoot(ctx, fmt.Sprintf("%s verify --dir %s --ledger %s", shellQuote(bin), shellQuote(mountOf(root, v)), shellQuote(ledgerOf(v))))
 			return guestVerifyOutcome(stdout, stderr, code, err)
 		})
+		// The checkers need a volume that returned other data (refused: a
+		// FAIL) apart from one that could not be checked (unknown).
+		refused, unknown := guestVerifyCounts(outs)
+		if act.SaveAs != "" {
+			actx.Vars[act.SaveAs+"_refused"], actx.Vars[act.SaveAs+"_unknown"] = strconv.Itoa(refused), strconv.Itoa(unknown)
+			actx.Vars[act.SaveAs+"_volumes"] = strconv.Itoa(len(outs))
+		}
 		return report(actx, act, "v3_vs_guest verify", outs)
 	default:
 		return nil, fmt.Errorf("v3_vs_guest: mode %q is run or verify", mode)
@@ -189,4 +196,18 @@ func guestVerifyOutcome(stdout, stderr string, code int, err error) outcome {
 	default:
 		return outcome{Result: "unknown", Detail: "verify: code " + strconv.Itoa(code) + " " + setFirstLine(stderr)}
 	}
+}
+
+// guestVerifyCounts counts the volumes a verify refused and the ones it
+// could not check.
+func guestVerifyCounts(outs []outcome) (refused, unknown int) {
+	for _, o := range outs {
+		switch o.Result {
+		case "refused":
+			refused++
+		case "unknown":
+			unknown++
+		}
+	}
+	return refused, unknown
 }
