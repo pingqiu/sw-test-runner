@@ -23,6 +23,20 @@
 # product_head, runner_src, runner_head, weed (+ weed_sha256 for store=local).
 # Every run needs a fresh work directory; work is kept as evidence.
 #
+# Stated limits of the verdict (what a PASS does not cover):
+#   - The ledgers survive a guest's death, not the host's: a host crash can
+#     lose ledger lines in the page cache, and such a run judges nothing.
+#   - A supervisor that hangs in the kernel is bounded last by its action's
+#     timeout; its exit 6 (not terminal) means no final verify judges it. A
+#     guest start that completes after its supervisor exited is outside the
+#     supervisor's reach (teardown's residue sweep still finds its process).
+#   - Samples are point-in-time readings; an HTTP read is cut at its
+#     deadline, and a peer slower than that leaves that sample null.
+#   - Teardown signals only processes whose pid and start time it recorded;
+#     anything else of the run's binaries is reported as residue, not stopped.
+#   - The verify reads the image's names without following symlinks; it is
+#     not a sandbox against a concurrent writer of the restored image.
+#
 #   swblock run -env product_src=/path/seaweed-block -env product_head=<40hex> \
 #     -env runner_src=$PWD -env runner_head=<40hex> -env weed=/path/weed -env weed_sha256=<64hex> \
 #     -env work=/root/storm-25 -env count=25 scenarios/v3block/storm.yaml
@@ -437,14 +451,18 @@ phases:
           # directory. A process whose executable cannot be read (not gone,
           # not a kernel thread or zombie) leaves the residue unknown.
           left=""; unread=""
-          for d in /proc/[0-9]*; do
+          P=${PROC_ROOT:-/proc}
+          for d in "$P"/[0-9]*; do
             exe=$(readlink "$d/exe" 2>/dev/null) || {
-              [ -e "$d" ] || continue
-              c=$(tr -d '\000' < "$d/cmdline" 2>/dev/null)
-              [ -n "$c" ] || continue
-              unread="$unread ${d#/proc/}"; continue
+              [ -e "$d" ] || continue                          # gone since the listing
+              if c=$(tr -d '\000' < "$d/cmdline" 2>/dev/null); then
+                [ -n "$c" ] || continue                        # read, and empty: a kernel thread or a zombie
+              elif [ ! -e "$d" ]; then
+                continue                                       # gone while it was read
+              fi
+              unread="$unread ${d#"$P"/}"; continue           # neither its executable nor its command line read
             }
-            case "$exe" in "$WORK"/*) left="$left ${d#/proc/}:$exe" ;; esac
+            case "$exe" in "$WORK"/*) left="$left ${d#"$P"/}:$exe" ;; esac
           done
           [ -z "$left" ] || { echo "processes of the run remain:$left" >&2; rc=1; }
           [ -z "$unread" ] || { echo "processes whose executable could not be read (residue unknown):$unread" >&2; rc=1; }

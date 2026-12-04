@@ -3,9 +3,11 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -130,4 +132,25 @@ func TestStormScenarioRunsItsLoadInOneParallelPhase(t *testing.T) {
 		return
 	}
 	t.Fatal("no storm phase")
+}
+
+// stormScenario is storm.yaml as the engine reads it.
+func stormScenario(t *testing.T) *tr.Scenario {
+	t.Helper()
+	s, err := tr.ParseFile("../../scenarios/v3block/storm.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The scenario's defaults pass the driver's own spare predicate.
+func TestStormScenarioSparesMatchTheDriversPredicate(t *testing.T) {
+	s := stormScenario(t)
+	storm, _ := strconv.Atoi(s.Env["storm_seconds"])
+	every, _ := strconv.Atoi(s.Env["restore_every_seconds"])
+	spares, _ := strconv.Atoi(s.Env["spares"])
+	if need := stormSparesNeeded(storm, time.Duration(every)*time.Second); spares < need {
+		t.Fatalf("default spares %d; the driver needs %d for %d s every %d s", spares, need, storm, every)
+	}
 }
