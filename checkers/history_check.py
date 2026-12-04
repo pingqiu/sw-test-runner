@@ -552,7 +552,9 @@ code is 0 only when every checker passes.
       in at most RG_MAX_UNREAD_FRACTION of its active samples, and every
       holder and volume owes its identity or listing read in at most that
       fraction of its samples; a positively stopped holder or absent volume
-      owes nothing (the sample's state). coverage.unread reports, per
+      owes nothing (the sample's state); a sweep whose enumeration of the
+      holders failed (RESOURCE_ENUMERATION_KIND) is owed beyond that
+      fraction of the sweeps too. coverage.unread reports, per
       owner lifetime and value unread, the count and fraction over the
       whole span and over its last 8 h (the late slope's window): report
       only, the rule is the whole span's. A soak a cap ended is capped
@@ -5835,6 +5837,17 @@ def rg(recs):
     # Every owner the sampler saw active owes its evidence; one owner's
     # series prove nothing for another's.
     uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp), cblock)
+    # The enumeration of the holders: a sweep whose ledger read failed is
+    # owed too (the holders it could not name).
+    ekind = getattr(PRODUCT, 'RESOURCE_ENUMERATION_KIND', None)
+    sweeps = {(r.get('result') or {}).get('tick') for r in samples}
+    failed_enum = sum(1 for r in samples if ekind and (r.get('result') or {}).get('kind') == ekind)
+    if failed_enum:
+        what = 'the holders\' enumeration (%s) unread in %d of %d sweep(s)' % (ekind, failed_enum, len(sweeps))
+        if failed_enum > RG_MAX_UNREAD_FRACTION * len(sweeps):
+            uncovered.append((ekind, what + ': not covered'))
+        else:
+            tolerated.append(what + ' (tolerated: at most %g%%)' % (RG_MAX_UNREAD_FRACTION * 100))
     # The coverage behind the verdict: per series name, the judged series and
     # their owners, and the series too short to judge; and what the run does
     # not sample at all.

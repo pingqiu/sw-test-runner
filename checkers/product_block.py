@@ -1453,6 +1453,11 @@ RESOURCE_STATE_FIELD, RESOURCE_UNREAD_FIELD = 'state', 'unread'
 # whose stopped_by is one of RESOURCE_CAPPED_STOPS was ended by its own hard
 # bound (v3_op_session: "the session bound").
 RESOURCE_END_VERB = 'resource_sampling_end'
+# The sampler's enumeration of the holders (the run's ownership ledger): a
+# sample of this kind records a sweep whose enumeration failed. A run whose
+# enumeration went unread in more than RG's tolerated fraction of its sweeps
+# is not covered (the holders it could not name are owed too).
+RESOURCE_ENUMERATION_KIND = 'ledger'
 RESOURCE_CAPPED_STOPS = ('the session bound',)
 # What the sampler does not sample, each with why: a growth there goes
 # unseen, and RG names it "not covered by this run".

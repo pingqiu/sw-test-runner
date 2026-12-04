@@ -24,7 +24,9 @@ package v3block
 //     volume has no directory (not created, or deleted).
 //
 // A value not read is null, its why in the record's absent map: never a
-// zero. Each sample says what the sampler saw (state): a holder active (its
+// zero. A failed read of the ledger is a record of kind ledger (state
+// unread), and each holder the last read named is recorded unread: a holder
+// never drops out of the samples because its enumeration failed. Each sample says what the sampler saw (state): a holder active (its
 // identity holds), stopped (its owned process positively not there: not in
 // the ledger, not its port's listener, its pid reused or gone) or unread
 // (its identity not read); a volume active (its directory listed), absent
@@ -262,6 +264,7 @@ type sampler struct {
 	names                    []string
 	byServer                 map[string]sampleHolder
 	client                   string
+	expected                 []sampleHolder // the holders the last read of the ledger named
 }
 
 // run is one bounded command of a sample, under the sweep's context: a
@@ -312,10 +315,26 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 				holders = append(holders, h)
 			}
 		}
+		s.expected = holders
 	} else {
-		res := map[string]any{"kind": "ledger", "tick": tick, "why": fmt.Sprintf("the ownership ledger %s: exit %d %v %s", s.ledger, code, err, firstLine(stderr))}
+		why := fmt.Sprintf("the ownership ledger %s: exit %d %v %s", s.ledger, code, err, firstLine(stderr))
+		res := map[string]any{"kind": "ledger", "tick": tick, "state": "unread", "why": why}
 		if err := s.observe("", res); err != nil {
 			return err
+		}
+		// The holders the last read of the ledger named stay owed: each is
+		// recorded unread (its identity not read), never dropped.
+		for _, h := range s.expected {
+			res := map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume, "state": "unread",
+				"unread": []string{}, "sidecars": map[string]any{}}
+			absent := map[string]any{}
+			for _, k := range sampleFields {
+				res[k], absent[k] = nil, "not read: the ownership ledger was not read ("+why+")"
+			}
+			res["absent"] = absent
+			if err := s.observe(h.volume, res); err != nil {
+				return err
+			}
 		}
 	}
 	for _, h := range holders {
