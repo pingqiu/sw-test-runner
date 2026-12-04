@@ -1590,3 +1590,40 @@ func TestSessionUnmeasuredIsNullNotADefault(t *testing.T) {
 		t.Fatalf("per_step end %v", end)
 	}
 }
+
+// plan_seconds, the session's planned duration: no new round starts once
+// it has passed since the session began (the round in progress finishes);
+// the session then ends ok, stopped_by "planned duration", with the rounds
+// run and how many steps were not run. session_seconds stays the hard
+// bound (its expiry is still unknown); plan_seconds must be below it.
+func TestSessionPlannedDurationStop(t *testing.T) {
+	defer func(f func() time.Time) { sessionNow = f }(sessionNow)
+	base, calls := time.Now(), 0
+	// The clock as the step reads it: the session's start, then each new
+	// round's check, 45 s apart.
+	sessionNow = func() time.Time { calls++; return base.Add(time.Duration(calls-1) * 45 * time.Second) }
+	out, recs, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a",
+		"round_steps": "e b", "rounds": "10", "plan_seconds": "100", "session_seconds": "3600"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionWant(t, sessionTrace(recs, false), []string{"step a", "step e", "step b", "step e", "step b"})
+	end := sessionLast(t, recs, "session_end")
+	if out["value"] != tr.OutcomeOK || end["outcome"] != tr.OutcomeOK || end["stopped_by"] != "planned duration" || end["rounds_run"] != float64(2) ||
+		end["not_run_count"] != float64(16) || end["plan_seconds"] != float64(100) {
+		t.Fatalf("value %v end %v", out, end)
+	}
+	// Every step run: stopped_by says so.
+	sessionNow = time.Now
+	_, recs, err = sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "plan_seconds": "100", "session_seconds": "3600"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end := sessionLast(t, recs, "session_end"); end["stopped_by"] != "all steps" || end["not_run_count"] != float64(0) {
+		t.Fatalf("end %v", end)
+	}
+	// plan_seconds at or above the hard bound: refused.
+	if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"plan_seconds": "3600", "session_seconds": "3600"})); err == nil {
+		t.Fatal("plan_seconds not below session_seconds: not refused")
+	}
+}

@@ -158,6 +158,8 @@ var (
 		t := time.NewTicker(d)
 		return t.C, t.Stop
 	}
+	// sessionNow is the clock of the planned duration (plan_seconds).
+	sessionNow = time.Now
 	// sessionEvent, when set (tests), is told of each driver event: "started"
 	// or "skipped" with the tick, "done" with the checkpoint's name.
 	sessionEvent func(kind, what string)
