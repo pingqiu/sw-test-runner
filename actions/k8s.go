@@ -21,42 +21,63 @@ func getK8sNode(ctx context.Context, actx *tr.ActionContext, nodeName string) (*
 	if err != nil {
 		return nil, "", err
 	}
-	return node, kubectlOn(ctx, actx, nodeName, node), nil
+	kctl, _ := kubectlOn(actx, nodeName, func(cmd string) (int, error) {
+		_, _, code, err := node.Run(ctx, cmd)
+		return code, err
+	})
+	return node, kctl, nil
 }
 
-// getK8sProbe is getK8sNode for a wait handler's probes (probeNode).
-func getK8sProbe(ctx context.Context, actx *tr.ActionContext, nodeName string) (probeRunner, string, error) {
+// getK8sProbe is getK8sNode for a wait handler's probes (probeNode): its
+// discovery runs under the handler's within w (runWithin), and a discovery
+// that within ended is errWithinEnded, never cached.
+func getK8sProbe(w context.Context, actx *tr.ActionContext, nodeName string) (probeRunner, string, error) {
 	node, err := probeNode(actx, nodeName)
 	if err != nil {
 		return nil, "", err
 	}
-	return node, kubectlOn(ctx, actx, nodeName, node), nil
+	kctl, err := kubectlOn(actx, nodeName, func(cmd string) (int, error) {
+		_, _, code, err := runWithin(w, node, cmd)
+		return code, err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return node, kctl, nil
 }
 
-// kubectlOn is the node's kubectl command, found once and cached.
-func kubectlOn(ctx context.Context, actx *tr.ActionContext, nodeName string, node probeRunner) string {
+// kubectlOn is the node's kubectl command, found once and cached; run is
+// one discovery command (its exit code). A run that ends with
+// errWithinEnded ends the discovery: nothing is cached.
+func kubectlOn(actx *tr.ActionContext, nodeName string, run func(cmd string) (int, error)) (string, error) {
 	cacheKey := "__kubectl_" + nodeName
 	if cached := actx.Vars[cacheKey]; cached != "" {
-		return cached
+		return cached, nil
 	}
 
 	// Try kubectl first.
-	_, _, code, _ := node.Run(ctx, "which kubectl 2>/dev/null")
+	code, err := run("which kubectl 2>/dev/null")
+	if errors.Is(err, errWithinEnded) {
+		return "", err
+	}
 	if code == 0 {
 		actx.Vars[cacheKey] = "kubectl"
-		return "kubectl"
+		return "kubectl", nil
 	}
 
 	// Try k3s kubectl (needs sudo on most installs).
-	_, _, code, _ = node.Run(ctx, "sudo k3s kubectl version --client 2>/dev/null")
+	code, err = run("sudo k3s kubectl version --client 2>/dev/null")
+	if errors.Is(err, errWithinEnded) {
+		return "", err
+	}
 	if code == 0 {
 		actx.Vars[cacheKey] = "sudo k3s kubectl"
-		return "sudo k3s kubectl"
+		return "sudo k3s kubectl", nil
 	}
 
 	// Fallback.
 	actx.Vars[cacheKey] = "kubectl"
-	return "kubectl"
+	return "kubectl", nil
 }
 
 // RegisterK8sActions registers Kubernetes/operator actions.
@@ -187,7 +208,17 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_wait_condition: %w", err)
 	}
-	node, kctl, err := getK8sProbe(ctx, actx, act.Node)
+	// The within clock starts before kubectl's discovery, which runs under
+	// it like every probe.
+	wctx, wcancel := context.WithTimeout(ctx, timeout)
+	defer wcancel()
+	node, kctl, err := getK8sProbe(wctx, actx, act.Node)
+	if errors.Is(err, errWithinEnded) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("kubectl_wait_condition: gave up after %s (within) in kubectl's discovery", timeout)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_wait_condition: %w", err)
 	}
@@ -212,8 +243,6 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 
 	// Every probe runs under within (runWithin): a kubectl still running
 	// when within ends is abandoned, its answer never the condition.
-	wctx, wcancel := context.WithTimeout(ctx, timeout)
-	defer wcancel()
 	value := ""
 	for {
 		stdout, _, code, err := runWithin(wctx, node, cmd)
@@ -370,7 +399,17 @@ func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
 	}
-	node, kctl, err := getK8sProbe(ctx, actx, act.Node)
+	// The within clock starts before kubectl's discovery, which runs under
+	// it like the rollout probe.
+	wctx, wcancel := context.WithTimeout(ctx, within)
+	defer wcancel()
+	node, kctl, err := getK8sProbe(wctx, actx, act.Node)
+	if errors.Is(err, errWithinEnded) {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("kubectl_rollout_status: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("kubectl_rollout_status: gave up after %s (within) in kubectl's discovery", within)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
 	}
@@ -382,8 +421,6 @@ func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 
 	// The probe runs under within too (runWithin): kubectl's own --timeout
 	// is within, and an answer after it is never a rollout.
-	wctx, wcancel := context.WithTimeout(ctx, within)
-	defer wcancel()
 	stdout, stderr, code, err := runWithin(wctx, node, cmd)
 	if errors.Is(err, errWithinEnded) {
 		if ctx.Err() != nil {
