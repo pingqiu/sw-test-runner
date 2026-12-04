@@ -49,6 +49,7 @@ type vsVolume struct {
 	Hosts    [2]setVsHost        `json:"hosts"` // [0] the first placement, [1] the move target
 	Cur      int                 `json:"cur"`   // index of the host serving now
 	PID      string              `json:"pid,omitempty"`
+	PIDStart string              `json:"pid_start,omitempty"` // the holder's start time (owned.go): only that process is signalled
 	Epoch    uint64              `json:"epoch,omitempty"`
 	Expect   map[string][]string `json:"expect,omitempty"`  // lba -> the sha256 values the block may hold
 	Deleted  map[string]bool     `json:"deleted,omitempty"` // snapshots deleted by an earlier step
@@ -463,7 +464,7 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
 		return outcome{Checked: checked, Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
 	}
-	v.PID = pid
+	v.PID, v.PIDStart = pid, ownedStart(ctx, node, pid)
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
@@ -1206,9 +1207,14 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
-	outs := s.forEach(ctx, s.selectVolumes(act), func(ctx context.Context, v *vsVolume) outcome {
+	stop := func(ctx context.Context, v *vsVolume) outcome {
 		_ = setNvmeDisconnect(ctx, node, v.NQN)
-		if v.PID != "" {
+		if v.PID != "" && v.PIDStart != "" {
+			// Only the process the run started at that time: a reused pid is never signalled.
+			if why := stopOwned(ctx, node, v.PID, v.PIDStart, 15*time.Second); why != "" {
+				return outcome{Result: "unknown", Detail: why}
+			}
+		} else if v.PID != "" {
 			if why := stopPID(ctx, node, v.PID, "TERM", 15*time.Second); why != "" {
 				if why = stopPID(ctx, node, v.PID, "KILL", 10*time.Second); why != "" {
 					return outcome{Result: "unknown", Detail: why}
@@ -1219,7 +1225,16 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 			return outcome{Result: "unknown", Detail: "NVMe connection remains"}
 		}
 		return outcome{Result: "ok"}
-	})
+	}
+	outs := s.forEach(ctx, s.selectVolumes(act), stop)
+	// Every spare a restore started (v3_vs_storm) is the run's too.
+	for i := range s.Spares {
+		if t := &s.Spares[i]; t.PID != "" {
+			o := stop(ctx, t)
+			o.Volume = t.Name
+			outs = append(outs, o)
+		}
+	}
 	// Independently enumerate the whole run, including daemons whose launch
 	// reply was lost before their PID reached the state. Residue is never PASS.
 	sum := sha256.Sum256([]byte(s.Root))

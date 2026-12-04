@@ -132,7 +132,7 @@ func v3VsGuest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			cmd := guestRunCommand(bin, mountOf(root, v), ledgerOf(v), v.Name, seed+int64(index[v.Name]), secs, flags)
 			_, stderr, code, err := node.RunRoot(ctx, cmd)
 			if err != nil || code != 0 {
-				return outcome{Result: "unknown", Detail: fmt.Sprintf("guest: code %d %s %v", code, setFirstLine(stderr), err)}
+				return outcome{Result: "unknown", Detail: fmt.Sprintf("guest: %s (code %d) %s %v", guestRunExit(code), code, setFirstLine(stderr), err)}
 			}
 			return outcome{Result: "ok"}
 		})
@@ -210,4 +210,22 @@ func guestVerifyCounts(outs []outcome) (refused, unknown int) {
 		}
 	}
 	return refused, unknown
+}
+
+// guestRunExit names a stormguest run exit code (cmd/stormguest).
+func guestRunExit(code int) string {
+	switch code {
+	case 1:
+		return "an operation failed"
+	case 2:
+		return "refused before it wrote anything (configuration, or a ledger on the tested file system)"
+	case 4:
+		return "interrupted before the planned duration"
+	case 5:
+		return "killed past its bound and reaped (an operation never returned)"
+	case 6:
+		return "killed but not reaped: its ledger may still grow"
+	default:
+		return "ended"
+	}
 }

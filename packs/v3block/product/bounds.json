@@ -1645,6 +1645,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "owned.go: stopOwned 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "owned.go: stopOwned 200 * time.Millisecond",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
     "id": "r4-node-loss.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
@@ -2170,11 +2180,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "storm.go: (*stormRun).restartMaster 10 * time.Second",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "storm.go: (*stormRun).restartMaster 30 * time.Second",
     "value": "30s",
     "basis": "unmeasured"
@@ -2190,14 +2195,24 @@
     "basis": "unmeasured"
   },
   {
-    "id": "storm.go: (*stormRun).stopSpare 10 * time.Second",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "storm.go: (*stormRun).stopSpare 15 * time.Second",
     "value": "15s",
     "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).unmount 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormSparesNeeded (time.Duration(secs) * time.Second + every - 1) / every",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
   },
   {
     "id": "storm.go: v3VsStorm 100 * time.Millisecond",
@@ -2207,6 +2222,11 @@
   {
     "id": "storm.go: v3VsStorm 30 * time.Second",
     "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 5 * time.Minute",
+    "value": "5m0s",
     "basis": "unmeasured"
   },
   {
@@ -2220,6 +2240,11 @@
     "basis": "param: restore_every_seconds"
   },
   {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"start_after_seconds\"), 0)) * time.Second",
+    "value": "derived",
+    "basis": "param: start_after_seconds"
+  },
+  {
     "id": "storm.go: v3VsStorm time.Duration(secs) * time.Second",
     "value": "derived",
     "basis": "param: duration_seconds"
@@ -2227,26 +2252,6 @@
   {
     "id": "storm_guest.go: v3VsMount 5 * time.Second",
     "value": "5s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "storm_sample.go: stormSampler string timeout= b=json.load(urllib.request.urlopen(\"http://%s/status/durable?volume=%s\"%(h[\"status\"],h[\"volume\"]),timeout=2))",
-    "value": "2s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "storm_sample.go: stormSampler string timeout= txt=urllib.request.urlopen(filer,timeout=2).read().decode()",
-    "value": "2s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "storm_sample.go: stormSampler string unclassified start=time.monotonic(); n=0; c0,i0=cpu()",
-    "value": "0,0,0",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "storm_sample.go: stormSampler string unclassified time.sleep(max(0.0,start+n*every-time.monotonic()))",
-    "value": "0.0",
     "basis": "unmeasured"
   },
   {
@@ -3106,6 +3111,11 @@
   },
   {
     "id": "volset.go: v3VsStop 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: v3VsStop 15 * time.Second #2",
     "value": "15s",
     "basis": "unmeasured"
   },

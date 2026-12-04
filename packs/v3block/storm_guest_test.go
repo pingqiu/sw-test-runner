@@ -57,3 +57,12 @@ func TestGuestVerifyCountsKeepRefusedApartFromUnknown(t *testing.T) {
 		t.Fatalf("refused %d unknown %d", r, u)
 	}
 }
+
+// Every guest exit is named in the outcome.
+func TestGuestRunExitNamesEachCode(t *testing.T) {
+	for code, want := range map[int]string{1: "failed", 2: "refused", 4: "interrupted", 5: "reaped", 6: "not reaped"} {
+		if got := guestRunExit(code); !strings.Contains(got, want) {
+			t.Fatalf("code %d: %q", code, got)
+		}
+	}
+}
