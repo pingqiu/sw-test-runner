@@ -807,6 +807,28 @@ class C5RacedObservation(unittest.TestCase):
             obs[1]['result']['holder']['last_pass'] = {'atNs': 10 ** 18, 'headGen': gen_after}
         return hc.check(dump(recs))['C5']
 
+    def test_an_excess_count_names_the_later_race_before_the_binding(self):
+        # review round 5 P2-1: HEAD +2, the holder counting 3 (more than the rise). The later observation's
+        # bracket is checked before the binding-only phrase, as for an equal count: a missing, a malformed
+        # or a moving read before its HEAD keeps its own race cause and never the binding phrase.
+        nb = 'not bound: the product does not bind a HEAD generation to its writer'
+        for name, kw, cause in (
+                ('missing', {}, 'its counters before HEAD are not typed evidence (not recorded)'),
+                ('malformed', {'mutate_after': lambda r: r.update(holder_pre='p1')}, 'its counters before HEAD are not typed evidence'),
+                ('moving', {'pre_after': {'clean-end': 2}}, 'its counters moved across its HEAD read')):
+            v = self.pair({}, {}, {'clean-end': 3}, **kw)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (name, v))
+            found = ' '.join(v['findings'])
+            self.assertIn('raced its own HEAD read', found, name)
+            self.assertIn(cause, found, name)
+            self.assertNotIn(nb, found, name)
+        # the clean-bracket twin: the same excess count, the later bracket typed and equal: binding-only
+        v = self.pair({}, {}, {'clean-end': 3}, pre_after={'clean-end': 3})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        found = ' '.join(v['findings'])
+        self.assertIn('consistent with the holder (3 counted HEAD writes: clean-end +3)', found)
+        self.assertIn(nb, found)
+
     def test_red_gen_plus_2_with_equal_bracketed_counters_is_still_a_violation(self):
         v = self.pair({'clean-end': 1}, {'clean-end': 1}, {'clean-end': 1})
         self.assertEqual(v['verdict'], 'FAIL', v)
@@ -7127,6 +7149,17 @@ class BaselineBackground(unittest.TestCase):
         post = holder_rec()
         post['unknown_outcome'] = {'clean-end': 1}
         self.unknown(self.c5(before, bg_obs(post, post)), 'unknown-outcome')
+
+    def test_a_files_only_change_is_an_unexplained_listing_not_a_binding_gap(self):
+        # review round 5 P2-2: HEAD 20 -> 20, counters unchanged, maintenance running, one object added to
+        # the listing: there is no generation to bind, so the line names an unexplained listing change and
+        # never the binding phrase; beside it, the HEAD-rise twin is the binding gap
+        before = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        after = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        v = self.c5(before, after, gen=(20, 20), files=(FILES, FILES + ['pool/0/9-intruder']))
+        self.unknown(v, 'unexplained listing change')
+        self.assertNotIn('not bound: the product does not bind a HEAD generation to its writer', v['findings'][0])
+        self.not_credited(self.c5(before, after, gen=(20, 21)), 'maintenance')   # the HEAD-rise twin: inner 0 + 1
 
     def test_zero_counters_with_maintenance_running_and_one_generation_is_unknown(self):
         # the review's first control: no counter moved (inner = outer = 0), a pass merely in progress, one
