@@ -5785,8 +5785,10 @@ def _rg_load_matched(t0, t1, counts):
     midpoint; the late hours the full hours of its last RG_LATE_H (the late
     slope's window, after the warm-up). A kind drove the early hours when its median there is
     above 0; each late hour must carry at least RG_LOAD_FRACTION of that
-    median, for every driving kind. No full early or late hour, or no kind
-    driving the early hours, is no comparison: not ok."""
+    median, for every driving kind. No kind driving the early hours while
+    the run had load before the late window (a load that ended) is a late
+    window lighter than the early hours; no load at all, or no full early
+    or late hour, is no comparison: not ok either way."""
     early = list(range(int(math.ceil(t0 + RG_WARMUP_H)), int(math.floor(t0 + (t1 - t0) / 2.0))))
     late = list(range(int(math.ceil(max(t1 - RG_LATE_H, t0 + RG_WARMUP_H))), int(math.floor(t1))))
     detail = {'early_hours': [early[0], early[-1]] if early else [], 'late_hours': [late[0], late[-1]] if late else [],
@@ -5799,7 +5801,14 @@ def _rg_load_matched(t0, t1, counts):
             detail['early_median'][k] = med
             detail['late_min'][k] = min(by_h.get(h, 0) for h in late)
     if not detail['early_median']:
-        return False, 'no load in its early hours (hours %d-%d): its late window not comparable' % (early[0], early[-1] + 1), detail
+        # The run's load before the late window, if any: a load that ended
+        # (before or within the early hours) leaves the late window lighter.
+        before = {k: sum(n for h, n in by_h.items() if h < late[0]) for k, by_h in counts.items()}
+        if any(before.values()):
+            return False, ('late window lighter than the early hours: no load in its early hours (hours %d-%d), the load before its '
+                           'late window (%s) ended' % (early[0], early[-1] + 1,
+                                                       ', '.join('%s %d' % (k, n) for k, n in sorted(before.items()) if n))), detail
+        return False, 'no load recorded for its hours: its late window not comparable', detail
     light = ['%s %d in hour %d against an early median of %g' % (k, counts[k].get(h, 0), h, med)
              for k, med in sorted(detail['early_median'].items()) for h in late if counts[k].get(h, 0) < RG_LOAD_FRACTION * med]
     if light:
