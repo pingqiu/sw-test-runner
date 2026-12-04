@@ -517,7 +517,9 @@ code is 0 only when every checker passes.
       RESOURCE_SAMPLE_VERB records, RESOURCE_SERIES and RESOURCE_CAP): one
       series per owner and name (a holder's rss, heap_inuse, fds, threads
       and wal; a volume's objects), its points the samples' non-null values
-      on the history's clock (a null is not a sample). The first hour of a
+      on the history's clock (a null is not a sample). A holder's owner is
+      one process lifetime (RESOURCE_LIFETIME: its name, pid and start
+      time): a restart starts a new series with its own warm-up. The first hour of a
       series is its warm-up and is not judged; a series is judged with at
       least RG_MIN_POINTS points over RG_MIN_SPAN_H hours after it, else it
       is noted not judged (too few samples). Rule slope: the least-squares
@@ -5714,6 +5716,17 @@ def _rg_windows(pts):
     return out
 
 
+def _rg_owner(res, owner_f):
+    """A series' owner: the record's owner field, and for a kind with a
+    lifetime (the reader's RESOURCE_LIFETIME) the identity it was read
+    under: '<name> pid <pid> start <start>'."""
+    owner = res.get(owner_f)
+    fields = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(res.get('kind'), ())
+    if fields and all(res.get(k) is not None for k in fields):
+        return '%s %s' % (owner, ' '.join('%s %s' % (k, res.get(k)) for k in fields))
+    return owner
+
+
 def rg(recs):
     """RG, resource growth over a soak's samples (see RG above)."""
     need = ('RESOURCE_SAMPLE_VERB', 'RESOURCE_SERIES', 'RESOURCE_CAP')
@@ -5731,7 +5744,7 @@ def rg(recs):
         for kind, owner_f, name, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
             v = res.get(field)
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
-                series.setdefault((name, res.get(owner_f)), []).append((t, v))
+                series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
         a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
         if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
             cap_samples += 1

@@ -316,6 +316,43 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 	} else {
 		miss("threads: "+p.Proc.Unread["Threads"], "threads")
 	}
+	// The endpoint reads, then the identity again: a holder replaced in
+	// between would have answered them, so their values are not credited.
+	s.endpoints(ctx, node, h, res, set, miss)
+	var again struct {
+		Proc struct {
+			PID   *int64  `json:"pid"`
+			Start *string `json:"start"`
+			Why   string  `json:"why"`
+		} `json:"proc"`
+	}
+	why := s.script(ctx, node, "proc_peak.py", &again, s.ledger, h.name, h.host.Status, "read")
+	same := why == "" && again.Proc.PID != nil && again.Proc.Start != nil && *again.Proc.PID == *p.Proc.PID && *again.Proc.Start == *p.Proc.Start
+	res["crossed"] = !same
+	if !same {
+		now := why
+		if now == "" && again.Proc.PID != nil && again.Proc.Start != nil {
+			now = fmt.Sprintf("pid %d start %s", *again.Proc.PID, *again.Proc.Start)
+		} else if now == "" {
+			now = again.Proc.Why
+		}
+		crossed := fmt.Sprintf("the holder was replaced between the reads (pid %d start %s, then %s): not credited", *p.Proc.PID, *p.Proc.Start, now)
+		for _, k := range sampleEndpointFields {
+			delete(res, k)
+			absent[k] = crossed
+		}
+		res["sidecars"] = map[string]any{}
+	}
+	return res
+}
+
+// sampleEndpointFields are the values a holder sample reads from its
+// endpoints (its status, its durable status, its store files' stat).
+var sampleEndpointFields = []string{"rss_bytes", "heap_inuse_bytes", "heap_sys_bytes", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes"}
+
+// endpoints reads a holder's memory from its status, its WAL's retained
+// span and store file from its durable status, and the store files' sizes.
+func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, res map[string]any, set func(string, any), miss func(string, ...string)) {
 	// Memory, from the holder's status.
 	var m struct {
 		Memory *struct {
@@ -349,10 +386,10 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 	switch {
 	case err != nil || code != 0:
 		miss(fmt.Sprintf("durable status: exit %d %v %s", code, err, firstLine(stderr)), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes")
-		return res
+		return
 	case json.Unmarshal([]byte(stdout), &d) != nil:
 		miss("durable status: unreadable answer", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes")
-		return res
+		return
 	}
 	var vs []int
 	for i, v := range d.Volumes {
@@ -362,7 +399,7 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 	}
 	if len(vs) != 1 {
 		miss(fmt.Sprintf("durable status: %d entries for %s", len(vs), h.volume), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes")
-		return res
+		return
 	}
 	v := d.Volumes[vs[0]]
 	switch {
@@ -375,7 +412,7 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 	}
 	if !strings.HasPrefix(v.Path, "/") {
 		miss("durable status: no store path", "store_path", "store_apparent_bytes", "store_allocated_bytes")
-		return res
+		return
 	}
 	set("store_path", v.Path)
 	files := []string{v.Path, v.Path + ".chunkmap", v.Path + ".chunkpresence"}
@@ -408,7 +445,6 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 		}
 	}
 	res["sidecars"] = sidecars
-	return res
 }
 
 // volume is one volume's sample: its objects under its store directory.

@@ -1434,6 +1434,10 @@ RESOURCE_SERIES = (
 # field of the filesystem's block size, the block size assumed when the sample
 # records none).
 RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_bytes', 'store_block_bytes', 4096)
+# A holder's series is ONE process lifetime: its name and the identity the
+# sampler verified (pid and start time). A restart starts a new series, with
+# its own warm-up: a growth one restart resets is judged per lifetime.
+RESOURCE_LIFETIME = {'holder': ('pid', 'start')}
 # What the sampler does not sample, each with why: a growth there goes
 # unseen, and RG names it "not covered by this run".
 RESOURCE_NOT_SAMPLED = (

@@ -310,9 +310,11 @@ class RGLifetimes(unittest.TestCase):
         self.assertEqual(v['verdict'], 'PASS', v)
         owners = v['coverage']['rss']['owners']
         self.assertEqual(owners, ['blockvolume-a-v01 pid 4000 start 100', 'blockvolume-a-v01 pid 4001 start 101'])
-        # The second lifetime begins at hour 12: its judged span starts at 13.
+        self.assertEqual(v['coverage']['rss']['not_judged'], 1)
+        # The second lifetime begins at hour 12: its judged span starts at 13
+        # (the sample at hour 24 is a third lifetime's first, too short).
         self.assertIn('rss blockvolume-a-v01 pid 4001 start 101: slope', ' '.join(v['findings']))
-        self.assertIn('hours 13.0-24.0', ' '.join(f for f in v['findings'] if 'rss blockvolume-a-v01 pid 4001' in f))
+        self.assertIn('hours 13.0-23.9', ' '.join(f for f in v['findings'] if 'rss blockvolume-a-v01 pid 4001' in f))
 
 
 if __name__ == '__main__':
