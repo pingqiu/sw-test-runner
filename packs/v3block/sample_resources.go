@@ -574,3 +574,13 @@ func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]
 	}
 	return res
 }
+
+// sampleWatch is the end detection's cursor (not implemented yet).
+type sampleWatch struct {
+	offset int64
+	read   int
+}
+
+func newSampleWatch(from int64, verbs []string) *sampleWatch { return &sampleWatch{offset: from} }
+
+func (w *sampleWatch) poll(path string) bool { return false }

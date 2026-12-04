@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,10 +19,10 @@ import (
 // its /status memory (holder_metrics.py) and /status/durable by its status
 // address, the store files' stat, and the filer's listings.
 type sampleNode struct {
-	mu      sync.Mutex
-	cmds    []string
-	ledger  string
-	procs   map[string]string // holder name -> proc_peak.py's "proc" object (JSON)
+	mu     sync.Mutex
+	cmds   []string
+	ledger string
+	procs  map[string]string // holder name -> proc_peak.py's "proc" object (JSON)
 	// procsAfter, when it names a holder, is proc_peak.py's answer from its
 	// second read in one sample on (the identity read again after the
 	// endpoint reads).
@@ -31,11 +32,11 @@ type sampleNode struct {
 	// context ends; cancelled counts the commands the sampler cancelled.
 	stall     bool
 	cancelled int
-	metrics map[string]string // status addr -> holder_metrics.py's answer (JSON)
-	durable map[string]string // status addr -> /status/durable (JSON)
-	stats   string            // stat's answer for the store files
-	dirs    map[string]string // volume name -> listDirs answer (JSON)
-	files   map[string]string // store dir -> listFiles answer (JSON)
+	metrics   map[string]string // status addr -> holder_metrics.py's answer (JSON)
+	durable   map[string]string // status addr -> /status/durable (JSON)
+	stats     string            // stat's answer for the store files
+	dirs      map[string]string // volume name -> listDirs answer (JSON)
+	files     map[string]string // store dir -> listFiles answer (JSON)
 }
 
 func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
@@ -507,5 +508,53 @@ func TestSampleResourcesNoBackToBackSweeps(t *testing.T) {
 	}
 	if end := sessionLast(t, recs, "resource_sampling_end"); end["samples"] != float64(1) || end["skipped_ticks"] != float64(1) {
 		t.Fatalf("end %v: one sweep, the queued tick skipped", end)
+	}
+}
+
+// The end detection keeps a cursor: each record after the step's start is
+// decoded once, a last line not yet complete is left for the next poll,
+// and the verbs seen are kept.
+func TestSampleWatchReadsEachRecordOnce(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "h.jsonl")
+	line := func(verb string) string { return `{"seq":1,"kind":"observe","verb":"` + verb + `","mono_ns":1}` + "\n" }
+	if err := os.WriteFile(p, []byte(line("a")+line("gen_coverage")+line("b")+`{"seq":4,"kind":"obs`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := newSampleWatch(0, []string{"gen_coverage", "session_end"})
+	if w.poll(p) || w.read != 3 {
+		t.Fatalf("first poll: read %d (want 3, the partial line left)", w.read)
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(`erve","verb":"session_end","mono_ns":1}` + "\n" + line("c"))
+	f.Close()
+	if !w.poll(p) || w.read != 5 {
+		t.Fatalf("second poll: read %d (want 5: each record once), both verbs seen", w.read)
+	}
+}
+
+// Over a growing history the step decodes each record after its start
+// once, not the whole prefix at each tick; resource_sampling_end records
+// how many it read.
+func TestSampleResourcesEndDetectionReadsEachRecordOnce(t *testing.T) {
+	_, recs, err := sampleRun(t, sampleHost(), nil, nil, func(h *tr.History, tick int) {
+		for i := 0; i < 20; i++ {
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "gen_step"})
+		}
+		if tick == 6 {
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "gen_coverage"})
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv"})
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sessionLast(t, recs, "resource_sampling_end")
+	read, _ := end["end_detection_records_read"].(float64)
+	// Every record but the end and resource_sampling_end itself was written after the start.
+	if read == 0 || int(read) > len(recs)-2 {
+		t.Fatalf("end detection read %v records of %d: each once", end["end_detection_records_read"], len(recs)-2)
 	}
 }
