@@ -535,8 +535,11 @@ code is 0 only when every checker passes.
       drained in that window); a window without a point is not judged. The
       cap: every sample's allocated bytes at most its apparent bytes plus
       one filesystem block (the sample's block size, else the reader's
-      default, said), else FAIL; the cap is judged on its own evidence (the
-      samples holding both sizes), and a run with none is UNKNOWN. The
+      default for a legacy sample with no state, said), else FAIL; the cap
+      is judged on its own evidence (the samples holding both sizes and, for
+      a sample with a state, its measured block size: a null block size is
+      no evidence, and it is owed like the sizes), and a run with none is
+      UNKNOWN. The
       result's coverage gives, per series
       name, the judged series, their owners and the series too short to
       judge (a note per name: n = 1 is a claim about one process), and
@@ -5752,6 +5755,7 @@ def rg(recs):
     series = {}   # (name, owner) -> [(hours, value)]
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
     ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
+    sf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state')
     over_cap, assumed_block, cap_owners, cap_samples = {}, set(), set(), 0
     for r in samples:
         res = r.get('result') or {}
@@ -5762,12 +5766,17 @@ def rg(recs):
                 series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
         a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
         if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
-            cap_samples += 1
-            cap_owners.add(str(res.get(cowner)))
-            # One filesystem block of slack: the sample's block size, else the default (said).
+            # One filesystem block of slack: the sample's measured block size. A
+            # modern sample (one with a state) without it is no cap evidence (its
+            # block size is owed, never assumed); a legacy sample (no state)
+            # takes the reader's default, named.
             if not (isinstance(b, int) and not isinstance(b, bool) and b > 0):
+                if sf in res:
+                    continue
                 b = cblock_default
                 assumed_block.add(res.get(cowner))
+            cap_samples += 1
+            cap_owners.add(str(res.get(cowner)))
             if a > p + b:
                 over_cap.setdefault(res.get(cowner), []).append((r['seq'], a, p, b))
     for owner, bad in sorted(over_cap.items(), key=lambda x: str(x[0])):
@@ -5775,7 +5784,7 @@ def rg(recs):
         f.append('%s: the store file allocated beyond its size and one %d-byte block in %d sample(s), first seq %d: allocated %d bytes, '
                  'apparent %d' % (owner, b, len(bad), seq, a, p))
     if assumed_block:
-        notes.append(Note('the store cap\'s one-block slack: no filesystem block size recorded for %s: %d assumed'
+        notes.append(Note('the store cap\'s one-block slack: legacy samples (no state) of %s record no filesystem block size: %d assumed'
                           % (', '.join(sorted(str(o) for o in assumed_block)), cblock_default)))
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
@@ -5825,7 +5834,7 @@ def rg(recs):
     total = sum(len(o) for o in judged.values())
     # Every owner the sampler saw active owes its evidence; one owner's
     # series prove nothing for another's.
-    uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp))
+    uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp), cblock)
     # The coverage behind the verdict: per series name, the judged series and
     # their owners, and the series too short to judge; and what the run does
     # not sample at all.
@@ -5892,7 +5901,7 @@ def _rg_capped(recs):
     return out
 
 
-def _rg_obligations(samples, spec, cap_fields):
+def _rg_obligations(samples, spec, cap_fields, block_field=None):
     """([(owner, why)] of the owners not covered, [notes of tolerated gaps],
     {owner: {value: {whole, last_8h}}} of the values unread: each window's
     unread count, active samples and fraction, the last 8 h being the late
@@ -5932,7 +5941,9 @@ def _rg_obligations(samples, spec, cap_fields):
         active[owner] = active.get(owner, 0) + 1
         listed = res.get(uf)
         missed = []
-        for k in need:
+        # A modern sample (with a state) also owes its measured block size.
+        owed = need + [block_field] if block_field and kind == ckind and sf in res else need
+        for k in owed:
             if res.get(k) is None and (k in listed if isinstance(listed, list) else True):
                 gaps.setdefault(owner, {})[k] = gaps.setdefault(owner, {}).get(k, 0) + 1
                 missed.append(k)
