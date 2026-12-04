@@ -63,7 +63,14 @@ package v3block
 // volumes outside the slots, never every declared spare. A sample of a
 // slot's occupant names its slot. A holder's series stays keyed by its
 // lifetime (name, pid, start); a slot's earlier occupant is no longer
-// sampled once replaced.
+// sampled once replaced. Slot tracking that fails is missing coverage, not
+// a complete sweep of the old scope: a failed open, seek or read of the
+// history (its end, or a last line still being written, is no failure), a
+// gen_slot record that does not parse (from then on), and a current
+// occupant with no cluster spec record (its holders cannot be named) are
+// each recorded in that sweep as its enumeration unread (kind ledger,
+// state unread, source gen_slot, why), which RG owes like a failed read of
+// the ownership ledger.
 //
 // Each sweep also records the blockmaster (kind master), reported by RG
 // and never judged: its identity the holders' way (the ledger's last
@@ -85,6 +92,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sort"
@@ -342,25 +350,42 @@ type slotMap struct {
 	read     int
 	occupant map[int]string
 	held     map[string]int
+	// broken: a gen_slot record that did not parse (its why): the map is
+	// not known from then on.
+	broken string
 }
 
 func newSlotMap() *slotMap { return &slotMap{occupant: map[int]string{}, held: map[string]int{}} }
 
+// slotOpen opens the history for the slot map's reads (a test replaces it).
+var slotOpen = func(path string) (io.ReadSeekCloser, error) { return os.Open(path) }
+
 // poll reads the complete gen_slot records written since the last poll.
+// The end of the history, or a last line not yet complete, ends a poll
+// (that line is read again by the next); a failed open, seek or read is
+// an error, the map as last read (its offset where the failure left it,
+// so the next poll reads on from there), and so is a map broken by a
+// gen_slot record that did not parse.
 func (m *slotMap) poll(path string) error {
-	f, err := os.Open(path)
+	if m.broken != "" {
+		return errors.New(m.broken)
+	}
+	f, err := slotOpen(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("open the history: %w", err)
 	}
 	defer f.Close()
-	if _, err := f.Seek(m.offset, 0); err != nil {
-		return err
+	if _, err := f.Seek(m.offset, io.SeekStart); err != nil {
+		return fmt.Errorf("seek the history to %d: %w", m.offset, err)
 	}
 	r := bufio.NewReaderSize(f, 1<<20)
 	for {
 		line, err := r.ReadBytes('\n')
-		if err != nil {
+		if err == io.EOF {
 			return nil // the end, or a last line not yet complete: left for the next poll
+		}
+		if err != nil {
+			return fmt.Errorf("read the history at %d: %w", m.offset, err)
 		}
 		m.offset += int64(len(line))
 		if !bytes.Contains(line, []byte(`"gen_slot"`)) {
@@ -368,13 +393,14 @@ func (m *slotMap) poll(path string) error {
 		}
 		var rec tr.HistoryRecord
 		if json.Unmarshal(line, &rec) != nil || rec.Kind != tr.HistoryObserve || rec.Verb != "gen_slot" {
-			continue
+			continue // a line naming gen_slot that is no gen_slot record
 		}
 		m.read++
 		k, ok := rec.Result["slot"].(float64)
 		name, _ := rec.Result["name"].(string)
 		if !ok || k < 0 || k != float64(int(k)) || name == "" {
-			continue
+			m.broken = fmt.Sprintf("a gen_slot record (seq %d) names no slot and name (%v): the slots' occupants are not known from it on", rec.Seq, rec.Result)
+			return errors.New(m.broken)
 		}
 		m.occupant[int(k)] = name
 		m.held[name] = int(k)
@@ -399,20 +425,29 @@ func (m *slotMap) current(names []string) ([]string, map[string]int) {
 }
 
 // follow reads the slot records and sets this sweep's volumes and the
-// holders they map to (by server): a volume without a cluster spec record
-// is still sampled, its holders not named.
-func (s *sampler) follow() {
+// holders they map to (by server). It answers what it could not know, each
+// owed by the sweep as its enumeration unread (sample): the slot map not
+// read (the sweep then samples the occupants as last read, which may miss
+// a replacement), or a current occupant with no cluster spec record (its
+// volume is still sampled, its holders cannot be named).
+func (s *sampler) follow() []string {
+	var problems []string
 	if err := s.slots.poll(s.actx.History.Path()); err != nil {
-		return // the map as last read
+		problems = append(problems, "the generator's slot map is not read ("+err.Error()+"): this sweep samples the slots' occupants as last read")
 	}
 	if len(s.slots.held) == 0 {
-		return
+		return problems
 	}
 	names, slotOf := s.slots.current(s.names)
 	byServer := map[string]sampleHolder{}
 	for _, n := range names {
 		v, err := loadVolume(s.actx, n)
 		if err != nil {
+			if k, ok := slotOf[n]; ok {
+				problems = append(problems, fmt.Sprintf("slot %d's occupant %s: %v: its holders are not named", k, n, err))
+			} else {
+				problems = append(problems, fmt.Sprintf("volume %s: %v: its holders are not named", n, err))
+			}
 			continue
 		}
 		for _, h := range v.Hosts {
@@ -420,6 +455,7 @@ func (s *sampler) follow() {
 		}
 	}
 	s.cur, s.byServer, s.slotOf = names, byServer, slotOf
+	return problems
 }
 
 // run is one bounded command of a sample, under the sweep's context: a
@@ -456,7 +492,14 @@ func (s *sampler) script(ctx context.Context, node runner, name string, out any,
 // sources); one not reached is recorded unread, with why.
 func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 	spent := fmt.Sprintf("not read: the sweep's budget (%d s) was spent before this source", budget)
-	s.follow()
+	// Slot tracking that failed is this sweep's enumeration unread (kind
+	// ledger, as a failed read of the ownership ledger), never a complete
+	// sweep of the old scope (review round 2 P2-4).
+	for _, why := range s.follow() {
+		if err := s.observe("", map[string]any{"kind": "ledger", "tick": tick, "state": "unread", "source": "gen_slot", "why": why}); err != nil {
+			return err
+		}
+	}
 	stdout, stderr, code, err := s.run(ctx, s.node, "cat "+shellQuote(s.ledger))
 	var holders []sampleHolder
 	seen := map[string]bool{}
