@@ -63,8 +63,19 @@ class RGHist:
                 self.sample(ns, 'volume', dict({'volume': v, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}}, **extra))
         return self
 
-    def end(self):
-        self._add({'kind': 'end', 'mono_ns': self.recs[-1]['mono_ns'] + 1 if self.recs else 1, 'result': {'open_invocations': 0}})
+    def end(self, stopped_by='until', session_stop='planned duration', sampler_end=True):
+        """The run's end: the generator's and the session's end records,
+        the sampler's (stopped_by; none when sampler_end is False), then
+        the history's end."""
+        t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
+        if session_stop is not None:
+            self._add({'kind': 'observe', 'client': 'gen', 'verb': 'gen_coverage', 'mono_ns': t, 'result': {}})
+            self._add({'kind': 'observe', 'client': 'c1', 'verb': 'session_end', 'volume': 'sv', 'mono_ns': t,
+                       'result': {'outcome': 'ok' if session_stop != 'the session bound' else 'unknown', 'stopped_by': session_stop}})
+        if sampler_end:
+            self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end', 'mono_ns': t,
+                       'result': {'samples': 289, 'stopped_by': stopped_by, 'until': ['gen_coverage', 'session_end']}})
+        self._add({'kind': 'end', 'mono_ns': t + 1, 'result': {'open_invocations': 0}})
         return self
 
     def lines(self):
@@ -377,3 +388,37 @@ class RGOwnerObligations(unittest.TestCase):
         self.assertIn('v02', ' '.join(v['findings']))
         v = self.run_with({'v02': {'objects': lambda t: None, 'state': lambda t: 'absent'}}, volumes=('v01', 'v02'))
         self.assertEqual(v['verdict'], 'PASS', v)
+
+
+class RGCapped(unittest.TestCase):
+    """A soak a cap ended never PASSes RG: the sampler stopped by its
+    duration (or its context) before the activities it waited for ended,
+    no sampler end at all (the run cut), or an activity it waited for ended
+    by its hard bound. RG says capped; a growth already found still FAILs."""
+
+    base = RGRefined.base
+
+    def test_an_uncapped_soak_passes(self):
+        self.assertEqual(rg(RGHist().run(24, **self.base).end())['verdict'], 'PASS')
+
+    def test_red_the_sampler_ended_by_its_duration_is_capped(self):
+        for stop in ('duration', 'context'):
+            v = rg(RGHist().run(24, **self.base).end(stopped_by=stop))
+            self.assertEqual(v['verdict'], 'UNKNOWN', (stop, v))
+            self.assertIn('capped', ' '.join(v['findings']))
+            self.assertTrue(v['coverage']['capped'], v['coverage'])
+
+    def test_red_no_sampler_end_is_capped(self):
+        v = rg(RGHist().run(24, **self.base).end(sampler_end=False))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('capped', ' '.join(v['findings']))
+
+    def test_red_a_session_ended_by_its_hard_bound_is_capped(self):
+        v = rg(RGHist().run(24, **self.base).end(session_stop='the session bound'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('session_end', ' '.join(f for f in v['findings'] if 'capped' in f))
+
+    def test_a_growth_found_in_a_capped_soak_still_fails(self):
+        v = rg(RGHist().run(24, **dict(self.base, rss=lambda t: int(30 * MiB + 5 * MiB * t))).end(stopped_by='duration'))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('capped', ' '.join(v['findings']))
