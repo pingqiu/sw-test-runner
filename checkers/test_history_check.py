@@ -6539,85 +6539,153 @@ class CleaningPass(unittest.TestCase):
 
 
 
-# A refused snapshot operation's retained record: the product persists a
-# snapshot operation (create or delete) as a receipt under the volume's
-# operations/<volume id>-0000000000000001/ directory (op-<16 hex> and the
-# directory's INDEX), and keeps a refused one for idempotent replay. The
-# volume's directory in the test observations is v1-0123abcd, so its id
-# begins 0123abcd.
+# A refused snapshot operation's retained receipt: the product admits a
+# snapshot operation (create or delete) under a new operation id as one index
+# slot and one receipt operations/<volume id>-0000000000000001/op-<16 hex>,
+# the sequence after the highest one (the first one also creates the
+# directory's INDEX), and keeps a refused one for replay. The volume's
+# directory in the test observations is v1-0123abcd, so its id begins 0123abcd.
 OPDIR = 'operations/0123abcd' + 'e' * 24 + '-0000000000000001'
-OP1, OP2, OPINDEX = OPDIR + '/op-0000000000000001', OPDIR + '/op-0000000000000002', OPDIR + '/INDEX'
+OPINDEX = OPDIR + '/INDEX'
+
+
+def op(n):
+    return OPDIR + '/op-%016x' % n
+
+
+OP1, OP2, OP3 = op(1), op(2), op(3)
 SD_REFUSED = ('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, 'refused')
 
 
+def coded(recs, code='layout_refused'):
+    """The refused snapshot operations' completions carry the product's typed code (result.code)."""
+    for r in recs:
+        if r['kind'] == 'complete' and r.get('verb') in ('snapshot', 'snapshot_delete') and r['outcome'] == 'refused' and 'code' not in r['result']:
+            r['result'] = {'code': code, 'detail': '%s: refused' % code}
+    return recs
+
+
 class C5SnapshotOperationRecords(unittest.TestCase):
-    """C5 for a refused snapshot or snapshot_delete: the only change it may
-    leave is its operation record added under the volume's operations/
-    directory (the product keeps a refused operation's receipt); HEAD and
-    every other entry unchanged. Any other verb keeps the old rule."""
+    """C5 for a refused snapshot or snapshot_delete: a refusal that admitted a
+    new operation id adds exactly one receipt, op-<highest before + 1> (the
+    INDEX too only with the first, sequence 1), and removes nothing (at 4096
+    receipts: exactly the lowest-sequence one); a same-id retry or a refusal
+    before admission changes nothing; a refusal whose admission is not known,
+    or a mismatch after a kill (a torn admission), is UNKNOWN; anything else
+    FAILs. HEAD unchanged. Any other verb keeps the old rule."""
 
-    def c5(self, *steps):
-        return hc.check(dump(history(*(BASE + steps))))['C5']
+    def run_c5(self, *steps, code='layout_refused', patch=None):
+        recs = coded(history(*(BASE + steps)), code)
+        if patch:
+            patch(recs)
+        return hc.check(dump(recs))['C5']
 
-    def test_the_run_shape_one_record_added_passes(self):
-        # A snapshot_delete refused (a snapshot has dependents) adds one record; HEAD as before.
-        for before, after in ((FILES, FILES + [OPINDEX, OP1]), (FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2])):
-            v = self.c5(('obs', 'v1', 9, before, WS), SD_REFUSED, ('obs', 'v1', 9, after, WS))
-            self.assertEqual(v['verdict'], 'PASS', (before, after, v))
-            self.assertIn('operation record', json.dumps(v))
+    def pair(self, before, after, step=SD_REFUSED, **kw):
+        return self.run_c5(('obs', 'v1', 9, before, WS), step, ('obs', 'v1', 9, after, WS), **kw)
 
-    def test_a_refused_snapshot_create_record_passes(self):
-        v = self.c5(('obs', 'v1', 4, FILES, WS), ('snapshot', 'v1', {'name': 's9'}, 'refused'), ('obs', 'v1', 4, FILES + [OPINDEX, OP1], WS))
-        self.assertEqual(v['verdict'], 'PASS', v)
+    def assert_verdict(self, v, want, contains=None):
+        self.assertEqual(v['verdict'], want, v)
+        if contains:
+            self.assertIn(contains, json.dumps(v))
 
-    def test_a_record_with_any_other_change_fails(self):
+    # (a) a new operation id
+    def test_the_run_shape_one_receipt_passes(self):
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2]), 'PASS', 'explained: operation records +' + OP2)
+
+    def test_the_first_receipt_with_its_index_passes(self):
+        self.assert_verdict(self.pair(FILES, FILES + [OPINDEX, OP1]), 'PASS')
+
+    def test_a_refused_snapshot_create_under_a_new_request_passes(self):
+        step = ('snapshot', 'v1', {'name': 's9', 'request': 'v1-s9'}, 'refused')
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], step, code='snapshot_limit'), 'PASS')
+
+    def test_two_receipts_for_one_refusal_fail(self):
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2, OP3]), 'FAIL', 'a VIOLATION')
+
+    def test_a_wrong_sequence_fails(self):
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP3]), 'FAIL', 'want +' + 'op-%016x' % 2)
+
+    def test_the_first_receipt_without_its_index_or_an_index_out_of_turn_fails(self):
+        self.assert_verdict(self.pair(FILES, FILES + [OP1]), 'FAIL')
+        self.assert_verdict(self.pair(FILES + [OP1], FILES + [OP1, OPINDEX, OP2]), 'FAIL')
+        self.assert_verdict(self.pair(FILES, FILES + [OPINDEX]), 'FAIL')
+
+    def test_a_removed_receipt_or_index_fails(self):
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP2]), 'FAIL')
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OP1, OP2]), 'FAIL')
+
+    def test_at_capacity_the_lowest_receipt_retires(self):
+        full = FILES + [OPINDEX] + [op(n) for n in range(1, 4097)]
+        self.assert_verdict(self.pair(full, [x for x in full if x != op(1)] + [op(4097)]), 'PASS')
+        self.assert_verdict(self.pair(full, [x for x in full if x != op(2)] + [op(4097)]), 'FAIL')   # not the lowest
+        self.assert_verdict(self.pair(full, full + [op(4097)]), 'FAIL')   # nothing retired
+        below = FILES + [OPINDEX] + [op(n) for n in range(1, 4096)]
+        self.assert_verdict(self.pair(below, [x for x in below if x != op(1)] + [op(4096)]), 'FAIL')   # below capacity: nothing retires
+
+    def test_two_new_ids_between_one_pair_add_two(self):
+        self.assert_verdict(self.run_c5(('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, SD_REFUSED,
+                                        ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2, OP3], WS)), 'PASS')
+
+    # (b) a same-id retry or a refusal before admission: nothing may change
+    def test_a_same_id_retry_adds_nothing(self):
+        first = ('snapshot', 'v1', {'name': 's9', 'request': 'v1-s9', 'attempt': 1}, 'refused')
+        again = ('snapshot', 'v1', {'name': 's9', 'request': 'v1-s9', 'attempt': 2}, 'refused')
+        base = FILES + [OPINDEX, OP1]
+        steps = (('obs', 'v1', 9, FILES, WS), first, ('obs', 'v1', 9, base, WS), again)
+        self.assert_verdict(self.run_c5(*(steps + (('obs', 'v1', 9, base, WS),)), code='snapshot_limit'), 'PASS')
+        self.assert_verdict(self.run_c5(*(steps + (('obs', 'v1', 9, base + [OP2], WS),)), code='snapshot_limit'), 'FAIL', 'a retry of operation id')
+
+    def test_a_refusal_before_admission_adds_nothing(self):
+        for code in ('volume_deleting', 'bad_request', 'operation_capacity'):
+            self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], code=code), 'FAIL', 'before admission')
+
+    def test_layout_refused_on_a_deleting_volume_is_before_admission(self):
+        def deleting(recs):
+            for r in recs:
+                if r['kind'] == 'observe' and r.get('volume') == 'v1':
+                    r['result']['head']['state'] = 'deleting'
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], patch=deleting), 'FAIL', 'with HEAD deleting')
+
+    # unknown, never a pass
+    def test_a_refusal_whose_admission_is_not_known_is_unknown(self):
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], code='conflict'), 'UNKNOWN', 'whether it was admitted is not known')
+
+    def test_a_mismatch_after_a_kill_is_unknown(self):
+        kill = ('kill', '', {'process': 'blockvolume:0', 'pid': 42, 'signal': 'KILL'}, 'ok')
+        v = self.run_c5(kill, ('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP3], WS))
+        self.assert_verdict(v, 'UNKNOWN', 'may have torn an admission')
+
+    # (c) anything else
+    def test_a_receipt_with_any_other_change_fails(self):
         for extra in ('pool/0/1-y', 'seg/1-z', 'root/' + '3' * 64, 'RETENTION'):
-            v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1, extra], WS))
-            self.assertEqual(v['verdict'], 'FAIL', (extra, v))
-            self.assertIn('its files changed', v['findings'][0])
+            v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2, extra])
+            self.assert_verdict(v, 'FAIL', 'its files changed')
 
-    def test_a_record_with_a_head_change_fails(self):
-        v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 10, FILES + [OP1], WS))
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        recs = history(*(BASE + (('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1], WS))))
-        recs[-2]['result']['head']['state'] = 'deleting'
-        v = hc.check(dump(recs))['C5']
-        self.assertEqual(v['verdict'], 'FAIL', v)
-        self.assertIn('its head changed', ' '.join(v['findings']))
+    def test_a_receipt_with_a_head_change_fails(self):
+        self.assert_verdict(self.run_c5(('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, ('obs', 'v1', 10, FILES + [OPINDEX, OP1, OP2], WS)), 'FAIL')
 
-    def test_a_refusal_that_removes_an_entry_fails(self):
-        for before, after in ((FILES + [OP1], FILES), (FILES + [OP1], FILES[:2] + [OP1, OP2]), (FILES + [OPINDEX, OP1], FILES + [OP1, OP2])):
-            v = self.c5(('obs', 'v1', 9, before, WS), SD_REFUSED, ('obs', 'v1', 9, after, WS))
-            self.assertEqual(v['verdict'], 'FAIL', (before, after, v))
+        def moved(recs):
+            recs[-2]['result']['head']['state'] = 'deleting'
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], patch=moved), 'FAIL', 'its head changed')
 
-    def test_more_records_than_refusals_fail(self):
-        v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1, OP2], WS))
-        self.assertEqual(v['verdict'], 'FAIL', v)
-
-    def test_two_refusals_between_one_pair_may_add_two_records(self):
-        v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2], WS))
-        self.assertEqual(v['verdict'], 'PASS', v)
-
-    def test_a_record_of_another_volume_or_a_wrong_name_fails(self):
-        other = 'operations/feedbeef' + 'e' * 24 + '-0000000000000001/op-0000000000000001'
-        for added in (other, OPDIR + '/op-1', OPDIR + '/op-000000000000000g', 'operations/' + '0123abcd' + 'e' * 24 + '-0000000000000002/op-0000000000000001',
-                      OPDIR + '/sub/op-0000000000000001', OPDIR + '/INDEX.tmp', OPINDEX):
-            v = self.c5(('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [added], WS))
-            self.assertEqual(v['verdict'], 'FAIL', (added, v))
+    def test_a_receipt_of_another_volume_or_a_wrong_name_fails(self):
+        other = 'operations/feedbeef' + 'e' * 24 + '-0000000000000001/op-0000000000000002'
+        for added in (other, OPDIR + '/op-2', OPDIR + '/op-000000000000000g', 'operations/0123abcd' + 'e' * 24 + '-0000000000000002/op-0000000000000002',
+                      OPDIR + '/sub/op-0000000000000002', OPDIR + '/INDEX.tmp'):
+            self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, added]), 'FAIL')
 
     def test_other_verbs_keep_the_old_rule(self):
         for verb in ('write', 'delete', 'cut', 'restore'):
-            v = self.c5(('obs', 'v1', 9, FILES, WS), (verb, 'v1', NEG, 'refused'), ('obs', 'v1', 9, FILES + [OP1], WS))
-            self.assertEqual(v['verdict'], 'FAIL', (verb, v))
-            self.assertIn('its files changed', v['findings'][0])
+            v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], (verb, 'v1', NEG, 'refused'))
+            self.assert_verdict(v, 'FAIL', 'its files changed')
 
     def test_refused_effect_keeps_the_old_rule(self):
-        recs = history(*(BASE + (('obs', 'v1', 9, FILES, WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OP1], WS))))
-        for r in recs:
-            if r['kind'] == 'complete' and r.get('verb') == 'snapshot_delete':
-                r['outcome'] = 'refused_effect'
-                r['result'] = {'effect': {'part': 'snapshots', 'to': 'listed', 'cite': 'docs/x.md:1'}}
-        self.assertNotEqual(hc.check(dump(recs))['C5']['verdict'], 'PASS')
+        def effect(recs):
+            for r in recs:
+                if r['kind'] == 'complete' and r.get('verb') == 'snapshot_delete':
+                    r['outcome'] = 'refused_effect'
+                    r['result'] = {'code': 'layout_refused', 'effect': {'part': 'snapshots', 'to': 'listed', 'cite': 'docs/x.md:1'}}
+        self.assertNotEqual(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], patch=effect)['verdict'], 'PASS')
 
 
 class SnapshotDeletePlacement(unittest.TestCase):
