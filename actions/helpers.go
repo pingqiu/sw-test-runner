@@ -94,6 +94,10 @@ func withinContext(ctx context.Context, act tr.Action) (context.Context, context
 	return wctx, cancel, d, nil
 }
 
+// withinSet, nil but in tests, is told each migrated handler's within as
+// it chose it (0: none).
+var withinSet func(action string, d time.Duration)
+
 // errWithinEnded is a probe's answer when the handler's within ended
 // before the probe answered: the probe is abandoned, its answer (if it ever
 // comes) never accepted.
