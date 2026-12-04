@@ -5755,30 +5755,61 @@ def _rg_windows(pts):
 
 def _rg_load(recs):
     """The run's load per hour, by kind (the reader's RESOURCE_LOAD_KINDS):
-    ({kind: {hour: n}} run-wide, {volume: {kind: {hour: n}}}). The hour is
-    the history clock's (mono_ns), as the samples'. An invoke on a
-    session's volume (one named by a RESOURCE_LOAD_SESSION_VERBS record) is
-    the session's own checkpoint work, counted in its cycles, not gen_ops."""
+    ({kind: {hour: n}} run-wide, {volume: {kind: {hour: n}}}, {hour: n}
+    ambiguous run-wide, {volume: {hour: n}} ambiguous). The hour is the
+    history clock's (mono_ns), as the samples'. A session's own invokes
+    (told by its records, the reader's RESOURCE_SESSION_*) are its
+    checkpoint work, counted in its cycles, not gen_ops; every other invoke
+    is gen_ops, on a session's volume too (before, during or after the
+    session); an invoke whose owner cannot be told is ambiguous, never
+    dropped silently."""
     kinds = getattr(PRODUCT, 'RESOURCE_LOAD_KINDS', ())
-    sverbs = getattr(PRODUCT, 'RESOURCE_LOAD_SESSION_VERBS', ())
-    session_vols = {r.get('volume') for r in recs if r['kind'] == 'observe' and r.get('verb') in sverbs}
-    run, per_vol = {k: {} for k, _, _ in kinds}, {}
+    sverbs = getattr(PRODUCT, 'RESOURCE_SESSION_VERBS', ())
+    named_ops = getattr(PRODUCT, 'RESOURCE_SESSION_NAMED_OPS', ())
+    retain_verb, retire_verb, path_f, path_v = getattr(PRODUCT, 'RESOURCE_SESSION_RETAIN', (None, None, None, None))
+    # Per volume: the session's span there and the checkpoints its cycles name.
+    span, names = {}, {}
+    for r in recs:
+        vol = r.get('volume')
+        if r['kind'] == 'observe' and r.get('verb') in sverbs and vol:
+            a, b = span.get(vol, (r['mono_ns'], r['mono_ns']))
+            span[vol] = (min(a, r['mono_ns']), max(b, r['mono_ns']))
+            if r.get('verb') == 'checkpoint_cycle' and (r.get('result') or {}).get('name'):
+                names.setdefault(vol, set()).add(r['result']['name'])
+    # The retain invokes the session's retention records claim: each record
+    # claims the latest retain invoke on its volume not yet claimed.
+    claimed, pending = set(), {}
+    for r in recs:
+        vol = r.get('volume')
+        if r['kind'] == 'invoke' and retain_verb and r.get('verb') == retain_verb and vol in span:
+            pending.setdefault(vol, []).append(r['seq'])
+        elif (r['kind'] == 'observe' and retire_verb and r.get('verb') == retire_verb and pending.get(vol)
+              and (r.get('result') or {}).get(path_f) == path_v):
+            claimed.add(pending[vol].pop())
+    run, per_vol, amb_run, amb_vol = {k: {} for k, _, _ in kinds}, {}, {}, {}
     for r in recs:
         for k, rkind, verb in kinds:
             if r['kind'] != rkind or (verb is not None and r.get('verb') != verb):
                 continue
-            if rkind == 'invoke' and r.get('volume') in session_vols:
-                continue
             h = int(r['mono_ns'] // 3600000000000)
-            run[k][h] = run[k].get(h, 0) + 1
             vol = r.get('volume')
+            if rkind == 'invoke' and vol in span:
+                name = (r.get('args') or {}).get('name')
+                if (r.get('verb') in named_ops and name in names.get(vol, ())) or r['seq'] in claimed:
+                    continue   # the session's own
+                a, b = span[vol]
+                if a <= r['mono_ns'] <= b and ((r.get('verb') in named_ops and not name) or (retain_verb and r.get('verb') == retain_verb)):
+                    amb_run[h] = amb_run.get(h, 0) + 1
+                    amb_vol.setdefault(vol, {})[h] = amb_vol.get(vol, {}).get(h, 0) + 1
+                    continue
+            run[k][h] = run[k].get(h, 0) + 1
             if vol:
                 d = per_vol.setdefault(vol, {kk: {} for kk, _, _ in kinds})[k]
                 d[h] = d.get(h, 0) + 1
-    return run, per_vol
+    return run, per_vol, amb_run, amb_vol
 
 
-def _rg_load_matched(t0, t1, counts):
+def _rg_load_matched(t0, t1, counts, ambiguous=None):
     """Whether a series spanning hours t0..t1 had, in its late window, load
     comparable to its early hours, on counts ({kind: {hour: n}}): (ok, why,
     detail). The early hours are the full hours after its warm-up up to its
@@ -5788,13 +5819,23 @@ def _rg_load_matched(t0, t1, counts):
     median, for every driving kind. No kind driving the early hours while
     the run had load before the late window (a load that ended) is a late
     window lighter than the early hours; no load at all, or no full early
-    or late hour, is no comparison: not ok either way."""
+    or late hour, is no comparison: not ok either way. Each kind is held to
+    its own stopped-early load too: a kind that had load before the late
+    window, drove none of the early hours' median and has none in the late
+    window ended, and the late window is lighter whatever another kind
+    does. Load whose owner cannot be told (ambiguous: {hour: n}) in the
+    early or late hours leaves it not comparable."""
     early = list(range(int(math.ceil(t0 + RG_WARMUP_H)), int(math.floor(t0 + (t1 - t0) / 2.0))))
     late = list(range(int(math.ceil(max(t1 - RG_LATE_H, t0 + RG_WARMUP_H))), int(math.floor(t1))))
     detail = {'early_hours': [early[0], early[-1]] if early else [], 'late_hours': [late[0], late[-1]] if late else [],
               'early_median': {}, 'late_min': {}}
     if not early or not late:
         return False, 'no full hour early (after its warm-up, before its midpoint) or late to compare its load', detail
+    amb = sum((ambiguous or {}).get(h, 0) for h in range(early[0], late[-1] + 1))
+    if amb:
+        detail['ambiguous'] = amb
+        return False, ('load ownership ambiguous: %d invoke(s) in hours %d-%d on a session\'s volume during the session that '
+                       'neither its records claim nor are plainly another\'s' % (amb, early[0], late[-1] + 1)), detail
     for k, by_h in sorted(counts.items()):
         med = statistics.median(by_h.get(h, 0) for h in early)
         if med > 0:
@@ -5811,6 +5852,15 @@ def _rg_load_matched(t0, t1, counts):
         return False, 'no load recorded for its hours: its late window not comparable', detail
     light = ['%s %d in hour %d against an early median of %g' % (k, counts[k].get(h, 0), h, med)
              for k, med in sorted(detail['early_median'].items()) for h in late if counts[k].get(h, 0) < RG_LOAD_FRACTION * med]
+    # Each kind's stopped-early load on its own: one that ran before the late
+    # window, drove none of the early median and has none late ended.
+    for k, by_h in sorted(counts.items()):
+        if k in detail['early_median']:
+            continue
+        before = sum(n for h, n in by_h.items() if h < late[0])
+        if before and not any(by_h.get(h, 0) for h in late):
+            detail.setdefault('ended', {})[k] = before
+            light.insert(0, '%s ended: %d before its late window, none in it' % (k, before))
     if light:
         return False, ('late window lighter than the early hours (each late hour needs %g of the early median, per kind): %s%s'
                        % (RG_LOAD_FRACTION, '; '.join(light[:3]), '; ...' if len(light) > 3 else '')), detail
@@ -5873,7 +5923,8 @@ def rg(recs):
     samples = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == PRODUCT.RESOURCE_SAMPLE_VERB]
     f, notes, short = [], [], []
     series = {}   # (name, owner) -> [(hours, value)]
-    series_vol = {}   # (name, owner) -> the volume its load is attributed to
+    series_vol = {}   # (name, owner) -> the first volume its load is attributed to
+    vol_conflict = {}   # (name, owner) -> the other volumes later samples named
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
     ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
     sf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state')
@@ -5884,8 +5935,16 @@ def rg(recs):
         for kind, owner_f, name, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
             v = res.get(field)
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
-                series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
-                series_vol[(name, _rg_owner(res, owner_f))] = res.get('volume')
+                key = (name, _rg_owner(res, owner_f))
+                series.setdefault(key, []).append((t, v))
+                # The first volume established stays: a later sample with
+                # none never broadens the evidence, one naming another
+                # volume is a conflict.
+                vol = res.get('volume')
+                if vol and key not in series_vol:
+                    series_vol[key] = vol
+                elif vol and vol != series_vol[key]:
+                    vol_conflict.setdefault(key, set()).add(vol)
         a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
         if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
             # One filesystem block of slack: the sample's measured block size. A
@@ -5912,7 +5971,7 @@ def rg(recs):
     # attributed its volume's load (a holder's: the volume it serves; a
     # volume's: its own) when that volume has any load of its own, else the
     # run-wide load.
-    load_run, load_vol = _rg_load(recs)
+    load_run, load_vol, amb_run, amb_vol = _rg_load(recs)
     load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
@@ -5941,9 +6000,18 @@ def rg(recs):
             else:
                 # Bounded only under load comparable to the early hours.
                 vol = series_vol.get((name, owner))
-                own = load_vol.get(vol) if vol else None
+                if vol is None or (name, owner) in vol_conflict:
+                    # Fail closed: no volume, or volumes that conflict.
+                    other = sorted(vol_conflict.get((name, owner), ()))
+                    det = {'attributed': ('conflict: volumes %s' % ', '.join([vol] + other)) if vol else 'no volume', 'comparable': False}
+                    load_cov.setdefault(name, {})[str(owner)] = det
+                    lighter.append('%s: %s: its bound not judged' % (
+                        what, ('its volume attribution conflicts (volumes %s)' % ', '.join([vol] + other)) if vol
+                        else 'no volume its load could be attributed to'))
+                    continue
+                own = load_vol.get(vol)
                 counts = own if own and any(own.values()) else load_run
-                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts)
+                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run)
                 det['attributed'] = 'volume %s' % vol if counts is own else 'run-wide'
                 det['comparable'] = ok
                 load_cov.setdefault(name, {})[str(owner)] = det
