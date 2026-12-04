@@ -221,7 +221,10 @@ OPERATION_SLOTS = 4096
 # UNKNOWN, never a pass.
 ADMITTED_REFUSALS = {'snapshot': ('snapshot_limit',),   # chunk_control.go:984-990, after CreateSnapshotOperation (:937)
                      'snapshot_delete': ('layout_refused', 'snapshot_has_dependents')}   # the run step, after AdmitSnapshotDeleteOperation
-BEFORE_ADMISSION = ('bad_request', 'volume_deleting', 'operation_capacity')
+# before admission: a bad request, an invalid name, label or class (chunk_control.go:902-910, before :937;
+# snapshot_delete_operation.go:31-33), a deleting volume (snapshot_operation_index.go:95-97), no capacity
+# (snapshot_operation.go:239). A resolver error (snapshot_delete_operation.go:52-55) is a read error, no refusal.
+BEFORE_ADMISSION = ('bad_request', 'volume_deleting', 'operation_capacity', 'invalid_name', 'invalid_label', 'invalid_class')
 NOT_LIVE = ('deleting', 'deleted', 'purging')
 
 
@@ -270,9 +273,9 @@ def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
     except, at OPERATION_SLOTS receipts, the lowest-sequence receipt per
     admission. Returns (diff, explained, not explained, violations): the
     listing leaves the diff when judged; a refusal whose admission is not
-    known, or a mismatch with a kill of a process between them (a torn
-    admission), is not explained (UNKNOWN); any other mismatch is a
-    violation."""
+    known, a receipt added where no refusal between them admitted a new id,
+    or a mismatch after a kill of a process (a torn admission), is not
+    explained (UNKNOWN); any other mismatch is a violation."""
     if comp.get('outcome') != 'refused' or inv.get('verb') not in SNAPSHOT_OPERATION_VERBS or list(diff) != ['files']:
         return diff, [], [], []
     fb, fa, dirs = sa.get('files'), sb.get('files'), sa.get('dirs')
@@ -313,6 +316,15 @@ def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
         ', '.join(added) or 'none', ', '.join(removed) or 'none', span, len(kinds), '; '.join('seq %d %s' % (i['seq'], why) for i, (_, why) in kinds))
     if open_ and add_r:
         return [], [], ['NOT explained: ' + line + ' (admission not known: %s)' % '; '.join(open_)], []
+    if k == 0 and add_r and not receipts(removed) and not has_index(removed):
+        # Receipts added where no refused request between the observations
+        # admitted a new id (a same-id retry, a refusal before admission): a
+        # kill inside an earlier admission can leave a slot without its
+        # receipt, which a same-id retry creates (snapshot_operation.go:177-197;
+        # an orphan a later repair sweeps, snapshot_operation_index.go:271-304).
+        # Never a pass; a removal beside it stays a violation.
+        return [], [], ['NOT explained: %s: no refused request between them admitted a new operation id; a kill inside an earlier admission '
+                         'can leave a slot without its receipt, which a retry of the same id creates' % line], []
     if fits:
         return [], ['explained: ' + line + ': exactly the receipt(s) of the new operation id(s), the product keeps a refused operation\'s receipt for replay'], [], []
     # a kill of a process before the later observation: an admission it tore leaves a slot without its
