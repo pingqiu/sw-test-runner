@@ -218,9 +218,18 @@ OPERATION_SLOTS = 4096
 # admission; ErrVolumeDeleting before it, read from HEAD's state, and
 # ErrIdentity before it): it counts as admitted only with HEAD live before it.
 # A refused code in neither is not known: an added receipt beside it is
-# UNKNOWN, never a pass.
+# UNKNOWN, never a pass. layout_refused is four product errors
+# (chunk_control.go:422-423: ErrHasDependents, ErrVolumeDeleting, ErrDetached,
+# ErrIdentity): only the dependents one ("layout: a snapshot has dependents",
+# core/frontend/chunkstore/layout/delete.go:25) comes after admission, so it
+# counts as admitted only when the answer's message names it. not_found on a
+# live HEAD is admitted: a name absent at admission is admitted with target
+# generation 0 and refused not_found after it (snapshot_delete_operation.go:
+# 33-41, :46-60; snapshot_operation.go:85-91); with no HEAD (ErrHeadAbsent,
+# layout/head.go:573) it comes before admission.
 ADMITTED_REFUSALS = {'snapshot': ('snapshot_limit',),   # chunk_control.go:984-990, after CreateSnapshotOperation (:937)
-                     'snapshot_delete': ('layout_refused', 'snapshot_has_dependents')}   # the run step, after AdmitSnapshotDeleteOperation
+                     'snapshot_delete': ('layout_refused', 'snapshot_has_dependents', 'not_found')}   # after AdmitSnapshotDeleteOperation
+DEPENDENTS_MESSAGE = 'a snapshot has dependents'
 # before admission: a bad request, an invalid name, label or class (chunk_control.go:902-910, before :937;
 # snapshot_delete_operation.go:31-33), a deleting volume (snapshot_operation_index.go:95-97), no capacity
 # (snapshot_operation.go:239). A resolver error (snapshot_delete_operation.go:52-55) is a read error, no refusal.
@@ -230,32 +239,50 @@ NOT_LIVE = ('deleting', 'deleted', 'purging')
 
 def _operation_id(recs, inv):
     """The operation id an invocation is admitted under, as far as the history
-    shows it: a snapshot's request (args.request, the CLI's --request-id); a
-    snapshot_delete's is new per request (None)."""
-    if inv.get('verb') == 'snapshot':
-        return (inv.get('args') or {}).get('request')
-    return None
+    shows it: its record's request (args.request). A snapshot always carries
+    one (v3_op_snapshot's --request-id <volume>-<name>). The runner's
+    snapshot_delete (v3_op_snapshot_delete) carries none: through the holder
+    (curl POST /chunk/snapshot/delete) the holder makes a fresh id per request
+    (chunk_control.go:1150, :1196-1203); through the store (sw-block ops chunk
+    snapshot-delete without --request-id) the CLI makes one per invocation
+    (cmd/sw-block/chunk_b.go:263). A record that names a request (a delete
+    sent with --request-id, which reuses it) is read as that id."""
+    return (inv.get('args') or {}).get('request')
 
 
 def _admission(recs, inv, comp, head_before):
     """How a refused snapshot operation stands to its admission: ('new',
-    why) it admitted a new id; ('none', why) it wrote nothing (a same-id
-    retry, or a refusal before admission); ('unknown', why)."""
+    why) it admitted a new id; ('none', why) it wrote nothing (a retry of an
+    id an earlier invocation was admitted under, or a refusal before
+    admission); ('unknown', why)."""
     verb, code = inv.get('verb'), (comp.get('result') or {}).get('code')
+    detail = str((comp.get('result') or {}).get('detail') or '')
     oid = _operation_id(recs, inv)
     if oid is not None:
-        earlier = [r['seq'] for r in recs if r['kind'] == 'invoke' and r['seq'] < inv['seq'] and r.get('verb') == verb
+        comps = {r.get('of'): r for r in recs if r['kind'] == 'complete'}
+        earlier = [r for r in recs if r['kind'] == 'invoke' and r['seq'] < inv['seq'] and r.get('verb') == verb
                    and r.get('volume') == inv.get('volume') and (r.get('args') or {}).get('request') == oid]
+        for e in earlier:
+            c = comps.get(e['seq'])
+            # admitted under the id: it answered ok, or it was refused after admission (or itself a retry of an admitted one)
+            if c is not None and (c.get('outcome') == 'ok' or (c.get('outcome') == 'refused' and _admission(recs, e, c, head_before)[0] in ('new', 'retry'))):
+                return 'retry', 'a retry of operation id %r admitted at seq %d: its slot exists, nothing is added' % (oid, e['seq'])
         if earlier:
-            return 'none', 'a retry of operation id %r (first invoked at seq %d): its slot exists, nothing is added' % (oid, earlier[0])
+            return 'unknown', 'operation id %r invoked before (seq %s) but not shown admitted: this may be its first admission' % (
+                oid, ', '.join(str(e['seq']) for e in earlier))
     if code in BEFORE_ADMISSION:
         return 'none', 'refused %s before admission' % code
-    if code == 'layout_refused' and verb == 'snapshot_delete':
-        state = head_before.get('state') if isinstance(head_before, dict) else None
+    live = isinstance(head_before, dict)
+    state = head_before.get('state') if live else None
+    if verb == 'snapshot_delete' and code == 'layout_refused':
         if state in NOT_LIVE:
             return 'none', 'refused layout_refused with HEAD %s: before admission' % state
-        if not isinstance(head_before, dict):
+        if not live:
             return 'unknown', 'refused layout_refused with no HEAD read before it'
+        if DEPENDENTS_MESSAGE not in detail:
+            return 'unknown', 'refused layout_refused (%r) not naming dependents: whether it was admitted is not known' % detail[:80]
+    if verb == 'snapshot_delete' and code == 'not_found' and not live:
+        return 'none', 'refused not_found with no HEAD read before it: before admission'
     if code in ADMITTED_REFUSALS.get(verb, ()):
         return 'new', 'refused %s after admitting a new operation id' % code
     return 'unknown', 'refused %r: whether it was admitted is not known' % code
@@ -269,12 +296,14 @@ def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
     observations (_admission) say what the listing may show: each that
     admitted a new id adds exactly one receipt, the sequences following the
     highest receipt listed before (the INDEX only with the first, sequence 1,
-    of a volume that had none); none other is added; nothing is removed,
-    except, at OPERATION_SLOTS receipts, the lowest-sequence receipt per
-    admission. Returns (diff, explained, not explained, violations): the
+    of a volume that had none); none other is added; nothing is removed.
+    Returns (diff, explained, not explained, violations): the
     listing leaves the diff when judged; a refusal whose admission is not
     known, a receipt added where no refusal between them admitted a new id,
-    or a mismatch after a kill of a process (a torn admission), is not
+    a volume at OPERATION_SLOTS receipts (the oldest terminal slot retires,
+    the listing cannot show which), or a mismatch beside an operation whose
+    answer is neither refused nor ok, a refusal invoked before the earlier
+    observation, or a kill of a process (a torn admission), is not
     explained (UNKNOWN); any other mismatch is a violation."""
     if comp.get('outcome') != 'refused' or inv.get('verb') not in SNAPSHOT_OPERATION_VERBS or list(diff) != ['files']:
         return diff, [], [], []
@@ -325,6 +354,11 @@ def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
         # Never a pass; a removal beside it stays a violation.
         return [], [], ['NOT explained: %s: no refused request between them admitted a new operation id; a kill inside an earlier admission '
                          'can leave a slot without its receipt, which a retry of the same id creates' % line], []
+    if retire:
+        # at capacity the product retires the oldest TERMINAL slot (a stalled one never retires,
+        # snapshot_operation.go:211-219), which the listing cannot show
+        return [], [], ['NOT explained: %s: %d receipts before and %d admission(s): at %d slots the product retires the oldest terminal slot, '
+                        'which the file listing cannot tell from a pending one' % (line, len(rb), k, OPERATION_SLOTS)], []
     if fits:
         return [], ['explained: ' + line + ': exactly the receipt(s) of the new operation id(s), the product keeps a refused operation\'s receipt for replay'], [], []
     # a kill of a process before the later observation: an admission it tore leaves a slot without its
@@ -332,6 +366,22 @@ def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
     kills = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') == 'kill' and r['seq'] < after['seq']]
     want = 'want +%s -%s%s' % (', '.join('op-%016x' % n for n in want_added) or 'none', ', '.join('op-%016x' % n for n in want_removed) or 'none',
                                ' and the INDEX' if k > 0 and not rb and not has_index(fb) else '')
+    # an admitted operation whose answer is not a definite refusal or success (unknown, or none yet) may
+    # write its receipt at any time after its admission; a refusal invoked before the earlier observation
+    # may have its receipt listed there already
+    comps = {r.get('of'): r for r in recs if r['kind'] == 'complete'}
+    lost = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') in SNAPSHOT_OPERATION_VERBS and r.get('volume') == vol
+            and r['seq'] < after['seq'] and r['seq'] != inv['seq'] and (comps.get(r['seq']) or {}).get('outcome') not in ('refused', 'ok')]
+    early = [i['seq'] for i, _ in between if i['seq'] < before['seq']]
+    if lost or early:
+        why = []
+        if lost:
+            why.append('the snapshot operation(s) at seq %s answered neither refused nor ok and may write a receipt after their admission'
+                       % ', '.join(map(str, lost)))
+        if early:
+            why.append('the refusal(s) at seq %s were invoked before the earlier observation, so a receipt of theirs may be listed there'
+                       % ', '.join(map(str, early)))
+        return [], [], ['NOT explained: %s, %s: %s' % (line, want, '; '.join(why))], []
     if kills and (add_r or receipts(removed)):
         return [], [], ['NOT explained: %s, %s: a kill of a process at seq %s may have torn an admission (a slot without its receipt, or an orphan receipt a later repair sweeps)'
                         % (line, want, ', '.join(map(str, kills)))], []
