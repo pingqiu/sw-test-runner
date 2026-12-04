@@ -1241,3 +1241,26 @@ func TestEngine_ScenarioTimeoutIsCapped(t *testing.T) {
 		t.Errorf("in time: status %s capped %v", result.Status, result.Capped)
 	}
 }
+
+// A step whose own timeout fires is capped: the step FAILs and says so,
+// also when its action swallows the deadline and returns without an
+// error; the run is FAIL and Capped.
+func TestEngine_StepTimeoutSwallowedIsCapped(t *testing.T) {
+	registry := NewRegistry()
+	registry.Register("swallow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		select {
+		case <-ctx.Done():
+			return map[string]string{"value": "stopped at its bound"}, nil
+		case <-time.After(10 * time.Second):
+			return nil, nil
+		}
+	}))
+	scenario := &Scenario{Name: "step cap", Timeout: Duration{10 * time.Second}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "swallow", Timeout: "150ms"}}}}}
+	result := NewEngine(registry, nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+	if result.Status != StatusFail || !result.Capped || !strings.Contains(result.Error, "capped") {
+		t.Fatalf("status %s capped %v error %q: a step past its timeout says so and never PASSes", result.Status, result.Capped, result.Error)
+	}
+	if a := result.Phases[0].Actions[0]; a.Status != StatusFail || !strings.Contains(a.Error, "capped: timed out after 150ms") {
+		t.Fatalf("the step: %s %q", a.Status, a.Error)
+	}
+}
