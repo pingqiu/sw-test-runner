@@ -50,11 +50,11 @@ def good_step():
         t = storm0 + k * 10 * S
         samples.append({"t": t, "tick": k, "host": {"cpu_busy_pct": 40.0, "mem_total": 128 * 2**30, "mem_available": 100 * 2**30},
                         "holders": {"v001": {"rss_bytes": 40 * MIB}, "v002": {"rss_bytes": 42 * MIB}},
-                        "filer": {"buckets": {"0.01": 50 * k, "0.1": 99 * k, "1": 100 * k, "+Inf": 100 * k}}})
+                        "filer": {"SeaweedFS_filerStore_request_seconds": {"buckets": {"0.01": 50 * k, "0.1": 99 * k, "1": 100 * k, "+Inf": 100 * k}}}})
     return {"ledgers": ledgers, "events": events, "samples": samples, "budgets": dict(BUDGETS)}
 
 
-def run(step, final_failed=0, final_volumes=2):
+def run(step, final_refused=0, final_unknown=0, final_volumes=2):
     with tempfile.TemporaryDirectory() as d:
         led = os.path.join(d, "ledgers")
         os.mkdir(led)
@@ -65,8 +65,8 @@ def run(step, final_failed=0, final_volumes=2):
         Path(d, "budgets.json").write_text(json.dumps(step["budgets"]))
         args = [sys.executable, "-I", str(TOOL), "--events", os.path.join(d, "events.jsonl"), "--samples", os.path.join(d, "samples.jsonl"),
                 "--ledgers", led, "--budgets", os.path.join(d, "budgets.json")]
-        if final_failed is not None:
-            args += ["--final-failed", str(final_failed), "--final-volumes", str(final_volumes)]
+        if final_refused is not None:
+            args += ["--final-refused", str(final_refused), "--final-unknown", str(final_unknown), "--final-volumes", str(final_volumes)]
         p = subprocess.run(args, capture_output=True, text=True)
         if p.returncode == 2:
             raise AssertionError(p.stderr)
@@ -104,7 +104,7 @@ class StormCheckTest(unittest.TestCase):
 
         def filer(step):
             for k, s in enumerate(step["samples"]):
-                s["filer"]["buckets"] = {"0.01": 10 * k, "0.1": 20 * k, "1": 50 * k, "+Inf": 100 * k}
+                s["filer"]["SeaweedFS_filerStore_request_seconds"]["buckets"] = {"0.01": 10 * k, "0.1": 20 * k, "1": 50 * k, "+Inf": 100 * k}
 
         def cut(step):
             for e in step["events"]:
@@ -131,7 +131,8 @@ class StormCheckTest(unittest.TestCase):
 
         def growth(step):
             for k, s in enumerate(step["samples"]):
-                s["holders"]["v001"]["rss_bytes"] = (40 + k * 0.05) * MIB  # +18 MiB/h, never flat
+                # +18 MiB/h with +-3 MiB noise: a real leak whose quarters overlap.
+                s["holders"]["v001"]["rss_bytes"] = (40 + k * 0.05 + (3 if k % 2 else -3)) * MIB
 
         cases = {
             "WRITE-P99": lambda st: lat(st, 60),
@@ -183,7 +184,7 @@ class StormCheckTest(unittest.TestCase):
         code, checks = run(step)
         self.assertOnly(checks, "STORM-INT")
         self.assertEqual(code, 1)
-        code, checks = run(good_step(), final_failed=1)
+        code, checks = run(good_step(), final_refused=1)
         self.assertOnly(checks, "STORM-INT")
         # A product refusal at an earlier restore step is not an integrity failure.
         step = good_step()
@@ -195,10 +196,10 @@ class StormCheckTest(unittest.TestCase):
         step = good_step()
         step["samples"] = step["samples"][:30]
         step["events"] = [e for e in step["events"] if e["kind"] != "restore"]
-        code, checks = run(step, final_failed=None)
+        code, checks = run(step, final_refused=None)
         for name in ("RSS", "HOST-MEM", "HOST-CPU", "FILER-P99", "RSS-GROWTH", "STORM-INT"):
             self.assertEqual(checks[name]["verdict"], sc.UNKNOWN, (name, checks[name]))
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 3, "UNKNOWN exits 3, never 0")
         step = good_step()
         storm0 = T0 + 900 * S
         for v, recs in step["ledgers"].items():
@@ -206,11 +207,61 @@ class StormCheckTest(unittest.TestCase):
         _, checks = run(step)
         self.assertEqual(checks["WRITE-P99"]["verdict"], sc.UNKNOWN)
 
-    def test_stuck_operation_fails_the_stall_line(self):
+    def test_a_restore_not_judged_makes_integrity_unknown(self):
+        for st in ("resolve", "attach", "mount", "verify"):
+            with self.subTest(st):
+                step = good_step()
+                step["events"].append({"kind": "restore", "volume": "v002", "name": "st000009", "target": "vr099", "result": "unknown", "step": st, "detail": "EIO"})
+                code, checks = run(step)
+                # Integrity judged nothing for it; the unknown outcome itself is a REFUSALS finding.
+                self.assertEqual(checks["STORM-INT"]["verdict"], sc.UNKNOWN, checks["STORM-INT"])
+                self.assertIn("vr099", checks["STORM-INT"]["detail"])
+                self.assertEqual(checks["REFUSALS"]["verdict"], sc.FAIL, checks["REFUSALS"])
+                self.assertEqual(code, 1)
+
+    def test_the_final_check_must_cover_every_volume(self):
+        code, checks = run(good_step(), final_volumes=1)
+        self.assertOnly(checks, "STORM-INT", sc.UNKNOWN)
+        code, checks = run(good_step(), final_unknown=1)
+        self.assertOnly(checks, "STORM-INT", sc.UNKNOWN)
+        self.assertEqual(code, 3)
+
+    def test_rss_that_grows_then_flattens_passes(self):
         step = good_step()
-        step["ledgers"]["v002"].append({"k": "stuck", "op": "block", "p": "block.dat", "o": 8192, "s": T0 + 4000 * S})
+        for k, s in enumerate(step["samples"]):  # +18 MiB/h for the first half, then flat: a warm cache, not a leak
+            s["holders"]["v001"]["rss_bytes"] = (40 + min(k, 180) * 0.05) * MIB
+        code, checks = run(step)
+        self.assertEqual(checks["RSS-GROWTH"]["verdict"], sc.PASS, checks["RSS-GROWTH"])
+
+    def test_an_operation_that_never_returned_fails_the_stall_line(self):
+        for name, extra in [("the guest was killed", [{"k": "killed", "s": T0 + 4100 * S}]),
+                            ("an intent without an outcome", [{"k": "begin", "id": 99999, "op": "block", "p": "block.dat", "o": 8192, "h": "x", "s": T0 + 4000 * S}])]:
+            with self.subTest(name):
+                step = good_step()
+                step["ledgers"]["v002"] += extra
+                _, checks = run(step)
+                self.assertOnly(checks, "STALL")
+
+    def test_a_line_written_twice_is_one_event(self):
+        step = good_step()
+        for i, e in enumerate(step["events"]):
+            e["seq"] = i + 1
+        dup = dict(step["events"][5], result="unknown", detail="x", seq=len(step["events"]) + 1)
+        step["events"] += [dup, dict(dup)]  # a retried append wrote it twice
         _, checks = run(step)
-        self.assertOnly(checks, "STALL")
+        self.assertEqual(checks["REFUSALS"]["value"]["unknown"], 1, checks["REFUSALS"])
+
+    def test_restores_must_cover_the_storm(self):
+        step = good_step()
+        step["events"].append({"kind": "restore_skipped", "result": "refused", "detail": "no spare left"})
+        code, checks = run(step)
+        self.assertOnly(checks, "RESTORE-COVERAGE")
+        step = good_step()
+        for e in step["events"]:
+            if e["kind"] == "restore":
+                e["result"], e["step"], e["detail"] = "refused", "restore", "target_exists"
+        _, checks = run(step)
+        self.assertEqual(checks["RESTORE-COVERAGE"]["verdict"], sc.UNKNOWN, checks["RESTORE-COVERAGE"])
 
     def test_budgets_must_name_every_line(self):
         step = good_step()

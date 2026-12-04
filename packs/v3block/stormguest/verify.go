@@ -26,83 +26,106 @@ type Finding struct {
 // Absent is the value of a path with no file.
 const Absent = "absent"
 
-// Result is a verification's outcome: what it checked and where it disagrees.
+// Result is a verification's outcome: what it read and where it disagrees.
 type Result struct {
-	Blocks   int       `json:"blocks"`   // block offsets checked
-	Files    int       `json:"files"`    // paths checked
-	Skipped  int       `json:"skipped"`  // offsets or paths no value can be expected for (a stuck operation)
+	Blocks   int       `json:"blocks"`   // block offsets read: every block of the block file
+	Files    int       `json:"files"`    // paths read
 	Findings []Finding `json:"findings"` // empty: the volume holds every acknowledged write
 }
 
-const unknown = "?" // an operation whose value is not known (stuck without a value)
+// Expectation is what the block file and each path may hold.
+type Expectation struct {
+	BlockBytes int64
+	Blocks     map[int64]map[string]bool  // written offsets; every other offset holds zeros
+	Files      map[string]map[string]bool // every path the guest touched
+}
 
-// Expected is what each block offset and path may hold. With no window, it
-// is the guest's final state: every acknowledged operation, in ledger order,
-// replaces what its block or path held; a failed or stuck one adds what it
-// attempted (it may or may not have landed). With a window, it is a snapshot
-// taken during [Invoke, Complete]: an operation acknowledged before Invoke
-// replaces; one that overlaps the window (acknowledged at or after Invoke and
-// started no later than Complete), or failed or stuck having started no
-// later than Complete, adds; one started after Complete is not there.
-func Expected(recs []Record, w *Window) (blockBytes int64, blocks, files map[string]map[string]bool, err error) {
+// Expected is what each block offset and path may hold. With no window, it is
+// the guest's final state: each acknowledged operation, in ledger order,
+// replaces what its block or path held; a failed one, or an intent with no
+// outcome (the guest killed mid-operation), adds what it attempted. With a
+// window, it is a snapshot taken during [Invoke, Complete]: an operation
+// acknowledged before Invoke replaces; one acknowledged at or after Invoke
+// that started no later than Complete adds, and so do a failed or unresolved
+// one that started no later than Complete; one that started after Complete is
+// not there, yet its location is still checked for what it held before.
+func Expected(recs []Record, w *Window) (Expectation, error) {
 	invoke, complete := int64(math.MaxInt64), int64(math.MaxInt64)
 	if w != nil {
 		invoke, complete = w.Invoke, w.Complete
 	}
-	blocks, files = map[string]map[string]bool{}, map[string]map[string]bool{}
-	// set records v for k: the only value (replace), or one more it may hold.
-	set := func(m map[string]map[string]bool, k string, v string, replace bool) {
-		if replace {
-			m[k] = map[string]bool{}
-		}
-		m[k][v] = true
+	e := Expectation{Blocks: map[int64]map[string]bool{}, Files: map[string]map[string]bool{}}
+	if len(recs) == 0 || recs[0].Kind != KindCreate {
+		return e, errors.New("the ledger has no create record")
 	}
-	start := func(k string, m map[string]map[string]bool, initial string) {
-		if m[k] == nil {
-			m[k] = map[string]bool{initial: true}
-		}
+	if recs[0].Ack >= invoke {
+		return e, errors.New("the block file was not created before the window")
 	}
-	for _, r := range recs {
-		if r.Start > complete {
-			continue
-		}
-		before := r.Ack != 0 && r.Ack < invoke && (r.Kind == KindBlock || r.Kind == KindFile || r.Kind == KindDelete)
-		switch {
-		case r.Kind == KindFile && r.Path == BlockFile:
-			if !before {
-				return 0, nil, nil, errors.New("the block file was not created before the window")
+	e.BlockBytes = recs[0].Len
+	// at registers a location with what it holds before any operation.
+	at := func(b Record) map[string]bool {
+		if b.Op == KindBlock {
+			if e.Blocks[b.Off] == nil {
+				e.Blocks[b.Off] = map[string]bool{ZeroBlockSHA: true}
 			}
-			blockBytes = r.Len
-		case r.Kind == KindBlock || ((r.Kind == KindFailed || r.Kind == KindStuck) && r.Op == KindBlock):
-			k := fmt.Sprint(r.Off)
-			start(k, blocks, ZeroBlockSHA)
-			v := r.SHA
-			if v == "" {
-				v = unknown
-			}
-			set(blocks, k, v, before)
-		case r.Kind == KindFile || r.Kind == KindDelete || r.Kind == KindFailed || r.Kind == KindStuck:
-			start(r.Path, files, Absent)
-			v := r.SHA
-			if r.Kind == KindDelete || r.Op == KindDelete {
-				v = Absent
-			} else if v == "" {
-				v = unknown
-			}
-			set(files, r.Path, v, before)
+			return e.Blocks[b.Off]
+		}
+		if e.Files[b.Path] == nil {
+			e.Files[b.Path] = map[string]bool{Absent: true}
+		}
+		return e.Files[b.Path]
+	}
+	value := func(b Record) string {
+		if b.Op == KindDelete {
+			return Absent
+		}
+		return b.SHA
+	}
+	replace := func(b Record) {
+		at(b)
+		if b.Op == KindBlock {
+			e.Blocks[b.Off] = map[string]bool{value(b): true}
+		} else {
+			e.Files[b.Path] = map[string]bool{value(b): true}
 		}
 	}
-	if blockBytes == 0 {
-		return 0, nil, nil, errors.New("the ledger has no block file record")
+	begins := map[int64]Record{}
+	for _, r := range recs[1:] {
+		switch r.Kind {
+		case KindBegin:
+			begins[r.ID] = r
+			at(r) // even a write after the window: its location must hold what it held before
+		case KindBlock, KindFile, KindDelete:
+			b := begins[r.ID]
+			delete(begins, r.ID)
+			switch {
+			case r.Ack < invoke:
+				replace(b)
+			case b.Start <= complete:
+				at(b)[value(b)] = true
+			}
+		case KindFailed:
+			b := begins[r.ID]
+			delete(begins, r.ID)
+			if b.Start <= complete {
+				at(b)[value(b)] = true
+			}
+		}
 	}
-	return blockBytes, blocks, files, nil
+	for _, b := range begins { // intents with no outcome: they may have landed
+		if b.Start <= complete {
+			at(b)[value(b)] = true
+		}
+	}
+	return e, nil
 }
 
 // Verify reads the guest's directory dir (a mounted volume, or a restore of
-// it) and compares it with the ledger's expectation (see Expected).
+// it) and compares it with the ledger's expectation (see Expected): every
+// block of the block file and every path the guest touched.
 func Verify(dir string, recs []Record, w *Window) (Result, error) {
 	var res Result
-	size, blocks, files, err := Expected(recs, w)
+	e, err := Expected(recs, w)
 	if err != nil {
 		return res, err
 	}
@@ -113,21 +136,20 @@ func Verify(dir string, recs []Record, w *Window) (Result, error) {
 	defer bf.Close()
 	if st, err := bf.Stat(); err != nil {
 		return res, err
-	} else if st.Size() != size {
-		res.Findings = append(res.Findings, Finding{Path: BlockFile, Got: fmt.Sprintf("size %d", st.Size()), Want: []string{fmt.Sprintf("size %d", size)}})
+	} else if st.Size() != e.BlockBytes {
+		res.Findings = append(res.Findings, Finding{Path: BlockFile, Got: fmt.Sprintf("size %d", st.Size()), Want: []string{fmt.Sprintf("size %d", e.BlockBytes)}})
 	}
+	zero := map[string]bool{ZeroBlockSHA: true}
 	buf := make([]byte, BlockSize)
-	for _, k := range sortedKeys(blocks) {
-		want := blocks[k]
-		if want[unknown] {
-			res.Skipped++
-			continue
+	for off := int64(0); off < e.BlockBytes; off += BlockSize {
+		want := e.Blocks[off]
+		if want == nil {
+			want = zero
 		}
-		var off int64
-		fmt.Sscan(k, &off)
 		res.Blocks++
 		got := "short read"
-		if n, err := bf.ReadAt(buf, off); n == BlockSize {
+		n, err := bf.ReadAt(buf, off)
+		if n == BlockSize {
 			got = sha(buf)
 		} else if err != nil && !errors.Is(err, io.EOF) {
 			return res, err
@@ -136,15 +158,16 @@ func Verify(dir string, recs []Record, w *Window) (Result, error) {
 			res.Findings = append(res.Findings, Finding{Path: BlockFile, Off: off, Block: true, Got: got, Want: sortedKeys(want)})
 		}
 	}
-	for _, p := range sortedKeys(files) {
-		want := files[p]
-		if want[unknown] {
-			res.Skipped++
-			continue
-		}
+	paths := make([]string, 0, len(e.Files))
+	for p := range e.Files {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		want := e.Files[p]
 		res.Files++
 		got := Absent
-		if b, err := os.ReadFile(filepath.Join(dir, p)); err == nil {
+		if b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p))); err == nil {
 			got = sha(b)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return res, err
@@ -156,7 +179,7 @@ func Verify(dir string, recs []Record, w *Window) (Result, error) {
 	return res, nil
 }
 
-func sortedKeys[V any](m map[string]V) []string {
+func sortedKeys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)

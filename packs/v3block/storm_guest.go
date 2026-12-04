@@ -132,7 +132,7 @@ func v3VsGuest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			cmd := guestRunCommand(bin, mountOf(root, v), ledgerOf(v), v.Name, seed+int64(index[v.Name]), secs, flags)
 			_, stderr, code, err := node.RunRoot(ctx, cmd)
 			if err != nil || code != 0 {
-				return outcome{Result: "unknown", Detail: fmt.Sprintf("guest: code %d %s %v", code, setFirstLine(stderr), err)}
+				return outcome{Result: "unknown", Detail: fmt.Sprintf("guest: %s (code %d) %s %v", guestRunExit(code), code, setFirstLine(stderr), err)}
 			}
 			return outcome{Result: "ok"}
 		})
@@ -142,6 +142,13 @@ func v3VsGuest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			stdout, stderr, code, err := node.RunRoot(ctx, fmt.Sprintf("%s verify --dir %s --ledger %s", shellQuote(bin), shellQuote(mountOf(root, v)), shellQuote(ledgerOf(v))))
 			return guestVerifyOutcome(stdout, stderr, code, err)
 		})
+		// The checkers need a volume that returned other data (refused: a
+		// FAIL) apart from one that could not be checked (unknown).
+		refused, unknown := guestVerifyCounts(outs)
+		if act.SaveAs != "" {
+			actx.Vars[act.SaveAs+"_refused"], actx.Vars[act.SaveAs+"_unknown"] = strconv.Itoa(refused), strconv.Itoa(unknown)
+			actx.Vars[act.SaveAs+"_volumes"] = strconv.Itoa(len(outs))
+		}
 		return report(actx, act, "v3_vs_guest verify", outs)
 	default:
 		return nil, fmt.Errorf("v3_vs_guest: mode %q is run or verify", mode)
@@ -188,5 +195,37 @@ func guestVerifyOutcome(stdout, stderr string, code int, err error) outcome {
 		return outcome{Result: "refused", Detail: "acknowledged writes not held: " + truncate(setFirstLine(stdout), 600)}
 	default:
 		return outcome{Result: "unknown", Detail: "verify: code " + strconv.Itoa(code) + " " + setFirstLine(stderr)}
+	}
+}
+
+// guestVerifyCounts counts the volumes a verify refused and the ones it
+// could not check.
+func guestVerifyCounts(outs []outcome) (refused, unknown int) {
+	for _, o := range outs {
+		switch o.Result {
+		case "refused":
+			refused++
+		case "unknown":
+			unknown++
+		}
+	}
+	return refused, unknown
+}
+
+// guestRunExit names a stormguest run exit code (cmd/stormguest).
+func guestRunExit(code int) string {
+	switch code {
+	case 1:
+		return "an operation failed"
+	case 2:
+		return "refused before it wrote anything (configuration, or a ledger on the tested file system)"
+	case 4:
+		return "interrupted before the planned duration"
+	case 5:
+		return "killed past its bound and reaped (an operation never returned)"
+	case 6:
+		return "killed but not reaped: its ledger may still grow"
+	default:
+		return "ended"
 	}
 }
