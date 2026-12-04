@@ -1438,6 +1438,14 @@ RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_byt
 # sampler verified (pid and start time). A restart starts a new series, with
 # its own warm-up: a growth one restart resets is judged per lifetime.
 RESOURCE_LIFETIME = {'holder': ('pid', 'start')}
+# The owners' evidence: a sample's state says what the sampler saw (a holder
+# active, stopped or unread; a volume active, absent or unread), and unread
+# lists an active sample's values null because a read failed. Every active
+# lifetime owes each of its kind's series and cap values; a positively
+# stopped or absent owner owes nothing. A sample without a state (an older
+# record) is active when it names its lifetime (holder) or holds its value
+# (volume), and its nulls are unread.
+RESOURCE_STATE_FIELD, RESOURCE_UNREAD_FIELD = 'state', 'unread'
 # What the sampler does not sample, each with why: a growth there goes
 # unseen, and RG names it "not covered by this run".
 RESOURCE_NOT_SAMPLED = (

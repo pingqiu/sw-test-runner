@@ -543,8 +543,14 @@ code is 0 only when every checker passes.
       what the run does not sample at all (the reader's
       RESOURCE_NOT_SAMPLED, named "not covered by this run"). FAIL on any
       finding; else UNKNOWN when some series name has no judged series at
-      all (or no sample was recorded): never PASS on too few samples; else
-      PASS. judged counts the series judged. RG gates a run only where a
+      all (or no sample was recorded), or when an owner is not covered:
+      every holder lifetime the sampler saw active owes each holder series'
+      value and the cap's, unread (a read failed: the sample's unread list)
+      in at most RG_MAX_UNREAD_FRACTION of its active samples, and every
+      holder and volume owes its identity or listing read in at most that
+      fraction of its samples; a positively stopped holder or absent volume
+      owes nothing (the sample's state). Never PASS on too few samples or on
+      one owner's evidence for another's; else PASS. judged counts the series judged. RG gates a run only where a
       scenario names it in --checkers (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
@@ -5686,6 +5692,7 @@ RG_MIN_POINTS = 8    # and at least this many points
 RG_WINDOW_H = 4.0    # the drain rule's window
 RG_LATE_H = 8.0      # the late slope's span: the last 8 h (two windows)
 RG_LATE_FRACTION = 0.5   # a series still grows when its late slope is above this fraction of the bound
+RG_MAX_UNREAD_FRACTION = 0.05   # an owner with more of its samples unread (a value, or its identity or listing) is not covered
 
 
 def _rg_slope(pts):
@@ -5808,6 +5815,9 @@ def rg(recs):
                 notes.append(Note('%s: drained to within %g%% of its range above its floor (%s, top %s) in each of %d %g h window(s) over %s'
                                   % (what, bound * 100, floor, top, len(windows), RG_WINDOW_H, hours)))
     total = sum(len(o) for o in judged.values())
+    # Every owner the sampler saw active owes its evidence; one owner's
+    # series prove nothing for another's.
+    uncovered, tolerated = _rg_obligations(samples, spec, (calloc, capp))
     # The coverage behind the verdict: per series name, the judged series and
     # their owners, and the series too short to judge; and what the run does
     # not sample at all.
@@ -5834,12 +5844,70 @@ def rg(recs):
     if not samples:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
                 'coverage': coverage}
-    missing = [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
+    coverage['uncovered'] = [u for u, _ in uncovered]
+    notes += [Note(t) for t in tolerated]
+    missing = [Coverage(why) for _, why in uncovered]
+    missing += [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
     if not cap_samples:
         missing.append(Coverage('no sample holds both %s and %s: the store cap not judged' % (calloc, capp)))
     if missing:
         return {'verdict': 'UNKNOWN', 'judged': total, 'coverage': coverage, 'findings': missing + notes}
     return {'verdict': 'PASS', 'findings': notes, 'judged': total, 'coverage': coverage}
+
+
+def _rg_obligations(samples, spec, cap_fields):
+    """([(owner, why)] of the owners not covered, [notes of tolerated gaps]).
+    A holder lifetime seen active owes each holder series' value and the
+    cap's in at most RG_MAX_UNREAD_FRACTION of its active samples unread; a
+    holder (by name) and a volume owe their identity and listing read in
+    at most that fraction of their samples. Stopped and absent samples owe
+    nothing."""
+    sf, uf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state'), getattr(PRODUCT, 'RESOURCE_UNREAD_FIELD', 'unread')
+    fields = {}
+    for kind, owner_f, _, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
+        fields.setdefault(kind, (owner_f, []))[1].append(field)
+    ckind = PRODUCT.RESOURCE_CAP[0]
+    if ckind in fields:
+        fields[ckind][1].extend(cap_fields)
+    active, gaps, seen, unread_state = {}, {}, {}, {}
+    for r in samples:
+        res = r.get('result') or {}
+        kind = res.get('kind')
+        if kind not in fields:
+            continue
+        owner_f, need = fields[kind]
+        name = str(res.get(owner_f))
+        seen[name] = seen.get(name, 0) + 1
+        state = res.get(sf)
+        if state is None:   # an older record: active when it names its lifetime or holds its value
+            lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
+            state = 'active' if (all(res.get(k) is not None for k in lifetime) if lifetime else any(res.get(k) is not None for k in need)) else 'unread'
+        if state == 'unread':
+            unread_state[name] = unread_state.get(name, 0) + 1
+            continue
+        if state != 'active':
+            continue
+        owner = str(_rg_owner(res, owner_f))
+        active[owner] = active.get(owner, 0) + 1
+        listed = res.get(uf)
+        for k in need:
+            if res.get(k) is None and (k in listed if isinstance(listed, list) else True):
+                gaps.setdefault(owner, {})[k] = gaps.setdefault(owner, {}).get(k, 0) + 1
+    uncovered, tolerated = [], []
+    for name, n in sorted(unread_state.items()):
+        what = '%s: its identity or listing unread in %d of %d sample(s)' % (name, n, seen[name])
+        if n > RG_MAX_UNREAD_FRACTION * seen[name]:
+            uncovered.append((name, what + ': not covered'))
+        else:
+            tolerated.append(what + ' (tolerated: at most %g%%)' % (RG_MAX_UNREAD_FRACTION * 100))
+    for owner, per in sorted(gaps.items()):
+        for k, n in sorted(per.items()):
+            what = '%s: %s unread in %d of its %d active sample(s)' % (owner, k, n, active[owner])
+            if n > RG_MAX_UNREAD_FRACTION * active[owner]:
+                uncovered.append((owner, what + ': not covered'))
+            else:
+                tolerated.append(what + ' (tolerated: at most %g%%)' % (RG_MAX_UNREAD_FRACTION * 100))
+    return uncovered, tolerated
 
 
 CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}

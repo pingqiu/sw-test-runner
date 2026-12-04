@@ -24,9 +24,13 @@ import json,os,re,shlex,subprocess,sys
 # port) are test seams.
 PROC=os.environ.get("V0_PROC_ROOT","/proc")
 ledger,name,addr,mode=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
-out={"name":name,"pid":None,"start":None,"VmHWMBytes":None,"VmRSSBytes":None,"FDCount":None,"Threads":None,"Unread":{},"reset":False,"now_ticks":None,"why":""}
-def done(why=""):
-    out["why"]=why; print(json.dumps({"proc":out})); sys.exit(0)
+out={"name":name,"pid":None,"start":None,"VmHWMBytes":None,"VmRSSBytes":None,"FDCount":None,"Threads":None,"Unread":{},"reset":False,"now_ticks":None,"why":"","state":None}
+# state: owned (the identity holds), absent (the owned process is positively
+# not there: not in the ledger, not the listener of its port, its pid reused
+# or gone), unread (the identity could not be read).
+def done(why="",state=None):
+    out["why"]=why; out["state"]=state or ("owned" if why=="" else "unread")
+    print(json.dumps({"proc":out})); sys.exit(0)
 try:
     with open(os.path.join(PROC,"uptime")) as f: up=float(f.read().split()[0])
     out["now_ticks"]=int(up*os.sysconf("SC_CLK_TCK")) if hasattr(os,"sysconf") else int(up*100)
@@ -39,7 +43,7 @@ try:
 except OSError as e:
     done("ledger: %s"%e)
 own=[r for r in rows if len(r)==3 and r[2]==name]
-if not own: done("%s is not in the ownership ledger"%name)
+if not own: done("%s is not in the ownership ledger"%name,"absent")
 pid,start=own[-1][0],own[-1][1]
 if not pid.isdigit(): done("ledger pid %r"%pid)
 # It must be the process listening on ADDR's port.
@@ -49,7 +53,7 @@ try: p=subprocess.run(cmd,capture_output=True,text=True)
 except OSError as e: done("listener read: %s"%e)
 if p.returncode!=0: done("listener read exit %d"%p.returncode)
 pids=set(re.findall(r"pid=([0-9]+)",p.stdout))
-if pids!={pid}: done("port %s is held by %s, not the owned %s pid %s"%(port,sorted(pids) or "no process",name,pid))
+if pids!={pid}: done("port %s is held by %s, not the owned %s pid %s"%(port,sorted(pids) or "no process",name,pid),"absent")
 def start_of(read):
     st=read("stat"); return st[st.rindex(")")+2:].split()[19]
 dfd=None
@@ -67,10 +71,10 @@ try:
             with open(os.path.join(PROC,pid,f)) as h: return h.read()
         def write5():
             with open(os.path.join(PROC,pid,"clear_refs"),"r+") as h: h.write("5")
-    if start_of(read)!=start: done("pid %s is not the owned %s (start %s): replaced"%(pid,name,start))
+    if start_of(read)!=start: done("pid %s is not the owned %s (start %s): replaced"%(pid,name,start),"absent")
     status=read("status")
 except (OSError,ValueError,IndexError) as e:
-    done("/proc/%s: %s"%(pid,e))
+    done("/proc/%s: %s"%(pid,e),"absent" if isinstance(e,(FileNotFoundError,ProcessLookupError)) else "unread")
 # The owned process's open file descriptors and OS threads.
 try:
     if dfd is not None:

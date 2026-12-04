@@ -23,7 +23,13 @@ package v3block
 //     volume has no directory (not created, or deleted).
 //
 // A value not read is null, its why in the record's absent map: never a
-// zero. A holder whose identity does not hold (not running, replaced) has
+// zero. Each sample says what the sampler saw (state): a holder active (its
+// identity holds), stopped (its owned process positively not there: not in
+// the ledger, not its port's listener, its pid reused or gone) or unread
+// (its identity not read); a volume active (its directory listed), absent
+// (none) or unread. unread lists an active holder's values null because a
+// read failed; a value null for a positive reason (the WAL's frontier not
+// known, a replacement between the reads) is not in it. A holder whose identity does not hold (not running, replaced) has
 // every value null. Nothing here is found by a process name.
 //
 // The step ends when every verb of until has been recorded after it
@@ -43,6 +49,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -260,17 +267,35 @@ var sampleFields = []string{"pid", "start", "fds", "threads", "rss_bytes", "heap
 	"store_path", "store_apparent_bytes", "store_allocated_bytes"}
 
 func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[string]any {
-	res := map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume}
+	res := map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume, "state": "unread"}
 	absent := map[string]any{}
-	set := func(k string, v any) { res[k] = v; delete(absent, k) }
+	unread := map[string]bool{} // null because a read failed (not for a positive reason)
+	set := func(k string, v any) { res[k] = v; delete(absent, k); delete(unread, k) }
 	miss := func(why string, keys ...string) {
 		for _, k := range keys {
 			if _, done := res[k]; !done {
 				absent[k] = why
+				unread[k] = true
 			}
 		}
 	}
+	// na: null for a positive reason (the product's own state, a replacement): no read failed.
+	na := func(why string, keys ...string) {
+		for _, k := range keys {
+			delete(res, k)
+			absent[k] = why
+			delete(unread, k)
+		}
+	}
 	defer func() {
+		list := []string{}
+		if res["state"] == "active" {
+			for k := range unread {
+				list = append(list, k)
+			}
+			sort.Strings(list)
+		}
+		res["unread"] = list
 		for _, k := range sampleFields {
 			if _, ok := res[k]; !ok {
 				res[k] = nil
@@ -294,16 +319,21 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 			Threads *int64            `json:"Threads"`
 			Unread  map[string]string `json:"Unread"`
 			Why     string            `json:"why"`
+			State   string            `json:"state"`
 		} `json:"proc"`
 	}
 	if why := s.script(ctx, node, "proc_peak.py", &p, s.ledger, h.name, h.host.Status, "read"); why != "" {
 		miss("identity: "+why, sampleFields...)
 		return res
 	}
-	if p.Proc.PID == nil || p.Proc.Start == nil || p.Proc.Why != "" {
+	if p.Proc.PID == nil || p.Proc.Start == nil || p.Proc.Why != "" || p.Proc.State != "owned" {
+		if p.Proc.State == "absent" {
+			res["state"] = "stopped"
+		}
 		miss("identity: "+p.Proc.Why, sampleFields...)
 		return res
 	}
+	res["state"] = "active"
 	set("pid", *p.Proc.PID)
 	set("start", *p.Proc.Start)
 	if p.Proc.FDCount != nil {
@@ -318,7 +348,7 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 	}
 	// The endpoint reads, then the identity again: a holder replaced in
 	// between would have answered them, so their values are not credited.
-	s.endpoints(ctx, node, h, res, set, miss)
+	s.endpoints(ctx, node, h, res, set, miss, na)
 	var again struct {
 		Proc struct {
 			PID   *int64  `json:"pid"`
@@ -337,10 +367,7 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 			now = again.Proc.Why
 		}
 		crossed := fmt.Sprintf("the holder was replaced between the reads (pid %d start %s, then %s): not credited", *p.Proc.PID, *p.Proc.Start, now)
-		for _, k := range sampleEndpointFields {
-			delete(res, k)
-			absent[k] = crossed
-		}
+		na(crossed, sampleEndpointFields...)
 		res["sidecars"] = map[string]any{}
 	}
 	return res
@@ -352,7 +379,7 @@ var sampleEndpointFields = []string{"rss_bytes", "heap_inuse_bytes", "heap_sys_b
 
 // endpoints reads a holder's memory from its status, its WAL's retained
 // span and store file from its durable status, and the store files' sizes.
-func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, res map[string]any, set func(string, any), miss func(string, ...string)) {
+func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, res map[string]any, set func(string, any), miss, na func(string, ...string)) {
 	// Memory, from the holder's status.
 	var m struct {
 		Memory *struct {
@@ -403,8 +430,10 @@ func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, re
 	}
 	v := d.Volumes[vs[0]]
 	switch {
-	case v.FrontierKnown == nil || !*v.FrontierKnown || v.HeadLSN == nil || v.RetainedLSN == nil:
-		miss("durable status: the WAL's frontier is not known", "wal_retained_lsns")
+	case v.FrontierKnown != nil && !*v.FrontierKnown:
+		na("durable status: the WAL's frontier is not known (FrontierKnown false)", "wal_retained_lsns")
+	case v.FrontierKnown == nil || v.HeadLSN == nil || v.RetainedLSN == nil:
+		miss("durable status: no FrontierKnown, HeadLSN or RetainedLSN", "wal_retained_lsns")
 	case *v.HeadLSN < *v.RetainedLSN:
 		miss(fmt.Sprintf("durable status: HeadLSN %d below RetainedLSN %d", *v.HeadLSN, *v.RetainedLSN), "wal_retained_lsns")
 	default:
@@ -449,7 +478,7 @@ func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, re
 
 // volume is one volume's sample: its objects under its store directory.
 func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]any {
-	res := map[string]any{"kind": "volume", "tick": tick, "volume": name, "objects": nil, "store_dir": nil}
+	res := map[string]any{"kind": "volume", "tick": tick, "volume": name, "objects": nil, "store_dir": nil, "state": "unread"}
 	absent := map[string]any{}
 	res["absent"] = absent
 	rctx, cancel := context.WithTimeout(ctx, sampleReadTimeoutSeconds*time.Second)
@@ -460,6 +489,7 @@ func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]
 		absent["objects"], absent["store_dir"] = why, why
 	case len(dirs) == 0:
 		absent["objects"], absent["store_dir"] = "no store directory (not created, or deleted)", "none"
+		res["state"] = "absent"
 	case len(dirs) > 1:
 		absent["objects"], absent["store_dir"] = fmt.Sprintf("%d store directories: %s", len(dirs), strings.Join(dirs, " ")), "several"
 	default:
@@ -469,6 +499,7 @@ func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]
 			absent["objects"] = why
 		} else {
 			res["objects"] = len(files)
+			res["state"] = "active"
 		}
 	}
 	return res
