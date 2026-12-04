@@ -215,14 +215,15 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 	// context first decides: a caller's bound that ended it first (its
 	// deadline, its cancel, its own cause) is not the run's cap, and the
 	// run, its work cut short, does not PASS either.
-	cause := context.Cause(ctx)
 	if settleSeam != nil {
 		settleSeam("run", ctx)
 	}
-	if scenarioBound != nil && errors.Is(cause, scenarioBound) {
+	// One snapshot: Err first, then (once it is set) the immutable Cause.
+	ended, cause := ctxEnd(ctx)
+	if ended && scenarioBound != nil && errors.Is(cause, scenarioBound) {
 		failed, result.Status, result.Capped = true, StatusFail, true
 		result.Error = strings.TrimSpace(fmt.Sprintf("capped: the scenario's timeout (%s) fired before its work ended; %s", s.Timeout.Duration, result.Error))
-	} else if ctx.Err() != nil {
+	} else if ended {
 		failed, result.Status = true, StatusFail
 		result.Error = strings.TrimSpace(fmt.Sprintf("interrupted: the caller's context ended before the run's work did (%v); %s", cause, result.Error))
 	}
@@ -293,6 +294,15 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 	}
 
 	return result
+}
+
+// ctxEnd is one snapshot of how a context ended: Err first, and once it is
+// set the Cause, which never changes after (nil, false while it runs).
+func ctxEnd(ctx context.Context) (bool, error) {
+	if ctx.Err() == nil {
+		return false, nil
+	}
+	return true, context.Cause(ctx)
 }
 
 // settleSeam, nil but in tests, runs at the boundary where the run ("run")
@@ -536,17 +546,18 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// scenario's own timeout is the run's cap, said by Run). The cause that
 	// ended the step's context first decides, whatever its parent did
 	// after: a parent's bound that ended it first is not the step's cap.
-	stepCapped := stepBound != nil && errors.Is(context.Cause(ctx), stepBound)
 	if settleSeam != nil {
 		settleSeam("step", ctx)
 	}
+	ended, cause := ctxEnd(ctx)
+	stepCapped := ended && stepBound != nil && errors.Is(cause, stepBound)
 	switch {
 	case stepCapped && err != nil:
 		err = fmt.Errorf("capped: timed out after %s: action %q: %w", actionTimeout, resolved.Action, err)
 	case stepCapped:
 		err = fmt.Errorf("capped: timed out after %s: action %q answered after its deadline", actionTimeout, resolved.Action)
-	case err != nil && ctx.Err() != nil && actionTimeout > 0:
-		err = fmt.Errorf("action %q ended by an outer bound before its own timeout (%s) fired (%v): %w", resolved.Action, actionTimeout, context.Cause(ctx), err)
+	case err != nil && ended && actionTimeout > 0:
+		err = fmt.Errorf("action %q ended by an outer bound before its own timeout (%s) fired (%v): %w", resolved.Action, actionTimeout, cause, err)
 	}
 
 	ar = ActionResult{
