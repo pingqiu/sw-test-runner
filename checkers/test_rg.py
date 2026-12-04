@@ -179,5 +179,81 @@ class RGGates(unittest.TestCase):
         self.assertIn('RG UNKNOWN (not named)', out)
 
 
+class RGRefined(unittest.TestCase):
+    """The review's four refinements: the late slope, the coverage behind a
+    verdict, blockmaster named as not covered, the store cap's one-block
+    tolerance."""
+
+    base = dict(rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140))
+
+    def run_with(self, **over):
+        series = dict(self.base)
+        series.update(over)
+        return rg(RGHist().run(24, **series).end())
+
+    def test_red_slow_leak_under_an_early_spike_fails(self):
+        # 2.5 MiB/h with a 30 MiB heap spike over hours 12-16: that window's
+        # mean is above the last one's, which the old plateau test read as
+        # bounded. Whole-span slope about 2.7 MiB/h, the last 8 h's 2.5 MiB/h
+        # (above half the bound): UNBOUNDED.
+        v = self.run_with(heap=lambda t: int(30 * MiB + 2.5 * MiB * t + (30 * MiB if 12 <= t < 16 else 0)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        bad = [f for f in v['findings'] if 'UNBOUNDED' in f]
+        self.assertEqual(len(bad), 1, v['findings'])
+        self.assertIn('heap_inuse blockvolume-a-v01', bad[0])
+        self.assertIn('last 8 h', bad[0])
+
+    def test_a_rise_that_levels_off_passes_on_its_late_slope(self):
+        # 6 MiB/h for 12 h, then flat: whole-span slope above the bound, the
+        # last 8 h's near 0: bounded.
+        v = self.run_with(rss=lambda t: int(30 * MiB + 6 * MiB * min(t, 12)))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('levels off', ' '.join(v['findings']))
+
+    def test_a_pass_states_its_coverage(self):
+        # Two holders (one judged over 24 h, one only 1.5 h) and two volumes.
+        h = RGHist().run(24, holders=('blockvolume-a-sv',), volumes=('sv', 'v01'), **self.base)
+        short = RGHist().run(1.5, holders=('blockvolume-a-v02',), volumes=(), **self.base)
+        for r in short.recs:
+            h._add(dict(r))
+        v = rg(h.end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        cov = v['coverage']
+        self.assertEqual(cov['rss'], {'judged': 1, 'owners': ['blockvolume-a-sv'], 'not_judged': 1})
+        self.assertEqual(cov['objects'], {'judged': 2, 'owners': ['sv', 'v01'], 'not_judged': 0})
+        text = ' '.join(v['findings'])
+        self.assertIn('coverage: rss judged on 1 series (blockvolume-a-sv)', text)
+        self.assertIn('n = 1', text)
+
+    def test_blockmaster_is_named_not_covered(self):
+        v = rg(rg_pass_history())
+        self.assertIn('blockmaster: not covered by this run', ' '.join(v['findings']))
+        self.assertIn('blockmaster', v['coverage']['not_covered'])
+        # Named on a FAIL too.
+        v = self.run_with(rss=lambda t: int(30 * MiB + 5 * MiB * t))
+        self.assertIn('blockmaster: not covered by this run', ' '.join(v['findings']))
+
+    def test_store_cap_allows_one_filesystem_block(self):
+        apparent = 512 * MiB
+        # No block size recorded: 4096 assumed, and said.
+        v = self.run_with(allocated=lambda t: apparent + 4096)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('4096 assumed', ' '.join(v['findings']))
+        v = self.run_with(allocated=lambda t: apparent + 2 * 4096 if t > 20 else apparent)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('allocated beyond its size', ' '.join(v['findings']))
+        # A recorded block size is the tolerance.
+        h = RGHist().run(24, allocated=lambda t: apparent + 1024, **self.base)
+        for r in h.recs:
+            if r['result'].get('kind') == 'holder':
+                r['result']['store_block_bytes'] = 512
+        self.assertEqual(rg(h.end())['verdict'], 'FAIL')
+        h = RGHist().run(24, allocated=lambda t: apparent + 512, **self.base)
+        for r in h.recs:
+            if r['result'].get('kind') == 'holder':
+                r['result']['store_block_bytes'] = 512
+        self.assertEqual(rg(h.end())['verdict'], 'PASS')
+
+
 if __name__ == '__main__':
     unittest.main()
