@@ -41,6 +41,89 @@ import (
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
+// StableRead is an observation's bracketed read taken with no counted write
+// across it. The steps Before, Read (in order) and After are consecutive
+// steps of the observation; they run together, and run again (the same
+// reads, repeated: still an observation, no write) while the result fields
+// BeforeField and AfterField, the two counter reads around Read, differ on
+// any of the keys Compare, at most MaxAttempts times in all (1 to 3). The
+// record keeps the fields of the first agreeing attempt, or of the last; Into
+// holds {"attempts": n}, with "unstable": true when no attempt agreed. When
+// either counter field is not an object (a read failed or was skipped) there
+// is nothing to compare: the bracket runs once and Into is not written. The
+// AfterField is a check, not a fact of the observation: it is not recorded.
+// Each bracketed step counts MaxAttempts runs in the action's bound
+// (StepRuns).
+type StableRead struct {
+	Before      string   `json:"before"`
+	Read        []string `json:"read"`
+	After       string   `json:"after"`
+	BeforeField string   `json:"before_field"`
+	AfterField  string   `json:"after_field"`
+	Compare     []string `json:"compare"`
+	MaxAttempts int      `json:"max_attempts"`
+	Into        string   `json:"into"`
+	Cite        string   `json:"cite"`
+	Why         string   `json:"why"`
+}
+
+// stableMaxAttempts bounds a stable read's attempts.
+const stableMaxAttempts = 3
+
+// bracket is the stable read's first and last step indexes, or -1, -1.
+func (a *Action) bracket() (int, int) {
+	s := a.StableRead
+	if s == nil {
+		return -1, -1
+	}
+	idx := map[string]int{}
+	for i, st := range a.Steps {
+		idx[st.Name] = i
+	}
+	b, okB := idx[s.Before]
+	e, okE := idx[s.After]
+	if !okB || !okE {
+		return -1, -1
+	}
+	return b, e
+}
+
+// StepRuns is how many times the observation may run its step name: the
+// stable read's MaxAttempts for a bracketed step, else 1.
+func (a *Action) StepRuns(name string) int {
+	b, e := a.bracket()
+	for i := b; b >= 0 && i <= e; i++ {
+		if a.Steps[i].Name == name {
+			return a.StableRead.MaxAttempts
+		}
+	}
+	return 1
+}
+
+// checkStable checks a stable read: its steps exist and are consecutive
+// (Before, then Read in order, then After), its fields and compared keys are
+// named, its attempts 1 to stableMaxAttempts, its cite and why given.
+func (a *Action) checkStable() error {
+	s := a.StableRead
+	if s == nil {
+		return nil
+	}
+	if len(s.Read) == 0 || len(s.Compare) == 0 || s.BeforeField == "" || s.AfterField == "" || s.BeforeField == s.AfterField || s.Into == "" ||
+		strings.TrimSpace(s.Cite) == "" || strings.TrimSpace(s.Why) == "" || s.MaxAttempts < 1 || s.MaxAttempts > stableMaxAttempts {
+		return fmt.Errorf("stable_read: read and compare non-empty, two distinct fields, into, cite, why, and 1 to %d attempts are required", stableMaxAttempts)
+	}
+	b, e := a.bracket()
+	if b < 0 || e != b+len(s.Read)+1 {
+		return errors.New("stable_read: before, read and after must be consecutive steps of the observation, in that order")
+	}
+	for k, name := range s.Read {
+		if a.Steps[b+1+k].Name != name {
+			return fmt.Errorf("stable_read: step %d is %s, not %s", b+1+k, a.Steps[b+1+k].Name, name)
+		}
+	}
+	return nil
+}
+
 // Step is one read of an observation.
 type Step struct {
 	// Netns, when it expands to a name, runs the step's commands inside that
@@ -351,34 +434,29 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 			return nil, fmt.Errorf("%s: step %s: %w", a.Action, a.Steps[i].Name, err)
 		}
 	}
-	for i := range a.Steps {
-		st := &a.Steps[i]
+	// run runs one step, its answer read into into.
+	run := func(st *Step, into map[string]any) error {
 		conds := st.WhenAll
 		if st.When != nil {
 			conds = append([]Cond{*st.When}, conds...)
 		}
-		skip := false
 		for j := range conds {
 			hold, err := s.holds(&conds[j])
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", a.Action, err)
+				return fmt.Errorf("%s: %w", a.Action, err)
 			}
 			if !hold {
-				skip = true
-				break
+				return nil
 			}
-		}
-		if skip {
-			continue
 		}
 		cmd, err := s.command(st.Command)
 		if err != nil {
 			var d derivedError
 			if errors.As(err, &d) && st.Read.ErrorInto != "" {
-				res[st.Read.ErrorInto] = d.msg
-				continue
+				into[st.Read.ErrorInto] = d.msg
+				return nil
 			}
-			return nil, fmt.Errorf("%s: %w", a.Action, err)
+			return fmt.Errorf("%s: %w", a.Action, err)
 		}
 		deadline := st.Deadline(s.vals)
 		if x.Deadline != nil {
@@ -386,7 +464,7 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 		}
 		dir, err := s.expand(x.File.RunnerIODir)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", a.Action, err)
+			return fmt.Errorf("%s: %w", a.Action, err)
 		}
 		poll := x.Poll
 		if poll <= 0 {
@@ -394,7 +472,7 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 		}
 		stepNode, err := s.nodeIn(st.Netns)
 		if err != nil {
-			return nil, fmt.Errorf("%s: step %s: netns: %w", a.Action, st.Name, err)
+			return fmt.Errorf("%s: step %s: netns: %w", a.Action, st.Name, err)
 		}
 		stdout, stderr, code, runErr := RunDetached(s.ctx, stepNode, a.AsRoot, dir, cmd, deadline, poll)
 		if t, ok := AsDetached(runErr); ok {
@@ -402,9 +480,62 @@ func (x *Executor) observe(s *scope, actx *tr.ActionContext, a *Action, vol stri
 				abandoned = append(abandoned, got...)
 			}
 		}
-		if err := s.read(res, st.Read, stdout, stderr, code, runErr); err != nil {
-			return nil, fmt.Errorf("%s: step %s: %w", a.Action, st.Name, err)
+		if err := s.read(into, st.Read, stdout, stderr, code, runErr); err != nil {
+			return fmt.Errorf("%s: step %s: %w", a.Action, st.Name, err)
 		}
+		return nil
+	}
+	sb, se := a.bracket()
+	for i := 0; i < len(a.Steps); i++ {
+		if i != sb {
+			if err := run(&a.Steps[i], res); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// The stable read: the bracket runs from the fields as they were
+		// before it, again while its two counter reads disagree.
+		sr := a.StableRead
+		var cur map[string]any
+		attempts, stable, comparable := 0, false, true
+		for attempts < sr.MaxAttempts {
+			attempts++
+			cur = make(map[string]any, len(res)+4)
+			for k, v := range res {
+				cur[k] = v
+			}
+			for j := sb; j <= se; j++ {
+				if err := run(&a.Steps[j], cur); err != nil {
+					return nil, err
+				}
+			}
+			bm, okB := cur[sr.BeforeField].(map[string]any)
+			am, okA := cur[sr.AfterField].(map[string]any)
+			if !okB || !okA {
+				comparable = false
+				break
+			}
+			same := true
+			for _, k := range sr.Compare {
+				if _, has := bm[k]; !has || !reflect.DeepEqual(bm[k], am[k]) {
+					same = false
+				}
+			}
+			if same {
+				stable = true
+				break
+			}
+		}
+		delete(cur, sr.AfterField)
+		if comparable {
+			rec := map[string]any{"attempts": attempts}
+			if !stable {
+				rec["unstable"] = true
+			}
+			cur[sr.Into] = rec
+		}
+		res = cur
+		i = se
 	}
 	if len(abandoned) > 0 {
 		res[AbandonedKey] = abandoned
@@ -506,6 +637,9 @@ func (s *scope) holds(c *Cond) (bool, error) {
 func (a *Action) checkObserve(defined func(map[string]bool) func(string) error) error {
 	if len(a.Steps) == 0 || len(a.Variants) != 0 || a.Retry != nil || len(a.OnOKSet) != 0 || len(a.Record.Args) != 0 {
 		return errors.New("an observation has steps only (no variants, retry, on_ok_set or args)")
+	}
+	if err := a.checkStable(); err != nil {
+		return err
 	}
 	base := defined(nil)
 	if err := checkDerived(a.Derived, base); err != nil {

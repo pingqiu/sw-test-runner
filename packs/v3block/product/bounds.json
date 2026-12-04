@@ -170,17 +170,17 @@
     "basis": "unmeasured"
   },
   {
-    "id": "actions.json:v3_op_observe/steps[10]/runner_deadline_seconds",
-    "value": "30s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "actions.json:v3_op_observe/steps[11]/runner_deadline_seconds",
     "value": "30s",
     "basis": "unmeasured"
   },
   {
     "id": "actions.json:v3_op_observe/steps[12]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[13]/runner_deadline_seconds",
     "value": "30s",
     "basis": "unmeasured"
   },
@@ -196,12 +196,12 @@
   },
   {
     "id": "actions.json:v3_op_observe/steps[3]/runner_deadline_seconds",
-    "value": "60s",
+    "value": "30s",
     "basis": "unmeasured"
   },
   {
     "id": "actions.json:v3_op_observe/steps[4]/runner_deadline_seconds",
-    "value": "120s",
+    "value": "60s",
     "basis": "unmeasured"
   },
   {
@@ -211,7 +211,7 @@
   },
   {
     "id": "actions.json:v3_op_observe/steps[6]/runner_deadline_seconds",
-    "value": "30s",
+    "value": "120s",
     "basis": "unmeasured"
   },
   {
@@ -226,6 +226,11 @@
   },
   {
     "id": "actions.json:v3_op_observe/steps[9]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_observe/steps[10]/runner_deadline_seconds",
     "value": "30s",
     "basis": "unmeasured"
   },

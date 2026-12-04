@@ -904,6 +904,15 @@ def _head_recorded(res):
     return None
 
 
+def stable_head_read(obs):
+    """Whether the observation's HEAD read was stable: its head_read records
+    the attempts of its stable read (declared stable_read: the holder's
+    counters read right before HEAD and right after it agreed on process
+    identity and HEAD-write counts), a positive int, and not unstable."""
+    hr = (obs.get('result') or {}).get('head_read')
+    return isinstance(hr, dict) and _int(hr.get('attempts')) is not None and hr['attempts'] >= 1 and hr.get('unstable') is not True
+
+
 def background_attribution(before, after, sa, sb, diff):
     """C5's baseline: whether the change between two observations of a volume
     with no runner operation on it between them (before, after; compared
@@ -933,8 +942,9 @@ def background_attribution(before, after, sa, sb, diff):
         name added whose class, head_diag.snapshots.<name>.Meta.Class, is
         scheduled, layout/head.go:68);
       coverage, on the INNER bracket: the HEAD writes counted from the
-        earlier observation's read after its HEAD (holder) to the later
-        one's read before its HEAD (holder_pre); the generation's rise is
+        earlier observation's read after its HEAD (holder; its read before
+        HEAD, holder_pre, when its HEAD read was stable: stable_head_read)
+        to the later one's read before its HEAD (holder_pre); the rise is
         credited when it is that count or one more (a write in flight at a
         boundary). The outer bracket (the actors' one above) can count
         writes the earlier HEAD already showed, a whole pass of slack in
@@ -1014,9 +1024,14 @@ def background_attribution(before, after, sa, sb, diff):
     # at a boundary. The rise is credited when it is the inner count or one more; the outer count (the
     # actors' bracket above) can include writes the earlier HEAD already showed, a whole pass of slack in
     # which another writer's write could hide, so it never credits a rise on its own.
-    ie, il = rb.get('holder'), ra.get('holder_pre')
+    # A stable earlier observation (head_read: its counters read before HEAD agreed with a read right
+    # after it, so no write was counted across its HEAD read) starts the inner bracket at its read before
+    # HEAD, the count at its HEAD read; otherwise at its read after HEAD (the listings run in between).
+    stable = stable_head_read(before)
+    ie, il = (rb.get('holder_pre') if stable else rb.get('holder')), ra.get('holder_pre')
+    start = 'seq %d at its HEAD (a stable read)' % before['seq'] if stable else 'seq %d after its HEAD' % before['seq']
     outer = 'the outer bracket (seq %d before its HEAD to seq %d after it) counts %d HEAD write(s) (%s)' % (before['seq'], after['seq'], total, counted)
-    missing = [w for w, h in (('seq %d after its HEAD' % before['seq'], ie), ('seq %d before its HEAD' % after['seq'], il)) if _untyped_counters(h) is not None]
+    missing = [w for w, h in ((start, ie), ('seq %d before its HEAD' % after['seq'], il)) if _untyped_counters(h) is not None]
     if missing or ie['process_id'] != il['process_id']:
         why = ('the inner read %s is not recorded' % ' and '.join(missing)) if missing else 'the inner reads are of two holder processes'
         return None, '%s: %s proven; %s, so for a generation rise of %d it is covered at least%s, not credited' % (
@@ -1029,8 +1044,8 @@ def background_attribution(before, after, sa, sb, diff):
     if any(n < 0 for n in inner_w.values()):
         return None, 'a holder counter went down inside the inner bracket: %s' % inner_w
     inner = sum(inner_w.values())
-    inner_txt = 'the inner bracket (seq %d after its HEAD to seq %d before its HEAD) counts %d HEAD write(s) (%s)' % (
-        before['seq'], after['seq'], inner, ', '.join('%s +%d' % kv for kv in sorted(inner_w.items())) or 'nothing')
+    inner_txt = 'the inner bracket (%s to seq %d before its HEAD) counts %d HEAD write(s) (%s)' % (
+        start, after['seq'], inner, ', '.join('%s +%d' % kv for kv in sorted(inner_w.items())) or 'nothing')
     if not inner <= d <= inner + 1:
         return None, 'not covered: %s proven; %s and %s, for a generation rise of %d: credited only when the rise is the inner count or one more' % (
             '; '.join(actors), inner_txt, outer, d)
