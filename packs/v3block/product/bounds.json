@@ -2210,6 +2210,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "storm.go: stormRetryEvery 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "storm.go: stormSparesNeeded (time.Duration(secs) * time.Second + every - 1) / every",
     "value": "derived",
     "basis": "param: restore_every_seconds"

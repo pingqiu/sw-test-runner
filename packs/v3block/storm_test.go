@@ -101,7 +101,7 @@ func TestStormTimedCommandWrapsAnAnswerWithoutANewline(t *testing.T) {
 // stormRunFor is a run over one volume whose snapshot deletes answer by name.
 func stormRunFor(keep, limit int, answer func(name string) (string, string)) *stormRun {
 	return &stormRun{s: &vsSet{Volumes: []vsVolume{{Name: "v001"}}}, counts: map[string]int{}, keep: keep, limit: limit,
-		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{},
+		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{},
 		deleter: func(_ *vsVolume, name string) (string, string) { return answer(name) }}
 }
 
@@ -426,5 +426,64 @@ func TestStormUnmountCensusNeverReadsAFailureAsAbsence(t *testing.T) {
 	os.WriteFile(table, []byte("36 35 98:0 / /w/restores/vr0010 rw - ext4 /dev/nvme9n1 rw\n"), 0o644)
 	if got, code := run(); got != "not-mounted" || code != 0 {
 		t.Fatalf("absent: %q exit %d", got, code)
+	}
+}
+
+// stormTurns drives worker turns on volume 0 (each completed snapshot then
+// retained, as snapshot() does) and returns how many took a snapshot.
+func stormTurns(r *stormRun, from, n int) int {
+	took := 0
+	r.snapshotFn = func(i, seq int) {
+		r.snaps[i] = append(r.snaps[i], stormSnap{Name: fmt.Sprintf("st%06d", seq)})
+		r.retain(context.Background(), i)
+	}
+	for k := from; k < from+n; k++ {
+		if r.turn(context.Background(), 0, k) {
+			took++
+		}
+	}
+	return took
+}
+
+// Ordinary snapshots that reach the limit because deletes failed for a while
+// are not a permanent skip: once deletes succeed again, the worker's turn
+// retains and snapshots resume. A volume full of pins stays skipped, recorded
+// once, with no delete retried.
+func TestStormRecoversFromTransientDeleteFailuresAtTheLimit(t *testing.T) {
+	old := stormRetryEvery
+	stormRetryEvery = 0
+	t.Cleanup(func() { stormRetryEvery = old })
+	failing, deletes := true, 0
+	r := stormRunFor(6, 4, func(name string) (string, string) {
+		deletes++
+		if failing {
+			return "unknown", "holder not answering (curl exit 7)"
+		}
+		return "ok", ""
+	})
+	if took := stormTurns(r, 1, 10); took != 4 || r.stormRoom(0) == "" {
+		t.Fatalf("while deletes fail: %d snapshots taken (want the limit, 4), room %q", took, r.stormRoom(0))
+	}
+	if r.counts["snapshot_skipped/refused"] != 1 {
+		t.Fatalf("the stretch at the limit recorded %d skips", r.counts["snapshot_skipped/refused"])
+	}
+	failing = false
+	if took := stormTurns(r, 11, 5); took != 5 {
+		t.Fatalf("after deletes recover: %d of 5 turns took a snapshot (kept %s)", took, snapNames(r.snaps[0]))
+	}
+	if r.counts["delete/ok"] == 0 || len(r.pinned[0]) != 0 {
+		t.Fatalf("counts %v, pinned %s", r.counts, snapNames(r.pinned[0]))
+	}
+
+	// The twin: every delete refused for dependents.
+	deletes = 0
+	p := stormRunFor(6, 4, func(name string) (string, string) {
+		deletes++
+		return "unknown", `layout_refused: layout: a snapshot has dependents: snapshot "` + name + `" has 1`
+	})
+	stormTurns(p, 1, 10)
+	before := deletes
+	if took := stormTurns(p, 11, 10); took != 0 || deletes != before || p.counts["snapshot_skipped/refused"] != 1 || len(p.pinned[0]) != 3 {
+		t.Fatalf("a volume full of pins: took %d, deletes %d -> %d, skips %d, pinned %s", took, before, deletes, p.counts["snapshot_skipped/refused"], snapNames(p.pinned[0]))
 	}
 }

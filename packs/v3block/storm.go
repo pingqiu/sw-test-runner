@@ -124,6 +124,8 @@ type stormRun struct {
 	limit      int                                             // the product's snapshots per volume
 	full       map[int]bool                                    // volumes whose at-limit skip is recorded
 	deleter    func(v *vsVolume, name string) (string, string) // tests: the snapshot delete
+	snapshotFn func(i, seq int)                                // tests: a completed snapshot
+	lastRetry  map[int]time.Time                               // per volume at its limit: the last retention retry
 	seq        int
 	pending    []stormEvent   // recorded, not yet written
 	counts     map[string]int // kind/result -> n
@@ -315,6 +317,42 @@ func (r *stormRun) skipFull(i int, why string) {
 	if first {
 		r.record(stormEvent{Kind: "snapshot_skipped", Volume: r.s.Volumes[i].Name, Result: "refused", Detail: why})
 	}
+}
+
+// stormRetryEvery paces retention retries on a volume at its limit.
+var stormRetryEvery = 5 * time.Second
+
+// turn is one worker's turn on volume i. At the volume's limit it first
+// retries retention (a delete that failed for a transient reason is tried
+// again, at most every stormRetryEvery), so a full set of ordinary snapshots
+// recovers once deletes succeed again. Only a volume still at its limit after
+// that skips its snapshot: recorded once per stretch at the limit, and a
+// volume full of pins stays there. It reports whether a snapshot was taken.
+func (r *stormRun) turn(ctx context.Context, i, seq int) bool {
+	if r.stormRoom(i) != "" {
+		r.mu.Lock()
+		due := time.Since(r.lastRetry[i]) >= stormRetryEvery
+		if due {
+			r.lastRetry[i] = time.Now()
+		}
+		r.mu.Unlock()
+		if due {
+			r.retain(ctx, i)
+		}
+	}
+	if why := r.stormRoom(i); why != "" {
+		r.skipFull(i, why)
+		return false
+	}
+	r.mu.Lock()
+	r.full[i] = false // a new stretch at the limit is recorded again
+	r.mu.Unlock()
+	if r.snapshotFn != nil {
+		r.snapshotFn(i, seq)
+	} else {
+		r.snapshot(ctx, i, seq)
+	}
+	return true
 }
 
 // restore restores volume i's newest completed snapshot into the next spare,
@@ -543,7 +581,7 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		seed: int64(actions.ParseInt(optionalParam(act, "seed"), 1)), keep: actions.ParseInt(optionalParam(act, "keep"), 6),
 		guestBin: requireParam(act, actx, "guest_bin"), ledgers: requireParam(act, actx, "ledger_dir"),
 		mounts: requireParam(act, actx, "restore_mount_root"), eventsAt: requireParam(act, actx, "events"),
-		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{}, counts: map[string]int{},
+		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{}, counts: map[string]int{},
 		limit: actions.ParseInt(optionalParam(act, "snapshot_limit"), 10)}
 	if r.limit < 2 {
 		return nil, fmt.Errorf("v3_vs_storm: snapshot_limit %d (>= 2: one kept and one being taken)", r.limit)
@@ -597,16 +635,11 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 				seq++
 				n := seq
 				seqMu.Unlock()
-				if why := r.stormRoom(i); why != "" {
-					// Pins only grow: a volume at its limit stays there. Its
-					// skip is recorded once, and the worker backs off.
-					r.skipFull(i, why)
-					pick.done(i)
-					time.Sleep(time.Second)
-					continue
-				}
-				r.snapshot(ctx, i, n) // ctx: a started snapshot completes past the end
+				took := r.turn(ctx, i, n) // ctx: a started snapshot completes past the end
 				pick.done(i)
+				if !took {
+					time.Sleep(time.Second) // the volume is at its limit: back off
+				}
 			}
 		}()
 	}
