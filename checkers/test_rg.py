@@ -67,7 +67,7 @@ class RGHist:
         return self
 
     def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, ledger_unread=None, t0_h=0.0,
-            load=None, load_volume='v01', **series):
+            load=None, load_volume='v01', master=None, **series):
         """series: name -> f(hours) -> value (None: not measured); names
         rss, heap, fds, threads, wal, objects, allocated, apparent.
         per_owner: holder or volume -> {name: f} over series for that owner
@@ -79,7 +79,9 @@ class RGHist:
         load: f(hours) -> the generator operations each tick (an invoke and
         its completion on load_volume), one a tick by default, or
         {volume: f} for several volumes: the run's load, which RG reads
-        beside the series."""
+        beside the series.
+        master: f(hours) -> the blockmaster sample's fields (rss_bytes,
+        authority_apparent_bytes, ...) each tick, or None: no master sample."""
         per_owner = per_owner or {}
         owner = [None]
         if not self.started:
@@ -97,6 +99,9 @@ class RGHist:
             for vol, f in (load.items() if isinstance(load, dict) else [(load_volume, load)]):
                 for _ in range(f(t) if f else 1):
                     self.op(ns, vol)
+            if master:
+                self.sample(ns, 'master', dict({'name': 'blockmaster', 'tick': tick0 + i + 1, 'state': 'active', 'pid': 5000, 'start': '900',
+                                                'unread': [], 'absent': {}}, **master(t)))
             if ledger_unread and ledger_unread(t):
                 self.sample(ns, 'ledger', {'tick': tick0 + i + 1, 'state': 'unread', 'why': 'the ownership ledger: exit 1'})
             for h in holders:
@@ -666,6 +671,34 @@ class RGLoadMatched(unittest.TestCase):
         v = rg(RGHist().run(24, volumes=('v01', 'v02'), load={'v01': lambda t: 1 if t < 12 else 0, 'v02': lambda t: 1}, **self.base).end())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertTrue([f for f in v['findings'] if 'late window lighter than the early hours' in f and 'blockvolume-a-v01' in f], v['findings'])
+
+
+class RGReported(unittest.TestCase):
+    """The blockmaster's RSS and its authority store's bytes on disk are
+    reported with their slope (whole span after the warm-up, and the last
+    8 h) in coverage, never judged: a steep series of theirs neither FAILs
+    nor holds a PASS back."""
+
+    base = RGRefined.base
+
+    def test_red_blockmaster_series_are_reported_never_judged(self):
+        grow = lambda t: {'rss_bytes': int(60 * MiB + 10 * MiB * t), 'authority_apparent_bytes': int(1 * MiB + 2 * MiB * t),
+                          'authority_allocated_bytes': int(2 * MiB + 2 * MiB * t)}
+        v = rg(RGHist().run(24, master=grow, **self.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)   # the holders' and volumes' series decide; the master's never
+        rep = v['coverage']['reported']
+        rss = rep['blockmaster rss blockmaster pid 5000 start 900']
+        self.assertAlmostEqual(rss['slope_per_h'], 10 * MiB, delta=MiB / 10)
+        self.assertAlmostEqual(rss['late_slope_per_h'], 10 * MiB, delta=MiB / 10)
+        self.assertEqual(rss['unit'], 'bytes')
+        self.assertIn('blockmaster authority_apparent blockmaster', rep)
+        self.assertIn('blockmaster authority_allocated blockmaster', rep)
+        self.assertTrue([f for f in v['findings'] if 'reported, not judged' in f and 'rss' in f], v['findings'])
+
+    def test_no_master_sample_reports_nothing(self):
+        v = rg(RGHist().run(24, **self.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['reported'], {}, v['coverage'])
 
 
 class RGUnreadLate(unittest.TestCase):
