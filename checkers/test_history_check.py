@@ -1630,15 +1630,31 @@ class HeadCounters(unittest.TestCase):
         return {'process_id': pid, 'head_writes': {k.replace('_', '-'): n for k, n in writes.items()},
                 'unknown_outcome': unknown or {}, 'last_pass': None, 'passes_ok': 0}
 
-    def test_clean_begin_and_end_each_once_explain_two(self):
-        v = self.c5(self.holder(claim=1), self.holder(claim=1, clean_begin=1, clean_end=1))
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertTrue(any('HEAD generation +2 explained: holder process p1 wrote HEAD 2 time(s) in the background (clean-begin +1, clean-end +1)' in x
+    # Tightened in review round 4: the counters are a NECESSARY condition only. The holder applies a HEAD
+    # write before it counts its acknowledgement (seaweed-block core/frontend/chunkstore/layout_store.go:
+    # 117-130, layout_head_counts.go:44-60), so a count equal to the rise cannot tell the holder's writes
+    # from a write applied before the earlier HEAD read and counted later plus another writer's: counted
+    # >= rise is noted "consistent with the holder" and stays UNKNOWN with one stable cause phrase.
+    NOT_BOUND = 'not bound: the product does not bind a HEAD generation to its writer'
+
+    def consistent(self, v, n, counted):
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('consistent with the holder (%d counted HEAD writes: %s)' % (n, counted) in x and self.NOT_BOUND in x
                             for x in v['findings']), v)
 
-    def test_a_retention_retire_counts(self):
+    def test_clean_begin_and_end_each_once_are_consistent_not_credited(self):
+        v = self.c5(self.holder(claim=1), self.holder(claim=1, clean_begin=1, clean_end=1))
+        self.consistent(v, 2, 'clean-begin +1, clean-end +1')
+
+    def test_the_fault_run_shape_eight_counted_for_eight_is_unknown(self):
+        # the rc.2 fault night's run 3, seq 865: a refused delete between two observations, HEAD +8, the
+        # holder counting a maintenance pass's clean-begin +4 and clean-end +4
+        v = self.c5(self.holder(clean_begin=5, clean_end=5), self.holder(clean_begin=9, clean_end=9), gen=(20, 28))
+        self.consistent(v, 8, 'clean-begin +4, clean-end +4')
+
+    def test_a_retention_retire_is_consistent_not_credited(self):
         v = self.c5(self.holder(), self.holder(snapshot_retire=1), gen=(7, 8))
-        self.assertEqual(v['verdict'], 'PASS', v)
+        self.consistent(v, 1, 'snapshot-retire +1')
 
     def test_red_two_steps_with_one_counted_and_nothing_else_on_the_volume_is_a_violation(self):
         v = self.c5(self.holder(), self.holder(clean_begin=1))
@@ -1659,8 +1675,7 @@ class HeadCounters(unittest.TestCase):
 
     def test_a_total_greater_than_the_change_is_unknown(self):
         v = self.c5(self.holder(), self.holder(clean_begin=2, clean_end=1))
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('counted 3 HEAD write(s)', v['findings'][0])
+        self.consistent(v, 3, 'clean-begin +2, clean-end +1')
 
     def snap(self, cls, retire, after_names=()):
         snaps = {'s1': {'Meta': {'Class': cls}}, 's2': {'Meta': {'Class': 'scheduled'}}}
@@ -1669,10 +1684,10 @@ class HeadCounters(unittest.TestCase):
         steps = BASE + (('obs', 'v1', 7, FILES, before), ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 8, FILES, after))
         return hc.check(dump(history(*steps)))['C5']
 
-    def test_a_scheduled_snapshot_retired_and_counted_is_explained(self):
+    def test_a_scheduled_snapshot_retired_and_counted_is_consistent_not_credited(self):
         v = self.snap('scheduled', 1)
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertTrue(any('snapshot(s) s1 removed, explained' in x for x in v['findings']), v)
+        self.consistent(v, 1, 'snapshot-retire +1')
+        self.assertTrue(any('snapshot(s) s1 removed' in x for x in v['findings']), v)
 
     def test_red_an_operator_snapshot_removed_is_a_violation(self):
         for cls in ('', 'semantic', 'pinned'):
@@ -6993,8 +7008,8 @@ class BaselineBackground(unittest.TestCase):
         return hc.check(dump(history(*(BASE + steps))))['C5']
 
     def not_credited(self, v, *words):
-        """UNKNOWN, the finding naming the proven actor and why it is not credited."""
-        self.unknown(v, 'no publication-bound evidence', *words)
+        """UNKNOWN, the finding naming the proven actor, its one stable cause phrase."""
+        self.unknown(v, 'not bound: the product does not bind a HEAD generation to its writer', *words)
 
     def unknown(self, v, *words):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
@@ -7025,8 +7040,12 @@ class BaselineBackground(unittest.TestCase):
                 b['head_read'] = head_read
             v = self.c5(b, after)
             # stable or not: counters agreeing around a HEAD read do not show a write applied before it
-            # whose acknowledgement came later, so nothing is credited
-            self.not_credited(v, 'maintenance')
+            # whose acknowledgement came later, so nothing is credited. Stable: the pass is covered and
+            # the only cause is the binding; otherwise the inner bracket does not even cover the rise.
+            if head_read is not None and not head_read.get('unstable'):
+                self.not_credited(v, 'maintenance')
+            else:
+                self.unknown(v, 'not covered', 'maintenance')
 
     def test_a_pass_inside_the_inner_bracket_is_not_credited(self):
         # the same pass with its writes between 864's read after HEAD and 866's read before it
