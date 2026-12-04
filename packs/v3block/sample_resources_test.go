@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -645,5 +646,103 @@ func TestSampleResourcesVolumeListingsAreBounded(t *testing.T) {
 				t.Errorf("%s: volume %v state %v objects %v: a listing past the budget credited", what, v["volume"], v["state"], v["objects"])
 			}
 		}
+	}
+}
+
+// sampleRG runs the sampler for ticks sweeps over node (each tick's
+// changes made by perTick before its sweep), ends it as a finished soak
+// does (the generator's and the session's end records, a planned stop),
+// places its real records five minutes apart on the history's clock (the
+// sampler's own records unchanged), and judges them with RG (the checker
+// itself, through python). It returns RG's result.
+func sampleRG(t *testing.T, node *sampleNode, ticks int, perTick func(node *sampleNode, tick int)) map[string]any {
+	t.Helper()
+	py := ""
+	for _, c := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(c); err == nil && exec.Command(p, "-c", "print(1)").Run() == nil {
+			py = p
+			break
+		}
+	}
+	if py == "" {
+		t.Skip("no python to run the checker")
+	}
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "3600"}, nil, func(h *tr.History, tick int) {
+		if tick == ticks {
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_coverage"})
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv", Result: map[string]any{"outcome": "ok", "stopped_by": "planned duration"}})
+			return
+		}
+		if perTick != nil {
+			perTick(node, tick+1)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	var last int64
+	for _, r := range recs {
+		mono := last + 1
+		if tick, ok := r.Result["tick"].(float64); ok && r.Verb == "resource_sample" {
+			mono = max(mono, int64(tick)*int64(5*time.Minute))
+		}
+		r.MonoNs, last = mono, mono
+		line, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	dir := t.TempDir()
+	hist, out := filepath.Join(dir, "history.jsonl"), filepath.Join(dir, "checks.json")
+	if err := os.WriteFile(hist, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(py, "-I", "../../checkers/history_check.py", hist, "--json", out, "--product", "product", "--checkers", "RG", "--only")
+	if o, err := cmd.CombinedOutput(); err != nil && len(o) == 0 {
+		t.Fatalf("the checker: %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v map[string]map[string]any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v["RG"]
+}
+
+// sampleTwoHolders is sampleHost with b-v01 running too (pid 4000, its own
+// status and store), both holders' store files in stat's answer.
+func sampleTwoHolders() *sampleNode {
+	n := sampleHost()
+	n.procs["blockvolume-b-v01"] = `{"pid": 4000, "start": "600", "FDCount": 30, "Threads": 9, "Unread": {}, "why": "", "state": "owned"}`
+	n.metrics["127.0.0.1:20016"] = `{"Memory": {"RSSBytes": 27000000, "HeapInuseBytes": 8000000, "HeapSysBytes": 15000000}, "ChunkStats": null, "FormatLevel": 1, "Unread": {}}`
+	n.durable["127.0.0.1:20016"] = `{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/b-v01/v01.bin", "FrontierKnown": true, "HeadLSN": 500, "RetainedLSN": 480}]}`
+	n.stats += "/w/vol/b-v01/v01.bin|536870912|20480|512\n"
+	return n
+}
+
+// Through RG, from the sampler's own records: two healthy holders PASS; a
+// holder whose identity recheck after its endpoint reads cannot be read
+// (its reads unverified) owes those reads and is not covered (UNKNOWN); a
+// holder positively replaced between its reads owes nothing for them.
+func TestSampleResourcesRecheckThroughRG(t *testing.T) {
+	if v := sampleRG(t, sampleTwoHolders(), 80, nil); v["verdict"] != "PASS" {
+		t.Fatalf("two healthy holders: %v %v", v["verdict"], v["findings"])
+	}
+	n := sampleTwoHolders()
+	n.procsAfter = map[string]string{"blockvolume-b-v01": `{"pid": null, "start": null, "Unread": {}, "why": "listener read exit 1", "state": "unread"}`}
+	v := sampleRG(t, n, 80, nil)
+	if v["verdict"] != "UNKNOWN" || !strings.Contains(fmt.Sprint(v["findings"]), "blockvolume-b-v01 pid 4000 start 600") {
+		t.Fatalf("an unreadable recheck: %v %v", v["verdict"], v["findings"])
+	}
+	n = sampleTwoHolders()
+	n.procsAfter = map[string]string{"blockvolume-b-v01": `{"pid": 4001, "start": "601", "FDCount": 30, "Threads": 9, "Unread": {}, "why": "", "state": "owned"}`}
+	if v := sampleRG(t, n, 80, nil); v["verdict"] != "PASS" {
+		t.Fatalf("a proven replacement every sample: %v %v", v["verdict"], v["findings"])
 	}
 }
