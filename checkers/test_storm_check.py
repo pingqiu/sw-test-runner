@@ -50,7 +50,7 @@ def good_step():
         t = storm0 + k * 10 * S
         samples.append({"t": t, "tick": k, "host": {"cpu_busy_pct": 40.0, "mem_total": 128 * 2**30, "mem_available": 100 * 2**30},
                         "holders": {"v001": {"rss_bytes": 40 * MIB}, "v002": {"rss_bytes": 42 * MIB}},
-                        "filer": {"buckets": {"0.01": 50 * k, "0.1": 99 * k, "1": 100 * k, "+Inf": 100 * k}}})
+                        "filer": {"SeaweedFS_filerStore_request_seconds": {"buckets": {"0.01": 50 * k, "0.1": 99 * k, "1": 100 * k, "+Inf": 100 * k}}}})
     return {"ledgers": ledgers, "events": events, "samples": samples, "budgets": dict(BUDGETS)}
 
 
@@ -104,7 +104,7 @@ class StormCheckTest(unittest.TestCase):
 
         def filer(step):
             for k, s in enumerate(step["samples"]):
-                s["filer"]["buckets"] = {"0.01": 10 * k, "0.1": 20 * k, "1": 50 * k, "+Inf": 100 * k}
+                s["filer"]["SeaweedFS_filerStore_request_seconds"]["buckets"] = {"0.01": 10 * k, "0.1": 20 * k, "1": 50 * k, "+Inf": 100 * k}
 
         def cut(step):
             for e in step["events"]:
@@ -233,11 +233,35 @@ class StormCheckTest(unittest.TestCase):
         code, checks = run(step)
         self.assertEqual(checks["RSS-GROWTH"]["verdict"], sc.PASS, checks["RSS-GROWTH"])
 
-    def test_stuck_operation_fails_the_stall_line(self):
+    def test_an_operation_that_never_returned_fails_the_stall_line(self):
+        for name, extra in [("the guest was killed", [{"k": "killed", "s": T0 + 4100 * S}]),
+                            ("an intent without an outcome", [{"k": "begin", "id": 99999, "op": "block", "p": "block.dat", "o": 8192, "h": "x", "s": T0 + 4000 * S}])]:
+            with self.subTest(name):
+                step = good_step()
+                step["ledgers"]["v002"] += extra
+                _, checks = run(step)
+                self.assertOnly(checks, "STALL")
+
+    def test_a_line_written_twice_is_one_event(self):
         step = good_step()
-        step["ledgers"]["v002"].append({"k": "stuck", "op": "block", "p": "block.dat", "o": 8192, "s": T0 + 4000 * S})
+        for i, e in enumerate(step["events"]):
+            e["seq"] = i + 1
+        dup = dict(step["events"][5], result="unknown", detail="x", seq=len(step["events"]) + 1)
+        step["events"] += [dup, dict(dup)]  # a retried append wrote it twice
         _, checks = run(step)
-        self.assertOnly(checks, "STALL")
+        self.assertEqual(checks["REFUSALS"]["value"]["unknown"], 1, checks["REFUSALS"])
+
+    def test_restores_must_cover_the_storm(self):
+        step = good_step()
+        step["events"].append({"kind": "restore_skipped", "result": "refused", "detail": "no spare left"})
+        code, checks = run(step)
+        self.assertOnly(checks, "RESTORE-COVERAGE")
+        step = good_step()
+        for e in step["events"]:
+            if e["kind"] == "restore":
+                e["result"], e["step"], e["detail"] = "refused", "restore", "target_exists"
+        _, checks = run(step)
+        self.assertEqual(checks["RESTORE-COVERAGE"]["verdict"], sc.UNKNOWN, checks["RESTORE-COVERAGE"])
 
     def test_budgets_must_name_every_line(self):
         step = good_step()

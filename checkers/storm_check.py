@@ -60,6 +60,19 @@ def jsonl(path):
     return out
 
 
+def by_seq(events):
+    """The event record by sequence number: a line written twice (a retried
+    append) is one event; the record's order is the sequence."""
+    seen, out = set(), []
+    for e in events:
+        k = e.get("seq")
+        if k is not None and k in seen:
+            continue
+        seen.add(k)
+        out.append(e)
+    return sorted(out, key=lambda e: (e.get("seq") is None, e.get("seq") or 0))
+
+
 def pct(values, p):
     """Nearest-rank percentile; None when empty."""
     if not values:
@@ -150,13 +163,18 @@ def check_latency(ledgers, window, b):
 
 
 def check_stall(ledgers, b):
+    """The longest gap from one operation's start to the next one's
+    acknowledgement, per guest worker (block writes; file work). A guest the
+    supervisor killed (a killed record), or a ledger ending with an intent
+    that has no outcome, had an operation that never returned: FAIL."""
     worst, at, stuck = 0.0, "", []
     for vol, recs in ledgers.items():
+        if any(r.get("k") == "killed" for r in recs):
+            stuck.append("%s (the guest was killed)" % vol)
+        resolved = {r.get("id") for r in recs if r.get("k") in ("block", "file", "delete", "failed")}
+        stuck += ["%s %s %s" % (vol, r.get("op"), r.get("p")) for r in recs if r.get("k") == "begin" and r.get("id") not in resolved]
         for kinds in (("block",), ("file", "delete")):
-            ops = [r for r in recs if (r.get("k") in kinds or (r.get("k") in ("failed", "stuck") and r.get("op") in kinds))
-                   and not (r.get("k") == "file" and r.get("p") == "block.dat")]
-            stuck += ["%s %s" % (vol, r.get("p")) for r in ops if r.get("k") == "stuck"]
-            acked = [r for r in ops if r.get("a")]
+            acked = [r for r in recs if r.get("k") in kinds and r.get("a")]
             for prev, nxt in zip(acked, acked[1:]):
                 gap = (nxt["a"] - prev["s"]) / 1e9
                 if gap > worst:
@@ -206,6 +224,23 @@ def check_refusals(events, b):
         "unknown outcomes: " + ", ".join("%s %s %s" % (e.get("kind"), e.get("volume", ""), (e.get("detail") or "")[:80]) for e in unknowns[:5]) if unknowns else "",
         "not retried within the line: " + ", ".join(unretried[:5]) if unretried else ""] if x)
     return verdict(ok, value, {"busy_clear_s": b["busy_clear_s_max"], "full_retry_s": b["full_retry_s_max"], "unknown": 0}, detail)
+
+
+def check_restore_coverage(events):
+    """Restores keep running for the whole storm: a period that found no spare
+    fails; fewer verified restores than half the restore periods judges
+    nothing (UNKNOWN)."""
+    restores = [e for e in events if e.get("kind") == "restore"]
+    skipped = [e for e in events if e.get("kind") == "restore_skipped"]
+    no_spare = [e for e in skipped if "no spare" in (e.get("detail") or "")]
+    periods = len(restores) + len(skipped)
+    verified = len([e for e in restores if e.get("result") in ("ok", "refused") and e.get("step", "verify") == "verify"])
+    value = {"periods": periods, "verified": verified, "skipped": len(skipped), "no_spare": len(no_spare)}
+    if no_spare:
+        return verdict(False, value, {"no_spare": 0}, "restore periods found no spare left: the storm stopped restoring")
+    if periods == 0 or verified * 2 < periods:
+        return dict(unknown("%d of %d restore periods verified a restore" % (verified, periods)), value=value)
+    return verdict(True, value, {"verified_share_min": 0.5})
 
 
 def check_master(events, b):
@@ -291,13 +326,24 @@ def host_cpu(ticks, b):
                    {"pct": b["host_cpu_pct_max"], "minutes": b["host_cpu_minutes"]})
 
 
+# The filer store's request latency (find, insert, update, delete, list):
+# the family block storage's metadata traffic lands in (the filer's HTTP
+# family misses its gRPC requests).
+FILER_FAMILY = "SeaweedFS_filerStore_request_seconds"
+
+
+def filer_buckets(sample):
+    fam = (sample.get("filer") or {}).get(FILER_FAMILY)
+    return (fam or {}).get("buckets")
+
+
 def filer_p99(ticks, window, b):
-    with_b = [s for s in ticks if (s.get("filer") or {}).get("buckets")]
+    with_b = [s for s in ticks if filer_buckets(s)]
     if window:
         with_b = [s for s in with_b if window[0] <= s["t"] <= window[1]]
     if len(with_b) < 2:
-        return unknown("no filer histogram over the storm")
-    first, last = with_b[0]["filer"]["buckets"], with_b[-1]["filer"]["buckets"]
+        return unknown("no %s histogram over the storm" % FILER_FAMILY)
+    first, last = filer_buckets(with_b[0]), filer_buckets(with_b[-1])
     edges = sorted(((float("inf") if le == "+Inf" else float(le)), last[le] - first.get(le, 0)) for le in last)
     total = edges[-1][1] if edges else 0
     if total < b["min_samples"]:
@@ -323,7 +369,7 @@ def main(argv):
     if missing:
         print("budgets lack: " + ", ".join(missing), file=sys.stderr)
         return 2
-    events, samples, ledgers = jsonl(a.events), jsonl(a.samples), ledger_records(a.ledgers)
+    events, samples, ledgers = by_seq(jsonl(a.events)), jsonl(a.samples), ledger_records(a.ledgers)
     window = storm_window(events)
     final = None
     if None not in (a.final_refused, a.final_unknown, a.final_volumes):
@@ -338,6 +384,7 @@ def main(argv):
     checks["CUT-WALL"] = check_cut_wall(events, b)
     checks["REFUSALS"] = check_refusals(events, b)
     checks["MASTER-RESTART"] = check_master(events, b)
+    checks["RESTORE-COVERAGE"] = check_restore_coverage(events)
     checks.update(check_samples(samples, window, b))
     print(json.dumps({"step": b.get("step"), "window": window, "checks": checks}, sort_keys=True))
     if any(c["verdict"] == FAIL for c in checks.values()):
