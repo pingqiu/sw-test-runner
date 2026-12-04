@@ -219,11 +219,15 @@ func TestSoak24hDeclaresItsSpares(t *testing.T) {
 	if _, err := v3RunPlan(context.Background(), actx, act); err != nil {
 		t.Fatalf("the soak's plan: %v", err)
 	}
-	if n := len(strings.Fields(actx.Vars["spare_volumes"])); n < 900 {
-		t.Errorf("%d spares", n)
+	// The declared set stays small: a blockmaster restart reads every
+	// declared volume before it serves (about 34 ms each), so the cluster
+	// spec holds at most 150 (the pool, the spares, the session's volume).
+	spares := len(strings.Fields(actx.Vars["spare_volumes"]))
+	if n := len(strings.Fields(vols)) + spares; n > 150 || spares < 100 {
+		t.Errorf("%d declared volumes (%d spares): want at most 150, with at least 100 spares", n, spares)
 	}
-	// One bind test per listener: about 8000 need more than the default 2m.
-	if d, err := time.ParseDuration(preflight.Timeout); err != nil || d < 10*time.Minute {
+	// One bind test per listener (8 a volume and the run's 7).
+	if d, err := time.ParseDuration(preflight.Timeout); err != nil || d < 5*time.Minute {
 		t.Errorf("preflight timeout %q for %d listeners", preflight.Timeout, len(strings.Fields(actx.Vars["listeners"])))
 	}
 }
@@ -528,5 +532,89 @@ func TestSoak24hPredictedSpareUse(t *testing.T) {
 		if g.Ended() != "ops" || lost > limit {
 			t.Errorf("seed %d: %d names lost (limit %d, 75%% of %d spares), ended %q", seed, lost, limit, spares, g.Ended())
 		}
+	}
+}
+
+// rateRun is a dry run of the generator with mix w (no faults, the fake
+// product of run, spares enough never to run out) until its operations'
+// costs sum to hours modeled hours: the drawn operations and the moves
+// (drawn or forced, not negative) per modeled hour, and the names lost.
+func rateRun(t *testing.T, seed uint64, w map[string]int, hours float64) (opsPerH, movesPerH float64, lost int) {
+	t.Helper()
+	cost := map[string]float64{}
+	for _, o := range genTable.Operations {
+		cost[o.Action] = o.Cost
+	}
+	g, err := NewGenerator(GenConfig{Seed: seed, Ops: 1 << 30, Pool: pool(32), Blocks: 16, Weights: w, Spares: spareNames(999 - 33)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spent, moves := 0.0, 0
+	for spent < hours*3600 {
+		o, ok := g.Next()
+		if !ok {
+			t.Fatalf("seed %d: ended %q after %.1f modeled hours", seed, g.Ended(), spent/3600)
+		}
+		spent += cost[o.Action]
+		if o.Action == "v3_op_move" && o.Negative == "" {
+			moves++
+		}
+		g.Learn(o, answer(o))
+		if o.Action == "v3_op_observe" {
+			g.m.Observed(leaseRec(o.Volume, "expired"))
+		}
+	}
+	h := spent / 3600
+	return float64(g.Coverage()["drawn"].(int)) / h, float64(moves) / h, len(g.m.gone)
+}
+
+// The soak's fault load per hour stays as the default mix's (the rc4c
+// run's mix): the holder kills and master outages are drawn per operation
+// (faults, fault_master_outage), so a mix that draws more operations an
+// hour scales those rates down by the same ratio, and the moves an hour
+// stay near the default's. Measured in modeled hours (the operations'
+// costs) by dry runs of three seeds: the default mix over 20 modeled
+// hours, the soak's over 62 (the 24 h the rc4c run's speed makes of them).
+func TestSoak24hKeepsTheFaultLoadPerHour(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string {
+		for _, ph := range s.Phases {
+			for _, a := range ph.Actions {
+				if a.Action == "v3_gen_run" {
+					v := a.Params[k]
+					if n, ok := strings.CutPrefix(v, "{{ "); ok {
+						return s.Env[strings.TrimSuffix(n, " }}")]
+					}
+					return v
+				}
+			}
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dOps, dMoves, sOps, sMoves float64
+	for seed := uint64(1); seed <= 3; seed++ {
+		o, m, _ := rateRun(t, seed, nil, 20)
+		dOps, dMoves = dOps+o/3, dMoves+m/3
+		o, m, _ = rateRun(t, seed, c.Weights, 62)
+		sOps, sMoves = sOps+o/3, sMoves+m/3
+	}
+	t.Logf("drawn per modeled hour: default %.0f, soak %.0f; moves per modeled hour: default %.2f, soak %.2f; kills per modeled hour %.1f -> %.1f, outages %.1f -> %.1f",
+		dOps, sOps, dMoves, sMoves, 0.05*dOps, c.Faults*sOps, 0.02*dOps, c.MasterOutage*sOps)
+	for _, x := range []struct {
+		what      string
+		def, soak float64
+	}{{"holder kills", 0.05 * dOps, c.Faults * sOps}, {"master outages", 0.02 * dOps, c.MasterOutage * sOps}} {
+		if r := x.soak / x.def; r < 0.85 || r > 1.15 {
+			t.Errorf("%s per hour: %.2f of the default mix's (want 0.85 to 1.15)", x.what, r)
+		}
+	}
+	if r := sMoves / dMoves; r < 0.6 {
+		t.Errorf("moves per hour: %.2f of the default mix's (want at least 0.6)", r)
 	}
 }
