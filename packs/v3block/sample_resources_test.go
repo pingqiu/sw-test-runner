@@ -687,6 +687,11 @@ func sampleRGWith(t *testing.T, node *sampleNode, ticks int, perTick func(node *
 			ends(h)
 			return
 		}
+		// The run's load: one generator operation on v01 a tick, constant
+		// (RG judges a series only under load comparable to its early hours).
+		if seq, err := h.Invoke(tr.HistoryRecord{Client: "gen", Op: "Volume.Write", Verb: "v3_op_write", Volume: "v01"}); err == nil {
+			h.Complete(seq, tr.OutcomeOK, nil)
+		}
 		if perTick != nil {
 			perTick(node, tick+1)
 		}
