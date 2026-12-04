@@ -1451,8 +1451,12 @@ RESOURCE_STATE_FIELD, RESOURCE_UNREAD_FIELD = 'state', 'unread'
 # the verbs it waited for. A cap that ends the soak leaves RG unable to vouch
 # for the window: RG says capped and never PASSes. An activity's end record
 # whose stopped_by is one of RESOURCE_CAPPED_STOPS was ended by its own hard
-# bound (v3_op_session: "the session bound").
+# bound (v3_op_session: "the session bound"). Every such record from the
+# sampler's start record (RESOURCE_START_VERB) on is one it waited for, and
+# any one of them stopped by a hard bound caps the soak, whatever record of
+# the same verb follows; a history without a start record is judged whole.
 RESOURCE_END_VERB = 'resource_sampling_end'
+RESOURCE_START_VERB = 'resource_sampling_start'
 # The sampler's enumeration of the holders (the run's ownership ledger): a
 # sample of this kind records a sweep whose enumeration failed. A run whose
 # enumeration went unread in more than RG's tolerated fraction of its sweeps

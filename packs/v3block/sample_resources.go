@@ -35,8 +35,9 @@ package v3block
 // known, a replacement between the reads) is not in it. A holder whose identity does not hold (not running, replaced) has
 // every value null. Nothing here is found by a process name.
 //
-// The step ends when every verb of until has been recorded after it
-// started (a cursor into the history: each record decoded once) (the soak's generator and session write gen_coverage and
+// The step records its start (resource_sampling_start: the verbs it waits
+// for, its interval, duration and budget), then ends when every verb of
+// until has been recorded after it started (a cursor into the history: each record decoded once) (the soak's generator and session write gen_coverage and
 // session_end at their normal end: the engine's parallel phase waits for
 // all its actions and never stops one), else at duration_seconds, its hard
 // cap. The duration bounds every read, and each sweep has a work budget
@@ -136,7 +137,6 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
 	until := strings.Fields(get("until"))
-	watch := newSampleWatch(sessionHistorySize(actx.History), until)
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
 		client: get("client")}
 	if s.client == "" {
@@ -150,6 +150,14 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		}
 		budget = b
 	}
+	// The start record, then the cursor: every record the end detection
+	// reads comes after it, and RG's scope for the awaited activities
+	// begins at it.
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_start",
+		Result: map[string]any{"until": until, "interval_seconds": interval, "duration_seconds": duration, "sweep_budget_seconds": budget}}); err != nil {
+		return nil, fmt.Errorf("v3_sample_resources: %w", err)
+	}
+	watch := newSampleWatch(sessionHistorySize(actx.History), until)
 	// The duration bounds every read: each sweep runs under it and under
 	// its own work budget.
 	durCtx, cancelDur := context.WithTimeout(ctx, time.Duration(duration)*time.Second)

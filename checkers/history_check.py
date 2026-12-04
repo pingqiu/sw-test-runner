@@ -5894,23 +5894,30 @@ def _rg_capped(recs):
     no sampler end record (the run was cut), a sampler stopped by its
     duration or its context before every activity it waited for ended, or
     an activity it waited for that its own hard bound ended (the reader's
-    RESOURCE_CAPPED_STOPS)."""
+    RESOURCE_CAPPED_STOPS). Every record of an awaited verb from the
+    sampler's start record on is judged, not only the last: a hard-bound
+    stop is kept whatever record of the same verb follows. A record before
+    the start is not one the sampler waited for; a history without a start
+    record is judged whole."""
     verb = getattr(PRODUCT, 'RESOURCE_END_VERB', None)
     if verb is None:
         return []
     obs = [r for r in recs if r['kind'] == 'observe']
-    ends = [r for r in obs if r.get('verb') == verb]
+    ends = [i for i, r in enumerate(obs) if r.get('verb') == verb]
     if not ends:
         return ['no %s record: the sampler did not end its run (a cap cut it)' % verb]
-    end = ends[-1].get('result') or {}
+    end = obs[ends[-1]].get('result') or {}
     out = []
     if end.get('stopped_by') != 'until':
         out.append('the sampler stopped by its %s, not at the end of %s' % (end.get('stopped_by'), ', '.join(end.get('until') or ()) or 'its activities'))
+    sverb = getattr(PRODUCT, 'RESOURCE_START_VERB', None)
+    starts = [i for i, r in enumerate(obs[:ends[-1]]) if sverb and r.get('verb') == sverb]
+    scope = obs[starts[-1] + 1:] if starts else obs
     for v in end.get('until') or ():
-        last = [r for r in obs if r.get('verb') == v]
-        stop = (last[-1].get('result') or {}).get('stopped_by') if last else None
-        if stop in getattr(PRODUCT, 'RESOURCE_CAPPED_STOPS', ()):
-            out.append('%s: stopped by %s' % (v, stop))
+        for r in scope:
+            stop = (r.get('result') or {}).get('stopped_by') if r.get('verb') == v else None
+            if stop in getattr(PRODUCT, 'RESOURCE_CAPPED_STOPS', ()):
+                out.append('%s: stopped by %s (seq %s)' % (v, stop, r.get('seq')))
     return out
 
 
