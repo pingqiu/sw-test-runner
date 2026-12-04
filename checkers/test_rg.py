@@ -256,5 +256,22 @@ class RGRefined(unittest.TestCase):
         self.assertEqual(rg(h.end())['verdict'], 'PASS')
 
 
+class RGCapCoverage(unittest.TestCase):
+    """The store cap is judged on its own evidence: a run whose samples never
+    hold both the allocated and the apparent bytes has not judged it."""
+
+    base = RGRefined.base
+
+    def test_complete_cap_passes_exceeded_fails_missing_is_unknown(self):
+        self.assertEqual(rg(RGHist().run(24, **self.base).end())['verdict'], 'PASS')
+        over = rg(RGHist().run(24, allocated=lambda t: 600 * MiB, **self.base).end())
+        self.assertEqual(over['verdict'], 'FAIL', over)
+        # Every growth series bounded, the allocated bytes never read: UNKNOWN, never PASS.
+        v = rg(RGHist().run(24, allocated=lambda t: None, **self.base).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('store cap', ' '.join(v['findings']))
+        self.assertEqual(v['coverage']['store_cap']['judged'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()
