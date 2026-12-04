@@ -38,9 +38,11 @@ type sampleNode struct {
 	// whatever their context (a cancellation-insensitive late answer).
 	listingHold bool
 	listingLate time.Duration
-	metrics     map[string]string // status addr -> holder_metrics.py's answer (JSON)
-	durable     map[string]string // status addr -> /status/durable (JSON)
-	stats       string            // stat's answer for the store files
+	// ledgerFail makes the ownership ledger's read fail.
+	ledgerFail bool
+	metrics    map[string]string // status addr -> holder_metrics.py's answer (JSON)
+	durable    map[string]string // status addr -> /status/durable (JSON)
+	stats      string            // stat's answer for the store files
 	// fsBlock is stat -f's answer for the store's filesystem block size (\"\": the read fails).
 	fsBlock string
 	dirs    map[string]string // volume name -> listDirs answer (JSON)
@@ -74,6 +76,9 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 	}
 	switch {
 	case strings.HasPrefix(cmd, "cat "):
+		if n.ledgerFail {
+			return "", "cat: /w/owned: Permission denied", 1, nil
+		}
 		return n.ledger, "", 0, nil
 	case strings.Contains(cmd, "VmHWM"):
 		if v, ok := arg(n.procs); ok {
@@ -765,5 +770,22 @@ func TestSampleResourcesUnreadBlockSizeThroughRG(t *testing.T) {
 	n.fsBlock = "512\n"
 	if v := sampleRG(t, n, 80, nil); v["verdict"] != "FAIL" {
 		t.Fatalf("allocated > apparent + one 512-byte block: %v %v", v["verdict"], v["findings"])
+	}
+}
+
+// Through RG: the holders the sampler enumerated stay owed when a later
+// read of the ownership ledger fails. A healthy prefix followed by
+// persistent ledger failures is not covered: UNKNOWN, never PASS on the
+// prefix. A run whose ledger never reads leaves the enumeration itself
+// unread: UNKNOWN.
+func TestSampleResourcesFailedEnumerationThroughRG(t *testing.T) {
+	v := sampleRG(t, sampleHost(), 100, func(n *sampleNode, tick int) { n.ledgerFail = tick > 75 })
+	if v["verdict"] != "UNKNOWN" || !strings.Contains(fmt.Sprint(v["findings"]), "blockvolume-a-v01") {
+		t.Fatalf("a healthy prefix, then the ledger unread: %v %v", v["verdict"], v["findings"])
+	}
+	n := sampleHost()
+	n.ledgerFail = true
+	if v := sampleRG(t, n, 80, nil); v["verdict"] != "UNKNOWN" || !strings.Contains(fmt.Sprint(v["findings"]), "ledger") {
+		t.Fatalf("the ledger never read: %v %v", v["verdict"], v["findings"])
 	}
 }
