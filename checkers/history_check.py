@@ -549,7 +549,10 @@ code is 0 only when every checker passes.
       in at most RG_MAX_UNREAD_FRACTION of its active samples, and every
       holder and volume owes its identity or listing read in at most that
       fraction of its samples; a positively stopped holder or absent volume
-      owes nothing (the sample's state). A soak a cap ended is capped
+      owes nothing (the sample's state). coverage.unread reports, per
+      owner lifetime and value unread, the count and fraction over the
+      whole span and over its last 8 h (the late slope's window): report
+      only, the rule is the whole span's. A soak a cap ended is capped
       (coverage.capped, findings "capped: ..."): no sampler end record, a
       sampler stopped by its duration or context, or an activity it waited
       for ended by its own hard bound (RESOURCE_END_VERB,
@@ -5822,7 +5825,7 @@ def rg(recs):
     total = sum(len(o) for o in judged.values())
     # Every owner the sampler saw active owes its evidence; one owner's
     # series prove nothing for another's.
-    uncovered, tolerated = _rg_obligations(samples, spec, (calloc, capp))
+    uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp))
     # The coverage behind the verdict: per series name, the judged series and
     # their owners, and the series too short to judge; and what the run does
     # not sample at all.
@@ -5852,6 +5855,7 @@ def rg(recs):
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
                 'coverage': coverage}
     coverage['uncovered'] = [u for u, _ in uncovered]
+    coverage['unread'] = unread_report
     notes += [Note(t) for t in tolerated]
     missing = [Coverage('capped: ' + c) for c in capped]
     missing += [Coverage(why) for _, why in uncovered]
@@ -5889,7 +5893,11 @@ def _rg_capped(recs):
 
 
 def _rg_obligations(samples, spec, cap_fields):
-    """([(owner, why)] of the owners not covered, [notes of tolerated gaps]).
+    """([(owner, why)] of the owners not covered, [notes of tolerated gaps],
+    {owner: {value: {whole, last_8h}}} of the values unread: each window's
+    unread count, active samples and fraction, the last 8 h being the late
+    slope's window, counted back from the owner's last active sample
+    (report only: the rule is the whole span's).
     A holder lifetime seen active owes each holder series' value and the
     cap's in at most RG_MAX_UNREAD_FRACTION of its active samples unread; a
     holder (by name) and a volume owe their identity and listing read in
@@ -5902,7 +5910,7 @@ def _rg_obligations(samples, spec, cap_fields):
     ckind = PRODUCT.RESOURCE_CAP[0]
     if ckind in fields:
         fields[ckind][1].extend(cap_fields)
-    active, gaps, seen, unread_state = {}, {}, {}, {}
+    active, gaps, seen, unread_state, times = {}, {}, {}, {}, {}   # times: owner -> [(hours, [values unread])]
     for r in samples:
         res = r.get('result') or {}
         kind = res.get('kind')
@@ -5923,9 +5931,12 @@ def _rg_obligations(samples, spec, cap_fields):
         owner = str(_rg_owner(res, owner_f))
         active[owner] = active.get(owner, 0) + 1
         listed = res.get(uf)
+        missed = []
         for k in need:
             if res.get(k) is None and (k in listed if isinstance(listed, list) else True):
                 gaps.setdefault(owner, {})[k] = gaps.setdefault(owner, {}).get(k, 0) + 1
+                missed.append(k)
+        times.setdefault(owner, []).append((r['mono_ns'] / 3.6e12, missed))
     uncovered, tolerated = [], []
     for name, n in sorted(unread_state.items()):
         what = '%s: its identity or listing unread in %d of %d sample(s)' % (name, n, seen[name])
@@ -5933,14 +5944,22 @@ def _rg_obligations(samples, spec, cap_fields):
             uncovered.append((name, what + ': not covered'))
         else:
             tolerated.append(what + ' (tolerated: at most %g%%)' % (RG_MAX_UNREAD_FRACTION * 100))
+    report = {}
     for owner, per in sorted(gaps.items()):
+        pts = times[owner]
+        late = [m for t, m in pts if t >= pts[-1][0] - RG_LATE_H]
         for k, n in sorted(per.items()):
-            what = '%s: %s unread in %d of its %d active sample(s)' % (owner, k, n, active[owner])
+            n8 = sum(1 for m in late if k in m)
+            report.setdefault(owner, {})[k] = {
+                'whole': {'unread': n, 'samples': active[owner], 'fraction': n / float(active[owner])},
+                'last_8h': {'unread': n8, 'samples': len(late), 'fraction': n8 / float(len(late)) if late else 0.0}}
+            what = '%s: %s unread in %d of its %d active sample(s), %d of %d over the last %g h' % (
+                owner, k, n, active[owner], n8, len(late), RG_LATE_H)
             if n > RG_MAX_UNREAD_FRACTION * active[owner]:
                 uncovered.append((owner, what + ': not covered'))
             else:
-                tolerated.append(what + ' (tolerated: at most %g%%)' % (RG_MAX_UNREAD_FRACTION * 100))
-    return uncovered, tolerated
+                tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
+    return uncovered, tolerated, report
 
 
 CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}
