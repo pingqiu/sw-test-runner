@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1262,5 +1263,52 @@ func TestEngine_StepTimeoutSwallowedIsCapped(t *testing.T) {
 	}
 	if a := result.Phases[0].Actions[0]; a.Status != StatusFail || !strings.Contains(a.Error, "capped: timed out after 150ms") {
 		t.Fatalf("the step: %s %q", a.Status, a.Error)
+	}
+}
+
+// capRegistry: "swallow" returns no error at its deadline; "mark" counts
+// its runs (execution went on past a capped step).
+func capRegistry(marks *int32) *Registry {
+	registry := NewRegistry()
+	registry.Register("swallow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		select {
+		case <-ctx.Done():
+			return map[string]string{"value": "stopped at its bound"}, nil
+		case <-time.After(10 * time.Second):
+			return nil, nil
+		}
+	}))
+	registry.Register("mark", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		atomic.AddInt32(marks, 1)
+		return nil, nil
+	}))
+	return registry
+}
+
+// A step capped by its own timeout under ignore_error lets the run go on,
+// but the run is Capped and never PASSes: sequential and parallel phases
+// alike. An always-phase step's own cap makes the run Capped too.
+func TestEngine_IgnoredOrCleanupCapIsCapped(t *testing.T) {
+	capped := Action{Action: "swallow", Timeout: "100ms", IgnoreError: true}
+	for name, phases := range map[string][]Phase{
+		"sequential, ignore_error": {{Name: "work", Actions: []Action{capped, {Action: "mark"}}}, {Name: "after", Actions: []Action{{Action: "mark"}}}},
+		"parallel, ignore_error":   {{Name: "work", Parallel: true, Actions: []Action{capped, {Action: "mark"}}}, {Name: "after", Actions: []Action{{Action: "mark"}}}},
+		"always phase, own cap":    {{Name: "work", Actions: []Action{{Action: "mark"}, {Action: "mark"}}}, {Name: "cleanup", Always: true, Actions: []Action{{Action: "swallow", Timeout: "100ms"}}}},
+	} {
+		var marks int32
+		scenario := &Scenario{Name: "ignored cap", Timeout: Duration{10 * time.Second}, Phases: phases}
+		result := NewEngine(capRegistry(&marks), nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+		if marks != 2 {
+			t.Errorf("%s: %d mark step(s) ran, want 2: the run goes on past an ignored cap", name, marks)
+		}
+		if result.Status != StatusFail || !result.Capped || !strings.Contains(result.Error, "capped") {
+			t.Errorf("%s: status %s capped %v error %q: a capped step makes the run Capped, never PASS", name, result.Status, result.Capped, result.Error)
+		}
+	}
+	// No cap, no ignore: PASS, not capped.
+	var marks int32
+	scenario := &Scenario{Name: "clean", Timeout: Duration{10 * time.Second}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "mark", IgnoreError: true, Timeout: "5s"}}}, {Name: "cleanup", Always: true, Actions: []Action{{Action: "mark", Timeout: "5s"}}}}}
+	if result := NewEngine(capRegistry(&marks), nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}); result.Status != StatusPass || result.Capped {
+		t.Errorf("clean: status %s capped %v error %q", result.Status, result.Capped, result.Error)
 	}
 }
