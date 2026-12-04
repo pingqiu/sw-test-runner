@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -401,7 +402,7 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 		if c.isCoordinatorLocalAction(act) {
 			ar := c.runCoordinatorLocalAction(ctx, s, act, globalVars)
 			pr.Actions = append(pr.Actions, ar)
-			if ar.Status == StatusFail && !act.IgnoreError {
+			if ar.Status == StatusFail && (!act.IgnoreError || ar.Stopped) {
 				pr.Status = StatusFail
 				pr.Error = fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)
 				return pr
@@ -428,7 +429,7 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 		ar := c.dispatchSingleAction(ctx, s, phaseIdx, phase.Name, act, globalVars, agentName)
 		pr.Actions = append(pr.Actions, ar)
 
-		if ar.Status == StatusFail && !act.IgnoreError {
+		if ar.Status == StatusFail && (!act.IgnoreError || ar.Stopped) {
 			pr.Status = StatusFail
 			pr.Error = fmt.Sprintf("action %d (%s) failed: %s", i, act.Action, ar.Error)
 			return pr
@@ -616,6 +617,10 @@ func (c *Coordinator) dispatchSingleAction(ctx context.Context, s *Scenario, pha
 
 		if resp.Error != "" && lastResult.Error == "" {
 			lastResult.Error = resp.Error
+		}
+		// A run stop is never retried.
+		if lastResult.Stopped {
+			return lastResult
 		}
 	}
 
@@ -1008,7 +1013,10 @@ func (c *Coordinator) runCoordinatorLocalAction(ctx context.Context, s *Scenario
 	if err != nil {
 		ar.Status = StatusFail
 		ar.Error = err.Error()
-		if act.IgnoreError {
+		// A run stop is never ignorable (as in the engine).
+		var stop *RunStopError
+		ar.Stopped = errors.As(err, &stop)
+		if act.IgnoreError && !ar.Stopped {
 			ar.Status = StatusPass
 			c.log.Printf("  [coordinator-local] %s failed (ignored): %v", resolved.Action, err)
 		}
