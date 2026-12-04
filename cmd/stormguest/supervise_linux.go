@@ -33,17 +33,24 @@ var errNotReturned = errors.New("did not return")
 // bounded runs fn, a piece of the supervisor's own file system work, within
 // ioWait. Past it the work may still be pending (a call blocked in the
 // kernel cannot be withdrawn): the supervisor then claims nothing terminal.
-func bounded(phase string, fn func() error) error {
+func bounded(phase string, fn func() error) error { return boundedFor(phase, ioWait, fn) }
+
+// boundedFor is bounded with its own wait (the run's bound left, when that is
+// shorter than ioWait).
+func boundedFor(phase string, wait time.Duration, fn func() error) error {
 	ch := make(chan error, 1)
 	go func() {
 		holdIO(phase)
 		ch <- fn()
 	}()
+	if wait <= 0 {
+		wait = 0
+	}
 	select {
 	case err := <-ch:
 		return err
-	case <-time.After(ioWait):
-		return fmt.Errorf("%s %w within %v", phase, errNotReturned, ioWait)
+	case <-time.After(wait):
+		return fmt.Errorf("%s %w within %v", phase, errNotReturned, wait)
 	}
 }
 
@@ -103,9 +110,11 @@ func supervise(args []string) int {
 		return exitRefused
 	}
 	bound := f.cfg.Duration + f.stuckAfter // representable: both are capped
-	deadline := time.NewTimer(bound)       // from the supervisor's start: its checks are inside it
+	runEnd := time.Now().Add(bound)
+	deadline := time.NewTimer(bound) // from the supervisor's start: its checks and the guest's launch are inside it
 	defer deadline.Stop()
-	if err := bounded("checks and ledger creation", func() error { return prepare(f) }); err != nil {
+	// Preparation waits at most ioWait, and never past the run's bound.
+	if err := boundedFor("checks and ledger creation", min(ioWait, time.Until(runEnd)), func() error { return prepare(f) }); err != nil {
 		fmt.Fprintf(os.Stderr, "stormguest run: %v\n", err)
 		var r refusal
 		switch {
@@ -122,12 +131,36 @@ func supervise(args []string) int {
 		fmt.Fprintf(os.Stderr, "stormguest run: %v\n", err)
 		return end(f.ledger, stormguest.EndExited, exitFailed) // no guest ran: the ledger is empty, and ends
 	}
+	if !time.Now().Before(runEnd) {
+		fmt.Fprintf(os.Stderr, "stormguest run: the run's bound %v passed during preparation: no guest launched\n", bound)
+		return exitFailed // the ledger is empty and nothing will write it: no final verify judges it
+	}
 	cmd := exec.Command(self, append([]string{"run-child"}, args...)...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "stormguest run: %v\n", err)
-		return end(f.ledger, stormguest.EndExited, exitFailed)
+	// The launch is inside the bound too: a start that has not returned by
+	// the deadline ends the supervisor not terminal; one that completes later
+	// has its group killed (as long as this process lives).
+	started := make(chan error, 1)
+	go func() {
+		holdIO("guest start")
+		err := cmd.Start()
+		started <- err
+	}()
+	select {
+	case err := <-started:
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "stormguest run: %v\n", err)
+			return end(f.ledger, stormguest.EndExited, exitFailed)
+		}
+	case <-deadline.C:
+		go func() {
+			if <-started == nil {
+				killGroup(cmd.Process.Pid)
+			}
+		}()
+		fmt.Fprintf(os.Stderr, "stormguest run: the guest's start did not return within the run's bound %v: not terminal\n", bound)
+		return exitNotTerminal
 	}
 	pgid := cmd.Process.Pid
 	done := make(chan error, 1)
