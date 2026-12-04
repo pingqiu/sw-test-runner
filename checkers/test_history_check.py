@@ -6971,12 +6971,40 @@ class BaselineBackground(unittest.TestCase):
         for w in words:
             self.assertIn(w, v['findings'][0])
 
-    def test_the_fault_run_shape_a_maintenance_pass_is_attributed(self):
+    def test_the_fault_run_shape_is_not_credited_by_the_outer_bracket(self):
         # run-3, v07, observations 864 and 866: HEAD 20 -> 28; a pass ended inside 864's reading (its
-        # counters read before HEAD: passes 1, clean 5/5; after: passes 2, clean 9/9); 866 reads 2, 9/9
+        # counters read before HEAD: passes 1, clean 5/5; after: passes 2, clean 9/9); 866 reads 2, 9/9 both
+        # times. Coverage is counted on the inner bracket (864's read after its HEAD to 866's read before its
+        # HEAD): 0 writes for a rise of 8. The outer count (8) cannot tell the pass's writes that landed
+        # after 864's HEAD read from ones before it with a foreign write in their place: UNKNOWN, both counts.
         before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec())
         after = bg_obs(holder_rec(), holder_rec())
+        self.unknown(self.c5(before, after), 'inner', '0 HEAD write(s)', 'outer', '8 HEAD write(s)')
+
+    def test_a_pass_inside_the_inner_bracket_is_credited(self):
+        # the same pass with its writes between 864's read after HEAD and 866's read before it
+        before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec(passes=1, clean=5, at=1796351755731564143))
+        after = bg_obs(holder_rec(), holder_rec())
         self.attributed(self.c5(before, after), 'maintenance', 'clean-begin +4', 'clean-end +4')
+
+    def test_a_foreign_write_hidden_in_the_outer_slack_is_unknown(self):
+        # 4 holder writes counted across the earlier observation's own reading (before its HEAD read for all
+        # the outer bracket knows), 4 inside the inner bracket, a rise of 8: 4 may be another writer's
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=7))
+        after = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
+        self.unknown(self.c5(before, after), 'inner', '4 HEAD write(s)')
+
+    def test_a_missing_inner_read_is_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(None, holder_rec())
+        self.unknown(self.c5(before, after), 'covered at least')
+
+    def test_one_in_flight_write_per_boundary_is_credited_two_are_not(self):
+        # inner: clean-begin +1, clean-end +1 (2 writes), a pass proven
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))
+        self.attributed(self.c5(before, after, gen=(20, 23)), 'maintenance')   # rise 3 = inner + 1
+        self.unknown(self.c5(before, after, gen=(20, 24)), 'inner', '2 HEAD write(s)')   # rise 4 = inner + 2
 
     def test_a_pass_in_progress_across_the_pair_is_attributed(self):
         before = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
