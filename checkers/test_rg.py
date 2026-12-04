@@ -6,6 +6,7 @@ size; the green one is every series on a plateau. A series with too few
 samples after the warm-up is never read as bounded."""
 import contextlib
 import io
+import itertools
 import json
 import tempfile
 import unittest
@@ -15,6 +16,9 @@ import history_check as hc
 
 MiB = 1 << 20
 H = 3600 * 10**9   # one hour in ns
+
+
+_TOKENS = itertools.count(1)   # every synthetic sampler start its own token
 
 
 class RGHist:
@@ -30,7 +34,7 @@ class RGHist:
         """The sampler's start record (its scope begins here), with its
         start_token; the sampler's end record carries the same token."""
         t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
-        self.token = 'tok-%d' % len(self.recs)
+        self.token = 'tok-%d' % next(_TOKENS)
         self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start', 'mono_ns': t,
                    'result': {'until': ['gen_coverage', 'session_end'], 'start_token': self.token}})
         self.started = True
@@ -267,8 +271,9 @@ class RGRefined(unittest.TestCase):
         h = RGHist().run(24, holders=('blockvolume-a-sv',), volumes=('sv', 'v01'), **self.base)
         short = RGHist().run(1.5, holders=('blockvolume-a-v02',), volumes=(), **self.base)
         last = h.recs[-1]['mono_ns']
-        for r in short.recs:   # after the long run on the history's clock
-            h._add(dict(r, mono_ns=last + r['mono_ns']))
+        for r in short.recs:   # after the long run on the history's clock, the same sampler
+            if r.get('verb') != 'resource_sampling_start':
+                h._add(dict(r, mono_ns=last + r['mono_ns']))
         v = rg(h.end())
         self.assertEqual(v['verdict'], 'PASS', v)
         cov = v['coverage']

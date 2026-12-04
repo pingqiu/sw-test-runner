@@ -219,7 +219,8 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	}
 	res := map[string]any{"samples": n, "stopped_by": stoppedBy, "interval_seconds": interval, "duration_seconds": duration, "until": until,
 		"sweep_budget_seconds": budget, "sweeps_overran": overran, "skipped_ticks": skipped,
-		"sweep_total_ns": sweepTotal.Nanoseconds(), "sweep_max_ns": sweepMax.Nanoseconds(), "end_detection_records_read": watch.read}
+		"sweep_total_ns": sweepTotal.Nanoseconds(), "sweep_max_ns": sweepMax.Nanoseconds(), "end_detection_records_read": watch.read,
+		"start_token": token}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_end", Result: res}); err != nil {
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
