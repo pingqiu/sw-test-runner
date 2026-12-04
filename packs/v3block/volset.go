@@ -49,6 +49,7 @@ type vsVolume struct {
 	Hosts    [2]setVsHost        `json:"hosts"` // [0] the first placement, [1] the move target
 	Cur      int                 `json:"cur"`   // index of the host serving now
 	PID      string              `json:"pid,omitempty"`
+	PIDStart string              `json:"pid_start,omitempty"` // the holder's start time (owned.go): only that process is signalled
 	Epoch    uint64              `json:"epoch,omitempty"`
 	Expect   map[string][]string `json:"expect,omitempty"`  // lba -> the sha256 values the block may hold
 	Deleted  map[string]bool     `json:"deleted,omitempty"` // snapshots deleted by an earlier step
@@ -67,6 +68,9 @@ type vsSet struct {
 	Parallel  int        `json:"parallel"`
 	LockDirs  bool       `json:"lock_dirs_test_only"`
 	Volumes   []vsVolume `json:"volumes"`
+	// Spares are placed in the cluster spec but not created: the targets of
+	// restores (v3_vs_storm), each used once.
+	Spares []vsVolume `json:"spares,omitempty"`
 	// builds: the run's build directories (config builds), read at every
 	// action, not saved: a launch's store format by its build (by-build).
 	builds []string
@@ -108,7 +112,7 @@ func vsSpecHosts(base, i int, name string) [2]setVsHost {
 // volume is created later by a timed CreateVolume call.
 func vsClusterSpec(s *vsSet) string {
 	var nodes, vols strings.Builder
-	for _, v := range s.Volumes {
+	for _, v := range append(append([]vsVolume(nil), s.Volumes...), s.Spares...) {
 		for _, h := range v.Hosts {
 			fmt.Fprintf(&nodes, "  - server_id: %s\n    data_addr: %s\n    ctrl_addr: %s\n", h.Server, h.Data, h.Ctrl)
 		}
@@ -121,7 +125,8 @@ func vsClusterSpec(s *vsSet) string {
 //
 // Required: bin_dir (blockmaster, blockvolume, sw-block, v3ctl), master,
 // filer (gRPC), chunk_path, root, count, spec_path.
-// Optional: prefix (default "v"), base_port (default 20000), size_bytes
+// Optional: spares (0: volumes placed but not created, named <prefix>r001..,
+// restore targets), prefix (default "v"), base_port (default 20000), size_bytes
 // (default 16 MiB), parallel (default 16), nqn_prefix, lock_dirs_test_only
 // ("true": pass blockvolume's test-only lock directory flag, for a host
 // without the product's systemd lock directory).
@@ -144,9 +149,13 @@ func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if !regexp.MustCompile(`^[a-z][a-z0-9-]{0,20}$`).MatchString(prefix) {
 		return nil, fmt.Errorf("v3_vs_spec: prefix %q", prefix)
 	}
+	spares := actions.ParseInt(optionalParam(act, "spares"), 0)
+	if spares < 0 || spares > 999 {
+		return nil, fmt.Errorf("v3_vs_spec: spares %d (0..999)", spares)
+	}
 	base := actions.ParseInt(optionalParam(act, "base_port"), 20000)
-	if base < 1024 || base+count*10+10 > 65535 {
-		return nil, fmt.Errorf("v3_vs_spec: base_port %d leaves no room for %d volumes", base, count)
+	if base < 1024 || base+(count+spares)*10+10 > 65535 {
+		return nil, fmt.Errorf("v3_vs_spec: base_port %d leaves no room for %d volumes and %d spares", base, count, spares)
 	}
 	s.SizeBytes = uint64(actions.ParseInt(optionalParam(act, "size_bytes"), 16<<20))
 	if s.SizeBytes%4096 != 0 || s.SizeBytes == 0 {
@@ -163,6 +172,10 @@ func v3VsSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	for i := 1; i <= count; i++ {
 		name := fmt.Sprintf("%s%03d", prefix, i)
 		s.Volumes = append(s.Volumes, vsVolume{Name: name, NQN: nqn + name, Hosts: vsSpecHosts(base, i, name)})
+	}
+	for i := 1; i <= spares; i++ {
+		name := fmt.Sprintf("%sr%03d", prefix, i)
+		s.Spares = append(s.Spares, vsVolume{Name: name, NQN: nqn + name, Hosts: vsSpecHosts(base, count+i, name)})
 	}
 	cmd := fmt.Sprintf("mkdir -p %s %s && cat > %s <<'V3VS_SPEC_EOF'\n%sV3VS_SPEC_EOF\n",
 		shellQuote(s.Root), shellQuote(setDirOf(specPath)), shellQuote(specPath), vsClusterSpec(s))
@@ -451,7 +464,7 @@ func (s *vsSet) attach(ctx context.Context, node setRunner, v *vsVolume, minEpoc
 	if err != nil || code != 0 || !regexp.MustCompile(`^[0-9]+$`).MatchString(pid) {
 		return outcome{Checked: checked, Result: "unknown", Detail: "start: " + setFirstLine(stderr)}
 	}
-	v.PID = pid
+	v.PID, v.PIDStart = pid, ownedStart(ctx, node, pid)
 	epoch, why := waitServing(ctx, node, v, minEpoch, bound)
 	if why != "" {
 		r, d, _ := strings.Cut(why, ": ")
@@ -1182,6 +1195,27 @@ func wsOutcomeOr(err error, path string, code int) string {
 	return wsOutcome(wsMove, path, code)
 }
 
+// vsStopOne disconnects v and stops its blockvolume: only the process the
+// run started (its pid and the start time read at its launch). A pid with no
+// recorded start is never signalled: its outcome is unknown.
+func vsStopOne(ctx context.Context, node setRunner, v *vsVolume) outcome {
+	_ = setNvmeDisconnect(ctx, node, v.NQN)
+	if v.PID != "" && v.PIDStart != "" {
+		// Only the process the run started at that time: a reused pid is never signalled.
+		if why := stopOwned(ctx, node, v.PID, v.PIDStart, 15*time.Second); why != "" {
+			return outcome{Result: "unknown", Detail: why}
+		}
+	} else if v.PID != "" {
+		// A pid whose start was never read names no process the run can
+		// prove it owns: nothing is signalled, and the outcome is unknown.
+		return outcome{Result: "unknown", Detail: "pid " + v.PID + " has no recorded start: not signalled (its identity is unknown)"}
+	}
+	if _, why := setDeviceOf(ctx, node, v.NQN, time.Second); why == "" {
+		return outcome{Result: "unknown", Detail: "NVMe connection remains"}
+	}
+	return outcome{Result: "ok"}
+}
+
 // v3VsStop disconnects every volume and stops its blockvolume by its
 // recorded pid. Always phases call it; it settles all volumes and fails if any
 // connection or process remains.
@@ -1194,20 +1228,17 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
-	outs := s.forEach(ctx, s.selectVolumes(act), func(ctx context.Context, v *vsVolume) outcome {
-		_ = setNvmeDisconnect(ctx, node, v.NQN)
-		if v.PID != "" {
-			if why := stopPID(ctx, node, v.PID, "TERM", 15*time.Second); why != "" {
-				if why = stopPID(ctx, node, v.PID, "KILL", 10*time.Second); why != "" {
-					return outcome{Result: "unknown", Detail: why}
-				}
-			}
+	stop := func(ctx context.Context, v *vsVolume) outcome { return vsStopOne(ctx, node, v) }
+	outs := s.forEach(ctx, s.selectVolumes(act), stop)
+
+	// Every spare a restore started (v3_vs_storm) is the run's too.
+	for i := range s.Spares {
+		if t := &s.Spares[i]; t.PID != "" {
+			o := stop(ctx, t)
+			o.Volume = t.Name
+			outs = append(outs, o)
 		}
-		if _, why := setDeviceOf(ctx, node, v.NQN, time.Second); why == "" {
-			return outcome{Result: "unknown", Detail: "NVMe connection remains"}
-		}
-		return outcome{Result: "ok"}
-	})
+	}
 	// Independently enumerate the whole run, including daemons whose launch
 	// reply was lost before their PID reached the state. Residue is never PASS.
 	sum := sha256.Sum256([]byte(s.Root))

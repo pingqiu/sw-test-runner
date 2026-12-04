@@ -185,6 +185,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_observe/steps[13]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_observe/steps[1]/runner_deadline_seconds",
     "value": "30s",
     "basis": "unmeasured"
@@ -196,12 +201,12 @@
   },
   {
     "id": "actions.json:v3_op_observe/steps[3]/runner_deadline_seconds",
-    "value": "60s",
+    "value": "30s",
     "basis": "unmeasured"
   },
   {
     "id": "actions.json:v3_op_observe/steps[4]/runner_deadline_seconds",
-    "value": "120s",
+    "value": "60s",
     "basis": "unmeasured"
   },
   {
@@ -211,7 +216,7 @@
   },
   {
     "id": "actions.json:v3_op_observe/steps[6]/runner_deadline_seconds",
-    "value": "30s",
+    "value": "120s",
     "basis": "unmeasured"
   },
   {
@@ -1645,6 +1650,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "owned.go: stopOwned 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "owned.go: stopOwned 200 * time.Millisecond",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
     "id": "r4-node-loss.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
@@ -2338,6 +2353,241 @@
     "id": "status.go: v3WaitPrimary time.Duration(timeoutSec) * time.Second",
     "value": "derived",
     "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restartMaster 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).unmount 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormRetryEvery 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormRetryTries time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormSparesNeeded (time.Duration(secs) * time.Second + every - 1) / every",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 5 * time.Minute",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"master_restart_seconds\"), 900)) * time.Second",
+    "value": "derived",
+    "basis": "param: master_restart_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"restore_every_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"start_after_seconds\"), 0)) * time.Second",
+    "value": "derived",
+    "basis": "param: start_after_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(secs) * time.Second",
+    "value": "derived",
+    "basis": "param: duration_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: build[0] exec timeout",
+    "value": "30m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env host_cpu_minutes",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env idle_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env master_restart_seconds",
+    "value": "900s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env restore_every_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env step_seconds",
+    "value": "4500s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: env storm_seconds",
+    "value": "3600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: master[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: spec[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd -m up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/storm-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec cmd poll up() { for i in $(seq 1 120); do rc=0; curl -s -m 1 -o /dev/null \"http://127.0.0.1:$1/\" || rc=$?; [ $rc -ne 7 ] \u0026\u0026 [ $rc -ne 28 ] \u0026\u0026 return 0; sleep 0.5; done; echo \"port $1 not listening\" \u003e\u00262; return 1; }",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec cmd -m curl -fs -m 3 \"$M\" | grep -q '^SeaweedFS_filer_request' || { echo \"no filer metrics at $M\" \u003e\u00262; exit 1; }",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec cmd -m rc=0; curl -s -m 3 -o /dev/null \"http://$IP:$FGP/\" || rc=$?",
+    "value": "3s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: store[1] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[1] v3_vs_stop timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: timeout",
+    "value": "180m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: verify[1] exec cmd unclassified python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))[\"checks\"]; [print(\"%-16s %s %s\" % (k, v[\"verdict\"], json.dumps(v[\"value\"])[:160])) for k, v in sorted(c.items())]' \"$WORK/storm-check.json\"",
+    "value": "3,1,16,160",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: verify[1] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm_guest.go: v3VsMount 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "stormguest/guest.go: MaxDuration 7 * 24 * time.Hour",
+    "value": "168h0m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "stormguest/guest.go: Run float64(time.Second) / rate",
+    "value": "derived",
+    "basis": "param: block_iops"
   },
   {
     "id": "t5-upgrade.yaml: always_timeout",
@@ -3185,21 +3435,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "volset.go: v3VsStop 10 * time.Second",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "volset.go: v3VsStop 15 * time.Second",
-    "value": "15s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "volset.go: v3VsStop time.Second",
-    "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "volset.go: v3VsVerify 10 * time.Second",
     "value": "10s",
     "basis": "unmeasured"
@@ -3207,6 +3442,16 @@
   {
     "id": "volset.go: v3VsWrite 5 * time.Second",
     "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: vsStopOne 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: vsStopOne time.Second",
+    "value": "1s",
     "basis": "unmeasured"
   },
   {

@@ -808,6 +808,28 @@ class C5RacedObservation(unittest.TestCase):
             obs[1]['result']['holder']['last_pass'] = {'atNs': 10 ** 18, 'headGen': gen_after}
         return hc.check(dump(recs))['C5']
 
+    def test_an_excess_count_names_the_later_race_before_the_binding(self):
+        # review round 5 P2-1: HEAD +2, the holder counting 3 (more than the rise). The later observation's
+        # bracket is checked before the binding-only phrase, as for an equal count: a missing, a malformed
+        # or a moving read before its HEAD keeps its own race cause and never the binding phrase.
+        nb = 'not bound: the product does not bind a HEAD generation to its writer'
+        for name, kw, cause in (
+                ('missing', {}, 'its counters before HEAD are not typed evidence (not recorded)'),
+                ('malformed', {'mutate_after': lambda r: r.update(holder_pre='p1')}, 'its counters before HEAD are not typed evidence'),
+                ('moving', {'pre_after': {'clean-end': 2}}, 'its counters moved across its HEAD read')):
+            v = self.pair({}, {}, {'clean-end': 3}, **kw)
+            self.assertEqual(v['verdict'], 'UNKNOWN', (name, v))
+            found = ' '.join(v['findings'])
+            self.assertIn('raced its own HEAD read', found, name)
+            self.assertIn(cause, found, name)
+            self.assertNotIn(nb, found, name)
+        # the clean-bracket twin: the same excess count, the later bracket typed and equal: binding-only
+        v = self.pair({}, {}, {'clean-end': 3}, pre_after={'clean-end': 3})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        found = ' '.join(v['findings'])
+        self.assertIn('consistent with the holder (3 counted HEAD writes: clean-end +3)', found)
+        self.assertIn(nb, found)
+
     def test_red_gen_plus_2_with_equal_bracketed_counters_is_still_a_violation(self):
         v = self.pair({'clean-end': 1}, {'clean-end': 1}, {'clean-end': 1})
         self.assertEqual(v['verdict'], 'FAIL', v)
@@ -835,11 +857,13 @@ class C5RacedObservation(unittest.TestCase):
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, pre_after={'clean-end': 1}, pass_after_in_reading=True)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertIn('its last maintenance pass ended inside its reading', ' '.join(v['findings']))
-        # Green: the after observation's bracketing reads equal, no pass in
-        # its reading: the count stands, explained.
+        # The after observation's bracketing reads equal, no pass in its
+        # reading: the count stands, consistent with the holder, but since
+        # review round 4 never a credit: UNKNOWN with only the not-bound cause.
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, pre_after={'clean-end': 1})
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertIn('HEAD generation +1 explained', ' '.join(v['findings']))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('HEAD generation +1 NOT explained: consistent with the holder', ' '.join(v['findings']))
+        self.assertIn('not bound: the product does not bind a HEAD generation to its writer', ' '.join(v['findings']))
 
     def test_red_a_pre_read_that_is_not_typed_evidence_never_gives_a_violation(self):
         # The +2 with unchanged counters that is a VIOLATION with a typed,
@@ -888,10 +912,11 @@ class C5RacedObservation(unittest.TestCase):
             self.assertIn('its counters before HEAD are not typed evidence (not recorded)', found, name)
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, mutate_after=lambda r: r.update(holder_pre=None))
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        # Green: the typed, equal bracket on the after side: explained.
+        # The typed, equal bracket on the after side: consistent with the
+        # holder, not bound (review round 4: never a credit).
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, pre_after={'clean-end': 1})
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertIn('HEAD generation +1 explained', ' '.join(v['findings']))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('HEAD generation +1 NOT explained: consistent with the holder', ' '.join(v['findings']))
 
     def test_a_pass_that_saw_a_later_generation_is_unknown(self):
         v = self.pair({}, {}, {}, last_pass={'atNs': 1, 'headGen': 5})
@@ -1631,15 +1656,31 @@ class HeadCounters(unittest.TestCase):
         return {'process_id': pid, 'head_writes': {k.replace('_', '-'): n for k, n in writes.items()},
                 'unknown_outcome': unknown or {}, 'last_pass': None, 'passes_ok': 0}
 
-    def test_clean_begin_and_end_each_once_explain_two(self):
-        v = self.c5(self.holder(claim=1), self.holder(claim=1, clean_begin=1, clean_end=1))
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertTrue(any('HEAD generation +2 explained: holder process p1 wrote HEAD 2 time(s) in the background (clean-begin +1, clean-end +1)' in x
+    # Tightened in review round 4: the counters are a NECESSARY condition only. The holder applies a HEAD
+    # write before it counts its acknowledgement (seaweed-block core/frontend/chunkstore/layout_store.go:
+    # 117-130, layout_head_counts.go:44-60), so a count equal to the rise cannot tell the holder's writes
+    # from a write applied before the earlier HEAD read and counted later plus another writer's: counted
+    # >= rise is noted "consistent with the holder" and stays UNKNOWN with one stable cause phrase.
+    NOT_BOUND = 'not bound: the product does not bind a HEAD generation to its writer'
+
+    def consistent(self, v, n, counted):
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(any('consistent with the holder (%d counted HEAD writes: %s)' % (n, counted) in x and self.NOT_BOUND in x
                             for x in v['findings']), v)
 
-    def test_a_retention_retire_counts(self):
+    def test_clean_begin_and_end_each_once_are_consistent_not_credited(self):
+        v = self.c5(self.holder(claim=1), self.holder(claim=1, clean_begin=1, clean_end=1))
+        self.consistent(v, 2, 'clean-begin +1, clean-end +1')
+
+    def test_the_fault_run_shape_eight_counted_for_eight_is_unknown(self):
+        # the rc.2 fault night's run 3, seq 865: a refused delete between two observations, HEAD +8, the
+        # holder counting a maintenance pass's clean-begin +4 and clean-end +4
+        v = self.c5(self.holder(clean_begin=5, clean_end=5), self.holder(clean_begin=9, clean_end=9), gen=(20, 28))
+        self.consistent(v, 8, 'clean-begin +4, clean-end +4')
+
+    def test_a_retention_retire_is_consistent_not_credited(self):
         v = self.c5(self.holder(), self.holder(snapshot_retire=1), gen=(7, 8))
-        self.assertEqual(v['verdict'], 'PASS', v)
+        self.consistent(v, 1, 'snapshot-retire +1')
 
     def test_red_two_steps_with_one_counted_and_nothing_else_on_the_volume_is_a_violation(self):
         v = self.c5(self.holder(), self.holder(clean_begin=1))
@@ -1660,8 +1701,7 @@ class HeadCounters(unittest.TestCase):
 
     def test_a_total_greater_than_the_change_is_unknown(self):
         v = self.c5(self.holder(), self.holder(clean_begin=2, clean_end=1))
-        self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertIn('counted 3 HEAD write(s)', v['findings'][0])
+        self.consistent(v, 3, 'clean-begin +2, clean-end +1')
 
     def snap(self, cls, retire, after_names=()):
         snaps = {'s1': {'Meta': {'Class': cls}}, 's2': {'Meta': {'Class': 'scheduled'}}}
@@ -1670,10 +1710,10 @@ class HeadCounters(unittest.TestCase):
         steps = BASE + (('obs', 'v1', 7, FILES, before), ('delete', 'v1', NEG, 'refused'), ('obs', 'v1', 8, FILES, after))
         return hc.check(dump(history(*steps)))['C5']
 
-    def test_a_scheduled_snapshot_retired_and_counted_is_explained(self):
+    def test_a_scheduled_snapshot_retired_and_counted_is_consistent_not_credited(self):
         v = self.snap('scheduled', 1)
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertTrue(any('snapshot(s) s1 removed, explained' in x for x in v['findings']), v)
+        self.consistent(v, 1, 'snapshot-retire +1')
+        self.assertTrue(any('snapshot(s) s1 removed' in x for x in v['findings']), v)
 
     def test_red_an_operator_snapshot_removed_is_a_violation(self):
         for cls in ('', 'semantic', 'pinned'):
@@ -3603,6 +3643,40 @@ class AcrossMasterRestart(unittest.TestCase):
     def changed(self, got):
         checked, f = got
         return checked == 1 and bool(f) and f[0].startswith('baseline: v0 changed with no operation on it (workspace')
+
+    # A master restart re-arms every lease: its deadline becomes the restart's now + TTL
+    # (core/authority/authority.go:330-336, reloadFromStore; the model's MasterRestart,
+    # docs/spec/WorkspaceTakeover.tla:238-246: deadline' = now + TTL, the lease record kept, its
+    # revoking flag with it). A lease printed expired (no validity) before the restart is printed
+    # revoking after it when its record is a revoking one (cmd/sw-block/workspace_show.go:54-60).
+    # The fault night's run 4, v05, observations 1535 and 1736: expired (validity 0) -> revoking
+    # (validity 17.98 s), expiry 1796368488870511082 -> 1796368613764792676, a blockmaster kill and
+    # restart (started_wall_ns 1796368583848487846) between them, every kept fact equal.
+    # The ceiling's slack (2 s) rests on started_wall_ns being taken AFTER the reload: the runner
+    # takes it right after the spawn returns (packs/v3block/faults.go:288), the spawn returns only
+    # once every declared port listens (scenarios/v3block/m0-own.sh:66-67), and the master reloads
+    # its store, re-arming the leases, before it binds its listener (core/host/master/host.go:247-252
+    # and :381; core/authority/authority.go:280-281): deadline = the reload's now + TTL <= the wall
+    # time + TTL. A slow start only makes the wall time later, so the ceiling only grows.
+    def test_an_expired_lease_re_armed_revoking_by_a_restart_is_no_change(self):
+        self.assertEqual(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0), (1, []))
+        self.assertEqual(self.pair(self.W + 32 * self.S, ('expired', 'revoking'), bvalid=0), (1, []))   # the ceiling itself
+
+    def test_red_expired_to_revoking_without_a_restart_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), restart=False, bvalid=0)))
+        # a restart whose wall time is not recorded: no allowance
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), wall=False, bvalid=0)))
+
+    def test_red_expired_to_revoking_outside_the_restarts_lease_is_a_change(self):
+        for expiry in (self.W + 32 * self.S + 1, self.E - self.S, self.W - self.S):   # past the ceiling, earlier, before the restart
+            self.assertTrue(self.changed(self.pair(expiry, ('expired', 'revoking'), bvalid=0)), expiry)
+
+    def test_red_expired_to_revoking_with_another_kept_fact_changed_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, ack='r1@1 HEAD generation 15')))
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0, holder='r2@2')))
+
+    def test_red_expired_to_granted_across_a_restart_is_a_change(self):
+        self.assertTrue(self.changed(self.pair(self.W + 29 * self.S, ('expired', 'granted'), bvalid=0)))
 
     def test_within_the_ceiling_with_or_without_a_step_is_no_change(self):
         for states in (('revoking', 'expired'), ('revoking', 'revoking'), ('expired', 'expired')):
@@ -6922,3 +6996,221 @@ class SnapshotDeletePlacement(unittest.TestCase):
         v = self.check(['s0', 's1'], None)
         self.assertIn('not resolved', self.text(v))
         self.assertNotIn('unruled', self.text(v))
+
+
+def holder_rec(passes=2, clean=9, commit=2, session=3, retire=0, at=1796351778325229335, running=False, proc='b7b191da68a269d2'):
+    """The holder part of an observation as the fault runs record it (the holder's GET /status/durable:
+    ProcessID, HeadWrites and UnknownOutcome by cause, the maintenance status passes_ok, last_pass and
+    running)."""
+    writes = {'claim': 1, 'clean-begin': clean, 'clean-end': clean, 'commit': commit, 'session-begin': session}
+    if retire:
+        writes['snapshot-retire'] = retire
+    return {'process_id': proc, 'head_writes': writes, 'unknown_outcome': {}, 'passes_ok': passes,
+            'last_pass': {'atNs': at, 'error': '', 'processed': 20}, 'running': {'inProgress': running, 'currentStartNs': 1 if running else 0}}
+
+
+def bg_obs(pre, post, cut_seq=3, snaps=(), classes=None):
+    """An observation's extra parts: the holder's counters read before HEAD (holder_pre) and after it
+    (holder), chunk_stats.CutSeq, HEAD's snapshot names and head_diag's classes."""
+    ws = {'workspace': {'exit': 0, 'text': ws_text()}, 'dirs': ['v1-0123abcd'], 'snapshots': list(snaps),
+          'holder_pre': pre, 'holder': post, 'chunk_stats': {'CutSeq': cut_seq}}
+    if classes is not None:
+        ws['head_diag'] = {'snapshots': {n: {'Meta': {'Class': c, 'ExpiresNs': 0}} for n, c in classes.items()}}
+    return ws
+
+
+class BaselineBackground(unittest.TestCase):
+    """C5's baseline rule: two observations of a volume with no runner operation on it between them whose
+    HEAD changed stay an UNKNOWN finding. The finding names what the observations prove (the holder's
+    maintenance, a holder cut, a scheduled snapshot; its counted HEAD writes, inner and outer) but never
+    credits the change to the holder: the holder applies a HEAD write before it counts its acknowledgement,
+    so a counter cannot place a write on either side of a HEAD read, a stable read included, and neither
+    the HEAD nor the observation records which writer made a generation (no publication-bound evidence).
+    A change is credited only by such evidence; the product records none today."""
+
+    def c5(self, first, second, gen=(20, 28), files=(FILES, FILES)):
+        # a refused write on v1 judged unchanged, then the baseline pair under test
+        steps = (('obs', 'v1', gen[0], files[0], first), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', gen[0], files[0], first),
+                 ('obs', 'v1', gen[1], files[1], second))
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def not_credited(self, v, *words):
+        """UNKNOWN, the finding naming the proven actor, its one stable cause phrase."""
+        self.unknown(v, 'not bound: the product does not bind a HEAD generation to its writer', *words)
+
+    def unknown(self, v, *words):
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', v['findings'][0])
+        for w in words:
+            self.assertIn(w, v['findings'][0])
+
+    def test_the_fault_run_shape_is_not_credited_by_the_outer_bracket(self):
+        # run-3, v07, observations 864 and 866: HEAD 20 -> 28; a pass ended inside 864's reading (its
+        # counters read before HEAD: passes 1, clean 5/5; after: passes 2, clean 9/9); 866 reads 2, 9/9 both
+        # times. Coverage is counted on the inner bracket (864's read after its HEAD to 866's read before its
+        # HEAD): 0 writes for a rise of 8. The outer count (8) cannot tell the pass's writes that landed
+        # after 864's HEAD read from ones before it with a foreign write in their place: UNKNOWN, both counts.
+        before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec())
+        after = bg_obs(holder_rec(), holder_rec())
+        self.unknown(self.c5(before, after), 'inner', '0 HEAD write(s)', 'outer', '8 HEAD write(s)')
+
+    def test_a_stable_earlier_read_is_no_publication_boundary(self):
+        # The earlier observation's HEAD read was stable (head_read: its counters read before HEAD equal
+        # to a read right after it): no write was COUNTED across the HEAD read, but one applied before it
+        # may be counted later (the holder applies a HEAD write before it counts its acknowledgement), so
+        # a stable read is no publication boundary: the pass is named, not credited.
+        before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec())
+        after = bg_obs(holder_rec(), holder_rec())
+        for head_read in ({'attempts': 1}, {'attempts': 2}, {'attempts': 3, 'unstable': True}, None):
+            b = dict(before)
+            if head_read is not None:
+                b['head_read'] = head_read
+            v = self.c5(b, after)
+            # stable or not: counters agreeing around a HEAD read do not show a write applied before it
+            # whose acknowledgement came later, so nothing is credited. Stable: the pass is covered and
+            # the only cause is the binding; otherwise the inner bracket does not even cover the rise.
+            if head_read is not None and not head_read.get('unstable'):
+                self.not_credited(v, 'maintenance')
+            else:
+                self.unknown(v, 'not covered', 'maintenance')
+
+    def test_a_pass_inside_the_inner_bracket_is_not_credited(self):
+        # the same pass with its writes between 864's read after HEAD and 866's read before it
+        before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec(passes=1, clean=5, at=1796351755731564143))
+        after = bg_obs(holder_rec(), holder_rec())
+        self.not_credited(self.c5(before, after), 'maintenance', 'clean-begin +4', 'clean-end +4')
+
+    def test_a_foreign_write_hidden_in_the_outer_slack_is_unknown(self):
+        # 4 holder writes counted across the earlier observation's own reading (before its HEAD read for all
+        # the outer bracket knows), 4 inside the inner bracket, a rise of 8: 4 may be another writer's
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=7))
+        after = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
+        self.unknown(self.c5(before, after), 'inner', '4 HEAD write(s)')
+
+    def test_a_missing_inner_read_is_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(None, holder_rec())
+        self.unknown(self.c5(before, after), 'covered at least')
+
+    def test_an_in_flight_boundary_write_is_not_credited(self):
+        # inner: clean-begin +1, clean-end +1 (2 writes), a pass proven
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))
+        self.not_credited(self.c5(before, after, gen=(20, 23)), 'maintenance')   # rise 3 = inner + 1
+        self.unknown(self.c5(before, after, gen=(20, 24)), 'inner', '2 HEAD write(s)')   # rise 4 = inner + 2
+
+    def test_a_pass_in_progress_across_the_pair_is_not_credited(self):
+        before = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
+        after = bg_obs(holder_rec(passes=2, clean=13, running=True), holder_rec(passes=2, clean=13, running=True))
+        self.not_credited(self.c5(before, after), 'maintenance')
+
+    def test_a_holder_cut_is_not_credited(self):
+        before = bg_obs(holder_rec(), holder_rec(), cut_seq=3)
+        after = bg_obs(holder_rec(commit=3, session=4), holder_rec(commit=3, session=4), cut_seq=4)
+        self.not_credited(self.c5(before, after, gen=(20, 22)), 'holder cut', 'CutSeq 3 -> 4')
+
+    def test_a_scheduled_snapshot_is_not_credited(self):
+        before = bg_obs(holder_rec(), holder_rec(), snaps=['s1'], classes={'s1': ''})
+        after = bg_obs(holder_rec(commit=3, session=4), holder_rec(commit=3, session=4), snaps=['s1', 'sched-1'],
+                       classes={'s1': '', 'sched-1': 'scheduled'})
+        self.not_credited(self.c5(before, after, gen=(20, 22)), 'scheduled snapshot', 'sched-1')
+
+    def test_nothing_proven_stays_unknown(self):
+        same = bg_obs(holder_rec(), holder_rec())
+        self.unknown(self.c5(same, same), 'no background actor proven')
+
+    def test_an_attribution_that_does_not_cover_the_change_stays_unknown(self):
+        # a pass ran (passes +1) but the holder counted 2 HEAD writes for a rise of 8
+        before = bg_obs(holder_rec(passes=1, clean=8), holder_rec(passes=1, clean=8))
+        after = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
+        self.unknown(self.c5(before, after), 'not covered')
+        # a cut proven, the rise not counted at all
+        before = bg_obs(holder_rec(), holder_rec(), cut_seq=3)
+        after = bg_obs(holder_rec(), holder_rec(), cut_seq=4)
+        self.unknown(self.c5(before, after), 'not covered')
+
+    def test_another_process_or_no_counters_stays_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(holder_rec(proc='other'), holder_rec(proc='other'))
+        self.unknown(self.c5(before, after), 'another holder process')
+        bare = {'workspace': {'exit': 0, 'text': ws_text()}, 'dirs': ['v1-0123abcd'], 'snapshots': []}
+        self.unknown(self.c5(bare, bare), 'not recorded')
+
+    def test_an_epoch_holder_or_state_change_stays_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(holder_rec(), holder_rec())
+        recs = history(*(BASE + (('obs', 'v1', 20, FILES, before), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 20, FILES, before),
+                                 ('obs', 'v1', 28, FILES, after))))
+        recs[-2]['result']['head']['epoch'] = 2
+        v = hc.check(dump(recs))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('epoch, holder or state', v['findings'][0])
+
+    def test_unknown_outcome_writes_stay_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        post = holder_rec()
+        post['unknown_outcome'] = {'clean-end': 1}
+        self.unknown(self.c5(before, bg_obs(post, post)), 'unknown-outcome')
+
+    def test_a_files_only_change_is_an_unexplained_listing_not_a_binding_gap(self):
+        # review round 5 P2-2: HEAD 20 -> 20, counters unchanged, maintenance running, one object added to
+        # the listing: there is no generation to bind, so the line names an unexplained listing change and
+        # never the binding phrase; beside it, the HEAD-rise twin is the binding gap
+        before = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        after = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        v = self.c5(before, after, gen=(20, 20), files=(FILES, FILES + ['pool/0/9-intruder']))
+        self.unknown(v, 'unexplained listing change')
+        self.assertNotIn('not bound: the product does not bind a HEAD generation to its writer', v['findings'][0])
+        self.not_credited(self.c5(before, after, gen=(20, 21)), 'maintenance')   # the HEAD-rise twin: inner 0 + 1
+
+    def test_zero_counters_with_maintenance_running_and_one_generation_is_unknown(self):
+        # the review's first control: no counter moved (inner = outer = 0), a pass merely in progress, one
+        # unexplained generation: a foreign write gives exactly these observations
+        before = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        after = bg_obs(holder_rec(running=True), holder_rec(running=True))
+        self.not_credited(self.c5(before, after, gen=(20, 21)), 'maintenance', 'inner', '0 HEAD write(s)')
+
+    def test_a_delayed_acknowledgement_can_mask_a_foreign_write(self):
+        # the review's second control: a holder write applied before the earlier HEAD read (in its HEAD)
+        # whose acknowledgement is counted only after the stable read; a foreign write then raises HEAD by
+        # one: d = 1, inner = 1, a stable earlier read. Nothing tells the two apart: UNKNOWN.
+        before = dict(bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5)), head_read={'attempts': 1})
+        after = bg_obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))
+        post = after['holder_pre']
+        post['head_writes']['clean-end'] = 5   # one write counted: clean-begin +1
+        after['holder'] = dict(post)
+        self.not_credited(self.c5(before, after, gen=(20, 21)), 'maintenance', 'inner', '1 HEAD write(s)')
+
+    def test_the_ordinary_aligned_case_is_not_credited_either(self):
+        # a pass whose two writes lie inside the inner bracket, the rise equal to the count, a stable earlier
+        # read: aligned, and still no evidence which writer made each generation
+        before = dict(bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5)), head_read={'attempts': 1})
+        after = bg_obs(holder_rec(passes=2, clean=6), holder_rec(passes=2, clean=6))
+        self.not_credited(self.c5(before, after, gen=(20, 22)), 'maintenance', 'inner', '2 HEAD write(s)')
+
+
+class SnapshotDeleteObservedBefore(unittest.TestCase):
+    """The run-1 shape: a snapshot_delete answered layout_busy right after another delete of the same
+    volume, with no observation between: no clean observation before it, so C6 cannot place it. With
+    the observation the generator now takes right before every snapshot_delete, it is placed."""
+
+    BUSY = ('snapshot_delete', 'v1', {'name': 's2', 'via': 'holder'}, 'unknown', {'code': 'layout_busy', 'detail': 'layout_busy: layout: another transaction is open'})
+
+    def run_shape(self, observe_before):
+        diag = {'snapshots': {n: {'Meta': {'Class': '', 'ExpiresNs': 0}} for n in ('s0', 's1', 's2')}}
+        steps = [('obs', 'v1', dict(live(), snapshots=['s0', 's1', 's2'], head_diag=diag)),
+                 ('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, 'ok', {})]
+        if observe_before:
+            steps.append(('obs', 'v1', dict(live(), snapshots=['s0', 's2'], head_diag=diag)))
+        steps += [self.BUSY, ('obs', 'v1', dict(live(), snapshots=['s0', 's2']))]
+        return hc.check(dump(m2(*steps)))
+
+    def test_without_the_observation_it_is_not_placed(self):
+        v = self.run_shape(False)
+        self.assertIn('no clean observation of v1 before it', ' '.join(v['C0']['findings'] + v['C6']['findings']))
+
+    def test_with_the_observation_it_is_placed(self):
+        v = self.run_shape(True)
+        text = ' '.join(v['C0']['findings'] + v['C6']['findings'])
+        self.assertNotIn('no clean observation', text)
+        self.assertIn('snapshot_delete v1 placed did not', text)

@@ -797,6 +797,18 @@
       "record": {
         "volume": "{{volume.name}}"
       },
+      "stable_read": {
+        "before": "holder_pre",
+        "read": ["head"],
+        "after": "holder_check",
+        "before_field": "holder_pre",
+        "after_field": "holder_check",
+        "compare": ["process_id", "head_writes", "unknown_outcome"],
+        "max_attempts": 3,
+        "into": "head_read",
+        "cite": "core/frontend/durable/provider.go:400-401 (HeadWrites and UnknownOutcome: acknowledged and unknown-outcome HEAD writes by cause, counted after each write), core/host/volume/status_server.go:824 (ProcessID); the same reads as holder_pre and holder",
+        "why": "a HEAD read with no HEAD write counted across it: the holder's counters read right before HEAD (holder_pre) and right after it (holder_check) agree, so the count read before it is the count at the HEAD read, the exact start or end of a baseline pair's inner bracket (C5); a background write during the read (a maintenance pass) re-runs the three reads, up to 3 times; head_read records the attempts, unstable true when none agreed"
+      },
       "steps": [
         {
           "name": "filer_requests_start",
@@ -973,6 +985,52 @@
               },
               "snapshots_error": "chunk show: {{error}}"
             }
+          }
+        },
+        {
+          "name": "holder_check",
+          "netns": "{{volume.netns}}",
+          "when": {
+            "field": "volume.layout_id",
+            "not_equals": ""
+          },
+          "command": [
+            "python3",
+            "-I",
+            "-c",
+            {"script": "packs/v3block/scripts/holder_counters.py"},
+            "{{volume.status_addr}}",
+            "{{volume.name}}"
+          ],
+          "runner_deadline_seconds": 30,
+          "cite": "the holder's counters read again RIGHT AFTER the HEAD read (holder_check), the stable read's check (stable_read): equal to holder_pre on process_id, head_writes and unknown_outcome, no HEAD write was counted across the HEAD read; the same reads as holder_pre: core/host/volume/status_server.go:400, 787-838 (the holder's GET /status/durable at the pin, with the counters: :824 ProcessID), core/frontend/durable/provider.go:400-401 (HeadWrites and UnknownOutcome by census cause)",
+          "read": {
+            "kind": "json_object",
+            "schema": {
+              "ProcessID": "string",
+              "HeadWrites": "object",
+              "UnknownOutcome": "object",
+              "LastPass": "object",
+              "PassesOk": "int",
+              "Running": "object"
+            },
+            "fields": {
+              "holder_check": {
+                "object": {
+                  "process_id": {"value": "ProcessID"},
+                  "head_writes": {"value": "HeadWrites"},
+                  "unknown_outcome": {"value": "UnknownOutcome"},
+                  "last_pass": {"value": "LastPass"},
+                  "passes_ok": {"value": "PassesOk"},
+                  "running": {"value": "Running"}
+                }
+              }
+            },
+            "on_unreadable": {"holder_check_error": "holder status right after HEAD: unreadable answer"},
+            "failure_body": {},
+            "on_failure": {"holder_check_error": "holder status right after HEAD: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"holder_check_error": "holder status right after HEAD: {{error}}"},
+            "error_into": "holder_check_error"
           }
         },
         {

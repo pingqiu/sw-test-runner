@@ -515,11 +515,13 @@ def account_head_writes(before, after, d, retired, alone):
     """Rule (b)'s accounting of a HEAD generation change of d (retired: the
     scheduled snapshots it removed) by the holder's counters, the
     observation's holder field (/status/durable HeadWrites and
-    UnknownOutcome, ProcessID). Returns (kind, why):
-      'explained'  the same process's acknowledged counters moved by exactly
-                   d, only in BACKGROUND_HEAD_CAUSES, snapshot-retire by at
-                   least `retired`, unknown_outcome unmoved: the master wrote
-                   nothing;
+    UnknownOutcome, ProcessID). Returns (kind, why). Since review round 4 it
+    never returns 'explained': the counters are a necessary condition only
+    (the holder applies a HEAD write before it counts it), so where the
+    same process's acknowledged counters moved by at least d, only in
+    BACKGROUND_HEAD_CAUSES, snapshot-retire by at least `retired`,
+    unknown_outcome unmoved, it answers 'unknown' with
+    consistent_not_bound's line (the NOT_BOUND phrase), never a credit:
       'violation'  counters present and valid (non-negative integers), the
                    same process, unknown_outcome unmoved, only background
                    causes moved (checked before the total), no other
@@ -586,9 +588,17 @@ def account_head_writes(before, after, d, retired, alone):
     other = sorted(c for c in writes if c not in BACKGROUND_HEAD_CAUSES)
     if other:
         return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
-    if total > d:
-        return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
     raced = before_raced(before)
+    if total > d:
+        if writes.get(RETIRE_CAUSE, 0) < retired:
+            return 'unknown', '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        # The later observation's race first, as for an equal count (review round 5 P2-1): a
+        # missing, malformed or moving read before its HEAD keeps its own cause.
+        raced_after = after_raced(after)
+        if raced_after:
+            return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
+                pa, total, counted, d, span, after['seq'], raced_after)
+        return 'unknown', consistent_not_bound(pa, total, counted, d, span)
     if total < d:
         why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
         if alone and raced:
@@ -604,10 +614,28 @@ def account_head_writes(before, after, d, retired, alone):
     raced_after = after_raced(after)
     if raced_after:
         # A write counted after the after observation's HEAD read could make
-        # up for a foreign write the count misses: equal counts prove nothing.
+        # up for a foreign write the count misses: another cause, named.
         return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
             pa, total, counted, d, span, after['seq'], raced_after)
-    return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+    # Counted >= the rise: consistent with the holder, never a credit (review round 4).
+    return 'unknown', consistent_not_bound(pa, total, counted, d, span)
+
+
+# The one cause phrase of an UNKNOWN whose only reason is that nothing binds a
+# HEAD generation to its writer (C5's rule (b) and its baseline attribution).
+NOT_BOUND = 'not bound: the product does not bind a HEAD generation to its writer'
+
+
+def consistent_not_bound(pa, total, counted, d, span):
+    """Rule (b)'s line for counted >= the rise: consistent with the holder, not
+    bound. The holder applies a HEAD write before it counts its
+    acknowledgement (seaweed-block core/frontend/chunkstore/
+    layout_store.go:117-130: the filer update, then headWrites.record;
+    counters snapshotted on their own lock, layout_head_counts.go:44-60),
+    so a write applied before the earlier HEAD read can be counted later and
+    stand in for another writer's: the count is a necessary condition only."""
+    return ('consistent with the holder (%d counted HEAD writes: %s); %s: the holder process %s counts a HEAD write after it applies it, '
+            'so %d counted for a generation change of %d in %s names no writer of a generation' % (total, counted, NOT_BOUND, pa, total, d, span))
 
 
 def after_raced(after):
@@ -904,6 +932,172 @@ def _head_recorded(res):
     return None
 
 
+def stable_head_read(obs):
+    """Whether the observation's HEAD read was stable: its head_read records
+    the attempts of its stable read (declared stable_read: the holder's
+    counters read right before HEAD and right after it agreed on process
+    identity and HEAD-write counts), a positive int, and not unstable."""
+    hr = (obs.get('result') or {}).get('head_read')
+    return isinstance(hr, dict) and _int(hr.get('attempts')) is not None and hr['attempts'] >= 1 and hr.get('unstable') is not True
+
+
+def background_attribution(before, after, sa, sb, diff):
+    """C5's baseline: whether the change between two observations of a volume
+    with no runner operation on it between them (before, after; compared
+    parts sa, sb; changed parts diff) is the holder's own background work,
+    proven by the observations. Returns (line, None) when attributed, else
+    (None, why). TODAY IT NEVER ATTRIBUTES: the conditions below are
+    necessary, not sufficient. The holder counts a HEAD write after it
+    applies it, so no counter read places a write on either side of a HEAD
+    read (a stable read included), and nothing the observation records ties
+    a generation to its writer: without such publication-bound evidence a
+    covered rise is named ("no publication-bound evidence credits it"),
+    never credited. The product's fields, at seaweed-block 98849ed7: the
+    holder's GET /status/durable (core/host/volume/status_server.go:857,
+    ProcessID; core/frontend/durable/provider.go:440-441, HeadWrites and
+    UnknownOutcome by cause since the holder's catalog start), its chunk
+    layer's CutSeq (core/storage/chunk_seam.go:573, successful cuts, in
+    process) and its maintenance status (core/frontend/durable/
+    maintenance_status.go:13-17: passesOk, inProgress, currentStartNs,
+    lastPass.atNs set when a pass ends, :64, :77, :82), recorded by the
+    observation as holder (read after HEAD), holder_pre (read before HEAD)
+    and chunk_stats. All of:
+      the parts: only HEAD, the file listing and the snapshot names
+        changed, HEAD's epoch, holder and state equal (a background actor
+        moves neither);
+      the counters: one holder process (process_id) from the earlier
+        observation's read before its HEAD (holder_pre; its read after HEAD
+        when that is absent) to the later one's read after its HEAD
+        (holder), its head_writes and unknown_outcome maps of non-negative
+        integers, unknown_outcome unmoved;
+      an actor proven between them: maintenance (passes_ok rose, lastPass
+        ended again, or a pass in progress at either observation), a
+        holder cut (chunk_stats.CutSeq rose), or a scheduled snapshot (a
+        name added whose class, head_diag.snapshots.<name>.Meta.Class, is
+        scheduled, layout/head.go:68);
+      coverage, on the INNER bracket: the HEAD writes counted from the
+        earlier observation's read after its HEAD (holder; its read before
+        HEAD, holder_pre, when its HEAD read was stable: stable_head_read)
+        to the later one's read before its HEAD (holder_pre); the rise must
+        be that count or one more (a write in flight at a boundary), and
+        even then it is not credited (above). The outer bracket (the actors' one above) can count
+        writes the earlier HEAD already showed, a whole pass of slack in
+        which another writer's write could hide: with an inner read missing
+        it only says "covered at least", UNKNOWN, never credit. Every added
+        snapshot name scheduled; every removed one counted by
+        snapshot-retire (retention) with maintenance proven."""
+    if set(diff) - {'head', 'files', 'snapshots'}:
+        return None, 'changed parts %s: not only HEAD, the listing and the snapshot names' % ', '.join(diff)
+    hb, ha = sa.get('head'), sb.get('head')
+    d = 0
+    if 'head' in diff:
+        if not (isinstance(hb, tuple) and isinstance(ha, tuple) and len(hb) == len(ha) == 5 and hb[0] == ha[0] == 'head'):
+            return None, 'HEAD not recorded in both'
+        if hb[2:] != ha[2:]:
+            return None, 'HEAD epoch, holder or state changed (%r -> %r)' % (hb[2:], ha[2:])
+        if _int(hb[1]) is None or _int(ha[1]) is None or ha[1] < hb[1]:
+            return None, 'HEAD generation %r -> %r' % (hb[1], ha[1])
+        d = ha[1] - hb[1]
+    rb, ra = before.get('result') or {}, after.get('result') or {}
+    early = rb.get('holder_pre') if _untyped_counters(rb.get('holder_pre')) is None else rb.get('holder')
+    late = ra.get('holder')
+    for side, h in (('earlier', early), ('later', late)):
+        why = _untyped_counters(h)
+        if why is not None:
+            return None, "the holder's counters are not recorded in the %s observation (%s)" % (side, why)
+    if early['process_id'] != late['process_id']:
+        return None, 'another holder process (%s, then %s): its counters restarted' % (early['process_id'], late['process_id'])
+    moved = {}
+    for key in ('head_writes', 'unknown_outcome'):
+        cb, ca = early[key], late[key]
+        for c in sorted(set(cb) | set(ca)):
+            n = ca.get(c, 0) - cb.get(c, 0)
+            if n:
+                moved[(key, c)] = n
+    if any(n < 0 for n in moved.values()):
+        return None, 'a holder counter went down: %s' % moved
+    unknown = sorted(c for k, c in moved if k == 'unknown_outcome')
+    if unknown:
+        return None, 'unknown-outcome HEAD writes moved (%s): whether they persisted is not known' % ', '.join(unknown)
+    writes = {c: n for (k, c), n in moved.items() if k == 'head_writes'}
+    total = sum(writes.values())
+    counted = ', '.join('%s +%d' % (c, n) for c, n in sorted(writes.items())) or 'nothing'
+
+    actors = []
+    pb, pa = _int(early.get('passes_ok')), _int(late.get('passes_ok'))
+    atb = _int((early.get('last_pass') or {}).get('atNs')) if isinstance(early.get('last_pass'), dict) else None
+    ata = _int((late.get('last_pass') or {}).get('atNs')) if isinstance(late.get('last_pass'), dict) else None
+    running = [h for h in (rb.get('holder'), ra.get('holder_pre'), late) if isinstance(h, dict) and isinstance(h.get('running'), dict)
+               and h['running'].get('inProgress') is True]
+    maintenance = (pb is not None and pa is not None and pa > pb) or (ata is not None and ata != atb) or bool(running)
+    if maintenance:
+        actors.append('maintenance (passes_ok %s -> %s%s)' % (pb, pa, ', a pass in progress' if running else ''))
+    cb_, ca_ = _int((rb.get('chunk_stats') or {}).get('CutSeq')), _int((ra.get('chunk_stats') or {}).get('CutSeq'))
+    if cb_ is not None and ca_ is not None and ca_ > cb_:
+        actors.append('a holder cut (CutSeq %d -> %d)' % (cb_, ca_))
+    nb, na = sa.get('snapshots'), sb.get('snapshots')
+    added = sorted(set(na) - set(nb)) if isinstance(nb, tuple) and isinstance(na, tuple) else []
+    removed = sorted(set(nb) - set(na)) if isinstance(nb, tuple) and isinstance(na, tuple) else []
+    if 'snapshots' in diff and not (isinstance(nb, tuple) and isinstance(na, tuple)):
+        return None, 'snapshot names not recorded in both'
+    classes = snapshot_classes(after) or {}
+    unscheduled = [n for n in added if classes.get(n) != SCHEDULED_CLASS]
+    if added and not unscheduled:
+        actors.append('a scheduled snapshot (%s)' % ', '.join(added))
+    if not actors:
+        return None, 'no background actor proven between them (passes_ok %s -> %s, CutSeq %s -> %s, no pass in progress, no scheduled snapshot added; the holder counted %s)' % (
+            pb, pa, cb_, ca_, counted)
+    if unscheduled:
+        return None, 'snapshot(s) %s added, not of class scheduled' % ', '.join(unscheduled)
+    if removed and (not maintenance or writes.get(RETIRE_CAUSE, 0) < len(removed)):
+        return None, 'snapshot(s) %s removed, with snapshot-retire +%d%s' % (', '.join(removed), writes.get(RETIRE_CAUSE, 0), '' if maintenance else ' and no maintenance pass proven')
+    # Coverage on the INNER bracket: from the earlier observation's counters read after its HEAD (holder)
+    # to the later one's read before its HEAD (holder_pre). A HEAD write is counted after it applies, so
+    # every write the inner bracket counts applied after the earlier HEAD read and before the later one:
+    # the inner count is at most the holder's writes inside the rise, short by at most an in-flight write
+    # at a boundary. The rise is credited when it is the inner count or one more; the outer count (the
+    # actors' bracket above) can include writes the earlier HEAD already showed, a whole pass of slack in
+    # which another writer's write could hide, so it never credits a rise on its own.
+    # A stable earlier observation (head_read: its counters read before HEAD agreed with a read right
+    # after it, so no write was counted across its HEAD read) starts the inner bracket at its read before
+    # HEAD, the count at its HEAD read; otherwise at its read after HEAD (the listings run in between).
+    stable = stable_head_read(before)
+    ie, il = (rb.get('holder_pre') if stable else rb.get('holder')), ra.get('holder_pre')
+    start = 'seq %d at its HEAD (a stable read)' % before['seq'] if stable else 'seq %d after its HEAD' % before['seq']
+    outer = 'the outer bracket (seq %d before its HEAD to seq %d after it) counts %d HEAD write(s) (%s)' % (before['seq'], after['seq'], total, counted)
+    missing = [w for w, h in ((start, ie), ('seq %d before its HEAD' % after['seq'], il)) if _untyped_counters(h) is not None]
+    if missing or ie['process_id'] != il['process_id']:
+        why = ('the inner read %s is not recorded' % ' and '.join(missing)) if missing else 'the inner reads are of two holder processes'
+        return None, '%s: %s proven; %s, so for a generation rise of %d it is covered at least%s, not credited' % (
+            why, '; '.join(actors), outer, d, '' if total >= d else ' (not even that: fewer counted)')
+    inner_w = {}
+    for c in sorted(set(ie['head_writes']) | set(il['head_writes'])):
+        n = il['head_writes'].get(c, 0) - ie['head_writes'].get(c, 0)
+        if n:
+            inner_w[c] = n
+    if any(n < 0 for n in inner_w.values()):
+        return None, 'a holder counter went down inside the inner bracket: %s' % inner_w
+    inner = sum(inner_w.values())
+    inner_txt = 'the inner bracket (%s to seq %d before its HEAD) counts %d HEAD write(s) (%s)' % (
+        start, after['seq'], inner, ', '.join('%s +%d' % kv for kv in sorted(inner_w.items())) or 'nothing')
+    if d == 0:
+        # The listing changed with HEAD's generation unchanged (review round 5 P2-2): no HEAD write to
+        # bind, so the binding is not the cause; the listing change is unexplained.
+        return None, 'unexplained listing change: HEAD generation unchanged (%d), the listing changed; %s proven; %s and %s' % (
+            ha[1] if isinstance(ha, tuple) else (hb[1] if isinstance(hb, tuple) else -1), '; '.join(actors), inner_txt, outer)
+    if not inner <= d <= inner + 1:
+        return None, ('not covered: %s proven; %s and %s, for a generation rise of %d (and no publication-bound evidence credits it either)'
+                      % ('; '.join(actors), inner_txt, outer, d))
+    # Even a count that covers the rise credits nothing: the holder applies a HEAD write before it counts
+    # its acknowledgement (seaweed-block 7ed8bc38 core/frontend/chunkstore/layout_store.go:117-130: the
+    # filer update, then headWrites.record; the counters snapshotted on their own lock,
+    # layout_head_counts.go:44-60), so a write applied before the earlier HEAD read can be counted after
+    # it, a stable read included, and stand in for a foreign write; and neither HEAD (layout/head.go:
+    # 181-214, no writer of a generation) nor the observation records which writer made a generation.
+    return None, ('%s (no publication-bound evidence credits it): %s proven; %s and %s, for a generation rise of %d; the holder counts a HEAD '
+                  'write after it applies, and nothing records which writer made a generation' % (NOT_BOUND, '; '.join(actors), inner_txt, outer, d))
+
+
 def cleaning_pass(before, after, sa, sb, diff, builds):
     """Whether the change of a baseline pair (two observations of a volume
     with no operation on it between: before, after; their compared parts
@@ -990,6 +1184,12 @@ def cleaning_pass(before, after, sa, sb, diff, builds):
             % (before['seq'], after['seq'], d, aa.get('kind'), len(removed), _cleaning['removes_prefix'], bb, _cleaning['builds'][bb])), None
 
 
+def background_note(vol, lines):
+    """C5's note for one volume's baseline pairs attributed to the holder's
+    background work (background_attribution): the count and each pair."""
+    return 'baseline: %s changed with no runner operation, attributed to the holder: %d (%s)' % (vol, len(lines), '; '.join(lines))
+
+
 def cleaning_note(vol, lines):
     """C5's note for one volume's baseline pairs explained as cleaning passes:
     the count, each pair, and what C5 did not check."""
@@ -1029,7 +1229,7 @@ PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what', 'sup
 # compared while the lease does not renew: it may move later, never earlier,
 # within a ceiling (the row's ttl, slack, factor and skew, in ns).
 _restart_allow = {}
-RESTART_ALLOW_KEYS = {'fact', 'state_field', 'states', 'ttl_seconds', 'slack_seconds', 'cite', 'why',
+RESTART_ALLOW_KEYS = {'fact', 'state_field', 'states', 'ttl_seconds', 'slack_seconds', 'cite', 'why', 'restart_steps',
                       'no_restart_by_format_level', 'validity', 'expired_state', 'skew_seconds', 'skew_cite'}
 RESTART_LEVEL_KEYS = {'ttl_factor', 'cite'}
 # The cluster's format levels a pin-build master runs (a v1.0.x master runs
@@ -1039,6 +1239,8 @@ FORMAT_LEVELS = (0, 1)
 _format_level = None
 FORMAT_LEVEL_KEYS = {'verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'finalize_verbs', 'cite', 'why'}
 RESTART_STATE_KEYS = {'state', 'renews', 'cite'}
+# a lease-state step a master restart makes (across_master_restart restart_steps)
+RESTART_STEP_KEYS = {'from', 'to', 'cite', 'why'}
 # checks.json observation.release_on_delete: the row, or None. A delete of
 # a restore target releases it from its source's dependents, which moves the
 # source's HEAD generation and nothing it observes.
@@ -1173,10 +1375,16 @@ def bind(checks):
             renews[st['state']] = st['renews']
         if r['expired_state'] not in renews or renews[r['expired_state']]:
             raise ValueError('across_master_restart row %r: expired_state %r is not one of its states that does not renew' % (r.get('fact'), r['expired_state']))
+        rsteps = set()
+        for st in r.get('restart_steps') or []:
+            if (not isinstance(st, dict) or set(st) != RESTART_STEP_KEYS or not st['cite'] or not st['why'] or st['from'] not in renews
+                    or st['to'] not in renews or renews[st['from']] or renews[st['to']] or st['from'] == st['to']):
+                raise ValueError('across_master_restart row %r: restart step %r: {from, to, cite, why}, two different states that do not renew' % (r.get('fact'), st))
+            rsteps.add((st['from'], st['to']))
         _restart_allow[r['fact']] = {
             'ttl': r['ttl_seconds'] * 10**9, 'slack': r['slack_seconds'] * 10**9, 'field': r['state_field'], 'renews': renews,
             'extend': {lv: int(round(f * r['ttl_seconds'] * 10**9)) for lv, f in factors.items()}, 'validity': r['validity'],
-            'expired': r['expired_state'], 'skew': skew * 10**9, 'skew_cite': r['skew_cite']}
+            'expired': r['expired_state'], 'skew': skew * 10**9, 'skew_cite': r['skew_cite'], 'restart_steps': rsteps}
 
 
 # The description's actions (product/actions.json): {action: (verb, each,
@@ -2193,10 +2401,30 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
         # differs even if the expiry holds (the most it can explain) is a
         # change at either level; otherwise the pair is undecided.
         return False if kept_same(part, before, after, True, outage) is False else None
-    return kept_same(part, before, after, across is True, outage)
+    return kept_same(part, before, after, across is True, outage, restart_wall_ns)
 
 
-def kept_same(part, before, after, fact_compared, outage=None):
+def restart_explains(key, bv, av, before, after, restart_wall_ns, fact_compared):
+    """Whether a master restart between the two observations steps the lease
+    state from bv to av (across_master_restart restart_steps: expired ->
+    revoking, the restart re-arming a revoking record's lease): a listed
+    step, a restart with its wall time recorded (restart_wall_ns an int),
+    the expiry already compared across it and within its ceiling
+    (fact_compared: monotone, at most the wall time + ttl + slack), and the
+    later expiry after the restart's wall time (the restart's own lease, not
+    an older one)."""
+    if not isinstance(restart_wall_ns, int) or isinstance(restart_wall_ns, bool) or not fact_compared:
+        return False
+    for fact, row in _restart_allow.items():
+        if key != row['field'] or (bv, av) not in row['restart_steps']:
+            continue
+        a = (after.clock or {}).get(fact)
+        if isinstance(a, int) and a > restart_wall_ns:
+            return True
+    return False
+
+
+def kept_same(part, before, after, fact_compared, outage=None, restart_wall_ns=None):
     """same_part past the expiry: equal values, or a workspace answer whose
     only difference is one time_derived step that time or a recorded outage
     explains (fact_compared: the expiry already compared and within its
@@ -2212,7 +2440,8 @@ def kept_same(part, before, after, fact_compared, outage=None):
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, fact_compared) or outage_explains(bk, bv, av, before, after, outage)):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, fact_compared) or outage_explains(bk, bv, av, before, after, outage)
+                                         or restart_explains(bk, bv, av, before, after, restart_wall_ns, fact_compared)):
             stepped = True
             continue
         return False
