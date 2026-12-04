@@ -5950,6 +5950,21 @@ def rg(recs):
                 if not ok:
                     lighter.append('%s: %s (load %s): its bound not judged' % (what, why, det['attributed']))
                     continue
+                # A growth that follows the operations shows in a lighter late
+                # window at that window's share of its rate: the late slope is
+                # judged scaled to the early load, by the lightest driving
+                # kind's ratio (late-hour min / early median, at most 1): exact
+                # for a per-operation growth, from above for a time-driven one.
+                ratio = min(1.0, min(det['late_min'][k] / float(m) for k, m in det['early_median'].items()))
+                scaled = late_slope / ratio
+                det['load_ratio'], det['late_slope_scaled_per_h'] = round(ratio, 4), scaled
+                if scaled > bound or (slope > bound and scaled > bound * RG_LATE_FRACTION):
+                    det['comparable'] = False
+                    lighter.append('%s: its late slope %s/h over the last %g h, scaled to the early load (load ratio %.4g, load %s), is '
+                                   '%s/h, above %s/h: its bound not judged'
+                                   % (what, _rg_amount(late_slope, unit), RG_LATE_H, ratio, det['attributed'], _rg_amount(scaled, unit),
+                                      _rg_amount(bound if scaled > bound else bound * RG_LATE_FRACTION, unit)))
+                    continue
                 judged[name].append(owner)
                 notes.append(Note('%s: slope %s/h over %s (bound %s/h), %s/h over the last %g h, max %s%s'
                                   % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
