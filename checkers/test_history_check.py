@@ -6561,7 +6561,8 @@ def coded(recs, code='layout_refused'):
     """The refused snapshot operations' completions carry the product's typed code (result.code)."""
     for r in recs:
         if r['kind'] == 'complete' and r.get('verb') in ('snapshot', 'snapshot_delete') and r['outcome'] == 'refused' and 'code' not in r['result']:
-            r['result'] = {'code': code, 'detail': '%s: refused' % code}
+            # layout_refused's message names which of its four errors (here the dependents one)
+            r['result'] = {'code': code, 'detail': 'layout_refused: layout: a snapshot has dependents' if code == 'layout_refused' else '%s: refused' % code}
     return recs
 
 
@@ -6613,14 +6614,6 @@ class C5SnapshotOperationRecords(unittest.TestCase):
     def test_a_removed_receipt_or_index_fails(self):
         self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP2]), 'FAIL')
         self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OP1, OP2]), 'FAIL')
-
-    def test_at_capacity_the_lowest_receipt_retires(self):
-        full = FILES + [OPINDEX] + [op(n) for n in range(1, 4097)]
-        self.assert_verdict(self.pair(full, [x for x in full if x != op(1)] + [op(4097)]), 'PASS')
-        self.assert_verdict(self.pair(full, [x for x in full if x != op(2)] + [op(4097)]), 'FAIL')   # not the lowest
-        self.assert_verdict(self.pair(full, full + [op(4097)]), 'FAIL')   # nothing retired
-        below = FILES + [OPINDEX] + [op(n) for n in range(1, 4096)]
-        self.assert_verdict(self.pair(below, [x for x in below if x != op(1)] + [op(4096)]), 'FAIL')   # below capacity: nothing retires
 
     def test_two_new_ids_between_one_pair_add_two_consecutive(self):
         self.assert_verdict(self.run_c5(('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, SD_REFUSED,
@@ -6701,6 +6694,106 @@ class C5SnapshotOperationRecords(unittest.TestCase):
                     r['outcome'] = 'refused_effect'
                     r['result'] = {'code': 'layout_refused', 'effect': {'part': 'snapshots', 'to': 'listed', 'cite': 'docs/x.md:1'}}
         self.assertNotEqual(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], patch=effect)['verdict'], 'PASS')
+
+
+class C5SnapshotOperationRecordsReview(unittest.TestCase):
+    """The review's gaps: an admitted operation whose answer is not a
+    definite refusal or success overlapping the two observations, or a
+    refusal invoked before the earlier one, makes a mismatch UNKNOWN (its
+    receipt may be anywhere); a same-id retry wrote nothing only after an
+    admitted earlier invocation of that id; layout_refused counts as a new
+    admission only when its message names dependents; not_found on a live
+    HEAD is admitted; at 4096 receipts the product retires the oldest
+    terminal slot, which the listing cannot show: UNKNOWN."""
+
+    run_c5 = C5SnapshotOperationRecords.run_c5
+    pair = C5SnapshotOperationRecords.pair
+    assert_verdict = C5SnapshotOperationRecords.assert_verdict
+
+    def shuffled(self, steps, move):
+        """The history of steps with records moved: move(recs) returns them reordered; renumbered after."""
+        recs = renumbered(move(coded(history(*(BASE + steps)))[:-1]))   # without the builder's end record
+        for r in recs:   # the clock follows the new order
+            r['mono_ns'] = r['seq']
+            if 'from_mono_ns' in r:
+                r['from_mono_ns'] = r['seq'] - 1
+        return hc.check(dump(recs))['C5']
+
+    def test_an_admitted_operation_with_a_lost_answer_makes_a_mismatch_unknown(self):
+        # a snapshot whose answer was lost (unknown: a timeout) before the earlier observation: its
+        # admission may still write its receipt after that observation
+        snap = ('snapshot', 'v1', {'name': 's8', 'request': 'v1-s8'}, 'unknown')
+        mismatch = (snap, ('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2, OP3], WS))
+        self.assert_verdict(self.run_c5(*mismatch), 'UNKNOWN', 'answered neither refused nor ok')
+        fit = (snap, ('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2], WS))
+        self.assert_verdict(self.run_c5(*fit), 'PASS')   # a fit beside it is still explained
+        # without it, the same mismatch is a violation
+        self.assert_verdict(self.run_c5(*mismatch[1:]), 'FAIL', 'a VIOLATION')
+
+    def test_an_operation_in_flight_across_the_pair_is_not_judged(self):
+        # still open while the refusal runs: the history overlaps, C5 judges none of it (never a pass)
+        snap = ('snapshot', 'v1', {'name': 's8', 'request': 'v1-s8'}, 'unknown')
+        steps = (snap, ('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2], WS))
+        v = self.shuffled(steps, lambda recs: [r for r in recs if not (r['kind'] == 'complete' and r.get('verb') == 'snapshot')])
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_a_refusal_invoked_before_the_earlier_observation_makes_a_mismatch_unknown(self):
+        # an earlier refused delete invoked before the observation and answered after it: its receipt
+        # (op-2) is already listed there, so the later refusal's pair sees one receipt for two refusals
+        steps = (SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2], WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2, OP3], WS))
+
+        def straddle(recs):   # the first delete's completion after the observation
+            c = next(r for r in recs if r['kind'] == 'complete' and r.get('verb') == 'snapshot_delete')
+            rest = [r for r in recs if r is not c]
+            i = rest.index(next(r for r in rest if r['kind'] == 'observe' and r.get('volume') == 'v1'))
+            return rest[:i + 1] + [c] + rest[i + 1:]
+        self.assert_verdict(self.shuffled(steps, straddle), 'UNKNOWN', 'invoked before the earlier observation')
+
+    def test_a_same_id_retry_wrote_nothing_only_after_an_admitted_earlier_invocation(self):
+        first = ('snapshot', 'v1', {'name': 's9', 'request': 'v1-s9', 'attempt': 1}, 'refused')
+        again = ('snapshot', 'v1', {'name': 's9', 'request': 'v1-s9', 'attempt': 2}, 'refused')
+        base = FILES + [OPINDEX, OP1]
+        steps = (('obs', 'v1', 9, base, WS), first, ('obs', 'v1', 9, base, WS), again, ('obs', 'v1', 9, base + [OP2], WS))
+        # the first refused before admission (no capacity): the retry may be the first admission, not known
+        def first_capacity(recs):
+            c = next(r for r in recs if r['kind'] == 'complete' and r.get('verb') == 'snapshot')
+            c['result'] = {'code': 'operation_capacity', 'detail': 'operation_capacity: operation records full: 4096 pending'}
+            return recs
+        v = self.shuffled(steps, first_capacity)
+        self.assert_verdict(v, 'UNKNOWN', 'not shown admitted')
+        # the first admitted (snapshot_limit after admission): the retry wrote nothing; a receipt is the torn-admission case
+        self.assert_verdict(self.run_c5(*steps, code='snapshot_limit'), 'UNKNOWN', 'no refused request between them admitted a new operation id')
+
+    def test_layout_refused_is_admitted_only_when_its_message_names_dependents(self):
+        for detail in ('layout_refused: layout: detached; a new grant is needed', 'layout_refused: layout: volume id does not match the reference',
+                       'layout_refused: refused'):
+            def other(recs, detail=detail):
+                for r in recs:
+                    if r['kind'] == 'complete' and r.get('verb') == 'snapshot_delete':
+                        r['result'] = {'code': 'layout_refused', 'detail': detail}
+            v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], patch=other)
+            self.assert_verdict(v, 'UNKNOWN', 'whether it was admitted is not known')
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2]), 'PASS')   # dependents
+
+    def test_not_found_on_a_live_head_is_admitted(self):
+        self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], code='not_found'), 'PASS')
+        inv = {'seq': 5, 'verb': 'snapshot_delete', 'volume': 'v1', 'args': {'name': 's1'}}
+        comp = {'outcome': 'refused', 'result': {'code': 'not_found', 'detail': 'not_found: layout: HEAD absent'}}
+        self.assertEqual(pb._admission([], inv, comp, 'unreadable')[0], 'none')
+        self.assertEqual(pb._admission([], inv, comp, {'gen': 3, 'epoch': 1, 'holder': 'a/r1', 'state': ''})[0], 'new')
+
+    def test_a_request_id_on_a_snapshot_delete_is_its_operation_id(self):
+        self.assertEqual(pb._operation_id([], {'verb': 'snapshot_delete', 'args': {'name': 's1', 'request': 'r-7'}}), 'r-7')
+        self.assertIsNone(pb._operation_id([], {'verb': 'snapshot_delete', 'args': {'name': 's1', 'via': 'holder'}}))
+        self.assertEqual(pb._operation_id([], {'verb': 'snapshot', 'args': {'name': 's1', 'request': 'v1-s1'}}), 'v1-s1')
+
+    def test_at_capacity_it_is_unknown(self):
+        full = FILES + [OPINDEX] + [op(n) for n in range(1, 4097)]
+        for after in ([x for x in full if x != op(1)] + [op(4097)], [x for x in full if x != op(2)] + [op(4097)], full + [op(4097)]):
+            self.assert_verdict(self.pair(full, after), 'UNKNOWN', 'oldest terminal slot')
+        below = FILES + [OPINDEX] + [op(n) for n in range(1, 4096)]
+        self.assert_verdict(self.pair(below, [x for x in below if x != op(1)] + [op(4096)]), 'FAIL')   # below capacity: nothing retires
+        self.assert_verdict(self.pair(below, below + [op(4096)]), 'PASS')
 
 
 class SnapshotDeletePlacement(unittest.TestCase):
