@@ -2,6 +2,7 @@ package testrunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -200,6 +201,14 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		if failed {
 			break
 		}
+	}
+
+	// A run whose scenario timeout fired is capped: it says so and never
+	// PASSes, whatever the action running at the cap answered (one that
+	// swallows the deadline returns no error).
+	if s.Timeout.Duration > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		failed, result.Status, result.Capped = true, StatusFail, true
+		result.Error = strings.TrimSpace(fmt.Sprintf("capped: the scenario's timeout (%s) fired before its work ended; %s", s.Timeout.Duration, result.Error))
 	}
 
 	// Always-phases run regardless of failure, with a fresh bounded context
