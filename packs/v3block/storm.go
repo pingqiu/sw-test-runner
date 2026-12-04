@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"path"
 	"regexp"
@@ -291,12 +292,12 @@ func stormRetryable(result, body string) bool {
 		Code      string `json:"code"`
 		Retryable *bool  `json:"retryable"`
 	}
-	b := strings.TrimSpace(body)
-	if json.Unmarshal([]byte(b), &a) != nil { // the whole answer, or else its last line
-		lines := strings.Split(b, "\n")
-		if json.Unmarshal([]byte(strings.TrimSpace(lines[len(lines)-1])), &a) != nil {
-			return false
-		}
+	// The whole answer must be exactly one JSON object: anything else
+	// (malformed, two answers, text around it) is left as it was decided.
+	dec := json.NewDecoder(strings.NewReader(body))
+	var more json.RawMessage
+	if dec.Decode(&a) != nil || dec.Decode(&more) != io.EOF {
+		return false
 	}
 	return a.Code == "remote_unavailable" && a.Retryable != nil && *a.Retryable
 }

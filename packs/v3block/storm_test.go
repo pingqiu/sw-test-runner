@@ -555,6 +555,10 @@ func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
 		{"a retry then another answer", []snapAns{retry, {body: `{"code":"cut_busy","message":"busy"}`, code: 1}}, "unknown", 2, []int64{w, w}, base + 2e9 + w},
 		{"a retry then a transport error", []snapAns{retry, {transport: true}}, "unknown", 2, []int64{w, -1}, 0},
 		{"a retry then malformed output", []snapAns{retry, {malformed: true}}, "unknown", 2, []int64{w, -1}, 0},
+		{"two answers in one body", []snapAns{{body: retry.body + "\n" + retry.body, code: 1}}, "unknown", 0, nil, base + 1e9 + w},
+		{"text before the retry answer", []snapAns{{body: "warning: slow\n" + retry.body, code: 1}}, "unknown", 0, nil, base + 1e9 + w},
+		{"a refusal then the retry answer", []snapAns{{body: `{"code":"bad_request","message":"no"}` + "\n" + retry.body, code: 1}}, "unknown", 0, nil, base + 1e9 + w},
+		{"a retry then a typed refusal", []snapAns{retry, {body: `{"code":"bad_request","message":"no"}`, code: 1}}, "refused", 2, []int64{w, w}, base + 2e9 + w},
 		{"ok at once", []snapAns{ok}, "ok", 0, nil, base + 1e9 + w},
 	} {
 		t.Run(c.name, func(t *testing.T) {
