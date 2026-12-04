@@ -1209,3 +1209,35 @@ func TestEngine_EnvMerge_ExistingVarsWin(t *testing.T) {
 		t.Fatalf("other: got %q, want from-env", actx.Vars["other"])
 	}
 }
+
+// A run whose scenario timeout fires is capped: it says so ("capped" in
+// its error, Capped set) and never PASSes, also when the action running
+// at the cap swallows the deadline and returns without an error.
+func TestEngine_ScenarioTimeoutIsCapped(t *testing.T) {
+	for name, swallow := range map[string]bool{"an action that answers the deadline": false, "an action that swallows it": true} {
+		registry := NewRegistry()
+		registry.Register("slow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+			select {
+			case <-ctx.Done():
+				if swallow {
+					return map[string]string{"value": "stopped"}, nil
+				}
+				return nil, ctx.Err()
+			case <-time.After(10 * time.Second):
+				return nil, nil
+			}
+		}))
+		scenario := &Scenario{Name: "capped", Timeout: Duration{100 * time.Millisecond}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "slow"}}}}}
+		result := NewEngine(registry, nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+		if result.Status != StatusFail || !result.Capped || !strings.Contains(result.Error, "capped") {
+			t.Errorf("%s: status %s capped %v error %q: a capped run says so and never PASSes", name, result.Status, result.Capped, result.Error)
+		}
+	}
+	// A run that ends within its timeout is not capped.
+	registry := NewRegistry()
+	registry.Register("quick", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) { return nil, nil }))
+	scenario := &Scenario{Name: "in time", Timeout: Duration{5 * time.Second}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "quick"}}}}}
+	if result := NewEngine(registry, nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}); result.Status != StatusPass || result.Capped {
+		t.Errorf("in time: status %s capped %v", result.Status, result.Capped)
+	}
+}
