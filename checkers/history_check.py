@@ -5883,11 +5883,14 @@ def _rg_capped(recs):
     no sampler end record (the run was cut), a sampler stopped by its
     duration or its context before every activity it waited for ended, or
     an activity it waited for that its own hard bound ended (the reader's
-    RESOURCE_CAPPED_STOPS). Every record of an awaited verb from the
-    sampler's start record on is judged, not only the last: a hard-bound
-    stop is kept whatever record of the same verb follows. A record before
-    the start is not one the sampler waited for; a history without a start
-    record is judged whole."""
+    RESOURCE_CAPPED_STOPS). RG combines every sampler's samples, so every
+    sampler is judged: each end record with its own start record (the last
+    one before it, after the previous end), and every record of an awaited
+    verb from that start on, not only the last: a hard-bound stop is kept
+    whatever record of the same verb follows. A start with no end after
+    it is a sampler a cap cut. A record before the first start is not one
+    any sampler waited for; an end with no start of its own is judged on
+    the whole history."""
     verb = getattr(PRODUCT, 'RESOURCE_END_VERB', None)
     if verb is None:
         return []
@@ -5895,18 +5898,27 @@ def _rg_capped(recs):
     ends = [i for i, r in enumerate(obs) if r.get('verb') == verb]
     if not ends:
         return ['no %s record: the sampler did not end its run (a cap cut it)' % verb]
-    end = obs[ends[-1]].get('result') or {}
-    out = []
-    if end.get('stopped_by') != 'until':
-        out.append('the sampler stopped by its %s, not at the end of %s' % (end.get('stopped_by'), ', '.join(end.get('until') or ()) or 'its activities'))
     sverb = getattr(PRODUCT, 'RESOURCE_START_VERB', None)
-    starts = [i for i, r in enumerate(obs[:ends[-1]]) if sverb and r.get('verb') == sverb]
-    scope = obs[starts[-1] + 1:] if starts else obs
-    for v in end.get('until') or ():
-        for r in scope:
-            stop = (r.get('result') or {}).get('stopped_by') if r.get('verb') == v else None
-            if stop in getattr(PRODUCT, 'RESOURCE_CAPPED_STOPS', ()):
-                out.append('%s: stopped by %s (seq %s)' % (v, stop, r.get('seq')))
+    starts = [i for i, r in enumerate(obs) if sverb and r.get('verb') == sverb]
+    out, seen = [], set()
+    prev = -1
+    for e in ends:
+        end = obs[e].get('result') or {}
+        own = [i for i in starts if prev < i < e]
+        scope = obs[own[-1] + 1:] if own else obs
+        who = 'the sampler' if len(ends) == 1 else 'the sampler ended at seq %s' % obs[e].get('seq')
+        if end.get('stopped_by') != 'until':
+            out.append('%s stopped by its %s, not at the end of %s' % (who, end.get('stopped_by'), ', '.join(end.get('until') or ()) or 'its activities'))
+        for v in end.get('until') or ():
+            for r in scope:
+                stop = (r.get('result') or {}).get('stopped_by') if r.get('verb') == v else None
+                if stop in getattr(PRODUCT, 'RESOURCE_CAPPED_STOPS', ()) and (v, r.get('seq')) not in seen:
+                    seen.add((v, r.get('seq')))
+                    out.append('%s: stopped by %s (seq %s)' % (v, stop, r.get('seq')))
+        prev = e
+    for i in starts:
+        if i > ends[-1]:
+            out.append('no %s record after the sampler started at seq %s (a cap cut it)' % (verb, obs[i].get('seq')))
     return out
 
 
