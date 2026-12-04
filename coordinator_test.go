@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -685,6 +686,92 @@ func TestAgent_PersistentReRegistration(t *testing.T) {
 	}
 }
 
+// startJoinedAgent starts an agent for an integration control and owns it:
+// its Start's completion is captured, its readiness required (an agent
+// that ends or is not listening in 3 s fails the test), and at the test's
+// end it is cancelled and joined, bounded: an agent whose Start has not
+// returned 5 s after its cancel stops the test process (a panic) before any
+// sibling goes on beside it.
+func startJoinedAgent(t *testing.T, registry *Registry) *Agent {
+	t.Helper()
+	agent := NewAgent(AgentConfig{Port: 0, Token: "tok", Nodes: []string{"n1"}, Registry: registry})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- agent.Start(ctx) }()
+	join := func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			panic(t.Name() + ": the agent's Start did not return 5 s after its cancel: not joined")
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for agent.ListenAddr() == "" {
+		select {
+		case err := <-done:
+			cancel()
+			t.Fatalf("the agent ended before it was ready: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			join()
+			t.Fatal("the agent was not listening 3 s after its start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Cleanup(join)
+	return agent
+}
+
+// runStopScenario runs phases through a real coordinator and a joined agent.
+func runStopScenario(t *testing.T, registry *Registry, phases []Phase) *ScenarioResult {
+	t.Helper()
+	agent := startJoinedAgent(t, registry)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	coord := NewCoordinator(CoordinatorConfig{Port: 0, Token: "tok", Expected: map[string]string{"n1": agent.ListenAddr()}})
+	coord.Start()
+	defer coord.Stop()
+	coord.RegisterAgent("n1", agent.ListenAddr())
+	s := &Scenario{
+		Name:    "run-stop",
+		Timeout: Duration{30 * time.Second},
+		Topology: Topology{
+			Agents: map[string]string{"n1": agent.ListenAddr()},
+			Nodes:  map[string]NodeSpec{"n1": {Host: "127.0.0.1", Agent: "n1"}},
+		},
+		Phases: phases,
+	}
+	return coord.RunScenario(ctx, s, registry)
+}
+
+// markers counts each marker step's runs by name.
+type markers struct{ n sync.Map }
+
+func (m *markers) register(registry *Registry, names ...string) {
+	for _, name := range names {
+		c := new(atomic.Int32)
+		m.n.Store(name, c)
+		registry.RegisterFunc(name, TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+			c.Add(1)
+			return nil, nil
+		})
+	}
+}
+
+func (m *markers) get(name string) int32 {
+	c, _ := m.n.Load(name)
+	return c.(*atomic.Int32).Load()
+}
+
+func stopHandler(calls *atomic.Int32) func(context.Context, *ActionContext, Action) (map[string]string, error) {
+	return func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		calls.Add(1)
+		return nil, fmt.Errorf("probe: %w", &RunStopError{Err: errors.New("not joined")})
+	}
+}
+
 // A run stop behaves in coordinator/agent mode as in the engine: an
 // action's RunStopError is never ignored (ignore_error) nor retried
 // (retry), its phase stops, no later normal phase runs, the always phases
@@ -696,49 +783,76 @@ func TestCoordinatorAgent_RunStopIsNeverIgnoredOrRetried(t *testing.T) {
 	}
 	for name, stopAction := range map[string]string{"agent action": "stop_action", "coordinator-local action": "build_deploy"} {
 		t.Run(name, func(t *testing.T) {
-			var stops, counts atomic.Int32
+			var stops atomic.Int32
 			registry := NewRegistry()
-			registry.RegisterFunc(stopAction, TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
-				stops.Add(1)
-				return nil, fmt.Errorf("probe: %w", &RunStopError{Err: errors.New("not joined")})
+			registry.RegisterFunc(stopAction, TierCore, stopHandler(&stops))
+			var m markers
+			m.register(registry, "after_stop", "later_phase", "cleanup")
+			r := runStopScenario(t, registry, []Phase{
+				{Name: "p1", Actions: []Action{{Action: stopAction, Node: "n1", IgnoreError: true, Retry: 2}, {Action: "after_stop", Node: "n1"}}},
+				{Name: "p2", Actions: []Action{{Action: "later_phase", Node: "n1"}}},
+				{Name: "cleanup", Always: true, Actions: []Action{{Action: "cleanup", Node: "n1"}}},
 			})
-			registry.RegisterFunc("count", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
-				counts.Add(1)
-				return nil, nil
-			})
-			agent := NewAgent(AgentConfig{Port: 0, Token: "tok", Nodes: []string{"n1"}, Registry: registry})
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			go agent.Start(ctx)
-			for i := 0; i < 50 && agent.ListenAddr() == ""; i++ {
-				time.Sleep(20 * time.Millisecond)
-			}
-			coord := NewCoordinator(CoordinatorConfig{Port: 0, Token: "tok", Expected: map[string]string{"n1": agent.ListenAddr()}})
-			coord.Start()
-			defer coord.Stop()
-			coord.RegisterAgent("n1", agent.ListenAddr())
-			s := &Scenario{
-				Name:    "run-stop",
-				Timeout: Duration{30 * time.Second},
-				Topology: Topology{
-					Agents: map[string]string{"n1": agent.ListenAddr()},
-					Nodes:  map[string]NodeSpec{"n1": {Host: "127.0.0.1", Agent: "n1"}},
-				},
-				Phases: []Phase{
-					{Name: "p1", Actions: []Action{{Action: stopAction, Node: "n1", IgnoreError: true, Retry: 2}, {Action: "count", Node: "n1"}}},
-					{Name: "p2", Actions: []Action{{Action: "count", Node: "n1"}}},
-					{Name: "cleanup", Always: true, Actions: []Action{{Action: "count", Node: "n1"}}},
-				},
-			}
-			r := coord.RunScenario(ctx, s, registry)
 			if r.Status != StatusFail || !strings.Contains(r.Error, "run stop: not joined") {
 				t.Errorf("status %s error %q: a run stop FAILs the run, whatever ignore_error", r.Status, r.Error)
 			}
 			if n := stops.Load(); n != 1 {
 				t.Errorf("the stopping action ran %d time(s), want 1: a run stop is never retried", n)
 			}
-			if n := counts.Load(); n != 1 {
-				t.Errorf("%d later or always step(s) ran, want 1 (the always phase only)", n)
+			if m.get("after_stop") != 0 || m.get("later_phase") != 0 || m.get("cleanup") != 1 {
+				t.Errorf("after the stop: its phase's next step %d, the later phase %d, cleanup %d; want 0, 0, 1",
+					m.get("after_stop"), m.get("later_phase"), m.get("cleanup"))
+			}
+		})
+	}
+}
+
+// A run stop or a failure that first arises in an always phase FAILs the
+// distributed run, as in the engine (an always phase's failure fails the
+// run), while the rest of the always phases still run: the steps after it
+// in its own phase and the later always phases. Local and agent paths.
+func TestCoordinatorAgent_CleanupStopOrFailureFailsTheRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	cases := map[string]struct {
+		action string
+		stop   bool
+		ignore bool
+	}{
+		"agent action, run stop under ignore_error":             {"stop_action", true, true},
+		"coordinator-local action, run stop under ignore_error": {"build_deploy", true, true},
+		"agent action, plain failure":                           {"fail_action", false, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			registry := NewRegistry()
+			if c.stop {
+				registry.RegisterFunc(c.action, TierCore, stopHandler(&calls))
+			} else {
+				registry.RegisterFunc(c.action, TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+					calls.Add(1)
+					return nil, errors.New("cleanup boom")
+				})
+			}
+			var m markers
+			m.register(registry, "normal", "cleanup_after", "cleanup_later")
+			r := runStopScenario(t, registry, []Phase{
+				{Name: "work", Actions: []Action{{Action: "normal", Node: "n1"}}},
+				{Name: "cleanup1", Always: true, Actions: []Action{{Action: c.action, Node: "n1", IgnoreError: c.ignore}, {Action: "cleanup_after", Node: "n1"}}},
+				{Name: "cleanup2", Always: true, Actions: []Action{{Action: "cleanup_later", Node: "n1"}}},
+			})
+			want := "cleanup boom"
+			if c.stop {
+				want = "run stop: not joined"
+			}
+			if r.Status != StatusFail || !strings.Contains(r.Error, "cleanup1") || !strings.Contains(r.Error, want) {
+				t.Errorf("status %s error %q: a cleanup %s FAILs the run, named", r.Status, r.Error, want)
+			}
+			if calls.Load() != 1 || m.get("normal") != 1 || m.get("cleanup_after") != 1 || m.get("cleanup_later") != 1 {
+				t.Errorf("runs: the failing step %d, normal %d, the next cleanup step %d, the later cleanup phase %d; want 1 each",
+					calls.Load(), m.get("normal"), m.get("cleanup_after"), m.get("cleanup_later"))
 			}
 		})
 	}
