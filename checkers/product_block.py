@@ -515,11 +515,13 @@ def account_head_writes(before, after, d, retired, alone):
     """Rule (b)'s accounting of a HEAD generation change of d (retired: the
     scheduled snapshots it removed) by the holder's counters, the
     observation's holder field (/status/durable HeadWrites and
-    UnknownOutcome, ProcessID). Returns (kind, why):
-      'explained'  the same process's acknowledged counters moved by exactly
-                   d, only in BACKGROUND_HEAD_CAUSES, snapshot-retire by at
-                   least `retired`, unknown_outcome unmoved: the master wrote
-                   nothing;
+    UnknownOutcome, ProcessID). Returns (kind, why). Since review round 4 it
+    never returns 'explained': the counters are a necessary condition only
+    (the holder applies a HEAD write before it counts it), so where the
+    same process's acknowledged counters moved by at least d, only in
+    BACKGROUND_HEAD_CAUSES, snapshot-retire by at least `retired`,
+    unknown_outcome unmoved, it answers 'unknown' with
+    consistent_not_bound's line (the NOT_BOUND phrase), never a credit:
       'violation'  counters present and valid (non-negative integers), the
                    same process, unknown_outcome unmoved, only background
                    causes moved (checked before the total), no other
@@ -586,9 +588,11 @@ def account_head_writes(before, after, d, retired, alone):
     other = sorted(c for c in writes if c not in BACKGROUND_HEAD_CAUSES)
     if other:
         return 'unknown', 'causes other than the holder\'s background moved (%s) in %s' % (', '.join('%s +%d' % (c, writes[c]) for c in other), span)
-    if total > d:
-        return 'unknown', 'the holder counted %d HEAD write(s) (%s) for a generation change of %d in %s (the read order can count a later write)' % (total, counted, d, span)
     raced = before_raced(before)
+    if total > d:
+        if writes.get(RETIRE_CAUSE, 0) < retired:
+            return 'unknown', '%d scheduled snapshot(s) removed and snapshot-retire moved %d (%s) in %s' % (retired, writes.get(RETIRE_CAUSE, 0), counted, span)
+        return 'unknown', consistent_not_bound(pa, total, counted, d, span)
     if total < d:
         why = 'the holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s' % (pa, total, counted, d, span)
         if alone and raced:
@@ -604,10 +608,28 @@ def account_head_writes(before, after, d, retired, alone):
     raced_after = after_raced(after)
     if raced_after:
         # A write counted after the after observation's HEAD read could make
-        # up for a foreign write the count misses: equal counts prove nothing.
+        # up for a foreign write the count misses: another cause, named.
         return 'unknown', 'holder process %s counted %d HEAD write(s) (%s) for a generation change of %d in %s, but the observation seq %d raced its own HEAD read (%s)' % (
             pa, total, counted, d, span, after['seq'], raced_after)
-    return 'explained', 'holder process %s wrote HEAD %d time(s) in the background (%s) in %s' % (pa, d, counted, span)
+    # Counted >= the rise: consistent with the holder, never a credit (review round 4).
+    return 'unknown', consistent_not_bound(pa, total, counted, d, span)
+
+
+# The one cause phrase of an UNKNOWN whose only reason is that nothing binds a
+# HEAD generation to its writer (C5's rule (b) and its baseline attribution).
+NOT_BOUND = 'not bound: the product does not bind a HEAD generation to its writer'
+
+
+def consistent_not_bound(pa, total, counted, d, span):
+    """Rule (b)'s line for counted >= the rise: consistent with the holder, not
+    bound. The holder applies a HEAD write before it counts its
+    acknowledgement (seaweed-block core/frontend/chunkstore/
+    layout_store.go:117-130: the filer update, then headWrites.record;
+    counters snapshotted on their own lock, layout_head_counts.go:44-60),
+    so a write applied before the earlier HEAD read can be counted later and
+    stand in for another writer's: the count is a necessary condition only."""
+    return ('consistent with the holder (%d counted HEAD writes: %s); %s: the holder process %s counts a HEAD write after it applies it, '
+            'so %d counted for a generation change of %d in %s names no writer of a generation' % (total, counted, NOT_BOUND, pa, total, d, span))
 
 
 def after_raced(after):
@@ -1061,8 +1083,8 @@ def background_attribution(before, after, sa, sb, diff):
     # layout_head_counts.go:44-60), so a write applied before the earlier HEAD read can be counted after
     # it, a stable read included, and stand in for a foreign write; and neither HEAD (layout/head.go:
     # 181-214, no writer of a generation) nor the observation records which writer made a generation.
-    return None, ('no publication-bound evidence credits it: %s proven; %s and %s, for a generation rise of %d; the holder counts a HEAD write '
-                  'after it applies, and nothing records which writer made a generation' % ('; '.join(actors), inner_txt, outer, d))
+    return None, ('%s (no publication-bound evidence credits it): %s proven; %s and %s, for a generation rise of %d; the holder counts a HEAD '
+                  'write after it applies, and nothing records which writer made a generation' % (NOT_BOUND, '; '.join(actors), inner_txt, outer, d))
 
 
 def cleaning_pass(before, after, sa, sb, diff, builds):

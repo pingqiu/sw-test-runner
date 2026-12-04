@@ -416,11 +416,11 @@ class DefiniteChangeWithUndecidedExpiry(unittest.TestCase):
         return hc.check(dump(recs))['C5']
 
     def test_red_a_change_explained_away_leaves_the_expiry_undecided(self):
-        # HEAD 4 -> 5 that the holder's own clean-end explains: the HEAD
-        # difference leaves as explained, the expiry stays level-ambiguous:
-        # the pair is not judged, adds no coverage, and C5 is not PASS.
+        # HEAD 4 -> 5 with the holder's own clean-end counted: consistent
+        # with the holder, not bound (review round 4: never a credit), and
+        # the expiry stays level-ambiguous: C5 is not PASS.
         v = self.refusals(5, True)
-        self.assertTrue(any('HEAD generation +1 explained' in x for x in v['findings']), v)
+        self.assertTrue(any('HEAD generation +1 NOT explained: consistent with the holder' in x for x in v['findings']), v)
         self.assertNotEqual(v['verdict'], 'PASS', v)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertIn('limit ordinary write: 1 of 2 refusal(s) judged', v['findings'])

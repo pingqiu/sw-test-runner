@@ -834,11 +834,13 @@ class C5RacedObservation(unittest.TestCase):
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, pre_after={'clean-end': 1}, pass_after_in_reading=True)
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertIn('its last maintenance pass ended inside its reading', ' '.join(v['findings']))
-        # Green: the after observation's bracketing reads equal, no pass in
-        # its reading: the count stands, explained.
+        # The after observation's bracketing reads equal, no pass in its
+        # reading: the count stands, consistent with the holder, but since
+        # review round 4 never a credit: UNKNOWN with only the not-bound cause.
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, pre_after={'clean-end': 1})
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertIn('HEAD generation +1 explained', ' '.join(v['findings']))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('HEAD generation +1 NOT explained: consistent with the holder', ' '.join(v['findings']))
+        self.assertIn('not bound: the product does not bind a HEAD generation to its writer', ' '.join(v['findings']))
 
     def test_red_a_pre_read_that_is_not_typed_evidence_never_gives_a_violation(self):
         # The +2 with unchanged counters that is a VIOLATION with a typed,
@@ -887,10 +889,11 @@ class C5RacedObservation(unittest.TestCase):
             self.assertIn('its counters before HEAD are not typed evidence (not recorded)', found, name)
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, mutate_after=lambda r: r.update(holder_pre=None))
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        # Green: the typed, equal bracket on the after side: explained.
+        # The typed, equal bracket on the after side: consistent with the
+        # holder, not bound (review round 4: never a credit).
         v = self.pair({}, {}, {'clean-end': 1}, gen_after=5, pre_after={'clean-end': 1})
-        self.assertEqual(v['verdict'], 'PASS', v)
-        self.assertIn('HEAD generation +1 explained', ' '.join(v['findings']))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('HEAD generation +1 NOT explained: consistent with the holder', ' '.join(v['findings']))
 
     def test_a_pass_that_saw_a_later_generation_is_unknown(self):
         v = self.pair({}, {}, {}, last_pass={'atNs': 1, 'headGen': 5})
