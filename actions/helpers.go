@@ -78,17 +78,34 @@ var probeNode = func(actx *tr.ActionContext, name string) (probeRunner, error) {
 	return n, nil
 }
 
-// withinContext is a wait handler's own give-up: the step's within param
-// (a duration), the step's ctx when it is not set. The step's timeout is
-// the engine's cap alone and never a handler's wait: within sits below it.
-func withinContext(ctx context.Context, act tr.Action) (context.Context, context.CancelFunc, time.Duration, error) {
-	raw, ok := act.Params["within"]
-	if !ok {
-		return ctx, func() {}, 0, nil
+// withinParam is a migrated wait handler's own give-up, the same rule for
+// every one: the step's within param, a positive duration, or the
+// handler's stated default def when it is omitted or empty (0: none).
+// Anything else (malformed, zero, negative) is refused at the step, before
+// any probe: never a silent default, never an unbounded wait. The step's
+// timeout is the engine's cap alone and never a handler's wait: within
+// sits below it.
+func withinParam(action string, act tr.Action, def time.Duration) (time.Duration, error) {
+	d := def
+	if raw := act.Params["within"]; raw != "" {
+		v, err := ParseDuration(raw)
+		if err != nil || v <= 0 {
+			return 0, fmt.Errorf("within %q: a positive duration is required", raw)
+		}
+		d = v
 	}
-	d, err := ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return ctx, func() {}, 0, fmt.Errorf("within %q: a positive duration", raw)
+	if withinSet != nil {
+		withinSet(action, d)
+	}
+	return d, nil
+}
+
+// withinContext is withinParam with no default, as a context: within when
+// it is set, the step's ctx otherwise.
+func withinContext(ctx context.Context, action string, act tr.Action) (context.Context, context.CancelFunc, time.Duration, error) {
+	d, err := withinParam(action, act, 0)
+	if err != nil || d == 0 {
+		return ctx, func() {}, 0, err
 	}
 	wctx, cancel := context.WithTimeout(ctx, d)
 	return wctx, cancel, d, nil

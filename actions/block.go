@@ -363,7 +363,7 @@ func waitRole(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		return nil, fmt.Errorf("wait_role: role param required")
 	}
 
-	timeoutCtx, cancel, within, err := withinContext(ctx, act)
+	timeoutCtx, cancel, within, err := withinContext(ctx, "wait_role", act)
 	defer cancel()
 	if err != nil {
 		return nil, fmt.Errorf("wait_role: %w", err)
@@ -379,7 +379,7 @@ func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 
 	minLSN, _ := strconv.ParseUint(act.Params["min_lsn"], 10, 64)
 
-	timeoutCtx, cancel, within, err := withinContext(ctx, act)
+	timeoutCtx, cancel, within, err := withinContext(ctx, "wait_lsn", act)
 	defer cancel()
 	if err != nil {
 		return nil, fmt.Errorf("wait_lsn: %w", err)

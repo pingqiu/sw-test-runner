@@ -183,6 +183,10 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		return nil, fmt.Errorf("kubectl_wait_condition: condition param required")
 	}
 
+	timeout, err := withinParam("kubectl_wait_condition", act, 2*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("kubectl_wait_condition: %w", err)
+	}
 	node, kctl, err := getK8sProbe(ctx, actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_wait_condition: %w", err)
@@ -194,13 +198,6 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	}
 	condType := parts[0]
 	condExpected := parts[1]
-
-	timeout := 2 * time.Minute
-	if t := act.Params["within"]; t != "" {
-		if d, parseErr := time.ParseDuration(t); parseErr == nil {
-			timeout = d
-		}
-	}
 
 	// Use \" inside JSONpath so the outer single-quoted shell wrapper doesn't
 	// collapse against inner single quotes (which would yield invalid JSONpath
@@ -367,27 +364,24 @@ func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		return nil, fmt.Errorf("kubectl_rollout_status: resource param required")
 	}
 
+	// within is kubectl's own --timeout too: validated first, never 0
+	// (kubectl's unbounded watch).
+	within, err := withinParam("kubectl_rollout_status", act, 5*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
+	}
 	node, kctl, err := getK8sProbe(ctx, actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
 	}
 
-	timeout := act.Params["within"]
-	if timeout == "" {
-		timeout = "5m"
-	}
-
-	cmd := fmt.Sprintf("%s rollout status %s --timeout=%s", kctl, resource, timeout)
+	cmd := fmt.Sprintf("%s rollout status %s --timeout=%s", kctl, resource, within)
 	if ns := act.Params["namespace"]; ns != "" {
 		cmd += fmt.Sprintf(" -n %s", ns)
 	}
 
 	// The probe runs under within too (runWithin): kubectl's own --timeout
 	// is within, and an answer after it is never a rollout.
-	within, err := time.ParseDuration(timeout)
-	if err != nil {
-		return nil, fmt.Errorf("kubectl_rollout_status: invalid within %q: %w", timeout, err)
-	}
 	wctx, wcancel := context.WithTimeout(ctx, within)
 	defer wcancel()
 	stdout, stderr, code, err := runWithin(wctx, node, cmd)

@@ -265,11 +265,9 @@ func waitClusterReady(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		return nil, fmt.Errorf("wait_cluster_ready: master_url param required")
 	}
 
-	timeout := 30 * time.Second
-	if t, ok := act.Params["within"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			timeout = d
-		}
+	timeout, err := withinParam("wait_cluster_ready", act, 30 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("wait_cluster_ready: %w", err)
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -478,11 +476,9 @@ func waitBlockServers(ctx context.Context, actx *tr.ActionContext, act tr.Action
 
 	want := ParseInt(act.Params["count"], 1)
 
-	timeout := 60 * time.Second
-	if t, ok := act.Params["within"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			timeout = d
-		}
+	timeout, err := withinParam("wait_block_servers", act, 60 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("wait_block_servers: %w", err)
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -539,11 +535,9 @@ func waitBlockPrimary(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		return nil, fmt.Errorf("wait_block_primary: expected or not param required")
 	}
 
-	timeout := 60 * time.Second
-	if t, ok := act.Params["within"]; ok {
-		if d, err := ParseDuration(t); err == nil {
-			timeout = d
-		}
+	timeout, err := withinParam("wait_block_primary", act, 60 * time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("wait_block_primary: %w", err)
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -768,13 +762,9 @@ func waitVolumeHealthy(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		return nil, fmt.Errorf("wait_volume_healthy: name param required")
 	}
 
-	timeoutStr := act.Params["within"]
-	if timeoutStr == "" {
-		timeoutStr = "60s"
-	}
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("wait_volume_healthy", act, 60*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("wait_volume_healthy: invalid within %q: %w", timeoutStr, err)
+		return nil, fmt.Errorf("wait_volume_healthy: %w", err)
 	}
 
 	intervalStr := act.Params["poll_interval"]

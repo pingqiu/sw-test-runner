@@ -72,10 +72,9 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 		return nil, fmt.Errorf("measure_recovery: name param required")
 	}
 
-	timeoutStr := paramDefault(act.Params, "within", "120s")
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("measure_recovery", act, 120*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("measure_recovery: invalid within %q: %w", timeoutStr, err)
+		return nil, fmt.Errorf("measure_recovery: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "1s")
@@ -337,10 +336,9 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	expectedState := act.Params["expected_state"]
 	volumePath := act.Params["volume_path"]
 
-	timeoutStr := paramDefault(act.Params, "within", "60s")
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("poll_shipper_state", act, 60*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("poll_shipper_state: invalid within: %w", err)
+		return nil, fmt.Errorf("poll_shipper_state: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "1s")
@@ -513,10 +511,9 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		return nil, fmt.Errorf("measure_rebuild: name param required")
 	}
 
-	timeoutStr := paramDefault(act.Params, "within", "300s")
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("measure_rebuild", act, 300*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("measure_rebuild: invalid within: %w", err)
+		return nil, fmt.Errorf("measure_rebuild: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "2s")
