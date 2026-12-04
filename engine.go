@@ -68,10 +68,13 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		Status: StatusPass,
 	}
 
-	// Apply scenario timeout.
+	// Apply scenario timeout, with its own cause: the run's cap is the
+	// scenario's only when that cause ended its context first.
+	var scenarioBound *ownBound
 	if s.Timeout.Duration > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.Timeout.Duration)
+		scenarioBound = &ownBound{what: "the scenario's timeout", d: s.Timeout.Duration}
+		ctx, cancel = context.WithTimeoutCause(ctx, s.Timeout.Duration, scenarioBound)
 		defer cancel()
 	}
 
@@ -208,10 +211,16 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 
 	// A run whose scenario timeout fired is capped: it says so and never
 	// PASSes, whatever the action running at the cap answered (one that
-	// swallows the deadline returns no error).
-	if s.Timeout.Duration > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	// swallows the deadline returns no error). The cause that ended the
+	// context first decides: a caller's bound that ended it first (its
+	// deadline, its cancel, its own cause) is not the run's cap, and the
+	// run, its work cut short, does not PASS either.
+	if cause := context.Cause(ctx); scenarioBound != nil && errors.Is(cause, scenarioBound) {
 		failed, result.Status, result.Capped = true, StatusFail, true
 		result.Error = strings.TrimSpace(fmt.Sprintf("capped: the scenario's timeout (%s) fired before its work ended; %s", s.Timeout.Duration, result.Error))
+	} else if ctx.Err() != nil {
+		failed, result.Status = true, StatusFail
+		result.Error = strings.TrimSpace(fmt.Sprintf("interrupted: the caller's context ended before the run's work did (%v); %s", cause, result.Error))
 	}
 
 	// Always-phases run regardless of failure, with a fresh bounded context
@@ -281,6 +290,16 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 
 	return result
 }
+
+// ownBound is the cause of a bound the run owns (the scenario's or a
+// step's timeout): each bound its own value, so a cause names the bound
+// that ended a context first and no other.
+type ownBound struct {
+	what string
+	d    time.Duration
+}
+
+func (b *ownBound) Error() string { return fmt.Sprintf("%s (%s) fired", b.what, b.d) }
 
 // cappedSteps names the steps of a phase that their own timeout capped
 // ("phase/action"), whatever their status after ignore_error.
@@ -470,13 +489,15 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	}
 
 	// Enforce action-level timeout if specified.
+	// The step's own bound carries its own cause.
 	var actionTimeout time.Duration
-	parent := ctx
+	var stepBound *ownBound
 	if resolved.Timeout != "" {
 		if dur, err := time.ParseDuration(resolved.Timeout); err == nil && dur > 0 {
 			actionTimeout = dur
+			stepBound = &ownBound{what: "the step's timeout", d: dur}
 			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, dur)
+			ctx, cancel = context.WithTimeoutCause(ctx, dur, stepBound)
 			defer cancel()
 		}
 	}
@@ -495,15 +516,17 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 
 	// A step past its own timeout is capped: it FAILs and says so, also
 	// when its action swallowed the deadline and returned no error (the
-	// scenario's own timeout is the run's cap, said by Run).
-	stepCapped := actionTimeout > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil
+	// scenario's own timeout is the run's cap, said by Run). The cause that
+	// ended the step's context first decides, whatever its parent did
+	// after: a parent's bound that ended it first is not the step's cap.
+	stepCapped := stepBound != nil && errors.Is(context.Cause(ctx), stepBound)
 	switch {
 	case stepCapped && err != nil:
 		err = fmt.Errorf("capped: timed out after %s: action %q: %w", actionTimeout, resolved.Action, err)
 	case stepCapped:
 		err = fmt.Errorf("capped: timed out after %s: action %q answered after its deadline", actionTimeout, resolved.Action)
 	case err != nil && ctx.Err() != nil && actionTimeout > 0:
-		err = fmt.Errorf("action %q timed out after %s: %w", resolved.Action, actionTimeout, err)
+		err = fmt.Errorf("action %q ended by an outer bound before its own timeout (%s) fired (%v): %w", resolved.Action, actionTimeout, context.Cause(ctx), err)
 	}
 
 	ar = ActionResult{
