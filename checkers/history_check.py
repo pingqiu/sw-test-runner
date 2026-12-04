@@ -533,7 +533,9 @@ code is 0 only when every checker passes.
       drained in that window); a window without a point is not judged. The
       cap: every sample's allocated bytes at most its apparent bytes plus
       one filesystem block (the sample's block size, else the reader's
-      default, said), else FAIL. The result's coverage gives, per series
+      default, said), else FAIL; the cap is judged on its own evidence (the
+      samples holding both sizes), and a run with none is UNKNOWN. The
+      result's coverage gives, per series
       name, the judged series, their owners and the series too short to
       judge (a note per name: n = 1 is a claim about one process), and
       what the run does not sample at all (the reader's
@@ -5722,7 +5724,7 @@ def rg(recs):
     series = {}   # (name, owner) -> [(hours, value)]
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
     ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
-    over_cap, assumed_block = {}, set()
+    over_cap, assumed_block, cap_owners, cap_samples = {}, set(), set(), 0
     for r in samples:
         res = r.get('result') or {}
         t = r['mono_ns'] / 3.6e12
@@ -5732,6 +5734,8 @@ def rg(recs):
                 series.setdefault((name, res.get(owner_f)), []).append((t, v))
         a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
         if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
+            cap_samples += 1
+            cap_owners.add(str(res.get(cowner)))
             # One filesystem block of slack: the sample's block size, else the default (said).
             if not (isinstance(b, int) and not isinstance(b, bool) and b > 0):
                 b = cblock_default
@@ -5798,6 +5802,8 @@ def rg(recs):
     coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
                 for name in spec}
     coverage['not_covered'] = not_covered
+    # The cap is judged on its own evidence: samples holding both sizes.
+    coverage['store_cap'] = {'judged': cap_samples, 'owners': sorted(cap_owners)}
     cov_notes = []
     for name in spec:
         c = coverage[name]
@@ -5806,6 +5812,8 @@ def rg(recs):
                 name, c['judged'], ', '.join(c['owners']),
                 ': n = 1, a claim about that one owner' if c['judged'] == 1 else '',
                 '; %d shorter series not judged' % c['not_judged'] if c['not_judged'] else '')))
+    if cap_samples:
+        cov_notes.append(Note('coverage: store cap judged on %d sample(s) of %s' % (cap_samples, ', '.join(sorted(cap_owners)))))
     cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
     notes = cov_notes + notes + [Note(s) for s in short]
     if f:
@@ -5813,10 +5821,11 @@ def rg(recs):
     if not samples:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
                 'coverage': coverage}
-    missing = [n for n in spec if not judged[n]]
+    missing = [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
+    if not cap_samples:
+        missing.append(Coverage('no sample holds both %s and %s: the store cap not judged' % (calloc, capp)))
     if missing:
-        return {'verdict': 'UNKNOWN', 'judged': total, 'coverage': coverage,
-                'findings': [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in missing] + notes}
+        return {'verdict': 'UNKNOWN', 'judged': total, 'coverage': coverage, 'findings': missing + notes}
     return {'verdict': 'PASS', 'findings': notes, 'judged': total, 'coverage': coverage}
 
 
