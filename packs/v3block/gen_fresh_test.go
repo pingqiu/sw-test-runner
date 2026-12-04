@@ -510,6 +510,15 @@ func TestSoak24hPredictedSpareUse(t *testing.T) {
 	blocks, _ := strconv.Atoi(env(gen.Params["blocks"]))
 	spares, _ := strconv.Atoi(s.Env["gen_spares"])
 	limit := spares * 3 / 4
+	// The generator lasts the whole soak: a planned duration of the
+	// session's, and a count sized from the spare bound (whichever comes
+	// first ends it).
+	if gen.Params["gen_seconds"] != "{{ gen_seconds }}" || s.Env["gen_seconds"] != s.Env["plan_seconds"] {
+		t.Errorf("v3_gen_run gen_seconds %q (env %q), want {{ gen_seconds }} = plan_seconds %q", gen.Params["gen_seconds"], s.Env["gen_seconds"], s.Env["plan_seconds"])
+	}
+	if c.Ops < 80000 {
+		t.Errorf("gen_ops %d: below the count the spare bound allows (80000)", c.Ops)
+	}
 	for seed := uint64(1); seed <= 5; seed++ {
 		_, _, _, g := runSpares(t, GenConfig{Seed: seed, Ops: c.Ops, Pool: c.Pool, Blocks: blocks, Negative: c.Negative, Weights: c.Weights,
 			Spares: spareNames(spares)})
