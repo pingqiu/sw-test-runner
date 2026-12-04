@@ -932,11 +932,16 @@ def background_attribution(before, after, sa, sb, diff):
         holder cut (chunk_stats.CutSeq rose), or a scheduled snapshot (a
         name added whose class, head_diag.snapshots.<name>.Meta.Class, is
         scheduled, layout/head.go:68);
-      coverage: the counted HEAD writes in that bracket at least the HEAD
-        generation's rise (the bracket starts before the earlier HEAD read,
-        so it can count a write that HEAD already showed: at least, not
-        exactly); every added snapshot name scheduled; every removed one
-        counted by snapshot-retire (retention) with maintenance proven."""
+      coverage, on the INNER bracket: the HEAD writes counted from the
+        earlier observation's read after its HEAD (holder) to the later
+        one's read before its HEAD (holder_pre); the generation's rise is
+        credited when it is that count or one more (a write in flight at a
+        boundary). The outer bracket (the actors' one above) can count
+        writes the earlier HEAD already showed, a whole pass of slack in
+        which another writer's write could hide: with an inner read missing
+        it only says "covered at least", UNKNOWN, never credit. Every added
+        snapshot name scheduled; every removed one counted by
+        snapshot-retire (retention) with maintenance proven."""
     if set(diff) - {'head', 'files', 'snapshots'}:
         return None, 'changed parts %s: not only HEAD, the listing and the snapshot names' % ', '.join(diff)
     hb, ha = sa.get('head'), sb.get('head')
@@ -1002,10 +1007,35 @@ def background_attribution(before, after, sa, sb, diff):
         return None, 'snapshot(s) %s added, not of class scheduled' % ', '.join(unscheduled)
     if removed and (not maintenance or writes.get(RETIRE_CAUSE, 0) < len(removed)):
         return None, 'snapshot(s) %s removed, with snapshot-retire +%d%s' % (', '.join(removed), writes.get(RETIRE_CAUSE, 0), '' if maintenance else ' and no maintenance pass proven')
-    if total < d:
-        return None, 'not covered: %s proven, but the holder counted %d HEAD write(s) (%s) for a generation rise of %d' % ('; '.join(actors), total, counted, d)
-    return ('attributed to the holder\'s background work: %s; HEAD generation +%d, the holder process %s counted %d HEAD write(s) (%s) from observation seq %d (before its HEAD) to seq %d'
-            % ('; '.join(actors), d, late['process_id'], total, counted, before['seq'], after['seq'])), None
+    # Coverage on the INNER bracket: from the earlier observation's counters read after its HEAD (holder)
+    # to the later one's read before its HEAD (holder_pre). A HEAD write is counted after it applies, so
+    # every write the inner bracket counts applied after the earlier HEAD read and before the later one:
+    # the inner count is at most the holder's writes inside the rise, short by at most an in-flight write
+    # at a boundary. The rise is credited when it is the inner count or one more; the outer count (the
+    # actors' bracket above) can include writes the earlier HEAD already showed, a whole pass of slack in
+    # which another writer's write could hide, so it never credits a rise on its own.
+    ie, il = rb.get('holder'), ra.get('holder_pre')
+    outer = 'the outer bracket (seq %d before its HEAD to seq %d after it) counts %d HEAD write(s) (%s)' % (before['seq'], after['seq'], total, counted)
+    missing = [w for w, h in (('seq %d after its HEAD' % before['seq'], ie), ('seq %d before its HEAD' % after['seq'], il)) if _untyped_counters(h) is not None]
+    if missing or ie['process_id'] != il['process_id']:
+        why = ('the inner read %s is not recorded' % ' and '.join(missing)) if missing else 'the inner reads are of two holder processes'
+        return None, '%s: %s proven; %s, so for a generation rise of %d it is covered at least%s, not credited' % (
+            why, '; '.join(actors), outer, d, '' if total >= d else ' (not even that: fewer counted)')
+    inner_w = {}
+    for c in sorted(set(ie['head_writes']) | set(il['head_writes'])):
+        n = il['head_writes'].get(c, 0) - ie['head_writes'].get(c, 0)
+        if n:
+            inner_w[c] = n
+    if any(n < 0 for n in inner_w.values()):
+        return None, 'a holder counter went down inside the inner bracket: %s' % inner_w
+    inner = sum(inner_w.values())
+    inner_txt = 'the inner bracket (seq %d after its HEAD to seq %d before its HEAD) counts %d HEAD write(s) (%s)' % (
+        before['seq'], after['seq'], inner, ', '.join('%s +%d' % kv for kv in sorted(inner_w.items())) or 'nothing')
+    if not inner <= d <= inner + 1:
+        return None, 'not covered: %s proven; %s and %s, for a generation rise of %d: credited only when the rise is the inner count or one more' % (
+            '; '.join(actors), inner_txt, outer, d)
+    return ('attributed to the holder\'s background work: %s; HEAD generation +%d, the holder process %s: %s; %s'
+            % ('; '.join(actors), d, late['process_id'], inner_txt, outer)), None
 
 
 def cleaning_pass(before, after, sa, sb, diff, builds):
