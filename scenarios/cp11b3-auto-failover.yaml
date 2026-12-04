@@ -46,7 +46,8 @@ phases:
       - action: wait_cluster_ready
         node: target_node
         master_url: "http://localhost:9434"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: start_weed_volume
         node: target_node
         port: "18190"
@@ -63,7 +64,8 @@ phases:
         save_as: vs2_pid
       - action: wait_block_servers
         count: "2"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   # Phase 3: Create RF=2 volume, record initial state
   - name: create_volume
@@ -148,7 +150,8 @@ phases:
       - action: wait_block_primary
         name: "failover-test"
         not: "192.168.1.184:18190"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
         save_as: promoted
 
   # Phase 6: Verify failover state
@@ -203,7 +206,8 @@ phases:
         save_as: vs1_pid2
       - action: wait_block_servers
         count: "2"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
       - action: sleep
         duration: 5s
       # After restart, the old primary should be queued for rebuild.

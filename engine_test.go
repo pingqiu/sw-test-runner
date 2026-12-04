@@ -2,8 +2,10 @@ package testrunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1207,5 +1209,206 @@ func TestEngine_EnvMerge_ExistingVarsWin(t *testing.T) {
 	// other should come from env (no pre-existing value).
 	if actx.Vars["other"] != "from-env" {
 		t.Fatalf("other: got %q, want from-env", actx.Vars["other"])
+	}
+}
+
+// A run whose scenario timeout fires is capped: it says so ("capped" in
+// its error, Capped set) and never PASSes, also when the action running
+// at the cap swallows the deadline and returns without an error.
+func TestEngine_ScenarioTimeoutIsCapped(t *testing.T) {
+	for name, swallow := range map[string]bool{"an action that answers the deadline": false, "an action that swallows it": true} {
+		registry := NewRegistry()
+		registry.Register("slow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+			select {
+			case <-ctx.Done():
+				if swallow {
+					return map[string]string{"value": "stopped"}, nil
+				}
+				return nil, ctx.Err()
+			case <-time.After(10 * time.Second):
+				return nil, nil
+			}
+		}))
+		scenario := &Scenario{Name: "capped", Timeout: Duration{100 * time.Millisecond}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "slow"}}}}}
+		result := NewEngine(registry, nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+		if result.Status != StatusFail || !result.Capped || !strings.Contains(result.Error, "capped") {
+			t.Errorf("%s: status %s capped %v error %q: a capped run says so and never PASSes", name, result.Status, result.Capped, result.Error)
+		}
+	}
+	// A run that ends within its timeout is not capped.
+	registry := NewRegistry()
+	registry.Register("quick", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) { return nil, nil }))
+	scenario := &Scenario{Name: "in time", Timeout: Duration{5 * time.Second}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "quick"}}}}}
+	if result := NewEngine(registry, nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}); result.Status != StatusPass || result.Capped {
+		t.Errorf("in time: status %s capped %v", result.Status, result.Capped)
+	}
+}
+
+// A step whose own timeout fires is capped: the step FAILs and says so,
+// also when its action swallows the deadline and returns without an
+// error; the run is FAIL and Capped.
+func TestEngine_StepTimeoutSwallowedIsCapped(t *testing.T) {
+	registry := NewRegistry()
+	registry.Register("swallow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		select {
+		case <-ctx.Done():
+			return map[string]string{"value": "stopped at its bound"}, nil
+		case <-time.After(10 * time.Second):
+			return nil, nil
+		}
+	}))
+	scenario := &Scenario{Name: "step cap", Timeout: Duration{10 * time.Second}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "swallow", Timeout: "150ms"}}}}}
+	result := NewEngine(registry, nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+	if result.Status != StatusFail || !result.Capped || !strings.Contains(result.Error, "capped") {
+		t.Fatalf("status %s capped %v error %q: a step past its timeout says so and never PASSes", result.Status, result.Capped, result.Error)
+	}
+	if a := result.Phases[0].Actions[0]; a.Status != StatusFail || !strings.Contains(a.Error, "capped: timed out after 150ms") {
+		t.Fatalf("the step: %s %q", a.Status, a.Error)
+	}
+}
+
+// capRegistry: "swallow" returns no error at its deadline; "mark" counts
+// its runs (execution went on past a capped step).
+func capRegistry(marks *int32) *Registry {
+	registry := NewRegistry()
+	registry.Register("swallow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		select {
+		case <-ctx.Done():
+			return map[string]string{"value": "stopped at its bound"}, nil
+		case <-time.After(10 * time.Second):
+			return nil, nil
+		}
+	}))
+	registry.Register("mark", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		atomic.AddInt32(marks, 1)
+		return nil, nil
+	}))
+	return registry
+}
+
+// A step capped by its own timeout under ignore_error lets the run go on,
+// but the run is Capped and never PASSes: sequential and parallel phases
+// alike. An always-phase step's own cap makes the run Capped too.
+func TestEngine_IgnoredOrCleanupCapIsCapped(t *testing.T) {
+	capped := Action{Action: "swallow", Timeout: "100ms", IgnoreError: true}
+	for name, phases := range map[string][]Phase{
+		"sequential, ignore_error": {{Name: "work", Actions: []Action{capped, {Action: "mark"}}}, {Name: "after", Actions: []Action{{Action: "mark"}}}},
+		"parallel, ignore_error":   {{Name: "work", Parallel: true, Actions: []Action{capped, {Action: "mark"}}}, {Name: "after", Actions: []Action{{Action: "mark"}}}},
+		"always phase, own cap":    {{Name: "work", Actions: []Action{{Action: "mark"}, {Action: "mark"}}}, {Name: "cleanup", Always: true, Actions: []Action{{Action: "swallow", Timeout: "100ms"}}}},
+	} {
+		var marks int32
+		scenario := &Scenario{Name: "ignored cap", Timeout: Duration{10 * time.Second}, Phases: phases}
+		result := NewEngine(capRegistry(&marks), nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+		if marks != 2 {
+			t.Errorf("%s: %d mark step(s) ran, want 2: the run goes on past an ignored cap", name, marks)
+		}
+		if result.Status != StatusFail || !result.Capped || !strings.Contains(result.Error, "capped") {
+			t.Errorf("%s: status %s capped %v error %q: a capped step makes the run Capped, never PASS", name, result.Status, result.Capped, result.Error)
+		}
+	}
+	// No cap, no ignore: PASS, not capped.
+	var marks int32
+	scenario := &Scenario{Name: "clean", Timeout: Duration{10 * time.Second}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "mark", IgnoreError: true, Timeout: "5s"}}}, {Name: "cleanup", Always: true, Actions: []Action{{Action: "mark", Timeout: "5s"}}}}}
+	if result := NewEngine(capRegistry(&marks), nil).Run(context.Background(), scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}); result.Status != StatusPass || result.Capped {
+		t.Errorf("clean: status %s capped %v error %q", result.Status, result.Capped, result.Error)
+	}
+}
+
+// The cause that ends a bound first decides whether it is the run's own
+// cap, never the parent's state when the step returns: an own cap stays
+// one when the caller cancels afterwards, and a caller's bound that ends
+// first (its deadline, or its own cause) is never labelled the step's or
+// the scenario's cap; such a run is not PASS either.
+func TestEngine_CapCauseIsTheWinningBound(t *testing.T) {
+	errBudget := errors.New("the caller's budget ran out")
+	quiet := func(string, ...interface{}) {}
+	type parentFn func() (context.Context, context.CancelCauseFunc)
+	withCancel := func() (context.Context, context.CancelCauseFunc) {
+		return context.WithCancelCause(context.Background())
+	}
+	withDeadline := func(cause error) parentFn {
+		return func() (context.Context, context.CancelCauseFunc) {
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, cause)
+			return ctx, func(error) { cancel() }
+		}
+	}
+	cases := []struct {
+		name          string
+		scenarioCap   time.Duration
+		stepCap       string
+		parent        parentFn
+		cancelAfter   error // the handler cancels the caller with this cause after its own bound fired
+		capped        bool
+		errorContains string
+	}{
+		{"own step cap, then the caller cancels", 0, "150ms", withCancel, context.Canceled, true, "capped: timed out after 150ms"},
+		{"own step cap, then the caller cancels with its cause", 0, "150ms", withCancel, errBudget, true, "capped: timed out after 150ms"},
+		{"own scenario cap, then the caller cancels", 150 * time.Millisecond, "", withCancel, context.Canceled, true, "capped: the scenario's timeout"},
+		{"the caller's deadline before the step's and the scenario's", 10 * time.Second, "5s", withDeadline(nil), nil, false, "deadline exceeded"},
+		{"the caller's deadline with its cause before the own caps", 10 * time.Second, "5s", withDeadline(errBudget), nil, false, "the caller's budget ran out"},
+	}
+	for _, c := range cases {
+		parent, cancel := c.parent()
+		registry := NewRegistry()
+		registry.Register("swallow", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+			select {
+			case <-ctx.Done():
+				if c.cancelAfter != nil {
+					cancel(c.cancelAfter)
+					<-parent.Done()
+				}
+				return map[string]string{"value": "stopped"}, nil
+			case <-time.After(10 * time.Second):
+				return nil, nil
+			}
+		}))
+		scenario := &Scenario{Name: "cause", Timeout: Duration{c.scenarioCap}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "swallow", Timeout: c.stepCap}}}}}
+		result := NewEngine(registry, nil).Run(parent, scenario, &ActionContext{Scenario: scenario, Vars: map[string]string{}, Log: quiet})
+		cancel(nil)
+		if result.Status == StatusPass || result.Capped != c.capped || !strings.Contains(result.Error, c.errorContains) {
+			t.Errorf("%s: status %s capped %v (want %v) error %q (want it to name %q)", c.name, result.Status, result.Capped, c.capped, result.Error, c.errorContains)
+		}
+		if !c.capped && strings.Contains(result.Error, "capped") {
+			t.Errorf("%s: a caller's bound labelled as the run's own cap: %q", c.name, result.Error)
+		}
+	}
+}
+
+// A bound that fires at the classification boundary (after the work ended,
+// while the run or the step reads how its context ended) is classified
+// from one snapshot: Err first, then its immutable Cause. The own bound
+// that fired there is the own cap, never "interrupted (<nil>)" nor an
+// outer bound.
+func TestEngine_CapSnapshotAtTheBoundary(t *testing.T) {
+	defer func(f func(string, context.Context)) { settleSeam = f }(settleSeam)
+	quiet := func(string, ...interface{}) {}
+	registry := NewRegistry()
+	registry.Register("quick", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		return nil, nil
+	}))
+	registry.Register("refused", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		return nil, errors.New("refused")
+	}))
+	at := func(which string) func(string, context.Context) {
+		return func(what string, ctx context.Context) {
+			if what == which {
+				<-ctx.Done()
+			}
+		}
+	}
+	// The run: its own timeout fires at the boundary.
+	settleSeam = at("run")
+	s := &Scenario{Name: "run boundary", Timeout: Duration{150 * time.Millisecond}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "quick"}}}}}
+	r := NewEngine(registry, nil).Run(context.Background(), s, &ActionContext{Scenario: s, Vars: map[string]string{}, Log: quiet})
+	if !r.Capped || r.Status != StatusFail || !strings.Contains(r.Error, "capped: the scenario's timeout") || strings.Contains(r.Error, "interrupted") {
+		t.Errorf("the run's boundary: status %s capped %v error %q: its own timeout fired, read from one snapshot", r.Status, r.Capped, r.Error)
+	}
+	// A step: its own timeout fires at the boundary.
+	settleSeam = at("step")
+	s = &Scenario{Name: "step boundary", Phases: []Phase{{Name: "work", Actions: []Action{{Action: "refused", Timeout: "150ms"}}}}}
+	r = NewEngine(registry, nil).Run(context.Background(), s, &ActionContext{Scenario: s, Vars: map[string]string{}, Log: quiet})
+	a := r.Phases[0].Actions[0]
+	if !a.Capped || !r.Capped || !strings.Contains(a.Error, "capped: timed out after 150ms") || strings.Contains(a.Error, "outer bound") {
+		t.Errorf("the step's boundary: capped %v/%v error %q: its own timeout fired, read from one snapshot", a.Capped, r.Capped, a.Error)
 	}
 }

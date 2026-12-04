@@ -2,6 +2,7 @@ package testrunner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -67,10 +68,13 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		Status: StatusPass,
 	}
 
-	// Apply scenario timeout.
+	// Apply scenario timeout, with its own cause: the run's cap is the
+	// scenario's only when that cause ended its context first.
+	var scenarioBound *ownBound
 	if s.Timeout.Duration > 0 {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, s.Timeout.Duration)
+		scenarioBound = &ownBound{what: "the scenario's timeout", d: s.Timeout.Duration}
+		ctx, cancel = context.WithTimeoutCause(ctx, s.Timeout.Duration, scenarioBound)
 		defer cancel()
 	}
 
@@ -100,8 +104,10 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		}
 	}
 
-	// Execute normal phases sequentially, expanding repeat.
+	// Execute normal phases sequentially, expanding repeat. cappedAt names
+	// every step its own timeout capped, in any phase, ignored or not.
 	failed := false
+	var cappedAt []string
 	for _, phase := range normalPhases {
 		count := phase.Repeat
 		if count <= 0 {
@@ -130,6 +136,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			pr := e.runPhase(ctx, actx, iterPhase)
 			result.Phases = append(result.Phases, pr)
 			e.callPhaseHook("after", iterPhase.Name, string(pr.Status), pr.Error)
+			cappedAt = append(cappedAt, cappedSteps(pr)...)
 
 			// Collect numeric save_as values for aggregation.
 			if iterValues != nil {
@@ -202,6 +209,25 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		}
 	}
 
+	// A run whose scenario timeout fired is capped: it says so and never
+	// PASSes, whatever the action running at the cap answered (one that
+	// swallows the deadline returns no error). The cause that ended the
+	// context first decides: a caller's bound that ended it first (its
+	// deadline, its cancel, its own cause) is not the run's cap, and the
+	// run, its work cut short, does not PASS either.
+	if settleSeam != nil {
+		settleSeam("run", ctx)
+	}
+	// One snapshot: Err first, then (once it is set) the immutable Cause.
+	ended, cause := ctxEnd(ctx)
+	if ended && scenarioBound != nil && errors.Is(cause, scenarioBound) {
+		failed, result.Status, result.Capped = true, StatusFail, true
+		result.Error = strings.TrimSpace(fmt.Sprintf("capped: the scenario's timeout (%s) fired before its work ended; %s", s.Timeout.Duration, result.Error))
+	} else if ended {
+		failed, result.Status = true, StatusFail
+		result.Error = strings.TrimSpace(fmt.Sprintf("interrupted: the caller's context ended before the run's work did (%v); %s", cause, result.Error))
+	}
+
 	// Always-phases run regardless of failure, with a fresh bounded context
 	// so they can complete even if the main context was canceled.
 	cleanupCtx := context.Background()
@@ -231,6 +257,7 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 		pr := e.runPhase(cleanupCtx, actx, phase)
 		result.Phases = append(result.Phases, pr)
 		e.callPhaseHook("after", phase.Name, string(pr.Status), pr.Error)
+		cappedAt = append(cappedAt, cappedSteps(pr)...)
 		if pr.Status == StatusFail {
 			failed = true
 			result.Status = StatusFail
@@ -243,6 +270,14 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 			result.Status = StatusFail
 			result.Error = strings.TrimSpace(result.Error + " owned cleanup: " + err.Error())
 		}
+	}
+
+	// A step its own timeout capped makes the run Capped and never PASS,
+	// whatever its phase did next: an ignore_error step lets the run go
+	// on, and a cleanup step's cap is the run's too.
+	if len(cappedAt) > 0 {
+		failed, result.Status, result.Capped = true, StatusFail, true
+		result.Error = strings.TrimSpace(fmt.Sprintf("capped: a step's own timeout fired (%s); %s", strings.Join(cappedAt, ", "), result.Error))
 	}
 
 	result.Duration = time.Since(start)
@@ -259,6 +294,42 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 	}
 
 	return result
+}
+
+// ctxEnd is one snapshot of how a context ended: Err first, and once it is
+// set the Cause, which never changes after (nil, false while it runs).
+func ctxEnd(ctx context.Context) (bool, error) {
+	if ctx.Err() == nil {
+		return false, nil
+	}
+	return true, context.Cause(ctx)
+}
+
+// settleSeam, nil but in tests, runs at the boundary where the run ("run")
+// or a step ("step") classifies how its context ended: a test fires a bound
+// there to witness that the classification reads one snapshot.
+var settleSeam func(what string, ctx context.Context)
+
+// ownBound is the cause of a bound the run owns (the scenario's or a
+// step's timeout): each bound its own value, so a cause names the bound
+// that ended a context first and no other.
+type ownBound struct {
+	what string
+	d    time.Duration
+}
+
+func (b *ownBound) Error() string { return fmt.Sprintf("%s (%s) fired", b.what, b.d) }
+
+// cappedSteps names the steps of a phase that their own timeout capped
+// ("phase/action"), whatever their status after ignore_error.
+func cappedSteps(pr PhaseResult) []string {
+	var out []string
+	for _, a := range pr.Actions {
+		if a.Capped {
+			out = append(out, pr.Name+"/"+a.Action)
+		}
+	}
+	return out
 }
 
 // runPhase executes a single phase (sequential or parallel).
@@ -405,6 +476,14 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// Resolve variables in the action.
 	resolved := resolveAction(act, actx.Vars)
 
+	// The step's timeout is the engine's cap alone: a step that carries it
+	// as a param (one built in code; a scenario's timeout key is always the
+	// cap) is refused, so no handler waits by the same bound it is capped by.
+	if _, ok := resolved.Params["timeout"]; ok {
+		return ActionResult{Action: resolved.Action, Status: StatusFail, Duration: time.Since(start),
+			Error: fmt.Sprintf("action %q: timeout is the step's cap, never a handler param; a handler's own wait is within", resolved.Action)}
+	}
+
 	// Serialize resolved action to YAML for report display.
 	yamlDef := marshalActionYAML(resolved)
 
@@ -437,12 +516,15 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	}
 
 	// Enforce action-level timeout if specified.
+	// The step's own bound carries its own cause.
 	var actionTimeout time.Duration
+	var stepBound *ownBound
 	if resolved.Timeout != "" {
 		if dur, err := time.ParseDuration(resolved.Timeout); err == nil && dur > 0 {
 			actionTimeout = dur
+			stepBound = &ownBound{what: "the step's timeout", d: dur}
 			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, dur)
+			ctx, cancel = context.WithTimeoutCause(ctx, dur, stepBound)
 			defer cancel()
 		}
 	}
@@ -459,9 +541,23 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	output, err := handler.Execute(ctx, actx, resolved)
 	elapsed := time.Since(start)
 
-	// Enrich timeout errors with action-specific context.
-	if err != nil && ctx.Err() != nil && actionTimeout > 0 {
-		err = fmt.Errorf("action %q timed out after %s: %w", resolved.Action, actionTimeout, err)
+	// A step past its own timeout is capped: it FAILs and says so, also
+	// when its action swallowed the deadline and returned no error (the
+	// scenario's own timeout is the run's cap, said by Run). The cause that
+	// ended the step's context first decides, whatever its parent did
+	// after: a parent's bound that ended it first is not the step's cap.
+	if settleSeam != nil {
+		settleSeam("step", ctx)
+	}
+	ended, cause := ctxEnd(ctx)
+	stepCapped := ended && stepBound != nil && errors.Is(cause, stepBound)
+	switch {
+	case stepCapped && err != nil:
+		err = fmt.Errorf("capped: timed out after %s: action %q: %w", actionTimeout, resolved.Action, err)
+	case stepCapped:
+		err = fmt.Errorf("capped: timed out after %s: action %q answered after its deadline", actionTimeout, resolved.Action)
+	case err != nil && ended && actionTimeout > 0:
+		err = fmt.Errorf("action %q ended by an outer bound before its own timeout (%s) fired (%v): %w", resolved.Action, actionTimeout, cause, err)
 	}
 
 	ar = ActionResult{
@@ -470,6 +566,7 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 		YAML:     yamlDef,
 	}
 
+	ar.Capped = stepCapped
 	if err != nil {
 		ar.Status = StatusFail
 		ar.Error = err.Error()

@@ -751,6 +751,43 @@ class ProcPeak(unittest.TestCase):
         self.assertEqual((got["pid"], got["reset"]), (None, False))
         self.assertEqual(rd(os.path.join(d, "clear_refs")), b"")
 
+    def test_fd_count_and_threads_of_the_owned_process(self):
+        # The owned process's open file descriptors (entries of /proc/PID/fd)
+        # and OS threads (its status Threads line), read with its identity.
+        d = self.proc(4242, "777", "Name:\tblockvolume\nThreads:\t12\nVmHWM:\t 10 kB\nVmRSS:\t 5 kB\n")
+        os.makedirs(os.path.join(d, "fd"))
+        for i in range(41):
+            wr(os.path.join(d, "fd", str(i)), b"")
+        got = self.peak("read")
+        self.assertEqual((got["pid"], got["FDCount"], got["Threads"], got["why"]), (4242, 41, 12, ""))
+
+    def test_red_control_unread_fds_or_threads_are_null_not_zero(self):
+        # No fd directory and no Threads line: each null, its why in Unread;
+        # the identity and the peak still read.
+        self.proc(4242, "777", "VmHWM:\t 10 kB\n")
+        got = self.peak("read")
+        self.assertEqual((got["pid"], got["FDCount"], got["Threads"], got["VmHWMBytes"]), (4242, None, None, 10240))
+        self.assertIn("FDCount", got["Unread"])
+        self.assertIn("Threads", got["Unread"])
+        # A refused identity reads neither.
+        got = self.peak("read", name="blockmaster")
+        self.assertEqual((got["FDCount"], got["Threads"]), (None, None))
+
+    def test_identity_state_owned_absent_or_unread(self):
+        # owned: the identity holds; absent: the owned process is positively
+        # not there (not in the ledger, not the port's listener, its pid
+        # reused); unread: the identity could not be read.
+        self.proc(4242, "777", "Threads:\t3\nVmHWM:\t 10 kB\n")
+        self.assertEqual(self.peak("read")["state"], "owned")
+        self.assertEqual(self.peak("read", name="blockmaster")["state"], "absent")
+        self.assertEqual(self.peak("read", listeners="5555")["state"], "absent")
+        self.assertEqual(self.peak("read", listeners="")["state"], "absent")
+        self.proc(4242, "999", "VmHWM:\t 10 kB\n")
+        self.assertEqual(self.peak("read")["state"], "absent")
+        os.remove(self.ledger)
+        got = self.peak("read")
+        self.assertEqual((got["state"], got["pid"]), ("unread", None))
+
     def test_red_control_no_peak_line_is_null_not_zero(self):
         d = self.proc(4242, "777", "Name:\tx\nVmRSS:\t 5 kB\n")
         got = self.peak("reset")

@@ -80,7 +80,8 @@ phases:
       - action: wait_role
         target: replica
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
 
   - name: cleanup
     always: true

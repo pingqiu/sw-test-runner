@@ -115,7 +115,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: fio_json
         node: m01
@@ -156,7 +157,8 @@ phases:
       - action: wait_block_primary
         name: "{{ volume_name }}"
         not: "{{ pri1_server }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: print
         msg: "Failover complete"
@@ -245,7 +247,8 @@ phases:
       - action: wait_block_primary
         name: "{{ volume_name }}"
         not: "10.0.0.3:18480"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: iscsi_login_direct
         node: m01

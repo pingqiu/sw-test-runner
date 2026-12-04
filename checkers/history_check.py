@@ -513,6 +513,58 @@ code is 0 only when every checker passes.
       FAIL on any violation or coverage finding; else UNKNOWN on any
       unknown; else PASS. UP gates a run only where a scenario names it in
       --checkers (NAMED_ONLY).
+  RG  resource growth over a soak's samples (the product reader's
+      RESOURCE_SAMPLE_VERB records, RESOURCE_SERIES and RESOURCE_CAP): one
+      series per owner and name (a holder's rss, heap_inuse, fds, threads
+      and wal; a volume's objects), its points the samples' non-null values
+      on the history's clock (a null is not a sample). A holder's owner is
+      one process lifetime (RESOURCE_LIFETIME: its name, pid and start
+      time): a restart starts a new series with its own warm-up. The first hour of a
+      series is its warm-up and is not judged; a series is judged with at
+      least RG_MIN_POINTS points over RG_MIN_SPAN_H hours after it, else it
+      is noted not judged (too few samples). Rule slope: the least-squares
+      slope per hour over the judged span, the slope over its last 8 h (two
+      4 h windows) and the max are reported; UNBOUNDED (FAIL) when the
+      whole-span slope is above the bound AND the last 8 h's slope is still
+      above half of it (a series that levels off has a late slope near 0;
+      one early high window cannot excuse a steady leak). Rule drain: the
+      judged span is cut into 4 h windows counted back from its last point
+      (a part shorter than 4 h at its start is no window); the floor and top
+      are the span's min and max, and every window holds a point within the
+      bound (a fraction of top - floor) above the floor, else FAIL (never
+      drained in that window); a window without a point is not judged. The
+      cap: every sample's allocated bytes at most its apparent bytes plus
+      one filesystem block (the sample's block size, else the reader's
+      default for a legacy sample with no state, said), else FAIL; the cap
+      is judged on its own evidence (the samples holding both sizes and, for
+      a sample with a state, its measured block size: a null block size is
+      no evidence, and it is owed like the sizes), and a run with none is
+      UNKNOWN. The
+      result's coverage gives, per series
+      name, the judged series, their owners and the series too short to
+      judge (a note per name: n = 1 is a claim about one process), and
+      what the run does not sample at all (the reader's
+      RESOURCE_NOT_SAMPLED, named "not covered by this run"). FAIL on any
+      finding; else UNKNOWN when some series name has no judged series at
+      all (or no sample was recorded), or when an owner is not covered:
+      every holder lifetime the sampler saw active owes each holder series'
+      value and the cap's, unread (a read failed: the sample's unread list)
+      in at most RG_MAX_UNREAD_FRACTION of its active samples, and every
+      holder and volume owes its identity or listing read in at most that
+      fraction of its samples; a positively stopped holder or absent volume
+      owes nothing (the sample's state); a sweep whose enumeration of the
+      holders failed (RESOURCE_ENUMERATION_KIND) is owed beyond that
+      fraction of the sweeps too. coverage.unread reports, per
+      owner lifetime and value unread, the count and fraction over the
+      whole span and over its last 8 h (the late slope's window): report
+      only, the rule is the whole span's. A soak a cap ended is capped
+      (coverage.capped, findings "capped: ..."): no sampler end record, a
+      sampler stopped by its duration or context, or an activity it waited
+      for ended by its own hard bound (RESOURCE_END_VERB,
+      RESOURCE_CAPPED_STOPS); capped is UNKNOWN, never PASS, and a growth
+      found in it still FAILs. Never PASS on too few samples or on one
+      owner's evidence for another's; else PASS. judged counts the series judged. RG gates a run only where a
+      scenario names it in --checkers (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
 args fault_key, resource, vm_id), never a record kind of its own. A fault is
@@ -5661,7 +5713,377 @@ def gate_rows(recs, ops_, obs, starts, start_build, old, new, cell, level_commit
     notes.append(Note('row 6: %d refused finalize(s) naming an old host, %d start(s) after the finalize, %d move(s) to an old host' % tuple(judged6)))
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up}
+RG_WARMUP_H = 1.0    # the first hour of each series: not judged
+RG_MIN_SPAN_H = 2.0  # a series is judged with this many hours after its warm-up
+RG_MIN_POINTS = 8    # and at least this many points
+RG_WINDOW_H = 4.0    # the drain rule's window
+RG_LATE_H = 8.0      # the late slope's span: the last 8 h (two windows)
+RG_LATE_FRACTION = 0.5   # a series still grows when its late slope is above this fraction of the bound
+RG_MAX_UNREAD_FRACTION = 0.05   # an owner with more of its samples unread (a value, or its identity or listing) is not covered
+
+
+def _rg_slope(pts):
+    """The least-squares slope of [(hours, value)], per hour."""
+    n = len(pts)
+    mx = sum(t for t, _ in pts) / n
+    my = sum(v for _, v in pts) / n
+    den = sum((t - mx) ** 2 for t, _ in pts)
+    return sum((t - mx) * (v - my) for t, v in pts) / den if den else 0.0
+
+
+def _rg_amount(v, unit):
+    """A value in its unit, bytes as MiB."""
+    if unit == 'bytes':
+        return '%.4g MiB' % (v / float(1 << 20))
+    return '%.4g %s' % (v, unit)
+
+
+def _rg_windows(pts):
+    """The judged points in 4 h windows counted back from the last point,
+    the last window first; a part shorter than 4 h at the start is no window."""
+    first, end = pts[0][0], pts[-1][0]
+    out, k = [], 0
+    while end - (k + 1) * RG_WINDOW_H >= first - 1e-9:
+        lo, hi = end - (k + 1) * RG_WINDOW_H, end - k * RG_WINDOW_H
+        out.append([v for t, v in pts if lo <= t < hi or (k == 0 and t == end)])
+        k += 1
+    return out
+
+
+def _rg_owner(res, owner_f):
+    """A series' owner: the record's owner field, and for a kind with a
+    lifetime (the reader's RESOURCE_LIFETIME) the identity it was read
+    under: '<name> pid <pid> start <start>'."""
+    owner = res.get(owner_f)
+    fields = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(res.get('kind'), ())
+    if fields and all(res.get(k) is not None for k in fields):
+        return '%s %s' % (owner, ' '.join('%s %s' % (k, res.get(k)) for k in fields))
+    return owner
+
+
+def rg(recs):
+    """RG, resource growth over a soak's samples (see RG above)."""
+    need = ('RESOURCE_SAMPLE_VERB', 'RESOURCE_SERIES', 'RESOURCE_CAP')
+    if not all(hasattr(PRODUCT, n) for n in need):
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('the product names no resource sample reader: RG not judged')]}
+    samples = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == PRODUCT.RESOURCE_SAMPLE_VERB]
+    f, notes, short = [], [], []
+    series = {}   # (name, owner) -> [(hours, value)]
+    spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
+    ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
+    sf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state')
+    over_cap, assumed_block, cap_owners, cap_samples = {}, set(), set(), 0
+    for r in samples:
+        res = r.get('result') or {}
+        t = r['mono_ns'] / 3.6e12
+        for kind, owner_f, name, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
+            v = res.get(field)
+            if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
+                series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
+        a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
+        if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
+            # One filesystem block of slack: the sample's measured block size. A
+            # modern sample (one with a state) without it is no cap evidence (its
+            # block size is owed, never assumed); a legacy sample (no state)
+            # takes the reader's default, named.
+            if not (isinstance(b, int) and not isinstance(b, bool) and b > 0):
+                if sf in res:
+                    continue
+                b = cblock_default
+                assumed_block.add(res.get(cowner))
+            cap_samples += 1
+            cap_owners.add(str(res.get(cowner)))
+            if a > p + b:
+                over_cap.setdefault(res.get(cowner), []).append((r['seq'], a, p, b))
+    for owner, bad in sorted(over_cap.items(), key=lambda x: str(x[0])):
+        seq, a, p, b = bad[0]
+        f.append('%s: the store file allocated beyond its size and one %d-byte block in %d sample(s), first seq %d: allocated %d bytes, '
+                 'apparent %d' % (owner, b, len(bad), seq, a, p))
+    if assumed_block:
+        notes.append(Note('the store cap\'s one-block slack: legacy samples (no state) of %s record no filesystem block size: %d assumed'
+                          % (', '.join(sorted(str(o) for o in assumed_block)), cblock_default)))
+    judged = {name: [] for name in spec}       # name -> the owners of its judged series
+    not_judged = {name: 0 for name in spec}
+    for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
+        _, _, _, _, rule, bound, unit = spec[name]
+        pts.sort()
+        post = [(t, v) for t, v in pts if t >= pts[0][0] + RG_WARMUP_H]
+        span = post[-1][0] - post[0][0] if post else 0.0
+        what = '%s %s' % (name, owner)
+        if len(post) < RG_MIN_POINTS or span < RG_MIN_SPAN_H - 1e-9:
+            not_judged[name] += 1
+            short.append('%s: %d sample(s) over %.1f h after its %g h warm-up: fewer than RG judges (%d over %g h): not judged'
+                         % (what, len(post), span, RG_WARMUP_H, RG_MIN_POINTS, RG_MIN_SPAN_H))
+            continue
+        hours = 'hours %.1f-%.1f' % (post[0][0], post[-1][0])
+        if rule == 'slope':
+            slope, top = _rg_slope(post), max(v for _, v in post)
+            late = [(t, v) for t, v in post if t >= post[-1][0] - RG_LATE_H]
+            late_slope = _rg_slope(late) if len(late) > 1 else 0.0
+            judged[name].append(owner)
+            if slope > bound and late_slope > bound * RG_LATE_FRACTION:
+                f.append('UNBOUNDED: %s: slope %s/h over %s, above %s/h, and still %s/h over the last %g h (above %s/h); max %s'
+                         % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
+                            _rg_amount(bound * RG_LATE_FRACTION, unit), _rg_amount(top, unit)))
+            else:
+                notes.append(Note('%s: slope %s/h over %s (bound %s/h), %s/h over the last %g h, max %s%s'
+                                  % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
+                                     _rg_amount(top, unit), '' if slope <= bound else ': levels off')))
+        elif rule == 'drain':
+            windows = _rg_windows(post)
+            vals = [v for _, v in post]
+            floor, top = min(vals), max(vals)
+            band = floor + bound * (top - floor)
+            if not windows or any(not w for w in windows):
+                not_judged[name] += 1
+                short.append('%s: a %g h window without a sample over %s: the drain rule not judged' % (what, RG_WINDOW_H, hours))
+                continue
+            judged[name].append(owner)
+            stuck = [i for i, w in enumerate(windows) if not any(v <= band for v in w)]
+            if stuck:
+                f.append('%s: never drained to within %g%% of its range above its floor (%s, top %s: at most %.4g %s) in %d of %d '
+                         '%g h window(s), the last first: %s' % (what, bound * 100, floor, top, band, unit, len(stuck), len(windows),
+                                                                 RG_WINDOW_H, ', '.join(str(i + 1) for i in stuck)))
+            else:
+                notes.append(Note('%s: drained to within %g%% of its range above its floor (%s, top %s) in each of %d %g h window(s) over %s'
+                                  % (what, bound * 100, floor, top, len(windows), RG_WINDOW_H, hours)))
+    total = sum(len(o) for o in judged.values())
+    # Every owner the sampler saw active owes its evidence; one owner's
+    # series prove nothing for another's.
+    uncovered, tolerated, unread_report = _rg_obligations(samples, spec, (calloc, capp), cblock)
+    # The coverage behind the verdict: per series name, the judged series and
+    # their owners, and the series too short to judge; and what the run does
+    # not sample at all.
+    not_covered = dict(getattr(PRODUCT, 'RESOURCE_NOT_SAMPLED', ()))
+    coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
+                for name in spec}
+    coverage['not_covered'] = not_covered
+    # The cap is judged on its own evidence: samples holding both sizes.
+    coverage['store_cap'] = {'judged': cap_samples, 'owners': sorted(cap_owners)}
+    cov_notes = []
+    for name in spec:
+        c = coverage[name]
+        if c['judged']:
+            cov_notes.append(Note('coverage: %s judged on %d series (%s)%s%s' % (
+                name, c['judged'], ', '.join(c['owners']),
+                ': n = 1, a claim about that one owner' if c['judged'] == 1 else '',
+                '; %d shorter series not judged' % c['not_judged'] if c['not_judged'] else '')))
+    if cap_samples:
+        cov_notes.append(Note('coverage: store cap judged on %d sample(s) of %s' % (cap_samples, ', '.join(sorted(cap_owners)))))
+    cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
+    notes = cov_notes + notes + [Note(s) for s in short]
+    capped = _rg_capped(recs)
+    coverage['capped'] = capped
+    # The read-gap disclosure is computed before any verdict and travels
+    # with every one: a FAIL keeps its precedence and its disclosure.
+    coverage['uncovered'] = [u for u, _ in uncovered]
+    coverage['unread'] = unread_report
+    notes += [Note(t) for t in tolerated]
+    if f:
+        return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + [Note(why) for _, why in uncovered] + notes,
+                'judged': total, 'coverage': coverage}
+    if not samples:
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
+                'coverage': coverage}
+    missing = [Coverage('capped: ' + c) for c in capped]
+    missing += [Coverage(why) for _, why in uncovered]
+    missing += [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
+    if not cap_samples:
+        missing.append(Coverage('no sample holds both %s and %s: the store cap not judged' % (calloc, capp)))
+    if missing:
+        return {'verdict': 'UNKNOWN', 'judged': total, 'coverage': coverage, 'findings': missing + notes}
+    return {'verdict': 'PASS', 'findings': notes, 'judged': total, 'coverage': coverage}
+
+
+def _rg_capped(recs):
+    """Why a cap ended the soak before RG's window closed ([] when none):
+    no sampler end record (the run was cut), a sampler stopped by its
+    duration or its context before every activity it waited for ended, or
+    an activity it waited for that its own hard bound ended (the reader's
+    RESOURCE_CAPPED_STOPS). RG combines every sampler's samples, so every
+    sampler is judged, and none is dropped:
+    - each end is bound to its own start by start_token (an end without a
+      token, from an older sampler, to the one start between it and the
+      previous end, when there is exactly one); its stopped_by is judged,
+      and every record of each verb it waited for from its start on: a
+      hard-bound stop is kept whatever record of the same verb follows;
+    - a start with no end of its own is a sampler a cap cut, and the verbs
+      it waited for are judged from it on too;
+    - an end whose start cannot be found (with a token or without), or two
+      samplers whose scopes overlap, is capped, and an end without its
+      start is judged on the whole history.
+    A record before the first start is in no sampler's scope."""
+    verb = getattr(PRODUCT, 'RESOURCE_END_VERB', None)
+    if verb is None:
+        return []
+    obs = [r for r in recs if r['kind'] == 'observe']
+    ends = [i for i, r in enumerate(obs) if r.get('verb') == verb]
+    if not ends:
+        return ['no %s record: the sampler did not end its run (a cap cut it)' % verb]
+    sverb = getattr(PRODUCT, 'RESOURCE_START_VERB', None)
+    starts = [i for i, r in enumerate(obs) if sverb and r.get('verb') == sverb]
+    token = lambda i: (obs[i].get('result') or {}).get('start_token')
+    seq = lambda i: obs[i].get('seq')
+    stops = getattr(PRODUCT, 'RESOURCE_CAPPED_STOPS', ())
+    out, seen, used, pairs = [], set(), set(), []
+
+    def awaited(verbs, scope):
+        for v in verbs or ():
+            for r in scope:
+                stop = (r.get('result') or {}).get('stopped_by') if r.get('verb') == v else None
+                if stop in stops and (v, r.get('seq')) not in seen:
+                    seen.add((v, r.get('seq')))
+                    out.append('%s: stopped by %s (seq %s)' % (v, stop, r.get('seq')))
+    prev = -1
+    for e in ends:
+        end = obs[e].get('result') or {}
+        tok = end.get('start_token')
+        if tok:
+            own = [i for i in starts if i < e and token(i) == tok and i not in used]
+        else:
+            between = [i for i in starts if prev < i < e and i not in used]
+            own = between if len(between) == 1 and not token(between[0]) else []
+            if len(between) > 1:
+                out.append('the sampler ended at seq %s names no start_token and %d starts precede it: unmatched' % (seq(e), len(between)))
+        who = 'the sampler' if len(ends) == 1 else 'the sampler ended at seq %s' % seq(e)
+        if own:
+            used.add(own[-1])
+            pairs.append((own[-1], e))
+            scope = obs[own[-1] + 1:]
+        else:
+            # An end that binds to no start is always capped, a tokenless
+            # one included: never silently judged as if it had a scope.
+            out.append('%s: no %s of its own (unmatched): judged on the whole history' % (who, sverb))
+            scope = obs
+        if end.get('stopped_by') != 'until':
+            out.append('%s stopped by its %s, not at the end of %s' % (who, end.get('stopped_by'), ', '.join(end.get('until') or ()) or 'its activities'))
+        awaited(end.get('until'), scope)
+        prev = e
+    for i in starts:
+        if i not in used:
+            out.append('the sampler started at seq %s has no %s of its own (a cap cut it)' % (seq(i), verb))
+            awaited((obs[i].get('result') or {}).get('until'), obs[i + 1:])
+    pairs.sort()
+    for (s1, e1), (s2, e2) in zip(pairs, pairs[1:]):
+        if s2 < e1:
+            out.append('the samplers started at seq %s and seq %s overlap: their scopes are not separable' % (seq(s1), seq(s2)))
+    return out
+
+
+def _rg_obligations(samples, spec, cap_fields, block_field=None):
+    """([(owner, why)] of the owners not covered, [notes of tolerated gaps],
+    {owner: {value: {whole, last_8h}}} of the values unread: each window's
+    unread count, active samples and fraction, the last 8 h being the late
+    slope's window, counted back from the owner's last active sample
+    (report only: the rule is the whole span's). Every other owed read is
+    reported the same way, with what it is bound to: a holder's identity
+    or a volume's listing unread under its name ({name: {identity or
+    listing: ...}}; a holder's process identity unbound, never assumed),
+    counted back from that name's last sample; and the holders'
+    enumeration (the reader's RESOURCE_ENUMERATION_KIND: {kind:
+    {enumeration: ...}}), by sweep, counted back from the last sweep.
+    A holder lifetime seen active owes each holder series' value and the
+    cap's in at most RG_MAX_UNREAD_FRACTION of its active samples unread; a
+    holder (by name) and a volume owe their identity and listing read in
+    at most that fraction of their samples. Stopped and absent samples owe
+    nothing."""
+    sf, uf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state'), getattr(PRODUCT, 'RESOURCE_UNREAD_FIELD', 'unread')
+    fields = {}
+    for kind, owner_f, _, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
+        fields.setdefault(kind, (owner_f, []))[1].append(field)
+    ckind = PRODUCT.RESOURCE_CAP[0]
+    if ckind in fields:
+        fields[ckind][1].extend(cap_fields)
+    active, gaps, seen, unread_state, times = {}, {}, {}, {}, {}   # times: owner -> [(hours, [values unread])]
+    name_pts, name_kind, sweep_t = {}, {}, {}   # name -> [(hours, unread)]; tick -> its hours
+    ekind = getattr(PRODUCT, 'RESOURCE_ENUMERATION_KIND', None)
+    failed_ticks = set()
+    for r in samples:
+        res = r.get('result') or {}
+        kind = res.get('kind')
+        t = r['mono_ns'] / 3.6e12
+        tick = res.get('tick')
+        sweep_t[tick] = min(sweep_t.get(tick, t), t)
+        if ekind and kind == ekind:
+            failed_ticks.add(tick)
+        if kind not in fields:
+            continue
+        owner_f, need = fields[kind]
+        name = str(res.get(owner_f))
+        seen[name] = seen.get(name, 0) + 1
+        state = res.get(sf)
+        if state is None:   # an older record: active when it names its lifetime or holds its value
+            lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
+            state = 'active' if (all(res.get(k) is not None for k in lifetime) if lifetime else any(res.get(k) is not None for k in need)) else 'unread'
+        name_pts.setdefault(name, []).append((t, state == 'unread'))
+        name_kind[name] = kind
+        if state == 'unread':
+            unread_state[name] = unread_state.get(name, 0) + 1
+            continue
+        if state != 'active':
+            continue
+        owner = str(_rg_owner(res, owner_f))
+        active[owner] = active.get(owner, 0) + 1
+        listed = res.get(uf)
+        missed = []
+        # A modern sample (with a state) also owes its measured block size.
+        owed = need + [block_field] if block_field and kind == ckind and sf in res else need
+        for k in owed:
+            if res.get(k) is None and (k in listed if isinstance(listed, list) else True):
+                gaps.setdefault(owner, {})[k] = gaps.setdefault(owner, {}).get(k, 0) + 1
+                missed.append(k)
+        times.setdefault(owner, []).append((t, missed))
+    uncovered, tolerated, report = [], [], {}
+
+    def windows(n, total, late):
+        n8 = sum(1 for u in late if u)
+        return {'whole': {'unread': n, 'samples': total, 'fraction': n / float(total) if total else 0.0},
+                'last_8h': {'unread': n8, 'samples': len(late), 'fraction': n8 / float(len(late)) if late else 0.0}}
+
+    def judge(key, what, n, total):
+        if n > RG_MAX_UNREAD_FRACTION * total:
+            uncovered.append((key, what + ': not covered'))
+        else:
+            tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
+    lifetimes = getattr(PRODUCT, 'RESOURCE_LIFETIME', {})
+    for name, n in sorted(unread_state.items()):
+        pts = sorted(name_pts[name])
+        late = [u for t, u in pts if t >= pts[-1][0] - RG_LATE_H]
+        read = 'identity' if name_kind[name] in lifetimes else 'listing'
+        w = windows(n, seen[name], late)
+        w['bound_to'] = ('the holder name %s; its process identity unbound (not read)' % name if read == 'identity'
+                         else 'the %s %s' % (name_kind[name], name))
+        report.setdefault(name, {})[read] = w
+        judge(name, '%s: its %s unread in %d of %d sample(s), %d of %d over the last %g h' % (
+            name, read, n, seen[name], w['last_8h']['unread'], len(late), RG_LATE_H), n, seen[name])
+    # The enumeration of the holders: a sweep whose ledger read failed is
+    # owed too (the holders it could not name).
+    if failed_ticks:
+        last = max(sweep_t.values())
+        late = [k in failed_ticks for k, t in sweep_t.items() if t >= last - RG_LATE_H]
+        w = windows(len(failed_ticks), len(sweep_t), late)
+        w['bound_to'] = 'the sweep: each sweep\'s enumeration of the holders'
+        report.setdefault(ekind, {})['enumeration'] = w
+        judge(ekind, 'the holders\' enumeration (%s) unread in %d of %d sweep(s), %d of %d over the last %g h' % (
+            ekind, len(failed_ticks), len(sweep_t), w['last_8h']['unread'], len(late), RG_LATE_H), len(failed_ticks), len(sweep_t))
+    for owner, per in sorted(gaps.items()):
+        pts = times[owner]
+        late = [m for t, m in pts if t >= pts[-1][0] - RG_LATE_H]
+        for k, n in sorted(per.items()):
+            n8 = sum(1 for m in late if k in m)
+            report.setdefault(owner, {})[k] = {
+                'whole': {'unread': n, 'samples': active[owner], 'fraction': n / float(active[owner])},
+                'last_8h': {'unread': n8, 'samples': len(late), 'fraction': n8 / float(len(late)) if late else 0.0}}
+            what = '%s: %s unread in %d of its %d active sample(s), %d of %d over the last %g h' % (
+                owner, k, n, active[owner], n8, len(late), RG_LATE_H)
+            if n > RG_MAX_UNREAD_FRACTION * active[owner]:
+                uncovered.append((owner, what + ': not covered'))
+            else:
+                tolerated.append(what + ' (tolerated: at most %g%% of the whole span)' % (RG_MAX_UNREAD_FRACTION * 100))
+    return uncovered, tolerated, report
+
+
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}
 # The --only rule keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
 # violation is not a non-gating one under --only. WP, a budget ruled for a
@@ -5670,7 +6092,7 @@ CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1
 # judges the upgrade and the old build put back, which only an upgrade
 # scenario exercises: each selectable, required of no scenario that does not
 # name it.
-NAMED_ONLY = ('GT', 'UP', 'WP')
+NAMED_ONLY = ('GT', 'UP', 'WP', 'RG')
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 

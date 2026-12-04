@@ -78,6 +78,8 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_go_test", tr.TierDevOps, v3GoTest)
 	// The always-run teardown of the groups v3_go_test steps recorded (gotest.go).
 	r.RegisterFunc("v3_go_test_teardown", tr.TierDevOps, v3GoTestTeardown)
+	// The soak's resource sampler (sample_resources.go): an observation only, beside the soak's other actions.
+	r.RegisterFunc("v3_sample_resources", tr.TierBlock, v3SampleResources)
 	r.AddScenarioCheck(netCutNeedsCensus)
 	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
 	// refused at load otherwise (session.go).

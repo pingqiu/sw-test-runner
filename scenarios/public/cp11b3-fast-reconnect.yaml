@@ -47,7 +47,8 @@ phases:
       - action: wait_cluster_ready
         node: target_node
         master_url: "http://localhost:9436"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: start_weed_volume
         node: target_node
         port: "18194"
@@ -64,7 +65,8 @@ phases:
         save_as: vs2_pid
       - action: wait_block_servers
         count: "2"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   # Phase 3: Create RF=2 volume, write data
   - name: create_and_write
@@ -137,7 +139,8 @@ phases:
       # Wait for VS to re-register with master.
       - action: wait_block_servers
         count: "2"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
       - action: sleep
         duration: 5s
 

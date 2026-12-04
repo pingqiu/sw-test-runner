@@ -91,7 +91,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       # Force primary to m02 so we know which node to keep alive.
       - action: block_promote
@@ -105,7 +106,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       - action: discover_primary
         name: "{{ volume_name }}"

@@ -90,7 +90,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   # Phase 4: Kill primary, promote replica
   - name: failover
@@ -108,7 +109,8 @@ phases:
       - action: wait_role
         target: replica
         role: primary
-        timeout: 5s
+        within: 5s
+        timeout: 20s
 
   # Phase 5: Verify data survived failover
   - name: verify

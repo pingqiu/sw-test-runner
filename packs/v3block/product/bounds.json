@@ -1930,23 +1930,53 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: (*sessionRun).command \"cd \" + shellQuote(s.c.mount) + \" \u0026\u0026 env \" + strings.Join(quoteAll(env), \" \") + fmt.Sprintf(\" timeout -k %ds %ds \", sessionKillAfterSeconds, int(bound / time.Second)) + strings.Join(quoteAll(words), \" \") + \" \u003e \" + shellQuote(log) + \" 2\u003e\u00261\"",
+    "id": "sample_resources.go: (*sampler).endpoints string -m curl -fsS -m 10",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).run sampleReadTimeoutSeconds * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).run sampleReadTimeoutSeconds * time.Second #2",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleIntervalSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleMaxSeconds",
+    "value": "604800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleReadTimeoutSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(budget) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(duration) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(interval) * time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
     "id": "session.go: (*sessionRun).dropCaches sessionDropTimeoutSeconds * time.Second",
     "value": "1m0s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).guest bound + (sessionKillAfterSeconds + sessionWaitGraceSeconds) * time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).guest bound / time.Second",
-    "value": "derived",
     "basis": "unmeasured"
   },
   {
@@ -1965,21 +1995,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: (*sessionRun).run s.c.interval / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).run s.c.sessionBound / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).skip s.c.interval / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
     "id": "session.go: (*sessionRun).tree sessionTreeTimeoutSeconds * time.Second",
     "value": "5m0s",
     "basis": "unmeasured"
@@ -1990,17 +2005,27 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionOutcome bound / time.Second",
+    "id": "session.go: sessionCheckpoint time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound del / time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionParse time.Duration(n) * time.Second",
+    "id": "session.go: sessionCycleBound retain / time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionParse time.Duration(n) * time.Second #2",
+    "id": "session.go: sessionCycleBound snapshot / time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound time.Duration(attempts) * snap + time.Duration(attempts - 1) * time.Duration(every) * time.Second + 2 * obs",
     "value": "derived",
     "basis": "unmeasured"
   },
@@ -2047,6 +2072,151 @@
   {
     "id": "session.go: sessionStepTimeoutSeconds const sessionWaitGraceSeconds",
     "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: always_timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[1] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip curl stat; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
+    "value": "4,256,2,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[1] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: build[4] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env attach_ready_seconds",
+    "value": "600s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env fault_store_bound",
+    "value": "75",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env interval_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env plan_seconds",
+    "value": "86400s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env sample_duration_seconds",
+    "value": "97200s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env sample_interval_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env session_seconds",
+    "value": "94800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env step_timeout_seconds",
+    "value": "1800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env sync_timeout_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: judge[3] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[4] exec cmd poll for i in $(seq 1 60); do",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[4] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[4] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: session-volume[5] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: soak[1] v3_op_session timeout",
+    "value": "27h",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/soak-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: teardown[0] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: teardown[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: timeout",
+    "value": "28h",
     "basis": "unmeasured"
   },
   {

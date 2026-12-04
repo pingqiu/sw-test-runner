@@ -1,0 +1,698 @@
+"""Controls of RG, resource growth over a soak's samples (packs/v3block
+sample_resources.go: one resource_sample observe record per holder and per
+volume each interval). Each red control is a seeded history RG must catch:
+a steady leak, a WAL that never drains, a store file allocated beyond its
+size; the green one is every series on a plateau. A series with too few
+samples after the warm-up is never read as bounded."""
+import contextlib
+import io
+import itertools
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import history_check as hc
+
+MiB = 1 << 20
+H = 3600 * 10**9   # one hour in ns
+
+
+_TOKENS = itertools.count(1)   # every synthetic sampler start its own token
+
+
+class RGHist:
+    """A synthetic history as the sampler writes it: each tick, one holder
+    sample per holder and one volume sample per volume, then the end."""
+
+    def __init__(self):
+        self.recs = []
+        self.started = False
+        self.ticks = 0   # sweeps so far: a later sampler's ticks follow them
+
+    def start(self, legacy=False):
+        """The sampler's start record (its scope begins here), with its
+        start_token; the sampler's end record carries the same token. A
+        legacy sampler's start and end carry none."""
+        t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
+        self.token = None if legacy else 'tok-%d' % next(_TOKENS)
+        res = {'until': ['gen_coverage', 'session_end']}
+        if self.token:
+            res['start_token'] = self.token
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start', 'mono_ns': t, 'result': res})
+        self.started = True
+        return self
+
+    def session(self, stop):
+        """A session_end record (stopped_by stop) at the history's current end."""
+        t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'session_end', 'volume': 'sv', 'mono_ns': t,
+                   'result': {'outcome': 'ok' if stop != 'the session bound' else 'unknown', 'stopped_by': stop}})
+        return self
+
+    def _add(self, r):
+        r['seq'] = len(self.recs) + 1
+        self.recs.append(r)
+
+    def sample(self, t_ns, kind, result):
+        self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sample', 'mono_ns': t_ns,
+                   'volume': result.get('volume'), 'result': dict(result, kind=kind)})
+        return self
+
+    def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, ledger_unread=None, t0_h=0.0, **series):
+        """series: name -> f(hours) -> value (None: not measured); names
+        rss, heap, fds, threads, wal, objects, allocated, apparent.
+        per_owner: holder or volume -> {name: f} over series for that owner
+        alone, and the sample's own fields ('state', 'pid', ...) as f.
+        ledger_unread: f(hours) -> True at the sweeps whose holders'
+        enumeration (the ownership ledger) went unread: a ledger record.
+        t0_h: the hour this run's first sample is taken at (a later
+        sampler continues the clock); every f reads the absolute hour."""
+        per_owner = per_owner or {}
+        owner = [None]
+        if not self.started:
+            self.start()
+
+        def val(name, t, default):
+            f = per_owner.get(owner[0], {}).get(name, series.get(name))
+            return default if f is None else f(t)
+        n = int(hours * 60 / every_min)
+        tick0 = self.ticks
+        self.ticks += n + 1
+        for i in range(n + 1):
+            t = t0_h + i * every_min / 60.0
+            ns = int(t * H) + 1000
+            if ledger_unread and ledger_unread(t):
+                self.sample(ns, 'ledger', {'tick': tick0 + i + 1, 'state': 'unread', 'why': 'the ownership ledger: exit 1'})
+            for h in holders:
+                owner[0] = h
+                extra = {k: f(t) for k, f in per_owner.get(h, {}).items() if k in ('state', 'pid', 'start', 'unread')}
+                self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'tick': tick0 + i + 1, 'pid': 4242, 'start': '777',
+                                           'rss_bytes': val('rss', t, 40 * MiB), 'heap_inuse_bytes': val('heap', t, 10 * MiB),
+                                           'heap_sys_bytes': 16 * MiB, 'fds': val('fds', t, 40), 'threads': val('threads', t, 12),
+                                           'wal_retained_lsns': val('wal', t, sawtooth(t)),
+                                           'store_apparent_bytes': val('apparent', t, 512 * MiB),
+                                           'store_allocated_bytes': val('allocated', t, 300 * MiB), 'absent': {}}, **extra))
+            for v in volumes:
+                owner[0] = v
+                extra = {k: f(t) for k, f in per_owner.get(v, {}).items() if k in ('state', 'unread')}
+                self.sample(ns, 'volume', dict({'volume': v, 'tick': tick0 + i + 1, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}}, **extra))
+        return self
+
+    def end(self, stopped_by='until', session_stop='planned duration', sampler_end=True, history_end=True):
+        """The run's end: the generator's and the session's end records,
+        the sampler's (stopped_by; none when sampler_end is False), then
+        the history's end."""
+        t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
+        if session_stop is not None:
+            self._add({'kind': 'observe', 'client': 'gen', 'verb': 'gen_coverage', 'mono_ns': t, 'result': {}})
+            self._add({'kind': 'observe', 'client': 'c1', 'verb': 'session_end', 'volume': 'sv', 'mono_ns': t,
+                       'result': {'outcome': 'ok' if session_stop != 'the session bound' else 'unknown', 'stopped_by': session_stop}})
+        if sampler_end:
+            self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end', 'mono_ns': t,
+                       'result': {'samples': 289, 'stopped_by': stopped_by, 'until': ['gen_coverage', 'session_end'],
+                                  'start_token': getattr(self, 'token', None)}})
+        self.started = False   # a later run starts another sampler
+        if history_end:
+            self._add({'kind': 'end', 'mono_ns': t + 1, 'result': {'open_invocations': 0}})
+        return self
+
+    def lines(self):
+        return [json.dumps(r) for r in self.recs]
+
+
+def sawtooth(t):
+    """A WAL that fills for 25 min and drains to its floor, every 30 min."""
+    phase = (t * 60) % 30
+    return int(phase * 40) if phase < 25 else 0
+
+
+def plateau(top, noise=0):
+    """Rises over the first hour, then flat (with a small wobble)."""
+    return lambda t: int(top * min(t, 1.0) + (noise if int(t * 12) % 2 else -noise))
+
+
+def rg_pass_history():
+    """The green history: 24 h, every series on a plateau, the WAL draining."""
+    return RGHist().run(24, rss=plateau(40 * MiB, MiB // 4), heap=plateau(10 * MiB, MiB // 8), fds=plateau(40, 1), threads=plateau(12),
+                        objects=plateau(140, 2)).end()
+
+
+def rg(h):
+    return hc.check(h.lines())['RG']
+
+
+class RG(unittest.TestCase):
+    def test_plateau_passes(self):
+        v = rg(rg_pass_history())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['judged'], 6)   # rss, heap_inuse, fds, threads, wal of the holder; objects of the volume
+        text = ' '.join(v['findings'])
+        for key in ('rss', 'heap_inuse', 'fds', 'threads', 'wal', 'objects'):
+            self.assertIn(key, text)
+
+    def test_red_seeded_rss_leak_fails(self):
+        # +5 MiB/h, steady: slope above 2 MiB/h and every 4 h window above the one before.
+        v = rg(RGHist().run(24, rss=lambda t: int(30 * MiB + 5 * MiB * t), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12),
+                            objects=plateau(140)).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        bad = [f for f in v['findings'] if 'UNBOUNDED' in f]
+        self.assertEqual(len(bad), 1, v['findings'])
+        self.assertIn('rss blockvolume-a-v01', bad[0])
+        self.assertIn('5', bad[0])
+
+    def test_a_steep_rise_that_levels_off_is_bounded(self):
+        # Rises 6 MiB/h for the first 12 h, then flat: the slope over hours
+        # 1-24 is above the bound (about 2.8 MiB/h), but the last 4 h are not
+        # above every earlier window: bounded.
+        v = rg(RGHist().run(24, rss=lambda t: int(30 * MiB + 6 * MiB * min(t, 12)), heap=plateau(10 * MiB), fds=plateau(40),
+                            threads=plateau(12), objects=plateau(140)).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_fd_and_object_growth_fail(self):
+        v = rg(RGHist().run(24, rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=lambda t: 40 + int(3 * t), threads=plateau(12),
+                            objects=lambda t: 140 + int(25 * t)).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        text = ' '.join(f for f in v['findings'] if 'UNBOUNDED' in f)
+        self.assertIn('fds blockvolume-a-v01', text)
+        self.assertIn('objects v01', text)
+
+    def test_too_few_samples_is_unknown_never_pass(self):
+        # 1.5 h: the warm-up and half an hour; nothing judged.
+        v = rg(RGHist().run(1.5, rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140)).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual(v['judged'], 0)
+        # No samples at all.
+        v = rg(RGHist().sample(1000, 'other', {}).end())
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+
+    def test_null_values_are_not_samples(self):
+        # A holder whose values were not read (null): its series has no
+        # points; with no judged series of a kind, RG is UNKNOWN.
+        v = rg(RGHist().run(24, rss=lambda t: None, heap=lambda t: None, fds=lambda t: None, threads=lambda t: None, wal=lambda t: None,
+                            allocated=lambda t: None, objects=plateau(140)).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_sawtooth_wal_that_drains_passes_one_that_never_drains_fails(self):
+        base = dict(rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140))
+        self.assertEqual(rg(RGHist().run(24, wal=sawtooth, **base).end())['verdict'], 'PASS')
+        # Drains for the first 10 h, then stays between 900 and 1000 LSNs: the
+        # last windows never come back near the floor.
+        stuck = lambda t: sawtooth(t) if t < 10 else 900 + int((t * 60) % 10) * 10
+        v = rg(RGHist().run(24, wal=stuck, **base).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('wal blockvolume-a-v01', ' '.join(f for f in v['findings'] if 'never' in f))
+
+    def test_red_store_allocated_beyond_its_size_fails(self):
+        v = rg(RGHist().run(24, rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140),
+                            allocated=lambda t: 600 * MiB if t > 20 else 300 * MiB).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('allocated', ' '.join(v['findings']))
+
+
+class RGGates(unittest.TestCase):
+    """RG decides the exit code only where a scenario names it (NAMED_ONLY)."""
+
+    def main(self, h, *argv):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'history.jsonl'
+            p.write_text('\n'.join(h.lines()) + '\n', encoding='utf-8')
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = hc.main([str(p)] + list(argv))
+            return code, out.getvalue(), err.getvalue()
+
+    def test_named_rg_gates(self):
+        code, out, err = self.main(rg_pass_history(), '--checkers', 'RG', '--only')
+        self.assertEqual(code, 0, out + err)
+        self.assertIn('RG PASS', out)
+        leak = RGHist().run(24, rss=lambda t: int(30 * MiB + 5 * MiB * t), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12),
+                            objects=plateau(140)).end()
+        code, out, err = self.main(leak, '--checkers', 'RG', '--only')
+        self.assertEqual(code, 1, out + err)
+        self.assertIn('RG FAIL', out)
+
+    def test_rg_unnamed_decides_nothing(self):
+        self.assertIn('RG', hc.NAMED_ONLY)
+        code, out, err = self.main(RGHist().end(), '--checkers', 'C0', '--only')
+        self.assertIn('RG UNKNOWN (not named)', out)
+
+
+class RGRefined(unittest.TestCase):
+    """The review's four refinements: the late slope, the coverage behind a
+    verdict, blockmaster named as not covered, the store cap's one-block
+    tolerance."""
+
+    base = dict(rss=plateau(40 * MiB), heap=plateau(10 * MiB), fds=plateau(40), threads=plateau(12), objects=plateau(140))
+
+    def run_with(self, **over):
+        series = dict(self.base)
+        series.update(over)
+        return rg(RGHist().run(24, **series).end())
+
+    def test_red_slow_leak_under_an_early_spike_fails(self):
+        # 2.5 MiB/h with a 30 MiB heap spike over hours 12-16: that window's
+        # mean is above the last one's, which the old plateau test read as
+        # bounded. Whole-span slope about 2.7 MiB/h, the last 8 h's 2.5 MiB/h
+        # (above half the bound): UNBOUNDED.
+        v = self.run_with(heap=lambda t: int(30 * MiB + 2.5 * MiB * t + (30 * MiB if 12 <= t < 16 else 0)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        bad = [f for f in v['findings'] if 'UNBOUNDED' in f]
+        self.assertEqual(len(bad), 1, v['findings'])
+        self.assertIn('heap_inuse blockvolume-a-v01', bad[0])
+        self.assertIn('last 8 h', bad[0])
+
+    def test_a_rise_that_levels_off_passes_on_its_late_slope(self):
+        # 6 MiB/h for 12 h, then flat: whole-span slope above the bound, the
+        # last 8 h's near 0: bounded.
+        v = self.run_with(rss=lambda t: int(30 * MiB + 6 * MiB * min(t, 12)))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('levels off', ' '.join(v['findings']))
+
+    def test_a_pass_states_its_coverage(self):
+        # Two holders (one judged over 24 h, one only 1.5 h) and two volumes.
+        h = RGHist().run(24, holders=('blockvolume-a-sv',), volumes=('sv', 'v01'), **self.base)
+        short = RGHist().run(1.5, holders=('blockvolume-a-v02',), volumes=(), **self.base)
+        last = h.recs[-1]['mono_ns']
+        for r in short.recs:   # after the long run on the history's clock, the same sampler
+            if r.get('verb') != 'resource_sampling_start':
+                h._add(dict(r, mono_ns=last + r['mono_ns']))
+        v = rg(h.end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        cov = v['coverage']
+        self.assertEqual(cov['rss'], {'judged': 1, 'owners': ['blockvolume-a-sv pid 4242 start 777'], 'not_judged': 1})
+        self.assertEqual(cov['objects'], {'judged': 2, 'owners': ['sv', 'v01'], 'not_judged': 0})
+        text = ' '.join(v['findings'])
+        self.assertIn('coverage: rss judged on 1 series (blockvolume-a-sv pid 4242 start 777)', text)
+        self.assertIn('n = 1', text)
+
+    def test_blockmaster_is_named_not_covered(self):
+        v = rg(rg_pass_history())
+        self.assertIn('blockmaster: not covered by this run', ' '.join(v['findings']))
+        self.assertIn('blockmaster', v['coverage']['not_covered'])
+        # Named on a FAIL too.
+        v = self.run_with(rss=lambda t: int(30 * MiB + 5 * MiB * t))
+        self.assertIn('blockmaster: not covered by this run', ' '.join(v['findings']))
+
+    def test_store_cap_allows_one_filesystem_block(self):
+        apparent = 512 * MiB
+        # No block size recorded: 4096 assumed, and said.
+        v = self.run_with(allocated=lambda t: apparent + 4096)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('4096 assumed', ' '.join(v['findings']))
+        v = self.run_with(allocated=lambda t: apparent + 2 * 4096 if t > 20 else apparent)
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('allocated beyond its size', ' '.join(v['findings']))
+        # A recorded block size is the tolerance.
+        h = RGHist().run(24, allocated=lambda t: apparent + 1024, **self.base)
+        for r in h.recs:
+            if r['result'].get('kind') == 'holder':
+                r['result']['store_block_bytes'] = 512
+        self.assertEqual(rg(h.end())['verdict'], 'FAIL')
+        h = RGHist().run(24, allocated=lambda t: apparent + 512, **self.base)
+        for r in h.recs:
+            if r['result'].get('kind') == 'holder':
+                r['result']['store_block_bytes'] = 512
+        self.assertEqual(rg(h.end())['verdict'], 'PASS')
+
+
+class RGCapCoverage(unittest.TestCase):
+    """The store cap is judged on its own evidence: a run whose samples never
+    hold both the allocated and the apparent bytes has not judged it."""
+
+    base = RGRefined.base
+
+    def test_complete_cap_passes_exceeded_fails_missing_is_unknown(self):
+        self.assertEqual(rg(RGHist().run(24, **self.base).end())['verdict'], 'PASS')
+        over = rg(RGHist().run(24, allocated=lambda t: 600 * MiB, **self.base).end())
+        self.assertEqual(over['verdict'], 'FAIL', over)
+        # Every growth series bounded, the allocated bytes never read: UNKNOWN, never PASS.
+        v = rg(RGHist().run(24, allocated=lambda t: None, **self.base).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('store cap', ' '.join(v['findings']))
+        self.assertEqual(v['coverage']['store_cap']['judged'], 0)
+
+
+def restarted(period_h, f):
+    """Holder samples re-keyed as a process restarted every period_h hours:
+    a new pid each lifetime, f(hours into the lifetime) its value."""
+    def pid(t):
+        return 4000 + int(t // period_h)
+    return pid, lambda t: f(t % period_h)
+
+
+class RGLifetimes(unittest.TestCase):
+    """A holder's series is one process lifetime (name, pid, start): a
+    restart starts a new series with its own warm-up."""
+
+    base = RGRefined.base
+
+    def hist(self, period_h, f):
+        pid, val = restarted(period_h, f)
+        h = RGHist().run(24, **dict(self.base, rss=val))
+        for r in h.recs:
+            res = r['result']
+            if res.get('kind') == 'holder':
+                t = (r['mono_ns'] - 1000) / H
+                res['pid'], res['start'] = pid(t), str(100 + int(t // period_h))
+        return h.end()
+
+    def test_red_a_leak_hidden_by_restarts_fails_per_lifetime(self):
+        # +5 MiB/h within each 6 h lifetime, back to 30 MiB at each restart:
+        # keyed by name alone the sawtooth's slope is near 0; per lifetime it
+        # is 5 MiB/h.
+        v = rg(self.hist(6, lambda u: int(30 * MiB + 5 * MiB * u)))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertGreaterEqual(len([f for f in v['findings'] if 'UNBOUNDED: rss blockvolume-a-v01 pid' in f]), 3, v['findings'])
+
+    def test_each_lifetime_has_its_own_warm_up(self):
+        v = rg(self.hist(12, lambda u: int(40 * MiB)))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        owners = v['coverage']['rss']['owners']
+        self.assertEqual(owners, ['blockvolume-a-v01 pid 4000 start 100', 'blockvolume-a-v01 pid 4001 start 101'])
+        self.assertEqual(v['coverage']['rss']['not_judged'], 1)
+        # The second lifetime begins at hour 12: its judged span starts at 13
+        # (the sample at hour 24 is a third lifetime's first, too short).
+        self.assertIn('rss blockvolume-a-v01 pid 4001 start 101: slope', ' '.join(v['findings']))
+        self.assertIn('hours 13.0-23.9', ' '.join(f for f in v['findings'] if 'rss blockvolume-a-v01 pid 4001' in f))
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+class RGOwnerObligations(unittest.TestCase):
+    """Every lifetime the sampler saw active owes its evidence: one owner's
+    complete series is no proof for another's. Positively stopped or absent
+    owners owe nothing; an owner whose values or identity went unread is
+    uncovered (UNKNOWN) beyond RG_MAX_UNREAD_FRACTION of its samples."""
+
+    base = RGRefined.base
+    holders = ('blockvolume-a-v01', 'blockvolume-b-v02')
+    unread_memory = {'rss': lambda t: None, 'heap': lambda t: None, 'unread': lambda t: ['heap_inuse_bytes', 'rss_bytes']}
+
+    def run_with(self, per_owner, volumes=('v01',)):
+        return rg(RGHist().run(24, holders=self.holders, volumes=volumes, per_owner=per_owner, **self.base).end())
+
+    def test_red_an_active_holder_with_unread_memory_is_unknown(self):
+        # a-v01 complete and bounded; b-v02 active (its identity read), its memory never read.
+        v = self.run_with({'blockvolume-b-v02': dict(self.unread_memory, state=lambda t: 'active')})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('blockvolume-b-v02 pid 4242 start 777', ' '.join(v['findings']))
+        self.assertIn('rss_bytes', ' '.join(v['findings']))
+
+    def test_a_positively_stopped_holder_owes_nothing(self):
+        stopped = {k: (lambda t: None) for k in ('rss', 'heap', 'fds', 'threads', 'wal', 'allocated', 'apparent', 'pid', 'start')}
+        v = self.run_with({'blockvolume-b-v02': dict(stopped, state=lambda t: 'stopped')})
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_a_holder_whose_identity_went_unread_is_unknown(self):
+        unread = {k: (lambda t: None) for k in ('rss', 'heap', 'fds', 'threads', 'wal', 'allocated', 'apparent', 'pid', 'start')}
+        v = self.run_with({'blockvolume-b-v02': dict(unread, state=lambda t: 'unread')})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('blockvolume-b-v02', ' '.join(v['findings']))
+
+    def test_a_few_unread_samples_are_tolerated_many_are_not(self):
+        # Unread in 1 sample of 289 (about 0.3%): covered; in every fourth (25%): uncovered.
+        few = {'rss': lambda t: None if abs(t - 12) < 0.01 else 40 * MiB, 'unread': lambda t: ['rss_bytes'] if abs(t - 12) < 0.01 else [],
+               'state': lambda t: 'active'}
+        self.assertEqual(self.run_with({'blockvolume-b-v02': few})['verdict'], 'PASS')
+        many = {'rss': lambda t: None if int(t * 12) % 4 == 0 else 40 * MiB, 'unread': lambda t: ['rss_bytes'] if int(t * 12) % 4 == 0 else [],
+                'state': lambda t: 'active'}
+        v = self.run_with({'blockvolume-b-v02': many})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_red_a_volume_whose_listing_went_unread_is_unknown_an_absent_one_owes_nothing(self):
+        v = self.run_with({'v02': {'objects': lambda t: None, 'state': lambda t: 'unread'}}, volumes=('v01', 'v02'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('v02', ' '.join(v['findings']))
+        v = self.run_with({'v02': {'objects': lambda t: None, 'state': lambda t: 'absent'}}, volumes=('v01', 'v02'))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+
+class RGCapped(unittest.TestCase):
+    """A soak a cap ended never PASSes RG: the sampler stopped by its
+    duration (or its context) before the activities it waited for ended,
+    no sampler end at all (the run cut), or an activity it waited for ended
+    by its hard bound. RG says capped; a growth already found still FAILs."""
+
+    base = RGRefined.base
+
+    def test_an_uncapped_soak_passes(self):
+        self.assertEqual(rg(RGHist().run(24, **self.base).end())['verdict'], 'PASS')
+
+    def test_red_the_sampler_ended_by_its_duration_is_capped(self):
+        for stop in ('duration', 'context'):
+            v = rg(RGHist().run(24, **self.base).end(stopped_by=stop))
+            self.assertEqual(v['verdict'], 'UNKNOWN', (stop, v))
+            self.assertIn('capped', ' '.join(v['findings']))
+            self.assertTrue(v['coverage']['capped'], v['coverage'])
+
+    def test_red_no_sampler_end_is_capped(self):
+        v = rg(RGHist().run(24, **self.base).end(sampler_end=False))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('capped', ' '.join(v['findings']))
+
+    def test_red_a_session_ended_by_its_hard_bound_is_capped(self):
+        v = rg(RGHist().run(24, **self.base).end(session_stop='the session bound'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('session_end', ' '.join(f for f in v['findings'] if 'capped' in f))
+
+    def test_a_growth_found_in_a_capped_soak_still_fails(self):
+        v = rg(RGHist().run(24, **dict(self.base, rss=lambda t: int(30 * MiB + 5 * MiB * t))).end(stopped_by='duration'))
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('capped', ' '.join(v['findings']))
+
+
+class RGCappedOccurrence(unittest.TestCase):
+    """Every awaited activity's end record in the sampler's scope (from its
+    start record) is judged, not only the last of its verb: a hard-bound
+    stop is kept whatever record of the same verb follows. An activity that
+    ended before the sampler started is not one it waited for."""
+
+    base = RGRefined.base
+
+    def capped(self, v):
+        return [f for f in v['findings'] if 'capped' in f and 'session_end' in f]
+
+    def test_red_capped_then_normal_session_stays_capped(self):
+        h = RGHist().run(24, **self.base).session('the session bound').end(session_stop='planned duration')
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(self.capped(v), v)
+
+    def test_normal_then_capped_session_is_capped(self):
+        h = RGHist().run(24, **self.base).session('planned duration').end(session_stop='the session bound')
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue(self.capped(v), v)
+
+    def test_an_unrelated_earlier_activity_is_out_of_scope(self):
+        h = RGHist().session('the session bound').start().run(24, **self.base).end()
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+
+class RGSamplerScopes(unittest.TestCase):
+    """A history with more than one sampler: RG combines every sampler's
+    samples, so it judges every sampler's scope for caps, never only the
+    last one's. An activity that ended before any sampler started is out of
+    every scope."""
+
+    base = RGRefined.base
+
+    def two(self, h, first_session=None):
+        h.run(12, **self.base)
+        if first_session:
+            h.session(first_session)
+        h.end(session_stop=None if first_session else 'planned duration', history_end=False)
+        return h.run(12, t0_h=12 + 1 / 12.0, **self.base).end()
+
+    def test_red_an_earlier_samplers_hard_cap_is_kept(self):
+        v = rg(self.two(RGHist(), 'the session bound'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([c for c in v['coverage']['capped'] if 'session_end' in c], v['coverage'])
+
+    def test_two_uncapped_scopes_pass(self):
+        v = rg(self.two(RGHist()))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+    def test_a_cap_before_any_sampler_is_out_of_scope(self):
+        v = rg(self.two(RGHist().session('the session bound')))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+    def test_red_an_open_sampler_before_a_clean_one_is_not_dropped(self):
+        # start A, A's awaited session ended by its hard bound, start B (A
+        # never ends), a normal session end, B's end: A's samples are in the
+        # combined series, so A's cap and its missing end both stand.
+        h = RGHist().run(12, **self.base).session('the session bound')
+        h.start().run(12, t0_h=12 + 1 / 12.0, **self.base).end()
+        v = rg(h)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        capped = ' '.join(v['coverage']['capped'])
+        self.assertIn('session_end', capped, v['coverage'])
+        self.assertIn('no resource_sampling_end of its own', capped, v['coverage'])
+
+    def test_red_overlapping_samplers_are_capped(self):
+        # start A, start B, A's end, B's end: two scopes overlap.
+        h = RGHist().run(12, **self.base)
+        a = h.token
+        h.start()
+        b = h.token
+        h.run(12, t0_h=12 + 1 / 12.0, **self.base)
+        h.token = a
+        h.end(history_end=False)
+        h.token = b
+        h.end(session_stop=None)
+        v = rg(h)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertIn('overlap', ' '.join(v['coverage']['capped']), v['coverage'])
+
+    def test_red_an_end_with_no_start_of_its_token_is_capped(self):
+        h = RGHist().run(24, **self.base)
+        h.token = 'tok-unknown'
+        v = rg(h.end())
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertIn('no resource_sampling_start', ' '.join(v['coverage']['capped']), v['coverage'])
+
+    def test_red_a_trailing_tokenless_end_is_capped(self):
+        # A bound pair, then an end with no token and no start of its own.
+        h = RGHist().run(24, **self.base).end(history_end=False)
+        t = h.recs[-1]['mono_ns'] + 1
+        h._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end', 'mono_ns': t,
+                'result': {'samples': 1, 'stopped_by': 'until', 'until': ['gen_coverage', 'session_end']}})
+        h._add({'kind': 'end', 'mono_ns': t + 1, 'result': {'open_invocations': 0}})
+        v = rg(h)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertIn('unmatched', ' '.join(v['coverage']['capped']), v['coverage'])
+
+    def test_a_matched_tokenless_legacy_pair_passes(self):
+        h = RGHist().start(legacy=True).run(24, **self.base).end()
+        self.assertNotIn('start_token', h.recs[0]['result'])
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+    def test_red_a_sampler_started_without_an_end_is_capped(self):
+        h = self.two(RGHist())
+        end = h.recs.pop()   # the history's end record, put back after a third start
+        h.start()
+        h._add(end)
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([c for c in v['coverage']['capped'] if 'no ' in c and 'end' in c], v['coverage'])
+
+
+class RGUnreadLate(unittest.TestCase):
+    """Beside each owner lifetime's whole-span unread count per value, RG
+    reports the count over its last 8 h (the window of the late slope).
+    Report only: the verdict rule is the whole-span fraction."""
+
+    def test_unread_over_the_last_8h_is_reported_beside_the_whole_span(self):
+        # rss unread in every 10th sample of the last 8 h only: about 3.4% of
+        # the whole span (tolerated, PASS), 10% of the last 8 h.
+        late = lambda t: t >= 16 and int(t * 12) % 10 == 0
+        b = {'rss': lambda t: None if late(t) else 40 * MiB, 'unread': lambda t: ['rss_bytes'] if late(t) else [], 'state': lambda t: 'active'}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), per_owner={'blockvolume-b-v02': b}, **RGRefined.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        got = v['coverage']['unread']['blockvolume-b-v02 pid 4242 start 777']['rss_bytes']
+        self.assertEqual(got['whole']['unread'], got['last_8h']['unread'])
+        self.assertEqual(got['whole']['samples'], 289)
+        self.assertEqual(got['last_8h']['samples'], 97)
+        self.assertGreater(got['last_8h']['fraction'], 0.09)
+        self.assertLess(got['whole']['fraction'], 0.05)
+        self.assertIn('over the last 8 h', ' '.join(v['findings']))
+
+
+class RGUnreadLateReads(unittest.TestCase):
+    """The last-8 h disclosure covers every owed read, not only an active
+    lifetime's values: a holder's identity and a volume's listing unread
+    (keyed by its name, its identity explicitly unbound: no process is
+    assumed), and the holders' enumeration (the ownership ledger, by
+    sweep). A suffix of about one hour unread at the end of 24 h is under
+    the whole span's 5% (tolerated, PASS) and about 12% of the last 8 h,
+    reported beside it."""
+
+    suffix = staticmethod(lambda t: t > 23)
+
+    def check(self, v, key, read, bound_to):
+        self.assertEqual(v['verdict'], 'PASS', v)
+        got = v['coverage']['unread'][key][read]
+        self.assertEqual(got['whole']['unread'], 12, got)
+        self.assertEqual(got['whole']['samples'], 289, got)
+        self.assertEqual(got['last_8h']['unread'], 12, got)
+        self.assertEqual(got['last_8h']['samples'], 97, got)
+        self.assertLess(got['whole']['fraction'], 0.05)
+        self.assertGreater(got['last_8h']['fraction'], 0.1)
+        self.assertIn(bound_to, got['bound_to'])
+        line = [f for f in v['findings'] if key in f and read in f]
+        self.assertTrue(line and '12 of 97 over the last 8 h' in line[0], v['findings'])
+
+    def test_red_suffix_identity_unread(self):
+        b = {'state': lambda t: 'unread' if self.suffix(t) else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), per_owner={'blockvolume-b-v02': b}, **RGRefined.base).end())
+        self.check(v, 'blockvolume-b-v02', 'identity', 'unbound')
+
+    def test_red_suffix_listing_unread(self):
+        o = {'state': lambda t: 'unread' if self.suffix(t) else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, volumes=('v01', 'v02'), per_owner={'v02': o}, **RGRefined.base).end())
+        self.check(v, 'v02', 'listing', 'v02')
+
+    def test_red_suffix_ledger_unread(self):
+        v = rg(RGHist().run(24, ledger_unread=self.suffix, **RGRefined.base).end())
+        self.check(v, 'ledger', 'enumeration', 'sweep')
+
+
+class RGFailKeepsDisclosure(unittest.TestCase):
+    """A measured growth FAIL keeps its precedence and still carries the
+    read-gap disclosure computed beside it: coverage.unread with the whole
+    and last-8 h counts, coverage.uncovered, and their notes."""
+
+    leak = dict(RGRefined.base, rss=lambda t: int(30 * MiB + 5 * MiB * t))
+    late = staticmethod(lambda t: t > 23)
+
+    def test_red_growth_fail_keeps_the_late_gaps(self):
+        o = {'state': lambda t: 'unread' if self.late(t) else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), volumes=('v01', 'v02'),
+                            per_owner={'blockvolume-b-v02': o, 'v02': o}, ledger_unread=self.late, **self.leak).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if 'UNBOUNDED' in f], v['findings'])
+        unread = v['coverage'].get('unread', {})
+        for key, read in (('blockvolume-b-v02', 'identity'), ('v02', 'listing'), ('ledger', 'enumeration')):
+            got = unread.get(key, {}).get(read)
+            self.assertTrue(got, (key, read, unread))
+            self.assertEqual(got['last_8h']['unread'], 12, got)
+            self.assertTrue([f for f in v['findings'] if key in f and read in f and '12 of 97 over the last 8 h' in f], (key, v['findings']))
+        self.assertEqual(v['coverage'].get('uncovered'), [], v['coverage'])
+
+    def test_red_growth_fail_keeps_the_uncovered(self):
+        o = {'state': lambda t: 'unread' if t > 20 else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), per_owner={'blockvolume-b-v02': o}, **self.leak).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('blockvolume-b-v02', v['coverage'].get('uncovered', []), v['coverage'])
+        self.assertTrue([f for f in v['findings'] if 'blockvolume-b-v02' in f and 'not covered' in f], v['findings'])
+
+
+class RGModernBlockSize(unittest.TestCase):
+    """A modern sample (one with a state) owes its measured block size: a
+    null is never the assumed 4096. Legacy samples (no state) keep the
+    named fallback."""
+
+    def test_red_modern_samples_without_a_block_size_are_no_cap_evidence(self):
+        h = RGHist().run(24, allocated=lambda t: 512 * MiB + 1024, **RGRefined.base)
+        for r in h.recs:
+            res = r['result']
+            if res.get('kind') == 'holder':
+                res['state'], res['store_block_bytes'], res['unread'] = 'active', None, ['store_block_bytes']
+        v = rg(h.end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertEqual(v['coverage']['store_cap']['judged'], 0)
+        self.assertIn('store_block_bytes', ' '.join(v['findings']))
+
+    def test_legacy_samples_keep_the_named_fallback(self):
+        v = rg(RGHist().run(24, allocated=lambda t: 512 * MiB + 4096, **RGRefined.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('legacy', ' '.join(v['findings']))

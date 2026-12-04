@@ -14,6 +14,7 @@ import product_block as pb
 from test_wp import wp_pass_history
 from test_gt import gt_pass_history
 from test_up import up_pass_history
+from test_rg import rg_pass_history
 
 FIXTURE = Path(__file__).resolve().parent / 'testdata' / 'm0-history.jsonl'
 
@@ -453,8 +454,8 @@ class Evidence(unittest.TestCase):
         v = verdicts(only_end)
         # C5 too: a run without a refusal did not exercise it. WP and GT are UNKNOWN,
         # never PASS, on a history with no cut (the budget is judged on measured cuts only) and no go_test record;
-        # UP is UNKNOWN, never PASS, on a history with no observation of HEAD's version.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'FM': 'FAIL', 'GT': 'UNKNOWN', 'MO': 'FAIL', 'NB': 'FAIL', 'NH': 'FAIL', 'TM': 'FAIL', 'UP': 'UNKNOWN', 'VF': 'FAIL', 'WP': 'UNKNOWN'})
+        # UP is UNKNOWN, never PASS, on a history with no observation of HEAD's version; RG with no resource sample.
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'FM': 'FAIL', 'GT': 'UNKNOWN', 'MO': 'FAIL', 'NB': 'FAIL', 'NH': 'FAIL', 'TM': 'FAIL', 'UP': 'UNKNOWN', 'VF': 'FAIL', 'WP': 'UNKNOWN', 'RG': 'UNKNOWN'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))
@@ -2436,6 +2437,7 @@ class Judged(unittest.TestCase):
             'WP cuts': [json.loads(l) for l in wp_pass_history().lines()],
             'GT go tests': [json.loads(l) for l in gt_pass_history().lines()],
             'UP back cell': [json.loads(l) for l in up_pass_history().lines()],
+            'RG soak samples': [json.loads(l) for l in rg_pass_history().lines()],
         }
 
     def test_no_checker_passes_on_nothing(self):

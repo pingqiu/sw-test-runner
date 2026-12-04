@@ -156,7 +156,7 @@ func kubectlGetField(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 // kubectlWaitCondition waits for a condition on a resource.
 // Params: resource, condition (e.g. "CSIReady=True"), namespace (optional),
 //
-//	timeout (e.g. "5m", default "2m")
+//	within (its own give-up, e.g. "5m", default "2m")
 //
 // Uses jsonpath polling since K8s custom conditions aren't supported by `kubectl wait`.
 func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -182,7 +182,7 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	condExpected := parts[1]
 
 	timeout := 2 * time.Minute
-	if t := act.Params["timeout"]; t != "" {
+	if t := act.Params["within"]; t != "" {
 		if d, parseErr := time.ParseDuration(t); parseErr == nil {
 			timeout = d
 		}
@@ -342,7 +342,7 @@ func kubectlLogs(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 }
 
 // kubectlRolloutStatus waits for a rollout to complete.
-// Params: resource, namespace (optional), timeout (default "5m")
+// Params: resource, namespace (optional), within (its own give-up, kubectl's --timeout; default "5m")
 func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	resource := act.Params["resource"]
 	if resource == "" {
@@ -354,7 +354,7 @@ func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
 	}
 
-	timeout := act.Params["timeout"]
+	timeout := act.Params["within"]
 	if timeout == "" {
 		timeout = "5m"
 	}

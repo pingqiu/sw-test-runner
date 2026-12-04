@@ -1605,6 +1605,80 @@ def observed_cut(obs):
     if not isinstance(last, dict):
         return proc, seq, _no_reading('CutSeq %d with no LastCut' % seq)
     return proc, seq, _cut_reading(last, 1, 'LastCut')
+# --- resource growth (RG) ---------------------------------------------------
+
+# The v3_sample_resources step (packs/v3block/sample_resources.go) records,
+# every interval of a soak, one observe resource_sample per holder (kind
+# holder: rss_bytes, heap_inuse_bytes, heap_sys_bytes from its status; fds
+# and threads from /proc of its recorded pid; wal_retained_lsns, HeadLSN -
+# RetainedLSN from its durable status: the WAL's occupancy, which the product
+# exposes as LSNs, its ring a fixed region of the store file; and its store
+# file's store_apparent_bytes and store_allocated_bytes) and one per volume
+# (kind volume: objects under its store directory). A value not read is null,
+# its why in the record's absent map: never a sample.
+RESOURCE_SAMPLE_VERB = 'resource_sample'
+_MiB = 1 << 20
+# RG's series: (record kind, the field naming the series' owner, the series'
+# name, the record field, the rule, its bound, the unit). Rule slope: the
+# least-squares slope after the warm-up, per hour, above the bound together
+# with a last 4 h window above every earlier one is UNBOUNDED. Rule drain: in
+# every 4 h window the series comes back within the bound (a fraction of its
+# range above its floor) at least once. The bounds are the soak's predicted
+# slopes, twice over: RSS and heap in use 2 MiB/h, open FDs 2/h, OS threads
+# 1/h, objects per volume 20/h (a slope rule FAILs only while the last 8 h
+# still grow at half the bound); the WAL's span drains to within 10% of its
+# range above its floor in every 4 h window.
+RESOURCE_SERIES = (
+    ('holder', 'holder', 'rss', 'rss_bytes', 'slope', 2 * _MiB, 'bytes'),
+    ('holder', 'holder', 'heap_inuse', 'heap_inuse_bytes', 'slope', 2 * _MiB, 'bytes'),
+    ('holder', 'holder', 'fds', 'fds', 'slope', 2, 'FDs'),
+    ('holder', 'holder', 'threads', 'threads', 'slope', 1, 'threads'),
+    ('holder', 'holder', 'wal', 'wal_retained_lsns', 'drain', 0.10, 'LSNs'),
+    ('volume', 'volume', 'objects', 'objects', 'slope', 20, 'objects'),
+)
+# A holder's store file is never allocated beyond its apparent size and one
+# filesystem block (a size not block-aligned allocates its last block whole):
+# (record kind, the owner field, the allocated field, the apparent field, the
+# field of the filesystem's block size, the block size assumed when the sample
+# records none).
+RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_bytes', 'store_block_bytes', 4096)
+# A holder's series is ONE process lifetime: its name and the identity the
+# sampler verified (pid and start time). A restart starts a new series, with
+# its own warm-up: a growth one restart resets is judged per lifetime.
+RESOURCE_LIFETIME = {'holder': ('pid', 'start')}
+# The owners' evidence: a sample's state says what the sampler saw (a holder
+# active, stopped or unread; a volume active, absent or unread), and unread
+# lists an active sample's values null because a read failed. Every active
+# lifetime owes each of its kind's series and cap values; a positively
+# stopped or absent owner owes nothing. A sample without a state (an older
+# record) is active when it names its lifetime (holder) or holds its value
+# (volume), and its nulls are unread.
+RESOURCE_STATE_FIELD, RESOURCE_UNREAD_FIELD = 'state', 'unread'
+# The sampler's end record: how it stopped (until: every activity it waited
+# for wrote its end record; duration or context: a cap ended it first) and
+# the verbs it waited for. A cap that ends the soak leaves RG unable to vouch
+# for the window: RG says capped and never PASSes. An activity's end record
+# whose stopped_by is one of RESOURCE_CAPPED_STOPS was ended by its own hard
+# bound (v3_op_session: "the session bound"). Every such record from the
+# sampler's start record (RESOURCE_START_VERB) on is one it waited for, and
+# any one of them stopped by a hard bound caps the soak, whatever record of
+# the same verb follows; a history without a start record is judged whole.
+RESOURCE_END_VERB = 'resource_sampling_end'
+RESOURCE_START_VERB = 'resource_sampling_start'
+# The sampler's enumeration of the holders (the run's ownership ledger): a
+# sample of this kind records a sweep whose enumeration failed. A run whose
+# enumeration went unread in more than RG's tolerated fraction of its sweeps
+# is not covered (the holders it could not name are owed too).
+RESOURCE_ENUMERATION_KIND = 'ledger'
+RESOURCE_CAPPED_STOPS = ('the session bound',)
+# What the sampler does not sample, each with why: a growth there goes
+# unseen, and RG names it "not covered by this run".
+RESOURCE_NOT_SAMPLED = (
+    ('blockmaster', 'the sampler records the holders and the volumes only; in a run with master outages it restarts every few '
+                    'minutes, so no incarnation could be judged'),
+)
+
+
 # --- named product tests (GT) ----------------------------------------------
 
 # The v3_go_test step (packs/v3block/gotest.go) runs each named test of a

@@ -1,0 +1,695 @@
+package v3block
+
+// v3_sample_resources: the soak's resource sampler, an observation only.
+// It runs beside the soak's other actions (one parallel phase) and records,
+// at once and then every interval_seconds, one observe record
+// resource_sample per holder and one per volume:
+//
+//   - per holder: every name blockvolume-<server> of the run's ownership
+//     ledger (WORK/owned, m0-own.sh), the server mapped to its volume and
+//     host by the volumes' records. Its identity is the ledger's last record
+//     of the name, checked by proc_peak.py at the host's status address (the
+//     pid's start time and the listener on that port): pid, start, the FD
+//     count (entries of /proc/PID/fd) and OS threads (status Threads). Only
+//     with that identity: its memory from GET /status (holder_metrics.py:
+//     RSSBytes, HeapInuseBytes, HeapSysBytes); its WAL's retained span in
+//     LSNs from GET /status/durable (HeadLSN - RetainedLSN, only when
+//     FrontierKnown: the product exposes the WAL's occupancy as LSNs, its
+//     ring is a fixed region of the store file); and its store file (the
+//     durable status's Path) and the sidecars .chunkmap and .chunkpresence:
+//     apparent bytes and allocated bytes (st_blocks x 512), and the store
+//     filesystem's block size (statfs: stat -f %S), the store cap's slack;
+//   - per volume: the objects under its store directory (<name>-<layout8>
+//     under the chunk path, through the filer's listing), null when the
+//     volume has no directory (not created, or deleted).
+//
+// A value not read is null, its why in the record's absent map: never a
+// zero. A failed read of the ledger is a record of kind ledger (state
+// unread), and each holder the last read named is recorded unread: a holder
+// never drops out of the samples because its enumeration failed. Each sample says what the sampler saw (state): a holder active (its
+// identity holds), stopped (its owned process positively not there: not in
+// the ledger, not its port's listener, its pid reused or gone) or unread
+// (its identity not read); a volume active (its directory listed), absent
+// (none) or unread. unread lists an active holder's values null because a
+// read failed; a value null for a positive reason (the WAL's frontier not
+// known, a replacement between the reads) is not in it. A holder whose identity does not hold (not running, replaced) has
+// every value null. Nothing here is found by a process name.
+//
+// The step records its start (resource_sampling_start: the verbs it waits
+// for, its interval, duration and budget), then ends when every verb of
+// until has been recorded after it started (a cursor into the history: each record decoded once) (the soak's generator and session write gen_coverage and
+// session_end at their normal end: the engine's parallel phase waits for
+// all its actions and never stops one), else at duration_seconds, its hard
+// cap. The duration bounds every read, and each sweep has a work budget
+// (sweep_budget_seconds, at most and by default the interval), checked
+// between sources: a source not reached within it is recorded unread, with
+// why; a read still running at it is cancelled and credits nothing; ticks
+// that queued meanwhile are skipped, never run back to back. One observe
+// record resource_sampling_end: the samples taken, why it stopped, and the
+// observer's own cost (the sweeps' total and longest time, the sweeps that
+// overran their budget, the ticks skipped). Its reads are read-only, but
+// they still load the host and the filer it measures. It changes nothing.
+//
+// Params: duration_seconds (required), interval_seconds (60),
+// sweep_budget_seconds (the interval), until (verbs, space separated),
+// volumes (default: the cluster spec's names).
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+const (
+	// sampleIntervalSeconds is the default period of the samples (param interval_seconds).
+	sampleIntervalSeconds = 60
+	// sampleReadTimeoutSeconds bounds each read of one sample (a script, a status read, a stat, a listing).
+	sampleReadTimeoutSeconds = 30
+	// sampleMaxSeconds is the largest duration_seconds a step may give.
+	sampleMaxSeconds = 7 * 86400
+)
+
+var (
+	// sampleTicks is the sampler's clock: a tick each d.
+	sampleTicks = func(d time.Duration) (<-chan time.Time, func()) {
+		t := time.NewTicker(d)
+		return t.C, t.Stop
+	}
+	// sampleTicked, when set (tests), is told after each sample.
+	sampleTicked func(tick int)
+	// sampleStarted, when set (tests), runs right after the start record
+	// is written: a record another writer appends at that boundary.
+	sampleStarted func(h *tr.History)
+)
+
+// sampleHolder is one holder the ledger names: its volume and host.
+type sampleHolder struct {
+	name, volume string
+	host         vsHost
+}
+
+func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	if actx.History == nil {
+		return nil, errors.New("v3_sample_resources: no history (typed operations run only with a run bundle)")
+	}
+	get := func(k string) string { return opParam(act, actx, k) }
+	interval := sampleIntervalSeconds
+	if raw := get("interval_seconds"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 3600 {
+			return nil, fmt.Errorf("v3_sample_resources: interval_seconds %q: 1..3600", raw)
+		}
+		interval = n
+	}
+	duration, err := strconv.Atoi(get("duration_seconds"))
+	if err != nil || duration < 1 || duration > sampleMaxSeconds {
+		return nil, fmt.Errorf("v3_sample_resources: duration_seconds %q: 1..%d (the hard cap)", get("duration_seconds"), sampleMaxSeconds)
+	}
+	work, filer, chunkPath := get("work"), get("filer"), get("chunk_path")
+	if work == "" || filer == "" || chunkPath == "" {
+		return nil, errors.New("v3_sample_resources: work, filer and chunk_path are required (params or vars)")
+	}
+	names := strings.Fields(get("volumes"))
+	if len(names) == 0 {
+		names = strings.Fields(actx.Vars[specOrderVar])
+	}
+	if len(names) == 0 {
+		return nil, errors.New("v3_sample_resources: no volumes (and no cluster spec)")
+	}
+	byServer := map[string]sampleHolder{}
+	for _, n := range names {
+		v, err := loadVolume(actx, n)
+		if err != nil {
+			return nil, fmt.Errorf("v3_sample_resources: %w", err)
+		}
+		for _, h := range v.Hosts {
+			byServer[h.Server] = sampleHolder{name: "blockvolume-" + h.Server, volume: n, host: h}
+		}
+	}
+	node, err := opNode(actx, act.Node)
+	if err != nil {
+		return nil, fmt.Errorf("v3_sample_resources: %w", err)
+	}
+	until := strings.Fields(get("until"))
+	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
+		client: get("client")}
+	if s.client == "" {
+		s.client = "c1"
+	}
+	budget := interval
+	if raw := get("sweep_budget_seconds"); raw != "" {
+		b, err := strconv.Atoi(raw)
+		if err != nil || b < 1 || b > interval {
+			return nil, fmt.Errorf("v3_sample_resources: sweep_budget_seconds %q: 1..interval_seconds (%d)", raw, interval)
+		}
+		budget = b
+	}
+	// The cursor is bound to the start record itself: it is placed before
+	// the record is written and counts nothing until it has read that very
+	// record (its token), so every record after the start, and only those,
+	// is what the end detection reads, the same boundary as RG's scope.
+	token := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	watch := newSampleWatch(sessionHistorySize(actx.History), until)
+	watch.startToken = token
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_start",
+		Result: map[string]any{"until": until, "interval_seconds": interval, "duration_seconds": duration, "sweep_budget_seconds": budget,
+			"start_token": token}}); err != nil {
+		return nil, fmt.Errorf("v3_sample_resources: %w", err)
+	}
+	if sampleStarted != nil {
+		sampleStarted(actx.History)
+	}
+	// The duration bounds every read: each sweep runs under it and under
+	// its own work budget.
+	durCtx, cancelDur := context.WithTimeout(ctx, time.Duration(duration)*time.Second)
+	defer cancelDur()
+	ticks, stop := sampleTicks(time.Duration(interval) * time.Second)
+	defer stop()
+	n, stoppedBy, overran, skipped := 0, "", 0, 0
+	var sweepTotal, sweepMax time.Duration
+	for stoppedBy == "" {
+		n++
+		began := time.Now()
+		sweepCtx, cancelSweep := context.WithDeadline(durCtx, began.Add(time.Duration(budget)*time.Second))
+		err := s.sample(sweepCtx, n, budget)
+		if sweepCtx.Err() != nil && durCtx.Err() == nil {
+			overran++
+		}
+		cancelSweep()
+		if err != nil {
+			return nil, fmt.Errorf("v3_sample_resources: %w", err)
+		}
+		took := time.Since(began)
+		sweepTotal += took
+		sweepMax = max(sweepMax, took)
+		// Ticks that queued while the sweep ran are skipped, never run back to back.
+	drain:
+		for {
+			select {
+			case <-ticks:
+				skipped++
+			default:
+				break drain
+			}
+		}
+		if sampleTicked != nil {
+			sampleTicked(n)
+		}
+		if len(until) > 0 && watch.poll(actx.History.Path()) {
+			stoppedBy = "until"
+			break
+		}
+		select {
+		case <-ticks:
+		case <-durCtx.Done():
+			stoppedBy = "duration"
+			if ctx.Err() != nil {
+				stoppedBy = "context"
+			}
+		}
+	}
+	res := map[string]any{"samples": n, "stopped_by": stoppedBy, "interval_seconds": interval, "duration_seconds": duration, "until": until,
+		"sweep_budget_seconds": budget, "sweeps_overran": overran, "skipped_ticks": skipped,
+		"sweep_total_ns": sweepTotal.Nanoseconds(), "sweep_max_ns": sweepMax.Nanoseconds(), "end_detection_records_read": watch.read,
+		"start_token": token}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_end", Result: res}); err != nil {
+		return nil, fmt.Errorf("v3_sample_resources: %w", err)
+	}
+	actx.Log("  v3_sample_resources: %d samples, stopped by %s", n, stoppedBy)
+	return map[string]string{"value": strconv.Itoa(n)}, nil
+}
+
+// sampleWatch is the end detection: a cursor into the history file and the
+// verbs seen so far. Each poll decodes only the records written since the
+// last one, each once; a last line not yet complete is left for the next
+// poll.
+type sampleWatch struct {
+	offset int64
+	want   map[string]bool
+	read   int // records decoded, in all
+	// startToken, when set, is the start record's token: records before
+	// that record (from offset on) are read past, not counted.
+	startToken string
+	started    bool
+}
+
+func newSampleWatch(from int64, verbs []string) *sampleWatch {
+	w := &sampleWatch{offset: from, want: map[string]bool{}}
+	for _, v := range verbs {
+		w.want[v] = true
+	}
+	return w
+}
+
+// poll reads the complete records written since the last poll and says
+// whether every verb has been seen.
+func (w *sampleWatch) poll(path string) bool {
+	if len(w.want) == 0 {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if _, err := f.Seek(w.offset, 0); err != nil {
+		return false
+	}
+	r := bufio.NewReaderSize(f, 1<<20)
+	for len(w.want) > 0 {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			break // the end, or a last line not yet complete: left for the next poll
+		}
+		w.offset += int64(len(line))
+		w.read++
+		var rec tr.HistoryRecord
+		if json.Unmarshal(line, &rec) != nil || rec.Kind != tr.HistoryObserve {
+			continue
+		}
+		if w.startToken != "" && !w.started {
+			w.started = rec.Verb == "resource_sampling_start" && rec.Result["start_token"] == w.startToken
+			continue
+		}
+		delete(w.want, rec.Verb)
+	}
+	return len(w.want) == 0
+}
+
+type sampler struct {
+	actx                     *tr.ActionContext
+	node                     runner
+	ledger, filer, chunkPath string
+	names                    []string
+	byServer                 map[string]sampleHolder
+	client                   string
+	expected                 []sampleHolder // the holders the last read of the ledger named
+}
+
+// run is one bounded command of a sample, under the sweep's context: a
+// command still running at the sweep's budget is cancelled, and an answer
+// that comes after it is not credited.
+func (s *sampler) run(ctx context.Context, node runner, cmd string) (string, string, int, error) {
+	rctx, cancel := context.WithTimeout(ctx, sampleReadTimeoutSeconds*time.Second)
+	defer cancel()
+	stdout, stderr, code, err := boundedNode{inner: node, bound: sampleReadTimeoutSeconds * time.Second}.Run(rctx, cmd)
+	if ctx.Err() != nil {
+		return "", "", -1, errors.New("the sweep's budget was spent during this read: not credited")
+	}
+	return stdout, stderr, code, err
+}
+
+// script runs one of the pack's scripts with args and decodes its one JSON object.
+func (s *sampler) script(ctx context.Context, node runner, name string, out any, args ...string) string {
+	py := declaredScripts()["packs/v3block/scripts/"+name]
+	if py == "" {
+		return "no script " + name
+	}
+	stdout, stderr, code, err := s.run(ctx, node, "python3 -I -c "+shellQuote(py)+" "+strings.Join(quoteAll(args), " "))
+	if err != nil || code != 0 {
+		return fmt.Sprintf("%s: exit %d %v %s", name, code, err, firstLine(stderr))
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), out) != nil {
+		return name + ": unreadable answer"
+	}
+	return ""
+}
+
+// sample takes one sample: every holder the ledger names, then every
+// volume, each only while the sweep's budget lasts (checked between
+// sources); one not reached is recorded unread, with why.
+func (s *sampler) sample(ctx context.Context, tick, budget int) error {
+	spent := fmt.Sprintf("not read: the sweep's budget (%d s) was spent before this source", budget)
+	stdout, stderr, code, err := s.run(ctx, s.node, "cat "+shellQuote(s.ledger))
+	var holders []sampleHolder
+	seen := map[string]bool{}
+	if err == nil && code == 0 {
+		for _, line := range strings.Split(stdout, "\n") {
+			f := strings.Fields(line)
+			if len(f) != 3 || !strings.HasPrefix(f[2], "blockvolume-") || seen[f[2]] {
+				continue
+			}
+			if h, ok := s.byServer[strings.TrimPrefix(f[2], "blockvolume-")]; ok {
+				seen[f[2]] = true
+				holders = append(holders, h)
+			}
+		}
+		s.expected = holders
+	} else {
+		why := fmt.Sprintf("the ownership ledger %s: exit %d %v %s", s.ledger, code, err, firstLine(stderr))
+		res := map[string]any{"kind": "ledger", "tick": tick, "state": "unread", "why": why}
+		if err := s.observe("", res); err != nil {
+			return err
+		}
+		// The holders the last read of the ledger named stay owed: each is
+		// recorded unread (its identity not read), never dropped.
+		for _, h := range s.expected {
+			res := map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume, "state": "unread",
+				"unread": []string{}, "sidecars": map[string]any{}}
+			absent := map[string]any{}
+			for _, k := range sampleFields {
+				res[k], absent[k] = nil, "not read: the ownership ledger was not read ("+why+")"
+			}
+			res["absent"] = absent
+			if err := s.observe(h.volume, res); err != nil {
+				return err
+			}
+		}
+	}
+	for _, h := range holders {
+		res := map[string]any{}
+		if ctx.Err() != nil {
+			res = map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume, "state": "unread",
+				"unread": []string{}, "sidecars": map[string]any{}}
+			absent := map[string]any{}
+			for _, k := range sampleFields {
+				res[k], absent[k] = nil, spent
+			}
+			res["absent"] = absent
+		} else {
+			res = s.holder(ctx, tick, h)
+		}
+		if err := s.observe(h.volume, res); err != nil {
+			return err
+		}
+	}
+	for _, v := range s.names {
+		var res map[string]any
+		if ctx.Err() != nil {
+			res = map[string]any{"kind": "volume", "tick": tick, "volume": v, "objects": nil, "store_dir": nil, "state": "unread",
+				"absent": map[string]any{"objects": spent, "store_dir": spent}}
+		} else {
+			res = s.volume(ctx, tick, v)
+		}
+		if err := s.observe(v, res); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *sampler) observe(vol string, res map[string]any) error {
+	return s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sample", Volume: vol, FromWallNs: time.Now().UnixNano(), Result: res})
+}
+
+// sampleFields are a holder sample's values: each present, or null with
+// its why in absent.
+var sampleFields = []string{"pid", "start", "fds", "threads", "rss_bytes", "heap_inuse_bytes", "heap_sys_bytes", "wal_retained_lsns",
+	"store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes"}
+
+func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[string]any {
+	res := map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume, "state": "unread"}
+	absent := map[string]any{}
+	unread := map[string]bool{} // null because a read failed (not for a positive reason)
+	set := func(k string, v any) { res[k] = v; delete(absent, k); delete(unread, k) }
+	miss := func(why string, keys ...string) {
+		for _, k := range keys {
+			if _, done := res[k]; !done {
+				absent[k] = why
+				unread[k] = true
+			}
+		}
+	}
+	// na: null for a positive reason (the product's own state, a replacement): no read failed.
+	na := func(why string, keys ...string) {
+		for _, k := range keys {
+			delete(res, k)
+			absent[k] = why
+			delete(unread, k)
+		}
+	}
+	defer func() {
+		list := []string{}
+		if res["state"] == "active" {
+			for k := range unread {
+				list = append(list, k)
+			}
+			sort.Strings(list)
+		}
+		res["unread"] = list
+		for _, k := range sampleFields {
+			if _, ok := res[k]; !ok {
+				res[k] = nil
+				if absent[k] == nil {
+					absent[k] = "not read"
+				}
+			}
+		}
+		res["absent"] = absent
+		if _, ok := res["sidecars"]; !ok {
+			res["sidecars"] = map[string]any{}
+		}
+	}()
+	node := hostNode(s.node, h.host)
+	// The identity: the ledger's last record of the name, checked at the status address.
+	var p struct {
+		Proc struct {
+			PID     *int64            `json:"pid"`
+			Start   *string           `json:"start"`
+			FDCount *int64            `json:"FDCount"`
+			Threads *int64            `json:"Threads"`
+			Unread  map[string]string `json:"Unread"`
+			Why     string            `json:"why"`
+			State   string            `json:"state"`
+		} `json:"proc"`
+	}
+	if why := s.script(ctx, node, "proc_peak.py", &p, s.ledger, h.name, h.host.Status, "read"); why != "" {
+		miss("identity: "+why, sampleFields...)
+		return res
+	}
+	if p.Proc.PID == nil || p.Proc.Start == nil || p.Proc.Why != "" || p.Proc.State != "owned" {
+		if p.Proc.State == "absent" {
+			res["state"] = "stopped"
+		}
+		miss("identity: "+p.Proc.Why, sampleFields...)
+		return res
+	}
+	res["state"] = "active"
+	set("pid", *p.Proc.PID)
+	set("start", *p.Proc.Start)
+	if p.Proc.FDCount != nil {
+		set("fds", *p.Proc.FDCount)
+	} else {
+		miss("fds: "+p.Proc.Unread["FDCount"], "fds")
+	}
+	if p.Proc.Threads != nil {
+		set("threads", *p.Proc.Threads)
+	} else {
+		miss("threads: "+p.Proc.Unread["Threads"], "threads")
+	}
+	// The endpoint reads, then the identity again: a holder replaced in
+	// between would have answered them, so their values are not credited.
+	s.endpoints(ctx, node, h, res, set, miss, na)
+	var again struct {
+		Proc struct {
+			PID   *int64  `json:"pid"`
+			Start *string `json:"start"`
+			Why   string  `json:"why"`
+			State string  `json:"state"`
+		} `json:"proc"`
+	}
+	why := s.script(ctx, node, "proc_peak.py", &again, s.ledger, h.name, h.host.Status, "read")
+	read := why == "" && again.Proc.Why == "" && again.Proc.State == "owned" && again.Proc.PID != nil && again.Proc.Start != nil
+	same := read && *again.Proc.PID == *p.Proc.PID && *again.Proc.Start == *p.Proc.Start
+	// A replacement is proven only by a recheck that read: another owned pid
+	// or start, or the owned process positively gone (absent). A recheck
+	// that could not be read leaves the endpoint values unverified: not
+	// credited, and owed (unread), never taken for a replacement.
+	replaced := (read && !same) || (why == "" && again.Proc.State == "absent")
+	res["crossed"] = replaced
+	switch {
+	case same:
+		res["recheck"] = "same"
+	case replaced:
+		res["recheck"] = "replaced"
+		now := again.Proc.Why
+		if again.Proc.PID != nil && again.Proc.Start != nil {
+			now = fmt.Sprintf("pid %d start %s", *again.Proc.PID, *again.Proc.Start)
+		}
+		na(fmt.Sprintf("the holder was replaced between the reads (pid %d start %s, then %s): not credited", *p.Proc.PID, *p.Proc.Start, now), sampleEndpointFields...)
+		res["sidecars"] = map[string]any{}
+	default:
+		res["recheck"] = "unread"
+		now := why
+		if now == "" {
+			now = again.Proc.Why
+		}
+		for _, k := range sampleEndpointFields {
+			delete(res, k)
+		}
+		miss(fmt.Sprintf("the identity recheck after the reads was not read (%s): the reads unverified, not credited", now), sampleEndpointFields...)
+		res["sidecars"] = map[string]any{}
+	}
+	return res
+}
+
+// sampleEndpointFields are the values a holder sample reads from its
+// endpoints (its status, its durable status, its store files' stat).
+var sampleEndpointFields = []string{"rss_bytes", "heap_inuse_bytes", "heap_sys_bytes", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes"}
+
+// endpoints reads a holder's memory from its status, its WAL's retained
+// span and store file from its durable status, and the store files' sizes.
+func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, res map[string]any, set func(string, any), miss, na func(string, ...string)) {
+	// Memory, from the holder's status.
+	var m struct {
+		Memory *struct {
+			RSSBytes, HeapInuseBytes, HeapSysBytes *uint64
+		} `json:"Memory"`
+		Unread map[string]string `json:"Unread"`
+	}
+	if why := s.script(ctx, node, "holder_metrics.py", &m, h.host.Status, h.volume); why != "" {
+		miss("memory: "+why, "rss_bytes", "heap_inuse_bytes", "heap_sys_bytes")
+	} else if m.Memory == nil {
+		miss("memory: "+m.Unread["Memory"], "rss_bytes", "heap_inuse_bytes", "heap_sys_bytes")
+	} else {
+		for k, v := range map[string]*uint64{"rss_bytes": m.Memory.RSSBytes, "heap_inuse_bytes": m.Memory.HeapInuseBytes, "heap_sys_bytes": m.Memory.HeapSysBytes} {
+			if v != nil {
+				set(k, *v)
+			} else {
+				miss("memory: the status has no "+k, k)
+			}
+		}
+	}
+	// The WAL's retained span and the store file, from the durable status.
+	stdout, stderr, code, err := s.run(ctx, node, "curl -fsS -m 10 "+shellQuote("http://"+h.host.Status+"/status/durable?volume="+h.volume))
+	var d struct {
+		Volumes []struct {
+			VolumeID             string
+			Path                 string
+			FrontierKnown        *bool
+			HeadLSN, RetainedLSN *uint64
+		}
+	}
+	switch {
+	case err != nil || code != 0:
+		miss(fmt.Sprintf("durable status: exit %d %v %s", code, err, firstLine(stderr)), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
+		return
+	case json.Unmarshal([]byte(stdout), &d) != nil:
+		miss("durable status: unreadable answer", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
+		return
+	}
+	var vs []int
+	for i, v := range d.Volumes {
+		if v.VolumeID == h.volume {
+			vs = append(vs, i)
+		}
+	}
+	if len(vs) != 1 {
+		miss(fmt.Sprintf("durable status: %d entries for %s", len(vs), h.volume), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
+		return
+	}
+	v := d.Volumes[vs[0]]
+	switch {
+	case v.FrontierKnown != nil && !*v.FrontierKnown:
+		na("durable status: the WAL's frontier is not known (FrontierKnown false)", "wal_retained_lsns")
+	case v.FrontierKnown == nil || v.HeadLSN == nil || v.RetainedLSN == nil:
+		miss("durable status: no FrontierKnown, HeadLSN or RetainedLSN", "wal_retained_lsns")
+	case *v.HeadLSN < *v.RetainedLSN:
+		miss(fmt.Sprintf("durable status: HeadLSN %d below RetainedLSN %d", *v.HeadLSN, *v.RetainedLSN), "wal_retained_lsns")
+	default:
+		set("wal_retained_lsns", *v.HeadLSN-*v.RetainedLSN)
+	}
+	if !strings.HasPrefix(v.Path, "/") {
+		miss("durable status: no store path", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
+		return
+	}
+	set("store_path", v.Path)
+	files := []string{v.Path, v.Path + ".chunkmap", v.Path + ".chunkpresence"}
+	stdout, _, _, err = s.run(ctx, node, "stat -c '%n|%s|%b|%B' -- "+strings.Join(quoteAll(files), " "))
+	sizes := map[string][2]uint64{}
+	if err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+			f := strings.Split(line, "|")
+			if len(f) != 4 {
+				continue
+			}
+			size, e1 := strconv.ParseUint(f[1], 10, 64)
+			blocks, e2 := strconv.ParseUint(f[2], 10, 64)
+			unit, e3 := strconv.ParseUint(f[3], 10, 64)
+			if e1 == nil && e2 == nil && e3 == nil {
+				sizes[f[0]] = [2]uint64{size, blocks * unit}
+			}
+		}
+	}
+	if sz, ok := sizes[v.Path]; ok {
+		set("store_apparent_bytes", sz[0])
+		set("store_allocated_bytes", sz[1])
+	} else {
+		miss("stat: the store file was not read", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
+	}
+	// The store filesystem's block size (statfs): the store cap's one-block slack.
+	stdout, stderr, code, err = s.run(ctx, node, "stat -f -c %S -- "+shellQuote(v.Path))
+	if b, perr := strconv.ParseUint(strings.TrimSpace(stdout), 10, 64); err == nil && code == 0 && perr == nil && b > 0 {
+		set("store_block_bytes", b)
+	} else {
+		miss(fmt.Sprintf("stat -f: the store filesystem's block size was not read (exit %d %v %s)", code, err, firstLine(stderr)), "store_block_bytes")
+	}
+	sidecars := map[string]any{}
+	for _, side := range []string{"chunkmap", "chunkpresence"} {
+		if sz, ok := sizes[v.Path+"."+side]; ok {
+			sidecars[side] = map[string]any{"apparent_bytes": sz[0], "allocated_bytes": sz[1]}
+		}
+	}
+	res["sidecars"] = sidecars
+}
+
+// volume is one volume's sample: its objects under its store directory.
+func (s *sampler) volume(ctx context.Context, tick int, name string) map[string]any {
+	res := map[string]any{"kind": "volume", "tick": tick, "volume": name, "objects": nil, "store_dir": nil, "state": "unread"}
+	absent := map[string]any{}
+	res["absent"] = absent
+	// The listings run through the sampler's bounded path: cancelled at the
+	// sweep's budget, an answer after it not credited.
+	node := sampleBounded{s: s, inner: s.node}
+	dirs, why := listDirs(ctx, node, s.filer, s.chunkPath, name+"-")
+	switch {
+	case why != "":
+		absent["objects"], absent["store_dir"] = why, why
+	case len(dirs) == 0:
+		absent["objects"], absent["store_dir"] = "no store directory (not created, or deleted)", "none"
+		res["state"] = "absent"
+	case len(dirs) > 1:
+		absent["objects"], absent["store_dir"] = fmt.Sprintf("%d store directories: %s", len(dirs), strings.Join(dirs, " ")), "several"
+	default:
+		res["store_dir"] = dirs[0]
+		files, why := listFiles(ctx, node, s.filer, s.chunkPath, dirs[0])
+		if why != "" {
+			absent["objects"] = why
+		} else {
+			res["objects"] = len(files)
+			res["state"] = "active"
+		}
+	}
+	if ctx.Err() != nil && res["state"] != "unread" {
+		// An answer that came after the sweep's budget: not credited.
+		late := "the sweep's budget was spent during this listing: not credited"
+		res["state"], res["objects"], res["store_dir"] = "unread", nil, nil
+		absent["objects"], absent["store_dir"] = late, late
+	}
+	return res
+}
+
+// sampleBounded runs a listing's commands through the sampler's bounded
+// path (sampler.run): each bounded by the read bound and the sweep's
+// context, an answer after the context's end not credited.
+type sampleBounded struct {
+	s     *sampler
+	inner runner
+}
+
+func (b sampleBounded) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	return b.s.run(ctx, b.inner, cmd)
+}
+
+func (b sampleBounded) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return b.s.run(ctx, b.inner, cmd)
+}
