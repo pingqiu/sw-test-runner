@@ -3610,6 +3610,12 @@ class AcrossMasterRestart(unittest.TestCase):
     # The fault night's run 4, v05, observations 1535 and 1736: expired (validity 0) -> revoking
     # (validity 17.98 s), expiry 1796368488870511082 -> 1796368613764792676, a blockmaster kill and
     # restart (started_wall_ns 1796368583848487846) between them, every kept fact equal.
+    # The ceiling's slack (2 s) rests on started_wall_ns being taken AFTER the reload: the runner
+    # takes it right after the spawn returns (packs/v3block/faults.go:288), the spawn returns only
+    # once every declared port listens (scenarios/v3block/m0-own.sh:66-67), and the master reloads
+    # its store, re-arming the leases, before it binds its listener (core/host/master/host.go:247-252
+    # and :381; core/authority/authority.go:280-281): deadline = the reload's now + TTL <= the wall
+    # time + TTL. A slow start only makes the wall time later, so the ceiling only grows.
     def test_an_expired_lease_re_armed_revoking_by_a_restart_is_no_change(self):
         self.assertEqual(self.pair(self.W + 29 * self.S, ('expired', 'revoking'), bvalid=0), (1, []))
         self.assertEqual(self.pair(self.W + 32 * self.S, ('expired', 'revoking'), bvalid=0), (1, []))   # the ceiling itself

@@ -1184,7 +1184,7 @@ PLACEMENT_KEYS = {'verb', 'by', 'field', 'arg', 'outcomes', 'cite', 'what', 'sup
 # compared while the lease does not renew: it may move later, never earlier,
 # within a ceiling (the row's ttl, slack, factor and skew, in ns).
 _restart_allow = {}
-RESTART_ALLOW_KEYS = {'fact', 'state_field', 'states', 'ttl_seconds', 'slack_seconds', 'cite', 'why',
+RESTART_ALLOW_KEYS = {'fact', 'state_field', 'states', 'ttl_seconds', 'slack_seconds', 'cite', 'why', 'restart_steps',
                       'no_restart_by_format_level', 'validity', 'expired_state', 'skew_seconds', 'skew_cite'}
 RESTART_LEVEL_KEYS = {'ttl_factor', 'cite'}
 # The cluster's format levels a pin-build master runs (a v1.0.x master runs
@@ -1194,6 +1194,8 @@ FORMAT_LEVELS = (0, 1)
 _format_level = None
 FORMAT_LEVEL_KEYS = {'verb', 'part', 'v11_field', 'behind_field', 'master_verb', 'master_part', 'finalize_verbs', 'cite', 'why'}
 RESTART_STATE_KEYS = {'state', 'renews', 'cite'}
+# a lease-state step a master restart makes (across_master_restart restart_steps)
+RESTART_STEP_KEYS = {'from', 'to', 'cite', 'why'}
 # checks.json observation.release_on_delete: the row, or None. A delete of
 # a restore target releases it from its source's dependents, which moves the
 # source's HEAD generation and nothing it observes.
@@ -1328,10 +1330,16 @@ def bind(checks):
             renews[st['state']] = st['renews']
         if r['expired_state'] not in renews or renews[r['expired_state']]:
             raise ValueError('across_master_restart row %r: expired_state %r is not one of its states that does not renew' % (r.get('fact'), r['expired_state']))
+        rsteps = set()
+        for st in r.get('restart_steps') or []:
+            if (not isinstance(st, dict) or set(st) != RESTART_STEP_KEYS or not st['cite'] or not st['why'] or st['from'] not in renews
+                    or st['to'] not in renews or renews[st['from']] or renews[st['to']] or st['from'] == st['to']):
+                raise ValueError('across_master_restart row %r: restart step %r: {from, to, cite, why}, two different states that do not renew' % (r.get('fact'), st))
+            rsteps.add((st['from'], st['to']))
         _restart_allow[r['fact']] = {
             'ttl': r['ttl_seconds'] * 10**9, 'slack': r['slack_seconds'] * 10**9, 'field': r['state_field'], 'renews': renews,
             'extend': {lv: int(round(f * r['ttl_seconds'] * 10**9)) for lv, f in factors.items()}, 'validity': r['validity'],
-            'expired': r['expired_state'], 'skew': skew * 10**9, 'skew_cite': r['skew_cite']}
+            'expired': r['expired_state'], 'skew': skew * 10**9, 'skew_cite': r['skew_cite'], 'restart_steps': rsteps}
 
 
 # The description's actions (product/actions.json): {action: (verb, each,
@@ -2274,10 +2282,30 @@ def same_part(part, before, after, restart_wall_ns=None, released=0, outage=None
         # differs even if the expiry holds (the most it can explain) is a
         # change at either level; otherwise the pair is undecided.
         return False if kept_same(part, before, after, True, outage) is False else None
-    return kept_same(part, before, after, across is True, outage)
+    return kept_same(part, before, after, across is True, outage, restart_wall_ns)
 
 
-def kept_same(part, before, after, fact_compared, outage=None):
+def restart_explains(key, bv, av, before, after, restart_wall_ns, fact_compared):
+    """Whether a master restart between the two observations steps the lease
+    state from bv to av (across_master_restart restart_steps: expired ->
+    revoking, the restart re-arming a revoking record's lease): a listed
+    step, a restart with its wall time recorded (restart_wall_ns an int),
+    the expiry already compared across it and within its ceiling
+    (fact_compared: monotone, at most the wall time + ttl + slack), and the
+    later expiry after the restart's wall time (the restart's own lease, not
+    an older one)."""
+    if not isinstance(restart_wall_ns, int) or isinstance(restart_wall_ns, bool) or not fact_compared:
+        return False
+    for fact, row in _restart_allow.items():
+        if key != row['field'] or (bv, av) not in row['restart_steps']:
+            continue
+        a = (after.clock or {}).get(fact)
+        if isinstance(a, int) and a > restart_wall_ns:
+            return True
+    return False
+
+
+def kept_same(part, before, after, fact_compared, outage=None, restart_wall_ns=None):
     """same_part past the expiry: equal values, or a workspace answer whose
     only difference is one time_derived step that time or a recorded outage
     explains (fact_compared: the expiry already compared and within its
@@ -2293,7 +2321,8 @@ def kept_same(part, before, after, fact_compared, outage=None):
     for (bk, bv), (ak, av) in zip(bf, af):
         if (bk, bv) == (ak, av):
             continue
-        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, fact_compared) or outage_explains(bk, bv, av, before, after, outage)):
+        if bk == ak and not stepped and (time_explains(bk, bv, av, before, after, fact_compared) or outage_explains(bk, bv, av, before, after, outage)
+                                         or restart_explains(bk, bv, av, before, after, restart_wall_ns, fact_compared)):
             stepped = True
             continue
         return False
