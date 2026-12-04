@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,10 +46,16 @@ func TestMain(m *testing.M) {
 			reapWait = d
 		}
 		if p := os.Getenv("STORMGUEST_TEST_HOLD"); p != "" {
+			holdFor, _ := time.ParseDuration(os.Getenv("STORMGUEST_TEST_HOLD_FOR")) // set: released after it
 			holdIO = func(phase string) {
-				if strings.Contains(phase, p) {
-					blockInKernel(os.Getenv("STORMGUEST_TEST_FIFO"))
+				if !strings.Contains(phase, p) {
+					return
 				}
+				if holdFor > 0 {
+					time.Sleep(holdFor)
+					return
+				}
+				blockInKernel(os.Getenv("STORMGUEST_TEST_FIFO"))
 			}
 		}
 		if os.Getenv("STORMGUEST_TEST_NOKILL") == "1" {
@@ -126,13 +133,26 @@ type run struct {
 
 // supervisor runs this binary as `run` with args, bounded (a supervisor whose
 // kill or reap regressed fails the test, never hangs it), its output in a
-// file (a guest left alive holds no pipe of the test's). A test guest it
-// leaves behind is killed at the test's end.
+// file (a guest left alive holds no pipe of the test's). Every guest it
+// leaves behind, real or synthetic, is killed and joined at the test's end.
 func supervisor(t *testing.T, env []string, args ...string) run {
 	t.Helper()
+	r, timedOut := supervisorWithin(t, 60*time.Second, env, args...)
+	if timedOut {
+		t.Fatalf("the supervisor did not end within 60 s: %s", r.out)
+	}
+	return r
+}
+
+// supervisorWithin is supervisor with its own bound; past it the supervisor
+// is killed and timedOut is true (its guest is left to the cleanup).
+func supervisorWithin(t *testing.T, within time.Duration, env []string, args ...string) (r run, timedOut bool) {
+	t.Helper()
 	tmp := t.TempDir()
-	r := run{ready: filepath.Join(tmp, "ready")}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	r.ready = filepath.Join(tmp, "ready")
+	ledger := argAfter(args, "--ledger")
+	t.Cleanup(func() { killGuestsOf(t, ledger, r.ready) })
+	ctx, cancel := context.WithTimeout(context.Background(), within)
 	defer cancel()
 	out, err := os.Create(filepath.Join(tmp, "out"))
 	if err != nil {
@@ -142,12 +162,11 @@ func supervisor(t *testing.T, env []string, args ...string) run {
 	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"run"}, args...)...)
 	cmd.Env = append(append(os.Environ(), env...), "STORMGUEST_TEST_READY="+r.ready, "STORMGUEST_TEST_FIFO="+filepath.Join(tmp, "hold.fifo"))
 	cmd.Stdout, cmd.Stderr = out, out
-	t.Cleanup(func() { killLeftGuest(r.ready) })
 	err = cmd.Run()
 	b, _ := os.ReadFile(out.Name())
 	r.out = string(b)
 	if ctx.Err() != nil {
-		t.Fatalf("the supervisor did not end within 60 s: %s", r.out)
+		return r, true
 	}
 	var ee *exec.ExitError
 	switch {
@@ -156,7 +175,63 @@ func supervisor(t *testing.T, env []string, args ...string) run {
 	case err != nil:
 		t.Fatal(err)
 	}
-	return r
+	return r, false
+}
+
+func argAfter(args []string, flag string) string {
+	for i, a := range args {
+		if a == flag && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+// guestsOf is every live guest process (its process group) of the ledger:
+// a real or synthetic run-child whose command line names it.
+func guestsOf(ledger string) []int {
+	if ledger == "" {
+		return nil
+	}
+	var pids []int
+	ents, _ := os.ReadDir("/proc")
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == os.Getpid() {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		if err != nil {
+			continue
+		}
+		argv := strings.Split(string(b), "\x00")
+		if len(argv) > 1 && argv[1] == "run-child" && argAfter(argv, "--ledger") == ledger {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+// killGuestsOf kills every guest group of the ledger (and the synthetic
+// guest's, by its handshake) and joins them: a guest that outlives the join
+// bound stops the test binary (t.Fatal would let the next test run beside a
+// guest still writing).
+func killGuestsOf(t *testing.T, ledger, ready string) int {
+	pids := guestsOf(ledger)
+	if pid := guestPID(ready); pid > 0 {
+		pids = append(pids, pid)
+	}
+	for _, pid := range pids {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if len(guestsOf(ledger)) == 0 && (guestPID(ready) == 0 || !alive(guestPID(ready))) {
+			return len(pids)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "FATAL %s: guests of %s still alive 10 s after SIGKILL: stopping the test binary\n", t.Name(), ledger)
+	os.Exit(3)
+	return 0
 }
 
 // guestPID is the test guest's pid from its handshake, or 0.
@@ -167,12 +242,6 @@ func guestPID(ready string) int {
 	}
 	pid, _ := strconv.Atoi(string(b))
 	return pid
-}
-
-func killLeftGuest(ready string) {
-	if pid := guestPID(ready); pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-	}
 }
 
 // alive is whether any process of the group pgid exists.
@@ -330,7 +399,7 @@ func TestASignalledRunIsInterrupted(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	t.Cleanup(func() { _ = cmd.Process.Kill(); killGuestsOf(t, ledger, "") }) // the supervisor, then its real guest, joined
 	time.Sleep(500 * time.Millisecond)
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	done := make(chan error, 1)
@@ -347,5 +416,56 @@ func TestASignalledRunIsInterrupted(t *testing.T) {
 	}
 	if end := lastRecord(t, ledger); end.Kind != stormguest.KindEnd || end.Op != stormguest.EndExited {
 		t.Fatalf("the last record %+v, want the end record", end)
+	}
+}
+
+// The run's bound covers preparation: checks held past it (released before
+// ioWait) end the supervisor not terminal within the bound, and no guest is
+// launched and no ledger written.
+func TestARunBoundSpentInPreparationLaunchesNothing(t *testing.T) {
+	dir, ledger := otherFS(t), filepath.Join(t.TempDir(), "v1.jsonl")
+	start := time.Now()
+	r := supervisor(t, []string{"STORMGUEST_TEST_HOLD=checks", "STORMGUEST_TEST_HOLD_FOR=4s", "STORMGUEST_TEST_CHILD=hang"}, runArgs(dir, ledger, "200ms", "1s")...)
+	if d := time.Since(start); r.code != exitNotTerminal || d >= 4*time.Second {
+		t.Fatalf("exit %d after %v (the hold is 4 s, the bound 1.2 s): %s", r.code, d, r.out)
+	}
+	if guestPID(r.ready) != 0 || len(guestsOf(ledger)) != 0 {
+		t.Fatalf("a guest was launched after the run's bound")
+	}
+	if _, err := os.Stat(ledger); !os.IsNotExist(err) {
+		t.Fatalf("a ledger was written past the bound: %v", err)
+	}
+}
+
+// The guest's launch is inside the bound: a start that has not returned by
+// the deadline ends the supervisor not terminal, with no guest running.
+func TestALaunchPastTheBoundIsNotTerminal(t *testing.T) {
+	dir, ledger := otherFS(t), filepath.Join(t.TempDir(), "v1.jsonl")
+	r := supervisor(t, []string{"STORMGUEST_TEST_HOLD=guest start", "STORMGUEST_TEST_CHILD=hang"}, runArgs(dir, ledger, "200ms", "1s")...)
+	if r.code != exitNotTerminal || !strings.Contains(r.out, "start did not return") {
+		t.Fatalf("exit %d: %s", r.code, r.out)
+	}
+	if guestPID(r.ready) != 0 || len(guestsOf(ledger)) != 0 {
+		t.Fatal("a guest runs although its start was past the bound")
+	}
+	if st, err := os.Stat(ledger); err != nil || st.Size() != 0 {
+		t.Fatalf("the ledger: %v, %v", st, err)
+	}
+}
+
+// The test's own cleanup owns a real guest: a supervisor killed by the
+// test's bound leaves its real guest running (its own group), and the
+// cleanup finds it by its ledger, kills it and joins it.
+func TestTheTestCleanupOwnsARealGuest(t *testing.T) {
+	dir, ledger := otherFS(t), filepath.Join(t.TempDir(), "v1.jsonl")
+	_, timedOut := supervisorWithin(t, 2*time.Second, nil, runArgs(dir, ledger, "60s", "10s")...)
+	if !timedOut {
+		t.Fatal("the control needs the supervisor killed by the test's bound")
+	}
+	if len(guestsOf(ledger)) == 0 {
+		t.Fatal("the control needs the real guest alive after its supervisor")
+	}
+	if n := killGuestsOf(t, ledger, ""); n == 0 || len(guestsOf(ledger)) != 0 {
+		t.Fatalf("killed %d, left %v", n, guestsOf(ledger))
 	}
 }
