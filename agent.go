@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -463,7 +464,10 @@ func (a *Agent) executePhase(ctx context.Context, req *PhaseRequest) PhaseRespon
 		if execErr != nil {
 			ar.Status = StatusFail
 			ar.Error = execErr.Error()
-			if !act.IgnoreError {
+			// A run stop is never ignorable: it ends the batch as a failure.
+			var stop *RunStopError
+			ar.Stopped = errors.As(execErr, &stop)
+			if !act.IgnoreError || ar.Stopped {
 				resp.Results = append(resp.Results, ar)
 				resp.Error = execErr.Error()
 				return resp

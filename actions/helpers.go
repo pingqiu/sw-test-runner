@@ -219,7 +219,7 @@ func (p *prober) finish(action string, res *map[string]string, err *error) {
 	if *err == nil {
 		*err = fmt.Errorf("%s: %w", action, stop)
 	} else {
-		*err = fmt.Errorf("%v; %w", *err, stop)
+		*err = fmt.Errorf("%w; %w", *err, stop)
 	}
 }
 
