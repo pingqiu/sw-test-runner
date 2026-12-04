@@ -368,7 +368,7 @@ func waitRole(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, fmt.Errorf("wait_role: %w", err)
 	}
-	return nil, gaveUp("wait_role", ctx, timeoutCtx, within, tgt.WaitForRole(timeoutCtx, role))
+	return nil, gaveUp("wait_role", ctx, timeoutCtx, within, haWaitRole(tgt, timeoutCtx, role))
 }
 
 func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -384,7 +384,7 @@ func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("wait_lsn: %w", err)
 	}
-	return nil, gaveUp("wait_lsn", ctx, timeoutCtx, within, tgt.WaitForLSN(timeoutCtx, minLSN))
+	return nil, gaveUp("wait_lsn", ctx, timeoutCtx, within, haWaitLSN(tgt, timeoutCtx, minLSN))
 }
 
 func statusAction(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -440,6 +440,12 @@ func startRebuildClient(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 }
 
 // getHATarget looks up the named target from the action context.
+// haWaitRole and haWaitLSN are the HA target's waits (tests stand in their own).
+var (
+	haWaitRole = (*infra.HATarget).WaitForRole
+	haWaitLSN  = (*infra.HATarget).WaitForLSN
+)
+
 func getHATarget(actx *tr.ActionContext, name string) (*infra.HATarget, error) {
 	if name == "" {
 		return nil, fmt.Errorf("target name is required")

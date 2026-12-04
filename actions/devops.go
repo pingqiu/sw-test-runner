@@ -255,7 +255,7 @@ func stopWeed(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 
 // waitClusterReady polls the master until IsLeader is true.
 func waitClusterReady(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-	node, err := GetNode(actx, act.Node)
+	node, err := probeNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("wait_cluster_ready: %w", err)
 	}

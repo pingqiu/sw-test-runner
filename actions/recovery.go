@@ -322,7 +322,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		return nil, fmt.Errorf("poll_shipper_state: host and port params required")
 	}
 
-	node, err := GetNode(actx, act.Node)
+	node, err := probeNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("poll_shipper_state: %w", err)
 	}

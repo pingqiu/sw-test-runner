@@ -62,6 +62,21 @@ func ParseDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
+// probeRunner is what a wait handler's probe runs a command on (a node).
+type probeRunner interface {
+	Run(ctx context.Context, cmd string) (stdout, stderr string, exitCode int, err error)
+}
+
+// probeNode is the node a wait handler's probes run on: the named node
+// (GetNode); tests stand in a runner of their own.
+var probeNode = func(actx *tr.ActionContext, name string) (probeRunner, error) {
+	n, err := GetNode(actx, name)
+	if err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
 // withinContext is a wait handler's own give-up: the step's within param
 // (a duration), the step's ctx when it is not set. The step's timeout is
 // the engine's cap alone and never a handler's wait: within sits below it.

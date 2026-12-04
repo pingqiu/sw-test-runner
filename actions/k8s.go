@@ -20,29 +20,42 @@ func getK8sNode(ctx context.Context, actx *tr.ActionContext, nodeName string) (*
 	if err != nil {
 		return nil, "", err
 	}
+	return node, kubectlOn(ctx, actx, nodeName, node), nil
+}
 
+// getK8sProbe is getK8sNode for a wait handler's probes (probeNode).
+func getK8sProbe(ctx context.Context, actx *tr.ActionContext, nodeName string) (probeRunner, string, error) {
+	node, err := probeNode(actx, nodeName)
+	if err != nil {
+		return nil, "", err
+	}
+	return node, kubectlOn(ctx, actx, nodeName, node), nil
+}
+
+// kubectlOn is the node's kubectl command, found once and cached.
+func kubectlOn(ctx context.Context, actx *tr.ActionContext, nodeName string, node probeRunner) string {
 	cacheKey := "__kubectl_" + nodeName
 	if cached := actx.Vars[cacheKey]; cached != "" {
-		return node, cached, nil
+		return cached
 	}
 
 	// Try kubectl first.
 	_, _, code, _ := node.Run(ctx, "which kubectl 2>/dev/null")
 	if code == 0 {
 		actx.Vars[cacheKey] = "kubectl"
-		return node, "kubectl", nil
+		return "kubectl"
 	}
 
 	// Try k3s kubectl (needs sudo on most installs).
 	_, _, code, _ = node.Run(ctx, "sudo k3s kubectl version --client 2>/dev/null")
 	if code == 0 {
 		actx.Vars[cacheKey] = "sudo k3s kubectl"
-		return node, "sudo k3s kubectl", nil
+		return "sudo k3s kubectl"
 	}
 
 	// Fallback.
 	actx.Vars[cacheKey] = "kubectl"
-	return node, "kubectl", nil
+	return "kubectl"
 }
 
 // RegisterK8sActions registers Kubernetes/operator actions.
@@ -169,7 +182,7 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		return nil, fmt.Errorf("kubectl_wait_condition: condition param required")
 	}
 
-	node, kctl, err := getK8sNode(ctx, actx, act.Node)
+	node, kctl, err := getK8sProbe(ctx, actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_wait_condition: %w", err)
 	}
@@ -349,7 +362,7 @@ func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		return nil, fmt.Errorf("kubectl_rollout_status: resource param required")
 	}
 
-	node, kctl, err := getK8sNode(ctx, actx, act.Node)
+	node, kctl, err := getK8sProbe(ctx, actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
 	}
