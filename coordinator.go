@@ -475,11 +475,13 @@ func (c *Coordinator) runPhaseSequential(ctx context.Context, s *Scenario, phase
 
 // parallelSendSeam and parallelMergeSeam, nil but in tests, run in a
 // parallel phase's worker before its request is built and in its collector
-// after a response is taken in: a test orders them to witness what a
-// request carries.
+// after a response is taken in (with that request's actions and the run's
+// published vars): a test orders them to witness what a request carries,
+// which response is taken in first, and that nothing is published before
+// the phase settles.
 var (
 	parallelSendSeam  func(actions []Action)
-	parallelMergeSeam func()
+	parallelMergeSeam func(actions []Action, published map[string]string)
 )
 
 // runPhaseParallel dispatches all actions to their agents in parallel.
@@ -512,9 +514,10 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 	}
 
 	type groupResult struct {
-		agent string
-		resp  *PhaseResponse
-		err   error
+		agent   string
+		actions []Action
+		resp    *PhaseResponse
+		err     error
 	}
 
 	// The phase's inputs, frozen before any worker starts: every request
@@ -543,7 +546,7 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 				GlobalVars: inputs,
 				Scenario:   s,
 			})
-			results <- groupResult{agent: aw.agent, resp: resp, err: err}
+			results <- groupResult{agent: aw.agent, actions: aw.actions, resp: resp, err: err}
 		}(g)
 	}
 
@@ -573,7 +576,7 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 				outputs[k] = v
 			}
 			if parallelMergeSeam != nil {
-				parallelMergeSeam()
+				parallelMergeSeam(gr.actions, globalVars)
 			}
 			if gr.resp.Error != "" {
 				pr.Status = StatusFail

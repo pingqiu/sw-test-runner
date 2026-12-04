@@ -921,30 +921,56 @@ func TestCoordinatorAgent_ParallelCleanupIsSettleAll(t *testing.T) {
 
 // A parallel phase's requests carry the vars as they stood when the phase
 // began: an output a sibling exported during the phase is never in a later
-// request. The sibling's request is held until the exporting action's
-// response has been taken in (or 1 s, when nothing is taken in before the
-// phase settles).
+// request, and it is published only once the phase settles. The reader's
+// request is built only after the collector has acknowledged taking the
+// exporter's response in; a missed acknowledgement fails the control, it
+// never releases the reader as if the boundary had been crossed.
 func TestCoordinatorAgent_ParallelRequestsCarryThePhasesInputs(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
+	const wait = 10 * time.Second
 	registry := NewRegistry()
+	var exports, reads atomic.Int32
 	registry.RegisterFunc("export", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		exports.Add(1)
 		return map[string]string{"value": "during the phase"}, nil
 	})
 	seen := make(chan string, 2)
 	registry.RegisterFunc("read", TierCore, func(_ context.Context, _ *ActionContext, act Action) (map[string]string, error) {
+		reads.Add(1)
 		seen <- act.Params["seen"]
 		return nil, nil
 	})
-	merged := make(chan struct{}, 4)
-	defer func(s func([]Action), m func()) { parallelSendSeam, parallelMergeSeam = s, m }(parallelSendSeam, parallelMergeSeam)
-	parallelMergeSeam = func() { merged <- struct{}{} }
+	var (
+		mu                sync.Mutex
+		order             []string
+		publishedAtExport = "(exporter never taken in)"
+		missed            bool
+	)
+	exporterIn := make(chan struct{})
+	defer func(s func([]Action), m func([]Action, map[string]string)) {
+		parallelSendSeam, parallelMergeSeam = s, m
+	}(parallelSendSeam, parallelMergeSeam)
+	parallelMergeSeam = func(acts []Action, published map[string]string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, a := range acts {
+			order = append(order, a.Action)
+		}
+		if len(acts) == 1 && acts[0].Action == "export" {
+			publishedAtExport = published["probe"]
+			close(exporterIn)
+		}
+	}
 	parallelSendSeam = func(acts []Action) {
 		if len(acts) == 1 && acts[0].Action == "read" {
 			select {
-			case <-merged:
-			case <-time.After(time.Second):
+			case <-exporterIn:
+			case <-time.After(wait):
+				mu.Lock()
+				missed = true
+				mu.Unlock()
 			}
 		}
 	}
@@ -958,57 +984,129 @@ func TestCoordinatorAgent_ParallelRequestsCarryThePhasesInputs(t *testing.T) {
 	if r.Status != StatusPass {
 		t.Fatalf("status %s error %q", r.Status, r.Error)
 	}
-	<-seen // the normal phase's read
-	if got := <-seen; got != "before the phase" {
-		t.Fatalf("the sibling's request carried probe = %q: a request carries the phase's inputs, not an output of the phase", got)
+	mu.Lock()
+	defer mu.Unlock()
+	if missed {
+		t.Fatalf("no acknowledgement within %s that the exporter's response was taken in before the reader's request: the boundary was not witnessed", wait)
+	}
+	if got := strings.Join(order, ","); got != "export,read" {
+		t.Fatalf("responses taken in as %q: want export,read", got)
+	}
+	if publishedAtExport != "before the phase" {
+		t.Fatalf("published probe = %q when the exporter's response was taken in: nothing is published before the phase settles", publishedAtExport)
+	}
+	if exports.Load() != 1 || reads.Load() != 2 {
+		t.Fatalf("export ran %d, read %d: want 1, 2", exports.Load(), reads.Load())
+	}
+	for i, phase := range []string{"the normal phase's read", "the sibling's request"} {
+		select {
+		case got := <-seen:
+			if got != "before the phase" {
+				t.Fatalf("%s carried probe = %q: a request carries the phase's inputs, not an output of the phase", phase, got)
+			}
+		case <-time.After(wait):
+			t.Fatalf("read %d of 2 (%s) reported nothing within %s", i+1, phase, wait)
+		}
+	}
+	if r.Vars["probe"] != "during the phase" {
+		t.Fatalf("final probe = %q: the export is published once the phase settles", r.Vars["probe"])
 	}
 }
 
 // A parallel phase settles every output before publishing any: identical
-// exports of a key are accepted, conflicting ones FAIL the phase naming the
-// key, whichever response arrives first.
+// exports of a key are published, conflicting ones FAIL the phase naming
+// the key and are never published, whichever response is taken in first.
+// The second action's request is built only after the collector has
+// acknowledged taking the first one's response in, so each twin pins its
+// order; a missed acknowledgement fails the control.
 func TestCoordinatorAgent_ParallelExportsSettle(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")
 	}
+	const wait = 10 * time.Second
 	for _, c := range []struct {
-		name   string
-		a, b   string
-		late   string // the action whose request is held 300 ms
-		passes bool
+		name          string
+		a, b          string
+		first, second string // the collector takes first's response in before second's request is built
+		passes        bool
 	}{
-		{"conflict, a answers first", "x", "y", "export_b", false},
-		{"conflict, b answers first", "x", "y", "export_a", false},
-		{"identical", "same", "same", "export_b", true},
+		{"conflict, a answers first", "x", "y", "export_a", "export_b", false},
+		{"conflict, b answers first", "x", "y", "export_b", "export_a", false},
+		{"identical", "same", "same", "export_a", "export_b", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			registry := NewRegistry()
+			var runs atomic.Int32
 			for name, v := range map[string]string{"export_a": c.a, "export_b": c.b} {
 				v := v
 				registry.RegisterFunc(name, TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+					runs.Add(1)
 					return map[string]string{"value": v}, nil
 				})
 			}
-			defer func(s func([]Action)) { parallelSendSeam = s }(parallelSendSeam)
-			parallelSendSeam = func(acts []Action) {
-				if len(acts) == 1 && acts[0].Action == c.late {
-					time.Sleep(300 * time.Millisecond)
+			var (
+				mu        sync.Mutex
+				order     []string
+				published []string
+				missed    bool
+			)
+			firstIn := make(chan struct{})
+			defer func(s func([]Action), m func([]Action, map[string]string)) {
+				parallelSendSeam, parallelMergeSeam = s, m
+			}(parallelSendSeam, parallelMergeSeam)
+			parallelMergeSeam = func(acts []Action, vars map[string]string) {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, a := range acts {
+					order = append(order, a.Action)
+				}
+				published = append(published, vars["out"])
+				if len(acts) == 1 && acts[0].Action == c.first {
+					close(firstIn)
 				}
 			}
-			r := runCoordScenario(t, registry, nil, []Phase{
+			parallelSendSeam = func(acts []Action) {
+				if len(acts) == 1 && acts[0].Action == c.second {
+					select {
+					case <-firstIn:
+					case <-time.After(wait):
+						mu.Lock()
+						missed = true
+						mu.Unlock()
+					}
+				}
+			}
+			r := runCoordScenario(t, registry, map[string]string{"out": "input"}, []Phase{
 				{Name: "cleanup", Always: true, Parallel: true, Actions: []Action{
 					{Action: "export_a", Node: "n1", SaveAs: "out"},
 					{Action: "export_b", Node: "n1", SaveAs: "out"},
 				}},
 			})
+			mu.Lock()
+			defer mu.Unlock()
+			if missed {
+				t.Fatalf("no acknowledgement within %s that %s's response was taken in before %s's request: the order was not pinned", wait, c.first, c.second)
+			}
+			if got, want := strings.Join(order, ","), c.first+","+c.second; got != want {
+				t.Fatalf("responses taken in as %q: want %q", got, want)
+			}
+			if got := strings.Join(published, ","); got != "input,input" {
+				t.Fatalf("published out at each response taken in: %q, want input,input: nothing is published before the phase settles", got)
+			}
+			if runs.Load() != 2 {
+				t.Fatalf("the exports ran %d times: want 2", runs.Load())
+			}
 			if c.passes {
 				if r.Status != StatusPass || r.Vars["out"] != c.a {
-					t.Fatalf("status %s error %q out %q: identical exports are accepted", r.Status, r.Error, r.Vars["out"])
+					t.Fatalf("status %s error %q out %q: identical exports are published once the phase settles", r.Status, r.Error, r.Vars["out"])
 				}
 				return
 			}
 			if r.Status != StatusFail || !strings.Contains(r.Error, `conflicting parallel output "out"`) {
-				t.Fatalf("status %s error %q out %q: conflicting exports FAIL, named, whatever arrives first", r.Status, r.Error, r.Vars["out"])
+				t.Fatalf("status %s error %q: conflicting exports FAIL, named, whatever is taken in first", r.Status, r.Error)
+			}
+			if r.Vars["out"] != "input" {
+				t.Fatalf("out = %q after a conflicting phase: a conflicting output is never published, the input stays", r.Vars["out"])
 			}
 		})
 	}
