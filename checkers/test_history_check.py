@@ -6682,6 +6682,26 @@ class C5SnapshotOperationRecords(unittest.TestCase):
                       OPDIR + '/sub/op-0000000000000002', OPDIR + '/INDEX.tmp'):
             self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, added]), 'FAIL')
 
+    def test_a_receipt_of_another_incarnation_with_the_same_prefix_fails(self):
+        # the volume's receipts are under 0123abcd + 24 e's; a receipt under 0123abcd + 24 f's (the same
+        # display prefix, another full id) is not the volume's
+        foreign = 'operations/0123abcd' + 'f' * 24 + '-0000000000000001'
+        v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, foreign + '/op-0000000000000002'])
+        self.assert_verdict(v, 'FAIL', 'another full id')
+        v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, foreign + '/INDEX', foreign + '/op-0000000000000001'])
+        self.assert_verdict(v, 'FAIL', 'another full id')
+
+    def test_two_directories_with_the_volumes_prefix_before_cannot_establish_the_owner(self):
+        foreign = 'operations/0123abcd' + 'f' * 24 + '-0000000000000001'
+        v = self.pair(FILES + [OPINDEX, OP1, foreign + '/INDEX'], FILES + [OPINDEX, OP1, foreign + '/INDEX', OP2])
+        self.assert_verdict(v, 'UNKNOWN', 'ownership')
+
+    def test_no_directory_listing_leaves_the_owner_unknown(self):
+        nodirs = dict(WS, dirs=None)
+        del nodirs['dirs']
+        v = self.run_c5(('obs', 'v1', 9, FILES + [OPINDEX, OP1], nodirs), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2], nodirs))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
     def test_other_verbs_keep_the_old_rule(self):
         for verb in ('write', 'delete', 'cut', 'restore'):
             v = self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], (verb, 'v1', NEG, 'refused'))
@@ -6725,8 +6745,10 @@ class C5SnapshotOperationRecordsReview(unittest.TestCase):
         snap = ('snapshot', 'v1', {'name': 's8', 'request': 'v1-s8'}, 'unknown')
         mismatch = (snap, ('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2, OP3], WS))
         self.assert_verdict(self.run_c5(*mismatch), 'UNKNOWN', 'answered neither refused nor ok')
+        # equal count, wrong owner: op-2 may be the lost snapshot's delayed receipt and the refusal's op-3
+        # missing; the count fits but nothing binds op-2 to the refusal: UNKNOWN, never a pass
         fit = (snap, ('obs', 'v1', 9, FILES + [OPINDEX, OP1], WS), SD_REFUSED, ('obs', 'v1', 9, FILES + [OPINDEX, OP1, OP2], WS))
-        self.assert_verdict(self.run_c5(*fit), 'PASS')   # a fit beside it is still explained
+        self.assert_verdict(self.run_c5(*fit), 'UNKNOWN', 'answered neither refused nor ok')
         # without it, the same mismatch is a violation
         self.assert_verdict(self.run_c5(*mismatch[1:]), 'FAIL', 'a VIOLATION')
 
@@ -6821,10 +6843,33 @@ class SnapshotDeletePlacement(unittest.TestCase):
         self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
         self.assertIn('snapshot_delete v1 placed did not', self.text(v))
 
-    def test_gone_took_effect(self):
+    def test_gone_without_retention_evidence_is_not_resolved(self):
+        # the automatic-retention twin: the same names before and after whether this request took effect
+        # or the holder's retention retired s1; nothing recorded excludes retention: not resolved
         v = self.check(['s0', 's1'], ['s0'])
+        self.assertNotEqual(v['C6']['verdict'], 'PASS', v['C6'])
+        self.assertIn('retention', self.text(v))
+        self.assertNotIn('placed took effect', self.text(v))
+
+    def evidenced(self, cls, retention=False):
+        diag = {'snapshots': {'s0': {'Meta': {'Class': ''}}, 's1': {'Meta': {'Class': cls}}}}
+        files = ['HEAD', 'VOLUME'] + (['RETENTION'] if retention else [])
+        before = dict(live(files), snapshots=['s0', 's1'], head_diag=diag)
+        after = dict(live(files), snapshots=['s0'])
+        return hc.check(dump(m2(('obs', 'v1', before), self.BUSY, ('obs', 'v1', after))))
+
+    def test_gone_with_retention_excluded_took_effect(self):
+        # the default policy (no RETENTION entry in either listing) keeps every non-scheduled snapshot of a
+        # HEAD that holds at most 10: s1 (class '') cannot have been retired by retention
+        v = self.evidenced('')
         self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
         self.assertIn('snapshot_delete v1 placed took effect', self.text(v))
+
+    def test_gone_with_retention_possible_is_not_resolved(self):
+        for cls, retention in (('scheduled', False), ('', True)):
+            v = self.evidenced(cls, retention)
+            self.assertNotEqual(v['C6']['verdict'], 'PASS', (cls, retention, v['C6']))
+            self.assertNotIn('placed took effect', self.text(v))
 
     def test_another_name_lost_is_a_third_state(self):
         v = self.check(['s0', 's1'], [])
