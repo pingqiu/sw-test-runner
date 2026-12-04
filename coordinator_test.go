@@ -857,3 +857,57 @@ func TestCoordinatorAgent_CleanupStopOrFailureFailsTheRun(t *testing.T) {
 		})
 	}
 }
+
+// As the engine, coordinator mode disregards ignore_error in an always
+// phase: an ignored cleanup failure cannot qualify a run (agent-dispatched
+// and coordinator-local), and the phase goes on with its next step.
+func TestCoordinatorAgent_CleanupIgnoreErrorDoesNotQualifyTheRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	for name, action := range map[string]string{"agent action": "fail_action", "coordinator-local action": "build_deploy"} {
+		t.Run(name, func(t *testing.T) {
+			registry := NewRegistry()
+			registry.RegisterFunc(action, TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+				return nil, errors.New("cleanup boom")
+			})
+			var m markers
+			m.register(registry, "normal", "cleanup_after")
+			r := runStopScenario(t, registry, []Phase{
+				{Name: "work", Actions: []Action{{Action: "normal", Node: "n1"}}},
+				{Name: "cleanup", Always: true, Actions: []Action{{Action: action, Node: "n1", IgnoreError: true}, {Action: "cleanup_after", Node: "n1"}}},
+			})
+			if r.Status != StatusFail || !strings.Contains(r.Error, "cleanup boom") {
+				t.Errorf("status %s error %q: an ignored cleanup failure still FAILs the run", r.Status, r.Error)
+			}
+			if m.get("normal") != 1 || m.get("cleanup_after") != 1 {
+				t.Errorf("normal %d, the next cleanup step %d: want 1, 1", m.get("normal"), m.get("cleanup_after"))
+			}
+		})
+	}
+}
+
+// A parallel always phase is settle-all on every agent: a failing step
+// does not keep its agent's other steps of the phase from running, and the
+// run FAILs.
+func TestCoordinatorAgent_ParallelCleanupIsSettleAll(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
+	registry := NewRegistry()
+	registry.RegisterFunc("fail_action", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) {
+		return nil, errors.New("cleanup boom")
+	})
+	var m markers
+	m.register(registry, "normal", "cleanup_a", "cleanup_b")
+	r := runStopScenario(t, registry, []Phase{
+		{Name: "work", Actions: []Action{{Action: "normal", Node: "n1"}}},
+		{Name: "cleanup", Always: true, Parallel: true, Actions: []Action{{Action: "fail_action", Node: "n1"}, {Action: "cleanup_a", Node: "n1"}, {Action: "cleanup_b", Node: "n1"}}},
+	})
+	if r.Status != StatusFail || !strings.Contains(r.Error, "cleanup boom") {
+		t.Errorf("status %s error %q: a parallel cleanup failure FAILs the run", r.Status, r.Error)
+	}
+	if m.get("normal") != 1 || m.get("cleanup_a") != 1 || m.get("cleanup_b") != 1 {
+		t.Errorf("normal %d, cleanup_a %d, cleanup_b %d: every step of the parallel cleanup runs once", m.get("normal"), m.get("cleanup_a"), m.get("cleanup_b"))
+	}
+}
