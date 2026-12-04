@@ -5860,14 +5860,17 @@ def rg(recs):
     notes = cov_notes + notes + [Note(s) for s in short]
     capped = _rg_capped(recs)
     coverage['capped'] = capped
-    if f:
-        return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + notes, 'judged': total, 'coverage': coverage}
-    if not samples:
-        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
-                'coverage': coverage}
+    # The read-gap disclosure is computed before any verdict and travels
+    # with every one: a FAIL keeps its precedence and its disclosure.
     coverage['uncovered'] = [u for u, _ in uncovered]
     coverage['unread'] = unread_report
     notes += [Note(t) for t in tolerated]
+    if f:
+        return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + [Note(why) for _, why in uncovered] + notes,
+                'judged': total, 'coverage': coverage}
+    if not samples:
+        return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
+                'coverage': coverage}
     missing = [Coverage('capped: ' + c) for c in capped]
     missing += [Coverage(why) for _, why in uncovered]
     missing += [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
