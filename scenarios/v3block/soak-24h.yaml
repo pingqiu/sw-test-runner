@@ -103,13 +103,16 @@ env:
   step_timeout_seconds: "1800"
   sync_timeout_seconds: "120"
   # The planned duration (no new round after it) and the hard bound above it.
-  # session_seconds covers plan_seconds plus the slack v3_op_session derives
-  # and checks (a round started just before the plan, three steps each to
-  # 1800 s with their kill and wait, and the checkpoint cycle in flight:
-  # 7722 s); the session step's timeout (27h) covers it and the step's own
-  # 600 s; the scenario's timeout (28h) the rest.
+  # session_seconds is plan_seconds plus the slack v3_op_session derives and
+  # checks (a round started just before the plan, three steps each to 1800 s
+  # with their kill and wait, and the checkpoint cycle in flight: 8262 s from
+  # the declared runner deadlines), rounded up to the next 600 s: 86400 +
+  # 8262 = 94662, so 94800. The session step's timeout covers session_seconds
+  # and the step's own 600 s (95400 s), rounded up to the next hour: 27h. The
+  # scenario's timeout is that plus an hour: 28h. The sampler's cap
+  # (sample_duration_seconds) is the session step's timeout: 97200 s.
   plan_seconds: "86400"
-  session_seconds: "94200"
+  session_seconds: "94800"
   # The sampler.
   sample_interval_seconds: "60"
   sample_duration_seconds: "97200"
