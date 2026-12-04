@@ -20,6 +20,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
 // spareNames is n spare names in the run plan's form.
@@ -472,5 +473,51 @@ func TestGenRunRecordsWhichNameHoldsEachSlot(t *testing.T) {
 	}
 	if strings.Contains(fmt.Sprint(records(t, run(""))), "gen_slot") {
 		t.Fatal("a run without spares records gen_slot")
+	}
+}
+
+// The soak's predicted spare use: a seeded dry run of the soak's generator
+// (its pool, spares, blocks, gen_ops and operation weights from
+// soak-24h.yaml, negative share as configured, no faults) against the fake
+// product of run (every ordinary operation ok, the documented refusals
+// refused or unknown) loses at most 75% of the spares over gen_ops, for
+// each of five seeds. The fake loses names faster than the product did
+// (32 names in about 1000-1400 proposals here against 1679 operations in
+// the 47 min soak run), so this is a bound from above.
+func TestSoak24hPredictedSpareUse(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gen tr.Action
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "v3_gen_run" {
+				gen = a
+			}
+		}
+	}
+	env := func(v string) string {
+		if k, ok := strings.CutPrefix(v, "{{ "); ok {
+			return s.Env[strings.TrimSuffix(k, " }}")]
+		}
+		return v
+	}
+	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string { return env(gen.Params[k]) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, _ := strconv.Atoi(env(gen.Params["blocks"]))
+	spares, _ := strconv.Atoi(s.Env["gen_spares"])
+	limit := spares * 3 / 4
+	for seed := uint64(1); seed <= 5; seed++ {
+		_, _, _, g := runSpares(t, GenConfig{Seed: seed, Ops: c.Ops, Pool: c.Pool, Blocks: blocks, Negative: c.Negative, Weights: c.Weights,
+			Spares: spareNames(spares)})
+		lost, drawn := len(g.m.gone), g.Coverage()["drawn"].(int)
+		t.Logf("seed %d: %d names lost over %d drawn operations (%.1f per 1000), %d spares taken, ended %q",
+			seed, lost, drawn, 1000*float64(lost)/float64(drawn), g.m.nextSpare, g.Ended())
+		if g.Ended() != "ops" || lost > limit {
+			t.Errorf("seed %d: %d names lost (limit %d, 75%% of %d spares), ended %q", seed, lost, limit, spares, g.Ended())
+		}
 	}
 }
