@@ -773,6 +773,21 @@ class ProcPeak(unittest.TestCase):
         got = self.peak("read", name="blockmaster")
         self.assertEqual((got["FDCount"], got["Threads"]), (None, None))
 
+    def test_identity_state_owned_absent_or_unread(self):
+        # owned: the identity holds; absent: the owned process is positively
+        # not there (not in the ledger, not the port's listener, its pid
+        # reused); unread: the identity could not be read.
+        self.proc(4242, "777", "Threads:\t3\nVmHWM:\t 10 kB\n")
+        self.assertEqual(self.peak("read")["state"], "owned")
+        self.assertEqual(self.peak("read", name="blockmaster")["state"], "absent")
+        self.assertEqual(self.peak("read", listeners="5555")["state"], "absent")
+        self.assertEqual(self.peak("read", listeners="")["state"], "absent")
+        self.proc(4242, "999", "VmHWM:\t 10 kB\n")
+        self.assertEqual(self.peak("read")["state"], "absent")
+        os.remove(self.ledger)
+        got = self.peak("read")
+        self.assertEqual((got["state"], got["pid"]), ("unread", None))
+
     def test_red_control_no_peak_line_is_null_not_zero(self):
         d = self.proc(4242, "777", "Name:\tx\nVmRSS:\t 5 kB\n")
         got = self.peak("reset")

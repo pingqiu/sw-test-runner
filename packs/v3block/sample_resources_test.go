@@ -108,8 +108,8 @@ func sampleHost() *sampleNode {
 	return &sampleNode{
 		ledger: "100 5 weed-master\n4000 600 blockvolume-b-v01\n4242 777 blockvolume-a-v01\n",
 		procs: map[string]string{
-			"blockvolume-a-v01": `{"pid": 4242, "start": "777", "VmRSSBytes": 30000000, "FDCount": 41, "Threads": 12, "Unread": {}, "why": ""}`,
-			"blockvolume-b-v01": `{"pid": null, "start": null, "FDCount": null, "Threads": null, "Unread": {}, "why": "pid 4000 is not running"}`,
+			"blockvolume-a-v01": `{"pid": 4242, "start": "777", "VmRSSBytes": 30000000, "FDCount": 41, "Threads": 12, "Unread": {}, "why": "", "state": "owned"}`,
+			"blockvolume-b-v01": `{"pid": null, "start": null, "FDCount": null, "Threads": null, "Unread": {}, "why": "pid 4000 is not running", "state": "absent"}`,
 		},
 		metrics: map[string]string{"127.0.0.1:20012": `{"Memory": {"RSSBytes": 29000000, "HeapInuseBytes": 9000000, "HeapSysBytes": 16000000}, "ChunkStats": null, "FormatLevel": 1, "Unread": {}}`},
 		durable: map[string]string{"127.0.0.1:20012": `{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/a-v01/v01.bin", "FrontierKnown": true, "HeadLSN": 900, "RetainedLSN": 860}]}`},
@@ -266,7 +266,7 @@ func TestSampleResourcesAbsentIsNullNotZero(t *testing.T) {
 	node.metrics["127.0.0.1:20012"] = `{"Memory": null, "ChunkStats": null, "FormatLevel": null, "Unread": {"Memory": "/status: timed out"}}`
 	node.durable["127.0.0.1:20012"] = `{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/a-v01/v01.bin", "FrontierKnown": false, "HeadLSN": 0, "RetainedLSN": 0}]}`
 	node.stats = ""
-	node.procs["blockvolume-a-v01"] = `{"pid": 4242, "start": "777", "FDCount": null, "Threads": 12, "Unread": {"FDCount": "fd: permission denied"}, "why": ""}`
+	node.procs["blockvolume-a-v01"] = `{"pid": 4242, "start": "777", "FDCount": null, "Threads": 12, "Unread": {"FDCount": "fd: permission denied"}, "why": "", "state": "owned"}`
 	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -356,7 +356,7 @@ func TestSampleResourcesUnreadableAnswerIsAbsent(t *testing.T) {
 // credited to the identity read first.
 func TestSampleResourcesIdentityRecheckedAfterTheReads(t *testing.T) {
 	node := sampleHost()
-	node.procsAfter = map[string]string{"blockvolume-a-v01": `{"pid": 5151, "start": "901", "FDCount": 9, "Threads": 3, "Unread": {}, "why": ""}`}
+	node.procsAfter = map[string]string{"blockvolume-a-v01": `{"pid": 5151, "start": "901", "FDCount": 9, "Threads": 3, "Unread": {}, "why": "", "state": "owned"}`}
 	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -384,6 +384,58 @@ func TestSampleResourcesIdentityRecheckedAfterTheReads(t *testing.T) {
 	for _, s := range samples(recs, "holder") {
 		if s["holder"] == "blockvolume-a-v01" && (s["rss_bytes"] != float64(29000000) || s["crossed"] != false) {
 			t.Errorf("an unchanged identity: %v", s)
+		}
+	}
+}
+
+// Each sample says what the sampler saw (state) and which values it could
+// not read (unread): a holder active (its identity holds), stopped (its
+// owned process positively not there) or unread (its identity not read);
+// a volume active (its store directory listed), absent (none) or unread.
+// A value null for a positive reason (the WAL's frontier not known, a
+// replacement between the reads) is not unread.
+func TestSampleResourcesStatesAndUnreadValues(t *testing.T) {
+	node := sampleHost()
+	node.metrics["127.0.0.1:20012"] = `{"Memory": null, "ChunkStats": null, "FormatLevel": null, "Unread": {"Memory": "/status: timed out"}}`
+	node.durable["127.0.0.1:20012"] = `{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/a-v01/v01.bin", "FrontierKnown": false, "HeadLSN": 0, "RetainedLSN": 0}]}`
+	node.dirs["v02"] = "not json"
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := map[string]map[string]any{}
+	for _, s := range samples(recs, "holder") {
+		by[fmt.Sprint(s["holder"])] = s
+	}
+	for _, s := range samples(recs, "volume") {
+		by[fmt.Sprint(s["volume"])] = s
+	}
+	a, b := by["blockvolume-a-v01"], by["blockvolume-b-v01"]
+	if a["state"] != "active" || b["state"] != "stopped" {
+		t.Fatalf("states a %v b %v", a["state"], b["state"])
+	}
+	if got := fmt.Sprint(a["unread"]); got != "[heap_inuse_bytes heap_sys_bytes rss_bytes]" {
+		t.Errorf("a unread %s, want the memory only (the frontier not known is no read failure)", got)
+	}
+	if by["v01"]["state"] != "active" || by["v02"]["state"] != "unread" {
+		t.Errorf("volumes v01 %v v02 %v", by["v01"]["state"], by["v02"]["state"])
+	}
+	// A volume with no store directory is absent; a holder whose identity
+	// could not be read is unread.
+	node = sampleHost()
+	node.procs["blockvolume-a-v01"] = `{"pid": null, "start": null, "Unread": {}, "why": "ledger: permission denied", "state": "unread"}`
+	_, recs, err = sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range samples(recs, "holder") {
+		if s["holder"] == "blockvolume-a-v01" && s["state"] != "unread" {
+			t.Errorf("identity unread: state %v", s["state"])
+		}
+	}
+	for _, s := range samples(recs, "volume") {
+		if s["volume"] == "v02" && s["state"] != "absent" {
+			t.Errorf("no store directory: state %v", s["state"])
 		}
 	}
 }

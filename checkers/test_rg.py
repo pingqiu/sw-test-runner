@@ -33,25 +33,34 @@ class RGHist:
                    'volume': result.get('volume'), 'result': dict(result, kind=kind)})
         return self
 
-    def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), **series):
+    def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, **series):
         """series: name -> f(hours) -> value (None: not measured); names
-        rss, heap, fds, threads, wal, objects, allocated, apparent."""
+        rss, heap, fds, threads, wal, objects, allocated, apparent.
+        per_owner: holder or volume -> {name: f} over series for that owner
+        alone, and the sample's own fields ('state', 'pid', ...) as f."""
+        per_owner = per_owner or {}
+        owner = [None]
+
         def val(name, t, default):
-            f = series.get(name)
+            f = per_owner.get(owner[0], {}).get(name, series.get(name))
             return default if f is None else f(t)
         n = int(hours * 60 / every_min)
         for i in range(n + 1):
             t = i * every_min / 60.0
             ns = int(t * H) + 1000
             for h in holders:
-                self.sample(ns, 'holder', {'holder': h, 'volume': 'v01', 'pid': 4242, 'start': '777',
+                owner[0] = h
+                extra = {k: f(t) for k, f in per_owner.get(h, {}).items() if k in ('state', 'pid', 'start', 'unread')}
+                self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'pid': 4242, 'start': '777',
                                            'rss_bytes': val('rss', t, 40 * MiB), 'heap_inuse_bytes': val('heap', t, 10 * MiB),
                                            'heap_sys_bytes': 16 * MiB, 'fds': val('fds', t, 40), 'threads': val('threads', t, 12),
                                            'wal_retained_lsns': val('wal', t, sawtooth(t)),
                                            'store_apparent_bytes': val('apparent', t, 512 * MiB),
-                                           'store_allocated_bytes': val('allocated', t, 300 * MiB), 'absent': {}})
+                                           'store_allocated_bytes': val('allocated', t, 300 * MiB), 'absent': {}}, **extra))
             for v in volumes:
-                self.sample(ns, 'volume', {'volume': v, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}})
+                owner[0] = v
+                extra = {k: f(t) for k, f in per_owner.get(v, {}).items() if k in ('state', 'unread')}
+                self.sample(ns, 'volume', dict({'volume': v, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}}, **extra))
         return self
 
     def end(self):
@@ -319,3 +328,52 @@ class RGLifetimes(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RGOwnerObligations(unittest.TestCase):
+    """Every lifetime the sampler saw active owes its evidence: one owner's
+    complete series is no proof for another's. Positively stopped or absent
+    owners owe nothing; an owner whose values or identity went unread is
+    uncovered (UNKNOWN) beyond RG_MAX_UNREAD_FRACTION of its samples."""
+
+    base = RGRefined.base
+    holders = ('blockvolume-a-v01', 'blockvolume-b-v02')
+    unread_memory = {'rss': lambda t: None, 'heap': lambda t: None, 'unread': lambda t: ['heap_inuse_bytes', 'rss_bytes']}
+
+    def run_with(self, per_owner, volumes=('v01',)):
+        return rg(RGHist().run(24, holders=self.holders, volumes=volumes, per_owner=per_owner, **self.base).end())
+
+    def test_red_an_active_holder_with_unread_memory_is_unknown(self):
+        # a-v01 complete and bounded; b-v02 active (its identity read), its memory never read.
+        v = self.run_with({'blockvolume-b-v02': dict(self.unread_memory, state=lambda t: 'active')})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('blockvolume-b-v02 pid 4242 start 777', ' '.join(v['findings']))
+        self.assertIn('rss_bytes', ' '.join(v['findings']))
+
+    def test_a_positively_stopped_holder_owes_nothing(self):
+        stopped = {k: (lambda t: None) for k in ('rss', 'heap', 'fds', 'threads', 'wal', 'allocated', 'apparent', 'pid', 'start')}
+        v = self.run_with({'blockvolume-b-v02': dict(stopped, state=lambda t: 'stopped')})
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_a_holder_whose_identity_went_unread_is_unknown(self):
+        unread = {k: (lambda t: None) for k in ('rss', 'heap', 'fds', 'threads', 'wal', 'allocated', 'apparent', 'pid', 'start')}
+        v = self.run_with({'blockvolume-b-v02': dict(unread, state=lambda t: 'unread')})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('blockvolume-b-v02', ' '.join(v['findings']))
+
+    def test_a_few_unread_samples_are_tolerated_many_are_not(self):
+        # Unread in 1 sample of 289 (about 0.3%): covered; in every fourth (25%): uncovered.
+        few = {'rss': lambda t: None if abs(t - 12) < 0.01 else 40 * MiB, 'unread': lambda t: ['rss_bytes'] if abs(t - 12) < 0.01 else [],
+               'state': lambda t: 'active'}
+        self.assertEqual(self.run_with({'blockvolume-b-v02': few})['verdict'], 'PASS')
+        many = {'rss': lambda t: None if int(t * 12) % 4 == 0 else 40 * MiB, 'unread': lambda t: ['rss_bytes'] if int(t * 12) % 4 == 0 else [],
+                'state': lambda t: 'active'}
+        v = self.run_with({'blockvolume-b-v02': many})
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+
+    def test_red_a_volume_whose_listing_went_unread_is_unknown_an_absent_one_owes_nothing(self):
+        v = self.run_with({'v02': {'objects': lambda t: None, 'state': lambda t: 'unread'}}, volumes=('v01', 'v02'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('v02', ' '.join(v['findings']))
+        v = self.run_with({'v02': {'objects': lambda t: None, 'state': lambda t: 'absent'}}, volumes=('v01', 'v02'))
+        self.assertEqual(v['verdict'], 'PASS', v)
