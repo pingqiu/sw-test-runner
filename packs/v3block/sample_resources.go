@@ -17,7 +17,8 @@ package v3block
 //     FrontierKnown: the product exposes the WAL's occupancy as LSNs, its
 //     ring is a fixed region of the store file); and its store file (the
 //     durable status's Path) and the sidecars .chunkmap and .chunkpresence:
-//     apparent bytes and allocated bytes (st_blocks x 512);
+//     apparent bytes and allocated bytes (st_blocks x 512), and the store
+//     filesystem's block size (statfs: stat -f %S), the store cap's slack;
 //   - per volume: the objects under its store directory (<name>-<layout8>
 //     under the chunk path, through the filer's listing), null when the
 //     volume has no directory (not created, or deleted).
@@ -356,7 +357,7 @@ func (s *sampler) observe(vol string, res map[string]any) error {
 // sampleFields are a holder sample's values: each present, or null with
 // its why in absent.
 var sampleFields = []string{"pid", "start", "fds", "threads", "rss_bytes", "heap_inuse_bytes", "heap_sys_bytes", "wal_retained_lsns",
-	"store_path", "store_apparent_bytes", "store_allocated_bytes"}
+	"store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes"}
 
 func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[string]any {
 	res := map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume, "state": "unread"}
@@ -467,7 +468,7 @@ func (s *sampler) holder(ctx context.Context, tick int, h sampleHolder) map[stri
 
 // sampleEndpointFields are the values a holder sample reads from its
 // endpoints (its status, its durable status, its store files' stat).
-var sampleEndpointFields = []string{"rss_bytes", "heap_inuse_bytes", "heap_sys_bytes", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes"}
+var sampleEndpointFields = []string{"rss_bytes", "heap_inuse_bytes", "heap_sys_bytes", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes"}
 
 // endpoints reads a holder's memory from its status, its WAL's retained
 // span and store file from its durable status, and the store files' sizes.
@@ -504,10 +505,10 @@ func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, re
 	}
 	switch {
 	case err != nil || code != 0:
-		miss(fmt.Sprintf("durable status: exit %d %v %s", code, err, firstLine(stderr)), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes")
+		miss(fmt.Sprintf("durable status: exit %d %v %s", code, err, firstLine(stderr)), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
 		return
 	case json.Unmarshal([]byte(stdout), &d) != nil:
-		miss("durable status: unreadable answer", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes")
+		miss("durable status: unreadable answer", "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
 		return
 	}
 	var vs []int
@@ -517,7 +518,7 @@ func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, re
 		}
 	}
 	if len(vs) != 1 {
-		miss(fmt.Sprintf("durable status: %d entries for %s", len(vs), h.volume), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes")
+		miss(fmt.Sprintf("durable status: %d entries for %s", len(vs), h.volume), "wal_retained_lsns", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
 		return
 	}
 	v := d.Volumes[vs[0]]
@@ -532,7 +533,7 @@ func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, re
 		set("wal_retained_lsns", *v.HeadLSN-*v.RetainedLSN)
 	}
 	if !strings.HasPrefix(v.Path, "/") {
-		miss("durable status: no store path", "store_path", "store_apparent_bytes", "store_allocated_bytes")
+		miss("durable status: no store path", "store_path", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
 		return
 	}
 	set("store_path", v.Path)
@@ -557,7 +558,14 @@ func (s *sampler) endpoints(ctx context.Context, node runner, h sampleHolder, re
 		set("store_apparent_bytes", sz[0])
 		set("store_allocated_bytes", sz[1])
 	} else {
-		miss("stat: the store file was not read", "store_apparent_bytes", "store_allocated_bytes")
+		miss("stat: the store file was not read", "store_apparent_bytes", "store_allocated_bytes", "store_block_bytes")
+	}
+	// The store filesystem's block size (statfs): the store cap's one-block slack.
+	stdout, stderr, code, err = s.run(ctx, node, "stat -f -c %S -- "+shellQuote(v.Path))
+	if b, perr := strconv.ParseUint(strings.TrimSpace(stdout), 10, 64); err == nil && code == 0 && perr == nil && b > 0 {
+		set("store_block_bytes", b)
+	} else {
+		miss(fmt.Sprintf("stat -f: the store filesystem's block size was not read (exit %d %v %s)", code, err, firstLine(stderr)), "store_block_bytes")
 	}
 	sidecars := map[string]any{}
 	for _, side := range []string{"chunkmap", "chunkpresence"} {
