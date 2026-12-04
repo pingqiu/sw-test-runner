@@ -621,26 +621,34 @@ type fakeOp struct {
 // the CLI's remote_unavailable quotes the operations URL it was polling,
 // unless noHandle (then it quotes nothing).
 type productSnaps struct {
-	exist     map[string]bool
-	ops       map[string]*fakeOp // "volume/request id" -> its operation
-	deps      map[string]bool
-	lost      map[string]bool
-	delay     int             // ticks a lost create stays running before it publishes
-	refuse    map[string]bool // lost creates that end refused instead of publishing
-	noHandle  bool            // lost answers quote no operations URL
-	badTarget map[string]bool // the receipt of these names names another volume id
-	stuck     map[string]bool // deletes of these names are not answered
-	downAll   bool            // no delete is answered
-	limit     int
-	refused   int // creates refused at the limit
-	reposts   int // creates sent again for a request id already admitted
-	tick      int
-	seq       int
+	exist       map[string]bool
+	ops         map[string]*fakeOp // "volume/request id" -> its operation
+	deps        map[string]bool
+	lost        map[string]bool
+	delay       int               // ticks a lost create stays running before it publishes
+	refuseDelay int               // ticks a lost create in refuse stays running before its refusal
+	refuse      map[string]bool   // lost creates that end refused instead of publishing
+	noHandle    bool              // lost answers quote no operations URL
+	badTarget   map[string]bool   // the receipt of these names names another volume id
+	badID       map[string]bool   // the receipt of these names names another operation id
+	badVerb     map[string]bool   // the receipt of these names names another verb
+	stale       map[string]bool   // the lost answer of these names quotes a stale handle (another sequence)
+	readFail    map[string]int    // receipt reads of these names that fail before one is answered
+	failMode    map[string]string // how they fail: transport, 404, 500, malformed or truncated
+	stuck       map[string]bool   // deletes of these names are not answered
+	downAll     bool              // no delete is answered
+	limit       int
+	refused     int // creates refused at the limit
+	reposts     int // creates sent again for a request id already admitted
+	tick        int
+	seq         int
 }
 
 const fakeVID = "6ea908d055b9af0c78fd2e43d3d9e985"
 
-func opKey(name string) string { return "v001/v001-" + name }
+// opKey is a create's durable lookup key, as the product reads it: its
+// volume, its request id and its verb.
+func opKey(name string) string { return "v001/v001-" + name + "/create" }
 
 func (p *productSnaps) held() int {
 	n := len(p.exist)
@@ -668,7 +676,11 @@ func (p *productSnaps) advance() {
 
 func (p *productSnaps) Run(_ context.Context, cmd string) (string, string, int, error) {
 	if strings.HasPrefix(cmd, "curl ") && strings.Contains(cmd, "/chunk/operations?") {
-		return p.receipt(cmd), "", 0, nil
+		out, err := p.receipt(cmd)
+		if err != nil {
+			return "", "", 28, err
+		}
+		return out, "", 0, nil
 	}
 	if !strings.Contains(cmd, "ops chunk snapshot") {
 		return "", "", 0, nil
@@ -697,7 +709,7 @@ func (p *productSnaps) Run(_ context.Context, cmd string) (string, string, int, 
 	}
 	op.state = "running"
 	if p.refuse[name] {
-		op.refuseAt = p.tick + max(p.delay, 1)
+		op.refuseAt = p.tick + max(p.refuseDelay, 1)
 	} else {
 		op.publish = p.tick + p.delay
 		if p.delay == 0 {
@@ -707,8 +719,12 @@ func (p *productSnaps) Run(_ context.Context, cmd string) (string, string, int, 
 	}
 	msg := "context deadline exceeded"
 	if !p.noHandle {
+		seq := op.sequence
+		if p.stale[name] {
+			seq += 100 // a handle of another incarnation
+		}
 		msg = fmt.Sprintf(`Get \"http://127.0.0.1:20012/chunk/operations?instance=%s&request_id=v001-%s&sequence=%d&verb=create&volume=v001&volume_id=%s\": context deadline exceeded`,
-			op.instance, name, op.sequence, fakeVID)
+			op.instance, name, seq, fakeVID)
 	}
 	return timed(`{"code":"remote_unavailable","message":"`+msg+`"}`, 1)
 }
@@ -716,20 +732,42 @@ func (p *productSnaps) Run(_ context.Context, cmd string) (string, string, int, 
 // receipt answers a status read: the operation by its handle (request id,
 // instance, sequence, volume id), its body then the HTTP status alone on the
 // last line.
-func (p *productSnaps) receipt(cmd string) string {
+func (p *productSnaps) receipt(cmd string) (string, error) {
 	p.advance()
 	raw := cmd[strings.Index(cmd, "/chunk/operations?")+len("/chunk/operations?"):]
 	raw = strings.TrimRight(raw, "'")
 	q, _ := url.ParseQuery(raw)
-	op := p.ops[q.Get("volume")+"/"+q.Get("request_id")]
+	op := p.ops[q.Get("volume")+"/"+q.Get("request_id")+"/"+q.Get("verb")]
+	if op != nil && p.readFail[op.name] > 0 {
+		p.readFail[op.name]--
+		switch p.failMode[op.name] {
+		case "transport":
+			return "", fmt.Errorf("ssh: connection reset")
+		case "404":
+			return `{"code":"operation_not_found","message":"snapshot operation is not retained"}` + "\n404", nil
+		case "500":
+			return `{"code":"internal","message":"catalog read failed"}` + "\n500", nil
+		case "malformed":
+			return "<html>bad gateway</html>\n200", nil
+		case "truncated":
+			return `{"operation_id":"v001-` + op.name + `","tar` + "\n200", nil
+		}
+	}
 	if op == nil || q.Get("instance") != op.instance || q.Get("sequence") != strconv.Itoa(op.sequence) || q.Get("volume_id") != fakeVID {
-		return `{"code":"operation_not_found","message":"snapshot operation is not retained"}` + "\n404"
+		return `{"code":"operation_handle_mismatch","message":"operation handle does not match the retained incarnation"}` + "\n404", nil
 	}
-	target := fakeVID
+	id, verb, target, state := q.Get("request_id"), "create", fakeVID, op.state
+	// Another operation's receipt: terminal, while this create may still run.
 	if p.badTarget[op.name] {
-		target = "0000000000000000000000000000beef"
+		target, state = "0000000000000000000000000000beef", "refused"
 	}
-	return fmt.Sprintf(`{"operation_id":%q,"target":%q,"verb":"create","state":%q}`, q.Get("request_id"), target, op.state) + "\n200"
+	if p.badID[op.name] {
+		id, state = "v001-st999999", "refused"
+	}
+	if p.badVerb[op.name] {
+		verb, state = "delete", "refused"
+	}
+	return fmt.Sprintf(`{"operation_id":%q,"target":%q,"verb":%q,"state":%q}`, id, target, verb, state) + "\n200", nil
 }
 
 func (p *productSnaps) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
@@ -751,7 +789,8 @@ func (p *productSnaps) delete(name string) (string, string) {
 
 func newProduct() *productSnaps {
 	return &productSnaps{exist: map[string]bool{}, ops: map[string]*fakeOp{}, deps: map[string]bool{}, lost: map[string]bool{},
-		refuse: map[string]bool{}, badTarget: map[string]bool{}, stuck: map[string]bool{}, limit: 10}
+		refuse: map[string]bool{}, badTarget: map[string]bool{}, badID: map[string]bool{}, badVerb: map[string]bool{}, stale: map[string]bool{},
+		readFail: map[string]int{}, failMode: map[string]string{}, stuck: map[string]bool{}, limit: 10}
 }
 
 // driveProduct runs turns of the driver on volume 0 against p, checking after
@@ -824,7 +863,7 @@ func TestStormUnresolvedSnapshotsHoldTheirSlotUntilTheirReceipt(t *testing.T) {
 		p := newProduct()
 		p.lost = map[string]bool{"st000005": true, "st000006": true}
 		p.refuse = map[string]bool{"st000005": true}
-		p.delay = 3
+		p.delay, p.refuseDelay = 3, 3
 		p.stuck = map[string]bool{"st000006": true} // its delete is not answered: it stays counted after its receipt
 		r := newRun(p)
 		driveProduct(t, r, p, 20)
@@ -850,6 +889,52 @@ func TestStormUnresolvedSnapshotsHoldTheirSlotUntilTheirReceipt(t *testing.T) {
 		driveProduct(t, r, p, 30)
 		if snapNames(r.maybe[0]) != "st000004,st000007" || p.refused != 0 {
 			t.Fatalf("unresolved %s, refused %d", snapNames(r.maybe[0]), p.refused)
+		}
+	})
+	t.Run("a terminal receipt that is not this create's, while it runs", func(t *testing.T) {
+		// The read answers another operation's terminal receipt (another id,
+		// verb or target), or the handle is stale (another incarnation): the
+		// running original keeps its reservation, never freed nor deleted. The
+		// twin before it, whose own receipt is refused, is freed.
+		for _, mode := range []string{"id", "verb", "target", "stale"} {
+			t.Run(mode, func(t *testing.T) {
+				p := newProduct()
+				p.lost = map[string]bool{"st000003": true, "st000004": true}
+				p.refuse = map[string]bool{"st000003": true}
+				p.delay = 1000 // st000004 runs through the whole test
+				switch mode {
+				case "id":
+					p.badID["st000004"] = true
+				case "verb":
+					p.badVerb["st000004"] = true
+				case "target":
+					p.badTarget["st000004"] = true
+				case "stale":
+					p.stale["st000004"] = true
+				}
+				r := newRun(p)
+				driveProduct(t, r, p, 20)
+				if snapNames(r.maybe[0]) != "st000004" || r.counts["snapshot_settle/refused"] != 1 || r.counts["snapshot_settle/ok"] != 0 || p.refused != 0 {
+					t.Fatalf("unresolved %s, counts %v, refused %d", snapNames(r.maybe[0]), r.counts, p.refused)
+				}
+			})
+		}
+	})
+	t.Run("receipt reads that fail while the create runs, then answer", func(t *testing.T) {
+		// Each failure keeps the reservation; the later matching receipt
+		// (succeeded) settles it, and the snapshot is then deleted.
+		for _, mode := range []string{"transport", "404", "500", "malformed", "truncated"} {
+			t.Run(mode, func(t *testing.T) {
+				p := newProduct()
+				p.lost = map[string]bool{"st000004": true}
+				p.delay = 8
+				p.readFail["st000004"], p.failMode["st000004"] = 3, mode
+				r := newRun(p)
+				driveProduct(t, r, p, 30)
+				if len(r.maybe[0]) != 0 || r.counts["snapshot_settle/ok"] != 1 || p.exist["st000004"] || p.readFail["st000004"] != 0 || p.refused != 0 {
+					t.Fatalf("unresolved %s, counts %v, failures left %d, refused %d", snapNames(r.maybe[0]), r.counts, p.readFail["st000004"], p.refused)
+				}
+			})
 		}
 	})
 	t.Run("unresolved snapshots whose deletes are stuck", func(t *testing.T) {
