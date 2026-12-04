@@ -27,6 +27,10 @@ type sampleNode struct {
 	// endpoint reads).
 	procsAfter map[string]string
 	procCalls  map[string]int
+	// stall makes every command but the ledger's read block until its
+	// context ends; cancelled counts the commands the sampler cancelled.
+	stall     bool
+	cancelled int
 	metrics map[string]string // status addr -> holder_metrics.py's answer (JSON)
 	durable map[string]string // status addr -> /status/durable (JSON)
 	stats   string            // stat's answer for the store files
@@ -38,6 +42,13 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 	n.mu.Lock()
 	n.cmds = append(n.cmds, cmd)
 	n.mu.Unlock()
+	if n.stall && !strings.HasPrefix(cmd, "cat ") {
+		<-ctx.Done()
+		n.mu.Lock()
+		n.cancelled++
+		n.mu.Unlock()
+		return "", "", -1, ctx.Err()
+	}
 	arg := func(set map[string]string) (string, bool) {
 		for k, v := range set {
 			if strings.Contains(cmd, " "+k+" ") || strings.HasSuffix(cmd, " "+k) || strings.Contains(cmd, "/"+k+"?") || strings.Contains(cmd, "//"+k+"/") {
@@ -123,7 +134,11 @@ func sampleRun(t *testing.T, node *sampleNode, params map[string]string, pre fun
 	t.Helper()
 	defer func(n func(*tr.ActionContext, string) (runner, error)) { opNode = n }(opNode)
 	opNode = func(*tr.ActionContext, string) (runner, error) { return node, nil }
-	ticks := make(chan time.Time)
+	ticks := make(chan time.Time, 1)
+	if params["_queued"] != "" {
+		// A tick already queued when the first sweep ends (a sweep longer than its interval).
+		ticks <- time.Now()
+	}
 	defer func(f func(time.Duration) (<-chan time.Time, func())) { sampleTicks = f }(sampleTicks)
 	var asked time.Duration
 	sampleTicks = func(d time.Duration) (<-chan time.Time, func()) { asked = d; return ticks, func() {} }
@@ -159,6 +174,9 @@ func sampleRun(t *testing.T, node *sampleNode, params map[string]string, pre fun
 	}
 	full := map[string]string{"interval_seconds": "60", "duration_seconds": "3600", "until": "gen_coverage session_end"}
 	for k, v := range params {
+		if strings.HasPrefix(k, "_") {
+			continue
+		}
 		if v == "-" {
 			delete(full, k)
 		} else {
@@ -437,5 +455,57 @@ func TestSampleResourcesStatesAndUnreadValues(t *testing.T) {
 		if s["volume"] == "v02" && s["state"] != "absent" {
 			t.Errorf("no store directory: state %v", s["state"])
 		}
+	}
+}
+
+// The step's duration bounds every read: a sweep has a work budget (its
+// interval), checked between sources; a source not reached within it is
+// recorded unread with why, never read late, and a read still running at
+// the budget is cancelled and credits nothing. A stalled host cannot hold
+// the step past its duration.
+func TestSampleResourcesSweepBudget(t *testing.T) {
+	node := sampleHost()
+	node.stall = true
+	start := time.Now()
+	_, recs, err := sampleRun(t, node, map[string]string{"interval_seconds": "1", "duration_seconds": "2", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if el := time.Since(start); el > 4*time.Second {
+		t.Fatalf("the step ran %v past its 2 s duration", el)
+	}
+	end := sessionLast(t, recs, "resource_sampling_end")
+	if end["sweeps_overran"] == nil || end["sweeps_overran"].(float64) < 1 || end["sweep_max_ns"] == nil {
+		t.Errorf("end %v: an overrun sweep and the sweeps' cost recorded", end)
+	}
+	budget := 0
+	for _, kind := range []string{"holder", "volume"} {
+		for _, s := range samples(recs, kind) {
+			if s["state"] != "unread" {
+				t.Errorf("%s sample %v: a stalled read credited", kind, s)
+			}
+			if strings.Contains(fmt.Sprint(s["absent"]), "budget") {
+				budget++
+			}
+		}
+	}
+	if budget == 0 {
+		t.Error("no source recorded as not read within the sweep's budget")
+	}
+	if node.cancelled == 0 {
+		t.Error("no stalled command was cancelled at the budget")
+	}
+}
+
+// A tick that queued while a sweep ran over its interval does not start the
+// next sweep at once: it is skipped (counted), and the next sweep waits for
+// its own tick.
+func TestSampleResourcesNoBackToBackSweeps(t *testing.T) {
+	_, recs, err := sampleRun(t, sampleHost(), map[string]string{"duration_seconds": "1", "until": "-", "_queued": "1"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end := sessionLast(t, recs, "resource_sampling_end"); end["samples"] != float64(1) || end["skipped_ticks"] != float64(1) {
+		t.Fatalf("end %v: one sweep, the queued tick skipped", end)
 	}
 }
