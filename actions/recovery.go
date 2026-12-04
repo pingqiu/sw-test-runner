@@ -3,6 +3,7 @@ package actions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -93,7 +94,13 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	}
 
 	start := time.Now()
-	deadline := time.After(timeout)
+	// Every probe runs under within (probeWithin): a lookup still running
+	// when within ends is abandoned, its answer never a recovery.
+	wctx, wcancel := context.WithTimeout(ctx, timeout)
+	defer wcancel()
+	lookup := func() (*blockapi.VolumeInfo, error) {
+		return probeWithin(wctx, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -105,7 +112,7 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	sawFailover := false
 
 	// Initial state probe (may fail if volume server is down).
-	if info, err := client.LookupVolume(ctx, name); err == nil {
+	if info, err := lookup(); err == nil {
 		lastState = classifyVolumeState(info)
 		lastPrimary = info.VolumeServer
 	} else {
@@ -118,7 +125,10 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 
 	for {
 		select {
-		case <-deadline:
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("measure_recovery: context cancelled")
+			}
 			profile.DurationMs = time.Since(start).Milliseconds()
 			profile.PollCount++
 			if !degradedStart.IsZero() {
@@ -128,18 +138,15 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 
 			actx.Log("  measure_recovery: TIMEOUT after %dms (%d polls) path=%s",
 				profile.DurationMs, profile.PollCount, profile.Path)
-			return nil, fmt.Errorf("measure_recovery: %q not healthy after %s (%d polls, path=%s)",
+			return nil, fmt.Errorf("measure_recovery: %q not healthy after %s (within; %d polls, path=%s)",
 				name, timeout, profile.PollCount, profile.Path)
-
-		case <-ctx.Done():
-			return nil, fmt.Errorf("measure_recovery: context cancelled")
 
 		case <-ticker.C:
 			profile.PollCount++
 			now := time.Now()
 			elapsed := now.Sub(start).Milliseconds()
 
-			info, err := client.LookupVolume(ctx, name)
+			info, err := lookup()
 			if err != nil {
 				newState := "unreachable"
 				if newState != lastState {
@@ -343,14 +350,24 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	}
 
 	start := time.Now()
-	deadline := time.After(timeout)
+	// Every probe runs under within (runWithin): a curl still running when
+	// within ends is abandoned, its answer never a state.
+	wctx, wcancel := context.WithTimeout(ctx, timeout)
+	defer wcancel()
+	deadline := wctx.Done()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		// Query the debug endpoint via SSH curl.
 		cmd := fmt.Sprintf("curl -s http://%s:%s/debug/block/shipper 2>&1", host, port)
-		stdout, _, code, err := node.Run(ctx, cmd)
+		stdout, _, code, err := runWithin(wctx, node, cmd)
+		if errors.Is(err, errWithinEnded) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) waiting for %q", timeout, expectedState)
+		}
 		if err != nil || code != 0 {
 			if expectedState == "" {
 				return nil, fmt.Errorf("poll_shipper_state: curl failed: code=%d err=%v", code, err)
@@ -358,7 +375,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			// Waiting mode: VS might not be up yet, keep polling.
 			select {
 			case <-deadline:
-				return nil, fmt.Errorf("poll_shipper_state: timeout waiting for %s (VS unreachable)", expectedState)
+				return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) waiting for %s (VS unreachable)", timeout, expectedState)
 			case <-ticker.C:
 				continue
 			case <-ctx.Done():
@@ -373,7 +390,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			}
 			select {
 			case <-deadline:
-				return nil, fmt.Errorf("poll_shipper_state: timeout (bad JSON)")
+				return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) (bad JSON)", timeout)
 			case <-ticker.C:
 				continue
 			case <-ctx.Done():
@@ -399,7 +416,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			}
 			select {
 			case <-deadline:
-				return nil, fmt.Errorf("poll_shipper_state: timeout (volume not found)")
+				return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) (volume not found)", timeout)
 			case <-ticker.C:
 				continue
 			case <-ctx.Done():
@@ -440,8 +457,8 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 
 		select {
 		case <-deadline:
-			return nil, fmt.Errorf("poll_shipper_state: timeout waiting for %s (last=%s)",
-				expectedState, shipperState)
+			return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) waiting for %s (last=%s)",
+				timeout, expectedState, shipperState)
 		case <-ticker.C:
 			continue
 		case <-ctx.Done():
@@ -517,7 +534,9 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	}
 
 	start := time.Now()
-	deadline := time.After(timeout)
+	// Every probe runs under within (probeWithin).
+	wctx, wcancel := context.WithTimeout(ctx, timeout)
+	defer wcancel()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -526,19 +545,19 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 
 	for {
 		select {
-		case <-deadline:
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("measure_rebuild: context cancelled")
+			}
 			profile.RebuildDurationMs = time.Since(start).Milliseconds()
 			actx.Log("  measure_rebuild: TIMEOUT after %dms (%d polls, last=%s)",
 				profile.RebuildDurationMs, poll, lastState)
-			return nil, fmt.Errorf("measure_rebuild: %q not healthy after %s (%d polls, last=%s)",
+			return nil, fmt.Errorf("measure_rebuild: %q not healthy after %s (within; %d polls, last=%s)",
 				name, timeout, poll, lastState)
-
-		case <-ctx.Done():
-			return nil, fmt.Errorf("measure_rebuild: context cancelled")
 
 		case <-ticker.C:
 			poll++
-			info, err := client.LookupVolume(ctx, name)
+			info, err := probeWithin(wctx, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 			if err != nil {
 				lastState = "unreachable"
 				actx.Log("  rebuild poll %d: unreachable", poll)

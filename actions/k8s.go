@@ -2,6 +2,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -212,23 +213,27 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 
 	cmd := fmt.Sprintf("%s get %s%s -o jsonpath='%s'", kctl, resource, nsFlag, jsonpath)
 
-	deadline := time.Now().Add(timeout)
+	// Every probe runs under within (runWithin): a kubectl still running
+	// when within ends is abandoned, its answer never the condition.
+	wctx, wcancel := context.WithTimeout(ctx, timeout)
+	defer wcancel()
+	value := ""
 	for {
-		stdout, _, code, _ := node.Run(ctx, cmd)
-		value := strings.TrimSpace(stdout)
-		if code == 0 && value == condExpected {
+		stdout, _, code, err := runWithin(wctx, node, cmd)
+		if err == nil && code == 0 && strings.TrimSpace(stdout) == condExpected {
 			actx.Log("  condition %s=%s met", condType, condExpected)
-			return map[string]string{"value": value}, nil
+			return map[string]string{"value": condExpected}, nil
 		}
-
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("kubectl_wait_condition: timeout waiting for %s=%s on %s (last value: %q)",
-				condType, condExpected, resource, value)
+		if err == nil {
+			value = strings.TrimSpace(stdout)
 		}
-
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("kubectl_wait_condition: gave up after %s (within) waiting for %s=%s on %s (last value: %q)",
+				timeout, condType, condExpected, resource, value)
 		case <-time.After(3 * time.Second):
 		}
 	}
@@ -377,7 +382,21 @@ func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		cmd += fmt.Sprintf(" -n %s", ns)
 	}
 
-	stdout, stderr, code, err := node.Run(ctx, cmd)
+	// The probe runs under within too (runWithin): kubectl's own --timeout
+	// is within, and an answer after it is never a rollout.
+	within, err := time.ParseDuration(timeout)
+	if err != nil {
+		return nil, fmt.Errorf("kubectl_rollout_status: invalid within %q: %w", timeout, err)
+	}
+	wctx, wcancel := context.WithTimeout(ctx, within)
+	defer wcancel()
+	stdout, stderr, code, err := runWithin(wctx, node, cmd)
+	if errors.Is(err, errWithinEnded) {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("kubectl_rollout_status: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("kubectl_rollout_status: gave up after %s (within)", within)
+	}
 	if err != nil || code != 0 {
 		return nil, fmt.Errorf("kubectl_rollout_status: code=%d stderr=%s err=%v", code, stderr, err)
 	}

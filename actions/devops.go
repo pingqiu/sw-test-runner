@@ -284,7 +284,7 @@ func waitClusterReady(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return nil, fmt.Errorf("wait_cluster_ready: gave up after %s (within)", timeout)
 		case <-ticker.C:
 			cmd := fmt.Sprintf("curl -s %s/cluster/status 2>/dev/null", masterURL)
-			stdout, _, code, err := node.Run(timeoutCtx, cmd)
+			stdout, _, code, err := runWithin(timeoutCtx, node, cmd)
 			if err != nil || code != 0 {
 				continue
 			}
@@ -498,7 +498,7 @@ func waitBlockServers(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return nil, fmt.Errorf("wait_block_servers: gave up waiting for %d servers after %s (within; polled %d times)", want, timeout, pollCount)
 		case <-ticker.C:
 			pollCount++
-			servers, err := client.ListServers(timeoutCtx)
+			servers, err := probeWithin(timeoutCtx, func(c context.Context) ([]blockapi.ServerInfo, error) { return client.ListServers(c) })
 			if err != nil {
 				actx.Log("  poll %d: error: %v", pollCount, err)
 				continue
@@ -559,7 +559,7 @@ func waitBlockPrimary(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			return nil, fmt.Errorf("wait_block_primary: gave up after %s (within) waiting for primary change on %s", timeout, name)
 		case <-ticker.C:
 			pollCount++
-			info, err := client.LookupVolume(timeoutCtx, name)
+			info, err := probeWithin(timeoutCtx, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 			if err != nil {
 				if pollCount <= 3 {
 					actx.Log("  poll %d: lookup error: %v", pollCount, err)
@@ -786,20 +786,24 @@ func waitVolumeHealthy(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		return nil, fmt.Errorf("wait_volume_healthy: invalid poll_interval %q: %w", intervalStr, err)
 	}
 
-	deadline := time.After(timeout)
+	// Every probe runs under within (probeWithin): a lookup still running
+	// when within ends is abandoned, its answer never a success.
+	wctx, wcancel := context.WithTimeout(ctx, timeout)
+	defer wcancel()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	poll := 0
 	for {
 		select {
-		case <-deadline:
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("wait_volume_healthy: context cancelled")
+			}
 			return nil, fmt.Errorf("wait_volume_healthy: %q not healthy after %s (within; polled %d times)", name, timeout, poll)
-		case <-ctx.Done():
-			return nil, fmt.Errorf("wait_volume_healthy: context cancelled")
 		case <-ticker.C:
 			poll++
-			info, err := client.LookupVolume(ctx, name)
+			info, err := probeWithin(wctx, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 			if err != nil {
 				actx.Log("  poll %d: lookup error: %v", poll, err)
 				continue

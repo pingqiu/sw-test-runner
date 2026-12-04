@@ -368,7 +368,7 @@ func waitRole(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, fmt.Errorf("wait_role: %w", err)
 	}
-	return nil, gaveUp("wait_role", ctx, timeoutCtx, within, haWaitRole(tgt, timeoutCtx, role))
+	return nil, gaveUp("wait_role", ctx, timeoutCtx, within, waitWithin(timeoutCtx, func(c context.Context) error { return haWaitRole(tgt, c, role) }))
 }
 
 func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -384,7 +384,7 @@ func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("wait_lsn: %w", err)
 	}
-	return nil, gaveUp("wait_lsn", ctx, timeoutCtx, within, haWaitLSN(tgt, timeoutCtx, minLSN))
+	return nil, gaveUp("wait_lsn", ctx, timeoutCtx, within, waitWithin(timeoutCtx, func(c context.Context) error { return haWaitLSN(tgt, c, minLSN) }))
 }
 
 func statusAction(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -445,6 +445,12 @@ var (
 	haWaitRole = (*infra.HATarget).WaitForRole
 	haWaitLSN  = (*infra.HATarget).WaitForLSN
 )
+
+// waitWithin runs an HA target's wait as one probe under w (probeWithin).
+func waitWithin(w context.Context, wait func(context.Context) error) error {
+	_, err := probeWithin(w, func(c context.Context) (struct{}, error) { return struct{}{}, wait(c) })
+	return err
+}
 
 func getHATarget(actx *tr.ActionContext, name string) (*infra.HATarget, error) {
 	if name == "" {

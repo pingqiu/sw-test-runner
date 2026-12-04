@@ -2,6 +2,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -91,6 +92,54 @@ func withinContext(ctx context.Context, act tr.Action) (context.Context, context
 	}
 	wctx, cancel := context.WithTimeout(ctx, d)
 	return wctx, cancel, d, nil
+}
+
+// errWithinEnded is a probe's answer when the handler's within ended
+// before the probe answered: the probe is abandoned, its answer (if it ever
+// comes) never accepted.
+var errWithinEnded = errors.New("its within ended before the probe answered")
+
+// probeWithin runs one blocking probe under a wait handler's within
+// context w. Its answer counts only when it came while w was live; a probe
+// still running when w ends is abandoned (whatever it does with its
+// context) and errWithinEnded is the answer.
+func probeWithin[T any](w context.Context, f func(context.Context) (T, error)) (T, error) {
+	type answer struct {
+		v   T
+		err error
+	}
+	ch := make(chan answer, 1)
+	go func() {
+		v, err := f(w)
+		ch <- answer{v, err}
+	}()
+	var zero T
+	select {
+	case a := <-ch:
+		if w.Err() != nil {
+			return zero, errWithinEnded
+		}
+		return a.v, a.err
+	case <-w.Done():
+		return zero, errWithinEnded
+	}
+}
+
+// runWithin is probeWithin for a command on a node: exit -1 and
+// errWithinEnded when within ended first.
+func runWithin(w context.Context, n probeRunner, cmd string) (string, string, int, error) {
+	type out struct {
+		stdout, stderr string
+		code           int
+	}
+	o, err := probeWithin(w, func(c context.Context) (out, error) {
+		so, se, code, err := n.Run(c, cmd)
+		return out{so, se, code}, err
+	})
+	if errors.Is(err, errWithinEnded) {
+		return "", "", -1, err
+	}
+	return o.stdout, o.stderr, o.code, err
 }
 
 // gaveUp names a wait's own give-up: err when the within context ended
