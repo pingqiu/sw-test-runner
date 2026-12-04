@@ -422,3 +422,24 @@ class RGCapped(unittest.TestCase):
         v = rg(RGHist().run(24, **dict(self.base, rss=lambda t: int(30 * MiB + 5 * MiB * t))).end(stopped_by='duration'))
         self.assertEqual(v['verdict'], 'FAIL', v)
         self.assertIn('capped', ' '.join(v['findings']))
+
+
+class RGUnreadLate(unittest.TestCase):
+    """Beside each owner lifetime's whole-span unread count per value, RG
+    reports the count over its last 8 h (the window of the late slope).
+    Report only: the verdict rule is the whole-span fraction."""
+
+    def test_unread_over_the_last_8h_is_reported_beside_the_whole_span(self):
+        # rss unread in every 10th sample of the last 8 h only: about 3.4% of
+        # the whole span (tolerated, PASS), 10% of the last 8 h.
+        late = lambda t: t >= 16 and int(t * 12) % 10 == 0
+        b = {'rss': lambda t: None if late(t) else 40 * MiB, 'unread': lambda t: ['rss_bytes'] if late(t) else [], 'state': lambda t: 'active'}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), per_owner={'blockvolume-b-v02': b}, **RGRefined.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        got = v['coverage']['unread']['blockvolume-b-v02 pid 4242 start 777']['rss_bytes']
+        self.assertEqual(got['whole']['unread'], got['last_8h']['unread'])
+        self.assertEqual(got['whole']['samples'], 289)
+        self.assertEqual(got['last_8h']['samples'], 97)
+        self.assertGreater(got['last_8h']['fraction'], 0.09)
+        self.assertLess(got['whole']['fraction'], 0.05)
+        self.assertIn('over the last 8 h', ' '.join(v['findings']))
