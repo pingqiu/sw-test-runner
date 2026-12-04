@@ -55,12 +55,13 @@ func TestWithinBoundsKubectlDiscovery(t *testing.T) {
 				f := &discoveryProbe{w: w, stalled: stalled, entered: make(chan struct{})}
 				old := probeNode
 				probeNode = func(*tr.ActionContext, string) (probeRunner, error) { return f, nil }
-				defer func() {
-					f.wg.Wait() // join every probe before the seam is restored
-					probeNode = old
-				}()
 				ctx, cancel := context.WithTimeout(context.Background(), stepCap)
-				defer cancel()
+				// One teardown: release (end the step's context), join every
+				// probe (bounded, else fail stop), then restore the seam.
+				s := newSeams(t)
+				s.release(cancel)
+				s.join(&f.wg)
+				s.restore(func() { probeNode = old })
 				actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}} // no cached kubectl
 				p := map[string]string{"within": w.String()}
 				if name == "kubectl_wait_condition" {

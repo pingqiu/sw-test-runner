@@ -27,15 +27,15 @@ func (f *countingProbe) Run(ctx context.Context, cmd string) (string, string, in
 	return f.out, "", 0, nil
 }
 
-// countingServer answers every request with body at once, counting it.
-func countingServer(t *testing.T, body string, count func()) *httptest.Server {
-	t.Helper()
+// countingServer answers every request with body at once, counting it;
+// seams closes it at the teardown, after the joins.
+func countingServer(seams *testSeams, body string, count func()) *httptest.Server {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		count()
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(body))
 	}))
-	t.Cleanup(s.Close)
+	seams.restore(s.Close)
 	return s
 }
 
@@ -67,12 +67,17 @@ func callWithin(t *testing.T, ctx context.Context, name, raw string) (map[string
 	if raw != "-" {
 		p["within"] = raw
 	}
+	// This call's own teardown, run as it returns: release, join, then
+	// restore (the probes answer at once and the handler joins them; the
+	// order is the same as everywhere).
+	seams := &testSeams{t: t}
+	defer seams.teardown()
 	f := &countingProbe{count: count}
 	old := probeNode
 	probeNode = func(*tr.ActionContext, string) (probeRunner, error) { return f, nil }
-	defer func() { probeNode = old }()
+	seams.restore(func() { probeNode = old })
 	api := func(body string) *tr.ActionContext {
-		s := countingServer(t, body, count)
+		s := countingServer(seams, body, count)
 		return &tr.ActionContext{Vars: map[string]string{"master_url": s.URL}, Log: quiet}
 	}
 	k8s := &tr.ActionContext{Vars: map[string]string{"__kubectl_n": "kubectl"}, Log: quiet}
@@ -113,7 +118,7 @@ func callWithin(t *testing.T, ctx context.Context, name, raw string) (map[string
 		oldR, oldL := haWaitRole, haWaitLSN
 		haWaitRole = func(*infra.HATarget, context.Context, string) error { count(); return nil }
 		haWaitLSN = func(*infra.HATarget, context.Context, uint64) error { count(); return nil }
-		defer func() { haWaitRole, haWaitLSN = oldR, oldL }()
+		seams.restore(func() { haWaitRole, haWaitLSN = oldR, oldL })
 		if name == "wait_role" {
 			out, err = waitRole(ctx, a, act(map[string]string{"role": "primary"}))
 		} else {
@@ -152,7 +157,8 @@ func TestWithinRefusedWhenNotAPositiveDuration(t *testing.T) {
 // and wait_lsn), and a given one is used as given; either way a valid wait
 // whose probe answers success succeeds, its probe run.
 func TestWithinOmittedIsTheStatedDefault(t *testing.T) {
-	defer func(f func(string, time.Duration)) { withinSet = f }(withinSet)
+	old := withinSet
+	newSeams(t).restore(func() { withinSet = old })
 	for name, def := range withinDefaults {
 		for _, raw := range []string{"-", "2500ms"} {
 			want := def

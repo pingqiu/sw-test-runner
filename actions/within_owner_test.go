@@ -60,24 +60,6 @@ func (f *ownedProbe) Run(ctx context.Context, cmd string) (string, string, int, 
 	return "", "", -1, f.wait(ctx)
 }
 
-// joinProbes releases the test's probes and joins them, bounded: a probe
-// that is not joined in 3 s fails the test (and the seams stay).
-func joinProbes(t *testing.T, f *ownedProbe) {
-	t.Helper()
-	select {
-	case <-f.release:
-	default:
-		close(f.release)
-	}
-	done := make(chan struct{})
-	go func() { f.wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("%d probe(s) still running 3 s after their release", f.live.Load())
-	}
-}
-
 // ownerHandlers are the handlers whose probes run in process under the
 // test's seams (a node's commands, the HA target's waits).
 func ownerHandlers(f *ownedProbe) map[string]func(ctx context.Context, w time.Duration) (map[string]string, error) {
@@ -114,17 +96,19 @@ func ownerHandlers(f *ownedProbe) map[string]func(ctx context.Context, w time.Du
 	}
 }
 
-// installOwned stands f in for every in-process probe seam.
+// installOwned stands f in for every in-process probe seam, on t's one
+// teardown: release f's probes, join them (bounded, else fail stop), then
+// restore the seams.
 func installOwned(t *testing.T, f *ownedProbe) {
 	t.Helper()
 	oldN, oldR, oldL := probeNode, haWaitRole, haWaitLSN
 	probeNode = func(*tr.ActionContext, string) (probeRunner, error) { return f, nil }
 	haWaitRole = func(_ *infra.HATarget, ctx context.Context, _ string) error { defer f.enter(ctx)(); return f.wait(ctx) }
 	haWaitLSN = func(_ *infra.HATarget, ctx context.Context, _ uint64) error { defer f.enter(ctx)(); return f.wait(ctx) }
-	t.Cleanup(func() {
-		joinProbes(t, f)
-		probeNode, haWaitRole, haWaitLSN = oldN, oldR, oldL
-	})
+	s := seamsOf(t)
+	s.release(func() { close(f.release) })
+	s.join(&f.wg)
+	s.restore(func() { probeNode, haWaitRole, haWaitLSN = oldN, oldR, oldL })
 }
 
 // A wait handler owns its probes: when it returns, the probe its within
@@ -167,17 +151,23 @@ func TestWithinProbesAreJoinedAtTeardown(t *testing.T) {
 // that outlived its within; at most one such probe per handler.
 func TestWithinUnjoinedProbeFailsStop(t *testing.T) {
 	const w = 200 * time.Millisecond
-	defer func(g time.Duration) { probeJoinGrace = g }(probeJoinGrace)
+	g := probeJoinGrace
 	probeJoinGrace = 300 * time.Millisecond
+	newSeams(t).restore(func() { probeJoinGrace = g })
 	for name := range ownerHandlers(nil) {
 		t.Run(name, func(t *testing.T) {
 			f := &ownedProbe{ignore: true, release: make(chan struct{})}
 			installOwned(t, f)
 			ctx, cancel := context.WithTimeout(context.Background(), stepCap)
-			defer cancel()
+			seamsOf(t).release(cancel)
 			began := time.Now()
 			_, err := ownerHandlers(f)[name](ctx, w)
 			took := time.Since(began)
+			// Pinned to the case itself: the probe entered and is still
+			// running, unjoined, when the handler answers.
+			if f.calls.Load() < 1 || f.live.Load() != 1 {
+				t.Fatalf("%d probe(s) entered, %d live at the answer: the control needs one outstanding unjoined probe", f.calls.Load(), f.live.Load())
+			}
 			if err == nil || !strings.Contains(err.Error(), "outlived its within") {
 				t.Fatalf("error %v after %s: a probe not joined in the grace fails stop, named", err, took)
 			}

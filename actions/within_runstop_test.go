@@ -18,8 +18,9 @@ import (
 // pile up unjoined workers across actions: one per action of the stopping
 // phase at most, the always phases still run.
 func TestWithinUnjoinedProbeStopsTheRun(t *testing.T) {
-	defer func(g time.Duration) { probeJoinGrace = g }(probeJoinGrace)
+	g := probeJoinGrace
 	probeJoinGrace = 300 * time.Millisecond
+	newSeams(t).restore(func() { probeJoinGrace = g })
 	wait := func(parallel bool) *tr.Scenario {
 		step := tr.Action{Action: "wait_role", Target: "t1", IgnoreError: true, Params: map[string]string{"role": "primary", "within": "200ms"}}
 		work := tr.Phase{Name: "work", Parallel: parallel, Actions: []tr.Action{step, step}}

@@ -62,19 +62,6 @@ func stall(ctx context.Context, done chan struct{}) error {
 	return context.Canceled
 }
 
-// joinWG joins a test's probes, bounded: one still running 3 s on fails
-// the test.
-func joinWG(t *testing.T, wg *sync.WaitGroup) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("a probe still running 3 s after its release: not joined")
-	}
-}
-
 // slowServer answers every request after delay with body, or never (until
 // the test ends) when stalled.
 func slowServer(t *testing.T, delay time.Duration, body string, stalled bool, done chan struct{}) *httptest.Server {
@@ -116,14 +103,13 @@ func withinCases() []withinCase {
 		f := &fakeProbe{delay: w + 300*time.Millisecond, out: out, stalled: stalled, done: done}
 		old := probeNode
 		probeNode = func(*tr.ActionContext, string) (probeRunner, error) { return f, nil }
-		t.Cleanup(func() {
-			joinWG(t, &f.wg) // join every probe before the seam is restored
-			probeNode = old
-		})
+		s := seamsOf(t)
+		s.join(&f.wg)
+		s.restore(func() { probeNode = old })
 	}
 	api := func(t *testing.T, w time.Duration, stalled bool, done chan struct{}, body string) *tr.ActionContext {
 		s := slowServer(t, w+300*time.Millisecond, body, stalled, done)
-		t.Cleanup(s.Close)
+		seamsOf(t).restore(s.Close)
 		return &tr.ActionContext{Vars: map[string]string{"master_url": s.URL}, Log: quiet}
 	}
 	act := func(name string, w time.Duration, p map[string]string) tr.Action {
@@ -145,10 +131,9 @@ func withinCases() []withinCase {
 		oldR, oldL := haWaitRole, haWaitLSN
 		haWaitRole = func(_ *infra.HATarget, ctx context.Context, _ string) error { return wait(ctx) }
 		haWaitLSN = func(_ *infra.HATarget, ctx context.Context, _ uint64) error { return wait(ctx) }
-		t.Cleanup(func() {
-			joinWG(t, &wg)
-			haWaitRole, haWaitLSN = oldR, oldL
-		})
+		s := seamsOf(t)
+		s.join(&wg)
+		s.restore(func() { haWaitRole, haWaitLSN = oldR, oldL })
 		return &tr.ActionContext{Vars: map[string]string{}, Targets: map[string]tr.TargetRunner{"t1": &infra.HATarget{}}, Log: quiet}
 	}
 	return []withinCase{
@@ -212,14 +197,17 @@ func TestWithinBoundsEveryProbe(t *testing.T) {
 		for _, stalled := range []bool{false, true} {
 			mode := map[bool]string{false: "late success", true: "stalled probe"}[stalled]
 			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				// One teardown: release the probes, join them, then restore
+				// every seam (probeEntered included) and close the fixtures.
+				s := newSeams(t)
 				done := make(chan struct{})
-				defer close(done)
+				s.release(func() { close(done) })
 				entered := make(chan struct{})
 				var once sync.Once
 				probeEntered = func() { once.Do(func() { close(entered) }) }
-				defer func() { probeEntered = func() {} }()
+				s.restore(func() { probeEntered = func() {} })
 				ctx, cancel := context.WithTimeout(context.Background(), stepCap)
-				defer cancel()
+				s.release(cancel)
 				began := time.Now()
 				out, err := c.run(t, ctx, c.within, stalled, done)
 				took := time.Since(began)
