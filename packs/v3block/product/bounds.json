@@ -170,6 +170,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_observe/steps[10]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_observe/steps[11]/runner_deadline_seconds",
     "value": "30s",
     "basis": "unmeasured"
@@ -226,11 +231,6 @@
   },
   {
     "id": "actions.json:v3_op_observe/steps[9]/runner_deadline_seconds",
-    "value": "30s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "actions.json:v3_op_observe/steps[10]/runner_deadline_seconds",
     "value": "30s",
     "basis": "unmeasured"
   },
@@ -2217,6 +2217,11 @@
   {
     "id": "storm.go: stormRetryEvery 5 * time.Second",
     "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormRetryTries time.Second",
+    "value": "1s",
     "basis": "unmeasured"
   },
   {

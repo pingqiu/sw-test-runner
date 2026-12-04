@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"path"
 	"regexp"
@@ -37,6 +38,10 @@ type stormEvent struct {
 	Result   string `json:"result"` // ok | refused | unknown
 	Detail   string `json:"detail,omitempty"`
 	Step     string `json:"step,omitempty"` // a restore's failing step
+	// A snapshot asked again after a retry answer: how many attempts, and
+	// each attempt's wall (ns) - the slow answers the retries absorbed.
+	Attempts  int     `json:"attempts,omitempty"`
+	AttemptNs []int64 `json:"attempt_ns,omitempty"`
 }
 
 // stormSnap is a completed snapshot of a volume and its window.
@@ -212,29 +217,89 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 	name := fmt.Sprintf("st%06d", seq)
 	cmd := fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(r.s.cli()),
 		shellQuote(v.Name), shellQuote(v.host().Status), shellQuote(name), shellQuote(v.Name+"-"+name))
-	out, _, _, err := r.node.Run(ctx, stormTimedCommand(cmd))
 	e := stormEvent{Kind: "snapshot", Volume: v.Name, Name: name}
-	if err != nil {
-		e.Result, e.Detail = "unknown", err.Error()
-		r.record(e)
-		return
+	// An answer that authorizes a retry (code remote_unavailable with an
+	// explicit retryable true) is asked again with the same name and request
+	// id, at most stormRetryTries times with doubling backoff. The event
+	// records the resolved outcome, every dispatched attempt (a wall, or -1
+	// when its timing could not be read), and a window from the first
+	// attempt's invoke to the last one's completion (the cut may have happened
+	// in any of them); when the last attempt's timing is unknown, so is the
+	// window's end (Complete 0). An outcome unresolved after the bound stays
+	// unknown.
+	for attempt := 1; ; attempt++ {
+		e.Attempts = attempt
+		out, _, _, err := r.node.Run(ctx, stormTimedCommand(cmd))
+		var body string
+		var code int
+		if err == nil {
+			var invoke, complete int64
+			if invoke, complete, body, code, err = stormTimed(out); err == nil {
+				if e.Invoke == 0 {
+					e.Invoke = invoke
+				}
+				e.Complete = complete
+				e.AttemptNs = append(e.AttemptNs, complete-invoke)
+			}
+		}
+		if err != nil {
+			e.Result, e.Detail = "unknown", err.Error()
+			e.AttemptNs = append(e.AttemptNs, -1) // this attempt ran; its timing is not known
+			e.Complete = 0                        // nor is the end of the whole operation
+			break
+		}
+		e.Result, e.Detail = setChunkOutcome(body, code)
+		if !stormRetryable(e.Result, body) || attempt >= stormRetryTries {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			e.Detail += " (not retried: the run ended)"
+			r.record(e)
+			return
+		case <-time.After(stormRetryFirst << (attempt - 1)):
+		}
 	}
-	invoke, complete, body, code, perr := stormTimed(out)
-	if perr != nil {
-		e.Result, e.Detail = "unknown", perr.Error()
-		r.record(e)
-		return
+	if e.Attempts <= 1 {
+		e.Attempts, e.AttemptNs = 0, nil // one attempt: the plain record
 	}
-	e.Invoke, e.Complete = invoke, complete
-	e.Result, e.Detail = setChunkOutcome(body, code)
 	r.record(e)
 	if e.Result != "ok" {
 		return
 	}
 	r.mu.Lock()
-	r.snaps[i] = append(r.snaps[i], stormSnap{name, invoke, complete})
+	r.snaps[i] = append(r.snaps[i], stormSnap{name, e.Invoke, e.Complete})
 	r.mu.Unlock()
 	r.retain(ctx, i)
+}
+
+// The bound on re-asking a snapshot whose answer said to retry the same
+// operation: tries in all, and the first backoff (doubling after each).
+var (
+	stormRetryTries = 5
+	stormRetryFirst = time.Second
+)
+
+// stormRetryable is the product's typed retry authorization: an unknown
+// outcome whose answer (the CLI's JSON error body) carries code
+// remote_unavailable and an explicit retryable true. The message's wording
+// alone, or a false or missing flag, authorizes nothing.
+func stormRetryable(result, body string) bool {
+	if result != "unknown" {
+		return false
+	}
+	var a struct {
+		Code      string `json:"code"`
+		Retryable *bool  `json:"retryable"`
+	}
+	// The whole answer must be exactly one JSON object: anything else
+	// (malformed, two answers, text around it) is left as it was decided.
+	dec := json.NewDecoder(strings.NewReader(body))
+	var more json.RawMessage
+	if dec.Decode(&a) != nil || dec.Decode(&more) != io.EOF {
+		return false
+	}
+	return a.Code == "remote_unavailable" && a.Retryable != nil && *a.Retryable
 }
 
 // retain deletes volume i's oldest completed snapshots until it keeps
