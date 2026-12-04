@@ -1,0 +1,332 @@
+package v3block
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// sampleNode is the host of v3_sample_resources's tests: the ownership
+// ledger, each holder's identity read (proc_peak.py) by its ledger name,
+// its /status memory (holder_metrics.py) and /status/durable by its status
+// address, the store files' stat, and the filer's listings.
+type sampleNode struct {
+	mu      sync.Mutex
+	cmds    []string
+	ledger  string
+	procs   map[string]string // holder name -> proc_peak.py's "proc" object (JSON)
+	metrics map[string]string // status addr -> holder_metrics.py's answer (JSON)
+	durable map[string]string // status addr -> /status/durable (JSON)
+	stats   string            // stat's answer for the store files
+	dirs    map[string]string // volume name -> listDirs answer (JSON)
+	files   map[string]string // store dir -> listFiles answer (JSON)
+}
+
+func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	n.mu.Lock()
+	n.cmds = append(n.cmds, cmd)
+	n.mu.Unlock()
+	arg := func(set map[string]string) (string, bool) {
+		for k, v := range set {
+			if strings.Contains(cmd, " "+k+" ") || strings.HasSuffix(cmd, " "+k) || strings.Contains(cmd, "/"+k+"?") || strings.Contains(cmd, "//"+k+"/") {
+				return v, true
+			}
+		}
+		return "", false
+	}
+	switch {
+	case strings.HasPrefix(cmd, "cat "):
+		return n.ledger, "", 0, nil
+	case strings.Contains(cmd, "VmHWM"):
+		if v, ok := arg(n.procs); ok {
+			return `{"proc": ` + v + `}`, "", 0, nil
+		}
+		return `{"proc": {"pid": null, "why": "not in the ownership ledger"}}`, "", 0, nil
+	case strings.Contains(cmd, "FormatLevel"):
+		if v, ok := arg(n.metrics); ok {
+			return v, "", 0, nil
+		}
+		return "", "connection refused", 1, nil
+	case strings.Contains(cmd, "/status/durable"):
+		if v, ok := arg(n.durable); ok {
+			return v, "", 0, nil
+		}
+		return "", "", 7, nil
+	case strings.HasPrefix(cmd, "stat "):
+		return n.stats, "", 0, nil
+	case strings.Contains(cmd, "namePattern"):
+		for k, v := range n.dirs {
+			if strings.HasSuffix(cmd, " "+k+"-") {
+				return v, "", 0, nil
+			}
+		}
+		return "[]", "", 0, nil
+	case strings.Contains(cmd, "0o20000000000"):
+		for k, v := range n.files {
+			if strings.HasSuffix(cmd, "/"+k) {
+				return v, "", 0, nil
+			}
+		}
+		return "[]", "", 0, nil
+	}
+	return "", "unexpected command", 2, nil
+}
+
+func (n *sampleNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return n.Run(ctx, cmd)
+}
+
+// sampleHost is a node with v01's holder a-v01 running (pid 4242) and its
+// earlier b-v01 not running, v02 created by no one.
+func sampleHost() *sampleNode {
+	return &sampleNode{
+		ledger: "100 5 weed-master\n4000 600 blockvolume-b-v01\n4242 777 blockvolume-a-v01\n",
+		procs: map[string]string{
+			"blockvolume-a-v01": `{"pid": 4242, "start": "777", "VmRSSBytes": 30000000, "FDCount": 41, "Threads": 12, "Unread": {}, "why": ""}`,
+			"blockvolume-b-v01": `{"pid": null, "start": null, "FDCount": null, "Threads": null, "Unread": {}, "why": "pid 4000 is not running"}`,
+		},
+		metrics: map[string]string{"127.0.0.1:20012": `{"Memory": {"RSSBytes": 29000000, "HeapInuseBytes": 9000000, "HeapSysBytes": 16000000}, "ChunkStats": null, "FormatLevel": 1, "Unread": {}}`},
+		durable: map[string]string{"127.0.0.1:20012": `{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/a-v01/v01.bin", "FrontierKnown": true, "HeadLSN": 900, "RetainedLSN": 860}]}`},
+		stats:   "/w/vol/a-v01/v01.bin|536870912|20480|512\n/w/vol/a-v01/v01.bin.chunkmap|4096|8|512\n",
+		dirs:    map[string]string{"v01": `["v01-0123abcd"]`},
+		files:   map[string]string{"v01-0123abcd": `["HEAD", "chunks/0", "chunks/1", "snapshots/cp1"]`},
+	}
+}
+
+func sampleRun(t *testing.T, node *sampleNode, params map[string]string, pre func(h *tr.History), during func(h *tr.History, tick int)) (map[string]string, []tr.HistoryRecord, error) {
+	t.Helper()
+	defer func(n func(*tr.ActionContext, string) (runner, error)) { opNode = n }(opNode)
+	opNode = func(*tr.ActionContext, string) (runner, error) { return node, nil }
+	ticks := make(chan time.Time)
+	defer func(f func(time.Duration) (<-chan time.Time, func())) { sampleTicks = f }(sampleTicks)
+	var asked time.Duration
+	sampleTicks = func(d time.Duration) (<-chan time.Time, func()) { asked = d; return ticks, func() {} }
+	defer func(f func(int)) { sampleTicked = f }(sampleTicked)
+	p := filepath.Join(t.TempDir(), "h.jsonl")
+	h, err := tr.OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pre != nil {
+		pre(h)
+	}
+	// After each sample: the test's own records, then the next tick (while
+	// the step still waits for one). With no during, no tick comes: the
+	// step waits for its duration.
+	sampleTicked = func(tick int) {
+		if during == nil {
+			return
+		}
+		during(h, tick)
+		go func() {
+			select {
+			case ticks <- time.Now():
+			case <-time.After(3 * time.Second):
+			}
+		}()
+	}
+	vs, _ := specVolumes([]string{"v01", "v02"}, 20000, "nqn.2026-11.io.seaweedfs:op-")
+	actx := &tr.ActionContext{History: h, Vars: map[string]string{"work": "/w", "filer": "127.0.0.1:29588", "chunk_path": "/m1",
+		specOrderVar: "v01 v02"}, Log: func(string, ...interface{}) {}}
+	for _, v := range vs {
+		saveVolume(actx, v)
+	}
+	full := map[string]string{"interval_seconds": "60", "duration_seconds": "3600", "until": "gen_coverage session_end"}
+	for k, v := range params {
+		if v == "-" {
+			delete(full, k)
+		} else {
+			full[k] = v
+		}
+	}
+	out, err := v3SampleResources(context.Background(), actx, tr.Action{Action: "v3_sample_resources", Node: "host", Params: full})
+	h.Close()
+	if asked != 0 && params["interval_seconds"] == "" && asked != time.Minute {
+		t.Errorf("the clock's period %v, want 60 s", asked)
+	}
+	return out, records(t, p), err
+}
+
+func samples(recs []tr.HistoryRecord, kind string) []map[string]any {
+	var out []map[string]any
+	for _, r := range recs {
+		if r.Verb == "resource_sample" && r.Result["kind"] == kind {
+			out = append(out, r.Result)
+		}
+	}
+	return out
+}
+
+// One sample per holder of the run's ownership ledger (its last record:
+// the identity proc_peak.py checks) and one per volume: the holder's memory
+// from its status, its FD count and OS threads from /proc of the recorded
+// pid, its WAL's retained span (HeadLSN - RetainedLSN, only when the
+// frontier is known) and its store file's apparent and allocated bytes; the
+// volume's object count under its store directory. A holder that is not
+// running is recorded with every value null and why; never a zero.
+func TestSampleResourcesRecordsEachHolderAndVolume(t *testing.T) {
+	node := sampleHost()
+	_, recs, err := sampleRun(t, node, nil, nil, func(h *tr.History, tick int) {
+		if tick == 1 {
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "gen_coverage"})
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv"})
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := samples(recs, "holder")
+	if len(hs) != 2 {
+		t.Fatalf("holder samples %v", hs)
+	}
+	var a, b map[string]any
+	for _, s := range hs {
+		switch s["holder"] {
+		case "blockvolume-a-v01":
+			a = s
+		case "blockvolume-b-v01":
+			b = s
+		}
+	}
+	want := map[string]any{"volume": "v01", "pid": float64(4242), "start": "777", "rss_bytes": float64(29000000), "heap_inuse_bytes": float64(9000000),
+		"heap_sys_bytes": float64(16000000), "fds": float64(41), "threads": float64(12), "wal_retained_lsns": float64(40),
+		"store_path": "/w/vol/a-v01/v01.bin", "store_apparent_bytes": float64(536870912), "store_allocated_bytes": float64(20480 * 512)}
+	for k, v := range want {
+		if a[k] != v {
+			t.Errorf("a-v01 %s = %v, want %v", k, a[k], v)
+		}
+	}
+	if sc, _ := a["sidecars"].(map[string]any); fmt.Sprint(sc["chunkmap"]) != "map[allocated_bytes:4096 apparent_bytes:4096]" || sc["chunkpresence"] != nil {
+		t.Errorf("sidecars %v", a["sidecars"])
+	}
+	for _, k := range []string{"pid", "rss_bytes", "heap_inuse_bytes", "fds", "threads", "wal_retained_lsns", "store_allocated_bytes"} {
+		if v, ok := b[k]; !ok || v != nil {
+			t.Errorf("b-v01 (not running) %s = %v (present %v), want null", k, v, ok)
+		}
+	}
+	if why, _ := b["absent"].(map[string]any); why["pid"] == nil || !strings.Contains(fmt.Sprint(why["pid"]), "not running") {
+		t.Errorf("b-v01 absent %v", b["absent"])
+	}
+	vols := samples(recs, "volume")
+	var v1, v2 map[string]any
+	for _, s := range vols {
+		switch s["volume"] {
+		case "v01":
+			v1 = s
+		case "v02":
+			v2 = s
+		}
+	}
+	if v1["objects"] != float64(4) || v1["store_dir"] != "v01-0123abcd" {
+		t.Errorf("v01 %v", v1)
+	}
+	if v, ok := v2["objects"]; !ok || v != nil {
+		t.Errorf("v02 (no store directory) objects %v, want null", v2)
+	}
+	for _, c := range node.cmds {
+		if strings.Contains(c, "pgrep") || strings.Contains(c, "pidof") {
+			t.Fatalf("a process found by name: %s", c)
+		}
+	}
+	if !strings.Contains(strings.Join(node.cmds, "\n"), "/w/owned blockvolume-a-v01 127.0.0.1:20012 read") {
+		t.Fatal("the holder's identity is not the ledger's, checked at its status address")
+	}
+}
+
+// A value the holder did not send is null with why, never zero: no Memory
+// in its status, a frontier not known, a store file stat cannot read.
+func TestSampleResourcesAbsentIsNullNotZero(t *testing.T) {
+	node := sampleHost()
+	node.metrics["127.0.0.1:20012"] = `{"Memory": null, "ChunkStats": null, "FormatLevel": null, "Unread": {"Memory": "/status: timed out"}}`
+	node.durable["127.0.0.1:20012"] = `{"Volumes": [{"VolumeID": "v01", "Path": "/w/vol/a-v01/v01.bin", "FrontierKnown": false, "HeadLSN": 0, "RetainedLSN": 0}]}`
+	node.stats = ""
+	node.procs["blockvolume-a-v01"] = `{"pid": 4242, "start": "777", "FDCount": null, "Threads": 12, "Unread": {"FDCount": "fd: permission denied"}, "why": ""}`
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a map[string]any
+	for _, s := range samples(recs, "holder") {
+		if s["holder"] == "blockvolume-a-v01" {
+			a = s
+		}
+	}
+	absent, _ := a["absent"].(map[string]any)
+	for _, k := range []string{"rss_bytes", "heap_inuse_bytes", "heap_sys_bytes", "wal_retained_lsns", "store_apparent_bytes", "store_allocated_bytes", "fds"} {
+		if v, ok := a[k]; !ok || v != nil || absent[k] == nil {
+			t.Errorf("%s = %v (present %v, why %v), want null with why", k, v, ok, absent[k])
+		}
+	}
+	if a["threads"] != float64(12) {
+		t.Errorf("threads %v", a["threads"])
+	}
+}
+
+// The step samples at once and then every interval_seconds; it ends when
+// every verb of until has been recorded after it started (the other
+// actions of its parallel phase are done), else at duration_seconds. One
+// observe record resource_sampling_end says how many samples and why it
+// stopped.
+func TestSampleResourcesEndsAtUntilOrDuration(t *testing.T) {
+	node := sampleHost()
+	_, recs, err := sampleRun(t, node, nil, nil, func(h *tr.History, tick int) {
+		switch tick {
+		case 1:
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "gen_coverage"})
+		case 3:
+			h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv"})
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sessionLast(t, recs, "resource_sampling_end")
+	if end["samples"] != float64(3) || end["stopped_by"] != "until" || len(samples(recs, "volume")) != 6 {
+		t.Fatalf("end %v, %d volume samples", end, len(samples(recs, "volume")))
+	}
+	// A record of an until verb from BEFORE the step does not end it.
+	start := time.Now()
+	_, recs, err = sampleRun(t, node, map[string]string{"duration_seconds": "1"}, func(h *tr.History) {
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "gen_coverage"})
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv"})
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end := sessionLast(t, recs, "resource_sampling_end"); end["stopped_by"] != "duration" || time.Since(start) < time.Second {
+		t.Fatalf("end %v after %v", end, time.Since(start))
+	}
+	for what, p := range map[string]map[string]string{"no duration": {"duration_seconds": "-"}, "interval 0": {"interval_seconds": "0"}} {
+		if _, _, err := sampleRun(t, sampleHost(), p, nil, nil); err == nil {
+			t.Errorf("%s: not refused", what)
+		}
+	}
+}
+
+// The script's answer is one JSON object; a field type the step does not
+// expect is refused as an unreadable answer (absent), not read as zero.
+func TestSampleResourcesUnreadableAnswerIsAbsent(t *testing.T) {
+	node := sampleHost()
+	node.durable["127.0.0.1:20012"] = `not json`
+	_, recs, err := sampleRun(t, node, map[string]string{"duration_seconds": "1", "until": "-"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range samples(recs, "holder") {
+		if s["holder"] != "blockvolume-a-v01" {
+			continue
+		}
+		absent, _ := s["absent"].(map[string]any)
+		if v, ok := s["wal_retained_lsns"]; !ok || v != nil || absent["wal_retained_lsns"] == nil {
+			b, _ := json.Marshal(s)
+			t.Fatalf("sample %s", b)
+		}
+	}
+}
