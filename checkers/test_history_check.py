@@ -6920,3 +6920,140 @@ class SnapshotDeletePlacement(unittest.TestCase):
         v = self.check(['s0', 's1'], None)
         self.assertIn('not resolved', self.text(v))
         self.assertNotIn('unruled', self.text(v))
+
+
+def holder_rec(passes=2, clean=9, commit=2, session=3, retire=0, at=1796351778325229335, running=False, proc='b7b191da68a269d2'):
+    """The holder part of an observation as the fault runs record it (the holder's GET /status/durable:
+    ProcessID, HeadWrites and UnknownOutcome by cause, the maintenance status passes_ok, last_pass and
+    running)."""
+    writes = {'claim': 1, 'clean-begin': clean, 'clean-end': clean, 'commit': commit, 'session-begin': session}
+    if retire:
+        writes['snapshot-retire'] = retire
+    return {'process_id': proc, 'head_writes': writes, 'unknown_outcome': {}, 'passes_ok': passes,
+            'last_pass': {'atNs': at, 'error': '', 'processed': 20}, 'running': {'inProgress': running, 'currentStartNs': 1 if running else 0}}
+
+
+def bg_obs(pre, post, cut_seq=3, snaps=(), classes=None):
+    """An observation's extra parts: the holder's counters read before HEAD (holder_pre) and after it
+    (holder), chunk_stats.CutSeq, HEAD's snapshot names and head_diag's classes."""
+    ws = {'workspace': {'exit': 0, 'text': ws_text()}, 'dirs': ['v1-0123abcd'], 'snapshots': list(snaps),
+          'holder_pre': pre, 'holder': post, 'chunk_stats': {'CutSeq': cut_seq}}
+    if classes is not None:
+        ws['head_diag'] = {'snapshots': {n: {'Meta': {'Class': c, 'ExpiresNs': 0}} for n, c in classes.items()}}
+    return ws
+
+
+class BaselineBackground(unittest.TestCase):
+    """C5's baseline rule: two observations of a volume with no runner operation on it between them whose
+    HEAD changed are attributed (a note) only when the observations prove a background actor ran between
+    them and its counted HEAD writes cover the change: the holder's maintenance (passes_ok rose, lastPass
+    moved, or a pass in progress), a holder cut (chunk_stats.CutSeq rose) or a scheduled snapshot (a new
+    name of class scheduled). The bracket runs from the earlier observation's counters read before its
+    HEAD (holder_pre) to the later one's read after its HEAD (holder), one holder process. Otherwise the
+    change stays an UNKNOWN finding (never a pass)."""
+
+    def c5(self, first, second, gen=(20, 28), files=(FILES, FILES)):
+        # a refused write on v1 judged unchanged, then the baseline pair under test
+        steps = (('obs', 'v1', gen[0], files[0], first), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', gen[0], files[0], first),
+                 ('obs', 'v1', gen[1], files[1], second))
+        return hc.check(dump(history(*(BASE + steps))))['C5']
+
+    def attributed(self, v, *words):
+        self.assertEqual(v['verdict'], 'PASS', v)
+        text = json.dumps(v)
+        self.assertIn('attributed to the holder', text)
+        for w in words:
+            self.assertIn(w, text)
+
+    def unknown(self, v, *words):
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('changed with no operation on it', v['findings'][0])
+        for w in words:
+            self.assertIn(w, v['findings'][0])
+
+    def test_the_fault_run_shape_a_maintenance_pass_is_attributed(self):
+        # run-3, v07, observations 864 and 866: HEAD 20 -> 28; a pass ended inside 864's reading (its
+        # counters read before HEAD: passes 1, clean 5/5; after: passes 2, clean 9/9); 866 reads 2, 9/9
+        before = bg_obs(holder_rec(passes=1, clean=5, at=1796351755731564143), holder_rec())
+        after = bg_obs(holder_rec(), holder_rec())
+        self.attributed(self.c5(before, after), 'maintenance', 'clean-begin +4', 'clean-end +4')
+
+    def test_a_pass_in_progress_across_the_pair_is_attributed(self):
+        before = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
+        after = bg_obs(holder_rec(passes=2, clean=13, running=True), holder_rec(passes=2, clean=13, running=True))
+        self.attributed(self.c5(before, after), 'maintenance')
+
+    def test_a_holder_cut_is_attributed(self):
+        before = bg_obs(holder_rec(), holder_rec(), cut_seq=3)
+        after = bg_obs(holder_rec(commit=3, session=4), holder_rec(commit=3, session=4), cut_seq=4)
+        self.attributed(self.c5(before, after, gen=(20, 22)), 'holder cut', 'CutSeq 3 -> 4')
+
+    def test_a_scheduled_snapshot_is_attributed(self):
+        before = bg_obs(holder_rec(), holder_rec(), snaps=['s1'], classes={'s1': ''})
+        after = bg_obs(holder_rec(commit=3, session=4), holder_rec(commit=3, session=4), snaps=['s1', 'sched-1'],
+                       classes={'s1': '', 'sched-1': 'scheduled'})
+        self.attributed(self.c5(before, after, gen=(20, 22)), 'scheduled snapshot', 'sched-1')
+
+    def test_nothing_proven_stays_unknown(self):
+        same = bg_obs(holder_rec(), holder_rec())
+        self.unknown(self.c5(same, same), 'no background actor proven')
+
+    def test_an_attribution_that_does_not_cover_the_change_stays_unknown(self):
+        # a pass ran (passes +1) but the holder counted 2 HEAD writes for a rise of 8
+        before = bg_obs(holder_rec(passes=1, clean=8), holder_rec(passes=1, clean=8))
+        after = bg_obs(holder_rec(passes=2, clean=9), holder_rec(passes=2, clean=9))
+        self.unknown(self.c5(before, after), 'not covered')
+        # a cut proven, the rise not counted at all
+        before = bg_obs(holder_rec(), holder_rec(), cut_seq=3)
+        after = bg_obs(holder_rec(), holder_rec(), cut_seq=4)
+        self.unknown(self.c5(before, after), 'not covered')
+
+    def test_another_process_or_no_counters_stays_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(holder_rec(proc='other'), holder_rec(proc='other'))
+        self.unknown(self.c5(before, after), 'another holder process')
+        bare = {'workspace': {'exit': 0, 'text': ws_text()}, 'dirs': ['v1-0123abcd'], 'snapshots': []}
+        self.unknown(self.c5(bare, bare), 'not recorded')
+
+    def test_an_epoch_holder_or_state_change_stays_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        after = bg_obs(holder_rec(), holder_rec())
+        recs = history(*(BASE + (('obs', 'v1', 20, FILES, before), ('write', 'v1', NEG, 'refused'), ('obs', 'v1', 20, FILES, before),
+                                 ('obs', 'v1', 28, FILES, after))))
+        recs[-2]['result']['head']['epoch'] = 2
+        v = hc.check(dump(recs))['C5']
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertIn('epoch, holder or state', v['findings'][0])
+
+    def test_unknown_outcome_writes_stay_unknown(self):
+        before = bg_obs(holder_rec(passes=1, clean=5), holder_rec(passes=1, clean=5))
+        post = holder_rec()
+        post['unknown_outcome'] = {'clean-end': 1}
+        self.unknown(self.c5(before, bg_obs(post, post)), 'unknown-outcome')
+
+
+class SnapshotDeleteObservedBefore(unittest.TestCase):
+    """The run-1 shape: a snapshot_delete answered layout_busy right after another delete of the same
+    volume, with no observation between: no clean observation before it, so C6 cannot place it. With
+    the observation the generator now takes right before every snapshot_delete, it is placed."""
+
+    BUSY = ('snapshot_delete', 'v1', {'name': 's2', 'via': 'holder'}, 'unknown', {'code': 'layout_busy', 'detail': 'layout_busy: layout: another transaction is open'})
+
+    def run_shape(self, observe_before):
+        diag = {'snapshots': {n: {'Meta': {'Class': '', 'ExpiresNs': 0}} for n in ('s0', 's1', 's2')}}
+        steps = [('obs', 'v1', dict(live(), snapshots=['s0', 's1', 's2'], head_diag=diag)),
+                 ('snapshot_delete', 'v1', {'name': 's1', 'via': 'holder'}, 'ok', {})]
+        if observe_before:
+            steps.append(('obs', 'v1', dict(live(), snapshots=['s0', 's2'], head_diag=diag)))
+        steps += [self.BUSY, ('obs', 'v1', dict(live(), snapshots=['s0', 's2']))]
+        return hc.check(dump(m2(*steps)))
+
+    def test_without_the_observation_it_is_not_placed(self):
+        v = self.run_shape(False)
+        self.assertIn('no clean observation of v1 before it', ' '.join(v['C0']['findings'] + v['C6']['findings']))
+
+    def test_with_the_observation_it_is_placed(self):
+        v = self.run_shape(True)
+        text = ' '.join(v['C0']['findings'] + v['C6']['findings'])
+        self.assertNotIn('no clean observation', text)
+        self.assertIn('snapshot_delete v1 placed did not', text)
