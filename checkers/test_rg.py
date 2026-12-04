@@ -673,6 +673,27 @@ class RGLoadMatched(unittest.TestCase):
         self.assertTrue([f for f in v['findings'] if 'late window lighter than the early hours' in f and 'blockvolume-a-v01' in f], v['findings'])
 
 
+    def test_red_per_op_leak_under_a_lighter_late_window_is_not_pass(self):
+        # A leak that grows per operation: 2.4 MiB/h under the early load (5
+        # an hour tick, above the 2 MiB/h bound), 1.44 MiB/h in the late
+        # window at 0.6 of it (3). Each late hour carries more than
+        # RG_LOAD_FRACTION of the early median, the whole-series slope is
+        # under the bound and the raw late slope is under it too, so the
+        # unscaled reading is "bounded". Scaled by the load ratio the late
+        # slope is 2.4 MiB/h, above the bound: never PASS.
+        rss = lambda t: int(30 * MiB + (2.4 * MiB * t if t < 12 else 2.4 * MiB * 12 + 1.44 * MiB * (t - 12)))
+        v = rg(RGHist().run(24, load=lambda t: 5 if t < 12 else 3, **dict(self.base, rss=rss)).end())
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'scaled to the early load' in f], v['findings'])
+
+    def test_a_plateau_under_a_lighter_late_window_passes(self):
+        # Flat RSS with the late load at 0.6 of the early median: scaled,
+        # the late slope is still about 0: PASS.
+        v = rg(RGHist().run(24, load=lambda t: 5 if t < 12 else 3, **self.base).end())
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['rss']['load']['blockvolume-a-v01 pid 4242 start 777']['load_ratio'], 0.6, v['coverage']['rss'])
+
+
 class RGReported(unittest.TestCase):
     """The blockmaster's RSS and its authority store's bytes on disk are
     reported with their slope (whole span after the warm-up, and the last
