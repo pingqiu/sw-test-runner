@@ -1446,6 +1446,14 @@ RESOURCE_LIFETIME = {'holder': ('pid', 'start')}
 # record) is active when it names its lifetime (holder) or holds its value
 # (volume), and its nulls are unread.
 RESOURCE_STATE_FIELD, RESOURCE_UNREAD_FIELD = 'state', 'unread'
+# The sampler's end record: how it stopped (until: every activity it waited
+# for wrote its end record; duration or context: a cap ended it first) and
+# the verbs it waited for. A cap that ends the soak leaves RG unable to vouch
+# for the window: RG says capped and never PASSes. An activity's end record
+# whose stopped_by is one of RESOURCE_CAPPED_STOPS was ended by its own hard
+# bound (v3_op_session: "the session bound").
+RESOURCE_END_VERB = 'resource_sampling_end'
+RESOURCE_CAPPED_STOPS = ('the session bound',)
 # What the sampler does not sample, each with why: a growth there goes
 # unseen, and RG names it "not covered by this run".
 RESOURCE_NOT_SAMPLED = (

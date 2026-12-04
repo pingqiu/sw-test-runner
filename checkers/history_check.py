@@ -549,8 +549,13 @@ code is 0 only when every checker passes.
       in at most RG_MAX_UNREAD_FRACTION of its active samples, and every
       holder and volume owes its identity or listing read in at most that
       fraction of its samples; a positively stopped holder or absent volume
-      owes nothing (the sample's state). Never PASS on too few samples or on
-      one owner's evidence for another's; else PASS. judged counts the series judged. RG gates a run only where a
+      owes nothing (the sample's state). A soak a cap ended is capped
+      (coverage.capped, findings "capped: ..."): no sampler end record, a
+      sampler stopped by its duration or context, or an activity it waited
+      for ended by its own hard bound (RESOURCE_END_VERB,
+      RESOURCE_CAPPED_STOPS); capped is UNKNOWN, never PASS, and a growth
+      found in it still FAILs. Never PASS on too few samples or on one
+      owner's evidence for another's; else PASS. judged counts the series judged. RG gates a run only where a
       scenario names it in --checkers (NAMED_ONLY).
 
 A fault is an operation of module Runner (verbs fault_apply and fault_restore,
@@ -5839,20 +5844,48 @@ def rg(recs):
         cov_notes.append(Note('coverage: store cap judged on %d sample(s) of %s' % (cap_samples, ', '.join(sorted(cap_owners)))))
     cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
     notes = cov_notes + notes + [Note(s) for s in short]
+    capped = _rg_capped(recs)
+    coverage['capped'] = capped
     if f:
-        return {'verdict': 'FAIL', 'findings': f + notes, 'judged': total, 'coverage': coverage}
+        return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + notes, 'judged': total, 'coverage': coverage}
     if not samples:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
                 'coverage': coverage}
     coverage['uncovered'] = [u for u, _ in uncovered]
     notes += [Note(t) for t in tolerated]
-    missing = [Coverage(why) for _, why in uncovered]
+    missing = [Coverage('capped: ' + c) for c in capped]
+    missing += [Coverage(why) for _, why in uncovered]
     missing += [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
     if not cap_samples:
         missing.append(Coverage('no sample holds both %s and %s: the store cap not judged' % (calloc, capp)))
     if missing:
         return {'verdict': 'UNKNOWN', 'judged': total, 'coverage': coverage, 'findings': missing + notes}
     return {'verdict': 'PASS', 'findings': notes, 'judged': total, 'coverage': coverage}
+
+
+def _rg_capped(recs):
+    """Why a cap ended the soak before RG's window closed ([] when none):
+    no sampler end record (the run was cut), a sampler stopped by its
+    duration or its context before every activity it waited for ended, or
+    an activity it waited for that its own hard bound ended (the reader's
+    RESOURCE_CAPPED_STOPS)."""
+    verb = getattr(PRODUCT, 'RESOURCE_END_VERB', None)
+    if verb is None:
+        return []
+    obs = [r for r in recs if r['kind'] == 'observe']
+    ends = [r for r in obs if r.get('verb') == verb]
+    if not ends:
+        return ['no %s record: the sampler did not end its run (a cap cut it)' % verb]
+    end = ends[-1].get('result') or {}
+    out = []
+    if end.get('stopped_by') != 'until':
+        out.append('the sampler stopped by its %s, not at the end of %s' % (end.get('stopped_by'), ', '.join(end.get('until') or ()) or 'its activities'))
+    for v in end.get('until') or ():
+        last = [r for r in obs if r.get('verb') == v]
+        stop = (last[-1].get('result') or {}).get('stopped_by') if last else None
+        if stop in getattr(PRODUCT, 'RESOURCE_CAPPED_STOPS', ()):
+            out.append('%s: stopped by %s' % (v, stop))
+    return out
 
 
 def _rg_obligations(samples, spec, cap_fields):
