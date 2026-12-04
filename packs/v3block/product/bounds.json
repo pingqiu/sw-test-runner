@@ -1965,23 +1965,8 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: (*sessionRun).command \"cd \" + shellQuote(s.c.mount) + \" \u0026\u0026 env \" + strings.Join(quoteAll(env), \" \") + fmt.Sprintf(\" timeout -k %ds %ds \", sessionKillAfterSeconds, int(bound / time.Second)) + strings.Join(quoteAll(words), \" \") + \" \u003e \" + shellQuote(log) + \" 2\u003e\u00261\"",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
     "id": "session.go: (*sessionRun).dropCaches sessionDropTimeoutSeconds * time.Second",
     "value": "1m0s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).guest bound + (sessionKillAfterSeconds + sessionWaitGraceSeconds) * time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).guest bound / time.Second",
-    "value": "derived",
     "basis": "unmeasured"
   },
   {
@@ -2000,26 +1985,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: (*sessionRun).run s.c.interval / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).run s.c.plan / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).run s.c.sessionBound / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: (*sessionRun).skip s.c.interval / time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
     "id": "session.go: (*sessionRun).tree sessionTreeTimeoutSeconds * time.Second",
     "value": "5m0s",
     "basis": "unmeasured"
@@ -2030,27 +1995,27 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionOutcome bound / time.Second",
+    "id": "session.go: sessionCheckpoint time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCycleBound del / time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionParse c.sessionBound / time.Second",
+    "id": "session.go: sessionCycleBound retain / time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionParse time.Duration(n) * time.Second",
+    "id": "session.go: sessionCycleBound snapshot / time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionParse time.Duration(n) * time.Second #2",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionParse time.Duration(n) * time.Second #3",
+    "id": "session.go: sessionCycleBound time.Duration(attempts) * snap + time.Duration(attempts - 1) * time.Duration(every) * time.Second + 2 * obs",
     "value": "derived",
     "basis": "unmeasured"
   },
@@ -2151,7 +2116,7 @@
   },
   {
     "id": "soak-24h.yaml: env sample_duration_seconds",
-    "value": "93600s",
+    "value": "97200s",
     "basis": "unmeasured"
   },
   {
@@ -2161,7 +2126,7 @@
   },
   {
     "id": "soak-24h.yaml: env session_seconds",
-    "value": "88200s",
+    "value": "94200s",
     "basis": "unmeasured"
   },
   {
@@ -2211,7 +2176,7 @@
   },
   {
     "id": "soak-24h.yaml: soak[1] v3_op_session timeout",
-    "value": "25h",
+    "value": "27h",
     "basis": "unmeasured"
   },
   {
@@ -2241,7 +2206,7 @@
   },
   {
     "id": "soak-24h.yaml: timeout",
-    "value": "26h",
+    "value": "28h",
     "basis": "unmeasured"
   },
   {

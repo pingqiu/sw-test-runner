@@ -1612,7 +1612,7 @@ func TestSessionPlannedDurationStop(t *testing.T) {
 	// round's check, 45 s apart.
 	sessionNow = func() time.Time { calls++; return base.Add(time.Duration(calls-1) * 45 * time.Second) }
 	out, recs, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "setup_steps": "a",
-		"round_steps": "e b", "rounds": "10", "plan_seconds": "100", "session_seconds": "3600"}))
+		"round_steps": "e b", "rounds": "10", "plan_seconds": "100", "session_seconds": "3800"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1624,7 +1624,7 @@ func TestSessionPlannedDurationStop(t *testing.T) {
 	}
 	// Every step run: stopped_by says so.
 	sessionNow = time.Now
-	_, recs, err = sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "plan_seconds": "100", "session_seconds": "3600"}))
+	_, recs, err = sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"checkpoint": "none", "plan_seconds": "100", "session_seconds": "6000"}))
 	if err != nil {
 		t.Fatal(err)
 	}

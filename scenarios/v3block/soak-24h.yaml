@@ -52,7 +52,7 @@
 #     scenarios/v3block/soak-24h.yaml
 
 name: v3block-soak-24h
-timeout: 26h
+timeout: 28h
 always_timeout: 15m
 
 env:
@@ -102,13 +102,17 @@ env:
   tree_exclude: "node_modules/.cache"
   step_timeout_seconds: "1800"
   sync_timeout_seconds: "120"
-  # The planned duration (no new round after it) and the hard bound above it;
-  # the step's timeout (25h) covers the bound and the step's own deadline.
+  # The planned duration (no new round after it) and the hard bound above it.
+  # session_seconds covers plan_seconds plus the slack v3_op_session derives
+  # and checks (a round started just before the plan, three steps each to
+  # 1800 s with their kill and wait, and the checkpoint cycle in flight:
+  # 7722 s); the session step's timeout (27h) covers it and the step's own
+  # 600 s; the scenario's timeout (28h) the rest.
   plan_seconds: "86400"
-  session_seconds: "88200"
+  session_seconds: "94200"
   # The sampler.
   sample_interval_seconds: "60"
-  sample_duration_seconds: "93600"
+  sample_duration_seconds: "97200"
   chunk_path: "/soak"
   lock_dirs_test_only: "true"
   workspace: "repo"
@@ -308,7 +312,7 @@ phases:
         fault_store_bound: "{{ fault_store_bound }}"
       - action: v3_op_session
         node: host
-        timeout: 25h
+        timeout: 27h
         volume: "{{ session_volume }}"
         mount: "{{ work }}/mnt"
         workspace: "{{ workspace }}"

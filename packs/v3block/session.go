@@ -78,7 +78,10 @@ package v3block
 // round starts once it has passed since the session began (the round in
 // progress finishes; the setup steps are no round), and the session ends
 // ok, stopped_by "planned duration". session_seconds stays the hard bound:
-// a session it ends is unknown. plan_seconds is below it. session_end says
+// a session it ends is unknown. session_seconds must cover plan_seconds
+// plus the derived slack (sessionPlanSlack: a round started just before the
+// plan, each step to its bound, and the checkpoint cycles that round may
+// carry), else the step is refused. session_end says
 // what stopped the session (all steps, planned duration, a step not ok, the
 // session bound), the rounds run and how many steps did not run.
 //
@@ -207,6 +210,7 @@ type sessionConfig struct {
 	exclude                                                []string
 	stepBound, syncBound, sessionBound                     time.Duration
 	plan                                                   time.Duration // plan_seconds: no new round after it (0: none)
+	planSlack                                              time.Duration // what a round crossing the plan may still take (sessionPlanSlack)
 	commit                                                 string        // the workspace's pinned commit ("" when the step names none)
 	npmCache                                               string        // the staged npm cache, hashed before and after ("" when none)
 	userEnv                                                []string      // the env.NAME params, as recorded
@@ -300,7 +304,7 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 		if n == 0 {
 			return c, errors.New("checkpoint every needs interval_seconds")
 		}
-		c.interval = time.Duration(n) * time.Second
+		c.interval = time.Duration(n) * sessionSecond
 	default:
 		return c, fmt.Errorf("checkpoint %q: per_step, every or none", c.mode)
 	}
@@ -331,7 +335,7 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 		if err != nil {
 			return c, err
 		}
-		*b.to = time.Duration(n) * time.Second
+		*b.to = time.Duration(n) * sessionSecond
 	}
 	// The planned duration: below the hard bound, or none.
 	if raw := get("plan_seconds"); raw != "" {
@@ -339,8 +343,16 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 		if err != nil {
 			return c, err
 		}
-		if c.plan = time.Duration(n) * time.Second; c.plan >= c.sessionBound {
-			return c, fmt.Errorf("plan_seconds %d: below session_seconds %d (the hard bound)", n, int(c.sessionBound/time.Second))
+		if c.plan = time.Duration(n) * sessionSecond; c.plan >= c.sessionBound {
+			return c, fmt.Errorf("plan_seconds %d: below session_seconds %d (the hard bound)", n, int(c.sessionBound/sessionSecond))
+		}
+		slack, why, err := sessionPlanSlackWhy(c)
+		if err != nil {
+			return c, err
+		}
+		if c.planSlack = slack; c.plan+slack > c.sessionBound {
+			return c, fmt.Errorf("session_seconds %d: below plan_seconds %d plus the slack %d a round crossing the plan may still take (%s): at least %d",
+				int(c.sessionBound/sessionSecond), n, int(slack/sessionSecond), why, int((c.plan+slack+sessionSecond-1)/sessionSecond))
 		}
 	}
 	for k, v := range act.Params {
@@ -553,7 +565,7 @@ func sessionOutcome(code int, err error, wall, bound time.Duration) (string, str
 	case code == 0:
 		return tr.OutcomeOK, ""
 	case (code == 124 || code == 137) && wall >= bound:
-		return tr.OutcomeUnknown, fmt.Sprintf("timeout after %ds (exit %d)", int(bound/time.Second), code)
+		return tr.OutcomeUnknown, fmt.Sprintf("timeout after %ds (exit %d)", int(bound/sessionSecond), code)
 	}
 	return tr.OutcomeRefused, fmt.Sprintf("exit %d", code)
 }
@@ -563,14 +575,14 @@ func sessionOutcome(code int, err error, wall, bound time.Duration) (string, str
 func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, words []string, bound time.Duration, extra map[string]any) (string, error) {
 	idx, log, cmd := s.command(name, round, words, bound, nil)
 	h := s.actx.History
-	wctx, cancel := context.WithTimeout(ctx, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond)
 	start, wall := h.Now(), time.Now()
 	_, stderr, code, err := s.node.RunRoot(wctx, cmd)
 	end := h.Now()
 	cancel()
 	outcome, detail := sessionOutcome(code, err, time.Duration(end-start), bound)
 	res := map[string]any{"kind": kind, "name": name, "round": round, "index": idx, "outcome": outcome, "exit": code,
-		"start_mono_ns": start, "end_mono_ns": end, "wall_ns": end - start, "timeout_seconds": int(bound / time.Second), "log": log}
+		"start_mono_ns": start, "end_mono_ns": end, "wall_ns": end - start, "timeout_seconds": int(bound / sessionSecond), "log": log}
 	if err != nil {
 		res["exit"] = nil
 	}
@@ -597,7 +609,7 @@ func (s *sessionRun) command(name string, round int, words []string, bound time.
 	log := fmt.Sprintf("%s/%04d-%s.log", s.c.logDir, idx, name)
 	env := append(append([]string{"MOUNT=" + s.c.mount, "WORKSPACE=" + s.c.workspace, "ROUND=" + strconv.Itoa(round), "STEP=" + name}, s.c.env...), extra...)
 	cmd := "cd " + shellQuote(s.c.mount) + " && env " + strings.Join(quoteAll(env), " ") +
-		fmt.Sprintf(" timeout -k %ds %ds ", sessionKillAfterSeconds, int(bound/time.Second)) + strings.Join(quoteAll(words), " ") +
+		fmt.Sprintf(" timeout -k %ds %ds ", sessionKillAfterSeconds, int(bound/sessionSecond)) + strings.Join(quoteAll(words), " ") +
 		" > " + shellQuote(log) + " 2>&1"
 	return idx, log, cmd
 }
@@ -680,7 +692,7 @@ func (s *sessionRun) skip(trigger string, at int, why, inFlight string) error {
 		res["in_flight"] = inFlight
 	}
 	if s.c.mode == sessionEvery {
-		res["interval_seconds"] = int(s.c.interval / time.Second)
+		res["interval_seconds"] = int(s.c.interval / sessionSecond)
 	}
 	return s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_skipped", Volume: s.c.volume, Result: res})
 }
@@ -1033,7 +1045,7 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 			break
 		}
 		if ctx.Err() != nil {
-			outcome, why = tr.OutcomeUnknown, fmt.Sprintf("the session bound (%ds) ended it before step %d", int(s.c.sessionBound/time.Second), i+1)
+			outcome, why = tr.OutcomeUnknown, fmt.Sprintf("the session bound (%ds) ended it before step %d", int(s.c.sessionBound/sessionSecond), i+1)
 			stoppedBy = "the session bound"
 			break
 		}
@@ -1117,8 +1129,8 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	}
 	s.mu.Lock()
 	res := map[string]any{"outcome": outcome, "steps": len(s.c.steps), "steps_run": ran, "not_run": notRun, "not_run_count": len(s.c.steps) - ran,
-		"stopped_by": stoppedBy, "rounds_run": roundsRun, "plan_seconds": int(s.c.plan / time.Second), "checkpoint": s.c.mode,
-		"interval_seconds": int(s.c.interval / time.Second), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
+		"stopped_by": stoppedBy, "rounds_run": roundsRun, "plan_seconds": int(s.c.plan / sessionSecond), "checkpoint": s.c.mode,
+		"plan_slack_seconds": int(s.c.planSlack / sessionSecond), "interval_seconds": int(s.c.interval / sessionSecond), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
 		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
 		"live": s.live, "live_exact": s.liveExact, "own_live": append([]string{}, s.own...), "pending": maps.Clone(s.pending), "tree_outcome": tree,
@@ -1156,7 +1168,7 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		null("checkpoint "+s.c.mode+": no interval", "interval_seconds")
 	}
 	if s.c.plan == 0 {
-		null("no planned duration (plan_seconds not given)", "plan_seconds")
+		null("no planned duration (plan_seconds not given)", "plan_seconds", "plan_slack_seconds")
 	}
 	res["unmeasured"] = unmeasured
 	s.mu.Unlock()
@@ -1481,5 +1493,69 @@ func (s *sessionRun) inputs(ctx context.Context, when, prior string) (sessionCac
 	return c, nil
 }
 
-// sessionPlanSlack is the planned duration's slack (not implemented yet).
-func sessionPlanSlack(c sessionConfig) (time.Duration, error) { return 0, nil }
+// sessionPlanSlack is what a session may still run after its planned
+// duration: a round started just before it, every step to its bound and
+// its kill and the runner's wait for its exit status; with checkpoints, the
+// cycle in flight (every: one; per_step: one after each step of the round).
+func sessionPlanSlack(c sessionConfig) (time.Duration, error) {
+	d, _, err := sessionPlanSlackWhy(c)
+	return d, err
+}
+
+func sessionPlanSlackWhy(c sessionConfig) (time.Duration, string, error) {
+	n := time.Duration(len(c.roundSteps))
+	step := c.stepBound + (sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond
+	why := fmt.Sprintf("%d round step(s) of %ds with their kill and wait", len(c.roundSteps), int(step/sessionSecond))
+	if c.mode == sessionNone {
+		return n * step, why, nil
+	}
+	cycle, cwhy, err := sessionCycleBound(c)
+	if err != nil {
+		return 0, "", err
+	}
+	if c.mode == sessionPerStep {
+		return n * (step + cycle), why + fmt.Sprintf(", each with its checkpoint cycle of %ds (%s)", int(cycle/sessionSecond), cwhy), nil
+	}
+	return n*step + cycle, why + fmt.Sprintf(", and the checkpoint cycle in flight, %ds (%s)", int(cycle/sessionSecond), cwhy), nil
+}
+
+// sessionCycleBound is the longest one checkpoint cycle may take, from the
+// runner deadlines of the actions it runs: the guest sync (its bound, its
+// kill and the wait), the snapshot's declared attempts (with the pause
+// between them) and the driver's observation before and after, and, with
+// keep_last, a retention pass and at most the deletes that bring the live
+// count from the product's cap back to keep_last.
+func sessionCycleBound(c sessionConfig) (time.Duration, string, error) {
+	sync := c.syncBound + (sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond
+	snap, err := runnerDeadline("v3_op_snapshot", nil)
+	if err != nil {
+		return 0, "", err
+	}
+	obs, err := runnerDeadline("v3_op_observe", nil)
+	if err != nil {
+		return 0, "", err
+	}
+	attempts, every := 1, 0
+	for _, a := range blockActions.File.Actions {
+		if a.Action == "v3_op_snapshot" && a.Retry != nil && a.Retry.MaxAttempts > 0 {
+			attempts, every = a.Retry.MaxAttempts, a.Retry.EverySeconds
+		}
+	}
+	snapshot := time.Duration(attempts)*snap + time.Duration(attempts-1)*time.Duration(every)*time.Second + 2*obs
+	total := sync + snapshot
+	why := fmt.Sprintf("sync %ds, snapshot %d attempt(s) and two observations %ds", int(sync/sessionSecond), attempts, int(snapshot/time.Second))
+	if c.keepLast > 0 {
+		retain, err := runnerDeadline("v3_op_retain", nil)
+		if err != nil {
+			return 0, "", err
+		}
+		del, err := runnerDeadline("v3_op_snapshot_delete", nil)
+		if err != nil {
+			return 0, "", err
+		}
+		k := sessionSnapshotCap - c.keepLast
+		total += retain + time.Duration(k)*del
+		why += fmt.Sprintf(", retention %ds and up to %d delete(s) of %ds", int(retain/time.Second), k, int(del/time.Second))
+	}
+	return total, why, nil
+}
