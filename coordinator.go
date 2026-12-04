@@ -369,6 +369,19 @@ func (c *Coordinator) runPhase(ctx context.Context, s *Scenario, phaseIdx int, p
 	start := time.Now()
 	c.log.Printf("[phase %d] %s (%d actions)", phaseIdx, phase.Name, len(phase.Actions))
 
+	// Cleanup is settle-all and, as in the engine, an ignored cleanup error
+	// cannot qualify a run: an always phase's steps are dispatched with
+	// ignore_error off, so neither the coordinator nor an agent turns their
+	// failure into PASS.
+	if phase.Always {
+		acts := make([]Action, len(phase.Actions))
+		copy(acts, phase.Actions)
+		for i := range acts {
+			acts[i].IgnoreError = false
+		}
+		phase.Actions = acts
+	}
+
 	var pr PhaseResult
 	if phase.Parallel {
 		pr = c.runPhaseParallel(ctx, s, phaseIdx, phase, globalVars, nodeToAgent)
@@ -468,16 +481,24 @@ func (c *Coordinator) runPhaseParallel(ctx context.Context, s *Scenario, phaseId
 		agent  string
 		actions []Action
 	}
+	// An always phase is settle-all on every agent: each of its actions is
+	// dispatched alone (still concurrently), since an agent's batch stops at
+	// its first failure. Dispatching alone needs no change to the agent's
+	// request, so an agent of an earlier build stays settle-all too.
 	groups := make(map[string]*agentWork)
-	for _, act := range phase.Actions {
+	for i, act := range phase.Actions {
 		agentName := c.resolveActionAgent(s, act, nodeToAgent)
 		if agentName == "" {
 			agentName = "__unresolved"
 		}
-		if _, ok := groups[agentName]; !ok {
-			groups[agentName] = &agentWork{agent: agentName}
+		key := agentName
+		if phase.Always {
+			key = fmt.Sprintf("%s#%d", agentName, i)
 		}
-		groups[agentName].actions = append(groups[agentName].actions, act)
+		if _, ok := groups[key]; !ok {
+			groups[key] = &agentWork{agent: agentName}
+		}
+		groups[key].actions = append(groups[key].actions, act)
 	}
 
 	type groupResult struct {
