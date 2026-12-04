@@ -49,11 +49,13 @@ class RGHist:
                    'volume': result.get('volume'), 'result': dict(result, kind=kind)})
         return self
 
-    def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, **series):
+    def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, ledger_unread=None, **series):
         """series: name -> f(hours) -> value (None: not measured); names
         rss, heap, fds, threads, wal, objects, allocated, apparent.
         per_owner: holder or volume -> {name: f} over series for that owner
-        alone, and the sample's own fields ('state', 'pid', ...) as f."""
+        alone, and the sample's own fields ('state', 'pid', ...) as f.
+        ledger_unread: f(hours) -> True at the sweeps whose holders'
+        enumeration (the ownership ledger) went unread: a ledger record."""
         per_owner = per_owner or {}
         owner = [None]
         if not self.started:
@@ -66,10 +68,12 @@ class RGHist:
         for i in range(n + 1):
             t = i * every_min / 60.0
             ns = int(t * H) + 1000
+            if ledger_unread and ledger_unread(t):
+                self.sample(ns, 'ledger', {'tick': i + 1, 'state': 'unread', 'why': 'the ownership ledger: exit 1'})
             for h in holders:
                 owner[0] = h
                 extra = {k: f(t) for k, f in per_owner.get(h, {}).items() if k in ('state', 'pid', 'start', 'unread')}
-                self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'pid': 4242, 'start': '777',
+                self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'tick': i + 1, 'pid': 4242, 'start': '777',
                                            'rss_bytes': val('rss', t, 40 * MiB), 'heap_inuse_bytes': val('heap', t, 10 * MiB),
                                            'heap_sys_bytes': 16 * MiB, 'fds': val('fds', t, 40), 'threads': val('threads', t, 12),
                                            'wal_retained_lsns': val('wal', t, sawtooth(t)),
@@ -78,7 +82,7 @@ class RGHist:
             for v in volumes:
                 owner[0] = v
                 extra = {k: f(t) for k, f in per_owner.get(v, {}).items() if k in ('state', 'unread')}
-                self.sample(ns, 'volume', dict({'volume': v, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}}, **extra))
+                self.sample(ns, 'volume', dict({'volume': v, 'tick': i + 1, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}}, **extra))
         return self
 
     def end(self, stopped_by='until', session_stop='planned duration', sampler_end=True):
@@ -491,6 +495,45 @@ class RGUnreadLate(unittest.TestCase):
         self.assertGreater(got['last_8h']['fraction'], 0.09)
         self.assertLess(got['whole']['fraction'], 0.05)
         self.assertIn('over the last 8 h', ' '.join(v['findings']))
+
+
+class RGUnreadLateReads(unittest.TestCase):
+    """The last-8 h disclosure covers every owed read, not only an active
+    lifetime's values: a holder's identity and a volume's listing unread
+    (keyed by its name, its identity explicitly unbound: no process is
+    assumed), and the holders' enumeration (the ownership ledger, by
+    sweep). A suffix of about one hour unread at the end of 24 h is under
+    the whole span's 5% (tolerated, PASS) and about 12% of the last 8 h,
+    reported beside it."""
+
+    suffix = staticmethod(lambda t: t > 23)
+
+    def check(self, v, key, read, bound_to):
+        self.assertEqual(v['verdict'], 'PASS', v)
+        got = v['coverage']['unread'][key][read]
+        self.assertEqual(got['whole']['unread'], 12, got)
+        self.assertEqual(got['whole']['samples'], 289, got)
+        self.assertEqual(got['last_8h']['unread'], 12, got)
+        self.assertEqual(got['last_8h']['samples'], 97, got)
+        self.assertLess(got['whole']['fraction'], 0.05)
+        self.assertGreater(got['last_8h']['fraction'], 0.1)
+        self.assertIn(bound_to, got['bound_to'])
+        line = [f for f in v['findings'] if key in f and read in f]
+        self.assertTrue(line and '12 of 97 over the last 8 h' in line[0], v['findings'])
+
+    def test_red_suffix_identity_unread(self):
+        b = {'state': lambda t: 'unread' if self.suffix(t) else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, holders=('blockvolume-a-v01', 'blockvolume-b-v02'), per_owner={'blockvolume-b-v02': b}, **RGRefined.base).end())
+        self.check(v, 'blockvolume-b-v02', 'identity', 'unbound')
+
+    def test_red_suffix_listing_unread(self):
+        o = {'state': lambda t: 'unread' if self.suffix(t) else 'active', 'unread': lambda t: []}
+        v = rg(RGHist().run(24, volumes=('v01', 'v02'), per_owner={'v02': o}, **RGRefined.base).end())
+        self.check(v, 'v02', 'listing', 'v02')
+
+    def test_red_suffix_ledger_unread(self):
+        v = rg(RGHist().run(24, ledger_unread=self.suffix, **RGRefined.base).end())
+        self.check(v, 'ledger', 'enumeration', 'sweep')
 
 
 class RGModernBlockSize(unittest.TestCase):
