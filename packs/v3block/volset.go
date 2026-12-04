@@ -1195,6 +1195,27 @@ func wsOutcomeOr(err error, path string, code int) string {
 	return wsOutcome(wsMove, path, code)
 }
 
+// vsStopOne disconnects v and stops its blockvolume: only the process the
+// run started (its pid and the start time read at its launch). A pid with no
+// recorded start is never signalled: its outcome is unknown.
+func vsStopOne(ctx context.Context, node setRunner, v *vsVolume) outcome {
+	_ = setNvmeDisconnect(ctx, node, v.NQN)
+	if v.PID != "" && v.PIDStart != "" {
+		// Only the process the run started at that time: a reused pid is never signalled.
+		if why := stopOwned(ctx, node, v.PID, v.PIDStart, 15*time.Second); why != "" {
+			return outcome{Result: "unknown", Detail: why}
+		}
+	} else if v.PID != "" {
+		// A pid whose start was never read names no process the run can
+		// prove it owns: nothing is signalled, and the outcome is unknown.
+		return outcome{Result: "unknown", Detail: "pid " + v.PID + " has no recorded start: not signalled (its identity is unknown)"}
+	}
+	if _, why := setDeviceOf(ctx, node, v.NQN, time.Second); why == "" {
+		return outcome{Result: "unknown", Detail: "NVMe connection remains"}
+	}
+	return outcome{Result: "ok"}
+}
+
 // v3VsStop disconnects every volume and stops its blockvolume by its
 // recorded pid. Always phases call it; it settles all volumes and fails if any
 // connection or process remains.
@@ -1207,26 +1228,9 @@ func v3VsStop(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
-	stop := func(ctx context.Context, v *vsVolume) outcome {
-		_ = setNvmeDisconnect(ctx, node, v.NQN)
-		if v.PID != "" && v.PIDStart != "" {
-			// Only the process the run started at that time: a reused pid is never signalled.
-			if why := stopOwned(ctx, node, v.PID, v.PIDStart, 15*time.Second); why != "" {
-				return outcome{Result: "unknown", Detail: why}
-			}
-		} else if v.PID != "" {
-			if why := stopPID(ctx, node, v.PID, "TERM", 15*time.Second); why != "" {
-				if why = stopPID(ctx, node, v.PID, "KILL", 10*time.Second); why != "" {
-					return outcome{Result: "unknown", Detail: why}
-				}
-			}
-		}
-		if _, why := setDeviceOf(ctx, node, v.NQN, time.Second); why == "" {
-			return outcome{Result: "unknown", Detail: "NVMe connection remains"}
-		}
-		return outcome{Result: "ok"}
-	}
+	stop := func(ctx context.Context, v *vsVolume) outcome { return vsStopOne(ctx, node, v) }
 	outs := s.forEach(ctx, s.selectVolumes(act), stop)
+
 	// Every spare a restore started (v3_vs_storm) is the run's too.
 	for i := range s.Spares {
 		if t := &s.Spares[i]; t.PID != "" {

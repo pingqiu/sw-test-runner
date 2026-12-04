@@ -3,8 +3,11 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -95,15 +98,41 @@ func TestStormTimedCommandWrapsAnAnswerWithoutANewline(t *testing.T) {
 	}
 }
 
-// Retention keeps the newest and drops the oldest.
-func TestStormRetainKeepsTheNewest(t *testing.T) {
-	s := []stormSnap{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}}
-	kept, drop := stormRetain(s, 3)
-	if len(kept) != 3 || kept[0].Name != "b" || len(drop) != 1 || drop[0].Name != "a" {
-		t.Fatalf("kept %v drop %v", kept, drop)
+// stormRunFor is a run over one volume whose snapshot deletes answer by name.
+func stormRunFor(keep, limit int, answer func(name string) (string, string)) *stormRun {
+	return &stormRun{s: &vsSet{Volumes: []vsVolume{{Name: "v001"}}}, counts: map[string]int{}, keep: keep, limit: limit,
+		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{},
+		deleter: func(_ *vsVolume, name string) (string, string) { return answer(name) }}
+}
+
+func snapNames(s []stormSnap) string {
+	var n []string
+	for _, x := range s {
+		n = append(n, x.Name)
 	}
-	if kept, drop := stormRetain(s[:2], 3); len(kept) != 2 || drop != nil {
-		t.Fatalf("under the limit: kept %v drop %v", kept, drop)
+	return strings.Join(n, ",")
+}
+
+// Retention keeps the newest and deletes the oldest. A delete that fails
+// (not for dependents) puts its snapshot back, still counted, and ends the
+// pass; the next pass tries it again.
+func TestStormRetainKeepsTheNewest(t *testing.T) {
+	fail := true
+	r := stormRunFor(3, 10, func(name string) (string, string) {
+		if name == "a" && fail {
+			return "unknown", "holder not answering (curl exit 7)"
+		}
+		return "ok", ""
+	})
+	r.snaps[0] = []stormSnap{{Name: "a"}, {Name: "b"}, {Name: "c"}, {Name: "d"}, {Name: "e"}}
+	r.retain(context.Background(), 0)
+	if got := snapNames(r.snaps[0]); got != "a,b,c,d,e" || r.counts["delete/unknown"] != 1 {
+		t.Fatalf("after a failed delete: %s, counts %v", got, r.counts)
+	}
+	fail = false
+	r.retain(context.Background(), 0)
+	if got := snapNames(r.snaps[0]); got != "c,d,e" || r.counts["delete/ok"] != 2 || len(r.pinned[0]) != 0 {
+		t.Fatalf("kept %s, counts %v", got, r.counts)
 	}
 }
 
@@ -173,6 +202,10 @@ func (f *fakeHost) Run(_ context.Context, cmd string) (string, string, int, erro
 		}
 		body := cmd[strings.Index(cmd, "\n")+1:]
 		f.written.WriteString(strings.TrimSuffix(body, "STORM_EVENTS_EOF\n"))
+		return "", "", 0, nil
+	}
+	if strings.HasPrefix(cmd, "kill ") { // stopPID's signal, unchecked by identity
+		f.signals = append(f.signals, cmd)
 		return "", "", 0, nil
 	}
 	for pid, start := range f.procs { // declared.ProcStartCmd("/proc", pid)
@@ -274,4 +307,124 @@ func TestStopOwnedNeverSignalsAReusedPID(t *testing.T) {
 		t.Fatal("a pid without its start time was treated as owned")
 	}
 	_ = fmt.Sprint()
+}
+
+// A volume whose pid has no recorded start is never signalled, even when the
+// pid names a live process now: its stop is unknown. With its start, a pid
+// that now names another process is not signalled either.
+func TestVsStopNeverSignalsAPIDWithoutItsStart(t *testing.T) {
+	host := &fakeHost{procs: map[string]string{"4242": "999"}}
+	o := vsStopOne(context.Background(), host, &vsVolume{Name: "v1", PID: "4242"})
+	if o.Result != "unknown" || !strings.Contains(o.Detail, "no recorded start") {
+		t.Fatalf("a pid without its start: %+v", o)
+	}
+	for _, c := range host.signals {
+		if strings.Contains(c, "kill") {
+			t.Fatalf("a pid without its start was signalled: %q", c)
+		}
+	}
+	o = vsStopOne(context.Background(), host, &vsVolume{Name: "v1", PID: "4242", PIDStart: "123"})
+	for _, c := range host.signals {
+		if strings.Contains(c, "kill") {
+			t.Fatalf("signalled: %q (outcome %+v)", c, o)
+		}
+	}
+}
+
+// A dependents refusal pins the snapshot: it is tried once, leaves the
+// rotation, and counts against the volume's limit; kept and pinned never pass
+// the limit, and a volume full of pins is at its limit.
+func TestStormPinsASnapshotARestoreDependsOn(t *testing.T) {
+	if !stormPinnedRefusal(`layout_refused: layout: a snapshot has dependents: snapshot "st000398" has 1`) ||
+		!stormPinnedRefusal("snapshot_has_dependents: layout: a snapshot has dependents") ||
+		stormPinnedRefusal("layout_refused: layout: generation moved") || stormPinnedRefusal("holder not answering (curl exit 7)") {
+		t.Fatal("the dependents refusal is misread")
+	}
+	// Odd snapshots were restored from: their deletes are refused for dependents.
+	deletes := map[string]int{}
+	r := stormRunFor(6, 4, func(name string) (string, string) {
+		deletes[name]++
+		var n int
+		fmt.Sscanf(name, "st%06d", &n)
+		if n%2 == 1 {
+			return "unknown", `layout_refused: layout: a snapshot has dependents: snapshot "` + name + `" has 1`
+		}
+		return "ok", ""
+	})
+	for n := 1; n <= 40 && r.stormRoom(0) == ""; n++ {
+		r.snaps[0] = append(r.snaps[0], stormSnap{Name: fmt.Sprintf("st%06d", n)}) // what snapshot() does, then its retention
+		r.retain(context.Background(), 0)
+		// Room for the next snapshot while the pins leave any: kept + pinned
+		// stay below the limit; once pins fill it, the newest alone is kept.
+		if held := len(r.snaps[0]) + len(r.pinned[0]); held > r.limit || (len(r.pinned[0]) < r.limit-1 && held > r.limit-1) {
+			t.Fatalf("after st%06d: %d kept + %d pinned, limit %d", n, len(r.snaps[0]), len(r.pinned[0]), r.limit)
+		}
+	}
+	for name, n := range deletes {
+		if n != 1 {
+			t.Fatalf("%s deleted %d times", name, n)
+		}
+	}
+	if r.counts["delete/unknown"] != 0 || r.counts["delete/refused"] != r.limit-1 || len(r.pinned[0]) != r.limit-1 {
+		t.Fatalf("counts %v, pinned %s", r.counts, snapNames(r.pinned[0]))
+	}
+	if why := r.stormRoom(0); !strings.HasPrefix(why, "at_limit:") {
+		t.Fatalf("a volume full of pins: %q", why)
+	}
+	r.skipFull(0, "at_limit: x")
+	r.skipFull(0, "at_limit: x")
+	if r.counts["snapshot_skipped/refused"] != 1 {
+		t.Fatalf("the at-limit skip recorded %d times", r.counts["snapshot_skipped/refused"])
+	}
+}
+
+// The master the driver owns is the one its launch read: a pid that is now
+// another process, or gone, or a pid without its launch start, is refused.
+func TestStormAdmitsOnlyTheLaunchedMaster(t *testing.T) {
+	host := &fakeHost{procs: map[string]string{"77": "500"}}
+	if err := stormAdmitMaster(context.Background(), host, "77", "500"); err != nil {
+		t.Fatalf("the launched master: %v", err)
+	}
+	for name, c := range map[string][2]string{
+		"reused before the driver": {"77", "400"},
+		"gone":                     {"78", "500"},
+		"no launch start":          {"77", ""},
+		"gone, no launch start":    {"78", ""},
+	} {
+		if err := stormAdmitMaster(context.Background(), host, c[0], c[1]); err == nil {
+			t.Fatalf("%s: admitted", name)
+		}
+	}
+}
+
+// The unmount census, run by a real shell against a mount table file: ok only
+// from a table that was read and does not hold the mount point.
+func TestStormUnmountCensusNeverReadsAFailureAsAbsence(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the census runs on Linux hosts")
+	}
+	dir := t.TempDir()
+	table := filepath.Join(dir, "mountinfo")
+	oldU, oldM := stormUmount, stormMountinfo
+	t.Cleanup(func() { stormUmount, stormMountinfo = oldU, oldM })
+	stormUmount, stormMountinfo = "true", table
+	run := func() (string, int) {
+		out, err := exec.Command("bash", "-c", stormUnmountCmd("/w/restores/vr001")).CombinedOutput()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+		return strings.TrimSpace(lastLine(string(out))), code
+	}
+	if got, code := run(); got != "census-failed" || code == 0 {
+		t.Fatalf("no table: %q exit %d", got, code)
+	}
+	os.WriteFile(table, []byte("36 35 98:0 / /w/restores/vr001 rw - ext4 /dev/nvme9n1 rw\n"), 0o644)
+	if got, _ := run(); got != "still-mounted" {
+		t.Fatalf("mounted: %q", got)
+	}
+	os.WriteFile(table, []byte("36 35 98:0 / /w/restores/vr0010 rw - ext4 /dev/nvme9n1 rw\n"), 0o644)
+	if got, code := run(); got != "not-mounted" || code != 0 {
+		t.Fatalf("absent: %q exit %d", got, code)
+	}
 }
