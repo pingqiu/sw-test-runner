@@ -622,7 +622,21 @@ class RGLoadMatched(unittest.TestCase):
     def test_red_load_ended_after_hour_one_is_unknown(self):
         v = rg(RGHist().run(24, load=lambda t: 1 if t < 1 else 0, **self.base).end())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'load' in f], v['findings'])
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'late window lighter than the early hours' in f], v['findings'])
+
+    def test_a_plateau_after_a_load_step_passes(self):
+        # The load steps once (up at hour 6, or down) and holds steady
+        # through the late window; RSS settles at its new level.
+        rss = lambda t: int(40 * MiB if t < 6 else 60 * MiB)
+        for name, load in (('step up', lambda t: 1 if t < 6 else 3), ('step down', lambda t: 3 if t < 6 else 1)):
+            v = rg(RGHist().run(24, load=load, **dict(self.base, rss=rss)).end())
+            self.assertEqual(v['verdict'], 'PASS', (name, v))
+            self.assertTrue(v['coverage']['rss']['load']['blockvolume-a-v01 pid 4242 start 777']['comparable'], (name, v['coverage']['rss']))
+
+    def test_a_seeded_leak_under_steady_load_fails(self):
+        v = rg(RGHist().run(24, load=lambda t: 2, **dict(self.base, rss=lambda t: int(30 * MiB + 5 * MiB * t))).end())
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue([f for f in v['findings'] if 'UNBOUNDED' in f and 'rss' in f], v['findings'])
 
     def test_constant_load_flat_passes(self):
         v = rg(RGHist().run(24, **self.base).end())
