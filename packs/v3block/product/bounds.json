@@ -2365,8 +2365,13 @@
     "basis": "unmeasured"
   },
   {
-    "id": "storm.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do [ \"$(start_of \"$1\")\" = \"$2\" ] || return 0; sleep 0.5; done",
+    "id": "storm.yaml: teardown[2] exec cmd poll for i in $(seq 1 60); do",
     "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.yaml: teardown[2] exec cmd unclassified sleep 0.5",
+    "value": "0.5",
     "basis": "unmeasured"
   },
   {

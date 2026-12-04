@@ -449,12 +449,18 @@ phases:
           stop "$M0_PID" "$M0_START" first-master || rc=1
           # Residue: no process of the run's binaries, no mount under the work
           # directory. A process whose executable cannot be read (not gone,
-          # not a kernel thread or zombie) leaves the residue unknown.
+          # not a kernel thread or zombie, not another user's) leaves the
+          # residue unknown.
           left=""; unread=""
           P=${PROC_ROOT:-/proc}
+          me=$(id -u)
           for d in "$P"/[0-9]*; do
             exe=$(readlink "$d/exe" 2>/dev/null) || {
               [ -e "$d" ] || continue                          # gone since the listing
+              # The run's processes run as this user: an unreadable process
+              # whose real uid was read and is another user's is not the run's.
+              u=$(awk '/^Uid:/ {print $2; exit}' "$d/status" 2>/dev/null)
+              [ -n "$u" ] && [ "$u" != "$me" ] && continue
               if c=$(tr -d '\000' < "$d/cmdline" 2>/dev/null); then
                 [ -n "$c" ] || continue                        # read, and empty: a kernel thread or a zombie
               elif [ ! -e "$d" ]; then

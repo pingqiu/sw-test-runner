@@ -290,12 +290,26 @@ func TestStormTeardownSweepNeverReadsAnUnreadProcessAsClean(t *testing.T) {
 	})
 	mk("1002", func(d string) { os.MkdirAll(filepath.Join(d, "cmdline"), 0o755) })       // no exe link; a cmdline that cannot be read
 	mk("1003", func(d string) { os.WriteFile(filepath.Join(d, "cmdline"), nil, 0o644) }) // no exe link; read and empty
+	// Unreadable like a non-root sweep sees others' processes: another user's
+	// is not the run's; this user's stays unknown.
+	status := func(uid int) []byte {
+		return []byte(fmt.Sprintf("Name:\tx\nUid:\t%d\t%d\t%d\t%d\n", uid, uid, uid, uid))
+	}
+	mk("1005", func(d string) {
+		os.MkdirAll(filepath.Join(d, "cmdline"), 0o755)
+		os.WriteFile(filepath.Join(d, "status"), status(os.Getuid()+4242), 0o644)
+	})
+	mk("1006", func(d string) {
+		os.MkdirAll(filepath.Join(d, "cmdline"), 0o755)
+		os.WriteFile(filepath.Join(d, "status"), status(os.Getuid()), 0o644)
+	})
 	env := map[string]string{"WORK": work, "M1_PID": "", "M1_START": "", "M0_PID": "", "M0_START": "", "MOUNTINFO": filepath.Join(work, "mountinfo"), "PROC_ROOT": proc}
 	code, out := runScript(t, td, env)
-	if code == 0 || !strings.Contains(out, "residue unknown): 1002") || strings.Contains(out, "1003") || strings.Contains(out, "1001") {
+	if code == 0 || !strings.Contains(out, "residue unknown): 1002 1006") || strings.Contains(out, "1003") || strings.Contains(out, "1001") || strings.Contains(out, "1005") {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 	os.RemoveAll(filepath.Join(proc, "1002"))
+	os.RemoveAll(filepath.Join(proc, "1006"))
 	mk("1004", func(d string) { os.Symlink(filepath.Join(work, "bin", "blockvolume"), filepath.Join(d, "exe")) })
 	if code, out := runScript(t, td, env); code == 0 || !strings.Contains(out, "processes of the run remain: 1004:") {
 		t.Fatalf("a run's executable: exit %d: %s", code, out)
