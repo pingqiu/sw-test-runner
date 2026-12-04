@@ -36,11 +36,19 @@ package v3block
 // started (the soak's generator and session write gen_coverage and
 // session_end at their normal end: the engine's parallel phase waits for
 // all its actions and never stops one), else at duration_seconds, its hard
-// cap. One observe record resource_sampling_end: the samples taken and why
-// it stopped. It changes nothing.
+// cap. The duration bounds every read, and each sweep has a work budget
+// (sweep_budget_seconds, at most and by default the interval), checked
+// between sources: a source not reached within it is recorded unread, with
+// why; a read still running at it is cancelled and credits nothing; ticks
+// that queued meanwhile are skipped, never run back to back. One observe
+// record resource_sampling_end: the samples taken, why it stopped, and the
+// observer's own cost (the sweeps' total and longest time, the sweeps that
+// overran their budget, the ticks skipped). Its reads are read-only, but
+// they still load the host and the filer it measures. It changes nothing.
 //
-// Params: duration_seconds (required), interval_seconds (60), until
-// (verbs, space separated), volumes (default: the cluster spec's names).
+// Params: duration_seconds (required), interval_seconds (60),
+// sweep_budget_seconds (the interval), until (verbs, space separated),
+// volumes (default: the cluster spec's names).
 
 import (
 	"bufio"
@@ -131,15 +139,46 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	if s.client == "" {
 		s.client = "c1"
 	}
+	budget := interval
+	if raw := get("sweep_budget_seconds"); raw != "" {
+		b, err := strconv.Atoi(raw)
+		if err != nil || b < 1 || b > interval {
+			return nil, fmt.Errorf("v3_sample_resources: sweep_budget_seconds %q: 1..interval_seconds (%d)", raw, interval)
+		}
+		budget = b
+	}
+	// The duration bounds every read: each sweep runs under it and under
+	// its own work budget.
+	durCtx, cancelDur := context.WithTimeout(ctx, time.Duration(duration)*time.Second)
+	defer cancelDur()
 	ticks, stop := sampleTicks(time.Duration(interval) * time.Second)
 	defer stop()
-	deadline := time.NewTimer(time.Duration(duration) * time.Second)
-	defer deadline.Stop()
-	n, stoppedBy := 0, ""
+	n, stoppedBy, overran, skipped := 0, "", 0, 0
+	var sweepTotal, sweepMax time.Duration
 	for stoppedBy == "" {
 		n++
-		if err := s.sample(ctx, n); err != nil {
+		began := time.Now()
+		sweepCtx, cancelSweep := context.WithDeadline(durCtx, began.Add(time.Duration(budget)*time.Second))
+		err := s.sample(sweepCtx, n, budget)
+		if sweepCtx.Err() != nil && durCtx.Err() == nil {
+			overran++
+		}
+		cancelSweep()
+		if err != nil {
 			return nil, fmt.Errorf("v3_sample_resources: %w", err)
+		}
+		took := time.Since(began)
+		sweepTotal += took
+		sweepMax = max(sweepMax, took)
+		// Ticks that queued while the sweep ran are skipped, never run back to back.
+	drain:
+		for {
+			select {
+			case <-ticks:
+				skipped++
+			default:
+				break drain
+			}
 		}
 		if sampleTicked != nil {
 			sampleTicked(n)
@@ -150,13 +189,16 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		}
 		select {
 		case <-ticks:
-		case <-deadline.C:
+		case <-durCtx.Done():
 			stoppedBy = "duration"
-		case <-ctx.Done():
-			stoppedBy = "context"
+			if ctx.Err() != nil {
+				stoppedBy = "context"
+			}
 		}
 	}
-	res := map[string]any{"samples": n, "stopped_by": stoppedBy, "interval_seconds": interval, "duration_seconds": duration, "until": until}
+	res := map[string]any{"samples": n, "stopped_by": stoppedBy, "interval_seconds": interval, "duration_seconds": duration, "until": until,
+		"sweep_budget_seconds": budget, "sweeps_overran": overran, "skipped_ticks": skipped,
+		"sweep_total_ns": sweepTotal.Nanoseconds(), "sweep_max_ns": sweepMax.Nanoseconds()}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_end", Result: res}); err != nil {
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
@@ -199,11 +241,17 @@ type sampler struct {
 	client                   string
 }
 
-// run is one bounded command of a sample.
+// run is one bounded command of a sample, under the sweep's context: a
+// command still running at the sweep's budget is cancelled, and an answer
+// that comes after it is not credited.
 func (s *sampler) run(ctx context.Context, node runner, cmd string) (string, string, int, error) {
 	rctx, cancel := context.WithTimeout(ctx, sampleReadTimeoutSeconds*time.Second)
 	defer cancel()
-	return boundedNode{inner: node, bound: sampleReadTimeoutSeconds * time.Second}.Run(rctx, cmd)
+	stdout, stderr, code, err := boundedNode{inner: node, bound: sampleReadTimeoutSeconds * time.Second}.Run(rctx, cmd)
+	if ctx.Err() != nil {
+		return "", "", -1, errors.New("the sweep's budget was spent during this read: not credited")
+	}
+	return stdout, stderr, code, err
 }
 
 // script runs one of the pack's scripts with args and decodes its one JSON object.
@@ -222,8 +270,11 @@ func (s *sampler) script(ctx context.Context, node runner, name string, out any,
 	return ""
 }
 
-// sample takes one sample: every holder the ledger names, then every volume.
-func (s *sampler) sample(ctx context.Context, tick int) error {
+// sample takes one sample: every holder the ledger names, then every
+// volume, each only while the sweep's budget lasts (checked between
+// sources); one not reached is recorded unread, with why.
+func (s *sampler) sample(ctx context.Context, tick, budget int) error {
+	spent := fmt.Sprintf("not read: the sweep's budget (%d s) was spent before this source", budget)
 	stdout, stderr, code, err := s.run(ctx, s.node, "cat "+shellQuote(s.ledger))
 	var holders []sampleHolder
 	seen := map[string]bool{}
@@ -245,12 +296,31 @@ func (s *sampler) sample(ctx context.Context, tick int) error {
 		}
 	}
 	for _, h := range holders {
-		if err := s.observe(h.volume, s.holder(ctx, tick, h)); err != nil {
+		res := map[string]any{}
+		if ctx.Err() != nil {
+			res = map[string]any{"kind": "holder", "tick": tick, "holder": h.name, "server": h.host.Server, "volume": h.volume, "state": "unread",
+				"unread": []string{}, "sidecars": map[string]any{}}
+			absent := map[string]any{}
+			for _, k := range sampleFields {
+				res[k], absent[k] = nil, spent
+			}
+			res["absent"] = absent
+		} else {
+			res = s.holder(ctx, tick, h)
+		}
+		if err := s.observe(h.volume, res); err != nil {
 			return err
 		}
 	}
 	for _, v := range s.names {
-		if err := s.observe(v, s.volume(ctx, tick, v)); err != nil {
+		var res map[string]any
+		if ctx.Err() != nil {
+			res = map[string]any{"kind": "volume", "tick": tick, "volume": v, "objects": nil, "store_dir": nil, "state": "unread",
+				"absent": map[string]any{"objects": spent, "store_dir": spent}}
+		} else {
+			res = s.volume(ctx, tick, v)
+		}
+		if err := s.observe(v, res); err != nil {
 			return err
 		}
 	}
