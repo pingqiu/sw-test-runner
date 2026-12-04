@@ -24,6 +24,7 @@ class RGHist:
     def __init__(self):
         self.recs = []
         self.started = False
+        self.ticks = 0   # sweeps so far: a later sampler's ticks follow them
 
     def start(self):
         """The sampler's start record (its scope begins here)."""
@@ -49,13 +50,15 @@ class RGHist:
                    'volume': result.get('volume'), 'result': dict(result, kind=kind)})
         return self
 
-    def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, ledger_unread=None, **series):
+    def run(self, hours, every_min=5, holders=('blockvolume-a-v01',), volumes=('v01',), per_owner=None, ledger_unread=None, t0_h=0.0, **series):
         """series: name -> f(hours) -> value (None: not measured); names
         rss, heap, fds, threads, wal, objects, allocated, apparent.
         per_owner: holder or volume -> {name: f} over series for that owner
         alone, and the sample's own fields ('state', 'pid', ...) as f.
         ledger_unread: f(hours) -> True at the sweeps whose holders'
-        enumeration (the ownership ledger) went unread: a ledger record."""
+        enumeration (the ownership ledger) went unread: a ledger record.
+        t0_h: the hour this run's first sample is taken at (a later
+        sampler continues the clock); every f reads the absolute hour."""
         per_owner = per_owner or {}
         owner = [None]
         if not self.started:
@@ -65,15 +68,17 @@ class RGHist:
             f = per_owner.get(owner[0], {}).get(name, series.get(name))
             return default if f is None else f(t)
         n = int(hours * 60 / every_min)
+        tick0 = self.ticks
+        self.ticks += n + 1
         for i in range(n + 1):
-            t = i * every_min / 60.0
+            t = t0_h + i * every_min / 60.0
             ns = int(t * H) + 1000
             if ledger_unread and ledger_unread(t):
-                self.sample(ns, 'ledger', {'tick': i + 1, 'state': 'unread', 'why': 'the ownership ledger: exit 1'})
+                self.sample(ns, 'ledger', {'tick': tick0 + i + 1, 'state': 'unread', 'why': 'the ownership ledger: exit 1'})
             for h in holders:
                 owner[0] = h
                 extra = {k: f(t) for k, f in per_owner.get(h, {}).items() if k in ('state', 'pid', 'start', 'unread')}
-                self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'tick': i + 1, 'pid': 4242, 'start': '777',
+                self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'tick': tick0 + i + 1, 'pid': 4242, 'start': '777',
                                            'rss_bytes': val('rss', t, 40 * MiB), 'heap_inuse_bytes': val('heap', t, 10 * MiB),
                                            'heap_sys_bytes': 16 * MiB, 'fds': val('fds', t, 40), 'threads': val('threads', t, 12),
                                            'wal_retained_lsns': val('wal', t, sawtooth(t)),
@@ -82,10 +87,10 @@ class RGHist:
             for v in volumes:
                 owner[0] = v
                 extra = {k: f(t) for k, f in per_owner.get(v, {}).items() if k in ('state', 'unread')}
-                self.sample(ns, 'volume', dict({'volume': v, 'tick': i + 1, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}}, **extra))
+                self.sample(ns, 'volume', dict({'volume': v, 'tick': tick0 + i + 1, 'objects': val('objects', t, 140), 'store_dir': v + '-0123abcd', 'absent': {}}, **extra))
         return self
 
-    def end(self, stopped_by='until', session_stop='planned duration', sampler_end=True):
+    def end(self, stopped_by='until', session_stop='planned duration', sampler_end=True, history_end=True):
         """The run's end: the generator's and the session's end records,
         the sampler's (stopped_by; none when sampler_end is False), then
         the history's end."""
@@ -97,7 +102,9 @@ class RGHist:
         if sampler_end:
             self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end', 'mono_ns': t,
                        'result': {'samples': 289, 'stopped_by': stopped_by, 'until': ['gen_coverage', 'session_end']}})
-        self._add({'kind': 'end', 'mono_ns': t + 1, 'result': {'open_invocations': 0}})
+        self.started = False   # a later run starts another sampler
+        if history_end:
+            self._add({'kind': 'end', 'mono_ns': t + 1, 'result': {'open_invocations': 0}})
         return self
 
     def lines(self):
@@ -474,6 +481,46 @@ class RGCappedOccurrence(unittest.TestCase):
         v = rg(h)
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+
+class RGSamplerScopes(unittest.TestCase):
+    """A history with more than one sampler: RG combines every sampler's
+    samples, so it judges every sampler's scope for caps, never only the
+    last one's. An activity that ended before any sampler started is out of
+    every scope."""
+
+    base = RGRefined.base
+
+    def two(self, h, first_session=None):
+        h.run(12, **self.base)
+        if first_session:
+            h.session(first_session)
+        h.end(session_stop=None if first_session else 'planned duration', history_end=False)
+        return h.run(12, t0_h=12 + 1 / 12.0, **self.base).end()
+
+    def test_red_an_earlier_samplers_hard_cap_is_kept(self):
+        v = rg(self.two(RGHist(), 'the session bound'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([c for c in v['coverage']['capped'] if 'session_end' in c], v['coverage'])
+
+    def test_two_uncapped_scopes_pass(self):
+        v = rg(self.two(RGHist()))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+    def test_a_cap_before_any_sampler_is_out_of_scope(self):
+        v = rg(self.two(RGHist().session('the session bound')))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+    def test_red_a_sampler_started_without_an_end_is_capped(self):
+        h = self.two(RGHist())
+        end = h.recs.pop()   # the history's end record, put back after a third start
+        h.start()
+        h._add(end)
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([c for c in v['coverage']['capped'] if 'no ' in c and 'end' in c], v['coverage'])
 
 
 class RGUnreadLate(unittest.TestCase):
