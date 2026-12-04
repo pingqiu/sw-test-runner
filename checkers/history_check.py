@@ -1938,13 +1938,22 @@ def c5(recs):
         # #201): such a part leaves the diff, explained (a note) or not
         # explained (UNKNOWN, named), never a pass on what it cannot count.
         violations = []
+        if hasattr(PRODUCT, 'explain_refusal_records'):
+            # A refusal whose product keeps a record of it (the reader names
+            # which, with its citation): exactly that record judged, the
+            # listing leaves the diff, explained (a note), not explained
+            # (UNKNOWN, named) or a violation; any other change stays.
+            diff, kept, open_, bad = PRODUCT.explain_refusal_records(recs, inv, comp, before, after, b[0], a[0], diff)
+            notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in kept]
+            unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
+            violations += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
         if hasattr(PRODUCT, 'explain_background'):
             # alone: no operation but this one touched the volume between the two observations
             alone = not any(r['kind'] == 'invoke' and r['seq'] != inv['seq'] and before['seq'] < r['seq'] < after['seq'] and touches(r, vol) for r in recs)
             diff, done, open_, bad = PRODUCT.explain_background(before, after, b[0], a[0], diff, effect['part'] if effect else None, alone)
             notes += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in done]
             unexplained += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in open_]
-            violations = ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
+            violations += ['%s (%s) %s: %s' % (name, lim, comp['outcome'], x) for x in bad]
         found = ['%s (%s) %s but its %s changed: %s -> %s %s'
                  % (name, lim, comp['outcome'], part, show_part(b, part), show_part(a, part), span)
                  for part in diff if effect is None or part != effect['part']] + violations
