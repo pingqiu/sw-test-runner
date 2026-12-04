@@ -487,3 +487,85 @@ func TestStormRecoversFromTransientDeleteFailuresAtTheLimit(t *testing.T) {
 		t.Fatalf("a volume full of pins: took %d, deletes %d -> %d, skips %d, pinned %s", took, before, deletes, p.counts["snapshot_skipped/refused"], snapNames(p.pinned[0]))
 	}
 }
+
+// snapHost answers the snapshot command (a timed command) from a script of
+// (body, exit code), one per call, and records every command it ran.
+type snapHost struct {
+	answers []struct {
+		body string
+		code int
+	}
+	cmds []string
+}
+
+func (h *snapHost) Run(_ context.Context, cmd string) (string, string, int, error) {
+	if !strings.Contains(cmd, "ops chunk snapshot") {
+		return "", "", 0, nil
+	}
+	h.cmds = append(h.cmds, cmd)
+	a := h.answers[min(len(h.cmds), len(h.answers))-1]
+	inv := int64(1796000000000000000) + int64(len(h.cmds))*1e9
+	return fmt.Sprintf("%d\n%s\n\nSTORM_RC=%d\n%d\n", inv, a.body, a.code, inv+5e8), "", 0, nil
+}
+
+func (h *snapHost) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return h.Run(ctx, cmd)
+}
+
+// The product's documented retry answer is asked again with the same name and
+// request id, within the bound: the event carries the resolved outcome, every
+// attempt's wall, and the window from the first invoke to the last
+// completion. An answer still a retry after the bound stays unknown; any
+// other unknown is not retried.
+func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
+	old := stormRetryFirst
+	stormRetryFirst = time.Millisecond
+	t.Cleanup(func() { stormRetryFirst = old })
+	retry := `{"code":"remote_unavailable","message":"Get x: context deadline exceeded; retry the same operation when the remote is reachable","retryable":true}`
+	other := `{"code":"remote_unavailable","message":"dial tcp: connection refused"}`
+	type ans = struct {
+		body string
+		code int
+	}
+	for _, c := range []struct {
+		name     string
+		answers  []ans
+		result   string
+		attempts int
+		calls    int
+	}{
+		{"retried then ok", []ans{{retry, 1}, {retry, 1}, {`{"name":"st000001"}`, 0}}, "ok", 3, 3},
+		{"still a retry at the bound", []ans{{retry, 1}}, "unknown", 5, 5},
+		{"another unknown is not retried", []ans{{other, 1}}, "unknown", 0, 1},
+		{"ok at once", []ans{{`{}`, 0}}, "ok", 0, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := &snapHost{answers: c.answers}
+			r := stormRunFor(6, 10, func(string) (string, string) { return "ok", "" })
+			r.node = h
+			r.s.Volumes[0].Hosts = vsSpecHosts(20000, 1, "v001")
+			r.snapshot(context.Background(), 0, 1)
+			if len(r.pending) != 1 {
+				t.Fatalf("%d events", len(r.pending))
+			}
+			e := r.pending[0]
+			if e.Result != c.result || e.Attempts != c.attempts || len(h.cmds) != c.calls {
+				t.Fatalf("event %+v after %d calls; want %s, %d attempts, %d calls", e, len(h.cmds), c.result, c.attempts, c.calls)
+			}
+			for _, cmd := range h.cmds {
+				if cmd != h.cmds[0] || !strings.Contains(cmd, "--name st000001 --request-id v001-st000001)") {
+					t.Fatalf("a retry was not the same operation: %q vs %q", cmd, h.cmds[0])
+				}
+			}
+			if c.attempts > 1 {
+				first, last := int64(1796000000000000000)+1e9, int64(1796000000000000000)+int64(c.calls)*1e9+5e8
+				if e.Invoke != first || e.Complete != last || len(e.AttemptNs) != c.attempts {
+					t.Fatalf("window [%d, %d] walls %v; want [%d, %d] and %d walls", e.Invoke, e.Complete, e.AttemptNs, first, last, c.attempts)
+				}
+			}
+			if (c.result == "ok") != (len(r.snaps[0]) == 1) {
+				t.Fatalf("kept %v", r.snaps[0])
+			}
+		})
+	}
+}
