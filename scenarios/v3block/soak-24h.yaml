@@ -91,7 +91,7 @@ env:
   #   - per modeled hour: about 1700 drawn operations (default mix 814),
   #     1.80 moves (default 1.98: 0.91 of it), about 1.0 to 1.25 names lost
   #     (default about 25); kills and master outages per hour are the
-  #     default mix's (faults and fault_master_outage above);
+  #     rc4c run's (faults and fault_master_outage below);
   #   - at the cost table's planning rate (41000 in 24 h on the default
   #     mix: a real hour 2.1 modeled hours): about 3600 drawn an hour, 2.1
   #     to 2.6 names (spares) an hour, 51 to 63 by hour 24;
@@ -110,17 +110,26 @@ env:
   gen_weights: "v3_op_attach=160 v3_op_create=1 v3_op_delete=2 v3_op_move=32 v3_op_read=320 v3_op_restore=1 v3_op_snapshot=40 v3_op_snapshot_delete=80 v3_op_stop=1 v3_op_write=400"
   gen_blocks: "16"
   nightly_seed: ""
-  # The fault load per hour stays the default mix's (the rc4c run's): the
-  # kills and the master outages are drawn per operation, and the soak's mix
-  # (gen_weights) draws 2.09 times the default mix's operations an hour
-  # (1698 against 814 per modeled hour, the dry runs of
-  # TestSoak24hKeepsTheFaultLoadPerHour), so both rates are the default's
-  # divided by that: 0.05 -> 0.024 and 0.02 -> 0.0096.
-  faults: "0.024"
+  # The fault load per hour stays the rc4c run's (the default mix, faults
+  # 0.05, fault_master_outage 0.02). The rates are per operation, the soak's
+  # mix draws about 2.1 times the operations an hour, and the schedule is
+  # not linear in its rate (a kill's whole interval to its restart holds no
+  # other kill, an outage falls outside every kill's interval, and a fault
+  # fires after a proposal, forced ones included), so the rates are tuned
+  # on the real schedule: TestSoak24hKeepsTheFaultLoadPerHour plays the
+  # schedule the generator draws over a dry run's proposals and modeled
+  # time (three seeds; a kill counts when a holder serves, an outage when a
+  # volume serves). Measured, per modeled hour: holder kills 31.4 against
+  # the default's 31.1 (1.01), master outages 11.9 against 11.8 (1.00); at
+  # the rc4c run's speed (2.67 modeled hours a real hour) about 84 kills
+  # and 32 outages a real hour, the default's 83 and 32. The schedule runs
+  # to about 135000 proposals, past the 105000 to 116000 the soak reaches
+  # in 24 h at that speed, with 40 to 56 faults in its last modeled hour.
+  faults: "0.022"
   fault_processes: "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:3"
   fault_restart_within: "20"
   fault_healthy_wait: "95"
-  fault_master_outage: "0.0096"
+  fault_master_outage: "0.0084"
   fault_during: "v3_op_write v3_op_snapshot"
   fault_store: "weed-filer"
   fault_store_action: "v3_op_snapshot"
