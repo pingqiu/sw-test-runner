@@ -99,7 +99,7 @@ func TestStormScenarioWiring(t *testing.T) {
 				t.Errorf("spans: guests %s, sampler %s, storm after %s for %s", guestRun.Params["duration_seconds"], sample.Params["duration_seconds"],
 					storm.Params["start_after_seconds"], storm.Params["duration_seconds"])
 			}
-			if storm.Params["master_pid"] == "" || storm.Params["master_bin"] == "" || storm.Params["events"] == "" {
+			if storm.Params["master_pid"] == "" || storm.Params["master_start"] == "" || storm.Params["master_bin"] == "" || storm.Params["events"] == "" {
 				t.Errorf("storm params %v", storm.Params)
 			}
 			if check.Params["env.REFUSED"] != "0" || check.Params["env.UNKNOWN"] != "0" || check.Params["env.VOLS"] != "4" {

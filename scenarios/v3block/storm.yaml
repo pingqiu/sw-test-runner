@@ -47,7 +47,7 @@ env:
   store_ip: "127.0.0.1"
   store_metrics: "http://127.0.0.1:19327/metrics"
   count: "4"
-  spares: "10"
+  spares: "60"   # one per restore period: storm_seconds / restore_every_seconds (checked below, before anything starts)
   size_bytes: "1073741824"
   parallel: "16"
   base_port: "20000"
@@ -62,6 +62,7 @@ env:
   seed: "1"
   storm_master_pid: ""
   storm_master_start: ""   # set by the driver with its pid
+  bm_pid: ""     # set by the first master's start
   bm_start: ""
   mount_failed: ""   # set by v3_vs_mount (save_as mount): "0" once every volume is mounted
   final_refused: ""
@@ -228,10 +229,17 @@ phases:
         env.IDLE: "{{ idle_seconds }}"
         env.STORM: "{{ storm_seconds }}"
         env.STEP: "{{ step_seconds }}"
+        env.SPARES: "{{ spares }}"
+        env.RESTORE: "{{ restore_every_seconds }}"
         env.BUDGETS: '{"step": {{ count }}, "min_samples": {{ min_samples }}, "p99_ratio_max": {{ p99_ratio_max }}, "p99_ms_max": {{ p99_ms_max }}, "p999_ms_max": {{ p999_ms_max }}, "stall_s_max": {{ stall_s_max }}, "cut_wall_p99_s_max": {{ cut_wall_p99_s_max }}, "rss_mib_max": {{ rss_mib_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "host_cpu_pct_max": {{ host_cpu_pct_max }}, "host_cpu_minutes": {{ host_cpu_minutes }}, "filer_p99_ms_max": {{ filer_p99_ms_max }}, "busy_clear_s_max": {{ busy_clear_s_max }}, "full_retry_s_max": {{ full_retry_s_max }}, "master_start_s_max": {{ master_start_s_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}}'
         cmd: |
           set -eu
           [ "$((IDLE + STORM))" -eq "$STEP" ] || { echo "step_seconds $STEP is not idle_seconds + storm_seconds ($IDLE + $STORM)" >&2; exit 2; }
+          # The driver's own spare predicate (one spare per restore period), before any master or volume starts.
+          if [ "$RESTORE" -gt 0 ]; then
+            need=$(( (STORM + RESTORE - 1) / RESTORE ))
+            [ "$SPARES" -ge "$need" ] || { echo "spares $SPARES: a restore every ${RESTORE}s for ${STORM}s needs $need" >&2; exit 2; }
+          fi
           printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
           python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
 
@@ -304,6 +312,7 @@ phases:
         events: "{{ work }}/storm-events.jsonl"
         master_restart_seconds: "{{ master_restart_seconds }}"
         master_pid: "{{ bm_pid }}"
+        master_start: "{{ bm_start }}"
         master_bin: "{{ work }}/bin/blockmaster"
         master_listen: "127.0.0.1:{{ master_port }}"
         master_authority_dir: "{{ work }}/master/authority"
@@ -369,7 +378,11 @@ phases:
         env.WORK: "{{ work }}"
         cmd: |
           set -u; rc=0
-          for m in $(findmnt -rn -o TARGET | grep -F "$WORK/" | sort -r); do umount "$m" || { echo "umount $m failed" >&2; rc=1; }; done
+          MI=${MOUNTINFO:-/proc/self/mountinfo}
+          # The mounts under the work directory, deepest first, from a mount table that was read.
+          under() { test -r "$MI" || return 1; m=$(awk -v w="$WORK/" 'index($5, w) == 1 {print $5}' "$MI") || return 1; [ -z "$m" ] || printf '%s\n' "$m" | sort -r; }
+          mnts=$(under) || { echo "the mount table could not be read: unmounts unknown" >&2; exit 1; }
+          for m in $mnts; do umount "$m" || { echo "umount $m failed" >&2; rc=1; }; done
           exit $rc
       - action: v3_vs_stop
         node: host
@@ -378,35 +391,63 @@ phases:
         node: host
         timeout: 3m
         env.WORK: "{{ work }}"
-        env.M1: "{{ storm_master_pid }} {{ storm_master_start }}"
-        env.M0: "{{ bm_pid }} {{ bm_start }}"
+        env.M1_PID: "{{ storm_master_pid }}"
+        env.M1_START: "{{ storm_master_start }}"
+        env.M0_PID: "{{ bm_pid }}"
+        env.M0_START: "{{ bm_start }}"
         cmd: |
           set -u; rc=0
-          start_of() { s=$(cat /proc/$1/stat 2>/dev/null) || return 1; s=${s##*) }; set -- $s; echo "${20}"; }
-          # stop PID START NAME: TERM then KILL, each only while PID still has START.
+          MI=${MOUNTINFO:-/proc/self/mountinfo}
+          # start_of PID: its start time (stat field 22); status 1 when the
+          # process is gone, 2 when it exists and its stat cannot be read.
+          start_of() {
+            s=$(cat "/proc/$1/stat" 2>/dev/null) || { [ -e "/proc/$1" ] && return 2; return 1; }
+            s=${s##*) }; set -- $s; echo "${20}"
+          }
+          # stop PID START NAME: TERM then KILL, each only while PID still has
+          # START. No identity at all: nothing of the run to stop. A partial
+          # or malformed one: not signalled, and the teardown is not clean.
           stop() {
-            case "$1:$2" in *[!0-9:]*|:*|*:) echo "$3: no owned identity recorded (pid '$1' start '$2'): not signalled" >&2; return 0 ;; esac
+            [ -z "$1" ] && [ -z "$2" ] && return 0
+            case "$1/$2" in */|/*|*[!0-9/]*) echo "$3: pid '$1' start '$2' is not an owned identity: not signalled" >&2; return 1 ;; esac
             for sig in TERM KILL; do
-              [ "$(start_of "$1")" = "$2" ] || return 0
+              cur=$(start_of "$1"); st=$?
+              [ $st -eq 1 ] && return 0
+              [ $st -eq 2 ] && { echo "$3 (pid $1): its stat cannot be read: unknown" >&2; return 1; }
+              [ "$cur" = "$2" ] || return 0
               kill -$sig "$1" 2>/dev/null
-              for i in $(seq 1 60); do [ "$(start_of "$1")" = "$2" ] || return 0; sleep 0.5; done
+              for i in $(seq 1 60); do
+                cur=$(start_of "$1"); st=$?
+                [ $st -eq 1 ] && return 0
+                [ $st -eq 0 ] && [ "$cur" != "$2" ] && return 0
+                sleep 0.5
+              done
             done
             echo "$3 (pid $1 start $2) still running after TERM and KILL" >&2; return 1
           }
           for p in "$WORK"/weed-filer.pid "$WORK"/weed-volume.pid "$WORK"/weed-master.pid; do
             [ -f "$p" ] || continue
+            pid=""; start=""
             read -r pid start < "$p" || true
-            stop "$pid" "${start:-}" "$p" || rc=1
+            stop "$pid" "$start" "$p" || rc=1
           done
-          stop $M1 storm-master || rc=1
-          stop $M0 first-master || rc=1
-          # Residue: no process of the run's binaries, no mount under the work directory.
-          left=""
+          stop "$M1_PID" "$M1_START" storm-master || rc=1
+          stop "$M0_PID" "$M0_START" first-master || rc=1
+          # Residue: no process of the run's binaries, no mount under the work
+          # directory. A process whose executable cannot be read (not gone,
+          # not a kernel thread or zombie) leaves the residue unknown.
+          left=""; unread=""
           for d in /proc/[0-9]*; do
-            exe=$(readlink "$d/exe" 2>/dev/null) || continue
+            exe=$(readlink "$d/exe" 2>/dev/null) || {
+              [ -e "$d" ] || continue
+              c=$(tr -d '\000' < "$d/cmdline" 2>/dev/null)
+              [ -n "$c" ] || continue
+              unread="$unread ${d#/proc/}"; continue
+            }
             case "$exe" in "$WORK"/*) left="$left ${d#/proc/}:$exe" ;; esac
           done
           [ -z "$left" ] || { echo "processes of the run remain:$left" >&2; rc=1; }
-          mounts=$(findmnt -rn -o TARGET | grep -F "$WORK/" || true)
+          [ -z "$unread" ] || { echo "processes whose executable could not be read (residue unknown):$unread" >&2; rc=1; }
+          test -r "$MI" && mounts=$(awk -v w="$WORK/" 'index($5, w) == 1 {print $5}' "$MI") || { echo "the mount table could not be read: mount residue unknown" >&2; rc=1; mounts=""; }
           [ -z "$mounts" ] || { echo "mounts remain: $mounts" >&2; rc=1; }
           exit $rc
