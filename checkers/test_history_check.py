@@ -6596,6 +6596,17 @@ class C5SnapshotOperationRecords(unittest.TestCase):
     def test_the_first_receipt_with_its_index_passes(self):
         self.assert_verdict(self.pair(FILES, FILES + [OPINDEX, OP1]), 'PASS')
 
+    def test_only_the_full_directory_form_is_a_receipt_of_the_volume(self):
+        # the product's directory is <the volume id, 32 lowercase hex>-0000000000000001 (layout.VolumeID is 16
+        # bytes, String is hex; snapshot_operation_index.go:64-66): a truncated or oversized id is no receipt of
+        # this volume, as the first receipt with its INDEX or beside the volume's own
+        self.assertEqual(len('0123abcd' + 'e' * 24), 32)
+        for bad in ('0123abcd', '0123abcd' + 'e' * 25, '0123abcd' + 'e' * 56, '0123ABCD' + 'e' * 24):
+            d = 'operations/%s-0000000000000001' % bad
+            self.assert_verdict(self.pair(FILES, FILES + [d + '/INDEX', d + '/op-0000000000000001']), 'FAIL')
+            self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, d + '/op-0000000000000002']), 'FAIL')
+        self.assert_verdict(self.pair(FILES, FILES + [OPINDEX, OP1]), 'PASS')   # the full form still passes
+
     def test_a_refused_snapshot_create_under_a_new_request_passes(self):
         step = ('snapshot', 'v1', {'name': 's9', 'request': 'v1-s9'}, 'refused')
         self.assert_verdict(self.pair(FILES + [OPINDEX, OP1], FILES + [OPINDEX, OP1, OP2], step, code='snapshot_limit'), 'PASS')
