@@ -290,21 +290,35 @@ def _admission(recs, inv, comp, head_before):
 
 def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
     """C5's hook for a refused snapshot or snapshot_delete whose only changed
-    part is the file listing, every change under the volume's operations/
-    directory (else the diff is returned as it was and judged as before).
-    The refused snapshot operations of the volume between the two
+    part is the file listing, every change under an operations/ directory
+    (else the diff is returned as it was and judged as before).
+
+    Ownership first: every credited INDEX or receipt path must lie in ONE
+    full directory id, the volume's: the id of the directory already holding
+    the volume's receipts or INDEX in the earlier listing (its prefix the
+    volume directory's 8 hex, layout.VolumeDir, layout/volume.go:59-61), or,
+    when the volume has none yet, the single new directory, and only if no
+    other directory with that prefix is listed. A changed path under another
+    full id is a violation; two directories with the volume's prefix before,
+    or no directory listing, leave the owner not established (UNKNOWN).
+
+    Then the refused snapshot operations of the volume between the two
     observations (_admission) say what the listing may show: each that
     admitted a new id adds exactly one receipt, the sequences following the
-    highest receipt listed before (the INDEX only with the first, sequence 1,
-    of a volume that had none); none other is added; nothing is removed.
-    Returns (diff, explained, not explained, violations): the
-    listing leaves the diff when judged; a refusal whose admission is not
-    known, a receipt added where no refusal between them admitted a new id,
-    a volume at OPERATION_SLOTS receipts (the oldest terminal slot retires,
-    the listing cannot show which), or a mismatch beside an operation whose
-    answer is neither refused nor ok, a refusal invoked before the earlier
-    observation, or a kill of a process (a torn admission), is not
-    explained (UNKNOWN); any other mismatch is a violation."""
+    highest receipt the owner held before (the INDEX only with the first,
+    sequence 1, of a volume that had none); none other is added; nothing is
+    removed. A count that fits is no proof of whose receipts they are, so
+    before a fit is credited, any admission that could own an added or
+    removed receipt makes the listing NOT explained (UNKNOWN): a refusal
+    whose admission is not known; a snapshot operation of the volume whose
+    answer is neither refused nor ok (its admission may still write); a
+    refusal invoked before the earlier observation. Then: receipts added
+    where no refusal between them admitted a new id (a torn admission a
+    retry completed), a volume at OPERATION_SLOTS receipts (the oldest
+    terminal slot retires, the listing cannot show which), or a mismatch
+    after a kill of a process (a torn admission) are UNKNOWN; a fit is
+    explained; any other mismatch is a violation. Returns (diff, explained,
+    not explained, violations); the listing leaves the diff when judged."""
     if comp.get('outcome') != 'refused' or inv.get('verb') not in SNAPSHOT_OPERATION_VERBS or list(diff) != ['files']:
         return diff, [], [], []
     fb, fa, dirs = sa.get('files'), sb.get('files'), sa.get('dirs')
@@ -314,38 +328,79 @@ def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
     if not all(OPERATION_RECORD.fullmatch(x) for x in added + removed):
         return diff, [], [], []   # a change outside the operation records: judged as before
     vol = inv.get('volume') or ''
-    own = [d[len(vol) + 1:] for d in (dirs or ()) if isinstance(d, str) and d.startswith(vol + '-')]
-    ids = {OPERATION_RECORD.fullmatch(x).group(1) for x in added + removed}
-    if not own or len(ids) != 1 or not any(next(iter(ids)).startswith(p) for p in own):
-        return [], [], [], ['operation records %s not of the volume\'s own directory (%s)' % (', '.join(added + removed), ', '.join(dirs or ()) or 'no directory listed')]
+    span = 'observations seq %d, %d' % (before['seq'], after['seq'])
+    changed = 'operation records +%s -%s (%s)' % (', '.join(added) or 'none', ', '.join(removed) or 'none', span)
+
+    def dir_id(path):
+        m = OPERATION_RECORD.fullmatch(path)
+        return m.group(1) if m else None
+
+    # ownership: one full directory id
+    if not isinstance(dirs, (list, tuple)):
+        return [], [], ['NOT explained: %s: no directory listing, the volume\'s operation directory cannot be established' % changed], []
+    own = [d[len(vol) + 1:] for d in dirs if isinstance(d, str) and d.startswith(vol + '-')]
+    if not own:
+        return [], [], ['NOT explained: %s: no directory of %s listed (%s), the volume\'s operation directory cannot be established'
+                        % (changed, vol, ', '.join(map(str, dirs)) or 'none')], []
+    ours = lambda i: i is not None and any(i.startswith(p) for p in own)
+    before_ids = sorted({dir_id(x) for x in fb if ours(dir_id(x))})
+    changed_ids = sorted({dir_id(x) for x in added + removed})
+    if len(before_ids) > 1:
+        return [], [], ['NOT explained: %s: %d operation directories with the volume\'s prefix listed before (%s): ownership not established'
+                        % (changed, len(before_ids), ', '.join(before_ids))], []
+    if before_ids:
+        owner = before_ids[0]
+    elif len(changed_ids) == 1 and ours(changed_ids[0]):
+        owner = changed_ids[0]
+    else:
+        owner = None
+    stray = [i for i in changed_ids if i != owner]
+    if owner is None or stray:
+        return [], [], [], ['a VIOLATION: %s: a changed path under another full id (%s) than the volume\'s operation directory (%s)'
+                            % (changed, ', '.join(stray or changed_ids), owner or 'none established')]
 
     def receipts(files):
-        return sorted(int(m.group(3), 16) for m in map(OPERATION_RECORD.fullmatch, files) if m and m.group(3))
+        return sorted(int(m.group(3), 16) for m in map(OPERATION_RECORD.fullmatch, files) if m and m.group(3) and m.group(1) == owner)
 
     def has_index(files):
-        return any(m and m.group(2) == 'INDEX' for m in map(OPERATION_RECORD.fullmatch, files))
+        return any(m and m.group(2) == 'INDEX' and m.group(1) == owner for m in map(OPERATION_RECORD.fullmatch, files))
 
     inv_of = {r['seq']: r for r in recs if r['kind'] == 'invoke'}
+    comps = {r.get('of'): r for r in recs if r['kind'] == 'complete'}
     head_before = ((before.get('result') or {}).get('head'))
     between = [(inv_of[r['of']], r) for r in recs if r['kind'] == 'complete' and r.get('outcome') == 'refused' and r.get('volume') == vol
                and r.get('verb') in SNAPSHOT_OPERATION_VERBS and before['seq'] < r['seq'] < after['seq'] and r.get('of') in inv_of]
     kinds = [(i, _admission(recs, i, c, head_before)) for i, c in between]
     new = [i for i, (k, _) in kinds if k == 'new']
-    open_ = ['seq %d %s %s' % (i['seq'], i['verb'], why) for i, (k, why) in kinds if k == 'unknown']
-    rb, ra, add_r = receipts(fb), receipts(fa), receipts(added)
+    rb, add_r, rem_r = receipts(fb), receipts(added), receipts(removed)
     k = len(new)
     hi = rb[-1] if rb else 0
     want_added = list(range(hi + 1, hi + k + 1))
     retire = max(0, len(rb) + k - OPERATION_SLOTS)
-    want_removed = rb[:retire]
     index_ok = has_index(added) == (k > 0 and not rb and not has_index(fb))
-    fits = add_r == want_added and receipts(removed) == want_removed and not (has_index(removed)) and index_ok
-    span = 'observations seq %d, %d' % (before['seq'], after['seq'])
-    line = 'operation records +%s -%s (%s); %d refused snapshot operation(s) between: %s' % (
-        ', '.join(added) or 'none', ', '.join(removed) or 'none', span, len(kinds), '; '.join('seq %d %s' % (i['seq'], why) for i, (_, why) in kinds))
-    if open_ and add_r:
-        return [], [], ['NOT explained: ' + line + ' (admission not known: %s)' % '; '.join(open_)], []
-    if k == 0 and add_r and not receipts(removed) and not has_index(removed):
+    fits = add_r == want_added and not rem_r and not has_index(removed) and index_ok
+    line = '%s; %d refused snapshot operation(s) between: %s' % (
+        changed, len(kinds), '; '.join('seq %d %s' % (i['seq'], why) for i, (_, why) in kinds) or 'none')
+    want = 'want +%s%s' % (', '.join('op-%016x' % n for n in want_added) or 'none', ' and the INDEX' if k > 0 and not rb and not has_index(fb) else '')
+    moved = bool(add_r or rem_r)
+
+    # admissions that could own a changed receipt, before any fit is credited
+    owners = ['seq %d %s %s' % (i['seq'], i['verb'], why) for i, (kd, why) in kinds if kd == 'unknown']
+    lost = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') in SNAPSHOT_OPERATION_VERBS and r.get('volume') == vol
+            and r['seq'] < after['seq'] and r['seq'] != inv['seq'] and (comps.get(r['seq']) or {}).get('outcome') not in ('refused', 'ok')]
+    early = [i['seq'] for i, _ in between if i['seq'] < before['seq']]
+    if moved and (owners or lost or early):
+        why = []
+        if owners:
+            why.append('admission not known: %s' % '; '.join(owners))
+        if lost:
+            why.append('the snapshot operation(s) at seq %s answered neither refused nor ok and may write a receipt after their admission'
+                       % ', '.join(map(str, lost)))
+        if early:
+            why.append('the refusal(s) at seq %s were invoked before the earlier observation, so a receipt of theirs may be listed there'
+                       % ', '.join(map(str, early)))
+        return [], [], ['NOT explained: %s, %s: %s; nothing binds a changed receipt to this refusal' % (line, want, '; '.join(why))], []
+    if k == 0 and add_r and not rem_r and not has_index(removed):
         # Receipts added where no refused request between the observations
         # admitted a new id (a same-id retry, a refusal before admission): a
         # kill inside an earlier admission can leave a slot without its
@@ -364,25 +419,7 @@ def explain_refusal_records(recs, inv, comp, before, after, sa, sb, diff):
     # a kill of a process before the later observation: an admission it tore leaves a slot without its
     # receipt (the next sequence skips it) or an orphan receipt, anywhere earlier in the volume's history
     kills = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') == 'kill' and r['seq'] < after['seq']]
-    want = 'want +%s -%s%s' % (', '.join('op-%016x' % n for n in want_added) or 'none', ', '.join('op-%016x' % n for n in want_removed) or 'none',
-                               ' and the INDEX' if k > 0 and not rb and not has_index(fb) else '')
-    # an admitted operation whose answer is not a definite refusal or success (unknown, or none yet) may
-    # write its receipt at any time after its admission; a refusal invoked before the earlier observation
-    # may have its receipt listed there already
-    comps = {r.get('of'): r for r in recs if r['kind'] == 'complete'}
-    lost = [r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('verb') in SNAPSHOT_OPERATION_VERBS and r.get('volume') == vol
-            and r['seq'] < after['seq'] and r['seq'] != inv['seq'] and (comps.get(r['seq']) or {}).get('outcome') not in ('refused', 'ok')]
-    early = [i['seq'] for i, _ in between if i['seq'] < before['seq']]
-    if lost or early:
-        why = []
-        if lost:
-            why.append('the snapshot operation(s) at seq %s answered neither refused nor ok and may write a receipt after their admission'
-                       % ', '.join(map(str, lost)))
-        if early:
-            why.append('the refusal(s) at seq %s were invoked before the earlier observation, so a receipt of theirs may be listed there'
-                       % ', '.join(map(str, early)))
-        return [], [], ['NOT explained: %s, %s: %s' % (line, want, '; '.join(why))], []
-    if kills and (add_r or receipts(removed)):
+    if kills and moved:
         return [], [], ['NOT explained: %s, %s: a kill of a process at seq %s may have torn an admission (a slot without its receipt, or an orphan receipt a later repair sweeps)'
                         % (line, want, ', '.join(map(str, kills)))], []
     return [], [], [], ['a VIOLATION: %s, %s' % (line, want)]
@@ -2610,7 +2647,17 @@ def place_snapshot_delete(name, base, obs):
     prove that nothing was written: the answer stays unknown, and its effect
     is what HEAD's names show. The name was there before it (else not
     placed); another name lost is a third state; the name still there: it
-    did not take effect; gone: it took effect. Returns (outcome, why)."""
+    did not take effect. Gone: it took effect only when retention could not
+    have retired it, for the holder's maintenance retains on every pass
+    without a history invoke (cmd/blockvolume/chunk_maintenance.go:37,
+    BCatalog.Retain, core/frontend/chunkstore/retain_b.go:110-170). The
+    evidence that excludes it: no RETENTION entry in either listing (the
+    default policy, retain_b.go:23-27; retain/retain.go:43-46: keep the
+    newest 10 unpinned non-scheduled snapshots, :126-133) and the name's
+    class recorded before it (head_diag) and not scheduled, in a HEAD that
+    holds at most 10 snapshots (layout/head.go:26): the default policy
+    keeps it. Without that evidence a gone name is not placed. Returns
+    (outcome, why)."""
     bnames, names = (base.get('result') or {}).get('snapshots'), (obs.get('result') or {}).get('snapshots')
     if not isinstance(bnames, list) or not isinstance(names, list):
         return None, 'snapshot names not recorded before and after it (observations seq %d, %d)' % (base['seq'], obs['seq'])
@@ -2621,7 +2668,15 @@ def place_snapshot_delete(name, base, obs):
         return 'third', 'by snapshot names: other snapshots lost: %s' % ', '.join(lost[:4])
     if name in names:
         return 'did not', 'by snapshot names: %r still present' % name
-    return 'took effect', 'by snapshot names: %r gone' % name
+    classes = snapshot_classes(base)
+    cls = classes.get(name) if classes else None
+    policy = retention_policy(base, obs)
+    if policy != 'unset' or not isinstance(cls, str) or cls == SCHEDULED_CLASS:
+        why = ('a RETENTION entry is listed' if policy == 'set' else 'whether a RETENTION entry exists is not recorded' if policy is None else
+               'its class is not recorded (observation seq %d)' % base['seq'] if not isinstance(cls, str) else 'it is a scheduled snapshot')
+        return None, ('by snapshot names: %r gone, but the holder\'s retention may have retired it (%s): not attributable to this request'
+                      % (name, why))
+    return 'took effect', 'by snapshot names: %r gone; retention excluded (no RETENTION entry, class %r, the default policy keeps it)' % (name, cls)
 
 
 def place_by_status(inv, obs, base):
