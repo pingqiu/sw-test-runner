@@ -1650,6 +1650,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "owned.go: stopOwned 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "owned.go: stopOwned 200 * time.Millisecond",
+    "value": "200ms",
+    "basis": "unmeasured"
+  },
+  {
     "id": "r4-node-loss.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
@@ -2172,6 +2182,86 @@
   {
     "id": "status.go: v3WaitPrimary time.Duration(timeoutSec) * time.Second",
     "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restartMaster 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).restore 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).stopSpare 90 * time.Second",
+    "value": "1m30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: (*stormRun).unmount 60 * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormRetryEvery 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: stormSparesNeeded (time.Duration(secs) * time.Second + every - 1) / every",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm 5 * time.Minute",
+    "value": "5m0s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"master_restart_seconds\"), 900)) * time.Second",
+    "value": "derived",
+    "basis": "param: master_restart_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"restore_every_seconds\"), 60)) * time.Second",
+    "value": "derived",
+    "basis": "param: restore_every_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(actions.ParseInt(optionalParam(act, \"start_after_seconds\"), 0)) * time.Second",
+    "value": "derived",
+    "basis": "param: start_after_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Duration(secs) * time.Second",
+    "value": "derived",
+    "basis": "param: duration_seconds"
+  },
+  {
+    "id": "storm.go: v3VsStorm time.Second",
+    "value": "1s",
     "basis": "unmeasured"
   },
   {
@@ -3035,21 +3125,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "volset.go: v3VsStop 10 * time.Second",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "volset.go: v3VsStop 15 * time.Second",
-    "value": "15s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "volset.go: v3VsStop time.Second",
-    "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "volset.go: v3VsVerify 10 * time.Second",
     "value": "10s",
     "basis": "unmeasured"
@@ -3057,6 +3132,16 @@
   {
     "id": "volset.go: v3VsWrite 5 * time.Second",
     "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: vsStopOne 15 * time.Second",
+    "value": "15s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "volset.go: vsStopOne time.Second",
+    "value": "1s",
     "basis": "unmeasured"
   },
   {
