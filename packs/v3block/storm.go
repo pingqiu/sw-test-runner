@@ -217,31 +217,38 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 	cmd := fmt.Sprintf("%s ops chunk snapshot --volume %s --status-addr %s --name %s --request-id %s", shellQuote(r.s.cli()),
 		shellQuote(v.Name), shellQuote(v.host().Status), shellQuote(name), shellQuote(v.Name+"-"+name))
 	e := stormEvent{Kind: "snapshot", Volume: v.Name, Name: name}
-	// An answer that says to retry the same operation is asked again with the
-	// same name and request id, at most stormRetryTries times with doubling
-	// backoff; the event records the resolved outcome, every attempt's wall,
-	// and a window from the first attempt's invoke to the last one's
-	// completion (the cut may have happened in any of them). An outcome still
-	// unresolved after the bound stays unknown.
+	// An answer that authorizes a retry (code remote_unavailable with an
+	// explicit retryable true) is asked again with the same name and request
+	// id, at most stormRetryTries times with doubling backoff. The event
+	// records the resolved outcome, every dispatched attempt (a wall, or -1
+	// when its timing could not be read), and a window from the first
+	// attempt's invoke to the last one's completion (the cut may have happened
+	// in any of them); when the last attempt's timing is unknown, so is the
+	// window's end (Complete 0). An outcome unresolved after the bound stays
+	// unknown.
 	for attempt := 1; ; attempt++ {
+		e.Attempts = attempt
 		out, _, _, err := r.node.Run(ctx, stormTimedCommand(cmd))
+		var body string
+		var code int
+		if err == nil {
+			var invoke, complete int64
+			if invoke, complete, body, code, err = stormTimed(out); err == nil {
+				if e.Invoke == 0 {
+					e.Invoke = invoke
+				}
+				e.Complete = complete
+				e.AttemptNs = append(e.AttemptNs, complete-invoke)
+			}
+		}
 		if err != nil {
 			e.Result, e.Detail = "unknown", err.Error()
+			e.AttemptNs = append(e.AttemptNs, -1) // this attempt ran; its timing is not known
+			e.Complete = 0                        // nor is the end of the whole operation
 			break
 		}
-		invoke, complete, body, code, perr := stormTimed(out)
-		if perr != nil {
-			e.Result, e.Detail = "unknown", perr.Error()
-			break
-		}
-		if e.Invoke == 0 {
-			e.Invoke = invoke
-		}
-		e.Complete = complete
-		e.Attempts = attempt
-		e.AttemptNs = append(e.AttemptNs, complete-invoke)
 		e.Result, e.Detail = setChunkOutcome(body, code)
-		if !stormRetryable(e.Result, e.Detail) || attempt >= stormRetryTries {
+		if !stormRetryable(e.Result, body) || attempt >= stormRetryTries {
 			break
 		}
 		select {
@@ -272,10 +279,26 @@ var (
 	stormRetryFirst = time.Second
 )
 
-// stormRetryable is the product's documented retry answer: a remote that did
-// not answer in time, with the instruction to retry the same operation.
-func stormRetryable(result, detail string) bool {
-	return result == "unknown" && strings.HasPrefix(detail, "remote_unavailable:") && strings.Contains(detail, "retry the same operation")
+// stormRetryable is the product's typed retry authorization: an unknown
+// outcome whose answer (the CLI's JSON error body) carries code
+// remote_unavailable and an explicit retryable true. The message's wording
+// alone, or a false or missing flag, authorizes nothing.
+func stormRetryable(result, body string) bool {
+	if result != "unknown" {
+		return false
+	}
+	var a struct {
+		Code      string `json:"code"`
+		Retryable *bool  `json:"retryable"`
+	}
+	b := strings.TrimSpace(body)
+	if json.Unmarshal([]byte(b), &a) != nil { // the whole answer, or else its last line
+		lines := strings.Split(b, "\n")
+		if json.Unmarshal([]byte(strings.TrimSpace(lines[len(lines)-1])), &a) != nil {
+			return false
+		}
+	}
+	return a.Code == "remote_unavailable" && a.Retryable != nil && *a.Retryable
 }
 
 // retain deletes volume i's oldest completed snapshots until it keeps

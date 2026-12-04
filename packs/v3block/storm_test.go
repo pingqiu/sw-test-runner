@@ -488,14 +488,20 @@ func TestStormRecoversFromTransientDeleteFailuresAtTheLimit(t *testing.T) {
 	}
 }
 
-// snapHost answers the snapshot command (a timed command) from a script of
-// (body, exit code), one per call, and records every command it ran.
+// snapAns is one scripted answer to the snapshot command: a body and exit
+// code, or a transport error, or output that is not a timed command's.
+type snapAns struct {
+	body      string
+	code      int
+	transport bool
+	malformed bool
+}
+
+// snapHost answers the snapshot command (a timed command) from a script, one
+// answer per call (the last repeats), and records every command it ran.
 type snapHost struct {
-	answers []struct {
-		body string
-		code int
-	}
-	cmds []string
+	answers []snapAns
+	cmds    []string
 }
 
 func (h *snapHost) Run(_ context.Context, cmd string) (string, string, int, error) {
@@ -504,6 +510,12 @@ func (h *snapHost) Run(_ context.Context, cmd string) (string, string, int, erro
 	}
 	h.cmds = append(h.cmds, cmd)
 	a := h.answers[min(len(h.cmds), len(h.answers))-1]
+	switch {
+	case a.transport:
+		return "", "", 255, fmt.Errorf("ssh: connection reset")
+	case a.malformed:
+		return "half an answer", "", 0, nil
+	}
 	inv := int64(1796000000000000000) + int64(len(h.cmds))*1e9
 	return fmt.Sprintf("%d\n%s\n\nSTORM_RC=%d\n%d\n", inv, a.body, a.code, inv+5e8), "", 0, nil
 }
@@ -512,32 +524,38 @@ func (h *snapHost) RunRoot(ctx context.Context, cmd string) (string, string, int
 	return h.Run(ctx, cmd)
 }
 
-// The product's documented retry answer is asked again with the same name and
-// request id, within the bound: the event carries the resolved outcome, every
-// attempt's wall, and the window from the first invoke to the last
-// completion. An answer still a retry after the bound stays unknown; any
-// other unknown is not retried.
+// Only the product's typed retry authorization (code remote_unavailable,
+// retryable true) is asked again, with the same name and request id, within
+// the bound. The event carries the resolved outcome, every dispatched attempt
+// (-1: timing not known), and the window from the first invoke to the last
+// completion (0 when the last attempt's timing is unknown). The wording
+// alone, a false or missing flag, or another answer is not retried; a retry
+// followed by another answer stops there with no snapshot credited.
 func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
 	old := stormRetryFirst
 	stormRetryFirst = time.Millisecond
 	t.Cleanup(func() { stormRetryFirst = old })
-	retry := `{"code":"remote_unavailable","message":"Get x: context deadline exceeded; retry the same operation when the remote is reachable","retryable":true}`
-	other := `{"code":"remote_unavailable","message":"dial tcp: connection refused"}`
-	type ans = struct {
-		body string
-		code int
-	}
+	const phrase = "Get x: context deadline exceeded; retry the same operation when the remote is reachable"
+	retry := snapAns{body: `{"code":"remote_unavailable","message":"` + phrase + `","retryable":true}`, code: 1}
+	ok := snapAns{body: `{"name":"st000001"}`}
+	base, w := int64(1796000000000000000), int64(5e8)
 	for _, c := range []struct {
 		name     string
-		answers  []ans
+		answers  []snapAns
 		result   string
-		attempts int
-		calls    int
+		attempts int // dispatched (0: one attempt, the plain record)
+		walls    []int64
+		complete int64 // the window's end (the first invoke is base+1e9 whenever it was read)
 	}{
-		{"retried then ok", []ans{{retry, 1}, {retry, 1}, {`{"name":"st000001"}`, 0}}, "ok", 3, 3},
-		{"still a retry at the bound", []ans{{retry, 1}}, "unknown", 5, 5},
-		{"another unknown is not retried", []ans{{other, 1}}, "unknown", 0, 1},
-		{"ok at once", []ans{{`{}`, 0}}, "ok", 0, 1},
+		{"retried then ok", []snapAns{retry, retry, ok}, "ok", 3, []int64{w, w, w}, base + 3e9 + w},
+		{"still a retry at the bound", []snapAns{retry}, "unknown", 5, []int64{w, w, w, w, w}, base + 5e9 + w},
+		{"the wording with retryable false", []snapAns{{body: `{"code":"remote_unavailable","message":"` + phrase + `","retryable":false}`, code: 1}}, "unknown", 0, nil, base + 1e9 + w},
+		{"the wording without the flag", []snapAns{{body: `{"code":"remote_unavailable","message":"` + phrase + `"}`, code: 1}}, "unknown", 0, nil, base + 1e9 + w},
+		{"another code with the flag", []snapAns{{body: `{"code":"handles_full","message":"x","retryable":true}`, code: 1}}, "unknown", 0, nil, base + 1e9 + w},
+		{"a retry then another answer", []snapAns{retry, {body: `{"code":"cut_busy","message":"busy"}`, code: 1}}, "unknown", 2, []int64{w, w}, base + 2e9 + w},
+		{"a retry then a transport error", []snapAns{retry, {transport: true}}, "unknown", 2, []int64{w, -1}, 0},
+		{"a retry then malformed output", []snapAns{retry, {malformed: true}}, "unknown", 2, []int64{w, -1}, 0},
+		{"ok at once", []snapAns{ok}, "ok", 0, nil, base + 1e9 + w},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := &snapHost{answers: c.answers}
@@ -549,22 +567,23 @@ func TestStormSnapshotRetriesTheSameOperationWithinItsBound(t *testing.T) {
 				t.Fatalf("%d events", len(r.pending))
 			}
 			e := r.pending[0]
-			if e.Result != c.result || e.Attempts != c.attempts || len(h.cmds) != c.calls {
-				t.Fatalf("event %+v after %d calls; want %s, %d attempts, %d calls", e, len(h.cmds), c.result, c.attempts, c.calls)
+			calls := max(c.attempts, 1)
+			if e.Result != c.result || e.Attempts != c.attempts || len(h.cmds) != calls || !reflect.DeepEqual(e.AttemptNs, c.walls) {
+				t.Fatalf("event %+v after %d calls; want %s, %d attempts, walls %v", e, len(h.cmds), c.result, c.attempts, c.walls)
+			}
+			if e.Invoke != base+1e9 || e.Complete != c.complete {
+				t.Fatalf("window [%d, %d]; want [%d, %d]", e.Invoke, e.Complete, base+1e9, c.complete)
 			}
 			for _, cmd := range h.cmds {
 				if cmd != h.cmds[0] || !strings.Contains(cmd, "--name st000001 --request-id v001-st000001)") {
 					t.Fatalf("a retry was not the same operation: %q vs %q", cmd, h.cmds[0])
 				}
 			}
-			if c.attempts > 1 {
-				first, last := int64(1796000000000000000)+1e9, int64(1796000000000000000)+int64(c.calls)*1e9+5e8
-				if e.Invoke != first || e.Complete != last || len(e.AttemptNs) != c.attempts {
-					t.Fatalf("window [%d, %d] walls %v; want [%d, %d] and %d walls", e.Invoke, e.Complete, e.AttemptNs, first, last, c.attempts)
-				}
-			}
 			if (c.result == "ok") != (len(r.snaps[0]) == 1) {
 				t.Fatalf("kept %v", r.snaps[0])
+			}
+			if c.name == "a retry then another answer" && !strings.HasPrefix(e.Detail, "cut_busy") {
+				t.Fatalf("the later answer was not kept: %q", e.Detail)
 			}
 		})
 	}
