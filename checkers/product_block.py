@@ -1397,6 +1397,41 @@ def observed_cut(obs):
     if not isinstance(last, dict):
         return proc, seq, _no_reading('CutSeq %d with no LastCut' % seq)
     return proc, seq, _cut_reading(last, 1, 'LastCut')
+# --- resource growth (RG) ---------------------------------------------------
+
+# The v3_sample_resources step (packs/v3block/sample_resources.go) records,
+# every interval of a soak, one observe resource_sample per holder (kind
+# holder: rss_bytes, heap_inuse_bytes, heap_sys_bytes from its status; fds
+# and threads from /proc of its recorded pid; wal_retained_lsns, HeadLSN -
+# RetainedLSN from its durable status: the WAL's occupancy, which the product
+# exposes as LSNs, its ring a fixed region of the store file; and its store
+# file's store_apparent_bytes and store_allocated_bytes) and one per volume
+# (kind volume: objects under its store directory). A value not read is null,
+# its why in the record's absent map: never a sample.
+RESOURCE_SAMPLE_VERB = 'resource_sample'
+_MiB = 1 << 20
+# RG's series: (record kind, the field naming the series' owner, the series'
+# name, the record field, the rule, its bound, the unit). Rule slope: the
+# least-squares slope after the warm-up, per hour, above the bound together
+# with a last 4 h window above every earlier one is UNBOUNDED. Rule drain: in
+# every 4 h window the series comes back within the bound (a fraction of its
+# range above its floor) at least once. The bounds are the soak's predicted
+# slopes, twice over: RSS and heap in use 2 MiB/h, open FDs 2/h, OS threads
+# 1/h, objects per volume 20/h; the WAL's span drains to within 10% of its
+# range above its floor in every 4 h window.
+RESOURCE_SERIES = (
+    ('holder', 'holder', 'rss', 'rss_bytes', 'slope', 2 * _MiB, 'bytes'),
+    ('holder', 'holder', 'heap_inuse', 'heap_inuse_bytes', 'slope', 2 * _MiB, 'bytes'),
+    ('holder', 'holder', 'fds', 'fds', 'slope', 2, 'FDs'),
+    ('holder', 'holder', 'threads', 'threads', 'slope', 1, 'threads'),
+    ('holder', 'holder', 'wal', 'wal_retained_lsns', 'drain', 0.10, 'LSNs'),
+    ('volume', 'volume', 'objects', 'objects', 'slope', 20, 'objects'),
+)
+# A holder's store file is never allocated beyond its apparent size: (record
+# kind, the owner field, the allocated field, the apparent field).
+RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_bytes')
+
+
 # --- named product tests (GT) ----------------------------------------------
 
 # The v3_go_test step (packs/v3block/gotest.go) runs each named test of a
