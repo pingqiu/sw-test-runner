@@ -352,7 +352,7 @@ func setReplica(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map
 	return nil, primaryTgt.SetReplica(ctx, dataAddr, ctrlAddr)
 }
 
-func waitRole(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func waitRole(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	tgt, err := getHATarget(actx, act.Target)
 	if err != nil {
 		return nil, err
@@ -363,15 +363,16 @@ func waitRole(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		return nil, fmt.Errorf("wait_role: role param required")
 	}
 
-	timeoutCtx, cancel, within, err := withinContext(ctx, "wait_role", act)
-	defer cancel()
+	within, err := withinParam("wait_role", act, 0)
 	if err != nil {
 		return nil, fmt.Errorf("wait_role: %w", err)
 	}
-	return nil, gaveUp("wait_role", ctx, timeoutCtx, within, waitWithin(timeoutCtx, func(c context.Context) error { return haWaitRole(tgt, c, role) }))
+	p := newProber(ctx, within)
+	defer p.finish("wait_role", &res, &rerr)
+	return nil, gaveUp("wait_role", ctx, p.ctx, within, waitWithin(p, func(c context.Context) error { return haWaitRole(tgt, c, role) }))
 }
 
-func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	tgt, err := getHATarget(actx, act.Target)
 	if err != nil {
 		return nil, err
@@ -379,12 +380,13 @@ func waitLSN(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 
 	minLSN, _ := strconv.ParseUint(act.Params["min_lsn"], 10, 64)
 
-	timeoutCtx, cancel, within, err := withinContext(ctx, "wait_lsn", act)
-	defer cancel()
+	within, err := withinParam("wait_lsn", act, 0)
 	if err != nil {
 		return nil, fmt.Errorf("wait_lsn: %w", err)
 	}
-	return nil, gaveUp("wait_lsn", ctx, timeoutCtx, within, waitWithin(timeoutCtx, func(c context.Context) error { return haWaitLSN(tgt, c, minLSN) }))
+	p := newProber(ctx, within)
+	defer p.finish("wait_lsn", &res, &rerr)
+	return nil, gaveUp("wait_lsn", ctx, p.ctx, within, waitWithin(p, func(c context.Context) error { return haWaitLSN(tgt, c, minLSN) }))
 }
 
 func statusAction(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -446,9 +448,9 @@ var (
 	haWaitLSN  = (*infra.HATarget).WaitForLSN
 )
 
-// waitWithin runs an HA target's wait as one probe under w (probeWithin).
-func waitWithin(w context.Context, wait func(context.Context) error) error {
-	_, err := probeWithin(w, func(c context.Context) (struct{}, error) { return struct{}{}, wait(c) })
+// waitWithin runs an HA target's wait as one probe of p (probeWithin).
+func waitWithin(p *prober, wait func(context.Context) error) error {
+	_, err := probeWithin(p, func(c context.Context) (struct{}, error) { return struct{}{}, wait(c) })
 	return err
 }
 

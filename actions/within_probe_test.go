@@ -14,7 +14,7 @@ import (
 )
 
 // fakeProbe is a node whose probes answer late or never: late answers out
-// after the delay, whatever its context (the late success); stalled never
+// 300 ms past its within, whatever its context (the late success); stalled never
 // answers until it is released: its context ends, or the test ends. Every
 // probe is tracked (wg) so the test joins it before it restores the seams.
 type fakeProbe struct {
@@ -31,8 +31,17 @@ func (f *fakeProbe) Run(ctx context.Context, cmd string) (string, string, int, e
 	if f.stalled {
 		return "", "", -1, stall(ctx, f.done)
 	}
-	time.Sleep(f.delay)
+	lateSleep(ctx, f.delay)
 	return f.out, "", 0, nil
+}
+
+// lateSleep is a late answer's wait: 300 ms past the probe's within (its
+// context's deadline), whatever its context; d when it has none.
+func lateSleep(ctx context.Context, d time.Duration) {
+	if dl, ok := ctx.Deadline(); ok {
+		d = time.Until(dl) + 300*time.Millisecond
+	}
+	time.Sleep(d)
 }
 
 // stall blocks as a probe that never answers would, until it is released
@@ -123,7 +132,7 @@ func withinCases() []withinCase {
 			if stalled {
 				return stall(ctx, done)
 			}
-			time.Sleep(w + 300*time.Millisecond)
+			lateSleep(ctx, w+300*time.Millisecond)
 			return nil
 		}
 		oldR, oldL := haWaitRole, haWaitLSN

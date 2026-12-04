@@ -58,7 +58,7 @@ type StateTransition struct {
 //   - {save_as}_transitions
 //   - {save_as}_polls
 //   - {save_as}_json (full profile)
-func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	client, err := blockAPIClient(actx, act)
 	if err != nil {
 		return nil, fmt.Errorf("measure_recovery: %w", err)
@@ -95,10 +95,11 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	start := time.Now()
 	// Every probe runs under within (probeWithin): a lookup still running
 	// when within ends is abandoned, its answer never a recovery.
-	wctx, wcancel := context.WithTimeout(ctx, timeout)
-	defer wcancel()
+	p := newProber(ctx, timeout)
+	defer p.finish("measure_recovery", &res, &rerr)
+	wctx := p.ctx
 	lookup := func() (*blockapi.VolumeInfo, error) {
-		return probeWithin(wctx, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
+		return probeWithin(p, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -315,7 +316,7 @@ type ShipperReplicaInfo struct {
 //   - {save_as}_flushed_lsn: replica's flushed LSN
 //   - {save_as}_duration_ms: time to reach expected state (if waiting)
 //   - {save_as}_json: full response JSON
-func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	host := act.Params["host"]
 	if host == "" {
 		host = actx.Vars["vs_host"]
@@ -350,8 +351,9 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	start := time.Now()
 	// Every probe runs under within (runWithin): a curl still running when
 	// within ends is abandoned, its answer never a state.
-	wctx, wcancel := context.WithTimeout(ctx, timeout)
-	defer wcancel()
+	p := newProber(ctx, timeout)
+	defer p.finish("poll_shipper_state", &res, &rerr)
+	wctx := p.ctx
 	deadline := wctx.Done()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -359,7 +361,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	for {
 		// Query the debug endpoint via SSH curl.
 		cmd := fmt.Sprintf("curl -s http://%s:%s/debug/block/shipper 2>&1", host, port)
-		stdout, _, code, err := runWithin(wctx, node, cmd)
+		stdout, _, code, err := runWithin(p, node, cmd)
 		if errors.Is(err, errWithinEnded) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -497,7 +499,7 @@ type RebuildProfile struct {
 //   - {save_as}_source_type: full_base / snapshot / unknown
 //   - {save_as}_integrity: pass / fail / skipped
 //   - {save_as}_json: full profile
-func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	client, err := blockAPIClient(actx, act)
 	if err != nil {
 		return nil, fmt.Errorf("measure_rebuild: %w", err)
@@ -532,8 +534,9 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 
 	start := time.Now()
 	// Every probe runs under within (probeWithin).
-	wctx, wcancel := context.WithTimeout(ctx, timeout)
-	defer wcancel()
+	p := newProber(ctx, timeout)
+	defer p.finish("measure_rebuild", &res, &rerr)
+	wctx := p.ctx
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -554,7 +557,7 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 
 		case <-ticker.C:
 			poll++
-			info, err := probeWithin(wctx, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
+			info, err := probeWithin(p, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 			if err != nil {
 				lastState = "unreachable"
 				actx.Log("  rebuild poll %d: unreachable", poll)
