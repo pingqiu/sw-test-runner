@@ -126,6 +126,7 @@ type stormRun struct {
 	mu         sync.Mutex
 	snaps      map[int][]stormSnap                             // per volume, completed, oldest first
 	pinned     map[int][]stormSnap                             // per volume: snapshots a restore depends on (their delete refused); never deleted again
+	maybe      map[int][]stormSnap                             // per volume: snapshots whose answer was unknown; they may exist until a delete settles them
 	limit      int                                             // the product's snapshots per volume
 	full       map[int]bool                                    // volumes whose at-limit skip is recorded
 	deleter    func(v *vsVolume, name string) (string, string) // tests: the snapshot delete
@@ -264,6 +265,15 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 		e.Attempts, e.AttemptNs = 0, nil // one attempt: the plain record
 	}
 	r.record(e)
+	if e.Result == "unknown" {
+		// The answer was lost, not a refusal: the snapshot may exist and hold
+		// one of the volume's slots until a delete by name settles it.
+		r.mu.Lock()
+		r.maybe[i] = append(r.maybe[i], stormSnap{name, e.Invoke, e.Complete})
+		r.mu.Unlock()
+		r.retain(ctx, i)
+		return
+	}
 	if e.Result != "ok" {
 		return
 	}
@@ -310,9 +320,43 @@ func stormRetryable(result, body string) bool {
 // limit, and ends this pass: it is tried again after the next snapshot.
 func (r *stormRun) retain(ctx context.Context, i int) {
 	v := &r.s.Volumes[i]
+	// First the unresolved snapshots: each is deleted by name. Deleted, or
+	// absent (not_found), frees its slot; a dependents refusal pins it; any
+	// other answer keeps it (and the ones after it) counted until the next
+	// pass, and ordinary retention goes on with room left for them.
 	for {
 		r.mu.Lock()
-		if len(r.snaps[i]) <= stormKeep(r.keep, r.limit, len(r.pinned[i])) {
+		if len(r.maybe[i]) == 0 {
+			r.mu.Unlock()
+			break
+		}
+		m := r.maybe[i][0]
+		r.mu.Unlock()
+		res, det := r.deleteSnap(ctx, v, m.Name)
+		absent := res != "ok" && stormAbsent(det)
+		pinned := res != "ok" && !absent && stormPinnedRefusal(det)
+		switch {
+		case absent:
+			res, det = "ok", "absent: "+det
+		case pinned:
+			res, det = "refused", "pinned: "+det
+		}
+		r.record(stormEvent{Kind: "delete", Volume: v.Name, Name: m.Name, Result: res, Detail: det})
+		r.mu.Lock()
+		if res == "ok" || pinned {
+			r.maybe[i] = r.maybe[i][1:]
+			if pinned {
+				r.pinned[i] = append(r.pinned[i], m)
+			}
+			r.mu.Unlock()
+			continue
+		}
+		r.mu.Unlock()
+		break
+	}
+	for {
+		r.mu.Lock()
+		if len(r.snaps[i]) <= stormKeep(r.keep, r.limit, len(r.pinned[i])+len(r.maybe[i])) {
 			r.mu.Unlock()
 			return
 		}
@@ -354,6 +398,10 @@ func stormKeep(keep, limit, pinned int) int {
 	return max(1, min(keep, limit-1-pinned))
 }
 
+// stormAbsent is the product's answer to deleting a snapshot that does not
+// exist (code not_found): the name holds no slot.
+func stormAbsent(detail string) bool { return strings.HasPrefix(detail, "not_found:") }
+
 // stormPinnedRefusal is a delete the product refused because a snapshot
 // has dependents (a restored volume made from it). The holder's answer
 // carries it as layout_refused with that message; the CLI's as its own code.
@@ -367,8 +415,8 @@ func stormPinnedRefusal(detail string) bool {
 func (r *stormRun) stormRoom(i int) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if held := len(r.snaps[i]) + len(r.pinned[i]); held >= r.limit {
-		return fmt.Sprintf("at_limit: %d kept and %d pinned by restores reach the volume's limit %d", len(r.snaps[i]), len(r.pinned[i]), r.limit)
+	if held := len(r.snaps[i]) + len(r.pinned[i]) + len(r.maybe[i]); held >= r.limit {
+		return fmt.Sprintf("at_limit: %d kept, %d pinned by restores and %d unresolved reach the volume's limit %d", len(r.snaps[i]), len(r.pinned[i]), len(r.maybe[i]), r.limit)
 	}
 	return ""
 }
@@ -646,7 +694,7 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		seed: int64(actions.ParseInt(optionalParam(act, "seed"), 1)), keep: actions.ParseInt(optionalParam(act, "keep"), 6),
 		guestBin: requireParam(act, actx, "guest_bin"), ledgers: requireParam(act, actx, "ledger_dir"),
 		mounts: requireParam(act, actx, "restore_mount_root"), eventsAt: requireParam(act, actx, "events"),
-		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{}, counts: map[string]int{},
+		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, maybe: map[int][]stormSnap{}, full: map[int]bool{}, lastRetry: map[int]time.Time{}, counts: map[string]int{},
 		limit: actions.ParseInt(optionalParam(act, "snapshot_limit"), 10)}
 	if r.limit < 2 {
 		return nil, fmt.Errorf("v3_vs_storm: snapshot_limit %d (>= 2: one kept and one being taken)", r.limit)
