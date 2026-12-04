@@ -27,10 +27,12 @@ class RGHist:
         self.ticks = 0   # sweeps so far: a later sampler's ticks follow them
 
     def start(self):
-        """The sampler's start record (its scope begins here)."""
+        """The sampler's start record (its scope begins here), with its
+        start_token; the sampler's end record carries the same token."""
         t = self.recs[-1]['mono_ns'] + 1 if self.recs else 1
+        self.token = 'tok-%d' % len(self.recs)
         self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_start', 'mono_ns': t,
-                   'result': {'until': ['gen_coverage', 'session_end']}})
+                   'result': {'until': ['gen_coverage', 'session_end'], 'start_token': self.token}})
         self.started = True
         return self
 
@@ -101,7 +103,8 @@ class RGHist:
                        'result': {'outcome': 'ok' if session_stop != 'the session bound' else 'unknown', 'stopped_by': session_stop}})
         if sampler_end:
             self._add({'kind': 'observe', 'client': 'c1', 'verb': 'resource_sampling_end', 'mono_ns': t,
-                       'result': {'samples': 289, 'stopped_by': stopped_by, 'until': ['gen_coverage', 'session_end']}})
+                       'result': {'samples': 289, 'stopped_by': stopped_by, 'until': ['gen_coverage', 'session_end'],
+                                  'start_token': getattr(self, 'token', None)}})
         self.started = False   # a later run starts another sampler
         if history_end:
             self._add({'kind': 'end', 'mono_ns': t + 1, 'result': {'open_invocations': 0}})
@@ -512,6 +515,40 @@ class RGSamplerScopes(unittest.TestCase):
         v = rg(self.two(RGHist().session('the session bound')))
         self.assertEqual(v['verdict'], 'PASS', v)
         self.assertEqual(v['coverage']['capped'], [], v['coverage'])
+
+    def test_red_an_open_sampler_before_a_clean_one_is_not_dropped(self):
+        # start A, A's awaited session ended by its hard bound, start B (A
+        # never ends), a normal session end, B's end: A's samples are in the
+        # combined series, so A's cap and its missing end both stand.
+        h = RGHist().run(12, **self.base).session('the session bound')
+        h.start().run(12, t0_h=12 + 1 / 12.0, **self.base).end()
+        v = rg(h)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        capped = ' '.join(v['coverage']['capped'])
+        self.assertIn('session_end', capped, v['coverage'])
+        self.assertIn('no resource_sampling_end of its own', capped, v['coverage'])
+
+    def test_red_overlapping_samplers_are_capped(self):
+        # start A, start B, A's end, B's end: two scopes overlap.
+        h = RGHist().run(12, **self.base)
+        a = h.token
+        h.start()
+        b = h.token
+        h.run(12, t0_h=12 + 1 / 12.0, **self.base)
+        h.token = a
+        h.end(history_end=False)
+        h.token = b
+        h.end(session_stop=None)
+        v = rg(h)
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertIn('overlap', ' '.join(v['coverage']['capped']), v['coverage'])
+
+    def test_red_an_end_with_no_start_of_its_token_is_capped(self):
+        h = RGHist().run(24, **self.base)
+        h.token = 'tok-unknown'
+        v = rg(h.end())
+        self.assertNotEqual(v['verdict'], 'PASS', v)
+        self.assertIn('no resource_sampling_start', ' '.join(v['coverage']['capped']), v['coverage'])
 
     def test_red_a_sampler_started_without_an_end_is_capped(self):
         h = self.two(RGHist())

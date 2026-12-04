@@ -829,6 +829,11 @@ func TestSampleResourcesRecordsItsStart(t *testing.T) {
 	if at < 1 || first < 0 || at > first {
 		t.Fatalf("resource_sampling_start at %d, the first sample at %d: the start is recorded after the earlier records and before any sample", at, first)
 	}
+	// The end record carries the start's token: RG binds each end to its start by it.
+	tok, _ := recs[at].Result["start_token"].(string)
+	if end := sessionLast(t, recs, "resource_sampling_end"); tok == "" || end["start_token"] != tok {
+		t.Fatalf("start token %q, the end's %v: the end names its own start", tok, end["start_token"])
+	}
 }
 
 // Through the real sampler and RG: a session ended by its hard bound, then
