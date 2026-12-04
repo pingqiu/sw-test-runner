@@ -171,6 +171,8 @@ var (
 	}
 	// sessionNow is the clock of the planned duration (plan_seconds).
 	sessionNow = time.Now
+	// sessionSecond is the unit of the step's second-counted params and bounds (tests scale it).
+	sessionSecond = time.Second
 	// sessionEvent, when set (tests), is told of each driver event: "started"
 	// or "skipped" with the tick, "done" with the checkpoint's name.
 	sessionEvent func(kind, what string)
@@ -1478,3 +1480,6 @@ func (s *sessionRun) inputs(ctx context.Context, when, prior string) (sessionCac
 	}
 	return c, nil
 }
+
+// sessionPlanSlack is the planned duration's slack (not implemented yet).
+func sessionPlanSlack(c sessionConfig) (time.Duration, error) { return 0, nil }

@@ -38,6 +38,8 @@ type sessionNode struct {
 	nsync            int
 	probeConnects    bool
 	probeUnreachable bool
+	// delay is each step's run time by name (it answers after it, or when its context ends).
+	delay map[string]time.Duration
 	// caches are the npm cache listings, one per read, in order (the last repeats).
 	caches []string
 	ncache int
@@ -112,6 +114,13 @@ func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int,
 	if ch := n.block[m[1]]; ch != nil {
 		select {
 		case <-ch:
+		case <-ctx.Done():
+			return "", "", -1, ctx.Err()
+		}
+	}
+	if d := n.delay[m[1]]; d > 0 {
+		select {
+		case <-time.After(d):
 		case <-ctx.Done():
 			return "", "", -1, ctx.Err()
 		}
@@ -1625,5 +1634,103 @@ func TestSessionPlannedDurationStop(t *testing.T) {
 	// plan_seconds at or above the hard bound: refused.
 	if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(map[string]string{"plan_seconds": "3600", "session_seconds": "3600"})); err == nil {
 		t.Fatal("plan_seconds not below session_seconds: not refused")
+	}
+}
+
+// The planned duration's slack is derived, not guessed: a round that
+// starts just before plan_seconds may run every one of its steps to its
+// bound (and, per step, its kill and the runner's wait), with the
+// checkpoint in flight and its retirements; session_seconds must cover
+// plan_seconds plus that, else the step is refused. Scaled: one "second"
+// is 10 ms here.
+func TestSessionPlanSlackIsDerived(t *testing.T) {
+	defer func(d time.Duration) { sessionSecond = d }(sessionSecond)
+	sessionSecond = 10 * time.Millisecond
+	// One round of three steps, each bounded at 30, and its kill and wait
+	// (10 + 30): 210 of slack; with no checkpoint, nothing more.
+	params := map[string]string{"checkpoint": "none", "setup_steps": "a", "round_steps": "e b t", "rounds": "50", "step_timeout_seconds": "30",
+		"plan_seconds": "50"}
+	refused := map[string]string{"session_seconds": "259"}
+	for k, v := range params {
+		refused[k] = v
+	}
+	if _, _, err := sessionRunWith(t, &sessionNode{}, nil, nil, nil, sessionParams(refused)); err == nil || !strings.Contains(err.Error(), "slack") {
+		t.Fatalf("session_seconds below plan_seconds and the derived slack: %v", err)
+	}
+	// A round that starts just before the plan and crosses it, every step
+	// on time (200 ms each): a planned stop, ok, within the bound.
+	ok := map[string]string{"session_seconds": "260"}
+	for k, v := range params {
+		ok[k] = v
+	}
+	node := &sessionNode{delay: map[string]time.Duration{"a": 300 * time.Millisecond, "e": 200 * time.Millisecond, "b": 200 * time.Millisecond, "t": 200 * time.Millisecond}}
+	out, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sessionLast(t, recs, "session_end")
+	if out["value"] != tr.OutcomeOK || end["stopped_by"] != "planned duration" || end["rounds_run"] != float64(1) || end["plan_slack_seconds"] != float64(210) {
+		t.Fatalf("value %v end %v: the round crossing the plan finishes, a planned stop", out, end)
+	}
+	// The hard bound still ends a session that overruns it: unknown, never a planned stop.
+	block := make(chan struct{})
+	defer close(block)
+	out, recs, err = sessionRunWith(t, &sessionNode{block: map[string]chan struct{}{"b": block}}, nil, nil, nil, sessionParams(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end := sessionLast(t, recs, "session_end"); out["value"] != tr.OutcomeUnknown || end["stopped_by"] == "planned duration" {
+		t.Fatalf("value %v end %v: the hard bound's expiry is unknown", out, end)
+	}
+}
+
+// The soak's planned session fits its bounds: session_seconds covers
+// plan_seconds and the slack the step derives from its own settings, the
+// session step's timeout covers session_seconds and the step's own runner
+// deadline, and the scenario's timeout covers the step's.
+func TestSoak24hSessionBoundsFit(t *testing.T) {
+	s, err := tr.ParseFile("../../scenarios/v3block/soak-24h.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ses tr.Action
+	for _, ph := range s.Phases {
+		for _, a := range ph.Actions {
+			if a.Action == "v3_op_session" {
+				ses = a
+			}
+		}
+	}
+	params := map[string]string{}
+	for k, v := range ses.Params {
+		if m := varRef.FindStringSubmatch(v); m != nil && m[0] == v {
+			v = s.Env[m[1]]
+		}
+		params[k] = v
+	}
+	// The run's own values (set by its plan, or given at the run) stand in.
+	actx := &tr.ActionContext{Vars: map[string]string{"work": "/root/soak24-run-t", "runner_src": "/r", "master_port": "21003"}}
+	params["npm_cache"], params["env.MIRROR"] = "/srv/npm-cache", "/srv/prism.git"
+	c, err := sessionParse(tr.Action{Action: "v3_op_session", Params: params}, actx)
+	if err != nil {
+		t.Fatalf("the soak's session settings refused: %v", err)
+	}
+	slack, err := sessionPlanSlack(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.sessionBound < c.plan+slack {
+		t.Fatalf("session_seconds %v below plan %v + slack %v", c.sessionBound, c.plan, slack)
+	}
+	deadline, err := runnerDeadline("v3_op_session", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepTimeout, err := time.ParseDuration(ses.Timeout)
+	if err != nil || stepTimeout < deadline {
+		t.Fatalf("the session step's timeout %q below its runner deadline %v", ses.Timeout, deadline)
+	}
+	if s.Timeout.Duration < stepTimeout+time.Hour {
+		t.Fatalf("the scenario's timeout %v leaves under an hour beside the session step's %v", s.Timeout.Duration, stepTimeout)
 	}
 }
