@@ -16,12 +16,15 @@ import json,os,re,shlex,subprocess,sys
 # after the write. now_ticks is the host's uptime in clock ticks when the
 # reading began, the unit of start: a process whose start is later than an
 # earlier reading's now_ticks was launched after that reading. A value not
-# read is null with why (never zero). Always exit 0 with one JSON object
+# read is null with why (never zero). FDCount (the entries of the owned
+# process's /proc/PID/fd, through the same held directory) and Threads (its
+# status Threads line) are read with the identity; each one not read is null
+# with its why in Unread. Always exit 0 with one JSON object
 # {"proc": {...}}. V0_PROC_ROOT and V0_SS (the listener command, given the
 # port) are test seams.
 PROC=os.environ.get("V0_PROC_ROOT","/proc")
 ledger,name,addr,mode=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4]
-out={"name":name,"pid":None,"start":None,"VmHWMBytes":None,"VmRSSBytes":None,"reset":False,"now_ticks":None,"why":""}
+out={"name":name,"pid":None,"start":None,"VmHWMBytes":None,"VmRSSBytes":None,"FDCount":None,"Threads":None,"Unread":{},"reset":False,"now_ticks":None,"why":""}
 def done(why=""):
     out["why"]=why; print(json.dumps({"proc":out})); sys.exit(0)
 try:
@@ -68,6 +71,21 @@ try:
     status=read("status")
 except (OSError,ValueError,IndexError) as e:
     done("/proc/%s: %s"%(pid,e))
+# The owned process's open file descriptors and OS threads.
+try:
+    if dfd is not None:
+        fdd=os.open("fd",os.O_RDONLY|getattr(os,"O_DIRECTORY",0),dir_fd=dfd)
+        try: out["FDCount"]=len(os.listdir(fdd))
+        finally: os.close(fdd)
+    else:
+        out["FDCount"]=len(os.listdir(os.path.join(PROC,pid,"fd")))
+except OSError as e:
+    out["Unread"]["FDCount"]="fd: %s"%e
+for line in status.splitlines():
+    f=line.split()
+    if len(f)==2 and f[0]=="Threads:" and f[1].isdigit():
+        out["Threads"]=int(f[1])
+if out["Threads"] is None: out["Unread"]["Threads"]="no Threads in /proc/%s/status"%pid
 vals={}
 for line in status.splitlines():
     f=line.split()

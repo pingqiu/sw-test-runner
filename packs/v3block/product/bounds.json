@@ -1915,6 +1915,51 @@
     "basis": "unmeasured"
   },
   {
+    "id": "sample_resources.go: (*sampler).holder string -m curl -fsS -m 10",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).run sampleReadTimeoutSeconds * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).run sampleReadTimeoutSeconds * time.Second #2",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: (*sampler).volume sampleReadTimeoutSeconds * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleIntervalSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleMaxSeconds",
+    "value": "604800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: sampleIntervalSeconds const sampleReadTimeoutSeconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(duration) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "sample_resources.go: v3SampleResources time.Duration(interval) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
     "id": "session.go: (*sessionRun).command \"cd \" + shellQuote(s.c.mount) + \" \u0026\u0026 env \" + strings.Join(quoteAll(env), \" \") + fmt.Sprintf(\" timeout -k %ds %ds \", sessionKillAfterSeconds, int(bound / time.Second)) + strings.Join(quoteAll(words), \" \") + \" \u003e \" + shellQuote(log) + \" 2\u003e\u00261\"",
     "value": "derived",
     "basis": "unmeasured"
