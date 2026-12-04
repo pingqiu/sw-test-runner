@@ -79,15 +79,6 @@ func (p *stormPicker) done(i int) {
 	p.mu.Unlock()
 }
 
-// stormRetain splits a volume's completed snapshots, oldest first, into the
-// newest keep and the ones to delete.
-func stormRetain(snaps []stormSnap, keep int) (kept, drop []stormSnap) {
-	if keep < 1 || len(snaps) <= keep {
-		return snaps, nil
-	}
-	return snaps[len(snaps)-keep:], snaps[:len(snaps)-keep]
-}
-
 // stormTimedCommand wraps cmd so the host prints its wall clock before and
 // after it, and its exit code on a line of its own (the command's output need
 // not end with a newline): the window is taken on the clock the guests'
@@ -128,7 +119,11 @@ type stormRun struct {
 	mounts     string
 	eventsAt   string
 	mu         sync.Mutex
-	snaps      map[int][]stormSnap // per volume, completed, oldest first
+	snaps      map[int][]stormSnap                             // per volume, completed, oldest first
+	pinned     map[int][]stormSnap                             // per volume: snapshots a restore depends on (their delete refused); never deleted again
+	limit      int                                             // the product's snapshots per volume
+	full       map[int]bool                                    // volumes whose at-limit skip is recorded
+	deleter    func(v *vsVolume, name string) (string, string) // tests: the snapshot delete
 	seq        int
 	pending    []stormEvent   // recorded, not yet written
 	counts     map[string]int // kind/result -> n
@@ -235,17 +230,90 @@ func (r *stormRun) snapshot(ctx context.Context, i, seq int) {
 		return
 	}
 	r.mu.Lock()
-	kept, drop := stormRetain(append(r.snaps[i], stormSnap{name, invoke, complete}), r.keep)
-	r.snaps[i] = kept
+	r.snaps[i] = append(r.snaps[i], stormSnap{name, invoke, complete})
 	r.mu.Unlock()
-	for _, d := range drop {
-		res, det := r.s.snapshotDelete(ctx, r.node, v, d.Name, false)
+	r.retain(ctx, i)
+}
+
+// retain deletes volume i's oldest completed snapshots until it keeps
+// stormKeep of them. A delete refused because a restore depends on the
+// snapshot pins it: it stays, out of the rotation, and the keep is taken
+// again with the new pin (the volume keeps room for its next snapshot). Any
+// other failed delete puts the snapshot back, still counted against the
+// limit, and ends this pass: it is tried again after the next snapshot.
+func (r *stormRun) retain(ctx context.Context, i int) {
+	v := &r.s.Volumes[i]
+	for {
+		r.mu.Lock()
+		if len(r.snaps[i]) <= stormKeep(r.keep, r.limit, len(r.pinned[i])) {
+			r.mu.Unlock()
+			return
+		}
+		d := r.snaps[i][0]
+		r.snaps[i] = r.snaps[i][1:]
+		r.mu.Unlock()
+		res, det := r.deleteSnap(ctx, v, d.Name)
+		pinned := res != "ok" && stormPinnedRefusal(det)
+		if pinned {
+			res, det = "refused", "pinned: "+det
+		}
 		r.record(stormEvent{Kind: "delete", Volume: v.Name, Name: d.Name, Result: res, Detail: det})
-		if res != "ok" { // not deleted: still counted against the product's limit
-			r.mu.Lock()
+		r.mu.Lock()
+		switch {
+		case res == "ok":
+		case pinned:
+			r.pinned[i] = append(r.pinned[i], d)
+		default:
 			r.snaps[i] = append([]stormSnap{d}, r.snaps[i]...)
 			r.mu.Unlock()
+			return
 		}
+		r.mu.Unlock()
+	}
+}
+
+// deleteSnap deletes one of v's snapshots (a test replaces it).
+func (r *stormRun) deleteSnap(ctx context.Context, v *vsVolume, name string) (string, string) {
+	if r.deleter != nil {
+		return r.deleter(v, name)
+	}
+	return r.s.snapshotDelete(ctx, r.node, v, name, false)
+}
+
+// stormKeep is how many completed snapshots a volume keeps after a new one:
+// keep, less what the product's per-volume limit leaves beside the pinned
+// ones and room for the next snapshot; at least the newest.
+func stormKeep(keep, limit, pinned int) int {
+	return max(1, min(keep, limit-1-pinned))
+}
+
+// stormPinnedRefusal is a delete the product refused because a snapshot
+// has dependents (a restored volume made from it). The holder's answer
+// carries it as layout_refused with that message; the CLI's as its own code.
+func stormPinnedRefusal(detail string) bool {
+	return strings.HasPrefix(detail, "snapshot_has_dependents:") ||
+		(strings.HasPrefix(detail, "layout_refused:") && strings.Contains(detail, "a snapshot has dependents"))
+}
+
+// stormRoom is "" when volume i may take another snapshot within the
+// product's limit, or why not.
+func (r *stormRun) stormRoom(i int) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if held := len(r.snaps[i]) + len(r.pinned[i]); held >= r.limit {
+		return fmt.Sprintf("at_limit: %d kept and %d pinned by restores reach the volume's limit %d", len(r.snaps[i]), len(r.pinned[i]), r.limit)
+	}
+	return ""
+}
+
+// skipFull records, once per volume, that it is at its snapshot limit.
+func (r *stormRun) skipFull(i int, why string) {
+	r.mu.Lock()
+	first := !r.full[i]
+	r.full[i] = true
+	r.mu.Unlock()
+	if first {
+		r.record(stormEvent{Kind: "snapshot_skipped", Volume: r.s.Volumes[i].Name, Result: "refused", Detail: why})
 	}
 }
 
@@ -333,10 +401,27 @@ func (r *stormRun) unmount(mnt string, t *vsVolume) {
 	ctx, cancel := cleanupCtx(60 * time.Second)
 	defer cancel()
 	ev := stormEvent{Kind: "spare_cleanup", Target: t.Name, Step: "umount", Result: "ok"}
-	if out, _, code, err := r.node.RunRoot(ctx, fmt.Sprintf("umount %s 2>&1; findmnt -n %s >/dev/null && echo still-mounted || true", shellQuote(mnt), shellQuote(mnt))); err != nil || code != 0 || strings.Contains(out, "still-mounted") {
-		ev.Result, ev.Detail = "unknown", fmt.Sprintf("code %d %s %v", code, setFirstLine(out), err)
+	out, _, code, err := r.node.RunRoot(ctx, stormUnmountCmd(mnt))
+	if census := strings.TrimSpace(lastLine(out)); err != nil || code != 0 || census != "not-mounted" {
+		ev.Result, ev.Detail = "unknown", fmt.Sprintf("census %q, code %d %s %v", census, code, setFirstLine(out), err)
 	}
 	r.record(ev)
+}
+
+// The unmount census's seams (tests run the command against a file).
+var (
+	stormUmount    = "umount"
+	stormMountinfo = "/proc/self/mountinfo"
+)
+
+// stormUnmountCmd unmounts mnt, then reads the mount table: its last line is
+// not-mounted only from a table that was read and does not hold mnt;
+// still-mounted when it does; a table that cannot be read prints
+// census-failed and exits non-zero (an unread census is never an absence).
+func stormUnmountCmd(mnt string) string {
+	q, mi := shellQuote(mnt), shellQuote(stormMountinfo)
+	return fmt.Sprintf("%s %s 2>&1; test -r %s || { echo census-failed; exit 3; }; awk -v m=%s 'BEGIN{r=\"not-mounted\"} $5==m{r=\"still-mounted\"} END{print r}' %s || { echo census-failed; exit 3; }",
+		stormUmount, q, mi, q, mi)
 }
 
 // stopSpare disconnects and stops a spare's holder on its own bounded
@@ -400,6 +485,19 @@ func (r *stormRun) restartMaster(ctx context.Context, n int) {
 	r.record(e)
 }
 
+// stormAdmitMaster is nil when pid is still the master its launch read at
+// start want; otherwise the driver owns nothing (it would adopt, and later
+// signal, another process).
+func stormAdmitMaster(ctx context.Context, node setRunner, pid, want string) error {
+	if want == "" {
+		return fmt.Errorf("v3_vs_storm: master_pid %s without master_start (the start its launch read): nothing owned", pid)
+	}
+	if got := ownedStart(ctx, node, pid); got != want {
+		return fmt.Errorf("v3_vs_storm: master pid %s is not the master launched at start %s (now %q): nothing owned", pid, want, got)
+	}
+	return nil
+}
+
 // stormSparesNeeded is the spares a storm of secs with a restore every
 // period needs: one per period, each attempt using one whether it succeeds
 // or not.
@@ -419,9 +517,12 @@ func stormSparesNeeded(secs int, every time.Duration) int {
 // storm; duration_seconds counts from the start), seed (1), keep (6:
 // completed snapshots kept per volume), restore_every_seconds (60; 0: no
 // restores; one at a time, into the set's spares in order: the set must hold
-// one spare per period), master_restart_seconds (900; 0: none), master_pid
-// (the running master's pid; its start time is read once, and only that
-// process is ever signalled), master_bin, master_listen,
+// one spare per period), snapshot_limit (10: the product's snapshots per
+// volume; a snapshot a restore depends on cannot be deleted and stays,
+// pinned, counted against it), master_restart_seconds (900; 0: none),
+// master_pid with master_start (the running master's pid and the start time
+// its launch read: the driver refuses a pid that is now another process, and
+// only that process is ever signalled), master_bin, master_listen,
 // master_authority_dir, master_lifecycle_store, master_cluster_spec,
 // master_expected_slots, master_extra_args, master_log_path,
 // master_ready_timeout (passed to v3_start_blockmaster). The master it owns
@@ -442,7 +543,11 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		seed: int64(actions.ParseInt(optionalParam(act, "seed"), 1)), keep: actions.ParseInt(optionalParam(act, "keep"), 6),
 		guestBin: requireParam(act, actx, "guest_bin"), ledgers: requireParam(act, actx, "ledger_dir"),
 		mounts: requireParam(act, actx, "restore_mount_root"), eventsAt: requireParam(act, actx, "events"),
-		snaps: map[int][]stormSnap{}, counts: map[string]int{}}
+		snaps: map[int][]stormSnap{}, pinned: map[int][]stormSnap{}, full: map[int]bool{}, counts: map[string]int{},
+		limit: actions.ParseInt(optionalParam(act, "snapshot_limit"), 10)}
+	if r.limit < 2 {
+		return nil, fmt.Errorf("v3_vs_storm: snapshot_limit %d (>= 2: one kept and one being taken)", r.limit)
+	}
 	if secs <= 0 || inflight < 1 || r.guestBin == "" || r.ledgers == "" || r.mounts == "" || r.eventsAt == "" {
 		return nil, errors.New("v3_vs_storm: duration_seconds, inflight (>= 1), guest_bin, ledger_dir, restore_mount_root and events are required")
 	}
@@ -455,10 +560,13 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		return nil, fmt.Errorf("v3_vs_storm: a restore every %v for %ds needs %d spares; the set has %d", restoreEvery, secs, need, len(s.Spares))
 	}
 	if pid := requireParam(act, actx, "master_pid"); pid != "" {
-		r.master.pid, r.master.start = pid, ownedStart(ctx, node, pid)
-		if r.master.start == "" {
-			return nil, fmt.Errorf("v3_vs_storm: master pid %s is not running", pid)
+		// The identity is the one its launch read: the pid now must still be
+		// that process, or the driver would adopt (and later signal) another.
+		want := requireParam(act, actx, "master_start")
+		if err := stormAdmitMaster(ctx, node, pid, want); err != nil {
+			return nil, err
 		}
+		r.master.pid, r.master.start = pid, want
 	}
 	if wait := time.Duration(actions.ParseInt(optionalParam(act, "start_after_seconds"), 0)) * time.Second; wait > 0 {
 		actx.Log("  v3_vs_storm: idle baseline, starting in %v", wait)
@@ -489,6 +597,14 @@ func v3VsStorm(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 				seq++
 				n := seq
 				seqMu.Unlock()
+				if why := r.stormRoom(i); why != "" {
+					// Pins only grow: a volume at its limit stays there. Its
+					// skip is recorded once, and the worker backs off.
+					r.skipFull(i, why)
+					pick.done(i)
+					time.Sleep(time.Second)
+					continue
+				}
 				r.snapshot(ctx, i, n) // ctx: a started snapshot completes past the end
 				pick.done(i)
 			}

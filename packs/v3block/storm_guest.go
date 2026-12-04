@@ -195,7 +195,7 @@ func guestVerifyOutcome(stdout, stderr string, code int, err error) outcome {
 func guestRunExit(code int) string {
 	switch code {
 	case 1:
-		return "an operation failed"
+		return "an operation failed, or none ran"
 	case 2:
 		return "refused before it wrote anything (configuration, or a ledger on the tested file system)"
 	case 4:
@@ -203,7 +203,7 @@ func guestRunExit(code int) string {
 	case 5:
 		return "killed past its bound and reaped (an operation never returned)"
 	case 6:
-		return "killed but not reaped: its ledger may still grow"
+		return "not terminal: the guest was not reaped, or its ledger's end was not written (no final verify judges it)"
 	default:
 		return "ended"
 	}
