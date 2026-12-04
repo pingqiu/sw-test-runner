@@ -1373,3 +1373,42 @@ func TestEngine_CapCauseIsTheWinningBound(t *testing.T) {
 		}
 	}
 }
+
+// A bound that fires at the classification boundary (after the work ended,
+// while the run or the step reads how its context ended) is classified
+// from one snapshot: Err first, then its immutable Cause. The own bound
+// that fired there is the own cap, never "interrupted (<nil>)" nor an
+// outer bound.
+func TestEngine_CapSnapshotAtTheBoundary(t *testing.T) {
+	defer func(f func(string, context.Context)) { settleSeam = f }(settleSeam)
+	quiet := func(string, ...interface{}) {}
+	registry := NewRegistry()
+	registry.Register("quick", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		return nil, nil
+	}))
+	registry.Register("refused", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		return nil, errors.New("refused")
+	}))
+	at := func(which string) func(string, context.Context) {
+		return func(what string, ctx context.Context) {
+			if what == which {
+				<-ctx.Done()
+			}
+		}
+	}
+	// The run: its own timeout fires at the boundary.
+	settleSeam = at("run")
+	s := &Scenario{Name: "run boundary", Timeout: Duration{150 * time.Millisecond}, Phases: []Phase{{Name: "work", Actions: []Action{{Action: "quick"}}}}}
+	r := NewEngine(registry, nil).Run(context.Background(), s, &ActionContext{Scenario: s, Vars: map[string]string{}, Log: quiet})
+	if !r.Capped || r.Status != StatusFail || !strings.Contains(r.Error, "capped: the scenario's timeout") || strings.Contains(r.Error, "interrupted") {
+		t.Errorf("the run's boundary: status %s capped %v error %q: its own timeout fired, read from one snapshot", r.Status, r.Capped, r.Error)
+	}
+	// A step: its own timeout fires at the boundary.
+	settleSeam = at("step")
+	s = &Scenario{Name: "step boundary", Phases: []Phase{{Name: "work", Actions: []Action{{Action: "refused", Timeout: "150ms"}}}}}
+	r = NewEngine(registry, nil).Run(context.Background(), s, &ActionContext{Scenario: s, Vars: map[string]string{}, Log: quiet})
+	a := r.Phases[0].Actions[0]
+	if !a.Capped || !r.Capped || !strings.Contains(a.Error, "capped: timed out after 150ms") || strings.Contains(a.Error, "outer bound") {
+		t.Errorf("the step's boundary: capped %v/%v error %q: its own timeout fired, read from one snapshot", a.Capped, r.Capped, a.Error)
+	}
+}

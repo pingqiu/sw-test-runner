@@ -215,7 +215,11 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 	// context first decides: a caller's bound that ended it first (its
 	// deadline, its cancel, its own cause) is not the run's cap, and the
 	// run, its work cut short, does not PASS either.
-	if cause := context.Cause(ctx); scenarioBound != nil && errors.Is(cause, scenarioBound) {
+	cause := context.Cause(ctx)
+	if settleSeam != nil {
+		settleSeam("run", ctx)
+	}
+	if scenarioBound != nil && errors.Is(cause, scenarioBound) {
 		failed, result.Status, result.Capped = true, StatusFail, true
 		result.Error = strings.TrimSpace(fmt.Sprintf("capped: the scenario's timeout (%s) fired before its work ended; %s", s.Timeout.Duration, result.Error))
 	} else if ctx.Err() != nil {
@@ -290,6 +294,11 @@ func (e *Engine) Run(ctx context.Context, s *Scenario, actx *ActionContext) *Sce
 
 	return result
 }
+
+// settleSeam, nil but in tests, runs at the boundary where the run ("run")
+// or a step ("step") classifies how its context ended: a test fires a bound
+// there to witness that the classification reads one snapshot.
+var settleSeam func(what string, ctx context.Context)
 
 // ownBound is the cause of a bound the run owns (the scenario's or a
 // step's timeout): each bound its own value, so a cause names the bound
@@ -528,6 +537,9 @@ func (e *Engine) runAction(ctx context.Context, actx *ActionContext, act Action)
 	// ended the step's context first decides, whatever its parent did
 	// after: a parent's bound that ended it first is not the step's cap.
 	stepCapped := stepBound != nil && errors.Is(context.Cause(ctx), stepBound)
+	if settleSeam != nil {
+		settleSeam("step", ctx)
+	}
 	switch {
 	case stepCapped && err != nil:
 		err = fmt.Errorf("capped: timed out after %s: action %q: %w", actionTimeout, resolved.Action, err)
