@@ -19,12 +19,24 @@
 #     commit from a local mirror, npm ci from a staged cache, every step in a
 #     network namespace of its own, HUSKY=0), a checkpoint every
 #     interval_seconds through the checkpoint driver, retention keeping
-#     keep_last; rounds as many as session_seconds allows (a session the
-#     bound ends is recorded unknown, with why). It ends with session_end;
+#     keep_last; rounds until plan_seconds (24 h): no new round after it,
+#     the round in progress finishes, and the session ends ok, stopped_by
+#     "planned duration"; session_seconds, a little above, stays the hard
+#     bound (a session it ends is unknown). It ends with session_end;
 #   - v3_sample_resources: every sample_interval_seconds, one sample per
 #     holder of the run's ownership ledger and one per volume; it ends when
 #     gen_coverage and session_end are both recorded, else at
 #     sample_duration_seconds.
+#
+# Two things a first run shows, triaged model-first:
+#   - the engine gives each parallel action its own copy of the run's vars
+#     and, after all three end, fails the phase on a var two of them set to
+#     different values ("conflicting parallel output"); the generator and
+#     the session keep different volumes' records, so none is expected, and
+#     one would surface after the 24 h, not stop the run;
+#   - a short master outage is the run's, not the pool's: a checkpoint of
+#     the session during one may answer refused or unknown, and MO, C0 and
+#     C6 judge the session volume's operations beside the pool's.
 #
 # Judged on the history alone: the deciding checkers of M2 plus RG
 # (resource growth over the samples: a slope above its bound with no
@@ -90,7 +102,10 @@ env:
   tree_exclude: "node_modules/.cache"
   step_timeout_seconds: "1800"
   sync_timeout_seconds: "120"
-  session_seconds: "86400"
+  # The planned duration (no new round after it) and the hard bound above it;
+  # the step's timeout (25h) covers the bound and the step's own deadline.
+  plan_seconds: "86400"
+  session_seconds: "88200"
   # The sampler.
   sample_interval_seconds: "60"
   sample_duration_seconds: "93600"
@@ -310,6 +325,7 @@ phases:
         step_timeout_seconds: "{{ step_timeout_seconds }}"
         sync_timeout_seconds: "{{ sync_timeout_seconds }}"
         session_seconds: "{{ session_seconds }}"
+        plan_seconds: "{{ plan_seconds }}"
         commit: "{{ commit }}"
         isolation_probe: "127.0.0.1:{{ master_port }}"
         npm_cache: "{{ npm_cache }}"

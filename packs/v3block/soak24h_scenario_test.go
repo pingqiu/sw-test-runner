@@ -31,7 +31,8 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 	}
 	for k, want := range map[string]string{"gen_ops": "41000", "faults": "0.05", "fault_master_outage": "0.02", "fault_during": "v3_op_write v3_op_snapshot",
 		"fault_store": "weed-filer", "checkers": "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG", "exclusive": "true", "commit": "97657445e888403b358df98025b940e16b27cfe9",
-		"edit_file": "src/shared/util.js", "checkpoint": "every", "interval_seconds": "30", "keep_last": "8", "sample_interval_seconds": "60"} {
+		"edit_file": "src/shared/util.js", "checkpoint": "every", "interval_seconds": "30", "keep_last": "8", "sample_interval_seconds": "60",
+		"plan_seconds": "86400", "session_seconds": "88200"} {
 		if s.Env[k] != want {
 			t.Errorf("env %s = %q, want %q", k, s.Env[k], want)
 		}
@@ -67,7 +68,8 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 		}
 	}
 	for k, want := range map[string]string{"checkpoint": "{{ checkpoint }}", "interval_seconds": "{{ interval_seconds }}", "keep_last": "{{ keep_last }}",
-		"commit": "{{ commit }}", "npm_cache": "{{ npm_cache }}", "env.HUSKY": "0", "env.EDIT_FILE": "{{ edit_file }}"} {
+		"commit": "{{ commit }}", "npm_cache": "{{ npm_cache }}", "env.HUSKY": "0", "env.EDIT_FILE": "{{ edit_file }}",
+		"plan_seconds": "{{ plan_seconds }}", "session_seconds": "{{ session_seconds }}"} {
 		if ses.Params[k] != want {
 			t.Errorf("v3_op_session %s = %q, want %q", k, ses.Params[k], want)
 		}

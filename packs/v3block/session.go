@@ -74,10 +74,19 @@ package v3block
 // record (no history, a bad param, a record or child operation that could
 // not be written).
 //
+// plan_seconds, when given, is the session's planned duration: no new
+// round starts once it has passed since the session began (the round in
+// progress finishes; the setup steps are no round), and the session ends
+// ok, stopped_by "planned duration". session_seconds stays the hard bound:
+// a session it ends is unknown. plan_seconds is below it. session_end says
+// what stopped the session (all steps, planned duration, a step not ok, the
+// session bound), the rounds run and how many steps did not run.
+//
 // Params: volume, mount, workspace, script, log_dir, setup_steps,
 // round_steps, rounds, checkpoint, interval_seconds (every),
 // checkpoint_prefix (cp), keep_last (8), tree_exclude, step_timeout_seconds
-// (1800), sync_timeout_seconds (120), session_seconds (14400), env.NAME.
+// (1800), sync_timeout_seconds (120), session_seconds (14400),
+// plan_seconds (none), env.NAME.
 
 import (
 	"bufio"
@@ -125,7 +134,9 @@ const (
 	// sessionKeepLastDefault is keep_last's default; sessionKeepLastMax its largest value (the product's 10
 	// snapshots per volume, one place left for the next checkpoint).
 	sessionKeepLastDefault = 8
-	sessionKeepLastMax     = 9
+	// sessionNotRunListed is how many of the steps not run session_end names (not_run_count counts them all).
+	sessionNotRunListed = 20
+	sessionKeepLastMax  = 9
 	// sessionSnapshotCap is the product's most snapshots per volume (MaxSnapshots,
 	// core/frontend/chunkstore/layout/head.go:25 at the pin): no checkpoint starts that could pass it.
 	sessionSnapshotCap = 10
@@ -193,11 +204,12 @@ type sessionConfig struct {
 	keepLast                                               int
 	exclude                                                []string
 	stepBound, syncBound, sessionBound                     time.Duration
-	commit                                                 string   // the workspace's pinned commit ("" when the step names none)
-	npmCache                                               string   // the staged npm cache, hashed before and after ("" when none)
-	userEnv                                                []string // the env.NAME params, as recorded
-	probeHost, probePort                                   string   // isolation_probe
-	setupSteps, roundSteps                                 []string // as declared
+	plan                                                   time.Duration // plan_seconds: no new round after it (0: none)
+	commit                                                 string        // the workspace's pinned commit ("" when the step names none)
+	npmCache                                               string        // the staged npm cache, hashed before and after ("" when none)
+	userEnv                                                []string      // the env.NAME params, as recorded
+	probeHost, probePort                                   string        // isolation_probe
+	setupSteps, roundSteps                                 []string      // as declared
 }
 
 // sessionInt reads an int param in [lo, hi], def when absent.
@@ -318,6 +330,16 @@ func sessionParse(act tr.Action, actx *tr.ActionContext) (sessionConfig, error) 
 			return c, err
 		}
 		*b.to = time.Duration(n) * time.Second
+	}
+	// The planned duration: below the hard bound, or none.
+	if raw := get("plan_seconds"); raw != "" {
+		n, err := sessionInt(act, actx, "plan_seconds", 0, 1, 7*86400)
+		if err != nil {
+			return c, err
+		}
+		if c.plan = time.Duration(n) * time.Second; c.plan >= c.sessionBound {
+			return c, fmt.Errorf("plan_seconds %d: below session_seconds %d (the hard bound)", n, int(c.sessionBound/time.Second))
+		}
 	}
 	for k, v := range act.Params {
 		name, ok := strings.CutPrefix(k, "env.")
@@ -1002,13 +1024,21 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	} else {
 		close(tickDone)
 	}
-	outcome, ran, why := tr.OutcomeOK, 0, ""
+	outcome, ran, why, stoppedBy := tr.OutcomeOK, 0, "", "all steps"
+	began := sessionNow()
 	for i, st := range s.c.steps {
 		if s.failed() != nil {
 			break
 		}
 		if ctx.Err() != nil {
 			outcome, why = tr.OutcomeUnknown, fmt.Sprintf("the session bound (%ds) ended it before step %d", int(s.c.sessionBound/time.Second), i+1)
+			stoppedBy = "the session bound"
+			break
+		}
+		// The planned duration: no new round once it has passed (the round in
+		// progress finishes; the setup steps are no round).
+		if s.c.plan > 0 && st.Round >= 1 && (i == 0 || s.c.steps[i-1].Round != st.Round) && sessionNow().Sub(began) >= s.c.plan {
+			stoppedBy = "planned duration"
 			break
 		}
 		o, err := s.guest(ctx, "step", st.Name, st.Round, append(append([]string{}, sessionIsolated...), "bash", s.c.script, st.Name), s.c.stepBound,
@@ -1028,6 +1058,7 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		}
 		if o != tr.OutcomeOK {
 			outcome, why = o, fmt.Sprintf("step %d %s (round %d) %s", i+1, st.Name, st.Round, o)
+			stoppedBy = "a step not ok"
 			break
 		}
 	}
@@ -1070,12 +1101,21 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		}
 	}
 	s.mu.Unlock()
+	// The steps not run: their count, and the first sessionNotRunListed by name.
 	notRun := []string{}
 	for _, st := range s.c.steps[ran:] {
+		if len(notRun) == sessionNotRunListed {
+			break
+		}
 		notRun = append(notRun, fmt.Sprintf("%s:%d", st.Name, st.Round))
 	}
+	roundsRun := 0
+	for _, st := range s.c.steps[:ran] {
+		roundsRun = max(roundsRun, st.Round)
+	}
 	s.mu.Lock()
-	res := map[string]any{"outcome": outcome, "steps": len(s.c.steps), "steps_run": ran, "not_run": notRun, "checkpoint": s.c.mode,
+	res := map[string]any{"outcome": outcome, "steps": len(s.c.steps), "steps_run": ran, "not_run": notRun, "not_run_count": len(s.c.steps) - ran,
+		"stopped_by": stoppedBy, "rounds_run": roundsRun, "plan_seconds": int(s.c.plan / time.Second), "checkpoint": s.c.mode,
 		"interval_seconds": int(s.c.interval / time.Second), "keep_last": s.c.keepLast, "checkpoints": append([]map[string]any{}, s.checkpoints...),
 		"checkpoints_ok": s.counts[tr.OutcomeOK], "checkpoints_refused": s.counts[tr.OutcomeRefused], "checkpoints_unknown": s.counts[tr.OutcomeUnknown],
 		"skipped": s.counts["skipped"], "skipped_snapshot_cap": s.counts["capped"], "retirements": s.retired, "retention_policy": s.policy,
@@ -1112,6 +1152,9 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	}
 	if s.c.mode != sessionEvery {
 		null("checkpoint "+s.c.mode+": no interval", "interval_seconds")
+	}
+	if s.c.plan == 0 {
+		null("no planned duration (plan_seconds not given)", "plan_seconds")
 	}
 	res["unmeasured"] = unmeasured
 	s.mu.Unlock()
