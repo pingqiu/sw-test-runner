@@ -34,6 +34,7 @@ def good_step():
             recs.append({"k": "block", "p": "block.dat", "o": 4096, "h": "x", "s": t, "a": t + lat})
             recs.append({"k": "file", "p": "d000/f00001", "h": "y", "s": t + 10**7, "a": t + 10**7 + lat})
             t += 2 * S
+        recs.append({"k": "end", "op": "exited", "s": t + S})  # the supervisor's, after the reap
         ledgers[v] = recs
     events = []
     for i in range(200):
@@ -234,10 +235,12 @@ class StormCheckTest(unittest.TestCase):
         self.assertEqual(checks["RSS-GROWTH"]["verdict"], sc.PASS, checks["RSS-GROWTH"])
 
     def test_an_operation_that_never_returned_fails_the_stall_line(self):
-        for name, extra in [("the guest was killed", [{"k": "killed", "s": T0 + 4100 * S}]),
-                            ("an intent without an outcome", [{"k": "begin", "id": 99999, "op": "block", "p": "block.dat", "o": 8192, "h": "x", "s": T0 + 4000 * S}])]:
+        for name, extra in [("the guest was killed", [{"k": "end", "op": "killed", "s": T0 + 4100 * S}]),
+                            ("an intent without an outcome", [{"k": "begin", "id": 99999, "op": "block", "p": "block.dat", "o": 8192, "h": "x", "s": T0 + 4000 * S},
+                                                              {"k": "end", "op": "exited", "s": T0 + 4100 * S}])]:
             with self.subTest(name):
                 step = good_step()
+                step["ledgers"]["v002"].pop()  # the end record: the case brings its own
                 step["ledgers"]["v002"] += extra
                 _, checks = run(step)
                 self.assertOnly(checks, "STALL")
@@ -250,6 +253,45 @@ class StormCheckTest(unittest.TestCase):
         step["events"] += [dup, dict(dup)]  # a retried append wrote it twice
         _, checks = run(step)
         self.assertEqual(checks["REFUSALS"]["value"]["unknown"], 1, checks["REFUSALS"])
+
+    def test_unreadable_evidence_makes_every_line_unknown(self):
+        # The same seq on two different events (exit 3, never a verdict).
+        step = good_step()
+        for i, e in enumerate(step["events"]):
+            e["seq"] = i + 1
+        step["events"].append(dict(step["events"][5], result="unknown", detail="another event"))
+        code, checks = run(step)
+        self.assertEqual(code, 3)
+        self.assertEqual({c["verdict"] for c in checks.values()}, {sc.UNKNOWN}, checks)
+        self.assertEqual(set(checks), set(sc.CHECKS))
+        self.assertIn("written twice with different content", checks["STORM-INT"]["detail"])
+        # A broken line inside the event record (a chunk cut, then retried).
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "events.jsonl")
+            Path(p).write_text('{"seq":1,"kind":"snapshot"}\n{"seq":2,"ki{"seq":2,"kind":"delete"}\n{"seq":3,"kind":"restore"}\n')
+            with self.assertRaises(sc.Unreadable):
+                sc.jsonl(p)
+            Path(p).write_text('{"seq":1,"kind":"snapshot"}\n{"seq":2,"ki')  # only the last line cut: dropped
+            self.assertEqual(len(sc.jsonl(p)), 1)
+
+    def test_a_ledger_without_its_end_is_not_final(self):
+        step = good_step()
+        step["ledgers"]["v002"].pop()  # no end record: the guest may still write
+        _, checks = run(step)
+        self.assertOnly(checks, "STALL", sc.UNKNOWN)
+        step = good_step()
+        step["ledgers"]["v002"][-1]["op"] = "killed"
+        _, checks = run(step)
+        self.assertOnly(checks, "STALL", sc.FAIL)
+
+    def test_a_pinned_snapshot_and_a_full_volume_are_typed_refusals(self):
+        step = good_step()
+        step["events"] += [{"kind": "delete", "volume": "v001", "name": "st000001", "result": "refused",
+                            "detail": "pinned: layout_refused: layout: a snapshot has dependents"},
+                           {"kind": "snapshot_skipped", "volume": "v001", "result": "refused", "detail": "at_limit: 1 kept and 9 pinned"}]
+        _, checks = run(step)
+        self.assertEqual(checks["REFUSALS"]["verdict"], sc.PASS, checks["REFUSALS"])
+        self.assertEqual(checks["REFUSALS"]["value"]["codes"], {"delete/pinned": 1, "snapshot_skipped/at_limit": 1})
 
     def test_restores_must_cover_the_storm(self):
         step = good_step()
