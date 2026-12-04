@@ -399,11 +399,24 @@ func TestASignalledRunIsInterrupted(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill(); killGuestsOf(t, ledger, "") }) // the supervisor, then its real guest, joined
+	done := make(chan error, 1)
+	waited := make(chan struct{}) // closed once the supervisor is reaped
+	go func() { err := cmd.Wait(); close(waited); done <- err }()
+	// The cleanup kills the supervisor and joins it before it looks for
+	// guests: a launch still in flight in the supervisor cannot start a guest
+	// after the census. A join it cannot prove stops the test binary.
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		select {
+		case <-waited:
+		case <-time.After(10 * time.Second):
+			fmt.Fprintf(os.Stderr, "FATAL %s: the supervisor was not reaped 10 s after SIGKILL: stopping the test binary\n", t.Name())
+			os.Exit(3)
+		}
+		killGuestsOf(t, ledger, "")
+	})
 	time.Sleep(500 * time.Millisecond)
 	_ = cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
 	var err error
 	select {
 	case err = <-done:
