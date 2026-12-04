@@ -6871,6 +6871,26 @@ class SnapshotDeletePlacement(unittest.TestCase):
             self.assertNotEqual(v['C6']['verdict'], 'PASS', (cls, retention, v['C6']))
             self.assertNotIn('placed took effect', self.text(v))
 
+    def test_the_fault_run_record_shape(self):
+        # head_diag.snapshots.<name> exactly as the fault runs record it: Meta.Class '' (manual, not
+        # scheduled), Meta.ExpiresNs 0 (no expiry): retention excluded, the delete took effect. A nonzero
+        # ExpiresNs (an expiry, which may be past) does not exclude retention: not resolved.
+        def rec(expires):
+            return {'Dependents': None, 'Gen': 4, 'ManifestBytes': 104,
+                    'Meta': {'Class': '', 'CreatedNs': 1796065600000000000, 'ExpiresNs': expires, 'Labels': None,
+                             'Operation': {'ID': 'v1-s1', 'Instance': 'ab' * 16, 'Sequence': 1}}}
+        for expires, placed in ((0, True), (1796065700000000000, False)):
+            diag = {'snapshots': {'s0': rec(0), 's1': rec(expires)}}
+            before = dict(live(), snapshots=['s0', 's1'], head_diag=diag)
+            v = hc.check(dump(m2(('obs', 'v1', before), self.BUSY, ('obs', 'v1', dict(live(), snapshots=['s0'])))))
+            if placed:
+                self.assertEqual(v['C6']['verdict'], 'PASS', v['C6'])
+                self.assertIn('snapshot_delete v1 placed took effect', self.text(v))
+            else:
+                self.assertNotEqual(v['C6']['verdict'], 'PASS', v['C6'])
+                self.assertNotIn('placed took effect', self.text(v))
+                self.assertIn('expiry', self.text(v))
+
     def test_another_name_lost_is_a_third_state(self):
         v = self.check(['s0', 's1'], [])
         self.assertEqual(v['C6']['verdict'], 'FAIL', v['C6'])
