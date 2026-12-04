@@ -1412,3 +1412,56 @@ func TestEngine_CapSnapshotAtTheBoundary(t *testing.T) {
 		t.Errorf("the step's boundary: capped %v/%v error %q: its own timeout fired, read from one snapshot", a.Capped, r.Capped, a.Error)
 	}
 }
+
+// flipCtx is a context whose bound fires at an exact point of a read: once
+// armed, the first Value lookup (context.Cause looks its cause up by Value)
+// ends it with DeadlineExceeded; Err reads never fire it. A classification
+// that reads Err first sees a live context and never looks the cause up; one
+// that reads Cause first fires the bound between its two reads.
+type flipCtx struct {
+	context.Context
+	armed, fired atomic.Bool
+	done         chan struct{}
+}
+
+func newFlipCtx() *flipCtx { return &flipCtx{Context: context.Background(), done: make(chan struct{})} }
+
+func (c *flipCtx) Done() <-chan struct{} { return c.done }
+
+func (c *flipCtx) Err() error {
+	if c.fired.Load() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (c *flipCtx) Value(key any) any {
+	if c.armed.Load() && c.fired.CompareAndSwap(false, true) {
+		close(c.done)
+	}
+	return nil
+}
+
+// The run's classification reads one snapshot, Err first: with the bound
+// firing between the old ordered reads (Cause, then Err), a run whose work
+// ended while its context was live is classified from that live snapshot
+// (PASS), never as "interrupted ... (<nil>)" nor by a cause read before
+// its context ended. The Cause-before-Err mutant fails this control.
+func TestEngine_CapSnapshotReadsErrBeforeCause(t *testing.T) {
+	defer func(f func(string, context.Context)) { settleSeam = f }(settleSeam)
+	registry := NewRegistry()
+	registry.Register("quick", TierCore, ActionHandlerFunc(func(ctx context.Context, actx *ActionContext, act Action) (map[string]string, error) {
+		return nil, nil
+	}))
+	ctx := newFlipCtx()
+	settleSeam = func(what string, _ context.Context) {
+		if what == "run" {
+			ctx.armed.Store(true)
+		}
+	}
+	s := &Scenario{Name: "read order", Phases: []Phase{{Name: "work", Actions: []Action{{Action: "quick"}}}}}
+	r := NewEngine(registry, nil).Run(ctx, s, &ActionContext{Scenario: s, Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
+	if r.Status != StatusPass || r.Capped || strings.Contains(r.Error, "interrupted") {
+		t.Fatalf("status %s capped %v error %q: the snapshot is read Err first, its context live at that read", r.Status, r.Capped, r.Error)
+	}
+}
