@@ -184,6 +184,9 @@ type Action struct {
 	// operation; it has no op and no outcome.
 	Kind  string `json:"kind,omitempty"`
 	Steps []Step `json:"steps,omitempty"`
+	// StableRead, on an observation: a bracketed read taken with no counted
+	// write across it (observe.go).
+	StableRead *StableRead `json:"stable_read,omitempty"`
 	// Derived values, {{derived.<name>}} (observe.go).
 	Derived map[string]Derived `json:"derived,omitempty"`
 	Note    string             `json:"note,omitempty"`
@@ -786,6 +789,9 @@ func (a *Action) check(keys, run map[string]bool) error {
 		if i := strings.IndexByte(a.NotOKWhen.Field, '.'); i <= 0 || !subjects[a.NotOKWhen.Field[:i]] {
 			return fmt.Errorf("not_ok_when %q: not <subject>.<field>", a.NotOKWhen.Field)
 		}
+	}
+	if a.StableRead != nil && a.Kind != "observe" {
+		return errors.New("stable_read belongs to observations")
 	}
 	if a.Kind == "observe" {
 		return a.checkObserve(defined)

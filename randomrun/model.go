@@ -166,6 +166,15 @@ type SubjectNamer interface {
 	ObserveSubjects(o Op) []string
 }
 
+// BeforeObserver is an optional part of a Driver: an operation whose
+// subjects are observed once each right before it (an ordinary one; a
+// negative has its two before already), so a checker that places its
+// unknown answer has a clean observation before it with nothing between.
+// The cut's step bound counts that observation.
+type BeforeObserver interface {
+	ObserveBefore(o Op) bool
+}
+
 // AttemptParam is the step param that carries the attempt number to the
 // handler of an action with a declared rerun; the handler writes it into
 // its record's args. Only the driver sets it.

@@ -15,8 +15,10 @@ package randomrun
 //     action, params and the limit a negative probes. That is the replay
 //     script, and it ties every operation record to its proposal;
 //   - two observations of the subject before every negative operation (the
-//     first pair is the baseline: equal, with nothing between them) and one
-//     after every negative operation and every refusal, so "a refused
+//     first pair is the baseline: equal, with nothing between them), one
+//     right before an ordinary operation the driver asks for
+//     (BeforeObserver), and one after every negative operation and every
+//     refusal, so "a refused
 //     operation changed nothing" is judged from the observations around it;
 //     an action with a declared rerun is re-issued by the driver, each
 //     attempt its own operation; a refused attempt that is re-issued is
@@ -267,6 +269,14 @@ func (r Runner) stepWith(ctx context.Context, actx *tr.ActionContext, o Op, hk *
 				}
 			}
 		}
+	} else if r.observesBefore(o) {
+		// One observation of each subject right before an operation the
+		// driver asks for: its clean "before", nothing between.
+		for _, s := range subjects {
+			if err := r.observeOne(ctx, actx, s); err != nil {
+				return "", 0, 0, err
+			}
+		}
 	}
 	outcome, attempts, err := r.exec(ctx, actx, o, hk)
 	if err != nil {
@@ -281,6 +291,13 @@ func (r Runner) stepWith(ctx context.Context, actx *tr.ActionContext, o Op, hk *
 		}
 	}
 	return outcome, attempts, hk.Took, nil
+}
+
+// observesBefore says whether the driver asks for an observation of o's
+// subjects right before it (BeforeObserver); a negative has its own two.
+func (r Runner) observesBefore(o Op) bool {
+	bo, ok := r.Driver.(BeforeObserver)
+	return ok && o.Negative == "" && bo.ObserveBefore(o)
 }
 
 // ParseConfig reads a run's generic parameters through get: seed, ops, pool,
@@ -1070,7 +1087,8 @@ func (f *faultRun) spanBound() (bound, reserve time.Duration, reserveOK, ok bool
 // stepBound is the longest the step of operation o may take inside a cut:
 // the operation's own deadline (OpBound: every call and attempt of it) plus
 // every observation the step itself runs: two of each subject before a
-// negative and one after (and one after a refusal, unless the action never
+// negative, one before an operation the driver asks for (BeforeObserver),
+// and one after (and one after a refusal, unless the action never
 // answers refused: Unrefusable), and two between each re-issue of a
 // declared rerun (AttemptCounter), each at the observation's own deadline.
 // false when any of these states none.
@@ -1093,6 +1111,9 @@ func (f *faultRun) stepBound(o Op) (time.Duration, bool) {
 	}
 	if o.Negative != "" {
 		perSubject += 2
+	}
+	if f.r.observesBefore(o) {
+		perSubject++ // the observation right before it (BeforeObserver)
 	}
 	perSubject += len(f.r.Driver.Calls(o)) * 2 * (attempts - 1)
 	for _, s := range f.r.subjects(o) {

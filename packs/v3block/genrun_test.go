@@ -193,6 +193,12 @@ func TestGenRunRecordsHeaderStepsObservationsAndCoverage(t *testing.T) {
 					t.Fatalf("refusal at step %v: %s not observed after: %+v", r.Result, s, o)
 				}
 			}
+		} else if r.Result["action"] == "v3_op_snapshot_delete" {
+			// an ordinary snapshot_delete: its volume observed right before it (ObserveBefore), then its invocation
+			params, _ := r.Result["params"].(map[string]any)
+			if next.Verb != "observe" || next.Volume != params["volume"] || recs[i+2].Kind != tr.HistoryInvoke {
+				t.Fatalf("snapshot_delete step %v: not observed right before its invocation: %+v %+v", r.Result, next, recs[i+2])
+			}
 		} else if next.Kind != tr.HistoryInvoke && r.Result["action"] != "v3_op_observe" {
 			t.Fatalf("step %v not followed by its invocation: %+v", r.Result, next)
 		}

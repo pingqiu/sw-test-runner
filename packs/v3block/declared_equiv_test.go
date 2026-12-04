@@ -625,8 +625,11 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	// filer whose listing address cannot be computed: head_bytes_error, as
 	// the file listing's error), and (the format gate) the format level of
 	// the holder's latest assignment, its /status FormatLevel (format_level,
-	// null when the holder does not send it); every other field, and the
-	// head the frozen handler records, is unchanged.
+	// null when the holder does not send it), and (the stable read) the
+	// holder's counters read again right after HEAD (holder_check, not
+	// recorded) with head_read {"attempts": 1} when they agree with
+	// holder_pre; every other field, and the head the frozen handler
+	// records, is unchanged.
 	script := func(name string) string {
 		b, err := os.ReadFile("scripts/" + name)
 		if err != nil {
@@ -638,7 +641,14 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 	checkEquivalentAs(t, "v3_op_observe", v3OpObserveFrozen, cases, func(c eqCase, r *eqRun) {
 		noListing := c.vars["filer"] != ""              // the cases whose filer has no listing address
 		if c.params["volume"] == "v1" && r.err == nil { // the holder steps run for a volume with a layout id
-			// The holder's counters are read before HEAD (holder_pre) and after it (holder).
+			// The holder's counters are read before HEAD (holder_pre), right after it (holder_check, the
+			// stable read's check: equal here, one attempt) and after the listings (holder).
+			for i, c := range r.calls {
+				if strings.Contains(c, "ops chunk show") {
+					r.calls = append(r.calls[:i+1], append([]string{"python3 -I -c " + holderScript + " 127.0.0.1:20012 v1"}, r.calls[i+1:]...)...)
+					break
+				}
+			}
 			r.calls = append([]string{"python3 -I -c " + holderScript + " 127.0.0.1:20012 v1"}, r.calls...)
 			r.calls = append(r.calls, "python3 -I -c "+holderScript+" 127.0.0.1:20012 v1", "python3 -I -c "+metricsScript+" 127.0.0.1:20012 v1")
 			if !noListing {
@@ -651,6 +661,7 @@ func TestDeclaredObserveEquivalent(t *testing.T) {
 				_ = json.Unmarshal([]byte(`{"process_id":"p1","head_writes":{"clean-begin":2,"claim":1},"unknown_outcome":{},"last_pass":{"atNs":5,"removed":1},"passes_ok":3,"running":null}`), &want)
 				rec.Result["holder"] = want
 				rec.Result["holder_pre"] = want
+				rec.Result["head_read"] = map[string]any{"attempts": float64(1)} // stable at once
 				var m map[string]any
 				_ = json.Unmarshal([]byte(`{"memory":{"HeapAllocBytes":1,"RSSBytes":2},"chunk_stats":{"CutSeq":3},"format_level":1,"metrics_unread":{}}`), &m)
 				for k, v := range m {

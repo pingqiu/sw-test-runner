@@ -1,4 +1,4 @@
-observe gen gen_header   null {"blocks":8,"generator":"m1-gen/10","negative":0.1,"ops":300,"pool":["g1","g2","g3","g4","g5","g6","g7","g8","g9","g10","g11","g12","g13","g14","g15","g16","g17","g18","g19","g20","g21","g22","g23","g24","g25","g26","g27","g28","g29","g30"],"seed":"1","weights":{"v3_op_attach":10,"v3_op_create":6,"v3_op_delete":8,"v3_op_move":6,"v3_op_read":20,"v3_op_restore":6,"v3_op_snapshot":8,"v3_op_snapshot_delete":5,"v3_op_stop":6,"v3_op_write":25}}
+observe gen gen_header   null {"blocks":8,"generator":"m1-gen/11","negative":0.1,"ops":300,"pool":["g1","g2","g3","g4","g5","g6","g7","g8","g9","g10","g11","g12","g13","g14","g15","g16","g17","g18","g19","g20","g21","g22","g23","g24","g25","g26","g27","g28","g29","g30"],"seed":"1","weights":{"v3_op_attach":10,"v3_op_create":6,"v3_op_delete":8,"v3_op_move":6,"v3_op_read":20,"v3_op_restore":6,"v3_op_snapshot":8,"v3_op_snapshot_delete":5,"v3_op_stop":6,"v3_op_write":25}}
 observe gen gen_step g1  null {"action":"v3_op_create","opno":1,"params":{"volume":"g1"}}
 invoke  create g1  null null
 complete  create g1 ok null null
@@ -171,6 +171,7 @@ observe gen gen_step g3  null {"action":"v3_op_attach","opno":43,"params":{"host
 invoke  attach g3  null null
 complete  attach g3 ok null null
 observe gen gen_step g1  null {"action":"v3_op_snapshot_delete","opno":44,"params":{"name":"g1-s2","volume":"g1"}}
+observe  observe g1  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 invoke  snapshot_delete g1  null null
 complete  snapshot_delete g1 ok null null
 observe gen gen_step g4  null {"action":"v3_op_observe","forced":"lease","opno":45,"params":{"volume":"g4"}}
@@ -582,6 +583,7 @@ observe gen gen_step g1  null {"action":"v3_op_read","opno":138,"params":{"lbas"
 invoke  read g1  null null
 complete  read g1 ok null null
 observe gen gen_step g5  null {"action":"v3_op_snapshot_delete","opno":139,"params":{"name":"g5-s1","volume":"g5"}}
+observe  observe g5  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 invoke  snapshot_delete g5  null null
 complete  snapshot_delete g5 ok null null
 observe gen gen_step g7  null {"action":"v3_op_observe","forced":"lease","opno":140,"params":{"volume":"g7"}}
@@ -1332,6 +1334,7 @@ observe  observe g8  null {"workspace":{"exit":0,"text":["lease state: expired"]
 invoke  snapshot g8  null null
 complete  snapshot g8 ok null null
 observe gen gen_step g8  null {"action":"v3_op_snapshot_delete","opno":313,"params":{"name":"g8-s1","volume":"g8"}}
+observe  observe g8  null {"workspace":{"exit":0,"text":["lease state: expired"]}}
 invoke  snapshot_delete g8  null null
 complete  snapshot_delete g8 ok null null
 observe gen gen_step g15  null {"action":"v3_op_write","forced":"pair","opno":314,"params":{"lbas":"5","round":"p-g12-g15-2","volume":"g15"}}

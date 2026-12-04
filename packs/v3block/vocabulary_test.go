@@ -75,8 +75,11 @@ var vocabulary = map[string][]string{
 	".exceptions[].plus_param": {"name", "default"},
 	".actions[]": {"action", "verb", "op", "kind", "runs_on", "as_root", "params", "record", "variants", "retry", "on_ok_set",
 		"steps", "derived", "note", "runner_deadline_seconds", "plus_param", "each", "input", "device", "io",
-		"on_invoke_set", "process", "on_outcome_set", "sequence", "not_ok_when"},
-	".actions[].not_ok_when":   when,
+		"on_invoke_set", "process", "on_outcome_set", "sequence", "not_ok_when", "stable_read"},
+	".actions[].not_ok_when": when,
+	// An observation's stable read (declared.StableRead): the same reads repeated, at most 3 times, until the
+	// counters read around the bracketed read agree; no write, no decision beyond the record's head_read.
+	".actions[].stable_read":   {"before", "read", "after", "before_field", "after_field", "compare", "max_attempts", "into", "cite", "why"},
 	".actions[].params[]":      {"name", "kind", "vars", "required", "default", "pattern", "values", "item_pattern", "aliases", "non_empty", "min", "max"},
 	".actions[].record":        {"volume", "args"},
 	".actions[].record.args.*": typed,

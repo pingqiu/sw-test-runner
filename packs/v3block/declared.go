@@ -387,7 +387,8 @@ func runnerDeadline(name string, params map[string]string) (time.Duration, error
 				d = max(d, v.Deadline(params))
 			}
 			for _, st := range a.Steps {
-				d += st.Deadline(params)
+				// a stable read's bracketed steps may run up to its attempts (StepRuns)
+				d += st.Deadline(params) * time.Duration(a.StepRuns(st.Name))
 			}
 			return d, nil
 		}

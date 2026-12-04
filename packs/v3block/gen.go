@@ -62,8 +62,10 @@ import (
 // as C3 does; a direction not exercised (an unknown write, a failed read, a
 // masking write) is forced again, a killed, fenced or unsettled side is
 // waited for instead of dropping the pair, and the source-to-target
-// direction runs as soon as both sides serve.
-const GenVersion = "m1-gen/10"
+// direction runs as soon as both sides serve. m1-gen/11: every
+// snapshot_delete's volume is observed right before it (ObserveBefore), so
+// an unknown delete has a clean observation before it to be placed by.
+const GenVersion = "m1-gen/11"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -77,8 +79,9 @@ const GenVersion = "m1-gen/10"
 // fault_store, the in-operation faults (randomrun inop.go): a holder kill
 // timed into a write and into a snapshot, a store pause around a snapshot,
 // each with its target operation forced (TargetOp), and the follow-ups of
-// the store pause (AfterStorePause). m2-gen/11: as m1-gen/10.
-const GenVersionFaults = "m2-gen/11"
+// the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
+// m1-gen/11.
+const GenVersionFaults = "m2-gen/12"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -1242,6 +1245,22 @@ func (m *blockModel) ObserveSubjects(o GenOp) []string {
 }
 
 var _ randomrun.SubjectNamer = (*blockModel)(nil)
+
+// ObserveBefore: a snapshot_delete's volume is observed right before it
+// (randomrun.BeforeObserver). The holder's route can answer it unknown
+// (layout_busy after its bounded resume), and the checkers place such a
+// delete by HEAD's snapshot names after it against a clean observation
+// before it (nothing between): without this one, a delete right after
+// another operation on its volume has none.
+func (m *blockModel) ObserveBefore(o GenOp) bool {
+	return observeBeforeDelete && o.Action == "v3_op_snapshot_delete"
+}
+
+// observeBeforeDelete is ObserveBefore's switch, on in every run: a test turns it off to prove the
+// observation adds records only (no random draw, no other operation, no change of the fault schedule).
+var observeBeforeDelete = true
+
+var _ randomrun.BeforeObserver = (*blockModel)(nil)
 
 // Calls issues a write over several lbas one lba per call (the handler
 // records one operation per lba either way), so that every lba's outcome
