@@ -86,6 +86,9 @@ var (
 	}
 	// sampleTicked, when set (tests), is told after each sample.
 	sampleTicked func(tick int)
+	// sampleStarted, when set (tests), runs right after the start record
+	// is written: a record another writer appends at that boundary.
+	sampleStarted func(h *tr.History)
 )
 
 // sampleHolder is one holder the ledger names: its volume and host.
@@ -156,6 +159,9 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_start",
 		Result: map[string]any{"until": until, "interval_seconds": interval, "duration_seconds": duration, "sweep_budget_seconds": budget}}); err != nil {
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
+	}
+	if sampleStarted != nil {
+		sampleStarted(actx.History)
 	}
 	watch := newSampleWatch(sessionHistorySize(actx.History), until)
 	// The duration bounds every read: each sweep runs under it and under

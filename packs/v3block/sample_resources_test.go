@@ -858,3 +858,22 @@ func TestSampleResourcesAwaitedCapThroughRG(t *testing.T) {
 		t.Errorf("an earlier activity, ended before the sampler started: capped %v", c)
 	}
 }
+
+// An awaited end another writer appends right after the sampler's start
+// record (before the sampler reads on) is after the start, in RG's scope,
+// and the end detection sees it: the sampler stops by until, not by its
+// duration.
+func TestSampleResourcesEndAtTheStartBoundary(t *testing.T) {
+	defer func(f func(*tr.History)) { sampleStarted = f }(sampleStarted)
+	sampleStarted = func(h *tr.History) {
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_coverage"})
+		h.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "session_end", Volume: "sv", Result: map[string]any{"stopped_by": "planned duration"}})
+	}
+	_, recs, err := sampleRun(t, sampleHost(), map[string]string{"duration_seconds": "2"}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end := sessionLast(t, recs, "resource_sampling_end"); end["stopped_by"] != "until" {
+		t.Fatalf("stopped by %v: the ends written at the start boundary were skipped", end["stopped_by"])
+	}
+}
