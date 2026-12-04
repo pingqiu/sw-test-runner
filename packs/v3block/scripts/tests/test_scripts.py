@@ -417,6 +417,50 @@ class FakeStatusPath:
         self.srv.server_close()
 
 
+
+class HolderReady(unittest.TestCase):
+    """holder_ready.py ADDR VOLUME: the holder's readiness from its own GET
+    /status: ready only when the answer names VOLUME with
+    FrontendPrimaryReady; NotReadyReason and MasterWait as they come; no
+    answer is answered false and ready false (exit 0: a holder that does not
+    answer is not ready)."""
+
+    def status(self, body):
+        f = FakeStatusPath(body)
+        self.addCleanup(f.close)
+        return f
+
+    def test_ready(self):
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": True, "AuthorityRole": "primary", "Epoch": 3})
+        code, out, err = run("holder_ready.py", f.addr, "v1")
+        self.assertEqual(code, 0, err)
+        st = json.loads(out)["status"]
+        self.assertEqual((st["answered"], st["ready"], st["not_ready_reason"], st["epoch"]), (True, True, "", 3))
+
+    def test_a_fence_names_its_reason(self):
+        mw = {"Reason": "unreachable", "SinceMs": 5}
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": False, "NotReadyReason": "lease_not_held", "MasterWait": mw})
+        code, out, err = run("holder_ready.py", f.addr, "v1")
+        self.assertEqual(code, 0, err)
+        st = json.loads(out)["status"]
+        self.assertEqual((st["answered"], st["ready"], st["not_ready_reason"], st["master_wait"]), (True, False, "lease_not_held", mw))
+
+    def test_red_another_volume_is_not_ready(self):
+        f = self.status({"VolumeID": "v2", "FrontendPrimaryReady": True})
+        code, out, _ = run("holder_ready.py", f.addr, "v1")
+        st = json.loads(out)["status"]
+        self.assertEqual((code, st["ready"], st["volume_id"]), (0, False, "v2"))
+
+    def test_red_no_answer_is_not_ready(self):
+        f = self.status({})
+        addr = f.addr
+        f.close()
+        code, out, _ = run("holder_ready.py", addr, "v1")
+        st = json.loads(out)["status"]
+        self.assertEqual((code, st["answered"], st["ready"]), (0, False, False))
+        self.assertNotEqual(st["error"], "")
+
+
 BS = 4096
 
 

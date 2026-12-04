@@ -181,7 +181,7 @@ func stopRestartCase(t *testing.T, params map[string]string, term string) eqCase
 		rules: []eqRule{
 			{"kill -TERM 77", []eqAnswer{{out: term}}},
 			{"/proc/77", []eqAnswer{{out: "absent\n"}}},
-			{"cat /w/owned", []eqAnswer{{out: masterLedger}, {out: masterLedger}, {out: masterLedger}, {out: masterLedger + "88 800 blockmaster-restart1\n"}}},
+			{"cat /w/owned", []eqAnswer{{out: masterLedger}, {out: masterLedger}, {out: masterLedger + "88 800 blockmaster-restart1\n"}}},
 			{"cat /w/log/blockmaster.77.exit", []eqAnswer{{out: "0 1800000000000000000\n"}}},
 			{"/own.sh spawn", []eqAnswer{{out: "88\n"}}},
 			{"stall_absent", []eqAnswer{{out: "stall_absent=1\n"}}},
@@ -204,6 +204,9 @@ func TestStopMasterThenRestartInOneStep(t *testing.T) {
 	for _, rec := range r.records {
 		if rec.Kind == tr.HistoryComplete {
 			verbs = append(verbs, rec.Verb+":"+rec.Outcome)
+			if rec.Outcome != tr.OutcomeOK {
+				t.Logf("%s: %v", rec.Verb, rec.Result)
+			}
 		}
 	}
 	if r.err != nil || strings.Join(verbs, " ") != "kill:ok restart:ok" || r.ret["value"] != tr.OutcomeOK || r.ret["restart"] != tr.OutcomeOK {

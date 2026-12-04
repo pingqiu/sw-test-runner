@@ -32,6 +32,19 @@ package v3block
 // observation, or no field in it, ends the step unknown. A param
 // observe_<name> is passed to every try's observation as <name> (files:
 // skipped, peaks: read).
+//
+// When the field moved, the record names where: change.first, the first
+// observation that read the new value, and change.last_before, the last one
+// that still read the start value (with start last, possibly the one before
+// the step), each {seq, from_mono_ns, mono_ns} of that observe record: the
+// move happened after last_before's reading began and before first's ended.
+// back "true" (the master restart at scale: a holder fenced, then serving
+// again) goes on after the move with the same observation until the field
+// reads its start value again, within back_within_seconds (default
+// within_seconds) of the move: record part back {outcome ok with first and
+// last_before as above, or unknown with why at its bound; tries,
+// within_seconds}; the step answers it as back. observe v3_op_ready repeats
+// the holder's readiness observation (verb ready, field status.ready).
 
 import (
 	"context"
@@ -48,7 +61,7 @@ import (
 
 // awaitObserves are the observations v3_op_await may repeat, by action,
 // with the verb each records.
-var awaitObserves = map[string]string{"v3_op_observe": randomrun.VerbObserve, "v3_op_maintenance": "maintenance"}
+var awaitObserves = map[string]string{"v3_op_observe": randomrun.VerbObserve, "v3_op_maintenance": "maintenance", "v3_op_ready": "ready"}
 
 // awaitObserve is the handler of the observation v3_op_await repeats (a
 // test replaces it).
@@ -111,7 +124,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	}
 	verb, ok := awaitObserves[action]
 	if !ok {
-		return nil, fmt.Errorf("v3_op_await: observe %q is not one of v3_op_observe, v3_op_maintenance", action)
+		return nil, fmt.Errorf("v3_op_await: observe %q is not one of v3_op_observe, v3_op_maintenance, v3_op_ready", action)
 	}
 	expect, hold := optionalParam(act, "expect"), optionalParam(act, "hold")
 	if expect != "" && expect != "later" {
@@ -124,6 +137,18 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	if start != "" && start != "last" {
 		return nil, fmt.Errorf("v3_op_await: start %q is not last", start)
 	}
+	back := false
+	switch optionalParam(act, "back") {
+	case "", "false":
+	case "true":
+		back = true
+	default:
+		return nil, fmt.Errorf("v3_op_await: back %q is not true or false", optionalParam(act, "back"))
+	}
+	if back && expect != "" {
+		return nil, fmt.Errorf("v3_op_await: back and expect later together: a later number never comes back")
+	}
+	backWithin := time.Duration(actions.ParseInt(optionalParam(act, "back_within_seconds"), int(within/time.Second))) * time.Second
 	tryParams := map[string]string{"volume": vol}
 	for k, v := range act.Params {
 		if name, ok := strings.CutPrefix(k, "observe_"); ok && name != "" && name != "volume" {
@@ -131,30 +156,12 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 	}
 	observe := awaitObserve(action)
-	var from, to, holdFrom, holdTo, why, late string
-	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
-	if start == "last" {
-		res, err := randomrun.LastObserved(actx.History, verb, vol)
-		if err != nil {
-			return nil, fmt.Errorf("v3_op_await: %w", err)
-		}
-		if v, ok := awaitField(res, field); ok {
-			from, known = v, true
-			if hold != "" {
-				holdFrom, holdKnown = awaitField(res, hold)
-			}
-		} else {
-			why = fmt.Sprintf("start last: no %s in an observation of %s before the step", field, vol)
-		}
-	}
-	end := nowFn().Add(within)
-	for why == "" {
+	// try runs one observation within end and reads back its record: nil
+	// with late set when it ended after end (not counted).
+	try := func(end time.Time, bound time.Duration, n int) (*tr.HistoryRecord, string, error) {
 		// The bound holds the observation too: it runs with the time left,
 		// and an answer that comes after the bound is not counted.
 		left := end.Sub(nowFn())
-		if left <= 0 && tries > 0 {
-			break
-		}
 		octx, cancel := context.WithTimeout(ctx, max(left, time.Millisecond))
 		params := map[string]string{}
 		for k, v := range tryParams {
@@ -164,17 +171,59 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		cut := octx.Err() != nil && ctx.Err() == nil
 		cancel()
 		if err != nil && !cut {
-			return nil, fmt.Errorf("v3_op_await: %w", err)
+			return nil, "", fmt.Errorf("v3_op_await: %w", err)
 		}
-		tries++
 		if cut || nowFn().After(end) {
-			late = fmt.Sprintf("the observation of try %d ended after the bound of %s: not counted", tries, within)
-			break
+			return nil, fmt.Sprintf("the observation of try %d ended after the bound of %s: not counted", n, bound), nil
 		}
-		res, err := randomrun.LastObserved(actx.History, verb, vol)
+		r, err := randomrun.LastObservedRecord(actx.History, verb, vol)
+		if err != nil {
+			return nil, "", fmt.Errorf("v3_op_await: %w", err)
+		}
+		if r == nil {
+			r = &tr.HistoryRecord{}
+		}
+		if r.Result == nil {
+			r.Result = map[string]any{}
+		}
+		return r, "", nil
+	}
+	var from, to, holdFrom, holdTo, why, late string
+	var stayed, moved *tr.HistoryRecord // the last observation that read from; the first that read another value
+	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
+	if start == "last" {
+		r, err := randomrun.LastObservedRecord(actx.History, verb, vol)
 		if err != nil {
 			return nil, fmt.Errorf("v3_op_await: %w", err)
 		}
+		var res map[string]any
+		if r != nil {
+			res = r.Result
+		}
+		if v, ok := awaitField(res, field); ok {
+			from, known, stayed = v, true, r
+			if hold != "" {
+				holdFrom, holdKnown = awaitField(res, hold)
+			}
+		} else {
+			why = fmt.Sprintf("start last: no %s in an observation of %s before the step", field, vol)
+		}
+	}
+	end := nowFn().Add(within)
+	for why == "" {
+		if end.Sub(nowFn()) <= 0 && tries > 0 {
+			break
+		}
+		r, l, err := try(end, within, tries+1)
+		if err != nil {
+			return nil, err
+		}
+		tries++
+		if r == nil {
+			late = l
+			break
+		}
+		res := r.Result
 		if awaitAbsent(res, field) {
 			// The product answered that it has no such field: no later try
 			// can show it move, so the step ends now, unknown.
@@ -187,10 +236,10 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 		if v, ok := awaitField(res, field); ok {
 			if !known {
-				from, known = v, true
+				from, known, stayed = v, true, r
 				holdFrom, holdKnown = hv, hok
 			} else if v != from {
-				to, holdTo = v, hv
+				to, holdTo, moved = v, hv, r
 				switch {
 				case expect == "later" && !awaitLater(from, to):
 					why = fmt.Sprintf("%s moved from %s to %s: not a later number", field, from, to)
@@ -200,9 +249,11 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 					outcome = tr.OutcomeOK
 				}
 				break
+			} else {
+				stayed = r
 			}
 		}
-		left = end.Sub(nowFn())
+		left := end.Sub(nowFn())
 		if left <= 0 || !declared.Pause(ctx, min(every, left)) {
 			break
 		}
@@ -223,6 +274,13 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			rec["hold_to"] = holdTo
 		}
 	}
+	if moved != nil {
+		ch := map[string]any{"first": tryRef(moved)}
+		if stayed != nil {
+			ch["last_before"] = tryRef(stayed)
+		}
+		rec["change"] = ch
+	}
 	switch {
 	case why != "":
 	case outcome == tr.OutcomeOK:
@@ -237,10 +295,64 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	if why != "" {
 		rec["why"] = why
 	}
+	ret := map[string]string{"value": outcome, "from": from, "to": to}
+	// back: after the move, the same observation until the field reads its
+	// start value again (a fenced holder serving again), within backWithin
+	// of the move; its own record part, its own outcome.
+	if back && outcome == tr.OutcomeOK {
+		b, err := awaitBack(ctx, try, field, from, moved, backWithin, every)
+		if err != nil {
+			return nil, err
+		}
+		rec["back"] = b
+		ret["back"] = fmt.Sprint(b["outcome"])
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "await", Volume: vol, Result: rec}); err != nil {
 		return nil, err
 	}
-	return map[string]string{"value": outcome, "from": from, "to": to}, nil
+	return ret, nil
+}
+
+// tryRef names one observation of an await: its seq and its clocks (the
+// reading lies between from_mono_ns and mono_ns, the history's clock).
+func tryRef(r *tr.HistoryRecord) map[string]any {
+	return map[string]any{"seq": r.Seq, "from_mono_ns": r.FromNs, "mono_ns": r.MonoNs}
+}
+
+// awaitBack repeats the observation after the move until field reads from
+// again: outcome ok with first (that observation) and last_before (the last
+// one that did not), or unknown at the bound (within, from the move) with
+// why. An observation that cannot read the field is a try that did not come
+// back.
+func awaitBack(ctx context.Context, try func(time.Time, time.Duration, int) (*tr.HistoryRecord, string, error), field, from string, moved *tr.HistoryRecord, within, every time.Duration) (map[string]any, error) {
+	b := map[string]any{"outcome": tr.OutcomeUnknown, "within_seconds": int(within.Seconds())}
+	last, tries := moved, 0
+	end := nowFn().Add(within)
+	for {
+		left := end.Sub(nowFn())
+		if left <= 0 || !declared.Pause(ctx, min(every, left)) {
+			break
+		}
+		r, late, err := try(end, within, tries+1)
+		if err != nil {
+			return nil, err
+		}
+		tries++
+		if r == nil {
+			b["late"] = late
+			break
+		}
+		if v, ok := awaitField(r.Result, field); ok && v == from {
+			b["outcome"], b["first"] = tr.OutcomeOK, tryRef(r)
+			break
+		}
+		last = r
+	}
+	b["tries"], b["last_before"] = tries, tryRef(last)
+	if b["outcome"] != tr.OutcomeOK {
+		b["why"] = fmt.Sprintf("%s did not come back to %s within %s of the move", field, from, within)
+	}
+	return b, nil
 }
 
 // awaitLater: both are integers and to is the larger.

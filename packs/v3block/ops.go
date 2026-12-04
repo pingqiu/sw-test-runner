@@ -385,7 +385,7 @@ func v3HistoryEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 // restore). Params: volumes (space separated), spec_path, base_port (20000),
 // nqn_prefix. It records nothing: it is the run's setup.
 func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-	node, err := actions.GetNode(actx, act.Node)
+	node, err := opNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
@@ -419,11 +419,46 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	// The spec's order: blockvolume:<i> of the process faults is volume i here.
 	actx.Vars[specOrderVar] = strings.Join(names, " ")
-	cmd := fmt.Sprintf("mkdir -p %s && cat > %s <<'V3OP_SPEC_EOF'\n%sV3OP_SPEC_EOF\n", shellQuote(dirOf(path)), shellQuote(path), specText(vs))
-	if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
-		return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
+	for _, cmd := range specWriteCmds(path, specText(vs)) {
+		if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
+			return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
+		}
 	}
 	return map[string]string{"value": strconv.Itoa(len(names))}, nil
+}
+
+// specPiece is the most spec text one command carries: a command is one
+// argument of bash -c, which the kernel bounds at 128 KiB (MAX_ARG_STRLEN);
+// the spec of 999 volumes is about 270 KB.
+const specPiece = 64 << 10
+
+// specWriteCmds writes text to path in pieces of whole lines, each one
+// command under the kernel's bound on one argument: the first creates
+// path.part, the others append to it, and the last renames it over path,
+// so path is the whole spec or what it was before.
+func specWriteCmds(path, text string) []string {
+	part := path + ".part"
+	var cmds []string
+	for first := true; first || text != ""; first = false {
+		n := len(text)
+		if n > specPiece {
+			n = strings.LastIndexByte(text[:specPiece], '\n') + 1
+			if n <= 0 {
+				n = specPiece
+			}
+		}
+		op := ">>"
+		if first {
+			op = ">"
+		}
+		cmd := fmt.Sprintf("cat %s %s <<'V3OP_SPEC_EOF'\n%sV3OP_SPEC_EOF\n", op, shellQuote(part), text[:n])
+		if first {
+			cmd = fmt.Sprintf("mkdir -p %s && ", shellQuote(dirOf(path))) + cmd
+		}
+		cmds = append(cmds, cmd)
+		text = text[n:]
+	}
+	return append(cmds, fmt.Sprintf("mv -f %s %s", shellQuote(part), shellQuote(path)))
 }
 
 // specText is the cluster spec of vs: every host a node (data_addr,

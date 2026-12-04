@@ -1197,7 +1197,49 @@ func v3OpRestart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 // with no status recorded; refused when nothing was sent (not running, or
 // another process holds the pid). It is recorded as the kill it is (verb
 // kill, Env.Kill, args signal TERM): to every checker the master is down.
+//
+// restart "true" (the master restart at scale) starts the stopped master
+// again in the same step, right after the stop answered: v3_op_restart of
+// the blockmaster (its own operation, verb restart, with ready_seconds
+// restart_ready_seconds and stall_seconds restart_stall_seconds), so a
+// parallel phase can hold the stop and the restart in one of its steps (the
+// engine gives each step its own copy of the run's vars: a restart in
+// another step would not see the stop). The step answers the stop's
+// outcome as value and the restart's as restart; a stop that was refused
+// (nothing sent) starts nothing (restart "not run").
 func v3OpStopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	restart := false
+	switch optionalParam(act, "restart") {
+	case "", "false":
+	case "true":
+		restart = true
+	default:
+		return nil, fmt.Errorf("v3_op_stop_master: restart %q is not true or false", optionalParam(act, "restart"))
+	}
+	out, err := stopMaster(ctx, actx, act)
+	if err != nil || !restart {
+		return out, err
+	}
+	if out["value"] == tr.OutcomeRefused {
+		out["restart"] = "not run"
+		return out, nil
+	}
+	params := map[string]string{"process": "blockmaster"}
+	for k, to := range map[string]string{"restart_ready_seconds": "ready_seconds", "restart_stall_seconds": "stall_seconds"} {
+		if v := optionalParam(act, k); v != "" {
+			params[to] = v
+		}
+	}
+	r, err := v3OpRestart(ctx, actx, tr.Action{Action: "v3_op_restart", Node: act.Node, Params: params})
+	if err != nil {
+		return nil, err
+	}
+	out["restart"] = r["value"]
+	return out, nil
+}
+
+// stopMaster is the graceful stop itself.
+func stopMaster(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	node, e, err := opConfig(actx, act, "v3_op_stop_master")
 	if err != nil {
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/actions"
 )
 
 const masterRestartScenario = "../../scenarios/v3block/master-restart-scale.yaml"
@@ -40,10 +41,15 @@ func TestMasterRestartScaleLoadsWithOneParallelRestartPhase(t *testing.T) {
 	}
 	r := tr.NewRegistry()
 	RegisterPack(r)
+	// The run's inputs, as the command line sets them.
+	s.Env["product_src"], s.Env["runner_src"], s.Env["weed"] = "/src", "/runner", "/bin/weed"
 	if p := tr.ValidateVars(s, r); len(p) != 0 {
 		t.Fatalf("refused at load: %v", p)
 	}
-	if p := tr.ValidateAgainstRegistry(s, r); len(p) != 0 {
+	full := tr.NewRegistry() // as swblock registers: the core actions and this pack
+	actions.RegisterCore(full)
+	RegisterPack(full)
+	if p := tr.ValidateAgainstRegistry(s, full); len(p) != 0 {
 		t.Fatalf("refused by the registry: %v", p)
 	}
 	raw, err := os.ReadFile(masterRestartScenario)

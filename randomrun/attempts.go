@@ -13,6 +13,7 @@ package randomrun
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -174,21 +175,39 @@ func LastObservation(h *tr.History, subject string) (map[string]any, error) {
 // LastObserved is the result of the last observe record of verb about
 // subject in the history (nil when there is none).
 func LastObserved(h *tr.History, verb, subject string) (map[string]any, error) {
+	r, err := LastObservedRecord(h, verb, subject)
+	if r == nil || err != nil {
+		return nil, err
+	}
+	if r.Result == nil {
+		return map[string]any{}, nil
+	}
+	return r.Result, nil
+}
+
+// LastObservedRecord is the last observe record of verb about subject in
+// the history, whole (its seq and clocks with its result), or nil when
+// there is none.
+func LastObservedRecord(h *tr.History, verb, subject string) (*tr.HistoryRecord, error) {
 	f, err := os.Open(h.Path())
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	var last map[string]any
+	var last *tr.HistoryRecord
 	s := bufio.NewScanner(f)
 	s.Buffer(make([]byte, 1<<20), 64<<20)
+	// A line without the verb's JSON field cannot match: skipped before it
+	// is decoded (a history of many writes is read at every try of an await).
+	want, _ := json.Marshal(verb)
+	field := append([]byte(`"verb":`), want...)
 	for s.Scan() {
+		if !bytes.Contains(s.Bytes(), field) {
+			continue
+		}
 		var r tr.HistoryRecord
 		if json.Unmarshal(s.Bytes(), &r) == nil && r.Kind == tr.HistoryObserve && r.Verb == verb && r.Volume == subject {
-			last = r.Result
-			if last == nil {
-				last = map[string]any{}
-			}
+			last = &r
 		}
 	}
 	return last, s.Err()
