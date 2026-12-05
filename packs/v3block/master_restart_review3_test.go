@@ -97,6 +97,10 @@ func TestAwaitBackStalledFinalProbeIsNotCoverage(t *testing.T) {
 	if r.out["back"] != tr.OutcomeUnknown || b["coverage"] == "complete" || strings.Contains(fmt.Sprint(b["why"]), "did not come back") {
 		t.Fatalf("back stalled probe: %v", b)
 	}
+	// Two return tries: one readable false, then the stalled one, read nothing.
+	if b["tries"] != float64(2) || b["readable"] != float64(1) || b["late_tries"] != float64(1) {
+		t.Fatalf("back tries %v readable %v late_tries %v, want 2, 1, 1", b["tries"], b["readable"], b["late_tries"])
+	}
 	if row := tableRow(t, r.hist); !strings.HasPrefix(fmt.Sprint(row["back"]), "unknown") {
 		t.Fatalf("table: %v", row["back"])
 	}

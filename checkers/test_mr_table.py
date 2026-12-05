@@ -285,5 +285,21 @@ class Table(unittest.TestCase):
                           'coverage': 'complete', 'termination': 'elapsed', 'why': 'status.ready stayed true for 2m30s'})
         self.assertIn('| v021 | kept (status.ready stayed true for 2m30s) |', mt.markdown(mt.table(h.recs)))
 
+    def test_red_a_zero_readable_row_never_repeats_a_whole_window_claim(self):
+        # No try read the field, yet the producer said "stayed": the rendered
+        # row says what was sampled in the table's words, the producer's
+        # words kept apart.
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v022', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 0, 'ambiguous': 0,
+                          'coverage': 'none', 'termination': 'elapsed', 'why': 'status.ready stayed true for 2m30s'})
+        t = mt.table(h.recs)
+        v = t['volumes'][0]
+        self.assertEqual(v['readiness'], 'no evidence')
+        self.assertEqual(v['producer_why'], 'status.ready stayed true for 2m30s')
+        row = [l for l in mt.markdown(t).splitlines() if l.startswith('| v022 |')][0]
+        self.assertNotIn('stayed', row)
+        self.assertIn('| v022 | no evidence (sampled: 0 of 150 tries readable', row)
+
 if __name__ == '__main__':
     unittest.main()
