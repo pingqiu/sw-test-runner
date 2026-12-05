@@ -157,8 +157,16 @@ type sessionFakes struct {
 	initial       []string
 	noObservation bool
 	observe       []string // per re-read: ok (HEAD's listing) or unreadable
-	hold          map[string]chan struct{}
-	called        chan string
+	// HEAD's generation advances with each change to its snapshots; a
+	// re-read sees gen plus regen (a later transition the test stands in,
+	// such as a cleaning pass) and activity (its open activity kind, idle
+	// when ""). preObserve: the driver's observation before each snapshot
+	// is sent, recording the generation then.
+	gen, regen int
+	activity   string
+	preObserve bool
+	hold       map[string]chan struct{}
+	called     chan string
 
 	mu         sync.Mutex
 	calls      map[string]int
@@ -211,12 +219,28 @@ func (f *sessionFakes) install(t *testing.T) {
 				snaps = append(snaps, n)
 			}
 			f.mu.Unlock()
-			res = map[string]any{"snapshots": snaps}
+			kind := f.activity
+			if kind == "" {
+				kind = "idle"
+			}
+			f.mu.Lock()
+			g := f.gen + f.regen
+			f.mu.Unlock()
+			res = map[string]any{"snapshots": snaps, "head": map[string]any{"gen": g}, "head_diag": map[string]any{"activity": map[string]any{"kind": kind}}}
 		}
 		return map[string]string{"value": tr.OutcomeOK}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"], Result: res})
 	}
 	sessionCheckpoint = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		name := act.Params["name"]
+		if f.preObserve {
+			f.mu.Lock()
+			g := f.gen
+			f.mu.Unlock()
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"],
+				Result: map[string]any{"head": map[string]any{"gen": g}}}); err != nil {
+				return nil, err
+			}
+		}
 		return f.record(actx, "snapshot", act, map[string]any{"name": name}, func() (string, map[string]any) {
 			if f.called != nil {
 				f.called <- name
@@ -230,6 +254,7 @@ func (f *sessionFakes) install(t *testing.T) {
 			switch o {
 			case tr.OutcomeOK, "landed":
 				f.head = append(f.head, name)
+				f.gen++
 			case "late":
 				f.late = append(f.late, name)
 			}
@@ -274,6 +299,9 @@ func (f *sessionFakes) install(t *testing.T) {
 			mode := sessionPick(f.retain, f.nth("retain"))
 			if mode == tr.OutcomeRefused || mode == tr.OutcomeUnknown {
 				f.mu.Lock()
+				if len(f.late) > 0 {
+					f.gen++
+				}
 				f.head = append(f.head, f.late...)
 				f.late = nil
 				f.maxHead = max(f.maxHead, len(f.head))
@@ -299,6 +327,9 @@ func (f *sessionFakes) install(t *testing.T) {
 				} else {
 					deleted = append(deleted, n)
 				}
+			}
+			if len(deleted) > 0 || len(f.late) > 0 {
+				f.gen++
 			}
 			f.head = append(kept, f.late...) // published after this inventory
 			f.late = nil
@@ -1788,8 +1819,10 @@ func TestSessionPendingSnapshotsAreReread(t *testing.T) {
 		return out
 	}
 	has := func(trace []string, l string) bool { return slices.Contains(trace, l) }
-	// cp9 and cp10 unknown and never landed: the listing proves them absent.
-	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}})
+	// cp9 and cp10 unknown and never landed, a later HEAD transition past the
+	// generation seen before each was sent, nothing open: the listing frees
+	// their slots.
+	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1})
 	rr := rereads(recs)
 	if !has(trace, "snapshot cp11 ok") || !has(trace, "snapshot cp14 ok") || len(rr) != 1 {
 		t.Fatalf("absent: trace %v rereads %v: the listing frees their slots", trace, rr)
@@ -1815,5 +1848,64 @@ func TestSessionPendingSnapshotsAreReread(t *testing.T) {
 	}
 	if end := sessionLast(t, recs, "session_end"); end["skipped_snapshot_cap"] != float64(4) {
 		t.Fatalf("unreadable: end %v", end)
+	}
+}
+
+// Review round 1: a complete listing that omits a pending name frees its
+// slot only when HEAD's generation is past the one the session saw before
+// that checkpoint was sent (every HEAD change is conditional on it, so the
+// request can no longer land unseen) and HEAD has no open snapshot
+// activity. Otherwise it stays reserved: a checkpoint can still land after
+// the runner's timeout.
+func TestSessionPendingReleasedOnlyPastItsGeneration(t *testing.T) {
+	steps := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l m n", "rounds": "0", "keep_last": "8"})
+	run := func(f *sessionFakes) ([]string, []tr.HistoryRecord) {
+		_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.maxHead > sessionSnapshotCap {
+			t.Fatalf("HEAD held %d snapshots: a slot freed early let the cap be passed", f.maxHead)
+		}
+		return sessionTrace(recs, false), recs
+	}
+	resolved := func(recs []tr.HistoryRecord) map[string]any {
+		for _, r := range recs {
+			if r.Verb == "checkpoint_pending_reread" {
+				m, _ := r.Result["resolved"].(map[string]any)
+				return m
+			}
+		}
+		t.Fatal("no re-read")
+		return nil
+	}
+	// cp9 answers unknown and lands later (after the listing that omitted
+	// it); cp10 answers unknown. No HEAD transition after they were sent:
+	// both stay reserved, no checkpoint is admitted that the late cp9 would
+	// push over the cap, and none is refused.
+	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {"late"}, "cp10": {tr.OutcomeUnknown}}, preObserve: true})
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") || !strings.HasPrefix(fmt.Sprint(r["cp10"]), "reserved") {
+		t.Fatalf("late: resolved %v", r)
+	}
+	for _, l := range trace {
+		if strings.HasPrefix(l, "snapshot cp11") || strings.Contains(l, "refused") && strings.HasPrefix(l, "snapshot") {
+			t.Fatalf("late: %s after the re-read: the slots stayed reserved, nothing is taken or refused", l)
+		}
+	}
+	// The generation advanced past both, but HEAD has an open snapshot
+	// activity: still reserved.
+	_, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1, activity: "snap"})
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") {
+		t.Fatalf("open activity: resolved %v", r)
+	}
+	// No generation seen before they were sent: still reserved.
+	_, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, regen: 1})
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") {
+		t.Fatalf("no generation before: resolved %v", r)
+	}
+	// Twin: the generation advanced past both and nothing is open: freed.
+	trace, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1})
+	if r := resolved(recs); r["cp9"] != "absent" || r["cp10"] != "absent" || !slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("advanced: resolved %v trace %v", r, trace)
 	}
 }
