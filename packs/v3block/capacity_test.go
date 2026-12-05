@@ -27,6 +27,7 @@ type capNode struct {
 	mu        sync.Mutex
 	cmds      []string
 	free      map[string][2]string // path -> {filesystem, free bytes}
+	dev       map[string]string    // path -> st_dev (stat -c %d); none: its df filesystem's name
 	dirStatus string               // the master's /dir/status ("": unreachable)
 	ulimit    string
 	limits    string // /proc/<pid>/limits of the weed volume server
@@ -39,6 +40,16 @@ func (n *capNode) Run(ctx context.Context, cmd string) (string, string, int, err
 	n.cmds = append(n.cmds, cmd)
 	n.mu.Unlock()
 	switch {
+	case strings.HasPrefix(cmd, "stat -c %d "):
+		for p, v := range n.free {
+			if strings.HasSuffix(cmd, " "+shellQuote(p)) {
+				if d, ok := n.dev[p]; ok {
+					return d + "\n", "", 0, nil
+				}
+				return strconv.Itoa(len(v[0])*1000+int(v[0][len(v[0])-1])) + "\n", "", 0, nil
+			}
+		}
+		return "", "stat: cannot statx", 1, nil
 	case strings.HasPrefix(cmd, "df -P -B1 "):
 		for p, v := range n.free {
 			if strings.HasSuffix(cmd, " "+shellQuote(p)) {
@@ -131,6 +142,12 @@ func TestCapacityPreflightRefusesACapacityBelowItsBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a host with room: %v", err)
 	}
+	bind := capHost()
+	bind.free["/w"] = [2]string{"/dev/sdb1-bind", strconv.FormatInt(478*gib, 10)}
+	bind.dev = map[string]string{"/w/weed/v": "2065", "/w": "2065", "/r": "2049"}
+	if _, err := runPreflight(t, bind, capAct()); err != nil {
+		t.Fatalf("a bind mount of the store's filesystem (one st_dev): %v", err)
+	}
 	var rec tr.HistoryRecord
 	for _, r := range recs {
 		if r.Verb == "capacity_preflight" {
@@ -149,6 +166,17 @@ func TestCapacityPreflightRefusesACapacityBelowItsBudget(t *testing.T) {
 			n.free["/w/weed/v"], n.free["/w"] = [2]string{"/dev/sdb1", strconv.FormatInt(223*gib, 10)}, [2]string{"/dev/sdb1", strconv.FormatInt(223*gib, 10)}
 		}},
 		{"the results' disk", "disk", func(n *capNode, _ tr.Action) { n.free["/r"] = [2]string{"/dev/root", strconv.FormatInt(10*gib, 10)} }},
+		// Review round 1 (required): df's first column names tmpfs and
+		// overlay mounts alike; two filesystems of one name are two (st_dev),
+		// and the smaller, read second, refuses on its own.
+		{"two filesystems of one name", "disk", func(n *capNode, _ tr.Action) {
+			n.free["/w/weed/v"] = [2]string{"tmpfs", strconv.FormatInt(478*gib, 10)}
+			n.free["/w"] = [2]string{"tmpfs", strconv.FormatInt(10*gib, 10)}
+			n.dev = map[string]string{"/w/weed/v": "41", "/w": "42"}
+		}},
+		// Review round 1 (note 1): the store's room is its free slots x
+		// the size limit, not every slot.
+		{"store bytes from the free slots", "store bytes", func(n *capNode, _ tr.Action) { n.dirStatus = dirStatus(300, 200, 1) }},
 		{"one disk for all", "disk", func(n *capNode, _ tr.Action) {
 			for p := range n.free {
 				n.free[p] = [2]string{"/dev/root", strconv.FormatInt(300*gib, 10)}
@@ -252,6 +280,77 @@ func TestGenRunStopsAtTheStoreCapacity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// storeSampleRun runs v3_gen_run with the store floor 10 GiB and
+// store_unread_stop 3, a store sample written before each of the write
+// operations named in at (by their count from 1), and answers its
+// coverage.
+func storeSampleRun(t *testing.T, at map[int]map[string]any) map[string]any {
+	t.Helper()
+	f := &fakeProduct{}
+	f.install(t)
+	actx, p := genRunCtx(t)
+	act := genAct("400")
+	act.Params["store_floor_disk_gib"] = "10"
+	act.Params["store_unread_stop"] = "3"
+	calls := 0
+	inner := genHandlers["v3_op_write"]
+	genHandlers["v3_op_write"] = func(ctx context.Context, a *tr.ActionContext, x tr.Action) (map[string]string, error) {
+		calls++
+		if smp, ok := at[calls]; ok {
+			_ = a.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "c1", Verb: "resource_sample", Result: smp})
+		}
+		return inner(ctx, a, x)
+	}
+	if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	return lastCoverage(t, records(t, p)).Result
+}
+
+// unreadStore is a store sample whose master read failed: its volume
+// counts null; disk free as given (nil: not read either).
+func unreadStore(disk any) map[string]any {
+	why := "the weed master's /dir/status: exit 7"
+	r := map[string]any{"kind": "store", "state": "unread", "max_volumes": nil, "free_volumes": nil, "writable_volumes": nil, "used_bytes": 1,
+		"disk_free_bytes": disk, "absent": map[string]any{"max_volumes": why, "free_volumes": why, "writable_volumes": why}}
+	if disk == nil {
+		r["absent"].(map[string]any)["disk_free_bytes"] = "df: exit 1"
+	}
+	return r
+}
+
+func activeStore() map[string]any {
+	return map[string]any{"kind": "store", "state": "active", "max_volumes": 300, "free_volumes": 200, "writable_volumes": 3,
+		"used_bytes": 1, "disk_free_bytes": 200 * gib}
+}
+
+// Review round 1 (note 2): a store the sampler can no longer read is not a
+// store with room. store_unread_stop consecutive unread store samples end
+// the run "store capacity unknown" (an active sample between resets the
+// count); and the disk floor is judged from the sample's disk free (df of
+// the store's directory) even when the weed master was not read.
+func TestGenRunStopsWhenTheStoreCannotBeRead(t *testing.T) {
+	t.Run("three unread in a row", func(t *testing.T) {
+		cov := storeSampleRun(t, map[int]map[string]any{20: unreadStore(nil), 25: unreadStore(nil), 30: unreadStore(nil)})
+		if cov["ended"] != "store capacity unknown" || !strings.Contains(fmt.Sprint(cov["notes"]), "store capacity unknown") {
+			t.Fatalf("ended %v, notes %v; want store capacity unknown", cov["ended"], cov["notes"])
+		}
+	})
+	t.Run("an active sample between", func(t *testing.T) {
+		cov := storeSampleRun(t, map[int]map[string]any{20: unreadStore(nil), 25: unreadStore(nil), 27: activeStore(), 30: unreadStore(nil)})
+		if cov["ended"] != "ops" {
+			t.Fatalf("ended %v; want ops (two unread, an active, one unread)", cov["ended"])
+		}
+	})
+	t.Run("the disk floor without the master", func(t *testing.T) {
+		cov := storeSampleRun(t, map[int]map[string]any{20: unreadStore(5 * gib)})
+		if cov["ended"] != "store capacity" || !strings.Contains(fmt.Sprint(cov["notes"]), "below the floor") {
+			t.Fatalf("ended %v, notes %v; want store capacity, below the floor", cov["ended"], cov["notes"])
+		}
+	})
 }
 
 // soakBudget is one declared budget of soak-24h.yaml: the resource, its
