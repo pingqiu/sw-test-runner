@@ -13,8 +13,10 @@
 #   - no -run, or a -run pattern the table has no row for, takes the
 #     package's whole time (scope "-"): a pattern may select every test;
 #     only a pattern with its own measured row (that exact scope) is light;
-#   - -count=N multiplies it (a count that is not a whole number is
-#     unknown);
+#   - -count=N multiplies it (a count that is not a whole number, or longer
+#     than 6 digits, is unknown);
+#   - any effective GOFLAGS (the environment's or go env's) is unknown, and
+#     so is an unreadable go env;
 #   - the packages of one run add up;
 #   - unknown, so heavy: a package the table does not know, a pattern such
 #     as ./..., and any flag this guard does not model (-bench, -fuzz,
@@ -71,6 +73,21 @@ while [ $i -lt ${#args[@]} ]; do
 done
 [ ${#pkgs[@]} -gt 0 ] || pkgs=(".")
 case "$count" in ''|*[!0-9]*|0) unknown="$unknown -count $count is not a whole number of runs;"; count=1 ;; esac
+# A count is multiplied by a table's seconds: one longer than 6 digits is
+# not modelled (and could overflow the shell's arithmetic into the light path).
+if [ ${#count} -gt 6 ]; then unknown="$unknown -count $count is too large to model;"; count=1; fi
+
+# The run's effective flags include GOFLAGS, from the environment and from
+# go env's defaults: any non-empty value is not modelled, and an unreadable
+# go env is unknown too (fail closed).
+goflags=${GOFLAGS:-}
+if goenv=$("$go" env GOFLAGS 2> /dev/null); then
+  goflags="$goflags $goenv"
+else
+  unknown="$unknown go env GOFLAGS cannot be read;"
+fi
+goflags=$(printf '%s' "$goflags" | tr -s ' \t\r\n' ' ' | sed 's/^ //; s/ $//')
+[ -z "$goflags" ] || unknown="$unknown GOFLAGS is set ($goflags): its flags are not modelled;"
 
 # lookup PACKAGE SCOPE -> "seconds<TAB>source", or nothing
 lookup() {
@@ -92,6 +109,7 @@ for p in "${pkgs[@]}"; do
   fi
   secs=${row%%$'\t'*} src=${row#*$'\t'}
   case "$secs" in ''|*[!0-9]*) unknown="$unknown the table's row for $n has no whole seconds;"; continue ;; esac
+  [ ${#secs} -le 6 ] || { unknown="$unknown the table's row for $n is too large to model;"; continue; }
   total=$((total + secs * count))
   why="$why $n (scope $key) ${secs} s x ${count}, $src;"
 done
