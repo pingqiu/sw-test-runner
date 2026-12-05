@@ -22,6 +22,7 @@ import (
 	_ "embed"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -309,6 +310,8 @@ type blockModel struct {
 	storeStop       string
 	storeUnread     int // store samples not read in a row
 	storeUnreadStop int // that many stop the run (0: never)
+	// storeMaster, storeDir: the run's store, which a sample must name.
+	storeMaster, storeDir string
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -448,6 +451,9 @@ func (m *blockModel) Header(h map[string]any) {
 	h["blocks"] = m.blocks
 	if m.storeFloor > 0 {
 		h["store_floor_disk_gib"] = m.storeFloor
+	}
+	if m.storeMaster != "" {
+		h["store"] = map[string]any{"weed_master": m.storeMaster, "store_dir": m.storeDir}
 	}
 	if m.storeUnreadStop > 0 {
 		h["store_unread_stop"] = m.storeUnreadStop
@@ -1614,6 +1620,9 @@ type GenConfig struct {
 	// StoreUnreadStop: that many store samples in a row not read end the
 	// run "store capacity unknown" (0: never).
 	StoreUnreadStop int
+	// StoreMaster and StoreDir: the run's store (its weed master's host:port
+	// and the store's directory), the only one whose samples stop it.
+	StoreMaster, StoreDir string
 
 	// M2 process faults (gen_faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
@@ -1642,7 +1651,11 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	if cfg.Blocks <= 0 {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
-	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop}
+	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop,
+		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir}
+	if math.IsNaN(cfg.StoreFloorDiskGiB) || math.IsInf(cfg.StoreFloorDiskGiB, 0) || cfg.StoreFloorDiskGiB < 0 {
+		return nil, fmt.Errorf("generator: store floor %v GiB is not a finite number of 0 or more", cfg.StoreFloorDiskGiB)
+	}
 	if cfg.NetCut != 0 {
 		if len(cfg.NetCutVolumes) == 0 {
 			return nil, fmt.Errorf("generator: net cuts need the cut host's volumes (cut_volumes)")
@@ -1852,17 +1865,23 @@ func candidates(cs []randomrun.Candidate) []candidate {
 func (g *Generator) ordinary() []candidate  { return candidates(g.Candidates(false)) }
 func (g *Generator) negatives() []candidate { return candidates(g.Candidates(true)) }
 
-// storeCapacity learns from a capacity sample of the store (the resource
-// sampler's kind store): out of writable volumes (no writable volume and
-// no free volume slot, both read), or its filesystem's free bytes below the
+// storeCapacity learns from a capacity sample of this run's store: a
+// resource_sample of kind store naming the run's weed master and store
+// directory (StoreMaster, StoreDir; a run that names none, or a sample of
+// another store, stops nothing). The feed starts at the run's header, so a
+// sample an earlier run left is not this run's. Each value the sample read
+// is judged on its own: out of writable volumes (no writable volume and no
+// free volume slot, both read), or the filesystem's free bytes below the
 // floor (StoreFloorDiskGiB; df of the store's directory, read even when the
-// weed master was not), the run stops "store capacity" (StopReason), the
-// coverage noting the sample's numbers. A sample not read (state unread)
-// counts toward StoreUnreadStop: that many in a row stop the run "store
-// capacity unknown" (a store the sampler cannot read is not a store with
-// room); a read one resets the count.
+// weed master was not), stops the run "store capacity" (StopReason), the
+// coverage noting the sample's numbers. A sample whose capacity values
+// (the free and writable volumes, the free bytes) were not all read leaves
+// the capacity unknown: StoreUnreadStop of them in a row stop the run
+// "store capacity unknown"; one that read them resets the count (a used
+// bytes not read is not a capacity unknown).
 func (m *blockModel) storeCapacity(r tr.HistoryRecord) {
-	if m.storeStop != "" || r.Result["kind"] != "store" {
+	if m.storeStop != "" || r.Result["kind"] != "store" || m.storeMaster == "" || m.storeDir == "" ||
+		r.Result["weed_master"] != m.storeMaster || r.Result["store_dir"] != m.storeDir {
 		return
 	}
 	n := func(k string) (float64, bool) { v, ok := r.Result[k].(float64); return v, ok }
@@ -1884,14 +1903,14 @@ func (m *blockModel) storeCapacity(r tr.HistoryRecord) {
 			why, r.Seq, r.Result["tick"], r.Result["state"], r.Result["free_volumes"], max, r.Result["writable_volumes"], used, r.Result["disk_free_bytes"]))
 		return
 	}
-	if r.Result["state"] == "active" {
+	if okFree && okWritable && okDisk {
 		m.storeUnread = 0
 		return
 	}
 	m.storeUnread++
 	if m.storeUnreadStop > 0 && m.storeUnread >= m.storeUnreadStop {
 		m.storeStop = "store capacity unknown"
-		m.notes = append(m.notes, fmt.Sprintf("store capacity unknown: %d store samples in a row not read, the last seq %d, sweep %v: %v",
+		m.notes = append(m.notes, fmt.Sprintf("store capacity unknown: %d store samples in a row without their capacity values, the last seq %d, sweep %v: %v",
 			m.storeUnread, r.Seq, r.Result["tick"], r.Result["absent"]))
 	}
 }

@@ -31,15 +31,31 @@ package v3block
 //   - weed volumes: the master's free volume slots (Topology.Free);
 //   - holder fds: the open-file limit the runner's processes inherit (the
 //     shell's ulimit -Sn), which every holder it launches gets;
-//   - weed fds: the weed volume server's own soft limit (/proc/<pid>/limits,
-//     the pid from the run's ownership ledger, name weed-volume);
+//   - weed fds: the weed volume server's own soft limit (/proc/<pid>/limits),
+//     the process known by the run's ownership ledger (name weed-volume:
+//     its pid and start time), running as recorded before the read and
+//     after it, else refused;
 //   - names: the spares the run plan declared.
+//
+// Each budget is checked against the run's own envelope first: the
+// preflight derives it (projection x 1.5) from the run's params, and a
+// declared budget below that is refused, so a heavier, longer or
+// byte-hungrier run is never admitted under an unchanged budget. The
+// speed-tied ones are bound by gen_ops, the run's hard cap on operations,
+// whatever its speed: store bytes gen_ops x store_mib_per_op (weed volumes
+// the same in volumes of the size limit), names gen_ops x names_per_op;
+// the time-tied ones by gen_seconds: the work directory rate x hours +
+// its fixed part, the results rate x hours; a holder's FDs its peak; the
+// weed volume server's 2 x its volume slots (read) + 256.
 //
 // Params: weed_master (host:port), weed_size_limit_mb, store_dir, work (the
 // work directory; its ownership ledger is work/owned), results_dir
-// (optional), spares, and the budgets budget_store_gib, budget_local_gib,
-// budget_results_gib (with results_dir), budget_weed_volumes,
-// budget_fds_holder, budget_fds_weed, budget_names.
+// (optional), spares; the run's envelope gen_ops, gen_seconds,
+// store_mib_per_op, names_per_op, rate_local_gib_per_hour, fixed_local_gib,
+// rate_results_gib_per_hour (with results_dir), peak_fds_holder; and the
+// budgets budget_store_gib, budget_local_gib, budget_results_gib (with
+// results_dir), budget_weed_volumes, budget_fds_holder, budget_fds_weed,
+// budget_names.
 
 import (
 	"context"
@@ -139,22 +155,40 @@ func parseLimit(v string) (int64, string) {
 	return n, ""
 }
 
-// ledgerPID is the pid the run's ownership ledger last recorded for name.
-func ledgerPID(ctx context.Context, node runner, ledger, name string) (string, string) {
+// ledgerOwner is the identity the run's ownership ledger last recorded for
+// name: its pid and start time.
+func ledgerOwner(ctx context.Context, node runner, ledger, name string) (string, string, string) {
 	out, stderr, code, err := node.Run(ctx, "cat "+shellQuote(ledger))
 	if err != nil || code != 0 {
-		return "", fmt.Sprintf("the ownership ledger %s: exit %d %v %s", ledger, code, err, firstLine(stderr))
+		return "", "", fmt.Sprintf("the ownership ledger %s: exit %d %v %s", ledger, code, err, firstLine(stderr))
 	}
-	pid := ""
+	pid, start := "", ""
 	for _, line := range strings.Split(out, "\n") {
 		if f := strings.Fields(line); len(f) == 3 && f[2] == name {
-			pid = f[0]
+			pid, start = f[0], f[1]
 		}
 	}
-	if _, err := strconv.Atoi(pid); err != nil {
-		return "", fmt.Sprintf("the ownership ledger %s names no %s", ledger, name)
+	if _, err := strconv.Atoi(pid); err != nil || start == "" {
+		return "", "", fmt.Sprintf("the ownership ledger %s names no %s", ledger, name)
 	}
-	return pid, ""
+	return pid, start, ""
+}
+
+// ownedFDLimit reads the soft open-file limit of the owned process (pid,
+// start), bracketed by its identity: it must run as recorded before the
+// read and after it, else the limit read may be another process's.
+func ownedFDLimit(ctx context.Context, node runner, pid, start string) (int64, string) {
+	if st := procState(ctx, node, pid, start); st != procRunning {
+		return 0, fmt.Sprintf("the owned process (pid %s, start %s) is not running as recorded (%s)", pid, start, st)
+	}
+	l, why := procFDLimit(ctx, node, pid)
+	if why != "" {
+		return 0, why
+	}
+	if st := procState(ctx, node, pid, start); st != procRunning {
+		return 0, fmt.Sprintf("the owned process (pid %s, start %s) is not running as recorded after its limits were read (%s)", pid, start, st)
+	}
+	return l, ""
 }
 
 // procFDLimit is the soft open-file limit of process pid (/proc/pid/limits).
@@ -180,15 +214,27 @@ type capCheck struct {
 	budget, capacity float64
 	why              string // the capacity not read, and why
 	detail           string // how the capacity was read
+	// derived: the budget the run's own params give (projection x 1.5);
+	// basis, how. A declared budget below it is refused.
+	derived float64
+	basis   string
 }
 
-func (c capCheck) ok() bool { return c.why == "" && c.capacity >= c.budget }
+func (c capCheck) consistent() bool { return c.basis == "" || c.budget >= c.derived-1e-9 }
+
+func (c capCheck) ok() bool { return c.consistent() && c.why == "" && c.capacity >= c.budget }
 
 func (c capCheck) record() map[string]any {
 	r := map[string]any{"resource": c.resource, "unit": c.unit, "budget": c.budget, "ok": c.ok()}
-	if c.why != "" {
+	if c.basis != "" {
+		r["derived_budget"], r["basis"] = c.derived, c.basis
+	}
+	switch {
+	case c.why != "":
 		r["capacity"], r["why"] = nil, c.why
-	} else {
+	case math.IsInf(c.capacity, 1):
+		r["capacity"] = nil // judged on another row (its disk)
+	default:
 		r["capacity"] = c.capacity
 	}
 	if c.detail != "" {
@@ -198,6 +244,10 @@ func (c capCheck) record() map[string]any {
 }
 
 func (c capCheck) refusal() string {
+	if !c.consistent() {
+		return fmt.Sprintf("%s: the declared budget %s %s is below the run's projection x 1.5, %s %s (%s): refused before its capacity is judged",
+			c.resource, num(c.budget), c.unit, num(c.derived), c.unit, c.basis)
+	}
 	if c.why != "" {
 		return fmt.Sprintf("%s: budget %s %s, capacity not read (%s)", c.resource, num(c.budget), c.unit, c.why)
 	}
@@ -229,6 +279,26 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 		if b["budget_results_gib"], err = budget("budget_results_gib"); err != nil {
 			return nil, err
 		}
+	}
+	// The run's own envelope, from which each budget is derived.
+	for _, k := range []string{"gen_ops", "gen_seconds", "store_mib_per_op", "names_per_op", "rate_local_gib_per_hour", "fixed_local_gib", "peak_fds_holder"} {
+		if b[k], err = budget(k); err != nil {
+			return nil, err
+		}
+	}
+	if get("results_dir") != "" {
+		if b["rate_results_gib_per_hour"], err = budget("rate_results_gib_per_hour"); err != nil {
+			return nil, err
+		}
+	}
+	hours := b["gen_seconds"] / 3600
+	storeProj := b["gen_ops"] * b["store_mib_per_op"] / 1024
+	derive := func(c capCheck, projection float64, basis string) capCheck {
+		c.derived, c.basis = 1.5*projection, basis
+		if c.unit == "volumes" || c.unit == "fds" || c.unit == "spares" {
+			c.derived = math.Ceil(c.derived - 1e-9)
+		}
+		return c
 	}
 	master, storeDir, work := get("weed_master"), get("store_dir"), get("work")
 	if master == "" || storeDir == "" || work == "" {
@@ -279,32 +349,54 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 		checks = append(checks, capCheck{resource: "disk (" + d.name + ")", unit: "GiB", budget: d.budget, capacity: float64(d.free) / (1 << 30),
 			detail: "free on " + d.name + ", holding " + strings.Join(d.on, ", ")})
 	}
+	// The work directory's and the results' budgets against the run's own
+	// rates and duration (their disks are judged above).
+	checks = append(checks, derive(capCheck{resource: "work directory", unit: "GiB", budget: b["budget_local_gib"], capacity: math.Inf(1), detail: "its disk judged above"},
+		b["rate_local_gib_per_hour"]*hours+b["fixed_local_gib"], fmt.Sprintf("%s GiB an hour x %s h + %s GiB", num(b["rate_local_gib_per_hour"]), num(hours), num(b["fixed_local_gib"]))))
+	if get("results_dir") != "" {
+		checks = append(checks, derive(capCheck{resource: "results", unit: "GiB", budget: b["budget_results_gib"], capacity: math.Inf(1), detail: "its disk judged above"},
+			b["rate_results_gib_per_hour"]*hours, fmt.Sprintf("%s GiB an hour x %s h", num(b["rate_results_gib_per_hour"]), num(hours))))
+	}
 	// The weed store: its volume slots and their size, and the free ones.
 	st, why := readStore(rctx, node, master)
+	storeBasis := fmt.Sprintf("gen_ops %s x %s MiB an operation", num(b["gen_ops"]), num(b["store_mib_per_op"]))
+	volsProj := storeProj * 1024 / b["weed_size_limit_mb"]
+	volsBasis := storeBasis + fmt.Sprintf(", in volumes of %s MB", num(b["weed_size_limit_mb"]))
 	if why != "" {
-		checks = append(checks, capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], why: why},
-			capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], why: why})
+		checks = append(checks, derive(capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], why: why}, storeProj, storeBasis),
+			derive(capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], why: why}, volsProj, volsBasis))
 	} else {
 		checks = append(checks,
-			capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], capacity: float64(st.Free) * b["weed_size_limit_mb"] / 1024,
-				detail: fmt.Sprintf("%d free volume slots x %s MB", st.Free, num(b["weed_size_limit_mb"]))},
-			capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], capacity: float64(st.Free),
-				detail: fmt.Sprintf("%d of %d volume slots free", st.Free, st.Max)})
+			derive(capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], capacity: float64(st.Free) * b["weed_size_limit_mb"] / 1024,
+				detail: fmt.Sprintf("%d free volume slots x %s MB", st.Free, num(b["weed_size_limit_mb"]))}, storeProj, storeBasis),
+			derive(capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], capacity: float64(st.Free),
+				detail: fmt.Sprintf("%d of %d volume slots free", st.Free, st.Max)}, volsProj, volsBasis))
 	}
-	// The FDs: the runner's processes' limit, and the weed volume server's.
+	// The FDs: the runner's processes' limit, and the weed volume server's
+	// (its two files a volume slot and 256 connections, of the slots read),
+	// read by its ownership identity.
+	stWhy := why
 	hl, why := shellFDLimit(rctx, node)
-	checks = append(checks, capCheck{resource: "holder fds", unit: "fds", budget: b["budget_fds_holder"], capacity: float64(hl), why: why, detail: "the runner's soft open-file limit"})
+	checks = append(checks, derive(capCheck{resource: "holder fds", unit: "fds", budget: b["budget_fds_holder"], capacity: float64(hl), why: why, detail: "the runner's soft open-file limit"},
+		b["peak_fds_holder"], fmt.Sprintf("a holder's peak %s", num(b["peak_fds_holder"]))))
 	wl := 0.0
-	pid, why := ledgerPID(rctx, node, strings.TrimSuffix(work, "/")+"/owned", "weed-volume")
+	pid, start, why := ledgerOwner(rctx, node, strings.TrimSuffix(work, "/")+"/owned", "weed-volume")
 	if why == "" {
 		var l int64
-		l, why = procFDLimit(rctx, node, pid)
+		l, why = ownedFDLimit(rctx, node, pid, start)
 		wl = float64(l)
 	}
-	checks = append(checks, capCheck{resource: "weed fds", unit: "fds", budget: b["budget_fds_weed"], capacity: wl, why: why, detail: "the weed volume server's soft open-file limit (pid " + pid + ")"})
+	weedFDs := capCheck{resource: "weed fds", unit: "fds", budget: b["budget_fds_weed"], capacity: wl, why: why,
+		detail: fmt.Sprintf("the weed volume server's soft open-file limit (pid %s, start %s)", pid, start)}
+	if stWhy == "" {
+		weedFDs = derive(weedFDs, float64(2*st.Max+256), fmt.Sprintf("2 x %d volume slots + 256", st.Max))
+	} else if weedFDs.why == "" {
+		weedFDs.why = "its projection not known: " + stWhy
+	}
+	checks = append(checks, weedFDs)
 	// The names: the spares the run plan declared.
-	checks = append(checks, capCheck{resource: "names", unit: "spares", budget: b["budget_names"], capacity: float64(len(strings.Fields(get("spares")))),
-		detail: "the run plan's spare_volumes"})
+	checks = append(checks, derive(capCheck{resource: "names", unit: "spares", budget: b["budget_names"], capacity: float64(len(strings.Fields(get("spares")))),
+		detail: "the run plan's spare_volumes"}, b["gen_ops"]*b["names_per_op"], fmt.Sprintf("gen_ops %s x %s names an operation", num(b["gen_ops"]), num(b["names_per_op"]))))
 
 	var recs []any
 	var refusals []string
@@ -330,6 +422,9 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 }
 
 func (c capCheck) refusalOrOK() string {
+	if c.ok() && math.IsInf(c.capacity, 1) {
+		return fmt.Sprintf("%s: budget %s %s (the projection x 1.5 is %s: %s): ok, %s", c.resource, num(c.budget), c.unit, num(c.derived), c.basis, c.detail)
+	}
 	if c.ok() {
 		return fmt.Sprintf("%s: budget %s %s, capacity %s %s (%s): ok", c.resource, num(c.budget), c.unit, num(c.capacity), c.unit, c.detail)
 	}

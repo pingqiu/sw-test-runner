@@ -525,7 +525,7 @@ func TestSoak24hPredictedSpareUse(t *testing.T) {
 	}
 	measured, _ := strconv.ParseFloat(s.Env["ops_per_hour"], 64)
 	day := measured * float64(c.PlanSeconds) / 3600
-	t.Logf("24 h at the measured %g an hour: %.0f operations; gen_ops %d; at the rc4c speed gen_ops ends after %.1f h", measured, day, c.Ops, float64(c.Ops)/rc4cOpsPerHour)
+	t.Logf("24 h at the measured %g an hour: %.0f operations; gen_ops %d", measured, day, c.Ops)
 	if float64(c.Ops) < 1.25*day {
 		t.Errorf("gen_ops %d: below 1.25 x the 24 h count at the measured speed (%.0f): the count would end the generator first", c.Ops, day)
 	}

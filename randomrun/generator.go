@@ -80,6 +80,8 @@ type Generator struct {
 	// be drawn, it draws nothing: the proposals up to the stop are the
 	// seed's.
 	planOver func() bool
+	// stoppedBy is the model's reason the run ended on (modelStop).
+	stoppedBy string
 }
 
 // Tail proposes the next operation of the coverage tail (Model.Tail), or
@@ -303,6 +305,31 @@ func (g *Generator) stop(why string) {
 	}
 }
 
+// modelStop ends the run with the model's own reason (Stopper), once the
+// model has learnt one: true when the run ends so (now or earlier). Asked
+// before anything new is admitted (Next, and the run loop before its fault
+// events), so a reason the model knows is the run's reported end, never a
+// later healthy point's or a coincident count or duration boundary's.
+func (g *Generator) modelStop() bool {
+	if g.stoppedBy != "" {
+		return true
+	}
+	st, ok := g.m.(Stopper)
+	if !ok {
+		return false
+	}
+	why := st.StopReason()
+	if why == "" {
+		return false
+	}
+	if g.ended == "" {
+		g.ended = why
+		g.stoppedBy = why
+		return true
+	}
+	return false
+}
+
 // Ended is why the run stopped proposing ("" while it goes on): "ops" when
 // the operation budget is spent, "pool exhausted" when no operation is
 // possible any more (every name used and nothing left to do with them),
@@ -350,6 +377,10 @@ func (g *Generator) Next() (Op, bool) {
 	if g.ended != "" {
 		return Op{}, false
 	}
+	// The model's own stop comes first: nothing queued, due or drawn after it.
+	if g.modelStop() {
+		return Op{}, false
+	}
 	for len(g.queue) > 0 {
 		q := g.queue[0]
 		g.queue = g.queue[1:]
@@ -368,12 +399,6 @@ func (g *Generator) Next() (Op, bool) {
 	if g.planOver != nil && g.planOver() {
 		g.ended = "planned duration"
 		return Op{}, false
-	}
-	if st, ok := g.m.(Stopper); ok {
-		if why := st.StopReason(); why != "" {
-			g.ended = why
-			return Op{}, false
-		}
 	}
 	if due := g.m.Due(); len(due) > 0 {
 		return g.propose(due[0]), true

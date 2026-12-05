@@ -532,7 +532,7 @@ func TestGenRunAdmitsNothingAfterTheStoreCapacity(t *testing.T) {
 	sample := map[string]any{"kind": "store", "state": "active", "max_volumes": 64, "free_volumes": 0, "writable_volumes": 0,
 		"used_bytes": 1, "disk_free_bytes": 200 * gib, "weed_master": testStoreMaster, "store_dir": testStoreDir}
 	t.Run("a fault run whose healthy points fail", func(t *testing.T) {
-		f := &faultFake{unhealthy: 1 << 20}
+		f := &faultFake{}
 		f.install(t)
 		actx, p := genRunCtx(t)
 		act := faultAct("300", "0.5")
@@ -543,6 +543,8 @@ func TestGenRunAdmitsNothingAfterTheStoreCapacity(t *testing.T) {
 			if !written {
 				written = true
 				_ = a.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "c1", Verb: "resource_sample", Result: sample})
+				// From here every healthy point answers false.
+				f.unhealthy, f.healthyCall = 1<<20, 0
 			}
 			return inner(ctx, a, x)
 		}
@@ -716,12 +718,11 @@ func TestSoak24hDeclaresItsCapacityBudgets(t *testing.T) {
 		t.Errorf("the store's and the work directory's budgets %g GiB exceed the work disk's %g GiB", need, free)
 	}
 	// At the speed soak 2 measured the planned duration ends the generator
-	// (gen_ops at least 1.25 x the 24 h count); at the faster rc4c speed
-	// the count ends it first, about this many hours in.
+	// (gen_ops at least 1.25 x the 24 h count); at a faster speed the count
+	// may end it first (the yaml says when).
 	if day := num("ops_per_hour") * hours; ops < 1.25*day {
 		t.Errorf("gen_ops %g below 1.25 x the %g operations of 24 h at the measured speed", ops, day)
 	}
-	t.Logf("at the rc4c speed (%.0f an hour) gen_ops ends the generator after %.1f h", rc4cOpsPerHour, ops/rc4cOpsPerHour)
 	// The names rate is the dry run's: five seeds of the soak's generator
 	// lose at most names_per_op x gen_ops names by gen_ops.
 	c := soakGenRunConfig(t)

@@ -444,6 +444,11 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 			header[k] = v
 		}
 	}
+	// The model learns from this run's records only: the feed starts at
+	// the run's header, not at records an earlier run left in the history.
+	if st, err := os.Stat(actx.History.Path()); err == nil {
+		g.fed = st.Size()
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: header}); err != nil {
 		return nil, err
 	}
@@ -484,6 +489,15 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 		if err := g.feed(actx.History); err != nil {
 			return nil, fmt.Errorf("%s: %w", r.Name, err)
 		}
+		// A reason the model learnt ends the run here: no healthy point, no
+		// fault event, nothing queued after it (the end below still restarts
+		// what the run killed and sweeps).
+		if g.modelStop() {
+			if err := stopRunWhy(actx, o.No, g.Ended()); err != nil {
+				return nil, err
+			}
+			break
+		}
 		if fr != nil {
 			fr.note(o, outcome)
 			if err := fr.afterStep(ctx, actx); errors.Is(err, errUnhealthy) {
@@ -497,6 +511,12 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 			}
 			if err := g.feed(actx.History); err != nil {
 				return nil, fmt.Errorf("%s: %w", r.Name, err)
+			}
+			if g.modelStop() {
+				if err := stopRunWhy(actx, o.No, g.Ended()); err != nil {
+					return nil, err
+				}
+				break
 			}
 			before := fr.next
 			err := fr.afterOp(ctx, actx, o.No)
@@ -534,8 +554,9 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 	}
 	// The coverage tail: forced operations decided from the state, each
 	// recorded as a gen_step ("forced": "tail") and learnt. Not after a run
-	// stopped at a false healthy point: nothing more against dead volumes.
-	for g.Ended() != "unhealthy" {
+	// stopped at a false healthy point: nothing more against dead volumes;
+	// nor after the model's own stop (Stopper): no new work.
+	for g.Ended() != "unhealthy" && g.stoppedBy == "" {
 		o, ok := g.Tail()
 		if !ok {
 			break
@@ -754,8 +775,13 @@ var errUnhealthy = errors.New("a healthy point still false after its full wait")
 // stopRun records that the run stops proposing after operation opno because
 // a healthy point stayed false, and why.
 func stopRun(actx *tr.ActionContext, opno int) error {
+	return stopRunWhy(actx, opno, errUnhealthy.Error())
+}
+
+// stopRunWhy records that the run stops proposing after operation opno, and why.
+func stopRunWhy(actx *tr.ActionContext, opno int, why string) error {
 	return actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_stop",
-		Result: map[string]any{"after_op": opno, "why": errUnhealthy.Error()}})
+		Result: map[string]any{"after_op": opno, "why": why}})
 }
 
 // KillDecision is one recorded "fault_kill" record: the scheduled process
