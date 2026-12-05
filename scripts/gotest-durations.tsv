@@ -1,9 +1,5 @@
 package	run	seconds	source
-./packs/v3block	-	1950	measured: the whole package on WSL, the largest of four runs (1164 to 1948 s), 2026-12
-./packs/v3block	*	240	assumed: a targeted -run of the package (targeted runs measured 1 to 220 s)
-./randomrun	-	280	measured: the whole package on WSL, the largest of four runs (222 to 280 s), 2026-12
-./randomrun	*	60	assumed: a targeted -run of the package
-./cli	-	5	measured: the whole package on WSL (under 1 s), 2026-12
-./cli	*	5	assumed: a targeted -run of the package
+./packs/v3block	-	1950	measured: the whole package on WSL, go test's reported time, the largest of four runs (1164 to 1948 s), 2026-12; the build adds to it
+./randomrun	-	280	measured: the whole package on WSL, go test's reported time, the largest of four runs (222 to 280 s), 2026-12; the build adds to it
+./cli	-	5	measured: the whole package on WSL, go test's reported time (under 1 s), 2026-12; the build adds to it
 .	-	900	assumed: the root package as a whole (not measured)
-.	*	60	assumed: a targeted -run of the root package (the history tests measured 3 to 7 s)

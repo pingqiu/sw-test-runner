@@ -62,7 +62,7 @@ class WslGotest(unittest.TestCase):
             'WSL_BOOKING_MARKER': self.posix(self.marker),
             'WSL_SEAT': 'seat-a',
         })
-        return subprocess.run([BASH, self.posix(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=30)
+        return subprocess.run([BASH, self.posix(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=120)
 
     @staticmethod
     def posix(p):

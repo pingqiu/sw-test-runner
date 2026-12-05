@@ -1,23 +1,33 @@
 #!/bin/bash
 # wsl-gotest.sh [go test arguments]: go test, guarded on a WSL kernel.
 #
-# WSL is for light work. On a WSL kernel (WSL_OSRELEASE, default
-# /proc/sys/kernel/osrelease, contains "microsoft") the run's expected
-# duration is read from the checked-in table of measured package durations
-# (GOTEST_DURATIONS, default scripts/gotest-durations.tsv beside this
-# script: package, -run scope, seconds, source): a package without -run
-# takes its full time (scope "-"), one with a -run filter its targeted time
-# (scope "*"), and -run "." or ".*" counts as the whole package; the
-# packages of one run add up. A package the table does not know (and a
-# pattern such as ./...) is heavy: fail closed. A run expected over 300 s
-# is refused, exit 2, naming the estimate and its source, unless a booking
-# marker exists (WSL_BOOKING_MARKER, default /run/standing/wsl-booking)
-# whose lines name this seat (seat=, equal to WSL_SEAT) and an end not yet
-# passed (until=: Unix seconds, or a UTC time date(1) reads); an expired,
-# malformed or other seat's marker refuses too.
+# WSL is for light work. The kernel is read from WSL_OSRELEASE (default
+# /proc/sys/kernel/osrelease): a release that contains "microsoft" is WSL,
+# any other release read is not and the arguments go to go test unchanged;
+# a release that cannot be read is not known to be off WSL, and the guard
+# applies (fail closed).
 #
-# Off WSL, or within the bound, the arguments go to go test unchanged
-# (GOTEST_GO, default go).
+# The run's expected duration comes from the checked-in table of measured
+# durations (GOTEST_DURATIONS, default scripts/gotest-durations.tsv beside
+# this script: package, -run scope, seconds, source). Conservative:
+#   - no -run, or a -run pattern the table has no row for, takes the
+#     package's whole time (scope "-"): a pattern may select every test;
+#     only a pattern with its own measured row (that exact scope) is light;
+#   - -count=N multiplies it (a count that is not a whole number is
+#     unknown);
+#   - the packages of one run add up;
+#   - unknown, so heavy: a package the table does not know, a pattern such
+#     as ./..., and any flag this guard does not model (-bench, -fuzz,
+#     -race, -cpu, coverage, -p, -args and the rest: only -run, -count, -v,
+#     -json, -failfast, -short, -timeout and -skip are modelled).
+# A run expected over 300 s, or unknown, goes ahead only under a booking:
+# the marker WSL_BOOKING_MARKER (default /run/standing/wsl-booking) holds
+# exactly one seat= line, equal to WSL_SEAT, and exactly one until= line, a
+# fixed deadline not yet passed: Unix seconds, or a UTC time written
+# YYYY-MM-DDTHH:MM:SSZ; any other line, a repeated key, or a relative or
+# zoneless time is malformed. Otherwise it is refused, exit 2, naming the
+# estimate and each package's source. Within the bound, or booked, the
+# arguments go to go test unchanged (GOTEST_GO, default go).
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 osrelease=${WSL_OSRELEASE:-/proc/sys/kernel/osrelease}
@@ -27,17 +37,21 @@ go=${GOTEST_GO:-go}
 limit=300
 
 run_go() { exec "$go" test "$@"; }
-
-case "$(cat "$osrelease" 2> /dev/null)" in
-  *[Mm]icrosoft*) ;;
-  *) run_go "$@" ;;
-esac
-
 refuse() { echo "wsl-gotest: $*" >&2; exit 2; }
 
-# The packages and the -run scope of the arguments. Flags that take a
-# value as the next argument are skipped with it.
-pkgs=() scope=""
+kernel_note=""
+if release=$(cat "$osrelease" 2> /dev/null) && [ -n "$release" ]; then
+  case "$release" in
+    *[Mm]icrosoft*) ;;
+    *) run_go "$@" ;;
+  esac
+else
+  kernel_note=" (the kernel release $osrelease cannot be read: treated as WSL)"
+fi
+
+# The packages, the -run scope and the count; anything unmodelled makes
+# the run unknown.
+pkgs=() scope="" count=1 unknown=""
 args=("$@")
 i=0
 while [ $i -lt ${#args[@]} ]; do
@@ -45,19 +59,22 @@ while [ $i -lt ${#args[@]} ]; do
   case "$a" in
     -run=*|--run=*) scope=${a#*=} ;;
     -run|--run) i=$((i + 1)); scope=${args[$i]:-} ;;
-    -count|-timeout|-tags|-p|-parallel|-bench|-benchtime|-cpu|-coverprofile|-covermode|-coverpkg|-o|-exec|-skip|-list|-shuffle|-outputdir|-blockprofile|-cpuprofile|-memprofile|-mutexprofile|-trace|-vet|-ldflags|-gcflags|-asmflags|-mod|-modfile|-overlay|-pkgdir|-toolexec|-fuzz|-fuzztime)
-      case "$a" in *=*) ;; *) i=$((i + 1)) ;; esac ;;
-    -*) ;;
+    -count=*|--count=*) count=${a#*=} ;;
+    -count|--count) i=$((i + 1)); count=${args[$i]:-} ;;
+    -timeout=*|--timeout=*|-skip=*|--skip=*) ;;
+    -timeout|--timeout|-skip|--skip) i=$((i + 1)) ;;
+    -v|--v|-v=true|-json|--json|-failfast|--failfast|-short|--short) ;;
+    -*) unknown="$unknown the flag $a is not modelled;" ;;
     *) pkgs+=("$a") ;;
   esac
   i=$((i + 1))
 done
 [ ${#pkgs[@]} -gt 0 ] || pkgs=(".")
-case "$scope" in ''|.|'.*') key="-" ;; *) key="*" ;; esac
+case "$count" in ''|*[!0-9]*|0) unknown="$unknown -count $count is not a whole number of runs;"; count=1 ;; esac
 
-# lookup PACKAGE KEY -> "seconds<TAB>source", or nothing
+# lookup PACKAGE SCOPE -> "seconds<TAB>source", or nothing
 lookup() {
-  awk -F'\t' -v p="$1" -v k="$2" 'NR > 1 && $0 !~ /^#/ && $1 == p && $2 == k { print $3 "\t" $4; exit }' "$table" 2> /dev/null
+  awk -F'\t' -v p="$1" -v k="$2" 'NR > 1 && $0 !~ /^#/ && $1 == p && $2 == k { sub(/\r$/, "", $4); print $3 "\t" $4; exit }' "$table" 2> /dev/null
 }
 
 total=0 why=""
@@ -66,35 +83,56 @@ for p in "${pkgs[@]}"; do
   [ -n "$n" ] || n=.
   case "$n" in .|./*|..*) ;; *) n="./$n" ;; esac
   [ "$n" = "./." ] && n=.
-  row=$(lookup "$n" "$key")
-  [ -n "$row" ] || [ "$key" = "-" ] || row=$(lookup "$n" "-") # no targeted row: the full time
+  row="" key="-"
+  case "$scope" in ''|.|'.*') ;; *) row=$(lookup "$n" "$scope") && [ -n "$row" ] && key="$scope" ;; esac
+  [ -n "$row" ] || row=$(lookup "$n" "-")
   if [ -z "$row" ]; then
-    refuse "package $n is not in $table: treated as heavy (fail closed); measure it, or run it where heavy runs belong"
+    unknown="$unknown package $n is not in the duration table;"
+    continue
   fi
   secs=${row%%$'\t'*} src=${row#*$'\t'}
-  case "$secs" in ''|*[!0-9]*) refuse "the table's row for $n ($key) has no whole seconds: $row" ;; esac
-  total=$((total + secs))
-  why="$why $n ($key) ${secs} s, $src;"
+  case "$secs" in ''|*[!0-9]*) unknown="$unknown the table's row for $n has no whole seconds;"; continue ;; esac
+  total=$((total + secs * count))
+  why="$why $n (scope $key) ${secs} s x ${count}, $src;"
 done
-if [ "$total" -le "$limit" ]; then run_go "$@"; fi
+if [ -z "$unknown" ] && [ "$total" -le "$limit" ]; then run_go "$@"; fi
 
-# Over the bound: a booking marker of this seat, not yet ended.
+if [ -n "$unknown" ]; then
+  estimate="unknown, so heavy:$unknown"
+else
+  estimate="expected ${total} s, over the ${limit} s WSL bound:"
+fi
+
+# booked: the marker holds exactly one seat= (this seat) and one until= (a
+# fixed deadline not yet passed), and nothing else.
 booked() {
   [ -r "$marker" ] || { echo "no booking marker $marker"; return 1; }
-  local seat until now
-  seat=$(sed -n 's/^seat=//p' "$marker" | head -1)
-  until=$(sed -n 's/^until=//p' "$marker" | head -1)
   [ -n "${WSL_SEAT:-}" ] || { echo "WSL_SEAT is not set: the marker cannot be matched to this seat"; return 1; }
-  [ -n "$seat" ] && [ "$seat" = "$WSL_SEAT" ] || { echo "the marker $marker names seat '${seat}', not '$WSL_SEAT'"; return 1; }
-  case "$until" in
-    '') echo "the marker $marker names no end (until=)"; return 1 ;;
-    *[!0-9]*) until=$(date -u -d "$until" +%s 2> /dev/null) || { echo "the marker's end is not a time"; return 1; } ;;
-  esac
+  local seats=0 untils=0 seat="" until="" line now
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in
+      '') ;;
+      seat=*) seats=$((seats + 1)); seat=${line#seat=} ;;
+      until=*) untils=$((untils + 1)); until=${line#until=} ;;
+      *) echo "the marker $marker holds a line that is neither seat= nor until=: malformed"; return 1 ;;
+    esac
+  done < "$marker"
+  [ "$seats" = 1 ] && [ "$untils" = 1 ] || { echo "the marker $marker holds $seats seat= and $untils until= lines, not one each: malformed"; return 1; }
+  [ "$seat" = "$WSL_SEAT" ] || { echo "the marker $marker names seat '$seat', not '$WSL_SEAT'"; return 1; }
+  if [[ "$until" =~ ^[0-9]+$ ]]; then
+    :
+  elif [[ "$until" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+    until=$(date -u -d "${until%Z} UTC" +%s 2> /dev/null) || { echo "the marker's end $until is not a time"; return 1; }
+  else
+    echo "the marker's end '$until' is not a fixed deadline (Unix seconds, or YYYY-MM-DDTHH:MM:SSZ): malformed"
+    return 1
+  fi
   now=$(date -u +%s)
   [ "$until" -gt "$now" ] || { echo "the marker $marker ended (until $until, now $now)"; return 1; }
 }
 if b=$(booked); then
-  echo "wsl-gotest: expected ${total} s (over ${limit} s) under the booking in $marker:$why" >&2
+  echo "wsl-gotest: $estimate$why booked in $marker$kernel_note" >&2
   run_go "$@"
 fi
-refuse "expected ${total} s, over the ${limit} s WSL bound, and $b:$why"
+refuse "$estimate$why and $b$kernel_note"
