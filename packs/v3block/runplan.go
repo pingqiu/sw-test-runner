@@ -9,6 +9,12 @@ package v3block
 // Params:
 //   port_base    the first port of this run's block (required)
 //   volumes      the name pool the cluster spec declares (sizes the block)
+//   spares       a count (default 0): that many spare volume names, set as
+//                var spare_volumes (f001, f002, ... three digits), which the
+//                cluster spec declares too (after the generator's pool) and
+//                the generator takes as fresh names (v3_gen_run spares); the
+//                block and the listeners hold volumes and spares together,
+//                so volumes + spares is at most 999
 //   listen_volumes  the volumes of volumes whose holders will listen (default:
 //                all of them): listeners holds the daemons' rows and these
 //                volumes' only, each at its index in volumes. A declared-only
@@ -23,7 +29,7 @@ package v3block
 //   nqn_base     the NQN prefix is nqn_base + tag + "-"
 //                (default nqn.2026-11.io.seaweedfs:op-)
 //
-// Ports, P = port_base, n = len(volumes):
+// Ports, P = port_base, n = len(volumes) + spares:
 //   P+0 weed master    P+1 weed volume    P+2 weed filer    P+3 blockmaster
 //   P+4 (cut_volumes only) the TCP relay to blockmaster on the veth's root end
 //   P+10 .. P+10n+7    the holders (v3_op_spec with base_port P)
@@ -61,6 +67,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -118,13 +125,24 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	if nb == "" {
 		nb = "nqn.2026-11.io.seaweedfs:op-"
 	}
-	vars, err := runPlan(pb, len(strings.Fields(act.Params["volumes"])), tag, wp, nb)
+	spares, err := spareVolumes(strings.Fields(act.Params["volumes"]), act.Params["spares"])
 	if err != nil {
 		return nil, fmt.Errorf("v3_run_plan: %w", err)
+	}
+	n := len(strings.Fields(act.Params["volumes"])) + len(spares)
+	vars, err := runPlan(pb, n, tag, wp, nb)
+	if err != nil {
+		return nil, fmt.Errorf("v3_run_plan: %w", err)
+	}
+	if len(spares) > 0 {
+		vars["spare_volumes"] = strings.Join(spares, " ")
 	}
 	if listen, ok := act.Params["listen_volumes"]; ok {
 		if len(strings.Fields(act.Params["cut_volumes"])) > 0 {
 			return nil, fmt.Errorf("v3_run_plan: listen_volumes with cut_volumes: the cut topology lists its own listeners")
+		}
+		if len(spares) > 0 {
+			return nil, fmt.Errorf("v3_run_plan: listen_volumes with spares: a spare's holder starts during the run and listens too")
 		}
 		rows, err := listenRows(pb, strings.Fields(act.Params["volumes"]), strings.Fields(listen))
 		if err != nil {
@@ -153,8 +171,33 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 		actx.Vars[k] = v
 	}
 	actx.Log("  v3_run_plan: tag %s, work %s, ports %s..%d and %s..%s", tag, vars["work"], vars["weed_master_port"],
-		pb+10*len(strings.Fields(act.Params["volumes"]))+7, vars["weed_master_grpc_port"], vars["weed_filer_grpc_port"])
+		pb+10*n+7, vars["weed_master_grpc_port"], vars["weed_filer_grpc_port"])
 	return map[string]string{"value": tag}, nil
+}
+
+// maxVolumes is the most volumes a run's block holds (10n+8 <= 10000).
+const maxVolumes = 999
+
+// spareVolumes names the run's spares: count (empty: none) names f001..,
+// none of them one of volumes, and volumes and spares together at most
+// maxVolumes.
+func spareVolumes(volumes []string, count string) ([]string, error) {
+	if strings.TrimSpace(count) == "" {
+		return nil, nil
+	}
+	k, err := strconv.Atoi(strings.TrimSpace(count))
+	if err != nil || k < 0 || len(volumes)+k > maxVolumes {
+		return nil, fmt.Errorf("spares %q: a count from 0 to %d (with %d volumes, at most %d in all)", count, maxVolumes-len(volumes), len(volumes), maxVolumes)
+	}
+	var out []string
+	for i := 1; i <= k; i++ {
+		n := fmt.Sprintf("f%03d", i)
+		if slices.Contains(volumes, n) {
+			return nil, fmt.Errorf("spare %s is one of volumes", n)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 // cutPlan adds the T8 topology to a run's vars (param cut_volumes: the

@@ -1645,7 +1645,7 @@ RESOURCE_CAP = ('holder', 'holder', 'store_allocated_bytes', 'store_apparent_byt
 # A holder's series is ONE process lifetime: its name and the identity the
 # sampler verified (pid and start time). A restart starts a new series, with
 # its own warm-up: a growth one restart resets is judged per lifetime.
-RESOURCE_LIFETIME = {'holder': ('pid', 'start')}
+RESOURCE_LIFETIME = {'holder': ('pid', 'start'), 'master': ('pid', 'start')}
 # The owners' evidence: a sample's state says what the sampler saw (a holder
 # active, stopped or unread; a volume active, absent or unread), and unread
 # lists an active sample's values null because a read failed. Every active
@@ -1673,9 +1673,60 @@ RESOURCE_ENUMERATION_KIND = 'ledger'
 RESOURCE_CAPPED_STOPS = ('the session bound',)
 # What the sampler does not sample, each with why: a growth there goes
 # unseen, and RG names it "not covered by this run".
+# The run's load, read beside RG's series (a flat series is evidence of a
+# plateau only under load comparable to its early hours): per hour, by
+# kind, (kind, record kind, verb): the generator's operations (every
+# product operation invoked, but on a session's volume: the session's own
+# checkpoints are its cycles), the session's steps and its checkpoint
+# cycles. A record names its volume; one without counts run-wide only.
+RESOURCE_LOAD_KINDS = (
+    ('gen_ops', 'invoke', None),
+    ('session_steps', 'observe', 'session_step'),
+    ('checkpoint_cycles', 'observe', 'checkpoint_cycle'),
+)
+# A session on a volume: the observe verbs of its records there (their
+# span, first to last, is its activity on that volume). Its invokes there
+# are told by what the records carry, never by the volume alone: a
+# RESOURCE_SESSION_NAMED_OPS invoke is the session's when its args name a
+# checkpoint one of its checkpoint_cycle records names; a retain invoke is
+# the session's when a later retention record of its claims it
+# (RESOURCE_SESSION_RETAIN: the retain verb, the record's verb, field and
+# value). Every other invoke is the generator's (gen_ops), but a named op
+# without a name, or an unclaimed retain, during the session's span: whose
+# it is cannot be told, and that load is ambiguous (a series held to it is
+# UNKNOWN).
+RESOURCE_SESSION_VERBS = ('session_isolation', 'session_inputs', 'session_step', 'checkpoint_cycle', 'checkpoint_skipped',
+                          'checkpoint_retire', 'session_tree', 'session_end')
+RESOURCE_SESSION_NAMED_OPS = ('snapshot', 'snapshot_delete')
+RESOURCE_SESSION_RETAIN = ('retain', 'checkpoint_retire', 'retirement_path', 'retention')
+# A session's checkpoint cycle binds its own invokes: it runs from its
+# guest sync (RESOURCE_SESSION_SYNC: the session_step whose field names
+# the checkpoint) to its checkpoint_cycle record naming it
+# (RESOURCE_SESSION_CYCLE: the verb, the name field, the outcome field and
+# the outcome of a cycle that invoked no snapshot). Within it, on its
+# volume, the cycle claims its snapshot (the first snapshot invoke named
+# for its checkpoint), each retention record of its claims the latest
+# retain invoke before it, and each delete-fallback record of its
+# (RESOURCE_SESSION_DELETE: the delete verb, the retirement path, the field
+# naming the deleted checkpoint) the latest snapshot_delete of that name.
+RESOURCE_SESSION_SYNC = ('session_step', 'checkpoint')
+RESOURCE_SESSION_CYCLE = ('checkpoint_cycle', 'name', 'outcome', 'incomplete')
+RESOURCE_SESSION_DELETE = ('snapshot_delete', 'delete-fallback', 'name')
 RESOURCE_NOT_SAMPLED = (
-    ('blockmaster', 'the sampler records the holders and the volumes only; in a run with master outages it restarts every few '
-                    'minutes, so no incarnation could be judged'),
+    ('blockmaster', 'its RSS and its authority store\'s bytes are sampled and reported with their slopes, never judged: in a run '
+                    'with master outages it restarts every few minutes, so no incarnation could be judged'),
+)
+# Reported, never judged: series RG records with their slope (the whole
+# span after the warm-up, and the last RG_LATE_H) in coverage.reported, and
+# never turns into a verdict. (record kind, the owner field, [(series
+# name, record field, unit, per process lifetime)]): the blockmaster's RSS
+# (one series per lifetime: pid and start) and its durable stores' bytes on
+# disk, apparent and allocated (one series across its restarts: the stores
+# outlive the process).
+RESOURCE_REPORTED = (
+    ('master', 'name', (('rss', 'rss_bytes', 'bytes', True),
+                        ('authority_apparent', 'authority_apparent_bytes', 'bytes', False),
+                        ('authority_allocated', 'authority_allocated_bytes', 'bytes', False))),
 )
 
 

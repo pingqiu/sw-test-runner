@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,7 +66,13 @@ import (
 // direction runs as soon as both sides serve. m1-gen/11: every
 // snapshot_delete's volume is observed right before it (ObserveBefore), so
 // an unknown delete has a clean observation before it to be placed by.
-const GenVersion = "m1-gen/11"
+// m1-gen/12: fresh names (GenConfig.Spares): whenever a name leaves the run
+// for good (deleted, reserved, bound or unknown) the next spare comes in,
+// so the names in play stay at the pool's size while a spare is left;
+// with spares, "create a deleted name" is offered on the pool's size of
+// names deleted last; the header records the spares. A run without spares
+// proposes what m1-gen/11 did.
+const GenVersion = "m1-gen/12"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -80,8 +87,9 @@ const GenVersion = "m1-gen/11"
 // timed into a write and into a snapshot, a store pause around a snapshot,
 // each with its target operation forced (TargetOp), and the follow-ups of
 // the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
-// m1-gen/11.
-const GenVersionFaults = "m2-gen/12"
+// m1-gen/11. m2-gen/13: as m1-gen/12 (the fault schedule is drawn as
+// before: a spare draws nothing).
+const GenVersionFaults = "m2-gen/13"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -280,6 +288,20 @@ type blockModel struct {
 	hold  holdCost
 	// asideChosen: the run's pair for the release probe is chosen (setAside).
 	asideChosen bool
+	// Fresh names (GenConfig.Spares; refill): the spares in the order they
+	// are taken, how many are taken, the pool's size (the names in play
+	// never fall below it while a spare is left), and the names out of the
+	// run for good (gone) and those deleted, each in the order the model
+	// learnt it. slots[k] is pool slot k's occupant: pool name k at the
+	// start, then each spare that took the slot; announced holds the
+	// gen_slot records owed (Announce).
+	spares    []string
+	nextSpare int
+	poolSize  int
+	gone      map[string]bool
+	deleted   []string
+	slots     []string
+	announced []randomrun.Announcement
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -310,15 +332,117 @@ func (m *blockModel) Begin(pool []string, faults bool) error {
 	}
 	m.faulty, m.vols, m.order, m.pairReady = faults, map[string]*genVol{}, nil, map[string]int{}
 	m.clock, m.lastW, m.c3, m.wins = 0, map[string]map[int]wrote{}, map[string]*c3Pair{}, nil
-	for _, n := range pool {
-		m.vols[n] = &genVol{name: n, state: stUnborn, targets: map[string]string{}, lbas: map[int]bool{}, snapLBAs: map[string][]int{},
-			snapRewrote: map[string]bool{}, dirty: map[int]bool{}, pairDone: map[string]bool{}}
-		m.order = append(m.order, n)
+	m.nextSpare, m.poolSize, m.gone, m.deleted = 0, len(pool), map[string]bool{}, nil
+	m.slots, m.announced = slices.Clone(pool), nil
+	for k, n := range pool {
+		m.addName(n)
+		if len(m.spares) > 0 {
+			m.announced = append(m.announced, slotRecord(k, n, "", ""))
+		}
+	}
+	seen := map[string]bool{}
+	for _, n := range m.spares {
+		if !spareRe.MatchString(n) || m.vols[n] != nil || seen[n] {
+			return fmt.Errorf("spare %q: not a volume name, repeated, or a pool name", n)
+		}
+		seen[n] = true
 	}
 	return nil
 }
 
-func (m *blockModel) Header(h map[string]any) { h["blocks"] = m.blocks }
+// spareRe is a volume name as the cluster spec takes it (specVolumes).
+var spareRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
+
+// addName brings name n into play, unborn, last in the order.
+func (m *blockModel) addName(n string) {
+	m.vols[n] = &genVol{name: n, state: stUnborn, targets: map[string]string{}, lbas: map[int]bool{}, snapLBAs: map[string][]int{},
+		snapRewrote: map[string]bool{}, dirty: map[int]bool{}, pairDone: map[string]bool{}}
+	m.order = append(m.order, n)
+}
+
+// outForGood: a name the run will never offer an operation again: burnt
+// (a committed delete is a permanent tombstone in the product,
+// core/lifecycle/deletion_reservations.go:22-23; a reserved or bound name
+// is never created either) or unknown (the shadow cannot say what it is).
+func outForGood(state string) bool { return burnt(state) || state == stUnknown }
+
+// refill keeps the names in play at the pool's size with fresh names: each
+// name newly out of the run for good is noted (and, deleted, kept in the
+// deleted order), and each pool slot whose occupant is out of the run for
+// good takes the next spare, in slot order, while one is left: the spare
+// comes in unborn, last in the order (so a spare's place in the order is
+// its place in the cluster spec, which lists the pool, then the spares),
+// and a gen_slot record is owed. It runs after every learning (Learn,
+// Observed, FaultRan); it draws nothing from the run's random stream, so
+// the fault schedule and every proposal before the first name leaves are
+// those of a run without spares. Without spares it does nothing: such a
+// run is the run as before.
+func (m *blockModel) refill() {
+	if len(m.spares) == 0 {
+		return
+	}
+	for _, n := range m.order {
+		if v := m.vols[n]; outForGood(v.state) && !m.gone[n] {
+			m.gone[n] = true
+			if v.state == stDeleted {
+				m.deleted = append(m.deleted, n)
+			}
+		}
+	}
+	for k, occ := range m.slots {
+		if m.nextSpare >= len(m.spares) {
+			break
+		}
+		if v := m.vols[occ]; outForGood(v.state) {
+			n := m.spares[m.nextSpare]
+			m.nextSpare++
+			m.addName(n)
+			m.slots[k] = n
+			m.announced = append(m.announced, slotRecord(k, n, occ, v.state))
+		}
+	}
+}
+
+// slotRecord is a gen_slot record: pool slot k is held by name from this
+// record on; replaces and its state name the occupant it took over from
+// (none at the run's start, when each pool name holds its own slot). The
+// resource sampler follows each slot's occupant by these records.
+func slotRecord(k int, name, replaces, state string) randomrun.Announcement {
+	r := map[string]any{"slot": k, "name": name}
+	if replaces != "" {
+		r["replaces"], r["replaced_state"] = replaces, state
+	}
+	return randomrun.Announcement{Verb: "gen_slot", Result: r}
+}
+
+// Announce drains the gen_slot records owed (randomrun.Announcer): one per
+// pool name at the start of a run with spares, then one each time a spare
+// takes a slot.
+func (m *blockModel) Announce() []randomrun.Announcement {
+	out := m.announced
+	m.announced = nil
+	return out
+}
+
+var _ randomrun.Announcer = (*blockModel)(nil)
+
+// probeDeleted: "create a deleted name" is offered on deleted name n. With
+// spares, only on the pool's size of names deleted last: the names deleted
+// grow with the run, and one negative per deleted name would crowd out the
+// other limits; without spares (at most the pool deleted), on every one.
+func (m *blockModel) probeDeleted(n string) bool {
+	if len(m.spares) == 0 {
+		return true
+	}
+	return slices.Contains(m.deleted[max(0, len(m.deleted)-m.poolSize):], n)
+}
+
+func (m *blockModel) Header(h map[string]any) {
+	h["blocks"] = m.blocks
+	if len(m.spares) > 0 {
+		h["spares"] = slices.Clone(m.spares)
+	}
+}
 
 func (m *blockModel) State(vol string) string { return m.vols[vol].state }
 
@@ -570,7 +694,9 @@ func (m *blockModel) Negatives() []GenOp {
 		}
 		switch v.state {
 		case stDeleted:
-			add(op("v3_op_create", n), limCreateDeleted)
+			if m.probeDeleted(n) {
+				add(op("v3_op_create", n), limCreateDeleted)
+			}
 		case stServing:
 			add(op("v3_op_delete", n), limDeleteAttached)
 			// Answered unknown (the actions cannot prove it changed
@@ -666,6 +792,7 @@ func (m *blockModel) Negatives() []GenOp {
 // content (a read may name them), and the write is counted unresolved until a
 // read at a healthy point resolves it.
 func (m *blockModel) Learn(o GenOp, outcome string) {
+	defer m.refill()
 	v := m.vols[o.Volume]
 	if o.Action == "v3_op_attach" && m.cutVols[o.Volume] {
 		m.cutOpened = true // the opening's attach answered, whatever its outcome (cutOpening)
@@ -982,7 +1109,13 @@ func (m *blockModel) Due() []GenOp {
 }
 
 // Notes are the model's coverage notes: the pairs not exercised, and why.
-func (m *blockModel) Notes() []string { return slices.Clone(m.notes) }
+func (m *blockModel) Notes() []string {
+	out := slices.Clone(m.notes)
+	if len(m.spares) > 0 {
+		out = append(out, fmt.Sprintf("fresh names: %d of %d spares taken, for names out of the run for good", m.nextSpare, len(m.spares)))
+	}
+	return out
+}
 
 // Sweep is the end-of-run sweep (C1, C2/C3, C7 need it): for every serving
 // volume, reads of every lba with acknowledged content (written, or inherited
@@ -1029,6 +1162,7 @@ func (m *blockModel) Sweep() []GenOp {
 //     (no reads or writes) until a later healthy record leaves it out;
 //     result.third_state [{volume, why}] takes the volume out of the run.
 func (m *blockModel) Observed(r tr.HistoryRecord) {
+	defer m.refill()
 	switch r.Verb {
 	case "observe":
 		// The workspace part of a volume's observation: its lease state.
@@ -1367,6 +1501,7 @@ func (m *blockModel) OutageRestart() GenOp {
 // its restart answered ok waits for a healthy record showing it serving,
 // any other answer takes the volume out (a third state is C6's).
 func (m *blockModel) FaultRan(action, process, outcome string) {
+	defer m.refill()
 	switch action {
 	case randomrun.FaultNetCut:
 		m.cutOpen = outcome != tr.OutcomeRefused // a refused cut cut nothing
@@ -1404,9 +1539,10 @@ func (m *blockModel) FaultRan(action, process, outcome string) {
 }
 
 // KillTarget resolves a scheduled holder kill "blockvolume:<i>" at kill
-// time: among the volumes that hold now (serving and not fenced, in pool
-// order) the (i mod n)-th, named by its place in the spec ("blockvolume:<k>",
-// the spec's volumes being the pool in order). None holding: ok false.
+// time: among the volumes that hold now (serving and not fenced, in the
+// model's order) the (i mod n)-th, named by its place in the spec
+// ("blockvolume:<k>", the spec's volumes being the pool, then the spares,
+// in order, as the model's: v3_gen_run checks it). None holding: ok false.
 // Another process name is its own target.
 func (m *blockModel) KillTarget(scheduled string) (string, bool) {
 	rest, isHolder := strings.CutPrefix(scheduled, "blockvolume:")
@@ -1447,6 +1583,16 @@ type GenConfig struct {
 	Negative float64        // share of operations that must be refused (default 0.1)
 	Weights  map[string]int // relative share of TIME per operation; default DefaultWeights
 
+	// Spares: fresh volume names, each used once, taken in order whenever a
+	// name leaves the run for good, so the names in play stay at the pool's
+	// size while a spare is left (refill). The cluster spec declares them up
+	// front, after the pool (a name the spec does not hold cannot be
+	// created): their number bounds the names the run can burn, which the
+	// run plan's port block bounds (v3_run_plan spares).
+	Spares []string
+	// PlanSeconds: the planned duration (randomrun.Config.PlanSeconds).
+	PlanSeconds int
+
 	// M2 process faults (gen_faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
 	FaultProcesses []string // the processes the schedule may kill
@@ -1474,7 +1620,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	if cfg.Blocks <= 0 {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
-	m := &blockModel{blocks: cfg.Blocks}
+	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares)}
 	if cfg.NetCut != 0 {
 		if len(cfg.NetCutVolumes) == 0 {
 			return nil, fmt.Errorf("generator: net cuts need the cut host's volumes (cut_volumes)")
@@ -1487,7 +1633,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 			m.cutVols[v] = true
 		}
 	}
-	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights,
+	g, err := randomrun.New(randomrun.Config{Seed: cfg.Seed, Ops: cfg.Ops, Pool: cfg.Pool, Negative: cfg.Negative, Weights: cfg.Weights, PlanSeconds: cfg.PlanSeconds,
 		Faults: cfg.Faults, FaultProcesses: cfg.FaultProcesses, RestartWithin: cfg.RestartWithin, MasterOutage: cfg.MasterOutage,
 		NetCut: cfg.NetCut, NetCutHost: cfg.NetCutHost,
 		InOp: cfg.InOp, StoreBound: cfg.StoreBound}, m)

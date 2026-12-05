@@ -1,10 +1,11 @@
 package v3block
 
-// The proposal pin: a fixed seed must keep producing the same run. Two runs
+// The proposal pin: a fixed seed must keep producing the same run. Runs
 // are pinned against golden files in testdata/, record by record (kind, verb,
 // volume, outcome, args and result; not seq or the clock): a 300-operation
-// run (seed 1, default negative share and weights) and the same run with a
-// fault schedule. The gen_step records in them are the proposal list. A
+// run (seed 1, default negative share and weights), the same run with a
+// fault schedule, with a master outage, and a run of 4 names with spares
+// (fresh names taken as names leave the run). The gen_step records in them are the proposal list. A
 // change to either file changes every recorded run of the same seed, so it
 // must come with a new generator version.
 //
@@ -82,6 +83,24 @@ func TestGenProposalPin(t *testing.T) {
 			t.Fatalf("%d proposals, want 300", n)
 		}
 		checkPin(t, "pin-m1-seed1-300.txt", got)
+	})
+	t.Run("spares", func(t *testing.T) {
+		f := &fakeProduct{}
+		f.install(t)
+		actx, p := genRunCtx(t)
+		act := genAct("300")
+		act.Params["seed"] = "1"
+		act.Params["pool"] = strings.Join(pool(4), " ")
+		act.Params["spares"] = strings.Join(spareNames(100), " ")
+		if _, err := v3GenRun(context.Background(), actx, act); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		got := pinLines(t, p)
+		if !strings.Contains(got, `"drawn":300`) || !strings.Contains(got, " create f001 ") {
+			t.Fatal("the pinned spares run did not reach 300 drawn or take a spare")
+		}
+		checkPin(t, "pin-m1-spares-seed1-300.txt", got)
 	})
 	t.Run("faults", func(t *testing.T) {
 		f := &faultFake{}

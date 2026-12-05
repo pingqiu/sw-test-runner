@@ -583,7 +583,9 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import os
+import statistics
 import sys
 
 ZERO = None       # sha256 of one block of zeros, the product's block_bytes: set by load_product
@@ -5720,6 +5722,7 @@ RG_WINDOW_H = 4.0    # the drain rule's window
 RG_LATE_H = 8.0      # the late slope's span: the last 8 h (two windows)
 RG_LATE_FRACTION = 0.5   # a series still grows when its late slope is above this fraction of the bound
 RG_MAX_UNREAD_FRACTION = 0.05   # an owner with more of its samples unread (a value, or its identity or listing) is not covered
+RG_LOAD_FRACTION = 0.5   # each late hour carries at least this fraction of the early hours' median load, per driving kind
 
 
 def _rg_slope(pts):
@@ -5750,6 +5753,218 @@ def _rg_windows(pts):
     return out
 
 
+def _rg_load(recs):
+    """The run's load per hour, by kind (the reader's RESOURCE_LOAD_KINDS):
+    ({kind: {hour: n}} run-wide, {volume: {kind: {hour: n}}}, {hour: n}
+    ambiguous run-wide, {volume: {hour: n}} ambiguous). The hour is the
+    history clock's (mono_ns), as the samples'. A session's own invokes
+    (bound to the checkpoint cycle that made them by the records' order,
+    the reader's RESOURCE_SESSION_*: never by a name or a volume alone) are
+    its checkpoint work, counted in its cycles, not gen_ops; every other invoke
+    is gen_ops, on a session's volume too (before, during or after the
+    session); an invoke whose owner cannot be told is ambiguous, never
+    dropped silently."""
+    kinds = getattr(PRODUCT, 'RESOURCE_LOAD_KINDS', ())
+    sverbs = getattr(PRODUCT, 'RESOURCE_SESSION_VERBS', ())
+    named_ops = getattr(PRODUCT, 'RESOURCE_SESSION_NAMED_OPS', ())
+    retain_verb, retire_verb, path_f, path_v = getattr(PRODUCT, 'RESOURCE_SESSION_RETAIN', (None, None, None, None))
+    sync_verb, sync_f = getattr(PRODUCT, 'RESOURCE_SESSION_SYNC', (None, None))
+    cycle_verb, name_f, out_f, incomplete = getattr(PRODUCT, 'RESOURCE_SESSION_CYCLE', (None, None, None, None))
+    del_verb, del_path, del_f = getattr(PRODUCT, 'RESOURCE_SESSION_DELETE', (None, None, None))
+    # Per volume: the session's span there (its records, first to last).
+    span = {}
+    for r in recs:
+        vol = r.get('volume')
+        if r['kind'] == 'observe' and r.get('verb') in sverbs and vol:
+            a, b = span.get(vol, (r['mono_ns'], r['mono_ns']))
+            span[vol] = (min(a, r['mono_ns']), max(b, r['mono_ns']))
+    # Each checkpoint cycle binds its own invokes, by the records' order: it
+    # runs from its sync step (the latest one naming its checkpoint on its
+    # volume, after that checkpoint's previous cycle) to its cycle record.
+    # A cycle without its sync step is unbound: a snapshot of its name before
+    # its record cannot be told, and stays ambiguous. Within a bound cycle a
+    # snapshot or delete-fallback claim needs exactly one candidate.
+    claimed, ambiguous_seq = set(), set()
+    res_of = lambda r: r.get('result') or {}
+    for e, r in enumerate(recs):
+        vol = r.get('volume')
+        if r['kind'] != 'observe' or r.get('verb') != cycle_verb or not vol or not res_of(r).get(name_f):
+            continue
+        name = res_of(r)[name_f]
+        start = None
+        for i in range(e - 1, -1, -1):
+            q = recs[i]
+            if q.get('volume') != vol or q['kind'] != 'observe':
+                continue
+            if q.get('verb') == cycle_verb and res_of(q).get(name_f) == name:
+                break   # that checkpoint's previous cycle: no sync step after it
+            if q.get('verb') == sync_verb and res_of(q).get(sync_f) == name:
+                start = i
+                break
+        made_snapshot = res_of(r).get(out_f) != incomplete
+        if start is None:
+            if made_snapshot:
+                for i in range(e - 1, -1, -1):
+                    q = recs[i]
+                    if (q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops and q.get('verb') != del_verb
+                            and (q.get('args') or {}).get('name') == name and q['seq'] not in claimed):
+                        ambiguous_seq.add(q['seq'])
+                        break
+            continue
+        inside = recs[start + 1:e]
+        # A claim needs exactly one candidate in its window (same verb,
+        # volume and name, neither claimed nor already ambiguous): parallel
+        # actions share the history, so two or more leave every candidate
+        # ambiguous, never gen_ops and never the session's.
+        def claim_one(cands):
+            cands = [x for x in cands if x['seq'] not in claimed and x['seq'] not in ambiguous_seq]
+            if len(cands) == 1:
+                claimed.add(cands[0]['seq'])
+            elif len(cands) > 1:
+                ambiguous_seq.update(x['seq'] for x in cands)
+        if made_snapshot:
+            claim_one([q for q in inside if q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops
+                       and q.get('verb') != del_verb and (q.get('args') or {}).get('name') == name])
+        anchor = 0   # the window of a delete-fallback opens at the sync step, or at the previous retirement record
+        for j, q in enumerate(inside):
+            if q['kind'] != 'observe' or q.get('volume') != vol or q.get('verb') != retire_verb:
+                continue
+            path = res_of(q).get(path_f)
+            if path == path_v:
+                # A retain: the latest unclaimed one before the record (an
+                # unclaimed retain stays ambiguous, as before).
+                for x in reversed(inside[:j]):
+                    if (x['kind'] == 'invoke' and x.get('volume') == vol and x.get('verb') == retain_verb
+                            and x['seq'] not in claimed and x['seq'] not in ambiguous_seq):
+                        claimed.add(x['seq'])
+                        break
+            elif path == del_path:
+                deleted = res_of(q).get(del_f)
+                claim_one([x for x in inside[anchor:j] if x['kind'] == 'invoke' and x.get('volume') == vol and x.get('verb') == del_verb
+                           and (x.get('args') or {}).get('name') == deleted])
+            anchor = j + 1
+    run, per_vol, amb_run, amb_vol = {k: {} for k, _, _ in kinds}, {}, {}, {}
+    for r in recs:
+        for k, rkind, verb in kinds:
+            if r['kind'] != rkind or (verb is not None and r.get('verb') != verb):
+                continue
+            h = int(r['mono_ns'] // 3600000000000)
+            vol = r.get('volume')
+            if rkind == 'invoke' and vol in span:
+                name = (r.get('args') or {}).get('name')
+                if r['seq'] in claimed:
+                    continue   # the session's own, bound to its cycle
+                a, b = span[vol]
+                if r['seq'] in ambiguous_seq or (a <= r['mono_ns'] <= b and ((r.get('verb') in named_ops and not name)
+                                                                            or (retain_verb and r.get('verb') == retain_verb))):
+                    amb_run[h] = amb_run.get(h, 0) + 1
+                    amb_vol.setdefault(vol, {})[h] = amb_vol.get(vol, {}).get(h, 0) + 1
+                    continue
+            run[k][h] = run[k].get(h, 0) + 1
+            if vol:
+                d = per_vol.setdefault(vol, {kk: {} for kk, _, _ in kinds})[k]
+                d[h] = d.get(h, 0) + 1
+    return run, per_vol, amb_run, amb_vol
+
+
+def _rg_load_matched(t0, t1, counts, ambiguous=None):
+    """Whether a series spanning hours t0..t1 had, in its late window, load
+    comparable to its early hours, on counts ({kind: {hour: n}}): (ok, why,
+    detail). The early hours are the full hours after its warm-up up to its
+    midpoint; the late hours the full hours of its last RG_LATE_H (the late
+    slope's window, after the warm-up). A kind drove the early hours when its median there is
+    above 0; each late hour must carry at least RG_LOAD_FRACTION of that
+    median, for every driving kind. No kind driving the early hours while
+    the run had load before the late window (a load that ended) is a late
+    window lighter than the early hours; no load at all, or no full early
+    or late hour, is no comparison: not ok either way. Each kind is held to
+    its own stopped-early load too: a kind that had load before the late
+    window, drove none of the early hours' median and has none in the late
+    window ended, and the late window is lighter whatever another kind
+    does. Load whose owner cannot be told (ambiguous: {hour: n}) in the
+    early or late hours leaves it not comparable."""
+    early = list(range(int(math.ceil(t0 + RG_WARMUP_H)), int(math.floor(t0 + (t1 - t0) / 2.0))))
+    late = list(range(int(math.ceil(max(t1 - RG_LATE_H, t0 + RG_WARMUP_H))), int(math.floor(t1))))
+    detail = {'early_hours': [early[0], early[-1]] if early else [], 'late_hours': [late[0], late[-1]] if late else [],
+              'early_median': {}, 'late_min': {}}
+    if not early or not late:
+        return False, 'no full hour early (after its warm-up, before its midpoint) or late to compare its load', detail
+    amb = sum((ambiguous or {}).get(h, 0) for h in range(early[0], late[-1] + 1))
+    if amb:
+        detail['ambiguous'] = amb
+        return False, ('load ownership ambiguous: %d invoke(s) in hours %d-%d on a session\'s volume during the session that '
+                       'neither its records claim nor are plainly another\'s' % (amb, early[0], late[-1] + 1)), detail
+    for k, by_h in sorted(counts.items()):
+        med = statistics.median(by_h.get(h, 0) for h in early)
+        if med > 0:
+            detail['early_median'][k] = med
+            detail['late_min'][k] = min(by_h.get(h, 0) for h in late)
+    # The stopped-kind evidence is this series' own interval: from the hour
+    # its first sample is in, never an earlier lifetime's load.
+    lo = int(math.floor(t0))
+    if not detail['early_median']:
+        # The series' load before the late window, if any: a load that ended
+        # (before or within the early hours) leaves the late window lighter.
+        before = {k: sum(n for h, n in by_h.items() if lo <= h < late[0]) for k, by_h in counts.items()}
+        if any(before.values()):
+            return False, ('late window lighter than the early hours: no load in its early hours (hours %d-%d), the load before its '
+                           'late window (%s) ended' % (early[0], early[-1] + 1,
+                                                       ', '.join('%s %d' % (k, n) for k, n in sorted(before.items()) if n))), detail
+        return False, 'no load recorded for its hours: its late window not comparable', detail
+    light = ['%s %d in hour %d against an early median of %g' % (k, counts[k].get(h, 0), h, med)
+             for k, med in sorted(detail['early_median'].items()) for h in late if counts[k].get(h, 0) < RG_LOAD_FRACTION * med]
+    # Each kind's stopped-early load on its own: one that ran before the late
+    # window, drove none of the early median and has none late ended.
+    for k, by_h in sorted(counts.items()):
+        if k in detail['early_median']:
+            continue
+        before = sum(n for h, n in by_h.items() if lo <= h < late[0])
+        if before and not any(by_h.get(h, 0) for h in late):
+            detail.setdefault('ended', {})[k] = before
+            light.insert(0, '%s ended: %d before its late window, none in it' % (k, before))
+    if light:
+        return False, ('late window lighter than the early hours (each late hour needs %g of the early median, per kind): %s%s'
+                       % (RG_LOAD_FRACTION, '; '.join(light[:3]), '; ...' if len(light) > 3 else '')), detail
+    return True, '', detail
+
+
+def _rg_reported(samples):
+    """The series RG reports and never judges (the reader's
+    RESOURCE_REPORTED): ({label: {samples, hours, slope_per_h,
+    late_slope_per_h, max, unit, unread}}, [notes]). A series' slope is the
+    least-squares slope after its warm-up, its late slope the last
+    RG_LATE_H's; a series too short for one has it null."""
+    series, unread = {}, {}
+    for kind, owner_f, fields in getattr(PRODUCT, 'RESOURCE_REPORTED', ()):
+        for r in samples:
+            res = r.get('result') or {}
+            if res.get('kind') != kind:
+                continue
+            for name, field, unit, per_lifetime in fields:
+                owner = _rg_owner(res, owner_f) if per_lifetime else res.get(owner_f)
+                label = '%s %s %s' % (res.get(owner_f), name, owner)
+                v = res.get(field)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    series.setdefault(label, (unit, []))[1].append((r['mono_ns'] / 3.6e12, v))
+                elif res.get('state') != 'stopped':
+                    unread[(res.get(owner_f), name)] = unread.get((res.get(owner_f), name), 0) + 1
+    out, notes = {}, []
+    for label, (unit, pts) in sorted(series.items()):
+        pts.sort()
+        post = [(t, v) for t, v in pts if t >= pts[0][0] + RG_WARMUP_H]
+        late = [(t, v) for t, v in post if post and t >= post[-1][0] - RG_LATE_H]
+        slope = _rg_slope(post) if len(post) > 1 else None
+        late_slope = _rg_slope(late) if len(late) > 1 else None
+        out[label] = {'samples': len(pts), 'hours': [pts[0][0], pts[-1][0]], 'slope_per_h': slope, 'late_slope_per_h': late_slope,
+                      'max': max(v for _, v in pts), 'unit': unit}
+        notes.append('%s: reported, not judged: slope %s/h over hours %.1f-%.1f, %s/h over the last %g h, max %s' % (
+            label, 'n/a' if slope is None else _rg_amount(slope, unit), pts[0][0], pts[-1][0],
+            'n/a' if late_slope is None else _rg_amount(late_slope, unit), RG_LATE_H, _rg_amount(out[label]['max'], unit)))
+    for (who, name), n in sorted(unread.items(), key=lambda x: str(x[0])):
+        notes.append('%s %s: reported, not judged: %d sample(s) unread' % (who, name, n))
+    return out, notes
+
+
 def _rg_owner(res, owner_f):
     """A series' owner: the record's owner field, and for a kind with a
     lifetime (the reader's RESOURCE_LIFETIME) the identity it was read
@@ -5769,6 +5984,8 @@ def rg(recs):
     samples = [r for r in recs if r['kind'] == 'observe' and r.get('verb') == PRODUCT.RESOURCE_SAMPLE_VERB]
     f, notes, short = [], [], []
     series = {}   # (name, owner) -> [(hours, value)]
+    series_vol = {}   # (name, owner) -> the first volume its load is attributed to
+    vol_conflict = {}   # (name, owner) -> the other volumes later samples named
     spec = {s[2]: s for s in PRODUCT.RESOURCE_SERIES}
     ckind, cowner, calloc, capp, cblock, cblock_default = PRODUCT.RESOURCE_CAP
     sf = getattr(PRODUCT, 'RESOURCE_STATE_FIELD', 'state')
@@ -5780,6 +5997,21 @@ def rg(recs):
             v = res.get(field)
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
                 series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
+            # The volume is the lifetime's identity evidence, whatever metric
+            # the sample read: every identity-bound sample of the kind (its
+            # lifetime fields all read, not stopped or unread) establishes it
+            # for each of the kind's series, the first one stays, a later one
+            # with none never broadens the evidence, and one naming another
+            # volume is a conflict.
+            lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
+            vol = res.get('volume')
+            if (res.get('kind') == kind and vol and all(res.get(k) is not None for k in lifetime)
+                    and res.get(sf) not in ('unread', 'stopped', 'absent')):
+                key = (name, _rg_owner(res, owner_f))
+                if key not in series_vol:
+                    series_vol[key] = vol
+                elif vol != series_vol[key]:
+                    vol_conflict.setdefault(key, set()).add(vol)
         a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
         if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):
             # One filesystem block of slack: the sample's measured block size. A
@@ -5802,6 +6034,12 @@ def rg(recs):
     if assumed_block:
         notes.append(Note('the store cap\'s one-block slack: legacy samples (no state) of %s record no filesystem block size: %d assumed'
                           % (', '.join(sorted(str(o) for o in assumed_block)), cblock_default)))
+    # The run's load, per hour by kind, run-wide and per volume. A series is
+    # attributed its volume's load (a holder's: the volume it serves; a
+    # volume's: its own) when that volume has any load of its own, else the
+    # run-wide load.
+    load_run, load_vol, amb_run, amb_vol = _rg_load(recs)
+    load_cov, lighter = {}, []
     judged = {name: [] for name in spec}       # name -> the owners of its judged series
     not_judged = {name: 0 for name in spec}
     for (name, owner), pts in sorted(series.items(), key=lambda x: (x[0][0], str(x[0][1]))):
@@ -5820,12 +6058,49 @@ def rg(recs):
             slope, top = _rg_slope(post), max(v for _, v in post)
             late = [(t, v) for t, v in post if t >= post[-1][0] - RG_LATE_H]
             late_slope = _rg_slope(late) if len(late) > 1 else 0.0
-            judged[name].append(owner)
             if slope > bound and late_slope > bound * RG_LATE_FRACTION:
+                # A measured growth FAILs whatever the load.
+                judged[name].append(owner)
                 f.append('UNBOUNDED: %s: slope %s/h over %s, above %s/h, and still %s/h over the last %g h (above %s/h); max %s'
                          % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
                             _rg_amount(bound * RG_LATE_FRACTION, unit), _rg_amount(top, unit)))
             else:
+                # Bounded only under load comparable to the early hours.
+                vol = series_vol.get((name, owner))
+                if vol is None or (name, owner) in vol_conflict:
+                    # Fail closed: no volume, or volumes that conflict.
+                    other = sorted(vol_conflict.get((name, owner), ()))
+                    det = {'attributed': ('conflict: volumes %s' % ', '.join([vol] + other)) if vol else 'no volume', 'comparable': False}
+                    load_cov.setdefault(name, {})[str(owner)] = det
+                    lighter.append('%s: %s: its bound not judged' % (
+                        what, ('its volume attribution conflicts (volumes %s)' % ', '.join([vol] + other)) if vol
+                        else 'no volume its load could be attributed to'))
+                    continue
+                own = load_vol.get(vol)
+                counts = own if own and any(own.values()) else load_run
+                ok, why, det = _rg_load_matched(pts[0][0], pts[-1][0], counts, amb_vol.get(vol) if counts is own else amb_run)
+                det['attributed'] = 'volume %s' % vol if counts is own else 'run-wide'
+                det['comparable'] = ok
+                load_cov.setdefault(name, {})[str(owner)] = det
+                if not ok:
+                    lighter.append('%s: %s (load %s): its bound not judged' % (what, why, det['attributed']))
+                    continue
+                # A growth that follows the operations shows in a lighter late
+                # window at that window's share of its rate: the late slope is
+                # judged scaled to the early load, by the lightest driving
+                # kind's ratio (late-hour min / early median, at most 1): exact
+                # for a per-operation growth, from above for a time-driven one.
+                ratio = min(1.0, min(det['late_min'][k] / float(m) for k, m in det['early_median'].items()))
+                scaled = late_slope / ratio
+                det['load_ratio'], det['late_slope_scaled_per_h'] = round(ratio, 4), scaled
+                if scaled > bound or (slope > bound and scaled > bound * RG_LATE_FRACTION):
+                    det['comparable'] = False
+                    lighter.append('%s: its late slope %s/h over the last %g h, scaled to the early load (load ratio %.4g, load %s), is '
+                                   '%s/h, above %s/h: its bound not judged'
+                                   % (what, _rg_amount(late_slope, unit), RG_LATE_H, ratio, det['attributed'], _rg_amount(scaled, unit),
+                                      _rg_amount(bound if scaled > bound else bound * RG_LATE_FRACTION, unit)))
+                    continue
+                judged[name].append(owner)
                 notes.append(Note('%s: slope %s/h over %s (bound %s/h), %s/h over the last %g h, max %s%s'
                                   % (what, _rg_amount(slope, unit), hours, _rg_amount(bound, unit), _rg_amount(late_slope, unit), RG_LATE_H,
                                      _rg_amount(top, unit), '' if slope <= bound else ': levels off')))
@@ -5858,6 +6133,15 @@ def rg(recs):
     coverage = {name: {'judged': len(judged[name]), 'owners': sorted(str(o) for o in judged[name]), 'not_judged': not_judged[name]}
                 for name in spec}
     coverage['not_covered'] = not_covered
+    # Reported, never judged: the series' slopes in coverage and notes only.
+    coverage['reported'], reported_notes = _rg_reported(samples)
+    for name, per in load_cov.items():
+        coverage[name]['load'] = per
+    last_h = int(max((r['mono_ns'] for r in recs), default=0) // 3600000000000)
+    hourly = lambda by_h: [by_h.get(h, 0) for h in range(last_h + 1)]
+    coverage['load'] = {'fraction': RG_LOAD_FRACTION, 'kinds': [k for k, _, _ in getattr(PRODUCT, 'RESOURCE_LOAD_KINDS', ())],
+                        'run': {k: hourly(v) for k, v in load_run.items()},
+                        'volumes': {vol: {k: hourly(v) for k, v in per.items()} for vol, per in sorted(load_vol.items())}}
     # The cap is judged on its own evidence: samples holding both sizes.
     coverage['store_cap'] = {'judged': cap_samples, 'owners': sorted(cap_owners)}
     cov_notes = []
@@ -5871,6 +6155,7 @@ def rg(recs):
     if cap_samples:
         cov_notes.append(Note('coverage: store cap judged on %d sample(s) of %s' % (cap_samples, ', '.join(sorted(cap_owners)))))
     cov_notes += [Note('%s: not covered by this run (%s)' % (who, why)) for who, why in sorted(not_covered.items())]
+    cov_notes += [Note(n) for n in reported_notes]
     notes = cov_notes + notes + [Note(s) for s in short]
     capped = _rg_capped(recs)
     coverage['capped'] = capped
@@ -5880,13 +6165,15 @@ def rg(recs):
     coverage['unread'] = unread_report
     notes += [Note(t) for t in tolerated]
     if f:
-        return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + [Note(why) for _, why in uncovered] + notes,
+        return {'verdict': 'FAIL', 'findings': f + [Note('capped: ' + c) for c in capped] + [Note(why) for _, why in uncovered]
+                + [Note(w) for w in lighter] + notes,
                 'judged': total, 'coverage': coverage}
     if not samples:
         return {'verdict': 'UNKNOWN', 'judged': 0, 'findings': [Coverage('no resource sample in the history: RG not exercised')] + cov_notes,
                 'coverage': coverage}
     missing = [Coverage('capped: ' + c) for c in capped]
     missing += [Coverage(why) for _, why in uncovered]
+    missing += [Coverage(w) for w in lighter]
     missing += [Coverage('no %s series with enough samples to judge: RG never PASSes on too few samples' % n) for n in spec if not judged[n]]
     if not cap_samples:
         missing.append(Coverage('no sample holds both %s and %s: the store cap not judged' % (calloc, capp)))

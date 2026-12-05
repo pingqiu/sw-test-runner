@@ -304,6 +304,14 @@ func TestRunPlanListensOnlyTheLiveVolumes(t *testing.T) {
 	if err != nil || len(strings.Fields(vars["listeners"])) != 7+33*8 {
 		t.Fatalf("without listen_volumes: %v %d rows", err, len(strings.Fields(vars["listeners"])))
 	}
+	// With spares (the generator's fresh names), a spare's holder starts
+	// during the run and listens too: listen_volumes is refused beside them.
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	_, err = v3RunPlan(context.Background(), actx, tr.Action{Params: map[string]string{"port_base": "23000",
+		"volumes": strings.Join(all[:8], " "), "spares": "4", "run_tag": "mr", "listen_volumes": "v001"}})
+	if err == nil || !strings.Contains(err.Error(), "listen_volumes with spares") {
+		t.Fatalf("listen_volumes beside spares: %v", err)
+	}
 }
 
 // argLimitNode refuses, as execve(2) does with E2BIG, a command longer than
