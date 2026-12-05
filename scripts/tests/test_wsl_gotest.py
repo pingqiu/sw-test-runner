@@ -49,7 +49,7 @@ class WslGotest(unittest.TestCase):
         (self.dir / 'durations.tsv').write_text(
             'package\trun\tseconds\tsource\n'
             './heavy\t-\t1200\tmeasured: a full run of the fixture package\n'
-            './heavy\t*\t40\tassumed: a targeted run of the fixture package\n'
+            './heavy\tTestAwait|TestReady\t40\tmeasured: that exact scope of the fixture package\n'
             './light\t-\t30\tmeasured: a full run of the light fixture\n', newline='\n')
 
     def run_guard(self, *args):
@@ -118,7 +118,7 @@ class WslGotest(unittest.TestCase):
         self.assertEqual(self.args.read_text().split('\n')[:6], ['test', '-count=1', '-run', 'TestAwait|TestReady', './heavy/', './light'])
         # -run=X counts as a scope too; -run . is the whole package.
         self.args.unlink()
-        r = self.run_guard('-run=TestAwait', './heavy')
+        r = self.run_guard('-run=TestAwait|TestReady', './heavy')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.args.unlink()
         r = self.run_guard('-run', '.', './heavy')
@@ -139,7 +139,84 @@ class WslGotest(unittest.TestCase):
             self.assertEqual(len(r), 4, r)
             self.assertTrue(r[2].isdigit(), r)
             self.assertTrue(r[3].startswith('measured:') or r[3].startswith('assumed:'), r)
+            # a scope is the whole package (-) or an exact measured pattern:
+            # never a wildcard, never an assumed discount
+            self.assertNotEqual(r[1], '*', r)
+            self.assertTrue(r[1] == '-' or r[3].startswith('measured:'), r)
 
+
+    # Review round 1.
+
+    def refused(self, *args):
+        r = self.run_guard(*args)
+        self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+        self.assertFalse(self.ran(), args)
+        return r
+
+    def runs(self, *args):
+        if self.args.exists():
+            self.args.unlink()
+        r = self.run_guard(*args)
+        self.assertEqual(r.returncode, 0, (args, r.stderr))
+        self.assertEqual(self.args.read_text().split('\n')[:len(args) + 1], ['test', *args])
+        return r
+
+    def test_red_a_broad_pattern_is_the_whole_package(self):
+        # Only an exact measured scope is light; any other pattern (one that
+        # may select every test) takes the whole package's time.
+        for pat in ('Test', '^', 'TestAwait', 'TestAwait|TestReady|TestOther'):
+            with self.subTest(pat):
+                self.refused('-run=' + pat, './heavy')
+        self.runs('-run=TestAwait|TestReady', './heavy')
+
+    def test_red_a_repeated_run_multiplies_the_estimate(self):
+        self.refused('-count=100', './light')
+        self.refused('-count', '11', './light')
+        self.refused('-count=x', './light')
+        self.runs('-count=10', './light')
+        self.runs('-count', '1', './light')
+
+    def test_red_bench_fuzz_race_and_unmodelled_flags_are_heavy(self):
+        for args in (('-bench=.', './light'), ('-bench', 'BenchmarkX', './light'), ('-fuzz=FuzzX', './light'),
+                     ('-race', './light'), ('-cpu=1,2,4', './light'), ('-cover', './light'),
+                     ('-coverprofile=c.out', './light'), ('-p', '1', './light'), ('./light', '-args', '-x')):
+            with self.subTest(args):
+                self.refused(*args)
+        self.runs('-v', '-count=1', '-timeout', '10m', './light')
+
+    def test_red_a_failed_kernel_read_is_not_off_wsl(self):
+        self.osrelease.unlink()
+        r = self.refused('./heavy')
+        self.assertIn('kernel', r.stderr)
+        self.osrelease.mkdir()  # unreadable as a file
+        self.refused('./heavy')
+        self.osrelease.rmdir()
+        self.osrelease.write_text('6.8.0-1015-azure\n')
+        self.runs('./heavy')
+
+    def test_red_the_booking_end_is_a_fixed_deadline(self):
+        future = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() + 3600))
+        past = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
+        for name, content in (('relative', 'seat=seat-a\nuntil=tomorrow\n'),
+                              ('relative words', 'seat=seat-a\nuntil=next hour\n'),
+                              ('local time', 'seat=seat-a\nuntil=%s\n' % future[:-1]),
+                              ('expired timestamp', 'seat=seat-a\nuntil=%s\n' % past),
+                              ('two seats', 'seat=seat-a\nseat=seat-b\nuntil=%d\n' % (time.time() + 3600)),
+                              ('two ends', 'seat=seat-a\nuntil=%d\nuntil=%d\n' % (time.time() + 3600, time.time() + 7200)),
+                              ('another key', 'seat=seat-a\nuntil=%d\nnote=x\n' % (time.time() + 3600))):
+            with self.subTest(name):
+                self.marker.write_text(content, newline='\n')
+                self.refused('./heavy')
+        self.marker.write_text('seat=seat-a\nuntil=%s\n' % future, newline='\n')
+        self.runs('./heavy')
+        self.marker.write_text('seat=seat-a\nuntil=%d\n' % (time.time() + 3600), newline='\n')
+        self.runs('./heavy')
+
+    def test_red_unknown_and_patterns_share_the_booking_path(self):
+        self.book()
+        self.runs('-run', 'TestX', './unknown/')
+        self.runs('-count=1', './...')
+        self.runs('-race', './light')
 
 if __name__ == '__main__':
     unittest.main()
