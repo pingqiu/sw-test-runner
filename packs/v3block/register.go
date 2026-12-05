@@ -80,6 +80,8 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_go_test_teardown", tr.TierDevOps, v3GoTestTeardown)
 	// The soak's resource sampler (sample_resources.go): an observation only, beside the soak's other actions.
 	r.RegisterFunc("v3_sample_resources", tr.TierBlock, v3SampleResources)
+	// The soak's capacity preflight (capacity.go): refuses a run whose capacities are below its declared budgets.
+	r.RegisterFunc("v3_capacity_preflight", tr.TierDevOps, v3CapacityPreflight)
 	r.AddScenarioCheck(netCutNeedsCensus)
 	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
 	// refused at load otherwise (session.go).

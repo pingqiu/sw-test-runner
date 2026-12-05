@@ -125,6 +125,13 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	// The cut host's volumes: the run plan's cut_volumes (the topology's).
 	cfg.NetCutVolumes = strings.Fields(opParam(act, actx, "cut_volumes"))
 	cfg.Spares = strings.Fields(opParam(act, actx, "spares"))
+	if v := strings.TrimSpace(opParam(act, actx, "store_floor_disk_gib")); v != "" {
+		f, perr := strconv.ParseFloat(v, 64)
+		if perr != nil || f < 0 {
+			return cfg, fmt.Errorf("v3_gen_run: store_floor_disk_gib %q", v)
+		}
+		cfg.StoreFloorDiskGiB = f
+	}
 	return cfg, nil
 }
 

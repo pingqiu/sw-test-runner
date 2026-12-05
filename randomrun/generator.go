@@ -369,6 +369,12 @@ func (g *Generator) Next() (Op, bool) {
 		g.ended = "planned duration"
 		return Op{}, false
 	}
+	if st, ok := g.m.(Stopper); ok {
+		if why := st.StopReason(); why != "" {
+			g.ended = why
+			return Op{}, false
+		}
+	}
 	if due := g.m.Due(); len(due) > 0 {
 		return g.propose(due[0]), true
 	}

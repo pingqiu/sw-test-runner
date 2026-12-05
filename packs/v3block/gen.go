@@ -302,6 +302,11 @@ type blockModel struct {
 	deleted   []string
 	slots     []string
 	announced []randomrun.Announcement
+
+	// The store's capacity (storeCapacity): the floor of its filesystem's
+	// free GiB, and the reason the run stops ("" while it goes on).
+	storeFloor float64
+	storeStop  string
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -439,6 +444,9 @@ func (m *blockModel) probeDeleted(n string) bool {
 
 func (m *blockModel) Header(h map[string]any) {
 	h["blocks"] = m.blocks
+	if m.storeFloor > 0 {
+		h["store_floor_disk_gib"] = m.storeFloor
+	}
 	if len(m.spares) > 0 {
 		h["spares"] = slices.Clone(m.spares)
 	}
@@ -1164,6 +1172,8 @@ func (m *blockModel) Sweep() []GenOp {
 func (m *blockModel) Observed(r tr.HistoryRecord) {
 	defer m.refill()
 	switch r.Verb {
+	case "resource_sample":
+		m.storeCapacity(r)
 	case "observe":
 		// The workspace part of a volume's observation: its lease state.
 		if v := m.vols[r.Volume]; v != nil {
@@ -1592,6 +1602,10 @@ type GenConfig struct {
 	Spares []string
 	// PlanSeconds: the planned duration (randomrun.Config.PlanSeconds).
 	PlanSeconds int
+	// StoreFloorDiskGiB: the store's filesystem's free bytes below this
+	// many GiB in a capacity sample end the run "store capacity"
+	// (storeCapacity; 0: no floor; out of writable volumes ends it always).
+	StoreFloorDiskGiB float64
 
 	// M2 process faults (gen_faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
@@ -1620,7 +1634,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	if cfg.Blocks <= 0 {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
-	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares)}
+	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB}
 	if cfg.NetCut != 0 {
 		if len(cfg.NetCutVolumes) == 0 {
 			return nil, fmt.Errorf("generator: net cuts need the cut host's volumes (cut_volumes)")
@@ -1829,3 +1843,41 @@ func candidates(cs []randomrun.Candidate) []candidate {
 // choose from now (ordinary ones draw from the run's random stream).
 func (g *Generator) ordinary() []candidate  { return candidates(g.Candidates(false)) }
 func (g *Generator) negatives() []candidate { return candidates(g.Candidates(true)) }
+
+// storeCapacity learns from a capacity sample of the store (the resource
+// sampler's kind store, read: state active): out of writable volumes (no
+// writable volume and no free volume slot), or its filesystem's free bytes
+// below the floor (StoreFloorDiskGiB), the run stops "store capacity"
+// (StopReason), the coverage noting the sample's numbers. A sample not
+// read stops nothing.
+func (m *blockModel) storeCapacity(r tr.HistoryRecord) {
+	if m.storeStop != "" || r.Result["kind"] != "store" || r.Result["state"] != "active" {
+		return
+	}
+	n := func(k string) (float64, bool) { v, ok := r.Result[k].(float64); return v, ok }
+	free, ok1 := n("free_volumes")
+	writable, ok2 := n("writable_volumes")
+	disk, ok3 := n("disk_free_bytes")
+	max, _ := n("max_volumes")
+	used, _ := n("used_bytes")
+	if !ok1 || !ok2 || !ok3 {
+		return
+	}
+	why := ""
+	switch {
+	case writable == 0 && free == 0:
+		why = "out of writable volumes"
+	case m.storeFloor > 0 && disk < m.storeFloor*(1<<30):
+		why = fmt.Sprintf("its filesystem below the floor of %g GiB", m.storeFloor)
+	default:
+		return
+	}
+	m.storeStop = "store capacity"
+	m.notes = append(m.notes, fmt.Sprintf("store capacity: %s (sample seq %d, sweep %v): %g of %g volume slots free, %g writable volumes, %g bytes used, %g bytes free on its filesystem",
+		why, r.Seq, r.Result["tick"], free, max, writable, used, disk))
+}
+
+// StopReason is the run's stop from the store's capacity (randomrun.Stopper).
+func (m *blockModel) StopReason() string { return m.storeStop }
+
+var _ randomrun.Stopper = (*blockModel)(nil)

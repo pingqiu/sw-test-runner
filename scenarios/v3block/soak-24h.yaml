@@ -7,6 +7,12 @@
 # snapshots and maintenance pass off, ext4 (inode tables and journal written
 # at mkfs), mounted, cut once.
 #
+# Capacity: every bounded resource the run consumes has a declared budget
+# (its projection x 1.5, in env below), and phase capacity refuses the run
+# before anything consumes them when a capacity read on the host is below
+# its budget (v3_capacity_preflight). With the store's measured 7.4 GiB an
+# hour the VM disk's budget is 298 GiB.
+#
 # Phase soak runs three actions in parallel (the engine starts them together
 # and waits for all; it never stops one for another):
 #   - v3_gen_run: the M2 seeded random run on the pool with every M2 fault
@@ -148,6 +154,54 @@ env:
   # slot's current occupant by the generator's gen_slot records: a sweep
   # samples 33 volumes and their holders.
   gen_spares: "117"
+  # Capacity budgets. Every bounded resource the run consumes has a budget:
+  # its projection (rate an hour x gen_seconds, plus a fixed part) times 1.5
+  # (TestSoak24hDeclaresItsCapacityBudgets). v3_capacity_preflight reads
+  # the real capacities before the generator starts and refuses the run
+  # when any is below its budget; the sampler records the store's capacity
+  # each sweep, and v3_gen_run ends "store capacity" when the store is out
+  # of writable volumes or its filesystem below store_floor_disk_gib.
+  #   - names: 3.25 an hour, the worst of five seeded dry runs (78 lost by
+  #     hour 24, TestSoak24hPredictedSpareUse); 3.25 x 24 x 1.5 = 117, the
+  #     spares (gen_spares);
+  rate_names_per_hour: "3.25"
+  budget_names: "117"
+  #   - store bytes: 7.4 GiB an hour, measured in soak 2 at this mix (16 GiB
+  #     of live chunk objects in about 2.2 h: 4 KiB guest writes stored as
+  #     chunk objects, snapshots and restores keeping theirs); 7.4 x 24 =
+  #     177.6 GiB, x 1.5 = 266.4 GiB. The weed store holds weed_max_volumes
+  #     volumes of weed_size_limit_mb: 300 x 1024 MB = 300 GiB;
+  rate_store_gib_per_hour: "7.4"
+  budget_store_gib: "266.4"
+  weed_size_limit_mb: "1024"
+  weed_max_volumes: "300"
+  #   - weed volumes: the store budget in 1024 MB volumes, 267 of the 300
+  #     slots (7.4 GiB an hour is 7.4 volumes an hour);
+  budget_weed_volumes: "267"
+  #   - the work directory (on the VM disk with the store): logs, the
+  #     history and the sampler's records, assumed 0.5 GiB an hour (not
+  #     measured: the capacity sampler's disk free measures it in the
+  #     run), and the holders' local stores, a fixed 9 GiB at most (every
+  #     name's two hosts at 16 MiB, durable_blocks 4096 x 4 KiB, 149 names:
+  #     4.7 GiB, and the session volume's 4 GiB); (0.5 x 24 + 9) x 1.5 =
+  #     31.5 GiB;
+  rate_local_gib_per_hour: "0.5"
+  fixed_local_gib: "9"
+  budget_local_gib: "31.5"
+  #   - the VM disk: the store's and the work directory's budgets together,
+  #     298 GiB on one filesystem (the preflight reads its free bytes);
+  #   - open files: a holder's peak, assumed 128 (not measured; the RG
+  #     samples measure it), x 1.5 = 192 against the open-file limit the
+  #     runner's processes inherit; the weed volume server's, two files a
+  #     volume slot and 256 connections, 2 x 300 + 256 = 856, x 1.5 = 1284
+  #     against its own limit (the store step raises its soft limit to the
+  #     hard one).
+  peak_fds_holder: "128"
+  budget_fds_holder: "192"
+  peak_fds_weed: "856"
+  budget_fds_weed: "1284"
+  # The store's floor: the generator stops when its filesystem has less free.
+  store_floor_disk_gib: "10"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -286,13 +340,17 @@ phases:
         env.VG: "{{ weed_volume_grpc_port }}"
         env.FP: "{{ weed_filer_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
+        env.WMAX: "{{ weed_max_volumes }}"
+        env.WLIMIT: "{{ weed_size_limit_mb }}"
         cmd: |
           set -eu
           [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
           mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
           "$WEED" version > "$WORK/weed.version"
-          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
-          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64
+          # The store's open files: the soft limit up to the hard one (the preflight checks it).
+          ulimit -n "$(ulimit -Hn)"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$WLIMIT -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$WMAX
           bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
           for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/soak-probe/" >/dev/null && exit 0; sleep 0.5; done
           echo "filer never accepted a write" >&2; exit 1
@@ -327,6 +385,24 @@ phases:
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
 
   # The session's volume, its filesystem, and the first cut (what mkfs wrote).
+  # The capacities against the budgets, before anything consumes them:
+  # refused (the run stops here) when any is below its budget.
+  - name: capacity
+    actions:
+      - action: v3_capacity_preflight
+        node: host
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        weed_size_limit_mb: "{{ weed_size_limit_mb }}"
+        store_dir: "{{ work }}/weed/v"
+        work: "{{ work }}"
+        spares: "{{ spare_volumes }}"
+        budget_store_gib: "{{ budget_store_gib }}"
+        budget_weed_volumes: "{{ budget_weed_volumes }}"
+        budget_local_gib: "{{ budget_local_gib }}"
+        budget_fds_holder: "{{ budget_fds_holder }}"
+        budget_fds_weed: "{{ budget_fds_weed }}"
+        budget_names: "{{ budget_names }}"
+
   - name: session-volume
     actions:
       - {action: v3_op_create, node: host, volume: "{{ session_volume }}", size_bytes: "{{ session_size_bytes }}"}
@@ -387,6 +463,7 @@ phases:
         fault_store: "{{ fault_store }}"
         fault_store_action: "{{ fault_store_action }}"
         fault_store_bound: "{{ fault_store_bound }}"
+        store_floor_disk_gib: "{{ store_floor_disk_gib }}"
       - action: v3_op_session
         node: host
         timeout: 27h
@@ -417,6 +494,8 @@ phases:
         node: host
         volumes: "{{ gen_pool }} {{ session_volume }}"
         master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
         interval_seconds: "{{ sample_interval_seconds }}"
         duration_seconds: "{{ sample_duration_seconds }}"
         until: "gen_coverage session_end"

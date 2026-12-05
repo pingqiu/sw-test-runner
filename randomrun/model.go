@@ -106,6 +106,16 @@ type Withholder interface {
 	Withhold(o Op) bool
 }
 
+// Stopper is an optional part of a Model: a reason the run must propose
+// nothing more, from what the model learnt (the block model's "store
+// capacity": a capacity sample showing the store full). Asked where a new
+// operation would be drawn, like the planned duration; non-empty ends the
+// run with that reason (Generator.Ended), the coverage tail and the sweep
+// running as at any end.
+type Stopper interface {
+	StopReason() string
+}
+
 // Announcer is an optional part of a Driver: records the model owes the
 // history about its own state, each an observe record of client gen with
 // its verb and result (the block model's gen_slot: which name holds which
