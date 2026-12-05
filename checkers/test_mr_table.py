@@ -160,7 +160,8 @@ class Table(unittest.TestCase):
         a = h.ready('v008', 20 * S, True)
         b = h.gone('v008', 21 * S)
         lost(h, 'v008', a, b, {'outcome': 'unknown', 'last_before': ref(h, b), 'within_seconds': 150, 'coverage': 'complete',
-                               'termination': 'elapsed', 'why': 'did not come back'})
+                               'termination': 'elapsed', 'tries': 140, 'readable': 140, 'ambiguous': 0,
+                               'why': 'status.ready did not come back to true within 2m30s of the move'})
         t = mt.table(h.recs)
         self.assertEqual(t['volumes'][0]['back'], 'no within 150 s')
         self.assertEqual((t['restart']['outcome'], t['restart']['answered_s']), (mt.NR, mt.NR))
@@ -235,6 +236,54 @@ class Table(unittest.TestCase):
         self.assertIn('no lost readiness over a covered window (kept): 0 of 1;', md)
         self.assertIn('kept but sampled (n/m readable, not counted as kept): 1;', md)
         self.assertIn('| v016 | kept (2/150 readable) (sampled only: 2 of 150 tries', md)
+
+    def test_red_a_contradictory_return_record_is_unknown_not_no_within(self):
+        # coverage complete beside a cancelled wait, readable < tries, an
+        # ambiguous try, or no counts at all: never "no within W".
+        base = {'outcome': 'unknown', 'within_seconds': 150, 'coverage': 'complete', 'termination': 'elapsed',
+                'tries': 140, 'readable': 140, 'ambiguous': 0, 'why': 'status.ready did not come back to true within 2m30s of the move'}
+        for name, over in (('cancelled', {'termination': 'cancelled'}), ('readable below tries', {'readable': 139}),
+                           ('ambiguous', {'ambiguous': 1}), ('no counts', {'tries': None, 'readable': None, 'ambiguous': None})):
+            with self.subTest(name):
+                h = Hist()
+                h.op('kill', 0, S, 'ok')
+                a = h.ready('v017', 20 * S, True)
+                b = h.gone('v017', 21 * S)
+                back = dict(base, last_before=ref(h, b), **over)
+                back = {k: v for k, v in back.items() if v is not None}
+                lost(h, 'v017', a, b, back)
+                t = mt.table(h.recs)
+                row = t['volumes'][0]['back']
+                self.assertTrue(row.startswith('unknown'), row)
+                md = mt.markdown(t)
+                self.assertNotIn('no within', md)
+                self.assertNotIn('did not come back', md)
+
+    def test_red_a_downgraded_row_never_repeats_a_whole_window_claim(self):
+        # The producer's "stayed ..." is not the table's fact once the row is
+        # downgraded: the rendered row says what was sampled instead.
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v018', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 2, 'ambiguous': 0,
+                          'coverage': 'complete', 'termination': 'elapsed', 'why': 'status.ready stayed true for 2m30s'})
+        # an older record: no coverage, no counts
+        h.await_('v019', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'why': 'status.ready stayed true for 2m30s'})
+        h.await_('v020', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150, 'why': 'status.ready stayed true for 2m30s'})
+        md = mt.markdown(mt.table(h.recs))
+        rows = [l for l in md.splitlines() if l.startswith('| v0')]
+        self.assertEqual(len(rows), 3)
+        for r in rows:
+            self.assertNotIn('stayed', r)
+        self.assertIn('| v018 | kept (2/150 readable) (sampled: 2 of 150 tries readable', md)
+        self.assertIn('| v019 | no evidence (the await records no readable count: no whole-window answer)', md)
+        self.assertIn('| v020 | kept (150/150 readable) (the await records no coverage: no whole-window answer)', md)
+
+    def test_a_kept_row_keeps_its_whole_window_why(self):
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v021', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150, 'ambiguous': 0,
+                          'coverage': 'complete', 'termination': 'elapsed', 'why': 'status.ready stayed true for 2m30s'})
+        self.assertIn('| v021 | kept (status.ready stayed true for 2m30s) |', mt.markdown(mt.table(h.recs)))
 
 if __name__ == '__main__':
     unittest.main()
