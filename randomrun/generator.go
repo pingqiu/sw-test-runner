@@ -276,8 +276,16 @@ func (g *Generator) Schedule() FaultSchedule {
 		return FaultSchedule{Seed: g.cfg.Seed, Events: []FaultEvent{}}
 	}
 	s, _ := schedule(g.cfg, g.m)
+	if ScheduleHook != nil {
+		s = ScheduleHook(s)
+	}
 	return s
 }
+
+// ScheduleHook, when set (a test seam; nil in a run), rewrites the fault
+// schedule a run plays (Generator.Schedule): a test places events the
+// seeded draw never does, such as two at one operation's boundary.
+var ScheduleHook func(FaultSchedule) FaultSchedule
 
 // Fault tells the generator a fault event ran: a kill puts the process down,
 // a restart brings it back. The model's state does not change (a healthy

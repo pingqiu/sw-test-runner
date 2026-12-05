@@ -814,6 +814,10 @@ func (f *faultRun) stepOpN(ctx context.Context, actx *tr.ActionContext, r Runner
 // errUnhealthy is a healthy point still false after its full wait.
 var errUnhealthy = errors.New("a healthy point still false after its full wait")
 
+// FinishHook, when set (a test seam; nil in a run), runs at the entry of a
+// fault run's end (its restart of what is down, or its last healthy point).
+var FinishHook func()
+
 // HeaderGapHook, when set (a test seam; nil in a run), runs between the
 // feed's start snapshot and the append of the run's header: a record
 // another writer appends there is not this run's. It holds no History (the
@@ -961,6 +965,9 @@ func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int
 // finish ends the run: a process still down is restarted (with its healthy
 // point); otherwise one last healthy point.
 func (f *faultRun) finish(ctx context.Context, actx *tr.ActionContext) error {
+	if FinishHook != nil {
+		FinishHook()
+	}
 	f.next = len(f.events)      // kills scheduled after the last operation do not run
 	for _, a := range f.armed { // in-operation faults that never found their operation
 		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "fault_during", Result: map[string]any{
