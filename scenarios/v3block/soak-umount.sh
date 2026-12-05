@@ -11,9 +11,14 @@
 # m0-own.sh checks it). MNT must lie inside WORK after every symlink is
 # resolved (realpath), and hold no ".." component. RECORD is the run's own
 # mount record, written right after the session's mount: "SOURCE MAJ:MIN"
-# as findmnt read them at MNT. Before every try the mount at MNT is read
-# again and must be that device: another device (a replacement mount) is
-# refused, nothing unmounted. Not mounted: nothing to do.
+# as findmnt read them at MNT. The mount at MNT is read from the kernel's
+# mount table (MOUNTINFO, default /proc/self/mountinfo), read in full and
+# parsed here: the last line whose mount point is MNT is the mount there,
+# its source and major:minor. Before every try it is read again and must
+# be that device, source AND major:minor: another (a replacement mount) is
+# refused, nothing unmounted. "Not mounted" only from a table read in full
+# and well formed that holds no line for MNT; a table that cannot be read,
+# or a malformed line, is unknown: refused, nothing unmounted.
 #
 # Each second until BOUND_SECONDS (default 30): umount, each call bounded by
 # timeout(1) at the budget left. Still busy at the bound: the holders
@@ -23,6 +28,7 @@
 # way.
 set -u
 PROC=${PROC:-/proc}
+MOUNTINFO=${MOUNTINFO:-/proc/self/mountinfo}
 work=${1:-} tok=${2:-} mnt=${3:-} rec=${4:-} bound=${5:-30}
 
 say() { echo "soak-umount: $*"; }
@@ -41,20 +47,32 @@ case "/$mnt/" in */../*) die "$mnt holds a '..' component: refused" ;; esac
 cwork=$(realpath -e -- "$work" 2> /dev/null) || die "WORK $work cannot be resolved"
 cmnt=$(realpath -e -- "$mnt" 2> /dev/null) || die "$mnt cannot be resolved"
 case "$cmnt" in "$cwork"/*) ;; *) die "$mnt resolves to $cmnt, outside WORK ($cwork): refused" ;; esac
+case "$cmnt" in *$'\n'*|*$'\t'*) die "$mnt holds a newline or a tab: refused" ;; esac
 want=$(head -n1 -- "$rec" 2> /dev/null | tr -s ' ') || true
 case "$want" in /*' '[0-9]*:[0-9]*) ;; *) die "no mount record of the session in $rec ('$want'): the mount's identity is unknown, nothing touched" ;; esac
 
 end=$(( $(date +%s) + bound ))
 left() { local l=$(( end - $(date +%s) )); [ "$l" -lt 2 ] && l=2; echo "$l"; }
+# esc PATH: the path as the mount table writes it (space and backslash
+# as octal escapes; a path with a newline or a tab is refused above). Passed
+# to awk through its environment (ENVIRON), which keeps the backslashes.
+esc() { local p=$1 b='\'; p=${p//"$b"/"${b}134"}; p=${p//' '/"${b}040"}; printf '%s' "$p"; }
 # current: the mount at the canonical mount point, "SOURCE MAJ:MIN" (exit
-# 0); exit 1 when findmnt answers that nothing is mounted there; exit 2
-# when it did not answer (within the budget left, at least 2 s) or failed
-# otherwise: unknown, never "not mounted".
+# 0); exit 1 when the table, read in full and well formed, holds no line
+# for it; exit 2 when the table cannot be read (within the budget left, at
+# least 2 s), is empty, or holds a malformed line: unknown, never "not
+# mounted".
 current() {
-  local out rc
-  out=$(timeout -k 1 "$(left)" findmnt -n -o SOURCE,MAJ:MIN --mountpoint "$cmnt" 2> /dev/null); rc=$?
+  local t out rc
+  t=$(timeout -k 1 "$(left)" cat -- "$MOUNTINFO" 2> /dev/null) || return 2
+  [ -n "$t" ] || return 2
+  out=$(printf '%s\n' "$t" | M=$(esc "$cmnt") awk '
+    { n = 0; for (i = 1; i <= NF; i++) if ($i == "-") { n = i; break }
+      if (n < 7 || NF < n + 2) { bad = 1; exit }
+      if ($5 == ENVIRON["M"]) found = $(n + 2) " " $3 }
+    END { if (bad) exit 3; if (found == "") exit 1; print found }'); rc=$?
   case $rc in
-    0) echo "$out" | head -n1 | tr -s ' ' ;;
+    0) echo "$out" ;;
     1) return 1 ;;
     *) return 2 ;;
   esac
@@ -63,7 +81,7 @@ current() {
 now=$(current); rc=$?
 case $rc in
   1) say "$cmnt not mounted: nothing to do"; exit 0 ;;
-  2) die "the mount at $cmnt cannot be read (findmnt did not answer): nothing touched" ;;
+  2) die "the mount table ($MOUNTINFO) cannot be read in full and well formed: the mount at $cmnt unknown, nothing touched" ;;
 esac
 [ "$now" = "$want" ] || die "$cmnt holds $now, not the session's $want (its record): not the session's mount, nothing touched"
 while :; do
@@ -73,7 +91,7 @@ while :; do
   now=$(current); rc=$?
   case $rc in
     1) say "$cmnt is no longer mounted"; exit 0 ;;
-    2) say "the mount at $cmnt cannot be read any more (findmnt did not answer): no more tries, no lazy unmount"; exit 1 ;;
+    2) say "the mount table cannot be read any more: the mount at $cmnt unknown, no more tries, no lazy unmount"; exit 1 ;;
   esac
   [ "$now" = "$want" ] || die "$cmnt now holds $now, not the session's $want: a replacement mount, refused (nothing more unmounted)"
 done
@@ -95,6 +113,6 @@ if [ $rc = 0 ] && [ "$now" = "$want" ]; then
     say "still busy after ${bound} s: the lazy unmount of $cmnt failed or did not answer within 5 s"
   fi
 else
-  say "still busy after ${bound} s, and the mount at $cmnt is not known to be $want any more ('${now}', findmnt exit $rc): no lazy unmount"
+  say "still busy after ${bound} s, and the mount at $cmnt is not known to be $want any more ('${now}', read $rc): no lazy unmount"
 fi
 exit 1
