@@ -2200,6 +2200,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "session.go: sessionPendingRereadSeconds const sessionPendingRereadSeconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "session.go: sessionStepTimeoutSeconds const sessionCacheTimeoutSeconds",
     "value": "300s",
     "basis": "unmeasured"
