@@ -1819,15 +1819,16 @@ func TestSessionPendingSnapshotsAreReread(t *testing.T) {
 		return out
 	}
 	has := func(trace []string, l string) bool { return slices.Contains(trace, l) }
-	// cp9 and cp10 unknown and never landed, a later HEAD transition past the
-	// generation seen before each was sent, nothing open: the listing frees
-	// their slots.
+	// cp9 and cp10 unknown and not in the listing: absence settles nothing
+	// (an unknown create can still publish), both stay reserved, no
+	// checkpoint is taken.
 	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1})
 	rr := rereads(recs)
-	if !has(trace, "snapshot cp11 ok") || !has(trace, "snapshot cp14 ok") || len(rr) != 1 {
-		t.Fatalf("absent: trace %v rereads %v: the listing frees their slots", trace, rr)
+	if has(trace, "snapshot cp11 ok") || len(rr) != 1 {
+		t.Fatalf("absent: trace %v rereads %v: absence frees no slot", trace, rr)
 	}
-	if res, _ := rr[0]["resolved"].(map[string]any); res["cp9"] != "absent" || res["cp10"] != "absent" || rr[0]["listing_complete"] != true {
+	if res, _ := rr[0]["resolved"].(map[string]any); !strings.HasPrefix(fmt.Sprint(res["cp9"]), "reserved") ||
+		!strings.HasPrefix(fmt.Sprint(res["cp10"]), "reserved") || rr[0]["listing_complete"] != true {
 		t.Fatalf("absent: the re-read record %v", rr[0])
 	}
 	// cp9 and cp10 unknown but landed: the listing names them, they count as
@@ -1903,9 +1904,11 @@ func TestSessionPendingReleasedOnlyPastItsGeneration(t *testing.T) {
 	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") {
 		t.Fatalf("no generation before: resolved %v", r)
 	}
-	// Twin: the generation advanced past both and nothing is open: freed.
+	// The generation advanced past both and nothing is open: still reserved
+	// (review round 2: the product's create is not conditional on the
+	// generation its request saw, so absence settles nothing).
 	trace, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1})
-	if r := resolved(recs); r["cp9"] != "absent" || r["cp10"] != "absent" || !slices.Contains(trace, "snapshot cp11 ok") {
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") || slices.Contains(trace, "snapshot cp11 ok") {
 		t.Fatalf("advanced: resolved %v trace %v", r, trace)
 	}
 }

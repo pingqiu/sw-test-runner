@@ -520,17 +520,12 @@ type sessionRun struct {
 	// names it and keeps it (it landed, and a name lands once). An inventory
 	// that does not name it settles nothing (it may publish later); a
 	// retention pass that named and deleted it leaves it reserved. At the
-	// cap, the pending re-read (rereadPending) settles them from a complete
-	// listing: named, live; not named, its slot freed only once HEAD's
-	// generation is past the one seen before it was sent and no snapshot
-	// activity is open (else reserved, as one a retention pass deleted).
+	// cap, the pending re-read (rereadPending) settles those a complete
+	// listing names (live); absence settles nothing, so one it does not
+	// name stays reserved, as one a retention pass deleted.
 	pending map[string]string
 	// rereadAt is when the last pending re-read began (zero: none yet).
 	rereadAt time.Time
-	// pendingGen is, per pending checkpoint, HEAD's generation the session
-	// saw before it was sent (the driver's observation before the last
-	// snapshot request of that name); none: no generation was seen.
-	pendingGen map[string]float64
 	// incomplete are the cycles that took no checkpoint (their sync not ok), by name: the sync's answer.
 	incomplete  map[string]string
 	counts      map[string]int // checkpoint outcomes, "skipped", and "capped" (skipped for the snapshot cap)
@@ -701,11 +696,11 @@ const sessionPendingRereadSeconds = 60
 // bounded by the observation's runner deadline. A complete listing settles
 // every pending name: one it names is known live (counted, and keep_last
 // may retire it: retention, or the delete fallback, as after a
-// checkpoint); one it does not name frees its slot only when it can no
-// longer land unseen: HEAD's generation past the one the session saw
-// before that checkpoint was sent (every HEAD change is conditional on
-// it), and no open snapshot activity; otherwise, or when a retention pass
-// named and deleted it, it stays reserved. An unreadable listing,
+// checkpoint); one it does not name stays reserved: absence settles
+// nothing, since the product's create can still publish a name after the
+// runner gave up on its request (the holder re-reads HEAD and commits the
+// pending name at the generation it then finds), and one a retention pass
+// named and deleted stays reserved too. An unreadable listing,
 // or no observation record of this re-read, changes nothing. Each re-read
 // is one observe record checkpoint_pending_reread: the names before it,
 // whether the listing was complete, each name resolved and how, the live
@@ -734,9 +729,6 @@ func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) 
 	to := h.NextSeq()
 	res := map[string]any{trigger: at, "pending_before": before, "listing_complete": false}
 	var listing []string
-	var listingGen float64
-	var genOK bool
-	activity := "unread"
 	switch {
 	case err != nil:
 		res["why"] = "the observation: " + err.Error()
@@ -757,17 +749,6 @@ func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) 
 			} else {
 				listing = names
 				res["listing_complete"] = true
-				if head, _ := r["head"].(map[string]any); head != nil {
-					listingGen, genOK = head["gen"].(float64)
-				}
-				if diag, _ := r["head_diag"].(map[string]any); diag != nil {
-					if a, _ := diag["activity"].(map[string]any); a != nil {
-						if k, ok := a["kind"].(string); ok && k != "" {
-							activity = k
-						}
-					}
-				}
-				res["head_gen"], res["head_activity"] = listingGen, activity
 			}
 		}
 	}
@@ -784,23 +765,12 @@ func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) 
 			case in[n]:
 				resolved[n] = "live"
 			case why == sessionNotNamed:
-				// Omitted by a complete listing: freed only when it can no
-				// longer land unseen: HEAD's generation past the one seen
-				// before it was sent (every HEAD change is conditional on
-				// it), and no open snapshot activity. Else reserved.
-				g, seen := s.pendingGen[n]
-				switch {
-				case !seen:
-					resolved[n] = "reserved: omitted, but no HEAD generation was seen before it was sent"
-				case !genOK || listingGen <= g:
-					resolved[n] = fmt.Sprintf("reserved: omitted, but HEAD's generation (%v) is not past the one seen before it was sent (%v)", listingGen, g)
-				case activity != "idle" && activity != "clean":
-					resolved[n] = "reserved: omitted, but HEAD's activity is " + activity
-				default:
-					resolved[n] = "absent"
-					delete(s.pending, n)
-					delete(s.pendingGen, n)
-				}
+				// Omitted by a complete listing: absence settles nothing.
+				// The product's create is not conditional on the
+				// generation its request saw: the holder re-reads HEAD and
+				// commits the pending name at the generation it then finds,
+				// so a request the runner gave up on can still publish.
+				resolved[n] = "reserved: omitted, but an unknown create can still publish"
 			default:
 				// A retention pass named and deleted it: a request still in
 				// flight could make it again, so it stays reserved.
@@ -922,42 +892,6 @@ func sessionAnswer(h *tr.History, from int64, verb, vol string) (map[string]any,
 		}
 	}
 	return res, found
-}
-
-// sessionGenBefore is HEAD's generation seen before the last snapshot
-// request of name on vol written from offset from on: the last
-// observation of vol (head.gen) recorded before that request. ok false
-// when there is none: no generation was seen before it was sent.
-func sessionGenBefore(h *tr.History, from int64, vol, name string) (float64, bool) {
-	f, err := os.Open(h.Path())
-	if err != nil {
-		return 0, false
-	}
-	defer f.Close()
-	if _, err := f.Seek(from, 0); err != nil {
-		return 0, false
-	}
-	var seen, gen float64
-	var have, found bool
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	for sc.Scan() {
-		var r tr.HistoryRecord
-		if json.Unmarshal(sc.Bytes(), &r) != nil || r.Volume != vol {
-			continue
-		}
-		switch {
-		case r.Kind == tr.HistoryObserve && r.Verb == randomrun.VerbObserve:
-			if head, _ := r.Result["head"].(map[string]any); head != nil {
-				if g, ok := head["gen"].(float64); ok {
-					seen, have = g, true
-				}
-			}
-		case r.Kind == tr.HistoryInvoke && r.Verb == "snapshot" && fmt.Sprint(r.Args["name"]) == name:
-			gen, found = seen, have
-		}
-	}
-	return gen, found
 }
 
 func sessionHistorySize(h *tr.History) int64 {
@@ -1158,7 +1092,6 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 		}
 		return
 	}
-	sent := sessionHistorySize(s.actx.History)
 	out, err := sessionCheckpoint(ctx, s.actx, tr.Action{Action: "v3_op_snapshot", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": name}})
 	if err != nil {
 		s.fail(fmt.Errorf("checkpoint %s: %w", name, err))
@@ -1173,17 +1106,10 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 		s.live++
 		s.own = append(s.own, name)
 	case tr.OutcomeUnknown:
-		// It may hold a slot: reserved until a typed reading names it (or
-		// proves it can no longer land: rereadPending).
+		// It may hold a slot: reserved until a typed reading names it.
 		s.live++
 		s.liveExact = false
 		s.pending[name] = sessionNotNamed
-		if g, ok := sessionGenBefore(s.actx.History, sent, s.c.volume, name); ok {
-			if s.pendingGen == nil {
-				s.pendingGen = map[string]float64{}
-			}
-			s.pendingGen[name] = g
-		}
 	}
 	// keep_last counts the snapshots known live: a pending reservation holds
 	// its slot against the cap, but never makes the driver delete a known one.
