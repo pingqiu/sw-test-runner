@@ -572,19 +572,40 @@ func sessionOutcome(code int, err error, wall, bound time.Duration) (string, str
 
 // guest runs one guest command from the mount under timeout(1) at bound,
 // its output into its log, and records it as one session_step.
+//
+// The command is its own session and process group (sessionGroupCmd), its
+// id written to its .pgid receipt before it starts, so its processes are
+// the step's own. When the step's context ends while it runs (the run
+// stopped, or the step's own bound), the shell that waited for it is
+// killed and the group outlives it: the step then ends that group by its
+// recorded id, members counted by session and group id both, TERM, a
+// grace, KILL, and joins it (goTestEndGroup, under a context of its own)
+// before it returns, so nothing of the command still holds the mount. The
+// group's end is recorded with the step (group).
 func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, words []string, bound time.Duration, extra map[string]any) (string, error) {
 	idx, log, cmd := s.command(name, round, words, bound, nil)
+	base := fmt.Sprintf("%s/groups/%04d-%s", s.c.logDir, idx, name)
 	h := s.actx.History
 	wctx, cancel := context.WithTimeout(ctx, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond)
 	start, wall := h.Now(), time.Now()
-	_, stderr, code, err := s.node.RunRoot(wctx, cmd)
+	_, stderr, code, err := s.node.RunRoot(wctx, sessionGroupCmd(base, cmd))
 	end := h.Now()
 	cancel()
+	var group map[string]any
+	if err != nil {
+		eg, gerr := goTestEndGroup(context.WithoutCancel(ctx), sessionRootNode{s.node}, base, sessionKillAfterSeconds)
+		group = map[string]any{"pgid": eg.PGID, "state": eg.State, "signaled": eg.Signaled, "left_after_kill": eg.After, "receipt": eg.File}
+		if gerr != nil {
+			group["error"] = gerr.Error()
+		}
+		end = h.Now()
+	}
 	outcome, detail := sessionOutcome(code, err, time.Duration(end-start), bound)
 	res := map[string]any{"kind": kind, "name": name, "round": round, "index": idx, "outcome": outcome, "exit": code,
 		"start_mono_ns": start, "end_mono_ns": end, "wall_ns": end - start, "timeout_seconds": int(bound / sessionSecond), "log": log}
 	if err != nil {
 		res["exit"] = nil
+		res["group"] = group
 	}
 	if detail != "" {
 		res["detail"] = detail
@@ -600,6 +621,37 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 		return "", err
 	}
 	return outcome, nil
+}
+
+// sessionGroupCmd runs cmd as its own session and process group, as a
+// v3_op_go_test run is (goTestOneRun): the shell creates base.launch, then
+// setsid starts the group's leader in a background job (not a group
+// leader, so setsid does not fork); the leader writes its own pid to
+// base.pgid (no member exists before its id is on disk), then, unless
+// base.cancel is there (a cleanup came first: it appends "ended: cancelled
+// before start" and starts nothing), execs the command. When the command
+// has exited, the group's members still alive are ended by group id
+// (goTestGroupCleanup) and "ended" appended to base.pgid. The answer is
+// the command's exit status.
+func sessionGroupCmd(base, cmd string) string {
+	pgid := shellQuote(base + ".pgid")
+	leader := "{ echo $$ >" + pgid + "; } || exit " + strconv.Itoa(goTestReceiptFailedExit) +
+		"; if [ -e " + shellQuote(base+".cancel") + " ]; then echo 'ended: cancelled before start' >>" + pgid +
+		"; exit 0; fi; exec sh -c " + shellQuote(cmd)
+	return "{ mkdir -p " + shellQuote(dirOf(base)) + " && : >" + shellQuote(base+".launch") + "; } && { setsid sh -c " + shellQuote(leader) +
+		" </dev/null & p=$!; wait $p; rc=$?; " + goTestGroupCleanup("$p", sessionKillAfterSeconds) +
+		" [ $m -eq 0 ] && echo ended >>" + pgid + "; exit $rc; }"
+}
+
+// sessionRootNode runs every command as root (the guest's group is root's
+// when the guest runs as root).
+type sessionRootNode struct{ n runner }
+
+func (r sessionRootNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	return r.n.RunRoot(ctx, cmd)
+}
+func (r sessionRootNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return r.n.RunRoot(ctx, cmd)
 }
 
 // command is one guest command from the mount under timeout(1) at bound,
