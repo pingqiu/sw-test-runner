@@ -167,6 +167,11 @@ var (
 	sessionRetain = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		return driven("v3_op_retain")(ctx, actx, act)
 	}
+	// sessionObserve is the typed re-read of the volume (its HEAD's snapshot
+	// listing): the declared v3_op_observe.
+	sessionObserve = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		return driven("v3_op_observe")(ctx, actx, act)
+	}
 	// sessionTicks is the every-mode clock: a tick each d.
 	sessionTicks = func(d time.Duration) (<-chan time.Time, func()) {
 		t := time.NewTicker(d)

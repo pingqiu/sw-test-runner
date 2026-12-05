@@ -156,6 +156,7 @@ type sessionFakes struct {
 	policy        string              // the policy's outcome (ok when "")
 	initial       []string
 	noObservation bool
+	observe       []string // per re-read: ok (HEAD's listing) or unreadable
 	hold          map[string]chan struct{}
 	called        chan string
 
@@ -195,10 +196,25 @@ func sessionPick(l []string, i int) string {
 func (f *sessionFakes) install(t *testing.T) {
 	t.Helper()
 	f.calls, f.head = map[string]int{}, append([]string{}, f.initial...)
-	prev := []tr.ActionHandlerFunc{sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain}
+	prev := []tr.ActionHandlerFunc{sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain, sessionObserve}
 	t.Cleanup(func() {
-		sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain = prev[0], prev[1], prev[2], prev[3]
+		sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain, sessionObserve = prev[0], prev[1], prev[2], prev[3], prev[4]
 	})
+	// The re-read: an observation of the volume recording HEAD's snapshots,
+	// or its listing unreadable.
+	sessionObserve = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		res := map[string]any{"snapshots_error": "chunk show: HEAD unreadable"}
+		if sessionPick(f.observe, f.nth("observe")) != "unreadable" {
+			f.mu.Lock()
+			snaps := []any{}
+			for _, n := range f.head {
+				snaps = append(snaps, n)
+			}
+			f.mu.Unlock()
+			res = map[string]any{"snapshots": snaps}
+		}
+		return map[string]string{"value": tr.OutcomeOK}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"], Result: res})
+	}
 	sessionCheckpoint = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		name := act.Params["name"]
 		return f.record(actx, "snapshot", act, map[string]any{"name": name}, func() (string, map[string]any) {
@@ -1732,5 +1748,62 @@ func TestSoak24hSessionBoundsFit(t *testing.T) {
 	}
 	if s.Timeout.Duration < stepTimeout+time.Hour {
 		t.Fatalf("the scenario's timeout %v leaves under an hour beside the session step's %v", s.Timeout.Duration, stepTimeout)
+	}
+}
+
+// Snapshots that answered unknown hold their slots only until a typed
+// reading names them: at the cap with names pending, the session re-reads
+// the volume's snapshot listing (at most once a minute) before it skips.
+// A pending name the complete listing shows is known live (and keep_last
+// may retire it); one a complete listing does not show frees its slot; an
+// unreadable listing changes nothing. Each re-read is one observe record
+// checkpoint_pending_reread. Two unknown snapshots at the cap no longer
+// stop checkpointing for good.
+func TestSessionPendingSnapshotsAreReread(t *testing.T) {
+	steps := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l m n", "rounds": "0", "keep_last": "8"})
+	run := func(f *sessionFakes) ([]string, []tr.HistoryRecord) {
+		_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sessionTrace(recs, false), recs
+	}
+	rereads := func(recs []tr.HistoryRecord) []map[string]any {
+		var out []map[string]any
+		for _, r := range recs {
+			if r.Verb == "checkpoint_pending_reread" {
+				out = append(out, r.Result)
+			}
+		}
+		return out
+	}
+	has := func(trace []string, l string) bool { return slices.Contains(trace, l) }
+	// cp9 and cp10 unknown and never landed: the listing proves them absent.
+	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}})
+	rr := rereads(recs)
+	if !has(trace, "snapshot cp11 ok") || !has(trace, "snapshot cp14 ok") || len(rr) != 1 {
+		t.Fatalf("absent: trace %v rereads %v: the listing frees their slots", trace, rr)
+	}
+	if res, _ := rr[0]["resolved"].(map[string]any); res["cp9"] != "absent" || res["cp10"] != "absent" || rr[0]["listing_complete"] != true {
+		t.Fatalf("absent: the re-read record %v", rr[0])
+	}
+	// cp9 and cp10 unknown but landed: the listing names them, they count as
+	// known live, and keep_last retires down to 8 before cp11.
+	trace, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {"landed"}, "cp10": {"landed"}}})
+	rr = rereads(recs)
+	if !has(trace, "snapshot cp11 ok") || len(rr) != 1 {
+		t.Fatalf("landed: trace %v rereads %v", trace, rr)
+	}
+	if res, _ := rr[0]["resolved"].(map[string]any); res["cp9"] != "live" || res["cp10"] != "live" {
+		t.Fatalf("landed: the re-read record %v", rr[0])
+	}
+	// An unreadable listing changes nothing, recorded: still at the cap.
+	trace, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, observe: []string{"unreadable"}})
+	rr = rereads(recs)
+	if has(trace, "snapshot cp11 ok") || len(rr) != 1 || rr[0]["listing_complete"] != false || rr[0]["why"] == nil {
+		t.Fatalf("unreadable: trace %v rereads %v", trace, rr)
+	}
+	if end := sessionLast(t, recs, "session_end"); end["skipped_snapshot_cap"] != float64(4) {
+		t.Fatalf("unreadable: end %v", end)
 	}
 }
