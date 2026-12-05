@@ -207,3 +207,51 @@ func TestMasterRestartScaleNamesAndPlanOffline(t *testing.T) {
 		t.Error("write_blocks above durable_blocks was taken")
 	}
 }
+
+// ephemeralLow is the low end of Linux's default ephemeral port range
+// (net.ipv4.ip_local_port_range 32768 60999): a listener there can collide
+// with any outgoing connection's local port, and the preflight refuses it.
+const ephemeralLow = 32768
+
+// At the scenario's default port_base, every port the run plans at
+// declared 999 (the holders up to P+10*999+7 and the gRPC ports P+10000..
+// P+10002) stays below the default ephemeral range. Red control: the first
+// default, 23000, reaches 33002 (the live run's preflight refused it). The
+// header keeps the prediction and states the measured result beside it, and
+// names the second product input.
+func TestMasterRestartScaleDefaultPortsBelowTheEphemeralRange(t *testing.T) {
+	s, err := tr.ParseFile(masterRestartScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := strconv.Atoi(s.Env["port_base"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	actx := &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	if _, err := v3RunPlan(t.Context(), actx, tr.Action{Params: map[string]string{"port_base": s.Env["port_base"], "volumes": strings.Join(mrNames(999), " "), "listen_volumes": strings.Join(mrNames(8), " "), "run_tag": "mr"}}); err != nil {
+		t.Fatal(err)
+	}
+	top := max(pb+10*999+7, pb+10002)
+	for _, row := range strings.Fields(actx.Vars["listeners"]) {
+		p, _ := strconv.Atoi(row[strings.LastIndex(row, "/")+1:])
+		top = max(top, p)
+	}
+	if top >= ephemeralLow {
+		t.Fatalf("port_base %d: the run's highest port %d is in the default ephemeral range (from %d)", pb, top, ephemeralLow)
+	}
+	raw, err := os.ReadFile(masterRestartScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"# Prediction, stated before any run: at declared 999, all 8 holders fence\n# 20 to 30 s after the stop.",
+		"# Measured, beside the prediction:",
+		"all 8 fenced 12 to 20 s after the stop",
+		"-env product_src=/path/seaweed-block-at-9bc36b68",
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("the header does not say %q", want)
+		}
+	}
+}

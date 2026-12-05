@@ -92,5 +92,40 @@ class Table(unittest.TestCase):
         self.assertIn('does not answer', t['restart']['detail'])
 
 
+    def test_a_holder_that_stopped_answering_is_not_answering_with_its_exit(self):
+        h = Hist()
+        h.op('kill', 100 * S, 101 * S, 'ok')
+        a = h.ready('v004', 114 * S, True)
+        b = h.add(kind='observe', verb='ready', volume='v004', from_mono_ns=115 * S, mono_ns=116 * S,
+                  result={'status': {'answered': False, 'ready': False, 'not_ready_reason': None, 'error': 'Connection refused'}})
+        h.add(kind='observe', verb='unit_restart', mono_ns=131 * S,
+              result={'volume': 'v004', 'exit_status': 75, 'exited_ms_before': 15500, 'restart_sec': 5})
+        h.await_('v004', {'outcome': 'ok', 'from': 'true', 'to': 'false',
+                          'change': {'first': ref(h, b), 'last_before': ref(h, a)}})
+        v = mt.table(h.recs)['volumes'][0]
+        self.assertEqual(v['reason'], 'not answering; exited status 75 (unit_restart seq 4, about 15.5 s after the stop)')
+        self.assertIn('| v004 | yes | (13.9, 16.0] | not answering; exited status 75', mt.markdown(mt.table(h.recs)))
+
+    def test_red_not_answering_without_an_exit_record_says_so_alone(self):
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        a = h.ready('v005', 10 * S, True)
+        b = h.add(kind='observe', verb='ready', volume='v005', from_mono_ns=11 * S, mono_ns=12 * S,
+                  result={'status': {'answered': False, 'ready': False, 'not_ready_reason': None}})
+        # A unit_restart of another volume, and one of v005 BEFORE the fence: neither is its exit.
+        h.add(kind='observe', verb='unit_restart', mono_ns=13 * S, result={'volume': 'v006', 'exit_status': 75, 'exited_ms_before': 100})
+        h.await_('v005', {'outcome': 'ok', 'from': 'true', 'to': 'false',
+                          'change': {'first': ref(h, b), 'last_before': ref(h, a)}})
+        self.assertEqual(mt.table(h.recs)['volumes'][0]['reason'], 'not answering')
+
+    def test_a_holder_that_answers_not_ready_gives_its_reason(self):
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        a = h.ready('v006', 10 * S, True)
+        b = h.ready('v006', 12 * S, False, 'lease_not_held')
+        h.await_('v006', {'outcome': 'ok', 'from': 'true', 'to': 'false',
+                          'change': {'first': ref(h, b), 'last_before': ref(h, a)}})
+        self.assertEqual(mt.table(h.recs)['volumes'][0]['reason'], 'lease_not_held')
+
 if __name__ == '__main__':
     unittest.main()
