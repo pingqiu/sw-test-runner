@@ -14,7 +14,16 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 HARNESS="${TESTOPS_BLOCK_HARNESS:-/mnt/smb/work/share/testops/harness/block}"
-SCENARIO="${TESTOPS_BLOCK_SCENARIO:-$HARNESS/testops/scenarios/helm-single-node-first-volume-chain.yaml}"
+# The scenario is named by the caller: no default (the gate's scenario is no longer in the product tree).
+SCENARIO="${TESTOPS_BLOCK_SCENARIO:-}"
+if [[ -z "$SCENARIO" ]]; then
+  echo "ERROR: TESTOPS_BLOCK_SCENARIO is not set: name the block gate's scenario file" >&2
+  exit 2
+fi
+if [[ ! -f "$SCENARIO" || ! -r "$SCENARIO" ]]; then
+  echo "ERROR: TESTOPS_BLOCK_SCENARIO=$SCENARIO is not a readable file" >&2
+  exit 2
+fi
 RESULTS_DIR="${TESTOPS_RESULTS_DIR:-/mnt/smb/work/share/testops/results/block-ci}"
 PRODUCT_ROOT="${TESTOPS_BLOCK_PRODUCT_ROOT:-/tmp/seaweed_block}"
 REF="${TESTOPS_MONO_REF:-${TESTOPS_REF:-sha-28a99ce4f644}}"   # published sw-block image tag

@@ -1,4 +1,4 @@
-# V3 iSCSI OS-initiator fio smoke (Test 2 of iscsi-p2-p3-lab-validation.md).
+# V3 iSCSI OS-initiator fio smoke (Test 2 of iscsi-p2-p3-lab-validation.md, a lab note no longer in the product tree).
 #
 # v0 scenario: uses ONLY actions registered in the framework today.
 # Per-iteration loop is expressed via Phase.Repeat=1 (single iteration);

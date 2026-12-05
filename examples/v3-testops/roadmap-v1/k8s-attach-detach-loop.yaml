@@ -6,7 +6,6 @@ metadata:
   product: seaweed-block
   tier: TierK8s
   tags: [k8s, p3, alpha, attach-detach]
-  qa_assignment: internal/docs/qa-assignments/iscsi-p2-p3-lab-validation.md#test-4
 
 env:
   product_root: "{{required \"product_root\"}}"

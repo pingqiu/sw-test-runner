@@ -1,4 +1,4 @@
-# V3 K8s alpha fio smoke (Test 3 of iscsi-p2-p3-lab-validation.md).
+# V3 K8s alpha fio smoke (Test 3 of iscsi-p2-p3-lab-validation.md, a lab note no longer in the product tree).
 #
 # v0 scenario: uses ONLY actions registered today. The image-build and
 # k3s-import steps are still done by scripts/build-alpha-images.sh
