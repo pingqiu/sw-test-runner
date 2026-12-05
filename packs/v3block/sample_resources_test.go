@@ -50,6 +50,9 @@ type sampleNode struct {
 	fsBlock string
 	dirs    map[string]string // volume name -> listDirs answer (JSON)
 	files   map[string]string // store dir -> listFiles answer (JSON)
+	// The store's capacity reads: the weed master's /dir/status, du -sb of
+	// the store's directory, and its filesystem's free bytes (df -P -B1).
+	storeStatus, storeUsed, storeFree string
 }
 
 func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
@@ -83,6 +86,15 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 			return "", "find: '/w/master/authority': No such file or directory", 1, nil
 		}
 		return n.authority, "", 0, nil
+	case strings.Contains(cmd, "/dir/status"):
+		if n.storeStatus == "" {
+			return "", "curl: (7) Failed to connect", 7, nil
+		}
+		return n.storeStatus, "", 0, nil
+	case strings.HasPrefix(cmd, "du -sb "):
+		return n.storeUsed + "\t/w/weed/v\n", "", 0, nil
+	case strings.HasPrefix(cmd, "df -P -B1 "):
+		return "Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/root 300000000000 1 " + n.storeFree + " 1% /\n", "", 0, nil
 	case strings.HasPrefix(cmd, "cat "):
 		if n.ledgerFail {
 			return "", "cat: /w/owned: Permission denied", 1, nil
