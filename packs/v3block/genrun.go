@@ -22,6 +22,7 @@ package v3block
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,6 +126,23 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	// The cut host's volumes: the run plan's cut_volumes (the topology's).
 	cfg.NetCutVolumes = strings.Fields(opParam(act, actx, "cut_volumes"))
 	cfg.Spares = strings.Fields(opParam(act, actx, "spares"))
+	if v := strings.TrimSpace(opParam(act, actx, "store_floor_disk_gib")); v != "" {
+		f, perr := strconv.ParseFloat(v, 64)
+		if perr != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+			return cfg, fmt.Errorf("v3_gen_run: store_floor_disk_gib %q is not a finite number of 0 or more", v)
+		}
+		cfg.StoreFloorDiskGiB = f
+	}
+	// The run's store: its samples, and only its, stop the run.
+	cfg.StoreMaster = strings.TrimSpace(opParam(act, actx, "weed_master"))
+	cfg.StoreDir = strings.TrimSpace(opParam(act, actx, "store_dir"))
+	if v := strings.TrimSpace(opParam(act, actx, "store_unread_stop")); v != "" {
+		k, perr := strconv.Atoi(v)
+		if perr != nil || k < 0 {
+			return cfg, fmt.Errorf("v3_gen_run: store_unread_stop %q", v)
+		}
+		cfg.StoreUnreadStop = k
+	}
 	return cfg, nil
 }
 

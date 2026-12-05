@@ -2090,6 +2090,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "capacity.go: capReadSeconds const capReadSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity.go: v3CapacityPreflight 6 * capReadSeconds * time.Second",
+    "value": "1m0s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "sample_resources.go: (*sampler).endpoints string -m curl -fsS -m 10",
     "value": "10s",
     "basis": "unmeasured"
