@@ -175,7 +175,8 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	}
 	until := strings.Fields(get("until"))
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
-		client: get("client"), slots: newSlotMap(), cur: names, master: get("master"), masterName: get("master_name"), authorityDirs: strings.Fields(get("authority_dirs"))}
+		client: get("client"), slots: newSlotMap(), cur: names, master: get("master"), masterName: get("master_name"), authorityDirs: strings.Fields(get("authority_dirs")),
+		weedMaster: get("weed_master"), storeDir: get("store_dir")}
 	if s.masterName == "" {
 		s.masterName = "blockmaster"
 	}
@@ -334,6 +335,7 @@ type sampler struct {
 	client                   string
 	expected                 []sampleHolder // the holders the last read of the ledger named
 	slots                    *slotMap       // the generator's pool slots (gen_slot records)
+	weedMaster, storeDir     string         // the store sample's reads ("": none)
 	cur                      []string       // this sweep's volumes (names, each slot's by its occupant)
 	slotOf                   map[string]int // this sweep's volumes: the slot each occupies
 	// The blockmaster: its address (its listener), its name in the
@@ -580,7 +582,64 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 			return err
 		}
 	}
+	if s.weedMaster != "" && s.storeDir != "" {
+		if err := s.observe("", s.storeCapacity(ctx, tick, spent)); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// storeFields are a store sample's values: each present, or null with its
+// why in absent.
+var storeFields = []string{"max_volumes", "free_volumes", "writable_volumes", "used_bytes", "disk_free_bytes"}
+
+// storeCapacity is the sweep's store sample (kind store): the weed
+// master's volume slots, the free ones and the writable volumes
+// (/dir/status), the store directory's bytes used (du -sb) and its
+// filesystem's free bytes (df -P -B1). active when every value was read,
+// unread otherwise (the values not read null, each with why). v3_gen_run
+// stops on it (gen.go storeCapacity).
+func (s *sampler) storeCapacity(ctx context.Context, tick int, spent string) map[string]any {
+	res := map[string]any{"kind": "store", "tick": tick, "weed_master": s.weedMaster, "store_dir": s.storeDir}
+	absent := map[string]any{}
+	for _, k := range storeFields {
+		res[k], absent[k] = nil, spent
+	}
+	node := sampleBounded{s: s, inner: s.node}
+	if ctx.Err() == nil {
+		if st, why := readStore(ctx, node, s.weedMaster); why != "" {
+			absent["max_volumes"], absent["free_volumes"], absent["writable_volumes"] = why, why, why
+		} else {
+			res["max_volumes"], res["free_volumes"], res["writable_volumes"] = st.Max, st.Free, st.Writable
+			delete(absent, "max_volumes")
+			delete(absent, "free_volumes")
+			delete(absent, "writable_volumes")
+		}
+		out, stderr, code, err := node.Run(ctx, "du -sb "+shellQuote(s.storeDir))
+		if f := strings.Fields(out); err == nil && code == 0 && len(f) >= 1 {
+			if n, perr := strconv.ParseInt(f[0], 10, 64); perr == nil {
+				res["used_bytes"] = n
+				delete(absent, "used_bytes")
+			} else {
+				absent["used_bytes"] = fmt.Sprintf("du %s: %q", s.storeDir, f[0])
+			}
+		} else {
+			absent["used_bytes"] = fmt.Sprintf("du %s: exit %d %v %s", s.storeDir, code, err, firstLine(stderr))
+		}
+		if _, free, why := dfFree(ctx, node, s.storeDir); why != "" {
+			absent["disk_free_bytes"] = why
+		} else {
+			res["disk_free_bytes"] = free
+			delete(absent, "disk_free_bytes")
+		}
+	}
+	res["state"] = "active"
+	if len(absent) > 0 {
+		res["state"] = "unread"
+		res["absent"] = absent
+	}
+	return res
 }
 
 // masterFields are a master sample's values: each present, or null with

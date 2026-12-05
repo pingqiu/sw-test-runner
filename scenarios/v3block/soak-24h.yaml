@@ -7,6 +7,14 @@
 # snapshots and maintenance pass off, ext4 (inode tables and journal written
 # at mkfs), mounted, cut once.
 #
+# Capacity: every bounded resource the run consumes has a declared budget
+# (its projection x 1.5, in env below), and phase capacity refuses the run
+# before anything consumes them when a capacity read on the host is below
+# its budget (v3_capacity_preflight), each budget derived again from the
+# run's own params. gen_ops bounds the store: the filesystem of the work
+# directory (work_prefix: the store, the holders' files, the logs) needs
+# 460.4 GiB free, and the results' 18 GiB.
+#
 # Phase soak runs three actions in parallel (the engine starts them together
 # and waits for all; it never stops one for another):
 #   - v3_gen_run: the M2 seeded random run on the pool with every M2 fault
@@ -71,12 +79,22 @@ env:
   # The generator: M2's, sized for 24 h.
   gen_seed: "1"
   checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"
-  # The generator lasts the whole soak: gen_seconds (its planned duration,
-  # the session's plan_seconds) or gen_ops, whichever comes first, ends it.
-  # A planned stop lets the operation in progress finish and ends the run
-  # ok, "planned duration" in gen_coverage.
+  # The generator: gen_seconds (its planned duration, the session's
+  # plan_seconds) or gen_ops (its hard cap on drawn operations), whichever
+  # comes first, ends it; a planned stop lets the operation in progress
+  # finish and ends the run ok, "planned duration" in gen_coverage. gen_ops
+  # is the envelope every speed-tied budget is bound by (the capacity
+  # budgets below): 72000, the most whose store budget x 1.5 and the work
+  # directory's fit the work disk (work_disk_free_gib), rounded down.
+  #   - At the speed soak 2 measured on this mix (ops_per_hour, 1940 an
+  #     hour) 24 h makes 46560 operations: gen_seconds ends the generator
+  #     (72000 is 1.5 times that, TestSoak24hPredictedSpareUse holds 1.25).
+  #   - At the faster speed of the rc4c run (4470 an hour) gen_ops ends it
+  #     first, after about 16 h: the last 8 h of the session run without the
+  #     generator's load, and by the load-matched rule RG judges the pool's
+  #     holders UNKNOWN in that late window, not PASS.
   gen_seconds: "86400"
-  gen_ops: "135000"
+  gen_ops: "72000"
   # The soak's operation mix (shares of run time): the operations that use
   # names up rare (stop 1, create 1, restore 1, delete 2: a stopped volume
   # is never attached again, so a stop ends its name), moves kept near the
@@ -84,52 +102,37 @@ env:
   # after, and a second move ends it), snapshots under their deletes (40
   # and 80, so no volume reaches the eleventh snapshot, whose answer takes
   # it out), and the rest reads, writes and attaches (320, 400, 160).
-  #
-  # Rates, from seeded dry runs of this generator (this pool, these spares,
-  # gen_blocks, this mix, no faults) against the generator tests' fake
-  # product, in modeled hours (the operations' costs):
-  #   - per modeled hour: about 1700 drawn operations (default mix 814),
-  #     1.80 moves (default 1.98: 0.91 of it), about 1.0 to 1.25 names lost
-  #     (default about 25); kills and master outages per hour are the
-  #     rc4c run's (faults and fault_master_outage below);
-  #   - at the cost table's planning rate (41000 in 24 h on the default
-  #     mix: a real hour 2.1 modeled hours): about 3600 drawn an hour, 2.1
-  #     to 2.6 names (spares) an hour, 51 to 63 by hour 24;
-  #   - at the rc4c run's real speed (1679 operations in 47 min on the
-  #     default mix: a real hour 2.6 modeled hours): about 4500 drawn an
-  #     hour, about 107000 in 24 h, 69 to 78 names lost by hour 24 (59% to
-  #     67% of 117; TestSoak24hPredictedSpareUse holds five seeds at or
-  #     below 87, 75%), about 3 an hour; the spares do not run out within
-  #     24 h (88 to 112 lost by gen_ops, 135000, near hour 30).
-  # gen_ops is 1.25 times the 24 h count at the real speed, so the planned
-  # duration ends the generator even at that speed and the late window
-  # keeps its fault load. The fake loses names faster than the product did
-  # (32 names in about 1000 to 1400 proposals against 1679 operations in
-  # the rc4c run), so the spare use is a bound from above; the faults' own
-  # unknown outcomes are not in the dry run.
+  # Per modeled hour (the operations' costs) in seeded dry runs of this
+  # generator against the generator tests' fake product: about 1700 drawn
+  # operations (default mix 814) and 1.80 moves (default 1.98: 0.91 of it).
+  # The fake loses names faster than the product did (32 names in about
+  # 1000 to 1400 proposals against 1679 operations in the rc4c run), so the
+  # names budget below is a bound from above; the faults' own unknown
+  # outcomes are not in the dry run.
   gen_weights: "v3_op_attach=160 v3_op_create=1 v3_op_delete=2 v3_op_move=32 v3_op_read=320 v3_op_restore=1 v3_op_snapshot=40 v3_op_snapshot_delete=80 v3_op_stop=1 v3_op_write=400"
   gen_blocks: "16"
   nightly_seed: ""
   # The fault load per hour stays the rc4c run's (the default mix, faults
   # 0.05, fault_master_outage 0.02). The rates are per operation, the soak's
-  # mix draws about 2.1 times the operations an hour, and the schedule is
-  # not linear in its rate (a kill's whole interval to its restart holds no
+  # mix draws about twice the operations an hour, and the schedule is not
+  # linear in its rate (a kill's whole interval to its restart holds no
   # other kill, an outage falls outside every kill's interval, and a fault
   # fires after a proposal, forced ones included), so the rates are tuned
   # on the real schedule: TestSoak24hKeepsTheFaultLoadPerHour plays the
   # schedule the generator draws over a dry run's proposals and modeled
-  # time (three seeds; a kill counts when a holder serves, an outage when a
-  # volume serves). Measured, per modeled hour: holder kills 31.4 against
-  # the default's 31.1 (1.01), master outages 11.9 against 11.8 (1.00); at
-  # the rc4c run's speed (2.67 modeled hours a real hour) about 84 kills
-  # and 32 outages a real hour, the default's 83 and 32. The schedule runs
-  # to about 135000 proposals, past the 105000 to 116000 the soak reaches
-  # in 24 h at that speed, with 40 to 56 faults in its last modeled hour.
-  faults: "0.022"
+  # time, three seeds, over the 46560 operations 24 h makes at the measured
+  # speed (a kill counts when a holder serves, an outage when a volume
+  # serves). Measured, per modeled hour: holder kills 30.3 against the
+  # default's 31.1 (0.98), master outages 11.3 against 11.8 (0.95). In real
+  # hours these follow each run's own speed: at soak 2's measured speed (34
+  # modeled hours in 24 h) about 44 kills and 16 outages an hour. The
+  # schedule runs to about 72000 proposals, past the 46560 of 24 h at that
+  # speed, with 52 to 67 faults in the last 24th of that window.
+  faults: "0.030"
   fault_processes: "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:3"
   fault_restart_within: "20"
   fault_healthy_wait: "95"
-  fault_master_outage: "0.0084"
+  fault_master_outage: "0.0112"
   fault_during: "v3_op_write v3_op_snapshot"
   fault_store: "weed-filer"
   fault_store_action: "v3_op_snapshot"
@@ -148,6 +151,77 @@ env:
   # slot's current occupant by the generator's gen_slot records: a sweep
   # samples 33 volumes and their holders.
   gen_spares: "117"
+  # Capacity budgets. Every bounded resource the run consumes has a budget:
+  # its projection (rate an hour x gen_seconds, plus a fixed part) times 1.5
+  # (TestSoak24hDeclaresItsCapacityBudgets). v3_capacity_preflight reads
+  # the real capacities before the generator starts and refuses the run
+  # when any is below its budget; the sampler records the store's capacity
+  # each sweep, and v3_gen_run ends "store capacity" when the store is out
+  # of writable volumes or its filesystem below store_floor_disk_gib.
+  #
+  # The speed-tied budgets are per drawn operation, bound by gen_ops (the
+  # run's hard cap, whatever its speed); the time-tied ones by gen_seconds.
+  # v3_capacity_preflight derives every budget again from these params and
+  # refuses a declared one below it (a heavier, longer or byte-hungrier run
+  # is never admitted under an unchanged budget).
+  #   - store bytes: 4.1 MiB a drawn operation: soak 2's 7.4 GiB an hour of
+  #     live chunk objects (16 GiB in about 2.2 h: 4 KiB guest writes stored
+  #     as chunk objects, snapshots and restores keeping theirs) at its 1940
+  #     operations an hour is 3.906 MiB an operation, x 1.05 for the forced
+  #     operations a drawn one brings (the dry runs: 1.01; a fault run's
+  #     resolutions and outage writes more); x 72000 = 288.3 GiB, x 1.5 =
+  #     432.4, so 432.5 GiB. The weed store holds weed_max_volumes volumes
+  #     of weed_size_limit_mb: 440 x 1024 MB;
+  ops_per_hour: "1940"
+  store_mib_per_op: "4.1"
+  budget_store_gib: "432.5"
+  weed_size_limit_mb: "1024"
+  weed_max_volumes: "440"
+  #   - weed volumes: the store budget in 1024 MB volumes, 433 of the 440
+  #     slots;
+  budget_weed_volumes: "433"
+  #   - names: 0.0008 a drawn operation: five seeded dry runs lose at most
+  #     56 by the 75000th (the budget test re-runs them at gen_ops); x 72000
+  #     = 57.6, x 1.5 = 86.4, so 87, within the 117 spares (at the measured
+  #     speed 24 h loses at most 40);
+  names_per_op: "0.0008"
+  budget_names: "87"
+  #   - the work directory (with the store, on the filesystem that holds
+  #     work_prefix): the logs, assumed 0.4 GiB an hour (not measured: the
+  #     capacity sampler's free bytes measure it in the run), and the
+  #     holders' local stores, a fixed 9 GiB at most (every name's two hosts
+  #     at 16 MiB, durable_blocks 4096 x 4 KiB, 149 names: 4.7 GiB, and the
+  #     session volume's 4 GiB); (0.4 x 24 + 9) x 1.5 = 27.9 GiB;
+  rate_local_gib_per_hour: "0.4"
+  fixed_local_gib: "9"
+  budget_local_gib: "27.9"
+  #   - the results (the bundle: the history, and the logs the judge
+  #     collects), on their own filesystem: the history assumed 0.1 GiB an
+  #     hour and the collected logs 0.4; 0.5 x 24 x 1.5 = 18 GiB;
+  rate_results_gib_per_hour: "0.5"
+  budget_results_gib: "18"
+  #   - the disks: each filesystem (by its st_dev) against the budgets on it
+  #     together: the store and the work directory 460.4 GiB on
+  #     work_prefix's filesystem, which gen_ops is sized for
+  #     (work_disk_free_gib: the data disk's 478 GiB); the results 18 GiB on
+  #     theirs;
+  work_disk_free_gib: "478"
+  #   - open files: a holder's peak, assumed 128 (not measured; the RG
+  #     samples measure it), x 1.5 = 192 against the open-file limit the
+  #     runner's processes inherit; the weed volume server's, two files a
+  #     volume slot and 256 connections, 2 x 440 + 256 = 1136, x 1.5 = 1704
+  #     against its own limit (the store step raises its soft limit to the
+  #     hard one).
+  peak_fds_holder: "128"
+  budget_fds_holder: "192"
+  peak_fds_weed: "1136"
+  budget_fds_weed: "1704"
+  # The store's floor: the generator stops when its filesystem has less free.
+  store_floor_disk_gib: "10"
+  # A store the sampler cannot read is not a store with room: that many
+  # store samples in a row not read stop the generator, "store capacity
+  # unknown" (three sweeps: three minutes).
+  store_unread_stop: "3"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -286,13 +360,17 @@ phases:
         env.VG: "{{ weed_volume_grpc_port }}"
         env.FP: "{{ weed_filer_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
+        env.WMAX: "{{ weed_max_volumes }}"
+        env.WLIMIT: "{{ weed_size_limit_mb }}"
         cmd: |
           set -eu
           [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
           mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
           "$WEED" version > "$WORK/weed.version"
-          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
-          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64
+          # The store's open files: the soft limit up to the hard one (the preflight checks it).
+          ulimit -n "$(ulimit -Hn)"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$WLIMIT -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$WMAX
           bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
           for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/soak-probe/" >/dev/null && exit 0; sleep 0.5; done
           echo "filer never accepted a write" >&2; exit 1
@@ -327,6 +405,34 @@ phases:
             --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
 
   # The session's volume, its filesystem, and the first cut (what mkfs wrote).
+  # The capacities against the budgets, before anything consumes them:
+  # refused (the run stops here) when any is below its budget.
+  - name: capacity
+    actions:
+      - action: v3_capacity_preflight
+        node: host
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        weed_size_limit_mb: "{{ weed_size_limit_mb }}"
+        store_dir: "{{ work }}/weed/v"
+        work: "{{ work }}"
+        results_dir: "{{ bundle_dir }}"
+        spares: "{{ spare_volumes }}"
+        gen_ops: "{{ gen_ops }}"
+        gen_seconds: "{{ gen_seconds }}"
+        store_mib_per_op: "{{ store_mib_per_op }}"
+        names_per_op: "{{ names_per_op }}"
+        rate_local_gib_per_hour: "{{ rate_local_gib_per_hour }}"
+        fixed_local_gib: "{{ fixed_local_gib }}"
+        rate_results_gib_per_hour: "{{ rate_results_gib_per_hour }}"
+        peak_fds_holder: "{{ peak_fds_holder }}"
+        budget_store_gib: "{{ budget_store_gib }}"
+        budget_weed_volumes: "{{ budget_weed_volumes }}"
+        budget_local_gib: "{{ budget_local_gib }}"
+        budget_results_gib: "{{ budget_results_gib }}"
+        budget_fds_holder: "{{ budget_fds_holder }}"
+        budget_fds_weed: "{{ budget_fds_weed }}"
+        budget_names: "{{ budget_names }}"
+
   - name: session-volume
     actions:
       - {action: v3_op_create, node: host, volume: "{{ session_volume }}", size_bytes: "{{ session_size_bytes }}"}
@@ -387,6 +493,10 @@ phases:
         fault_store: "{{ fault_store }}"
         fault_store_action: "{{ fault_store_action }}"
         fault_store_bound: "{{ fault_store_bound }}"
+        store_floor_disk_gib: "{{ store_floor_disk_gib }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        store_unread_stop: "{{ store_unread_stop }}"
       - action: v3_op_session
         node: host
         timeout: 27h
@@ -417,6 +527,8 @@ phases:
         node: host
         volumes: "{{ gen_pool }} {{ session_volume }}"
         master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
         interval_seconds: "{{ sample_interval_seconds }}"
         duration_seconds: "{{ sample_duration_seconds }}"
         until: "gen_coverage session_end"
