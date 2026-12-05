@@ -75,8 +75,12 @@
 # that identity (old_pid, old_start) and episode (no ready read of it in
 # between); its exit status is shared by several exits, never a proven
 # cause. back.first is ready again, the same way, within back_bound seconds
-# of the move. An await whose outcome is unknown with readable above 0: the
-# readiness was kept for await_bound seconds of the phase's start.
+# of the move. A whole-window answer needs a covered window (the await's
+# coverage complete: it ran the whole window, every try readable, no gap
+# between readable readings above every_seconds + 1): only then is the
+# readiness kept for await_bound seconds, or a holder not ready again within
+# back_bound seconds; otherwise the table says sampled only, or unknown,
+# with what was covered.
 #
 # Parameters: declared (999; 33 is the control, the same file), live (1..8:
 # v001..), the bounds below. One host, run as root (kernel NVMe/TCP).

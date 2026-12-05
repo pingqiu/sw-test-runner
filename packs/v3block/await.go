@@ -45,6 +45,18 @@ package v3block
 // last_before as above, or unknown with why at its bound; tries,
 // within_seconds}; the step answers it as back. observe v3_op_ready repeats
 // the holder's readiness observation (verb ready, field status.ready).
+//
+// Coverage: the record (and the back part) says how the wait ended
+// (termination: moved or returned, elapsed, cancelled, field_absent,
+// no_start), how many tries read the field (readable), read nothing
+// (unreadable) or could not be told from another observer's (ambiguous),
+// the largest gap between readable readings over the window (max_gap_ms,
+// against gap_bound_ms: max_gap_seconds, default every_seconds + 1) and the
+// span they covered; coverage is complete only when the wait ran the whole
+// window, every try was readable and no gap is above the bound. Only then
+// is a whole-window answer given ("stayed X for W"; "did not come back
+// within W"); a partial one says what it sampled ("sampled only: ..."), and
+// none read ("no try read").
 
 import (
 	"context"
@@ -149,6 +161,12 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		return nil, fmt.Errorf("v3_op_await: back and expect later together: a later number never comes back")
 	}
 	backWithin := time.Duration(actions.ParseInt(optionalParam(act, "back_within_seconds"), int(within/time.Second))) * time.Second
+	// The largest gap between readable readings that still covers a window
+	// (default every_seconds + 1).
+	gapBound := every + time.Second
+	if g := optionalParam(act, "max_gap_seconds"); g != "" {
+		gapBound = time.Duration(actions.ParseInt(g, 0)) * time.Second
+	}
 	tryParams := map[string]string{"volume": vol}
 	for k, v := range act.Params {
 		if name, ok := strings.CutPrefix(k, "observe_"); ok && name != "" && name != "volume" {
@@ -208,6 +226,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	var backEnd time.Time               // the return window's end: backWithin after the move's observation
 	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
 	readable, ambiguous := 0, 0 // tries that read the field; tries whose own observation could not be told
+	termination := ""           // how the wait ended: moved, elapsed, cancelled, field_absent, no_start
 	if start == "last" {
 		r, err := randomrun.LastObservedRecord(actx.History, verb, vol)
 		if err != nil {
@@ -224,11 +243,15 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			}
 		} else {
 			why = fmt.Sprintf("start last: no %s in an observation of %s before the step", field, vol)
+			termination = "no_start"
 		}
 	}
 	end := nowFn().Add(within)
+	startMono := actx.History.Now()
+	cov := &awaitCoverage{start: startMono, end: startMono + int64(within), prev: startMono}
 	for why == "" {
 		if end.Sub(nowFn()) <= 0 && tries > 0 {
+			termination = "elapsed"
 			break
 		}
 		r, amb, l, err := try(end, within, tries+1)
@@ -237,7 +260,8 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 		tries++
 		if r == nil {
-			late = l
+			// A try that ended after the bound: the window has elapsed.
+			late, termination = l, "elapsed"
 			break
 		}
 		if amb {
@@ -248,14 +272,20 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			// The product answered that it has no such field: no later try
 			// can show it move, so the step ends now, unknown.
 			why = fmt.Sprintf("%s: field not present (the observation answers present: false)", field)
+			termination = "field_absent"
 			break
 		}
 		hv, hok := "", false
 		if hold != "" {
 			hv, hok = awaitField(res, hold)
 		}
-		if v, ok := awaitField(res, field); ok {
+		v, ok := awaitField(res, field)
+		if !ok && !amb {
+			cov.unreadable++
+		}
+		if ok {
 			readable++
+			cov.read(r)
 			if !known {
 				from, known, stayed = v, true, r
 				holdFrom, holdKnown = hv, hok
@@ -272,18 +302,26 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 				default:
 					outcome = tr.OutcomeOK
 				}
+				termination = "moved"
 				break
 			} else {
 				stayed = r
 			}
 		}
 		left := end.Sub(nowFn())
-		if left <= 0 || !declared.Pause(ctx, min(every, left)) {
+		if left <= 0 {
+			termination = "elapsed"
+			break
+		}
+		if !declared.Pause(ctx, min(every, left)) {
+			termination = "cancelled"
 			break
 		}
 	}
+	cov.ambiguous = ambiguous
 	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries, "readable": readable, "ambiguous": ambiguous,
-		"outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action}
+		"outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action, "termination": termination}
+	cov.into(rec, termination, gapBound)
 	if start != "" {
 		rec["start"] = start
 	}
@@ -314,8 +352,12 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	case readable == 0:
 		// No try read the field: no evidence either way, never "stayed".
 		why = fmt.Sprintf("no try read %s within %s (start value %s)", field, within, from)
-	default:
+	case rec["coverage"] == "complete":
 		why = fmt.Sprintf("%s stayed %s for %s", field, from, within)
+	default:
+		// Readable tries that did not cover the window: what they saw, never
+		// a whole-window answer.
+		why = cov.sampled(field, from, tries, within, termination, gapBound)
 	}
 	if late != "" {
 		why = strings.TrimPrefix(why+"; "+late, "; ")
@@ -328,7 +370,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	// start value again (a fenced holder serving again), within backWithin
 	// of the move; its own record part, its own outcome.
 	if back && outcome == tr.OutcomeOK {
-		b, err := awaitBack(ctx, try, field, from, moved, backEnd, backWithin, every)
+		b, err := awaitBack(ctx, actx, try, field, from, moved, backEnd, backWithin, every, gapBound)
 		if err != nil {
 			return nil, err
 		}
@@ -351,41 +393,120 @@ func tryRef(r *tr.HistoryRecord) map[string]any {
 // again, until end (within after the move's observation): outcome ok with
 // first (that observation) and last_before (the last one that READ another
 // value: an observation that could not read the field, or whose own record
-// could not be told, is no witness either way), or unknown at the bound
-// with why.
-func awaitBack(ctx context.Context, try func(time.Time, time.Duration, int) (*tr.HistoryRecord, bool, string, error), field, from string, moved *tr.HistoryRecord, end time.Time, within, every time.Duration) (map[string]any, error) {
+// could not be told, is no witness either way), or unknown. "did not come
+// back within" is said only when readable polls covered the return window
+// (coverage complete); otherwise the part says what was sampled, unknown.
+func awaitBack(ctx context.Context, actx *tr.ActionContext, try func(time.Time, time.Duration, int) (*tr.HistoryRecord, bool, string, error), field, from string, moved *tr.HistoryRecord, end time.Time, within, every, gapBound time.Duration) (map[string]any, error) {
 	b := map[string]any{"outcome": tr.OutcomeUnknown, "within_seconds": int(within.Seconds())}
-	last, tries, readable := moved, 0, 0
+	last, tries, readable, termination := moved, 0, 0, ""
+	cov := &awaitCoverage{start: moved.MonoNs, end: moved.MonoNs + int64(within), prev: moved.MonoNs}
 	for {
 		left := end.Sub(nowFn())
-		if left <= 0 || !declared.Pause(ctx, min(every, left)) {
+		if left <= 0 {
+			termination = "elapsed"
 			break
 		}
-		r, _, late, err := try(end, within, tries+1)
+		if !declared.Pause(ctx, min(every, left)) {
+			termination = "cancelled"
+			break
+		}
+		r, amb, late, err := try(end, within, tries+1)
 		if err != nil {
 			return nil, err
 		}
 		tries++
 		if r == nil {
-			b["late"] = late
+			// A try that ended after the bound: the window has elapsed.
+			b["late"], termination = late, "elapsed"
 			break
 		}
 		v, ok := awaitField(r.Result, field)
 		if !ok {
+			if amb {
+				cov.ambiguous++
+			} else {
+				cov.unreadable++
+			}
 			continue
 		}
 		readable++
+		cov.read(r)
 		if v == from {
-			b["outcome"], b["first"] = tr.OutcomeOK, tryRef(r)
+			b["outcome"], b["first"], termination = tr.OutcomeOK, tryRef(r), "returned"
 			break
 		}
 		last = r
 	}
-	b["tries"], b["readable"], b["last_before"] = tries, readable, tryRef(last)
+	b["tries"], b["readable"], b["last_before"], b["termination"] = tries, readable, tryRef(last), termination
+	cov.into(b, termination, gapBound)
 	if b["outcome"] != tr.OutcomeOK {
-		b["why"] = fmt.Sprintf("%s did not come back to %s within %s of the move", field, from, within)
+		switch {
+		case readable == 0:
+			b["why"] = fmt.Sprintf("no return poll read %s within %s of the move: unknown", field, within)
+		case b["coverage"] == "complete":
+			b["why"] = fmt.Sprintf("%s did not come back to %s within %s of the move", field, from, within)
+		default:
+			b["why"] = cov.sampled(field, "not "+from, tries, within, termination, gapBound)
+		}
 	}
 	return b, nil
+}
+
+// awaitCoverage is how much of a window (start to end, the history's
+// clock) readable readings covered: the gaps between them (from the
+// window's start to the first reading's start, between one reading's end
+// and the next one's start, from the last reading's end to the window's
+// end) and the tries that read nothing (unreadable) or whose own record
+// could not be told (ambiguous). A window is covered (complete) only when
+// the wait did not end early (cancelled, field absent), every try was
+// readable, and no gap is above the bound: then, and only then, a
+// whole-window answer ("stayed", "did not come back within") is given.
+type awaitCoverage struct {
+	start, end, prev      int64
+	first, last, maxGap   int64
+	readable              int
+	unreadable, ambiguous int
+}
+
+func (c *awaitCoverage) read(r *tr.HistoryRecord) {
+	from := r.FromNs
+	if from == 0 || from > r.MonoNs {
+		from = r.MonoNs
+	}
+	c.maxGap = max(c.maxGap, from-c.prev)
+	if c.readable == 0 {
+		c.first = from
+	}
+	c.readable++
+	c.prev, c.last = r.MonoNs, r.MonoNs
+}
+
+// into closes the window and writes coverage (complete, partial, none),
+// unreadable, max_gap_ms, gap_bound_ms and the covered span.
+func (c *awaitCoverage) into(rec map[string]any, termination string, bound time.Duration) {
+	gap := max(c.maxGap, c.end-c.prev)
+	cov := "partial"
+	switch {
+	case c.readable == 0:
+		cov = "none"
+	case termination != "cancelled" && termination != "field_absent" && termination != "no_start" &&
+		c.unreadable == 0 && c.ambiguous == 0 && gap <= int64(bound):
+		cov = "complete"
+	}
+	rec["coverage"], rec["unreadable"] = cov, c.unreadable
+	rec["max_gap_ms"], rec["gap_bound_ms"] = gap/int64(time.Millisecond), bound.Milliseconds()
+	if c.readable > 0 {
+		rec["covered_from_mono_ns"], rec["covered_to_mono_ns"] = c.first, c.last
+	}
+}
+
+// sampled says what partial readings saw, never as a whole-window answer.
+func (c *awaitCoverage) sampled(field, saw string, tries int, within time.Duration, termination string, bound time.Duration) string {
+	gap := max(c.maxGap, c.end-c.prev)
+	return fmt.Sprintf("sampled only: %d of %d tries read %s (%s; %d unreadable, %d ambiguous), covering %.1f s to %.1f s of the %s window "+
+		"(largest gap %.1f s, bound %s), ended %s: no whole-window answer",
+		c.readable, tries, field, saw, c.unreadable, c.ambiguous, float64(c.first-c.start)/1e9, float64(c.last-c.start)/1e9, within,
+		float64(gap)/1e9, bound, termination)
 }
 
 // awaitLater: both are integers and to is the larger.

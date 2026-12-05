@@ -450,6 +450,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "await.go: (*awaitCoverage).into gap / int64(time.Millisecond)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: v3OpAwait every + time.Second",
+    "value": "derived",
+    "basis": "param: max_gap_seconds"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(g, 0)) * time.Second",
+    "value": "derived",
+    "basis": "param: max_gap_seconds"
+  },
+  {
     "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(optionalParam(act, \"back_within_seconds\"), int(within / time.Second))) * time.Second",
     "value": "derived",
     "basis": "unmeasured"
@@ -2255,13 +2270,13 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-24h.yaml: env interval_seconds",
-    "value": "30s",
+    "id": "soak-24h.yaml: env gen_seconds",
+    "value": "86400s",
     "basis": "unmeasured"
   },
   {
-    "id": "soak-24h.yaml: env gen_seconds",
-    "value": "86400s",
+    "id": "soak-24h.yaml: env interval_seconds",
+    "value": "30s",
     "basis": "unmeasured"
   },
   {
