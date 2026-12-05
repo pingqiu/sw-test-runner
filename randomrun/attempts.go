@@ -185,6 +185,34 @@ func LastObserved(h *tr.History, verb, subject string) (map[string]any, error) {
 	return r.Result, nil
 }
 
+// ObservedWithin are the observe records of verb about subject whose seq
+// lies from fromSeq up to (not including) toSeq, in history order: the
+// records appended while an observation ran (v3_op_await binds each try to
+// its own record by the history's next seq read around it, History.NextSeq).
+func ObservedWithin(h *tr.History, verb, subject string, fromSeq, toSeq uint64) ([]tr.HistoryRecord, error) {
+	f, err := os.Open(h.Path())
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []tr.HistoryRecord
+	s := bufio.NewScanner(f)
+	s.Buffer(make([]byte, 1<<20), 64<<20)
+	want, _ := json.Marshal(verb)
+	field := append([]byte(`"verb":`), want...)
+	for s.Scan() {
+		if !bytes.Contains(s.Bytes(), field) {
+			continue
+		}
+		var r tr.HistoryRecord
+		if json.Unmarshal(s.Bytes(), &r) == nil && r.Kind == tr.HistoryObserve && r.Verb == verb && r.Volume == subject &&
+			r.Seq >= fromSeq && r.Seq < toSeq {
+			out = append(out, r)
+		}
+	}
+	return out, s.Err()
+}
+
 // LastObservedRecord is the last observe record of verb about subject in
 // the history, whole (its seq and clocks with its result), or nil when
 // there is none.

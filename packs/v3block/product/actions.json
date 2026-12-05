@@ -1322,7 +1322,7 @@
           "name": "status", "netns": "{{volume.netns}}",
           "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_ready.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
           "runner_deadline_seconds": 10,
-          "cite": "core/host/volume/status_server.go:402 (GET /status), :477-493 (handleStatus: 404 for another volume, else the projection), :205 (FrontendPrimaryReady: the replica may serve guest I/O), :212 (NotReadyReason), :242 (MasterWait), :620 (NotReadyLeaseNotHeld, lease_not_held: a workspace primary without a granted lease), :655-660 (no lease held: not ready)",
+          "cite": "core/host/volume/status_server.go:402 (GET /status), :477-493 (handleStatus: 404 for another volume, else the projection), :205 (FrontendPrimaryReady: the replica may serve guest I/O), :212 (NotReadyReason), :242 (MasterWait), :620 (NotReadyLeaseNotHeld, lease_not_held: a workspace primary without a granted lease), :655-660 (no lease held: not ready); the status port's owner read with ss and its start time from /proc before and after the request (the identity, as declared/process.go:252-281 reads a holder's)",
           "read": {
             "kind": "json_object",
             "schema": {"status": "object"},
@@ -1334,7 +1334,7 @@
           }
         }
       ],
-      "note": "the holder's readiness, observed from the holder alone (the master restart at scale: a fence while the master does not answer): one GET /status?volume=V at its status address, status {answered, ready (FrontendPrimaryReady of an answer naming V), volume_id, not_ready_reason (NotReadyReason: lease_not_held is a primary without a granted lease), master_wait, authority_role, epoch, error}; no answer, or an answer naming another volume, is answered false and ready false with error. No master call and no store read, so a try takes one request while the master is down or busy (v3_op_observe's workspace show and HEAD read wait for the master). Read by v3_op_await (observe v3_op_ready, field status.ready). No log read"
+      "note": "the holder's readiness, observed from the holder alone (the master restart at scale: a fence while the master does not answer): one GET /status?volume=V at its status address, status {answered, ready (FrontendPrimaryReady of an answer naming V), volume_id, not_ready_reason (NotReadyReason: lease_not_held is a primary without a granted lease), master_wait, authority_role, epoch, error, owner_pid, owner_start, owner_look}; answered only for an answer naming V: no answer, or an answer naming another volume (volume_id says which), is answered false and ready false with error, nothing of it taken as V's; owner_pid and owner_start the process on the status port, the same before and after the request (owner_look named), else null (nothing_listening or could_not_look). No master call and no store read, so a try takes one request while the master is down or busy (v3_op_observe's workspace show and HEAD read wait for the master). Read by v3_op_await (observe v3_op_ready, field status.ready). No log read"
     },
     {
       "action": "v3_op_retain", "verb": "retain", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",

@@ -7,7 +7,9 @@
 # SIGTERM and is started again on the same stores. For each live holder: did
 # it fence (stop serving because its lease could not be renewed), and when,
 # in seconds after the stop; when the master answered again; when each holder
-# served again, or that it did not within a bound.
+# served again, or that it did not within a bound. The run observes each
+# holder's readiness and availability; it reports a fence only where the
+# holder's own answer proves one (see Reading the result).
 #
 # Background (measured before this scenario): at 999 declared volumes the
 # restarted blockmaster accepts TCP within about 0.12 s but answers gRPC only
@@ -20,16 +22,17 @@
 #
 # Measured, beside the prediction: the first live run (one lab host, the
 # product at v1.1.1-rc.4, commit 4bf38200): at declared 999
-# all 8 fenced 12 to 20 s after the stop, the master answered 44.6 s after it,
-# and every holder served again (relaunched) 54 to 57 s after it. Each fence was the holder's
-# exit: its readiness read not answering, and the unit's exit record of it
-# says status 75 (the product's workspace-retry exit; the reason,
-# lease_expired, is in the holder's log only, not in a typed record). The
-# spread follows the leases' remaining time at the stop, earlier than the
-# 20 to 30 s predicted. At declared 33 none
-# fenced (the master answered at 7.2 s). The second product input, the
-# product at commit 9bc36b68, at declared 999: none fenced, the master
-# answered at 5.9 s.
+# all 8 stopped answering 12 to 20 s after the stop (their readiness lost:
+# the status request refused), the master answered 44.6 s after it, and
+# every volume read ready again (its holder relaunched by the unit) 54 to 57
+# s after it. The unit's exit record of each says status 75, a status
+# several of the product's exits share (the reason, lease_expired, is in the
+# holder's log only, not in a typed record): so that run shows lost
+# readiness and exits, not a proven fence. The spread follows the leases'
+# remaining time at the stop, earlier than the 20 to 30 s predicted. At
+# declared 33 none lost readiness (the master answered at 7.2 s). The second
+# product input, the product at commit 9bc36b68, at declared 999: none lost
+# readiness, the master answered at 5.9 s.
 #
 # Every step is a typed action; nothing is decided from a log:
 #   - the stop and the restart are one step, v3_op_stop_master restart true:
@@ -46,8 +49,8 @@
 #     v3_op_await of v3_op_ready, field status.ready, start last (the
 #     observation before the phase is its start, so nothing races the first
 #     try), every every_seconds: it ends at the first observation reading
-#     ready false (the fence), then, with back, goes on to the first one
-#     reading ready true again (serving again) within back_bound seconds.
+#     ready false (readiness lost), then, with back, goes on to the first one
+#     reading ready true again within back_bound seconds.
 #     The stop starts stop_delay after the phase, so the writes are running
 #     when it lands;
 #   - after: v3_op_healthy (every held volume served by a live holder, the
@@ -56,17 +59,24 @@
 #
 # Reading the result (history.jsonl; mr-table.py prints it): the stop is the
 # kill record of the blockmaster (its invoke's mono_ns is the reference); the
-# master answered at the restart's complete; each await record has
-# change.first (the first observation reading ready false: seq, from_mono_ns,
-# mono_ns) and change.last_before (the last one still reading true), so the
-# fence lies between last_before.from_mono_ns and first.mono_ns, a 1 s
-# interval plus one observation; the observation at change.first.seq says
-# why (status.not_ready_reason: lease_not_held is the fence; answered false
-# is a holder that no longer answers, and the unit's exit record of it,
-# verb unit_restart after the fence, has its exit status); back.first is
-# serving again, the same
-# way. An await whose outcome is unknown: the holder did not stop serving
-# within await_bound seconds of the phase's start.
+# master answered at the restart's complete. What was observed is reported
+# apart from what is proven. Each await record has change.first (the first
+# observation of the poll's own reading ready false: seq, from_mono_ns,
+# mono_ns) and change.last_before (the last one still reading true): the
+# readiness was lost between last_before.from_mono_ns and first.mono_ns, a
+# 1 s interval plus one observation; readable counts the tries that read the
+# field (0: no evidence, never "stayed"). The observation at change.first.seq
+# says what was seen: the holder answering not ready with its
+# not_ready_reason, or not answering (one failed request reads so too).
+# A fence is proven only by the holder's own answer naming its lease
+# (not_ready_reason lease_not_held, from the same holder: the status port's
+# owner, pid and start, as before the change). The unit's exit record
+# (verb unit_restart) is bound to a holder that stopped answering only by
+# that identity (old_pid, old_start) and episode (no ready read of it in
+# between); its exit status is shared by several exits, never a proven
+# cause. back.first is ready again, the same way, within back_bound seconds
+# of the move. An await whose outcome is unknown with readable above 0: the
+# readiness was kept for await_bound seconds of the phase's start.
 #
 # Parameters: declared (999; 33 is the control, the same file), live (1..8:
 # v001..), the bounds below. One host, run as root (kernel NVMe/TCP).
@@ -112,9 +122,9 @@ env:
   durable_blocks: "4096"
   write_blocks: "1024"
   stop_delay: "10s"
-  # The awaits: a try every every_seconds; the fence within await_bound
-  # seconds of the phase's start, serving again within back_bound seconds
-  # of the fence.
+  # The awaits: a try every every_seconds; the readiness lost within
+  # await_bound seconds of the phase's start, ready again within back_bound
+  # seconds of the move.
   every_seconds: "1"
   await_bound: "150"
   back_bound: "150"

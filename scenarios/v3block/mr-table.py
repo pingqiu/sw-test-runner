@@ -8,15 +8,28 @@ read from the run's history alone, every value from a typed record:
               seconds after the stop: the master answered a call (ok), or
               did not within its bound (its outcome and detail);
   per volume  its await of the holder's readiness (verb await, observe
-              v3_op_ready, field status.ready): fenced yes when the field
-              moved from true to false; the fence lies in
-              (change.last_before.from_mono_ns, change.first.mono_ns],
-              printed as seconds after the stop (lo, hi); why, from the
-              ready observation at change.first.seq (status.not_ready_reason;
-              answered false reads "not answering", with the unit's exit
-              record of the holder after the fence, verb unit_restart: its
-              exit status and when); back: back.first the same way, or that
-              it did not come back within back.within_seconds.
+              v3_op_ready, field status.ready), what was OBSERVED apart
+              from what is PROVEN:
+              readiness  lost (a read of true, then of false: in
+                         (change.last_before.from_mono_ns,
+                         change.first.mono_ns], seconds after the stop),
+                         kept (readable reads, all true), or no evidence
+                         (no try read the field: readable 0);
+              at the change  the ready read at change.first.seq: answered
+                         not ready with its not_ready_reason, or not
+                         answering with its error (one failed request is
+                         this too);
+              fence      proven only by the same holder's own answer for
+                         the volume naming its lease (lease_not_held),
+                         else not proven;
+              exit       the unit's exit record (verb unit_restart) of the
+                         same holder (old_pid, old_start against the
+                         status port's owner at the last ready read) in the
+                         same episode (no ready read of it in between), its
+                         status and by when; its status is shared by
+                         several exits: never a proven cause; else unbound;
+              back       back.first the same way, or that it did not come
+                         back within back.within_seconds.
 
 A value the history lacks reads "not reported", never 0. Nothing here is a
 verdict: the table states what the records say.
@@ -57,27 +70,66 @@ def master_ops(recs, verb):
     return out
 
 
-def reason(recs, vol, seq, obs, ref):
-    """Why the holder read not ready at the fence: its own not_ready_reason
-    when it answered; "not answering" when it did not, with the unit's exit
-    record of it (verb unit_restart naming the volume, the first after the
-    fence's observation): its exit status, and by when it exited (the
-    record's mono_ns less exited_ms_before, in seconds after the stop: an
-    upper bound, since the record is stamped after the relaunch, and about,
-    since exited_ms_before is the host's clock). The holder's exit reason is
-    in no typed record (its log only)."""
-    if obs.get('answered') is not False:
-        return obs.get('not_ready_reason', NR)
+def status_of(rec):
+    return ((rec or {}).get('result') or {}).get('status') or {}
+
+
+def exit_bound(recs, vol, before_seq, change_seq, ref):
+    """The unit's exit record bound to the holder that stopped answering at
+    change_seq, or 'unbound'. Bound only by identity and episode: the holder
+    is the status port's owner at the last ready read before the change
+    (before_seq: owner_pid, owner_start); the exit is the first unit_restart
+    of the volume after the change whose old_pid and old_start are that
+    holder's; and no ready read of that same holder answered ready in
+    between (it had recovered: a later exit is another episode). The exit
+    status is shared by several of the product's exits: it is never a
+    proven cause."""
+    st = status_of(next((r for r in recs if r.get('seq') == before_seq), None))
+    pid, start = st.get('owner_pid'), st.get('owner_start')
+    if not pid or not start or change_seq is None:
+        return 'unbound'
     for u in recs:
+        if u.get('seq', -1) <= change_seq:
+            continue
+        if u.get('kind') == 'observe' and u.get('verb') == 'ready' and u.get('volume') == vol:
+            us = status_of(u)
+            if us.get('answered') is True and us.get('ready') is True and (us.get('owner_pid'), us.get('owner_start')) == (pid, start):
+                return 'unbound'  # the same holder serving again: recovered
         res = u.get('result') or {}
-        if (u.get('kind') == 'observe' and u.get('verb') == 'unit_restart' and res.get('volume') == vol
-                and u['seq'] > (seq if seq is not None else -1) and 'exit_status' in res):
+        if u.get('kind') == 'observe' and u.get('verb') == 'unit_restart' and res.get('volume') == vol and 'exit_status' in res:
+            if (str(res.get('old_pid')), str(res.get('old_start'))) != (str(pid), str(start)):
+                continue
             at = NR
             if ref is not None and isinstance(res.get('exited_ms_before'), (int, float)):
                 at = round((u['mono_ns'] - res['exited_ms_before'] * 1e6 - ref) / 1e9, 1)
-            return 'not answering; exited status %s by about %s s after the stop (unit_restart seq %d)' % (
-                res['exit_status'], at, u['seq'])
-    return 'not answering'
+            return ('pid %s exited status %s by about %s s after the stop (unit_restart seq %d; '
+                    'a status several exits share: not a proven cause)' % (pid, res['exit_status'], at, u['seq']))
+    return 'unbound'
+
+
+def proven_fence(recs, vol, before_seq, first_seq, back_seq):
+    """A fence is proven only by the holder's own answer for this volume
+    naming its lease: a ready read answered for the volume, not ready, with
+    not_ready_reason lease_not_held, from the change to the return (or the
+    end), by the SAME holder that served before the change (the status
+    port's owner, pid and start, at the last ready read before it: a
+    relaunched holder waiting for its first lease is another process).
+    Anything else is not proven: a holder not answering, an exit status, a
+    transition alone, an answer whose owner is not named."""
+    st0 = status_of(next((r for r in recs if r.get('seq') == before_seq), None))
+    holder = (st0.get('owner_pid'), st0.get('owner_start'))
+    if not holder[0] or not holder[1]:
+        return 'not proven'
+    for r in recs:
+        if r.get('kind') != 'observe' or r.get('verb') != 'ready' or r.get('volume') != vol:
+            continue
+        if r['seq'] < first_seq or (back_seq is not None and r['seq'] >= back_seq):
+            continue
+        st = status_of(r)
+        if st.get('answered') is True and st.get('volume_id') == vol and st.get('ready') is False and \
+                st.get('not_ready_reason') == 'lease_not_held' and (st.get('owner_pid'), st.get('owner_start')) == holder:
+            return 'proven: lease_not_held'
+    return 'not proven'
 
 
 def table(recs):
@@ -107,20 +159,33 @@ def table(recs):
         if not (r.get('kind') == 'observe' and r.get('verb') == 'await'
                 and res.get('observe') == 'v3_op_ready' and res.get('field') == 'status.ready'):
             continue
-        row = {'volume': r.get('volume'), 'from': res.get('from', NR), 'tries': res.get('tries', NR)}
+        vol = r.get('volume')
+        row = {'volume': vol, 'from': res.get('from', NR), 'tries': res.get('tries', NR), 'readable': res.get('readable', NR)}
         ch = res.get('change') or {}
         first, lb = ch.get('first'), ch.get('last_before')
-        fenced = res.get('outcome') == 'ok' and res.get('from') == 'true' and res.get('to') == 'false'
-        row['fenced'] = 'yes' if fenced else 'no'
-        if not fenced:
+        back = res.get('back') or {}
+        # Observed: the readiness lost (a read of true, then of false), kept
+        # (readable reads, all true), or no evidence (no read of the field).
+        if res.get('outcome') == 'ok' and res.get('from') == 'true' and res.get('to') == 'false' and first:
+            row['readiness'] = 'lost'
+        elif res.get('from') == 'true' and isinstance(res.get('readable'), int) and res['readable'] > 0:
+            row['readiness'] = 'kept'
+        else:
+            row['readiness'] = 'no evidence'
+        if row['readiness'] != 'lost':
             row['why'] = res.get('why', NR)
-        if first:
-            row['fence_s_lo'] = secs(lb.get('from_mono_ns'), ref) if lb else NR
-            row['fence_s_hi'] = secs(first.get('mono_ns'), ref)
-            obs = (by_seq.get(first.get('seq')) or {}).get('result', {}).get('status') or {}
-            row['answered'] = obs.get('answered', NR)
-            row['not_ready_reason'] = obs.get('not_ready_reason', NR)
-            row['reason'] = reason(recs, r.get('volume'), first.get('seq'), obs, ref)
+        row['fence'] = 'not proven'
+        row['exit'] = 'unbound'
+        if row['readiness'] == 'lost':
+            row['lost_s_lo'] = secs(lb.get('from_mono_ns'), ref) if lb else NR
+            row['lost_s_hi'] = secs(first.get('mono_ns'), ref)
+            st = status_of(by_seq.get(first.get('seq')))
+            if st.get('answered') is True:
+                row['at_change'] = 'answered not ready: %s' % (st.get('not_ready_reason') or NR)
+            else:
+                row['at_change'] = 'not answering: %s' % (st.get('error') or NR)
+                row['exit'] = exit_bound(recs, vol, lb.get('seq') if lb else None, first.get('seq'), ref)
+            row['fence'] = proven_fence(recs, vol, lb.get('seq') if lb else None, first.get('seq'), (back.get('first') or {}).get('seq'))
         back = res.get('back')
         if back is None:
             row['back'] = NR
@@ -141,14 +206,23 @@ def markdown(t):
                  t['stop']['outcome'], t['restart']['outcome'], t['restart']['answered_s'],
                  ('(' + t['restart']['detail'] + ')') if t['restart']['detail'] not in ('', NR) else ''),
              '',
-             '| volume | fenced | fence s (lo, hi] | reason | back | back s (lo, hi] |',
+             'readiness: what the holder\'s own status showed (lost, kept, no evidence); fence: proven only by '
+             'its answer naming its lease (lease_not_held); exit: the unit\'s exit record of the same holder in '
+             'the same episode, its status shared by several exits (not a proven cause).',
+             '',
+             '| volume | readiness s (lo, hi] | at the change | fence | exit | ready again s (lo, hi] |',
              '|---|---|---|---|---|---|']
     for v in t['volumes']:
+        rd = v['readiness']
+        if rd == 'lost':
+            rd = 'lost (%s, %s]' % (v.get('lost_s_lo', NR), v.get('lost_s_hi', NR))
+        else:
+            rd = '%s (%s)' % (rd, v.get('why', NR))
+        bk = v['back']
+        if 'back_s_hi' in v:
+            bk = 'yes (%s, %s]' % (v.get('back_s_lo', NR), v.get('back_s_hi', NR))
         lines.append('| %s | %s | %s | %s | %s | %s |' % (
-            v['volume'], v['fenced'],
-            '(%s, %s]' % (v.get('fence_s_lo', NR), v.get('fence_s_hi', NR)) if 'fence_s_hi' in v else NR,
-            v.get('reason', v.get('why', NR)), v['back'],
-            '(%s, %s]' % (v.get('back_s_lo', NR), v.get('back_s_hi', NR)) if 'back_s_hi' in v else NR))
+            v['volume'], rd, v.get('at_change', NR), v['fence'], v['exit'], bk))
     return '\n'.join(lines) + '\n'
 
 

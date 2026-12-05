@@ -165,5 +165,15 @@ class Table(unittest.TestCase):
         self.assertEqual((t['restart']['outcome'], t['restart']['answered_s']), (mt.NR, mt.NR))
 
 
+    def test_red_a_relaunched_holder_waiting_for_its_lease_proves_no_fence(self):
+        # The old holder stopped answering; a new process (another pid) answered lease_not_held.
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        a = h.ready('v009', 10 * S, True)
+        b = h.gone('v009', 11 * S)
+        h.ready('v009', 30 * S, False, 'lease_not_held', pid='58874', start='65609')
+        lost(h, 'v009', a, b)
+        self.assertEqual(mt.table(h.recs)['volumes'][0]['fence'], 'not proven')
+
 if __name__ == '__main__':
     unittest.main()
