@@ -247,7 +247,8 @@ func TestMasterRestartScaleDefaultPortsBelowTheEphemeralRange(t *testing.T) {
 	for _, want := range []string{
 		"# Prediction, stated before any run: at declared 999, all 8 holders fence\n# 20 to 30 s after the stop.",
 		"# Measured, beside the prediction:",
-		"all 8 fenced 12 to 20 s after the stop",
+		"all 8 stopped answering 12 to 20 s after the stop",
+		"# A fence is proven only by the holder's own answer naming its lease",
 		"-env product_src=/path/seaweed-block-at-9bc36b68",
 	} {
 		if !strings.Contains(string(raw), want) {

@@ -1,7 +1,10 @@
 """Controls of the master-restart scale table (scenarios/v3block/mr-table.py):
-it reads the history alone; the stop's invoke is t = 0; each holder's fence
-and return are the await record's change and back, as seconds after the
-stop; a value the history lacks reads "not reported", never 0."""
+it reads the history alone; the stop's invoke is t = 0. Per holder it reports
+what was OBSERVED (readiness lost, kept, or no evidence; at the change, the
+holder answering not ready or not answering) apart from what is PROVEN (a
+fence only from the holder's own answer naming its lease: lease_not_held);
+an exit is bound to an unavailable read only by the holder's identity and
+episode; a value the history lacks reads "not reported", never 0."""
 import importlib.util
 import unittest
 from pathlib import Path
@@ -27,9 +30,20 @@ class Hist:
         i = self.add(kind='invoke', verb=verb, args={'process': 'blockmaster'}, mono_ns=t0)
         self.add(kind='complete', of=i, verb=verb, outcome=outcome, mono_ns=t1, result=result or {})
 
-    def ready(self, vol, t, ready, reason=''):
+    def ready(self, vol, t, ready, reason='', pid='17195', start='57922'):
         return self.add(kind='observe', verb='ready', volume=vol, from_mono_ns=t - S // 10, mono_ns=t,
-                        result={'status': {'answered': True, 'ready': ready, 'not_ready_reason': reason}})
+                        result={'status': {'answered': True, 'ready': ready, 'volume_id': vol, 'not_ready_reason': reason,
+                                           'owner_pid': pid, 'owner_start': start, 'error': ''}})
+
+    def gone(self, vol, t, error='URLError: Connection refused'):
+        return self.add(kind='observe', verb='ready', volume=vol, from_mono_ns=t - S // 10, mono_ns=t,
+                        result={'status': {'answered': False, 'ready': False, 'volume_id': None, 'not_ready_reason': None,
+                                           'owner_pid': None, 'owner_start': None, 'error': error}})
+
+    def exit(self, vol, t, pid='17195', start='57922', status=75, ago_ms=15500):
+        return self.add(kind='observe', verb='unit_restart', mono_ns=t,
+                        result={'volume': vol, 'exit_status': status, 'exited_ms_before': ago_ms, 'restart_sec': 5,
+                                'old_pid': pid, 'old_start': start, 'new_pid': '58874', 'new_start': '65609'})
 
     def await_(self, vol, res):
         self.add(kind='observe', verb='await', volume=vol, mono_ns=0,
@@ -41,8 +55,16 @@ def ref(h, seq):
     return {'seq': seq, 'from_mono_ns': r['from_mono_ns'], 'mono_ns': r['mono_ns']}
 
 
+def lost(h, vol, a, b, back=None):
+    res = {'outcome': 'ok', 'from': 'true', 'to': 'false', 'tries': 20, 'readable': 20,
+           'change': {'first': ref(h, b), 'last_before': ref(h, a)}}
+    if back is not None:
+        res['back'] = back
+    h.await_(vol, res)
+
+
 class Table(unittest.TestCase):
-    def test_fence_and_return_in_seconds_after_the_stop(self):
+    def test_lost_readiness_and_return_in_seconds_after_the_stop(self):
         h = Hist()
         h.op('kill', 100 * S, 101 * S, 'ok')
         h.op('restart', 101 * S, 137 * S, 'ok')
@@ -50,38 +72,79 @@ class Table(unittest.TestCase):
         b = h.ready('v001', 125 * S, False, 'lease_not_held')
         c = h.ready('v001', 140 * S, False, 'lease_not_held')
         d = h.ready('v001', 141 * S, True)
-        h.await_('v001', {'outcome': 'ok', 'from': 'true', 'to': 'false', 'tries': 25,
-                          'change': {'first': ref(h, b), 'last_before': ref(h, a)},
-                          'back': {'outcome': 'ok', 'first': ref(h, d), 'last_before': ref(h, c), 'within_seconds': 150}})
+        lost(h, 'v001', a, b, {'outcome': 'ok', 'first': ref(h, d), 'last_before': ref(h, c), 'within_seconds': 150})
         t = mt.table(h.recs)
         self.assertEqual(t['restart']['answered_s'], 37.0)
         v = t['volumes'][0]
-        self.assertEqual((v['fenced'], v['fence_s_lo'], v['fence_s_hi'], v['not_ready_reason']), ('yes', 23.9, 25.0, 'lease_not_held'))
+        self.assertEqual((v['readiness'], v['lost_s_lo'], v['lost_s_hi']), ('lost', 23.9, 25.0))
+        self.assertEqual(v['at_change'], 'answered not ready: lease_not_held')
+        self.assertEqual(v['fence'], 'proven: lease_not_held')
         self.assertEqual((v['back'], v['back_s_lo'], v['back_s_hi']), ('yes', 39.9, 41.0))
-        self.assertIn('| v001 | yes | (23.9, 25.0] | lease_not_held | yes | (39.9, 41.0] |', mt.markdown(t))
+        self.assertIn('| v001 | lost (23.9, 25.0] | answered not ready: lease_not_held | proven: lease_not_held |', mt.markdown(t))
 
-    def test_red_no_fence_is_no_and_says_why(self):
-        h = Hist()
-        h.op('kill', 100 * S, 101 * S, 'ok')
-        h.op('restart', 101 * S, 102 * S, 'ok')
-        h.await_('v002', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'why': 'status.ready stayed true for 2m30s'})
-        v = mt.table(h.recs)['volumes'][0]
-        self.assertEqual((v['fenced'], v['back']), ('no', mt.NR))
-        self.assertNotIn('fence_s_hi', v)
-        self.assertIn('stayed true', v['why'])
-
-    def test_red_not_back_within_the_bound(self):
+    def test_red_one_failed_request_while_serving_is_lost_readiness_not_a_fence(self):
+        # One request failed; the same holder (same pid and start) answered ready right after.
         h = Hist()
         h.op('kill', 0, S, 'ok')
-        a = h.ready('v003', 20 * S, True)
-        b = h.ready('v003', 21 * S, False, 'lease_not_held')
-        h.await_('v003', {'outcome': 'ok', 'from': 'true', 'to': 'false',
-                          'change': {'first': ref(h, b), 'last_before': ref(h, a)},
-                          'back': {'outcome': 'unknown', 'last_before': ref(h, b), 'within_seconds': 150, 'why': 'did not come back'}})
-        t = mt.table(h.recs)
-        self.assertEqual(t['volumes'][0]['back'], 'no within 150 s')
-        # No restart record: not reported, never 0.
-        self.assertEqual((t['restart']['outcome'], t['restart']['answered_s']), (mt.NR, mt.NR))
+        a = h.ready('v002', 10 * S, True)
+        b = h.gone('v002', 11 * S, 'TimeoutError: timed out')
+        c = h.ready('v002', 12 * S, True)
+        lost(h, 'v002', a, b, {'outcome': 'ok', 'first': ref(h, c), 'last_before': ref(h, b), 'within_seconds': 150})
+        v = mt.table(h.recs)['volumes'][0]
+        self.assertEqual(v['readiness'], 'lost')
+        self.assertEqual(v['at_change'], 'not answering: TimeoutError: timed out')
+        self.assertEqual(v['fence'], 'not proven')
+        self.assertEqual(v['exit'], 'unbound')
+
+    def test_red_all_polls_unreadable_is_no_evidence(self):
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v003', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 0,
+                          'why': 'no try read status.ready within 2m30s'})
+        v = mt.table(h.recs)['volumes'][0]
+        self.assertEqual((v['readiness'], v['fence']), ('no evidence', 'not proven'))
+        self.assertNotIn('lost_s_hi', v)
+
+    def test_kept_readiness_is_not_no_evidence(self):
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v004', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150,
+                          'why': 'status.ready stayed true for 2m30s'})
+        v = mt.table(h.recs)['volumes'][0]
+        self.assertEqual((v['readiness'], v['fence'], v['back']), ('kept', 'not proven', mt.NR))
+
+    def test_a_holder_that_stopped_answering_binds_its_own_exit_as_a_shared_status(self):
+        h = Hist()
+        h.op('kill', 100 * S, 101 * S, 'ok')
+        a = h.ready('v005', 114 * S, True)
+        b = h.gone('v005', 116 * S)
+        e = h.exit('v005', 131 * S)
+        lost(h, 'v005', a, b)
+        v = mt.table(h.recs)['volumes'][0]
+        self.assertEqual(v['at_change'], 'not answering: URLError: Connection refused')
+        self.assertEqual(v['fence'], 'not proven')
+        self.assertEqual(v['exit'], 'pid 17195 exited status 75 by about 15.5 s after the stop (unit_restart seq %d; '
+                                    'a status several exits share: not a proven cause)' % e)
+
+    def test_red_recover_then_a_later_exit_is_not_bound(self):
+        # Unavailable at 11 s, the same holder answered ready at 12 s, and exited much later.
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        a = h.ready('v006', 10 * S, True)
+        b = h.gone('v006', 11 * S)
+        h.ready('v006', 12 * S, True)
+        h.exit('v006', 90 * S, ago_ms=1000)
+        lost(h, 'v006', a, b)
+        self.assertEqual(mt.table(h.recs)['volumes'][0]['exit'], 'unbound')
+
+    def test_red_an_exit_of_another_holder_is_not_bound(self):
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        a = h.ready('v007', 10 * S, True)
+        b = h.gone('v007', 11 * S)
+        h.exit('v007', 20 * S, pid='99999', start='1')
+        lost(h, 'v007', a, b)
+        self.assertEqual(mt.table(h.recs)['volumes'][0]['exit'], 'unbound')
 
     def test_red_a_restart_that_did_not_answer_has_no_answer_time(self):
         h = Hist()
@@ -91,41 +154,16 @@ class Table(unittest.TestCase):
         self.assertEqual((t['restart']['outcome'], t['restart']['answered_s']), ('unknown', mt.NR))
         self.assertIn('does not answer', t['restart']['detail'])
 
-
-    def test_a_holder_that_stopped_answering_is_not_answering_with_its_exit(self):
-        h = Hist()
-        h.op('kill', 100 * S, 101 * S, 'ok')
-        a = h.ready('v004', 114 * S, True)
-        b = h.add(kind='observe', verb='ready', volume='v004', from_mono_ns=115 * S, mono_ns=116 * S,
-                  result={'status': {'answered': False, 'ready': False, 'not_ready_reason': None, 'error': 'Connection refused'}})
-        h.add(kind='observe', verb='unit_restart', mono_ns=131 * S,
-              result={'volume': 'v004', 'exit_status': 75, 'exited_ms_before': 15500, 'restart_sec': 5})
-        h.await_('v004', {'outcome': 'ok', 'from': 'true', 'to': 'false',
-                          'change': {'first': ref(h, b), 'last_before': ref(h, a)}})
-        v = mt.table(h.recs)['volumes'][0]
-        self.assertEqual(v['reason'], 'not answering; exited status 75 by about 15.5 s after the stop (unit_restart seq 4)')
-        self.assertIn('| v004 | yes | (13.9, 16.0] | not answering; exited status 75', mt.markdown(mt.table(h.recs)))
-
-    def test_red_not_answering_without_an_exit_record_says_so_alone(self):
+    def test_not_back_within_the_bound(self):
         h = Hist()
         h.op('kill', 0, S, 'ok')
-        a = h.ready('v005', 10 * S, True)
-        b = h.add(kind='observe', verb='ready', volume='v005', from_mono_ns=11 * S, mono_ns=12 * S,
-                  result={'status': {'answered': False, 'ready': False, 'not_ready_reason': None}})
-        # A unit_restart of another volume, and one of v005 BEFORE the fence: neither is its exit.
-        h.add(kind='observe', verb='unit_restart', mono_ns=13 * S, result={'volume': 'v006', 'exit_status': 75, 'exited_ms_before': 100})
-        h.await_('v005', {'outcome': 'ok', 'from': 'true', 'to': 'false',
-                          'change': {'first': ref(h, b), 'last_before': ref(h, a)}})
-        self.assertEqual(mt.table(h.recs)['volumes'][0]['reason'], 'not answering')
+        a = h.ready('v008', 20 * S, True)
+        b = h.gone('v008', 21 * S)
+        lost(h, 'v008', a, b, {'outcome': 'unknown', 'last_before': ref(h, b), 'within_seconds': 150, 'why': 'did not come back'})
+        t = mt.table(h.recs)
+        self.assertEqual(t['volumes'][0]['back'], 'no within 150 s')
+        self.assertEqual((t['restart']['outcome'], t['restart']['answered_s']), (mt.NR, mt.NR))
 
-    def test_a_holder_that_answers_not_ready_gives_its_reason(self):
-        h = Hist()
-        h.op('kill', 0, S, 'ok')
-        a = h.ready('v006', 10 * S, True)
-        b = h.ready('v006', 12 * S, False, 'lease_not_held')
-        h.await_('v006', {'outcome': 'ok', 'from': 'true', 'to': 'false',
-                          'change': {'first': ref(h, b), 'last_before': ref(h, a)}})
-        self.assertEqual(mt.table(h.recs)['volumes'][0]['reason'], 'lease_not_held')
 
 if __name__ == '__main__':
     unittest.main()

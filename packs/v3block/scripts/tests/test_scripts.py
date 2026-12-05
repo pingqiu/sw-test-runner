@@ -445,11 +445,26 @@ class HolderReady(unittest.TestCase):
         st = json.loads(out)["status"]
         self.assertEqual((st["answered"], st["ready"], st["not_ready_reason"], st["master_wait"]), (True, False, "lease_not_held", mw))
 
-    def test_red_another_volume_is_not_ready(self):
-        f = self.status({"VolumeID": "v2", "FrontendPrimaryReady": True})
+    def test_red_another_volume_is_not_this_volumes_answer(self):
+        # A status naming v2 while v1 is asked: not answered for v1, its
+        # readiness and reason not copied, the error says why.
+        f = self.status({"VolumeID": "v2", "FrontendPrimaryReady": False, "NotReadyReason": "lease_not_held"})
         code, out, _ = run("holder_ready.py", f.addr, "v1")
         st = json.loads(out)["status"]
-        self.assertEqual((code, st["ready"], st["volume_id"]), (0, False, "v2"))
+        self.assertEqual((code, st["answered"], st["ready"], st["not_ready_reason"], st["volume_id"]), (0, False, False, None, "v2"))
+        self.assertIn("names volume 'v2', not 'v1'", st["error"])
+
+    def test_the_status_listeners_owner_is_recorded(self):
+        import shutil
+        if not os.path.exists("/proc/self/stat") or shutil.which("ss") is None:
+            self.skipTest("needs /proc and ss (Linux)")
+        f = self.status({"VolumeID": "v1", "FrontendPrimaryReady": True})
+        code, out, err = run("holder_ready.py", f.addr, "v1")
+        st = json.loads(out)["status"]
+        # The fake listener is this test process: its pid, and its start time from /proc.
+        with open("/proc/self/stat") as s:
+            mine = s.read()
+        self.assertEqual((st["owner_pid"], st["owner_start"]), (str(os.getpid()), mine[mine.rindex(")") + 2:].split()[19]))
 
     def test_red_no_answer_is_not_ready(self):
         f = self.status({})
