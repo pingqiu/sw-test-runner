@@ -58,11 +58,19 @@ class RGHist:
         self._add({'kind': 'observe', 'client': 'c1', 'verb': verb, 'volume': volume, 'mono_ns': t_ns, 'result': result or {}})
         return self
 
-    def checkpoint(self, t_ns, volume, name):
-        """A session checkpoint cycle on volume: its snapshot invoke (args
-        name), then its checkpoint_cycle record naming it."""
-        self.op(t_ns, volume, verb='snapshot', args={'name': name})
-        return self.activity(t_ns, 'checkpoint_cycle', volume, {'name': name})
+    def checkpoint(self, t_ns, volume, name, retain=False, incomplete=False):
+        """A session checkpoint cycle on volume, as the session writes it:
+        its guest sync (a session_step naming the checkpoint), its snapshot
+        invoke (args name; none when the cycle is incomplete), a retention
+        (a retain invoke and its checkpoint_retire record) when retain, then
+        its checkpoint_cycle record naming it."""
+        self.activity(t_ns, 'session_step', volume, {'step': 'sync', 'checkpoint': name})
+        if not incomplete:
+            self.op(t_ns, volume, verb='snapshot', args={'name': name})
+            if retain:
+                self.op(t_ns, volume, verb='retain', args={'timeout_seconds': 60})
+                self.activity(t_ns, 'checkpoint_retire', volume, {'retirement_path': 'retention', 'checkpoint': name, 'outcome': 'ok'})
+        return self.activity(t_ns, 'checkpoint_cycle', volume, {'name': name, 'outcome': 'incomplete' if incomplete else 'ok'})
 
     def session(self, stop):
         """A session_end record (stopped_by stop) at the history's current end."""
@@ -130,6 +138,8 @@ class RGHist:
             for h in holders:
                 owner[0] = h
                 extra = {k: f(t) for k, f in per_owner.get(h, {}).items() if k in ('state', 'pid', 'start', 'unread', 'volume')}
+                if 'state' in extra and extra['state'] is None:
+                    del extra['state']   # a legacy sample: no state
                 self.sample(ns, 'holder', dict({'holder': h, 'volume': 'v01', 'tick': tick0 + i + 1, 'pid': 4242, 'start': '777',
                                            'rss_bytes': val('rss', t, 40 * MiB), 'heap_inuse_bytes': val('heap', t, 10 * MiB),
                                            'heap_sys_bytes': 16 * MiB, 'fds': val('fds', t, 40), 'threads': val('threads', t, 12),
@@ -763,10 +773,13 @@ class RGLoadAttribution(unittest.TestCase):
 
     # P1-1: each kind's stopped-early load on its own.
     def test_red_one_kind_ends_early_while_another_continues_is_unknown(self):
-        v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1 if t < 1 else 0,
-                                                            'checkpoint_cycle': lambda t: 1}, **self.base).end())
+        # Checkpoint cycles end in hour 1 while session steps go on (each
+        # cycle's sync is itself a session step, so the cycles are the kind
+        # that can end alone).
+        v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1,
+                                                            'checkpoint_cycle': lambda t: 1 if t < 1 else 0}, **self.base).end())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
-        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'session_steps' in f and 'late window lighter' in f], v['findings'])
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'checkpoint_cycles' in f and 'late window lighter' in f], v['findings'])
 
     def test_both_kinds_continuing_pass(self):
         v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base).end())
@@ -793,18 +806,33 @@ class RGLoadAttribution(unittest.TestCase):
         v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base).end())
         self.assertEqual(sum(v['coverage']['load']['volumes']['v01']['gen_ops']), 0, v['coverage']['load'])
 
+    def insert_at(self, h, at, write):
+        """h with write(h) inserted at hour at (the later records after it)."""
+        recs = h.recs
+        cut = next(i for i, r in enumerate(recs) if r['mono_ns'] > at)
+        tail = recs[cut:]
+        h.recs = recs[:cut]
+        write(h)
+        for r in tail:
+            r = dict(r)
+            if r['kind'] == 'complete':
+                r['of'] = h.recs[-1]['seq']
+            h._add(r)
+        return h
+
     def session_with_retain(self, claimed):
         h = RGHist().run(24, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base)
-        # A retain invoke on the session's volume in hour 13, claimed or not
-        # by the session's retention record.
+        # A retain invoke on the session's volume in hour 13: inside a cycle
+        # whose retention record claims it, or alone, claimed by nothing.
         at = int(13.5 * H)
         recs = h.recs
         cut = next(i for i, r in enumerate(recs) if r['mono_ns'] > at)
         tail = recs[cut:]
         h.recs = recs[:cut]
-        h.op(at, 'v01', verb='retain', args={'timeout_seconds': 60})
         if claimed:
-            h.activity(at, 'checkpoint_retire', 'v01', {'retirement_path': 'retention', 'outcome': 'ok'})
+            h.checkpoint(at, 'v01', 'cp-retain', retain=True)
+        else:
+            h.op(at, 'v01', verb='retain', args={'timeout_seconds': 60})
         for r in tail:
             r = dict(r)
             if r['kind'] == 'complete':
@@ -853,6 +881,151 @@ class RGLoadAttribution(unittest.TestCase):
         v = rg(RGHist().run(24, load=lambda t: 4 if t < 12 else late(t), **self.base).end())
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertFalse(self.rss_load(v)['comparable'], self.rss_load(v))
+
+
+class RGLoadBinding(unittest.TestCase):
+    """Review round 3: a session's invoke is bound to the cycle that made
+    it (its sync step to its checkpoint_cycle record, on its volume), never
+    told by a name alone; the stopped-kind evidence is the series' own
+    interval; a lifetime's volume is read from its identity-bound samples,
+    whatever metric they read."""
+
+    base = RGRefined.base
+    owner = 'blockvolume-a-v01 pid 4242 start 777'
+
+    def gen_snapshots(self, names, until_h):
+        """One generator snapshot a tick on v01, named by names(tick), until hour until_h."""
+        def write(h, t, i):
+            if t < until_h:
+                h.op(int(t * H) + 1000, 'v01', verb='snapshot', args={'name': names(i)})
+        return write
+
+    def run_with(self, gen=None, cycles=None, hours=24, **kw):
+        """24 h on v01: session steps every tick; a session checkpoint cycle
+        a tick named cycles(i) (or None); gen(h, t, i) generator invokes."""
+        h = RGHist()
+        h.run(0, load=lambda t: 0, **self.base)   # the sampler's start (no load)
+        n = int(hours * 12)
+        for i in range(n + 1):
+            t = i / 12.0
+            ns = int(t * H) + 1000
+            if gen:
+                gen(h, t, i)
+            h.activity(ns, 'session_step', 'v01')
+            if cycles and cycles(i):
+                h.checkpoint(ns, 'v01', cycles(i), **kw)
+        return h
+
+    def merge_samples(self, h):
+        """h's session and invokes with a 24 h sampler's samples, in clock order."""
+        s = RGHist().run(24, load=lambda t: 0, **self.base)
+        body = [r for r in s.recs if r.get('verb') == 'resource_sample']
+        merged = sorted([r for r in h.recs if r.get('verb') != 'resource_sampling_start'] + body, key=lambda r: r['mono_ns'])
+        out = RGHist().start()
+        for r in merged:
+            r = dict(r)
+            if r['kind'] == 'complete':
+                r['of'] = out.recs[-1]['seq']
+            out._add(r)
+        return out.end()
+
+    # P1: a name alone binds nothing.
+    def test_red_an_earlier_unrelated_snapshot_of_a_later_cycles_name_stays_generator_load(self):
+        # The generator snapshots dup-i until hour 11.5; the session's cycle at
+        # tick i + 150 later uses the same name dup-i.
+        h = self.run_with(gen=self.gen_snapshots(lambda i: 'dup-%d' % i, 11.5), cycles=lambda i: 'dup-%d' % (i - 150) if i >= 150 else 'own-%d' % i)
+        v = rg(self.merge_samples(h))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'gen_ops' in f], v['findings'])
+
+    def test_red_an_incomplete_cycles_name_claims_nothing(self):
+        # The generator snapshots inc-i until hour 11.5; later incomplete cycles
+        # (no snapshot invoked) name inc-i.
+        # Cycles own-i complete every tick, and incomplete inc-(i-150) after hour 12.5.
+        hh = RGHist()
+        hh.run(0, load=lambda t: 0, **self.base)
+        for i in range(24 * 12 + 1):
+            t = i / 12.0
+            ns = int(t * H) + 1000
+            self.gen_snapshots(lambda j: 'inc-%d' % j, 11.5)(hh, t, i)
+            hh.activity(ns, 'session_step', 'v01')
+            hh.checkpoint(ns, 'v01', 'own-%d' % i)
+            if i >= 150:
+                hh.checkpoint(ns, 'v01', 'inc-%d' % (i - 150), incomplete=True)
+        v = rg(self.merge_samples(hh))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'gen_ops' in f], v['findings'])
+
+    def test_red_same_name_reuse_binds_each_cycle_its_own_invoke(self):
+        # The session reuses one name every tick; one generator snapshot of
+        # that name between two cycles is the generator's.
+        h = self.run_with(cycles=lambda i: 'reused')
+        h = self.insert_gen_snapshot(h, 6.04, 'reused')
+        v = rg(self.merge_samples(h))
+        self.assertEqual(sum(v['coverage']['load']['volumes']['v01']['gen_ops']), 1, v['coverage']['load'])
+
+    def insert_gen_snapshot(self, h, at_h, name):
+        at = int(at_h * H)
+        recs = h.recs
+        cut = next(i for i, r in enumerate(recs) if r['mono_ns'] > at)
+        tail = recs[cut:]
+        h.recs = recs[:cut]
+        h.op(at, 'v01', verb='snapshot', args={'name': name})
+        for r in tail:
+            r = dict(r)
+            if r['kind'] == 'complete':
+                r['of'] = h.recs[-1]['seq']
+            h._add(r)
+        return h
+
+    def test_sequential_use_with_snapshots_counts_the_generator(self):
+        # The generator snapshots (its own names) on v01 all run; a session
+        # on v01 only in hour 22.
+        h = RGHist()
+        h.run(0, load=lambda t: 0, **self.base)
+        for i in range(24 * 12 + 1):
+            t = i / 12.0
+            ns = int(t * H) + 1000
+            h.op(ns, 'v01', verb='snapshot', args={'name': 'g-%d' % i})
+            if 22 <= t < 23:
+                h.activity(ns, 'session_step', 'v01')
+                h.checkpoint(ns, 'v01', 'cp-%d' % i)
+        v = rg(self.merge_samples(h))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['coverage']['load']['volumes']['v01']['gen_ops'][5], 12, v['coverage']['load'])
+
+    # P2: the stopped-kind evidence is the series' own interval.
+    def test_red_a_replacement_lifetime_after_an_earlier_session_stays_comparable(self):
+        # Lifetime 1 (pid 1) for hours 0-10 with a session on v01; lifetime 2
+        # (pid 2) for hours 10-34 with the generator's steady load only.
+        life = {'pid': lambda t: 1 if t < 10 else 2, 'start': lambda t: '100' if t < 10 else '200'}
+        v = rg(RGHist().run(34, per_owner={'blockvolume-a-v01': life}, activity={'session_step': lambda t: 1 if t < 10 else 0},
+                            **self.base).end())
+        d = v['coverage']['rss']['load']['blockvolume-a-v01 pid 2 start 200']
+        self.assertTrue(d['comparable'], d)
+
+    def test_a_genuine_stop_within_the_lifetime_is_unknown(self):
+        v = rg(RGHist().run(24, activity={'session_step': lambda t: 1 if t < 5 else 0}, **self.base).end())
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'session_steps ended' in f], v['findings'])
+
+    # P3: the volume from identity evidence, whatever metric was read.
+    def odd_sample(self, volume):
+        # One identity-bound sample at hour 15 names volume with no metric read.
+        at = 15.0
+        bad = lambda t: abs(t - at) < 1e-9
+        p = {'volume': lambda t: volume if bad(t) else 'v01', 'unread': lambda t: ['rss_bytes'] if bad(t) else [],
+             'state': lambda t: 'active' if bad(t) else None}
+        return RGHist().run(24, per_owner={'blockvolume-a-v01': p}, **dict(self.base, rss=lambda t: None if bad(t) else 40 * MiB)).end()
+
+    def test_red_an_unread_sample_naming_another_volume_is_a_conflict(self):
+        v = rg(self.odd_sample('v02'))
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'conflict' in f and 'v02' in f], v['findings'])
+
+    def test_an_unread_sample_without_a_volume_changes_nothing(self):
+        v = rg(self.odd_sample(None))
+        self.assertEqual(v['verdict'], 'PASS', v)
 
 
 class RGUnreadLate(unittest.TestCase):
