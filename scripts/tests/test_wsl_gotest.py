@@ -17,7 +17,11 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'wsl-gotest.sh'
 
-FAKE_GO = '#!/bin/bash\nprintf "%s\\n" "$@" > "$GO_ARGS"\nexit 0\n'
+# The fake go answers 'go env GOFLAGS' from FAKE_GOENV_GOFLAGS (FAKE_GOENV_FAIL=1: the read fails)
+# and records the arguments of any other call.
+FAKE_GO = ('#!/bin/bash\n'
+           'if [ "$1" = env ]; then [ -n "${FAKE_GOENV_FAIL:-}" ] && exit 1; printf "%s\\n" "${FAKE_GOENV_GOFLAGS:-}"; exit 0; fi\n'
+           'printf "%s\\n" "$@" > "$GO_ARGS"\nexit 0\n')
 
 
 def find_bash():
@@ -52,8 +56,12 @@ class WslGotest(unittest.TestCase):
             './heavy\tTestAwait|TestReady\t40\tmeasured: that exact scope of the fixture package\n'
             './light\t-\t30\tmeasured: a full run of the light fixture\n', newline='\n')
 
-    def run_guard(self, *args):
+    def run_guard(self, *args, extra=None):
         env = dict(os.environ)
+        env.pop('GOFLAGS', None)
+        env.pop('FAKE_GOENV_GOFLAGS', None)
+        env.pop('FAKE_GOENV_FAIL', None)
+        env.update(extra or {})
         env.update({
             'GOTEST_GO': self.posix(self.dir / 'bin' / 'go'),
             'GO_ARGS': self.posix(self.args),
@@ -217,6 +225,40 @@ class WslGotest(unittest.TestCase):
         self.runs('-run', 'TestX', './unknown/')
         self.runs('-count=1', './...')
         self.runs('-race', './light')
+
+
+    def test_red_effective_goflags_are_not_modelled(self):
+        # Review round 2: the run's effective flags include GOFLAGS from the
+        # environment and from go env; any non-empty value is unmodelled, so
+        # heavy, and needs a booking. A light run with GOFLAGS=-count=100 must
+        # not pass as light; an unreadable go env is unknown too.
+        for name, extra in (('environment', {'GOFLAGS': '-count=100'}),
+                            ('go env', {'FAKE_GOENV_GOFLAGS': '-count=100'}),
+                            ('go env unreadable', {'FAKE_GOENV_FAIL': '1'})):
+            with self.subTest(name):
+                if self.args.exists():
+                    self.args.unlink()
+                r = self.run_guard('./light', extra=extra)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertFalse(self.ran())
+                self.assertIn('GOFLAGS', r.stderr)
+
+    def test_effective_goflags_under_a_booking_run_and_empty_goflags_stay_light(self):
+        r = self.run_guard('./light', extra={'GOFLAGS': '', 'FAKE_GOENV_GOFLAGS': ''})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.args.unlink()
+        self.book()
+        r = self.run_guard('./light', extra={'GOFLAGS': '-count=100'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.args.read_text().split(chr(10))[:2], ['test', './light'])
+
+    def test_red_a_count_too_large_to_model_is_heavy(self):
+        # Review round 2: count x seconds must not overflow into the light path.
+        for count in ('9223372036854775807', '99999999999999999999', '4611686018427387904'):
+            with self.subTest(count):
+                r = self.run_guard('-count=' + count, './light')
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertFalse(self.ran())
 
 if __name__ == '__main__':
     unittest.main()
