@@ -2175,18 +2175,13 @@
     "basis": "unmeasured"
   },
   {
+    "id": "session.go: sessionAnchorHoldSeconds const sessionAnchorHoldSeconds",
+    "value": "600s",
+    "basis": "progress: the step's settlement disarms the leader"
+  },
+  {
     "id": "session.go: sessionCheckpoint time.Second",
     "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionCleanupShell string unclassified sleep 1; fi; fi; m=$(",
-    "value": "1",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionCleanupShell string unclassified while [ $i -lt %d ] \u0026\u0026 [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;",
-    "value": "1,1",
     "basis": "unmeasured"
   },
   {
@@ -2210,17 +2205,27 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionEndGroup time.Duration(grace) * time.Second + goTestSetupSeconds * time.Second",
+    "id": "session.go: sessionGroupCmd string unclassified ] \u0026\u0026 kill -0 $p 2\u003e/dev/null; do sleep 0.2; done;",
+    "value": "0,2,0.2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionGroupCmd string unclassified ]; do sleep 1; i=$((i+1)); done",
+    "value": "1,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionSettle time.Duration(2 * grace + 4) * time.Second + goTestSetupSeconds * time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionEndGroup time.Second",
+    "id": "session.go: sessionSettle time.Second",
     "value": "1s",
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionEndGroup time.Second #2",
+    "id": "session.go: sessionSettle time.Second #2",
     "value": "1s",
     "basis": "unmeasured"
   },
@@ -2440,13 +2445,13 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified out=$(timeout -k 1 \"$(left)\" findmnt -n -o SOURCE,MAJ:MIN --mountpoint \"$cmnt\" 2\u003e /dev/null); rc=$?",
-    "value": "1,2",
+    "id": "soak-umount.sh: unclassified sleep 1",
+    "value": "1",
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified sleep 1",
-    "value": "1",
+    "id": "soak-umount.sh: unclassified t=$(timeout -k 1 \"$(left)\" cat -- \"$MOUNTINFO\" 2\u003e /dev/null) || return 2",
+    "value": "1,2,2",
     "basis": "unmeasured"
   },
   {

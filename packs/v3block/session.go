@@ -537,8 +537,9 @@ type sessionRun struct {
 func (s *sessionRun) fail(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.err == nil {
-		s.err = err
+	var stop *tr.RunStopError
+	if s.err == nil || errors.As(err, &stop) && !errors.As(s.err, &stop) {
+		s.err = err // a run stop is never hidden behind an earlier failure
 	}
 }
 
@@ -582,15 +583,19 @@ func sessionOutcome(code int, err error, wall, bound time.Duration) (string, str
 // guest runs one guest command from the mount under timeout(1) at bound,
 // its output into its log, and records it as one session_step.
 //
-// The command is its own session and process group (sessionGroupCmd), its
-// id written to its .pgid receipt before it starts, so its processes are
-// the step's own. When the step's context ends while it runs (the run
-// stopped, or the step's own bound), the shell that waited for it is
-// killed and the session outlives it: the step then ends every member of
-// that session (its id the recorded leader's), group by group, TERM, a
-// grace, KILL, and joins it (sessionEndGroup, under a context of its own)
-// before it returns, so nothing of the command still holds the mount. The
-// session's end is recorded with the step (group).
+// The command runs in a session of its own whose leader is the ownership
+// anchor (sessionGroupCmd): the leader's pid and start time are written to
+// the command's receipt before the command starts, and the leader holds
+// after the command ends until the step settles it. Whatever ended the
+// command (its exit, its bound, the step's context: the run stopped), the
+// step settles the session before it returns (sessionSettle, under a
+// context of its own): the members outside the anchor's group TERM, then
+// KILL, by group id while the anchor is the recorded one; the anchor last.
+// The settlement is recorded with the step (group). A settlement that
+// cannot read the process table, leaves a member after KILL, or finds the
+// anchor gone or replaced (nothing is signalled then) stops the run (a
+// tr.RunStopError, whatever the step's ignore_error): no later checkpoint,
+// tree or phase runs with a guest that may still be alive.
 func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, words []string, bound time.Duration, extra map[string]any) (string, error) {
 	idx, log, cmd := s.command(name, round, words, bound, nil)
 	base := fmt.Sprintf("%s/groups/%04d-%s", s.c.logDir, idx, name)
@@ -600,13 +605,12 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 	_, stderr, code, err := s.node.RunRoot(wctx, sessionGroupCmd(base, cmd))
 	end := h.Now()
 	cancel()
-	var group map[string]any
+	se, serr := sessionSettle(context.WithoutCancel(ctx), sessionRootNode{s.node}, base, sessionKillAfterSeconds)
+	group := map[string]any{"receipt": se.File, "pgid": se.PGID, "start": se.Start, "state": se.State, "signaled": se.Signaled, "left_after_kill": se.Left}
+	if serr != nil {
+		group["error"] = serr.Error()
+	}
 	if err != nil {
-		eg, gerr := sessionEndGroup(context.WithoutCancel(ctx), sessionRootNode{s.node}, base, sessionKillAfterSeconds)
-		group = map[string]any{"pgid": eg.PGID, "state": eg.State, "signaled": eg.Signaled, "left_after_kill": eg.After, "receipt": eg.File}
-		if gerr != nil {
-			group["error"] = gerr.Error()
-		}
 		end = h.Now()
 	}
 	outcome, detail := sessionOutcome(code, err, time.Duration(end-start), bound)
@@ -614,7 +618,14 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 		"start_mono_ns": start, "end_mono_ns": end, "wall_ns": end - start, "timeout_seconds": int(bound / sessionSecond), "log": log}
 	if err != nil {
 		res["exit"] = nil
+	}
+	if err != nil || serr != nil || se.Signaled > 0 {
 		res["group"] = group
+	}
+	if serr != nil {
+		// The guest's processes may still run: never an outcome to score.
+		res["outcome"], res["detail"] = tr.OutcomeUnknown, "the session's settlement failed: "+serr.Error()
+		outcome, detail = tr.OutcomeUnknown, ""
 	}
 	if detail != "" {
 		res["detail"] = detail
@@ -629,64 +640,57 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 		FromNs: start, FromWallNs: wall.UnixNano(), Result: res}); err != nil {
 		return "", err
 	}
+	if serr != nil {
+		return outcome, &tr.RunStopError{Err: fmt.Errorf("the guest command %s (round %d): %w", name, round, serr)}
+	}
 	return outcome, nil
 }
 
-// sessionGroupCmd runs cmd as its own session and process group, as a
-// v3_op_go_test run is (goTestOneRun): the shell creates base.launch, then
-// setsid starts the group's leader in a background job (not a group
-// leader, so setsid does not fork); the leader writes its own pid to
-// base.pgid (no member exists before its id is on disk), then, unless
-// base.cancel is there (a cleanup came first: it appends "ended: cancelled
-// before start" and starts nothing), execs the command. When the command
-// has exited, the session's members still alive are ended
-// (sessionCleanupShell) and "ended" appended to base.pgid. The answer is
-// the command's exit status.
-//
-// The members are those of the SESSION, not only of the leader's group:
-// the guest runs under timeout(1), which (without --foreground) moves
-// itself and its command into a process group of its own, inside the same
-// session; a group-scoped end (the leader's group) misses them.
-//
-// The leader's input, output and error are its own (/dev/null in,
-// base.out out), never the runner's: a runner killed by its context (the
-// step cancelled) kills only the shell it started and then waits for EOF
-// on that shell's stdout and stderr, so a group holding them would keep
-// the runner, and the cancelled step, waiting until the guest ends by
-// itself (its own bound) before the group could be ended.
+// sessionGroupCmd runs cmd in a session of its own whose leader is the
+// ownership anchor (sessionSettle). The shell creates base.launch, then
+// setsid starts the leader in a background job (not a group leader, so
+// setsid does not fork), its input /dev/null and its output and error
+// base.out (never the runner's pipes: a runner killed by its context
+// waits for EOF on them). The leader writes its own pid and start time
+// (field 22 of /proc/PID/stat) to base.pgid, the receipt, before anything
+// else of the session exists; then, unless base.cancel is there (a
+// cleanup came first: "ended: cancelled before start", nothing started),
+// it runs cmd as its child, waits for it, writes its exit status to
+// base.rc, and HOLDS: it stays alive until the step's settlement ends it
+// (base.disarm, or the step's KILL of its group), at most
+// sessionAnchorHoldSeconds. While it lives, its session id and its group
+// id cannot be reused, so the session's members are the step's own. The
+// shell answers the command's exit status (base.rc) as soon as it is
+// written, the leader's own status when it ended first.
 func sessionGroupCmd(base, cmd string) string {
-	pgid := shellQuote(base + ".pgid")
-	leader := "{ echo $$ >" + pgid + "; } || exit " + strconv.Itoa(goTestReceiptFailedExit) +
+	pgid, rc := shellQuote(base+".pgid"), shellQuote(base+".rc")
+	leader := sessionStartFn + " s=$(st $$); [ \"$s\" != gone ] || exit " + strconv.Itoa(goTestReceiptFailedExit) +
+		"; { echo \"$$ $s\" >" + pgid + "; } || exit " + strconv.Itoa(goTestReceiptFailedExit) +
 		"; if [ -e " + shellQuote(base+".cancel") + " ]; then echo 'ended: cancelled before start' >>" + pgid +
-		"; exit 0; fi; exec sh -c " + shellQuote(cmd)
+		"; exit 0; fi; sh -c " + shellQuote(cmd) + " & c=$!; wait $c; echo $? >" + shellQuote(base+".rc.tmp") +
+		" && mv " + shellQuote(base+".rc.tmp") + " " + rc +
+		"; i=0; while [ ! -e " + shellQuote(base+".disarm") + " ] && [ $i -lt " + strconv.Itoa(sessionAnchorHoldSeconds) +
+		" ]; do sleep 1; i=$((i+1)); done"
 	return "{ mkdir -p " + shellQuote(dirOf(base)) + " && : >" + shellQuote(base+".launch") + "; } && { setsid sh -c " + shellQuote(leader) +
-		" </dev/null >" + shellQuote(base+".out") + " 2>&1 & p=$!; wait $p; rc=$?; " + sessionCleanupShell("$p", sessionKillAfterSeconds) +
-		" [ $m -eq 0 ] && echo ended >>" + pgid + "; exit $rc; }"
+		" </dev/null >" + shellQuote(base+".out") + " 2>&1 & p=$!; while [ ! -e " + rc + " ] && kill -0 $p 2>/dev/null; do sleep 0.2; done;" +
+		" if [ -e " + rc + " ]; then exit $(cat " + rc + "); fi; wait $p; exit $?; }"
 }
 
-// sessionCleanupShell is the shell that ends every member of the session
-// whose id is p (a shell word: the leader's pid, which is the session's
-// id): the members are listed by session (pgrep -s p), and each group they
-// belong to (a group never spans sessions, so each is the session's) is
-// signalled by its id: TERM, a wait of up to grace seconds while any
-// member remains, KILL, a count again. Never by name; a group id that is
-// not a number above 1 is never signalled. It sets n (members found) and
-// m (members left after the KILL).
-func sessionCleanupShell(p string, grace int) string {
-	alive := "pgrep -s " + p
-	groups := "for q in $(" + alive + "); do ps -o pgid= -p $q; done | tr -d ' ' | grep -x '[0-9][0-9]*' | grep -vx '[01]' | sort -u"
-	sig := func(s string) string {
-		return "for g in $(" + groups + "); do kill -" + s + " -- -$g 2>/dev/null; done;"
-	}
-	return "n=$(" + alive + " | wc -l); if [ $n -gt 0 ]; then " + sig("TERM") + " i=0;" +
-		fmt.Sprintf(" while [ $i -lt %d ] && [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;", grace, alive) +
-		" if [ -n \"$(" + alive + ")\" ]; then " + sig("KILL") + " sleep 1; fi; fi; m=$(" + alive + " | wc -l);"
-}
+// sessionAnchorHoldSeconds bounds how long a session's leader holds after
+// its command ended, waiting for the step's settlement.
+const sessionAnchorHoldSeconds = 600
+
+// sessionStartFn is the shell function st PID: the process's start time
+// (field 22 of /proc/PID/stat, read after the last ')' of the command
+// name), or "gone".
+const sessionStartFn = `st() { s=$(cat /proc/$1/stat 2>/dev/null) || { echo gone; return; }; s=${s##*) }; set -- $s; echo "${20:-gone}"; };`
 
 // sessionMembers reads `ps -e -o pid=,pgid=,sid=`: the members of session
-// sid (their pids) and the groups they belong to (each above 1, once, in
-// order): a member in a group of its own (timeout(1)'s) is the session's
-// as well.
+// sid other than its leader's group (their pids), and the groups they
+// belong to (each above 1, once, in order). A group never spans sessions,
+// so each is the session's own; timeout(1) moves itself and its command
+// into such a group. The leader's group (sid itself) is the anchor's, ended
+// last.
 func sessionMembers(ps string, sid int) (members, groups []int) {
 	seen := map[int]bool{}
 	for _, l := range strings.Split(ps, "\n") {
@@ -697,7 +701,7 @@ func sessionMembers(ps string, sid int) (members, groups []int) {
 		pid, e1 := strconv.Atoi(f[0])
 		pg, e2 := strconv.Atoi(f[1])
 		sd, e3 := strconv.Atoi(f[2])
-		if e1 != nil || e2 != nil || e3 != nil || sd != sid {
+		if e1 != nil || e2 != nil || e3 != nil || sd != sid || pg == sid {
 			continue
 		}
 		members = append(members, pid)
@@ -709,100 +713,238 @@ func sessionMembers(ps string, sid int) (members, groups []int) {
 	return members, groups
 }
 
-// sessionEndGroup ends one guest command's session (base: its path without
-// an extension), under its own bounded context, as goTestEndGroup does a
-// test run's group but by session: FIRST the .cancel marker, THEN the
-// .pgid read (no pid yet: the leader will not start the command; its end
-// recorded: nothing to do); else the session's members are read (ps) and
-// each of their groups signalled by id, TERM, then KILL after grace while
-// any remains, and "ended" appended once none does.
-func sessionEndGroup(ctx context.Context, node runner, base string, grace int) (goTestGroupEnd, error) {
+// sessionEnd is what settling one guest command's session found and did.
+type sessionEnd struct {
+	File  string `json:"receipt"`
+	PGID  int    `json:"pgid"`
+	Start string `json:"start,omitempty"`
+	// State: none (no receipt: the leader will not start the command),
+	// cancelled (the leader saw the cancel marker), ended (already
+	// settled), settled (this settlement ended it), or the failure's kind:
+	// anchor_lost, table_unreadable, residue.
+	State    string `json:"state"`
+	Signaled int    `json:"signaled"`
+	Left     int    `json:"left_after_kill"`
+}
+
+// sessionCensus is one bracketed reading of a session: the receipt
+// (recorded pid and start), the anchor's live start before and after, and
+// the process table between them.
+type sessionCensus struct {
+	receipt       string // none, cancelled, ended, or "PID START"
+	pid           int
+	start         string
+	live1, live2  string
+	table         string
+	tableReadable bool
+}
+
+func (c sessionCensus) anchorAlive() bool {
+	return c.start != "" && c.live1 == c.start && c.live2 == c.start
+}
+
+// sessionSettle settles one guest command's session (base: its path
+// without an extension) under its own bounded context, after the command
+// ended or the step's context did. Ownership: a process is the step's only
+// as a member of the session whose leader (the anchor) the step started
+// and that still lives, by pid AND start time, read live. Never a signal
+// outside that live session, never by name, never once the anchor is gone
+// or replaced: then the residue is unknown and the settlement fails.
+//
+//   - FIRST base.cancel, THEN the receipt (no receipt: the leader will not
+//     start the command; nothing to settle);
+//   - a census, the anchor's start read before and after the process table;
+//     the members of the session outside the anchor's group are signalled
+//     by group id, TERM, then (after grace, while any remains) KILL, each
+//     signal command checking again that the anchor is the recorded one and
+//     that the group still holds a member of the session;
+//   - then the anchor's own group: base.disarm and KILL to it, the anchor
+//     last, and it must be gone, with no member of its session left;
+//   - "ended" appended to the receipt.
+//
+// An unreadable process table, a member left after KILL, or an anchor gone
+// or replaced fails the settlement (an error; the step stops the run).
+func sessionSettle(ctx context.Context, node runner, base string, grace int) (sessionEnd, error) {
 	pgidFile := base + ".pgid"
-	c, cancel := context.WithTimeout(ctx, time.Duration(grace)*time.Second+goTestSetupSeconds*time.Second)
+	e := sessionEnd{File: pgidFile}
+	c, cancel := context.WithTimeout(ctx, time.Duration(2*grace+4)*time.Second+goTestSetupSeconds*time.Second)
 	defer cancel()
-	f := shellQuote(pgidFile)
-	const ps = "ps -e -o pid=,pgid=,sid="
-	cmd := ": >" + shellQuote(base+".cancel") + " || exit 3; " +
-		"p=$(head -n1 " + f + " 2>/dev/null); case $p in ''|*[!0-9]*|0|1) echo none; exit 0;; esac; " +
-		"if grep -q 'cancelled before start' " + f + "; then echo $p cancelled; exit 0; fi; " +
-		"if grep -q '^ended' " + f + "; then echo $p ended; exit 0; fi; echo $p; " + ps
-	e := goTestGroupEnd{File: pgidFile}
-	out, stderr, code, err := node.Run(c, cmd)
-	if err != nil || code != 0 {
-		return e, fmt.Errorf("%s: exit %d %v %s", pgidFile, code, err, firstLine(stderr))
+	fail := func(state, format string, a ...any) (sessionEnd, error) {
+		e.State = state
+		return e, fmt.Errorf("%s: "+format, append([]any{pgidFile}, a...)...)
 	}
-	first, rest, _ := strings.Cut(out, "\n")
-	w := strings.Fields(first)
-	switch {
-	case len(w) == 1 && w[0] == "none":
-		e.State, e.CancelledBeforeStart = "none", true
-		return e, nil
-	case len(w) == 2 && (w[1] == "cancelled" || w[1] == "ended"):
-		e.PGID, _ = strconv.Atoi(w[0])
-		e.State, e.CancelledBeforeStart = w[1], w[1] == "cancelled"
-		return e, nil
-	case len(w) != 1:
-		return e, fmt.Errorf("%s: the answer %q is not none, <pgid> cancelled, <pgid> ended or <pgid> and the process table", pgidFile, first)
-	}
-	sid, err := strconv.Atoi(w[0])
-	if err != nil || sid <= 1 {
-		return e, fmt.Errorf("%s: the recorded id %q is not a number above 1", pgidFile, w[0])
-	}
-	e.PGID = sid
-	members, groups := sessionMembers(rest, sid)
-	e.Signaled, e.State = len(members), "clean"
-	signal := func(sig string, groups []int) error {
-		if len(groups) == 0 {
-			return nil
-		}
-		ids := make([]string, len(groups))
-		for i, g := range groups {
-			ids[i] = "-" + strconv.Itoa(g)
-		}
-		_, stderr, code, err := node.Run(c, "kill -"+sig+" -- "+strings.Join(ids, " ")+" 2>/dev/null; true")
+	census := func(first bool) (sessionCensus, error) {
+		cmd := sessionCensusCmd(base, first)
+		out, stderr, code, err := node.Run(c, cmd)
 		if err != nil || code != 0 {
-			return fmt.Errorf("%s: kill -%s: exit %d %v %s", pgidFile, sig, code, err, firstLine(stderr))
+			return sessionCensus{}, fmt.Errorf("the census: exit %d %v %s", code, err, firstLine(stderr))
+		}
+		return parseSessionCensus(out)
+	}
+	cs, err := census(true)
+	if err != nil {
+		return fail("table_unreadable", "%v", err)
+	}
+	switch cs.receipt {
+	case "none", "cancelled", "ended":
+		e.State = cs.receipt
+		return e, nil
+	}
+	e.PGID, e.Start = cs.pid, cs.start
+	if !cs.anchorAlive() {
+		return fail("anchor_lost", "the anchor (pid %d, start %s) is not the recorded one (%s, %s): nothing signalled, the residue unknown", cs.pid, cs.start, cs.live1, cs.live2)
+	}
+	if !cs.tableReadable {
+		return fail("table_unreadable", "the process table could not be read: nothing signalled")
+	}
+	members, groups := sessionMembers(cs.table, cs.pid)
+	e.Signaled = len(members)
+	signal := func(sig string, groups []int, anchorToo bool) error {
+		out, stderr, code, err := node.Run(c, sessionSignalCmd(base, cs.pid, cs.start, sig, groups, anchorToo))
+		if err != nil || code != 0 {
+			return fmt.Errorf("kill -%s: exit %d %v %s", sig, code, err, firstLine(stderr))
+		}
+		if strings.TrimSpace(out) != "signalled" {
+			return errAnchorLost
 		}
 		return nil
 	}
-	read := func() ([]int, []int, error) {
-		out, stderr, code, err := node.Run(c, ps)
-		if err != nil || code != 0 {
-			return nil, nil, fmt.Errorf("%s: %s: exit %d %v %s", pgidFile, ps, code, err, firstLine(stderr))
+	// The members outside the anchor's group: TERM, a grace, KILL.
+	for _, sig := range []string{"TERM", "KILL"} {
+		if len(groups) == 0 {
+			break
 		}
-		m, g := sessionMembers(out, sid)
-		return m, g, nil
-	}
-	if len(members) > 0 {
-		e.State = "signaled"
-		if err := signal("TERM", groups); err != nil {
-			return e, err
+		if err := signal(sig, groups, false); err != nil {
+			if err == errAnchorLost {
+				return fail("anchor_lost", "the anchor changed before the %s: nothing more signalled, the residue unknown", sig)
+			}
+			return fail("table_unreadable", "%v", err)
 		}
 		for i := 0; i <= grace; i++ {
-			if members, groups, err = read(); err != nil {
-				return e, err
+			if !pause(c, time.Second) {
+				break
 			}
-			if len(members) == 0 || !pause(c, time.Second) {
+			if cs, err = census(false); err != nil || !cs.tableReadable {
+				return fail("table_unreadable", "the process table could not be read after the %s %v", sig, err)
+			}
+			if !cs.anchorAlive() {
+				return fail("anchor_lost", "the anchor changed after the %s: the residue unknown", sig)
+			}
+			if members, groups = sessionMembers(cs.table, cs.pid); len(members) == 0 || sig == "KILL" && i >= 1 {
 				break
 			}
 		}
-		if len(members) > 0 {
-			if err := signal("KILL", groups); err != nil {
-				return e, err
-			}
-			pause(c, time.Second)
-			if members, _, err = read(); err != nil {
-				return e, err
+	}
+	if len(members) > 0 {
+		e.Left = len(members)
+		return fail("residue", "%d member(s) of the session left after KILL: %v", len(members), members)
+	}
+	// The anchor last: its group, disarmed and killed; it must be gone, and
+	// nothing of its session left.
+	if err := signal("KILL", nil, true); err != nil {
+		if err == errAnchorLost {
+			return fail("anchor_lost", "the anchor changed before its own end: the residue unknown")
+		}
+		return fail("table_unreadable", "%v", err)
+	}
+	for i := 0; ; i++ {
+		if cs, err = census(false); err != nil || !cs.tableReadable {
+			return fail("table_unreadable", "the process table could not be read after the anchor's end %v", err)
+		}
+		left := 0
+		for _, l := range strings.Split(cs.table, "\n") {
+			if f := strings.Fields(l); len(f) == 3 && f[2] == strconv.Itoa(cs.pid) {
+				left++
 			}
 		}
-	}
-	e.After = len(members)
-	if e.After == 0 {
-		if _, stderr, code, err := node.Run(c, "echo ended >>"+f); err != nil || code != 0 {
-			return e, fmt.Errorf("%s: recording the end: exit %d %v %s", pgidFile, code, err, firstLine(stderr))
+		if cs.live1 != cs.start && left == 0 {
+			break
+		}
+		if i >= grace || !pause(c, time.Second) {
+			e.Left = left
+			return fail("residue", "the anchor's session still holds %d process(es) (anchor %s) after its KILL", left, cs.live1)
 		}
 	}
+	if _, stderr, code, err := node.Run(c, "echo ended >>"+shellQuote(pgidFile)); err != nil || code != 0 {
+		return fail("table_unreadable", "recording the end: exit %d %v %s", code, err, firstLine(stderr))
+	}
+	e.State = "settled"
 	return e, nil
+}
+
+var errAnchorLost = errors.New("the anchor is not the recorded one")
+
+// sessionCensusCmd reads base's receipt and, while it names a session, the
+// anchor's start, the process table, and the anchor's start again; first
+// creates base.cancel before reading the receipt.
+func sessionCensusCmd(base string, first bool) string {
+	f := shellQuote(base + ".pgid")
+	cmd := ""
+	if first {
+		cmd = ": >" + shellQuote(base+".cancel") + " || exit 3; "
+	}
+	return cmd + sessionStartFn + " r=$(head -n1 " + f + " 2>/dev/null); case \"$r\" in '') echo receipt none; exit 0;; esac; " +
+		"if grep -q 'cancelled before start' " + f + "; then echo receipt cancelled; exit 0; fi; " +
+		"if grep -q '^ended' " + f + "; then echo receipt ended; exit 0; fi; " +
+		"echo \"receipt $r\"; set -- $r; a=$1; echo \"live $(st $a)\"; " +
+		"if t=$(ps -e -o pid=,pgid=,sid=); then echo \"$t\"; else echo 'table unreadable'; fi; echo \"live2 $(st $a)\""
+}
+
+// sessionSignalCmd signals, while the anchor (pid, start) is the recorded
+// one: each group that still holds a member of the anchor's session
+// (checked right before its signal), or with anchorToo the anchor's own
+// group after base.disarm. It answers "signalled", or "anchor lost" with
+// nothing sent.
+func sessionSignalCmd(base string, pid int, start, sig string, groups []int, anchorToo bool) string {
+	p := strconv.Itoa(pid)
+	cmd := sessionStartFn + " [ \"$(st " + p + ")\" = " + shellQuote(start) + " ] || { echo 'anchor lost'; exit 0; }; "
+	for _, g := range groups {
+		gs := strconv.Itoa(g)
+		cmd += "[ -n \"$(pgrep -s " + p + " -g " + gs + ")\" ] && kill -" + sig + " -- -" + gs + " 2>/dev/null; "
+	}
+	if anchorToo {
+		cmd += ": >" + shellQuote(base+".disarm") + "; kill -" + sig + " -- -" + p + " 2>/dev/null; "
+	}
+	return cmd + "echo signalled"
+}
+
+// parseSessionCensus reads sessionCensusCmd's answer.
+func parseSessionCensus(out string) (sessionCensus, error) {
+	var c sessionCensus
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) == 0 {
+		return c, errors.New("an empty census")
+	}
+	head := strings.Fields(lines[0])
+	if len(head) < 2 || head[0] != "receipt" {
+		return c, fmt.Errorf("the census %q names no receipt", lines[0])
+	}
+	if len(head) == 2 {
+		switch head[1] {
+		case "none", "cancelled", "ended":
+			c.receipt = head[1]
+			return c, nil
+		}
+		return c, fmt.Errorf("the receipt %q is not a pid and a start time", lines[0])
+	}
+	if len(head) != 3 {
+		return c, fmt.Errorf("the receipt %q is not a pid and a start time", lines[0])
+	}
+	pid, err := strconv.Atoi(head[1])
+	if err != nil || pid <= 1 || head[2] == "" {
+		return c, fmt.Errorf("the receipt %q is not a pid above 1 and a start time", lines[0])
+	}
+	c.receipt, c.pid, c.start = head[1]+" "+head[2], pid, head[2]
+	if len(lines) < 3 || !strings.HasPrefix(lines[1], "live ") || !strings.HasPrefix(lines[len(lines)-1], "live2 ") {
+		return c, fmt.Errorf("the census is not receipt, live, the table, live2: %q", out)
+	}
+	c.live1, c.live2 = strings.TrimPrefix(lines[1], "live "), strings.TrimPrefix(lines[len(lines)-1], "live2 ")
+	body := lines[2 : len(lines)-1]
+	if len(body) == 1 && body[0] == "table unreadable" {
+		return c, nil
+	}
+	c.table, c.tableReadable = strings.Join(body, "\n"), true
+	return c, nil
 }
 
 // sessionRootNode runs every command as root (the guest's group is root's
