@@ -27,7 +27,8 @@ type capNode struct {
 	mu        sync.Mutex
 	cmds      []string
 	free      map[string][2]string // path -> {filesystem, free bytes}
-	dev       map[string]string    // path -> st_dev (stat -c %d); none: its df filesystem's name
+	dev       map[string]string    // path -> its filesystem's st_dev (stat -L -c %d: the target's, as df); none: from its df filesystem's name
+	linkDev   map[string]string    // path -> the st_dev of the filesystem a symlink itself lives on (stat -c %d, not followed)
 	dirStatus string               // the master's /dir/status ("": unreachable)
 	ulimit    string
 	limits    string // /proc/<pid>/limits of the weed volume server
@@ -41,9 +42,12 @@ func (n *capNode) Run(ctx context.Context, cmd string) (string, string, int, err
 	n.cmds = append(n.cmds, cmd)
 	n.mu.Unlock()
 	switch {
-	case strings.HasPrefix(cmd, "stat -c %d "):
+	case strings.HasPrefix(cmd, "stat -c %d ") || strings.HasPrefix(cmd, "stat -L -c %d "):
 		for p, v := range n.free {
 			if strings.HasSuffix(cmd, " "+shellQuote(p)) {
+				if d, ok := n.linkDev[p]; ok && !strings.HasPrefix(cmd, "stat -L ") {
+					return d + "\n", "", 0, nil
+				}
 				if d, ok := n.dev[p]; ok {
 					return d + "\n", "", 0, nil
 				}

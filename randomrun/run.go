@@ -449,6 +449,9 @@ func (r Runner) Run(ctx context.Context, actx *tr.ActionContext, g *Generator, g
 	if st, err := os.Stat(actx.History.Path()); err == nil {
 		g.fed = st.Size()
 	}
+	if HeaderGapHook != nil {
+		HeaderGapHook(actx.History)
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "gen", Verb: "gen_header", Result: header}); err != nil {
 		return nil, err
 	}
@@ -771,6 +774,11 @@ func (f *faultRun) stepOpN(ctx context.Context, actx *tr.ActionContext, r Runner
 
 // errUnhealthy is a healthy point still false after its full wait.
 var errUnhealthy = errors.New("a healthy point still false after its full wait")
+
+// HeaderGapHook, when set (a test seam; nil in a run), runs between the
+// feed's start snapshot and the append of the run's header: a record
+// another writer appends there is not this run's.
+var HeaderGapHook func(*tr.History)
 
 // stopRun records that the run stops proposing after operation opno because
 // a healthy point stayed false, and why.
