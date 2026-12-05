@@ -3,6 +3,8 @@
 package v3block
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,101 +16,149 @@ import (
 )
 
 // The soak's unmount script (scenarios/v3block/soak-umount.sh) with fake
-// mountpoint, umount and fuser first on PATH: STATE/mounted is the mount,
-// STATE/holders the pids fuser reports (those alive), STATE/busy_always a
-// mount that stays busy whatever runs; umount -l is recorded in
-// STATE/lazy. The holders are real processes, stopped (or not) by the
-// script's signals to their pids.
+// findmnt, umount and fuser first on PATH. STATE/findmnt is what findmnt
+// prints for the session's mount point ("SOURCE MAJ:MIN"; absent: not
+// mounted); STATE/holders the pids fuser reports (those alive);
+// STATE/busy_always a mount that stays busy; STATE/stall an umount that
+// hangs; STATE/replace_on_busy a device that takes the mount point at the
+// first busy answer (a replacement mount). Every umount call is logged in
+// STATE/umount.calls. The script signals nothing: the holders are real
+// processes, left as they are. Every run of the script and every holder
+// is bounded and joined.
 
-const fakeMountpoint = `#!/bin/bash
-[ "$1" = -q ] && shift
-[ -e "$STATE/mounted" ]
+const fakeFindmnt = `#!/bin/bash
+# findmnt -n -o SOURCE,MAJ:MIN --mountpoint MNT
+mnt=""
+while [ $# -gt 0 ]; do [ "$1" = --mountpoint ] && { mnt=$2; shift; }; shift; done
+[ "$mnt" = "$(cat "$STATE/mnt" 2>/dev/null)" ] && [ -s "$STATE/findmnt" ] || exit 1
+cat "$STATE/findmnt"
 `
 
-const fakeUmount = `#!/bin/bash
-if [ "$1" = -l ]; then echo lazy > "$STATE/lazy"; rm -f "$STATE/mounted"; exit 0; fi
+const fakeUmountR1 = `#!/bin/bash
+echo "$*" >> "$STATE/umount.calls"
+[ -e "$STATE/stall" ] && exec sleep 300
+if [ "$1" = -l ]; then echo lazy > "$STATE/lazy"; rm -f "$STATE/findmnt"; exit 0; fi
 busy=0
 [ -e "$STATE/busy_always" ] && busy=1
 for p in $(cat "$STATE/holders" 2>/dev/null); do kill -0 "$p" 2>/dev/null && busy=1; done
-if [ $busy = 1 ]; then echo "umount: $1: target is busy." >&2; exit 32; fi
-rm -f "$STATE/mounted"
+if [ $busy = 1 ]; then
+  [ -e "$STATE/replace_on_busy" ] && { cp "$STATE/replace_on_busy" "$STATE/findmnt"; rm -f "$STATE/replace_on_busy"; }
+  echo "umount: $1: target is busy." >&2; exit 32
+fi
+rm -f "$STATE/findmnt"
 `
 
-const fakeFuser = `#!/bin/bash
+const fakeFuserR1 = `#!/bin/bash
+[ -e "$STATE/stall" ] && exec sleep 300
 out=""
 for p in $(cat "$STATE/holders" 2>/dev/null); do kill -0 "$p" 2>/dev/null && out="$out $p"; done
 [ -n "$out" ] || exit 1
-echo "$1$2:" >&2
-echo $out
+echo "$out"
 `
 
+const sessionDev = "/dev/nvme7n1 259:7"
+
 type umountRig struct {
-	work, state, bin, tok string
+	work, state, bin, tok, mnt string
 }
 
 func newUmountRig(t *testing.T) umountRig {
 	t.Helper()
 	d := t.TempDir()
 	r := umountRig{work: filepath.Join(d, "work"), state: filepath.Join(d, "state"), bin: filepath.Join(d, "bin"), tok: strings.Repeat("ab", 16)}
-	for _, p := range []string{r.work + "/mnt", r.state, r.bin} {
+	r.mnt = r.work + "/mnt"
+	for _, p := range []string{r.mnt, r.state, r.bin} {
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for name, body := range map[string]string{"mountpoint": fakeMountpoint, "umount": fakeUmount, "fuser": fakeFuser} {
+	for name, body := range map[string]string{"findmnt": fakeFindmnt, "umount": fakeUmountR1, "fuser": fakeFuserR1} {
 		if err := os.WriteFile(filepath.Join(r.bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(r.work+"/.owner", []byte(r.tok), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	r.write(t, r.work+"/.owner", r.tok)
+	r.write(t, r.work+"/session-mount.record", sessionDev+"\n")
+	r.write(t, r.state+"/mnt", r.mnt)
 	return r
 }
 
-// holder starts a process the fake fuser reports as a holder (or, with
-// listed false, one it does not); ignoreTerm makes it survive SIGTERM.
-func (r umountRig) holder(t *testing.T, ignoreTerm, listed bool) *exec.Cmd {
+func (r umountRig) write(t *testing.T, p, s string) {
+	t.Helper()
+	if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r umountRig) mounted(t *testing.T, dev string) { r.write(t, r.state+"/findmnt", dev+"\n") }
+
+func (r umountRig) umountCalls() string {
+	b, _ := os.ReadFile(r.state + "/umount.calls")
+	return string(b)
+}
+
+// holder starts a process the fake fuser lists as a holder; it ends by
+// itself after life (0: never). Its cleanup kills it and joins its wait,
+// bounded.
+func (r umountRig) holder(t *testing.T, life time.Duration) int {
 	t.Helper()
 	script := "exec sleep 300"
-	if ignoreTerm {
-		script = `trap "" TERM; while :; do sleep 0.2; done`
+	if life > 0 {
+		script = "exec sleep " + strconv.FormatFloat(life.Seconds(), 'f', 1, 64)
 	}
 	c := exec.Command("bash", "-c", script)
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := c.Start(); err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = c.Wait() }()
-	t.Cleanup(func() { _ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL) })
-	if listed {
-		f, err := os.OpenFile(r.state+"/holders", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		if err != nil {
-			t.Fatal(err)
+	done := make(chan struct{})
+	go func() { _ = c.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Errorf("holder %d not joined within 10 s", c.Process.Pid)
 		}
-		_, _ = f.WriteString(strconv.Itoa(c.Process.Pid) + " ")
-		f.Close()
+	})
+	f, err := os.OpenFile(r.state+"/holders", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
 	}
-	time.Sleep(100 * time.Millisecond) // the trap is set before the script signals
-	return c
+	_, _ = f.WriteString(strconv.Itoa(c.Process.Pid) + " ")
+	f.Close()
+	return c.Process.Pid
 }
 
-func (r umountRig) run(t *testing.T, bound string) (int, string) {
+// run runs the script for mnt, bounded by a context: past it the script's
+// process group is killed and the test fails.
+func (r umountRig) run(t *testing.T, mnt, bound string) (int, string, time.Duration) {
 	t.Helper()
 	script, err := filepath.Abs("../../scenarios/v3block/soak-umount.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := exec.Command("bash", script, r.work, r.tok, r.work+"/mnt", bound)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, "bash", script, r.work, r.tok, mnt, r.work+"/session-mount.record", bound)
 	c.Env = append(os.Environ(), "PATH="+r.bin+":"+os.Getenv("PATH"), "STATE="+r.state)
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
+	c.WaitDelay = 5 * time.Second
+	start := time.Now()
 	out, err := c.CombinedOutput()
+	el := time.Since(start)
+	if ctx.Err() != nil {
+		t.Fatalf("the script did not end within 60 s: %s", out)
+	}
 	code := 0
-	if ee, ok := err.(*exec.ExitError); ok {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
 		code = ee.ExitCode()
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	return code, string(out)
+	return code, string(out), el
 }
 
 func umAlive(pid int) bool {
@@ -116,98 +166,120 @@ func umAlive(pid int) bool {
 	if err != nil {
 		return false
 	}
-	// a zombie (the test's waiter has not reaped it yet) is gone
 	s := string(b)
 	return !strings.HasPrefix(strings.TrimSpace(s[strings.LastIndex(s, ")")+1:]), "Z")
 }
 
-func umWaitGone(pid int) bool {
-	for i := 0; i < 50; i++ {
-		if !umAlive(pid) {
-			return true
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return false
-}
-
-// Busy, then freed by the TERM to its holder: unmounted, exit 0, the
-// holder named (pid and start time) and stopped; a process that is not a
-// holder is left alone.
-func TestSoakUmountFreedAfterTerm(t *testing.T) {
+// A path outside WORK by traversal, or by a symlink below WORK, is refused
+// before any unmount.
+func TestSoakUmountRefusesAPathOutOfWork(t *testing.T) {
 	r := newUmountRig(t)
-	if err := os.WriteFile(r.state+"/mounted", nil, 0o644); err != nil {
+	outside := filepath.Join(filepath.Dir(r.work), "foreign")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h := r.holder(t, false, true)
-	bystander := r.holder(t, false, false)
-	code, out := r.run(t, "5")
-	if code != 0 || !strings.Contains(out, "unmounted") {
-		t.Fatalf("exit %d: %s", code, out)
+	if err := os.Symlink(outside, r.work+"/link"); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "holder pid "+strconv.Itoa(h.Process.Pid)+" start ") || !strings.Contains(out, "TERM") {
-		t.Fatalf("the holder was not named and sent TERM: %s", out)
-	}
-	if _, err := os.Stat(r.state + "/mounted"); err == nil {
-		t.Fatal("still mounted")
-	}
-	if !umWaitGone(h.Process.Pid) || !umAlive(bystander.Process.Pid) {
-		t.Fatalf("holder gone %v, bystander alive %v", !umAlive(h.Process.Pid), umAlive(bystander.Process.Pid))
-	}
-	if _, err := os.Stat(r.state + "/lazy"); err == nil {
-		t.Fatal("a lazy unmount where the plain one succeeded")
+	for name, mnt := range map[string]string{"traversal": r.work + "/../foreign", "symlink": r.work + "/link"} {
+		r.write(t, r.state+"/mnt", mnt)
+		r.mounted(t, sessionDev)
+		code, out, _ := r.run(t, mnt, "3")
+		if code == 0 || r.umountCalls() != "" {
+			t.Fatalf("%s: exit %d, umount calls %q: %s", name, code, r.umountCalls(), out)
+		}
 	}
 }
 
-// Busy throughout (a holder that ignores TERM, and a mount that stays busy
-// after it is killed): at the bound the holder gets SIGKILL by its pid, one
-// last try fails, the lazy unmount lets the teardown go on, the holders
-// are printed and the script exits non-zero.
-func TestSoakUmountBusyThroughoutIsLazyAndFails(t *testing.T) {
+// A mount of another device at the session's mount point is not the
+// session's: refused, no unmount. A replacement mount between tries
+// (another device after a busy answer) is refused too, no lazy unmount.
+func TestSoakUmountHoldsTheRecordedDevice(t *testing.T) {
 	r := newUmountRig(t)
-	for _, f := range []string{"mounted", "busy_always"} {
-		if err := os.WriteFile(r.state+"/"+f, nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
+	r.mounted(t, "/dev/sdb1 8:17")
+	code, out, _ := r.run(t, r.mnt, "3")
+	if code == 0 || r.umountCalls() != "" || !strings.Contains(out, "not the session") {
+		t.Fatalf("wrong device: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
 	}
-	h := r.holder(t, true, true)
-	start := time.Now()
-	code, out := r.run(t, "2")
-	if code == 0 {
-		t.Fatalf("exit 0 on a mount busy throughout: %s", out)
+	r = newUmountRig(t)
+	r.mounted(t, sessionDev)
+	r.write(t, r.state+"/busy_always", "")
+	r.write(t, r.state+"/replace_on_busy", "/dev/sdb1 8:17\n")
+	code, out, _ = r.run(t, r.mnt, "5")
+	if code == 0 || strings.Contains(r.umountCalls(), "-l") || !strings.Contains(out, "not the session") {
+		t.Fatalf("replacement: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
+	}
+}
+
+// Busy throughout with a listed holder: nothing is signalled (the holder
+// stays alive), the holders are listed with pid, start and command line,
+// the lazy unmount is done (the identity still holds) and said, exit
+// non-zero.
+func TestSoakUmountListsHoldersAndSignalsNothing(t *testing.T) {
+	r := newUmountRig(t)
+	r.mounted(t, sessionDev)
+	r.write(t, r.state+"/busy_always", "")
+	pid := r.holder(t, 0)
+	code, out, el := r.run(t, r.mnt, "2")
+	if code == 0 || !umAlive(pid) {
+		t.Fatalf("exit %d, holder alive %v: %s", code, umAlive(pid), out)
+	}
+	if !strings.Contains(out, "holder pid "+strconv.Itoa(pid)+" start ") || !strings.Contains(out, "sleep 300") || !strings.Contains(out, "lazy") {
+		t.Fatalf("the holders and the lazy unmount are not said: %s", out)
 	}
 	if _, err := os.Stat(r.state + "/lazy"); err != nil {
 		t.Fatalf("no lazy unmount: %s", out)
 	}
-	if !strings.Contains(out, "KILL") || !strings.Contains(out, "holder pid "+strconv.Itoa(h.Process.Pid)) || !strings.Contains(out, "lazy") {
-		t.Fatalf("the holders and the KILL are not printed: %s", out)
-	}
-	if !umWaitGone(h.Process.Pid) {
-		t.Fatal("the TERM-ignoring holder was not killed by its pid")
-	}
-	if el := time.Since(start); el < 2*time.Second || el > 20*time.Second {
+	if el > 20*time.Second {
 		t.Fatalf("took %v for a 2 s bound", el)
 	}
 }
 
-// Not mounted: nothing to do, exit 0, no unmount tried. Not this run's
-// WORK (another owner token): nothing touched, exit 0, even when mounted.
-func TestSoakUmountNotMountedOrNotOwnedIsANoOp(t *testing.T) {
+// A holder that ends by itself frees the mount within the bound: unmounted,
+// exit 0.
+func TestSoakUmountFreedWithinTheBound(t *testing.T) {
 	r := newUmountRig(t)
-	code, out := r.run(t, "2")
+	r.mounted(t, sessionDev)
+	r.holder(t, 1500*time.Millisecond)
+	code, out, _ := r.run(t, r.mnt, "10")
+	if code != 0 || !strings.Contains(out, "unmounted") {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+}
+
+// An umount (and fuser) that hangs is bounded by the remaining budget: the
+// script ends near its bound, exit non-zero.
+func TestSoakUmountStalledCallsAreBounded(t *testing.T) {
+	r := newUmountRig(t)
+	r.mounted(t, sessionDev)
+	r.write(t, r.state+"/stall", "")
+	code, out, el := r.run(t, r.mnt, "3")
+	if code == 0 || el > 20*time.Second {
+		t.Fatalf("exit %d after %v: %s", code, el, out)
+	}
+}
+
+// Not mounted: nothing to do, exit 0. Not this run's WORK: nothing touched.
+// No mount record: no identity, nothing touched, exit non-zero.
+func TestSoakUmountNotMountedNotOwnedOrUnrecordedIsANoOp(t *testing.T) {
+	r := newUmountRig(t)
+	code, out, _ := r.run(t, r.mnt, "2")
 	if code != 0 || !strings.Contains(out, "not mounted") {
 		t.Fatalf("not mounted: exit %d: %s", code, out)
 	}
-	if err := os.WriteFile(r.state+"/mounted", nil, 0o644); err != nil {
+	r.mounted(t, sessionDev)
+	r.tok = strings.Repeat("cd", 16)
+	code, out, _ = r.run(t, r.mnt, "2")
+	if code != 0 || !strings.Contains(out, "nothing touched") || r.umountCalls() != "" {
+		t.Fatalf("not owned: exit %d: %s", code, out)
+	}
+	r = newUmountRig(t)
+	r.mounted(t, sessionDev)
+	if err := os.Remove(r.work + "/session-mount.record"); err != nil {
 		t.Fatal(err)
 	}
-	h := r.holder(t, false, true)
-	r.tok = strings.Repeat("cd", 16)
-	code, out = r.run(t, "2")
-	if code != 0 || !strings.Contains(out, "nothing touched") || !umAlive(h.Process.Pid) {
-		t.Fatalf("not owned: exit %d, holder alive %v: %s", code, umAlive(h.Process.Pid), out)
-	}
-	if _, err := os.Stat(r.state + "/mounted"); err != nil {
-		t.Fatal("unmounted a WORK this run does not own")
+	code, out, _ = r.run(t, r.mnt, "2")
+	if code == 0 || r.umountCalls() != "" {
+		t.Fatalf("no record: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
 	}
 }
