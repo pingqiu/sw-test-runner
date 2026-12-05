@@ -2180,6 +2180,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "session.go: sessionCleanupShell string unclassified sleep 1; fi; fi; m=$(",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionCleanupShell string unclassified while [ $i -lt %d ] \u0026\u0026 [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;",
+    "value": "1,1",
+    "basis": "unmeasured"
+  },
+  {
     "id": "session.go: sessionCycleBound del / time.Second",
     "value": "derived",
     "basis": "unmeasured"
@@ -2197,6 +2207,21 @@
   {
     "id": "session.go: sessionCycleBound time.Duration(attempts) * snap + time.Duration(attempts - 1) * time.Duration(every) * time.Second + 2 * obs",
     "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionEndGroup time.Duration(grace) * time.Second + goTestSetupSeconds * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionEndGroup time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "session.go: sessionEndGroup time.Second #2",
+    "value": "1s",
     "basis": "unmeasured"
   },
   {
