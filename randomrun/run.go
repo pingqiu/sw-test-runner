@@ -958,6 +958,17 @@ func (f *faultRun) afterOp(ctx context.Context, actx *tr.ActionContext, opno int
 			return err
 		}
 		f.next++
+		// The event that ran may have brought the model its own stop
+		// (Stopper): the next event at this boundary does not start (the
+		// run loop then latches the reason).
+		if f.gen != nil && f.next < len(f.events) && f.events[f.next].AfterOp <= opno {
+			if err := f.gen.feed(actx.History); err != nil {
+				return err
+			}
+			if st, ok := f.gen.m.(Stopper); ok && st.StopReason() != "" {
+				return nil
+			}
+		}
 	}
 	return nil
 }

@@ -106,7 +106,7 @@ func assertCapacityCause(t *testing.T, recs []tr.HistoryRecord, allowed func(dis
 // as healthyOK says (false: this one and every later one), or the call
 // fails with an execution error (callErr). It answers the records, the
 // run's error, and whether the boundary was reached.
-func boundaryRun(t *testing.T, act tr.Action, f *faultFake, arm func(name string) bool, healthyOK bool, callErr bool) ([]tr.HistoryRecord, error, bool) {
+func boundaryRun(t *testing.T, act tr.Action, f *faultFake, arm func(name string, a *tr.ActionContext, x tr.Action) bool, healthyOK bool, callErr bool) ([]tr.HistoryRecord, error, bool) {
 	t.Helper()
 	f.install(t)
 	actx, p := genRunCtx(t)
@@ -115,7 +115,7 @@ func boundaryRun(t *testing.T, act tr.Action, f *faultFake, arm func(name string
 	for _, name := range []string{"v3_op_fault_restore_store", "v3_op_restart", "v3_op_kill"} {
 		name, inner := name, genHandlers[name]
 		genHandlers[name] = func(ctx context.Context, a *tr.ActionContext, x tr.Action) (map[string]string, error) {
-			if !reached && arm(name) {
+			if !reached && arm(name, a, x) {
 				armed = true
 			}
 			return inner(ctx, a, x)
@@ -148,15 +148,15 @@ func boundaryRun(t *testing.T, act tr.Action, f *faultFake, arm func(name string
 // Twins: the callback fails with an execution error (surfaced, not
 // swallowed by the cause). A witness not reached fails.
 func TestCapacityCauseAtTheFaultBoundaries(t *testing.T) {
-	storePause := func() (tr.Action, *faultFake, func(string) bool) {
-		return inOpAct("1"), &faultFake{opDelay: fakeOpDelay}, func(name string) bool { return name == "v3_op_fault_restore_store" }
+	storePause := func() (tr.Action, *faultFake, func(string, *tr.ActionContext, tr.Action) bool) {
+		return inOpAct("1"), &faultFake{opDelay: fakeOpDelay}, func(name string, _ *tr.ActionContext, _ tr.Action) bool { return name == "v3_op_fault_restore_store" }
 	}
-	restart := func() (tr.Action, *faultFake, func(string) bool) {
-		return faultAct("300", "0.3"), &faultFake{}, func(name string) bool { return name == "v3_op_restart" }
+	restart := func() (tr.Action, *faultFake, func(string, *tr.ActionContext, tr.Action) bool) {
+		return faultAct("300", "0.3"), &faultFake{}, func(name string, _ *tr.ActionContext, _ tr.Action) bool { return name == "v3_op_restart" }
 	}
 	for _, c := range []struct {
 		name  string
-		setup func() (tr.Action, *faultFake, func(string) bool)
+		setup func() (tr.Action, *faultFake, func(string, *tr.ActionContext, tr.Action) bool)
 	}{{"afterStep: a store pause's healthy point", storePause}, {"afterOp: a restart's healthy point", restart}} {
 		t.Run(c.name, func(t *testing.T) {
 			act, f, arm := c.setup()
@@ -194,7 +194,9 @@ func TestCapacityCauseStopsTheNextEventAtOneBoundary(t *testing.T) {
 		placed := false
 		for _, e := range s.Events {
 			ev = append(ev, e)
-			if !placed && e.Action == randomrun.FaultRestart {
+			// A restart late enough that its kill found a holder (an early
+			// kill finds none and is skipped, and its restart with it).
+			if !placed && e.Action == randomrun.FaultRestart && e.AfterOp >= 15 {
 				placed, outageAt = true, e.AfterOp
 				ev = append(ev, randomrun.FaultEvent{AfterOp: e.AfterOp, Action: randomrun.FaultMasterOutage, Process: "blockmaster"})
 			}
@@ -208,21 +210,22 @@ func TestCapacityCauseStopsTheNextEventAtOneBoundary(t *testing.T) {
 		act := outageAct("300")
 		act.Params["faults"] = "0.3"
 		act.Params["fault_processes"] = "blockvolume:0 blockvolume:1"
-		first := true
-		arm := func(name string) bool {
-			if name == "v3_op_restart" && first {
-				first = false
-				return withSample
-			}
-			return false
+		// The restart after operation outageAt: the event underway at the
+		// boundary the outage shares.
+		arm := func(name string, a *tr.ActionContext, x tr.Action) bool {
+			st := lastStep(t, a.History.Path())
+			return withSample && name == "v3_op_restart" && strings.HasPrefix(x.Params["process"], "blockvolume:") && st != nil && st["opno"] == float64(outageAt)
 		}
 		recs, err, reached := boundaryRun(t, act, f, arm, true, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		outage := false
+		// The outage placed after operation outageAt, after the sample (or
+		// anywhere, without one).
+		outage, sampled := false, !withSample
 		for _, r := range recs {
-			outage = outage || (r.Verb == "master_outage" && r.Result["after_op"] == float64(outageAt))
+			sampled = sampled || r.Verb == "resource_sample"
+			outage = outage || (sampled && r.Verb == "master_outage" && r.Result["after_op"] == float64(outageAt))
 		}
 		if !withSample {
 			if !outage {
