@@ -50,17 +50,51 @@ package v3block
 // overran their budget, the ticks skipped). Its reads are read-only, but
 // they still load the host and the filer it measures. It changes nothing.
 //
+// The generator's pool slots: with spares (v3_gen_run spares), a name that
+// leaves the run for good gives its pool slot to a spare, and the generator
+// records it (observe gen_slot {slot, name, replaces}; one per pool name at
+// the run's start). Before each sweep the sampler reads the gen_slot
+// records written since its last read (a cursor of its own from the
+// history's start, since the generator's first records may precede this
+// step's start record in the parallel phase; each record decoded once,
+// only lines naming gen_slot), and a volume of its list that held a slot is
+// replaced by that slot's current occupant: each sweep samples the current
+// occupant of every slot (its volume and the holders of its hosts) and the
+// volumes outside the slots, never every declared spare. A sample of a
+// slot's occupant names its slot. A holder's series stays keyed by its
+// lifetime (name, pid, start); a slot's earlier occupant is no longer
+// sampled once replaced. Slot tracking that fails is missing coverage, not
+// a complete sweep of the old scope: a failed open, seek or read of the
+// history (its end, or a last line still being written, is no failure), a
+// gen_slot record that does not parse (from then on), and a current
+// occupant with no cluster spec record (its holders cannot be named) are
+// each recorded in that sweep as its enumeration unread (kind ledger,
+// state unread, source gen_slot, why), which RG owes like a failed read of
+// the ownership ledger.
+//
+// Each sweep also records the blockmaster (kind master), reported by RG
+// and never judged: its identity the holders' way (the ledger's last
+// record of master_name, its start time and the listener of the master's
+// address, through proc_peak.py; never its name alone), its RSS (VmRSS),
+// and its durable stores' bytes on disk (authority_dirs: the sum over
+// their files of the apparent and allocated sizes, and their count).
+//
 // Params: duration_seconds (required), interval_seconds (60),
 // sweep_budget_seconds (the interval), until (verbs, space separated),
-// volumes (default: the cluster spec's names).
+// volumes (default: the cluster spec's names), master (the master's
+// address; default the master var), master_name (blockmaster),
+// authority_dirs (default WORK/master/authority WORK/master/lifecycle).
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,7 +175,13 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	}
 	until := strings.Fields(get("until"))
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
-		client: get("client")}
+		client: get("client"), slots: newSlotMap(), cur: names, master: get("master"), masterName: get("master_name"), authorityDirs: strings.Fields(get("authority_dirs"))}
+	if s.masterName == "" {
+		s.masterName = "blockmaster"
+	}
+	if len(s.authorityDirs) == 0 {
+		s.authorityDirs = []string{work + "/master/authority", work + "/master/lifecycle"}
+	}
 	if s.client == "" {
 		s.client = "c1"
 	}
@@ -293,6 +333,129 @@ type sampler struct {
 	byServer                 map[string]sampleHolder
 	client                   string
 	expected                 []sampleHolder // the holders the last read of the ledger named
+	slots                    *slotMap       // the generator's pool slots (gen_slot records)
+	cur                      []string       // this sweep's volumes (names, each slot's by its occupant)
+	slotOf                   map[string]int // this sweep's volumes: the slot each occupies
+	// The blockmaster: its address (its listener), its name in the
+	// ownership ledger, and its durable stores' directories.
+	master, masterName string
+	authorityDirs      []string
+}
+
+// slotMap is the generator's pool slots as its gen_slot records state them:
+// each slot's current occupant, and the slot every name ever held. offset
+// is its cursor into the history; read counts the records decoded.
+type slotMap struct {
+	offset   int64
+	read     int
+	occupant map[int]string
+	held     map[string]int
+	// broken: a gen_slot record that did not parse (its why): the map is
+	// not known from then on.
+	broken string
+}
+
+func newSlotMap() *slotMap { return &slotMap{occupant: map[int]string{}, held: map[string]int{}} }
+
+// slotOpen opens the history for the slot map's reads (a test replaces it).
+var slotOpen = func(path string) (io.ReadSeekCloser, error) { return os.Open(path) }
+
+// poll reads the complete gen_slot records written since the last poll.
+// The end of the history, or a last line not yet complete, ends a poll
+// (that line is read again by the next); a failed open, seek or read is
+// an error, the map as last read (its offset where the failure left it,
+// so the next poll reads on from there), and so is a map broken by a
+// gen_slot record that did not parse.
+func (m *slotMap) poll(path string) error {
+	if m.broken != "" {
+		return errors.New(m.broken)
+	}
+	f, err := slotOpen(path)
+	if err != nil {
+		return fmt.Errorf("open the history: %w", err)
+	}
+	defer f.Close()
+	if _, err := f.Seek(m.offset, io.SeekStart); err != nil {
+		return fmt.Errorf("seek the history to %d: %w", m.offset, err)
+	}
+	r := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err == io.EOF {
+			return nil // the end, or a last line not yet complete: left for the next poll
+		}
+		if err != nil {
+			return fmt.Errorf("read the history at %d: %w", m.offset, err)
+		}
+		m.offset += int64(len(line))
+		if !bytes.Contains(line, []byte(`"gen_slot"`)) {
+			continue
+		}
+		var rec tr.HistoryRecord
+		if json.Unmarshal(line, &rec) != nil || rec.Kind != tr.HistoryObserve || rec.Verb != "gen_slot" {
+			continue // a line naming gen_slot that is no gen_slot record
+		}
+		m.read++
+		k, ok := rec.Result["slot"].(float64)
+		name, _ := rec.Result["name"].(string)
+		if !ok || k < 0 || k != float64(int(k)) || name == "" {
+			m.broken = fmt.Sprintf("a gen_slot record (seq %d) names no slot and name (%v): the slots' occupants are not known from it on", rec.Seq, rec.Result)
+			return errors.New(m.broken)
+		}
+		m.occupant[int(k)] = name
+		m.held[name] = int(k)
+	}
+}
+
+// current is the sweep's volumes: each of names, or, for a name that held a
+// slot, that slot's current occupant (once each), and the slot of each.
+func (m *slotMap) current(names []string) ([]string, map[string]int) {
+	var out []string
+	slotOf := map[string]int{}
+	for _, n := range names {
+		if k, ok := m.held[n]; ok {
+			n = m.occupant[k]
+			slotOf[n] = k
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out, slotOf
+}
+
+// follow reads the slot records and sets this sweep's volumes and the
+// holders they map to (by server). It answers what it could not know, each
+// owed by the sweep as its enumeration unread (sample): the slot map not
+// read (the sweep then samples the occupants as last read, which may miss
+// a replacement), or a current occupant with no cluster spec record (its
+// volume is still sampled, its holders cannot be named).
+func (s *sampler) follow() []string {
+	var problems []string
+	if err := s.slots.poll(s.actx.History.Path()); err != nil {
+		problems = append(problems, "the generator's slot map is not read ("+err.Error()+"): this sweep samples the slots' occupants as last read")
+	}
+	if len(s.slots.held) == 0 {
+		return problems
+	}
+	names, slotOf := s.slots.current(s.names)
+	byServer := map[string]sampleHolder{}
+	for _, n := range names {
+		v, err := loadVolume(s.actx, n)
+		if err != nil {
+			if k, ok := slotOf[n]; ok {
+				problems = append(problems, fmt.Sprintf("slot %d's occupant %s: %v: its holders are not named", k, n, err))
+			} else {
+				problems = append(problems, fmt.Sprintf("volume %s: %v: its holders are not named", n, err))
+			}
+			continue
+		}
+		for _, h := range v.Hosts {
+			byServer[h.Server] = sampleHolder{name: "blockvolume-" + h.Server, volume: n, host: h}
+		}
+	}
+	s.cur, s.byServer, s.slotOf = names, byServer, slotOf
+	return problems
 }
 
 // run is one bounded command of a sample, under the sweep's context: a
@@ -329,6 +492,14 @@ func (s *sampler) script(ctx context.Context, node runner, name string, out any,
 // sources); one not reached is recorded unread, with why.
 func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 	spent := fmt.Sprintf("not read: the sweep's budget (%d s) was spent before this source", budget)
+	// Slot tracking that failed is this sweep's enumeration unread (kind
+	// ledger, as a failed read of the ownership ledger), never a complete
+	// sweep of the old scope (review round 2 P2-4).
+	for _, why := range s.follow() {
+		if err := s.observe("", map[string]any{"kind": "ledger", "tick": tick, "state": "unread", "source": "gen_slot", "why": why}); err != nil {
+			return err
+		}
+	}
 	stdout, stderr, code, err := s.run(ctx, s.node, "cat "+shellQuote(s.ledger))
 	var holders []sampleHolder
 	seen := map[string]bool{}
@@ -382,7 +553,22 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 			return err
 		}
 	}
-	for _, v := range s.names {
+	// The blockmaster: reported beside the holders, never judged.
+	mres := map[string]any{}
+	if ctx.Err() != nil {
+		mres = map[string]any{"kind": "master", "tick": tick, "name": s.masterName, "state": "unread", "unread": []string{}}
+		absent := map[string]any{}
+		for _, k := range masterFields {
+			mres[k], absent[k] = nil, spent
+		}
+		mres["absent"] = absent
+	} else {
+		mres = s.masterSample(ctx, tick)
+	}
+	if err := s.observe("", mres); err != nil {
+		return err
+	}
+	for _, v := range s.cur {
 		var res map[string]any
 		if ctx.Err() != nil {
 			res = map[string]any{"kind": "volume", "tick": tick, "volume": v, "objects": nil, "store_dir": nil, "state": "unread",
@@ -397,7 +583,119 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 	return nil
 }
 
+// masterFields are a master sample's values: each present, or null with
+// its why in absent.
+var masterFields = []string{"pid", "start", "rss_bytes", "authority_apparent_bytes", "authority_allocated_bytes", "authority_files"}
+
+// masterSample is the blockmaster's sample: its identity the holders' way
+// (proc_peak.py: the ledger's last record of its name, its start time, the
+// listener of the master's port; never its name alone), its RSS (VmRSS),
+// and its durable stores' bytes on disk (the sum over their files,
+// apparent and allocated, and their count). state active, stopped (the
+// owned process positively not there) or unread; a value not read is null
+// with why and, while active, listed unread.
+func (s *sampler) masterSample(ctx context.Context, tick int) map[string]any {
+	res := map[string]any{"kind": "master", "tick": tick, "name": s.masterName, "state": "unread"}
+	absent := map[string]any{}
+	unread := map[string]bool{}
+	set := func(k string, v any) { res[k] = v; delete(absent, k); delete(unread, k) }
+	miss := func(why string, keys ...string) {
+		for _, k := range keys {
+			if _, done := res[k]; !done {
+				absent[k] = why
+				unread[k] = true
+			}
+		}
+	}
+	defer func() {
+		list := []string{}
+		if res["state"] == "active" {
+			for k := range unread {
+				list = append(list, k)
+			}
+			sort.Strings(list)
+		}
+		res["unread"] = list
+		for _, k := range masterFields {
+			if _, ok := res[k]; !ok {
+				res[k] = nil
+				if absent[k] == nil {
+					absent[k] = "not read"
+				}
+			}
+		}
+		res["absent"] = absent
+	}()
+	proc := []string{"pid", "start", "rss_bytes"}
+	if s.master == "" {
+		miss("no master address (the master param or run var)", proc...)
+	} else {
+		var p struct {
+			Proc struct {
+				PID   *int64  `json:"pid"`
+				Start *string `json:"start"`
+				RSS   *int64  `json:"VmRSSBytes"`
+				Why   string  `json:"why"`
+				State string  `json:"state"`
+			} `json:"proc"`
+		}
+		switch why := s.script(ctx, s.node, "proc_peak.py", &p, s.ledger, s.masterName, s.master, "read"); {
+		case why != "":
+			miss("identity: "+why, proc...)
+		case p.Proc.State == "absent":
+			res["state"] = "stopped"
+			for _, k := range proc {
+				absent[k] = "the owned " + s.masterName + " is not running: " + p.Proc.Why
+			}
+		case p.Proc.PID == nil || p.Proc.Start == nil || p.Proc.Why != "" || p.Proc.State != "owned":
+			miss("identity: "+p.Proc.Why, proc...)
+		default:
+			res["state"] = "active"
+			set("pid", *p.Proc.PID)
+			set("start", *p.Proc.Start)
+			if p.Proc.RSS != nil {
+				set("rss_bytes", *p.Proc.RSS)
+			} else {
+				miss("VmRSS not read", "rss_bytes")
+			}
+		}
+	}
+	// The durable stores: every file under them, its size and its blocks.
+	stores := []string{"authority_apparent_bytes", "authority_allocated_bytes", "authority_files"}
+	stdout, stderr, code, err := s.run(ctx, s.node, "find "+strings.Join(quoteAll(s.authorityDirs), " ")+" -type f -exec stat -c '%s|%b|%B' {} +")
+	if err != nil || code != 0 {
+		miss(fmt.Sprintf("the stores' listing (%s): exit %d %v %s", strings.Join(s.authorityDirs, " "), code, err, firstLine(stderr)), stores...)
+		return res
+	}
+	var apparent, allocated, files uint64
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "|")
+		size, e1 := strconv.ParseUint(strings.TrimSpace(f[0]), 10, 64)
+		if len(f) != 3 || e1 != nil {
+			miss("the stores' listing: unreadable line "+strconv.Quote(line), stores...)
+			return res
+		}
+		blocks, e2 := strconv.ParseUint(f[1], 10, 64)
+		unit, e3 := strconv.ParseUint(strings.TrimSpace(f[2]), 10, 64)
+		if e2 != nil || e3 != nil {
+			miss("the stores' listing: unreadable line "+strconv.Quote(line), stores...)
+			return res
+		}
+		apparent, allocated, files = apparent+size, allocated+blocks*unit, files+1
+	}
+	set("authority_apparent_bytes", apparent)
+	set("authority_allocated_bytes", allocated)
+	set("authority_files", files)
+	return res
+}
+
 func (s *sampler) observe(vol string, res map[string]any) error {
+	if k, ok := s.slotOf[vol]; ok && res["kind"] != "ledger" {
+		res["slot"] = k
+	}
 	return s.actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sample", Volume: vol, FromWallNs: time.Now().UnixNano(), Result: res})
 }
 

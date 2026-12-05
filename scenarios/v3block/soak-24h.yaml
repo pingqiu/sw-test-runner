@@ -1,20 +1,22 @@
 # The 24 h seeded soak: M2's fault run, a coding session and a resource
 # sampler at once, on one host.
 #
-# Setup: M2's (SeaweedFS, blockmaster, the name pool declared up front) plus
-# one session volume sv, outside the pool and the fault targets: created,
-# attached with the holder's periodic cut, scheduled snapshots and
-# maintenance pass off, ext4 (inode tables and journal written at mkfs),
-# mounted, cut once.
+# Setup: M2's (SeaweedFS, blockmaster, the name pool and its spares declared
+# up front) plus one session volume sv, outside the pool and the fault
+# targets: created, attached with the holder's periodic cut, scheduled
+# snapshots and maintenance pass off, ext4 (inode tables and journal written
+# at mkfs), mounted, cut once.
 #
 # Phase soak runs three actions in parallel (the engine starts them together
 # and waits for all; it never stops one for another):
 #   - v3_gen_run: the M2 seeded random run on the pool with every M2 fault
 #     (holder kills between operations and timed into a write and into a
 #     snapshot, a bounded filer pause around a snapshot, short master
-#     outages). gen_ops bounds it (about 29 operations a minute with faults:
-#     41000 is about 24 h); the scenario's timeout is the hard cap. It ends
-#     with gen_coverage;
+#     outages), with the soak's operation mix (gen_weights) and fresh names
+#     (gen_spares). gen_seconds (the session's planned 24 h) or gen_ops,
+#     whichever comes first, ends it (see gen_weights for the predicted
+#     rates); the scenario's timeout is the hard cap. It ends with
+#     gen_coverage;
 #   - v3_op_session: the coding session on sv (the repository at its pinned
 #     commit from a local mirror, npm ci from a staged cache, every step in a
 #     network namespace of its own, HUSKY=0), a checkpoint every
@@ -24,7 +26,8 @@
 #     "planned duration"; session_seconds, a little above, stays the hard
 #     bound (a session it ends is unknown). It ends with session_end;
 #   - v3_sample_resources: every sample_interval_seconds, one sample per
-#     holder of the run's ownership ledger and one per volume; it ends when
+#     volume (each pool slot's current occupant, and sv) and one per holder
+#     of those volumes in the run's ownership ledger; it ends when
 #     gen_coverage and session_end are both recorded, else at
 #     sample_duration_seconds.
 #
@@ -68,19 +71,83 @@ env:
   # The generator: M2's, sized for 24 h.
   gen_seed: "1"
   checkers: "C0,C1,C2,C3,C5,C6,C7,DUR,MO,RG"
-  gen_ops: "41000"
+  # The generator lasts the whole soak: gen_seconds (its planned duration,
+  # the session's plan_seconds) or gen_ops, whichever comes first, ends it.
+  # A planned stop lets the operation in progress finish and ends the run
+  # ok, "planned duration" in gen_coverage.
+  gen_seconds: "86400"
+  gen_ops: "135000"
+  # The soak's operation mix (shares of run time): the operations that use
+  # names up rare (stop 1, create 1, restore 1, delete 2: a stopped volume
+  # is never attached again, so a stop ends its name), moves kept near the
+  # default mix's rate an hour (32: a name takes one move it can attach
+  # after, and a second move ends it), snapshots under their deletes (40
+  # and 80, so no volume reaches the eleventh snapshot, whose answer takes
+  # it out), and the rest reads, writes and attaches (320, 400, 160).
+  #
+  # Rates, from seeded dry runs of this generator (this pool, these spares,
+  # gen_blocks, this mix, no faults) against the generator tests' fake
+  # product, in modeled hours (the operations' costs):
+  #   - per modeled hour: about 1700 drawn operations (default mix 814),
+  #     1.80 moves (default 1.98: 0.91 of it), about 1.0 to 1.25 names lost
+  #     (default about 25); kills and master outages per hour are the
+  #     rc4c run's (faults and fault_master_outage below);
+  #   - at the cost table's planning rate (41000 in 24 h on the default
+  #     mix: a real hour 2.1 modeled hours): about 3600 drawn an hour, 2.1
+  #     to 2.6 names (spares) an hour, 51 to 63 by hour 24;
+  #   - at the rc4c run's real speed (1679 operations in 47 min on the
+  #     default mix: a real hour 2.6 modeled hours): about 4500 drawn an
+  #     hour, about 107000 in 24 h, 69 to 78 names lost by hour 24 (59% to
+  #     67% of 117; TestSoak24hPredictedSpareUse holds five seeds at or
+  #     below 87, 75%), about 3 an hour; the spares do not run out within
+  #     24 h (88 to 112 lost by gen_ops, 135000, near hour 30).
+  # gen_ops is 1.25 times the 24 h count at the real speed, so the planned
+  # duration ends the generator even at that speed and the late window
+  # keeps its fault load. The fake loses names faster than the product did
+  # (32 names in about 1000 to 1400 proposals against 1679 operations in
+  # the rc4c run), so the spare use is a bound from above; the faults' own
+  # unknown outcomes are not in the dry run.
+  gen_weights: "v3_op_attach=160 v3_op_create=1 v3_op_delete=2 v3_op_move=32 v3_op_read=320 v3_op_restore=1 v3_op_snapshot=40 v3_op_snapshot_delete=80 v3_op_stop=1 v3_op_write=400"
   gen_blocks: "16"
   nightly_seed: ""
-  faults: "0.05"
+  # The fault load per hour stays the rc4c run's (the default mix, faults
+  # 0.05, fault_master_outage 0.02). The rates are per operation, the soak's
+  # mix draws about 2.1 times the operations an hour, and the schedule is
+  # not linear in its rate (a kill's whole interval to its restart holds no
+  # other kill, an outage falls outside every kill's interval, and a fault
+  # fires after a proposal, forced ones included), so the rates are tuned
+  # on the real schedule: TestSoak24hKeepsTheFaultLoadPerHour plays the
+  # schedule the generator draws over a dry run's proposals and modeled
+  # time (three seeds; a kill counts when a holder serves, an outage when a
+  # volume serves). Measured, per modeled hour: holder kills 31.4 against
+  # the default's 31.1 (1.01), master outages 11.9 against 11.8 (1.00); at
+  # the rc4c run's speed (2.67 modeled hours a real hour) about 84 kills
+  # and 32 outages a real hour, the default's 83 and 32. The schedule runs
+  # to about 135000 proposals, past the 105000 to 116000 the soak reaches
+  # in 24 h at that speed, with 40 to 56 faults in its last modeled hour.
+  faults: "0.022"
   fault_processes: "blockvolume:0 blockvolume:1 blockvolume:2 blockvolume:3"
   fault_restart_within: "20"
   fault_healthy_wait: "95"
-  fault_master_outage: "0.02"
+  fault_master_outage: "0.0084"
   fault_during: "v3_op_write v3_op_snapshot"
   fault_store: "weed-filer"
   fault_store_action: "v3_op_snapshot"
   fault_store_bound: "75"
   gen_pool: "v01 v02 v03 v04 v05 v06 v07 v08 v09 v10 v11 v12 v13 v14 v15 v16 v17 v18 v19 v20 v21 v22 v23 v24 v25 v26 v27 v28 v29 v30 v31 v32"
+  # Fresh names: a committed delete is a permanent tombstone (the id is
+  # never created again), so 32 fixed names ran dry after about 1700
+  # operations. The run plan names this many spares (spare_volumes f001..),
+  # the cluster spec declares them after the pool, and the generator takes
+  # the next one whenever a name leaves the run for good (deleted, reserved,
+  # bound or unknown), so 32 names stay in play. The declared set stays at
+  # 150 (the pool, 117 spares, sv): a blockmaster restart reads every
+  # declared volume before it serves, about 34 ms each (999: about 35 s),
+  # so 150 take about 5 s, within the CLI's 10 s default. The sampler's
+  # list is the pool and the session's volume, and it follows each pool
+  # slot's current occupant by the generator's gen_slot records: a sweep
+  # samples 33 volumes and their holders.
+  gen_spares: "117"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -142,6 +209,7 @@ phases:
         node: host
         port_base: "{{ port_base }}"
         volumes: "{{ gen_pool }} {{ session_volume }}"
+        spares: "{{ gen_spares }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
       # The session's inputs are staged and its tools are here.
@@ -178,9 +246,10 @@ phases:
         env.SLOTS: "{{ slots }}"
         env.EXCLUSIVE: "{{ exclusive }}"
         cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      # One bind test per listener: with the spares, about 1200.
       - action: exec
         node: host
-        timeout: 2m
+        timeout: 5m
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.WORK: "{{ work }}"
         env.TOK: "{{ owner }}"
@@ -230,10 +299,12 @@ phases:
 
   - name: master
     actions:
-      # Every name of the pool, then the session's, declared before the master starts.
+      # Every name of the pool, then the spares, then the session's, declared
+      # before the master starts (a holder fault names the k-th spec volume:
+      # the generator's order is the pool, then the spares it takes).
       - action: v3_op_spec
         node: host
-        volumes: "{{ gen_pool }} {{ session_volume }}"
+        volumes: "{{ gen_pool }} {{ spare_volumes }} {{ session_volume }}"
         spec_path: "{{ work }}/cluster-spec.yaml"
         base_port: "{{ holder_base_port }}"
         nqn_prefix: "{{ nqn_prefix }}"
@@ -300,8 +371,11 @@ phases:
         node: host
         seed: "{{ gen_seed }}"
         ops: "{{ gen_ops }}"
+        gen_seconds: "{{ gen_seconds }}"
+        weights: "{{ gen_weights }}"
         blocks: "{{ gen_blocks }}"
         pool: "{{ gen_pool }}"
+        spares: "{{ spare_volumes }}"
         nightly_seed: "{{ nightly_seed }}"
         checkers: "{{ checkers }}"
         faults: "{{ faults }}"
@@ -341,6 +415,8 @@ phases:
         env.HUSKY: "0"
       - action: v3_sample_resources
         node: host
+        volumes: "{{ gen_pool }} {{ session_volume }}"
+        master: "{{ master }}"
         interval_seconds: "{{ sample_interval_seconds }}"
         duration_seconds: "{{ sample_duration_seconds }}"
         until: "gen_coverage session_end"

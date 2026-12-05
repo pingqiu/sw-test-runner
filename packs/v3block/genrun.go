@@ -6,14 +6,23 @@ package v3block
 // back. The history's shape (gen_header, fault_schedule, gen_step, the
 // observations around negatives and refusals, fault events with healthy
 // points and resolutions, gen_coverage) is documented in randomrun/run.go.
-// Params: seed, ops, blocks, pool, negative, weights, nightly_seed, and for
-// faults: faults (a rate above 0), fault_processes, fault_restart_within,
-// fault_healthy_wait (v3_op_healthy's wait_seconds), fault_master_outage (the
-// rate of short master outages).
+// Params: seed, ops, gen_seconds (a planned duration: no new operation
+// after it, the run then ends "planned duration"; whichever of it and ops
+// comes first ends the run), blocks, pool, spares, negative, weights,
+// nightly_seed, and for faults: faults (a rate above 0), fault_processes,
+// fault_restart_within, fault_healthy_wait (v3_op_healthy's wait_seconds),
+// fault_master_outage (the rate of short master outages).
+//
+// spares (GenConfig.Spares): fresh names, taken in order whenever a name
+// leaves the run for good; the cluster spec must list the pool, then the
+// spares, in that order (a holder fault "blockvolume:<k>" names the k-th
+// volume of the spec, and the model's order is the pool, then the spares
+// taken), else the run is refused before any operation.
 
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -103,7 +112,7 @@ func genExec(ctx context.Context, actx *tr.ActionContext, node string, o GenOp) 
 // genConfig reads the run's parameters: the generic ones and blocks.
 func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	c, err := randomrun.ParseConfig("v3_gen_run", func(k string) string { return opParam(act, actx, k) })
-	cfg := GenConfig{Seed: c.Seed, Ops: c.Ops, Pool: c.Pool, Negative: c.Negative, Weights: c.Weights,
+	cfg := GenConfig{Seed: c.Seed, Ops: c.Ops, Pool: c.Pool, Negative: c.Negative, Weights: c.Weights, PlanSeconds: c.PlanSeconds,
 		Faults: c.Faults, FaultProcesses: c.FaultProcesses, RestartWithin: c.RestartWithin, MasterOutage: c.MasterOutage,
 		NetCut: c.NetCut, NetCutHost: c.NetCutHost,
 		InOp: c.InOp, StoreBound: c.StoreBound}
@@ -115,7 +124,23 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 	}
 	// The cut host's volumes: the run plan's cut_volumes (the topology's).
 	cfg.NetCutVolumes = strings.Fields(opParam(act, actx, "cut_volumes"))
+	cfg.Spares = strings.Fields(opParam(act, actx, "spares"))
 	return cfg, nil
+}
+
+// specOrderHolds: the cluster spec (when this run wrote one) lists the
+// pool, then the spares, in that order, before any other volume.
+func specOrderHolds(actx *tr.ActionContext, cfg GenConfig) error {
+	order := strings.Fields(actx.Vars[specOrderVar])
+	if len(order) == 0 {
+		return nil
+	}
+	want := append(slices.Clone(cfg.Pool), cfg.Spares...)
+	if len(order) < len(want) || !slices.Equal(order[:len(want)], want) {
+		return fmt.Errorf("v3_gen_run: the cluster spec's volumes must begin with the pool, then the spares, in order (a holder fault names a volume by its place in the spec): spec %d volumes, pool %d, spares %d",
+			len(order), len(cfg.Pool), len(cfg.Spares))
+	}
+	return nil
 }
 
 func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
@@ -124,6 +149,9 @@ func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	cfg, err := genConfig(act, actx)
 	if err != nil {
+		return nil, err
+	}
+	if err := specOrderHolds(actx, cfg); err != nil {
 		return nil, err
 	}
 	if cfg.NetCut != 0 {
@@ -169,7 +197,8 @@ func guestHeader(get func(string) string) (map[string]any, error) {
 // In-operation faults (randomrun inop.go).
 
 // HolderOf: the holder serving o's volume now ("blockvolume:<i>", i the
-// volume's place in the pool, as KillTarget names holders), none when it is
+// volume's place in the model's order, the pool then the spares taken, as
+// KillTarget names holders), none when it is
 // not serving, fenced or killed.
 func (m *blockModel) HolderOf(o GenOp) (string, bool) {
 	for k, n := range m.order {

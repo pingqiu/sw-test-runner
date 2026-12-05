@@ -2096,7 +2096,7 @@
   },
   {
     "id": "soak-24h.yaml: build[3] exec timeout",
-    "value": "2m",
+    "value": "5m",
     "basis": "unmeasured"
   },
   {
@@ -2117,6 +2117,11 @@
   {
     "id": "soak-24h.yaml: env interval_seconds",
     "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env gen_seconds",
+    "value": "86400s",
     "basis": "unmeasured"
   },
   {

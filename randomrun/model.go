@@ -106,6 +106,23 @@ type Withholder interface {
 	Withhold(o Op) bool
 }
 
+// Announcer is an optional part of a Driver: records the model owes the
+// history about its own state, each an observe record of client gen with
+// its verb and result (the block model's gen_slot: which name holds which
+// pool slot). The run drains them after the header, before each
+// operation's gen_step and before the coverage, so a record lands before
+// the first operation that could follow from it. Announcing draws nothing
+// and changes no proposal.
+type Announcer interface {
+	Announce() []Announcement
+}
+
+// Announcement is one record an Announcer owes.
+type Announcement struct {
+	Verb   string
+	Result map[string]any
+}
+
 // OpBounder is an optional part of a Driver: the longest an operation may
 // take (its declared deadlines, every call and attempt of it), so a cut
 // holds its span bound through it; false when none is stated.
