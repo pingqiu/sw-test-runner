@@ -50,7 +50,10 @@ package v3block
 // (termination: moved or returned, elapsed, cancelled, field_absent,
 // no_start), how many tries read the field (readable), read nothing
 // (unreadable) or could not be told from another observer's (ambiguous);
-// a try that ended after the bound is not counted (late_tries),
+// a try dispatched in the window that did not finish within it counts as a
+// try that read nothing (late_tries: the window is not covered), and no try
+// is dispatched when less of the window is left than twice the last probe
+// took (not_dispatched: the boundary reached before a dispatch);
 // the largest gap between readable readings over the window (max_gap_ms,
 // against gap_bound_ms: max_gap_seconds, default every_seconds + 1) and the
 // span they covered; coverage is complete only when the wait ran the whole
@@ -175,6 +178,14 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 	}
 	observe := awaitObserve(action)
+	// lastProbe is how long the last probe that finished took: a probe is
+	// not dispatched when less than twice that (and 50 ms) is left of its
+	// window, so the window ends at its boundary before a dispatch rather
+	// than with a probe cut short (which is incomplete evidence).
+	var lastProbe time.Duration
+	canDispatch := func(end time.Time) bool {
+		return end.Sub(nowFn()) > 2*lastProbe+50*time.Millisecond
+	}
 	// try runs one observation within end and reads back ITS record: the
 	// one observe record of verb on the volume appended while the try ran
 	// (the history's next seq read before and after it), stamped no later
@@ -189,6 +200,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		startMono, startSeq := actx.History.Now(), actx.History.NextSeq()
 		endMono := startMono + int64(left)
 		octx, cancel := context.WithTimeout(ctx, max(left, time.Millisecond))
+		began := nowFn()
 		params := map[string]string{}
 		for k, v := range tryParams {
 			params[k] = v
@@ -201,8 +213,9 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			return nil, false, "", fmt.Errorf("v3_op_await: %w", err)
 		}
 		if cut || nowFn().After(end) {
-			return nil, false, fmt.Sprintf("the observation of try %d ended after the bound of %s: not counted", n, bound), nil
+			return nil, false, fmt.Sprintf("the observation of try %d ended after the bound of %s: it read nothing", n, bound), nil
 		}
+		lastProbe = nowFn().Sub(began)
 		rs, err := randomrun.ObservedWithin(actx.History, verb, vol, startSeq, afterSeq)
 		if err != nil {
 			return nil, false, "", fmt.Errorf("v3_op_await: %w", err)
@@ -226,9 +239,8 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	var stayed, moved *tr.HistoryRecord // the last observation that read from; the first that read another value
 	var backEnd time.Time               // the return window's end: backWithin after the move's observation
 	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
-	readable, ambiguous := 0, 0 // tries that read the field; tries whose own observation could not be told
-	termination := ""           // how the wait ended: moved, elapsed, cancelled, field_absent, no_start
-	lateTries := 0              // a try that ended after the bound: not counted in tries
+	termination := "" // how the wait ended: moved, elapsed, cancelled, field_absent, no_start
+	lateTries := 0    // tries dispatched in the window that ended after its bound
 	if start == "last" {
 		r, err := randomrun.LastObservedRecord(actx.History, verb, vol)
 		if err != nil {
@@ -251,9 +263,15 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	end := nowFn().Add(within)
 	startMono := actx.History.Now()
 	cov := &awaitCoverage{start: startMono, end: startMono + int64(within), prev: startMono}
+	notDispatched := false
 	for why == "" {
-		if end.Sub(nowFn()) <= 0 && tries > 0 {
-			termination = "elapsed"
+		if tries > 0 && !canDispatch(end) {
+			// The boundary reached before a dispatch: nothing cut short; the
+			// step still ends at the window's end.
+			termination, notDispatched = "elapsed", end.Sub(nowFn()) > 0
+			if left := end.Sub(nowFn()); left > 0 && !declared.Pause(ctx, left) {
+				termination = "cancelled"
+			}
 			break
 		}
 		r, amb, l, err := try(end, within, tries+1)
@@ -262,15 +280,15 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 		tries++
 		if r == nil {
-			// A try that ended after the bound: the window has elapsed, and
-			// the try is not counted (late_tries).
+			// A try dispatched inside the window that did not finish within
+			// it: it read nothing, and the window is not covered.
 			late, termination = l, "elapsed"
-			tries--
 			lateTries++
+			cov.late++
 			break
 		}
 		if amb {
-			ambiguous++
+			cov.ambiguous++
 		}
 		res := r.Result
 		if awaitAbsent(res, field) {
@@ -289,7 +307,6 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			cov.unreadable++
 		}
 		if ok {
-			readable++
 			cov.read(r)
 			if !known {
 				from, known, stayed = v, true, r
@@ -323,9 +340,11 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			break
 		}
 	}
-	cov.ambiguous = ambiguous
-	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries, "readable": readable, "ambiguous": ambiguous,
+	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries,
 		"outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action, "termination": termination, "late_tries": lateTries}
+	if notDispatched {
+		rec["not_dispatched"] = "the window's rest was shorter than a probe: no probe dispatched"
+	}
 	cov.into(rec, termination, gapBound)
 	if start != "" {
 		rec["start"] = start
@@ -354,7 +373,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	case outcome == tr.OutcomeOK:
 	case !known:
 		why = "the field could not be read from any observation"
-	case readable == 0:
+	case cov.readable == 0:
 		// No try read the field: no evidence either way, never "stayed".
 		why = fmt.Sprintf("no try read %s within %s (start value %s)", field, within, from)
 	case rec["coverage"] == "complete":
@@ -375,7 +394,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	// start value again (a fenced holder serving again), within backWithin
 	// of the move; its own record part, its own outcome.
 	if back && outcome == tr.OutcomeOK {
-		b, err := awaitBack(ctx, actx, try, field, from, moved, backEnd, backWithin, every, gapBound)
+		b, err := awaitBack(ctx, try, canDispatch, field, from, moved, backEnd, backWithin, every, gapBound)
 		if err != nil {
 			return nil, err
 		}
@@ -401,9 +420,9 @@ func tryRef(r *tr.HistoryRecord) map[string]any {
 // could not be told, is no witness either way), or unknown. "did not come
 // back within" is said only when readable polls covered the return window
 // (coverage complete); otherwise the part says what was sampled, unknown.
-func awaitBack(ctx context.Context, actx *tr.ActionContext, try func(time.Time, time.Duration, int) (*tr.HistoryRecord, bool, string, error), field, from string, moved *tr.HistoryRecord, end time.Time, within, every, gapBound time.Duration) (map[string]any, error) {
+func awaitBack(ctx context.Context, try func(time.Time, time.Duration, int) (*tr.HistoryRecord, bool, string, error), canDispatch func(time.Time) bool, field, from string, moved *tr.HistoryRecord, end time.Time, within, every, gapBound time.Duration) (map[string]any, error) {
 	b := map[string]any{"outcome": tr.OutcomeUnknown, "within_seconds": int(within.Seconds())}
-	last, tries, readable, termination := moved, 0, 0, ""
+	last, tries, termination := moved, 0, ""
 	cov := &awaitCoverage{start: moved.MonoNs, end: moved.MonoNs + int64(within), prev: moved.MonoNs}
 	for {
 		left := end.Sub(nowFn())
@@ -415,16 +434,25 @@ func awaitBack(ctx context.Context, actx *tr.ActionContext, try func(time.Time, 
 			termination = "cancelled"
 			break
 		}
+		if !canDispatch(end) {
+			// The boundary reached before a dispatch: nothing cut short; the
+			// wait still ends at the window's end.
+			b["not_dispatched"], termination = "the window's rest was shorter than a probe: no probe dispatched", "elapsed"
+			if left := end.Sub(nowFn()); left > 0 && !declared.Pause(ctx, left) {
+				termination = "cancelled"
+			}
+			break
+		}
 		r, amb, late, err := try(end, within, tries+1)
 		if err != nil {
 			return nil, err
 		}
 		tries++
 		if r == nil {
-			// A try that ended after the bound: the window has elapsed, and
-			// the try is not counted (late_tries).
+			// A try dispatched inside the window that did not finish within
+			// it: it read nothing, and the window is not covered.
 			b["late"], b["late_tries"], termination = late, 1, "elapsed"
-			tries--
+			cov.late++
 			break
 		}
 		v, ok := awaitField(r.Result, field)
@@ -436,7 +464,6 @@ func awaitBack(ctx context.Context, actx *tr.ActionContext, try func(time.Time, 
 			}
 			continue
 		}
-		readable++
 		cov.read(r)
 		if v == from {
 			b["outcome"], b["first"], termination = tr.OutcomeOK, tryRef(r), "returned"
@@ -444,11 +471,11 @@ func awaitBack(ctx context.Context, actx *tr.ActionContext, try func(time.Time, 
 		}
 		last = r
 	}
-	b["tries"], b["readable"], b["last_before"], b["termination"] = tries, readable, tryRef(last), termination
+	b["tries"], b["last_before"], b["termination"] = tries, tryRef(last), termination
 	cov.into(b, termination, gapBound)
 	if b["outcome"] != tr.OutcomeOK {
 		switch {
-		case readable == 0:
+		case cov.readable == 0:
 			b["why"] = fmt.Sprintf("no return poll read %s within %s of the move: unknown", field, within)
 		case b["coverage"] == "complete":
 			b["why"] = fmt.Sprintf("%s did not come back to %s within %s of the move", field, from, within)
@@ -473,6 +500,7 @@ type awaitCoverage struct {
 	first, last, maxGap   int64
 	readable              int
 	unreadable, ambiguous int
+	late                  int // probes dispatched in the window that did not finish within it
 }
 
 func (c *awaitCoverage) read(r *tr.HistoryRecord) {
@@ -497,10 +525,11 @@ func (c *awaitCoverage) into(rec map[string]any, termination string, bound time.
 	case c.readable == 0:
 		cov = "none"
 	case termination != "cancelled" && termination != "field_absent" && termination != "no_start" &&
-		c.unreadable == 0 && c.ambiguous == 0 && gap <= int64(bound):
+		c.unreadable == 0 && c.ambiguous == 0 && c.late == 0 && gap <= int64(bound):
 		cov = "complete"
 	}
-	rec["coverage"], rec["unreadable"] = cov, c.unreadable
+	// The one readable count: the record's and the coverage's are the same.
+	rec["coverage"], rec["readable"], rec["unreadable"], rec["ambiguous"] = cov, c.readable, c.unreadable, c.ambiguous
 	rec["max_gap_ms"], rec["gap_bound_ms"] = gap/int64(time.Millisecond), bound.Milliseconds()
 	if c.readable > 0 {
 		rec["covered_from_mono_ns"], rec["covered_to_mono_ns"] = c.first, c.last
@@ -510,9 +539,9 @@ func (c *awaitCoverage) into(rec map[string]any, termination string, bound time.
 // sampled says what partial readings saw, never as a whole-window answer.
 func (c *awaitCoverage) sampled(field, saw string, tries int, within time.Duration, termination string, bound time.Duration) string {
 	gap := max(c.maxGap, c.end-c.prev)
-	return fmt.Sprintf("sampled only: %d of %d tries read %s (%s; %d unreadable, %d ambiguous), covering %.1f s to %.1f s of the %s window "+
+	return fmt.Sprintf("sampled only: %d of %d tries read %s (%s; %d unreadable, %d ambiguous, %d cut at the bound), covering %.1f s to %.1f s of the %s window "+
 		"(largest gap %.1f s, bound %s), ended %s: no whole-window answer",
-		c.readable, tries, field, saw, c.unreadable, c.ambiguous, float64(c.first-c.start)/1e9, float64(c.last-c.start)/1e9, within,
+		c.readable, tries, field, saw, c.unreadable, c.ambiguous, c.late, float64(c.first-c.start)/1e9, float64(c.last-c.start)/1e9, within,
 		float64(gap)/1e9, bound, termination)
 }
 

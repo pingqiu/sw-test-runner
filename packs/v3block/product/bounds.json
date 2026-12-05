@@ -455,6 +455,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "await.go: v3OpAwait 2 * lastProbe + 50 * time.Millisecond",
+    "value": "derived",
+    "basis": "progress: the last probe's own duration"
+  },
+  {
     "id": "await.go: v3OpAwait every + time.Second",
     "value": "derived",
     "basis": "param: max_gap_seconds"

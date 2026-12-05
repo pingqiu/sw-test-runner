@@ -235,7 +235,7 @@ class Table(unittest.TestCase):
         md = mt.markdown(t)
         self.assertIn('no lost readiness over a covered window (kept): 0 of 1;', md)
         self.assertIn('kept but sampled (n/m readable, not counted as kept): 1;', md)
-        self.assertIn('| v016 | kept (2/150 readable) (sampled only: 2 of 150 tries', md)
+        self.assertIn('| v016 | kept (2/150 readable) (sampled: 2 of 150 tries readable', md)
 
     def test_red_a_contradictory_return_record_is_unknown_not_no_within(self):
         # coverage complete beside a cancelled wait, readable < tries, an

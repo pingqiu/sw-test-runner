@@ -137,6 +137,29 @@ def proven_fence(recs, vol, before_seq, first_seq, back_seq):
     return 'not proven'
 
 
+def whole_window(w):
+    """An await's window (or its return wait's) answers for the whole window
+    only with the evidence of one: it ran the window (termination elapsed),
+    its coverage complete, every try readable (readable == tries, both
+    counted) and none ambiguous. Anything missing or contradictory is not."""
+    readable, tries = w.get('readable'), w.get('tries')
+    return (w.get('termination') == 'elapsed' and w.get('coverage') == 'complete' and isinstance(readable, int)
+            and isinstance(tries, int) and 0 < readable == tries and w.get('ambiguous') == 0)
+
+
+def sampled_why(w, what):
+    """What a window without a whole-window answer sampled, in the table's
+    own words."""
+    readable, tries = w.get('readable'), w.get('tries')
+    if not isinstance(readable, int):
+        return 'the await records no readable count: no whole-window answer'
+    if 'coverage' not in w:
+        return 'the await records no coverage: no whole-window answer'
+    return 'sampled: %s of %s %s readable, %s ambiguous, coverage %s, ended %s: no whole-window answer' % (
+        readable, tries if isinstance(tries, int) else NR, what, w.get('ambiguous', NR), w.get('coverage', NR),
+        w.get('termination', NR))
+
+
 def table(recs):
     by_seq = {r['seq']: r for r in recs}
     stops = master_ops(recs, 'kill')
@@ -178,8 +201,7 @@ def table(recs):
         readable, tries = res.get('readable'), res.get('tries')
         if res.get('outcome') == 'ok' and res.get('from') == 'true' and res.get('to') == 'false' and first:
             row['readiness'] = 'lost'
-        elif (res.get('from') == 'true' and res.get('coverage') == 'complete' and res.get('termination') == 'elapsed'
-              and isinstance(readable, int) and readable > 0 and readable == tries and res.get('ambiguous') == 0):
+        elif res.get('from') == 'true' and whole_window(res):
             row['readiness'] = 'kept'
         elif res.get('from') == 'true' and isinstance(readable, int) and readable > 0:
             row['readiness'] = 'kept (%d/%s readable)' % (readable, tries if isinstance(tries, int) else NR)
@@ -187,8 +209,15 @@ def table(recs):
             row['readiness'] = 'no evidence'
         row['coverage'] = res.get('coverage', NR)
         row['termination'] = res.get('termination', NR)
-        if row['readiness'] != 'lost':
+        if row['readiness'] == 'kept' or row['readiness'] == 'no evidence' and readable == 0:
+            # the producer's own words: a covered window, or no try read
             row['why'] = res.get('why', NR)
+        elif row['readiness'] != 'lost':
+            # Downgraded: the table never repeats a whole-window claim it did
+            # not grant; it says what was sampled (the producer's words kept
+            # apart, producer_why).
+            row['why'] = sampled_why(res, 'tries')
+            row['producer_why'] = res.get('why', NR)
         row['fence'] = 'not proven'
         row['exit'] = 'unbound'
         if row['readiness'] == 'lost':
@@ -209,11 +238,12 @@ def table(recs):
             row['back'] = 'yes'
             row['back_s_lo'] = secs(bl.get('from_mono_ns'), ref)
             row['back_s_hi'] = secs(bf.get('mono_ns'), ref)
-        elif back.get('coverage') == 'complete':
+        elif whole_window(back):
             # Readable polls covered the return window: an observed non-return.
             row['back'] = 'no within %s s' % back.get('within_seconds', NR)
         else:
-            row['back'] = 'unknown: %s' % back.get('why', 'the return wait records no coverage')
+            row['back'] = 'unknown: %s' % sampled_why(back, 'return polls')
+            row['back_producer_why'] = back.get('why', NR)
         out['volumes'].append(row)
     rows = out['volumes']
     out['totals'] = {
