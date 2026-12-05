@@ -168,8 +168,19 @@ type sessionFakes struct {
 	hold       map[string]chan struct{}
 	called     chan string
 
-	mu         sync.Mutex
-	calls      map[string]int
+	mu    sync.Mutex
+	calls map[string]int
+	// The snapshot requests' identity, as the declared command carries it
+	// (its --request-id): ids, each request's id in order by name; seen,
+	// the ids the product has admitted (a seen id replays, never publishes
+	// again); published, each name's publications (dups: names published
+	// more than once). changeID, when set, alters the id of a name's nth
+	// request (the negative control).
+	ids        map[string][]string
+	seen       map[string]bool
+	published  map[string]int
+	dups       int
+	changeID   func(name string, nth int, id string) string
 	head       []string
 	late       []string
 	maxHead    int
@@ -194,6 +205,38 @@ func (f *sessionFakes) record(actx *tr.ActionContext, verb string, act tr.Action
 	return map[string]string{"value": o}, actx.History.Complete(seq, o, res)
 }
 
+// publish counts a publication of name in HEAD (f.mu held): a name
+// published twice is a double create.
+func (f *sessionFakes) publish(name string) {
+	if f.published[name] > 0 {
+		f.dups++
+	}
+	f.published[name]++
+}
+
+// sessionRequestID is the request id the declared v3_op_snapshot command
+// carries for act: the word after --request-id in its command, its
+// template rendered with the act's volume and name.
+func sessionRequestID(t *testing.T, act tr.Action) string {
+	for _, a := range blockActions.File.Actions {
+		if a.Action != "v3_op_snapshot" || len(a.Variants) == 0 {
+			continue
+		}
+		words := a.Variants[0].Command
+		for i, w := range words {
+			if w.Text == "--request-id" && i+1 < len(words) {
+				id := strings.NewReplacer("{{volume.name}}", act.Params["volume"], "{{name}}", act.Params["name"]).Replace(words[i+1].Text)
+				if strings.Contains(id, "{{") {
+					t.Fatalf("the request id template %q names more than the volume and the name", words[i+1].Text)
+				}
+				return id
+			}
+		}
+	}
+	t.Fatal("the declared v3_op_snapshot command carries no --request-id")
+	return ""
+}
+
 func sessionPick(l []string, i int) string {
 	if len(l) == 0 {
 		return tr.OutcomeOK
@@ -204,6 +247,7 @@ func sessionPick(l []string, i int) string {
 func (f *sessionFakes) install(t *testing.T) {
 	t.Helper()
 	f.calls, f.head = map[string]int{}, append([]string{}, f.initial...)
+	f.ids, f.seen, f.published = map[string][]string{}, map[string]bool{}, map[string]int{}
 	prev := []tr.ActionHandlerFunc{sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain, sessionObserve}
 	t.Cleanup(func() {
 		sessionCheckpoint, sessionRetire, sessionPolicy, sessionRetain, sessionObserve = prev[0], prev[1], prev[2], prev[3], prev[4]
@@ -251,17 +295,23 @@ func (f *sessionFakes) install(t *testing.T) {
 			o := sessionPick(f.snap[name], f.nth("snapshot "+name))
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			switch o {
-			case tr.OutcomeOK, "landed":
-				// The same request id (the name) replays: published once.
-				if !slices.Contains(f.head, name) && !slices.Contains(f.late, name) {
-					f.head = append(f.head, name)
-					f.gen++
-				}
-			case "late":
-				if !slices.Contains(f.head, name) && !slices.Contains(f.late, name) {
-					f.late = append(f.late, name)
-				}
+			// The product admits a request id once: a seen id replays (its
+			// answer, no new publication); an unseen id is a new create.
+			id := sessionRequestID(t, act)
+			if f.changeID != nil {
+				id = f.changeID(name, len(f.ids[name]), id)
+			}
+			f.ids[name] = append(f.ids[name], id)
+			replay := f.seen[id]
+			f.seen[id] = true
+			switch {
+			case replay:
+			case o == tr.OutcomeOK || o == "landed":
+				f.head = append(f.head, name)
+				f.publish(name)
+				f.gen++
+			case o == "late":
+				f.late = append(f.late, name)
 			}
 			f.maxHead = max(f.maxHead, len(f.head))
 			if o == "late" || o == "landed" {
@@ -307,6 +357,9 @@ func (f *sessionFakes) install(t *testing.T) {
 				if len(f.late) > 0 {
 					f.gen++
 				}
+				for _, n := range f.late {
+					f.publish(n)
+				}
 				f.head = append(f.head, f.late...)
 				f.late = nil
 				f.maxHead = max(f.maxHead, len(f.head))
@@ -335,6 +388,9 @@ func (f *sessionFakes) install(t *testing.T) {
 			}
 			if len(deleted) > 0 || len(f.late) > 0 {
 				f.gen++
+			}
+			for _, n := range f.late {
+				f.publish(n)
 			}
 			f.head = append(kept, f.late...) // published after this inventory
 			f.late = nil
@@ -1969,6 +2025,18 @@ func TestSessionUnknownCheckpointSettledByItsRequest(t *testing.T) {
 		if f.maxHead > sessionSnapshotCap {
 			t.Fatalf("HEAD held %d snapshots: a create was undercounted", f.maxHead)
 		}
+		// A resubmit carries the original's request id, so it replays: no
+		// name is published twice.
+		for name, ids := range f.ids {
+			for _, id := range ids[1:] {
+				if id != ids[0] {
+					t.Fatalf("%s: requests carried ids %v: a resubmit carries the original's", name, ids)
+				}
+			}
+		}
+		if f.dups != 0 {
+			t.Fatalf("%d name(s) published twice: %v", f.dups, f.published)
+		}
 		var resolved map[string]any
 		for _, r := range recs {
 			if r.Verb == "checkpoint_pending_reread" && resolved == nil {
@@ -1992,10 +2060,41 @@ func TestSessionUnknownCheckpointSettledByItsRequest(t *testing.T) {
 	if !strings.HasPrefix(fmt.Sprint(res["cp9"]), "reserved") || slices.Contains(trace, "snapshot cp11 ok") {
 		t.Fatalf("running: resolved %v trace %v", res, trace)
 	}
+	// A late-landing create whose resubmit answers succeeded: the resubmit
+	// replays (same id), the name is published once, when it lands.
+	trace, res = run(&sessionFakes{snap: map[string][]string{"cp9": {"late", tr.OutcomeOK}, "cp10": {tr.OutcomeUnknown, tr.OutcomeOK}}})
+	if !strings.HasPrefix(fmt.Sprint(res["cp9"]), "live") {
+		t.Fatalf("late, then succeeded: resolved %v trace %v", res, trace)
+	}
 	// A late-landing create whose resubmit answers unknown: reserved, never
 	// undercounted (HEAD never above the cap, checked by run).
 	trace, res = run(&sessionFakes{snap: map[string][]string{"cp9": {"late", tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}})
 	if !strings.HasPrefix(fmt.Sprint(res["cp9"]), "reserved") || slices.Contains(trace, "snapshot cp11 ok") {
 		t.Fatalf("late: resolved %v trace %v", res, trace)
+	}
+}
+
+// Review round 4: the replay above rests on the request id the declared
+// command carries, not on the name. Negative control: when a resubmit
+// carries a different id, the product (the fake) does not replay: it is a
+// new create, and the late original lands too, so the name is published
+// twice; the checks of the settlement control see it.
+func TestSessionResubmitReplaysOnlyBySameRequestID(t *testing.T) {
+	f := &sessionFakes{snap: map[string][]string{"cp9": {"late", tr.OutcomeOK}, "cp10": {tr.OutcomeUnknown, tr.OutcomeOK}},
+		changeID: func(name string, nth int, id string) string {
+			if nth > 0 {
+				return id + "-again"
+			}
+			return id
+		}}
+	_, _, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l m n", "rounds": "0", "keep_last": "8"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.dups == 0 || f.published["cp9"] < 2 {
+		t.Fatalf("with a changed id the resubmit was replayed (published %v): the replay must depend on the id", f.published)
+	}
+	if ids := f.ids["cp9"]; len(ids) < 2 || ids[0] == ids[1] {
+		t.Fatalf("cp9's requests carried %v", ids)
 	}
 }
