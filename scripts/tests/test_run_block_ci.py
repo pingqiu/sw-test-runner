@@ -37,6 +37,20 @@ class RunBlockCIScenario(unittest.TestCase):
         self.assertIn('TESTOPS_BLOCK_SCENARIO', p.stderr)
         self.assertFalse(ssh_ran, 'ssh ran before the scenario was checked')
 
+    def test_a_readable_scenario_passes_the_check_and_reaches_the_remote_step(self):
+        # The guard is not an unconditional refusal: with a readable scenario
+        # file the script goes on to its first remote command, the harness
+        # sync over ssh. The fake ssh records that it ran and exits 9 (no real
+        # remote), and the script stops there with that exit (set -e).
+        with tempfile.TemporaryDirectory() as d:
+            scenario = Path(d) / 'gate.yaml'
+            scenario.write_text('name: gate\n')
+            p, ssh_ran = self.run_script(str(scenario))
+        self.assertTrue(ssh_ran, 'the script never reached its remote step: ' + p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 9, p.stdout + p.stderr)
+        self.assertNotIn('TESTOPS_BLOCK_SCENARIO', p.stderr)
+        self.assertIn('scenario:    %s' % scenario, p.stdout)
+
     def test_red_a_scenario_that_is_not_a_file_is_refused(self):
         p, ssh_ran = self.run_script('/nonexistent/block-gate.yaml')
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
