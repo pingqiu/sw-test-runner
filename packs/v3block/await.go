@@ -240,7 +240,6 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	var backEnd time.Time               // the return window's end: backWithin after the move's observation
 	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
 	termination := "" // how the wait ended: moved, elapsed, cancelled, field_absent, no_start
-	lateTries := 0    // tries dispatched in the window that ended after its bound
 	if start == "last" {
 		r, err := randomrun.LastObservedRecord(actx.History, verb, vol)
 		if err != nil {
@@ -283,7 +282,6 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			// A try dispatched inside the window that did not finish within
 			// it: it read nothing, and the window is not covered.
 			late, termination = l, "elapsed"
-			lateTries++
 			cov.late++
 			break
 		}
@@ -341,7 +339,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 	}
 	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries,
-		"outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action, "termination": termination, "late_tries": lateTries}
+		"outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action, "termination": termination}
 	if notDispatched {
 		rec["not_dispatched"] = "the window's rest was shorter than a probe: no probe dispatched"
 	}
@@ -451,7 +449,7 @@ func awaitBack(ctx context.Context, try func(time.Time, time.Duration, int) (*tr
 		if r == nil {
 			// A try dispatched inside the window that did not finish within
 			// it: it read nothing, and the window is not covered.
-			b["late"], b["late_tries"], termination = late, 1, "elapsed"
+			b["late"], termination = late, "elapsed"
 			cov.late++
 			break
 		}
@@ -529,7 +527,7 @@ func (c *awaitCoverage) into(rec map[string]any, termination string, bound time.
 		cov = "complete"
 	}
 	// The one readable count: the record's and the coverage's are the same.
-	rec["coverage"], rec["readable"], rec["unreadable"], rec["ambiguous"] = cov, c.readable, c.unreadable, c.ambiguous
+	rec["coverage"], rec["readable"], rec["unreadable"], rec["ambiguous"], rec["late_tries"] = cov, c.readable, c.unreadable, c.ambiguous, c.late
 	rec["max_gap_ms"], rec["gap_bound_ms"] = gap/int64(time.Millisecond), bound.Milliseconds()
 	if c.readable > 0 {
 		rec["covered_from_mono_ns"], rec["covered_to_mono_ns"] = c.first, c.last

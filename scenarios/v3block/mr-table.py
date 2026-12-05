@@ -209,13 +209,13 @@ def table(recs):
             row['readiness'] = 'no evidence'
         row['coverage'] = res.get('coverage', NR)
         row['termination'] = res.get('termination', NR)
-        if row['readiness'] == 'kept' or row['readiness'] == 'no evidence' and readable == 0:
-            # the producer's own words: a covered window, or no try read
+        if row['readiness'] == 'kept':
+            # the producer's own words: a covered window
             row['why'] = res.get('why', NR)
         elif row['readiness'] != 'lost':
-            # Downgraded: the table never repeats a whole-window claim it did
-            # not grant; it says what was sampled (the producer's words kept
-            # apart, producer_why).
+            # Neither lost nor kept (sampled, or no evidence): the table never
+            # repeats a whole-window claim it did not grant; it says what was
+            # sampled (the producer's words kept apart, producer_why).
             row['why'] = sampled_why(res, 'tries')
             row['producer_why'] = res.get('why', NR)
         row['fence'] = 'not proven'
