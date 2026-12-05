@@ -167,6 +167,11 @@ var (
 	sessionRetain = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		return driven("v3_op_retain")(ctx, actx, act)
 	}
+	// sessionObserve is the typed re-read of the volume (its HEAD's snapshot
+	// listing): the declared v3_op_observe.
+	sessionObserve = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		return driven("v3_op_observe")(ctx, actx, act)
+	}
 	// sessionTicks is the every-mode clock: a tick each d.
 	sessionTicks = func(d time.Duration) (<-chan time.Time, func()) {
 		t := time.NewTicker(d)
@@ -511,12 +516,16 @@ type sessionRun struct {
 	liveExact bool
 	own       []string // this step's live checkpoints, oldest first
 	// pending are the checkpoints that answered unknown and are not settled,
-	// by why: each keeps its slot in live. Settled only by a typed reading
-	// that names it and keeps it (it landed, and a name lands once); one an
-	// inventory does not name may publish later, and one a retention pass
-	// named and deleted could be made again by a request still in flight:
-	// both stay reserved for the rest of the session.
+	// by why: each keeps its slot in live. Settled by a typed reading that
+	// names it and keeps it (it landed, and a name lands once). An inventory
+	// that does not name it settles nothing (it may publish later); a
+	// retention pass that named and deleted it leaves it reserved. At the
+	// cap, the pending re-read (rereadPending) settles them from a complete
+	// listing: named, live; not named, its slot freed, unless a retention
+	// pass named and deleted it (still reserved).
 	pending map[string]string
+	// rereadAt is when the last pending re-read began (zero: none yet).
+	rereadAt time.Time
 	// incomplete are the cycles that took no checkpoint (their sync not ok), by name: the sync's answer.
 	incomplete  map[string]string
 	counts      map[string]int // checkpoint outcomes, "skipped", and "capped" (skipped for the snapshot cap)
@@ -677,6 +686,122 @@ func (s *sessionRun) claim() (name, why, inFlight string) {
 	return s.inFlight, "", ""
 }
 
+// sessionPendingRereadSeconds is the least time between two pending
+// re-reads: at most one a minute, however often the cap is met.
+const sessionPendingRereadSeconds = 60
+
+// rereadPending, at the cap with checkpoints pending and no cycle in
+// flight, re-reads the volume's snapshots (a typed observation of its
+// HEAD, v3_op_observe), at most once each sessionPendingRereadSeconds,
+// bounded by the observation's runner deadline. A complete listing settles
+// every pending name: one it names is known live (counted, and keep_last
+// may retire it: retention, or the delete fallback, as after a
+// checkpoint), one it does not name frees its slot, unless a retention
+// pass named and deleted it (then it stays reserved, as before). An unreadable listing,
+// or no observation record of this re-read, changes nothing. Each re-read
+// is one observe record checkpoint_pending_reread: the names before it,
+// whether the listing was complete, each name resolved and how, the live
+// count after it, and why when nothing was resolved. A known snapshot is
+// never deleted to make room, and a pending name is never counted absent
+// without a complete listing.
+func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) error {
+	s.mu.Lock()
+	due := s.inFlight == "" && len(s.pending) > 0 && s.live+1 > sessionSnapshotCap &&
+		(s.rereadAt.IsZero() || sessionNow().Sub(s.rereadAt) >= sessionPendingRereadSeconds*sessionSecond)
+	var before []string
+	for n := range s.pending {
+		before = append(before, n)
+	}
+	if due {
+		s.rereadAt = sessionNow()
+	}
+	s.mu.Unlock()
+	if !due {
+		return nil
+	}
+	sort.Strings(before)
+	h := s.actx.History
+	from := h.NextSeq()
+	out, err := sessionObserve(ctx, s.actx, tr.Action{Action: "v3_op_observe", Node: s.c.node, Params: map[string]string{"volume": s.c.volume}})
+	to := h.NextSeq()
+	res := map[string]any{trigger: at, "pending_before": before, "listing_complete": false}
+	var listing []string
+	switch {
+	case err != nil:
+		res["why"] = "the observation: " + err.Error()
+	default:
+		res["observe_outcome"] = out["value"]
+		rs, rerr := randomrun.ObservedWithin(h, randomrun.VerbObserve, s.c.volume, from, to)
+		switch {
+		case rerr != nil:
+			res["why"] = "the observation record: " + rerr.Error()
+		case len(rs) == 0:
+			res["why"] = "no observation record of this re-read"
+		default:
+			r := rs[len(rs)-1].Result
+			if e, bad := r["snapshots_error"]; bad && e != nil {
+				res["why"] = fmt.Sprint("the snapshot listing: ", e)
+			} else if names, ok := sessionNames(r["snapshots"]); !ok {
+				res["why"] = "the observation holds no snapshot listing"
+			} else {
+				listing = names
+				res["listing_complete"] = true
+			}
+		}
+	}
+	var retire bool
+	if res["listing_complete"] == true {
+		in := map[string]bool{}
+		for _, n := range listing {
+			in[n] = true
+		}
+		resolved := map[string]any{}
+		s.mu.Lock()
+		for n, why := range s.pending {
+			switch {
+			case in[n]:
+				resolved[n] = "live"
+			case why == sessionNotNamed:
+				resolved[n] = "absent"
+				delete(s.pending, n)
+			default:
+				// A retention pass named and deleted it: a request still in
+				// flight could make it again, so it stays reserved.
+				resolved[n] = "reserved: " + why
+			}
+		}
+		s.mu.Unlock()
+		s.setLive(listing, listing)
+		res["resolved"] = resolved
+		s.mu.Lock()
+		retire = s.c.keepLast > 0 && s.live-len(s.pending) > s.c.keepLast
+		s.mu.Unlock()
+	}
+	if retire {
+		rs, err := s.retire(ctx, "")
+		if err != nil {
+			return err
+		}
+		paths := make([]string, len(rs))
+		s.mu.Lock()
+		for i, r := range rs {
+			paths[i] = fmt.Sprint(r["retirement_path"], ":", r["outcome"])
+			s.retired[fmt.Sprint(r["retirement_path"], " ", r["outcome"])]++
+		}
+		s.mu.Unlock()
+		res["retirements"] = paths
+	}
+	s.mu.Lock()
+	still := []string{}
+	for n := range s.pending {
+		still = append(still, n)
+	}
+	sort.Strings(still)
+	res["still_pending"], res["live_after"], res["live_exact"] = still, s.live, s.liveExact
+	s.mu.Unlock()
+	return h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_pending_reread", Volume: s.c.volume, Result: res})
+}
+
 // skip records a checkpoint not taken: at a tick or after a step, why
 // ("in flight": a cycle runs, named; "snapshot cap": the next snapshot
 // could pass the product's cap, by the live count the step knows).
@@ -701,6 +826,10 @@ func (s *sessionRun) skip(trigger string, at int, why, inFlight string) error {
 // skipped and recorded.
 func (s *sessionRun) onTick(ctx context.Context, tick int) {
 	if s.failed() != nil {
+		return
+	}
+	if err := s.rereadPending(ctx, "tick", tick); err != nil {
+		s.fail(err)
 		return
 	}
 	name, why, inFlight := s.claim()
@@ -1063,6 +1192,10 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		}
 		ran++
 		if s.c.mode == sessionPerStep {
+			if err := s.rereadPending(ctx, "step", i+1); err != nil {
+				s.fail(err)
+				break
+			}
 			if name, whyNot, _ := s.claim(); name != "" {
 				s.cycle(ctx, name, "step", i+1)
 			} else if err := s.skip("step", i+1, whyNot, ""); err != nil {
