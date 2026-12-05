@@ -26,8 +26,9 @@ func soakTeardown(t *testing.T) tr.Phase {
 }
 
 // The soak's teardown unmounts the session's filesystem through the bounded
-// script (scenarios/v3block/soak-umount.sh: the holders found, stopped by
-// their pids, a lazy unmount at the bound), then runs the ownership
+// script (scenarios/v3block/soak-umount.sh: ownership and the recorded
+// mount identity checked, a bounded unmount, the holders listed and never
+// signalled, a lazy unmount only while the identity holds), then runs the ownership
 // teardown (m0-own.sh: the NVMe subsystems and the run's processes). A
 // failed unmount does not keep the ownership teardown from running, and
 // the run still FAILs: the phase is settle-all and an ignored cleanup
@@ -39,10 +40,30 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 		t.Fatalf("teardown: always %v, %d steps", td.Always, len(td.Actions))
 	}
 	um, own := td.Actions[0], td.Actions[1]
-	if um.Action != "exec" || !strings.Contains(um.Params["cmd"], `bash "$UMOUNT" "$WORK" "$TOK" "$MNT"`) ||
+	if um.Action != "exec" || !strings.Contains(um.Params["cmd"], `bash "$UMOUNT" "$WORK" "$TOK" "$MNT" "$REC"`) ||
 		um.Params["env.UMOUNT"] != "{{ runner_src }}/scenarios/v3block/soak-umount.sh" || um.Params["env.MNT"] != "{{ work }}/mnt" ||
-		um.Params["env.TOK"] != "{{ owner }}" || !um.IgnoreError {
+		um.Params["env.REC"] != "{{ work }}/session-mount.record" || um.Params["env.TOK"] != "{{ owner }}" || !um.IgnoreError {
 		t.Fatalf("the unmount step: %+v (ignore_error %v)", um.Params, um.IgnoreError)
+	}
+	// The run's own mount record: written right after the session's mount
+	// (the source and major:minor findmnt reads at the mount point), the
+	// identity the teardown's unmount is held to.
+	recorded := false
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			c := a.Params["cmd"]
+			if strings.Contains(c, `mount "$DEV" "$MNT"`) && strings.Contains(c, `findmnt -n -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"`) &&
+				a.Params["env.REC"] == "{{ work }}/session-mount.record" {
+				recorded = true
+			}
+		}
+	}
+	if !recorded {
+		t.Fatal("the session's mount step writes no mount record")
 	}
 	if own.Action != "exec" || !strings.Contains(own.Params["cmd"], `bash "$OWN" teardown`) {
 		t.Fatalf("the ownership teardown is not the step after the unmount: %+v", own.Params)

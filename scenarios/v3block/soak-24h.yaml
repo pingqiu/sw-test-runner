@@ -297,7 +297,7 @@ phases:
         env.ROUND_STEPS: "{{ round_steps }}"
         cmd: |
           set -eu
-          for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip curl stat; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
+          for t in git npm node mkfs.ext4 mountpoint findmnt realpath timeout find sha256sum unshare ip curl stat; do command -v "$t" >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }; done
           printf x | sha256sum -z >/dev/null 2>&1 || { echo "this host's sha256sum does not support -z (the session's tree hash needs it)" >&2; exit 2; }
           [ -n "$MIRROR" ] && [ -n "$COMMIT" ] && [ -n "$NPM_CACHE" ] && [ -n "$EDIT_FILE" ] || { echo "mirror, commit, npm_cache and edit_file are required" >&2; exit 2; }
           git -C "$MIRROR" cat-file -e "$COMMIT^{commit}" || { echo "commit $COMMIT is not in the mirror $MIRROR" >&2; exit 2; }
@@ -461,11 +461,14 @@ phases:
         timeout: 10m
         env.DEV: "{{ dev }}"
         env.MNT: "{{ work }}/mnt"
+        env.REC: "{{ work }}/session-mount.record"
         cmd: |
           set -eu
           mkfs.ext4 -F -q -E lazy_itable_init=0,lazy_journal_init=0 "$DEV"
           mkdir -p "$MNT"
           mount "$DEV" "$MNT"
+          # The run's own mount record: the device the teardown may unmount.
+          findmnt -n -o SOURCE,MAJ:MIN --mountpoint "$MNT" > "$REC"
           sync -f "$MNT"
       - {action: v3_op_cut, node: host, volume: "{{ session_volume }}"}
       - {action: v3_op_observe, node: host, volume: "{{ session_volume }}"}
@@ -536,12 +539,14 @@ phases:
   - name: teardown
     always: true
     actions:
-      # The session's filesystem first, if this run left it mounted:
-      # bounded (30 s), its holders stopped by their pids, at the bound a
-      # lazy unmount and a failure naming them (soak-umount.sh). The
-      # ownership teardown below runs whatever this step answers (the phase
-      # is settle-all; ignore_error says so, and a failed cleanup step still
-      # FAILs the run).
+      # The session's filesystem first, if this run left it mounted
+      # (soak-umount.sh): only inside WORK and only the device of the run's
+      # mount record, bounded (30 s); still busy at the bound, its holders
+      # listed (never signalled: the session step ends its own guest
+      # commands) and a lazy unmount while the device is still the
+      # recorded one, and a failure. The ownership teardown below runs
+      # whatever this step answers (the phase is settle-all; ignore_error
+      # says so, and a failed cleanup step still FAILs the run).
       - action: exec
         node: host
         timeout: 2m
@@ -550,7 +555,8 @@ phases:
         env.WORK: "{{ work }}"
         env.TOK: "{{ owner }}"
         env.MNT: "{{ work }}/mnt"
-        cmd: bash "$UMOUNT" "$WORK" "$TOK" "$MNT" 30
+        env.REC: "{{ work }}/session-mount.record"
+        cmd: bash "$UMOUNT" "$WORK" "$TOK" "$MNT" "$REC" 30
       - action: exec
         node: host
         timeout: 3m

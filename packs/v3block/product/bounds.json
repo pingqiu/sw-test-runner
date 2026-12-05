@@ -2255,7 +2255,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-24h.yaml: build[1] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint timeout find sha256sum unshare ip curl stat; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
+    "id": "soak-24h.yaml: build[1] exec cmd unclassified for t in git npm node mkfs.ext4 mountpoint findmnt realpath timeout find sha256sum unshare ip curl stat; do command -v \"$t\" \u003e/dev/null || { echo \"$t is not on PATH\" \u003e\u00262; exit 2; }; done",
     "value": "4,256,2,2",
     "basis": "unmeasured"
   },
@@ -2400,12 +2400,27 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified sleep 1",
-    "value": "1",
+    "id": "soak-umount.sh: unclassified if timeout -k 1 \"$(left)\" umount -- \"$cmnt\" 2\u003e /dev/null; then say \"unmounted $cmnt ($want)\"; exit 0; fi",
+    "value": "1,2,0",
     "basis": "unmeasured"
   },
   {
-    "id": "soak-umount.sh: unclassified sleep 1 #2",
+    "id": "soak-umount.sh: unclassified if timeout -k 1 5 umount -l -- \"$cmnt\" 2\u003e /dev/null; then",
+    "value": "1,5,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified list=$(timeout -k 1 5 fuser -m -- \"$cmnt\" 2\u003e /dev/null | tr -cs '0-9' '\\n' | grep -x '[0-9][0-9]*')",
+    "value": "1,5,2,0,9,0,9,0,9",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified out=$(timeout -k 1 \"$(left)\" findmnt -n -o SOURCE,MAJ:MIN --mountpoint \"$cmnt\" 2\u003e /dev/null); rc=$?",
+    "value": "1,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified sleep 1",
     "value": "1",
     "basis": "unmeasured"
   },
