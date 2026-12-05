@@ -220,5 +220,21 @@ class Table(unittest.TestCase):
         self.assertEqual(t['totals']['kept'], 1)
         self.assertIn('no lost readiness over a covered window (kept): 1 of 3', mt.markdown(t))
 
+    def test_two_readable_of_150_with_partial_coverage_is_out_of_the_kept_total(self):
+        # From true, 2 readable of 150 tries, coverage partial: the row shows
+        # its counts and stays out of the kept (no-fence) total.
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v016', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 2, 'ambiguous': 0, 'unreadable': 148,
+                          'coverage': 'partial', 'termination': 'elapsed',
+                          'why': 'sampled only: 2 of 150 tries read status.ready (true; 148 unreadable, 0 ambiguous)'})
+        t = mt.table(h.recs)
+        self.assertEqual(t['volumes'][0]['readiness'], 'kept (2/150 readable)')
+        self.assertEqual((t['totals']['kept'], t['totals']['kept_sampled']), (0, 1))
+        md = mt.markdown(t)
+        self.assertIn('no lost readiness over a covered window (kept): 0 of 1;', md)
+        self.assertIn('kept but sampled (n/m readable, not counted as kept): 1;', md)
+        self.assertIn('| v016 | kept (2/150 readable) (sampled only: 2 of 150 tries', md)
+
 if __name__ == '__main__':
     unittest.main()
