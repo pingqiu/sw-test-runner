@@ -255,6 +255,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_ready/steps[0]/runner_deadline_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_release/variants[0]/runner_deadline_seconds",
     "value": "60s",
     "basis": "unmeasured"
@@ -442,6 +447,31 @@
   {
     "id": "auto-p2.py: unclassified time.sleep(min(0.5, max(0, end-time.monotonic())))",
     "value": "0.5,0",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: (*awaitCoverage).into gap / int64(time.Millisecond)",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "await.go: v3OpAwait 2 * lastProbe + 50 * time.Millisecond",
+    "value": "derived",
+    "basis": "progress: the last probe's own duration"
+  },
+  {
+    "id": "await.go: v3OpAwait every + time.Second",
+    "value": "derived",
+    "basis": "param: max_gap_seconds"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(g, 0)) * time.Second",
+    "value": "derived",
+    "basis": "param: max_gap_seconds"
+  },
+  {
+    "id": "await.go: v3OpAwait time.Duration(actions.ParseInt(optionalParam(act, \"back_within_seconds\"), int(within / time.Second))) * time.Second",
+    "value": "derived",
     "basis": "unmeasured"
   },
   {
@@ -770,27 +800,27 @@
     "basis": "unmeasured"
   },
   {
+    "id": "faults.go: stopMaster 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: stopMaster 5 * time.Second",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "faults.go: stopMaster time.Duration(actions.ParseInt(optionalParam(act, \"stop_seconds\"), 20)) * time.Second",
+    "value": "derived",
+    "basis": "unmeasured"
+  },
+  {
     "id": "faults.go: v3OpHealthy time.Duration(actions.ParseInt(optionalParam(act, \"wait_seconds\"), 0)) * time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
   {
     "id": "faults.go: v3OpRestart time.Duration(actions.ParseInt(optionalParam(act, \"ready_seconds\"), 60)) * time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "faults.go: v3OpStopMaster 100 * time.Millisecond",
-    "value": "100ms",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "faults.go: v3OpStopMaster 5 * time.Second",
-    "value": "5s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "faults.go: v3OpStopMaster time.Duration(actions.ParseInt(optionalParam(act, \"stop_seconds\"), 20)) * time.Second",
     "value": "derived",
     "basis": "unmeasured"
   },
@@ -1087,6 +1117,11 @@
   {
     "id": "holder_metrics.py: timeout= return json.load(urllib.request.urlopen(\"http://\"+addr+route+\"?\"+q,timeout=10))",
     "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "holder_ready.py: timeout= b=json.load(urllib.request.urlopen(\"http://\"+addr+\"/status?\"+urllib.parse.urlencode({\"volume\":vol}),timeout=2))",
+    "value": "2s",
     "basis": "unmeasured"
   },
   {
@@ -1587,6 +1622,131 @@
   {
     "id": "many-volumes.yaml: timeout",
     "value": "120m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: always_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: build[4] exec timeout",
+    "value": "40m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env attach_ready_seconds",
+    "value": "120s",
+    "basis": "param: attach_ready_seconds"
+  },
+  {
+    "id": "master-restart-scale.yaml: env await_bound",
+    "value": "150",
+    "basis": "param: await_bound"
+  },
+  {
+    "id": "master-restart-scale.yaml: env back_bound",
+    "value": "150",
+    "basis": "param: back_bound"
+  },
+  {
+    "id": "master-restart-scale.yaml: env every_seconds",
+    "value": "1s",
+    "basis": "param: every_seconds"
+  },
+  {
+    "id": "master-restart-scale.yaml: env restart_ready_seconds",
+    "value": "180s",
+    "basis": "param: restart_ready_seconds"
+  },
+  {
+    "id": "master-restart-scale.yaml: env stop_delay unclassified 10s",
+    "value": "10",
+    "basis": "param: stop_delay"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[1] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: master-restart[0] v3_op_stop_master timeout",
+    "value": "8m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: names[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: names[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: names[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: provenance[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: provenance[1] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/mr-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: teardown[0] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: timeout",
+    "value": "2h",
     "basis": "unmeasured"
   },
   {
@@ -2115,13 +2275,13 @@
     "basis": "unmeasured"
   },
   {
-    "id": "soak-24h.yaml: env interval_seconds",
-    "value": "30s",
+    "id": "soak-24h.yaml: env gen_seconds",
+    "value": "86400s",
     "basis": "unmeasured"
   },
   {
-    "id": "soak-24h.yaml: env gen_seconds",
-    "value": "86400s",
+    "id": "soak-24h.yaml: env interval_seconds",
+    "value": "30s",
     "basis": "unmeasured"
   },
   {

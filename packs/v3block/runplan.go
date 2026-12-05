@@ -15,6 +15,14 @@ package v3block
 //                the generator takes as fresh names (v3_gen_run spares); the
 //                block and the listeners hold volumes and spares together,
 //                so volumes + spares is at most 999
+//   listen_volumes  the volumes of volumes whose holders will listen (default:
+//                all of them): listeners holds the daemons' rows and these
+//                volumes' only, each at its index in volumes. A declared-only
+//                volume never starts a holder and its ports lie in the claimed
+//                slots, so it needs no bind test; and the rows of 999 volumes
+//                (about 144 KB) are above the kernel's 128 KiB bound on one
+//                argument or environment string (MAX_ARG_STRLEN), so a
+//                preflight given them could not start
 //   run_tag      the run's tag, [a-z0-9]{1,32}; empty: the run id with its
 //                dashes removed
 //   work_prefix  the work directory is work_prefix + tag (default /root/m1-run-)
@@ -128,6 +136,19 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 	}
 	if len(spares) > 0 {
 		vars["spare_volumes"] = strings.Join(spares, " ")
+	}
+	if listen, ok := act.Params["listen_volumes"]; ok {
+		if len(strings.Fields(act.Params["cut_volumes"])) > 0 {
+			return nil, fmt.Errorf("v3_run_plan: listen_volumes with cut_volumes: the cut topology lists its own listeners")
+		}
+		if len(spares) > 0 {
+			return nil, fmt.Errorf("v3_run_plan: listen_volumes with spares: a spare's holder starts during the run and listens too")
+		}
+		rows, err := listenRows(pb, strings.Fields(act.Params["volumes"]), strings.Fields(listen))
+		if err != nil {
+			return nil, fmt.Errorf("v3_run_plan: %w", err)
+		}
+		vars["listeners"] = strings.Join(rows, " ")
 	}
 	if cut := strings.Fields(act.Params["cut_volumes"]); len(cut) > 0 {
 		if err := cutPlan(vars, pb, strings.Fields(act.Params["volumes"]), cut); err != nil {
@@ -327,6 +348,31 @@ func runSlots(portBase, block int) []string {
 		}
 	}
 	return out
+}
+
+// listenRows is runListeners of the daemons and of the listen volumes
+// only, each volume's rows at its index in volumes; a listen volume that is
+// not one of volumes, or named twice, is refused.
+func listenRows(portBase int, volumes, listen []string) ([]string, error) {
+	if len(listen) == 0 {
+		return nil, fmt.Errorf("listen_volumes is empty")
+	}
+	index := map[string]int{}
+	for i, n := range volumes {
+		index[n] = i
+	}
+	all := runListeners(portBase, len(volumes))
+	rows := append([]string{}, all[:7]...)
+	seen := map[string]bool{}
+	for _, n := range listen {
+		i, ok := index[n]
+		if !ok || seen[n] {
+			return nil, fmt.Errorf("listen volume %q is not one of volumes, or named twice", n)
+		}
+		seen[n] = true
+		rows = append(rows, all[7+8*i:7+8*i+8]...)
+	}
+	return rows, nil
 }
 
 // runListeners lists every listener of the run as NAMESPACE/ADDRESS/PORT

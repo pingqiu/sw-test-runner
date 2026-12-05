@@ -179,6 +179,15 @@ func hostLabelOf(actx *tr.ActionContext, h vsHost) string {
 
 func volVar(name string) string { return "v3op_vol_" + name }
 
+// writtenVar holds a volume's written lbas apart from the rest of its
+// state: a guest write records the lbas it attempts, the unit's relaunch of
+// the holder records its new identity, and in one parallel phase (the
+// master restart at scale: writes beside the restart whose supervision
+// relaunches fenced holders) each step's copy of the run's vars must carry
+// only its own fact, so the two settle (the engine fails a phase on a var
+// two steps set to different values).
+func writtenVar(name string) string { return "v3op_written_" + name }
+
 func loadVolume(actx *tr.ActionContext, name string) (*opVolume, error) {
 	raw := actx.Vars[volVar(name)]
 	if raw == "" {
@@ -188,12 +197,36 @@ func loadVolume(actx *tr.ActionContext, name string) (*opVolume, error) {
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil, fmt.Errorf("volume %q state: %w", name, err)
 	}
+	if w := actx.Vars[writtenVar(name)]; w != "" {
+		var lbas []string
+		if err := json.Unmarshal([]byte(w), &lbas); err != nil {
+			return nil, fmt.Errorf("volume %q written lbas: %w", name, err)
+		}
+		if v.Written == nil {
+			v.Written = map[string]bool{}
+		}
+		for _, l := range lbas {
+			v.Written[l] = true
+		}
+	}
 	return &v, nil
 }
 
 func saveVolume(actx *tr.ActionContext, v *opVolume) {
-	b, _ := json.Marshal(v)
+	rest := *v
+	rest.Written = nil
+	b, _ := json.Marshal(rest)
 	actx.Vars[volVar(v.Name)] = string(b)
+	if len(v.Written) == 0 && actx.Vars[writtenVar(v.Name)] == "" {
+		return
+	}
+	lbas := make([]string, 0, len(v.Written))
+	for l := range v.Written {
+		lbas = append(lbas, l)
+	}
+	sort.Strings(lbas)
+	w, _ := json.Marshal(lbas)
+	actx.Vars[writtenVar(v.Name)] = string(w)
 }
 
 var varRef = regexp.MustCompile(`\{\{\s*(\w+)\s*\}\}`)
@@ -385,7 +418,7 @@ func v3HistoryEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 // restore). Params: volumes (space separated), spec_path, base_port (20000),
 // nqn_prefix. It records nothing: it is the run's setup.
 func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
-	node, err := actions.GetNode(actx, act.Node)
+	node, err := opNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
@@ -419,11 +452,46 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	// The spec's order: blockvolume:<i> of the process faults is volume i here.
 	actx.Vars[specOrderVar] = strings.Join(names, " ")
-	cmd := fmt.Sprintf("mkdir -p %s && cat > %s <<'V3OP_SPEC_EOF'\n%sV3OP_SPEC_EOF\n", shellQuote(dirOf(path)), shellQuote(path), specText(vs))
-	if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
-		return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
+	for _, cmd := range specWriteCmds(path, specText(vs)) {
+		if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
+			return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
+		}
 	}
 	return map[string]string{"value": strconv.Itoa(len(names))}, nil
+}
+
+// specPiece is the most spec text one command carries: a command is one
+// argument of bash -c, which the kernel bounds at 128 KiB (MAX_ARG_STRLEN);
+// the spec of 999 volumes is about 270 KB.
+const specPiece = 64 << 10
+
+// specWriteCmds writes text to path in pieces of whole lines, each one
+// command under the kernel's bound on one argument: the first creates
+// path.part, the others append to it, and the last renames it over path,
+// so path is the whole spec or what it was before.
+func specWriteCmds(path, text string) []string {
+	part := path + ".part"
+	var cmds []string
+	for first := true; first || text != ""; first = false {
+		n := len(text)
+		if n > specPiece {
+			n = strings.LastIndexByte(text[:specPiece], '\n') + 1
+			if n <= 0 {
+				n = specPiece
+			}
+		}
+		op := ">>"
+		if first {
+			op = ">"
+		}
+		cmd := fmt.Sprintf("cat %s %s <<'V3OP_SPEC_EOF'\n%sV3OP_SPEC_EOF\n", op, shellQuote(part), text[:n])
+		if first {
+			cmd = fmt.Sprintf("mkdir -p %s && ", shellQuote(dirOf(path))) + cmd
+		}
+		cmds = append(cmds, cmd)
+		text = text[n:]
+	}
+	return append(cmds, fmt.Sprintf("mv -f %s %s", shellQuote(part), shellQuote(path)))
 }
 
 // specText is the cluster spec of vs: every host a node (data_addr,

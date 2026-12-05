@@ -139,6 +139,15 @@ func (h *History) Path() string { return h.path }
 // Now reads the history's clock, as a record's MonoNs would be stamped now.
 func (h *History) Now() int64 { return time.Since(h.start).Nanoseconds() }
 
+// NextSeq is the seq the next record will take: the records appended
+// between two reads of it are exactly those whose seq lies from the first
+// up to (not including) the second, whatever the clock's resolution.
+func (h *History) NextSeq() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.next
+}
+
 // Invoke records the start of an operation and returns its seq.
 //
 // The callers' rule: record the invocation BEFORE the command is issued, and
