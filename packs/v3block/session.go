@@ -633,13 +633,20 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 // has exited, the group's members still alive are ended by group id
 // (goTestGroupCleanup) and "ended" appended to base.pgid. The answer is
 // the command's exit status.
+//
+// The leader's input, output and error are its own (/dev/null in,
+// base.out out), never the runner's: a runner killed by its context (the
+// step cancelled) kills only the shell it started and then waits for EOF
+// on that shell's stdout and stderr, so a group holding them would keep
+// the runner, and the cancelled step, waiting until the guest ends by
+// itself (its own bound) before the group could be ended.
 func sessionGroupCmd(base, cmd string) string {
 	pgid := shellQuote(base + ".pgid")
 	leader := "{ echo $$ >" + pgid + "; } || exit " + strconv.Itoa(goTestReceiptFailedExit) +
 		"; if [ -e " + shellQuote(base+".cancel") + " ]; then echo 'ended: cancelled before start' >>" + pgid +
 		"; exit 0; fi; exec sh -c " + shellQuote(cmd)
 	return "{ mkdir -p " + shellQuote(dirOf(base)) + " && : >" + shellQuote(base+".launch") + "; } && { setsid sh -c " + shellQuote(leader) +
-		" </dev/null & p=$!; wait $p; rc=$?; " + goTestGroupCleanup("$p", sessionKillAfterSeconds) +
+		" </dev/null >" + shellQuote(base+".out") + " 2>&1 & p=$!; wait $p; rc=$?; " + goTestGroupCleanup("$p", sessionKillAfterSeconds) +
 		" [ $m -eq 0 ] && echo ended >>" + pgid + "; exit $rc; }"
 }
 
