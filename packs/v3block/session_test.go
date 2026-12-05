@@ -1909,3 +1909,38 @@ func TestSessionPendingReleasedOnlyPastItsGeneration(t *testing.T) {
 		t.Fatalf("advanced: resolved %v trace %v", r, trace)
 	}
 }
+
+// Review round 2: the product's snapshot create is not conditional on the
+// generation the request saw (the holder re-reads HEAD and commits the
+// pending name at the generation it then finds), so an absent listing
+// never settles an unknown create, whatever HEAD's generation and
+// activity. Control: a held create (cp9) is absent at the re-read, with
+// HEAD's generation advanced and nothing open; it lands later, after a
+// later checkpoint is proposed. The driver must never undercount live
+// plus outstanding creates: HEAD never passes the cap, and no checkpoint
+// is admitted while cp9 is outstanding.
+func TestSessionAbsentListingNeverSettlesAnUnknownCreate(t *testing.T) {
+	f := &sessionFakes{snap: map[string][]string{"cp9": {"late"}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l m n", "rounds": "0", "keep_last": "8"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.maxHead > sessionSnapshotCap {
+		t.Fatalf("HEAD held %d snapshots: an outstanding create was counted out", f.maxHead)
+	}
+	for _, r := range recs {
+		if r.Verb == "checkpoint_pending_reread" {
+			res, _ := r.Result["resolved"].(map[string]any)
+			for _, n := range []string{"cp9", "cp10"} {
+				if !strings.HasPrefix(fmt.Sprint(res[n]), "reserved") {
+					t.Fatalf("%s resolved %v at a re-read: absence settles nothing", n, res[n])
+				}
+			}
+		}
+	}
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "snapshot cp11") {
+			t.Fatalf("%s: a checkpoint admitted while cp9 and cp10 are outstanding", l)
+		}
+	}
+}
