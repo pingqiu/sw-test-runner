@@ -305,8 +305,10 @@ type blockModel struct {
 
 	// The store's capacity (storeCapacity): the floor of its filesystem's
 	// free GiB, and the reason the run stops ("" while it goes on).
-	storeFloor float64
-	storeStop  string
+	storeFloor      float64
+	storeStop       string
+	storeUnread     int // store samples not read in a row
+	storeUnreadStop int // that many stop the run (0: never)
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -446,6 +448,9 @@ func (m *blockModel) Header(h map[string]any) {
 	h["blocks"] = m.blocks
 	if m.storeFloor > 0 {
 		h["store_floor_disk_gib"] = m.storeFloor
+	}
+	if m.storeUnreadStop > 0 {
+		h["store_unread_stop"] = m.storeUnreadStop
 	}
 	if len(m.spares) > 0 {
 		h["spares"] = slices.Clone(m.spares)
@@ -1606,6 +1611,9 @@ type GenConfig struct {
 	// many GiB in a capacity sample end the run "store capacity"
 	// (storeCapacity; 0: no floor; out of writable volumes ends it always).
 	StoreFloorDiskGiB float64
+	// StoreUnreadStop: that many store samples in a row not read end the
+	// run "store capacity unknown" (0: never).
+	StoreUnreadStop int
 
 	// M2 process faults (gen_faults.go); off when Faults is 0.
 	Faults         float64  // chance of a kill after each operation while nothing is down
@@ -1634,7 +1642,7 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 	if cfg.Blocks <= 0 {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
-	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB}
+	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop}
 	if cfg.NetCut != 0 {
 		if len(cfg.NetCutVolumes) == 0 {
 			return nil, fmt.Errorf("generator: net cuts need the cut host's volumes (cut_volumes)")
@@ -1845,36 +1853,47 @@ func (g *Generator) ordinary() []candidate  { return candidates(g.Candidates(fal
 func (g *Generator) negatives() []candidate { return candidates(g.Candidates(true)) }
 
 // storeCapacity learns from a capacity sample of the store (the resource
-// sampler's kind store, read: state active): out of writable volumes (no
-// writable volume and no free volume slot), or its filesystem's free bytes
-// below the floor (StoreFloorDiskGiB), the run stops "store capacity"
-// (StopReason), the coverage noting the sample's numbers. A sample not
-// read stops nothing.
+// sampler's kind store): out of writable volumes (no writable volume and
+// no free volume slot, both read), or its filesystem's free bytes below the
+// floor (StoreFloorDiskGiB; df of the store's directory, read even when the
+// weed master was not), the run stops "store capacity" (StopReason), the
+// coverage noting the sample's numbers. A sample not read (state unread)
+// counts toward StoreUnreadStop: that many in a row stop the run "store
+// capacity unknown" (a store the sampler cannot read is not a store with
+// room); a read one resets the count.
 func (m *blockModel) storeCapacity(r tr.HistoryRecord) {
-	if m.storeStop != "" || r.Result["kind"] != "store" || r.Result["state"] != "active" {
+	if m.storeStop != "" || r.Result["kind"] != "store" {
 		return
 	}
 	n := func(k string) (float64, bool) { v, ok := r.Result[k].(float64); return v, ok }
-	free, ok1 := n("free_volumes")
-	writable, ok2 := n("writable_volumes")
-	disk, ok3 := n("disk_free_bytes")
+	free, okFree := n("free_volumes")
+	writable, okWritable := n("writable_volumes")
+	disk, okDisk := n("disk_free_bytes")
 	max, _ := n("max_volumes")
 	used, _ := n("used_bytes")
-	if !ok1 || !ok2 || !ok3 {
-		return
-	}
 	why := ""
 	switch {
-	case writable == 0 && free == 0:
+	case okFree && okWritable && writable == 0 && free == 0:
 		why = "out of writable volumes"
-	case m.storeFloor > 0 && disk < m.storeFloor*(1<<30):
+	case okDisk && m.storeFloor > 0 && disk < m.storeFloor*(1<<30):
 		why = fmt.Sprintf("its filesystem below the floor of %g GiB", m.storeFloor)
-	default:
+	}
+	if why != "" {
+		m.storeStop = "store capacity"
+		m.notes = append(m.notes, fmt.Sprintf("store capacity: %s (sample seq %d, sweep %v, %v): %v of %v volume slots free, %v writable volumes, %v bytes used, %v bytes free on its filesystem",
+			why, r.Seq, r.Result["tick"], r.Result["state"], r.Result["free_volumes"], max, r.Result["writable_volumes"], used, r.Result["disk_free_bytes"]))
 		return
 	}
-	m.storeStop = "store capacity"
-	m.notes = append(m.notes, fmt.Sprintf("store capacity: %s (sample seq %d, sweep %v): %g of %g volume slots free, %g writable volumes, %g bytes used, %g bytes free on its filesystem",
-		why, r.Seq, r.Result["tick"], free, max, writable, used, disk))
+	if r.Result["state"] == "active" {
+		m.storeUnread = 0
+		return
+	}
+	m.storeUnread++
+	if m.storeUnreadStop > 0 && m.storeUnread >= m.storeUnreadStop {
+		m.storeStop = "store capacity unknown"
+		m.notes = append(m.notes, fmt.Sprintf("store capacity unknown: %d store samples in a row not read, the last seq %d, sweep %v: %v",
+			m.storeUnread, r.Seq, r.Result["tick"], r.Result["absent"]))
+	}
 }
 
 // StopReason is the run's stop from the store's capacity (randomrun.Stopper).

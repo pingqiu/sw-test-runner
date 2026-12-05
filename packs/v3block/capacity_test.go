@@ -463,7 +463,7 @@ func TestSoak24hDeclaresItsCapacityBudgets(t *testing.T) {
 	if smp := by["v3_sample_resources"]; smp.Params["weed_master"] == "" || smp.Params["store_dir"] == "" {
 		t.Errorf("the sampler records no store capacity: %v", smp.Params)
 	}
-	if gen := by["v3_gen_run"]; gen.Params["store_floor_disk_gib"] != "{{ store_floor_disk_gib }}" {
+	if gen := by["v3_gen_run"]; gen.Params["store_floor_disk_gib"] != "{{ store_floor_disk_gib }}" || gen.Params["store_unread_stop"] != "{{ store_unread_stop }}" {
 		t.Errorf("v3_gen_run has no store floor: %v", gen.Params["store_floor_disk_gib"])
 	}
 	// The preflight runs before the generator's phase.

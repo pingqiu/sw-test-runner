@@ -14,7 +14,8 @@ package v3block
 //   - the resource sampler's store sample (sample_resources.go, kind store)
 //     each sweep, from which v3_gen_run stops "store capacity"
 //     (gen.go: storeCapacity) once the store is out of writable volumes or
-//     its filesystem below the run's floor.
+//     its filesystem below the run's floor, and "store capacity unknown"
+//     after store_unread_stop samples in a row not read.
 //
 // The capacities, each read on the run's host by a command whose answer is
 // parsed here (a failed or unparsed read is "not read", never a number):
@@ -22,9 +23,11 @@ package v3block
 //   - disk: the free bytes of each filesystem the run writes (df -P -B1 of
 //     the store's directory, the work directory and, given results_dir,
 //     the results': the history and the collected logs), against the
-//     budgets of everything on it together;
-//   - store bytes: the weed master's volume slots (/dir/status Topology.Max)
-//     times the volume size limit the scenario gave it;
+//     budgets of everything on it together, a filesystem known by its
+//     st_dev (stat -c %d: df's first column is no identity, and bind
+//     mounts of one filesystem share their st_dev);
+//   - store bytes: the weed master's free volume slots (/dir/status
+//     Topology.Free) times the volume size limit the scenario gave it;
 //   - weed volumes: the master's free volume slots (Topology.Free);
 //   - holder fds: the open-file limit the runner's processes inherit (the
 //     shell's ulimit -Sn), which every holder it launches gets;
@@ -99,6 +102,21 @@ func readStore(ctx context.Context, node runner, master string) (storeStatus, st
 		st.Writable += len(l.Writables)
 	}
 	return st, ""
+}
+
+// stDev reads path's filesystem's device id (stat -c %d: st_dev), the
+// filesystem's identity: df's first column is not one (every tmpfs reads
+// tmpfs), and bind mounts of one filesystem share their st_dev.
+func stDev(ctx context.Context, node runner, path string) (string, string) {
+	out, stderr, code, err := node.Run(ctx, "stat -c %d "+shellQuote(path))
+	if err != nil || code != 0 {
+		return "", fmt.Sprintf("stat %s: exit %d %v %s", path, code, err, firstLine(stderr))
+	}
+	d := strings.TrimSpace(out)
+	if _, perr := strconv.ParseUint(d, 10, 64); perr != nil {
+		return "", fmt.Sprintf("stat %s: device %q", path, d)
+	}
+	return d, ""
 }
 
 // shellFDLimit is the soft open-file limit of the runner's processes.
@@ -233,28 +251,33 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 	type disk struct {
 		budget float64
 		free   int64
+		name   string
 		on     []string
 	}
 	disks, order := map[string]*disk{}, []string{}
 	for _, p := range parts {
 		fs, free, why := dfFree(rctx, node, p.path)
+		dev := ""
+		if why == "" {
+			dev, why = stDev(rctx, node, p.path)
+		}
 		if why != "" {
 			checks = append(checks, capCheck{resource: "disk (" + p.what + ")", unit: "GiB", budget: p.budget, why: why})
 			continue
 		}
-		d := disks[fs]
+		d := disks[dev]
 		if d == nil {
-			d = &disk{free: free}
-			disks[fs] = d
-			order = append(order, fs)
+			d = &disk{free: free, name: fs + ", st_dev " + dev}
+			disks[dev] = d
+			order = append(order, dev)
 		}
 		d.budget += p.budget
 		d.on = append(d.on, fmt.Sprintf("%s %s GiB", p.what, num(p.budget)))
 	}
-	for _, fs := range order {
-		d := disks[fs]
-		checks = append(checks, capCheck{resource: "disk (" + fs + ")", unit: "GiB", budget: d.budget, capacity: float64(d.free) / (1 << 30),
-			detail: "free on " + fs + ", holding " + strings.Join(d.on, ", ")})
+	for _, dev := range order {
+		d := disks[dev]
+		checks = append(checks, capCheck{resource: "disk (" + d.name + ")", unit: "GiB", budget: d.budget, capacity: float64(d.free) / (1 << 30),
+			detail: "free on " + d.name + ", holding " + strings.Join(d.on, ", ")})
 	}
 	// The weed store: its volume slots and their size, and the free ones.
 	st, why := readStore(rctx, node, master)
@@ -263,8 +286,8 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 			capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], why: why})
 	} else {
 		checks = append(checks,
-			capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], capacity: float64(st.Max) * b["weed_size_limit_mb"] / 1024,
-				detail: fmt.Sprintf("%d volume slots x %s MB", st.Max, num(b["weed_size_limit_mb"]))},
+			capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], capacity: float64(st.Free) * b["weed_size_limit_mb"] / 1024,
+				detail: fmt.Sprintf("%d free volume slots x %s MB", st.Free, num(b["weed_size_limit_mb"]))},
 			capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], capacity: float64(st.Free),
 				detail: fmt.Sprintf("%d of %d volume slots free", st.Free, st.Max)})
 	}

@@ -219,6 +219,10 @@ env:
   budget_fds_weed: "1284"
   # The store's floor: the generator stops when its filesystem has less free.
   store_floor_disk_gib: "10"
+  # A store the sampler cannot read is not a store with room: that many
+  # store samples in a row not read stop the generator, "store capacity
+  # unknown" (three sweeps: three minutes).
+  store_unread_stop: "3"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -483,6 +487,7 @@ phases:
         fault_store_action: "{{ fault_store_action }}"
         fault_store_bound: "{{ fault_store_bound }}"
         store_floor_disk_gib: "{{ store_floor_disk_gib }}"
+        store_unread_stop: "{{ store_unread_stop }}"
       - action: v3_op_session
         node: host
         timeout: 27h

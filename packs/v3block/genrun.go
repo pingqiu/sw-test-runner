@@ -132,6 +132,13 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 		}
 		cfg.StoreFloorDiskGiB = f
 	}
+	if v := strings.TrimSpace(opParam(act, actx, "store_unread_stop")); v != "" {
+		k, perr := strconv.Atoi(v)
+		if perr != nil || k < 0 {
+			return cfg, fmt.Errorf("v3_gen_run: store_unread_stop %q", v)
+		}
+		cfg.StoreUnreadStop = k
+	}
 	return cfg, nil
 }
 
