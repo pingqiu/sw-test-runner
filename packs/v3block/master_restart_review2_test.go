@@ -1,0 +1,190 @@
+package v3block
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// Controls of the await's coverage (master restart at scale, review round
+// 2): a whole-window answer ("stayed W", "did not come back within W") only
+// when readable tries covered the window; a cancelled, partly unreadable or
+// late observation says what it covered and stays unknown. Each control
+// goes through the await record AND the table (scenarios/v3block/mr-table.py
+// on the same history).
+
+type coverageRun struct {
+	out  map[string]string
+	rec  map[string]any
+	hist string
+}
+
+// coverageAwait is awaitScripted with a context the tries may cancel
+// (cancel is set before the first try).
+func coverageAwait(t *testing.T, tries []func(*tr.ActionContext, context.CancelFunc) error, params map[string]string) coverageRun {
+	t.Helper()
+	defer func(f func(string) tr.ActionHandlerFunc) { awaitObserve = f }(awaitObserve)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	i := 0
+	awaitObserve = func(string) tr.ActionHandlerFunc {
+		return func(_ context.Context, actx *tr.ActionContext, _ tr.Action) (map[string]string, error) {
+			f := tries[min(i, len(tries)-1)]
+			i++
+			return map[string]string{"value": "observed"}, f(actx, cancel)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "history.jsonl")
+	h, err := tr.OpenHistory(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
+	// The stop, the table's t = 0, then the start value.
+	seq, _ := h.Invoke(tr.HistoryRecord{Client: "c1", Op: "Env.Kill", Verb: "kill", Args: map[string]any{"process": "blockmaster"}})
+	_ = h.Complete(seq, tr.OutcomeOK, nil)
+	if err := readyObs(actx, "true"); err != nil {
+		t.Fatal(err)
+	}
+	ps := map[string]string{"volume": "v1", "observe": "v3_op_ready", "field": "status.ready", "start": "last", "within_seconds": "1", "every_seconds": "0"}
+	for k, v := range params {
+		ps[k] = v
+	}
+	out, rerr := v3OpAwait(ctx, actx, tr.Action{Params: ps})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	h.Close()
+	return coverageRun{out: out, rec: awaitRecord(t, records(t, p)), hist: p}
+}
+
+func tryOf(v string) func(*tr.ActionContext, context.CancelFunc) error {
+	return func(actx *tr.ActionContext, _ context.CancelFunc) error { return readyObs(actx, v) }
+}
+
+// tableRow runs the table on the history and answers its one volume row.
+func tableRow(t *testing.T, hist string) map[string]any {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if py, err = exec.LookPath("python"); err != nil {
+			t.Skip("no python: the table is not run")
+		}
+	}
+	out := filepath.Join(t.TempDir(), "t.json")
+	cmd := exec.Command(py, "-I", "../../scenarios/v3block/mr-table.py", hist, "--json", out)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mr-table.py: %v\n%s", err, b)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tab struct {
+		Volumes []map[string]any `json:"volumes"`
+	}
+	if err := json.Unmarshal(b, &tab); err != nil || len(tab.Volumes) != 1 {
+		t.Fatalf("table %s: %v", b, err)
+	}
+	return tab.Volumes[0]
+}
+
+// The complete-window twin: every try readable and true for the whole
+// window: "stayed true for 1s", coverage complete, the table's "kept".
+func TestAwaitCoverageCompleteWindowIsKept(t *testing.T) {
+	r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("true")}, nil)
+	if r.out["value"] != tr.OutcomeUnknown || r.rec["coverage"] != "complete" || r.rec["termination"] != "elapsed" ||
+		!strings.Contains(fmt.Sprint(r.rec["why"]), "stayed true for 1s") {
+		t.Fatalf("complete window: %v coverage %v termination %v why %v", r.out, r.rec["coverage"], r.rec["termination"], r.rec["why"])
+	}
+	if row := tableRow(t, r.hist); row["readiness"] != "kept" {
+		t.Fatalf("table: %v", row)
+	}
+}
+
+// Red control: one readable true, then the step's context cancelled
+// during its pause. Not "stayed true for 1s": coverage partial,
+// termination cancelled, the why says what was covered; the table says
+// sampled only, never kept.
+func TestAwaitCoverageCancelledAfterOneReadIsNotAWholeWindow(t *testing.T) {
+	first := func(actx *tr.ActionContext, cancel context.CancelFunc) error {
+		err := readyObs(actx, "true")
+		cancel()
+		return err
+	}
+	r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{first}, map[string]string{"within_seconds": "60"})
+	why := fmt.Sprint(r.rec["why"])
+	if r.out["value"] != tr.OutcomeUnknown || r.rec["coverage"] != "partial" || r.rec["termination"] != "cancelled" ||
+		strings.Contains(why, "stayed") || !strings.Contains(why, "sampled only") {
+		t.Fatalf("cancelled: %v coverage %v termination %v why %q", r.out, r.rec["coverage"], r.rec["termination"], why)
+	}
+	if row := tableRow(t, r.hist); row["readiness"] != "sampled only" {
+		t.Fatalf("table: %v", row)
+	}
+}
+
+// Red control: readable and unreadable tries mixed over the window (one in
+// three unreadable): coverage partial, the unreadable counted, never
+// "stayed"; the table says sampled only.
+func TestAwaitCoverageMixedReadableAndUnreadableIsSampledOnly(t *testing.T) {
+	r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("true"), tryOf("unreadable"), tryOf("true"), tryOf("unreadable"), tryOf("true")}, nil)
+	why := fmt.Sprint(r.rec["why"])
+	if r.out["value"] != tr.OutcomeUnknown || r.rec["coverage"] != "partial" || r.rec["unreadable"] == float64(0) || strings.Contains(why, "stayed") {
+		t.Fatalf("mixed: %v coverage %v unreadable %v why %q", r.out, r.rec["coverage"], r.rec["unreadable"], why)
+	}
+	if row := tableRow(t, r.hist); row["readiness"] != "sampled only" {
+		t.Fatalf("table: %v", row)
+	}
+}
+
+// The return's complete-window twin: after the move every return poll is
+// readable and false for the whole return window: "did not come back",
+// coverage complete; the table: not back within the window.
+func TestAwaitBackCoverageCompleteWindowIsNotBack(t *testing.T) {
+	r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("false")}, map[string]string{"back": "true", "back_within_seconds": "1"})
+	b, _ := r.rec["back"].(map[string]any)
+	if r.out["back"] != tr.OutcomeUnknown || b["coverage"] != "complete" || !strings.Contains(fmt.Sprint(b["why"]), "did not come back") {
+		t.Fatalf("back complete: %v %v", r.out, b)
+	}
+	if row := tableRow(t, r.hist); row["back"] != "no within 1 s" {
+		t.Fatalf("table: %v", row)
+	}
+}
+
+// Red controls of the return: a return wait cancelled at its first poll,
+// and one whose polls were all unreadable, are unknown, not "did not come
+// back within W"; the table says unknown with the coverage, never "no
+// within".
+func TestAwaitBackCoveragePartialIsUnknown(t *testing.T) {
+	cancelled := func(actx *tr.ActionContext, cancel context.CancelFunc) error {
+		err := readyObs(actx, "false")
+		cancel()
+		return err
+	}
+	moveThen := func(next func(*tr.ActionContext, context.CancelFunc) error) []func(*tr.ActionContext, context.CancelFunc) error {
+		return []func(*tr.ActionContext, context.CancelFunc) error{tryOf("false"), next}
+	}
+	for name, tries := range map[string][]func(*tr.ActionContext, context.CancelFunc) error{
+		"interrupted":    moveThen(cancelled),
+		"all unreadable": moveThen(tryOf("unreadable")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := coverageAwait(t, tries, map[string]string{"back": "true", "back_within_seconds": "1"})
+			b, _ := r.rec["back"].(map[string]any)
+			why := fmt.Sprint(b["why"])
+			if r.out["value"] != tr.OutcomeOK || r.out["back"] != tr.OutcomeUnknown || b["coverage"] == "complete" || strings.Contains(why, "did not come back") {
+				t.Fatalf("%s: %v back %v", name, r.out, b)
+			}
+			if row := tableRow(t, r.hist); strings.HasPrefix(fmt.Sprint(row["back"]), "no within") || !strings.HasPrefix(fmt.Sprint(row["back"]), "unknown") {
+				t.Fatalf("table: %v", row["back"])
+			}
+		})
+	}
+}

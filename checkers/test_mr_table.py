@@ -108,8 +108,8 @@ class Table(unittest.TestCase):
     def test_kept_readiness_is_not_no_evidence(self):
         h = Hist()
         h.op('kill', 0, S, 'ok')
-        h.await_('v004', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150,
-                          'why': 'status.ready stayed true for 2m30s'})
+        h.await_('v004', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150, 'coverage': 'complete',
+                          'termination': 'elapsed', 'why': 'status.ready stayed true for 2m30s'})
         v = mt.table(h.recs)['volumes'][0]
         self.assertEqual((v['readiness'], v['fence'], v['back']), ('kept', 'not proven', mt.NR))
 
@@ -159,7 +159,8 @@ class Table(unittest.TestCase):
         h.op('kill', 0, S, 'ok')
         a = h.ready('v008', 20 * S, True)
         b = h.gone('v008', 21 * S)
-        lost(h, 'v008', a, b, {'outcome': 'unknown', 'last_before': ref(h, b), 'within_seconds': 150, 'why': 'did not come back'})
+        lost(h, 'v008', a, b, {'outcome': 'unknown', 'last_before': ref(h, b), 'within_seconds': 150, 'coverage': 'complete',
+                               'termination': 'elapsed', 'why': 'did not come back'})
         t = mt.table(h.recs)
         self.assertEqual(t['volumes'][0]['back'], 'no within 150 s')
         self.assertEqual((t['restart']['outcome'], t['restart']['answered_s']), (mt.NR, mt.NR))
@@ -174,6 +175,32 @@ class Table(unittest.TestCase):
         h.ready('v009', 30 * S, False, 'lease_not_held', pid='58874', start='65609')
         lost(h, 'v009', a, b)
         self.assertEqual(mt.table(h.recs)['volumes'][0]['fence'], 'not proven')
+
+    def test_red_readable_tries_that_did_not_cover_the_window_are_sampled_only(self):
+        # One readable true, then the step cancelled: not kept.
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v010', {'outcome': 'unknown', 'from': 'true', 'tries': 1, 'readable': 1, 'coverage': 'partial',
+                          'termination': 'cancelled', 'why': 'sampled only: 1 of 1 tries read status.ready'})
+        v = mt.table(h.recs)['volumes'][0]
+        self.assertEqual(v['readiness'], 'sampled only')
+        self.assertIn('sampled only', mt.markdown(mt.table(h.recs)))
+        # A record without coverage (an older await) is not a whole window either.
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        h.await_('v011', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150, 'why': 'stayed'})
+        self.assertEqual(mt.table(h.recs)['volumes'][0]['readiness'], 'sampled only')
+
+    def test_red_a_return_wait_that_did_not_cover_its_window_is_unknown(self):
+        h = Hist()
+        h.op('kill', 0, S, 'ok')
+        a = h.ready('v012', 20 * S, True)
+        b = h.gone('v012', 21 * S)
+        lost(h, 'v012', a, b, {'outcome': 'unknown', 'last_before': ref(h, b), 'within_seconds': 150, 'coverage': 'partial',
+                               'termination': 'cancelled', 'why': 'sampled only: 1 of 1 return tries read status.ready'})
+        back = mt.table(h.recs)['volumes'][0]['back']
+        self.assertTrue(back.startswith('unknown'), back)
+        self.assertNotIn('no within', back)
 
 if __name__ == '__main__':
     unittest.main()
