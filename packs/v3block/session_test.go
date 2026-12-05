@@ -1190,8 +1190,13 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 			lines = append(lines, l)
 		}
 	}
+	// At step 12 the cap is met with cp9 pending: the re-read's complete
+	// listing does not name cp9 (not landed), so its slot is freed; the 10
+	// known live are over keep_last, and the retirements it then tries are
+	// refused: still 10, the checkpoint not taken.
 	sessionWant(t, lines, []string{"snapshot cp1 ok", "snapshot cp9 unknown", "snapshot cp10 ok", "retired retention ok live 9",
-		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
+		"snapshot cp11 ok", "retired retention refused live 10", "retired delete-fallback refused live 10",
+		"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 12 snapshot cap"})
 	cycles := func(recs []tr.HistoryRecord) []string {
 		var lives []string
 		for _, r := range recs {
@@ -1228,7 +1233,12 @@ func TestSessionUnknownCheckpointStaysReservedUntilNamed(t *testing.T) {
 			tail = append(tail, l)
 		}
 	}
-	sessionWant(t, tail, []string{"retired retention ok live 9", "retired retention refused live 10", "retired delete-fallback refused live 10", "skip 5 snapshot cap"})
+	// At step 5 the re-read's listing does not name cp1, but a retention pass
+	// deleted it: it stays reserved; the 9 known live are over keep_last and
+	// the retirements the re-read tries are refused: the checkpoint is not
+	// taken.
+	sessionWant(t, tail, []string{"retired retention ok live 9", "retired retention refused live 10", "retired delete-fallback refused live 10",
+		"retired retention refused live 10", "retired delete-fallback refused live 10", "skip 5 snapshot cap"})
 	if end := sessionLast(t, recs, "session_end"); fmt.Sprint(end["pending"]) != "map[cp1:deleted while unknown]" || end["live_exact"] != false {
 		t.Fatalf("end %v", end)
 	}
