@@ -157,8 +157,16 @@ type sessionFakes struct {
 	initial       []string
 	noObservation bool
 	observe       []string // per re-read: ok (HEAD's listing) or unreadable
-	hold          map[string]chan struct{}
-	called        chan string
+	// HEAD's generation advances with each change to its snapshots; a
+	// re-read sees gen plus regen (a later transition the test stands in,
+	// such as a cleaning pass) and activity (its open activity kind, idle
+	// when ""). preObserve: the driver's observation before each snapshot
+	// is sent, recording the generation then.
+	gen, regen int
+	activity   string
+	preObserve bool
+	hold       map[string]chan struct{}
+	called     chan string
 
 	mu         sync.Mutex
 	calls      map[string]int
@@ -211,12 +219,28 @@ func (f *sessionFakes) install(t *testing.T) {
 				snaps = append(snaps, n)
 			}
 			f.mu.Unlock()
-			res = map[string]any{"snapshots": snaps}
+			kind := f.activity
+			if kind == "" {
+				kind = "idle"
+			}
+			f.mu.Lock()
+			g := f.gen + f.regen
+			f.mu.Unlock()
+			res = map[string]any{"snapshots": snaps, "head": map[string]any{"gen": g}, "head_diag": map[string]any{"activity": map[string]any{"kind": kind}}}
 		}
 		return map[string]string{"value": tr.OutcomeOK}, actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"], Result: res})
 	}
 	sessionCheckpoint = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		name := act.Params["name"]
+		if f.preObserve {
+			f.mu.Lock()
+			g := f.gen
+			f.mu.Unlock()
+			if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Verb: "observe", Volume: act.Params["volume"],
+				Result: map[string]any{"head": map[string]any{"gen": g}}}); err != nil {
+				return nil, err
+			}
+		}
 		return f.record(actx, "snapshot", act, map[string]any{"name": name}, func() (string, map[string]any) {
 			if f.called != nil {
 				f.called <- name
@@ -229,9 +253,15 @@ func (f *sessionFakes) install(t *testing.T) {
 			defer f.mu.Unlock()
 			switch o {
 			case tr.OutcomeOK, "landed":
-				f.head = append(f.head, name)
+				// The same request id (the name) replays: published once.
+				if !slices.Contains(f.head, name) && !slices.Contains(f.late, name) {
+					f.head = append(f.head, name)
+					f.gen++
+				}
 			case "late":
-				f.late = append(f.late, name)
+				if !slices.Contains(f.head, name) && !slices.Contains(f.late, name) {
+					f.late = append(f.late, name)
+				}
 			}
 			f.maxHead = max(f.maxHead, len(f.head))
 			if o == "late" || o == "landed" {
@@ -274,6 +304,9 @@ func (f *sessionFakes) install(t *testing.T) {
 			mode := sessionPick(f.retain, f.nth("retain"))
 			if mode == tr.OutcomeRefused || mode == tr.OutcomeUnknown {
 				f.mu.Lock()
+				if len(f.late) > 0 {
+					f.gen++
+				}
 				f.head = append(f.head, f.late...)
 				f.late = nil
 				f.maxHead = max(f.maxHead, len(f.head))
@@ -299,6 +332,9 @@ func (f *sessionFakes) install(t *testing.T) {
 				} else {
 					deleted = append(deleted, n)
 				}
+			}
+			if len(deleted) > 0 || len(f.late) > 0 {
+				f.gen++
 			}
 			f.head = append(kept, f.late...) // published after this inventory
 			f.late = nil
@@ -1788,13 +1824,16 @@ func TestSessionPendingSnapshotsAreReread(t *testing.T) {
 		return out
 	}
 	has := func(trace []string, l string) bool { return slices.Contains(trace, l) }
-	// cp9 and cp10 unknown and never landed: the listing proves them absent.
-	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}})
+	// cp9 and cp10 unknown and not in the listing: absence settles nothing
+	// (an unknown create can still publish), both stay reserved, no
+	// checkpoint is taken.
+	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1})
 	rr := rereads(recs)
-	if !has(trace, "snapshot cp11 ok") || !has(trace, "snapshot cp14 ok") || len(rr) != 1 {
-		t.Fatalf("absent: trace %v rereads %v: the listing frees their slots", trace, rr)
+	if has(trace, "snapshot cp11 ok") || len(rr) != 1 {
+		t.Fatalf("absent: trace %v rereads %v: absence frees no slot", trace, rr)
 	}
-	if res, _ := rr[0]["resolved"].(map[string]any); res["cp9"] != "absent" || res["cp10"] != "absent" || rr[0]["listing_complete"] != true {
+	if res, _ := rr[0]["resolved"].(map[string]any); !strings.HasPrefix(fmt.Sprint(res["cp9"]), "reserved") ||
+		!strings.HasPrefix(fmt.Sprint(res["cp10"]), "reserved") || rr[0]["listing_complete"] != true {
 		t.Fatalf("absent: the re-read record %v", rr[0])
 	}
 	// cp9 and cp10 unknown but landed: the listing names them, they count as
@@ -1815,5 +1854,148 @@ func TestSessionPendingSnapshotsAreReread(t *testing.T) {
 	}
 	if end := sessionLast(t, recs, "session_end"); end["skipped_snapshot_cap"] != float64(4) {
 		t.Fatalf("unreadable: end %v", end)
+	}
+}
+
+// Review round 1: a complete listing that omits a pending name frees its
+// slot only when HEAD's generation is past the one the session saw before
+// that checkpoint was sent (every HEAD change is conditional on it, so the
+// request can no longer land unseen) and HEAD has no open snapshot
+// activity. Otherwise it stays reserved: a checkpoint can still land after
+// the runner's timeout.
+func TestSessionPendingReleasedOnlyPastItsGeneration(t *testing.T) {
+	steps := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l m n", "rounds": "0", "keep_last": "8"})
+	run := func(f *sessionFakes) ([]string, []tr.HistoryRecord) {
+		_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.maxHead > sessionSnapshotCap {
+			t.Fatalf("HEAD held %d snapshots: a slot freed early let the cap be passed", f.maxHead)
+		}
+		return sessionTrace(recs, false), recs
+	}
+	resolved := func(recs []tr.HistoryRecord) map[string]any {
+		for _, r := range recs {
+			if r.Verb == "checkpoint_pending_reread" {
+				m, _ := r.Result["resolved"].(map[string]any)
+				return m
+			}
+		}
+		t.Fatal("no re-read")
+		return nil
+	}
+	// cp9 answers unknown and lands later (after the listing that omitted
+	// it); cp10 answers unknown. No HEAD transition after they were sent:
+	// both stay reserved, no checkpoint is admitted that the late cp9 would
+	// push over the cap, and none is refused.
+	trace, recs := run(&sessionFakes{snap: map[string][]string{"cp9": {"late"}, "cp10": {tr.OutcomeUnknown}}, preObserve: true})
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") || !strings.HasPrefix(fmt.Sprint(r["cp10"]), "reserved") {
+		t.Fatalf("late: resolved %v", r)
+	}
+	for _, l := range trace {
+		if strings.HasPrefix(l, "snapshot cp11") || strings.Contains(l, "refused") && strings.HasPrefix(l, "snapshot") {
+			t.Fatalf("late: %s after the re-read: the slots stayed reserved, nothing is taken or refused", l)
+		}
+	}
+	// The generation advanced past both, but HEAD has an open snapshot
+	// activity: still reserved.
+	_, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1, activity: "snap"})
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") {
+		t.Fatalf("open activity: resolved %v", r)
+	}
+	// No generation seen before they were sent: still reserved.
+	_, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, regen: 1})
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") {
+		t.Fatalf("no generation before: resolved %v", r)
+	}
+	// The generation advanced past both and nothing is open: still reserved
+	// (review round 2: the product's create is not conditional on the
+	// generation its request saw, so absence settles nothing).
+	trace, recs = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1})
+	if r := resolved(recs); !strings.HasPrefix(fmt.Sprint(r["cp9"]), "reserved") || slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("advanced: resolved %v trace %v", r, trace)
+	}
+}
+
+// Review round 2: the product's snapshot create is not conditional on the
+// generation the request saw (the holder re-reads HEAD and commits the
+// pending name at the generation it then finds), so an absent listing
+// never settles an unknown create, whatever HEAD's generation and
+// activity. Control: a held create (cp9) is absent at the re-read, with
+// HEAD's generation advanced and nothing open; it lands later, after a
+// later checkpoint is proposed. The driver must never undercount live
+// plus outstanding creates: HEAD never passes the cap, and no checkpoint
+// is admitted while cp9 is outstanding.
+func TestSessionAbsentListingNeverSettlesAnUnknownCreate(t *testing.T) {
+	f := &sessionFakes{snap: map[string][]string{"cp9": {"late"}, "cp10": {tr.OutcomeUnknown}}, preObserve: true, regen: 1}
+	_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l m n", "rounds": "0", "keep_last": "8"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.maxHead > sessionSnapshotCap {
+		t.Fatalf("HEAD held %d snapshots: an outstanding create was counted out", f.maxHead)
+	}
+	for _, r := range recs {
+		if r.Verb == "checkpoint_pending_reread" {
+			res, _ := r.Result["resolved"].(map[string]any)
+			for _, n := range []string{"cp9", "cp10"} {
+				if !strings.HasPrefix(fmt.Sprint(res[n]), "reserved") {
+					t.Fatalf("%s resolved %v at a re-read: absence settles nothing", n, res[n])
+				}
+			}
+		}
+	}
+	for _, l := range sessionTrace(recs, false) {
+		if strings.HasPrefix(l, "snapshot cp11") {
+			t.Fatalf("%s: a checkpoint admitted while cp9 and cp10 are outstanding", l)
+		}
+	}
+}
+
+// Review round 3: an unknown checkpoint is settled by its own request:
+// at the cap the session resubmits each pending (not named) checkpoint
+// with the same request id, a replay in the product, and its typed answer
+// settles the slot: succeeded, the name is live; refused, the slot is
+// freed; anything else (still running, unknown), reserved. Absence alone
+// settles nothing, and a create that lands late is never undercounted.
+func TestSessionUnknownCheckpointSettledByItsRequest(t *testing.T) {
+	steps := sessionParams(map[string]string{"setup_steps": "a b c d e f g h i j k l m n", "rounds": "0", "keep_last": "8"})
+	run := func(f *sessionFakes) ([]string, map[string]any) {
+		_, recs, err := sessionRunWith(t, &sessionNode{}, f, nil, nil, steps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.maxHead > sessionSnapshotCap {
+			t.Fatalf("HEAD held %d snapshots: a create was undercounted", f.maxHead)
+		}
+		var resolved map[string]any
+		for _, r := range recs {
+			if r.Verb == "checkpoint_pending_reread" && resolved == nil {
+				resolved, _ = r.Result["resolved"].(map[string]any)
+			}
+		}
+		return sessionTrace(recs, false), resolved
+	}
+	// The resubmit answers succeeded: live, counted, keep_last retires, cp11 taken.
+	trace, res := run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown, tr.OutcomeOK}, "cp10": {tr.OutcomeUnknown, tr.OutcomeOK}}})
+	if !strings.HasPrefix(fmt.Sprint(res["cp9"]), "live") || !strings.HasPrefix(fmt.Sprint(res["cp10"]), "live") || !slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("succeeded: resolved %v trace %v", res, trace)
+	}
+	// The resubmit answers refused: freed, cp11 taken.
+	trace, res = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown, tr.OutcomeRefused}, "cp10": {tr.OutcomeUnknown, tr.OutcomeRefused}}})
+	if !strings.HasPrefix(fmt.Sprint(res["cp9"]), "freed") || !strings.HasPrefix(fmt.Sprint(res["cp10"]), "freed") || !slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("refused: resolved %v trace %v", res, trace)
+	}
+	// Still running (the resubmit answers unknown): reserved, nothing taken.
+	trace, res = run(&sessionFakes{snap: map[string][]string{"cp9": {tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}})
+	if !strings.HasPrefix(fmt.Sprint(res["cp9"]), "reserved") || slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("running: resolved %v trace %v", res, trace)
+	}
+	// A late-landing create whose resubmit answers unknown: reserved, never
+	// undercounted (HEAD never above the cap, checked by run).
+	trace, res = run(&sessionFakes{snap: map[string][]string{"cp9": {"late", tr.OutcomeUnknown}, "cp10": {tr.OutcomeUnknown}}})
+	if !strings.HasPrefix(fmt.Sprint(res["cp9"]), "reserved") || slices.Contains(trace, "snapshot cp11 ok") {
+		t.Fatalf("late: resolved %v trace %v", res, trace)
 	}
 }

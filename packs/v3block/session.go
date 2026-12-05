@@ -520,9 +520,9 @@ type sessionRun struct {
 	// names it and keeps it (it landed, and a name lands once). An inventory
 	// that does not name it settles nothing (it may publish later); a
 	// retention pass that named and deleted it leaves it reserved. At the
-	// cap, the pending re-read (rereadPending) settles them from a complete
-	// listing: named, live; not named, its slot freed, unless a retention
-	// pass named and deleted it (still reserved).
+	// cap, the pending re-read (rereadPending) settles those a complete
+	// listing names (live); absence settles nothing, so one it does not
+	// name stays reserved, as one a retention pass deleted.
 	pending map[string]string
 	// rereadAt is when the last pending re-read began (zero: none yet).
 	rereadAt time.Time
@@ -696,8 +696,14 @@ const sessionPendingRereadSeconds = 60
 // bounded by the observation's runner deadline. A complete listing settles
 // every pending name: one it names is known live (counted, and keep_last
 // may retire it: retention, or the delete fallback, as after a
-// checkpoint), one it does not name frees its slot, unless a retention
-// pass named and deleted it (then it stays reserved, as before). An unreadable listing,
+// checkpoint); absence settles nothing, since the product's create can
+// still publish a name after the runner gave up on its request (the
+// holder re-reads HEAD and commits the pending name at the generation it
+// then finds). A pending name never seen in an inventory is then settled
+// by its own request: resubmitted with the same request id, a replay in
+// the product, whose typed answer settles it (succeeded: live; refused:
+// freed; else reserved). One a retention pass named and deleted stays
+// reserved. An unreadable listing,
 // or no observation record of this re-read, changes nothing. Each re-read
 // is one observe record checkpoint_pending_reread: the names before it,
 // whether the listing was complete, each name resolved and how, the live
@@ -749,21 +755,24 @@ func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) 
 			}
 		}
 	}
-	var retire bool
+	resolved := map[string]any{}
 	if res["listing_complete"] == true {
 		in := map[string]bool{}
 		for _, n := range listing {
 			in[n] = true
 		}
-		resolved := map[string]any{}
 		s.mu.Lock()
 		for n, why := range s.pending {
 			switch {
 			case in[n]:
 				resolved[n] = "live"
 			case why == sessionNotNamed:
-				resolved[n] = "absent"
-				delete(s.pending, n)
+				// Omitted by a complete listing: absence settles nothing.
+				// The product's create is not conditional on the
+				// generation its request saw: the holder re-reads HEAD and
+				// commits the pending name at the generation it then finds,
+				// so a request the runner gave up on can still publish. Its
+				// own request settles it (below).
 			default:
 				// A retention pass named and deleted it: a request still in
 				// flight could make it again, so it stays reserved.
@@ -772,11 +781,57 @@ func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) 
 		}
 		s.mu.Unlock()
 		s.setLive(listing, listing)
-		res["resolved"] = resolved
+	}
+	// Each pending checkpoint the listing did not settle, never seen in an
+	// inventory, is settled by its own request: resubmitted with the same
+	// request id (the declared v3_op_snapshot sends --request-id
+	// <volume>-<name>), a replay in the product. The product admits a
+	// request id once (CreateSnapshotOperation, core/host/volume/
+	// chunk_control.go:944 at product main 0fd6695a) and, before
+	// re-admitting work for an operation not yet terminal, settles it from
+	// HEAD by its operation instance ("Defence (c)", :957-973), so a
+	// resubmit never publishes the name twice. Its typed answer settles the
+	// slot: succeeded (ok), the name is live (counted; keep_last may retire
+	// it); refused, the slot is freed; anything else (still running,
+	// unknown), it stays reserved. One a retention pass named and deleted
+	// is not resubmitted: it stays reserved.
+	s.mu.Lock()
+	var again []string
+	for n, why := range s.pending {
+		if why == sessionNotNamed {
+			again = append(again, n)
+		}
+	}
+	s.mu.Unlock()
+	sort.Strings(again)
+	for _, n := range again {
+		out, err := sessionCheckpoint(ctx, s.actx, tr.Action{Action: "v3_op_snapshot", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": n}})
+		if err != nil {
+			return fmt.Errorf("resubmit %s: %w", n, err)
+		}
 		s.mu.Lock()
-		retire = s.c.keepLast > 0 && s.live-len(s.pending) > s.c.keepLast
+		switch o := sessionOutcomeOf(out); o {
+		case tr.OutcomeOK:
+			resolved[n] = "live: its resubmit (the same request id) answered succeeded"
+			delete(s.pending, n)
+			s.own = append(s.own, n)
+			sort.Slice(s.own, func(a, b int) bool { return s.ours[s.own[a]] < s.ours[s.own[b]] })
+		case tr.OutcomeRefused:
+			resolved[n] = "freed: its resubmit (the same request id) answered refused"
+			delete(s.pending, n)
+			s.live--
+		default:
+			resolved[n] = "reserved: its resubmit (the same request id) answered " + o + ": not terminal"
+		}
+		s.liveExact = len(s.pending) == 0
 		s.mu.Unlock()
 	}
+	if len(resolved) > 0 {
+		res["resolved"] = resolved
+	}
+	s.mu.Lock()
+	retire := s.c.keepLast > 0 && s.live-len(s.pending) > s.c.keepLast
+	s.mu.Unlock()
 	if retire {
 		rs, err := s.retire(ctx, "")
 		if err != nil {
