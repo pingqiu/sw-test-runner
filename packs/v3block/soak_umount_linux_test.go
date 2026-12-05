@@ -15,41 +15,35 @@ import (
 	"time"
 )
 
-// The soak's unmount script (scenarios/v3block/soak-umount.sh) with fake
-// findmnt, umount and fuser first on PATH. STATE/findmnt is what findmnt
-// prints for the session's mount point ("SOURCE MAJ:MIN"; absent: not
-// mounted); STATE/holders the pids fuser reports (those alive);
-// STATE/busy_always a mount that stays busy; STATE/stall an umount that
-// hangs; STATE/replace_on_busy a device that takes the mount point at the
-// first busy answer (a replacement mount). Every umount call is logged in
-// STATE/umount.calls. The script signals nothing: the holders are real
-// processes, left as they are. Every run of the script and every holder
-// is bounded and joined.
+// The soak's unmount script (scenarios/v3block/soak-umount.sh) with a fake
+// mount table (MOUNTINFO: STATE/mountinfo) and fake umount and fuser first
+// on PATH. STATE/holders are the pids fuser reports (those alive);
+// STATE/busy_always a mount that stays busy; STATE/umount_stall and
+// STATE/fuser_stall a helper that hangs (each records its entry in
+// STATE/<helper>.entered first); STATE/replace_on_busy a device ("SOURCE
+// MAJ:MIN") that takes the mount point at the first busy answer (a
+// replacement mount). Every umount call is logged in STATE/umount.calls.
+// The script signals nothing: the holders are real processes, left as
+// they are. Every run of the script is bounded by a context and its group
+// killed and joined; a holder is killed only while its wait has not ended.
 
-const fakeFindmnt = `#!/bin/bash
-# findmnt -n -o SOURCE,MAJ:MIN --mountpoint MNT
-mnt=""
-while [ $# -gt 0 ]; do [ "$1" = --mountpoint ] && { mnt=$2; shift; }; shift; done
-[ "$mnt" = "$(cat "$STATE/mnt" 2>/dev/null)" ] && [ -s "$STATE/findmnt" ] || exit 1
-cat "$STATE/findmnt"
-`
-
-const fakeUmountR1 = `#!/bin/bash
+const fakeUmountR2 = `#!/bin/bash
 echo "$*" >> "$STATE/umount.calls"
-[ -e "$STATE/stall" ] && exec sleep 300
-if [ "$1" = -l ]; then echo lazy > "$STATE/lazy"; rm -f "$STATE/findmnt"; exit 0; fi
+if [ -e "$STATE/umount_stall" ]; then : > "$STATE/umount.entered"; exec sleep 300; fi
+mi() { printf '22 1 0:21 / /proc rw - proc proc rw\n'; [ -n "$1" ] && printf '100 30 %s / %s rw,relatime - ext4 %s rw\n' "${1#* }" "$MNTESC" "${1% *}"; }
+if [ "$1" = -l ]; then echo lazy > "$STATE/lazy"; mi "" > "$STATE/mountinfo"; exit 0; fi
 busy=0
 [ -e "$STATE/busy_always" ] && busy=1
 for p in $(cat "$STATE/holders" 2>/dev/null); do kill -0 "$p" 2>/dev/null && busy=1; done
 if [ $busy = 1 ]; then
-  [ -e "$STATE/replace_on_busy" ] && { cp "$STATE/replace_on_busy" "$STATE/findmnt"; rm -f "$STATE/replace_on_busy"; }
-  echo "umount: $1: target is busy." >&2; exit 32
+  if [ -e "$STATE/replace_on_busy" ]; then mi "$(cat "$STATE/replace_on_busy")" > "$STATE/mountinfo"; rm -f "$STATE/replace_on_busy"; fi
+  echo "umount: $2: target is busy." >&2; exit 32
 fi
-rm -f "$STATE/findmnt"
+mi "" > "$STATE/mountinfo"
 `
 
-const fakeFuserR1 = `#!/bin/bash
-[ -e "$STATE/stall" ] && exec sleep 300
+const fakeFuserR2 = `#!/bin/bash
+if [ -e "$STATE/fuser_stall" ]; then : > "$STATE/fuser.entered"; exec sleep 300; fi
 out=""
 for p in $(cat "$STATE/holders" 2>/dev/null); do kill -0 "$p" 2>/dev/null && out="$out $p"; done
 [ -n "$out" ] || exit 1
@@ -59,27 +53,27 @@ echo "$out"
 const sessionDev = "/dev/nvme7n1 259:7"
 
 type umountRig struct {
-	work, state, bin, tok, mnt string
+	work, state, bin, tok, mnt, mountinfo string
 }
 
 func newUmountRig(t *testing.T) umountRig {
 	t.Helper()
 	d := t.TempDir()
 	r := umountRig{work: filepath.Join(d, "work"), state: filepath.Join(d, "state"), bin: filepath.Join(d, "bin"), tok: strings.Repeat("ab", 16)}
-	r.mnt = r.work + "/mnt"
+	r.mnt, r.mountinfo = r.work+"/mnt", r.state+"/mountinfo"
 	for _, p := range []string{r.mnt, r.state, r.bin} {
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for name, body := range map[string]string{"findmnt": fakeFindmnt, "umount": fakeUmountR1, "fuser": fakeFuserR1} {
+	for name, body := range map[string]string{"umount": fakeUmountR2, "fuser": fakeFuserR2} {
 		if err := os.WriteFile(filepath.Join(r.bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	r.write(t, r.work+"/.owner", r.tok)
 	r.write(t, r.work+"/session-mount.record", sessionDev+"\n")
-	r.write(t, r.state+"/mnt", r.mnt)
+	r.write(t, r.mountinfo, "22 1 0:21 / /proc rw - proc proc rw\n")
 	return r
 }
 
@@ -90,16 +84,27 @@ func (r umountRig) write(t *testing.T, p, s string) {
 	}
 }
 
-func (r umountRig) mounted(t *testing.T, dev string) { r.write(t, r.state+"/findmnt", dev+"\n") }
+// mounted puts dev ("SOURCE MAJ:MIN") at the session's mount point in the
+// fake table.
+func (r umountRig) mounted(t *testing.T, dev string) {
+	f := strings.Fields(dev)
+	r.write(t, r.mountinfo, "22 1 0:21 / /proc rw - proc proc rw\n100 30 "+f[1]+" / "+r.mnt+" rw,relatime - ext4 "+f[0]+" rw\n")
+}
 
-func (r umountRig) umountCalls() string {
+func (r umountRig) umountCalls() []string {
 	b, _ := os.ReadFile(r.state + "/umount.calls")
-	return string(b)
+	return strings.FieldsFunc(string(b), func(c rune) bool { return c == '\n' })
+}
+
+func (r umountRig) exists(name string) bool {
+	_, err := os.Stat(r.state + "/" + name)
+	return err == nil
 }
 
 // holder starts a process the fake fuser lists as a holder; it ends by
-// itself after life (0: never). Its cleanup kills it and joins its wait,
-// bounded.
+// itself after life (0: never). Its cleanup kills its group only while its
+// wait has not ended (never a stored id after the holder is gone), and
+// joins it, or stops the test binary.
 func (r umountRig) holder(t *testing.T, life time.Duration) int {
 	t.Helper()
 	script := "exec sleep 300"
@@ -114,11 +119,16 @@ func (r umountRig) holder(t *testing.T, life time.Duration) int {
 	done := make(chan struct{})
 	go func() { _ = c.Wait(); close(done) }()
 	t.Cleanup(func() {
+		select {
+		case <-done:
+			return // ended and reaped: its id is no longer ours to signal
+		default:
+		}
 		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
-			t.Errorf("holder %d not joined within 10 s", c.Process.Pid)
+			failStop(t.Name(), "a holder's wait did not end 10 s after its group was killed")
 		}
 	})
 	f, err := os.OpenFile(r.state+"/holders", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
@@ -130,9 +140,10 @@ func (r umountRig) holder(t *testing.T, life time.Duration) int {
 	return c.Process.Pid
 }
 
-// run runs the script for mnt, bounded by a context: past it the script's
-// process group is killed and the test fails.
-func (r umountRig) run(t *testing.T, mnt, bound string) (int, string, time.Duration) {
+// run runs the script for mnt with the table at mountinfo, bounded: past
+// 60 s its group is killed (exec's Cancel, while its wait has not ended)
+// and joined (WaitDelay), and the test fails.
+func (r umountRig) run(t *testing.T, mnt, mountinfo, bound string) (int, string, time.Duration) {
 	t.Helper()
 	script, err := filepath.Abs("../../scenarios/v3block/soak-umount.sh")
 	if err != nil {
@@ -141,7 +152,7 @@ func (r umountRig) run(t *testing.T, mnt, bound string) (int, string, time.Durat
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	c := exec.CommandContext(ctx, "bash", script, r.work, r.tok, mnt, r.work+"/session-mount.record", bound)
-	c.Env = append(os.Environ(), "PATH="+r.bin+":"+os.Getenv("PATH"), "STATE="+r.state)
+	c.Env = append(os.Environ(), "PATH="+r.bin+":"+os.Getenv("PATH"), "STATE="+r.state, "MOUNTINFO="+mountinfo, "MNTESC="+r.mnt)
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	c.Cancel = func() error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
 	c.WaitDelay = 5 * time.Second
@@ -181,33 +192,58 @@ func TestSoakUmountRefusesAPathOutOfWork(t *testing.T) {
 	if err := os.Symlink(outside, r.work+"/link"); err != nil {
 		t.Fatal(err)
 	}
+	r.mounted(t, sessionDev)
 	for name, mnt := range map[string]string{"traversal": r.work + "/../foreign", "symlink": r.work + "/link"} {
-		r.write(t, r.state+"/mnt", mnt)
-		r.mounted(t, sessionDev)
-		code, out, _ := r.run(t, mnt, "3")
-		if code == 0 || r.umountCalls() != "" {
+		code, out, _ := r.run(t, mnt, r.mountinfo, "3")
+		if code == 0 || len(r.umountCalls()) != 0 {
 			t.Fatalf("%s: exit %d, umount calls %q: %s", name, code, r.umountCalls(), out)
 		}
 	}
 }
 
-// A mount of another device at the session's mount point is not the
-// session's: refused, no unmount. A replacement mount between tries
-// (another device after a busy answer) is refused too, no lazy unmount.
+// Another device at the session's mount point is not the session's: the
+// source alone differing, or the major:minor alone, is refused before any
+// unmount. A replacement after the first busy answer (source alone, or
+// major:minor alone) is refused too: exactly the one initial umount call,
+// none against the replacement, no lazy unmount.
 func TestSoakUmountHoldsTheRecordedDevice(t *testing.T) {
-	r := newUmountRig(t)
-	r.mounted(t, "/dev/sdb1 8:17")
-	code, out, _ := r.run(t, r.mnt, "3")
-	if code == 0 || r.umountCalls() != "" || !strings.Contains(out, "not the session") {
-		t.Fatalf("wrong device: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
+	for name, dev := range map[string]string{"source": "/dev/sdb1 259:7", "majmin": "/dev/nvme7n1 8:17"} {
+		r := newUmountRig(t)
+		r.mounted(t, dev)
+		code, out, _ := r.run(t, r.mnt, r.mountinfo, "3")
+		if code == 0 || len(r.umountCalls()) != 0 || !strings.Contains(out, "not the session") {
+			t.Fatalf("wrong %s: exit %d, umount calls %q: %s", name, code, r.umountCalls(), out)
+		}
+		r = newUmountRig(t)
+		r.mounted(t, sessionDev)
+		r.write(t, r.state+"/busy_always", "")
+		r.write(t, r.state+"/replace_on_busy", dev)
+		code, out, _ = r.run(t, r.mnt, r.mountinfo, "5")
+		if calls := r.umountCalls(); code == 0 || len(calls) != 1 || calls[0] != "-- "+r.mnt || r.exists("lazy") || !strings.Contains(out, "not the session") {
+			t.Fatalf("replacement (%s): exit %d, umount calls %q: %s", name, code, calls, out)
+		}
 	}
-	r = newUmountRig(t)
-	r.mounted(t, sessionDev)
-	r.write(t, r.state+"/busy_always", "")
-	r.write(t, r.state+"/replace_on_busy", "/dev/sdb1 8:17\n")
-	code, out, _ = r.run(t, r.mnt, "5")
-	if code == 0 || strings.Contains(r.umountCalls(), "-l") || !strings.Contains(out, "not the session") {
-		t.Fatalf("replacement: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
+}
+
+// "Not mounted" only from a table read in full and well formed: one that
+// cannot be read, or holds a malformed line, is unknown (refused, no
+// unmount, never exit 0); one that holds no line for the mount point is
+// genuine absence (exit 0).
+func TestSoakUmountAbsenceOnlyFromAWholeTable(t *testing.T) {
+	r := newUmountRig(t)
+	code, out, _ := r.run(t, r.mnt, r.state+"/no-such-table", "2")
+	if code == 0 || len(r.umountCalls()) != 0 || !strings.Contains(out, "cannot be read") {
+		t.Fatalf("unreadable table: exit %d: %s", code, out)
+	}
+	r.write(t, r.mountinfo, "22 1 0:21 / /proc rw - proc proc rw\n100 30 259:7 "+r.mnt+"\n")
+	code, out, _ = r.run(t, r.mnt, r.mountinfo, "2")
+	if code == 0 || len(r.umountCalls()) != 0 {
+		t.Fatalf("malformed table: exit %d: %s", code, out)
+	}
+	r.write(t, r.mountinfo, "22 1 0:21 / /proc rw - proc proc rw\n")
+	code, out, _ = r.run(t, r.mnt, r.mountinfo, "2")
+	if code != 0 || !strings.Contains(out, "not mounted") {
+		t.Fatalf("absent: exit %d: %s", code, out)
 	}
 }
 
@@ -220,57 +256,57 @@ func TestSoakUmountListsHoldersAndSignalsNothing(t *testing.T) {
 	r.mounted(t, sessionDev)
 	r.write(t, r.state+"/busy_always", "")
 	pid := r.holder(t, 0)
-	code, out, el := r.run(t, r.mnt, "2")
+	code, out, el := r.run(t, r.mnt, r.mountinfo, "2")
 	if code == 0 || !umAlive(pid) {
 		t.Fatalf("exit %d, holder alive %v: %s", code, umAlive(pid), out)
 	}
-	if !strings.Contains(out, "holder pid "+strconv.Itoa(pid)+" start ") || !strings.Contains(out, "sleep 300") || !strings.Contains(out, "lazy") {
+	if !strings.Contains(out, "holder pid "+strconv.Itoa(pid)+" start ") || !strings.Contains(out, "sleep 300") || !strings.Contains(out, "lazy") || !r.exists("lazy") {
 		t.Fatalf("the holders and the lazy unmount are not said: %s", out)
-	}
-	if _, err := os.Stat(r.state + "/lazy"); err != nil {
-		t.Fatalf("no lazy unmount: %s", out)
 	}
 	if el > 20*time.Second {
 		t.Fatalf("took %v for a 2 s bound", el)
 	}
 }
 
-// A holder that ends by itself frees the mount within the bound: unmounted,
-// exit 0.
+// A holder that ends by itself frees the mount within the bound.
 func TestSoakUmountFreedWithinTheBound(t *testing.T) {
 	r := newUmountRig(t)
 	r.mounted(t, sessionDev)
 	r.holder(t, 1500*time.Millisecond)
-	code, out, _ := r.run(t, r.mnt, "10")
+	code, out, _ := r.run(t, r.mnt, r.mountinfo, "10")
 	if code != 0 || !strings.Contains(out, "unmounted") {
 		t.Fatalf("exit %d: %s", code, out)
 	}
 }
 
-// An umount (and fuser) that hangs is bounded by the remaining budget: the
-// script ends near its bound, exit non-zero.
-func TestSoakUmountStalledCallsAreBounded(t *testing.T) {
+// A hanging umount, and (apart) a hanging fuser, are each entered and each
+// bounded: the script ends near its bound, exit non-zero.
+func TestSoakUmountStalledHelpersAreBounded(t *testing.T) {
 	r := newUmountRig(t)
 	r.mounted(t, sessionDev)
-	r.write(t, r.state+"/stall", "")
-	code, out, el := r.run(t, r.mnt, "3")
-	if code == 0 || el > 20*time.Second {
-		t.Fatalf("exit %d after %v: %s", code, el, out)
+	r.write(t, r.state+"/umount_stall", "")
+	code, out, el := r.run(t, r.mnt, r.mountinfo, "3")
+	if code == 0 || !r.exists("umount.entered") || el > 20*time.Second {
+		t.Fatalf("umount stall: exit %d, entered %v, after %v: %s", code, r.exists("umount.entered"), el, out)
+	}
+	r = newUmountRig(t)
+	r.mounted(t, sessionDev)
+	r.write(t, r.state+"/busy_always", "")
+	r.write(t, r.state+"/fuser_stall", "")
+	code, out, el = r.run(t, r.mnt, r.mountinfo, "2")
+	if code == 0 || !r.exists("fuser.entered") || el > 20*time.Second {
+		t.Fatalf("fuser stall: exit %d, entered %v, after %v: %s", code, r.exists("fuser.entered"), el, out)
 	}
 }
 
-// Not mounted: nothing to do, exit 0. Not this run's WORK: nothing touched.
-// No mount record: no identity, nothing touched, exit non-zero.
-func TestSoakUmountNotMountedNotOwnedOrUnrecordedIsANoOp(t *testing.T) {
+// Not this run's WORK: nothing touched. No mount record: no identity,
+// nothing touched, exit non-zero.
+func TestSoakUmountNotOwnedOrUnrecordedIsANoOp(t *testing.T) {
 	r := newUmountRig(t)
-	code, out, _ := r.run(t, r.mnt, "2")
-	if code != 0 || !strings.Contains(out, "not mounted") {
-		t.Fatalf("not mounted: exit %d: %s", code, out)
-	}
 	r.mounted(t, sessionDev)
 	r.tok = strings.Repeat("cd", 16)
-	code, out, _ = r.run(t, r.mnt, "2")
-	if code != 0 || !strings.Contains(out, "nothing touched") || r.umountCalls() != "" {
+	code, out, _ := r.run(t, r.mnt, r.mountinfo, "2")
+	if code != 0 || !strings.Contains(out, "nothing touched") || len(r.umountCalls()) != 0 {
 		t.Fatalf("not owned: exit %d: %s", code, out)
 	}
 	r = newUmountRig(t)
@@ -278,8 +314,8 @@ func TestSoakUmountNotMountedNotOwnedOrUnrecordedIsANoOp(t *testing.T) {
 	if err := os.Remove(r.work + "/session-mount.record"); err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ = r.run(t, r.mnt, "2")
-	if code == 0 || r.umountCalls() != "" {
+	code, out, _ = r.run(t, r.mnt, r.mountinfo, "2")
+	if code == 0 || len(r.umountCalls()) != 0 {
 		t.Fatalf("no record: exit %d, umount calls %q: %s", code, r.umountCalls(), out)
 	}
 }
