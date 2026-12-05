@@ -577,11 +577,11 @@ func sessionOutcome(code int, err error, wall, bound time.Duration) (string, str
 // id written to its .pgid receipt before it starts, so its processes are
 // the step's own. When the step's context ends while it runs (the run
 // stopped, or the step's own bound), the shell that waited for it is
-// killed and the group outlives it: the step then ends that group by its
-// recorded id, members counted by session and group id both, TERM, a
-// grace, KILL, and joins it (goTestEndGroup, under a context of its own)
+// killed and the session outlives it: the step then ends every member of
+// that session (its id the recorded leader's), group by group, TERM, a
+// grace, KILL, and joins it (sessionEndGroup, under a context of its own)
 // before it returns, so nothing of the command still holds the mount. The
-// group's end is recorded with the step (group).
+// session's end is recorded with the step (group).
 func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, words []string, bound time.Duration, extra map[string]any) (string, error) {
 	idx, log, cmd := s.command(name, round, words, bound, nil)
 	base := fmt.Sprintf("%s/groups/%04d-%s", s.c.logDir, idx, name)
@@ -593,7 +593,7 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 	cancel()
 	var group map[string]any
 	if err != nil {
-		eg, gerr := goTestEndGroup(context.WithoutCancel(ctx), sessionRootNode{s.node}, base, sessionKillAfterSeconds)
+		eg, gerr := sessionEndGroup(context.WithoutCancel(ctx), sessionRootNode{s.node}, base, sessionKillAfterSeconds)
 		group = map[string]any{"pgid": eg.PGID, "state": eg.State, "signaled": eg.Signaled, "left_after_kill": eg.After, "receipt": eg.File}
 		if gerr != nil {
 			group["error"] = gerr.Error()
@@ -630,9 +630,14 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 // base.pgid (no member exists before its id is on disk), then, unless
 // base.cancel is there (a cleanup came first: it appends "ended: cancelled
 // before start" and starts nothing), execs the command. When the command
-// has exited, the group's members still alive are ended by group id
-// (goTestGroupCleanup) and "ended" appended to base.pgid. The answer is
+// has exited, the session's members still alive are ended
+// (sessionCleanupShell) and "ended" appended to base.pgid. The answer is
 // the command's exit status.
+//
+// The members are those of the SESSION, not only of the leader's group:
+// the guest runs under timeout(1), which (without --foreground) moves
+// itself and its command into a process group of its own, inside the same
+// session; a group-scoped end (the leader's group) misses them.
 //
 // The leader's input, output and error are its own (/dev/null in,
 // base.out out), never the runner's: a runner killed by its context (the
@@ -646,8 +651,149 @@ func sessionGroupCmd(base, cmd string) string {
 		"; if [ -e " + shellQuote(base+".cancel") + " ]; then echo 'ended: cancelled before start' >>" + pgid +
 		"; exit 0; fi; exec sh -c " + shellQuote(cmd)
 	return "{ mkdir -p " + shellQuote(dirOf(base)) + " && : >" + shellQuote(base+".launch") + "; } && { setsid sh -c " + shellQuote(leader) +
-		" </dev/null >" + shellQuote(base+".out") + " 2>&1 & p=$!; wait $p; rc=$?; " + goTestGroupCleanup("$p", sessionKillAfterSeconds) +
+		" </dev/null >" + shellQuote(base+".out") + " 2>&1 & p=$!; wait $p; rc=$?; " + sessionCleanupShell("$p", sessionKillAfterSeconds) +
 		" [ $m -eq 0 ] && echo ended >>" + pgid + "; exit $rc; }"
+}
+
+// sessionCleanupShell is the shell that ends every member of the session
+// whose id is p (a shell word: the leader's pid, which is the session's
+// id): the members are listed by session (pgrep -s p), and each group they
+// belong to (a group never spans sessions, so each is the session's) is
+// signalled by its id: TERM, a wait of up to grace seconds while any
+// member remains, KILL, a count again. Never by name; a group id that is
+// not a number above 1 is never signalled. It sets n (members found) and
+// m (members left after the KILL).
+func sessionCleanupShell(p string, grace int) string {
+	alive := "pgrep -s " + p
+	groups := "for q in $(" + alive + "); do ps -o pgid= -p $q; done | tr -d ' ' | grep -x '[0-9][0-9]*' | grep -vx '[01]' | sort -u"
+	sig := func(s string) string {
+		return "for g in $(" + groups + "); do kill -" + s + " -- -$g 2>/dev/null; done;"
+	}
+	return "n=$(" + alive + " | wc -l); if [ $n -gt 0 ]; then " + sig("TERM") + " i=0;" +
+		fmt.Sprintf(" while [ $i -lt %d ] && [ -n \"$(%s)\" ]; do sleep 1; i=$((i+1)); done;", grace, alive) +
+		" if [ -n \"$(" + alive + ")\" ]; then " + sig("KILL") + " sleep 1; fi; fi; m=$(" + alive + " | wc -l);"
+}
+
+// sessionMembers reads `ps -e -o pid=,pgid=,sid=`: the members of session
+// sid (their pids) and the groups they belong to (each above 1, once, in
+// order): a member in a group of its own (timeout(1)'s) is the session's
+// as well.
+func sessionMembers(ps string, sid int) (members, groups []int) {
+	seen := map[int]bool{}
+	for _, l := range strings.Split(ps, "\n") {
+		f := strings.Fields(l)
+		if len(f) != 3 {
+			continue
+		}
+		pid, e1 := strconv.Atoi(f[0])
+		pg, e2 := strconv.Atoi(f[1])
+		sd, e3 := strconv.Atoi(f[2])
+		if e1 != nil || e2 != nil || e3 != nil || sd != sid {
+			continue
+		}
+		members = append(members, pid)
+		if pg > 1 && !seen[pg] {
+			seen[pg] = true
+			groups = append(groups, pg)
+		}
+	}
+	return members, groups
+}
+
+// sessionEndGroup ends one guest command's session (base: its path without
+// an extension), under its own bounded context, as goTestEndGroup does a
+// test run's group but by session: FIRST the .cancel marker, THEN the
+// .pgid read (no pid yet: the leader will not start the command; its end
+// recorded: nothing to do); else the session's members are read (ps) and
+// each of their groups signalled by id, TERM, then KILL after grace while
+// any remains, and "ended" appended once none does.
+func sessionEndGroup(ctx context.Context, node runner, base string, grace int) (goTestGroupEnd, error) {
+	pgidFile := base + ".pgid"
+	c, cancel := context.WithTimeout(ctx, time.Duration(grace)*time.Second+goTestSetupSeconds*time.Second)
+	defer cancel()
+	f := shellQuote(pgidFile)
+	const ps = "ps -e -o pid=,pgid=,sid="
+	cmd := ": >" + shellQuote(base+".cancel") + " || exit 3; " +
+		"p=$(head -n1 " + f + " 2>/dev/null); case $p in ''|*[!0-9]*|0|1) echo none; exit 0;; esac; " +
+		"if grep -q 'cancelled before start' " + f + "; then echo $p cancelled; exit 0; fi; " +
+		"if grep -q '^ended' " + f + "; then echo $p ended; exit 0; fi; echo $p; " + ps
+	e := goTestGroupEnd{File: pgidFile}
+	out, stderr, code, err := node.Run(c, cmd)
+	if err != nil || code != 0 {
+		return e, fmt.Errorf("%s: exit %d %v %s", pgidFile, code, err, firstLine(stderr))
+	}
+	first, rest, _ := strings.Cut(out, "\n")
+	w := strings.Fields(first)
+	switch {
+	case len(w) == 1 && w[0] == "none":
+		e.State, e.CancelledBeforeStart = "none", true
+		return e, nil
+	case len(w) == 2 && (w[1] == "cancelled" || w[1] == "ended"):
+		e.PGID, _ = strconv.Atoi(w[0])
+		e.State, e.CancelledBeforeStart = w[1], w[1] == "cancelled"
+		return e, nil
+	case len(w) != 1:
+		return e, fmt.Errorf("%s: the answer %q is not none, <pgid> cancelled, <pgid> ended or <pgid> and the process table", pgidFile, first)
+	}
+	sid, err := strconv.Atoi(w[0])
+	if err != nil || sid <= 1 {
+		return e, fmt.Errorf("%s: the recorded id %q is not a number above 1", pgidFile, w[0])
+	}
+	e.PGID = sid
+	members, groups := sessionMembers(rest, sid)
+	e.Signaled, e.State = len(members), "clean"
+	signal := func(sig string, groups []int) error {
+		if len(groups) == 0 {
+			return nil
+		}
+		ids := make([]string, len(groups))
+		for i, g := range groups {
+			ids[i] = "-" + strconv.Itoa(g)
+		}
+		_, stderr, code, err := node.Run(c, "kill -"+sig+" -- "+strings.Join(ids, " ")+" 2>/dev/null; true")
+		if err != nil || code != 0 {
+			return fmt.Errorf("%s: kill -%s: exit %d %v %s", pgidFile, sig, code, err, firstLine(stderr))
+		}
+		return nil
+	}
+	read := func() ([]int, []int, error) {
+		out, stderr, code, err := node.Run(c, ps)
+		if err != nil || code != 0 {
+			return nil, nil, fmt.Errorf("%s: %s: exit %d %v %s", pgidFile, ps, code, err, firstLine(stderr))
+		}
+		m, g := sessionMembers(out, sid)
+		return m, g, nil
+	}
+	if len(members) > 0 {
+		e.State = "signaled"
+		if err := signal("TERM", groups); err != nil {
+			return e, err
+		}
+		for i := 0; i <= grace; i++ {
+			if members, groups, err = read(); err != nil {
+				return e, err
+			}
+			if len(members) == 0 || !pause(c, time.Second) {
+				break
+			}
+		}
+		if len(members) > 0 {
+			if err := signal("KILL", groups); err != nil {
+				return e, err
+			}
+			pause(c, time.Second)
+			if members, _, err = read(); err != nil {
+				return e, err
+			}
+		}
+	}
+	e.After = len(members)
+	if e.After == 0 {
+		if _, stderr, code, err := node.Run(c, "echo ended >>"+f); err != nil || code != 0 {
+			return e, fmt.Errorf("%s: recording the end: exit %d %v %s", pgidFile, code, err, firstLine(stderr))
+		}
+	}
+	return e, nil
 }
 
 // sessionRootNode runs every command as root (the guest's group is root's

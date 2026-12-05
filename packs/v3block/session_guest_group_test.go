@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,23 +33,61 @@ func TestSessionGroupLeaderHoldsNoRunnerPipe(t *testing.T) {
 	}
 }
 
-// cancelNode answers the guest's command only when its context ends (as a
-// runner whose command was killed), and records every command.
-type cancelNode struct {
-	mu   sync.Mutex
-	cmds []string
+// The session's members are its own by session id, whatever their group:
+// timeout(1) (without --foreground) moves itself and its command into a
+// group of its own inside the session, and the pack's control found that
+// command alive after a group-scoped end. Red control: a selection by the
+// leader's group would miss the members of group 4300.
+func TestSessionMembersAreTheSessionsInAnyGroup(t *testing.T) {
+	ps := " 4242 4242 4242\n 4300 4300 4242\n 4301 4300 4242\n 5000 4242 5000\n 999 999 1\n 7 1 4242\n garbage\n"
+	members, groups := sessionMembers(ps, 4242)
+	if fmt.Sprint(members) != "[4242 4300 4301 7]" || fmt.Sprint(groups) != "[4242 4300]" {
+		t.Fatalf("members %v groups %v", members, groups)
+	}
+	// The wrapper's own cleanup lists by session, not by session and group.
+	c := sessionCleanupShell("$p", 10)
+	if !strings.Contains(c, "pgrep -s $p)") || strings.Contains(c, " -g ") || !strings.Contains(c, "kill -TERM -- -$g") {
+		t.Fatalf("the cleanup: %q", c)
+	}
+	if !strings.Contains(sessionGroupCmd("/w/b", "true"), "pgrep -s $p)") || strings.Contains(sessionGroupCmd("/w/b", "true"), "pgrep -s $p -g $p") {
+		t.Fatal("the wrapper does not end the session's members by session")
+	}
 }
+
+// cancelNode answers the guest's command only when its context ends (as a
+// runner whose command was killed), and records every command. The
+// process table holds the leader (4242), timeout(1) and its command in a
+// group of their own (4300) in the same session, and a process of another
+// session (999); the TERM ends the session's.
+type cancelNode struct {
+	mu     sync.Mutex
+	cmds   []string
+	termed bool
+}
+
+const cancelPS = " 4242 4242 4242\n 4300 4300 4242\n 4301 4300 4242\n 999 999 1\n"
 
 func (n *cancelNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
 	n.mu.Lock()
 	n.cmds = append(n.cmds, cmd)
 	n.mu.Unlock()
-	if strings.Contains(cmd, "setsid sh -c ") {
+	switch {
+	case strings.Contains(cmd, "setsid sh -c "):
 		<-ctx.Done()
 		return "", "", -1, ctx.Err()
-	}
-	if strings.Contains(cmd, ".cancel") {
-		return "4242 1 0\n", "", 0, nil // the group end's answer: pgid, members found, left after KILL
+	case strings.Contains(cmd, ".cancel"):
+		return "4242\n" + cancelPS, "", 0, nil // the receipt's id, then the process table
+	case strings.HasPrefix(cmd, "kill -TERM"):
+		n.mu.Lock()
+		n.termed = true
+		n.mu.Unlock()
+	case cmd == "ps -e -o pid=,pgid=,sid=":
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.termed {
+			return " 999 999 1\n", "", 0, nil
+		}
+		return cancelPS, "", 0, nil
 	}
 	return "", "", 0, nil
 }
@@ -56,10 +95,11 @@ func (n *cancelNode) RunRoot(ctx context.Context, cmd string) (string, string, i
 	return n.Run(ctx, cmd)
 }
 
-// A step cancelled while its guest runs ends the guest's group by its
+// A step cancelled while its guest runs ends the guest's session by its
 // receipt (the .cancel marker first, then the .pgid read) right after the
-// runner answers, on a context of its own, and records it: the cancel
-// path, not only the step's own bound.
+// runner answers, on a context of its own: every group of the session
+// (timeout(1)'s too) signalled by id, never another session's, the end
+// joined and recorded.
 func TestSessionGuestCancelEndsTheGroupByItsReceipt(t *testing.T) {
 	d := t.TempDir()
 	h, err := tr.OpenHistory(filepath.Join(d, "history.jsonl"))
@@ -81,8 +121,14 @@ func TestSessionGuestCancelEndsTheGroupByItsReceipt(t *testing.T) {
 	}
 	node.mu.Lock()
 	defer node.mu.Unlock()
-	if len(node.cmds) != 2 || !strings.Contains(node.cmds[1], "/w/log/groups/0001-build.cancel") || !strings.Contains(node.cmds[1], "/w/log/groups/0001-build.pgid") {
+	if len(node.cmds) < 4 || !strings.Contains(node.cmds[1], "/w/log/groups/0001-build.cancel") || !strings.Contains(node.cmds[1], "/w/log/groups/0001-build.pgid") {
 		t.Fatalf("commands after the cancel: %q", node.cmds)
+	}
+	if node.cmds[2] != "kill -TERM -- -4242 -4300 2>/dev/null; true" {
+		t.Fatalf("the TERM: %q", node.cmds[2])
+	}
+	if last := node.cmds[len(node.cmds)-1]; !strings.HasPrefix(last, "echo ended >>") {
+		t.Fatalf("the end is not recorded: %q", node.cmds)
 	}
 	recs := records(t, filepath.Join(d, "history.jsonl"))
 	var step map[string]any
@@ -92,7 +138,8 @@ func TestSessionGuestCancelEndsTheGroupByItsReceipt(t *testing.T) {
 		}
 	}
 	g, _ := step["group"].(map[string]any)
-	if step["outcome"] != tr.OutcomeUnknown || g == nil || g["pgid"] != float64(4242) || g["state"] != "signaled" {
+	if step["outcome"] != tr.OutcomeUnknown || g == nil || g["pgid"] != float64(4242) || g["state"] != "signaled" ||
+		g["signaled"] != float64(3) || g["left_after_kill"] != float64(0) {
 		t.Fatalf("session_step %v", step)
 	}
 }
