@@ -174,6 +174,26 @@ class RGHist:
         return [json.dumps(r) for r in self.recs]
 
 
+def merge_in(h, extra):
+    """h with the records extra (built in a scratch history) merged in by
+    the clock, every record renumbered and each completion's reference
+    repaired by the old-to-new seq map. Records at the same time keep h's
+    first."""
+    off = 10 ** 9
+    extra = [dict(r, seq=r['seq'] + off, **({'of': r['of'] + off} if 'of' in r else {})) for r in extra]
+    merged = sorted(h.recs + extra, key=lambda r: r['mono_ns'])
+    remap = {}
+    out = []
+    for i, r in enumerate(merged, 1):
+        remap[r['seq']] = i
+        out.append(dict(r, seq=i))
+    for r in out:
+        if 'of' in r:
+            r['of'] = remap[r['of']]
+    h.recs = out
+    return h
+
+
 def sawtooth(t):
     """A WAL that fills for 25 min and drains to its floor, every 30 min."""
     phase = (t * 60) % 30
@@ -806,39 +826,17 @@ class RGLoadAttribution(unittest.TestCase):
         v = rg(RGHist().run(24, load=lambda t: 0, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base).end())
         self.assertEqual(sum(v['coverage']['load']['volumes']['v01']['gen_ops']), 0, v['coverage']['load'])
 
-    def insert_at(self, h, at, write):
-        """h with write(h) inserted at hour at (the later records after it)."""
-        recs = h.recs
-        cut = next(i for i, r in enumerate(recs) if r['mono_ns'] > at)
-        tail = recs[cut:]
-        h.recs = recs[:cut]
-        write(h)
-        for r in tail:
-            r = dict(r)
-            if r['kind'] == 'complete':
-                r['of'] = h.recs[-1]['seq']
-            h._add(r)
-        return h
-
     def session_with_retain(self, claimed):
         h = RGHist().run(24, activity={'session_step': lambda t: 1, 'checkpoint_cycle': lambda t: 1}, **self.base)
         # A retain invoke on the session's volume in hour 13: inside a cycle
         # whose retention record claims it, or alone, claimed by nothing.
         at = int(13.5 * H)
-        recs = h.recs
-        cut = next(i for i, r in enumerate(recs) if r['mono_ns'] > at)
-        tail = recs[cut:]
-        h.recs = recs[:cut]
+        e = RGHist()
         if claimed:
-            h.checkpoint(at, 'v01', 'cp-retain', retain=True)
+            e.checkpoint(at, 'v01', 'cp-retain', retain=True)
         else:
-            h.op(at, 'v01', verb='retain', args={'timeout_seconds': 60})
-        for r in tail:
-            r = dict(r)
-            if r['kind'] == 'complete':
-                r['of'] = h.recs[-1]['seq']
-            h._add(r)
-        return h.end()
+            e.op(at, 'v01', verb='retain', args={'timeout_seconds': 60})
+        return merge_in(h, e.recs).end()
 
     def test_red_an_unowned_retain_during_the_session_is_unknown(self):
         v = rg(self.session_with_retain(claimed=False))
@@ -965,18 +963,9 @@ class RGLoadBinding(unittest.TestCase):
         self.assertEqual(sum(v['coverage']['load']['volumes']['v01']['gen_ops']), 1, v['coverage']['load'])
 
     def insert_gen_snapshot(self, h, at_h, name):
-        at = int(at_h * H)
-        recs = h.recs
-        cut = next(i for i, r in enumerate(recs) if r['mono_ns'] > at)
-        tail = recs[cut:]
-        h.recs = recs[:cut]
-        h.op(at, 'v01', verb='snapshot', args={'name': name})
-        for r in tail:
-            r = dict(r)
-            if r['kind'] == 'complete':
-                r['of'] = h.recs[-1]['seq']
-            h._add(r)
-        return h
+        e = RGHist()
+        e.op(int(at_h * H), 'v01', verb='snapshot', args={'name': name})
+        return merge_in(h, e.recs)
 
     def test_sequential_use_with_snapshots_counts_the_generator(self):
         # The generator snapshots (its own names) on v01 all run; a session
@@ -1026,6 +1015,78 @@ class RGLoadBinding(unittest.TestCase):
     def test_an_unread_sample_without_a_volume_changes_nothing(self):
         v = rg(self.odd_sample(None))
         self.assertEqual(v['verdict'], 'PASS', v)
+
+
+class RGClaimUnique(unittest.TestCase):
+    """Review round 4: a cycle claims an invoke only when exactly one
+    candidate (same verb, volume and name, not yet claimed) is in its
+    window; two or more leave every candidate ambiguous (never gen_ops),
+    and the series held to that load is UNKNOWN. For the snapshot the
+    window is the cycle's sync step to its record; for a delete-fallback,
+    the cycle's sync step (or its previous retirement record) to the
+    retirement record."""
+
+    base = RGRefined.base
+
+    def soak(self):
+        """24 h on v01: the generator's steady writes, the session's steps
+        and a bound checkpoint cycle every tick."""
+        b = RGLoadBinding('test_sequential_use_with_snapshots_counts_the_generator')
+        h = b.run_with(gen=lambda h, t, i: h.op(int(t * H) + 1000, 'v01'), cycles=lambda i: 'own-%d' % i)
+        return b.merge_samples(h)
+
+    def at(self, hh, mm, ss):
+        return int((hh + mm / 60.0 + ss / 3600.0) * H)
+
+    def contested_snapshot(self, sync, foreign, own, cycle, foreign_too=True):
+        e = RGHist()
+        e.activity(sync, 'session_step', 'v01', {'step': 'sync', 'checkpoint': 'cx'})
+        if foreign_too:
+            e.op(foreign, 'v01', verb='snapshot', args={'name': 'cx'})
+        e.op(own, 'v01', verb='snapshot', args={'name': 'cx'})
+        e.activity(cycle, 'checkpoint_cycle', 'v01', {'name': 'cx', 'outcome': 'ok'})
+        return merge_in(self.soak(), e.recs)
+
+    def contested_delete(self, sync, owned, foreign, retire, cycle, foreign_too=True):
+        e = RGHist()
+        e.activity(sync, 'session_step', 'v01', {'step': 'sync', 'checkpoint': 'cd'})
+        e.op(sync + 1, 'v01', verb='snapshot', args={'name': 'cd'})
+        e.op(owned, 'v01', verb='snapshot_delete', args={'name': 'old'})
+        if foreign_too:
+            e.op(foreign, 'v01', verb='snapshot_delete', args={'name': 'old'})
+        e.activity(retire, 'checkpoint_retire', 'v01', {'retirement_path': 'delete-fallback', 'name': 'old', 'checkpoint': 'cd', 'outcome': 'ok'})
+        e.activity(cycle, 'checkpoint_cycle', 'v01', {'name': 'cd', 'outcome': 'ok'})
+        return merge_in(self.soak(), e.recs)
+
+    def assert_ambiguous(self, h):
+        v = rg(h)
+        self.assertEqual(v['verdict'], 'UNKNOWN', v)
+        self.assertTrue([f for f in v['findings'] if 'rss' in f and 'ambiguous' in f], v['findings'])
+
+    def test_red_a_foreign_snapshot_of_the_same_name_in_the_bracket_is_ambiguous(self):
+        self.assert_ambiguous(self.contested_snapshot(self.at(13, 10, 1.0), self.at(13, 10, 1.5), self.at(13, 10, 2.0), self.at(13, 10, 3.0)))
+
+    def test_red_a_foreign_snapshot_across_the_hour_is_ambiguous(self):
+        self.assert_ambiguous(self.contested_snapshot(self.at(13, 59, 59.900), self.at(13, 59, 59.950), self.at(14, 0, 0.010),
+                                                      self.at(14, 0, 0.020)))
+
+    def test_red_a_foreign_delete_of_the_same_name_in_the_window_is_ambiguous(self):
+        self.assert_ambiguous(self.contested_delete(self.at(13, 10, 1.0), self.at(13, 10, 1.5), self.at(13, 10, 2.0), self.at(13, 10, 2.5),
+                                                    self.at(13, 10, 3.0)))
+
+    def test_red_a_foreign_delete_across_the_hour_is_ambiguous(self):
+        self.assert_ambiguous(self.contested_delete(self.at(13, 59, 59.900), self.at(13, 59, 59.990), self.at(14, 0, 0.010),
+                                                    self.at(14, 0, 0.015), self.at(14, 0, 0.020)))
+
+    def test_a_single_candidate_snapshot_still_claims(self):
+        v = rg(self.contested_snapshot(self.at(13, 59, 59.900), None, self.at(14, 0, 0.010), self.at(14, 0, 0.020), foreign_too=False))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_a_single_candidate_delete_still_claims(self):
+        v = rg(self.contested_delete(self.at(13, 59, 59.900), self.at(13, 59, 59.990), None, self.at(14, 0, 0.015), self.at(14, 0, 0.020),
+                                     foreign_too=False))
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(sum(v['coverage']['load']['volumes']['v01']['gen_ops']), 289, v['coverage']['load'])   # the writes only
 
 
 class RGUnreadLate(unittest.TestCase):
