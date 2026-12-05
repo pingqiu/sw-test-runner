@@ -5782,7 +5782,8 @@ def _rg_load(recs):
     # runs from its sync step (the latest one naming its checkpoint on its
     # volume, after that checkpoint's previous cycle) to its cycle record.
     # A cycle without its sync step is unbound: a snapshot of its name before
-    # its record cannot be told, and stays ambiguous.
+    # its record cannot be told, and stays ambiguous. Within a bound cycle a
+    # snapshot or delete-fallback claim needs exactly one candidate.
     claimed, ambiguous_seq = set(), set()
     res_of = lambda r: r.get('result') or {}
     for e, r in enumerate(recs):
@@ -5811,27 +5812,37 @@ def _rg_load(recs):
                         break
             continue
         inside = recs[start + 1:e]
+        # A claim needs exactly one candidate in its window (same verb,
+        # volume and name, neither claimed nor already ambiguous): parallel
+        # actions share the history, so two or more leave every candidate
+        # ambiguous, never gen_ops and never the session's.
+        def claim_one(cands):
+            cands = [x for x in cands if x['seq'] not in claimed and x['seq'] not in ambiguous_seq]
+            if len(cands) == 1:
+                claimed.add(cands[0]['seq'])
+            elif len(cands) > 1:
+                ambiguous_seq.update(x['seq'] for x in cands)
         if made_snapshot:
-            for q in inside:
-                if (q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops and q.get('verb') != del_verb
-                        and (q.get('args') or {}).get('name') == name and q['seq'] not in claimed):
-                    claimed.add(q['seq'])
-                    break
+            claim_one([q for q in inside if q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops
+                       and q.get('verb') != del_verb and (q.get('args') or {}).get('name') == name])
+        anchor = 0   # the window of a delete-fallback opens at the sync step, or at the previous retirement record
         for j, q in enumerate(inside):
             if q['kind'] != 'observe' or q.get('volume') != vol or q.get('verb') != retire_verb:
                 continue
             path = res_of(q).get(path_f)
             if path == path_v:
-                want = lambda x: x.get('verb') == retain_verb
+                # A retain: the latest unclaimed one before the record (an
+                # unclaimed retain stays ambiguous, as before).
+                for x in reversed(inside[:j]):
+                    if (x['kind'] == 'invoke' and x.get('volume') == vol and x.get('verb') == retain_verb
+                            and x['seq'] not in claimed and x['seq'] not in ambiguous_seq):
+                        claimed.add(x['seq'])
+                        break
             elif path == del_path:
                 deleted = res_of(q).get(del_f)
-                want = lambda x, d=deleted: x.get('verb') == del_verb and (x.get('args') or {}).get('name') == d
-            else:
-                continue
-            for x in reversed(inside[:j]):
-                if x['kind'] == 'invoke' and x.get('volume') == vol and want(x) and x['seq'] not in claimed:
-                    claimed.add(x['seq'])
-                    break
+                claim_one([x for x in inside[anchor:j] if x['kind'] == 'invoke' and x.get('volume') == vol and x.get('verb') == del_verb
+                           and (x.get('args') or {}).get('name') == deleted])
+            anchor = j + 1
     run, per_vol, amb_run, amb_vol = {k: {} for k, _, _ in kinds}, {}, {}, {}
     for r in recs:
         for k, rkind, verb in kinds:
