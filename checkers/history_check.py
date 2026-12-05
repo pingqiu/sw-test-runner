@@ -5758,8 +5758,9 @@ def _rg_load(recs):
     ({kind: {hour: n}} run-wide, {volume: {kind: {hour: n}}}, {hour: n}
     ambiguous run-wide, {volume: {hour: n}} ambiguous). The hour is the
     history clock's (mono_ns), as the samples'. A session's own invokes
-    (told by its records, the reader's RESOURCE_SESSION_*) are its
-    checkpoint work, counted in its cycles, not gen_ops; every other invoke
+    (bound to the checkpoint cycle that made them by the records' order,
+    the reader's RESOURCE_SESSION_*: never by a name or a volume alone) are
+    its checkpoint work, counted in its cycles, not gen_ops; every other invoke
     is gen_ops, on a session's volume too (before, during or after the
     session); an invoke whose owner cannot be told is ambiguous, never
     dropped silently."""
@@ -5767,25 +5768,70 @@ def _rg_load(recs):
     sverbs = getattr(PRODUCT, 'RESOURCE_SESSION_VERBS', ())
     named_ops = getattr(PRODUCT, 'RESOURCE_SESSION_NAMED_OPS', ())
     retain_verb, retire_verb, path_f, path_v = getattr(PRODUCT, 'RESOURCE_SESSION_RETAIN', (None, None, None, None))
-    # Per volume: the session's span there and the checkpoints its cycles name.
-    span, names = {}, {}
+    sync_verb, sync_f = getattr(PRODUCT, 'RESOURCE_SESSION_SYNC', (None, None))
+    cycle_verb, name_f, out_f, incomplete = getattr(PRODUCT, 'RESOURCE_SESSION_CYCLE', (None, None, None, None))
+    del_verb, del_path, del_f = getattr(PRODUCT, 'RESOURCE_SESSION_DELETE', (None, None, None))
+    # Per volume: the session's span there (its records, first to last).
+    span = {}
     for r in recs:
         vol = r.get('volume')
         if r['kind'] == 'observe' and r.get('verb') in sverbs and vol:
             a, b = span.get(vol, (r['mono_ns'], r['mono_ns']))
             span[vol] = (min(a, r['mono_ns']), max(b, r['mono_ns']))
-            if r.get('verb') == 'checkpoint_cycle' and (r.get('result') or {}).get('name'):
-                names.setdefault(vol, set()).add(r['result']['name'])
-    # The retain invokes the session's retention records claim: each record
-    # claims the latest retain invoke on its volume not yet claimed.
-    claimed, pending = set(), {}
-    for r in recs:
+    # Each checkpoint cycle binds its own invokes, by the records' order: it
+    # runs from its sync step (the latest one naming its checkpoint on its
+    # volume, after that checkpoint's previous cycle) to its cycle record.
+    # A cycle without its sync step is unbound: a snapshot of its name before
+    # its record cannot be told, and stays ambiguous.
+    claimed, ambiguous_seq = set(), set()
+    res_of = lambda r: r.get('result') or {}
+    for e, r in enumerate(recs):
         vol = r.get('volume')
-        if r['kind'] == 'invoke' and retain_verb and r.get('verb') == retain_verb and vol in span:
-            pending.setdefault(vol, []).append(r['seq'])
-        elif (r['kind'] == 'observe' and retire_verb and r.get('verb') == retire_verb and pending.get(vol)
-              and (r.get('result') or {}).get(path_f) == path_v):
-            claimed.add(pending[vol].pop())
+        if r['kind'] != 'observe' or r.get('verb') != cycle_verb or not vol or not res_of(r).get(name_f):
+            continue
+        name = res_of(r)[name_f]
+        start = None
+        for i in range(e - 1, -1, -1):
+            q = recs[i]
+            if q.get('volume') != vol or q['kind'] != 'observe':
+                continue
+            if q.get('verb') == cycle_verb and res_of(q).get(name_f) == name:
+                break   # that checkpoint's previous cycle: no sync step after it
+            if q.get('verb') == sync_verb and res_of(q).get(sync_f) == name:
+                start = i
+                break
+        made_snapshot = res_of(r).get(out_f) != incomplete
+        if start is None:
+            if made_snapshot:
+                for i in range(e - 1, -1, -1):
+                    q = recs[i]
+                    if (q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops and q.get('verb') != del_verb
+                            and (q.get('args') or {}).get('name') == name and q['seq'] not in claimed):
+                        ambiguous_seq.add(q['seq'])
+                        break
+            continue
+        inside = recs[start + 1:e]
+        if made_snapshot:
+            for q in inside:
+                if (q['kind'] == 'invoke' and q.get('volume') == vol and q.get('verb') in named_ops and q.get('verb') != del_verb
+                        and (q.get('args') or {}).get('name') == name and q['seq'] not in claimed):
+                    claimed.add(q['seq'])
+                    break
+        for j, q in enumerate(inside):
+            if q['kind'] != 'observe' or q.get('volume') != vol or q.get('verb') != retire_verb:
+                continue
+            path = res_of(q).get(path_f)
+            if path == path_v:
+                want = lambda x: x.get('verb') == retain_verb
+            elif path == del_path:
+                deleted = res_of(q).get(del_f)
+                want = lambda x, d=deleted: x.get('verb') == del_verb and (x.get('args') or {}).get('name') == d
+            else:
+                continue
+            for x in reversed(inside[:j]):
+                if x['kind'] == 'invoke' and x.get('volume') == vol and want(x) and x['seq'] not in claimed:
+                    claimed.add(x['seq'])
+                    break
     run, per_vol, amb_run, amb_vol = {k: {} for k, _, _ in kinds}, {}, {}, {}
     for r in recs:
         for k, rkind, verb in kinds:
@@ -5795,10 +5841,11 @@ def _rg_load(recs):
             vol = r.get('volume')
             if rkind == 'invoke' and vol in span:
                 name = (r.get('args') or {}).get('name')
-                if (r.get('verb') in named_ops and name in names.get(vol, ())) or r['seq'] in claimed:
-                    continue   # the session's own
+                if r['seq'] in claimed:
+                    continue   # the session's own, bound to its cycle
                 a, b = span[vol]
-                if a <= r['mono_ns'] <= b and ((r.get('verb') in named_ops and not name) or (retain_verb and r.get('verb') == retain_verb)):
+                if r['seq'] in ambiguous_seq or (a <= r['mono_ns'] <= b and ((r.get('verb') in named_ops and not name)
+                                                                            or (retain_verb and r.get('verb') == retain_verb))):
                     amb_run[h] = amb_run.get(h, 0) + 1
                     amb_vol.setdefault(vol, {})[h] = amb_vol.get(vol, {}).get(h, 0) + 1
                     continue
@@ -5841,10 +5888,13 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
         if med > 0:
             detail['early_median'][k] = med
             detail['late_min'][k] = min(by_h.get(h, 0) for h in late)
+    # The stopped-kind evidence is this series' own interval: from the hour
+    # its first sample is in, never an earlier lifetime's load.
+    lo = int(math.floor(t0))
     if not detail['early_median']:
-        # The run's load before the late window, if any: a load that ended
+        # The series' load before the late window, if any: a load that ended
         # (before or within the early hours) leaves the late window lighter.
-        before = {k: sum(n for h, n in by_h.items() if h < late[0]) for k, by_h in counts.items()}
+        before = {k: sum(n for h, n in by_h.items() if lo <= h < late[0]) for k, by_h in counts.items()}
         if any(before.values()):
             return False, ('late window lighter than the early hours: no load in its early hours (hours %d-%d), the load before its '
                            'late window (%s) ended' % (early[0], early[-1] + 1,
@@ -5857,7 +5907,7 @@ def _rg_load_matched(t0, t1, counts, ambiguous=None):
     for k, by_h in sorted(counts.items()):
         if k in detail['early_median']:
             continue
-        before = sum(n for h, n in by_h.items() if h < late[0])
+        before = sum(n for h, n in by_h.items() if lo <= h < late[0])
         if before and not any(by_h.get(h, 0) for h in late):
             detail.setdefault('ended', {})[k] = before
             light.insert(0, '%s ended: %d before its late window, none in it' % (k, before))
@@ -5935,15 +5985,21 @@ def rg(recs):
         for kind, owner_f, name, field, _, _, _ in PRODUCT.RESOURCE_SERIES:
             v = res.get(field)
             if res.get('kind') == kind and isinstance(v, (int, float)) and not isinstance(v, bool):
+                series.setdefault((name, _rg_owner(res, owner_f)), []).append((t, v))
+            # The volume is the lifetime's identity evidence, whatever metric
+            # the sample read: every identity-bound sample of the kind (its
+            # lifetime fields all read, not stopped or unread) establishes it
+            # for each of the kind's series, the first one stays, a later one
+            # with none never broadens the evidence, and one naming another
+            # volume is a conflict.
+            lifetime = getattr(PRODUCT, 'RESOURCE_LIFETIME', {}).get(kind, ())
+            vol = res.get('volume')
+            if (res.get('kind') == kind and vol and all(res.get(k) is not None for k in lifetime)
+                    and res.get(sf) not in ('unread', 'stopped', 'absent')):
                 key = (name, _rg_owner(res, owner_f))
-                series.setdefault(key, []).append((t, v))
-                # The first volume established stays: a later sample with
-                # none never broadens the evidence, one naming another
-                # volume is a conflict.
-                vol = res.get('volume')
-                if vol and key not in series_vol:
+                if key not in series_vol:
                     series_vol[key] = vol
-                elif vol and vol != series_vol[key]:
+                elif vol != series_vol[key]:
                     vol_conflict.setdefault(key, set()).add(vol)
         a, p, b = res.get(calloc), res.get(capp), res.get(cblock)
         if res.get('kind') == ckind and all(isinstance(x, int) and not isinstance(x, bool) for x in (a, p)):

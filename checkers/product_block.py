@@ -1699,6 +1699,19 @@ RESOURCE_SESSION_VERBS = ('session_isolation', 'session_inputs', 'session_step',
                           'checkpoint_retire', 'session_tree', 'session_end')
 RESOURCE_SESSION_NAMED_OPS = ('snapshot', 'snapshot_delete')
 RESOURCE_SESSION_RETAIN = ('retain', 'checkpoint_retire', 'retirement_path', 'retention')
+# A session's checkpoint cycle binds its own invokes: it runs from its
+# guest sync (RESOURCE_SESSION_SYNC: the session_step whose field names
+# the checkpoint) to its checkpoint_cycle record naming it
+# (RESOURCE_SESSION_CYCLE: the verb, the name field, the outcome field and
+# the outcome of a cycle that invoked no snapshot). Within it, on its
+# volume, the cycle claims its snapshot (the first snapshot invoke named
+# for its checkpoint), each retention record of its claims the latest
+# retain invoke before it, and each delete-fallback record of its
+# (RESOURCE_SESSION_DELETE: the delete verb, the retirement path, the field
+# naming the deleted checkpoint) the latest snapshot_delete of that name.
+RESOURCE_SESSION_SYNC = ('session_step', 'checkpoint')
+RESOURCE_SESSION_CYCLE = ('checkpoint_cycle', 'name', 'outcome', 'incomplete')
+RESOURCE_SESSION_DELETE = ('snapshot_delete', 'delete-fallback', 'name')
 RESOURCE_NOT_SAMPLED = (
     ('blockmaster', 'its RSS and its authority store\'s bytes are sampled and reported with their slopes, never judged: in a run '
                     'with master outages it restarts every few minutes, so no incarnation could be judged'),
