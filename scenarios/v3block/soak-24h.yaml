@@ -10,8 +10,10 @@
 # Capacity: every bounded resource the run consumes has a declared budget
 # (its projection x 1.5, in env below), and phase capacity refuses the run
 # before anything consumes them when a capacity read on the host is below
-# its budget (v3_capacity_preflight). With the store's measured 7.4 GiB an
-# hour the VM disk's budget is 298 GiB.
+# its budget (v3_capacity_preflight). With the store's measured 3.9 MiB an
+# operation at soak 2's speed, the filesystem of the work directory (work_prefix:
+# the store, the holders' files, the logs) needs 294.4 GiB free, and the
+# results' 18 GiB.
 #
 # Phase soak runs three actions in parallel (the engine starts them together
 # and waits for all; it never stops one for another):
@@ -161,35 +163,50 @@ env:
   # when any is below its budget; the sampler records the store's capacity
   # each sweep, and v3_gen_run ends "store capacity" when the store is out
   # of writable volumes or its filesystem below store_floor_disk_gib.
-  #   - names: 3.25 an hour, the worst of five seeded dry runs (78 lost by
-  #     hour 24, TestSoak24hPredictedSpareUse); 3.25 x 24 x 1.5 = 117, the
-  #     spares (gen_spares);
-  rate_names_per_hour: "3.25"
-  budget_names: "117"
-  #   - store bytes: 7.4 GiB an hour, measured in soak 2 at this mix (16 GiB
-  #     of live chunk objects in about 2.2 h: 4 KiB guest writes stored as
-  #     chunk objects, snapshots and restores keeping theirs); 7.4 x 24 =
-  #     177.6 GiB, x 1.5 = 266.4 GiB. The weed store holds weed_max_volumes
-  #     volumes of weed_size_limit_mb: 300 x 1024 MB = 300 GiB;
-  rate_store_gib_per_hour: "7.4"
-  budget_store_gib: "266.4"
+  #
+  # The speed: the rates tied to it are per operation at the speed soak 2
+  # measured on this mix, 1940 operations an hour (4208 in 2 h 10 min),
+  # 46560 in 24 h. (gen_ops stays sized from the faster rc4c speed, 4470 an
+  # hour, so the planned duration ends the generator first; the spare-use
+  # test projects names at that faster speed too: 78 by hour 24, within
+  # the 117 spares.)
+  ops_per_hour: "1940"
+  #   - names, at the measured speed: five seeded dry runs lose at most 40
+  #     by the 46560th operation (the budget test re-runs them): 1.7 an
+  #     hour, x 24 x 1.5 = 61.2, so 62, within the 117 spares;
+  rate_names_per_hour: "1.7"
+  budget_names: "62"
+  #   - store bytes: 3.906 MiB an operation, soak 2's 7.4 GiB an hour of
+  #     live chunk objects (16 GiB in about 2.2 h: 4 KiB guest writes stored
+  #     as chunk objects, snapshots and restores keeping theirs) at its 1940
+  #     operations an hour; x 46560 = 177.6 GiB, x 1.5 = 266.4, so 266.5 GiB. The weed
+  #     store holds weed_max_volumes volumes of weed_size_limit_mb: 300 x
+  #     1024 MB = 300 GiB;
+  store_mib_per_op: "3.906"
+  budget_store_gib: "266.5"
   weed_size_limit_mb: "1024"
   weed_max_volumes: "300"
   #   - weed volumes: the store budget in 1024 MB volumes, 267 of the 300
-  #     slots (7.4 GiB an hour is 7.4 volumes an hour);
+  #     slots;
   budget_weed_volumes: "267"
-  #   - the work directory (on the VM disk with the store): logs, the
-  #     history and the sampler's records, assumed 0.5 GiB an hour (not
-  #     measured: the capacity sampler's disk free measures it in the
-  #     run), and the holders' local stores, a fixed 9 GiB at most (every
-  #     name's two hosts at 16 MiB, durable_blocks 4096 x 4 KiB, 149 names:
-  #     4.7 GiB, and the session volume's 4 GiB); (0.5 x 24 + 9) x 1.5 =
-  #     31.5 GiB;
-  rate_local_gib_per_hour: "0.5"
+  #   - the work directory (with the store, on the filesystem that holds
+  #     work_prefix): the logs, assumed 0.4 GiB an hour (not measured: the
+  #     capacity sampler's free bytes measure it in the run), and the
+  #     holders' local stores, a fixed 9 GiB at most (every name's two hosts
+  #     at 16 MiB, durable_blocks 4096 x 4 KiB, 149 names: 4.7 GiB, and the
+  #     session volume's 4 GiB); (0.4 x 24 + 9) x 1.5 = 27.9 GiB;
+  rate_local_gib_per_hour: "0.4"
   fixed_local_gib: "9"
-  budget_local_gib: "31.5"
-  #   - the VM disk: the store's and the work directory's budgets together,
-  #     298 GiB on one filesystem (the preflight reads its free bytes);
+  budget_local_gib: "27.9"
+  #   - the results (the bundle: the history, and the logs the judge
+  #     collects), on their own filesystem: the history assumed 0.1 GiB an
+  #     hour and the collected logs 0.4; 0.5 x 24 x 1.5 = 18 GiB;
+  rate_results_gib_per_hour: "0.5"
+  budget_results_gib: "18"
+  #   - the disks: each filesystem against the budgets on it together. The
+  #     store and the work directory together 294.4 GiB on work_prefix's
+  #     filesystem; the results 18 GiB on theirs (the same one when they
+  #     share it: then 312.4 GiB);
   #   - open files: a holder's peak, assumed 128 (not measured; the RG
   #     samples measure it), x 1.5 = 192 against the open-file limit the
   #     runner's processes inherit; the weed volume server's, two files a
@@ -395,10 +412,12 @@ phases:
         weed_size_limit_mb: "{{ weed_size_limit_mb }}"
         store_dir: "{{ work }}/weed/v"
         work: "{{ work }}"
+        results_dir: "{{ bundle_dir }}"
         spares: "{{ spare_volumes }}"
         budget_store_gib: "{{ budget_store_gib }}"
         budget_weed_volumes: "{{ budget_weed_volumes }}"
         budget_local_gib: "{{ budget_local_gib }}"
+        budget_results_gib: "{{ budget_results_gib }}"
         budget_fds_holder: "{{ budget_fds_holder }}"
         budget_fds_weed: "{{ budget_fds_weed }}"
         budget_names: "{{ budget_names }}"

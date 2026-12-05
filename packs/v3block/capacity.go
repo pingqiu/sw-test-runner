@@ -19,9 +19,10 @@ package v3block
 // The capacities, each read on the run's host by a command whose answer is
 // parsed here (a failed or unparsed read is "not read", never a number):
 //
-//   - disk: the free bytes of the store's filesystem and of the work
-//     directory's (df -P -B1): the store and the work directory's budgets
-//     together when they share one filesystem, each its own otherwise;
+//   - disk: the free bytes of each filesystem the run writes (df -P -B1 of
+//     the store's directory, the work directory and, given results_dir,
+//     the results': the history and the collected logs), against the
+//     budgets of everything on it together;
 //   - store bytes: the weed master's volume slots (/dir/status Topology.Max)
 //     times the volume size limit the scenario gave it;
 //   - weed volumes: the master's free volume slots (Topology.Free);
@@ -32,8 +33,9 @@ package v3block
 //   - names: the spares the run plan declared.
 //
 // Params: weed_master (host:port), weed_size_limit_mb, store_dir, work (the
-// work directory; its ownership ledger is work/owned), spares, and the
-// budgets budget_store_gib, budget_local_gib, budget_weed_volumes,
+// work directory; its ownership ledger is work/owned), results_dir
+// (optional), spares, and the budgets budget_store_gib, budget_local_gib,
+// budget_results_gib (with results_dir), budget_weed_volumes,
 // budget_fds_holder, budget_fds_weed, budget_names.
 
 import (
@@ -205,6 +207,11 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 			return nil, err
 		}
 	}
+	if get("results_dir") != "" {
+		if b["budget_results_gib"], err = budget("budget_results_gib"); err != nil {
+			return nil, err
+		}
+	}
 	master, storeDir, work := get("weed_master"), get("store_dir"), get("work")
 	if master == "" || storeDir == "" || work == "" {
 		return nil, fmt.Errorf("v3_capacity_preflight: weed_master, store_dir and work are required")
@@ -212,19 +219,42 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 	rctx, cancel := context.WithTimeout(ctx, 6*capReadSeconds*time.Second)
 	defer cancel()
 	var checks []capCheck
-	// The disk: the store's filesystem and the work directory's.
-	sfs, sfree, swhy := dfFree(rctx, node, storeDir)
-	wfs, wfree, wwhy := dfFree(rctx, node, work)
-	switch {
-	case swhy != "" || wwhy != "":
-		checks = append(checks, capCheck{resource: "disk", unit: "GiB", budget: b["budget_store_gib"] + b["budget_local_gib"], why: strings.Trim(swhy+"; "+wwhy, "; ")})
-	case sfs == wfs:
-		checks = append(checks, capCheck{resource: "disk", unit: "GiB", budget: b["budget_store_gib"] + b["budget_local_gib"], capacity: float64(sfree) / (1 << 30),
-			detail: fmt.Sprintf("%s free on %s, the store's and the work directory's: their budgets together", num(float64(sfree)/(1<<30)), sfs)})
-	default:
-		checks = append(checks,
-			capCheck{resource: "disk (store)", unit: "GiB", budget: b["budget_store_gib"], capacity: float64(sfree) / (1 << 30), detail: "free on " + sfs},
-			capCheck{resource: "disk (work)", unit: "GiB", budget: b["budget_local_gib"], capacity: float64(wfree) / (1 << 30), detail: "free on " + wfs})
+	// The disks: each filesystem the run writes (the store's directory,
+	// the work directory, the results'), its free bytes against the budgets
+	// of everything on it together.
+	type part struct {
+		what, path string
+		budget     float64
+	}
+	parts := []part{{"the store", storeDir, b["budget_store_gib"]}, {"the work directory", work, b["budget_local_gib"]}}
+	if rd := get("results_dir"); rd != "" {
+		parts = append(parts, part{"the results", rd, b["budget_results_gib"]})
+	}
+	type disk struct {
+		budget float64
+		free   int64
+		on     []string
+	}
+	disks, order := map[string]*disk{}, []string{}
+	for _, p := range parts {
+		fs, free, why := dfFree(rctx, node, p.path)
+		if why != "" {
+			checks = append(checks, capCheck{resource: "disk (" + p.what + ")", unit: "GiB", budget: p.budget, why: why})
+			continue
+		}
+		d := disks[fs]
+		if d == nil {
+			d = &disk{free: free}
+			disks[fs] = d
+			order = append(order, fs)
+		}
+		d.budget += p.budget
+		d.on = append(d.on, fmt.Sprintf("%s %s GiB", p.what, num(p.budget)))
+	}
+	for _, fs := range order {
+		d := disks[fs]
+		checks = append(checks, capCheck{resource: "disk (" + fs + ")", unit: "GiB", budget: d.budget, capacity: float64(d.free) / (1 << 30),
+			detail: "free on " + fs + ", holding " + strings.Join(d.on, ", ")})
 	}
 	// The weed store: its volume slots and their size, and the free ones.
 	st, why := readStore(rctx, node, master)
