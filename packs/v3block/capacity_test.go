@@ -78,13 +78,14 @@ func dirStatus(max, free int, writables ...int) string {
 		max, free, strings.Join(w, ","))
 }
 
-// capHost is a host with room for the budgets of capAct: / with 400 GiB
-// free (the store and the work directory on it), a master with 300 volume
-// slots, 299 free, an open-file limit of 65536 for the runner and the weed
-// volume server.
+// capHost is a host with room for the budgets of capAct: the work
+// directory and the store on a data disk with 478 GiB free, the results on
+// / with 223 GiB free, a master with 300 volume slots, 299 free, an
+// open-file limit of 65536 for the runner and the weed volume server.
 func capHost() *capNode {
 	return &capNode{
-		free:      map[string][2]string{"/w/weed/v": {"/dev/root", strconv.FormatInt(400*gib, 10)}, "/w": {"/dev/root", strconv.FormatInt(400*gib, 10)}},
+		free: map[string][2]string{"/w/weed/v": {"/dev/sdb1", strconv.FormatInt(478*gib, 10)}, "/w": {"/dev/sdb1", strconv.FormatInt(478*gib, 10)},
+			"/r": {"/dev/root", strconv.FormatInt(223*gib, 10)}},
 		dirStatus: dirStatus(300, 299, 1),
 		ulimit:    "65536",
 		limits:    "Limit                     Soft Limit           Hard Limit           Units     \nMax open files            65536                65536                files     \n",
@@ -99,7 +100,8 @@ func capHost() *capNode {
 func capAct() tr.Action {
 	return tr.Action{Action: "v3_capacity_preflight", Node: "host", Params: map[string]string{
 		"weed_master": "127.0.0.1:21000", "weed_size_limit_mb": "1024", "store_dir": "/w/weed/v", "work": "/w",
-		"budget_store_gib": "266.4", "budget_weed_volumes": "267", "budget_local_gib": "31.5",
+		"results_dir": "/r", "budget_results_gib": "18",
+		"budget_store_gib": "266.4", "budget_weed_volumes": "267", "budget_local_gib": "27.9",
 		"budget_fds_holder": "192", "budget_fds_weed": "1284", "budget_names": "117", "spares": strings.Join(spareNames(117), " ")}}
 }
 
@@ -143,8 +145,14 @@ func TestCapacityPreflightRefusesACapacityBelowItsBudget(t *testing.T) {
 		name, resource string
 		edit           func(n *capNode, a tr.Action)
 	}{
-		{"disk", "disk", func(n *capNode, _ tr.Action) {
-			n.free = map[string][2]string{"/w/weed/v": {"/dev/root", strconv.FormatInt(223*gib, 10)}, "/w": {"/dev/root", strconv.FormatInt(223*gib, 10)}}
+		{"the work directory's disk", "disk", func(n *capNode, _ tr.Action) {
+			n.free["/w/weed/v"], n.free["/w"] = [2]string{"/dev/sdb1", strconv.FormatInt(223*gib, 10)}, [2]string{"/dev/sdb1", strconv.FormatInt(223*gib, 10)}
+		}},
+		{"the results' disk", "disk", func(n *capNode, _ tr.Action) { n.free["/r"] = [2]string{"/dev/root", strconv.FormatInt(10*gib, 10)} }},
+		{"one disk for all", "disk", func(n *capNode, _ tr.Action) {
+			for p := range n.free {
+				n.free[p] = [2]string{"/dev/root", strconv.FormatInt(300*gib, 10)}
+			}
 		}},
 		{"store bytes", "store bytes", func(n *capNode, _ tr.Action) { n.dirStatus = dirStatus(64, 63, 1) }},
 		{"weed volumes", "weed volumes", func(n *capNode, _ tr.Action) { n.dirStatus = dirStatus(300, 200, 1) }},
@@ -276,11 +284,16 @@ func TestSoak24hDeclaresItsCapacityBudgets(t *testing.T) {
 	hours := num("gen_seconds") / 3600
 	maxVols, limitMB := num("weed_max_volumes"), num("weed_size_limit_mb")
 	spares := num("gen_spares")
+	// The rates tied to the run's speed (names, store bytes) are per
+	// operation at the speed soak 2 measured (ops_per_hour).
+	opsPerHour := num("ops_per_hour")
+	storeGiBPerHour := num("store_mib_per_op") * opsPerHour / 1024
 	for _, b := range []soakBudget{
 		{"names", num("rate_names_per_hour"), 0, num("budget_names"), spares},
-		{"store bytes (GiB)", num("rate_store_gib_per_hour"), 0, num("budget_store_gib"), maxVols * limitMB / 1024},
-		{"weed volumes", num("rate_store_gib_per_hour") * 1024 / limitMB, 0, num("budget_weed_volumes"), maxVols},
+		{"store bytes (GiB)", storeGiBPerHour, 0, num("budget_store_gib"), maxVols * limitMB / 1024},
+		{"weed volumes", storeGiBPerHour * 1024 / limitMB, 0, num("budget_weed_volumes"), maxVols},
 		{"work directory (GiB)", num("rate_local_gib_per_hour"), num("fixed_local_gib"), num("budget_local_gib"), 0},
+		{"results (GiB)", num("rate_results_gib_per_hour"), 0, num("budget_results_gib"), 0},
 		{"holder fds", 0, num("peak_fds_holder"), num("budget_fds_holder"), 0},
 		{"weed fds", 0, num("peak_fds_weed"), num("budget_fds_weed"), 0},
 	} {
@@ -292,6 +305,32 @@ func TestSoak24hDeclaresItsCapacityBudgets(t *testing.T) {
 		if b.config != 0 && b.config < b.budget {
 			t.Errorf("%s: the scenario's capacity %g below its budget %g", b.resource, b.config, b.budget)
 		}
+	}
+	// The names' rate is the dry run's: five seeds of the soak's generator
+	// lose at most rate x 24 h names by the operations the measured speed
+	// makes of 24 h.
+	c := soakGenRunConfig(t)
+	worst := 0
+	for seed := uint64(1); seed <= 5; seed++ {
+		g, err := NewGenerator(GenConfig{Seed: seed, Ops: c.Ops, Pool: c.Pool, Blocks: 16, Negative: c.Negative, Weights: c.Weights, Spares: spareNames(int(spares))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			o, ok := g.Next()
+			if !ok || o.No > int(opsPerHour*hours) {
+				break
+			}
+			g.Learn(o, answer(o))
+			if o.Action == "v3_op_observe" {
+				g.m.Observed(leaseRec(o.Volume, "expired"))
+			}
+		}
+		worst = max(worst, len(g.m.gone))
+	}
+	t.Logf("names lost by %g operations (24 h at the measured speed): at most %d", opsPerHour*hours, worst)
+	if float64(worst) > num("rate_names_per_hour")*hours+1e-6 {
+		t.Errorf("rate_names_per_hour %g: the dry run loses %d names in %g h", num("rate_names_per_hour"), worst, hours)
 	}
 	if want := math.Ceil(num("budget_store_gib") * 1024 / limitMB); num("budget_weed_volumes") < want {
 		t.Errorf("budget_weed_volumes %g below the store budget's volumes (%g)", num("budget_weed_volumes"), want)
@@ -310,7 +349,7 @@ func TestSoak24hDeclaresItsCapacityBudgets(t *testing.T) {
 	if !ok {
 		t.Fatal("no v3_capacity_preflight step")
 	}
-	for _, k := range []string{"budget_store_gib", "budget_weed_volumes", "budget_local_gib", "budget_fds_holder", "budget_fds_weed", "budget_names"} {
+	for _, k := range []string{"budget_store_gib", "budget_weed_volumes", "budget_local_gib", "budget_results_gib", "budget_fds_holder", "budget_fds_weed", "budget_names"} {
 		if pf.Params[k] != "{{ "+k+" }}" {
 			t.Errorf("v3_capacity_preflight %s = %q", k, pf.Params[k])
 		}
@@ -318,6 +357,9 @@ func TestSoak24hDeclaresItsCapacityBudgets(t *testing.T) {
 	if !strings.Contains(store.Params["cmd"], "-max=$WMAX") || !strings.Contains(store.Params["cmd"], "-volumeSizeLimitMB=$WLIMIT") ||
 		store.Params["env.WMAX"] != "{{ weed_max_volumes }}" || store.Params["env.WLIMIT"] != "{{ weed_size_limit_mb }}" {
 		t.Errorf("the weed store is not sized from weed_max_volumes and weed_size_limit_mb: %v", store.Params)
+	}
+	if pf.Params["results_dir"] != "{{ bundle_dir }}" || pf.Params["work"] != "{{ work }}" {
+		t.Errorf("the preflight does not read the work directory's and the results' filesystems: %v", pf.Params)
 	}
 	if smp := by["v3_sample_resources"]; smp.Params["weed_master"] == "" || smp.Params["store_dir"] == "" {
 		t.Errorf("the sampler records no store capacity: %v", smp.Params)
