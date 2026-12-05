@@ -536,12 +536,21 @@ phases:
   - name: teardown
     always: true
     actions:
-      # The session's filesystem first, if this run left it mounted.
+      # The session's filesystem first, if this run left it mounted:
+      # bounded (30 s), its holders stopped by their pids, at the bound a
+      # lazy unmount and a failure naming them (soak-umount.sh). The
+      # ownership teardown below runs whatever this step answers (the phase
+      # is settle-all; ignore_error says so, and a failed cleanup step still
+      # FAILs the run).
       - action: exec
         node: host
         timeout: 2m
+        ignore_error: true
+        env.UMOUNT: "{{ runner_src }}/scenarios/v3block/soak-umount.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
         env.MNT: "{{ work }}/mnt"
-        cmd: if mountpoint -q "$MNT"; then umount "$MNT"; fi
+        cmd: bash "$UMOUNT" "$WORK" "$TOK" "$MNT" 30
       - action: exec
         node: host
         timeout: 3m

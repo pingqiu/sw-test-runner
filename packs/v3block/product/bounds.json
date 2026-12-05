@@ -2395,6 +2395,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak-umount.sh: unclassified sleep 1",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-umount.sh: unclassified sleep 1 #2",
+    "value": "1",
+    "basis": "unmeasured"
+  },
+  {
     "id": "soak.yaml: always_timeout",
     "value": "5m",
     "basis": "unmeasured"
