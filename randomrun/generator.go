@@ -82,6 +82,9 @@ type Generator struct {
 	planOver func() bool
 	// stoppedBy is the model's reason the run ended on (modelStop).
 	stoppedBy string
+	// gated: the feed reads past records until the run's own header
+	// (Runner.Run sets it just before appending the header).
+	gated bool
 }
 
 // Tail proposes the next operation of the coverage tail (Model.Tail), or
@@ -123,9 +126,17 @@ func (g *Generator) feed(h *tr.History) error {
 		}
 		g.fed += int64(len(line))
 		var r tr.HistoryRecord
-		if json.Unmarshal(line, &r) == nil && r.Kind == tr.HistoryObserve {
-			g.m.Observed(r)
+		if json.Unmarshal(line, &r) != nil || r.Kind != tr.HistoryObserve {
+			continue
 		}
+		if g.gated {
+			// Before the run's own header nothing is this run's: a record
+			// another writer appended between the run's start and its
+			// header is read past.
+			g.gated = !(r.Client == "gen" && r.Verb == "gen_header")
+			continue
+		}
+		g.m.Observed(r)
 	}
 }
 
@@ -307,9 +318,11 @@ func (g *Generator) stop(why string) {
 
 // modelStop ends the run with the model's own reason (Stopper), once the
 // model has learnt one: true when the run ends so (now or earlier). Asked
-// before anything new is admitted (Next, and the run loop before its fault
-// events), so a reason the model knows is the run's reported end, never a
-// later healthy point's or a coincident count or duration boundary's.
+// before anything new is admitted (Next; the run loop after every feed,
+// before it interprets a healthy point, runs a fault event or proposes;
+// the end of a fault run; each coverage-tail operation), so a reason the
+// model knows is the run's reported end, never a later healthy point's or
+// a coincident count or duration boundary's.
 func (g *Generator) modelStop() bool {
 	if g.stoppedBy != "" {
 		return true
@@ -319,16 +332,18 @@ func (g *Generator) modelStop() bool {
 		return false
 	}
 	why := st.StopReason()
-	if why == "" {
+	if why == "" || !normalEnd[g.ended] {
 		return false
 	}
-	if g.ended == "" {
-		g.ended = why
-		g.stoppedBy = why
-		return true
-	}
-	return false
+	g.ended, g.stoppedBy = why, why
+	return true
 }
+
+// normalEnd are the endings a model's stop learnt later (at the end of a
+// fault run, in the coverage tail) still replaces: the run reached its
+// budget, its duration or the end of its names, then the model learnt why
+// it must stop. An unhealthy end it does not replace (learnt first).
+var normalEnd = map[string]bool{"": true, "ops": true, "planned duration": true, "pool exhausted": true}
 
 // Ended is why the run stopped proposing ("" while it goes on): "ops" when
 // the operation budget is spent, "pool exhausted" when no operation is

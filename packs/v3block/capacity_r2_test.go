@@ -203,9 +203,9 @@ func TestCapacityFeedStartsAtTheRunsOwnHeader(t *testing.T) {
 		actx, p := genRunCtx(t)
 		act := genAct("200")
 		act.Params["weed_master"], act.Params["store_dir"] = testStoreMaster, testStoreDir
-		randomrun.HeaderGapHook = func(h *tr.History) {
+		randomrun.HeaderGapHook = func() {
 			if gap {
-				writeSample(h, fullStore())
+				writeSample(actx.History, fullStore())
 			}
 		}
 		written := false

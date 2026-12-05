@@ -120,11 +120,12 @@ func readStore(ctx context.Context, node runner, master string) (storeStatus, st
 	return st, ""
 }
 
-// stDev reads path's filesystem's device id (stat -c %d: st_dev), the
-// filesystem's identity: df's first column is not one (every tmpfs reads
-// tmpfs), and bind mounts of one filesystem share their st_dev.
+// stDev reads path's filesystem's device id (stat -L -c %d: st_dev, a
+// symlink followed as df follows it), the filesystem's identity: df's first
+// column is not one (every tmpfs reads tmpfs), and bind mounts of one
+// filesystem share their st_dev.
 func stDev(ctx context.Context, node runner, path string) (string, string) {
-	out, stderr, code, err := node.Run(ctx, "stat -c %d "+shellQuote(path))
+	out, stderr, code, err := node.Run(ctx, "stat -L -c %d "+shellQuote(path))
 	if err != nil || code != 0 {
 		return "", fmt.Sprintf("stat %s: exit %d %v %s", path, code, err, firstLine(stderr))
 	}
@@ -218,11 +219,17 @@ type capCheck struct {
 	// basis, how. A declared budget below it is refused.
 	derived float64
 	basis   string
+	// projectionOnly: a row judged for its budget only (its capacity is a
+	// disk's, judged on that disk's row); count: its budget a whole number
+	// (volumes, FDs, names), the derived one rounded up.
+	projectionOnly, count bool
 }
 
 func (c capCheck) consistent() bool { return c.basis == "" || c.budget >= c.derived-1e-9 }
 
-func (c capCheck) ok() bool { return c.consistent() && c.why == "" && c.capacity >= c.budget }
+func (c capCheck) ok() bool {
+	return c.consistent() && (c.projectionOnly || (c.why == "" && c.capacity >= c.budget))
+}
 
 func (c capCheck) record() map[string]any {
 	r := map[string]any{"resource": c.resource, "unit": c.unit, "budget": c.budget, "ok": c.ok()}
@@ -232,7 +239,7 @@ func (c capCheck) record() map[string]any {
 	switch {
 	case c.why != "":
 		r["capacity"], r["why"] = nil, c.why
-	case math.IsInf(c.capacity, 1):
+	case c.projectionOnly:
 		r["capacity"] = nil // judged on another row (its disk)
 	default:
 		r["capacity"] = c.capacity
@@ -295,7 +302,7 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 	storeProj := b["gen_ops"] * b["store_mib_per_op"] / 1024
 	derive := func(c capCheck, projection float64, basis string) capCheck {
 		c.derived, c.basis = 1.5*projection, basis
-		if c.unit == "volumes" || c.unit == "fds" || c.unit == "spares" {
+		if c.count {
 			c.derived = math.Ceil(c.derived - 1e-9)
 		}
 		return c
@@ -351,10 +358,10 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 	}
 	// The work directory's and the results' budgets against the run's own
 	// rates and duration (their disks are judged above).
-	checks = append(checks, derive(capCheck{resource: "work directory", unit: "GiB", budget: b["budget_local_gib"], capacity: math.Inf(1), detail: "its disk judged above"},
+	checks = append(checks, derive(capCheck{resource: "work directory", unit: "GiB", budget: b["budget_local_gib"], projectionOnly: true, detail: "its disk judged above"},
 		b["rate_local_gib_per_hour"]*hours+b["fixed_local_gib"], fmt.Sprintf("%s GiB an hour x %s h + %s GiB", num(b["rate_local_gib_per_hour"]), num(hours), num(b["fixed_local_gib"]))))
 	if get("results_dir") != "" {
-		checks = append(checks, derive(capCheck{resource: "results", unit: "GiB", budget: b["budget_results_gib"], capacity: math.Inf(1), detail: "its disk judged above"},
+		checks = append(checks, derive(capCheck{resource: "results", unit: "GiB", budget: b["budget_results_gib"], projectionOnly: true, detail: "its disk judged above"},
 			b["rate_results_gib_per_hour"]*hours, fmt.Sprintf("%s GiB an hour x %s h", num(b["rate_results_gib_per_hour"]), num(hours))))
 	}
 	// The weed store: its volume slots and their size, and the free ones.
@@ -364,12 +371,12 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 	volsBasis := storeBasis + fmt.Sprintf(", in volumes of %s MB", num(b["weed_size_limit_mb"]))
 	if why != "" {
 		checks = append(checks, derive(capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], why: why}, storeProj, storeBasis),
-			derive(capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], why: why}, volsProj, volsBasis))
+			derive(capCheck{resource: "weed volumes", unit: "volumes", count: true, budget: b["budget_weed_volumes"], why: why}, volsProj, volsBasis))
 	} else {
 		checks = append(checks,
 			derive(capCheck{resource: "store bytes", unit: "GiB", budget: b["budget_store_gib"], capacity: float64(st.Free) * b["weed_size_limit_mb"] / 1024,
 				detail: fmt.Sprintf("%d free volume slots x %s MB", st.Free, num(b["weed_size_limit_mb"]))}, storeProj, storeBasis),
-			derive(capCheck{resource: "weed volumes", unit: "volumes", budget: b["budget_weed_volumes"], capacity: float64(st.Free),
+			derive(capCheck{resource: "weed volumes", unit: "volumes", count: true, budget: b["budget_weed_volumes"], capacity: float64(st.Free),
 				detail: fmt.Sprintf("%d of %d volume slots free", st.Free, st.Max)}, volsProj, volsBasis))
 	}
 	// The FDs: the runner's processes' limit, and the weed volume server's
@@ -377,7 +384,7 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 	// read by its ownership identity.
 	stWhy := why
 	hl, why := shellFDLimit(rctx, node)
-	checks = append(checks, derive(capCheck{resource: "holder fds", unit: "fds", budget: b["budget_fds_holder"], capacity: float64(hl), why: why, detail: "the runner's soft open-file limit"},
+	checks = append(checks, derive(capCheck{resource: "holder fds", unit: "fds", count: true, budget: b["budget_fds_holder"], capacity: float64(hl), why: why, detail: "the runner's soft open-file limit"},
 		b["peak_fds_holder"], fmt.Sprintf("a holder's peak %s", num(b["peak_fds_holder"]))))
 	wl := 0.0
 	pid, start, why := ledgerOwner(rctx, node, strings.TrimSuffix(work, "/")+"/owned", "weed-volume")
@@ -386,7 +393,7 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 		l, why = ownedFDLimit(rctx, node, pid, start)
 		wl = float64(l)
 	}
-	weedFDs := capCheck{resource: "weed fds", unit: "fds", budget: b["budget_fds_weed"], capacity: wl, why: why,
+	weedFDs := capCheck{resource: "weed fds", unit: "fds", count: true, budget: b["budget_fds_weed"], capacity: wl, why: why,
 		detail: fmt.Sprintf("the weed volume server's soft open-file limit (pid %s, start %s)", pid, start)}
 	if stWhy == "" {
 		weedFDs = derive(weedFDs, float64(2*st.Max+256), fmt.Sprintf("2 x %d volume slots + 256", st.Max))
@@ -395,7 +402,7 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 	}
 	checks = append(checks, weedFDs)
 	// The names: the spares the run plan declared.
-	checks = append(checks, derive(capCheck{resource: "names", unit: "spares", budget: b["budget_names"], capacity: float64(len(strings.Fields(get("spares")))),
+	checks = append(checks, derive(capCheck{resource: "names", unit: "spares", count: true, budget: b["budget_names"], capacity: float64(len(strings.Fields(get("spares")))),
 		detail: "the run plan's spare_volumes"}, b["gen_ops"]*b["names_per_op"], fmt.Sprintf("gen_ops %s x %s names an operation", num(b["gen_ops"]), num(b["names_per_op"]))))
 
 	var recs []any
@@ -422,7 +429,7 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 }
 
 func (c capCheck) refusalOrOK() string {
-	if c.ok() && math.IsInf(c.capacity, 1) {
+	if c.ok() && c.projectionOnly {
 		return fmt.Sprintf("%s: budget %s %s (the projection x 1.5 is %s: %s): ok, %s", c.resource, num(c.budget), c.unit, num(c.derived), c.basis, c.detail)
 	}
 	if c.ok() {
