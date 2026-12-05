@@ -40,6 +40,7 @@ if [ $busy = 1 ]; then
   echo "umount: $2: target is busy." >&2; exit 32
 fi
 mi "" > "$STATE/mountinfo"
+exit 0
 `
 
 const fakeFuserR2 = `#!/bin/bash
