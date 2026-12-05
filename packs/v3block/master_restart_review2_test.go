@@ -112,7 +112,7 @@ func TestAwaitCoverageCompleteWindowIsKept(t *testing.T) {
 // Red control: one readable true, then the step's context cancelled
 // during its pause. Not "stayed true for 1s": coverage partial,
 // termination cancelled, the why says what was covered; the table says
-// sampled only, never kept.
+// kept (n/m readable), never kept.
 func TestAwaitCoverageCancelledAfterOneReadIsNotAWholeWindow(t *testing.T) {
 	first := func(actx *tr.ActionContext, cancel context.CancelFunc) error {
 		err := readyObs(actx, "true")
@@ -125,21 +125,21 @@ func TestAwaitCoverageCancelledAfterOneReadIsNotAWholeWindow(t *testing.T) {
 		strings.Contains(why, "stayed") || !strings.Contains(why, "sampled only") {
 		t.Fatalf("cancelled: %v coverage %v termination %v why %q", r.out, r.rec["coverage"], r.rec["termination"], why)
 	}
-	if row := tableRow(t, r.hist); row["readiness"] != "sampled only" {
+	if row := tableRow(t, r.hist); row["readiness"] != "kept (1/1 readable)" {
 		t.Fatalf("table: %v", row)
 	}
 }
 
 // Red control: readable and unreadable tries mixed over the window (one in
 // three unreadable): coverage partial, the unreadable counted, never
-// "stayed"; the table says sampled only.
+// "stayed"; the table says kept (n/m readable), never kept.
 func TestAwaitCoverageMixedReadableAndUnreadableIsSampledOnly(t *testing.T) {
 	r := coverageAwait(t, []func(*tr.ActionContext, context.CancelFunc) error{tryOf("true"), tryOf("unreadable"), tryOf("true"), tryOf("unreadable"), tryOf("true")}, nil)
 	why := fmt.Sprint(r.rec["why"])
 	if r.out["value"] != tr.OutcomeUnknown || r.rec["coverage"] != "partial" || r.rec["unreadable"] == float64(0) || strings.Contains(why, "stayed") {
 		t.Fatalf("mixed: %v coverage %v unreadable %v why %q", r.out, r.rec["coverage"], r.rec["unreadable"], why)
 	}
-	if row := tableRow(t, r.hist); row["readiness"] != "sampled only" {
+	if row := tableRow(t, r.hist); !strings.HasPrefix(fmt.Sprint(row["readiness"]), "kept (") || !strings.HasSuffix(fmt.Sprint(row["readiness"]), " readable)") {
 		t.Fatalf("table: %v", row)
 	}
 }
