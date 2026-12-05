@@ -12,9 +12,11 @@ read from the run's history alone, every value from a typed record:
               moved from true to false; the fence lies in
               (change.last_before.from_mono_ns, change.first.mono_ns],
               printed as seconds after the stop (lo, hi); why, from the
-              ready observation at change.first.seq (status.not_ready_reason,
-              status.answered); back: back.first the same way, or that it
-              did not come back within back.within_seconds.
+              ready observation at change.first.seq (status.not_ready_reason;
+              answered false reads "not answering", with the unit's exit
+              record of the holder after the fence, verb unit_restart: its
+              exit status and when); back: back.first the same way, or that
+              it did not come back within back.within_seconds.
 
 A value the history lacks reads "not reported", never 0. Nothing here is a
 verdict: the table states what the records say.
@@ -53,6 +55,29 @@ def master_ops(recs, verb):
         if r.get('kind') == 'complete' and r.get('of') in inv:
             out.append((inv[r['of']], r))
     return out
+
+
+def reason(recs, vol, seq, obs, ref):
+    """Why the holder read not ready at the fence: its own not_ready_reason
+    when it answered; "not answering" when it did not, with the unit's exit
+    record of it (verb unit_restart naming the volume, the first after the
+    fence's observation): its exit status, and by when it exited (the
+    record's mono_ns less exited_ms_before, in seconds after the stop: an
+    upper bound, since the record is stamped after the relaunch, and about,
+    since exited_ms_before is the host's clock). The holder's exit reason is
+    in no typed record (its log only)."""
+    if obs.get('answered') is not False:
+        return obs.get('not_ready_reason', NR)
+    for u in recs:
+        res = u.get('result') or {}
+        if (u.get('kind') == 'observe' and u.get('verb') == 'unit_restart' and res.get('volume') == vol
+                and u['seq'] > (seq if seq is not None else -1) and 'exit_status' in res):
+            at = NR
+            if ref is not None and isinstance(res.get('exited_ms_before'), (int, float)):
+                at = round((u['mono_ns'] - res['exited_ms_before'] * 1e6 - ref) / 1e9, 1)
+            return 'not answering; exited status %s by about %s s after the stop (unit_restart seq %d)' % (
+                res['exit_status'], at, u['seq'])
+    return 'not answering'
 
 
 def table(recs):
@@ -95,6 +120,7 @@ def table(recs):
             obs = (by_seq.get(first.get('seq')) or {}).get('result', {}).get('status') or {}
             row['answered'] = obs.get('answered', NR)
             row['not_ready_reason'] = obs.get('not_ready_reason', NR)
+            row['reason'] = reason(recs, r.get('volume'), first.get('seq'), obs, ref)
         back = res.get('back')
         if back is None:
             row['back'] = NR
@@ -121,7 +147,7 @@ def markdown(t):
         lines.append('| %s | %s | %s | %s | %s | %s |' % (
             v['volume'], v['fenced'],
             '(%s, %s]' % (v.get('fence_s_lo', NR), v.get('fence_s_hi', NR)) if 'fence_s_hi' in v else NR,
-            v.get('not_ready_reason', v.get('why', NR)), v['back'],
+            v.get('reason', v.get('why', NR)), v['back'],
             '(%s, %s]' % (v.get('back_s_lo', NR), v.get('back_s_hi', NR)) if 'back_s_hi' in v else NR))
     return '\n'.join(lines) + '\n'
 

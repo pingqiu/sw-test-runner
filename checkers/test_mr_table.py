@@ -103,7 +103,7 @@ class Table(unittest.TestCase):
         h.await_('v004', {'outcome': 'ok', 'from': 'true', 'to': 'false',
                           'change': {'first': ref(h, b), 'last_before': ref(h, a)}})
         v = mt.table(h.recs)['volumes'][0]
-        self.assertEqual(v['reason'], 'not answering; exited status 75 (unit_restart seq 4, about 15.5 s after the stop)')
+        self.assertEqual(v['reason'], 'not answering; exited status 75 by about 15.5 s after the stop (unit_restart seq 4)')
         self.assertIn('| v004 | yes | (13.9, 16.0] | not answering; exited status 75', mt.markdown(mt.table(h.recs)))
 
     def test_red_not_answering_without_an_exit_record_says_so_alone(self):

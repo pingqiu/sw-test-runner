@@ -179,6 +179,15 @@ func hostLabelOf(actx *tr.ActionContext, h vsHost) string {
 
 func volVar(name string) string { return "v3op_vol_" + name }
 
+// writtenVar holds a volume's written lbas apart from the rest of its
+// state: a guest write records the lbas it attempts, the unit's relaunch of
+// the holder records its new identity, and in one parallel phase (the
+// master restart at scale: writes beside the restart whose supervision
+// relaunches fenced holders) each step's copy of the run's vars must carry
+// only its own fact, so the two settle (the engine fails a phase on a var
+// two steps set to different values).
+func writtenVar(name string) string { return "v3op_written_" + name }
+
 func loadVolume(actx *tr.ActionContext, name string) (*opVolume, error) {
 	raw := actx.Vars[volVar(name)]
 	if raw == "" {
@@ -188,12 +197,36 @@ func loadVolume(actx *tr.ActionContext, name string) (*opVolume, error) {
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return nil, fmt.Errorf("volume %q state: %w", name, err)
 	}
+	if w := actx.Vars[writtenVar(name)]; w != "" {
+		var lbas []string
+		if err := json.Unmarshal([]byte(w), &lbas); err != nil {
+			return nil, fmt.Errorf("volume %q written lbas: %w", name, err)
+		}
+		if v.Written == nil {
+			v.Written = map[string]bool{}
+		}
+		for _, l := range lbas {
+			v.Written[l] = true
+		}
+	}
 	return &v, nil
 }
 
 func saveVolume(actx *tr.ActionContext, v *opVolume) {
-	b, _ := json.Marshal(v)
+	rest := *v
+	rest.Written = nil
+	b, _ := json.Marshal(rest)
 	actx.Vars[volVar(v.Name)] = string(b)
+	if len(v.Written) == 0 && actx.Vars[writtenVar(v.Name)] == "" {
+		return
+	}
+	lbas := make([]string, 0, len(v.Written))
+	for l := range v.Written {
+		lbas = append(lbas, l)
+	}
+	sort.Strings(lbas)
+	w, _ := json.Marshal(lbas)
+	actx.Vars[writtenVar(v.Name)] = string(w)
 }
 
 var varRef = regexp.MustCompile(`\{\{\s*(\w+)\s*\}\}`)

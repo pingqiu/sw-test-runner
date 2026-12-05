@@ -18,6 +18,19 @@
 # Prediction, stated before any run: at declared 999, all 8 holders fence
 # 20 to 30 s after the stop. At declared 33 (the control), none fences.
 #
+# Measured, beside the prediction: the first live run (one lab host, the
+# product at v1.1.1-rc.4, commit 4bf38200): at declared 999
+# all 8 fenced 12 to 20 s after the stop, the master answered 44.6 s after it,
+# and every holder served again (relaunched) 54 to 57 s after it. Each fence was the holder's
+# exit: its readiness read not answering, and the unit's exit record of it
+# says status 75 (the product's workspace-retry exit; the reason,
+# lease_expired, is in the holder's log only, not in a typed record). The
+# spread follows the leases' remaining time at the stop, earlier than the
+# 20 to 30 s predicted. At declared 33 none
+# fenced (the master answered at 7.2 s). The second product input, the
+# product at commit 9bc36b68, at declared 999: none fenced, the master
+# answered at 5.9 s.
+#
 # Every step is a typed action; nothing is decided from a log:
 #   - the stop and the restart are one step, v3_op_stop_master restart true:
 #     the graceful stop (SIGTERM by the recorded identity, its exit status;
@@ -49,17 +62,30 @@
 # fence lies between last_before.from_mono_ns and first.mono_ns, a 1 s
 # interval plus one observation; the observation at change.first.seq says
 # why (status.not_ready_reason: lease_not_held is the fence; answered false
-# is a holder that no longer answers); back.first is serving again, the same
+# is a holder that no longer answers, and the unit's exit record of it,
+# verb unit_restart after the fence, has its exit status); back.first is
+# serving again, the same
 # way. An await whose outcome is unknown: the holder did not stop serving
 # within await_bound seconds of the phase's start.
 #
 # Parameters: declared (999; 33 is the control, the same file), live (1..8:
 # v001..), the bounds below. One host, run as root (kernel NVMe/TCP).
 # Inputs: product_src (a checkout of the product at the commit under test),
-# weed (the SeaweedFS binary), runner_src (this repository's checkout).
+# weed (the SeaweedFS binary), runner_src (this repository's checkout). Two
+# product inputs are documented: v1.1.1-rc.4 (commit 4bf38200) and the later
+# commit 9bc36b68; each is its own run, the same command with its own
+# product_src (and a fresh work directory: run_tag).
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD -env weed=/path/weed \
-#     -env port_base=23000 -env declared=999 scenarios/v3block/master-restart-scale.yaml
+#     -env declared=999 scenarios/v3block/master-restart-scale.yaml
+#   swblock run -env product_src=/path/seaweed-block-at-9bc36b68 -env runner_src=$PWD -env weed=/path/weed \
+#     -env declared=999 scenarios/v3block/master-restart-scale.yaml
+#
+# port_base 21000 (the default) keeps every port below the kernel's default
+# ephemeral range (32768-60999) at declared 999: the holders up to
+# port_base + 10 x 999 + 7 = 30997, the gRPC ports port_base + 10000..10002 =
+# 31002. A port_base above 22765 reaches into that range at 999, and the
+# preflight refuses it (the host's own ip_local_port_range decides).
 
 name: v3block-master-restart-scale
 timeout: 2h
@@ -70,7 +96,7 @@ env:
   prebuilt_bin: ""
   runner_src: ""
   weed: ""
-  port_base: "23000"
+  port_base: "21000"
   run_tag: ""
   exclusive: "true"
   work_prefix: "/root/mr-run-"
