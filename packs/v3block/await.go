@@ -49,7 +49,8 @@ package v3block
 // Coverage: the record (and the back part) says how the wait ended
 // (termination: moved or returned, elapsed, cancelled, field_absent,
 // no_start), how many tries read the field (readable), read nothing
-// (unreadable) or could not be told from another observer's (ambiguous),
+// (unreadable) or could not be told from another observer's (ambiguous);
+// a try that ended after the bound is not counted (late_tries),
 // the largest gap between readable readings over the window (max_gap_ms,
 // against gap_bound_ms: max_gap_seconds, default every_seconds + 1) and the
 // span they covered; coverage is complete only when the wait ran the whole
@@ -227,6 +228,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	known, holdKnown, tries, outcome := false, false, 0, tr.OutcomeUnknown
 	readable, ambiguous := 0, 0 // tries that read the field; tries whose own observation could not be told
 	termination := ""           // how the wait ended: moved, elapsed, cancelled, field_absent, no_start
+	lateTries := 0              // a try that ended after the bound: not counted in tries
 	if start == "last" {
 		r, err := randomrun.LastObservedRecord(actx.History, verb, vol)
 		if err != nil {
@@ -260,8 +262,11 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 		tries++
 		if r == nil {
-			// A try that ended after the bound: the window has elapsed.
+			// A try that ended after the bound: the window has elapsed, and
+			// the try is not counted (late_tries).
 			late, termination = l, "elapsed"
+			tries--
+			lateTries++
 			break
 		}
 		if amb {
@@ -320,7 +325,7 @@ func v3OpAwait(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	}
 	cov.ambiguous = ambiguous
 	rec := map[string]any{"volume": vol, "field": field, "from": from, "tries": tries, "readable": readable, "ambiguous": ambiguous,
-		"outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action, "termination": termination}
+		"outcome": outcome, "within_seconds": int(within.Seconds()), "observe": action, "termination": termination, "late_tries": lateTries}
 	cov.into(rec, termination, gapBound)
 	if start != "" {
 		rec["start"] = start
@@ -416,8 +421,10 @@ func awaitBack(ctx context.Context, actx *tr.ActionContext, try func(time.Time, 
 		}
 		tries++
 		if r == nil {
-			// A try that ended after the bound: the window has elapsed.
-			b["late"], termination = late, "elapsed"
+			// A try that ended after the bound: the window has elapsed, and
+			// the try is not counted (late_tries).
+			b["late"], b["late_tries"], termination = late, 1, "elapsed"
+			tries--
 			break
 		}
 		v, ok := awaitField(r.Result, field)

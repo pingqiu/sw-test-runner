@@ -13,11 +13,12 @@ read from the run's history alone, every value from a typed record:
               readiness  lost (a read of true, then of false: in
                          (change.last_before.from_mono_ns,
                          change.first.mono_ns], seconds after the stop),
-                         kept (readable reads, all true, covering the
-                         window: the await's coverage complete), sampled
-                         only (readable reads that did not cover it: a
-                         cancelled wait, unreadable or ambiguous tries, a
-                         gap above the bound), or no evidence (readable 0);
+                         kept (the whole window, termination elapsed and
+                         coverage complete, every try readable, none
+                         ambiguous), kept (n/m readable) (readable reads,
+                         all true, that did not cover it: sampled, left out
+                         of the no-fence total), or no evidence (readable
+                         0); totals count each;
               at the change  the ready read at change.first.seq: answered
                          not ready with its not_ready_reason, or not
                          answering with its error (one failed request is
@@ -169,17 +170,19 @@ def table(recs):
         first, lb = ch.get('first'), ch.get('last_before')
         back = res.get('back') or {}
         # Observed: the readiness lost (a read of true, then of false); kept
-        # only when readable reads, all true, covered the window (the await's
-        # coverage complete); sampled only when readable reads did not cover
-        # it (cancelled, unreadable or ambiguous tries, a gap, or an await
-        # that records no coverage); no evidence (no read of the field).
-        readable = res.get('readable')
+        # only when the await ran its whole window (termination elapsed,
+        # coverage complete), every try was readable (readable == tries) and
+        # none was ambiguous; otherwise, with readable reads all true, "kept
+        # (n/m readable)": sampled, not the window, and not counted in the
+        # no-fence total; no evidence (no read of the field).
+        readable, tries = res.get('readable'), res.get('tries')
         if res.get('outcome') == 'ok' and res.get('from') == 'true' and res.get('to') == 'false' and first:
             row['readiness'] = 'lost'
-        elif res.get('from') == 'true' and res.get('coverage') == 'complete':
+        elif (res.get('from') == 'true' and res.get('coverage') == 'complete' and res.get('termination') == 'elapsed'
+              and isinstance(readable, int) and readable > 0 and readable == tries and res.get('ambiguous') == 0):
             row['readiness'] = 'kept'
         elif res.get('from') == 'true' and isinstance(readable, int) and readable > 0:
-            row['readiness'] = 'sampled only'
+            row['readiness'] = 'kept (%d/%s readable)' % (readable, tries if isinstance(tries, int) else NR)
         else:
             row['readiness'] = 'no evidence'
         row['coverage'] = res.get('coverage', NR)
@@ -212,6 +215,16 @@ def table(recs):
         else:
             row['back'] = 'unknown: %s' % back.get('why', 'the return wait records no coverage')
         out['volumes'].append(row)
+    rows = out['volumes']
+    out['totals'] = {
+        'volumes': len(rows),
+        # the no-fence total: readiness kept over a covered window only
+        'kept': sum(1 for v in rows if v['readiness'] == 'kept'),
+        'lost': sum(1 for v in rows if v['readiness'] == 'lost'),
+        'kept_sampled': sum(1 for v in rows if v['readiness'].startswith('kept (')),
+        'no_evidence': sum(1 for v in rows if v['readiness'] == 'no evidence'),
+        'fence_proven': sum(1 for v in rows if v.get('fence', '').startswith('proven')),
+    }
     return out
 
 
@@ -221,10 +234,15 @@ def markdown(t):
                  t['stop']['outcome'], t['restart']['outcome'], t['restart']['answered_s'],
                  ('(' + t['restart']['detail'] + ')') if t['restart']['detail'] not in ('', NR) else ''),
              '',
-             'readiness: what the holder\'s own status showed (lost; kept, only over a covered window; '
-             'sampled only; no evidence); fence: proven only by '
+             'readiness: what the holder\'s own status showed (lost; kept, only over a covered window with '
+             'every try readable; kept (n/m readable), sampled; no evidence); fence: proven only by '
              'its answer naming its lease (lease_not_held); exit: the unit\'s exit record of the same holder in '
              'the same episode, its status shared by several exits (not a proven cause).',
+             '',
+             'no lost readiness over a covered window (kept): %d of %d; readiness lost: %d; kept but sampled '
+             '(n/m readable, not counted as kept): %d; no evidence: %d; fence proven: %d' % (
+                 t['totals']['kept'], t['totals']['volumes'], t['totals']['lost'], t['totals']['kept_sampled'],
+                 t['totals']['no_evidence'], t['totals']['fence_proven']),
              '',
              '| volume | readiness s (lo, hi] | at the change | fence | exit | ready again s (lo, hi] |',
              '|---|---|---|---|---|---|']

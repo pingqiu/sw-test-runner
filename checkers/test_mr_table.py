@@ -108,7 +108,7 @@ class Table(unittest.TestCase):
     def test_kept_readiness_is_not_no_evidence(self):
         h = Hist()
         h.op('kill', 0, S, 'ok')
-        h.await_('v004', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150, 'coverage': 'complete',
+        h.await_('v004', {'outcome': 'unknown', 'from': 'true', 'tries': 150, 'readable': 150, 'ambiguous': 0, 'coverage': 'complete',
                           'termination': 'elapsed', 'why': 'status.ready stayed true for 2m30s'})
         v = mt.table(h.recs)['volumes'][0]
         self.assertEqual((v['readiness'], v['fence'], v['back']), ('kept', 'not proven', mt.NR))
