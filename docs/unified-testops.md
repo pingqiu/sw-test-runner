@@ -212,4 +212,4 @@ bundle, and (for full CI) the suite worker lets it submit through 9099 like RDMA
 | [testops-control-plane-roadmap.md](testops-control-plane-roadmap.md) | the phased platform roadmap (controller, binary store, agent, SiteOps) |
 | [storage-testops-platform.md](storage-testops-platform.md) | surfaces, SOP, scenario/action/result interfaces |
 | [qa-bundle-assert.md](qa-bundle-assert.md) | `qa-assert.sh` usage + profiles |
-| product runbooks | RDMA `QA-RUNBOOK-rdma-current-v2.md`, block `QA-RUNBOOK-block-current-v1.md`, and the per-suite runbooks as they land |
+| product runbooks | RDMA `QA-RUNBOOK-rdma-current-v2.md`, block `QA-RUNBOOK-block-current-v1.md`, and the per-suite runbooks as they land (lab notes, kept outside the products' public trees) |

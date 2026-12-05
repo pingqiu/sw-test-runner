@@ -307,6 +307,7 @@ Variables: `{{ var }}` substitutes from `env:` (+ injected `run_id`, `bundle_dir
 swblock run -env sw_block_image=sw-block:local -env sw_block_csi_image=sw-block-csi:local \
   testops/scenarios/helm-first-volume-via-sw-block-cli-chain.yaml
 ```
+The lab scenarios named here are no longer in the product repository's public tree; the lab keeps them outside it.
 Live admission/finalizer gates need a VAP-capable cluster — m02 k3s is **v1.34.4,
 VAP-enabled**. Don't use rancher-desktop (no VAP).
 

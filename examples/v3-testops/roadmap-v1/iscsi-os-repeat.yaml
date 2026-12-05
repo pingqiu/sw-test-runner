@@ -6,7 +6,6 @@ metadata:
   product: seaweed-block
   tier: TierBlock
   tags: [iscsi, p2, os-initiator, smoke]
-  qa_assignment: internal/docs/qa-assignments/iscsi-p2-p3-lab-validation.md#test-1
 
 env:
   product_root:    "{{required \"product_root\"}}"
