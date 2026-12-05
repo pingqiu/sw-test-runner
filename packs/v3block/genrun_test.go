@@ -106,7 +106,11 @@ func (f *fakeProduct) install(t *testing.T) {
 				f.content.record(actx, name, act, out)
 				return map[string]string{"value": out}, nil
 			}
-			seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X." + verb, Verb: verb, Volume: act.Params["volume"]})
+			var args map[string]any
+			if f.dependents && act.Params["expect"] != "" {
+				args = map[string]any{"expect": act.Params["expect"]} // as the typed actions record a declared expectation (C0 reads it)
+			}
+			seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X." + verb, Verb: verb, Volume: act.Params["volume"], Args: args})
 			_ = actx.History.Complete(seq, out, detail)
 			return map[string]string{"value": out}, nil
 		}
