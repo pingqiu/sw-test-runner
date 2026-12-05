@@ -36,7 +36,7 @@ func TestSessionGuestCancelledEndsItsGroupBeforeItReturns(t *testing.T) {
 	}
 	defer h.Close()
 	s := &sessionRun{c: sessionConfig{volume: "sv", mount: mount, workspace: "repo", logDir: logs, client: "c1"},
-		actx: &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}, node: tr.NewLocalNode("host")}
+		actx: &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}, node: userNode{tr.NewLocalNode("host")}}
 	pidFile := filepath.Join(d, "guest.pid")
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -71,6 +71,19 @@ func TestSessionGuestCancelledEndsItsGroupBeforeItReturns(t *testing.T) {
 			t.Fatalf("the guest command (pid %d) is still running after the cancelled step returned", pid)
 		}
 	}
+}
+
+// userNode runs every command as the current user, RunRoot as Run: the
+// control is the group's end and join, not root, and a pack runs it as a
+// user without sudo (LocalNode's RunRoot would be "sudo -n", which fails
+// there before the guest starts).
+type userNode struct{ n *tr.LocalNode }
+
+func (u userNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	return u.n.Run(ctx, cmd)
+}
+func (u userNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return u.n.Run(ctx, cmd)
 }
 
 // killPID ends a process the red control left behind, so the test leaks
