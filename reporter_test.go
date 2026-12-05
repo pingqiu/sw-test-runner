@@ -52,6 +52,20 @@ func TestPrintSummary(t *testing.T) {
 	}
 }
 
+// A step skipped by its when is counted as skipped, not failed (a T5 cell
+// run printed "152 actions: 124 passed, 28 failed" for 27 skipped steps of
+// other cells and one failed step). Red control: the failed step still counts.
+func TestPrintSummary_SkippedIsNotFailed(t *testing.T) {
+	result := &ScenarioResult{Name: "cells", Status: StatusFail, Phases: []PhaseResult{{Name: "p", Status: StatusFail, Actions: []ActionResult{
+		{Action: "a", Status: StatusPass}, {Action: "b", Status: StatusSkip}, {Action: "c", Status: StatusSkip}, {Action: "d", Status: StatusFail, Error: "boom"},
+	}}}}
+	var buf bytes.Buffer
+	PrintSummary(&buf, result)
+	if !strings.Contains(buf.String(), "4 actions: 1 passed, 1 failed, 2 skipped\n") {
+		t.Errorf("summary %q", buf.String())
+	}
+}
+
 func TestPrintSummary_WithFailure(t *testing.T) {
 	result := &ScenarioResult{
 		Name:     "fail-scenario",

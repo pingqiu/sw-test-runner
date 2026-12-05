@@ -1,0 +1,110 @@
+package v3block
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	tr "github.com/pingqiu/sw-test-runner"
+)
+
+// runHeaderFields are the run settings v3_run_header records, each a step
+// param (empty allowed) a checker reads and no other step records.
+var runHeaderFields = []string{"product_loop_interval"}
+
+// runHeaderOptional are the settings recorded only when a step gives them:
+// deviation, the scenario's declared departure from the product's normal
+// setup that a reader of the result must see (T8's single-host relay: the
+// holder-host identity check not exercised); variant and gen_seed, a T8
+// loss run's draw (loss_kill or loss_live) and the seed it came from;
+// tls_fingerprints, the sha256 fingerprints of a mutual-TLS run's
+// certificates (never a key); scale_pattern and build_tags, a V0 scale run's
+// data pattern (zero or perchunk) and the go build tags its product
+// binaries were built with (a lab-only tag lifts product limits);
+// product_sha and runner_sha, the builds of record: the product commit the
+// run's binaries were built from and the runner checkout's commit, each a
+// lowercase hex commit id (7 to 64 digits, as git prints it) or refused.
+// upgrade_cell, the v1.1 upgrade scenario's cell, from which UP reads which
+// rows the run exercises (rolling, finalize: the format gate's).
+var runHeaderOptional = []string{"deviation", "variant", "gen_seed", "tls_fingerprints", "scale_pattern", "build_tags", "product_sha", "runner_sha", "upgrade_cell"}
+
+// runHeaderGiven are the settings recorded whenever a step gives the param,
+// empty included: upgrade_back, the v1.1 upgrade scenario's back cell, where
+// "" declares a run with no back cell (gate row 2), so UP reads the back
+// cell's items as not applicable rather than unexercised.
+var runHeaderGiven = []string{"upgrade_back"}
+
+// runHeaderSHAs are the optional fields that must be a commit id when set.
+var runHeaderSHAs = map[string]bool{"product_sha": true, "runner_sha": true}
+
+// commitID is a git commit id as git prints it (an abbreviated one too).
+var commitID = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+
+// The master's clock against the runner's (the architect's ruling on a
+// forced move's lost range, whose end is a master-clock time compared with
+// acknowledgments the runner stamps): master_same_host, "true" when the
+// master runs on the runner's host (one clock: compared directly), "false"
+// when not; then master_clock_offset_ns (the master's clock minus the
+// runner's, measured) and master_clock_offset_err_ns (its uncertainty, at
+// least 0). Recorded typed (a bool, integers) when a step gives them; a
+// value that does not parse refuses the step.
+var runHeaderClock = []string{"master_same_host", "master_clock_offset_ns", "master_clock_offset_err_ns"}
+
+// v3RunHeader writes one observe record run_header: the run's settings a
+// checker reads from the history alone. product_loop_interval is the
+// master's --lifecycle-product-loop-interval, empty when the loop is off
+// (the v1.0.0 standalone default); the unknown-cut placement reads it to
+// tell the product moving a volume itself (loop on) from a holder changed
+// unasked (loop off). It calls no product command. Each field is a
+// required param: a step that leaves one out is refused, not defaulted.
+func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+	if actx.History == nil {
+		return nil, fmt.Errorf("v3_run_header: no history (a run bundle is needed)")
+	}
+	res := map[string]any{}
+	for _, k := range runHeaderFields {
+		v, ok := act.Params[k]
+		if !ok {
+			return nil, fmt.Errorf("v3_run_header: param %s is required (empty: off)", k)
+		}
+		res[k] = v
+	}
+	for _, k := range runHeaderOptional {
+		if v := act.Params[k]; v != "" {
+			if runHeaderSHAs[k] && !commitID.MatchString(v) {
+				return nil, fmt.Errorf("v3_run_header: %s %q is not a commit id (7 to 64 lowercase hex digits)", k, v)
+			}
+			res[k] = v
+		}
+	}
+	for _, k := range runHeaderGiven {
+		if v, ok := act.Params[k]; ok {
+			res[k] = v
+		}
+	}
+	for _, k := range runHeaderClock {
+		v := strings.TrimSpace(act.Params[k])
+		if v == "" {
+			continue
+		}
+		if k == "master_same_host" {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return nil, fmt.Errorf("v3_run_header: %s %q is not true or false", k, v)
+			}
+			res[k] = b
+			continue
+		}
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || (k == "master_clock_offset_err_ns" && n < 0) {
+			return nil, fmt.Errorf("v3_run_header: %s %q is not an integer (ns; the uncertainty at least 0)", k, v)
+		}
+		res[k] = n
+	}
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: res}); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}

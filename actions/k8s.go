@@ -2,6 +2,7 @@ package actions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -20,29 +21,63 @@ func getK8sNode(ctx context.Context, actx *tr.ActionContext, nodeName string) (*
 	if err != nil {
 		return nil, "", err
 	}
+	kctl, _ := kubectlOn(actx, nodeName, func(cmd string) (int, error) {
+		_, _, code, err := node.Run(ctx, cmd)
+		return code, err
+	})
+	return node, kctl, nil
+}
 
+// getK8sProbe is getK8sNode for a wait handler's probes (probeNode): its
+// discovery runs as the handler's probes (p, runWithin), and a discovery
+// that within ended is errWithinEnded, never cached.
+func getK8sProbe(p *prober, actx *tr.ActionContext, nodeName string) (probeRunner, string, error) {
+	node, err := probeNode(actx, nodeName)
+	if err != nil {
+		return nil, "", err
+	}
+	kctl, err := kubectlOn(actx, nodeName, func(cmd string) (int, error) {
+		_, _, code, err := runWithin(p, node, cmd)
+		return code, err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return node, kctl, nil
+}
+
+// kubectlOn is the node's kubectl command, found once and cached; run is
+// one discovery command (its exit code). A run that ends with
+// errWithinEnded ends the discovery: nothing is cached.
+func kubectlOn(actx *tr.ActionContext, nodeName string, run func(cmd string) (int, error)) (string, error) {
 	cacheKey := "__kubectl_" + nodeName
 	if cached := actx.Vars[cacheKey]; cached != "" {
-		return node, cached, nil
+		return cached, nil
 	}
 
 	// Try kubectl first.
-	_, _, code, _ := node.Run(ctx, "which kubectl 2>/dev/null")
+	code, err := run("which kubectl 2>/dev/null")
+	if errors.Is(err, errWithinEnded) {
+		return "", err
+	}
 	if code == 0 {
 		actx.Vars[cacheKey] = "kubectl"
-		return node, "kubectl", nil
+		return "kubectl", nil
 	}
 
 	// Try k3s kubectl (needs sudo on most installs).
-	_, _, code, _ = node.Run(ctx, "sudo k3s kubectl version --client 2>/dev/null")
+	code, err = run("sudo k3s kubectl version --client 2>/dev/null")
+	if errors.Is(err, errWithinEnded) {
+		return "", err
+	}
 	if code == 0 {
 		actx.Vars[cacheKey] = "sudo k3s kubectl"
-		return node, "sudo k3s kubectl", nil
+		return "sudo k3s kubectl", nil
 	}
 
 	// Fallback.
 	actx.Vars[cacheKey] = "kubectl"
-	return node, "kubectl", nil
+	return "kubectl", nil
 }
 
 // RegisterK8sActions registers Kubernetes/operator actions.
@@ -156,10 +191,10 @@ func kubectlGetField(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 // kubectlWaitCondition waits for a condition on a resource.
 // Params: resource, condition (e.g. "CSIReady=True"), namespace (optional),
 //
-//	timeout (e.g. "5m", default "2m")
+//	within (its own give-up, e.g. "5m", default "2m")
 //
 // Uses jsonpath polling since K8s custom conditions aren't supported by `kubectl wait`.
-func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	resource := act.Params["resource"]
 	if resource == "" {
 		return nil, fmt.Errorf("kubectl_wait_condition: resource param required")
@@ -169,7 +204,22 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 		return nil, fmt.Errorf("kubectl_wait_condition: condition param required")
 	}
 
-	node, kctl, err := getK8sNode(ctx, actx, act.Node)
+	timeout, err := withinParam("kubectl_wait_condition", act, 2*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("kubectl_wait_condition: %w", err)
+	}
+	// The within clock starts before kubectl's discovery, which runs under
+	// it like every probe.
+	p := newProber(ctx, timeout)
+	defer p.finish("kubectl_wait_condition", &res, &rerr)
+	wctx := p.ctx
+	node, kctl, err := getK8sProbe(p, actx, act.Node)
+	if errors.Is(err, errWithinEnded) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("kubectl_wait_condition: gave up after %s (within) in kubectl's discovery", timeout)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_wait_condition: %w", err)
 	}
@@ -180,13 +230,6 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 	}
 	condType := parts[0]
 	condExpected := parts[1]
-
-	timeout := 2 * time.Minute
-	if t := act.Params["timeout"]; t != "" {
-		if d, parseErr := time.ParseDuration(t); parseErr == nil {
-			timeout = d
-		}
-	}
 
 	// Use \" inside JSONpath so the outer single-quoted shell wrapper doesn't
 	// collapse against inner single quotes (which would yield invalid JSONpath
@@ -199,23 +242,25 @@ func kubectlWaitCondition(ctx context.Context, actx *tr.ActionContext, act tr.Ac
 
 	cmd := fmt.Sprintf("%s get %s%s -o jsonpath='%s'", kctl, resource, nsFlag, jsonpath)
 
-	deadline := time.Now().Add(timeout)
+	// Every probe runs under within (runWithin): a kubectl still running
+	// when within ends is abandoned, its answer never the condition.
+	value := ""
 	for {
-		stdout, _, code, _ := node.Run(ctx, cmd)
-		value := strings.TrimSpace(stdout)
-		if code == 0 && value == condExpected {
+		stdout, _, code, err := runWithin(p, node, cmd)
+		if err == nil && code == 0 && strings.TrimSpace(stdout) == condExpected {
 			actx.Log("  condition %s=%s met", condType, condExpected)
-			return map[string]string{"value": value}, nil
+			return map[string]string{"value": condExpected}, nil
 		}
-
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("kubectl_wait_condition: timeout waiting for %s=%s on %s (last value: %q)",
-				condType, condExpected, resource, value)
+		if err == nil {
+			value = strings.TrimSpace(stdout)
 		}
-
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("kubectl_wait_condition: gave up after %s (within) waiting for %s=%s on %s (last value: %q)",
+				timeout, condType, condExpected, resource, value)
 		case <-time.After(3 * time.Second):
 		}
 	}
@@ -342,29 +387,48 @@ func kubectlLogs(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 }
 
 // kubectlRolloutStatus waits for a rollout to complete.
-// Params: resource, namespace (optional), timeout (default "5m")
-func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+// Params: resource, namespace (optional), within (its own give-up, kubectl's --timeout; default "5m")
+func kubectlRolloutStatus(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	resource := act.Params["resource"]
 	if resource == "" {
 		return nil, fmt.Errorf("kubectl_rollout_status: resource param required")
 	}
 
-	node, kctl, err := getK8sNode(ctx, actx, act.Node)
+	// within is kubectl's own --timeout too: validated first, never 0
+	// (kubectl's unbounded watch).
+	within, err := withinParam("kubectl_rollout_status", act, 5*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
+	}
+	// The within clock starts before kubectl's discovery, which runs under
+	// it like the rollout probe.
+	p := newProber(ctx, within)
+	defer p.finish("kubectl_rollout_status", &res, &rerr)
+	node, kctl, err := getK8sProbe(p, actx, act.Node)
+	if errors.Is(err, errWithinEnded) {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("kubectl_rollout_status: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("kubectl_rollout_status: gave up after %s (within) in kubectl's discovery", within)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kubectl_rollout_status: %w", err)
 	}
 
-	timeout := act.Params["timeout"]
-	if timeout == "" {
-		timeout = "5m"
-	}
-
-	cmd := fmt.Sprintf("%s rollout status %s --timeout=%s", kctl, resource, timeout)
+	cmd := fmt.Sprintf("%s rollout status %s --timeout=%s", kctl, resource, within)
 	if ns := act.Params["namespace"]; ns != "" {
 		cmd += fmt.Sprintf(" -n %s", ns)
 	}
 
-	stdout, stderr, code, err := node.Run(ctx, cmd)
+	// The probe runs under within too (runWithin): kubectl's own --timeout
+	// is within, and an answer after it is never a rollout.
+	stdout, stderr, code, err := runWithin(p, node, cmd)
+	if errors.Is(err, errWithinEnded) {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("kubectl_rollout_status: %w", ctx.Err())
+		}
+		return nil, fmt.Errorf("kubectl_rollout_status: gave up after %s (within)", within)
+	}
 	if err != nil || code != 0 {
 		return nil, fmt.Errorf("kubectl_rollout_status: code=%d stderr=%s err=%v", code, stderr, err)
 	}

@@ -89,7 +89,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
   - name: record-primary-before
     actions:
@@ -158,7 +159,8 @@ phases:
       # Wait for volume servers to re-register via heartbeat.
       - action: wait_block_servers
         count: "2"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
 
       # Give time for block volume re-registration via heartbeat.
       - action: sleep

@@ -95,7 +95,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 15s
+        within: 15s
+        timeout: 30s
 
   - name: wal_pressure
     actions:
@@ -130,7 +131,8 @@ phases:
       - action: wait_role
         target: replica
         role: primary
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: verify
     actions:

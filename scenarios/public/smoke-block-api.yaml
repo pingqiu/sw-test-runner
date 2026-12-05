@@ -37,7 +37,8 @@ phases:
       - action: wait_cluster_ready
         node: node
         master_url: "http://localhost:9501"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
       - action: start_weed_volume
         node: node
         port: "18301"
@@ -54,7 +55,8 @@ phases:
         save_as: vs2_pid
       - action: wait_block_servers
         count: "2"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
 
   - name: block_lifecycle
     actions:

@@ -112,7 +112,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 60s
+        within: 60s
+        timeout: 90s
 
       # Write checkpoint at known offset
       - action: dd_write
@@ -163,7 +164,8 @@ phases:
 
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: 120s
+        within: 120s
+        timeout: 3m
 
       - action: grep_log
         node: m01
