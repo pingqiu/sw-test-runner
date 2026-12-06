@@ -23,6 +23,7 @@ import (
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/childcg"
+	"github.com/pingqiu/sw-test-runner/infra"
 )
 
 // Review round 3, red controls on the kernel: each needs a delegated
@@ -755,5 +756,139 @@ func TestCgroupToolLeafEndsWithItsToolOnTheKernel(t *testing.T) {
 	}
 	if err := cgroupEscapes(hh, d, nil); err != nil {
 		t.Fatalf("the census after the tool's end: %v", err)
+	}
+}
+
+// kernelRunStarted is a started run on the kernel for a control: the
+// runner (the test binary) in D/supervisor and tool leaves adopted. Its
+// cleanup clears the adoption, moves the test binary back, and ends D's
+// tree. Without a delegated subtree it skips (fails under
+// REQUIRE_CGROUP_DELEGATION=1).
+func kernelRunStarted(t *testing.T) (cgroupOS, string, string) {
+	t.Helper()
+	tmp := t.TempDir() // first: removed after the tree's kill
+	h := newCgroupHost()
+	self, err := cgroupPrecheck(h)
+	if err != nil {
+		if os.Getenv("REQUIRE_CGROUP_DELEGATION") == "1" {
+			t.Fatalf("no delegated cgroup v2 subtree (REQUIRE_CGROUP_DELEGATION=1): %v", err)
+		}
+		t.Skipf("no delegated cgroup v2 subtree: %v", err)
+	}
+	var hh cgroupOS = h
+	if !h.IsRoot() {
+		hh = holdersReadable{h}
+	}
+	d := ""
+	t.Cleanup(func() {
+		childcg.Clear()
+		if err := os.WriteFile(self+"/cgroup.procs", []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+			failStop(t.Name(), "moving the test binary back: "+err.Error())
+		}
+		if d != "" {
+			cgroupLiveClear(d)
+			endTree(t.Name(), d)
+		}
+	})
+	d, err = cgroupStart(hh, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hh, d, tmp
+}
+
+// nodeRun is one node adapter call's answer.
+type nodeRun struct {
+	out, errOut string
+	code        int
+	err         error
+}
+
+// runNodeBounded calls the node's Run in a goroutine and fails the control
+// when it does not return within the bound.
+func runNodeBounded(t *testing.T, name string, n *infra.Node, ctx context.Context, cmd string, bound time.Duration) nodeRun {
+	t.Helper()
+	done := make(chan nodeRun, 1)
+	go func() {
+		var r nodeRun
+		r.out, r.errOut, r.code, r.err = n.Run(ctx, cmd)
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		return r
+	case <-time.After(bound):
+		t.Fatalf("%s: the call did not return within %v: an orphan holds its output pipes and the leaf's end is never reached", name, bound)
+		return nodeRun{}
+	}
+}
+
+// Review round 6 (finding 1), red control on the kernel: a command run
+// through the native and the local node adapters (captured output) leaves
+// a background orphan holding its output pipes and exits 0. The call
+// returns within a bound with the command's whole output: the leader's
+// exit is seen without reaping it, the leaf is ended (the orphan killed,
+// its pipe ends closed), then the wait reaps and joins the copies.
+func TestCgroupToolOrphanHoldingPipesOnTheKernel(t *testing.T) {
+	_, d, tmp := kernelRunStarted(t)
+	for _, c := range []struct {
+		name string
+		node *infra.Node
+	}{{"native", &infra.Node{IsNative: true}}, {"local", &infra.Node{IsLocal: true}}} {
+		pidFile := tmp + "/" + c.name + ".orphan"
+		r := runNodeBounded(t, c.name, c.node, context.Background(), `sleep 300 & echo $! > "`+pidFile+`"; echo hi; exit 0`, 30*time.Second)
+		if r.err != nil || r.code != 0 || r.out != "hi\n" {
+			t.Fatalf("%s: out %q, code %d, error %v", c.name, r.out, r.code, r.err)
+		}
+		orphan := readPid(t, pidFile)
+		if ofd, err := unix.PidfdOpen(orphan, 0); err == nil {
+			exited := pidfdExited(ofd, 5*time.Second)
+			unix.Close(ofd)
+			if !exited {
+				t.Fatalf("%s: the orphan %d survived the command's end", c.name, orphan)
+			}
+		}
+		if live := cgroupLiveBelow(d); len(live) != 0 {
+			t.Fatalf("%s: leaves left live after the command: %v", c.name, live)
+		}
+	}
+}
+
+// Review round 6 (finding 1), the cancelled-caller twin on the kernel: the
+// caller's context ends while the leader runs and an orphan holds the
+// pipes. The leader is killed by the context, then the leaf is ended,
+// then the wait: the call returns within a bound with the context's error.
+func TestCgroupToolOrphanAfterCancelOnTheKernel(t *testing.T) {
+	_, d, tmp := kernelRunStarted(t)
+	for _, c := range []struct {
+		name string
+		node *infra.Node
+	}{{"native", &infra.Node{IsNative: true}}, {"local", &infra.Node{IsLocal: true}}} {
+		pidFile := tmp + "/" + c.name + ".orphan"
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+				if b, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(b))) > 0 {
+					break
+				}
+			}
+			cancel()
+		}()
+		r := runNodeBounded(t, c.name, c.node, ctx, `sleep 300 & echo $! > "`+pidFile+`"; exec sleep 300`, 30*time.Second)
+		cancel()
+		if !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("%s: code %d, error %v; want the context's error", c.name, r.code, r.err)
+		}
+		orphan := readPid(t, pidFile)
+		if ofd, err := unix.PidfdOpen(orphan, 0); err == nil {
+			exited := pidfdExited(ofd, 5*time.Second)
+			unix.Close(ofd)
+			if !exited {
+				t.Fatalf("%s: the orphan %d survived the cancelled command's end", c.name, orphan)
+			}
+		}
+		if live := cgroupLiveBelow(d); len(live) != 0 {
+			t.Fatalf("%s: leaves left live after the command: %v", c.name, live)
+		}
 	}
 }
