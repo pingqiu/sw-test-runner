@@ -543,7 +543,7 @@ func (r *Retry) matched(detail string) (RerunAnswer, bool) {
 
 // UnsettledPrefix begins the detail of a step whose reruns ended on an
 // OpenIfUnsettled answer (its outcome is unknown).
-const UnsettledPrefix = "reservation state open (the reruns ended on an answer that does not say whether an earlier attempt changed it): "
+const UnsettledPrefix = "state open (the attempts ended on an answer that does not say whether an attempt changed the subject): "
 
 // ExpectedRefusalRetry names the bool param that lets a step declaring
 // expect=refused rerun through the same answer (a refusal that is not the
@@ -1628,9 +1628,7 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 		end = "guard"
 	}
 	if end != "" {
-		if m, _ := r.matched(out["detail"]); m.OpenIfUnsettled && out["value"] == tr.OutcomeRefused {
-			out["value"], out["detail"] = tr.OutcomeUnknown, UnsettledPrefix+out["detail"]
-		}
+		x.Unsettled(name, out)
 		return false, 0, end
 	}
 	pause := time.Duration(r.EverySeconds) * time.Second
@@ -1641,6 +1639,21 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 		return false, pause, "place"
 	}
 	return true, pause, ""
+}
+
+// Unsettled is called on every exit of a step's attempts without a settling
+// answer (the count, the guard, a cancellation in the pause): a last answer
+// that is a rerun answer declared open_if_unsettled turns the step's outcome
+// in out to unknown, its detail prefixed with why. Any other answer is left
+// as it is.
+func (x *Executor) Unsettled(name string, out map[string]string) {
+	a := x.action(name)
+	if a == nil || a.Retry == nil || out["value"] != tr.OutcomeRefused {
+		return
+	}
+	if m, ok := a.Retry.matched(out["detail"]); ok && m.OpenIfUnsettled {
+		out["value"], out["detail"] = tr.OutcomeUnknown, UnsettledPrefix+out["detail"]
+	}
 }
 
 // Placeable says whether an unknown of action name can be placed by an
@@ -1768,7 +1781,9 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		if errCode != "" {
 			res["code"] = errCode // the body's typed code: a checker reads it, never the detail's text
 		}
-		if effect != nil {
+		if effect != nil && out == tr.OutcomeRefused {
+			res["effect_maybe"] = effect // a refusal whose effect the answer leaves open
+		} else if effect != nil {
 			res["effect"] = effect
 		}
 		if out == tr.OutcomeOK && len(d.ResultOK) > 0 {
@@ -1956,7 +1971,7 @@ func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (
 		return tr.OutcomeUnknown, "", fmt.Sprintf("exit %d without an error body", code), nil
 	}
 	out, effect := lookup(action, path, e.Code, e.Message)
-	if out != tr.OutcomeRefusedEffect {
+	if out != tr.OutcomeRefusedEffect && out != tr.OutcomeRefused {
 		effect = nil
 	}
 	return out, e.Code, e.Code + ": " + e.Message, effect

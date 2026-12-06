@@ -232,6 +232,13 @@ type Rerunner interface {
 	Place(action string, params map[string]string, before, after map[string]any) (outcome, why string, ok bool)
 }
 
+// Unsettler is an optional part of a driver: Attempts calls Unsettled when a
+// rerun request ends without a settling answer outside Rerun (a cancellation
+// in the pause), so the driver can mark an answer that leaves the state open.
+type Unsettler interface {
+	Unsettled(action string, out map[string]string)
+}
+
 // Model is the product's side of proposing: its state, preconditions and
 // effects, and its coverage cells.
 type Model interface {

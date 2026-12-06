@@ -132,6 +132,10 @@ func Attempts(ctx context.Context, actx *tr.ActionContext, h tr.ActionHandlerFun
 		}
 		select {
 		case <-ctx.Done():
+			// No settling answer: the driver may leave the state open.
+			if u, ok := rr.(Unsettler); ok {
+				u.Unsettled(act.Action, out)
+			}
 			return out, n, nil
 		case <-time.After(pause):
 		}

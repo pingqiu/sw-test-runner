@@ -71,7 +71,7 @@ func TestDeclaredDeleteDatedBarrierUnsettledIsUnknown(t *testing.T) {
 	if len(r.calls) != 41 || r.ret["value"] != tr.OutcomeUnknown || !strings.Contains(r.ret["detail"], "retry the same --request-id after") {
 		t.Fatalf("dated barrier to the last attempt: %d calls, %v", len(r.calls), r.ret)
 	}
-	if !strings.Contains(r.ret["detail"], "reservation state open") {
+	if !strings.Contains(r.ret["detail"], "state open") {
 		t.Errorf("the unknown does not say why: %q", r.ret["detail"])
 	}
 	sentinel := chunkErr("not_admitted", "layout: delete reservation: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = reserve volume deletion: workspace: deletion refused before persistence: workspace delete: live until T")
@@ -139,7 +139,7 @@ func TestDeclaredDeleteDatedAttemptCarriesTheReservationMaybe(t *testing.T) {
 		}
 		m, _ := rec.Result["effect_maybe"].(map[string]any)
 		to, _ := m["to"].(map[string]any)
-		if m["part"] != "workspace" || to["stderr_contains"] != "workspace: volume is being deleted" || m["cite"] == nil {
+		if m["part"] != "workspace" || to["stderr_contains"] != "volume is being deleted" || m["cite"] == nil {
 			t.Fatalf("the dated refusal carries no reservation maybe: %v", rec.Result)
 		}
 		maybes++

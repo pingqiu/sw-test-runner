@@ -61,6 +61,12 @@ func (m *blockModel) Rerun(action string, params map[string]string, n int, since
 	return blockActions.Rerun(action, params, n, since, out)
 }
 
+// Unsettled marks a rerun request that ended without a settling answer (a
+// cancellation in the pause) as the declaration says.
+func (m *blockModel) Unsettled(action string, out map[string]string) {
+	blockActions.Unsettled(action, out)
+}
+
 func (m *blockModel) Placeable(action string) bool { return blockActions.Placeable(action) }
 
 func (m *blockModel) Place(action string, params map[string]string, before, after map[string]any) (string, string, bool) {
