@@ -704,7 +704,7 @@ func v3OpSnapshot(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 			cmd += " --timeout " + e.cutTimeout
 		}
 		bound, _ := time.ParseDuration(e.cutTimeout)
-		return snapshotReplay(func() (string, int, error) {
+		return snapshotReplay(ctx, func(ctx context.Context) (string, int, error) {
 			stdout, _, code, err := node.Run(ctx, e.withProgress(cmd))
 			return stdout, code, err
 		}, v.Name+"-"+name, bound, snapshotReplayPause)
@@ -714,6 +714,9 @@ func v3OpSnapshot(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 // snapshotReplayPause is the wait before each replay of a snapshot whose
 // outcome the CLI lost sight of.
 var snapshotReplayPause = 5 * time.Second
+
+// snapshotReplayNow is the clock of the replay bound; tests replace it.
+var snapshotReplayNow = time.Now
 
 // snapshotReplay runs a snapshot command and maps its answer. When the CLI
 // loses sight of an admitted snapshot (one status read failed), it answers
@@ -728,14 +731,14 @@ var snapshotReplayPause = 5 * time.Second
 // incarnation is finishing; retry the same request ID", retryable on the same
 // id but reachable only when the operation's record is gone while its job is
 // still queued (core/host/volume/snapshot_operation.go).
-func snapshotReplay(run func() (string, int, error), requestID string, bound, pause time.Duration) (string, map[string]any) {
+func snapshotReplay(ctx context.Context, run func(context.Context) (string, int, error), requestID string, bound, pause time.Duration) (string, map[string]any) {
 	lostSight := func(outcome string, res map[string]any) bool {
 		d, _ := res["detail"].(string)
 		return outcome == tr.OutcomeUnknown && strings.HasPrefix(d, "outcome_unknown: ") &&
 			strings.Contains(d, "retry with --request-id "+requestID+" against the original status address")
 	}
 	once := func() (string, map[string]any) {
-		stdout, code, err := run()
+		stdout, code, err := run(ctx)
 		if err != nil {
 			return fail(err.Error())
 		}
