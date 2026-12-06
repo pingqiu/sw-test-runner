@@ -724,6 +724,10 @@ var snapshotReplayPause = 5 * time.Second
 // replayed, the same command after pause, until another answer or until bound
 // (the CLI's own --timeout; zero: no replay) has passed since the first run.
 // The result records the replays, their time and the first unknown.
+// Not replayed, so it ends the step: the holder's operation_capacity "previous
+// incarnation is finishing; retry the same request ID", retryable on the same
+// id but reachable only when the operation's record is gone while its job is
+// still queued (core/host/volume/snapshot_operation.go).
 func snapshotReplay(run func() (string, int, error), requestID string, bound, pause time.Duration) (string, map[string]any) {
 	lostSight := func(outcome string, res map[string]any) bool {
 		d, _ := res["detail"].(string)
