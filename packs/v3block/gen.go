@@ -72,8 +72,13 @@ import (
 // so the names in play stay at the pool's size while a spare is left;
 // with spares, "create a deleted name" is offered on the pool's size of
 // names deleted last; the header records the spares. A run without spares
-// proposes what m1-gen/11 did.
-const GenVersion = "m1-gen/12"
+// proposes what m1-gen/11 did. m1-gen/13: restore dependents (the
+// RestoreTarget model's AddDep, OpTomb, OpRelease): a restore target's
+// delete leaves its source's dependent pending, the release of the target
+// from the source is owed at once (forced "release"), and until it
+// answers ok neither the source nor that snapshot is deleted (and the
+// source is not moved).
+const GenVersion = "m1-gen/13"
 
 // GenVersionFaults is the generator version recorded in the header when a
 // fault schedule is active; a run without faults keeps GenVersion, so an M1
@@ -89,8 +94,8 @@ const GenVersion = "m1-gen/12"
 // each with its target operation forced (TargetOp), and the follow-ups of
 // the store pause (AfterStorePause). m2-gen/11: as m1-gen/10. m2-gen/12: as
 // m1-gen/11. m2-gen/13: as m1-gen/12 (the fault schedule is drawn as
-// before: a spare draws nothing).
-const GenVersionFaults = "m2-gen/13"
+// before: a spare draws nothing). m2-gen/14: as m1-gen/13.
+const GenVersionFaults = "m2-gen/14"
 
 //go:embed product/operations.json
 var operationsJSON []byte
@@ -171,6 +176,28 @@ var (
 // placed on: its first host (the spec's placements name v.Hosts[0]; ops.go,
 // volset.go). A move takes a volume to the other one.
 const placementHost = 0
+
+// free says no restore target depends on v: none live (targets), none
+// whose delete may have left its dependent (pending). The product refuses
+// a volume's delete while a snapshot of it has a dependent
+// (snapshot_has_dependents; RestoreTarget.AddDep).
+func (m *blockModel) free(v *genVol) bool {
+	return len(v.targets) == 0 && len(m.depPending[v.name]) == 0
+}
+
+// snapFree says no restore target depends on snapshot s of v, live or
+// pending its release.
+func (m *blockModel) snapFree(v *genVol, s string) bool {
+	if v.targets[s] != "" {
+		return false
+	}
+	for _, sn := range m.depPending[v.name] {
+		if sn == s {
+			return false
+		}
+	}
+	return true
+}
 
 // burnt says a name can never be created or restored into again.
 func burnt(state string) bool {
@@ -304,6 +331,15 @@ type blockModel struct {
 	slots     []string
 	announced []randomrun.Announcement
 
+	// depPending: the restore dependents a deleted target may have left on its
+	// source (source -> target -> snapshot), until the release answers ok
+	// (RestoreTarget.OpRelease). The product's delete of a target
+	// (RestoreTarget.OpTomb) releases a source only while the target's
+	// roots still name its chunks (chunkstore DeleteVolume: foreignOwners),
+	// which the shadow cannot be sure of: the source's delete, and the
+	// delete of that snapshot, wait for the release.
+	depPending map[string]map[string]string
+
 	// The store's capacity (storeCapacity): the floor of its filesystem's
 	// free GiB, and the reason the run stops ("" while it goes on).
 	storeFloor      float64
@@ -343,6 +379,7 @@ func (m *blockModel) Begin(pool []string, faults bool) error {
 	m.faulty, m.vols, m.order, m.pairReady = faults, map[string]*genVol{}, nil, map[string]int{}
 	m.clock, m.lastW, m.c3, m.wins = 0, map[string]map[int]wrote{}, map[string]*c3Pair{}, nil
 	m.nextSpare, m.poolSize, m.gone, m.deleted = 0, len(pool), map[string]bool{}, nil
+	m.depPending = map[string]map[string]string{}
 	m.slots, m.announced = slices.Clone(pool), nil
 	for k, n := range pool {
 		m.addName(n)
@@ -570,7 +607,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			if !v.held[v.host] {
 				add(op("v3_op_attach", n, "host", strconv.Itoa(v.host)))
 			}
-			if len(v.targets) == 0 {
+			if m.free(v) {
 				add(op("v3_op_delete", n))
 			}
 		case stStopped, stReserved:
@@ -582,7 +619,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			// After a stop the lease horizon refuses a delete first
 			// (VL:409-411): it is proposed once an observation shows the
 			// lease expired (a reserved volume is past it).
-			if len(v.targets) == 0 && (v.state == stReserved || v.leaseLapsed) {
+			if m.free(v) && (v.state == stReserved || v.leaseLapsed) {
 				add(op("v3_op_delete", n))
 			}
 		case stMoved:
@@ -592,7 +629,9 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			if !v.held[v.host] {
 				add(op("v3_op_attach", n, "host", strconv.Itoa(v.host)))
 			}
-			add(op("v3_op_delete", n))
+			if m.free(v) {
+				add(op("v3_op_delete", n))
+			}
 		case stServing:
 			if !v.fenced {
 				// The set-aside target stays unwritten until its release
@@ -622,7 +661,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				add(op("v3_op_snapshot", n, "name", fmt.Sprintf("%s-s%d", n, v.snapSeq+1)))
 			}
 			for _, s := range v.snaps {
-				if v.targets[s] == "" {
+				if m.snapFree(v, s) {
 					add(op("v3_op_snapshot_delete", n, "name", s))
 					// A snapshot of a restore target names its source's chunks
 					// and cannot be restored (SD:688, SD:693).
@@ -642,7 +681,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 				break // stays where its unknown writes left it until they are resolved
 			}
 			add(op("v3_op_stop", n))
-			if v.source == "" && len(v.targets) == 0 {
+			if v.source == "" && m.free(v) {
 				add(op("v3_op_move", n))
 			}
 		}
@@ -885,6 +924,16 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 			return
 		}
 	}
+	if o.Action == "v3_op_release" && o.Negative == "" {
+		// The release of a deleted target from its source's dependents
+		// (RestoreTarget.OpRelease) changes only those dependents: answered
+		// ok the dependent is gone; any other answer leaves it pending (the
+		// source's delete waits for it, over-protecting).
+		if outcome == tr.OutcomeOK {
+			delete(m.depPending[o.Volume], o.Params["target_volume"])
+		}
+		return
+	}
 	if outcome == tr.OutcomeRefusedEffect {
 		// A refusal with an effect the shadow does not model: it cannot say
 		// what changed, so the volumes leave the run, as for unknown.
@@ -971,10 +1020,23 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	case "v3_op_delete":
 		v.state = stDeleted
 		if v.source != "" {
+			// RestoreTarget.OpTomb: the target is gone, but its source's
+			// dependent may stay (the delete releases only a source the
+			// target's roots still name chunks of): it is pending, and the
+			// release (RestoreTarget.OpRelease) is owed now, as the
+			// scenario's own sequence runs it (delete the target, then
+			// release it from its source).
 			src := m.vols[v.source]
 			for s, t := range src.targets {
 				if t == v.name {
 					delete(src.targets, s)
+					if m.depPending[src.name] == nil {
+						m.depPending[src.name] = map[string]string{}
+					}
+					m.depPending[src.name][v.name] = s
+					rel := op("v3_op_release", src.name, "target_volume", v.name)
+					rel.Forced = "release"
+					m.due = append(m.due, rel)
 				}
 			}
 		}
@@ -1069,6 +1131,19 @@ func (m *blockModel) dueState(o GenOp) string {
 		return "wait" // its volume is on the cut host: after the uncut's heal
 	}
 	v := m.vols[o.Volume]
+	if o.Action == "v3_op_release" {
+		// The release writes the source's HEAD, not through its holder: it
+		// runs whatever the holder's state, waits while the source is not
+		// settled, and is dropped when the source left the run (its
+		// dependent then stays pending: nothing deletes the source).
+		switch {
+		case v == nil || v.state == stUnknown || v.state == stDeleted || m.depPending[v.name][o.Params["target_volume"]] == "":
+			return "drop"
+		case v.state == stUnsettled:
+			return "wait"
+		}
+		return "go"
+	}
 	if o.Action == "v3_op_attach" {
 		src := m.vols[v.source]
 		switch {
@@ -1332,13 +1407,13 @@ func (m *blockModel) Tail() (GenOp, bool) {
 		case 0:
 			t.stage = 1
 			if n := m.firstName(func(v *genVol) bool {
-				return v.state == stCreated && !v.held[0] && !v.held[1] && len(v.targets) == 0 && v.source == ""
+				return v.state == stCreated && !v.held[0] && !v.held[1] && m.free(v) && v.source == ""
 			}); n != "" {
 				t.deleted = append(t.deleted, n)
 				return op("v3_op_delete", n), true
 			}
 		case 1:
-			stopped := func(v *genVol) bool { return v.state == stStopped && len(v.targets) == 0 }
+			stopped := func(v *genVol) bool { return v.state == stStopped && m.free(v) }
 			if n := m.firstName(func(v *genVol) bool { return stopped(v) && v.leaseLapsed }); n != "" {
 				t.stage = 3
 				t.deleted = append(t.deleted, n)

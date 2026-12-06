@@ -29,6 +29,16 @@ type fakeProduct struct {
 	// and keeps each volume's blocks as a correct product would, so the
 	// data checkers can judge the history (c3_reach_test.go).
 	content *blockStore
+	// dependents: the product's restore dependents (RestoreTarget): a
+	// restore answered ok adds its target to the source snapshot's
+	// dependents (AddDep); a delete of the source, or a snapshot_delete of
+	// that snapshot, is refused while one lives (snapshot_has_dependents);
+	// the target's delete releases nothing here (the product's delete
+	// releases only the sources the target's roots still name chunks of:
+	// the worst case, a target that names none); the release (OpRelease)
+	// removes it.
+	dependents bool
+	deps       map[string]map[string]string // source -> target -> snapshot
 }
 
 func (f *fakeProduct) install(t *testing.T) {
@@ -55,6 +65,36 @@ func (f *fakeProduct) install(t *testing.T) {
 			if name == f.refusedFor {
 				out = tr.OutcomeRefused
 			}
+			var detail map[string]any
+			if f.dependents {
+				if f.deps == nil {
+					f.deps = map[string]map[string]string{}
+				}
+				v := act.Params["volume"]
+				switch name {
+				case "v3_op_delete":
+					if len(f.deps[v]) > 0 {
+						out, detail = tr.OutcomeRefused, map[string]any{"detail": "snapshot_has_dependents: layout: a snapshot has dependents"}
+					}
+				case "v3_op_snapshot_delete":
+					for _, sn := range f.deps[v] {
+						if sn == act.Params["name"] {
+							out, detail = tr.OutcomeRefused, map[string]any{"detail": "snapshot_has_dependents: layout: a snapshot has dependents"}
+						}
+					}
+				case "v3_op_restore":
+					if out == tr.OutcomeOK {
+						if f.deps[v] == nil {
+							f.deps[v] = map[string]string{}
+						}
+						f.deps[v][act.Params["target_volume"]] = act.Params["snapshot"]
+					}
+				case "v3_op_release":
+					if out == tr.OutcomeOK {
+						delete(f.deps[v], act.Params["target_volume"])
+					}
+				}
+			}
 			verb := strings.TrimPrefix(name, "v3_op_")
 			if name == "v3_op_observe" {
 				// The product past the lease horizon: every observation shows it.
@@ -66,8 +106,12 @@ func (f *fakeProduct) install(t *testing.T) {
 				f.content.record(actx, name, act, out)
 				return map[string]string{"value": out}, nil
 			}
-			seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X." + verb, Verb: verb, Volume: act.Params["volume"]})
-			_ = actx.History.Complete(seq, out, nil)
+			var args map[string]any
+			if f.dependents && act.Params["expect"] != "" {
+				args = map[string]any{"expect": act.Params["expect"]} // as the typed actions record a declared expectation (C0 reads it)
+			}
+			seq, _ := actx.History.Invoke(tr.HistoryRecord{Op: "X." + verb, Verb: verb, Volume: act.Params["volume"], Args: args})
+			_ = actx.History.Complete(seq, out, detail)
 			return map[string]string{"value": out}, nil
 		}
 	}

@@ -7,7 +7,9 @@ package v3block
 // in order: setup_steps once, then rounds rounds of round_steps. A step is
 // `bash SCRIPT NAME`, run from the mount directory under timeout(1) at
 // step_timeout_seconds (timeout ends the step's process group at the
-// bound and kills it sessionKillAfterSeconds later), its output into
+// bound and kills it sessionKillAfterSeconds later), born in a cgroup v2
+// leaf of its own under the run's subtree and ended by that leaf's
+// cgroup.kill whatever ended it (cgroup.go), its output into
 // LOG_DIR/<index>-<name>.log, with MOUNT, WORKSPACE, ROUND (0 in the setup,
 // 1..rounds after) and STEP in its environment, and every env.NAME param of
 // the step. Each step is ONE observe record session_step: a guest command
@@ -166,6 +168,11 @@ var (
 	}
 	sessionRetain = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		return driven("v3_op_retain")(ctx, actx, act)
+	}
+	// sessionObserve is the typed re-read of the volume (its HEAD's snapshot
+	// listing): the declared v3_op_observe.
+	sessionObserve = func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		return driven("v3_op_observe")(ctx, actx, act)
 	}
 	// sessionTicks is the every-mode clock: a tick each d.
 	sessionTicks = func(d time.Duration) (<-chan time.Time, func()) {
@@ -454,9 +461,20 @@ func v3OpSession(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	}
 	actionCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
+	// The guests are born in leaves of the run's subtree D: the runner must
+	// be in D/supervisor (v3_cgroup_start), refused before anything runs.
+	d, err := cgroupRunD(cgroupHost)
+	if err != nil {
+		return nil, fmt.Errorf("v3_op_session: %w", err)
+	}
 	s := &sessionRun{c: c, actx: actx, node: boundedNode{inner: inner, bound: deadline}, counts: map[string]int{}, retired: map[string]int{}, ours: map[string]int{},
-		pending: map[string]string{}, incomplete: map[string]string{}}
-	if _, stderr, code, err := s.node.RunRoot(actionCtx, "mkdir -p "+shellQuote(c.logDir)); err != nil || code != 0 {
+		pending: map[string]string{}, incomplete: map[string]string{}, cg: cgroupHost, d: d, token: cgroupToken()}
+	// The receipts' directory is the runner's own (it writes them before a guest starts).
+	mk := "mkdir -p " + shellQuote(c.logDir+"/groups")
+	if !s.cg.IsRoot() {
+		mk += " && chown " + strconv.Itoa(os.Getuid()) + " " + shellQuote(c.logDir+"/groups")
+	}
+	if _, stderr, code, err := s.node.RunRoot(actionCtx, mk); err != nil || code != 0 {
 		return nil, fmt.Errorf("v3_op_session: mkdir %s: exit %d %v %s", c.logDir, code, err, firstLine(stderr))
 	}
 	if c.mode != sessionNone {
@@ -493,6 +511,12 @@ type sessionRun struct {
 	node runner
 	seq  atomic.Int64 // guest commands started (their log index)
 	wg   sync.WaitGroup
+	// cg is the host the guests are born in, d the run's subtree, token this step's leaf names' token.
+	cg    cgroupOS
+	d     string
+	token string
+	// cancel ends the session's context: a run stop latched by fail.
+	cancel context.CancelFunc
 
 	// policy is the outcome of storing the retention policy ("" when none was stored: keep_last 0, or no checkpoint).
 	policy string
@@ -511,12 +535,16 @@ type sessionRun struct {
 	liveExact bool
 	own       []string // this step's live checkpoints, oldest first
 	// pending are the checkpoints that answered unknown and are not settled,
-	// by why: each keeps its slot in live. Settled only by a typed reading
-	// that names it and keeps it (it landed, and a name lands once); one an
-	// inventory does not name may publish later, and one a retention pass
-	// named and deleted could be made again by a request still in flight:
-	// both stay reserved for the rest of the session.
+	// by why: each keeps its slot in live. Settled by a typed reading that
+	// names it and keeps it (it landed, and a name lands once). An inventory
+	// that does not name it settles nothing (it may publish later); a
+	// retention pass that named and deleted it leaves it reserved. At the
+	// cap, the pending re-read (rereadPending) settles those a complete
+	// listing names (live); absence settles nothing, so one it does not
+	// name stays reserved, as one a retention pass deleted.
 	pending map[string]string
+	// rereadAt is when the last pending re-read began (zero: none yet).
+	rereadAt time.Time
 	// incomplete are the cycles that took no checkpoint (their sync not ok), by name: the sync's answer.
 	incomplete  map[string]string
 	counts      map[string]int // checkpoint outcomes, "skipped", and "capped" (skipped for the snapshot cap)
@@ -525,11 +553,21 @@ type sessionRun struct {
 	err         error // the first failure to record: everything stops
 }
 
+// fail latches the step's first failure: everything stops. A run stop is
+// never hidden behind an earlier failure, and it cancels the session's
+// context at once (a guest in flight is ended by its leaf's teardown);
+// every later product dispatch checks the latch right before it sends.
 func (s *sessionRun) fail(err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.err == nil {
+	var stop *tr.RunStopError
+	isStop := errors.As(err, &stop)
+	if s.err == nil || isStop && !errors.As(s.err, &stop) {
 		s.err = err
+	}
+	cancel := s.cancel
+	s.mu.Unlock()
+	if isStop && cancel != nil {
+		cancel()
 	}
 }
 
@@ -572,34 +610,113 @@ func sessionOutcome(code int, err error, wall, bound time.Duration) (string, str
 
 // guest runs one guest command from the mount under timeout(1) at bound,
 // its output into its log, and records it as one session_step.
+//
+// The command is born in a cgroup v2 leaf of its own under the run's
+// subtree (launch, cgroupRunGuest): the leaf's path and cgroup id are in
+// the command's receipt (LOG_DIR/groups/<index>-<name>.leaf) before it
+// starts. Whatever ended the command (its exit, its bound, the step's
+// context: the run stopped), the step ends the leaf before it returns: its
+// cgroup.kill through the held leaf, populated 0 within the bound, the
+// leaf removed and the receipt marked ended; then the escape census over
+// the run's subtree and the session's mount. The leaf's end is recorded
+// with the step (group). A teardown or census that fails stops the run (a
+// tr.RunStopError, whatever the step's ignore_error, latched before the
+// step returns: the session's context is cancelled and no later dispatch
+// is sent), the step unknown; a failed history record never hides it (it
+// is joined to the stop).
 func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, words []string, bound time.Duration, extra map[string]any) (string, error) {
 	idx, log, cmd := s.command(name, round, words, bound, nil)
 	h := s.actx.History
-	wctx, cancel := context.WithTimeout(ctx, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond)
 	start, wall := h.Now(), time.Now()
-	_, stderr, code, err := s.node.RunRoot(wctx, cmd)
-	end := h.Now()
-	cancel()
-	outcome, detail := sessionOutcome(code, err, time.Duration(end-start), bound)
-	res := map[string]any{"kind": kind, "name": name, "round": round, "index": idx, "outcome": outcome, "exit": code,
-		"start_mono_ns": start, "end_mono_ns": end, "wall_ns": end - start, "timeout_seconds": int(bound / sessionSecond), "log": log}
-	if err != nil {
+	r := s.launch(ctx, idx, name, cmd, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*sessionSecond)
+	end := start + r.Wall.Nanoseconds()
+	if r.Err != nil {
+		end = h.Now()
+	}
+	// A failed teardown or census is latched at once (the session cancelled,
+	// every later dispatch refused), before anything is read or recorded.
+	var stop *tr.RunStopError
+	if r.Stop != nil {
+		stop = &tr.RunStopError{Err: fmt.Errorf("the guest command %s (round %d): %w", name, round, r.Stop)}
+		s.fail(stop)
+		sessionNotify("stop", name)
+	}
+	outcome, detail := sessionOutcome(r.Code, r.Err, time.Duration(end-start), bound)
+	res := map[string]any{"kind": kind, "name": name, "round": round, "index": idx, "outcome": outcome, "exit": r.Code,
+		"start_mono_ns": start, "end_mono_ns": end, "wall_ns": end - start, "timeout_seconds": int(bound / sessionSecond), "log": log,
+		"group": sessionGroup(r)}
+	if r.Err != nil {
 		res["exit"] = nil
+	}
+	if r.Stop != nil {
+		// The guest's processes may still run: never an outcome to score.
+		res["outcome"], res["detail"] = tr.OutcomeUnknown, "the leaf's teardown or the escape census failed: "+r.Stop.Error()
+		outcome, detail = tr.OutcomeUnknown, ""
 	}
 	if detail != "" {
 		res["detail"] = detail
 	}
-	if l := firstLine(stderr); l != "" && outcome != tr.OutcomeOK {
-		res["stderr_first_line"] = l
+	if b, err := s.cg.ReadFile(sessionLaunchBase(s.c.logDir, idx, name) + ".out"); err == nil {
+		if l := firstLine(string(b)); l != "" && outcome != tr.OutcomeOK {
+			res["stderr_first_line"] = l
+		}
 	}
 	for k, v := range extra {
 		res[k] = v
 	}
-	if err := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "session_step", Volume: s.c.volume,
-		FromNs: start, FromWallNs: wall.UnixNano(), Result: res}); err != nil {
-		return "", err
+	herr := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "session_step", Volume: s.c.volume,
+		FromNs: start, FromWallNs: wall.UnixNano(), Result: res})
+	if stop != nil {
+		if herr != nil {
+			// The history error joined to the latched stop, as context.
+			joined := &tr.RunStopError{Err: errors.Join(stop.Err, fmt.Errorf("its session_step record: %w", herr))}
+			s.mu.Lock()
+			if s.err == error(stop) {
+				s.err = joined
+			}
+			s.mu.Unlock()
+			return outcome, joined
+		}
+		return outcome, stop
+	}
+	if herr != nil {
+		return "", herr
 	}
 	return outcome, nil
+}
+
+// sessionLaunchBase is a guest command's receipt path without its
+// extension: LOG_DIR/groups/<index>-<name> (.leaf the receipt, .ended its
+// end, .out the launcher's output and error).
+func sessionLaunchBase(logDir string, idx int64, name string) string {
+	return fmt.Sprintf("%s/groups/%04d-%s", logDir, idx, name)
+}
+
+// launch runs cmd (bash -c, through sudo -n when the runner is not root)
+// born in the leaf g<index>-<token> of the run's subtree, until it exits
+// or wait passes or ctx ends; then the leaf's teardown and the escape
+// census over the run's subtree and the session's mount (cgroupRunGuest).
+func (s *sessionRun) launch(ctx context.Context, idx int64, name, cmd string, wait time.Duration) cgroupRun {
+	base := sessionLaunchBase(s.c.logDir, idx, name)
+	argv := []string{"bash", "-c", cmd}
+	if !s.cg.IsRoot() {
+		argv = append([]string{"sudo", "-n"}, argv...)
+	}
+	wctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	return cgroupRunGuest(wctx, s.cg, s.d, fmt.Sprintf("g%d-%s", idx, s.token), base+".leaf", argv, base+".out", cgroupKillBound, []string{s.c.mount})
+}
+
+// sessionGroup is a guest command's leaf end, as the step records it.
+func sessionGroup(r cgroupRun) map[string]any {
+	g := map[string]any{"leaf": r.End.Leaf, "id": r.End.ID, "receipt": r.End.Receipt, "state": r.End.State}
+	if r.End.EmptyAfterMs != nil {
+		g["empty_after_ms"] = *r.End.EmptyAfterMs
+	}
+	if r.Stop != nil {
+		g["error"] = r.Stop.Error()
+	}
+	return g
 }
 
 // command is one guest command from the mount under timeout(1) at bound,
@@ -628,16 +745,27 @@ var sessionIsolated = []string{"unshare", "--net"}
 // does not start.
 func (s *sessionRun) isolation(ctx context.Context) error {
 	bound := sessionProbeTimeoutSeconds * time.Second
+	var stop error
+	// Each probe is a guest command: born in a leaf of its own, ended by it.
 	probe := func(words []string) string {
-		_, _, cmd := s.command("net-probe", 0, append(words, "bash", s.c.script, "net-probe"), bound, []string{"PROBE_HOST=" + s.c.probeHost, "PROBE_PORT=" + s.c.probePort})
-		pctx, cancel := context.WithTimeout(ctx, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*time.Second)
-		start := time.Now()
-		_, _, code, err := s.node.RunRoot(pctx, cmd)
-		cancel()
-		o, _ := sessionOutcome(code, err, time.Since(start), bound)
+		idx, _, cmd := s.command("net-probe", 0, append(words, "bash", s.c.script, "net-probe"), bound, []string{"PROBE_HOST=" + s.c.probeHost, "PROBE_PORT=" + s.c.probePort})
+		r := s.launch(ctx, idx, "net-probe", cmd, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*time.Second)
+		if r.Stop != nil {
+			stop = &tr.RunStopError{Err: fmt.Errorf("the network probe: %w", r.Stop)}
+			s.fail(stop)
+		}
+		o, _ := sessionOutcome(r.Code, r.Err, r.Wall, bound)
 		return o
 	}
-	outside, inside := probe(nil), probe(append([]string{}, sessionIsolated...))
+	// The first probe's stop is handled before the second probe starts.
+	outside := probe(nil)
+	if stop != nil {
+		return stop
+	}
+	inside := probe(append([]string{}, sessionIsolated...))
+	if stop != nil {
+		return stop
+	}
 	outcome := "isolated"
 	switch {
 	case outside != tr.OutcomeOK:
@@ -677,6 +805,183 @@ func (s *sessionRun) claim() (name, why, inFlight string) {
 	return s.inFlight, "", ""
 }
 
+// sessionPendingRereadSeconds is the least time between two pending
+// re-reads: at most one a minute, however often the cap is met.
+const sessionPendingRereadSeconds = 60
+
+// rereadPending, at the cap with checkpoints pending and no cycle in
+// flight, re-reads the volume's snapshots (a typed observation of its
+// HEAD, v3_op_observe), at most once each sessionPendingRereadSeconds,
+// bounded by the observation's runner deadline. A complete listing settles
+// every pending name: one it names is known live (counted, and keep_last
+// may retire it: retention, or the delete fallback, as after a
+// checkpoint); absence settles nothing, since the product's create can
+// still publish a name after the runner gave up on its request (the
+// holder re-reads HEAD and commits the pending name at the generation it
+// then finds). A pending name never seen in an inventory is then settled
+// by its own request: resubmitted with the same request id, a replay in
+// the product, whose typed answer settles it (succeeded: live; refused:
+// freed; else reserved). One a retention pass named and deleted stays
+// reserved. An unreadable listing,
+// or no observation record of this re-read, changes nothing. Each re-read
+// is one observe record checkpoint_pending_reread: the names before it,
+// whether the listing was complete, each name resolved and how, the live
+// count after it, and why when nothing was resolved. A known snapshot is
+// never deleted to make room, and a pending name is never counted absent
+// without a complete listing.
+func (s *sessionRun) rereadPending(ctx context.Context, trigger string, at int) error {
+	s.mu.Lock()
+	due := s.inFlight == "" && len(s.pending) > 0 && s.live+1 > sessionSnapshotCap &&
+		(s.rereadAt.IsZero() || sessionNow().Sub(s.rereadAt) >= sessionPendingRereadSeconds*sessionSecond)
+	var before []string
+	for n := range s.pending {
+		before = append(before, n)
+	}
+	if due {
+		s.rereadAt = sessionNow()
+	}
+	s.mu.Unlock()
+	if !due {
+		return nil
+	}
+	sort.Strings(before)
+	h := s.actx.History
+	if err := s.failed(); err != nil {
+		return err
+	}
+	from := h.NextSeq()
+	out, err := sessionObserve(ctx, s.actx, tr.Action{Action: "v3_op_observe", Node: s.c.node, Params: map[string]string{"volume": s.c.volume}})
+	to := h.NextSeq()
+	res := map[string]any{trigger: at, "pending_before": before, "listing_complete": false}
+	var listing []string
+	switch {
+	case err != nil:
+		res["why"] = "the observation: " + err.Error()
+	default:
+		res["observe_outcome"] = out["value"]
+		rs, rerr := randomrun.ObservedWithin(h, randomrun.VerbObserve, s.c.volume, from, to)
+		switch {
+		case rerr != nil:
+			res["why"] = "the observation record: " + rerr.Error()
+		case len(rs) == 0:
+			res["why"] = "no observation record of this re-read"
+		default:
+			r := rs[len(rs)-1].Result
+			if e, bad := r["snapshots_error"]; bad && e != nil {
+				res["why"] = fmt.Sprint("the snapshot listing: ", e)
+			} else if names, ok := sessionNames(r["snapshots"]); !ok {
+				res["why"] = "the observation holds no snapshot listing"
+			} else {
+				listing = names
+				res["listing_complete"] = true
+			}
+		}
+	}
+	resolved := map[string]any{}
+	if res["listing_complete"] == true {
+		in := map[string]bool{}
+		for _, n := range listing {
+			in[n] = true
+		}
+		s.mu.Lock()
+		for n, why := range s.pending {
+			switch {
+			case in[n]:
+				resolved[n] = "live"
+			case why == sessionNotNamed:
+				// Omitted by a complete listing: absence settles nothing.
+				// The product's create is not conditional on the
+				// generation its request saw: the holder re-reads HEAD and
+				// commits the pending name at the generation it then finds,
+				// so a request the runner gave up on can still publish. Its
+				// own request settles it (below).
+			default:
+				// A retention pass named and deleted it: a request still in
+				// flight could make it again, so it stays reserved.
+				resolved[n] = "reserved: " + why
+			}
+		}
+		s.mu.Unlock()
+		s.setLive(listing, listing)
+	}
+	// Each pending checkpoint the listing did not settle, never seen in an
+	// inventory, is settled by its own request: resubmitted with the same
+	// request id (the declared v3_op_snapshot sends --request-id
+	// <volume>-<name>), a replay in the product. The product admits a
+	// request id once (CreateSnapshotOperation, core/host/volume/
+	// chunk_control.go:944 at product main 0fd6695a) and, before
+	// re-admitting work for an operation not yet terminal, settles it from
+	// HEAD by its operation instance ("Defence (c)", :957-973), so a
+	// resubmit never publishes the name twice. Its typed answer settles the
+	// slot: succeeded (ok), the name is live (counted; keep_last may retire
+	// it); refused, the slot is freed; anything else (still running,
+	// unknown), it stays reserved. One a retention pass named and deleted
+	// is not resubmitted: it stays reserved.
+	s.mu.Lock()
+	var again []string
+	for n, why := range s.pending {
+		if why == sessionNotNamed {
+			again = append(again, n)
+		}
+	}
+	s.mu.Unlock()
+	sort.Strings(again)
+	for _, n := range again {
+		if err := s.failed(); err != nil {
+			return err
+		}
+		out, err := sessionCheckpoint(ctx, s.actx, tr.Action{Action: "v3_op_snapshot", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": n}})
+		if err != nil {
+			return fmt.Errorf("resubmit %s: %w", n, err)
+		}
+		s.mu.Lock()
+		switch o := sessionOutcomeOf(out); o {
+		case tr.OutcomeOK:
+			resolved[n] = "live: its resubmit (the same request id) answered succeeded"
+			delete(s.pending, n)
+			s.own = append(s.own, n)
+			sort.Slice(s.own, func(a, b int) bool { return s.ours[s.own[a]] < s.ours[s.own[b]] })
+		case tr.OutcomeRefused:
+			resolved[n] = "freed: its resubmit (the same request id) answered refused"
+			delete(s.pending, n)
+			s.live--
+		default:
+			resolved[n] = "reserved: its resubmit (the same request id) answered " + o + ": not terminal"
+		}
+		s.liveExact = len(s.pending) == 0
+		s.mu.Unlock()
+	}
+	if len(resolved) > 0 {
+		res["resolved"] = resolved
+	}
+	s.mu.Lock()
+	retire := s.c.keepLast > 0 && s.live-len(s.pending) > s.c.keepLast
+	s.mu.Unlock()
+	if retire {
+		rs, err := s.retire(ctx, "")
+		if err != nil {
+			return err
+		}
+		paths := make([]string, len(rs))
+		s.mu.Lock()
+		for i, r := range rs {
+			paths[i] = fmt.Sprint(r["retirement_path"], ":", r["outcome"])
+			s.retired[fmt.Sprint(r["retirement_path"], " ", r["outcome"])]++
+		}
+		s.mu.Unlock()
+		res["retirements"] = paths
+	}
+	s.mu.Lock()
+	still := []string{}
+	for n := range s.pending {
+		still = append(still, n)
+	}
+	sort.Strings(still)
+	res["still_pending"], res["live_after"], res["live_exact"] = still, s.live, s.liveExact
+	s.mu.Unlock()
+	return h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "checkpoint_pending_reread", Volume: s.c.volume, Result: res})
+}
+
 // skip records a checkpoint not taken: at a tick or after a step, why
 // ("in flight": a cycle runs, named; "snapshot cap": the next snapshot
 // could pass the product's cap, by the live count the step knows).
@@ -701,6 +1006,10 @@ func (s *sessionRun) skip(trigger string, at int, why, inFlight string) error {
 // skipped and recorded.
 func (s *sessionRun) onTick(ctx context.Context, tick int) {
 	if s.failed() != nil {
+		return
+	}
+	if err := s.rereadPending(ctx, "tick", tick); err != nil {
+		s.fail(err)
 		return
 	}
 	name, why, inFlight := s.claim()
@@ -872,6 +1181,9 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 		reason = "the retention policy was not stored (v3_op_retain_policy " + s.policy + ")"
 	} else {
 		from := sessionHistorySize(h)
+		if err := s.failed(); err != nil {
+			return done, err
+		}
 		out, err := sessionRetain(ctx, s.actx, tr.Action{Action: "v3_op_retain", Node: s.c.node, Params: map[string]string{"volume": s.c.volume}})
 		if err != nil {
 			return done, fmt.Errorf("retain after %s: %w", cp, err)
@@ -906,6 +1218,9 @@ func (s *sessionRun) retire(ctx context.Context, cp string) ([]map[string]any, e
 		}
 		oldest := s.own[0]
 		s.mu.Unlock()
+		if err := s.failed(); err != nil {
+			return done, err
+		}
 		out, err := sessionRetire(ctx, s.actx, tr.Action{Action: "v3_op_snapshot_delete", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": oldest}})
 		if err != nil {
 			return done, fmt.Errorf("delete %s: %w", oldest, err)
@@ -956,6 +1271,9 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 		}
 		return
 	}
+	if s.failed() != nil {
+		return // the step stopped meanwhile: nothing more is sent
+	}
 	out, err := sessionCheckpoint(ctx, s.actx, tr.Action{Action: "v3_op_snapshot", Node: s.c.node, Params: map[string]string{"volume": s.c.volume, "name": name}})
 	if err != nil {
 		s.fail(fmt.Errorf("checkpoint %s: %w", name, err))
@@ -1004,14 +1322,20 @@ func (s *sessionRun) cycle(ctx context.Context, name, trigger string, at int) {
 }
 
 func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
-	if err := s.isolation(actionCtx); err != nil {
+	// The session's own context: a run stop (fail) cancels it at once.
+	sctx, scancel := context.WithCancel(actionCtx)
+	defer scancel()
+	s.mu.Lock()
+	s.cancel = scancel
+	s.mu.Unlock()
+	if err := s.isolation(sctx); err != nil {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
-	before, err := s.inputs(actionCtx, "before", "")
+	before, err := s.inputs(sctx, "before", "")
 	if err != nil {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(actionCtx, s.c.sessionBound)
+	ctx, cancel := context.WithTimeout(sctx, s.c.sessionBound)
 	defer cancel()
 	sessionDone, tickDone := make(chan struct{}), make(chan struct{})
 	if s.c.mode == sessionEvery {
@@ -1063,6 +1387,10 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 		}
 		ran++
 		if s.c.mode == sessionPerStep {
+			if err := s.rereadPending(ctx, "step", i+1); err != nil {
+				s.fail(err)
+				break
+			}
 			if name, whyNot, _ := s.claim(); name != "" {
 				s.cycle(ctx, name, "step", i+1)
 			} else if err := s.skip("step", i+1, whyNot, ""); err != nil {
@@ -1079,6 +1407,12 @@ func (s *sessionRun) run(actionCtx context.Context) (map[string]string, error) {
 	close(sessionDone)
 	<-tickDone
 	s.wg.Wait()
+	// The escape census at the session's end, every guest joined.
+	if s.failed() == nil {
+		if err := cgroupEscapes(s.cg, s.d, []string{s.c.mount}); err != nil {
+			s.fail(err)
+		}
+	}
 	if err := s.failed(); err != nil {
 		return nil, fmt.Errorf("v3_op_session: %w", err)
 	}
