@@ -1230,6 +1230,77 @@ class C5(unittest.TestCase):
         self.assertEqual(v['verdict'], 'UNKNOWN', v)
         self.assertIn('seq 4 delete v1 (ordinary delete) refused_effect: HEAD generation +1 NOT explained', v['findings'][0])
 
+    # effect_maybe: a refusal whose answer does not say whether its documented
+    # effect happened (the dated delete barrier: a Reserve refused before
+    # persisting, or a stage-1 reservation committed and then the final
+    # barrier). After it the part is either unchanged or in the documented
+    # state; every other part unchanged.
+    def maybe_history(self, after_gen=4, after=None, maybe=EFFECT, before=None):
+        recs = history(*(BASE + (('obs', 'v1', 4, FILES, WS if before is None else before), ('delete', 'v1', {}, 'refused'),
+                                 ('obs', 'v1', after_gen, FILES, WS if after is None else after))))
+        for comp in [r for r in recs if r['kind'] == 'complete' and r['verb'] == 'delete']:
+            comp['result'] = {'detail': 'not_admitted: retry the same --request-id after T: workspace delete: live until T'}
+            if maybe is not None:
+                comp['result']['effect_maybe'] = maybe
+        return recs
+
+    def test_a_refused_maybe_whose_effect_happened_passes(self):
+        # the first attempt committed its reservation, then met the barrier
+        v = hc.check(dump(self.maybe_history(after=self.REFUSED_WS)))['C5']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['findings'][0], 'limit ordinary delete: 1 of 1 refusal(s) judged')
+
+    def test_a_refused_maybe_with_nothing_changed_passes(self):
+        v = hc.check(dump(self.maybe_history()))['C5']
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertEqual(v['findings'][0], 'limit ordinary delete: 1 of 1 refusal(s) judged')
+
+    def test_red_a_plain_refused_whose_reservation_happened_fails(self):
+        # the control the maybe exists for: a refusal recorded as no effect
+        # that did reserve the volume is a finding
+        v = hc.check(dump(self.maybe_history(after=self.REFUSED_WS, maybe=None)))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('seq 4 delete v1 (ordinary delete) refused but its workspace changed', v['findings'][0])
+
+    def test_red_a_refused_maybe_its_part_in_another_state_fails(self):
+        down = dict(WS, workspace={'exit': 1, 'text': [''], 'stderr': ['rpc error: code = Unavailable desc = connection refused']})
+        v = hc.check(dump(self.maybe_history(after=down)))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn("refused (effect_maybe) but its workspace is neither unchanged nor in the documented state", v['findings'][0])
+        self.assertIn("workspace.stderr does not contain 'PLACEHOLDER reserved for deletion'", v['findings'][0])
+
+    def test_red_a_refused_maybe_another_part_changed(self):
+        v = hc.check(dump(counted(self.maybe_history(after=self.REFUSED_WS, after_gen=5))))['C5']
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertIn('seq 4 delete v1 (ordinary delete) refused: HEAD generation +1 a VIOLATION', v['findings'][0])
+
+    def test_a_refused_maybe_voids_the_baseline_of_a_later_refusal(self):
+        # observe (available), a dated delete that did reserve (effect_maybe),
+        # another ordinary refusal, observe (reserved): no observation between
+        # the two, so the later refusal has no valid before and is not judged;
+        # it must not be blamed for the reservation the first one may have made.
+        recs = history(*(BASE + (('obs', 'v1', 4, FILES, WS), ('delete', 'v1', {}, 'refused'),
+                                 ('delete', 'v1', {}, 'refused'), ('obs', 'v1', 4, FILES, self.REFUSED_WS))))
+        dels = [r for r in recs if r['kind'] == 'complete' and r['verb'] == 'delete']
+        dels[0]['result'] = {'detail': 'not_admitted: retry the same --request-id after T', 'effect_maybe': self.EFFECT}
+        dels[1]['result'] = {'detail': 'not_admitted: layout: a holder is acting on the volume'}
+        v = hc.check(dump(recs))['C5']
+        self.assertNotEqual(v['verdict'], 'FAIL', v)
+        self.assertFalse([x for x in v['findings'] if 'refused but its workspace changed' in x], v)
+        self.assertTrue([x for x in v.get('notes', []) + v['findings'] if 'not judged' in x and 'no valid observation before' in x], v)
+
+    def test_a_maybe_without_its_parts_or_on_another_outcome_is_unreadable(self):
+        for bad in ({'part': 'workspace', 'to': self.EFFECT['to']}, 'workspace'):
+            v = hc.check(dump(self.maybe_history(maybe=bad)))
+            self.assertEqual(v['C5']['verdict'], 'UNKNOWN', (bad, v['C5']))
+            self.assertIn('effect_maybe', v['C5']['findings'][0])
+        recs = self.effect_history()
+        for comp in [r for r in recs if r['kind'] == 'complete' and r['verb'] == 'delete']:
+            comp['result']['effect_maybe'] = self.EFFECT
+        v = hc.check(dump(recs))
+        self.assertEqual(v['C5']['verdict'], 'UNKNOWN', v['C5'])
+        self.assertIn('effect_maybe on a refused completion only', v['C5']['findings'][0])
+
     def test_red_refused_effect_its_part_lacks_the_documented_state(self):
         # unchanged (still answering exit 0)
         v = hc.check(dump(self.effect_history(after=WS)))['C5']

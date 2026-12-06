@@ -319,7 +319,7 @@ func TestServing(t *testing.T) {
 }
 
 // The table's own rules, on the embedded table: every row has a cite and a
-// known outcome; no duplicate (action, path, code); no code refused for a
+// known outcome; no duplicate (action, path, code, message_contains); no code refused for a
 // call that a row keeps unknown. Each rule has a mutant that must fail it.
 func TestOutcomeTableRules(t *testing.T) {
 	if _, err := loadOutcomes(outcomesJSON); err != nil {
@@ -350,6 +350,10 @@ func TestOutcomeTableRules(t *testing.T) {
 		"refused for every action, unknown for one": {
 			row("*", "*", "conflict", "refused", "x.go:1"),
 			row("release", "ops chunk release", "conflict", "unknown", "x.go:2"),
+		},
+		"a duplicate row narrowed by the same text": {
+			{Action: "delete", Path: "ops chunk volume-delete", Code: "not_admitted", Outcome: "refused", MessageContains: "retry the same --request-id after ", Cite: "x.go:1"},
+			{Action: "delete", Path: "ops chunk volume-delete", Code: "not_admitted", Outcome: "refused", MessageContains: "retry the same --request-id after ", Cite: "x.go:2"},
 		},
 		"a message rule on an unknown row": {
 			{Action: "delete", Path: "ops chunk volume-delete", Code: "not_admitted", Outcome: "unknown", MessageContains: "x", Cite: "x.go:1"},

@@ -63,6 +63,12 @@ type outcomeRow struct {
 	// Effect is what a refused_effect call changed anyway, as a page states
 	// it: the observation part, its value after, and the PAGE line.
 	Effect *rowEffect `json:"effect,omitempty"`
+	// EffectMaybe is a refused row's effect that may or may not have
+	// happened: the answer does not say (the page states the effect for one
+	// of the paths that print it). Its completion carries it as
+	// result.effect_maybe; a checker accepts the part unchanged or in that
+	// state.
+	EffectMaybe *rowEffect `json:"effect_maybe,omitempty"`
 	// PendingPin marks a refused_effect row whose effect matches a phrase
 	// no product test pins yet: while any of its phrases is unpinned it
 	// decodes as unknown (its effect kept in the table, the row listed in
@@ -167,7 +173,7 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 	if t.Product == "" || t.ReadAt == "" {
 		return t, fmt.Errorf("outcomes: the header needs product and read_at")
 	}
-	seen := map[[3]string]bool{}
+	seen := map[[4]string]bool{}
 	for i, r := range t.Rows {
 		at := fmt.Sprintf("outcomes row %d (%s %q %s)", i, r.Action, r.Path, r.Code)
 		switch {
@@ -185,10 +191,19 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 			return t, fmt.Errorf("%s: the effect needs its part and to", at)
 		case r.Effect != nil && !pageLine.MatchString(r.Effect.Cite):
 			return t, fmt.Errorf("%s: the effect's cite %q is not a page line (docs/<page>.md:<line>): an effect only in code stays unknown and goes to page_gaps", at, r.Effect.Cite)
+		case r.EffectMaybe != nil && r.Outcome != "refused":
+			return t, fmt.Errorf("%s: effect_maybe on a refused row only", at)
+		case r.EffectMaybe != nil && (r.EffectMaybe.Part == "" || len(r.EffectMaybe.To) == 0):
+			return t, fmt.Errorf("%s: the effect_maybe needs its part and to", at)
+		case r.EffectMaybe != nil && !pageLine.MatchString(r.EffectMaybe.Cite):
+			return t, fmt.Errorf("%s: the effect_maybe's cite %q is not a page line (docs/<page>.md:<line>)", at, r.EffectMaybe.Cite)
 		}
-		k := [3]string{r.Action, r.Path, r.Code}
+		// Rows of one (action, path, code) differ only by the product text
+		// that narrows them (message_contains, each a listed phrase): decide
+		// takes the first whose text the message holds.
+		k := [4]string{r.Action, r.Path, r.Code, r.MessageContains}
 		if seen[k] {
-			return t, fmt.Errorf("%s: duplicate (action, path, code)", at)
+			return t, fmt.Errorf("%s: duplicate (action, path, code, message_contains)", at)
 		}
 		seen[k] = true
 	}
@@ -234,6 +249,23 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 		t.Rows[i].effective = r.Outcome
 		if r.PendingPin && r.Outcome != "refused_effect" {
 			return t, fmt.Errorf("%s: pending_pin marks a refused_effect row only", at)
+		}
+		if r.EffectMaybe != nil {
+			for k, v := range r.EffectMaybe.To {
+				text, isText := v.(string)
+				if !strings.HasSuffix(k, "_contains") {
+					continue
+				}
+				ph, ok := phrases[text]
+				switch {
+				case !isText || text == "":
+					return t, fmt.Errorf("%s: effect_maybe %s is not a phrase", at, k)
+				case !ok:
+					return t, fmt.Errorf("%s: effect_maybe %s %q is product text not listed in phrases", at, k, text)
+				case ph.PinnedBy == nil:
+					return t, fmt.Errorf("%s: the effect_maybe relies on %q, which no product test pins", at, text)
+				}
+			}
 		}
 		if r.Effect == nil {
 			continue
@@ -321,6 +353,9 @@ func (t outcomeTable) decide(p opPath, code, message string) (string, *rowEffect
 		}
 	}
 	if hit != nil {
+		if hit.decides() == "refused" && hit.EffectMaybe != nil {
+			return hit.decides(), hit.EffectMaybe
+		}
 		if hit.decides() != "refused_effect" {
 			return hit.decides(), nil
 		}

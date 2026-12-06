@@ -476,6 +476,13 @@ type Retry struct {
 type RerunAnswer struct {
 	Code            string `json:"code"`
 	MessageContains string `json:"message_contains,omitempty"`
+	// OpenIfUnsettled: the answer is refused per attempt, but does not say
+	// whether an earlier attempt of the same request changed the subject, so
+	// when the reruns end on it (the count or the guard) without another
+	// answer, the step's outcome is unknown: the state stays open until a
+	// rerun of the same request settles it.
+	OpenIfUnsettled bool   `json:"open_if_unsettled,omitempty"`
+	Why             string `json:"why,omitempty"`
 }
 
 // scriptRefs lists the paths every {"script": path} word of a description
@@ -512,7 +519,7 @@ func scriptRefs(b []byte) []string {
 func (r *Retry) answers() []RerunAnswer {
 	var out []RerunAnswer
 	if r.WhileCode != "" {
-		out = append(out, RerunAnswer{r.WhileCode, r.WhileMessageContains})
+		out = append(out, RerunAnswer{Code: r.WhileCode, MessageContains: r.WhileMessageContains})
 	}
 	return append(out, r.Answers...)
 }
@@ -520,13 +527,23 @@ func (r *Retry) answers() []RerunAnswer {
 // matches says whether an answer's detail ("code: message") is one the page
 // names.
 func (r *Retry) matches(detail string) bool {
+	_, ok := r.matched(detail)
+	return ok
+}
+
+// matched returns the first rerun answer the detail is.
+func (r *Retry) matched(detail string) (RerunAnswer, bool) {
 	for _, a := range r.answers() {
 		if strings.HasPrefix(detail, a.Code+":") && strings.Contains(detail, a.MessageContains) {
-			return true
+			return a, true
 		}
 	}
-	return false
+	return RerunAnswer{}, false
 }
+
+// UnsettledPrefix begins the detail of a step whose reruns ended on an
+// OpenIfUnsettled answer (its outcome is unknown).
+const UnsettledPrefix = "state open (the attempts ended on an answer that does not say whether an attempt changed the subject): "
 
 // ExpectedRefusalRetry names the bool param that lets a step declaring
 // expect=refused rerun through the same answer (a refusal that is not the
@@ -1587,7 +1604,8 @@ func (x *Executor) RequestArg(name string) string {
 // true. The COUNT is the bound: at most max_attempts attempts. within_param
 // (seconds) is only a guard, a wall clock past which no attempt follows
 // (why "guard"). It reads nothing but the declaration and the step's
-// params, and writes nothing.
+// params, and writes nothing, except that reruns ending on an
+// OpenIfUnsettled answer turn the step's outcome in out to unknown.
 func (x *Executor) Rerun(name string, params map[string]string, n int, since time.Duration, out map[string]string) (bool, time.Duration, string) {
 	a := x.action(name)
 	if a == nil || a.Retry == nil {
@@ -1603,11 +1621,15 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 			return false, 0, ""
 		}
 	}
+	end := ""
 	if n >= r.MaxAttempts {
-		return false, 0, "max_attempts"
+		end = "max_attempts"
+	} else if r.WithinParam != "" && since > time.Duration(a.intParam(r.WithinParam, params))*time.Second {
+		end = "guard"
 	}
-	if r.WithinParam != "" && since > time.Duration(a.intParam(r.WithinParam, params))*time.Second {
-		return false, 0, "guard"
+	if end != "" {
+		x.Unsettled(name, out)
+		return false, 0, end
 	}
 	pause := time.Duration(r.EverySeconds) * time.Second
 	if x.Pause != nil {
@@ -1617,6 +1639,21 @@ func (x *Executor) Rerun(name string, params map[string]string, n int, since tim
 		return false, pause, "place"
 	}
 	return true, pause, ""
+}
+
+// Unsettled is called on every exit of a step's attempts without a settling
+// answer (the count, the guard, a cancellation in the pause): a last answer
+// that is a rerun answer declared open_if_unsettled turns the step's outcome
+// in out to unknown, its detail prefixed with why. Any other answer is left
+// as it is.
+func (x *Executor) Unsettled(name string, out map[string]string) {
+	a := x.action(name)
+	if a == nil || a.Retry == nil || out["value"] != tr.OutcomeRefused {
+		return
+	}
+	if m, ok := a.Retry.matched(out["detail"]); ok && m.OpenIfUnsettled {
+		out["value"], out["detail"] = tr.OutcomeUnknown, UnsettledPrefix+out["detail"]
+	}
 }
 
 // Placeable says whether an unknown of action name can be placed by an
@@ -1744,7 +1781,9 @@ func (x *Executor) once(s *scope, a *Action, v *Variant, cmd string) (string, ma
 		if errCode != "" {
 			res["code"] = errCode // the body's typed code: a checker reads it, never the detail's text
 		}
-		if effect != nil {
+		if effect != nil && out == tr.OutcomeRefused {
+			res["effect_maybe"] = effect // a refusal whose effect the answer leaves open
+		} else if effect != nil {
 			res["effect"] = effect
 		}
 		if out == tr.OutcomeOK && len(d.ResultOK) > 0 {
@@ -1932,7 +1971,7 @@ func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (
 		return tr.OutcomeUnknown, "", fmt.Sprintf("exit %d without an error body", code), nil
 	}
 	out, effect := lookup(action, path, e.Code, e.Message)
-	if out != tr.OutcomeRefusedEffect {
+	if out != tr.OutcomeRefusedEffect && out != tr.OutcomeRefused {
 		effect = nil
 	}
 	return out, e.Code, e.Code + ": " + e.Message, effect

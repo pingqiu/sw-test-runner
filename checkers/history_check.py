@@ -155,6 +155,14 @@ code is 0 only when every checker passes.
       Baseline and limits as for refused. A
       refused_effect without its effect breaks the writer's rule: the
       history is unreadable (UNKNOWN for every checker)
+      EFFECT_MAYBE: a refused completion whose answer does not say whether its
+      documented effect happened carries result.effect_maybe {part, to, cite}
+      (the dated delete barrier: a Reserve refused before persisting, or a
+      stage-1 reservation committed and then the final barrier, one answer).
+      After it effect_maybe.part is either unchanged or in the documented
+      state; any other state of it, or any other part changed, FAILS. An
+      effect_maybe on another outcome or without its parts makes the history
+      unreadable
   C7  after a delete with outcome ok, the volume's next observation shows HEAD
       in state deleted (the tombstone), and its directory holds exactly HEAD
       and VOLUME: any pool, seg, root or RETENTION object is a FAIL, and so is
@@ -724,6 +732,14 @@ def read_history(lines):
                 eff = (r.get('result') or {}).get('effect')
                 if not isinstance(eff, dict) or not isinstance(eff.get('part'), str) or 'to' not in eff or not eff.get('cite'):
                     raise Malformed('line %d: refused_effect without result.effect {part, to, cite}: %r' % (n, eff))
+            maybe = (r.get('result') or {}).get('effect_maybe')
+            if maybe is not None:
+                # effect_maybe: a refusal whose answer does not say whether its
+                # documented effect happened; the same parts as an effect.
+                if r['outcome'] != 'refused':
+                    raise Malformed('line %d: effect_maybe on a refused completion only, not %r' % (n, r['outcome']))
+                if not isinstance(maybe, dict) or not isinstance(maybe.get('part'), str) or 'to' not in maybe or not maybe.get('cite'):
+                    raise Malformed('line %d: effect_maybe without {part, to, cite}: %r' % (n, maybe))
             inv = open_inv.pop(of)
             if (r.get('op'), r.get('verb'), r.get('volume')) != (inv.get('op'), inv.get('verb'), inv.get('volume')):
                 raise Malformed('line %d: completion does not match its invocation' % n)
@@ -1962,7 +1978,9 @@ def c5(recs):
                 break
             if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol:
                 before = r
-            elif before is not None and r['kind'] == 'complete' and r['outcome'] != 'refused' and touches(inv_of[r['of']], vol):
+            elif (before is not None and r['kind'] == 'complete' and touches(inv_of[r['of']], vol)
+                  and (r['outcome'] != 'refused' or (r.get('result') or {}).get('effect_maybe') is not None)):
+                # a refusal with effect_maybe may have changed it, like any other outcome
                 before = None
         for r in recs:   # the first observation after the complete, unless an operation on the volume is invoked first
             if r['seq'] <= comp['seq']:
@@ -1993,6 +2011,11 @@ def c5(recs):
             notes.append('not judged: %s: observations seq %d, %d record no %s (required)' % (name, before['seq'], after['seq'], ', '.join(lacking)))
             continue
         effect = (comp.get('result') or {}).get('effect') if comp['outcome'] == 'refused_effect' else None
+        # effect_maybe (a refused completion only): its part either unchanged
+        # or in the documented state; judged like an effect otherwise.
+        maybe = (comp.get('result') or {}).get('effect_maybe') if comp['outcome'] == 'refused' else None
+        if effect is None and maybe is not None:
+            effect = maybe
         if effect is not None and effect['part'] not in STATE_PARTS:
             notes.append('not judged: %s: its effect names %r, not a compared part (%s)' % (name, effect['part'], ', '.join(STATE_PARTS)))
             continue
@@ -2024,7 +2047,18 @@ def c5(recs):
         found = ['%s (%s) %s but its %s changed: %s -> %s %s'
                  % (name, lim, comp['outcome'], part, show_part(b, part), show_part(a, part), span)
                  for part in diff if effect is None or part != effect['part']] + violations
-        if effect is not None:
+        if maybe is not None:
+            # Either nothing changed (the part not in the diff) or the
+            # documented state was reached; any other state of the part fails.
+            if effect['part'] in diff:
+                bad, cannot = PRODUCT.effect_state(effect['part'], effect['to'], after)
+                if bad:
+                    found.append('%s (%s) refused (effect_maybe) but its %s is neither unchanged nor in the documented state: %s (effect %r, %s) %s'
+                                 % (name, lim, effect['part'], '; '.join(bad), effect['to'], effect['cite'], span))
+                elif cannot and not found:
+                    notes.append('not judged: %s: observation seq %d cannot show its effect_maybe: %s' % (name, after['seq'], '; '.join(cannot)))
+                    continue
+        elif effect is not None:
             # The effect is a state that stays: after the operation its part
             # HAS the documented value (before: another value, or already
             # this one, as for a repeated refusal); every other part is
