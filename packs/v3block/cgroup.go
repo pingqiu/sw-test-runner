@@ -568,9 +568,15 @@ func cgroupPrecheck(h cgroupOS) (string, error) {
 //     leaf removed;
 //   - the runner moved into D/supervisor and read back there;
 //   - D holding no process of its own, and the holder census readable.
+//
+// A refusal after this call made D (its mkdir succeeded) answers that D
+// beside the refusal, so that its caller can end and remove what was made
+// (the runner may already be in D/supervisor); any other refusal answers
+// no D.
 func cgroupStart(h cgroupOS, bound time.Duration) (string, error) {
+	made := ""
 	refuse := func(format string, a ...any) (string, error) {
-		return "", cgroupStop("the cgroup start check refuses the run: "+format, a...)
+		return made, cgroupStop("the cgroup start check refuses the run: "+format, a...)
 	}
 	self, err := cgroupPrecheck(h)
 	if err != nil {
@@ -584,6 +590,7 @@ func cgroupStart(h cgroupOS, bound time.Duration) (string, error) {
 		if err := h.Mkdir(d); err != nil {
 			return refuse("no delegated write: the run's subtree %s: %v", d, err)
 		}
+		made = d
 		if err := h.Mkdir(d + "/" + cgroupSupervisor); err != nil {
 			return refuse("no delegated write: %s/%s: %v", d, cgroupSupervisor, err)
 		}

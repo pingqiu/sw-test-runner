@@ -862,20 +862,56 @@ type nodeRun struct {
 	err         error
 }
 
-// runNodeBounded calls the node's Run in a goroutine and fails the control
-// when it does not return within the bound.
-func runNodeBounded(t *testing.T, name string, n *infra.Node, ctx context.Context, cmd string, bound time.Duration) nodeRun {
+// endLiveLeaves writes cgroup.kill in every live leaf of the run below d
+// (the run's own record of the leaves it made, never a scan), or stops the
+// test binary. The leaves' own ends then settle and remove them.
+func endLiveLeaves(name, d string) {
+	for _, l := range cgroupLiveBelow(d) {
+		if err := os.WriteFile(l+"/cgroup.kill", []byte("1"), 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			failStop(name, "a live leaf's cgroup.kill: "+err.Error())
+		}
+	}
+}
+
+// runNodeBounded calls the node's Run in a goroutine, under a context of
+// its own, and fails the control when it does not return within the
+// bound. The call is owned: its completion receipt and its cleanup are
+// registered before it is launched. On the timeout (and in a cleanup that
+// finds it unjoined) its context is cancelled, the run's live leaves below
+// d are killed, and the call is joined within 10 s, or the test binary
+// stops before any directory cleanup; only then does the control fail.
+func runNodeBounded(t *testing.T, name string, n *infra.Node, ctx context.Context, d, cmd string, bound time.Duration) nodeRun {
 	t.Helper()
+	call, cancel := context.WithCancel(ctx)
 	done := make(chan nodeRun, 1)
+	joined := false
+	join := func() {
+		cancel()
+		endLiveLeaves(t.Name(), d)
+		select {
+		case <-done:
+			joined = true
+		case <-time.After(10 * time.Second):
+			failStop(t.Name(), name+": the node call did not return 10 s after its cancel and its leaves' kill")
+		}
+	}
+	t.Cleanup(func() {
+		if !joined {
+			join()
+		}
+	})
 	go func() {
 		var r nodeRun
-		r.out, r.errOut, r.code, r.err = n.Run(ctx, cmd)
+		r.out, r.errOut, r.code, r.err = n.Run(call, cmd)
 		done <- r
 	}()
 	select {
 	case r := <-done:
+		joined = true
+		cancel()
 		return r
 	case <-time.After(bound):
+		join()
 		t.Fatalf("%s: the call did not return within %v: an orphan holds its output pipes and the leaf's end is never reached", name, bound)
 		return nodeRun{}
 	}
@@ -884,9 +920,11 @@ func runNodeBounded(t *testing.T, name string, n *infra.Node, ctx context.Contex
 // Review round 6 (finding 1), red control on the kernel: a command run
 // through the native and the local node adapters (captured output) leaves
 // a background orphan holding its output pipes and exits 0. The call
-// returns within a bound with the command's whole output: the leader's
-// exit is seen without reaping it, the leaf is ended (the orphan killed,
-// its pipe ends closed), then the wait reaps and joins the copies.
+// returns within a bound, with its small output ("hi") as a witness that
+// the copies were joined (not a proof that every byte of any output is
+// kept): the leader's exit is seen without reaping it, the leaf is ended
+// (the orphan killed, its pipe ends closed), then the wait reaps and joins
+// the copies.
 func TestCgroupToolOrphanHoldingPipesOnTheKernel(t *testing.T) {
 	_, d, tmp := kernelRunStarted(t)
 	for _, c := range []struct {
@@ -894,7 +932,7 @@ func TestCgroupToolOrphanHoldingPipesOnTheKernel(t *testing.T) {
 		node *infra.Node
 	}{{"native", &infra.Node{IsNative: true}}, {"local", &infra.Node{IsLocal: true}}} {
 		pidFile := tmp + "/" + c.name + ".orphan"
-		r := runNodeBounded(t, c.name, c.node, context.Background(), `sleep 300 & echo $! > "`+pidFile+`"; echo hi; exit 0`, 30*time.Second)
+		r := runNodeBounded(t, c.name, c.node, context.Background(), d, `sleep 300 & echo $! > "`+pidFile+`"; echo hi; exit 0`, 30*time.Second)
 		if r.err != nil || r.code != 0 || r.out != "hi\n" {
 			t.Fatalf("%s: out %q, code %d, error %v", c.name, r.out, r.code, r.err)
 		}
@@ -924,7 +962,9 @@ func TestCgroupToolOrphanAfterCancelOnTheKernel(t *testing.T) {
 	}{{"native", &infra.Node{IsNative: true}}, {"local", &infra.Node{IsLocal: true}}} {
 		pidFile := tmp + "/" + c.name + ".orphan"
 		ctx, cancel := context.WithCancel(context.Background())
+		cancelled := make(chan struct{})
 		go func() {
+			defer close(cancelled)
 			for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 				if b, err := os.ReadFile(pidFile); err == nil && len(strings.TrimSpace(string(b))) > 0 {
 					break
@@ -932,8 +972,9 @@ func TestCgroupToolOrphanAfterCancelOnTheKernel(t *testing.T) {
 			}
 			cancel()
 		}()
-		r := runNodeBounded(t, c.name, c.node, ctx, `sleep 300 & echo $! > "`+pidFile+`"; exec sleep 300`, 30*time.Second)
+		r := runNodeBounded(t, c.name, c.node, ctx, d, `sleep 300 & echo $! > "`+pidFile+`"; exec sleep 300`, 30*time.Second)
 		cancel()
+		<-cancelled // ends within its own 10 s bound
 		if !errors.Is(r.err, context.Canceled) {
 			t.Fatalf("%s: code %d, error %v; want the context's error", c.name, r.code, r.err)
 		}
