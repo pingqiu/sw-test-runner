@@ -74,9 +74,6 @@ func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int,
 	switch {
 	case strings.HasPrefix(cmd, "mkdir -p "):
 		return "", "", 0, nil
-	case strings.Contains(cmd, "echo receipt"):
-		// a guest command's settlement (session_guest_group_test.go tests it): nothing to settle here
-		return "receipt none\n", "", 0, nil
 	case strings.Contains(cmd, "/proc/sys/vm/drop_caches"):
 		if n.dropFails {
 			return "", "sh: 1: cannot create /proc/sys/vm/drop_caches: Permission denied", 1, nil

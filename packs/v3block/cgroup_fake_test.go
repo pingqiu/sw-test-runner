@@ -343,6 +343,22 @@ func (f *fakeCgroups) ReadFile(p string) ([]byte, error) {
 	return append([]byte{}, b...), nil
 }
 
+func (f *fakeCgroups) Receipts(dir string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.readE[dir]; e != nil {
+		return nil, e
+	}
+	var out []string
+	for p := range f.files {
+		if path.Dir(p) == dir && strings.HasSuffix(p, ".leaf") {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 func (f *fakeCgroups) IsRoot() bool { return true }
 func (f *fakeCgroups) Pid() int     { return f.self }
 

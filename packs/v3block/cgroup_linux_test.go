@@ -376,8 +376,6 @@ func (holdersReadable) Holders(string) ([]int, error) { return nil, nil }
 // cgroup.kill, the leaf removed, the runner in D/supervisor and D holding
 // no other process.
 func TestCgroupStartCheckOnTheKernel(t *testing.T) {
-	tmp := t.TempDir()
-	_ = tmp
 	h := newCgroupHost()
 	self, err := cgroupPrecheck(h)
 	if err != nil {

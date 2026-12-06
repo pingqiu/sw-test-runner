@@ -36,10 +36,10 @@ func soakTeardown(t *testing.T) tr.Phase {
 // first soak, which failed "target is busy".
 func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 	td := soakTeardown(t)
-	if !td.Always || len(td.Actions) < 3 {
+	if !td.Always || len(td.Actions) < 2 {
 		t.Fatalf("teardown: always %v, %d steps", td.Always, len(td.Actions))
 	}
-	um, own := td.Actions[1], td.Actions[2]
+	um, own := td.Actions[0], td.Actions[1]
 	if um.Action != "exec" || !strings.Contains(um.Params["cmd"], `bash "$UMOUNT" "$WORK" "$TOK" "$MNT" "$REC"`) ||
 		um.Params["env.UMOUNT"] != "{{ runner_src }}/scenarios/v3block/soak-umount.sh" || um.Params["env.MNT"] != "{{ work }}/mnt" ||
 		um.Params["env.REC"] != "{{ work }}/session-mount.record" || um.Params["env.TOK"] != "{{ owner }}" || !um.IgnoreError {
@@ -83,13 +83,9 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 		}
 		return map[string]string{"value": ""}, nil
 	})
-	r.RegisterFunc("v3_cgroup_end", tr.TierCore, func(_ context.Context, _ *tr.ActionContext, act tr.Action) (map[string]string, error) {
-		ran = append(ran, "cgroup end")
-		return map[string]string{"value": ""}, nil
-	})
 	sc := &tr.Scenario{Name: "teardown", Phases: []tr.Phase{td}}
 	res := tr.NewEngine(r, nil).Run(context.Background(), sc, &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}})
-	if strings.Join(ran, ",") != "cgroup end,umount,m0-own teardown" {
+	if strings.Join(ran, ",") != "umount,m0-own teardown" {
 		t.Fatalf("steps run: %v", ran)
 	}
 	if res.Status != tr.StatusFail {
@@ -98,14 +94,15 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 }
 
 // Review round 3: the session's guests are born in cgroup v2 leaves of the
-// run's subtree. Each scenario that runs v3_op_session starts with the
-// typed start check (v3_cgroup_start: refuses the run without cgroup v2,
-// cgroup.kill or a delegated subtree; moves the runner into D/supervisor
-// before any daemon starts), and its teardown begins with v3_cgroup_end
-// over the session's own receipts and mount: every leaf a receipt names
-// and that is not marked ended is ended by path and id, then the escape
-// census, a run stop on anything left (ignore_error keeps the rest of the
-// teardown running; the run still FAILs), before the unmount.
+// run's subtree. Each scenario that runs v3_op_session begins with the
+// phase cgroup, the typed start check alone (v3_cgroup_start: refuses the
+// run without cgroup v2, cgroup.kill or a delegated subtree; moves the
+// runner into D/supervisor before any daemon starts), and runs, right
+// before its teardown, the always phase guest-leaves: v3_cgroup_end over
+// the session's own receipts and mount (every leaf a receipt names and
+// that is not marked ended is ended by path and id, then the escape
+// census, a run stop on anything left; ignore_error, the run still FAILs),
+// while the session's filesystem is still mounted.
 func TestSessionScenariosRunGuestsInTheRunsCgroup(t *testing.T) {
 	for _, file := range []string{soak24hScenario, "../../scenarios/v3block/bench-coding-session.yaml"} {
 		s, err := tr.ParseFile(file)
@@ -113,14 +110,14 @@ func TestSessionScenariosRunGuestsInTheRunsCgroup(t *testing.T) {
 			t.Fatal(err)
 		}
 		var session *tr.Action
-		var build, td *tr.Phase
+		end, td := -1, -1
 		for i := range s.Phases {
 			p := &s.Phases[i]
 			switch p.Name {
-			case "build":
-				build = p
+			case "guest-leaves":
+				end = i
 			case "teardown":
-				td = p
+				td = i
 			}
 			for j := range p.Actions {
 				if p.Actions[j].Action == "v3_op_session" {
@@ -128,15 +125,18 @@ func TestSessionScenariosRunGuestsInTheRunsCgroup(t *testing.T) {
 				}
 			}
 		}
-		if session == nil || build == nil || td == nil {
-			t.Fatalf("%s: session %v, build %v, teardown %v", file, session != nil, build != nil, td != nil)
+		if session == nil {
+			t.Fatalf("%s: no session step", file)
 		}
-		if a := build.Actions[0]; a.Action != "v3_cgroup_start" || a.Node != "host" {
-			t.Errorf("%s: the build phase does not begin with v3_cgroup_start: %s", file, a.Action)
+		if p := s.Phases[0]; p.Name != "cgroup" || len(p.Actions) != 1 || p.Actions[0].Action != "v3_cgroup_start" || p.Actions[0].Node != "host" {
+			t.Errorf("%s: the first phase is not the cgroup start check alone: %s %+v", file, p.Name, p.Actions)
 		}
-		e := td.Actions[0]
+		if end < 0 || td != end+1 || !s.Phases[end].Always || len(s.Phases[end].Actions) != 1 {
+			t.Fatalf("%s: no always phase guest-leaves right before the teardown (at %d, teardown at %d)", file, end, td)
+		}
+		e := s.Phases[end].Actions[0]
 		if e.Action != "v3_cgroup_end" || !e.IgnoreError || e.Params["log_dir"] != session.Params["log_dir"] || e.Params["mount"] != session.Params["mount"] {
-			t.Errorf("%s: the teardown does not begin with v3_cgroup_end over the session's log_dir and mount: %s %+v", file, e.Action, e.Params)
+			t.Errorf("%s: guest-leaves is not v3_cgroup_end over the session's log_dir and mount: %s %+v", file, e.Action, e.Params)
 		}
 	}
 }

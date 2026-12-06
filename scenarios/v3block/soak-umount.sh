@@ -1,11 +1,13 @@
 #!/bin/bash
 # soak-umount.sh WORK TOKEN MNT RECORD [BOUND_SECONDS]: unmount the soak
 # session's filesystem at MNT, bounded, so the teardown after it can go on.
-# It signals nothing: the session step ends its own guest commands (their
-# process groups, by the ids recorded when they started) before it
-# returns; a process found holding the mount here is listed for the
-# record, never signalled (a listed process is not proven the run's, fuser
-# -m lists the users of the whole filesystem, and a pid can be reused).
+# It signals nothing: the session step ends its own guest commands (each
+# born in a cgroup v2 leaf of its own, ended by that leaf's cgroup.kill)
+# before it returns, and v3_cgroup_end ends any leaf left and stops the
+# run on a holder outside the run's leaves; a process found holding the
+# mount here is listed for the record, never signalled (a listed process
+# is not proven the run's, fuser -m lists the users of the whole
+# filesystem, and a pid can be reused).
 #
 # Only for the run that acquired WORK (TOKEN is WORK's owner token, as
 # m0-own.sh checks it). MNT must lie inside WORK after every symlink is
@@ -17,8 +19,13 @@
 # its source and major:minor. Before every try it is read again and must
 # be that device, source AND major:minor: another (a replacement mount) is
 # refused, nothing unmounted. "Not mounted" only from a table read in full
-# and well formed that holds no line for MNT; a table that cannot be read,
-# or a malformed line, is unknown: refused, nothing unmounted.
+# and well formed that holds no line for MNT. Every line must hold every
+# mandatory field, well formed: the mount id and the parent id numbers,
+# major:minor two numbers, the root and the mount point paths, the mount
+# options, the "-" separator, then exactly the fstype, the source and the
+# super options. A table that cannot be read, an empty one, or one with a
+# truncated or malformed line is unknown, each said apart: refused,
+# nothing unmounted.
 #
 # Each second until BOUND_SECONDS (default 30): umount, each call bounded by
 # timeout(1) at the budget left. Still busy at the bound: the holders
@@ -59,21 +66,28 @@ left() { local l=$(( end - $(date +%s) )); [ "$l" -lt 2 ] && l=2; echo "$l"; }
 esc() { local p=$1 b='\'; p=${p//"$b"/"${b}134"}; p=${p//' '/"${b}040"}; printf '%s' "$p"; }
 # current: the mount at the canonical mount point, "SOURCE MAJ:MIN" (exit
 # 0); exit 1 when the table, read in full and well formed, holds no line
-# for it; exit 2 when the table cannot be read (within the budget left, at
-# least 2 s), is empty, or holds a malformed line: unknown, never "not
-# mounted".
+# for it. Unknown, never "not mounted": exit 2 when the table cannot be
+# read (within the budget left, at least 2 s), 3 when it is empty, 4 when
+# a line is truncated or malformed (the line and why on the output).
 current() {
   local t out rc
   t=$(timeout -k 1 "$(left)" cat -- "$MOUNTINFO" 2> /dev/null) || return 2
-  [ -n "$t" ] || return 2
+  [ -n "$t" ] || return 3
   out=$(printf '%s\n' "$t" | M=$(esc "$cmnt") awk '
+    function bad(why) { printf "line %d %s", NR, why; err = 1; exit }
     { n = 0; for (i = 1; i <= NF; i++) if ($i == "-") { n = i; break }
-      if (n < 7 || NF < n + 2) { bad = 1; exit }
+      if (n == 0) bad("has no separator")
+      if (n < 7) bad("misses a mandatory field before the separator")
+      if (NF != n + 3) bad("does not hold exactly the fstype, the source and the super options after the separator")
+      if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/) bad("has a mount id or a parent id that is not a number")
+      if ($3 !~ /^[0-9]+:[0-9]+$/) bad("has a major:minor that is not two numbers")
+      if ($4 !~ /^\// || $5 !~ /^\//) bad("has a root or a mount point that is not a path")
       if ($5 == ENVIRON["M"]) found = $(n + 2) " " $3 }
-    END { if (bad) exit 3; if (found == "") exit 1; print found }'); rc=$?
+    END { if (err) exit 3; if (found == "") exit 1; print found }'); rc=$?
   case $rc in
     0) echo "$out" ;;
     1) return 1 ;;
+    3) echo "$out"; return 4 ;;
     *) return 2 ;;
   esac
 }
@@ -81,7 +95,9 @@ current() {
 now=$(current); rc=$?
 case $rc in
   1) say "$cmnt not mounted: nothing to do"; exit 0 ;;
-  2) die "the mount table ($MOUNTINFO) cannot be read in full and well formed: the mount at $cmnt unknown, nothing touched" ;;
+  2) die "the mount table ($MOUNTINFO) cannot be read: the mount at $cmnt unknown, nothing touched" ;;
+  3) die "the mount table ($MOUNTINFO) is empty: the mount at $cmnt unknown, nothing touched" ;;
+  4) die "the mount table ($MOUNTINFO) is malformed ($now): the mount at $cmnt unknown, nothing touched" ;;
 esac
 [ "$now" = "$want" ] || die "$cmnt holds $now, not the session's $want (its record): not the session's mount, nothing touched"
 while :; do
@@ -91,7 +107,7 @@ while :; do
   now=$(current); rc=$?
   case $rc in
     1) say "$cmnt is no longer mounted"; exit 0 ;;
-    2) say "the mount table cannot be read any more: the mount at $cmnt unknown, no more tries, no lazy unmount"; exit 1 ;;
+    2|3|4) say "the mount table cannot be read in full and well formed any more (${now:-read $rc}): the mount at $cmnt unknown, no more tries, no lazy unmount"; exit 1 ;;
   esac
   [ "$now" = "$want" ] || die "$cmnt now holds $now, not the session's $want: a replacement mount, refused (nothing more unmounted)"
 done

@@ -665,6 +665,26 @@
     "basis": "unmeasured"
   },
   {
+    "id": "cgroup.go: cgroupKill 100 * time.Millisecond",
+    "value": "100ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupKill 5 * time.Millisecond",
+    "value": "5ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupKillBound cgroupKillBoundSeconds * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "cgroup.go: cgroupKillBoundSeconds const cgroupKillBoundSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cloud-pack.py: deadline end = time.monotonic()+300",
     "value": "300s",
     "basis": "unmeasured"
@@ -2175,11 +2195,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "session.go: sessionAnchorHoldSeconds const sessionAnchorHoldSeconds",
-    "value": "600s",
-    "basis": "progress: the step's settlement disarms the leader"
-  },
-  {
     "id": "session.go: sessionCheckpoint time.Second",
     "value": "1s",
     "basis": "unmeasured"
@@ -2202,31 +2217,6 @@
   {
     "id": "session.go: sessionCycleBound time.Duration(attempts) * snap + time.Duration(attempts - 1) * time.Duration(every) * time.Second + 2 * obs",
     "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionGroupCmd string unclassified ] \u0026\u0026 kill -0 $p 2\u003e/dev/null; do sleep 0.2; done;",
-    "value": "0,2,0.2",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionGroupCmd string unclassified ]; do sleep 1; i=$((i+1)); done",
-    "value": "1,1",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionSettle time.Duration(2 * grace + 4) * time.Second + goTestSetupSeconds * time.Second",
-    "value": "derived",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionSettle time.Second",
-    "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "session.go: sessionSettle time.Second #2",
-    "value": "1s",
     "basis": "unmeasured"
   },
   {
