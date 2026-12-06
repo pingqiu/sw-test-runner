@@ -45,6 +45,15 @@ type sessionNode struct {
 	ncache int
 	// dropFails makes the page cache drop fail (exit 1, permission denied).
 	dropFails bool
+	// syncHold, when set, holds every guest sync until it closes, whatever
+	// its context (a sync whose exit is ok after its release); syncIn hears
+	// each held sync's entry.
+	syncHold chan struct{}
+	syncIn   chan struct{}
+	// cg is the injected cgroup host the session's guests are born in
+	// (sessionFakeHost when nil); hist is the run's history.
+	cg   *fakeCgroups
+	hist *tr.History
 }
 
 var sessionStepEnv = regexp.MustCompile(`STEP=([a-z0-9-]+)`)
@@ -88,6 +97,12 @@ func (n *sessionNode) Run(ctx context.Context, cmd string) (string, string, int,
 	case strings.Contains(cmd, " find . -mindepth 1 "):
 		return n.listing, "", 0, nil
 	case strings.Contains(cmd, " sync -f "):
+		if n.syncHold != nil {
+			if n.syncIn != nil {
+				n.syncIn <- struct{}{}
+			}
+			<-n.syncHold
+		}
 		n.mu.Lock()
 		a := tr.OutcomeOK
 		if n.nsync < len(n.syncs) {
@@ -454,6 +469,11 @@ func sessionRunWith(t *testing.T, node *sessionNode, f *sessionFakes, ticks chan
 	if err != nil {
 		t.Fatal(err)
 	}
+	node.hist = h
+	if node.cg == nil {
+		node.cg = sessionFakeHost(node)
+	}
+	useFakeCgroups(t, node.cg)
 	actx := &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}
 	if !f.noObservation {
 		snaps := []any{}

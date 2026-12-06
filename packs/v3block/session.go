@@ -498,6 +498,10 @@ type sessionRun struct {
 	node runner
 	seq  atomic.Int64 // guest commands started (their log index)
 	wg   sync.WaitGroup
+	// cg is the host the guests are born in, d the run's subtree, token this step's leaf names' token.
+	cg    cgroupOS
+	d     string
+	token string
 
 	// policy is the outcome of storing the retention policy ("" when none was stored: keep_last 0, or no checkpoint).
 	policy string

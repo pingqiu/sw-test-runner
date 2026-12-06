@@ -2,309 +2,505 @@ package v3block
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// The guest's session leader must not hold the runner's output pipes: the
-// runner (exec with a context) kills only the shell it started when the
-// step is cancelled, then waits for EOF on that shell's stdout and stderr.
-// The leader's input, output and error are its own (/dev/null in, the
-// run's .out file out).
-func TestSessionGroupLeaderHoldsNoRunnerPipe(t *testing.T) {
-	cmd := sessionGroupCmd("/w/log/groups/0001-build", "cd /mnt && timeout -k 10s 60s true > /w/log/0001-build.log 2>&1")
-	i := strings.Index(cmd, "setsid sh -c ")
-	j := strings.Index(cmd, " & p=$!")
-	if i < 0 || j < i {
-		t.Fatalf("no background setsid leader in %q", cmd)
-	}
-	launch := cmd[i:j]
-	if want := " </dev/null >" + shellQuote("/w/log/groups/0001-build.out") + " 2>&1"; !strings.HasSuffix(launch, want) {
-		t.Fatalf("the leader's redirections: %q, want the suffix %q", launch[strings.LastIndex(launch, "' ")+1:], want)
-	}
-}
+// Review round 3, red controls: each guest command is born in a cgroup v2
+// leaf of its own and ended by that leaf's cgroup.kill, the only kill.
+// These run on any OS over an injected cgroup filesystem (fakeCgroups);
+// the real-kernel controls are in cgroup_linux_test.go.
 
-// The leader is the ownership anchor: it records its pid AND start time
-// before the command starts, runs the command as its child, writes the
-// command's status, and holds until the step disarms it; the wrapper
-// answers the command's status without waiting for the leader. Nothing in
-// the wrapper lists or signals processes (the shell-side pgrep and pgid
-// lookup are gone: the settlement does it, by the live anchor).
-func TestSessionLeaderIsTheAnchorAndHolds(t *testing.T) {
-	cmd := sessionGroupCmd("/w/log/groups/0001-build", "true")
-	for _, want := range []string{`echo "$$ $s" >`, ".disarm", ".rc", "while [ ! -e"} {
-		if !strings.Contains(cmd, want) {
-			t.Errorf("the wrapper has no %q: %s", want, cmd)
+// The teardown path signals nothing by number: no kill(2), no
+// Process.Signal or Process.Kill, no exec with a context (its kill is a
+// numeric one), and no kill, pkill or pgrep command anywhere in the
+// session step or the cgroup mechanism. The only kill is the write of 1 to
+// a leaf's cgroup.kill, made through the held leaf.
+func TestCgroupTeardownPathHasNoNumericKill(t *testing.T) {
+	files := []string{"cgroup.go", "cgroup_linux.go", "cgroup_other.go", "session.go"}
+	word := regexp.MustCompile(`(^|[^.\w])(kill\s+-|kill\s+\$|pkill|pgrep|killall)`)
+	fset := token.NewFileSet()
+	killWrite := false
+	for _, name := range files {
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
 		}
-	}
-	for _, never := range []string{"pgrep", "kill -TERM", "kill -KILL", "ps -o pgid"} {
-		if strings.Contains(cmd, never) {
-			t.Errorf("the wrapper signals or looks up processes (%q): %s", never, cmd)
-		}
-	}
-}
-
-// The members are the session's by session id, outside the anchor's own
-// group, whatever their group: timeout(1) (without --foreground) moves
-// itself and its command into a group of its own inside the session.
-func TestSessionMembersAreTheSessionsInAnyGroup(t *testing.T) {
-	ps := " 4242 4242 4242\n 4243 4242 4242\n 4300 4300 4242\n 4301 4300 4242\n 5000 4242 5000\n 999 999 1\n 7 1 4242\n garbage\n"
-	members, groups := sessionMembers(ps, 4242)
-	if fmt.Sprint(members) != "[4300 4301 7]" || fmt.Sprint(groups) != "[4300]" {
-		t.Fatalf("members %v groups %v", members, groups)
-	}
-}
-
-// settleNode is a fake host for the settlement: a process table, the
-// anchor's live start, and the guest's own command answering on cancel or
-// with an exit status. Signals remove the members of the groups signalled
-// (an immortal pid survives); the anchor's own KILL ends it.
-type settleNode struct {
-	mu        sync.Mutex
-	cmds      []string
-	receipt   string         // the receipt's first line ("" none)
-	anchor    int            // the leader's pid
-	start     string         // the anchor's start as read live ("gone" once ended)
-	procs     map[int][2]int // pid -> pgid, sid
-	immortal  map[int]bool   // pids no signal ends
-	psFails   bool           // the process table cannot be read
-	replaceAt string         // "signal": the anchor is replaced right before the first signal command
-	block     bool           // the guest command answers only when its context ends
-	exit      int            // the guest command's status otherwise
-	sigs      []string       // the signal commands' effects, in order
-	onSignal  func(n *settleNode)
-}
-
-var killRe = regexp.MustCompile(`kill -(TERM|KILL) -- -(\d+)`)
-
-func (n *settleNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
-	n.mu.Lock()
-	n.cmds = append(n.cmds, cmd)
-	n.mu.Unlock()
-	switch {
-	case strings.Contains(cmd, "setsid sh -c "):
-		if n.block {
-			<-ctx.Done()
-			return "", "", -1, ctx.Err()
-		}
-		return "", "", n.exit, nil
-	case strings.Contains(cmd, "echo receipt"):
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if n.receipt == "" {
-			return "receipt none\n", "", 0, nil
-		}
-		var b strings.Builder
-		fmt.Fprintf(&b, "receipt %s\nlive %s\n", n.receipt, n.start)
-		if n.psFails {
-			b.WriteString("table unreadable\n")
-		} else {
-			pids := make([]int, 0, len(n.procs))
-			for p := range n.procs {
-				pids = append(pids, p)
-			}
-			sort.Ints(pids)
-			for _, p := range pids {
-				fmt.Fprintf(&b, " %d %d %d\n", p, n.procs[p][0], n.procs[p][1])
-			}
-		}
-		fmt.Fprintf(&b, "live2 %s\n", n.start)
-		return b.String(), "", 0, nil
-	case strings.Contains(cmd, "echo signalled"):
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if n.replaceAt == "signal" {
-			n.start, n.replaceAt = "77777", ""
-		}
-		if n.start != strings.Fields(n.receipt)[1] { // the command's own check of the anchor, on the host
-			return "anchor lost\n", "", 0, nil
-		}
-		for _, m := range killRe.FindAllStringSubmatch(cmd, -1) {
-			g, _ := strconv.Atoi(m[2])
-			n.sigs = append(n.sigs, m[1]+" -"+m[2])
-			for p, pg := range n.procs {
-				if pg[0] == g && !n.immortal[p] {
-					delete(n.procs, p)
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+					switch sel.Sel.Name {
+					case "Kill", "Signal", "Tgkill", "Tkill", "PidfdSendSignal", "CommandContext":
+						t.Errorf("%s: a numeric kill path: %s", fset.Position(x.Pos()), sel.Sel.Name)
+					}
+				}
+			case *ast.BasicLit:
+				if x.Kind != token.STRING {
+					return true
+				}
+				s, err := strconv.Unquote(x.Value)
+				if err != nil {
+					return true
+				}
+				if s == "cgroup.kill" {
+					killWrite = true
+				}
+				if word.MatchString(s) {
+					t.Errorf("%s: a kill command in %q", fset.Position(x.Pos()), s)
 				}
 			}
-			if g == n.anchor && !n.immortal[n.anchor] {
-				n.start = "gone"
-			}
-		}
-		return "signalled\n", "", 0, nil
-	case strings.HasPrefix(cmd, "echo ended >>"):
-		return "", "", 0, nil
+			return true
+		})
 	}
-	return "", "unexpected command", 2, nil
-}
-func (n *settleNode) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
-	return n.Run(ctx, cmd)
+	if !killWrite {
+		t.Error("no write to cgroup.kill: the teardown has no kill at all")
+	}
 }
 
-// guestOn runs one guest command of a session on node, cancelled after
-// cancelAfter (0: never), and answers its outcome, its error and the
-// session_step record.
-func guestOn(t *testing.T, node runner, cancelAfter time.Duration) (string, error, map[string]any) {
-	t.Helper()
-	d := t.TempDir()
-	h, err := tr.OpenHistory(filepath.Join(d, "history.jsonl"))
+// sessionFakeHost is the session's injected cgroup host with node's
+// commands as its born processes' bodies (the command is the last word).
+func sessionFakeHost(node *sessionNode) *fakeCgroups {
+	f, _ := newFakeCgroupsStarted()
+	f.run = func(ctx context.Context, argv []string) (int, string, error) {
+		_, stderr, code, err := node.RunRoot(ctx, argv[len(argv)-1])
+		return code, stderr, err
+	}
+	return f
+}
+
+// stepIs says argv runs the session step name.
+func stepIs(argv []string, name string) bool {
+	return strings.Contains(argv[len(argv)-1], "STEP="+name+" ")
+}
+
+func stepResult(recs []tr.HistoryRecord, name string) map[string]any {
+	for _, r := range recs {
+		if r.Verb == "session_step" && r.Result["name"] == name {
+			return r.Result
+		}
+	}
+	return nil
+}
+
+// Every guest command is born in a leaf of its own under the run's
+// subtree (never the runner's): the leaf's path and cgroup id are in the
+// command's receipt before it starts; after an ordinary exit the leaf is
+// killed through its own cgroup.kill (descendants may outlive the
+// command), found empty, removed, and the receipt marked ended. The step
+// records the leaf with its settlement.
+func TestSessionGuestIsBornInALeafAndEndedByItsKill(t *testing.T) {
+	node := &sessionNode{}
+	node.cg = sessionFakeHost(node)
+	var receipts []string
+	node.cg.fault = func(leaf string, argv []string) leafFault {
+		node.cg.mu.Lock()
+		defer node.cg.mu.Unlock()
+		for p, b := range node.cg.files {
+			var r cgroupReceipt
+			if strings.HasSuffix(p, ".leaf") && json.Unmarshal(b, &r) == nil && r.Leaf == leaf && r.ID == node.cg.byPath[leaf].id {
+				receipts = append(receipts, p)
+			}
+		}
+		return leafFault{}
+	}
+	out, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"rounds": "1", "round_steps": "edit", "checkpoint": "none"}))
+	if err != nil || out["value"] != tr.OutcomeOK {
+		t.Fatalf("value %v, error %v", out, err)
+	}
+	d := fakeCgroupRoot + "/run.scope/r-test"
+	started, kills := node.cg.started, node.cg.killed()
+	if len(started) == 0 || len(receipts) != len(started) {
+		t.Fatalf("%d commands started, %d with a receipt naming their leaf and its id before the start", len(started), len(receipts))
+	}
+	seen := map[string]bool{}
+	for _, s := range started {
+		leaf := strings.Fields(s)[0]
+		if !strings.HasPrefix(leaf, d+"/g") || seen[leaf] {
+			t.Fatalf("a command was not born in a fresh leaf of the run's subtree: %s", s)
+		}
+		seen[leaf] = true
+	}
+	if len(kills) != len(started) {
+		t.Fatalf("%d leaves, %d cgroup.kill writes: %v", len(started), len(kills), kills)
+	}
+	for leaf := range seen {
+		if _, err := node.cg.StatID(leaf); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("the leaf %s was not removed", leaf)
+		}
+	}
+	for _, p := range receipts {
+		if _, err := node.cg.ReadFile(strings.TrimSuffix(p, ".leaf") + ".ended"); err != nil {
+			t.Fatalf("the receipt %s is not marked ended: %v", p, err)
+		}
+	}
+	g, _ := stepResult(recs, "edit")["group"].(map[string]any)
+	if g == nil || g["state"] != "settled" || !strings.HasPrefix(fmt.Sprint(g["leaf"]), d+"/g") {
+		t.Fatalf("the step's settlement is not recorded with its leaf: %v", stepResult(recs, "edit"))
+	}
+}
+
+// The session refuses to start a guest unless the runner is in the run's
+// D/supervisor (v3_cgroup_start moved it there): its guests would
+// otherwise share no subtree the census can read.
+func TestSessionRefusesWithoutTheRunsSubtree(t *testing.T) {
+	node := &sessionNode{}
+	node.cg = newFakeCgroups()
+	node.cg.run = sessionFakeHost(node).run
+	_, _, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"rounds": "1", "round_steps": "edit", "checkpoint": "none"}))
+	if err == nil || !strings.Contains(err.Error(), "v3_cgroup_start") || len(node.cg.started) != 0 {
+		t.Fatalf("error %v, started %v", err, node.cg.started)
+	}
+}
+
+// A leaf still populated past the bound after its cgroup.kill is a run
+// stop: the step is unknown, its settlement recorded as residue, and no
+// later step runs.
+func TestSessionLeafPopulatedPastTheBoundStopsTheRun(t *testing.T) {
+	defer func(b time.Duration) { cgroupKillBound = b }(cgroupKillBound)
+	cgroupKillBound = 300 * time.Millisecond
+	node := &sessionNode{}
+	node.cg = sessionFakeHost(node)
+	node.cg.fault = func(leaf string, argv []string) leafFault { return leafFault{stuck: stepIs(argv, "build")} }
+	_, recs, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"rounds": "1", "round_steps": "edit build test", "checkpoint": "none"}))
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) {
+		t.Fatalf("not a run stop: %v", err)
+	}
+	b := stepResult(recs, "build")
+	g, _ := b["group"].(map[string]any)
+	if b["outcome"] != tr.OutcomeUnknown || g == nil || g["state"] != "residue" {
+		t.Fatalf("the build step: %v", b)
+	}
+	if stepResult(recs, "test") != nil {
+		t.Fatal("a step ran after the run stop")
+	}
+}
+
+// Unknown cleanup evidence is a run stop, never "nothing to do": a
+// receipt that cannot be read, a malformed receipt, and an unreadable
+// cgroup.events, each with a guest still alive in the leaf. Only a receipt
+// that does not exist settles as none. Without an identity nothing is
+// written; the survivor is left as it is.
+func TestCgroupUnknownEvidenceIsARunStop(t *testing.T) {
+	type rig struct {
+		f       *fakeCgroups
+		leaf    string
+		receipt string
+		pid     int
+	}
+	setup := func(t *testing.T) rig {
+		f, d := newFakeCgroupsStarted()
+		leaf := d + "/g1-tok"
+		if err := f.Mkdir(leaf); err != nil {
+			t.Fatal(err)
+		}
+		dir, _ := f.OpenDir(leaf)
+		p, err := f.Start(dir, []string{"sleep", "300"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.end(leaf) })
+		r := rig{f: f, leaf: leaf, receipt: "/w/log/groups/0001-build.leaf", pid: p.Pid()}
+		b, _ := json.Marshal(cgroupReceipt{Leaf: leaf, ID: f.byPath[leaf].id})
+		f.files[r.receipt] = b
+		return r
+	}
+	stopped := func(t *testing.T, r rig, e cgroupEnd, err error, killed bool) {
+		t.Helper()
+		var stop *tr.RunStopError
+		if !errors.As(err, &stop) || e.State == "none" || e.State == "settled" {
+			t.Fatalf("state %q, error %v: not a run stop", e.State, err)
+		}
+		if got := len(r.f.killed()) > 0; got != killed {
+			t.Fatalf("kill writes %v", r.f.killed())
+		}
+	}
+	t.Run("receipt unreadable", func(t *testing.T) {
+		r := setup(t)
+		r.f.readE[r.receipt] = errors.New("input/output error")
+		e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
+		stopped(t, r, e, err, false)
+		if !r.f.alive(r.pid) {
+			t.Fatal("the survivor was ended without an identity")
+		}
+	})
+	t.Run("receipt malformed", func(t *testing.T) {
+		for _, body := range []string{"{", `{"leaf":"` + "/sys/fs/cgroup/run.scope/r-test/g1-tok" + `"}`, `{"id":7}`, "12 34"} {
+			r := setup(t)
+			r.f.files[r.receipt] = []byte(body)
+			e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
+			stopped(t, r, e, err, false)
+		}
+	})
+	t.Run("events unreadable", func(t *testing.T) {
+		r := setup(t)
+		r.f.byPath[r.leaf].fault.eventsUnreadable = true
+		e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
+		stopped(t, r, e, err, true)
+	})
+	t.Run("leaf replaced", func(t *testing.T) {
+		r := setup(t)
+		r.f.files[r.receipt], _ = json.Marshal(cgroupReceipt{Leaf: r.leaf, ID: 1})
+		e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
+		stopped(t, r, e, err, false)
+	})
+	// Controls: no receipt at all is genuinely nothing; a whole receipt ends the leaf.
+	t.Run("no receipt", func(t *testing.T) {
+		r := setup(t)
+		e, err := cgroupSettleReceipt(r.f, "/w/log/groups/0002-test.leaf", time.Second)
+		if err != nil || e.State != "none" {
+			t.Fatalf("state %q, error %v", e.State, err)
+		}
+	})
+	t.Run("whole receipt", func(t *testing.T) {
+		r := setup(t)
+		e, err := cgroupSettleReceipt(r.f, r.receipt, 5*time.Second)
+		if err != nil || e.State != "settled" || r.f.alive(r.pid) {
+			t.Fatalf("state %q, error %v, alive %v", e.State, err, r.f.alive(r.pid))
+		}
+	})
+}
+
+// A failed settlement and a failed history write together: the run stop
+// is kept (wrapped first), the history error joined to it as context.
+func TestSessionFailedHistoryWriteKeepsTheStop(t *testing.T) {
+	node := &sessionNode{}
+	node.cg = sessionFakeHost(node)
+	node.cg.fault = func(leaf string, argv []string) leafFault {
+		if !stepIs(argv, "build") {
+			return leafFault{}
+		}
+		return leafFault{eventsUnreadable: true, onStart: func() { node.hist.Close() }}
+	}
+	_, _, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"rounds": "1", "round_steps": "edit build test", "checkpoint": "none"}))
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), "history") || !strings.Contains(err.Error(), "cgroup.events") {
+		t.Fatalf("not the run stop with the history error joined: %v", err)
+	}
+}
+
+// Mode every: a checkpoint's guest sync is held while a round step's
+// settlement fails (a run stop); the sync is then released and answers ok.
+// No checkpoint is dispatched: the stop cancels the session and the
+// dispatch checks the latched stop right before it sends.
+func TestSessionHeldSyncDispatchesNoCheckpointAfterAStop(t *testing.T) {
+	release, hold := make(chan struct{}), make(chan struct{})
+	node := &sessionNode{block: map[string]chan struct{}{"clone": release}, syncHold: hold, syncIn: make(chan struct{}, 1)}
+	node.cg = sessionFakeHost(node)
+	node.cg.fault = func(leaf string, argv []string) leafFault { return leafFault{eventsUnreadable: stepIs(argv, "clone")} }
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			close(hold)
+		}
+	})
+	f := &sessionFakes{}
+	l := sessionStart(t, node, f, sessionParams(map[string]string{"checkpoint": "every", "interval_seconds": "10", "setup_steps": "clone", "rounds": "0"}))
+	l.period()
+	l.tick()
+	l.expect("started 1")
+	select {
+	case <-node.syncIn:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the checkpoint's sync never started")
+	}
+	close(release)
+	l.expect("stop clone")
+	close(hold)
+	closed = true
+	l.expect("done cp1")
+	var r sessionResult
+	select {
+	case r = <-l.done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("the step did not end")
+	}
+	var stop *tr.RunStopError
+	if !errors.As(r.err, &stop) {
+		t.Fatalf("not a run stop: %v", r.err)
+	}
+	for _, l := range sessionTrace(r.recs, true) {
+		if strings.HasPrefix(l, "+snapshot") || strings.HasPrefix(l, "+retain ") {
+			t.Fatalf("a dispatch after the run stop: %v", sessionTrace(r.recs, true))
+		}
+	}
+	if s := stepResult(r.recs, "sync"); s == nil || s["outcome"] != tr.OutcomeOK {
+		t.Fatalf("the held sync did not answer ok (the control would not discriminate): %v", s)
+	}
+}
+
+// The start check refuses the run, with its reason, on a host without
+// cgroup v2, without cgroup.kill, without a delegated write, and where the
+// probe child is not born in its leaf; on a delegated cgroup v2 host it
+// moves the runner into D/supervisor, leaves D holding no process and no
+// probe leaf behind, and answers D.
+func TestCgroupStartCheckRefuses(t *testing.T) {
+	for name, c := range map[string]struct {
+		set  func(*fakeCgroups)
+		want string
+	}{
+		"no cgroup2":         {func(f *fakeCgroups) { f.notV2 = true }, "cgroup2"},
+		"no cgroup.kill":     {func(f *fakeCgroups) { f.noKill = true }, "cgroup.kill"},
+		"no delegation":      {func(f *fakeCgroups) { f.mkdirE = fs.ErrPermission }, "delegat"},
+		"no CLONE_INTO":      {func(f *fakeCgroups) { f.startE = errors.New("clone3: invalid argument") }, "born"},
+		"born elsewhere":     {func(f *fakeCgroups) { f.escape = true }, "born"},
+		"holders unreadable": {func(f *fakeCgroups) { f.holdE = errors.New("/proc/1/fd: permission denied") }, "holder"},
+	} {
+		f := newFakeCgroups()
+		c.set(f)
+		d, err := cgroupStart(f, time.Second)
+		var stop *tr.RunStopError
+		if !errors.As(err, &stop) || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: D %q, error %v: want a refusal naming %q", name, d, err, c.want)
+		}
+		if self, _ := f.SelfCgroup(); strings.HasSuffix(self, "/supervisor") && name != "holders unreadable" {
+			t.Errorf("%s: refused but the runner was moved to %s", name, self)
+		}
+		f.end(f.root)
+	}
+	f := newFakeCgroups()
+	d, err := cgroupStart(f, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &sessionRun{c: sessionConfig{volume: "sv", mount: "/mnt", workspace: "repo", logDir: "/w/log", client: "c1"},
-		actx: &tr.ActionContext{History: h, Vars: map[string]string{}, Log: func(string, ...interface{}) {}}, node: node}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if cancelAfter > 0 {
-		time.AfterFunc(cancelAfter, cancel)
+	self, _ := f.SelfCgroup()
+	kids, _ := f.Children(d)
+	procs, _ := f.Procs(d)
+	if self != d+"/supervisor" || len(procs) != 0 || len(kids) != 1 || len(f.killed()) != 1 {
+		t.Fatalf("D %s, self %s, D's children %v, D's procs %v, kills %v", d, self, kids, procs, f.killed())
 	}
-	done := make(chan struct{})
-	var o string
-	var gerr error
-	go func() {
-		defer close(done)
-		o, gerr = s.guest(ctx, "round", "build", 1, []string{"sleep", "300"}, 60*time.Second, nil)
-	}()
-	select {
-	case <-done:
-	case <-time.After(60 * time.Second):
-		t.Fatal("guest did not return within 60 s")
+	// Again (the runner already there): the same D, nothing moved.
+	if d2, err := cgroupStart(f, time.Second); err != nil || d2 != d {
+		t.Fatalf("again: D %q, error %v", d2, err)
 	}
-	h.Close()
-	var step map[string]any
-	for _, r := range records(t, filepath.Join(d, "history.jsonl")) {
-		if r.Verb == "session_step" {
-			step = r.Result
+}
+
+// A leaf replaced (removed and made again: the same path, a new id) gets
+// no write and the run stops: before the check (the path's id is not the
+// receipt's), and between the check and the write (the held leaf is the
+// removed one; the write through it reaches nothing new). A process in
+// the new leaf survives.
+func TestCgroupReplacedLeafGetsNoWrite(t *testing.T) {
+	for _, between := range []bool{false, true} {
+		f, d := newFakeCgroupsStarted()
+		l, err := cgroupNewLeaf(f, d, "g1-tok", "/w/log/groups/0001-build.leaf")
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	return o, gerr, step
-}
-
-func newSettleNode() *settleNode {
-	return &settleNode{receipt: "4242 1000", anchor: 4242, start: "1000",
-		procs: map[int][2]int{4242: {4242, 4242}, 999: {999, 1}}, immortal: map[int]bool{}}
-}
-
-func (n *settleNode) signalCmds() []string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	var out []string
-	for _, c := range n.cmds {
-		if strings.Contains(c, "echo signalled") {
-			out = append(out, c)
+		if id, err := f.StatID(l.path); err != nil || id != l.id {
+			t.Fatalf("no leaf %s with the recorded id %d: %d %v", l.path, l.id, id, err)
 		}
+		var newcomer int
+		swap := func() {
+			f.replace(t, l.path)
+			dir, _ := f.OpenDir(l.path)
+			p, err := f.Start(dir, []string{"sleep", "300"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			newcomer = p.Pid()
+		}
+		if between {
+			prev := cgroupBeforeKill
+			cgroupBeforeKill = func(string) { swap() }
+			t.Cleanup(func() { cgroupBeforeKill = prev })
+		} else {
+			swap()
+		}
+		e, err := l.teardown(time.Second)
+		var stop *tr.RunStopError
+		newID, _ := f.StatID(l.path)
+		for _, k := range f.killed() {
+			if k == fmt.Sprintf("%s %d", l.path, newID) {
+				t.Fatalf("between %v: the new leaf got the write", between)
+			}
+		}
+		if !errors.As(err, &stop) || !f.alive(newcomer) {
+			t.Fatalf("between %v: state %q, error %v, newcomer alive %v", between, e.State, err, f.alive(newcomer))
+		}
+		cgroupBeforeKill = nil
+		f.end(l.path)
 	}
-	return out
 }
 
-func isRunStop(err error) bool {
+// The escape census: after a teardown, a process in D outside D/supervisor
+// and every live run leaf, or a holder of a run mount outside them, is a
+// run stop naming it; it is never signalled. The runner's own processes
+// (D/supervisor) and a live leaf's members are the run's. A holder census
+// that cannot be read is unknown: a run stop.
+func TestCgroupEscapeCensusNamesAndSignalsNothing(t *testing.T) {
+	f, d := newFakeCgroupsStarted()
+	l, err := cgroupNewLeaf(f, d, "g1-tok", "/w/log/groups/0001-build.leaf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := f.StatID(l.path); err != nil || id != l.id {
+		t.Fatalf("no leaf %s with the recorded id %d: %d %v", l.path, l.id, id, err)
+	}
+	defer l.teardown(time.Second)
+	f.member(l.path, 501)
+	f.member(d+"/supervisor", 502)
+	f.holders["/mnt/bench"] = []int{501, 502, f.self}
+	if err := cgroupEscapes(f, d, []string{"/mnt/bench"}); err != nil {
+		t.Fatalf("the run's own processes: %v", err)
+	}
 	var stop *tr.RunStopError
-	return errors.As(err, &stop)
-}
-
-// A command that ended and left nothing: the anchor alone is ended (its
-// group, disarmed, KILL), last, and the session is settled; the command's
-// outcome stands.
-func TestSessionSettleAfterAnOrdinaryExit(t *testing.T) {
-	n := newSettleNode()
-	o, err, step := guestOn(t, n, 0)
-	if err != nil || o != tr.OutcomeOK {
-		t.Fatalf("outcome %s, error %v, step %v", o, err, step)
+	f.Mkdir(d + "/other")
+	f.member(d+"/other", 777)
+	err = cgroupEscapes(f, d, []string{"/mnt/bench"})
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), "777") || !f.alive(777) || len(f.killed()) != 0 {
+		t.Fatalf("a process in D outside the leaves: %v, alive %v, kills %v", err, f.alive(777), f.killed())
 	}
-	if fmt.Sprint(n.sigs) != "[KILL -4242]" {
-		t.Fatalf("signals %v: only the anchor's group, last", n.sigs)
+	f.byPath[d+"/other"].pids = map[int]bool{}
+	f.member(fakeCgroupRoot, 888)
+	f.holders["/mnt/bench"] = append(f.holders["/mnt/bench"], 888)
+	err = cgroupEscapes(f, d, []string{"/mnt/bench"})
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), "888") || len(f.killed()) != 0 {
+		t.Fatalf("a holder outside the leaves: %v, kills %v", err, f.killed())
 	}
-	if last := n.cmds[len(n.cmds)-1]; !strings.HasPrefix(last, "echo ended >>") {
-		t.Fatalf("the end is not recorded: %q", last)
-	}
-}
-
-// A cancelled step: the members outside the anchor's group (timeout(1)'s
-// group 4300) TERM by their group id, never the other session's (999),
-// then the anchor last; settled, recorded with its counts.
-func TestSessionGuestCancelEndsTheGroupByItsReceipt(t *testing.T) {
-	n := newSettleNode()
-	n.block = true
-	n.procs[4300], n.procs[4301] = [2]int{4300, 4242}, [2]int{4300, 4242}
-	start := time.Now()
-	o, err, step := guestOn(t, n, 200*time.Millisecond)
-	if err != nil || o != tr.OutcomeUnknown || time.Since(start) > 10*time.Second {
-		t.Fatalf("outcome %s, error %v after %v", o, err, time.Since(start))
-	}
-	if fmt.Sprint(n.sigs) != "[TERM -4300 KILL -4242]" {
-		t.Fatalf("signals %v", n.sigs)
-	}
-	g, _ := step["group"].(map[string]any)
-	if g["state"] != "settled" || g["signaled"] != float64(2) || g["left_after_kill"] != float64(0) || g["pgid"] != float64(4242) {
-		t.Fatalf("group %v", g)
-	}
-	if !strings.Contains(n.cmds[1], "/w/log/groups/0001-build.cancel") {
-		t.Fatalf("the census does not set the cancel marker first: %q", n.cmds[1])
+	f.holdE = errors.New("/proc/1/fd: permission denied")
+	if err := cgroupEscapes(f, d, []string{"/mnt/bench"}); !errors.As(err, &stop) {
+		t.Fatalf("an unreadable holder census: %v", err)
 	}
 }
 
-// Red controls: a receipt whose anchor is not live by its start time (a
-// stale receipt, the id reused by another process), and an anchor
-// replaced between the census and the signal: nothing signalled, the
-// residue unknown, and the run stops.
-func TestSessionSettleNeverSignalsWithoutTheLiveAnchor(t *testing.T) {
-	n := newSettleNode()
-	n.start = "2000" // the id is another process's now
-	n.procs[4300] = [2]int{4300, 4242}
-	o, err, step := guestOn(t, n, 0)
-	if !isRunStop(err) || len(n.signalCmds()) != 0 || o == tr.OutcomeOK {
-		t.Fatalf("stale receipt: outcome %s, error %v, signal commands %d", o, err, len(n.signalCmds()))
+// A guest that hands a process to a second cgroup (here D/other) leaves it
+// out of its leaf's kill: the step's census stops the run naming it, and
+// the process is not signalled.
+func TestSessionGuestEscapeStopsTheRunAndKillsNothing(t *testing.T) {
+	node := &sessionNode{}
+	node.cg = sessionFakeHost(node)
+	d := fakeCgroupRoot + "/run.scope/r-test"
+	node.cg.fault = func(leaf string, argv []string) leafFault {
+		if !stepIs(argv, "edit") {
+			return leafFault{}
+		}
+		return leafFault{onStart: func() {
+			node.cg.Mkdir(d + "/other")
+			node.cg.member(d+"/other", 4242)
+		}}
 	}
-	if g, _ := step["group"].(map[string]any); g["state"] != "anchor_lost" {
-		t.Fatalf("stale receipt: group %v", step["group"])
+	_, _, err := sessionRunWith(t, node, nil, nil, nil, sessionParams(map[string]string{"rounds": "1", "round_steps": "edit build", "checkpoint": "none"}))
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), "4242") || !node.cg.alive(4242) {
+		t.Fatalf("error %v, alive %v", err, node.cg.alive(4242))
 	}
-	n = newSettleNode()
-	n.procs[4300] = [2]int{4300, 4242}
-	n.replaceAt = "signal"
-	o, err, step = guestOn(t, n, 0)
-	if !isRunStop(err) || len(n.sigs) != 0 || len(n.signalCmds()) != 1 || o == tr.OutcomeOK {
-		t.Fatalf("replaced before the signal: outcome %s, error %v, signals %v, signal commands %d", o, err, n.sigs, len(n.signalCmds()))
-	}
-	if g, _ := step["group"].(map[string]any); g["state"] != "anchor_lost" {
-		t.Fatalf("replaced: group %v", step["group"])
-	}
-}
-
-// Red controls of the verdict: a process table that cannot be read, a
-// member left after KILL, and a command that exited 0 with such a member:
-// each stops the run (a tr.RunStopError, whatever the step's ignore_error),
-// never an ok outcome.
-func TestSessionSettleFailureStopsTheRun(t *testing.T) {
-	n := newSettleNode()
-	n.psFails = true
-	if o, err, _ := guestOn(t, n, 0); !isRunStop(err) || o == tr.OutcomeOK || len(n.sigs) != 0 {
-		t.Fatalf("table unreadable: outcome %s, error %v, signals %v", o, err, n.sigs)
-	}
-	n = newSettleNode()
-	n.procs[4300] = [2]int{4300, 4242}
-	n.immortal[4300] = true
-	o, err, step := guestOn(t, n, 0)
-	if !isRunStop(err) || o == tr.OutcomeOK || fmt.Sprint(n.sigs) != "[TERM -4300 KILL -4300]" {
-		t.Fatalf("exit 0 with a survivor: outcome %s, error %v, signals %v", o, err, n.sigs)
-	}
-	if g, _ := step["group"].(map[string]any); g["state"] != "residue" || g["left_after_kill"] != float64(1) || step["outcome"] != tr.OutcomeUnknown {
-		t.Fatalf("exit 0 with a survivor: step %v", step)
-	}
-	// The run stop is kept over an earlier, ordinary failure.
-	s := &sessionRun{}
-	s.fail(errors.New("an ordinary failure"))
-	s.fail(err)
-	if !isRunStop(s.failed()) {
-		t.Fatalf("the run stop was hidden: %v", s.failed())
+	for _, k := range node.cg.killed() {
+		if strings.HasPrefix(k, d+"/other") {
+			t.Fatalf("the escaped process's cgroup was killed: %v", node.cg.killed())
+		}
 	}
 }

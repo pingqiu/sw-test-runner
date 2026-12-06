@@ -25,7 +25,8 @@ import (
 // replacement mount). Every umount call is logged in STATE/umount.calls.
 // The script signals nothing: the holders are real processes, left as
 // they are. Every run of the script is bounded by a context and its group
-// killed and joined; a holder is killed only while its wait has not ended.
+// killed (while its wait has not ended) and joined; a holder is born in a
+// test leaf and ended by that leaf's cgroup.kill.
 
 const fakeUmountR2 = `#!/bin/bash
 echo "$*" >> "$STATE/umount.calls"
@@ -103,42 +104,25 @@ func (r umountRig) exists(name string) bool {
 }
 
 // holder starts a process the fake fuser lists as a holder; it ends by
-// itself after life (0: never). Its cleanup kills its group only while its
-// wait has not ended (never a stored id after the holder is gone), and
-// joins it, or stops the test binary.
+// itself after life (0: never). It is born in a test leaf (cgroup v2, a
+// delegated subtree; the control skips without one) and ended by that
+// leaf's cgroup.kill and joined, never by a stored id, before any
+// directory cleanup.
 func (r umountRig) holder(t *testing.T, life time.Duration) int {
 	t.Helper()
-	script := "exec sleep 300"
+	c := cgroupTestTree(t)
+	secs := "300"
 	if life > 0 {
-		script = "exec sleep " + strconv.FormatFloat(life.Seconds(), 'f', 1, 64)
+		secs = strconv.FormatFloat(life.Seconds(), 'f', 1, 64)
 	}
-	c := exec.Command("bash", "-c", script)
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := c.Start(); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	go func() { _ = c.Wait(); close(done) }()
-	t.Cleanup(func() {
-		select {
-		case <-done:
-			return // ended and reaped: its id is no longer ours to signal
-		default:
-		}
-		_ = syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			failStop(t.Name(), "a holder's wait did not end 10 s after its group was killed")
-		}
-	})
+	pid, _ := bornIn(t, c.top, "sleep", secs)
 	f, err := os.OpenFile(r.state+"/holders", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString(strconv.Itoa(c.Process.Pid) + " ")
+	_, _ = f.WriteString(strconv.Itoa(pid) + " ")
 	f.Close()
-	return c.Process.Pid
+	return pid
 }
 
 // run runs the script for mnt with the table at mountinfo, bounded: past
