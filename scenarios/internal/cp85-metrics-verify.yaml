@@ -91,7 +91,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
       - action: scrape_metrics
         target: primary
         save_as: metrics_h02

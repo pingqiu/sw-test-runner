@@ -51,6 +51,11 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_vs_move", tr.TierBlock, v3VsMove)
 	r.RegisterFunc("v3_vs_host", tr.TierBlock, v3VsHost)
 	r.RegisterFunc("v3_vs_stop", tr.TierBlock, v3VsStop)
+	r.RegisterFunc("v3_vs_mount", tr.TierBlock, v3VsMount)
+	r.RegisterFunc("v3_vs_umount", tr.TierBlock, v3VsUmount)
+	r.RegisterFunc("v3_vs_guest", tr.TierBlock, v3VsGuest)
+	r.RegisterFunc("v3_vs_storm", tr.TierBlock, v3VsStorm)
+	r.RegisterFunc("v3_vs_sample", tr.TierBlock, v3VsSample)
 	// Typed operations (ops.go): one operator operation on one volume, each
 	// recording invoke and complete in the run's history; they decide nothing.
 	r.RegisterFunc("v3_op_spec", tr.TierDevOps, v3OpSpec)
@@ -58,14 +63,61 @@ func RegisterPack(r *tr.Registry) {
 	// The M1 random run (gen.go, genrun.go): proposals through the same typed operations.
 	r.RegisterFunc("v3_gen_run", tr.TierBlock, v3GenRun)
 	r.RegisterFunc("v3_gen_replay", tr.TierBlock, v3GenReplay) // genreplay.go: re-execute a recorded run, compare outcomes
+	// The tier-1 declared workload loop (looprun.go, product/loops.json): no model.
+	r.RegisterFunc("v3_loop_run", tr.TierBlock, v3LoopRun)
+	r.RegisterFunc("v3_loop_replay", tr.TierBlock, v3LoopReplay)
 	// One run's ports, work directory and NQN prefix (runplan.go), for concurrent runs.
 	r.RegisterFunc("v3_run_plan", tr.TierDevOps, v3RunPlan)
+	r.RegisterFunc("v3_op_kill_cut", tr.TierBlock, v3OpKillCut)
+	// The run's settings a checker reads (runheader.go): one run_header record.
+	r.RegisterFunc("v3_run_header", tr.TierBlock, v3RunHeader)
+	// FM's HEAD-write cause lists against the census of the product under test (census.go).
+	r.RegisterFunc("v3_census_check", tr.TierDevOps, v3CensusCheck)
+	// Named product tests, each run count times in its own process, read from
+	// the toolchain's test2json events (gotest.go): one go_test record GT judges.
+	r.RegisterFunc("v3_go_test", tr.TierDevOps, v3GoTest)
+	// The always-run teardown of the groups v3_go_test steps recorded (gotest.go).
+	r.RegisterFunc("v3_go_test_teardown", tr.TierDevOps, v3GoTestTeardown)
+	// The soak's resource sampler (sample_resources.go): an observation only, beside the soak's other actions.
+	r.RegisterFunc("v3_sample_resources", tr.TierBlock, v3SampleResources)
+	// The run's cgroup v2 subtree for its guest commands (cgroup_actions.go): the typed start
+	// check first, and the always-run end of the guest leaves first in the teardown.
+	r.RegisterFunc("v3_cgroup_start", tr.TierDevOps, v3CgroupStart)
+	r.RegisterFunc("v3_cgroup_end", tr.TierDevOps, v3CgroupEnd)
+	// The soak's capacity preflight (capacity.go): refuses a run whose capacities are below its declared budgets.
+	r.RegisterFunc("v3_capacity_preflight", tr.TierDevOps, v3CapacityPreflight)
+	r.AddScenarioCheck(netCutNeedsCensus)
+	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
+	// refused at load otherwise (session.go).
+	r.AddScenarioCheck(sessionCommitCheck)
+	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
-		"v3_op_create": v3OpCreate, "v3_op_attach": v3OpAttach, "v3_op_write": v3OpWrite, "v3_op_read": v3OpRead,
-		"v3_op_snapshot": v3OpSnapshot, "v3_op_snapshot_delete": v3OpSnapshotDelete, "v3_op_restore": v3OpRestore,
-		"v3_op_release": v3OpRelease, "v3_op_stop": v3OpStop, "v3_op_move": v3OpMove, "v3_op_delete": v3OpDelete,
-		"v3_op_observe": v3OpObserve,
+		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),
+		"v3_op_snapshot": driven("v3_op_snapshot"), "v3_op_snapshot_delete": driven("v3_op_snapshot_delete"), "v3_op_restore": driven("v3_op_restore"),
+		"v3_op_release": driven("v3_op_release"), "v3_op_retain": driven("v3_op_retain"), "v3_op_retain_policy": driven("v3_op_retain_policy"), "v3_op_stop": driven("v3_op_stop"), "v3_op_move": driven("v3_op_move"), "v3_op_move_same": driven("v3_op_move_same"), "v3_op_delete": driven("v3_op_delete"),
+		"v3_op_observe": driven("v3_op_observe"), "v3_op_cut": driven("v3_op_cut"), "v3_op_verify": driven("v3_op_verify"), "v3_op_verify_orphans": driven("v3_op_verify_orphans"), "v3_op_flush": driven("v3_op_flush"), "v3_op_fill": driven("v3_op_fill"), "v3_op_maintenance": driven("v3_op_maintenance"), "v3_op_ready": driven("v3_op_ready"), "v3_op_format_level": driven("v3_op_format_level"),
+		// Process faults (faults.go): kill and restart by recorded identity, and the healthy observation.
+		"v3_op_kill": driven("v3_op_kill"), "v3_op_restart": v3OpRestart, "v3_op_swap": v3OpSwap, "v3_op_stop_master": v3OpStopMaster, "v3_op_install": v3OpInstall, "v3_op_await": v3OpAwait, "v3_op_await_maintenance": v3OpAwaitMaintenance, "v3_op_restart_holder": driven("v3_op_restart_holder"), "v3_op_kill_term": driven("v3_op_kill_term"), "v3_op_healthy": v3OpHealthy, "v3_op_cut_look": v3OpCutLook, "v3_op_kill_starting": v3OpKillStarting, "v3_op_force_move": v3OpForceMove, "v3_op_host_return": v3OpHostReturn, "v3_op_identity_probe": v3OpIdentityProbe, "v3_op_guest_disconnect": v3OpGuestDisconnect,
+		// The format gate's operator commands (formatgate.go): finalize-format and retire-host.
+		"v3_op_finalize_format": v3OpFinalizeFormat, "v3_op_retire_host": v3OpRetireHost,
+		// A CPU profile of a volume's holder (cpuprofile.go): SIGUSR1 to its recorded identity.
+		"v3_op_cpu_profile": v3OpCpuProfile,
+		// A heap profile of a volume's holder (heapprofile.go): a GET of its lab route on the status listener.
+		"v3_op_heap_profile": v3OpHeapProfile,
+		// Benchmark 1's scripted guest session with its checkpoint driver (session.go).
+		"v3_op_session": v3OpSession,
+		// Store faults (actions.json): a pause of the store process and its continue.
+		"v3_op_fault_apply_store": driven("v3_op_fault_apply_store"), "v3_op_fault_restore_store": driven("v3_op_fault_restore_store"),
+		// T8's network cut of host 0 and its uncut (actions.json, m0-own.sh cut and uncut).
+		"v3_op_fault_apply_net": driven("v3_op_fault_apply_net"), "v3_op_fault_restore_net": driven("v3_op_fault_restore_net"),
 	} {
 		r.RegisterFunc(name, tr.TierBlock, f)
+	}
+	// The holder's unit (unit.go) is read by these on every call: from the
+	// one product checkout (product_src), or, in a run of two builds, from
+	// the checkout of the build the unit would start (builds, build_srcs).
+	// A run that sets neither is refused at load.
+	for _, name := range []string{"v3_op_restart", "v3_op_swap", "v3_op_healthy"} {
+		r.SetRequiredVars(name, unitVars)
 	}
 }

@@ -1,0 +1,294 @@
+{
+ "about": "Two observations of v1 from a T5 S1 run on real hardware (observations seq 167 and 1464 of its history): the v1.0.0 holder of v1 ran its cleaning pass between them, with no operation on v1. HEAD generation 12 -> 14, every other HEAD field equal, four pool names removed. The holder was launched on v1.0.0 (build).",
+ "build": "bef007fddf341944faa2eb0ed36e1b3aefda96e8",
+ "before": {
+  "dirs": [
+   "v1-050b8cf1"
+  ],
+  "files": [
+   "HEAD",
+   "VOLUME",
+   "pool/0/0-0ea1905fc19fd06439e43bedbf9131648fcd4bc48e4919f188e2852d7470556f",
+   "pool/0/0-3e8a148dea507ce2af3e9828b977faf13d69da347dd84e7a5b60453b36e2ceee",
+   "pool/0/1-53ecae4a18f50a2784fa16be34b46a66f3a4eb95b9c2d07c8a83970ad2c81cd7",
+   "pool/0/1-596602f538cd75a7df376837f3ebfb6c5f85141977fc1ebdb65a9b453ef1495e",
+   "pool/0/2-d99f0a69494475fe69282927a8653dc0139ffc5f3ee73596d7e7e896ce13c038",
+   "pool/0/2-ef1771e7f5758a79a47c57129496ba38512b2d4e6727cf48a1f8e21d72f62cc1",
+   "pool/0/3-02abccfdeff28fab761a265b9dd1b3cd25c41a0ff0463973dda06295bc37d24d",
+   "pool/0/3-7141442b05a780e7546b94a06344ab601f243487ef5fd144257ab263f91f01b7",
+   "root/4f1123d56e095aa136124a06413ca7d5398b3c5365b07df6e5544d809435b21a",
+   "root/5ff0f9aeaf9ab6df31ccda7ba46b735e3e644b6a0a085a51d4f4ae6e13393097",
+   "root/caeb1d804023586f4e9118add50435b5c853ecfa5873e6ff086dafe20c5fc133",
+   "seg/0-46189645458155e9338031ccf1bb409a71e04290dbfe30f8baf652f71a995e8c",
+   "seg/0-bcdf5add8891d9c07d7088050691c5a57131eb2e35ae293afcc1b73d635c9cc1",
+   "seg/0-e2acead68c57d8112b30aa6ef4a5d7920cf33ce733d830b605120a46eaf81101"
+  ],
+  "head": {
+   "epoch": 1,
+   "gen": 12,
+   "holder": "a-v1/r1",
+   "state": ""
+  },
+  "head_diag": {
+   "activity": {
+    "kind": "idle",
+    "session": ""
+   },
+   "claim_id": "ff5d960fce27d0a113f5927efb83a41f",
+   "current": {
+    "Hash": [
+     202,
+     235,
+     29,
+     128,
+     64,
+     35,
+     88,
+     111,
+     78,
+     145,
+     24,
+     173,
+     213,
+     4,
+     53,
+     181,
+     200,
+     83,
+     236,
+     250,
+     88,
+     115,
+     230,
+     255,
+     8,
+     109,
+     175,
+     226,
+     12,
+     95,
+     193,
+     51
+    ]
+   },
+   "position": 21,
+   "snapshots": {
+    "pre": {
+     "Dependents": null,
+     "Meta": {
+      "Class": "",
+      "CreatedNs": 1796040600137889804,
+      "ExpiresNs": 0,
+      "Labels": null
+     },
+     "Position": 21,
+     "Root": {
+      "Hash": [
+       202,
+       235,
+       29,
+       128,
+       64,
+       35,
+       88,
+       111,
+       78,
+       145,
+       24,
+       173,
+       213,
+       4,
+       53,
+       181,
+       200,
+       83,
+       236,
+       250,
+       88,
+       115,
+       230,
+       255,
+       8,
+       109,
+       175,
+       226,
+       12,
+       95,
+       193,
+       51
+      ]
+     }
+    }
+   }
+  },
+  "holder": {
+   "head_writes": null,
+   "last_pass": null,
+   "passes_ok": 0,
+   "process_id": "",
+   "unknown_outcome": null
+  },
+  "snapshots": [
+   "pre"
+  ],
+  "workspace": {
+   "exit": 0,
+   "stderr": [
+    ""
+   ],
+   "text": [
+    "volume: v1 (query snapshot, not authority to serve)",
+    "replica: r1",
+    "epoch: 1",
+    "lease state: granted",
+    "holder: r1@1 (logical replica)",
+    "lease expiry_ns: 1796040650957028622; host validity_ns at query: 17957581534",
+    "recorded ACK: none",
+    "host: unknown (not recorded by the master); issued moves and bindings below are separate facts"
+   ]
+  }
+ },
+ "after": {
+  "dirs": [
+   "v1-050b8cf1"
+  ],
+  "files": [
+   "HEAD",
+   "VOLUME",
+   "pool/0/0-3e8a148dea507ce2af3e9828b977faf13d69da347dd84e7a5b60453b36e2ceee",
+   "pool/0/1-53ecae4a18f50a2784fa16be34b46a66f3a4eb95b9c2d07c8a83970ad2c81cd7",
+   "pool/0/2-ef1771e7f5758a79a47c57129496ba38512b2d4e6727cf48a1f8e21d72f62cc1",
+   "pool/0/3-02abccfdeff28fab761a265b9dd1b3cd25c41a0ff0463973dda06295bc37d24d",
+   "root/4f1123d56e095aa136124a06413ca7d5398b3c5365b07df6e5544d809435b21a",
+   "root/5ff0f9aeaf9ab6df31ccda7ba46b735e3e644b6a0a085a51d4f4ae6e13393097",
+   "root/caeb1d804023586f4e9118add50435b5c853ecfa5873e6ff086dafe20c5fc133",
+   "seg/0-46189645458155e9338031ccf1bb409a71e04290dbfe30f8baf652f71a995e8c",
+   "seg/0-bcdf5add8891d9c07d7088050691c5a57131eb2e35ae293afcc1b73d635c9cc1",
+   "seg/0-e2acead68c57d8112b30aa6ef4a5d7920cf33ce733d830b605120a46eaf81101"
+  ],
+  "head": {
+   "epoch": 1,
+   "gen": 14,
+   "holder": "a-v1/r1",
+   "state": ""
+  },
+  "head_diag": {
+   "activity": {
+    "kind": "idle",
+    "session": ""
+   },
+   "claim_id": "ff5d960fce27d0a113f5927efb83a41f",
+   "current": {
+    "Hash": [
+     202,
+     235,
+     29,
+     128,
+     64,
+     35,
+     88,
+     111,
+     78,
+     145,
+     24,
+     173,
+     213,
+     4,
+     53,
+     181,
+     200,
+     83,
+     236,
+     250,
+     88,
+     115,
+     230,
+     255,
+     8,
+     109,
+     175,
+     226,
+     12,
+     95,
+     193,
+     51
+    ]
+   },
+   "position": 21,
+   "snapshots": {
+    "pre": {
+     "Dependents": null,
+     "Meta": {
+      "Class": "",
+      "CreatedNs": 1796040600137889804,
+      "ExpiresNs": 0,
+      "Labels": null
+     },
+     "Position": 21,
+     "Root": {
+      "Hash": [
+       202,
+       235,
+       29,
+       128,
+       64,
+       35,
+       88,
+       111,
+       78,
+       145,
+       24,
+       173,
+       213,
+       4,
+       53,
+       181,
+       200,
+       83,
+       236,
+       250,
+       88,
+       115,
+       230,
+       255,
+       8,
+       109,
+       175,
+       226,
+       12,
+       95,
+       193,
+       51
+      ]
+     }
+    }
+   }
+  },
+  "holder": {
+   "head_writes": null,
+   "last_pass": null,
+   "passes_ok": 0,
+   "process_id": "",
+   "unknown_outcome": null
+  },
+  "snapshots": [
+   "pre"
+  ],
+  "workspace": {
+   "exit": 0,
+   "stderr": [
+    ""
+   ],
+   "text": [
+    "volume: v1 (query snapshot, not authority to serve)",
+    "replica: r1",
+    "epoch: 1",
+    "lease state: granted",
+    "holder: r1@1 (logical replica)",
+    "lease expiry_ns: 1796040697630400802; host validity_ns at query: 13793454927",
+    "recorded ACK: none",
+    "host: unknown (not recorded by the master); issued moves and bindings below are separate facts"
+   ]
+  }
+ }
+}

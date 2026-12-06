@@ -3,6 +3,7 @@ package actions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -46,7 +47,7 @@ type StateTransition struct {
 // Params:
 //   - name: block volume name (required, or from volume_name var)
 //   - master_url: master API (or from var)
-//   - timeout: max wait (default: 120s)
+//   - within: its own give-up, the max wait (default: 120s)
 //   - poll_interval: polling interval (default: 1s)
 //   - fault_type: crash, kill, partition, failover, restart (for labeling)
 //
@@ -57,7 +58,7 @@ type StateTransition struct {
 //   - {save_as}_transitions
 //   - {save_as}_polls
 //   - {save_as}_json (full profile)
-func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	client, err := blockAPIClient(actx, act)
 	if err != nil {
 		return nil, fmt.Errorf("measure_recovery: %w", err)
@@ -71,10 +72,9 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 		return nil, fmt.Errorf("measure_recovery: name param required")
 	}
 
-	timeoutStr := paramDefault(act.Params, "timeout", "120s")
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("measure_recovery", act, 120*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("measure_recovery: invalid timeout %q: %w", timeoutStr, err)
+		return nil, fmt.Errorf("measure_recovery: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "1s")
@@ -93,7 +93,14 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	}
 
 	start := time.Now()
-	deadline := time.After(timeout)
+	// Every probe runs under within (probeWithin): a lookup still running
+	// when within ends is abandoned, its answer never a recovery.
+	p := newProber(ctx, timeout)
+	defer p.finish("measure_recovery", &res, &rerr)
+	wctx := p.ctx
+	lookup := func() (*blockapi.VolumeInfo, error) {
+		return probeWithin(p, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -105,7 +112,7 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	sawFailover := false
 
 	// Initial state probe (may fail if volume server is down).
-	if info, err := client.LookupVolume(ctx, name); err == nil {
+	if info, err := lookup(); err == nil {
 		lastState = classifyVolumeState(info)
 		lastPrimary = info.VolumeServer
 	} else {
@@ -118,7 +125,10 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 
 	for {
 		select {
-		case <-deadline:
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("measure_recovery: context cancelled")
+			}
 			profile.DurationMs = time.Since(start).Milliseconds()
 			profile.PollCount++
 			if !degradedStart.IsZero() {
@@ -128,18 +138,15 @@ func measureRecovery(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 
 			actx.Log("  measure_recovery: TIMEOUT after %dms (%d polls) path=%s",
 				profile.DurationMs, profile.PollCount, profile.Path)
-			return nil, fmt.Errorf("measure_recovery: %q not healthy after %s (%d polls, path=%s)",
+			return nil, fmt.Errorf("measure_recovery: %q not healthy after %s (within; %d polls, path=%s)",
 				name, timeout, profile.PollCount, profile.Path)
-
-		case <-ctx.Done():
-			return nil, fmt.Errorf("measure_recovery: context cancelled")
 
 		case <-ticker.C:
 			profile.PollCount++
 			now := time.Now()
 			elapsed := now.Sub(start).Milliseconds()
 
-			info, err := client.LookupVolume(ctx, name)
+			info, err := lookup()
 			if err != nil {
 				newState := "unreachable"
 				if newState != lastState {
@@ -296,7 +303,7 @@ type ShipperReplicaInfo struct {
 // Params:
 //   - host: VS host (required, or from var)
 //   - port: VS HTTP port (required, or from var)
-//   - timeout: max wait (default: 60s)
+//   - within: its own give-up, the max wait (default: 60s)
 //   - poll_interval: polling interval (default: 1s)
 //   - expected_state: wait until shipper reaches this state (e.g., "in_sync", "degraded")
 //     If empty, returns immediately with current state.
@@ -309,7 +316,7 @@ type ShipperReplicaInfo struct {
 //   - {save_as}_flushed_lsn: replica's flushed LSN
 //   - {save_as}_duration_ms: time to reach expected state (if waiting)
 //   - {save_as}_json: full response JSON
-func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	host := act.Params["host"]
 	if host == "" {
 		host = actx.Vars["vs_host"]
@@ -322,7 +329,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 		return nil, fmt.Errorf("poll_shipper_state: host and port params required")
 	}
 
-	node, err := GetNode(actx, act.Node)
+	node, err := probeNode(actx, act.Node)
 	if err != nil {
 		return nil, fmt.Errorf("poll_shipper_state: %w", err)
 	}
@@ -330,10 +337,9 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	expectedState := act.Params["expected_state"]
 	volumePath := act.Params["volume_path"]
 
-	timeoutStr := paramDefault(act.Params, "timeout", "60s")
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("poll_shipper_state", act, 60*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("poll_shipper_state: invalid timeout: %w", err)
+		return nil, fmt.Errorf("poll_shipper_state: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "1s")
@@ -343,14 +349,25 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 	}
 
 	start := time.Now()
-	deadline := time.After(timeout)
+	// Every probe runs under within (runWithin): a curl still running when
+	// within ends is abandoned, its answer never a state.
+	p := newProber(ctx, timeout)
+	defer p.finish("poll_shipper_state", &res, &rerr)
+	wctx := p.ctx
+	deadline := wctx.Done()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		// Query the debug endpoint via SSH curl.
 		cmd := fmt.Sprintf("curl -s http://%s:%s/debug/block/shipper 2>&1", host, port)
-		stdout, _, code, err := node.Run(ctx, cmd)
+		stdout, _, code, err := runWithin(p, node, cmd)
+		if errors.Is(err, errWithinEnded) {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) waiting for %q", timeout, expectedState)
+		}
 		if err != nil || code != 0 {
 			if expectedState == "" {
 				return nil, fmt.Errorf("poll_shipper_state: curl failed: code=%d err=%v", code, err)
@@ -358,7 +375,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			// Waiting mode: VS might not be up yet, keep polling.
 			select {
 			case <-deadline:
-				return nil, fmt.Errorf("poll_shipper_state: timeout waiting for %s (VS unreachable)", expectedState)
+				return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) waiting for %s (VS unreachable)", timeout, expectedState)
 			case <-ticker.C:
 				continue
 			case <-ctx.Done():
@@ -373,7 +390,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			}
 			select {
 			case <-deadline:
-				return nil, fmt.Errorf("poll_shipper_state: timeout (bad JSON)")
+				return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) (bad JSON)", timeout)
 			case <-ticker.C:
 				continue
 			case <-ctx.Done():
@@ -399,7 +416,7 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 			}
 			select {
 			case <-deadline:
-				return nil, fmt.Errorf("poll_shipper_state: timeout (volume not found)")
+				return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) (volume not found)", timeout)
 			case <-ticker.C:
 				continue
 			case <-ctx.Done():
@@ -440,8 +457,8 @@ func pollShipperState(ctx context.Context, actx *tr.ActionContext, act tr.Action
 
 		select {
 		case <-deadline:
-			return nil, fmt.Errorf("poll_shipper_state: timeout waiting for %s (last=%s)",
-				expectedState, shipperState)
+			return nil, fmt.Errorf("poll_shipper_state: gave up after %s (within) waiting for %s (last=%s)",
+				timeout, expectedState, shipperState)
 		case <-ticker.C:
 			continue
 		case <-ctx.Done():
@@ -474,7 +491,7 @@ type RebuildProfile struct {
 // Params:
 //   - name: block volume name (required)
 //   - master_url: master API (or from var)
-//   - timeout: max wait (default: 300s — rebuilds can be slow)
+//   - within: its own give-up, the max wait (default: 300s — rebuilds can be slow)
 //   - poll_interval: polling interval (default: 2s)
 //
 // save_as outputs:
@@ -482,7 +499,7 @@ type RebuildProfile struct {
 //   - {save_as}_source_type: full_base / snapshot / unknown
 //   - {save_as}_integrity: pass / fail / skipped
 //   - {save_as}_json: full profile
-func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) (res map[string]string, rerr error) {
 	client, err := blockAPIClient(actx, act)
 	if err != nil {
 		return nil, fmt.Errorf("measure_rebuild: %w", err)
@@ -496,10 +513,9 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 		return nil, fmt.Errorf("measure_rebuild: name param required")
 	}
 
-	timeoutStr := paramDefault(act.Params, "timeout", "300s")
-	timeout, err := time.ParseDuration(timeoutStr)
+	timeout, err := withinParam("measure_rebuild", act, 300*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("measure_rebuild: invalid timeout: %w", err)
+		return nil, fmt.Errorf("measure_rebuild: %w", err)
 	}
 
 	intervalStr := paramDefault(act.Params, "poll_interval", "2s")
@@ -517,7 +533,10 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 	}
 
 	start := time.Now()
-	deadline := time.After(timeout)
+	// Every probe runs under within (probeWithin).
+	p := newProber(ctx, timeout)
+	defer p.finish("measure_rebuild", &res, &rerr)
+	wctx := p.ctx
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -526,19 +545,19 @@ func measureRebuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) 
 
 	for {
 		select {
-		case <-deadline:
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("measure_rebuild: context cancelled")
+			}
 			profile.RebuildDurationMs = time.Since(start).Milliseconds()
 			actx.Log("  measure_rebuild: TIMEOUT after %dms (%d polls, last=%s)",
 				profile.RebuildDurationMs, poll, lastState)
-			return nil, fmt.Errorf("measure_rebuild: %q not healthy after %s (%d polls, last=%s)",
+			return nil, fmt.Errorf("measure_rebuild: %q not healthy after %s (within; %d polls, last=%s)",
 				name, timeout, poll, lastState)
-
-		case <-ctx.Done():
-			return nil, fmt.Errorf("measure_rebuild: context cancelled")
 
 		case <-ticker.C:
 			poll++
-			info, err := client.LookupVolume(ctx, name)
+			info, err := probeWithin(p, func(c context.Context) (*blockapi.VolumeInfo, error) { return client.LookupVolume(c, name) })
 			if err != nil {
 				lastState = "unreachable"
 				actx.Log("  rebuild poll %d: unreachable", poll)

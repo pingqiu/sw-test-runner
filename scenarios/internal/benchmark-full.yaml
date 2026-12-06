@@ -93,7 +93,8 @@ phases:
     actions:
       - action: wait_volume_healthy
         name: "{{ volume_name }}"
-        timeout: "60s"
+        within: 60s
+        timeout: 90s
 
   # Phase 5: Validate replication config
   - name: validate-replication

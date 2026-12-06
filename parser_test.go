@@ -464,3 +464,55 @@ func TestRegistry_RequiredParamsRoundTrip(t *testing.T) {
 		t.Errorf("registry leaked slice: %v", again)
 	}
 }
+
+func TestValidateVarsRefusesAnUnsetVarAtLoad(t *testing.T) {
+	r := NewRegistry()
+	r.RegisterFunc("needs", TierCore, func(context.Context, *ActionContext, Action) (map[string]string, error) { return nil, nil })
+	r.SetRequiredVars("needs", [][]string{{"src"}, {"builds", "srcs"}})
+	run := func(env map[string]string, params map[string]string, when *StepWhen) []error {
+		s := &Scenario{Env: env, Phases: []Phase{{Name: "p", Actions: []Action{{Action: "needs", Params: params, When: when}}}}}
+		return ValidateVars(s, r)
+	}
+	for name, c := range map[string]struct {
+		env, params map[string]string
+		when        *StepWhen
+	}{
+		"src set":                      {env: map[string]string{"src": "/s"}},
+		"the other alternative":        {env: map[string]string{"builds": "{{ work }}/a {{ work }}/b", "srcs": "{{ a }} {{ b }}", "a": "/a", "b": "/b"}},
+		"a step param":                 {env: map[string]string{}, params: map[string]string{"src": "/s"}},
+		"a var set while the run goes": {env: map[string]string{"src": "{{ work }}"}},
+		"a step that will not run":     {env: map[string]string{"mode": "x"}, when: &StepWhen{Var: "mode", Equals: "y"}},
+	} {
+		if errs := run(c.env, c.params, c.when); len(errs) != 0 {
+			t.Errorf("%s: refused: %v", name, errs)
+		}
+	}
+	for name, env := range map[string]map[string]string{
+		"nothing":                   {},
+		"src empty":                 {"src": "  "},
+		"srcs refers to empty vars": {"builds": "/a /b", "srcs": "{{ a }} {{ b }}", "a": "", "b": ""},
+		"a reference cycle":         {"src": "{{ src }}"},
+		"one of the two only":       {"builds": "/a /b"},
+	} {
+		errs := run(env, nil, nil)
+		if len(errs) != 1 || !strings.Contains(errs[0].Error(), `phase "p", action 0 (needs): a run var it reads is unset or empty: src, or `) {
+			t.Errorf("%s: %v", name, errs)
+		}
+	}
+}
+
+func TestValidateVarsRefusesAValueOutsideItsEnum(t *testing.T) {
+	r := NewRegistry()
+	s := &Scenario{Env: map[string]string{"mode": "a"}, EnvEnums: map[string][]string{"mode": {"a", "b"}}}
+	if errs := ValidateVars(s, r); len(errs) != 0 {
+		t.Fatalf("a value of the enum refused: %v", errs)
+	}
+	s.Env["mode"] = "c"
+	if errs := ValidateVars(s, r); len(errs) != 1 || !strings.Contains(errs[0].Error(), `env mode="c" is not one of ["a" "b"]`) {
+		t.Fatalf("a value outside the enum: %v", errs)
+	}
+	s.EnvEnums["missing"] = []string{"x"}
+	if errs := ValidateVars(s, r); len(errs) != 2 || !strings.Contains(errs[0].Error(), `env_enums "missing": not an env entry`) {
+		t.Fatalf("an enum on no env entry: %v", errs)
+	}
+}

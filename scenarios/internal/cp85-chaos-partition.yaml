@@ -77,7 +77,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: inject_partition
     actions:
@@ -110,7 +111,8 @@ phases:
       - action: wait_lsn
         target: replica
         min_lsn: "1"
-        timeout: 30s
+        within: 30s
+        timeout: 45s
 
   - name: verify_data
     actions:

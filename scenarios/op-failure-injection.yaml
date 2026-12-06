@@ -46,7 +46,8 @@ phases:
         node: k8s_node
         resource: "deploy/sw-block-operator"
         namespace: "{{ operator_ns }}"
-        timeout: "3m"
+        within: 3m
+        timeout: 270s
 
   - name: create_cr
     actions:
@@ -58,7 +59,8 @@ phases:
         resource: "seaweedblockcluster/{{ cr_name }}"
         namespace: "{{ cr_ns }}"
         condition: "CSIReady=True"
-        timeout: "5m"
+        within: 5m
+        timeout: 450s
       - action: kubectl_get_field
         node: k8s_node
         resource: "seaweedblockcluster/{{ cr_name }}"
@@ -84,7 +86,8 @@ phases:
         node: k8s_node
         resource: "deploy/sw-block-operator"
         namespace: "{{ operator_ns }}"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
 
   - name: verify_after_operator_kill
     actions:
@@ -94,7 +97,8 @@ phases:
         resource: "seaweedblockcluster/{{ cr_name }}"
         namespace: "{{ cr_ns }}"
         condition: "CSIReady=True"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
       - action: kubectl_get_field
         node: k8s_node
         resource: "seaweedblockcluster/{{ cr_name }}"
@@ -129,7 +133,8 @@ phases:
         node: k8s_node
         resource: "deploy/{{ cr_name }}-csi-controller"
         namespace: "kube-system"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
 
   - name: verify_after_csi_kill
     actions:
@@ -148,7 +153,8 @@ phases:
         resource: "seaweedblockcluster/{{ cr_name }}"
         namespace: "{{ cr_ns }}"
         condition: "CSIReady=True"
-        timeout: "2m"
+        within: 2m
+        timeout: 3m
       # CSI resources still intact
       - action: kubectl_assert_exists
         node: k8s_node

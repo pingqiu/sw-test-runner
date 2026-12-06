@@ -309,6 +309,10 @@ A pack registers actions under whichever tier fits.
   pluggable across V2/V3 and cross-language products.
 - Test the testrunner on its own (`go test ./... -count=1`); product
   validation is what scenarios run on real labs.
+- On WSL, run go test through `scripts/wsl-gotest.sh` (the same
+  arguments): it refuses a run expected over 5 minutes, from the measured
+  durations in `scripts/gotest-durations.tsv`, unless a WSL booking marker
+  is in place.
 
 ## Status
 

@@ -3,6 +3,7 @@ package infra
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // Node represents an SSH-accessible (or local WSL2/native) machine.
@@ -95,15 +98,26 @@ func (n *Node) Run(ctx context.Context, cmd string) (stdout, stderr string, exit
 	return n.runSSH(ctx, cmd)
 }
 
+// endedErr is a command's error once its caller's context ended: the
+// context's error, joined after a failed leaf end (a run stop), which is
+// never dropped behind it.
+func endedErr(ctx context.Context, err error) error {
+	cerr := fmt.Errorf("command timed out: %w", ctx.Err())
+	if childcg.EndFailed(err) {
+		return errors.Join(err, cerr)
+	}
+	return cerr
+}
+
 func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, error) {
-	c := exec.CommandContext(ctx, "bash", "-c", cmd)
+	c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
 
 	err := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		return outBuf.String(), errBuf.String(), -1, endedErr(ctx, err)
 	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -115,11 +129,11 @@ func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, 
 }
 
 func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, error) {
-	var c *exec.Cmd
+	var c *childcg.Cmd
 	if runtime.GOOS == "windows" {
-		c = exec.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
+		c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 	} else {
-		c = exec.CommandContext(ctx, "bash", "-c", cmd)
+		c = childcg.CommandContext(ctx, "bash", "-c", cmd)
 	}
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
@@ -127,7 +141,7 @@ func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, e
 
 	err := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		return outBuf.String(), errBuf.String(), -1, endedErr(ctx, err)
 	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -343,17 +357,17 @@ func (n *Node) DialTCP(addr string) (net.Conn, error) {
 // StreamRun executes a command and streams stdout to the writer.
 func (n *Node) StreamRun(ctx context.Context, cmd string, w io.Writer) error {
 	if n.IsNative {
-		c := exec.CommandContext(ctx, "bash", "-c", cmd)
+		c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 		c.Stdout = w
 		c.Stderr = w
 		return c.Run()
 	}
 	if n.IsLocal {
-		var c *exec.Cmd
+		var c *childcg.Cmd
 		if runtime.GOOS == "windows" {
-			c = exec.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
+			c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 		} else {
-			c = exec.CommandContext(ctx, "bash", "-c", cmd)
+			c = childcg.CommandContext(ctx, "bash", "-c", cmd)
 		}
 		c.Stdout = w
 		c.Stderr = w

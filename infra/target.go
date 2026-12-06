@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // TargetConfig configures an iSCSI target instance.
@@ -63,7 +64,7 @@ func (t *Target) Build(ctx context.Context, repoDir string) error {
 	binDir := repoDir + "/weed/storage/blockvol/iscsi/cmd/iscsi-target"
 	outPath := repoDir + "/iscsi-target-linux"
 
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", outPath, ".")
+	cmd := childcg.CommandContext(ctx, "go", "build", "-o", outPath, ".")
 	cmd.Dir = binDir
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()

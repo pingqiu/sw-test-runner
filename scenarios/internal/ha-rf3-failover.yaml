@@ -110,7 +110,8 @@ phases:
       - action: wait_lsn
         target: replica_a
         min_lsn: "1"
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: kill_primary
     actions:
@@ -129,7 +130,8 @@ phases:
       - action: wait_role
         target: replica_a
         role: primary
-        timeout: 10s
+        within: 10s
+        timeout: 25s
 
   - name: verify_data
     actions:

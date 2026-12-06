@@ -47,7 +47,8 @@ phases:
         node: k8s_node
         resource: "deploy/sw-block-operator"
         namespace: "{{ operator_ns }}"
-        timeout: "3m"
+        within: 3m
+        timeout: 270s
 
   - name: create_first_cr
     actions:
@@ -70,7 +71,8 @@ phases:
         resource: "seaweedblockcluster/cr-alpha"
         namespace: "default"
         condition: "CSIReady=True"
-        timeout: "5m"
+        within: 5m
+        timeout: 450s
       - action: kubectl_get_field
         node: k8s_node
         resource: "seaweedblockcluster/cr-alpha"
@@ -214,7 +216,8 @@ phases:
         resource: "seaweedblockcluster/cr-beta"
         namespace: "default"
         condition: "CSIReady=True"
-        timeout: "5m"
+        within: 5m
+        timeout: 450s
       - action: kubectl_get_field
         node: k8s_node
         resource: "seaweedblockcluster/cr-beta"

@@ -30,12 +30,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
@@ -46,6 +46,7 @@ import (
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/actions"
+	"github.com/pingqiu/sw-test-runner/childcg"
 	"github.com/pingqiu/sw-test-runner/infra"
 	"github.com/pingqiu/sw-test-runner/packs/cloud"
 )
@@ -204,6 +205,16 @@ func runCmd(args []string) {
 		}
 		for k, v := range envOverrides.values {
 			scenario.Env[k] = v
+		}
+	}
+
+	// A step that reads a run var none of whose alternatives is set fails
+	// the scenario here, at load, before a bundle or any step.
+	{
+		vreg := tr.NewRegistry()
+		pkgRegister(vreg)
+		if problems := tr.ValidateVars(scenario, vreg); len(problems) > 0 {
+			logger.Fatalf("scenario refused at load: %v", errors.Join(problems...))
 		}
 	}
 
@@ -1395,7 +1406,7 @@ func gitRevParse(dir string) string {
 	if dir == "" {
 		dir = "."
 	}
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+	out, err := childcg.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
