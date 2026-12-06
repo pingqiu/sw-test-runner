@@ -75,7 +75,7 @@ func TestSoakUmountRefusesATruncatedOrMalformedTable(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		c := exec.CommandContext(ctx, bash, filepath.ToSlash(script), filepath.ToSlash(work), tok, filepath.ToSlash(work+"/mnt"), filepath.ToSlash(work+"/session-mount.record"), "2")
+		c := exec.CommandContext(ctx, bash, filepath.ToSlash(script), filepath.ToSlash(work), tok, filepath.ToSlash(work+"/mnt"), filepath.ToSlash(work+"/session-mount.record"), "30")
 		c.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "STATE="+filepath.ToSlash(state), "MOUNTINFO="+filepath.ToSlash(mi))
 		c.WaitDelay = 5 * time.Second
 		out, err := c.CombinedOutput()
