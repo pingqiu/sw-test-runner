@@ -1978,7 +1978,9 @@ def c5(recs):
                 break
             if r['kind'] == 'observe' and r.get('verb') == 'observe' and r.get('volume') == vol:
                 before = r
-            elif before is not None and r['kind'] == 'complete' and r['outcome'] != 'refused' and touches(inv_of[r['of']], vol):
+            elif (before is not None and r['kind'] == 'complete' and touches(inv_of[r['of']], vol)
+                  and (r['outcome'] != 'refused' or (r.get('result') or {}).get('effect_maybe') is not None)):
+                # a refusal with effect_maybe may have changed it, like any other outcome
                 before = None
         for r in recs:   # the first observation after the complete, unless an operation on the volume is invoked first
             if r['seq'] <= comp['seq']:
