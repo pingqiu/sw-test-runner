@@ -726,7 +726,12 @@ var snapshotReplayNow = time.Now
 // (core/host/volume/snapshot_operation.go). That answer of this request id is
 // replayed, the same command after pause, until another answer or until bound
 // (the CLI's own --timeout; zero: no replay) has passed since the first run.
-// The result records the replays, their time and the first unknown.
+// The bound is one deadline for the whole recovery window: each replay runs
+// under a context with that deadline, a replay answer that arrives after it
+// is not accepted (the outcome stays unknown), and the pause before a replay
+// ends at the parent context's end with no further run. The first run keeps
+// the parent context. The result records the replays, their time and the
+// first unknown.
 // Not replayed, so it ends the step: the holder's operation_capacity "previous
 // incarnation is finishing; retry the same request ID", retryable on the same
 // id but reachable only when the operation's record is gone while its job is
@@ -737,30 +742,57 @@ func snapshotReplay(ctx context.Context, run func(context.Context) (string, int,
 		return outcome == tr.OutcomeUnknown && strings.HasPrefix(d, "outcome_unknown: ") &&
 			strings.Contains(d, "retry with --request-id "+requestID+" against the original status address")
 	}
-	once := func() (string, map[string]any) {
+	once := func(ctx context.Context) (string, map[string]any) {
 		stdout, code, err := run(ctx)
 		if err != nil {
 			return fail(err.Error())
 		}
 		return fromChunk(stdout, code, nil)
 	}
-	start := time.Now()
-	outcome, res := once()
+	start := snapshotReplayNow()
+	deadline := start.Add(bound)
+	outcome, res := once(ctx)
 	if bound <= 0 || !lostSight(outcome, res) {
 		return outcome, res
 	}
 	first, replays := res["detail"].(string), 0
 	for lostSight(outcome, res) {
-		if time.Since(start)+pause > bound {
+		if snapshotReplayNow().Add(pause).After(deadline) {
 			res["detail"] = fmt.Sprintf("replays ended at the bound %s: %s", bound, res["detail"])
 			break
 		}
-		time.Sleep(pause)
-		outcome, res = once()
+		if err := waitOrDone(ctx, pause); err != nil {
+			res["detail"] = fmt.Sprintf("replays cancelled: %v: %s", err, res["detail"])
+			break
+		}
+		rctx, cancel := context.WithTimeout(ctx, deadline.Sub(snapshotReplayNow()))
+		outcome, res = once(rctx)
+		cancel()
 		replays++
+		if !snapshotReplayNow().Before(deadline) {
+			d, _ := res["detail"].(string)
+			outcome, res = tr.OutcomeUnknown, map[string]any{"detail": fmt.Sprintf("replay answered after the bound %s: %s %s", bound, outcome, d)}
+			break
+		}
 	}
-	res["replays"], res["replay_ms"], res["first_unknown"] = replays, time.Since(start).Milliseconds(), first
+	res["replays"], res["replay_ms"], res["first_unknown"] = replays, snapshotReplayNow().Sub(start).Milliseconds(), first
 	return outcome, res
+}
+
+// waitOrDone waits d, or less when ctx ends first; it returns ctx's error
+// then, and also when ctx has already ended.
+func waitOrDone(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // v3OpSnapshotDelete deletes a named snapshot (SnapshotRemoval.DeleteSnap):
