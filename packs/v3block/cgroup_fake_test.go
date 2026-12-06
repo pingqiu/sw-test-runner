@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeCgroups is an injected cgroup v2 filesystem for the tests that run
@@ -46,12 +47,17 @@ type fakeCgroups struct {
 	kills []string
 	// started records every start: the leaf's path and the argv's last word.
 	started []string
+	// readHold, when set, runs at the start of every ReadFile (outside the lock): a test holds a read there.
+	readHold func(p string)
+	// dirs are every held directory opened, in order.
+	dirs []*fakeDir
 }
 
 // leafFault is one leaf's injected fault.
 type leafFault struct {
-	eventsUnreadable bool // cgroup.events cannot be read
-	stuck            bool // populated stays 1 after a kill (past any bound)
+	eventsUnreadable bool          // cgroup.events cannot be read
+	eventsDelay      time.Duration // every cgroup.events read answers this late
+	stuck            bool          // populated stays 1 after a kill (past any bound)
 	killE            error
 	onStart          func() // runs right after the start
 }
@@ -204,7 +210,9 @@ func (f *fakeCgroups) OpenDir(p string) (cgroupDir, error) {
 	if c == nil {
 		return nil, &fs.PathError{Op: "open", Path: p, Err: fs.ErrNotExist}
 	}
-	return &fakeDir{f: f, c: c}, nil
+	d := &fakeDir{f: f, c: c}
+	f.dirs = append(f.dirs, d)
+	return d, nil
 }
 
 func (f *fakeCgroups) StatID(p string) (uint64, error) {
@@ -331,6 +339,9 @@ func (f *fakeCgroups) WriteFile(p string, data []byte) error {
 }
 
 func (f *fakeCgroups) ReadFile(p string) ([]byte, error) {
+	if f.readHold != nil {
+		f.readHold(p)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if e := f.readE[p]; e != nil {
@@ -381,8 +392,9 @@ func (f *fakeCgroups) alive(pid int) bool {
 }
 
 type fakeDir struct {
-	f *fakeCgroups
-	c *fakeCG
+	f      *fakeCgroups
+	c      *fakeCG
+	closed bool
 }
 
 func (d *fakeDir) ID() (uint64, error) { return d.c.id, nil }
@@ -445,6 +457,12 @@ func (f *fakeCgroups) killLocked(p string) {
 func (d *fakeDir) ReadAt(name string) (string, error) {
 	f := d.f
 	f.mu.Lock()
+	delay := d.c.fault.eventsDelay
+	f.mu.Unlock()
+	if delay > 0 && name == "cgroup.events" {
+		time.Sleep(delay)
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	if d.c.removed {
 		return "", &fs.PathError{Op: "openat", Path: d.c.path + "/" + name, Err: fs.ErrNotExist}
@@ -462,7 +480,25 @@ func (d *fakeDir) ReadAt(name string) (string, error) {
 	return fmt.Sprintf("populated %d\nfrozen 0\n", n), nil
 }
 
-func (d *fakeDir) Close() error { return nil }
+func (d *fakeDir) Close() error {
+	d.f.mu.Lock()
+	defer d.f.mu.Unlock()
+	d.closed = true
+	return nil
+}
+
+// openDirs are the held directories of the cgroup path p not closed.
+func (f *fakeCgroups) openDirs(p string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, d := range f.dirs {
+		if d.c.path == p && !d.closed {
+			n++
+		}
+	}
+	return n
+}
 
 func (p *fakeProc) Pid() int { return p.pid }
 

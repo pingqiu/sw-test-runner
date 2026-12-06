@@ -438,8 +438,8 @@ func TestCgroupReplacedLeafGetsNoWrite(t *testing.T) {
 
 // The escape census: after a teardown, a process in D outside D/supervisor
 // and every live run leaf, or a holder of a run mount outside them, is a
-// run stop naming it; it is never signalled. The runner's own processes
-// (D/supervisor) and a live leaf's members are the run's. A holder census
+// run stop naming it; it is never signalled. The runner itself (alone in
+// D/supervisor) and a live leaf's members are the run's. A holder census
 // that cannot be read is unknown: a run stop.
 func TestCgroupEscapeCensusNamesAndSignalsNothing(t *testing.T) {
 	f, d := newFakeCgroupsStarted()
@@ -452,8 +452,7 @@ func TestCgroupEscapeCensusNamesAndSignalsNothing(t *testing.T) {
 	}
 	defer l.teardown(time.Second)
 	f.member(l.path, 501)
-	f.member(d+"/supervisor", 502)
-	f.holders["/mnt/bench"] = []int{501, 502, f.self}
+	f.holders["/mnt/bench"] = []int{501, f.self}
 	if err := cgroupEscapes(f, d, []string{"/mnt/bench"}); err != nil {
 		t.Fatalf("the run's own processes: %v", err)
 	}

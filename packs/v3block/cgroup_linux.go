@@ -159,62 +159,66 @@ func cgGone(err error) bool {
 // mount. A process gone meanwhile is skipped; any other unreadable process
 // (one of another user, for a runner that is not root) fails the census.
 func (linuxCgroups) Holders(mount string) ([]int, error) {
-	var mst, pst unix.Stat_t
-	if err := unix.Stat(mount, &mst); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil // nothing there: nothing mounted
-		}
-		return nil, fmt.Errorf("stat %s: %w", mount, err)
-	}
-	if mount != "/" {
-		if err := unix.Stat(path.Dir(mount), &pst); err != nil {
-			return nil, fmt.Errorf("stat %s: %w", path.Dir(mount), err)
-		}
-		if pst.Dev == mst.Dev {
-			return nil, nil // not a mount point: nothing of its own to hold
-		}
-	}
-	ents, err := os.ReadDir("/proc")
-	if err != nil {
-		return nil, err
-	}
-	var out []int
-	for _, e := range ents {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
-			continue
-		}
-		holds, err := procHolds(pid, mst.Dev)
-		if err != nil {
-			if cgGone(err) {
-				continue
-			}
-			return nil, fmt.Errorf("pid %d: %w", pid, err)
-		}
-		if holds {
-			out = append(out, pid)
-		}
-	}
-	return out, nil
+	return mountHolders(linuxHolderScan(), mount)
 }
 
-func procHolds(pid int, dev uint64) (bool, error) {
+// linuxHolderScan reads the kernel's mount table, devices and processes.
+func linuxHolderScan() holderScan {
+	return holderScan{
+		Table: func() (string, error) {
+			b, err := os.ReadFile("/proc/self/mountinfo")
+			return string(b), err
+		},
+		Dev: func(p string) (uint64, error) {
+			var st unix.Stat_t
+			if err := unix.Stat(p, &st); err != nil {
+				return 0, &fs.PathError{Op: "stat", Path: p, Err: err}
+			}
+			return st.Dev, nil
+		},
+		Procs: func() ([]procHold, error) {
+			ents, err := os.ReadDir("/proc")
+			if err != nil {
+				return nil, err
+			}
+			var out []procHold
+			for _, e := range ents {
+				pid, err := strconv.Atoi(e.Name())
+				if err != nil {
+					continue
+				}
+				devs, err := procDevs(pid)
+				if err != nil {
+					if cgGone(err) {
+						continue
+					}
+					return nil, fmt.Errorf("pid %d: %w", pid, err)
+				}
+				out = append(out, procHold{Pid: pid, Devs: devs})
+			}
+			return out, nil
+		},
+	}
+}
+
+// procDevs are the devices a process holds: its working directory, root,
+// executable, open files and mappings.
+func procDevs(pid int) ([]uint64, error) {
 	base := "/proc/" + strconv.Itoa(pid)
+	var out []uint64
 	for _, l := range []string{"cwd", "root", "exe"} {
 		var st unix.Stat_t
 		if err := unix.Stat(base+"/"+l, &st); err != nil {
 			if cgGone(err) {
 				continue // a kernel thread has no executable; a zombie no working directory
 			}
-			return false, err
+			return nil, err
 		}
-		if st.Dev == dev {
-			return true, nil
-		}
+		out = append(out, st.Dev)
 	}
 	fds, err := os.ReadDir(base + "/fd")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	for _, f := range fds {
 		var st unix.Stat_t
@@ -222,23 +226,30 @@ func procHolds(pid int, dev uint64) (bool, error) {
 			if cgGone(err) {
 				continue
 			}
-			return false, err
+			return nil, err
 		}
-		if st.Dev == dev {
-			return true, nil
-		}
+		out = append(out, st.Dev)
 	}
 	maps, err := os.ReadFile(base + "/maps")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	want := fmt.Sprintf("%02x:%02x", unix.Major(dev), unix.Minor(dev))
 	for _, l := range strings.Split(string(maps), "\n") {
-		if f := strings.Fields(l); len(f) >= 6 && f[3] == want {
-			return true, nil
+		f := strings.Fields(l)
+		if len(f) < 6 {
+			continue
+		}
+		mm := strings.SplitN(f[3], ":", 2)
+		if len(mm) != 2 {
+			continue
+		}
+		ma, e1 := strconv.ParseUint(mm[0], 16, 32)
+		mi, e2 := strconv.ParseUint(mm[1], 16, 32)
+		if e1 == nil && e2 == nil && (ma != 0 || mi != 0) {
+			out = append(out, unix.Mkdev(uint32(ma), uint32(mi)))
 		}
 	}
-	return false, nil
+	return out, nil
 }
 
 func (linuxCgroups) WriteFile(p string, data []byte) error {

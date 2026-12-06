@@ -641,3 +641,56 @@ func cgroupRunGuest(ctx context.Context, h cgroupOS, d, name, receipt string, ar
 	}
 	return r
 }
+
+// holderScan is what the holder census reads: the mount table
+// (/proc/self/mountinfo), a path's device, and every live process's
+// holdings. Unit tests inject it (mountHolders).
+type holderScan struct {
+	Table func() (string, error)
+	Dev   func(path string) (uint64, error)
+	Procs func() ([]procHold, error)
+}
+
+// procHold is one live process's holdings: the mount ids (STATX_MNT_ID)
+// and the devices of its working directory, root, executable, open files
+// and mappings.
+type procHold struct {
+	Pid    int
+	MntIDs []int
+	Devs   []uint64
+}
+
+// mountHolders lists the processes that hold the filesystem mounted at
+// mount: a mount point is told by its device differing from its parent's.
+func mountHolders(s holderScan, mount string) ([]int, error) {
+	dev, err := s.Dev(mount)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil // nothing there: nothing mounted
+	}
+	if err != nil {
+		return nil, err
+	}
+	if mount != "/" {
+		pdev, err := s.Dev(path.Dir(mount))
+		if err != nil {
+			return nil, err
+		}
+		if pdev == dev {
+			return nil, nil // not a mount point: nothing of its own to hold
+		}
+	}
+	procs, err := s.Procs()
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, p := range procs {
+		for _, d := range p.Devs {
+			if d == dev {
+				out = append(out, p.Pid)
+				break
+			}
+		}
+	}
+	return out, nil
+}

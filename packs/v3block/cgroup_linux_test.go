@@ -409,3 +409,106 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 		t.Fatalf("D %s: self %s, children %v, D's processes %v", d, now, kids, procs)
 	}
 }
+
+// Review round 4, red control on the kernel: a receipt naming an existing
+// foreign cgroup (outside the run's subtree) with its correct cgroup id is
+// never opened for effects by the run's end: no write, the foreign
+// sentinel lives on, and the run stops naming the receipt's leaf.
+func TestCgroupEndNeverOpensAForeignCgroupOnTheKernel(t *testing.T) {
+	c := cgroupTestTree(t)
+	foreign := c.top + "/foreign"
+	if err := c.h.Mkdir(foreign); err != nil {
+		t.Fatal(err)
+	}
+	_, sfd := bornIn(t, foreign, "sleep", "300")
+	id, err := c.h.StatID(foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := c.tmp + "/log"
+	if err := os.MkdirAll(logs+"/groups", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logs+"/groups/0001-build.leaf", []byte(fmt.Sprintf(`{"leaf":%q,"id":%d}`+"\n", foreign, id)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := cgroupHost
+	cgroupHost = c.h
+	t.Cleanup(func() { cgroupHost = prev })
+	act := tr.Action{Action: "v3_cgroup_end", Node: "host", Params: map[string]string{"log_dir": logs, "mount": c.tmp + "/mnt"}}
+	_, err = v3CgroupEnd(context.Background(), &tr.ActionContext{Vars: map[string]string{}, Log: func(string, ...interface{}) {}}, act)
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), foreign) {
+		t.Fatalf("not a run stop naming %s: %v", foreign, err)
+	}
+	if pidfdExited(sfd, 500*time.Millisecond) || !strings.Contains(cgReadFile(foreign+"/cgroup.events"), "populated 1") {
+		t.Fatal("the foreign cgroup named by a receipt was killed")
+	}
+}
+
+// Review round 4, red control on the kernel: D/supervisor holds the runner
+// alone. Another process there is a run stop naming it, never signalled.
+func TestCgroupSupervisorHoldsOnlyTheRunnerOnTheKernel(t *testing.T) {
+	c := cgroupTestTree(t)
+	pid, pfd := bornIn(t, c.d+"/supervisor", "sleep", "300")
+	err := cgroupEscapes(c.h, c.d, nil)
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), strconv.Itoa(pid)) {
+		t.Fatalf("not a run stop naming pid %d in D/supervisor: %v", pid, err)
+	}
+	if pidfdExited(pfd, 500*time.Millisecond) {
+		t.Fatal("the process in D/supervisor was signalled")
+	}
+}
+
+// Review round 4, red control on the kernel (root: a bind mount): a bind
+// mount of the same filesystem (its device is its parent's) is mounted, and
+// a process holding it from outside every run leaf is a run stop naming
+// it. Gated on REQUIRE_ROOT_BIND=1 (and a delegated subtree); skipped with
+// its reason otherwise.
+func TestCgroupHoldersOfASameDeviceBindOnTheKernel(t *testing.T) {
+	if os.Getenv("REQUIRE_ROOT_BIND") != "1" {
+		t.Skip("needs root for mount --bind: set REQUIRE_ROOT_BIND=1 to run it")
+	}
+	if os.Geteuid() != 0 {
+		t.Fatal("REQUIRE_ROOT_BIND=1 but not root: mount --bind needs root")
+	}
+	c := cgroupTestTree(t)
+	src, mnt := c.tmp+"/src", c.tmp+"/mnt"
+	for _, p := range []string{src, mnt} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Mount(src, mnt, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Runs after the holder's kill (cleanups run last registered first).
+	t.Cleanup(func() {
+		if err := unix.Unmount(mnt, 0); err != nil {
+			_ = unix.Unmount(mnt, unix.MNT_DETACH)
+		}
+	})
+	var a, b unix.Stat_t
+	if unix.Stat(mnt, &a) != nil || unix.Stat(c.tmp, &b) != nil || a.Dev != b.Dev {
+		t.Fatal("the bind mount's device is not its parent's: not the case under test")
+	}
+	outside := c.top + "/outside"
+	if err := c.h.Mkdir(outside); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := bornIn(t, outside, "sh", "-c", `cd "$0" && exec sleep 300`, mnt)
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if cwd, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd"); cwd == mnt {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the holder never entered the bind mount")
+		}
+	}
+	err := cgroupEscapes(c.h, c.d, []string{mnt})
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), strconv.Itoa(pid)) {
+		t.Fatalf("not a run stop naming the holder %d of the same-device bind: %v", pid, err)
+	}
+}
