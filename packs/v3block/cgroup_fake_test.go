@@ -52,7 +52,56 @@ type fakeCgroups struct {
 	// dirs are every held directory opened, in order.
 	dirs []*fakeDir
 	// adopted is the leaf every later child of the runner is born in (Adopt).
-	adopted string
+	adopted    string
+	adoptedDir *fakeDir
+}
+
+// tool starts argv the way the runner starts a child that is not a guest
+// (through what Adopt was given) and answers the process, the leaf it was
+// born in, and its end: what the runner does once that child's wait
+// returns (nothing, when the runner does nothing then).
+func (f *fakeCgroups) tool(argv []string) (cgroupProc, string, func() error, error) {
+	f.mu.Lock()
+	dir := f.adoptedDir
+	f.mu.Unlock()
+	if dir == nil {
+		return nil, "", nil, errors.New("nothing adopted")
+	}
+	p, err := f.Start(dir, argv, "")
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return p, dir.c.path, func() error { return nil }, nil
+}
+
+// migrate moves the fake process pid into the cgroup at to (a write of
+// its pid to that cgroup's cgroup.procs by a privileged process).
+func (f *fakeCgroups) migrate(pid int, to string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	dst := f.byPath[to]
+	if dst == nil {
+		return fs.ErrNotExist
+	}
+	for _, c := range f.byPath {
+		if p := c.procs[pid]; p != nil {
+			delete(c.procs, pid)
+			dst.procs[pid] = p
+			return nil
+		}
+	}
+	return errors.New("no such process")
+}
+
+// cgroupLiveClear forgets every live leaf below d (a test's cleanup).
+func cgroupLiveClear(d string) {
+	cgroupLive.Lock()
+	defer cgroupLive.Unlock()
+	for p := range cgroupLive.m {
+		if strings.HasPrefix(p, d+"/") {
+			delete(cgroupLive.m, p)
+		}
+	}
 }
 
 // leafFault is one leaf's injected fault.
@@ -375,7 +424,8 @@ func (f *fakeCgroups) Receipts(dir string) ([]string, error) {
 func (f *fakeCgroups) Adopt(d cgroupDir) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.adopted = d.(*fakeDir).c.path
+	f.adoptedDir = d.(*fakeDir)
+	f.adopted = f.adoptedDir.c.path
 	return nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -474,54 +475,279 @@ func TestCgroupSupervisorHoldsOnlyTheRunnerOnTheKernel(t *testing.T) {
 	}
 }
 
-// Review round 4, red control on the kernel (root: a bind mount): a bind
-// mount of the same filesystem (its device is its parent's) is mounted, and
-// a process holding it from outside every run leaf is a run stop naming
-// it. Gated on REQUIRE_ROOT_BIND=1 (and a delegated subtree); skipped with
-// its reason otherwise.
-func TestCgroupHoldersOfASameDeviceBindOnTheKernel(t *testing.T) {
+// rootMounts gates a control that mounts (root): REQUIRE_ROOT_BIND=1 runs
+// it, otherwise it skips with its reason.
+func rootMounts(t *testing.T) {
+	t.Helper()
 	if os.Getenv("REQUIRE_ROOT_BIND") != "1" {
-		t.Skip("needs root for mount --bind: set REQUIRE_ROOT_BIND=1 to run it")
+		t.Skip("needs root for mount: set REQUIRE_ROOT_BIND=1 to run it")
 	}
 	if os.Geteuid() != 0 {
-		t.Fatal("REQUIRE_ROOT_BIND=1 but not root: mount --bind needs root")
+		t.Fatal("REQUIRE_ROOT_BIND=1 but not root: mount needs root")
 	}
-	c := cgroupTestTree(t)
-	src, mnt := c.tmp+"/src", c.tmp+"/mnt"
-	for _, p := range []string{src, mnt} {
-		if err := os.MkdirAll(p, 0o755); err != nil {
+}
+
+// mountAt mounts (a tmpfs when src is "", else a bind of src) at p, made
+// first; its cleanup unmounts it (lazily when still busy: it runs before
+// the test tree's kill, cleanups run last registered first).
+func mountAt(t *testing.T, src, p string) {
+	t.Helper()
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	if src == "" {
+		err = unix.Mount("tmpfs", p, "tmpfs", 0, "size=1m")
+	} else {
+		err = unix.Mount(src, p, "", unix.MS_BIND, "")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Unmount(p, 0); err != nil {
+			_ = unix.Unmount(p, unix.MNT_DETACH)
+		}
+	})
+}
+
+// holderIn starts argv's holder born in a fresh cgroup outside the run's
+// leaves (top/outside): it runs sh -c 'cd DIR && echo > READY && exec sleep
+// 300', behind the prefix words (unshare ...) when given, and answers its
+// pid once it is in DIR.
+func holderIn(t *testing.T, c cgTree, dir string, prefix ...string) int {
+	t.Helper()
+	outside := c.top + "/outside"
+	if _, err := os.Stat(outside); err != nil {
+		if err := c.h.Mkdir(outside); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := unix.Mount(src, mnt, "", unix.MS_BIND, ""); err != nil {
+	ready := fmt.Sprintf("%s/ready-%d", c.tmp, time.Now().UnixNano())
+	argv := append(append([]string{}, prefix...), "sh", "-c", `cd "$0" && echo ok > "$1" && exec sleep 300`, dir, ready)
+	pid, _ := bornIn(t, outside, argv...)
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(ready); err == nil {
+			return pid
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the holder never entered %s", dir)
+		}
+	}
+}
+
+// Review round 4, red control on the kernel, review round 5 (finding 2):
+// a bind mount of the same filesystem as its parent (its device is its
+// parent's) shares its filesystem with a mount that is not the run's: the
+// holder census refuses it (typed), never "no holders", and the census is
+// a run stop for unknown evidence. Gated on REQUIRE_ROOT_BIND=1 (and a
+// delegated subtree); skipped with its reason otherwise.
+func TestCgroupHoldersOfASameDeviceBindOnTheKernel(t *testing.T) {
+	rootMounts(t)
+	c := cgroupTestTree(t)
+	src, mnt := c.tmp+"/src", c.tmp+"/mnt"
+	if err := os.MkdirAll(src, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Runs after the holder's kill (cleanups run last registered first).
-	t.Cleanup(func() {
-		if err := unix.Unmount(mnt, 0); err != nil {
-			_ = unix.Unmount(mnt, unix.MNT_DETACH)
-		}
-	})
+	mountAt(t, src, mnt)
 	var a, b unix.Stat_t
 	if unix.Stat(mnt, &a) != nil || unix.Stat(c.tmp, &b) != nil || a.Dev != b.Dev {
 		t.Fatal("the bind mount's device is not its parent's: not the case under test")
 	}
-	outside := c.top + "/outside"
-	if err := c.h.Mkdir(outside); err != nil {
-		t.Fatal(err)
-	}
-	pid, _ := bornIn(t, outside, "sh", "-c", `cd "$0" && exec sleep 300`, mnt)
-	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-		if cwd, _ := os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd"); cwd == mnt {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatal("the holder never entered the bind mount")
-		}
+	pid := holderIn(t, c, mnt)
+	if got, err := c.h.Holders(mnt); err == nil || !strings.Contains(err.Error(), "refuse") {
+		t.Fatalf("the holders of a same-device bind: %v, error %v; want a refusal", got, err)
 	}
 	err := cgroupEscapes(c.h, c.d, []string{mnt})
 	var stop *tr.RunStopError
-	if !errors.As(err, &stop) || !strings.Contains(err.Error(), strconv.Itoa(pid)) {
-		t.Fatalf("not a run stop naming the holder %d of the same-device bind: %v", pid, err)
+	if !errors.As(err, &stop) || strings.Contains(err.Error(), fmt.Sprintf("pid %d holding", pid)) {
+		t.Fatalf("not a run stop for unknown evidence: %v", err)
+	}
+}
+
+// Review round 5 (finding 5), the bind control: a bind mount of a
+// filesystem of its own (a tmpfs bound, its first mount gone) is mounted;
+// the holder census first succeeds and lists its holder, then the census
+// is the ownership stop naming it as a holder (not any stop with its pid).
+func TestCgroupHoldersOfAnOwnFilesystemBindOnTheKernel(t *testing.T) {
+	rootMounts(t)
+	c := cgroupTestTree(t)
+	src, mnt := c.tmp+"/src", c.tmp+"/mnt"
+	mountAt(t, "", src)
+	mountAt(t, src, mnt)
+	if err := unix.Unmount(src, 0); err != nil {
+		t.Fatal(err)
+	}
+	pid := holderIn(t, c, mnt)
+	got, err := c.h.Holders(mnt)
+	if err != nil || !slices.Contains(got, pid) {
+		t.Fatalf("the holders of %s: %v, error %v; want them to list %d", mnt, got, err, pid)
+	}
+	err = cgroupEscapes(c.h, c.d, []string{mnt})
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), fmt.Sprintf("pid %d holding %s", pid, mnt)) {
+		t.Fatalf("not the ownership stop naming the holder %d of %s: %v", pid, mnt, err)
+	}
+}
+
+// Review round 5 (finding 2), red control on the kernel: a holder in a
+// copied mount namespace (its copy of the run mount has another mount id)
+// holds the run's filesystem: it is listed and named.
+func TestCgroupHoldersInACopiedMountNamespaceOnTheKernel(t *testing.T) {
+	rootMounts(t)
+	c := cgroupTestTree(t)
+	mnt := c.tmp + "/mnt"
+	mountAt(t, "", mnt)
+	pid := holderIn(t, c, mnt, "unshare", "-m", "--propagation", "private")
+	got, err := c.h.Holders(mnt)
+	if err != nil || !slices.Contains(got, pid) {
+		t.Fatalf("a holder in a copied mount namespace: holders %v, error %v; want them to list %d", got, err, pid)
+	}
+	err = cgroupEscapes(c.h, c.d, []string{mnt})
+	var stop *tr.RunStopError
+	if !errors.As(err, &stop) || !strings.Contains(err.Error(), fmt.Sprintf("pid %d holding", pid)) {
+		t.Fatalf("not a run stop naming the holder %d: %v", pid, err)
+	}
+}
+
+// Review round 5 (finding 2), red control on the kernel: a second bind
+// alias of the run's filesystem in the mount table makes the census
+// refuse (typed), never "no holders", for a holder through the alias.
+func TestCgroupHoldersOfASecondBindAliasOnTheKernel(t *testing.T) {
+	rootMounts(t)
+	c := cgroupTestTree(t)
+	mnt, alias := c.tmp+"/mnt", c.tmp+"/alias"
+	mountAt(t, "", mnt)
+	mountAt(t, mnt, alias)
+	holderIn(t, c, alias)
+	if got, err := c.h.Holders(mnt); err == nil || !strings.Contains(err.Error(), "refuse") {
+		t.Fatalf("a holder through a second alias: holders %v, error %v; want a refusal", got, err)
+	}
+	var stop *tr.RunStopError
+	if err := cgroupEscapes(c.h, c.d, []string{mnt}); !errors.As(err, &stop) {
+		t.Fatalf("not a run stop: %v", err)
+	}
+}
+
+// Review round 5 (finding 4), red control on the kernel: a mounted run
+// mount named by a relative path is refused (typed), never "no holders".
+func TestCgroupHoldersRefuseARelativeMountOnTheKernel(t *testing.T) {
+	rootMounts(t)
+	c := cgroupTestTree(t)
+	mnt := c.tmp + "/mnt"
+	mountAt(t, "", mnt)
+	holderIn(t, c, mnt)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(wd, mnt)
+	if err != nil || filepath.IsAbs(rel) {
+		t.Fatalf("no relative path to %s from %s: %q %v", mnt, wd, rel, err)
+	}
+	if got, err := c.h.Holders(rel); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("the holders of %s: %v, error %v; want a refusal", rel, got, err)
+	}
+}
+
+// Review round 5 (finding 1), red control on the kernel: a child the
+// runner starts (not a guest) is born in a leaf of the run; when its wait
+// returns, that leaf is ended: the tool's own background child and a
+// process migrated into the leaf both die, the leaf is removed, and the
+// census after it is clean.
+func TestCgroupToolLeafEndsWithItsToolOnTheKernel(t *testing.T) {
+	h := newCgroupHost()
+	self, err := cgroupPrecheck(h)
+	if err != nil {
+		if os.Getenv("REQUIRE_CGROUP_DELEGATION") == "1" {
+			t.Fatalf("no delegated cgroup v2 subtree (REQUIRE_CGROUP_DELEGATION=1): %v", err)
+		}
+		t.Skipf("no delegated cgroup v2 subtree: %v", err)
+	}
+	var hh cgroupOS = h
+	if !h.IsRoot() {
+		hh = holdersReadable{h}
+	}
+	tmp := t.TempDir()
+	outside := self + "/o-" + cgroupToken()
+	if err := h.Mkdir(outside); err != nil {
+		t.Fatal(err)
+	}
+	d := ""
+	t.Cleanup(func() {
+		childcg.Clear()
+		if err := os.WriteFile(self+"/cgroup.procs", []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+			failStop(t.Name(), "moving the test binary back: "+err.Error())
+		}
+		if d != "" {
+			cgroupLiveClear(d)
+			endTree(t.Name(), d)
+		}
+		endTree(t.Name(), outside)
+	})
+	d, err = cgroupStart(hh, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgFile, childFile, goFile := tmp+"/tool.cgroup", tmp+"/child.pid", tmp+"/go"
+	tool := childcg.Command("sh", "-c", `cat /proc/self/cgroup > "$0.tmp" && mv "$0.tmp" "$0"; sleep 300 & echo $! > "$1"; while [ ! -e "$2" ]; do sleep 0.05; done`, cgFile, childFile, goFile)
+	if err := tool.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var leaf string
+	for end := time.Now().Add(10 * time.Second); leaf == ""; time.Sleep(20 * time.Millisecond) {
+		if s := strings.TrimSpace(cgReadFile(cgFile)); strings.HasPrefix(s, "0::/") {
+			leaf = h.Root() + strings.TrimPrefix(s, "0::")
+		}
+		if time.Now().After(end) {
+			t.Fatal("the tool never wrote its cgroup")
+		}
+	}
+	if !strings.HasPrefix(leaf, d+"/") || leaf == d+"/"+cgroupSupervisor {
+		t.Fatalf("the tool was born in %s, not a leaf of D %s", leaf, d)
+	}
+	child := readPid(t, childFile)
+	cfd, err := unix.PidfdOpen(child, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(cfd)
+	ofd, err := unix.Open(outside, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := exec.Command("sleep", "300")
+	m.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: ofd}
+	err = m.Start()
+	unix.Close(ofd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = m.Wait() }()
+	mfd, err := unix.PidfdOpen(m.Process.Pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(mfd)
+	if err := os.WriteFile(leaf+"/cgroup.procs", []byte(strconv.Itoa(m.Process.Pid)), 0); err != nil {
+		t.Fatalf("migrating a process into the tool's leaf: %v", err)
+	}
+	if err := os.WriteFile(goFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := tool.Wait(); err != nil {
+		t.Fatalf("the tool's wait and end: %v", err)
+	}
+	if !pidfdExited(cfd, 5*time.Second) {
+		t.Fatal("the tool's own child survived the tool's end")
+	}
+	if !pidfdExited(mfd, 5*time.Second) {
+		t.Fatal("the process migrated into the tool's leaf survived the tool's end")
+	}
+	if _, err := os.Stat(leaf); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the tool's leaf %s is still there: %v", leaf, err)
+	}
+	if err := cgroupEscapes(hh, d, nil); err != nil {
+		t.Fatalf("the census after the tool's end: %v", err)
 	}
 }
