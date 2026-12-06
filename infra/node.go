@@ -3,6 +3,7 @@ package infra
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -97,6 +98,17 @@ func (n *Node) Run(ctx context.Context, cmd string) (stdout, stderr string, exit
 	return n.runSSH(ctx, cmd)
 }
 
+// endedErr is a command's error once its caller's context ended: the
+// context's error, joined after a failed leaf end (a run stop), which is
+// never dropped behind it.
+func endedErr(ctx context.Context, err error) error {
+	cerr := fmt.Errorf("command timed out: %w", ctx.Err())
+	if childcg.EndFailed(err) {
+		return errors.Join(err, cerr)
+	}
+	return cerr
+}
+
 func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, error) {
 	c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 	var outBuf, errBuf bytes.Buffer
@@ -105,7 +117,7 @@ func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, 
 
 	err := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		return outBuf.String(), errBuf.String(), -1, endedErr(ctx, err)
 	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
@@ -129,7 +141,7 @@ func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, e
 
 	err := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		return outBuf.String(), errBuf.String(), -1, endedErr(ctx, err)
 	}
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {

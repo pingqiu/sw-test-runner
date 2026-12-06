@@ -3,6 +3,7 @@ package testrunner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -56,7 +57,11 @@ func (n *LocalNode) Run(ctx context.Context, cmd string) (stdout, stderr string,
 
 	runErr := c.Run()
 	if ctx.Err() != nil {
-		return outBuf.String(), errBuf.String(), -1, fmt.Errorf("command timed out: %w", ctx.Err())
+		cerr := fmt.Errorf("command timed out: %w", ctx.Err())
+		if childcg.EndFailed(runErr) {
+			cerr = errors.Join(runErr, cerr) // a failed leaf end is a run stop: never dropped
+		}
+		return outBuf.String(), errBuf.String(), -1, cerr
 	}
 	if runErr != nil {
 		if exitErr, ok := runErr.(*exec.ExitError); ok {

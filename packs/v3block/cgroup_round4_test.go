@@ -278,8 +278,13 @@ func TestCgroupSupervisorHoldsOnlyTheRunner(t *testing.T) {
 // fresh leaf and whose waits end it, with childcg's apply setting
 // UseCgroupFD); and no one starts or waits the exec.Cmd inside a
 // childcg.Cmd directly (X.Cmd.Start and the like: that skips the leaf or
-// its end). The one exception is the custody process's owned exec
-// (custodian_linux.go), which runs only in a separate single-job process.
+// its end); UseCgroupFD is never set false. The one exception is the
+// custody process's owned exec (custodian_linux.go), which runs only in a
+// separate single-job process. This is a syntactic census of these
+// sources: it reads call sites and literals, not data flow (an exec.Cmd
+// reached through a variable, an alias or reflection escapes it), so it
+// guards against the plain mistake and is not a proof that no path
+// bypasses a leaf.
 func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 	root := "../.."
 	exempt := map[string]string{"custodian_linux.go": "runs only in a separate single-job custody process"}
@@ -336,10 +341,22 @@ func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 				case *ast.KeyValueExpr:
 					if k, ok := x.Key.(*ast.Ident); ok && k.Name == "UseCgroupFD" {
 						placed = true
+						if v, ok := x.Value.(*ast.Ident); ok && v.Name == "false" {
+							t.Errorf("%s: UseCgroupFD set false: a process started outside a leaf", fset.Position(x.Pos()))
+						}
 					}
 				case *ast.AssignStmt:
-					for _, l := range x.Lhs {
-						if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "UseCgroupFD" && inChildcg {
+					for i, l := range x.Lhs {
+						sel, ok := l.(*ast.SelectorExpr)
+						if !ok || sel.Sel.Name != "UseCgroupFD" {
+							continue
+						}
+						if i < len(x.Rhs) {
+							if v, ok := x.Rhs[i].(*ast.Ident); ok && v.Name == "false" {
+								t.Errorf("%s: UseCgroupFD set false: a process started outside a leaf", fset.Position(x.Pos()))
+							}
+						}
+						if inChildcg {
 							applies++
 						}
 					}

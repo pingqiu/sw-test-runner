@@ -701,7 +701,34 @@ func TestCgroupToolLeafEndsWithItsToolOnTheKernel(t *testing.T) {
 	if err := tool.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// The tool's owned cleanup, right after its start: release it, join its
+	// waiter within a bound (else end its leaf through cgroup.kill and join
+	// again), or stop the test binary before any directory cleanup.
+	toolDone := make(chan error, 1)
+	go func() { toolDone <- tool.Wait() }()
 	var leaf string
+	toolJoined := false
+	t.Cleanup(func() {
+		if toolJoined {
+			return
+		}
+		_ = os.WriteFile(goFile, nil, 0o644)
+		select {
+		case <-toolDone:
+			return
+		case <-time.After(10 * time.Second):
+		}
+		if leaf != "" {
+			if err := os.WriteFile(leaf+"/cgroup.kill", []byte("1"), 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				failStop(t.Name(), "the tool leaf's cgroup.kill: "+err.Error())
+			}
+		}
+		select {
+		case <-toolDone:
+		case <-time.After(10 * time.Second):
+			failStop(t.Name(), "the tool's waiter did not return")
+		}
+	})
 	for end := time.Now().Add(10 * time.Second); leaf == ""; time.Sleep(20 * time.Millisecond) {
 		if s := strings.TrimSpace(cgReadFile(cgFile)); strings.HasPrefix(s, "0::/") {
 			leaf = h.Root() + strings.TrimPrefix(s, "0::")
@@ -730,7 +757,32 @@ func TestCgroupToolLeafEndsWithItsToolOnTheKernel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = m.Wait() }()
+	// The migrant's owned cleanup, right after its start: its waiter's
+	// completion receipt is joined within a bound, after the cgroup.kill
+	// of each cgroup it may be in (outside, or the tool's leaf), or the
+	// test binary stops before any directory cleanup.
+	mDone := make(chan struct{})
+	go func() { _ = m.Wait(); close(mDone) }()
+	t.Cleanup(func() {
+		select {
+		case <-mDone:
+			return
+		default:
+		}
+		for _, cg := range []string{outside, leaf} {
+			if cg == "" {
+				continue
+			}
+			if err := os.WriteFile(cg+"/cgroup.kill", []byte("1"), 0); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				failStop(t.Name(), "the migrant's cgroup.kill: "+err.Error())
+			}
+		}
+		select {
+		case <-mDone:
+		case <-time.After(10 * time.Second):
+			failStop(t.Name(), "the migrant's waiter did not return 10 s after its kill")
+		}
+	})
 	mfd, err := unix.PidfdOpen(m.Process.Pid, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -742,8 +794,14 @@ func TestCgroupToolLeafEndsWithItsToolOnTheKernel(t *testing.T) {
 	if err := os.WriteFile(goFile, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := tool.Wait(); err != nil {
-		t.Fatalf("the tool's wait and end: %v", err)
+	select {
+	case err := <-toolDone:
+		toolJoined = true
+		if err != nil {
+			t.Fatalf("the tool's wait and end: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the tool's wait and end did not return within 30 s")
 	}
 	if !pidfdExited(cfd, 5*time.Second) {
 		t.Fatal("the tool's own child survived the tool's end")
