@@ -715,13 +715,45 @@ func v3OpSnapshot(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 // outcome the CLI lost sight of.
 var snapshotReplayPause = 5 * time.Second
 
-// snapshotReplay runs a snapshot command once and maps its answer.
+// snapshotReplay runs a snapshot command and maps its answer. When the CLI
+// loses sight of an admitted snapshot (one status read failed), it answers
+// outcome_unknown with the recovery "retry with --request-id <id> against the
+// original status address" (cmd/sw-block/snapshot_operation.go), and the
+// holder joins a replay of an in-flight request id to the same operation
+// (core/host/volume/snapshot_operation.go). That answer of this request id is
+// replayed, the same command after pause, until another answer or until bound
+// (the CLI's own --timeout; zero: no replay) has passed since the first run.
+// The result records the replays, their time and the first unknown.
 func snapshotReplay(run func() (string, int, error), requestID string, bound, pause time.Duration) (string, map[string]any) {
-	stdout, code, err := run()
-	if err != nil {
-		return fail(err.Error())
+	lostSight := func(outcome string, res map[string]any) bool {
+		d, _ := res["detail"].(string)
+		return outcome == tr.OutcomeUnknown && strings.HasPrefix(d, "outcome_unknown: ") &&
+			strings.Contains(d, "retry with --request-id "+requestID+" against the original status address")
 	}
-	return fromChunk(stdout, code, nil)
+	once := func() (string, map[string]any) {
+		stdout, code, err := run()
+		if err != nil {
+			return fail(err.Error())
+		}
+		return fromChunk(stdout, code, nil)
+	}
+	start := time.Now()
+	outcome, res := once()
+	if bound <= 0 || !lostSight(outcome, res) {
+		return outcome, res
+	}
+	first, replays := res["detail"].(string), 0
+	for lostSight(outcome, res) {
+		if time.Since(start)+pause > bound {
+			res["detail"] = fmt.Sprintf("replays ended at the bound %s: %s", bound, res["detail"])
+			break
+		}
+		time.Sleep(pause)
+		outcome, res = once()
+		replays++
+	}
+	res["replays"], res["replay_ms"], res["first_unknown"] = replays, time.Since(start).Milliseconds(), first
+	return outcome, res
 }
 
 // v3OpSnapshotDelete deletes a named snapshot (SnapshotRemoval.DeleteSnap):
