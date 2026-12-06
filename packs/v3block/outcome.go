@@ -167,7 +167,7 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 	if t.Product == "" || t.ReadAt == "" {
 		return t, fmt.Errorf("outcomes: the header needs product and read_at")
 	}
-	seen := map[[3]string]bool{}
+	seen := map[[4]string]bool{}
 	for i, r := range t.Rows {
 		at := fmt.Sprintf("outcomes row %d (%s %q %s)", i, r.Action, r.Path, r.Code)
 		switch {
@@ -186,9 +186,12 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 		case r.Effect != nil && !pageLine.MatchString(r.Effect.Cite):
 			return t, fmt.Errorf("%s: the effect's cite %q is not a page line (docs/<page>.md:<line>): an effect only in code stays unknown and goes to page_gaps", at, r.Effect.Cite)
 		}
-		k := [3]string{r.Action, r.Path, r.Code}
+		// Rows of one (action, path, code) differ only by the product text
+		// that narrows them (message_contains, each a listed phrase): decide
+		// takes the first whose text the message holds.
+		k := [4]string{r.Action, r.Path, r.Code, r.MessageContains}
 		if seen[k] {
-			return t, fmt.Errorf("%s: duplicate (action, path, code)", at)
+			return t, fmt.Errorf("%s: duplicate (action, path, code, message_contains)", at)
 		}
 		seen[k] = true
 	}
