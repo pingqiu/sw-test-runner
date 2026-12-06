@@ -357,10 +357,9 @@ func TestCgroupStartCheckRefuses(t *testing.T) {
 	self, _ := f.SelfCgroup()
 	kids, _ := f.Children(d)
 	procs, _ := f.Procs(d)
-	if self != d+"/supervisor" || len(procs) != 0 || strings.Join(kids, " ") != d+"/supervisor "+d+"/tools" || len(f.killed()) != 1 || f.adopted != d+"/tools" {
-		t.Fatalf("D %s, self %s, D's children %v, D's procs %v, kills %v, the runner's children born in %q", d, self, kids, procs, f.killed(), f.adopted)
+	if self != d+"/supervisor" || len(procs) != 0 || strings.Join(kids, " ") != d+"/supervisor" || len(f.killed()) != 1 || f.adopted == nil {
+		t.Fatalf("D %s, self %s, D's children %v, D's procs %v, kills %v, the runner's children placed %v", d, self, kids, procs, f.killed(), f.adopted != nil)
 	}
-	t.Cleanup(func() { cgroupLiveSet(d+"/tools", false) })
 	// Again (the runner already there): the same D, nothing moved.
 	if d2, err := cgroupStart(f, time.Second); err != nil || d2 != d {
 		t.Fatalf("again: D %q, error %v", d2, err)

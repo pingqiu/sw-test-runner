@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -49,8 +50,10 @@ import (
 //   - Ownership: a process is the run's if and only if it is a member of a
 //     leaf this runner process created and still holds by fd (the fd and
 //     the cgroup id read at mkdir), or the runner itself. Every other
-//     child the runner starts while the run is live is born in the run's
-//     tools leaf (childcg), so D/supervisor holds the runner alone. The kill
+//     child the runner starts while the run is live is born in a fresh
+//     tool leaf of its own, D/t<seq>-<token> (childcg), held and ended as
+//     a guest leaf is once its wait returns, so D/supervisor holds the
+//     runner alone. A tool leaf is a run leaf: no leaf is exempt. The kill
 //     path touches only a held leaf, never a path read back from a receipt:
 //     a receipt is a diagnostic. Failed cleanup is a run stop: an
 //     unreadable cgroup.events, a leaf missing or replaced, an unwritable
@@ -64,7 +67,10 @@ import (
 //     stop naming it (a guest can hand a process to another manager that
 //     cgroup.kill never reaches, or move it into D/supervisor). It is never
 //     signalled. Mount presence comes from the mount table, read in full
-//     and well formed (a bind mount of the same filesystem is mounted).
+//     and well formed; a holder is a process holding a file on the run
+//     mount's filesystem (its st_dev), whatever mount or mount namespace it
+//     reaches it through; a run mount that shares its filesystem with a
+//     mount that is not the run's is refused (holders unknown).
 
 // cgroupOS is the host the mechanism runs on: the cgroup v2 filesystem,
 // the runner's own cgroup, a process born in a leaf, and the process table
@@ -97,7 +103,9 @@ type cgroupOS interface {
 	// Holders are the processes that hold the filesystem mounted at mount
 	// (a working directory, a root, an executable, an open file or a
 	// mapping on its device), none when mount is not a mount point; an
-	// error when any process's holdings cannot be read.
+	// error when any process's holdings cannot be read, and a refusal
+	// (holderRefusal) when mount is not an absolute path or its filesystem
+	// is not its own (mountHolders).
 	Holders(mount string) ([]int, error)
 	// WriteFile and ReadFile are the runner's receipts; Receipts lists the
 	// receipts (*.leaf) in a directory, none when it does not exist.
@@ -105,9 +113,9 @@ type cgroupOS interface {
 	ReadFile(path string) ([]byte, error)
 	Receipts(dir string) ([]string, error)
 	// Adopt makes every later child the runner starts (not a guest: those
-	// are born in their own leaves) born in the held leaf dir: the run's
-	// tools leaf. The fd stays open for as long as children may start.
-	Adopt(dir cgroupDir) error
+	// are born in their own leaves) born in a fresh leaf from mk: the held
+	// leaf it is born in, and that leaf's end, called once its wait returns.
+	Adopt(mk func() (cgroupDir, func() error, error)) error
 	// IsRoot says the runner runs as root (guests run through sudo -n otherwise).
 	IsRoot() bool
 	// Pid is the runner's own pid.
@@ -198,17 +206,37 @@ func cgroupIsLive(p string) bool {
 	return cgroupLive.m[p]
 }
 
-// cgroupToolsName is the run's tools leaf below D: every child of the
-// runner that is not a guest (cgroupOS.Adopt).
-const cgroupToolsName = "tools"
+// cgroupToolSeq numbers the run's tool leaves (D/t<seq>-<token>).
+var cgroupToolSeq atomic.Uint64
 
-// cgroupLiveBelow are the live leaves below d, the tools leaf excepted.
+// cgroupToolLeaves is the maker of the tool leaves below d (cgroupOS.Adopt):
+// each child of the runner that is not a guest gets a fresh leaf, made,
+// held and counted live as a guest leaf is; its end is the leaf's
+// teardown (cgroup.kill through the held fd, populated 0 within bound from
+// that write, the leaf removed), once. A failed end is a run stop, and the
+// leaf stays live: the run's end names it.
+func cgroupToolLeaves(h cgroupOS, d string, bound time.Duration) func() (cgroupDir, func() error, error) {
+	return func() (cgroupDir, func() error, error) {
+		l, err := cgroupNewLeaf(h, d, fmt.Sprintf("t%d-%s", cgroupToolSeq.Add(1), cgroupToken()), "")
+		if err != nil {
+			return nil, nil, cgroupStop("a tool's leaf: %v: nothing started", err)
+		}
+		var once sync.Once
+		var stop error
+		return l.dir, func() error {
+			once.Do(func() { _, stop = l.teardown(bound) })
+			return stop
+		}, nil
+	}
+}
+
+// cgroupLiveBelow are the live leaves below d, guest and tool alike.
 func cgroupLiveBelow(d string) []string {
 	cgroupLive.Lock()
 	defer cgroupLive.Unlock()
 	var out []string
 	for p := range cgroupLive.m {
-		if strings.HasPrefix(p, d+"/") && p != d+"/"+cgroupToolsName {
+		if strings.HasPrefix(p, d+"/") {
 			out = append(out, p)
 		}
 	}
@@ -472,8 +500,12 @@ func cgroupEscapes(h cgroupOS, d string, mounts []string) error {
 	}
 	for _, m := range mounts {
 		pids, err := h.Holders(m)
+		var refused *holderRefusal
+		if errors.As(err, &refused) {
+			return cgroupStop("the holders of %s are unknown: %w", m, err)
+		}
 		if err != nil {
-			return cgroupStop("the holders of %s cannot be read: %v", m, err)
+			return cgroupStop("the holders of %s cannot be read: %w", m, err)
 		}
 		for _, pid := range pids {
 			if pid == self {
@@ -595,17 +627,11 @@ func cgroupStart(h cgroupOS, bound time.Duration) (string, error) {
 	case <-time.After(bound):
 		return refuse("the probe child (pid %d) was not reaped within %v of its leaf's kill", p.Pid(), bound)
 	}
-	// The tools leaf: every later child of the runner that is not a guest is
-	// born there, so D/supervisor holds the runner alone.
-	tools := d + "/" + cgroupToolsName
-	if !cgroupIsLive(tools) {
-		tl, err := cgroupNewLeaf(h, d, cgroupToolsName, "")
-		if err != nil {
-			return refuse("the tools leaf: %v", err)
-		}
-		if err := h.Adopt(tl.dir); err != nil {
-			return refuse("the tools leaf %s: %v", tools, err)
-		}
+	// Every later child of the runner that is not a guest is born in a
+	// tool leaf of its own, ended once its wait returns, so D/supervisor
+	// holds the runner alone.
+	if err := h.Adopt(cgroupToolLeaves(h, d, bound)); err != nil {
+		return refuse("the tool leaves: %v", err)
 	}
 	sup, err := h.OpenDir(d + "/" + cgroupSupervisor)
 	if err != nil {
@@ -733,41 +759,98 @@ func cgroupRunGuest(ctx context.Context, h cgroupOS, d, name, receipt string, ar
 }
 
 // holderScan is what the holder census reads: the mount table
-// (/proc/self/mountinfo) and every live process's holdings. Dev is a
-// path's device: never mount evidence (a bind mount of the same
-// filesystem shares its parent's device); kept for the record only.
-// Unit tests inject it (mountHolders).
+// (/proc/self/mountinfo), a path's device (st_dev, by stat), and every
+// live process's holdings. Unit tests inject it (mountHolders).
 type holderScan struct {
 	Table func() (string, error)
 	Dev   func(path string) (uint64, error)
 	Procs func() ([]procHold, error)
 }
 
-// procHold is one live process's holdings: the mount ids (STATX_MNT_ID) of
-// its working directory, root, executable, open files and mapped files.
+// procHold is one live process's holdings: the devices (st_dev) of its
+// working directory, root, executable, open files and mapped files.
 type procHold struct {
-	Pid    int
-	MntIDs []int
+	Pid  int
+	Devs []uint64
 }
 
-// mountHolders lists the processes that hold the mount at mount (its
-// canonical path) or a mount below it. Mount presence comes from the
-// mount table alone, read in full and well formed (mountTableIDs): a table
-// that cannot be read, is empty or holds a malformed line is unknown (an
-// error), never absence; a whole table without the mount point is genuine
-// absence (no holder). A holder is a process holding one of those mounts'
-// ids.
+// holderRefusal is the holder census refusing to answer for a mount: its
+// holders are unknown (a run stop, or the start check's refusal), never none.
+type holderRefusal struct {
+	Mount string
+	Why   string
+}
+
+func (e *holderRefusal) Error() string {
+	return fmt.Sprintf("the holder census refuses %s: %s", e.Mount, e.Why)
+}
+
+// mountHolders lists the processes that hold the filesystem mounted at
+// mount (an absolute canonical path) or a mount below it. Mount presence
+// comes from the mount table alone, read in full and well formed
+// (mountTable): a table that cannot be read, is empty or holds a malformed
+// line is unknown (an error), never absence; a whole table without the
+// mount point is genuine absence (no holder). Holder identity is the
+// filesystem: a holder is a process holding a file whose st_dev is the
+// device of the mount or of a mount below it, whatever mount object or
+// mount namespace it reaches it through. To keep that precise it refuses
+// (holderRefusal) unless the mount is its own filesystem: the mount's
+// st_dev must be its table row's device, and no mount of the table that
+// is not the run's, nor /, may have one of the run's devices.
 func mountHolders(s holderScan, mount string) ([]int, error) {
+	if !strings.HasPrefix(mount, "/") {
+		return nil, &holderRefusal{mount, "not an absolute path"}
+	}
 	table, err := s.Table()
 	if err != nil {
 		return nil, fmt.Errorf("the mount table cannot be read: %w", err)
 	}
-	ids, err := mountTableIDs(table, mount)
+	rows, err := mountTable(table)
 	if err != nil {
 		return nil, err
 	}
-	if len(ids) == 0 {
+	run := map[int]bool{}
+	for _, r := range rows {
+		if r.point == mount {
+			run[r.id] = true
+		}
+	}
+	if len(run) == 0 {
 		return nil, nil
+	}
+	for grown := true; grown; {
+		grown = false
+		for _, r := range rows {
+			if run[r.parent] && !run[r.id] {
+				run[r.id], grown = true, true
+			}
+		}
+	}
+	dev, err := s.Dev(mount)
+	if err != nil {
+		return nil, &holderRefusal{mount, fmt.Sprintf("its device cannot be read: %v", err)}
+	}
+	devs := map[uint64]bool{}
+	for _, r := range rows {
+		if !run[r.id] {
+			continue
+		}
+		if r.point == mount && r.dev != dev {
+			return nil, &holderRefusal{mount, fmt.Sprintf("its st_dev %d:%d is not its mount table device %d:%d: its filesystem's identity is unknown", devMajor(dev), devMinor(dev), devMajor(r.dev), devMinor(r.dev))}
+		}
+		devs[r.dev] = true
+	}
+	for _, r := range rows {
+		if !run[r.id] && devs[r.dev] {
+			return nil, &holderRefusal{mount, fmt.Sprintf("its filesystem (device %d:%d) is also mounted at %s, not a run mount: it shares its filesystem, its holders cannot be told apart", devMajor(r.dev), devMinor(r.dev), r.point)}
+		}
+	}
+	root, err := s.Dev("/")
+	if err != nil {
+		return nil, &holderRefusal{mount, fmt.Sprintf("the device of / cannot be read: %v", err)}
+	}
+	if devs[root] {
+		return nil, &holderRefusal{mount, fmt.Sprintf("it shares its filesystem (device %d:%d) with /", devMajor(root), devMinor(root))}
 	}
 	procs, err := s.Procs()
 	if err != nil {
@@ -775,8 +858,8 @@ func mountHolders(s holderScan, mount string) ([]int, error) {
 	}
 	var out []int
 	for _, p := range procs {
-		for _, id := range p.MntIDs {
-			if ids[id] {
+		for _, d := range p.Devs {
+			if devs[d] {
 				out = append(out, p.Pid)
 				break
 			}
@@ -785,20 +868,32 @@ func mountHolders(s holderScan, mount string) ([]int, error) {
 	return out, nil
 }
 
-// mountTableIDs reads a mount table (proc_pid_mountinfo(5)) in full: every
+// devMajor and devMinor split a Linux device number (the kernel's
+// new_encode_dev); linuxMkdev joins them.
+func devMajor(d uint64) uint64 { return ((d >> 8) & 0xfff) | ((d >> 32) &^ 0xfff) }
+func devMinor(d uint64) uint64 { return (d & 0xff) | ((d >> 12) &^ 0xff) }
+func linuxMkdev(major, minor uint64) uint64 {
+	return (minor & 0xff) | ((major & 0xfff) << 8) | ((minor &^ 0xff) << 12) | ((major &^ 0xfff) << 32)
+}
+
+// mountRow is one row of the mount table: its mount id, its parent's, its
+// device (major:minor) and its mount point (unescaped).
+type mountRow struct {
+	id, parent int
+	dev        uint64
+	point      string
+}
+
+// mountTable reads a mount table (proc_pid_mountinfo(5)) in full: every
 // line must hold every mandatory field, well formed (the mount id and the
 // parent id numbers, major:minor two numbers, the root and the mount point
 // paths, the mount options, the "-" separator, then exactly the fstype,
-// the source and the super options), as soak-umount.sh reads it. It
-// answers the ids of the mounts at mount and of every mount below them
-// (none when the table names no mount there).
-func mountTableIDs(table, mount string) (map[int]bool, error) {
+// the source and the super options), as soak-umount.sh reads it.
+func mountTable(table string) ([]mountRow, error) {
 	if strings.TrimSpace(table) == "" {
 		return nil, errors.New("the mount table is empty")
 	}
-	type row struct{ id, parent int }
-	var rows []row
-	ids := map[int]bool{}
+	var rows []mountRow
 	for i, l := range strings.Split(strings.TrimRight(table, "\n"), "\n") {
 		f := strings.Fields(l)
 		sep := -1
@@ -808,7 +903,7 @@ func mountTableIDs(table, mount string) (map[int]bool, error) {
 				break
 			}
 		}
-		bad := func(why string) (map[int]bool, error) {
+		bad := func(why string) ([]mountRow, error) {
 			return nil, fmt.Errorf("the mount table is malformed: line %d %s: %q", i+1, why, l)
 		}
 		switch {
@@ -828,23 +923,17 @@ func mountTableIDs(table, mount string) (map[int]bool, error) {
 		if len(mm) != 2 || !cgroupDigits(mm[0]) || !cgroupDigits(mm[1]) {
 			return bad("has a major:minor that is not two numbers")
 		}
+		major, e1 := strconv.ParseUint(mm[0], 10, 32)
+		minor, e2 := strconv.ParseUint(mm[1], 10, 32)
+		if e1 != nil || e2 != nil {
+			return bad("has a major:minor out of range")
+		}
 		if !strings.HasPrefix(f[3], "/") || !strings.HasPrefix(f[4], "/") {
 			return bad("has a root or a mount point that is not a path")
 		}
-		rows = append(rows, row{id, parent})
-		if mountUnescape(f[4]) == mount {
-			ids[id] = true
-		}
+		rows = append(rows, mountRow{id: id, parent: parent, dev: linuxMkdev(major, minor), point: mountUnescape(f[4])})
 	}
-	for grown := len(ids) > 0; grown; {
-		grown = false
-		for _, r := range rows {
-			if ids[r.parent] && !ids[r.id] {
-				ids[r.id], grown = true, true
-			}
-		}
-	}
-	return ids, nil
+	return rows, nil
 }
 
 func cgroupDigits(s string) bool {

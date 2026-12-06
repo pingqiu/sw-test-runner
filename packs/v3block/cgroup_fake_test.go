@@ -51,9 +51,8 @@ type fakeCgroups struct {
 	readHold func(p string)
 	// dirs are every held directory opened, in order.
 	dirs []*fakeDir
-	// adopted is the leaf every later child of the runner is born in (Adopt).
-	adopted    string
-	adoptedDir *fakeDir
+	// adopted makes the leaf every later child of the runner is born in (Adopt).
+	adopted func() (cgroupDir, func() error, error)
 }
 
 // tool starts argv the way the runner starts a child that is not a guest
@@ -62,16 +61,20 @@ type fakeCgroups struct {
 // returns (nothing, when the runner does nothing then).
 func (f *fakeCgroups) tool(argv []string) (cgroupProc, string, func() error, error) {
 	f.mu.Lock()
-	dir := f.adoptedDir
+	mk := f.adopted
 	f.mu.Unlock()
-	if dir == nil {
+	if mk == nil {
 		return nil, "", nil, errors.New("nothing adopted")
 	}
-	p, err := f.Start(dir, argv, "")
+	dir, end, err := mk()
 	if err != nil {
 		return nil, "", nil, err
 	}
-	return p, dir.c.path, func() error { return nil }, nil
+	p, err := f.Start(dir, argv, "")
+	if err != nil {
+		return nil, "", nil, errors.Join(err, end())
+	}
+	return p, dir.(*fakeDir).c.path, end, nil
 }
 
 // migrate moves the fake process pid into the cgroup at to (a write of
@@ -421,11 +424,10 @@ func (f *fakeCgroups) Receipts(dir string) ([]string, error) {
 	return out, nil
 }
 
-func (f *fakeCgroups) Adopt(d cgroupDir) error {
+func (f *fakeCgroups) Adopt(mk func() (cgroupDir, func() error, error)) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.adoptedDir = d.(*fakeDir)
-	f.adopted = f.adoptedDir.c.path
+	f.adopted = mk
 	return nil
 }
 

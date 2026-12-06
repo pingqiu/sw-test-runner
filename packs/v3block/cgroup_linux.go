@@ -158,12 +158,16 @@ func cgGone(err error) bool {
 }
 
 // Holders reads every process's working directory, root, executable, open
-// files and mappings, as fuser -m does, against the device mounted at
-// mount. A process gone meanwhile is skipped; any other unreadable process
-// (one of another user, for a runner that is not root) fails the census.
-// Holders reads the mount table and every process's holdings by mount id
-// (mountHolders): mount presence from the table, never from devices.
+// files and mappings, as fuser -m does, against the filesystem mounted at
+// mount (mountHolders): mount presence from the table, holder identity
+// from st_dev. A process gone meanwhile is skipped; any other unreadable
+// process (one of another user, for a runner that is not root) fails the
+// census. A mount path that is not absolute is refused, never resolved
+// against the working directory.
 func (linuxCgroups) Holders(mount string) ([]int, error) {
+	if !filepath.IsAbs(mount) {
+		return nil, &holderRefusal{mount, "not an absolute path"}
+	}
 	canon, err := filepath.EvalSymlinks(mount)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil // nothing there: no mount point
@@ -176,9 +180,9 @@ func (linuxCgroups) Holders(mount string) ([]int, error) {
 
 // linuxHolderScan reads the kernel's mount table and processes. Each
 // process's working directory, root, executable, open files and mapped
-// files are read by statx(STATX_MNT_ID) through /proc (map_files needs
-// root): the mount each one is on. A process gone meanwhile is skipped;
-// any other unreadable process fails the census.
+// files are read by stat through /proc (the magic links followed; map_files
+// needs root): the device (st_dev) each one is on. A process gone meanwhile
+// is skipped; any other unreadable process fails the census.
 func linuxHolderScan() holderScan {
 	return holderScan{
 		Table: func() (string, error) {
@@ -203,38 +207,36 @@ func linuxHolderScan() holderScan {
 				if err != nil {
 					continue
 				}
-				ids, err := procMountIDs(pid)
+				devs, err := procDevs(pid)
 				if err != nil {
 					if cgGone(err) {
 						continue
 					}
 					return nil, fmt.Errorf("pid %d: %w", pid, err)
 				}
-				out = append(out, procHold{Pid: pid, MntIDs: ids})
+				out = append(out, procHold{Pid: pid, Devs: devs})
 			}
 			return out, nil
 		},
 	}
 }
 
-// mountID is the mount the file at p (a /proc magic link, followed) is on.
-func mountID(p string) (int, error) {
-	var stx unix.Statx_t
-	if err := unix.Statx(unix.AT_FDCWD, p, 0, unix.STATX_MNT_ID, &stx); err != nil {
-		return 0, &fs.PathError{Op: "statx", Path: p, Err: err}
+// fileDev is the device (st_dev) of the file at p (a /proc magic link,
+// followed): the filesystem it is on, whatever mount or mount namespace.
+func fileDev(p string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(p, &st); err != nil {
+		return 0, &fs.PathError{Op: "stat", Path: p, Err: err}
 	}
-	if stx.Mask&unix.STATX_MNT_ID == 0 {
-		return 0, fmt.Errorf("statx %s: no mount id (STATX_MNT_ID, Linux 5.8)", p)
-	}
-	return int(stx.Mnt_id), nil
+	return st.Dev, nil
 }
 
-// procMountIDs are the mounts a process holds.
-func procMountIDs(pid int) ([]int, error) {
+// procDevs are the filesystems a process holds.
+func procDevs(pid int) ([]uint64, error) {
 	base := "/proc/" + strconv.Itoa(pid)
-	var out []int
+	var out []uint64
 	add := func(p string) error {
-		id, err := mountID(p)
+		id, err := fileDev(p)
 		if err != nil {
 			if cgGone(err) {
 				return nil // a kernel thread has no executable; a file closed meanwhile
@@ -289,14 +291,20 @@ func (linuxCgroups) Receipts(dir string) ([]string, error) {
 	return out, nil
 }
 
-// Adopt makes every later child the runner starts (childcg) born in the
-// held leaf dir; its fd is never closed.
-func (linuxCgroups) Adopt(dir cgroupDir) error {
-	d, ok := dir.(*linuxDir)
-	if !ok {
-		return errors.New("adopt: not a held cgroup directory")
-	}
-	childcg.Set(d.fd)
+// Adopt makes every later child the runner starts (childcg) born in a
+// fresh leaf from mk, ended once its wait returns.
+func (linuxCgroups) Adopt(mk func() (cgroupDir, func() error, error)) error {
+	childcg.Set(func() (*childcg.Leaf, error) {
+		dir, end, err := mk()
+		if err != nil {
+			return nil, err
+		}
+		d, ok := dir.(*linuxDir)
+		if !ok {
+			return nil, errors.Join(errors.New("a tool's leaf: not a held cgroup directory"), end())
+		}
+		return &childcg.Leaf{FD: d.fd, End: end}, nil
+	})
 	return nil
 }
 

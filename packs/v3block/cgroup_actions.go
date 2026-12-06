@@ -41,10 +41,13 @@ func v3CgroupStart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 // teardown. It opens nothing for effects: a leaf is ended only by the step
 // that created it and holds it by fd. What is left is a run stop naming
 // each, for a human: every receipt in log_dir/groups not marked ended (or
-// that cannot be read, or is malformed), and every live guest leaf of this
-// runner process (the tools leaf aside). Then the escape census over the
-// run's subtree D (the runner in D/supervisor) and mount. One observe
-// record cgroup_end when the run has a history.
+// that cannot be read, or is malformed), and every live leaf of this
+// runner process, guest or tool. Then the escape census over the run's
+// subtree D (the runner in D/supervisor) and mount. A subtree that cannot
+// be found (the runner's cgroup unreadable, or the runner not in a
+// D/supervisor) skips those censuses: a run stop, never ok. A mount that
+// is not an absolute path is refused (a run stop). One observe record
+// cgroup_end when the run has a history.
 func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	logDir, mount := act.Params["log_dir"], act.Params["mount"]
 	if logDir == "" || mount == "" {
@@ -52,6 +55,9 @@ func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	}
 	h := cgroupHost
 	var stops []error
+	if !strings.HasPrefix(mount, "/") {
+		stops = append(stops, &holderRefusal{mount, "not an absolute path"})
+	}
 	states := map[string]int{}
 	receipts, err := h.Receipts(logDir + "/groups")
 	if err != nil {
@@ -74,6 +80,8 @@ func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 		if err := cgroupEscapes(h, d, []string{mount}); err != nil {
 			stops = append(stops, err)
 		}
+	} else {
+		stops = append(stops, fmt.Errorf("the run's subtree cannot be found (%v): its live leaves and its escape and holder censuses are unknown", derr))
 	}
 	res := map[string]any{"receipts": len(receipts), "states": states, "live_leaves": left, "outcome": tr.OutcomeOK}
 	if derr == nil {

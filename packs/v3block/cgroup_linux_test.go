@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -376,9 +377,9 @@ func (holdersReadable) Holders(string) ([]int, error) { return nil, nil }
 
 // The start check on the kernel: cgroup v2 at /sys/fs/cgroup, D made below
 // the runner's cgroup, a probe child born in a probe leaf and ended by its
-// cgroup.kill, the leaf removed, the tools leaf made and adopted (a child
-// the runner starts after it is born there), the runner in D/supervisor
-// and D holding no other process.
+// cgroup.kill, the leaf removed, tool leaves adopted (a child the runner
+// starts after it is born in a leaf of its own, removed once its wait
+// returns), the runner in D/supervisor and D holding no other process.
 func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 	h := newCgroupHost()
 	self, err := cgroupPrecheck(h)
@@ -399,7 +400,7 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 			failStop(t.Name(), "moving the test binary back: "+err.Error())
 		}
 		if d != "" {
-			cgroupLiveSet(d+"/tools", false)
+			cgroupLiveClear(d)
 			endTree(t.Name(), d)
 		}
 	})
@@ -411,13 +412,18 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 	kids, _ := h.Children(d)
 	procs, _ := h.Procs(d)
 	sort.Strings(kids)
-	if now != d+"/supervisor" || strings.Join(kids, " ") != d+"/supervisor "+d+"/tools" || len(procs) != 0 {
+	if now != d+"/supervisor" || strings.Join(kids, " ") != d+"/supervisor" || len(procs) != 0 {
 		t.Fatalf("D %s: self %s, children %v, D's processes %v", d, now, kids, procs)
 	}
-	// A child the runner starts now is born in the tools leaf, never in D/supervisor.
+	// A child the runner starts now is born in a tool leaf of its own,
+	// never in D/supervisor, and that leaf is gone once its wait returns.
 	out, err := childcg.Command("cat", "/proc/self/cgroup").Output()
-	if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "/tools") {
-		t.Fatalf("a child of the runner is in %q (%v), not the tools leaf", out, err)
+	cg := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(out)), "0::"))
+	if err != nil || !strings.HasPrefix(path.Base(cg), "t") || h.Root()+path.Dir(cg) != d {
+		t.Fatalf("a child of the runner is in %q (%v), not a tool leaf of D", out, err)
+	}
+	if kids, _ := h.Children(d); strings.Join(kids, " ") != d+"/supervisor" {
+		t.Fatalf("the tool leaf is left after its wait: D's children %v", kids)
 	}
 	if err := cgroupEscapes(hh, d, nil); err != nil {
 		t.Fatalf("the census after the start check: %v", err)

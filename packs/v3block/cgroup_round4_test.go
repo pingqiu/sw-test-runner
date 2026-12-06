@@ -9,7 +9,6 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,8 +22,8 @@ import (
 // A receipt is a diagnostic only: the end of the run never opens the leaf
 // it names. A receipt from another run naming an existing foreign cgroup
 // with its correct id gets no write (its process lives on), and a receipt
-// with trailing data is refused; both, and every live leaf of this run but
-// the tools leaf, are a run stop naming them.
+// with trailing data is refused; both, and every live leaf of this run,
+// are a run stop naming them.
 func TestCgroupEndNeverOpensAReceiptsLeaf(t *testing.T) {
 	f, d := newFakeCgroupsStarted()
 	useFakeCgroups(t, f)
@@ -157,9 +156,11 @@ func TestSessionIsolationStopsBeforeTheSecondProbe(t *testing.T) {
 
 // Mount presence comes from the mount table, never from device numbers: a
 // bind mount of the same filesystem is mounted (its device is its
-// parent's), and its holder is listed. A table that cannot be read or
-// holds a malformed line is unknown (an error), never absence; a whole
-// table without the mount point is genuine absence.
+// parent's); since review round 5 its holders cannot be told apart from
+// its parent filesystem's, so the census refuses it (never "no holders").
+// A table that cannot be read or holds a malformed line is unknown (an
+// error), never absence; a whole table without the mount point is genuine
+// absence.
 func TestCgroupHoldersOfASameDeviceBind(t *testing.T) {
 	table := "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n31 22 8:1 /srv/src /mnt/bench rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
 	scan := func(tab string, terr error) holderScan {
@@ -167,13 +168,14 @@ func TestCgroupHoldersOfASameDeviceBind(t *testing.T) {
 			Table: func() (string, error) { return tab, terr },
 			Dev:   func(string) (uint64, error) { return 2049, nil },
 			Procs: func() ([]procHold, error) {
-				return []procHold{{Pid: 900, MntIDs: []int{31}}, {Pid: 901, MntIDs: []int{22}}}, nil
+				return []procHold{{Pid: 900, Devs: []uint64{2049}}, {Pid: 901, Devs: []uint64{2049}}}, nil
 			},
 		}
 	}
 	got, err := mountHolders(scan(table, nil), "/mnt/bench")
-	if err != nil || !slices.Equal(got, []int{900}) {
-		t.Fatalf("a same-device bind: holders %v, error %v; want [900]", got, err)
+	var refused *holderRefusal
+	if !errors.As(err, &refused) || len(got) != 0 {
+		t.Fatalf("a same-device bind: holders %v, error %v; want a refusal", got, err)
 	}
 	for name, s := range map[string]holderScan{
 		"unreadable":       scan("", errors.New("permission denied")),
@@ -267,11 +269,16 @@ func TestCgroupSupervisorHoldsOnlyTheRunner(t *testing.T) {
 }
 
 // While a run is live, every process the runner starts is born in a leaf:
-// a guest in its own, anything else in the run's tools leaf, so D/supervisor
-// never holds a child of the runner. Source census over the packages a
-// soak or bench run executes: every function that makes an exec.Cmd or
-// starts a process also places it (childcg.Apply, or a CgroupFD of its
-// own; childcg.Command and childcg.CommandContext do both). The one exception is the custody process's owned exec
+// a guest in its own, anything else in a tool leaf of its own (childcg),
+// ended once its wait returns, so D/supervisor never holds a child of the
+// runner. Source census over the packages a soak or bench run executes:
+// every function that makes an exec.Cmd or starts a process also places
+// it (a CgroupFD of its own; in package childcg, the exec.Cmd wrapped in a
+// childcg.Cmd, whose Start, Run, Output and CombinedOutput place it in a
+// fresh leaf and whose waits end it, with childcg's apply setting
+// UseCgroupFD); and no one starts or waits the exec.Cmd inside a
+// childcg.Cmd directly (X.Cmd.Start and the like: that skips the leaf or
+// its end). The one exception is the custody process's owned exec
 // (custodian_linux.go), which runs only in a separate single-job process.
 func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 	root := "../.."
@@ -289,13 +296,15 @@ func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 		}
 	}
 	starts := map[string]bool{"Command": true, "CommandContext": true, "StartProcess": true, "ForkExec": true}
+	direct := map[string]bool{"Start": true, "Run": true, "Output": true, "CombinedOutput": true, "Wait": true}
 	fset := token.NewFileSet()
-	sites := 0
+	sites, applies := 0, 0
 	for _, p := range files {
 		file, err := parser.ParseFile(fset, p, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
+		inChildcg := strings.Contains(filepath.ToSlash(p), "/childcg/")
 		check := func(body *ast.BlockStmt) {
 			if body == nil {
 				return
@@ -312,21 +321,27 @@ func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 							if (id.Name == "exec" || id.Name == "os" || id.Name == "syscall") && starts[sel.Sel.Name] {
 								made = append(made, x.Pos())
 							}
-							if id.Name == "childcg" && sel.Sel.Name == "Apply" {
-								placed = true
-							}
 							if id.Name == "childcg" && (sel.Sel.Name == "Command" || sel.Sel.Name == "CommandContext") {
 								sites++ // made and placed in one call
 							}
 						}
+						if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "Cmd" && direct[sel.Sel.Name] && !inChildcg {
+							t.Errorf("%s: the exec.Cmd inside a childcg.Cmd started or waited directly: outside its leaf, or its leaf never ended", fset.Position(x.Pos()))
+						}
 					}
-				case *ast.Ident:
-					if x.Name == "Apply" && strings.HasSuffix(filepath.ToSlash(p), "childcg/childcg.go") {
-						placed = true // the package's own Command and CommandContext
+				case *ast.CompositeLit:
+					if id, ok := x.Type.(*ast.Ident); ok && id.Name == "Cmd" && inChildcg {
+						placed = true // childcg.Command and CommandContext: a childcg.Cmd
 					}
 				case *ast.KeyValueExpr:
 					if k, ok := x.Key.(*ast.Ident); ok && k.Name == "UseCgroupFD" {
 						placed = true
+					}
+				case *ast.AssignStmt:
+					for _, l := range x.Lhs {
+						if sel, ok := l.(*ast.SelectorExpr); ok && sel.Sel.Name == "UseCgroupFD" && inChildcg {
+							applies++
+						}
 					}
 				}
 				return true
@@ -350,5 +365,8 @@ func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 	}
 	if sites < 10 {
 		t.Fatalf("the census found only %d process starts: it reads the wrong sources", sites)
+	}
+	if applies == 0 {
+		t.Fatal("package childcg never sets UseCgroupFD: its commands are not placed in their leaves")
 	}
 }

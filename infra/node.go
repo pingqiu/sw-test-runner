@@ -117,7 +117,7 @@ func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, 
 }
 
 func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, error) {
-	var c *exec.Cmd
+	var c *childcg.Cmd
 	if runtime.GOOS == "windows" {
 		c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 	} else {
@@ -351,7 +351,7 @@ func (n *Node) StreamRun(ctx context.Context, cmd string, w io.Writer) error {
 		return c.Run()
 	}
 	if n.IsLocal {
-		var c *exec.Cmd
+		var c *childcg.Cmd
 		if runtime.GOOS == "windows" {
 			c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 		} else {

@@ -256,5 +256,5 @@ func TestCgroupUnreadableHolderStaysUnknown(t *testing.T) {
 // holdOf is one process's holdings as the holder census reads them: the
 // mount ids and the devices of its files.
 func holdOf(pid int, mntIDs []int, devs []uint64) procHold {
-	return procHold{Pid: pid, MntIDs: mntIDs}
+	return procHold{Pid: pid, Devs: devs}
 }
