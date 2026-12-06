@@ -23,6 +23,7 @@ import (
 //
 //   - The run owns a subtree D below the runner's own cgroup (found from
 //     /proc/self/cgroup, delegated to the run's user, for example by
+//     systemd-run --wait -p Delegate=yes -p User=<user>; as root also
 //     systemd-run --scope -p Delegate=yes). It enables no controller: the
 //     cgroups are used for membership and kill only. At its start the
 //     runner moves itself into D/supervisor (v3_cgroup_start), so D holds
@@ -470,7 +471,7 @@ func cgroupPrecheck(h cgroupOS) (string, error) {
 	}
 	p := self + "/w-" + cgroupToken()
 	if err := h.Mkdir(p); err != nil {
-		return "", fmt.Errorf("no delegated write in the runner's cgroup %s (launch it inside systemd-run --scope -p Delegate=yes): %v", self, err)
+		return "", fmt.Errorf("no delegated write in the runner's cgroup %s (launch it inside systemd-run --wait -p Delegate=yes -p User=<user>, or as root inside systemd-run --scope -p Delegate=yes; a --scope with --uid stays root-owned): %v", self, err)
 	}
 	if err := h.Rmdir(p); err != nil {
 		return "", fmt.Errorf("the delegation probe %s could not be removed: %v", p, err)

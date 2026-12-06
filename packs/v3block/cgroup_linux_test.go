@@ -24,7 +24,8 @@ import (
 
 // Review round 3, red controls on the kernel: each needs a delegated
 // cgroup v2 subtree (the test binary run inside, for example,
-// systemd-run --scope -p Delegate=yes). Without one each skips with the
+// systemd-run --wait -p Delegate=yes -p User=<user>; a --scope started
+// with --uid stays root-owned). Without one each skips with the
 // start check's typed reason, unless REQUIRE_CGROUP_DELEGATION=1, which
 // makes it fail. Every process a control starts is born in a test leaf
 // and ended by that leaf's (or the test tree's) cgroup.kill, never by a

@@ -280,7 +280,7 @@ phases:
   # The run's cgroup v2 subtree first, before any daemon starts: the typed
   # start check (v3_cgroup_start) refuses the run without cgroup v2,
   # cgroup.kill, a delegated subtree (the runner launched inside
-  # systemd-run --scope -p Delegate=yes) or a readable holder census, and
+  # systemd-run --scope -p Delegate=yes as root) or a readable holder census, and
   # moves the runner into D/supervisor. The session's guest commands are
   # born in leaves of D and ended by their cgroup.kill.
   - name: cgroup
