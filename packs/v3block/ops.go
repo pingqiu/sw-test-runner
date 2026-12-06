@@ -703,12 +703,25 @@ func v3OpSnapshot(ctx context.Context, actx *tr.ActionContext, act tr.Action) (m
 		if e.cutTimeout != "" {
 			cmd += " --timeout " + e.cutTimeout
 		}
-		stdout, _, code, err := node.Run(ctx, e.withProgress(cmd))
-		if err != nil {
-			return fail(err.Error())
-		}
-		return fromChunk(stdout, code, nil)
+		bound, _ := time.ParseDuration(e.cutTimeout)
+		return snapshotReplay(func() (string, int, error) {
+			stdout, _, code, err := node.Run(ctx, e.withProgress(cmd))
+			return stdout, code, err
+		}, v.Name+"-"+name, bound, snapshotReplayPause)
 	})
+}
+
+// snapshotReplayPause is the wait before each replay of a snapshot whose
+// outcome the CLI lost sight of.
+var snapshotReplayPause = 5 * time.Second
+
+// snapshotReplay runs a snapshot command once and maps its answer.
+func snapshotReplay(run func() (string, int, error), requestID string, bound, pause time.Duration) (string, map[string]any) {
+	stdout, code, err := run()
+	if err != nil {
+		return fail(err.Error())
+	}
+	return fromChunk(stdout, code, nil)
 }
 
 // v3OpSnapshotDelete deletes a named snapshot (SnapshotRemoval.DeleteSnap):
