@@ -1,12 +1,14 @@
 package v3block
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/randomrun"
 )
 
 // The product's committed-reservation delete barrier answers not_admitted,
@@ -76,5 +78,73 @@ func TestDeclaredDeleteDatedBarrierUnsettledIsUnknown(t *testing.T) {
 	r = runEq(t, h, eqCase{params: map[string]string{"volume": "v1"}, rules: []eqRule{{"volume-delete", []eqAnswer{sentinel}}}}, true)
 	if len(r.calls) != 41 || r.ret["value"] != tr.OutcomeRefused {
 		t.Fatalf("the sentinel to the last attempt: %d calls, %v", len(r.calls), r.ret)
+	}
+}
+
+// A cancellation that wins the pause before the next attempt is an exit
+// without a settling answer like the count or the guard: after the dated
+// answer the delete's outcome is unknown, the state open. The older
+// sentinel's twin still ends refused.
+func TestDeclaredDeleteDatedBarrierCancelledInThePauseIsUnknown(t *testing.T) {
+	defer func(p func(time.Duration) time.Duration) { blockActions.Pause = p }(blockActions.Pause)
+	blockActions.Pause = func(time.Duration) time.Duration { return 10 * time.Second }
+	dated := func() eqAnswer {
+		b, _ := json.Marshal(map[string]any{"code": "not_admitted", "retryable": true,
+			"message": "retry the same --request-id after 2026-12-06T17:45:58Z: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = workspace delete: live until 2026-12-06T17:45:58Z: lease expiry plus clock-skew margin has not elapsed"})
+		return eqAnswer{out: string(b) + "\n", code: 75}
+	}
+	sentinel := chunkErr("not_admitted", "layout: delete reservation: chunkstore: volume delete not admitted: rpc error: code = FailedPrecondition desc = reserve volume deletion: workspace: deletion refused before persistence: workspace delete: live until T")
+	cancelling := func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		inner := blockActions.Handler("v3_op_delete")
+		once := func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
+			defer cancel() // the first answer arrives, then the run is cancelled in the pause
+			return inner(ctx, actx, act)
+		}
+		act.Action = "v3_op_delete"
+		out, _, err := randomrun.Attempts(ctx, actx, once, act, &blockModel{}, act.Params["volume"], nil)
+		return out, err
+	}
+	start := time.Now()
+	r := runEq(t, cancelling, eqCase{params: map[string]string{"volume": "v1"}, rules: []eqRule{{"volume-delete", []eqAnswer{dated()}}}}, true)
+	if len(r.calls) != 1 || r.ret["value"] != tr.OutcomeUnknown || !strings.Contains(r.ret["detail"], "state open") {
+		t.Fatalf("dated, cancelled in the pause: %d calls, %v", len(r.calls), r.ret)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("the cancellation did not end the pause (%s)", time.Since(start))
+	}
+	r = runEq(t, cancelling, eqCase{params: map[string]string{"volume": "v1"}, rules: []eqRule{{"volume-delete", []eqAnswer{sentinel}}}}, true)
+	if len(r.calls) != 1 || r.ret["value"] != tr.OutcomeRefused {
+		t.Fatalf("sentinel, cancelled in the pause: %d calls, %v", len(r.calls), r.ret)
+	}
+}
+
+// Every dated attempt is recorded refused with effect_maybe: the answer does
+// not say whether this attempt committed the reservation (a stage-1 delete
+// reserves, then meets the final barrier, with the same answer), so after it
+// the workspace is either unchanged or reserved for deletion. The sentinel
+// (refused before persistence) carries no maybe.
+func TestDeclaredDeleteDatedAttemptCarriesTheReservationMaybe(t *testing.T) {
+	defer func(p func(time.Duration) time.Duration) { blockActions.Pause = p }(blockActions.Pause)
+	blockActions.Pause = func(time.Duration) time.Duration { return time.Millisecond }
+	b, _ := json.Marshal(map[string]any{"code": "not_admitted", "retryable": true,
+		"message": "retry the same --request-id after 2026-12-06T17:45:58Z: chunkstore: volume delete not admitted"})
+	dated := eqAnswer{out: string(b) + "\n", code: 75}
+	r := runEq(t, reissued("v3_op_delete"), eqCase{params: map[string]string{"volume": "v1"}, rules: []eqRule{{"volume-delete", []eqAnswer{dated, {out: "{}\n"}}}}}, true)
+	var maybes int
+	for _, rec := range r.records {
+		if rec.Kind != "complete" || rec.Verb != "delete" || rec.Outcome != tr.OutcomeRefused {
+			continue
+		}
+		m, _ := rec.Result["effect_maybe"].(map[string]any)
+		to, _ := m["to"].(map[string]any)
+		if m["part"] != "workspace" || to["stderr_contains"] != "workspace: volume is being deleted" || m["cite"] == nil {
+			t.Fatalf("the dated refusal carries no reservation maybe: %v", rec.Result)
+		}
+		maybes++
+	}
+	if maybes != 1 {
+		t.Fatalf("%d dated refusals with the maybe, want 1: %v", maybes, r.records)
 	}
 }
