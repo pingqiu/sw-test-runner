@@ -155,8 +155,9 @@ phases:
   # start check (v3_cgroup_start) refuses the run without cgroup v2,
   # cgroup.kill, a delegated subtree (the runner launched inside
   # systemd-run --scope -p Delegate=yes as root) or a readable holder census, and
-  # moves the runner into D/supervisor. The session's guest commands are
-  # born in leaves of D and ended by their cgroup.kill.
+  # moves the runner into D/supervisor, alone: every later child of the
+  # runner is born in the run's tools leaf, and the session's guest
+  # commands in leaves of their own, each ended by its cgroup.kill.
   - name: cgroup
     actions:
       - action: v3_cgroup_start
@@ -400,11 +401,12 @@ phases:
       - {action: assert_equal, node: host, actual: "{{ session }}", expected: "ok"}
 
   # The session's guest leaves, before the teardown and while the session's
-  # filesystem is still mounted (v3_cgroup_end): a leaf a receipt names and
-  # that is not marked ended is ended by path and id, then the escape
-  # census over the run's subtree and the session's mount; anything left is
-  # a run stop naming it, never signalled (the run FAILs; the teardown
-  # after it runs whatever this answers).
+  # filesystem is still mounted (v3_cgroup_end): it opens nothing for
+  # effects. A receipt not marked ended and a guest leaf still live are a
+  # run stop naming them, for a human; then the escape census over the
+  # run's subtree and the session's mount, anything outside the run's
+  # leaves a run stop naming it, never signalled (the run FAILs; the
+  # teardown after it runs whatever this answers).
   - name: guest-leaves
     always: true
     actions:

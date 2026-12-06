@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
-	"sort"
 	"strings"
 
 	tr "github.com/pingqiu/sw-test-runner"
@@ -39,16 +37,14 @@ func v3CgroupStart(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	return map[string]string{"value": d}, nil
 }
 
-// v3_cgroup_end: the always-run end of the run's guest leaves, first in
-// the teardown. Every receipt in log_dir/groups whose leaf is not marked
-// ended (the session step did not settle it: it was ended abnormally) is
-// settled by path plus id (cgroupSettleReceipt: the opened leaf's id must
-// be the receipt's, then its cgroup.kill, populated 0 within the bound,
-// the leaf removed); then the escape census over the run's subtree (the
-// runner's D, and the parent of every receipt's leaf) and mount. Any
-// failure is a run stop naming what is left; nothing is signalled but a
-// receipt's own leaf. One observe record cgroup_end when the run has a
-// history.
+// v3_cgroup_end: the always-run end of the run's guest leaves, before the
+// teardown. It opens nothing for effects: a leaf is ended only by the step
+// that created it and holds it by fd. What is left is a run stop naming
+// each, for a human: every receipt in log_dir/groups not marked ended (or
+// that cannot be read, or is malformed), and every live guest leaf of this
+// runner process (the tools leaf aside). Then the escape census over the
+// run's subtree D (the runner in D/supervisor) and mount. One observe
+// record cgroup_end when the run has a history.
 func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 	logDir, mount := act.Params["log_dir"], act.Params["mount"]
 	if logDir == "" || mount == "" {
@@ -57,42 +53,41 @@ func v3CgroupEnd(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 	h := cgroupHost
 	var stops []error
 	states := map[string]int{}
-	ds := map[string]bool{}
-	if d, err := cgroupRunD(h); err == nil {
-		ds[d] = true
-	}
 	receipts, err := h.Receipts(logDir + "/groups")
 	if err != nil {
 		stops = append(stops, fmt.Errorf("the receipts in %s/groups cannot be listed: %v", logDir, err))
 	}
 	for _, r := range receipts {
-		e, err := cgroupSettleReceipt(h, r, cgroupKillBound)
+		e, err := cgroupLeftover(h, r)
 		states[e.State]++
-		if e.Leaf != "" {
-			ds[path.Dir(e.Leaf)] = true
-		}
 		if err != nil {
 			stops = append(stops, err)
 		}
 	}
-	var subtrees []string
-	for d := range ds {
-		subtrees = append(subtrees, d)
-	}
-	sort.Strings(subtrees)
-	for _, d := range subtrees {
+	d, derr := cgroupRunD(h)
+	var left []string
+	if derr == nil {
+		left = cgroupLiveBelow(d)
+		for _, l := range left {
+			stops = append(stops, fmt.Errorf("the leaf %s is still live at the run's end: left for a human, never opened by the run's end", l))
+		}
 		if err := cgroupEscapes(h, d, []string{mount}); err != nil {
 			stops = append(stops, err)
 		}
 	}
-	res := map[string]any{"receipts": len(receipts), "states": states, "subtrees": subtrees, "outcome": tr.OutcomeOK}
+	res := map[string]any{"receipts": len(receipts), "states": states, "live_leaves": left, "outcome": tr.OutcomeOK}
+	if derr == nil {
+		res["subtree"] = d
+	} else {
+		res["subtree_unknown"] = derr.Error()
+	}
 	var stop error
 	if len(stops) > 0 {
 		var why []string
 		for _, e := range stops {
 			why = append(why, e.Error())
 		}
-		res["outcome"], res["reason"] = "stopped", strings.Join(why, "; ")
+		res["outcome"], res["reason"] = tr.OutcomeUnknown, strings.Join(why, "; ")
 		stop = &tr.RunStopError{Err: fmt.Errorf("v3_cgroup_end: %w", errors.Join(stops...))}
 	}
 	if actx.History != nil {

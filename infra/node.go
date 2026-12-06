@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // Node represents an SSH-accessible (or local WSL2/native) machine.
@@ -96,7 +98,7 @@ func (n *Node) Run(ctx context.Context, cmd string) (stdout, stderr string, exit
 }
 
 func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, error) {
-	c := exec.CommandContext(ctx, "bash", "-c", cmd)
+	c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf
@@ -117,9 +119,9 @@ func (n *Node) runNative(ctx context.Context, cmd string) (string, string, int, 
 func (n *Node) runLocal(ctx context.Context, cmd string) (string, string, int, error) {
 	var c *exec.Cmd
 	if runtime.GOOS == "windows" {
-		c = exec.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
+		c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 	} else {
-		c = exec.CommandContext(ctx, "bash", "-c", cmd)
+		c = childcg.CommandContext(ctx, "bash", "-c", cmd)
 	}
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
@@ -343,7 +345,7 @@ func (n *Node) DialTCP(addr string) (net.Conn, error) {
 // StreamRun executes a command and streams stdout to the writer.
 func (n *Node) StreamRun(ctx context.Context, cmd string, w io.Writer) error {
 	if n.IsNative {
-		c := exec.CommandContext(ctx, "bash", "-c", cmd)
+		c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 		c.Stdout = w
 		c.Stderr = w
 		return c.Run()
@@ -351,9 +353,9 @@ func (n *Node) StreamRun(ctx context.Context, cmd string, w io.Writer) error {
 	if n.IsLocal {
 		var c *exec.Cmd
 		if runtime.GOOS == "windows" {
-			c = exec.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
+			c = childcg.CommandContext(ctx, "wsl", "-e", "bash", "-c", cmd)
 		} else {
-			c = exec.CommandContext(ctx, "bash", "-c", cmd)
+			c = childcg.CommandContext(ctx, "bash", "-c", cmd)
 		}
 		c.Stdout = w
 		c.Stderr = w

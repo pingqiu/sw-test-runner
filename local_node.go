@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // LocalNode implements NodeRunner by executing commands locally via os/exec.
@@ -47,7 +49,7 @@ const secondDuration = 1_000_000_000 // time.Second
 
 // Run executes a command locally via bash -c.
 func (n *LocalNode) Run(ctx context.Context, cmd string) (stdout, stderr string, exitCode int, err error) {
-	c := exec.CommandContext(ctx, "bash", "-c", cmd)
+	c := childcg.CommandContext(ctx, "bash", "-c", cmd)
 	var outBuf, errBuf bytes.Buffer
 	c.Stdout = &outBuf
 	c.Stderr = &errBuf

@@ -3,8 +3,8 @@
 # session's filesystem at MNT, bounded, so the teardown after it can go on.
 # It signals nothing: the session step ends its own guest commands (each
 # born in a cgroup v2 leaf of its own, ended by that leaf's cgroup.kill)
-# before it returns, and v3_cgroup_end ends any leaf left and stops the
-# run on a holder outside the run's leaves; a process found holding the
+# before it returns, and v3_cgroup_end stops the run on any leaf left or
+# a holder outside the run's leaves; a process found holding the
 # mount here is listed for the record, never signalled (a listed process
 # is not proven the run's, fuser -m lists the users of the whole
 # filesystem, and a pid can be reused).

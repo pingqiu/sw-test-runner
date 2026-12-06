@@ -6,12 +6,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // RegisterBuildActions registers build-time primitives.
@@ -120,7 +120,7 @@ func goBuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 }
 
 func goBuildLocal(ctx context.Context, cwd string, args []string, out string, actx *tr.ActionContext) (string, string, error) {
-	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd := childcg.CommandContext(ctx, "go", args...)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -280,7 +280,7 @@ func dockerBuild(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 
 func dockerBuildExec(ctx context.Context, actx *tr.ActionContext, node, bin string, args []string, tag string) (string, error) {
 	if node == "" {
-		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd := childcg.CommandContext(ctx, bin, args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return "", fmt.Errorf("docker_build: %w (output tail: %s)", err, tailLines(string(out), 8))
@@ -306,7 +306,7 @@ func dockerBuildExec(ctx context.Context, actx *tr.ActionContext, node, bin stri
 }
 
 func inspectDigestLocal(ctx context.Context, bin, tag string) (string, error) {
-	out, err := exec.CommandContext(ctx, bin, "inspect", "--format", "{{.Id}}", tag).Output()
+	out, err := childcg.CommandContext(ctx, bin, "inspect", "--format", "{{.Id}}", tag).Output()
 	if err != nil {
 		return "", fmt.Errorf("inspect: %w", err)
 	}
@@ -406,11 +406,11 @@ func ctrLoadK3s(ctx context.Context, actx *tr.ActionContext, node string, images
 	importCmd := fmt.Sprintf("sudo k3s ctr images import %s", shellQuote(tar))
 
 	if node == "" {
-		if out, err := exec.CommandContext(ctx, "docker", saveArgs...).CombinedOutput(); err != nil {
+		if out, err := childcg.CommandContext(ctx, "docker", saveArgs...).CombinedOutput(); err != nil {
 			return fmt.Errorf("ctr_load: docker save: %w (out: %s)", err, tailLines(string(out), 4))
 		}
 		defer os.Remove(tar)
-		out, err := exec.CommandContext(ctx, "sh", "-c", importCmd).CombinedOutput()
+		out, err := childcg.CommandContext(ctx, "sh", "-c", importCmd).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("ctr_load: import: %w (out: %s)", err, tailLines(string(out), 4))
 		}
@@ -435,7 +435,7 @@ func ctrLoadKind(ctx context.Context, actx *tr.ActionContext, node, cluster stri
 	for _, img := range images {
 		args := []string{"load", "docker-image", "--name", cluster, img}
 		if node == "" {
-			if out, err := exec.CommandContext(ctx, "kind", args...).CombinedOutput(); err != nil {
+			if out, err := childcg.CommandContext(ctx, "kind", args...).CombinedOutput(); err != nil {
 				return fmt.Errorf("ctr_load (kind): %w (out: %s)", err, tailLines(string(out), 4))
 			}
 			continue
@@ -479,7 +479,7 @@ func imageDigest(ctx context.Context, actx *tr.ActionContext, act tr.Action) (ma
 
 	if pull {
 		if act.Node == "" {
-			if out, err := exec.CommandContext(ctx, bin, "pull", image).CombinedOutput(); err != nil {
+			if out, err := childcg.CommandContext(ctx, bin, "pull", image).CombinedOutput(); err != nil {
 				return nil, fmt.Errorf("image_digest: pull: %w (out: %s)", err, tailLines(string(out), 4))
 			}
 		} else {

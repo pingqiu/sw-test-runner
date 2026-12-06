@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"path"
 	"sort"
@@ -46,16 +47,24 @@ import (
 //   - Nothing is signalled by number, by name or through a process table.
 //     A pid is read only to name a process in a run stop.
 //   - Ownership: a process is the run's if and only if it is a member of a
-//     leaf the run created (path plus id). Failed cleanup is a run stop: an
-//     unreadable or malformed receipt, an unreadable cgroup.events, a leaf
-//     missing or replaced, an unwritable cgroup.kill, or populated 1 after
-//     the bound. A receipt that does not exist (no leaf was created) is
-//     the only "nothing to do".
+//     leaf this runner process created and still holds by fd (the fd and
+//     the cgroup id read at mkdir), or the runner itself. Every other
+//     child the runner starts while the run is live is born in the run's
+//     tools leaf (childcg), so D/supervisor holds the runner alone. The kill
+//     path touches only a held leaf, never a path read back from a receipt:
+//     a receipt is a diagnostic. Failed cleanup is a run stop: an
+//     unreadable cgroup.events, a leaf missing or replaced, an unwritable
+//     cgroup.kill, or a leaf not seen empty within the bound.
+//   - Leftovers (a receipt not marked ended, a live leaf at the run's end,
+//     after a runner restart) are never opened for effects: a run stop
+//     naming each, for a human.
 //   - The escape census, after each teardown and at the run's end: a
-//     process in D outside D/supervisor and every live run leaf, or a
-//     holder of a run mount outside them, is a run stop naming it (a guest
-//     can hand a process to another manager that cgroup.kill never
-//     reaches). It is never signalled.
+//     process in D that is neither the runner (in D/supervisor) nor in a
+//     live run leaf, or a holder of a run mount that is neither, is a run
+//     stop naming it (a guest can hand a process to another manager that
+//     cgroup.kill never reaches, or move it into D/supervisor). It is never
+//     signalled. Mount presence comes from the mount table, read in full
+//     and well formed (a bind mount of the same filesystem is mounted).
 
 // cgroupOS is the host the mechanism runs on: the cgroup v2 filesystem,
 // the runner's own cgroup, a process born in a leaf, and the process table
@@ -95,6 +104,10 @@ type cgroupOS interface {
 	WriteFile(path string, data []byte) error
 	ReadFile(path string) ([]byte, error)
 	Receipts(dir string) ([]string, error)
+	// Adopt makes every later child the runner starts (not a guest: those
+	// are born in their own leaves) born in the held leaf dir: the run's
+	// tools leaf. The fd stays open for as long as children may start.
+	Adopt(dir cgroupDir) error
 	// IsRoot says the runner runs as root (guests run through sudo -n otherwise).
 	IsRoot() bool
 	// Pid is the runner's own pid.
@@ -147,10 +160,12 @@ func cgroupEnded(receipt string) string {
 }
 
 // cgroupEnd is what one leaf's teardown found and did. State: settled
-// (killed, empty within the bound, removed), none (no receipt: no leaf was
-// created), ended (already settled), or the failure: receipt_unreadable,
-// receipt_malformed, missing, replaced, kill_failed, events_unreadable,
-// residue, rmdir_failed, end_unrecorded.
+// (killed, seen empty within the bound, removed), none (no receipt: no
+// leaf was created), ended (already settled), or the failure: left (a
+// receipt not marked ended), receipt_unreadable, receipt_malformed,
+// missing, replaced, kill_failed, events_unreadable, residue (populated at
+// the bound), late (first seen empty after the bound), rmdir_failed,
+// end_unrecorded.
 type cgroupEnd struct {
 	Leaf    string `json:"leaf"`
 	ID      uint64 `json:"id"`
@@ -181,6 +196,24 @@ func cgroupIsLive(p string) bool {
 	cgroupLive.Lock()
 	defer cgroupLive.Unlock()
 	return cgroupLive.m[p]
+}
+
+// cgroupToolsName is the run's tools leaf below D: every child of the
+// runner that is not a guest (cgroupOS.Adopt).
+const cgroupToolsName = "tools"
+
+// cgroupLiveBelow are the live leaves below d, the tools leaf excepted.
+func cgroupLiveBelow(d string) []string {
+	cgroupLive.Lock()
+	defer cgroupLive.Unlock()
+	var out []string
+	for p := range cgroupLive.m {
+		if strings.HasPrefix(p, d+"/") && p != d+"/"+cgroupToolsName {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // cgroupToken is a fresh token for leaf names (16 hex digits).
@@ -240,11 +273,17 @@ func cgroupNewLeaf(h cgroupOS, d, name, receipt string) (*cgroupLeaf, error) {
 	return &cgroupLeaf{h: h, path: p, receipt: receipt, id: id, dir: dir}, nil
 }
 
-// teardown ends the leaf: its held fd's id and its path's id are the
-// recorded one (else nothing is written: a run stop), then cgroupKill.
+// teardown ends the leaf (kill), then closes its held fd.
 func (l *cgroupLeaf) teardown(bound time.Duration) (cgroupEnd, error) {
-	e := cgroupEnd{Leaf: l.path, ID: l.id, Receipt: l.receipt}
 	defer l.dir.Close()
+	return l.kill(bound)
+}
+
+// kill ends the leaf through its held fd, which it leaves open: its held
+// fd's id and its path's id are the recorded one (else nothing is written:
+// a run stop), then cgroupKill.
+func (l *cgroupLeaf) kill(bound time.Duration) (cgroupEnd, error) {
+	e := cgroupEnd{Leaf: l.path, ID: l.id, Receipt: l.receipt}
 	if id, err := l.dir.ID(); err != nil || id != l.id {
 		e.State = "replaced"
 		return e, cgroupStop("the leaf %s: the held fd's cgroup id %d is not the recorded %d (%v): nothing written", l.path, id, l.id, err)
@@ -261,7 +300,8 @@ func (l *cgroupLeaf) teardown(bound time.Duration) (cgroupEnd, error) {
 
 // cgroupKill writes 1 to the held leaf's cgroup.kill (the only kill), reads
 // its cgroup.events through the held fd until populated 0 within bound
-// from that write, removes the leaf and marks the receipt ended. Any step
+// from that write (a read that answers after the bound settles nothing,
+// whatever it says), removes the leaf and marks the receipt ended. Any step
 // that fails is a run stop.
 func cgroupKill(h cgroupOS, dir cgroupDir, e cgroupEnd, bound time.Duration) (cgroupEnd, error) {
 	if cgroupBeforeKill != nil {
@@ -275,19 +315,24 @@ func cgroupKill(h cgroupOS, dir cgroupDir, e cgroupEnd, bound time.Duration) (cg
 	pause := 5 * time.Millisecond
 	for {
 		ev, err := dir.ReadAt("cgroup.events")
+		el := time.Since(wrote)
 		populated, ok := cgroupPopulated(ev)
 		if err != nil || !ok {
 			e.State = "events_unreadable"
 			return e, cgroupStop("the leaf %s (id %d): cgroup.events unreadable after its kill (%v %q): its members unknown", e.Leaf, e.ID, err, firstLine(ev))
 		}
+		if el > bound {
+			e.State = "residue"
+			if !populated {
+				e.State = "late"
+				return e, cgroupStop("the leaf %s (id %d): first seen empty %v after its cgroup.kill, past the bound %v", e.Leaf, e.ID, el, bound)
+			}
+			return e, cgroupStop("the leaf %s (id %d): still populated %v after its cgroup.kill", e.Leaf, e.ID, bound)
+		}
 		if !populated {
-			ms := time.Since(wrote).Milliseconds()
+			ms := el.Milliseconds()
 			e.EmptyAfterMs = &ms
 			break
-		}
-		if time.Since(wrote) >= bound {
-			e.State = "residue"
-			return e, cgroupStop("the leaf %s (id %d): still populated %v after its cgroup.kill", e.Leaf, e.ID, bound)
 		}
 		time.Sleep(pause)
 		pause = min(2*pause, 100*time.Millisecond)
@@ -329,14 +374,14 @@ func cgroupPopulated(ev string) (populated, ok bool) {
 	return false, false
 }
 
-// cgroupSettleReceipt ends the leaf a receipt names after a runner restart
-// (no held fd): by path plus id. No receipt: none (no leaf was created).
-// An end marker: ended. A receipt that cannot be read or is malformed is a
-// run stop with nothing written (no identity); so is a leaf missing while
-// the receipt says it was created and not ended. Otherwise the path is
-// opened, the opened fd's id must be the receipt's (else nothing is
-// written), and cgroupKill runs through that fd.
-func cgroupSettleReceipt(h cgroupOS, receipt string, bound time.Duration) (cgroupEnd, error) {
+// cgroupLeftover reads a receipt as a diagnostic: it never opens the leaf
+// it names. No receipt: none (no leaf was created). A whole receipt
+// (exactly one JSON object, no trailing data, an absolute clean leaf path
+// and a cgroup id) with its end marker: ended. Anything else is a run stop
+// naming it: a receipt that cannot be read or is malformed, and a leaf
+// created and not marked ended (left for a human: a runner restart, or a
+// teardown that failed).
+func cgroupLeftover(h cgroupOS, receipt string) (cgroupEnd, error) {
 	e := cgroupEnd{Receipt: receipt}
 	b, err := h.ReadFile(receipt)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -345,14 +390,21 @@ func cgroupSettleReceipt(h cgroupOS, receipt string, bound time.Duration) (cgrou
 	}
 	if err != nil {
 		e.State = "receipt_unreadable"
-		return e, cgroupStop("the receipt %s cannot be read (%v): its leaf unknown, nothing written", receipt, err)
+		return e, cgroupStop("the receipt %s cannot be read (%v): its leaf unknown, never opened", receipt, err)
 	}
 	var r cgroupReceipt
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&r); err != nil || r.ID == 0 || !strings.HasPrefix(r.Leaf, "/") || path.Clean(r.Leaf) != r.Leaf {
+	err = dec.Decode(&r)
+	if err == nil {
+		var more json.RawMessage
+		if e2 := dec.Decode(&more); e2 != io.EOF {
+			err = fmt.Errorf("trailing data after the receipt (%v)", e2)
+		}
+	}
+	if err != nil || r.ID == 0 || !strings.HasPrefix(r.Leaf, "/") || path.Clean(r.Leaf) != r.Leaf {
 		e.State = "receipt_malformed"
-		return e, cgroupStop("the receipt %s is malformed (%q, %v): its leaf unknown, nothing written", receipt, firstLine(string(b)), err)
+		return e, cgroupStop("the receipt %s is malformed (%q, %v): its leaf unknown, never opened", receipt, firstLine(string(b)), err)
 	}
 	e.Leaf, e.ID = r.Leaf, r.ID
 	if _, err := h.ReadFile(cgroupEnded(receipt)); err == nil {
@@ -360,33 +412,21 @@ func cgroupSettleReceipt(h cgroupOS, receipt string, bound time.Duration) (cgrou
 		return e, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		e.State = "receipt_unreadable"
-		return e, cgroupStop("the receipt %s: its end marker cannot be read (%v): nothing written", receipt, err)
+		return e, cgroupStop("the receipt %s: its end marker cannot be read (%v): never opened", receipt, err)
 	}
-	dir, err := h.OpenDir(r.Leaf)
-	if err != nil {
-		e.State = "missing"
-		return e, cgroupStop("the leaf %s of the receipt %s cannot be opened (%v): created and not ended, its members unknown", r.Leaf, receipt, err)
-	}
-	defer dir.Close()
-	if id, err := dir.ID(); err != nil || id != r.ID {
-		e.State = "replaced"
-		return e, cgroupStop("the leaf %s: cgroup id %d, not the receipt's %d (%v): replaced, nothing written", r.Leaf, id, r.ID, err)
-	}
-	cgroupLiveSet(r.Leaf, true)
-	return cgroupKill(h, dir, e, bound)
+	e.State = "left"
+	return e, cgroupStop("the leaf %s (id %d) of the receipt %s is not marked ended: left for a human, never opened by the run's end", r.Leaf, r.ID, receipt)
 }
 
 // cgroupEscapes is the escape census over D and the run's mounts: every
-// process in D outside D/supervisor and the run's live leaves, and every
-// holder of a mount outside them, is named in a run stop. Nothing is
-// signalled. A cgroup or holder census that cannot be read is unknown: a
-// run stop.
+// process in D that is neither the runner itself (its pid, read to know
+// itself only, in D/supervisor) nor in a live run leaf, and every holder of
+// a mount that is neither, is named in a run stop. Nothing is signalled. A
+// cgroup or holder census that cannot be read is unknown: a run stop.
 func cgroupEscapes(h cgroupOS, d string, mounts []string) error {
 	sup := d + "/" + cgroupSupervisor
+	self := h.Pid()
 	ours := func(cg string) bool {
-		if cg == sup || strings.HasPrefix(cg, sup+"/") {
-			return true
-		}
 		for p := cg; strings.HasPrefix(p, d+"/"); p = path.Dir(p) {
 			if cgroupIsLive(p) {
 				return true
@@ -408,6 +448,9 @@ func cgroupEscapes(h cgroupOS, d string, mounts []string) error {
 			return fmt.Errorf("the processes of %s: %w", p, err)
 		}
 		for _, pid := range pids {
+			if p == sup && pid == self {
+				continue // the runner
+			}
 			found = append(found, fmt.Sprintf("pid %d in %s (%s)", pid, p, h.Describe(pid)))
 		}
 		kids, err := h.Children(p)
@@ -433,6 +476,9 @@ func cgroupEscapes(h cgroupOS, d string, mounts []string) error {
 			return cgroupStop("the holders of %s cannot be read: %v", m, err)
 		}
 		for _, pid := range pids {
+			if pid == self {
+				continue // the runner
+			}
 			cg, err := h.CgroupOf(pid)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue // ended since the holder census
@@ -521,23 +567,45 @@ func cgroupStart(h cgroupOS, bound time.Duration) (string, error) {
 		cgroupLiveSet(probe.path, false)
 		return refuse("the probe child could not be born in its leaf (clone3 CLONE_INTO_CGROUP, Linux 5.7): %v", err)
 	}
-	ev, err := probe.dir.ReadAt("cgroup.events")
-	if pop, ok := cgroupPopulated(ev); err != nil || !ok || !pop {
-		return refuse("the probe child (pid %d) was not born in its leaf %s (cgroup.events %q, %v)", p.Pid(), probe.path, firstLine(ev), err)
-	}
-	e, err := probe.teardown(bound)
-	if err != nil {
-		if e.State == "kill_failed" {
-			return refuse("the probe leaf's cgroup.kill (Linux 5.14): %v", err)
-		}
-		return refuse("the probe leaf's teardown: %v", err)
-	}
 	waited := make(chan struct{})
 	go func() { _, _ = p.Wait(); close(waited) }()
+	// Every refusal from here ends the probe first: its leaf's cgroup.kill
+	// through the held fd, a bounded join, the fd closed, the leaf removed.
+	refuseProbe := func(format string, a ...any) (string, error) {
+		why := fmt.Sprintf(format, a...)
+		if err := cgroupEndProbe(h, probe, waited, bound); err != nil {
+			why += "; ending the probe: " + err.Error()
+		}
+		return refuse("%s", why)
+	}
+	ev, err := probe.dir.ReadAt("cgroup.events")
+	if pop, ok := cgroupPopulated(ev); err != nil || !ok || !pop {
+		return refuseProbe("the probe child (pid %d) was not born in its leaf %s (cgroup.events %q, %v)", p.Pid(), probe.path, firstLine(ev), err)
+	}
+	e, err := probe.kill(bound)
+	if err != nil {
+		if e.State == "kill_failed" {
+			return refuseProbe("the probe leaf's cgroup.kill (Linux 5.14): %v", err)
+		}
+		return refuseProbe("the probe leaf's teardown: %v", err)
+	}
+	probe.dir.Close()
 	select {
 	case <-waited:
 	case <-time.After(bound):
 		return refuse("the probe child (pid %d) was not reaped within %v of its leaf's kill", p.Pid(), bound)
+	}
+	// The tools leaf: every later child of the runner that is not a guest is
+	// born there, so D/supervisor holds the runner alone.
+	tools := d + "/" + cgroupToolsName
+	if !cgroupIsLive(tools) {
+		tl, err := cgroupNewLeaf(h, d, cgroupToolsName, "")
+		if err != nil {
+			return refuse("the tools leaf: %v", err)
+		}
+		if err := h.Adopt(tl.dir); err != nil {
+			return refuse("the tools leaf %s: %v", tools, err)
+		}
 	}
 	sup, err := h.OpenDir(d + "/" + cgroupSupervisor)
 	if err != nil {
@@ -558,6 +626,28 @@ func cgroupStart(h cgroupOS, bound time.Duration) (string, error) {
 		return refuse("the holder census cannot read every process (run the runner as root): %v", err)
 	}
 	return d, nil
+}
+
+// cgroupEndProbe ends the start check's probe on a refusal: its leaf's
+// cgroup.kill through the held fd, the probe's wait joined within bound,
+// the fd closed, the leaf removed.
+func cgroupEndProbe(h cgroupOS, probe *cgroupLeaf, waited <-chan struct{}, bound time.Duration) error {
+	var errs []error
+	if err := probe.dir.WriteAt("cgroup.kill", "1"); err != nil {
+		errs = append(errs, fmt.Errorf("its cgroup.kill: %w", err))
+	}
+	select {
+	case <-waited:
+	case <-time.After(bound):
+		errs = append(errs, fmt.Errorf("its wait did not end within %v", bound))
+	}
+	probe.dir.Close()
+	if err := h.Rmdir(probe.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("its leaf's removal: %w", err))
+	} else {
+		cgroupLiveSet(probe.path, false)
+	}
+	return errors.Join(errs...)
 }
 
 // cgroupRunD is the run's D from the runner's own cgroup, which must be
@@ -643,41 +733,41 @@ func cgroupRunGuest(ctx context.Context, h cgroupOS, d, name, receipt string, ar
 }
 
 // holderScan is what the holder census reads: the mount table
-// (/proc/self/mountinfo), a path's device, and every live process's
-// holdings. Unit tests inject it (mountHolders).
+// (/proc/self/mountinfo) and every live process's holdings. Dev is a
+// path's device: never mount evidence (a bind mount of the same
+// filesystem shares its parent's device); kept for the record only.
+// Unit tests inject it (mountHolders).
 type holderScan struct {
 	Table func() (string, error)
 	Dev   func(path string) (uint64, error)
 	Procs func() ([]procHold, error)
 }
 
-// procHold is one live process's holdings: the mount ids (STATX_MNT_ID)
-// and the devices of its working directory, root, executable, open files
-// and mappings.
+// procHold is one live process's holdings: the mount ids (STATX_MNT_ID) of
+// its working directory, root, executable, open files and mapped files.
 type procHold struct {
 	Pid    int
 	MntIDs []int
-	Devs   []uint64
 }
 
-// mountHolders lists the processes that hold the filesystem mounted at
-// mount: a mount point is told by its device differing from its parent's.
+// mountHolders lists the processes that hold the mount at mount (its
+// canonical path) or a mount below it. Mount presence comes from the
+// mount table alone, read in full and well formed (mountTableIDs): a table
+// that cannot be read, is empty or holds a malformed line is unknown (an
+// error), never absence; a whole table without the mount point is genuine
+// absence (no holder). A holder is a process holding one of those mounts'
+// ids.
 func mountHolders(s holderScan, mount string) ([]int, error) {
-	dev, err := s.Dev(mount)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil // nothing there: nothing mounted
+	table, err := s.Table()
+	if err != nil {
+		return nil, fmt.Errorf("the mount table cannot be read: %w", err)
 	}
+	ids, err := mountTableIDs(table, mount)
 	if err != nil {
 		return nil, err
 	}
-	if mount != "/" {
-		pdev, err := s.Dev(path.Dir(mount))
-		if err != nil {
-			return nil, err
-		}
-		if pdev == dev {
-			return nil, nil // not a mount point: nothing of its own to hold
-		}
+	if len(ids) == 0 {
+		return nil, nil
 	}
 	procs, err := s.Procs()
 	if err != nil {
@@ -685,12 +775,106 @@ func mountHolders(s holderScan, mount string) ([]int, error) {
 	}
 	var out []int
 	for _, p := range procs {
-		for _, d := range p.Devs {
-			if d == dev {
+		for _, id := range p.MntIDs {
+			if ids[id] {
 				out = append(out, p.Pid)
 				break
 			}
 		}
 	}
 	return out, nil
+}
+
+// mountTableIDs reads a mount table (proc_pid_mountinfo(5)) in full: every
+// line must hold every mandatory field, well formed (the mount id and the
+// parent id numbers, major:minor two numbers, the root and the mount point
+// paths, the mount options, the "-" separator, then exactly the fstype,
+// the source and the super options), as soak-umount.sh reads it. It
+// answers the ids of the mounts at mount and of every mount below them
+// (none when the table names no mount there).
+func mountTableIDs(table, mount string) (map[int]bool, error) {
+	if strings.TrimSpace(table) == "" {
+		return nil, errors.New("the mount table is empty")
+	}
+	type row struct{ id, parent int }
+	var rows []row
+	ids := map[int]bool{}
+	for i, l := range strings.Split(strings.TrimRight(table, "\n"), "\n") {
+		f := strings.Fields(l)
+		sep := -1
+		for k, w := range f {
+			if w == "-" {
+				sep = k
+				break
+			}
+		}
+		bad := func(why string) (map[int]bool, error) {
+			return nil, fmt.Errorf("the mount table is malformed: line %d %s: %q", i+1, why, l)
+		}
+		switch {
+		case sep < 0:
+			return bad("has no separator")
+		case sep < 6:
+			return bad("misses a mandatory field before the separator")
+		case len(f) != sep+4:
+			return bad("does not hold exactly the fstype, the source and the super options after the separator")
+		}
+		id, e1 := strconv.Atoi(f[0])
+		parent, e2 := strconv.Atoi(f[1])
+		if e1 != nil || e2 != nil || id < 0 || parent < 0 {
+			return bad("has a mount id or a parent id that is not a number")
+		}
+		mm := strings.SplitN(f[2], ":", 2)
+		if len(mm) != 2 || !cgroupDigits(mm[0]) || !cgroupDigits(mm[1]) {
+			return bad("has a major:minor that is not two numbers")
+		}
+		if !strings.HasPrefix(f[3], "/") || !strings.HasPrefix(f[4], "/") {
+			return bad("has a root or a mount point that is not a path")
+		}
+		rows = append(rows, row{id, parent})
+		if mountUnescape(f[4]) == mount {
+			ids[id] = true
+		}
+	}
+	for grown := len(ids) > 0; grown; {
+		grown = false
+		for _, r := range rows {
+			if ids[r.parent] && !ids[r.id] {
+				ids[r.id], grown = true, true
+			}
+		}
+	}
+	return ids, nil
+}
+
+func cgroupDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// mountUnescape undoes the mount table's octal escapes (\040 a space,
+// \011 a tab, \012 a newline, \134 a backslash).
+func mountUnescape(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+4 <= len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(v))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }

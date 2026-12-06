@@ -30,6 +30,7 @@ func (otherCgroups) Holders(string) ([]int, error)     { return nil, errNoCgroup
 func (otherCgroups) WriteFile(string, []byte) error    { return errNoCgroups }
 func (otherCgroups) ReadFile(string) ([]byte, error)   { return nil, errNoCgroups }
 func (otherCgroups) Receipts(string) ([]string, error) { return nil, errNoCgroups }
+func (otherCgroups) Adopt(cgroupDir) error             { return errNoCgroups }
 func (otherCgroups) IsRoot() bool                      { return false }
 func (otherCgroups) Pid() int                          { return 0 }
 func (otherCgroups) Start(cgroupDir, []string, string) (cgroupProc, error) {

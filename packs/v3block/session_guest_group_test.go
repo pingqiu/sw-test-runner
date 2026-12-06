@@ -189,89 +189,66 @@ func TestSessionLeafPopulatedPastTheBoundStopsTheRun(t *testing.T) {
 	}
 }
 
-// Unknown cleanup evidence is a run stop, never "nothing to do": a
-// receipt that cannot be read, a malformed receipt, and an unreadable
-// cgroup.events, each with a guest still alive in the leaf. Only a receipt
-// that does not exist settles as none. Without an identity nothing is
-// written; the survivor is left as it is.
+// A receipt is a diagnostic, read without ever opening its leaf: unknown
+// evidence is a run stop, never "nothing to do" (a receipt that cannot be
+// read, a malformed one, one with trailing data), and so is a whole
+// receipt not marked ended (a leaf left for a human). Only a receipt that
+// does not exist settles as none, and one marked ended as ended. Nothing
+// is ever written; the guest alive in the leaf is left as it is. An
+// unreadable cgroup.events is a run stop where a held leaf is ended
+// (TestSessionHeldSyncDispatchesNoCheckpointAfterAStop).
 func TestCgroupUnknownEvidenceIsARunStop(t *testing.T) {
-	type rig struct {
-		f       *fakeCgroups
-		leaf    string
-		receipt string
-		pid     int
+	f, d := newFakeCgroupsStarted()
+	leaf := d + "/g1-tok"
+	if err := f.Mkdir(leaf); err != nil {
+		t.Fatal(err)
 	}
-	setup := func(t *testing.T) rig {
-		f, d := newFakeCgroupsStarted()
-		leaf := d + "/g1-tok"
-		if err := f.Mkdir(leaf); err != nil {
-			t.Fatal(err)
-		}
-		dir, _ := f.OpenDir(leaf)
-		p, err := f.Start(dir, []string{"sleep", "300"}, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { f.end(leaf) })
-		r := rig{f: f, leaf: leaf, receipt: "/w/log/groups/0001-build.leaf", pid: p.Pid()}
-		b, _ := json.Marshal(cgroupReceipt{Leaf: leaf, ID: f.byPath[leaf].id})
-		f.files[r.receipt] = b
-		return r
+	dir, _ := f.OpenDir(leaf)
+	p, err := f.Start(dir, []string{"sleep", "300"}, "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	stopped := func(t *testing.T, r rig, e cgroupEnd, err error, killed bool) {
-		t.Helper()
+	t.Cleanup(func() { f.end(f.root) })
+	receipt := "/w/log/groups/0001-build.leaf"
+	whole, _ := json.Marshal(cgroupReceipt{Leaf: leaf, ID: f.byPath[leaf].id})
+	for name, c := range map[string]struct {
+		body  string
+		readE error
+		ended bool
+		state string
+	}{
+		"unreadable":    {string(whole), errors.New("input/output error"), false, "receipt_unreadable"},
+		"no id":         {`{"leaf":"` + leaf + `"}`, nil, false, "receipt_malformed"},
+		"no leaf":       {`{"id":7}`, nil, false, "receipt_malformed"},
+		"not json":      {"12 34", nil, false, "receipt_malformed"},
+		"cut":           {"{", nil, false, "receipt_malformed"},
+		"trailing data": {string(whole) + " {}", nil, false, "receipt_malformed"},
+		"not ended":     {string(whole), nil, false, "left"},
+		"wrong id":      {`{"leaf":"` + leaf + `","id":1}`, nil, false, "left"},
+	} {
+		f.files[receipt] = []byte(c.body)
+		delete(f.readE, receipt)
+		if c.readE != nil {
+			f.readE[receipt] = c.readE
+		}
+		e, err := cgroupLeftover(f, receipt)
 		var stop *tr.RunStopError
-		if !errors.As(err, &stop) || e.State == "none" || e.State == "settled" {
-			t.Fatalf("state %q, error %v: not a run stop", e.State, err)
-		}
-		if got := len(r.f.killed()) > 0; got != killed {
-			t.Fatalf("kill writes %v", r.f.killed())
+		if !errors.As(err, &stop) || e.State != c.state {
+			t.Errorf("%s: state %q, error %v: want a run stop, %s", name, e.State, err, c.state)
 		}
 	}
-	t.Run("receipt unreadable", func(t *testing.T) {
-		r := setup(t)
-		r.f.readE[r.receipt] = errors.New("input/output error")
-		e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
-		stopped(t, r, e, err, false)
-		if !r.f.alive(r.pid) {
-			t.Fatal("the survivor was ended without an identity")
-		}
-	})
-	t.Run("receipt malformed", func(t *testing.T) {
-		for _, body := range []string{"{", `{"leaf":"` + "/sys/fs/cgroup/run.scope/r-test/g1-tok" + `"}`, `{"id":7}`, "12 34"} {
-			r := setup(t)
-			r.f.files[r.receipt] = []byte(body)
-			e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
-			stopped(t, r, e, err, false)
-		}
-	})
-	t.Run("events unreadable", func(t *testing.T) {
-		r := setup(t)
-		r.f.byPath[r.leaf].fault.eventsUnreadable = true
-		e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
-		stopped(t, r, e, err, true)
-	})
-	t.Run("leaf replaced", func(t *testing.T) {
-		r := setup(t)
-		r.f.files[r.receipt], _ = json.Marshal(cgroupReceipt{Leaf: r.leaf, ID: 1})
-		e, err := cgroupSettleReceipt(r.f, r.receipt, time.Second)
-		stopped(t, r, e, err, false)
-	})
-	// Controls: no receipt at all is genuinely nothing; a whole receipt ends the leaf.
-	t.Run("no receipt", func(t *testing.T) {
-		r := setup(t)
-		e, err := cgroupSettleReceipt(r.f, "/w/log/groups/0002-test.leaf", time.Second)
-		if err != nil || e.State != "none" {
-			t.Fatalf("state %q, error %v", e.State, err)
-		}
-	})
-	t.Run("whole receipt", func(t *testing.T) {
-		r := setup(t)
-		e, err := cgroupSettleReceipt(r.f, r.receipt, 5*time.Second)
-		if err != nil || e.State != "settled" || r.f.alive(r.pid) {
-			t.Fatalf("state %q, error %v, alive %v", e.State, err, r.f.alive(r.pid))
-		}
-	})
+	delete(f.readE, receipt)
+	f.files[receipt] = whole
+	f.files[cgroupEnded(receipt)] = []byte("ended\n")
+	if e, err := cgroupLeftover(f, receipt); err != nil || e.State != "ended" {
+		t.Fatalf("ended: state %q, error %v", e.State, err)
+	}
+	if e, err := cgroupLeftover(f, "/w/log/groups/0002-test.leaf"); err != nil || e.State != "none" {
+		t.Fatalf("no receipt: state %q, error %v", e.State, err)
+	}
+	if len(f.killed()) != 0 || !f.alive(p.Pid()) || f.openDirs(leaf) != 1 {
+		t.Fatalf("a receipt's leaf was opened: kills %v, alive %v, open fds %d", f.killed(), f.alive(p.Pid()), f.openDirs(leaf))
+	}
 }
 
 // A failed settlement and a failed history write together: the run stop
@@ -345,8 +322,9 @@ func TestSessionHeldSyncDispatchesNoCheckpointAfterAStop(t *testing.T) {
 // The start check refuses the run, with its reason, on a host without
 // cgroup v2, without cgroup.kill, without a delegated write, and where the
 // probe child is not born in its leaf; on a delegated cgroup v2 host it
-// moves the runner into D/supervisor, leaves D holding no process and no
-// probe leaf behind, and answers D.
+// makes the tools leaf every later child of the runner is born in, moves
+// the runner into D/supervisor, leaves D holding no process and no probe
+// leaf behind, and answers D.
 func TestCgroupStartCheckRefuses(t *testing.T) {
 	for name, c := range map[string]struct {
 		set  func(*fakeCgroups)
@@ -379,9 +357,10 @@ func TestCgroupStartCheckRefuses(t *testing.T) {
 	self, _ := f.SelfCgroup()
 	kids, _ := f.Children(d)
 	procs, _ := f.Procs(d)
-	if self != d+"/supervisor" || len(procs) != 0 || len(kids) != 1 || len(f.killed()) != 1 {
-		t.Fatalf("D %s, self %s, D's children %v, D's procs %v, kills %v", d, self, kids, procs, f.killed())
+	if self != d+"/supervisor" || len(procs) != 0 || strings.Join(kids, " ") != d+"/supervisor "+d+"/tools" || len(f.killed()) != 1 || f.adopted != d+"/tools" {
+		t.Fatalf("D %s, self %s, D's children %v, D's procs %v, kills %v, the runner's children born in %q", d, self, kids, procs, f.killed(), f.adopted)
 	}
+	t.Cleanup(func() { cgroupLiveSet(d+"/tools", false) })
 	// Again (the runner already there): the same D, nothing moved.
 	if d2, err := cgroupStart(f, time.Second); err != nil || d2 != d {
 		t.Fatalf("again: D %q, error %v", d2, err)

@@ -9,12 +9,15 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // linuxCgroups is the kernel's cgroup v2 at /sys/fs/cgroup (cgroup.go).
@@ -158,11 +161,24 @@ func cgGone(err error) bool {
 // files and mappings, as fuser -m does, against the device mounted at
 // mount. A process gone meanwhile is skipped; any other unreadable process
 // (one of another user, for a runner that is not root) fails the census.
+// Holders reads the mount table and every process's holdings by mount id
+// (mountHolders): mount presence from the table, never from devices.
 func (linuxCgroups) Holders(mount string) ([]int, error) {
-	return mountHolders(linuxHolderScan(), mount)
+	canon, err := filepath.EvalSymlinks(mount)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil // nothing there: no mount point
+	}
+	if err != nil {
+		return nil, err
+	}
+	return mountHolders(linuxHolderScan(), canon)
 }
 
-// linuxHolderScan reads the kernel's mount table, devices and processes.
+// linuxHolderScan reads the kernel's mount table and processes. Each
+// process's working directory, root, executable, open files and mapped
+// files are read by statx(STATX_MNT_ID) through /proc (map_files needs
+// root): the mount each one is on. A process gone meanwhile is skipped;
+// any other unreadable process fails the census.
 func linuxHolderScan() holderScan {
 	return holderScan{
 		Table: func() (string, error) {
@@ -187,66 +203,61 @@ func linuxHolderScan() holderScan {
 				if err != nil {
 					continue
 				}
-				devs, err := procDevs(pid)
+				ids, err := procMountIDs(pid)
 				if err != nil {
 					if cgGone(err) {
 						continue
 					}
 					return nil, fmt.Errorf("pid %d: %w", pid, err)
 				}
-				out = append(out, procHold{Pid: pid, Devs: devs})
+				out = append(out, procHold{Pid: pid, MntIDs: ids})
 			}
 			return out, nil
 		},
 	}
 }
 
-// procDevs are the devices a process holds: its working directory, root,
-// executable, open files and mappings.
-func procDevs(pid int) ([]uint64, error) {
+// mountID is the mount the file at p (a /proc magic link, followed) is on.
+func mountID(p string) (int, error) {
+	var stx unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, p, 0, unix.STATX_MNT_ID, &stx); err != nil {
+		return 0, &fs.PathError{Op: "statx", Path: p, Err: err}
+	}
+	if stx.Mask&unix.STATX_MNT_ID == 0 {
+		return 0, fmt.Errorf("statx %s: no mount id (STATX_MNT_ID, Linux 5.8)", p)
+	}
+	return int(stx.Mnt_id), nil
+}
+
+// procMountIDs are the mounts a process holds.
+func procMountIDs(pid int) ([]int, error) {
 	base := "/proc/" + strconv.Itoa(pid)
-	var out []uint64
+	var out []int
+	add := func(p string) error {
+		id, err := mountID(p)
+		if err != nil {
+			if cgGone(err) {
+				return nil // a kernel thread has no executable; a file closed meanwhile
+			}
+			return err
+		}
+		out = append(out, id)
+		return nil
+	}
 	for _, l := range []string{"cwd", "root", "exe"} {
-		var st unix.Stat_t
-		if err := unix.Stat(base+"/"+l, &st); err != nil {
-			if cgGone(err) {
-				continue // a kernel thread has no executable; a zombie no working directory
-			}
+		if err := add(base + "/" + l); err != nil {
 			return nil, err
 		}
-		out = append(out, st.Dev)
 	}
-	fds, err := os.ReadDir(base + "/fd")
-	if err != nil {
-		return nil, err
-	}
-	for _, f := range fds {
-		var st unix.Stat_t
-		if err := unix.Stat(base+"/fd/"+f.Name(), &st); err != nil {
-			if cgGone(err) {
-				continue
-			}
+	for _, dir := range []string{"fd", "map_files"} {
+		ents, err := os.ReadDir(base + "/" + dir)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, st.Dev)
-	}
-	maps, err := os.ReadFile(base + "/maps")
-	if err != nil {
-		return nil, err
-	}
-	for _, l := range strings.Split(string(maps), "\n") {
-		f := strings.Fields(l)
-		if len(f) < 6 {
-			continue
-		}
-		mm := strings.SplitN(f[3], ":", 2)
-		if len(mm) != 2 {
-			continue
-		}
-		ma, e1 := strconv.ParseUint(mm[0], 16, 32)
-		mi, e2 := strconv.ParseUint(mm[1], 16, 32)
-		if e1 == nil && e2 == nil && (ma != 0 || mi != 0) {
-			out = append(out, unix.Mkdev(uint32(ma), uint32(mi)))
+		for _, e := range ents {
+			if err := add(base + "/" + dir + "/" + e.Name()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
@@ -276,6 +287,17 @@ func (linuxCgroups) Receipts(dir string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// Adopt makes every later child the runner starts (childcg) born in the
+// held leaf dir; its fd is never closed.
+func (linuxCgroups) Adopt(dir cgroupDir) error {
+	d, ok := dir.(*linuxDir)
+	if !ok {
+		return errors.New("adopt: not a held cgroup directory")
+	}
+	childcg.Set(d.fd)
+	return nil
 }
 
 func (linuxCgroups) IsRoot() bool { return os.Geteuid() == 0 }

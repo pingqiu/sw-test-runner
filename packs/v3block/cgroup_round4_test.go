@@ -271,13 +271,13 @@ func TestCgroupSupervisorHoldsOnlyTheRunner(t *testing.T) {
 // never holds a child of the runner. Source census over the packages a
 // soak or bench run executes: every function that makes an exec.Cmd or
 // starts a process also places it (childcg.Apply, or a CgroupFD of its
-// own). The one exception is the custody process's owned exec
+// own; childcg.Command and childcg.CommandContext do both). The one exception is the custody process's owned exec
 // (custodian_linux.go), which runs only in a separate single-job process.
 func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 	root := "../.."
 	exempt := map[string]string{"custodian_linux.go": "runs only in a separate single-job custody process"}
 	var files []string
-	for _, dir := range []string{".", "infra", "actions", "cli", "packs/v3block"} {
+	for _, dir := range []string{".", "infra", "actions", "cli", "childcg", "packs/v3block"} {
 		ents, err := os.ReadDir(filepath.Join(root, dir))
 		if err != nil {
 			t.Fatal(err)
@@ -315,7 +315,14 @@ func TestRunnerChildrenAreBornInLeaves(t *testing.T) {
 							if id.Name == "childcg" && sel.Sel.Name == "Apply" {
 								placed = true
 							}
+							if id.Name == "childcg" && (sel.Sel.Name == "Command" || sel.Sel.Name == "CommandContext") {
+								sites++ // made and placed in one call
+							}
 						}
+					}
+				case *ast.Ident:
+					if x.Name == "Apply" && strings.HasSuffix(filepath.ToSlash(p), "childcg/childcg.go") {
+						placed = true // the package's own Command and CommandContext
 					}
 				case *ast.KeyValueExpr:
 					if k, ok := x.Key.(*ast.Ident); ok && k.Name == "UseCgroupFD" {

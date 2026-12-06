@@ -6,11 +6,12 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"runtime"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 type CommandPipe struct {
@@ -39,9 +40,9 @@ func (n *Node) OpenCommand(ctx context.Context, argv ...string) (*CommandPipe, e
 		return nil, commandNotStarted(err)
 	}
 	if n.IsNative || n.IsLocal {
-		c := exec.Command("bash", "-c", command)
+		c := childcg.Command("bash", "-c", command)
 		if n.IsLocal && runtime.GOOS == "windows" {
-			c = exec.Command("wsl", "-e", "bash", "-c", command)
+			c = childcg.Command("wsl", "-e", "bash", "-c", command)
 		}
 		in, writer, err := os.Pipe()
 		if err != nil {

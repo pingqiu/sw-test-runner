@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"os/exec"
 	"strings"
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/childcg"
 	"github.com/pingqiu/sw-test-runner/internal/blockapi"
 )
 
@@ -309,7 +309,7 @@ func extractHost(hostPort string) string {
 }
 
 func gitSHAShort() string {
-	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+	out, err := childcg.Command("git", "rev-parse", "--short", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
@@ -317,7 +317,7 @@ func gitSHAShort() string {
 }
 
 func gitBranch() string {
-	out, err := exec.Command("git", "rev-parse", "--abbrev-ref", "HEAD").Output()
+	out, err := childcg.Command("git", "rev-parse", "--abbrev-ref", "HEAD").Output()
 	if err != nil {
 		return ""
 	}
@@ -325,7 +325,7 @@ func gitBranch() string {
 }
 
 func hostname() string {
-	out, err := exec.Command("hostname").Output()
+	out, err := childcg.Command("hostname").Output()
 	if err != nil {
 		return ""
 	}

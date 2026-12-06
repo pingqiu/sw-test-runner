@@ -51,6 +51,8 @@ type fakeCgroups struct {
 	readHold func(p string)
 	// dirs are every held directory opened, in order.
 	dirs []*fakeDir
+	// adopted is the leaf every later child of the runner is born in (Adopt).
+	adopted string
 }
 
 // leafFault is one leaf's injected fault.
@@ -368,6 +370,13 @@ func (f *fakeCgroups) Receipts(dir string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func (f *fakeCgroups) Adopt(d cgroupDir) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.adopted = d.(*fakeDir).c.path
+	return nil
 }
 
 func (f *fakeCgroups) IsRoot() bool { return true }

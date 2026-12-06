@@ -99,10 +99,10 @@ func TestSoakTeardownRunsTheOwnershipTeardownAfterAFailedUnmount(t *testing.T) {
 // run without cgroup v2, cgroup.kill or a delegated subtree; moves the
 // runner into D/supervisor before any daemon starts), and runs, right
 // before its teardown, the always phase guest-leaves: v3_cgroup_end over
-// the session's own receipts and mount (every leaf a receipt names and
-// that is not marked ended is ended by path and id, then the escape
-// census, a run stop on anything left; ignore_error, the run still FAILs),
-// while the session's filesystem is still mounted.
+// the session's own receipts and mount (it opens nothing for effects: a
+// leaf left is a run stop naming it; then the escape census;
+// ignore_error, the run still FAILs), while the session's filesystem is
+// still mounted.
 func TestSessionScenariosRunGuestsInTheRunsCgroup(t *testing.T) {
 	for _, file := range []string{soak24hScenario, "../../scenarios/v3block/bench-coding-session.yaml"} {
 		s, err := tr.ParseFile(file)

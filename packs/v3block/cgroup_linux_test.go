@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/childcg"
 )
 
 // Review round 3, red controls on the kernel: each needs a delegated
@@ -374,8 +375,9 @@ func (holdersReadable) Holders(string) ([]int, error) { return nil, nil }
 
 // The start check on the kernel: cgroup v2 at /sys/fs/cgroup, D made below
 // the runner's cgroup, a probe child born in a probe leaf and ended by its
-// cgroup.kill, the leaf removed, the runner in D/supervisor and D holding
-// no other process.
+// cgroup.kill, the leaf removed, the tools leaf made and adopted (a child
+// the runner starts after it is born there), the runner in D/supervisor
+// and D holding no other process.
 func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 	h := newCgroupHost()
 	self, err := cgroupPrecheck(h)
@@ -391,10 +393,12 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 	}
 	d := ""
 	t.Cleanup(func() {
+		childcg.Clear()
 		if err := os.WriteFile(self+"/cgroup.procs", []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
 			failStop(t.Name(), "moving the test binary back: "+err.Error())
 		}
 		if d != "" {
+			cgroupLiveSet(d+"/tools", false)
 			endTree(t.Name(), d)
 		}
 	})
@@ -405,8 +409,17 @@ func TestCgroupStartCheckOnTheKernel(t *testing.T) {
 	now, _ := h.SelfCgroup()
 	kids, _ := h.Children(d)
 	procs, _ := h.Procs(d)
-	if now != d+"/supervisor" || len(kids) != 1 || len(procs) != 0 {
+	sort.Strings(kids)
+	if now != d+"/supervisor" || strings.Join(kids, " ") != d+"/supervisor "+d+"/tools" || len(procs) != 0 {
 		t.Fatalf("D %s: self %s, children %v, D's processes %v", d, now, kids, procs)
+	}
+	// A child the runner starts now is born in the tools leaf, never in D/supervisor.
+	out, err := childcg.Command("cat", "/proc/self/cgroup").Output()
+	if err != nil || !strings.HasSuffix(strings.TrimSpace(string(out)), "/tools") {
+		t.Fatalf("a child of the runner is in %q (%v), not the tools leaf", out, err)
+	}
+	if err := cgroupEscapes(hh, d, nil); err != nil {
+		t.Fatalf("the census after the start check: %v", err)
 	}
 }
 

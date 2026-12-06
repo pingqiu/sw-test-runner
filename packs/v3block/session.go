@@ -633,6 +633,14 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 	if r.Err != nil {
 		end = h.Now()
 	}
+	// A failed teardown or census is latched at once (the session cancelled,
+	// every later dispatch refused), before anything is read or recorded.
+	var stop *tr.RunStopError
+	if r.Stop != nil {
+		stop = &tr.RunStopError{Err: fmt.Errorf("the guest command %s (round %d): %w", name, round, r.Stop)}
+		s.fail(stop)
+		sessionNotify("stop", name)
+	}
 	outcome, detail := sessionOutcome(r.Code, r.Err, time.Duration(end-start), bound)
 	res := map[string]any{"kind": kind, "name": name, "round": round, "index": idx, "outcome": outcome, "exit": r.Code,
 		"start_mono_ns": start, "end_mono_ns": end, "wall_ns": end - start, "timeout_seconds": int(bound / sessionSecond), "log": log,
@@ -658,14 +666,17 @@ func (s *sessionRun) guest(ctx context.Context, kind, name string, round int, wo
 	}
 	herr := h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.c.client, Verb: "session_step", Volume: s.c.volume,
 		FromNs: start, FromWallNs: wall.UnixNano(), Result: res})
-	if r.Stop != nil {
-		why := fmt.Errorf("the guest command %s (round %d): %w", name, round, r.Stop)
+	if stop != nil {
 		if herr != nil {
-			why = errors.Join(why, fmt.Errorf("its session_step record: %w", herr))
+			// The history error joined to the latched stop, as context.
+			joined := &tr.RunStopError{Err: errors.Join(stop.Err, fmt.Errorf("its session_step record: %w", herr))}
+			s.mu.Lock()
+			if s.err == error(stop) {
+				s.err = joined
+			}
+			s.mu.Unlock()
+			return outcome, joined
 		}
-		stop := &tr.RunStopError{Err: why}
-		s.fail(stop)
-		sessionNotify("stop", name)
 		return outcome, stop
 	}
 	if herr != nil {
@@ -739,17 +750,21 @@ func (s *sessionRun) isolation(ctx context.Context) error {
 	probe := func(words []string) string {
 		idx, _, cmd := s.command("net-probe", 0, append(words, "bash", s.c.script, "net-probe"), bound, []string{"PROBE_HOST=" + s.c.probeHost, "PROBE_PORT=" + s.c.probePort})
 		r := s.launch(ctx, idx, "net-probe", cmd, bound+(sessionKillAfterSeconds+sessionWaitGraceSeconds)*time.Second)
-		if r.Stop != nil && stop == nil {
-			stop = r.Stop
+		if r.Stop != nil {
+			stop = &tr.RunStopError{Err: fmt.Errorf("the network probe: %w", r.Stop)}
+			s.fail(stop)
 		}
 		o, _ := sessionOutcome(r.Code, r.Err, r.Wall, bound)
 		return o
 	}
-	outside, inside := probe(nil), probe(append([]string{}, sessionIsolated...))
+	// The first probe's stop is handled before the second probe starts.
+	outside := probe(nil)
 	if stop != nil {
-		err := &tr.RunStopError{Err: fmt.Errorf("the network probe: %w", stop)}
-		s.fail(err)
-		return err
+		return stop
+	}
+	inside := probe(append([]string{}, sessionIsolated...))
+	if stop != nil {
+		return stop
 	}
 	outcome := "isolated"
 	switch {
