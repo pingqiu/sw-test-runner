@@ -80,6 +80,10 @@ env:
   loader_host: ""
   loader_user: "root"
   loader_key: ""
+  # The loader's OpenSSH public host key, operator-approved (read from the
+  # box itself): the runner connects to a remote node only with a fixed host
+  # key (infra/node.go).
+  loader_host_key: ""
   loader_addr: ""
   loader_runner_src: ""
   loader_product_src: ""
@@ -155,6 +159,7 @@ topology:
       host: "{{ loader_host }}"
       user: "{{ loader_user }}"
       key: "{{ loader_key }}"
+      host_key: "{{ loader_host_key }}"
 
 phases:
   - name: build
