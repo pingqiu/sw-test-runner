@@ -324,7 +324,7 @@ func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
 		return ""
 	}
 	defer f.Close()
-	code, in, inv, n := "", false, uint64(0), 0
+	code, in, inv, invokes := "", false, uint64(0), 0
 	s := bufio.NewScanner(f)
 	s.Buffer(make([]byte, 1<<20), 64<<20)
 	for s.Scan() {
@@ -334,19 +334,19 @@ func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
 		}
 		switch {
 		case r.Kind == tr.HistoryObserve && r.Client == "gen" && r.Verb == "gen_step":
-			n, ok := r.Result["opno"].(float64)
-			in = ok && int(n) == opno
+			no, ok := r.Result["opno"].(float64)
+			in = ok && int(no) == opno
 			if in {
-				code, inv, n = "", 0, 0
+				code, inv, invokes = "", 0, 0
 			}
 		case r.Kind == tr.HistoryInvoke && in && r.Verb == verb && r.Volume == volume:
 			inv = r.Seq
-			n++
+			invokes++
 		case r.Kind == tr.HistoryComplete && inv != 0 && r.Of == inv:
 			code, _ = r.Result["code"].(string)
 		}
 	}
-	if n != 1 {
+	if invokes != 1 {
 		// More than one invoke of the verb on the volume in the op's own
 		// window: which one is the op's is not in the record, so no code.
 		return ""
