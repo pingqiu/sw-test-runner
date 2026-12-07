@@ -16,7 +16,7 @@ const lPrecondition = "concurrent history: one-at-a-time precondition"
 // data is the overload judge's L1 on the probe view, the load's answers its
 // L3. The flags are the ones the Python controls run.
 func TestLScenariosJudgeTheWholeHistoryStructurally(t *testing.T) {
-	want := `--checkers "{{ checkers }}" --not-applicable "C0=` + lPrecondition + `" --not-applicable "C1=` + lPrecondition + `"`
+	want := `--checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"`
 	for _, path := range []string{l7Scenario, l8Scenario} {
 		s, err := tr.ParseFile(path)
 		if err != nil {
@@ -32,6 +32,9 @@ func TestLScenariosJudgeTheWholeHistoryStructurally(t *testing.T) {
 					continue
 				}
 				n++
+				if a.Params["env.NA"] != lPrecondition {
+					t.Errorf("%s: phase %s history_check env.NA %q, want %q", path, ph.Name, a.Params["env.NA"], lPrecondition)
+				}
 				if !strings.HasSuffix(a.Params["cmd"], want) {
 					t.Errorf("%s: phase %s history_check cmd %q, want it to end %q", path, ph.Name, a.Params["cmd"], want)
 				}
