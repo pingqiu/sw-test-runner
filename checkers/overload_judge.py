@@ -31,7 +31,12 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       relaunch loop (more than RELAUNCH_MAX unit relaunches of one process);
       holder RSS, RSS growth and host memory inside the scenario's budget
       lines (storm_check.py's RSS, RSS-GROWTH and HOST-MEM, called on the
-      step's samples), and holder descriptors at most fds_max. An exit with
+      step's samples), and holder descriptors at most fds_max. RSS-GROWTH
+      applies only to a step spanning at least RSS_SLOPE_MIN_SPAN_H (the
+      soak's warm-up plus its minimum judged span, history_check.py RG):
+      below it the slope is printed as not applicable, never a FAIL or an
+      UNKNOWN (a per-hour trend measured on a short window answers a
+      question the budget does not ask; accumulation is the soak's). An exit with
       the start probe's timeout status after a declared restart is UNKNOWN:
       the store-full cell's start rule judges it, not this line.
   L3  four answers: every completion of a product operation invoked in the
@@ -222,6 +227,10 @@ def _load(name):
 hc = _load('history_check')
 sc = _load('storm_check')
 x5 = _load('x5_judge')
+# RSS-GROWTH (rss_slope_mib_h_max) is a per-hour trend after warm-up, a soak
+# budget: it applies only to a step at least as long as the soak's own slope
+# check needs (its warm-up plus its minimum judged span).
+RSS_SLOPE_MIN_SPAN_H = hc.RG_WARMUP_H + hc.RG_MIN_SPAN_H
 
 
 def line(verdict_, findings=()):
@@ -555,8 +564,14 @@ def resources(recs, lo, hi, b, interval):
     series = sorted(ticks.values(), key=lambda t: t['t'])
     bb = dict(b, host_cpu_pct_max=None, host_cpu_minutes=None, filer_p99_ms_max=None)
     out = sc.check_samples(series, (lo, hi), bb)
+    span_h = (hi - lo) / 3.6e12
     for name in ('RSS', 'RSS-GROWTH', 'HOST-MEM'):
         v = out[name]
+        if name == 'RSS-GROWTH' and span_h < RSS_SLOPE_MIN_SPAN_H:
+            notes.append("RSS-GROWTH not applicable: the step spans %.2f h, below the slope's minimum span %g h (the soak's "
+                         "warm-up RG_WARMUP_H plus RG_MIN_SPAN_H, history_check.py); observed value %r (line %r, a soak budget)"
+                         % (span_h, RSS_SLOPE_MIN_SPAN_H, v['value'], v['line']))
+            continue
         text = '%s %s: value %r, line %r %s' % (name, v['verdict'], v['value'], v['line'], v['detail'])
         (fails if v['verdict'] == FAIL else unknowns if v['verdict'] == UNKNOWN else notes).append(text)
     if not fds:
