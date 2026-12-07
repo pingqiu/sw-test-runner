@@ -611,7 +611,9 @@ class Relaunch(unittest.TestCase):
     def start_then_serve(self, exits=3, p1_in=True):
         """v001's holder restarted at 450 s (declared), exits 75 at start
         `exits` times (no ok answer of v001 in between), then serves: a
-        healthy look at 520 s."""
+        healthy look at 520 s, or 10 s after the last relaunch when later."""
+        serve_at = max(520, 464 + 14 * exits) * S
+
         def more(s):
             build(p1_in)(s)
             s.op(450 * S, 'restart', '', 2 * S, result={'pid': '5001', 'pid_start': '77'}, args={'process': 'blockvolume:0', 'volume': 'v001'},
@@ -619,11 +621,11 @@ class Relaunch(unittest.TestCase):
             s.observe(458 * S, 'holder_exit', {'volume': 'v001', 'host': 'host0', 'pid': '5001', 'start': '77', 'exit_status': 75}, volume='v001')
             for k in range(exits):
                 relaunch(s, (464 + 14 * k) * S, 'v001', str(5001 + k))
-            s.observe(520 * S, 'healthy', {'healthy': True, 'holders': [], 'not_serving': []})
+            s.observe(serve_at, 'healthy', {'healthy': True, 'holders': [], 'not_serving': []})
 
         def quiet(recs):   # v001 answers nothing from the restart until it serves
             gone = {r['seq'] for r in recs if r['kind'] == 'invoke' and r.get('volume') == 'v001' and r['verb'] != 'restart'
-                    and 450 * S <= r['mono_ns'] < 520 * S}
+                    and 450 * S <= r['mono_ns'] < serve_at}
             return renumber(None, [r for r in recs if r['seq'] not in gone and r.get('of') not in gone])
         return capacity(quiet(capacity_seed(more=more)))
 

@@ -87,7 +87,38 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       remote_full, or the first store sample with no writable volume, at
       or after the step's start): L4's window ending later is UNKNOWN
       (environment: U5), not FAIL; no full answer in the step is UNKNOWN
-      (the store did not fill: the cell did not run).
+      (the store did not fill: the cell did not run). A first full answer
+      within one resource sample interval of the step's start with no ok
+      load write or cut (not a probe) completed before it is UNKNOWN: the
+      step did not start from a non-full store (an earlier step's load
+      refilled it), so it proves nothing about filling.
+  L2 (capacity cell)  a holder exit with the start probe's timeout status
+      (exit 75) in the step, not after a declared kill or restart, is split
+      by the build and by whether the holder had served since its launch
+      (its latest attach, restart or unit relaunch before the exit; the
+      history's start when none): served is a healthy look answering
+      healthy true, or an ok answer of a product operation of its volume,
+      after the launch and before the exit. Before the holder start fix P1
+      is in the build (the run header's product_contains does not name
+      P1_MERGE_COMMIT, or no merge commit is known yet), UNKNOWN naming P1.
+      With P1 in: a holder that served and then exited is a FAIL (the
+      store-full rows allow a typed refusal on the write path, not an
+      exit); one that never served is the START line's, not L2's. Exits 75
+      are left out of the relaunch loop count (the START line judges a
+      start loop).
+  START (capacity cell)  the X5 judge's start rule (x5_judge.py record 4:
+      exit 75 whatever the reason; the shipped unit's start limit, the
+      watch counted from the last start), on each volume whose holder
+      exited 75 at start with P1 in, from that start. PASS when no start is
+      judged.
+  VERSION (capacity cell)  the weed_version record's version (the store's
+      `weed version`, read by the run) is its declared version; another
+      version, or no record, is UNKNOWN (environment: version): the store's
+      timings (U5, a put refused after the add) were measured on named
+      versions.
+  The capacity cell's baseline step gets L1, L2, L3, START, VERSION and
+  COVERAGE; L4 and U5 do not apply (no fill, no add) and are printed under
+  not_applicable.
   COVERAGE  a probe gap (per volume and kind) or a resource sample gap above
       GAP_FACTOR x its every, from the step's start to the end of L4's
       window, is UNKNOWN.
@@ -115,6 +146,12 @@ Records the judge reads (observe records unless named):
                    (kind host: EXPECTED SHAPE, the history's sampler does
                    not record host memory yet)
   snapshot_delete (invoke and complete): the intent check, by result.code
+  healthy          {healthy: bool, ...}: a look at every holder (capacity L2)
+  run_header       {product_contains: [commit ids]}: the merge commits the
+                   build of record is known to contain (capacity L2; the
+                   field is an EXPECTED SHAPE: no producer writes it yet)
+  weed_version     {declared, version, output}: the store's version
+                   (capacity VERSION)
 
 Standard library only; run with python3 -I.
 """
@@ -130,6 +167,9 @@ STEPS = ('baseline', '1x', '2x')
 CELLS = ('snapshot', 'capacity')
 U5_WINDOW_S = 900            # the capacity cell's window after the first full answer
 FULL_CODE = 'remote_full'    # a cut's typed answer when the store has no writable volume
+# The holder start fix P1 (product PR 13542, open): its merge commit, once
+# it merges. Until then no build contains it.
+P1_MERGE_COMMIT = None
 BASELINE_STEP = 'baseline'
 LATENCY_STEP = '2x'          # the latency bound applies at 2x only
 LATENCY_RATIO = 10           # 2x p99 at most 10 x the baseline p99, per kind
@@ -180,6 +220,7 @@ def _load(name):
 
 hc = _load('history_check')
 sc = _load('storm_check')
+x5 = _load('x5_judge')
 
 
 def line(verdict_, findings=()):
@@ -368,18 +409,62 @@ def process_events(recs, vol, before):
     return last
 
 
-def l2(recs, lo, hi, budgets, interval):
+def p1_in(recs):
+    """Whether the build of record contains the holder start fix P1."""
+    if not P1_MERGE_COMMIT:
+        return False, 'P1 (the holder start fix, product PR 13542) has no merge commit yet: no build contains it'
+    head = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'run_header'), None)
+    got = (head.get('result') or {}).get('product_contains') if head else None
+    if isinstance(got, list) and P1_MERGE_COMMIT in got:
+        return True, 'P1 merge commit %s in the build' % P1_MERGE_COMMIT
+    return False, 'the run header does not name P1\'s merge commit %s among the build\'s contents' % P1_MERGE_COMMIT
+
+
+def served_since(recs, vol, launch_ns, before):
+    """The first record after launch_ns and before `before` that shows vol's
+    holder served: a healthy look answering true, or an ok product answer."""
+    for r in recs:
+        if r['mono_ns'] <= launch_ns:
+            continue
+        if r['mono_ns'] >= before:
+            return None
+        if r['kind'] == 'observe' and r.get('verb') == 'healthy' and (r.get('result') or {}).get('healthy') is True:
+            return r
+        if r['kind'] == 'complete' and r.get('outcome') == 'ok' and r.get('volume') == vol and r.get('op', '').split('.')[0] not in NON_PRODUCT_MODULES:
+            return r
+    return None
+
+
+def l2(recs, lo, hi, budgets, interval, cell='snapshot', starts=None):
     fails, unknowns, notes = [], [], []
     exits = [r for r in recs if r['kind'] == 'observe' and r.get('verb') in EXIT_VERBS and lo <= r['mono_ns'] <= hi]
     relaunches = {}
+    build = p1_in(recs) if cell == 'capacity' else None
     for r in exits:
         vol = exit_volume(r)
         status = (r.get('result') or {}).get('exit_status')
-        if r['verb'] == RELAUNCH_VERB:
-            relaunches.setdefault(vol, []).append(r['seq'])
         last = process_events(recs, vol, r['mono_ns'])
+        if r['verb'] == RELAUNCH_VERB and not (cell == 'capacity' and status == START_PROBE_TIMEOUT_EXIT):
+            relaunches.setdefault(vol, []).append(r['seq'])
         if last is not None and last[0] == 'kill':
             notes.append('exit of %s at seq %d after the declared kill seq %d' % (vol or '(no volume)', r['seq'], last[1]['seq']))
+        elif cell == 'capacity' and status == START_PROBE_TIMEOUT_EXIT:
+            launch = last[1] if last is not None else None
+            launch_ns = launch['mono_ns'] if launch is not None else recs[0]['mono_ns'] - 1
+            if not build[0]:
+                unknowns.append('exit %d of %s at seq %d during the fill: UNKNOWN by rule before P1 is in the build (%s)'
+                                % (status, vol, r['seq'], build[1]))
+                continue
+            shown = served_since(recs, vol, launch_ns, r['mono_ns'])
+            if shown is not None:
+                fails.append('exit %d of %s at seq %d during the fill after its holder served (seq %d, since its launch %s): a serving '
+                             'holder may refuse a write (typed), not exit' % (status, vol, r['seq'], shown['seq'],
+                                                                             'seq %d' % launch['seq'] if launch else 'at the history\'s start'))
+                continue
+            notes.append('exit %d of %s at seq %d: its holder never served since its launch, judged by the start rule (START)'
+                         % (status, vol, r['seq']))
+            if starts is not None and vol not in starts:
+                starts[vol] = launch
         elif last is not None and last[0] == 'restart' and status == START_PROBE_TIMEOUT_EXIT:
             unknowns.append('exit %d of %s at seq %d after the declared restart seq %d: judged by the start rule, not here'
                             % (status, vol, r['seq'], last[1]['seq']))
@@ -390,6 +475,43 @@ def l2(recs, lo, hi, budgets, interval):
             fails.append('relaunch loop: %s relaunched %d times in the step (more than %d), seqs %s' % (vol, len(seqs), RELAUNCH_MAX, seqs))
     f, u, n = resources(recs, lo, hi, budgets, interval)
     return combine(fails + f, unknowns + u, notes + n)
+
+
+def start_rule(recs, starts):
+    """The START line: the X5 judge's record 4 on each volume's start that
+    exited 75 and never served (starts: volume -> its launch record, None
+    for the history's start)."""
+    if not starts:
+        return line(PASS, ['no holder start exited 75 unserved in the step: no start judged'])
+    out = {'fail': [], 'unknown': [], 'notes': []}
+    for vol, launch in sorted(starts.items()):
+        if launch is None:
+            kinv = {'seq': 0, 'mono_ns': recs[0]['mono_ns']}
+            start_ns = kinv['mono_ns']
+        else:
+            kinv = launch
+            start_ns = launch['mono_ns']
+            if launch['kind'] == 'observe':
+                timing, _ = hc.unit_timing(launch)
+                start_ns = timing[2] if timing else start_ns
+        pid = str(((launch or {}).get('result') or {}).get('new_pid', ''))
+        x5._record4(out, recs, vol, kinv, {'start_ns': start_ns, 'pid': pid, 'exit_status': START_PROBE_TIMEOUT_EXIT,
+                                           'reason': None, 'exited_retry': True})
+        if not out['fail'] and not out['unknown']:
+            out['notes'].append('start of %s: no start limit reached, the watch covered (X5 record 4)' % vol)
+    return combine(out['fail'], out['unknown'], out['notes'])
+
+
+def version_line(recs):
+    """The VERSION line: the store's weed version is the declared one."""
+    r = next((r for r in recs if r['kind'] == 'observe' and r.get('verb') == 'weed_version'), None)
+    if r is None:
+        return line(UNKNOWN, ['environment: version: no weed_version record (the store\'s version is not shown)'])
+    res = r.get('result') or {}
+    got, want = res.get('version'), res.get('declared')
+    if not got or not want or got != want:
+        return line(UNKNOWN, ['environment: version: the store runs weed %r, the scenario declares %r' % (got, want)])
+    return line(PASS, ['weed %s, as declared' % got])
 
 
 def samples_in(recs, lo, hi):
@@ -571,6 +693,13 @@ def u5(recs, lo, w):
         return line(UNKNOWN, ['the store did not fill in the step (no cut answered %s, no store sample without a writable '
                               'volume): the capacity cell did not run' % FULL_CODE])
     first = min(full)
+    interval = sample_interval(recs, first)
+    if interval is not None and first - lo <= interval:
+        early = [c for i, c in product_ops(recs) if c is not None and c['outcome'] == 'ok' and i['verb'] in ('write', 'cut')
+                 and not is_probe(i) and lo <= i['mono_ns'] and c['mono_ns'] < first]
+        if not early:
+            return line(UNKNOWN, ['the step did not start from a non-full store: its first full answer %.1f s after the step\'s start '
+                                  '(within one sample interval, %g s) with no ok load write before it' % ((first - lo) / 1e9, interval / 1e9)])
     if w is None:
         return line(UNKNOWN, ['no recovery window (L4 has no anchor): the U5 window is not judged'])
     span = (w - first) / 1e9
@@ -722,12 +851,15 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         raise ValueError('step %r: one of %s' % (step, ', '.join(STEPS)))
     if cell not in CELLS:
         raise ValueError('cell %r: one of %s' % (cell, ', '.join(CELLS)))
-    names = LINES[1:] + (('U5',) if cell == 'capacity' else ())
+    applies = not (cell == 'capacity' and step == BASELINE_STEP)
+    names = tuple(n for n in LINES[1:] if applies or n != 'L4') + ((('U5',) if applies else ()) + ('START', 'VERSION') if cell == 'capacity' else ())
     missing = [k for k in BUDGET_KEYS if k not in budgets]
     if missing:
         raise ValueError('budgets lack: ' + ', '.join(missing))
     product_dir = product_dir or DEFAULT_PRODUCT
     out = {'step': step, 'cell': cell, 'lines': {}, 'observations': {}, 'outcomes_row_contradicted': []}
+    if not applies:
+        out['not_applicable'] = {k: 'the capacity cell\'s baseline step: no fill and no store add (L1-L3 judged)' for k in ('L4', 'U5')}
     try:
         recs = hc.read_history(lines)
         out['lines']['L1'] = l1(recs, safety)
@@ -749,11 +881,17 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         series = probe_series(recs, hi)
         interval = sample_interval(recs, hi)
         out['window'] = [lo, hi]
-        out['lines']['L2'] = l2(recs, lo, hi, budgets, interval)
+        starts = {}
+        out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'])
-        out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
+        w = hi
+        if applies:
+            out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
         if cell == 'capacity':
-            out['lines']['U5'] = u5(recs, lo, w)
+            if applies:
+                out['lines']['U5'] = u5(recs, lo, w)
+            out['lines']['START'] = start_rule(recs, starts)
+            out['lines']['VERSION'] = version_line(recs)
         out['observations']['busy'] = busy(recs, lo, hi)
         out['lines']['COVERAGE'] = coverage(recs, lo, w if w is not None else hi, series, interval)
     except (Unjudged, hc.Malformed) as e:
