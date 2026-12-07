@@ -104,6 +104,9 @@ func withRow(o GenOp, id string) GenOp {
 	return o
 }
 
+// row sets o's row, as withRow, for a proposal of Ordinary or Negatives.
+func (m *blockModel) row(o GenOp, id string) GenOp { return withRow(o, id) }
+
 // ordinaryRow is the row of an ordinary proposal (Ordinary), by its action
 // and its volume's state.
 func (m *blockModel) ordinaryRow(o GenOp) string {
