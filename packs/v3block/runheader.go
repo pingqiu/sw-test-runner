@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
@@ -51,6 +52,24 @@ var commitID = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 // least 0). Recorded typed (a bool, integers) when a step gives them; a
 // value that does not parse refuses the step.
 var runHeaderClock = []string{"master_same_host", "master_clock_offset_ns", "master_clock_offset_err_ns"}
+
+// The master's lease settings (the expectation rows' fact lease: the
+// holder's validity H = min(TTL, TTL - skew/2)): workspace_ttl (the
+// product's workspace lease TTL, core/authority/authority.go workspaceTTL;
+// no flag sets it) and workspace_max_clock_skew (the master's
+// --workspace-max-clock-skew), each a positive Go duration the scenario
+// passes to the master too, recorded as workspace_ttl_ns and
+// workspace_max_clock_skew_ns. A value that is not a positive duration
+// refuses the step.
+var runHeaderLease = []string{"workspace_ttl", "workspace_max_clock_skew"}
+
+// The retention fact (the expectation rows' fact retention: whether a
+// retention policy prunes a volume's snapshots, so an eleventh can succeed
+// by pruning): retention_on lists the volumes whose snapshots a retention
+// policy prunes, retention_off those it does not, each space separated;
+// recorded as retention, volume -> bool, when either is given. A name that
+// is not a volume name, or in both lists, refuses the step.
+var runHeaderRetention = []string{"retention_on", "retention_off"}
 
 // v3RunHeader writes one observe record run_header: the run's settings a
 // checker reads from the history alone. product_loop_interval is the
@@ -102,6 +121,32 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			return nil, fmt.Errorf("v3_run_header: %s %q is not an integer (ns; the uncertainty at least 0)", k, v)
 		}
 		res[k] = n
+	}
+	for _, k := range runHeaderLease {
+		v := strings.TrimSpace(act.Params[k])
+		if v == "" {
+			continue
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("v3_run_header: %s %q is not a positive duration", k, v)
+		}
+		res[k+"_ns"] = int64(d)
+	}
+	retention := map[string]bool{}
+	for _, k := range runHeaderRetention {
+		for _, n := range strings.Fields(act.Params[k]) {
+			if !spareRe.MatchString(n) {
+				return nil, fmt.Errorf("v3_run_header: %s names %q, not a volume name", k, n)
+			}
+			if _, dup := retention[n]; dup {
+				return nil, fmt.Errorf("v3_run_header: volume %s listed twice in %s", n, strings.Join(runHeaderRetention, " and "))
+			}
+			retention[n] = k == "retention_on"
+		}
+	}
+	if len(retention) > 0 {
+		res["retention"] = retention
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: res}); err != nil {
 		return nil, err

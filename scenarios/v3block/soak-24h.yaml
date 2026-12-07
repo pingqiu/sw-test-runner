@@ -240,6 +240,14 @@ env:
   interval_seconds: "30"
   checkpoint_prefix: "cp"
   keep_last: "8"
+  # The run facts the run header records for the expectation rows: the
+  # master's lease settings (--workspace-max-clock-skew; 20s is its
+  # default; the TTL is the product's fixed workspace lease TTL, no flag
+  # sets it, recorded only), and retention: the session volume's
+  # checkpoints are pruned by its retention (keep_last), the generator's
+  # pool and spare names have no retention policy.
+  workspace_max_clock_skew: "20s"
+  workspace_ttl: "30s"
   tree_exclude: "node_modules/.cache"
   step_timeout_seconds: "1800"
   sync_timeout_seconds: "120"
@@ -401,6 +409,7 @@ phases:
         node: host
         timeout: 3m
         save_as: bm_pid
+        env.SKEW: "{{ workspace_max_clock_skew }}"
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
@@ -413,7 +422,15 @@ phases:
           bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
-            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+            --workspace-rpc --workspace-max-clock-skew "$SKEW" --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+      # The run's settings the checkers read from the history alone.
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        workspace_ttl: "{{ workspace_ttl }}"
+        workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
+        retention_on: "{{ session_volume }}"
+        retention_off: "{{ gen_pool }} {{ spare_volumes }}"
 
   # The session's volume, its filesystem, and the first cut (what mkfs wrote).
   # The capacities against the budgets, before anything consumes them:
