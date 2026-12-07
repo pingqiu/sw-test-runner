@@ -179,6 +179,11 @@ func forcedRow(o GenOp) string {
 	return ""
 }
 
+// intentBusyBound is the most busy answers (layout_busy, queue_full) a
+// pending-intent snapshot delete takes before it is a stuck intent, not
+// the environment (row snapdel.intent_pending's bound).
+const intentBusyBound = 3
+
 // forced sets o's reason and the row it gives.
 func forced(o GenOp, reason string) GenOp {
 	o.Forced = reason
