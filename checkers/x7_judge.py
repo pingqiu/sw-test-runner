@@ -31,12 +31,13 @@ remaining validity", with the reasons.
            formula, and the verdict says so.
   B        the restart budget: V_min less the holder link's reconnect
            back-off (base 1 s, x1.6, cap 2 s, jitter 0.2: up to 2.4 s after
-           the master answers again, core/rpc/link/link.go), assuming a
-           prompt connect. In the cell the master restarts on the same ports
-           and binds its listeners before the import, so a connect completes
-           at once; a stalled connect (the link's 5 s minimum connect
-           timeout) would cut B by 5 s, and the history does not record
-           connect durations, so the verdict states the assumption. B only
+           the master answers again, core/rpc/link/link.go:73), assuming a
+           prompt connect: a restarted master queues connections and serves
+           them once Serve starts. Where the port accepts but no handshake
+           completes (a stopped master, an accept backlog overflow) an
+           attempt can hang up to MinConnectTimeout, 5 s (link.go:74), and B
+           is 5 s lower; this B is for a restart only. The history does not
+           record connect durations, so the verdict states the assumption. B only
            attributes a fence; it moves no verdict.
   C1       the bound on W (CAP C1: 10 s at 999 declared volumes on an
            isolated filesystem), when the cell declares one.
@@ -72,9 +73,11 @@ DEFAULT_TTL_S = 30.0     # core/authority/authority.go workspaceTTL
 DEFAULT_SKEW_S = 20.0    # cmd/blockmaster --workspace-max-clock-skew default
 RENEW_RPC_S = 2.0        # core/host/volume/workspace_lease.go renewalRPCTimeout
 MARGIN_S = 5.0
-RECONNECT_S = 2.4        # core/rpc/link/link.go back-off: cap 2 s, jitter 0.2
-CONNECT_ASSUMPTION = ('a prompt connect (the master restarts on the same ports with its listeners bound before the '
-                      "import); a stalled connect, up to the link's 5 s minimum connect timeout, is not recorded")
+RECONNECT_S = 2.4        # core/rpc/link/link.go:73 back-off: base 1 s, x1.6, cap 2 s, jitter 0.2
+CONNECT_ASSUMPTION = ('a prompt connect (core/rpc/link/link.go:73-74): a restart queues connections and serves them once '
+                      'Serve starts. Where the port accepts but no handshake completes (a stopped master, an accept '
+                      'backlog overflow) an attempt can hang up to the 5 s MinConnectTimeout and B is 5 s lower; '
+                      'connect durations are not recorded')
 
 
 def v_min(ttl_s, skew_s):
