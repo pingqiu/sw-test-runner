@@ -715,6 +715,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "churn_drain.go: churnRetryMin 10 * time.Second",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "churn_drain.go: churnRetryMin time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "cloud-pack.py: deadline end = time.monotonic()+300",
     "value": "300s",
     "basis": "unmeasured"

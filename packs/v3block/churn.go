@@ -110,6 +110,7 @@ type churnConfig struct {
 	source      string  // open loop: recorded (rate) or this_run (measured_rate)
 	factor      float64
 	maxInflight int
+	retry       time.Duration // drain: the wait before a busy delete's re-issue
 }
 
 func (c churnConfig) target() float64 { return c.rate * c.factor }
@@ -145,7 +146,18 @@ func churnParse(act tr.Action) (churnConfig, error) {
 				return c, fmt.Errorf("%s belongs to the load, not the drain", k)
 			}
 		}
+		c.retry = churnRetryDefault
+		if raw := get("retry_interval"); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d < churnRetryMin || d > churnRetryMax {
+				return c, fmt.Errorf("retry_interval %q: a Go duration from %v to %v", raw, churnRetryMin, churnRetryMax)
+			}
+			c.retry = d
+		}
 		return c, nil
+	}
+	if get("retry_interval") != "" {
+		return c, errors.New("retry_interval belongs to the drain, not the load")
 	}
 	d, err := time.ParseDuration(get("duration"))
 	if err != nil || d <= 0 || d > sampleMaxSeconds*time.Second {

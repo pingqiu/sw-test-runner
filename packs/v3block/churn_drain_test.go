@@ -358,7 +358,10 @@ func TestSnapshotChurnDrainWaitsBetweenBusyReissues(t *testing.T) {
 		t.Fatal(err)
 	}
 	draining.Store(true)
-	anchor := actx.History.NextSeq()
+	anchor := actx.History.NextSeq() // the stop record's seq: the judge's anchor
+	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_step", Result: map[string]any{"step": "baseline", "edge": "stop"}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "baseline", "volumes": "v1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +431,8 @@ func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
 		var draining atomic.Bool
 		var mu sync.Mutex
 		createAns := map[string]string{}
-		creates := 0
+		landed := map[string]bool{} // of the unknown creates, every other one landed
+		creates, unknowns := 0, 0
 		f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -443,13 +447,14 @@ func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
 					return tr.OutcomeOK, ""
 				}
 				createAns[name] = tr.OutcomeUnknown
+				unknowns++
+				landed[name] = unknowns%2 == 0
 				return tr.OutcomeUnknown, ""
 			}
 			if !draining.Load() {
 				return tr.OutcomeUnknown, ""
 			}
-			// Of the unknown creates, every other one never landed.
-			if createAns[name] == tr.OutcomeUnknown && len(name)%2 == 0 {
+			if createAns[name] == tr.OutcomeUnknown && !landed[name] {
 				return tr.OutcomeRefused, "not_found"
 			}
 			return tr.OutcomeOK, ""
@@ -459,7 +464,10 @@ func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
 			t.Fatal(err)
 		}
 		draining.Store(true)
-		anchor := actx.History.NextSeq()
+		anchor := actx.History.NextSeq() // the stop record's seq: the judge's anchor
+		if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_step", Result: map[string]any{"step": "1x", "edge": "stop"}}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "1x", "volumes": "v1 tgt"}); err != nil {
 			t.Fatal(err)
 		}
