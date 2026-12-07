@@ -740,6 +740,38 @@ class Safety(unittest.TestCase):
         self.assertEqual(line['verdict'], 'FAIL', line)
 
 
+class SafetyView(unittest.TestCase):
+    """L1's view of a real history: the load's operations dropped, the
+    volume lifecycle (create, attach, ...) kept, renumbered from seq 1 with
+    each complete's of remapped, so the history checkers can read it (the
+    first smoke: every step's L1 read 'history unreadable: line 1: seq 4,
+    want 1' because the create and attach were dropped)."""
+
+    def view(self):
+        recs = [json.loads(l) for l in FIXTURE.read_text(encoding='utf-8').splitlines()]
+        return recs, oj.probe_history(recs)
+
+    def test_red_the_view_is_numbered_from_one_with_its_links_remapped(self):
+        _, ph = self.view()
+        self.assertEqual([r['seq'] for r in ph], list(range(1, len(ph) + 1)))
+        inv = {r['seq']: r for r in ph if r['kind'] == 'invoke'}
+        for r in ph:
+            if r['kind'] == 'complete':
+                self.assertIn(r['of'], inv, r)
+                self.assertEqual(inv[r['of']]['verb'], r['verb'], r)
+
+    def test_red_the_view_keeps_the_volume_lifecycle_and_drops_the_load(self):
+        recs, ph = self.view()
+        kept = {r['verb'] for r in ph if r['kind'] == 'invoke'}
+        self.assertTrue({'create', 'attach'} <= kept, kept)
+        self.assertFalse(kept & set(oj.LOAD_VERBS), kept)
+
+    def test_red_the_real_checkers_read_the_view(self):
+        _, ph = self.view()
+        line = oj.run_safety([json.dumps(r) for r in ph])
+        self.assertFalse(any('unreadable' in f for f in line['findings']), line)
+
+
 class CLI(unittest.TestCase):
     def run_tool(self, recs, step='2x', budgets=BUDGETS, extra=()):
         with tempfile.TemporaryDirectory() as d:
