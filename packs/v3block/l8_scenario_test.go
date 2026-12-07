@@ -90,13 +90,35 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 			t.Fatalf("step %s: first %+v last %+v", step, first, last)
 		}
 		loads := 0
+		var mid []string
 		for _, a := range acts[1 : len(acts)-1] {
 			if a.Action == "v3_loop_run" {
 				loads++
 			}
+			mid = append(mid, a.Action)
 		}
 		if loads != 1 {
 			t.Fatalf("step %s: %d loads", step, loads)
+		}
+		// The crash declaration: none at baseline and 1x (nothing but the
+		// load inside the window); at 2x the declared kill of the scenario's
+		// holder after the load, its relaunch and a healthy point, all
+		// inside the window, before the stop record.
+		if step != "2x" {
+			if first.Params["crash"] != "none" || len(mid) != 1 {
+				t.Errorf("step %s: crash %q, window %v", step, first.Params["crash"], mid)
+			}
+		} else {
+			if first.Params["crash"] != "kill {{ crash_process }}" || s.Env["crash_process"] != "blockvolume:0" {
+				t.Errorf("step 2x: crash %q, crash_process %q", first.Params["crash"], s.Env["crash_process"])
+			}
+			if strings.Join(mid, " ") != "v3_loop_run v3_op_kill v3_op_restart v3_op_healthy" {
+				t.Fatalf("step 2x window: %v", mid)
+			}
+			k, r := acts[2], acts[3]
+			if k.Params["process"] != "{{ crash_process }}" || r.Params["process"] != "{{ crash_process }}" {
+				t.Errorf("step 2x: kill %v restart %v", k.Params, r.Params)
+			}
 		}
 		end := s.Phases[idx["step-"+step+"-end"]].Actions
 		got := map[string]tr.Action{}
@@ -130,6 +152,11 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 					judged[step] = true
 				}
 			}
+		}
+	}
+	for _, a := range jacts {
+		if a.Action == "exec" && a.Timeout != "{{ judge_timeout }}" {
+			t.Errorf("judge step %v: timeout %q, want the judge_timeout param", a.Params["cmd"], a.Timeout)
 		}
 	}
 	if len(judged) != 3 {
