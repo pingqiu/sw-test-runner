@@ -241,12 +241,12 @@ func waitSeriesOr(t *testing.T, fail func(string, ...any), what string, seconds 
 	}
 }
 
-// pauseSeries waits d of the series' seconds, or until ctx ends; false when
-// ctx ended first.
+// pauseSeries waits the given series seconds, or until ctx ends (a bounded
+// poll that never succeeds); false when ctx ended first.
 func pauseSeries(t *testing.T, ctx context.Context, seconds float64) bool {
 	w, cancel := testkit.Deadline(t, ctx, time.Duration(seconds*float64(probeSecond)))
 	defer cancel()
-	<-w.Done()
+	_ = testkit.Poll(w, time.Millisecond, func(context.Context) (bool, error) { return false, nil })
 	return ctx.Err() == nil
 }
 
@@ -755,7 +755,9 @@ func TestCutRunSettlesItsWorkersOnAnEarlyTimeout(t *testing.T) {
 				}
 			}
 		})
-		run.restore <- func(ctx context.Context) { <-ctx.Done(); healEnded = true }
+		// A heal that would wait far past the test (1000 series seconds)
+		// unless its worker is cancelled.
+		run.restore <- func(ctx context.Context) { healEnded = !pauseSeries(t, ctx, 1000) }
 		waitSeriesOr(t, t.Skipf, "probes before the cut", 50, func() bool { return f.minWrites("v1", "tgt") >= 2 })
 		waitSeriesOr(t, t.Skipf, "a condition that never holds", 5, func() bool { return false })
 		t.Error("the wait did not end the subtest at its bound")
