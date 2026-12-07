@@ -520,6 +520,11 @@
     "basis": "param: within_seconds"
   },
   {
+    "id": "background.go: v3Background time.Duration(wait) * time.Second",
+    "value": "derived",
+    "basis": "param: wait_seconds"
+  },
+  {
     "id": "bench-coding-session.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
@@ -662,6 +667,16 @@
   {
     "id": "bench-coding-session.yaml: volume[5] exec timeout",
     "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity.go: capReadSeconds const capReadSeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "capacity.go: v3CapacityPreflight 6 * capReadSeconds * time.Second",
+    "value": "1m0s",
     "basis": "unmeasured"
   },
   {
@@ -1237,6 +1252,111 @@
   {
     "id": "killstart.go: waitStopped 50 * time.Millisecond",
     "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: always_timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[2] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[3] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: build[4] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env recovery_hold unclassified 90s",
+    "value": "90",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env series_cap_seconds",
+    "value": "10800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: env step_duration unclassified 10m",
+    "value": "10",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[2] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[3] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[4] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: judge[5] exec timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://127.0.0.1:$FP/l8-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: timeout",
+    "value": "3h",
     "basis": "unmeasured"
   },
   {
@@ -1840,6 +1960,26 @@
     "basis": "unmeasured"
   },
   {
+    "id": "probeseries.go: probeEverySeconds const probeEverySeconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "probeseries.go: probeEverySeconds const probePollMillis",
+    "value": "1000ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "probeseries.go: probeSecond time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "probeseries.go: v3ProbeSeries time.Duration(probePollMillis) * time.Millisecond",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "r4-node-loss.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
@@ -2107,16 +2247,6 @@
   {
     "id": "r4.sh: unclassified while kill -0 \"$pid\" 2\u003e/dev/null \u0026\u0026 (( SECONDS \u003c end )); do sleep 0.2; done",
     "value": "0,2,0.2",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "capacity.go: capReadSeconds const capReadSeconds",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "capacity.go: v3CapacityPreflight 6 * capReadSeconds * time.Second",
-    "value": "1m0s",
     "basis": "unmeasured"
   },
   {
@@ -3687,6 +3817,11 @@
   {
     "id": "volset.go: waitServing 250 * time.Millisecond",
     "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "weedadd.go: v3OpWeedVolumeAdd 30 * time.Second",
+    "value": "30s",
     "basis": "unmeasured"
   }
 ]

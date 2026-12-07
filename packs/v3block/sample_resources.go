@@ -72,6 +72,11 @@ package v3block
 // state unread, source gen_slot, why), which RG owes like a failed read of
 // the ownership ledger.
 //
+// Each sweep also records the host's memory (kind host: MemTotal and
+// MemAvailable of the node's /proc/meminfo, in bytes; state active, or
+// unread with each value not read null and why), the overload judge's
+// HOST-MEM line.
+//
 // Each sweep also records the blockmaster (kind master), reported by RG
 // and never judged: its identity the holders' way (the ledger's last
 // record of master_name, its start time and the listener of the master's
@@ -278,8 +283,11 @@ type sampleWatch struct {
 	want   map[string]bool
 	read   int // records decoded, in all
 	// startToken, when set, is the start record's token: records before
-	// that record (from offset on) are read past, not counted.
+	// that record (from offset on) are read past, not counted. startVerb is
+	// that record's verb ("": resource_sampling_start; the probe series
+	// reads past its own declaration, probe_series).
 	startToken string
+	startVerb  string
 	started    bool
 }
 
@@ -318,7 +326,11 @@ func (w *sampleWatch) poll(path string) bool {
 			continue
 		}
 		if w.startToken != "" && !w.started {
-			w.started = rec.Verb == "resource_sampling_start" && rec.Result["start_token"] == w.startToken
+			verb := w.startVerb
+			if verb == "" {
+				verb = "resource_sampling_start"
+			}
+			w.started = rec.Verb == verb && rec.Result["start_token"] == w.startToken
 			continue
 		}
 		delete(w.want, rec.Verb)
@@ -570,6 +582,10 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 	if err := s.observe("", mres); err != nil {
 		return err
 	}
+	// The host's memory: the overload judge's HOST-MEM line.
+	if err := s.observe("", s.hostSample(ctx, tick, spent)); err != nil {
+		return err
+	}
 	for _, v := range s.cur {
 		var res map[string]any
 		if ctx.Err() != nil {
@@ -588,6 +604,60 @@ func (s *sampler) sample(ctx context.Context, tick, budget int) error {
 		}
 	}
 	return nil
+}
+
+// hostFields are a host sample's values, in bytes: each present, or null
+// with its why in absent.
+var hostFields = []string{"mem_total", "mem_available"}
+
+// hostSample is the sweep's host sample (kind host): MemTotal and
+// MemAvailable of the node's /proc/meminfo, the kernel's own figures (kB
+// there, bytes here). active when both were read, unread otherwise (a
+// value not read null, with why); never a zero.
+func (s *sampler) hostSample(ctx context.Context, tick int, spent string) map[string]any {
+	res := map[string]any{"kind": "host", "tick": tick}
+	absent := map[string]any{}
+	for _, k := range hostFields {
+		res[k], absent[k] = nil, spent
+	}
+	if ctx.Err() == nil {
+		stdout, stderr, code, err := s.run(ctx, s.node, "cat /proc/meminfo")
+		if err != nil || code != 0 {
+			why := fmt.Sprintf("/proc/meminfo: exit %d %v %s", code, err, firstLine(stderr))
+			for _, k := range hostFields {
+				absent[k] = why
+			}
+		} else {
+			for _, k := range hostFields {
+				absent[k] = "/proc/meminfo has no readable line for it"
+			}
+			keys := map[string]string{"MemTotal:": "mem_total", "MemAvailable:": "mem_available"}
+			for _, line := range strings.Split(stdout, "\n") {
+				f := strings.Fields(line)
+				k, ok := keys[firstField(f)]
+				if !ok || len(f) != 3 || f[2] != "kB" {
+					continue
+				}
+				if n, perr := strconv.ParseInt(f[1], 10, 64); perr == nil && n >= 0 {
+					res[k] = n * 1024
+					delete(absent, k)
+				}
+			}
+		}
+	}
+	res["state"] = "active"
+	if len(absent) > 0 {
+		res["state"] = "unread"
+		res["absent"] = absent
+	}
+	return res
+}
+
+func firstField(f []string) string {
+	if len(f) == 0 {
+		return ""
+	}
+	return f[0]
 }
 
 // storeFields are a store sample's values: each present, or null with its

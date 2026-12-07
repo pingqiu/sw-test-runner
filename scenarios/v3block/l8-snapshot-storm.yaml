@@ -1,0 +1,380 @@
+# L-8, snapshot storms (C7), judged by the overload judge
+# (checkers/overload_judge.py), one judgment per load step. A SKELETON:
+# lab only, never run on a workstation; it wires the judge's producers.
+#
+# One host, N volumes (count: the smoke's volume count, the same N at every
+# step; pool names them v001..v00N), M2's setup and teardown. The steps,
+# in order: baseline, 1x, 2x. Each step is
+#   - v3_load_step start (observe load_step {step, edge: start});
+#   - the load: one v3_loop_run of that step's loop (load_loop_<step>) for
+#     step_duration, snapshot create and delete churn on every volume, its
+#     writes inside lbas 0..load_blocks-1;
+#   - v3_load_step stop;
+#   then the step's end: every live volume's probe lbas read (the typed read
+#   that settles an unknown probe write, probe true, the probe's client),
+#   observed (placement) and verified, and a hold of recovery_hold so the
+#   probe series covers L4's window before the next step's load.
+# Beside all the steps, started before the first and stopped after the last
+# (v3_background): the resource sampler (holders and the host's memory,
+# every sample_seconds) and the probe series (one read and one write of each
+# probe lba per volume every probe_every_seconds, as typed operations with
+# probe true and a client of their own, on lbas outside the load's). After
+# the teardown the history is closed and judged: the history checkers, and
+# the overload judge once per step against budgets.json (written below from
+# the env), recovery measured from each step's stop record.
+#
+# NOT BUILT YET, so this skeleton refuses to start (the preflight below)
+# until it is: the stepped-rate snapshot churn load. The storm driver
+# (v3_vs_storm) records into its own events file, not the run's history,
+# so the judge cannot see its operations; the declared loop runner has no
+# rate control (its operations run one at a time, back to back). A load
+# for these steps records each create and delete in the history and runs at
+# the step's rate: baseline inflight 1, 1x the rate measured at baseline
+# (Q3), 2x double that, at the same N. Set load_loop_baseline, load_loop_1x
+# and load_loop_2x to its loops once they exist. The storm's REFUSALS line
+# (busy_clear_s_max) is not wired either.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env port_base=23000 -env run_tag=l8a \
+#     -env load_loop_baseline=<loop> -env load_loop_1x=<loop> -env load_loop_2x=<loop> \
+#     scenarios/v3block/l8-snapshot-storm.yaml
+
+name: v3block-l8-snapshot-storm
+timeout: 3h
+always_timeout: 20m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  port_base: "23000"
+  run_tag: ""
+  # The overload judge times recovery and latency: the host alone.
+  exclusive: "true"
+  work_prefix: "/root/l8-run-"
+  # N, the smoke's volume count, and its names (v001..v00N, checked below).
+  count: "4"
+  pool: "v001 v002 v003 v004"
+  # The load: each step's loop (see the header: not declared yet), its seed,
+  # its lba range 0..load_blocks-1, its length.
+  load_loop_baseline: ""
+  load_loop_1x: ""
+  load_loop_2x: ""
+  load_seed: "1"
+  load_blocks: "64"
+  load_iterations: "1000000"
+  step_duration: "10m"
+  # The probe series: its lbas (outside the load's range: refused
+  # otherwise), its period (the spec's 10 s) and its client (never the
+  # load's). The sampler's period. Both run at most series_cap_seconds.
+  probe_lbas: "1000"
+  probe_every_seconds: "10"
+  probe_client: "probe"
+  sample_seconds: "10"
+  series_cap_seconds: "10800"
+  # The probe series runs this long before the first step's load, and each
+  # step's end holds this long after its verify (L4's window is 60 s).
+  probe_lead: "60s"
+  recovery_hold: "90s"
+  # The overload judge's budget lines (the scenario's, BUDGET_KEYS).
+  min_samples: "30"
+  rss_mib_max: "128"
+  rss_slope_mib_h_max: "2"
+  host_mem_pct_max: "80"
+  fds_max: "1024"
+  # The history checkers on the whole run.
+  checkers: "C0,C1"
+  chunk_path: "/l8"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  count: ["1", "2", "3", "4", "5", "6", "7", "8"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  - name: build
+    actions:
+      # Refused before anything is acquired: a load not set (see the
+      # header), or a pool that is not v001..v<count>.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.COUNT: "{{ count }}"
+        env.POOL: "{{ pool }}"
+        env.L0: "{{ load_loop_baseline }}"
+        env.L1: "{{ load_loop_1x }}"
+        env.L2: "{{ load_loop_2x }}"
+        cmd: |
+          set -eu
+          [ -n "$L0" ] && [ -n "$L1" ] && [ -n "$L2" ] || { echo "the stepped-rate snapshot load is not set (load_loop_baseline, load_loop_1x, load_loop_2x): see the scenario's header" >&2; exit 2; }
+          want=""; for i in $(seq 1 "$COUNT"); do want="$want v00$i"; done
+          [ "$(echo $POOL)" = "$(echo $want)" ] || { echo "pool '$POOL' is not v001..v00$COUNT" >&2; exit 2; }
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ pool }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        env.BUDGETS: '{"min_samples": {{ min_samples }}, "rss_mib_max": {{ rss_mib_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "fds_max": {{ fds_max }}}'
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
+          python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          cat "$WORK/product.sha"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=256 -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=64
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/l8-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ pool }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+
+  # Every live volume created and attached (v00k when count >= k).
+  - name: volumes
+    actions:
+      - {action: v3_op_create, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: v3_op_attach, node: host, volume: v008, when: {var: count, in: ["8"]}}
+
+  # The sampler and the probe series, beside every step until series-stop.
+  - name: series-start
+    actions:
+      - action: v3_background
+        node: host
+        mode: start
+        name: sampler
+        run: v3_sample_resources
+        volumes: "{{ pool }}"
+        master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        interval_seconds: "{{ sample_seconds }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - action: v3_background
+        node: host
+        mode: start
+        name: probes
+        run: v3_probe_series
+        volumes: "{{ pool }}"
+        lbas: "{{ probe_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        every_seconds: "{{ probe_every_seconds }}"
+        probe_client: "{{ probe_client }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - {action: sleep, node: host, duration: "{{ probe_lead }}"}
+
+  - name: step-baseline
+    actions:
+      - {action: v3_load_step, node: host, step: baseline, edge: start}
+      - {action: v3_loop_run, node: host, loop: "{{ load_loop_baseline }}", seed: "{{ load_seed }}", iterations: "{{ load_iterations }}", duration: "{{ step_duration }}", blocks: "{{ load_blocks }}", pool: "{{ pool }}"}
+      - {action: v3_load_step, node: host, step: baseline, edge: stop}
+  - name: step-baseline-end
+    actions: &step_end
+      - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v002, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v003, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v004, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v005, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v006, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v007, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v008, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["8"]}}
+      - {action: v3_op_observe, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: v3_op_verify, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: sleep, node: host, duration: "{{ recovery_hold }}"}
+
+  - name: step-1x
+    actions:
+      - {action: v3_load_step, node: host, step: 1x, edge: start}
+      - {action: v3_loop_run, node: host, loop: "{{ load_loop_1x }}", seed: "{{ load_seed }}", iterations: "{{ load_iterations }}", duration: "{{ step_duration }}", blocks: "{{ load_blocks }}", pool: "{{ pool }}"}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop}
+  - name: step-1x-end
+    actions: *step_end
+
+  - name: step-2x
+    actions:
+      - {action: v3_load_step, node: host, step: 2x, edge: start}
+      - {action: v3_loop_run, node: host, loop: "{{ load_loop_2x }}", seed: "{{ load_seed }}", iterations: "{{ load_iterations }}", duration: "{{ step_duration }}", blocks: "{{ load_blocks }}", pool: "{{ pool }}"}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop}
+  - name: step-2x-end
+    actions: *step_end
+
+  - name: series-stop
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes}
+      - {action: v3_background, node: host, mode: stop, name: sampler}
+
+  # The series first (a run that failed between their start and stop),
+  # then only what this run acquired.
+  - name: teardown
+    always: true
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true"}
+      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true"}
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  # The history closed, then judged: the history checkers on the whole run,
+  # and the overload judge per step (each its own verdict file; exit 0
+  # PASS, 1 FAIL, 3 UNKNOWN: a step that does not pass fails its step).
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 10m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+      - action: exec
+        node: host
+        timeout: 10m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
+      - action: exec
+        node: host
+        timeout: 10m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
+      - action: exec
+        node: host
+        timeout: 10m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-2x.json"

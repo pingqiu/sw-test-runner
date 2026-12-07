@@ -60,7 +60,7 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 		return out
 	}
 	starts := bg("series-start", "start")
-	if starts["sampler"].Params["action"] != "v3_sample_resources" || starts["probes"].Params["action"] != "v3_probe_series" {
+	if starts["sampler"].Params["run"] != "v3_sample_resources" || starts["probes"].Params["run"] != "v3_probe_series" {
 		t.Fatalf("series-start: %v", starts)
 	}
 	pr := starts["probes"].Params
@@ -124,7 +124,7 @@ func TestL8ScenarioWiresTheOverloadJudgesProducers(t *testing.T) {
 	}
 	judged := map[string]bool{}
 	for _, a := range jacts {
-		if c := a.Params["cmd"]; strings.Contains(c, "overload_judge.py") {
+		if c := a.Params["cmd"]; strings.HasSuffix(a.Params["env.JUDGE"], "/checkers/overload_judge.py") && strings.Contains(c, `"$JUDGE" "$HIST"`) {
 			for _, step := range []string{"baseline", "1x", "2x"} {
 				if strings.Contains(c, "--step "+step+" ") {
 					judged[step] = true

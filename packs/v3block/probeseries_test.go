@@ -188,7 +188,7 @@ func TestProbeSeriesDeclaresThenProbesEachVolumeUntilItsVerbs(t *testing.T) {
 	ops := probeOps(t, recs, "probe")
 	for _, v := range []string{"v1", "tgt"} {
 		seq := ops[v]
-		if len(seq) < 4*3+4 {
+		if len(seq) < 4*3+2 {
 			t.Fatalf("%s: %d probes %v", v, len(seq), seq)
 		}
 		// Each round reads, then writes, both lbas; the series ends with a read of both.
@@ -321,7 +321,7 @@ func TestProbeSeriesRunnerErrorEndsIt(t *testing.T) {
 func TestBackgroundStartsAndStopsAProbeSeries(t *testing.T) {
 	f := &probeFake{}
 	actx, p := probeCtx(t, f)
-	start := probeParams(map[string]string{"mode": "start", "name": "probes", "action": "v3_probe_series"})
+	start := probeParams(map[string]string{"mode": "start", "name": "probes", "run": "v3_probe_series"})
 	began := time.Now()
 	out, err := v3Background(context.Background(), actx, tr.Action{Action: "v3_background", Params: start})
 	if err != nil || out["value"] != "started" {
@@ -333,7 +333,7 @@ func TestBackgroundStartsAndStopsAProbeSeries(t *testing.T) {
 	if _, err := v3Background(context.Background(), actx, tr.Action{Params: start}); err == nil {
 		t.Error("a second start of the same name: accepted")
 	}
-	if _, err := v3Background(context.Background(), actx, tr.Action{Params: map[string]string{"mode": "start", "name": "x", "action": "v3_op_write"}}); err == nil {
+	if _, err := v3Background(context.Background(), actx, tr.Action{Params: map[string]string{"mode": "start", "name": "x", "run": "v3_op_write"}}); err == nil {
 		t.Error("an action not allowed in the background: accepted")
 	}
 	waitFor(t, "probes in the background", func() bool { return f.minWrites("v1", "tgt") >= 2 })

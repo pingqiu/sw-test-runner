@@ -681,11 +681,13 @@
         {"name": "round", "vars": true, "pattern": "^[A-Za-z0-9_-]{1,16}$"},
         {"name": "flush", "kind": "enum", "values": ["true", "false"], "default": "true"},
         {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}},
-        {"name": "io_seconds", "kind": "int", "default": "120"}
+        {"name": "io_seconds", "kind": "int", "default": "120"},
+        {"name": "probe", "kind": "enum", "values": ["true", "false"], "default": "false"}
       ],
       "derived": {
         "conv": {"kind": "map", "from": "{{flush}}", "map": {"true": "fsync,notrunc", "false": "notrunc"}, "error": "flush is true or false"},
-        "flush_arg": {"kind": "map", "from": "{{flush}}", "map": {"true": "", "false": "false"}, "error": "flush is true or false"}
+        "flush_arg": {"kind": "map", "from": "{{flush}}", "map": {"true": "", "false": "false"}, "error": "flush is true or false"},
+        "probe_arg": {"kind": "map", "from": "{{probe}}", "map": {"true": "true", "false": ""}, "error": "probe is true or false"}
       },
       "runner_deadline_seconds": 150,
       "each": "lbas",
@@ -695,7 +697,7 @@
         "cite": "declared/device.go:272-282 (RepeatSHA: the runner's sha256 of the repeated tag), :483-505 (makeInput: the input made and its hash checked before the invoke)"
       },
       "on_invoke_set": {"volume.written": "{{item}}"},
-      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "sha256": "{{input.sha256}}", "round": "{{round}}", "host": {"template": "{{volume.host}}", "optional": true}, "flush": {"template": "{{derived.flush_arg}}", "type": "bool", "optional": true}}},
+      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "sha256": "{{input.sha256}}", "round": "{{round}}", "host": {"template": "{{volume.host}}", "optional": true}, "flush": {"template": "{{derived.flush_arg}}", "type": "bool", "optional": true}, "probe": {"template": "{{derived.probe_arg}}", "type": "bool", "optional": true}}},
       "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
       "io": {
         "command": ["dd", "if={{input.path}}", "of={{device}}", "bs=4096", "seek={{item}}", "count=1", "oflag=direct", "conv={{derived.conv}}", "status=none"], "as_root": true,
@@ -746,11 +748,15 @@
       "params": [
         {"name": "volume", "kind": "subject", "vars": true},
         {"name": "lbas", "kind": "list", "vars": true, "item_pattern": "^(0|[1-9][0-9]{0,18})$", "aliases": {"written": "volume.written"}, "non_empty": true},
-        {"name": "io_seconds", "kind": "int", "default": "120"}
+        {"name": "io_seconds", "kind": "int", "default": "120"},
+        {"name": "probe", "kind": "enum", "values": ["true", "false"], "default": "false"}
       ],
+      "derived": {
+        "probe_arg": {"kind": "map", "from": "{{probe}}", "map": {"true": "true", "false": ""}, "error": "probe is true or false"}
+      },
       "runner_deadline_seconds": 150,
       "each": "lbas",
-      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "host": {"template": "{{volume.host}}", "optional": true}}},
+      "record": {"volume": "{{volume.name}}", "args": {"lba": {"template": "{{item}}", "type": "int"}, "host": {"template": "{{volume.host}}", "optional": true}, "probe": {"template": "{{derived.probe_arg}}", "type": "bool", "optional": true}}},
       "device": {"resolver": "nvme_namespace", "subsystem": "{{volume.nqn}}", "within_seconds": 5, "cite": "declared/resolver.go:206-305 (the sysfs scan and the one namespace of the subsystem); the subsystem is the holder's cmd/blockvolume/main.go:227 (--nvme-subsysnqn)"},
       "io": {
         "command": ["bash", "-c", "set -o pipefail; dd if={{device}} bs=4096 skip={{item}} count=1 iflag=direct status=none | sha256sum | cut -c1-64"], "as_root": true,
