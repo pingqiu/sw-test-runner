@@ -31,7 +31,7 @@ func TestWeedVersionRecordsTheReportedVersion(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		rs := historyRecords(t, p)
-		if len(rs) != 1 || rs[0].Kind != tr.HistoryObserve || rs[0].Verb != "weed_version" {
+		if len(rs) != 2 || rs[0].Kind != tr.HistoryObserve || rs[0].Verb != "weed_version" {
 			t.Fatalf("%s: records %+v", c.name, rs)
 		}
 		res := rs[0].Result
@@ -41,7 +41,7 @@ func TestWeedVersionRecordsTheReportedVersion(t *testing.T) {
 		if c.answer.code != 0 && res["exit_code"] != float64(c.answer.code) {
 			t.Fatalf("%s: exit code not recorded: %v", c.name, res)
 		}
-		if !f.issued("'/w/bin/weed' version") {
+		if !f.issued("/w/bin/weed version") {
 			t.Fatalf("%s: command %q", c.name, f.calls)
 		}
 	}

@@ -119,6 +119,8 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_heap_profile": v3OpHeapProfile,
 		// A second weed volume server through the run's ledger (weedadd.go): the capacity return of L-7.
 		"v3_op_weed_volume_add": v3OpWeedVolumeAdd,
+		// The store's version as its weed binary reports it (weedversion.go): the capacity cell's VERSION line.
+		"v3_weed_version": v3WeedVersion,
 		// Benchmark 1's scripted guest session with its checkpoint driver (session.go).
 		"v3_op_session": v3OpSession,
 		// Store faults (actions.json): a pause of the store process and its continue.

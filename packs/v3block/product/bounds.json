@@ -1205,6 +1205,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "weedversion.go: weedVersionBound 30 * time.Second",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "holderexit.go: holderExitWaitSeconds const holderExitMaxSeconds",
     "value": "600s",
     "basis": "unmeasured"
