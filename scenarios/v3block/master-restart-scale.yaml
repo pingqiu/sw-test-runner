@@ -138,10 +138,19 @@ env:
   restart_ready_seconds: "180"
   attach_ready_seconds: "120"
   healthy_wait: "180"
-  checkers: "C0"
+  # The gating checkers: C0 (every answer typed and expected) and VF (every
+  # store verify clean). DUR is not gating here: no holder is killed and
+  # every write is flushed, so it answers a coverage FAIL (not exercised).
+  checkers: "C0,VF"
   # The X7 cell's C1 bound on the not-serving window, seconds ("" for none;
   # 10 at declared 999 on an isolated filesystem).
   x7_c1: ""
+  # The injection: restart (X7, the default), pause_master or pause_holder
+  # (X3: the blockmaster or v001's holder SIGSTOPped for pause_seconds,
+  # k x TTL), or none (the X3 twin: no fault).
+  fault: "restart"
+  pause_seconds: "60"
+  restore_delay: "71s"
   # The master's lease settings, in the run header for the X7 judge's
   # validity floor: the clock-skew bound is passed to the master
   # (--workspace-max-clock-skew; 20s is its default); the TTL is the
@@ -159,6 +168,7 @@ env:
 
 env_enums:
   live: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  fault: ["restart", "pause_master", "pause_holder", "none"]
 
 topology:
   nodes:
@@ -364,7 +374,15 @@ phases:
   - name: master-restart
     parallel: true
     actions:
-      - {action: v3_op_stop_master, node: host, restart: "true", restart_ready_seconds: "{{ restart_ready_seconds }}", delay: "{{ stop_delay }}", timeout: 8m}
+      - {action: v3_op_stop_master, node: host, restart: "true", restart_ready_seconds: "{{ restart_ready_seconds }}", delay: "{{ stop_delay }}", timeout: 8m, when: {var: fault, equals: restart}}
+      # X3: the blockmaster, or v001's holder, paused for pause_seconds by the
+      # typed pause action (one helper: SIGSTOP by pid and start time, sleep,
+      # SIGCONT), and the fault's restore once the helper has continued it
+      # (restore_delay = stop_delay + pause_seconds + 1 s: set them together).
+      - {action: v3_op_fault_apply_store, node: host, store: blockmaster, bound_seconds: "{{ pause_seconds }}", delay: "{{ stop_delay }}", when: {var: fault, equals: pause_master}}
+      - {action: v3_op_fault_restore_store, node: host, store: blockmaster, delay: "{{ restore_delay }}", when: {var: fault, equals: pause_master}}
+      - {action: v3_op_fault_apply_store, node: host, store: blockvolume-a-v001, bound_seconds: "{{ pause_seconds }}", delay: "{{ stop_delay }}", when: {var: fault, equals: pause_holder}}
+      - {action: v3_op_fault_restore_store, node: host, store: blockvolume-a-v001, delay: "{{ restore_delay }}", when: {var: fault, equals: pause_holder}}
       - {action: v3_op_write, node: host, volume: v001, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
       - {action: v3_op_write, node: host, volume: v002, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["2", "3", "4", "5", "6", "7", "8"]}}
       - {action: v3_op_write, node: host, volume: v003, round: mr, lbas: "{{ write_lbas }}", when: {var: live, in: ["3", "4", "5", "6", "7", "8"]}}
@@ -458,3 +476,18 @@ phases:
         env.OUT: "{{ artifacts_dir }}"
         env.C1: "{{ x7_c1 }}"
         cmd: python3 -I "$JUDGE" "$HIST" ${C1:+--c1 "$C1"} --json "$OUT/x7.json"; echo "x7 judge exit $?"
+        when: {var: fault, equals: restart}
+      # The X3 cell's verdict (checkers/x3_judge.py) for a pause or the twin
+      # (fault none): PASS, FAIL or UNKNOWN in x3.json, from the history and
+      # the gating checkers' results.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.JUDGE: "{{ runner_src }}/checkers/x3_judge.py"
+        env.OUT: "{{ artifacts_dir }}"
+        env.FAULT: "{{ fault }}"
+        env.GATING: "{{ checkers }}"
+        env.EVERY: "{{ every_seconds }}"
+        cmd: python3 -I "$JUDGE" "$HIST" --fault "$FAULT" --every "$EVERY" --checks "$OUT/checks.json" --gating "$GATING" --json "$OUT/x3.json"; echo "x3 judge exit $?"
+        when: {var: fault, in: ["pause_master", "pause_holder", "none"]}
