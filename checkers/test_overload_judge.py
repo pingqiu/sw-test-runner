@@ -452,11 +452,21 @@ class Capacity(unittest.TestCase):
         self.assertEqual(set(out['lines']), {'L1', 'L2', 'L3', 'L4', 'U5', 'COVERAGE'})
         self.assertTrue(any('cut of v002 ok' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
 
-    def test_the_capacity_cell_reads_no_snapshot_intent(self):
-        def edit_no_deletes(recs):
-            return renumber(None, [r for r in recs if not (r.get('verb') == 'snapshot_delete' and r['mono_ns'] >= STEP2X[1])])
-        out = capacity(edit_no_deletes(capacity_seed()))
+    def test_the_capacity_cell_skips_the_intent_only_with_no_delete_in_the_step(self):
+        def no_deletes(recs):
+            return renumber(None, [r for r in recs if r.get('verb') != 'snapshot_delete'])
+        out = capacity(no_deletes(capacity_seed()))
         self.assertEqual(out['lines']['L4']['verdict'], 'PASS', out['lines']['L4'])
+        self.assertTrue(any('not applicable: no delete in the step' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_red_a_delete_in_a_capacity_step_runs_the_intent_check(self):
+        # the step's deletes answer layout_busy and nothing after the anchor
+        # clears them: the intent rule applies
+        def no_delete_after(recs):
+            return renumber(None, [r for r in recs if not (r.get('verb') == 'snapshot_delete' and r['mono_ns'] >= STEP2X[1])])
+        out = capacity(no_delete_after(capacity_seed()))
+        self.assertEqual(out['lines']['L4']['verdict'], 'UNKNOWN', out['lines']['L4'])
+        self.assertTrue(any('intent of' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
 
     def test_a_cut_answering_remote_full_soon_after_the_add_then_ok_passes(self):
         # weed 4.52: a put 1 s after the add still found no writable volume
