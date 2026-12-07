@@ -4,6 +4,9 @@ catch; the green ones have the shape the model expects (pause_master: every
 holder fenced by its own answer within H + slack; pause_holder: the paused
 volume served again only by a new incarnation; none: every holder kept)."""
 import importlib.util
+import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -69,7 +72,7 @@ class PauseMaster(unittest.TestCase):
         h.pause('blockmaster')
         h.lost('v001', T0 + 15 * S)
         h.lost('v002', T0 + 25 * S)  # ready until 25 s > H 20 s + slack 2 s
-        j = xj.judge(h.recs, 'pause_master')
+        j = xj.judge(h.recs, 'pause_master', checks=GREEN_CHECKS)
         self.assertEqual(j['verdict'], 'FAIL')
         self.assertIn('v002 read ready until 25.000 s', ' '.join(j['fail']))
 
@@ -146,6 +149,59 @@ class PauseHolder(unittest.TestCase):
 
     def test_no_read_after_the_pause_is_unknown(self):
         self.assertEqual(xj.judge(self.base().recs, 'pause_holder')['verdict'], 'UNKNOWN')
+
+
+class Guards(unittest.TestCase):
+    def test_a_holder_pause_within_the_lease_is_unknown_not_fail(self):
+        h = Hist()
+        h.ready('v001', T0 - 5 * S, True)
+        h.pause('blockvolume-a-v001', bound=15)  # H is 20 s: the lease may still be valid at the resume
+        h.ready('v001', T0 + 16 * S, True)        # the same incarnation serving: allowed here
+        j = xj.judge(h.recs, 'pause_holder', checks=GREEN_CHECKS)
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('pause shorter than the bound it judges', ' '.join(j['unknown']))
+
+    def test_a_master_pause_ending_before_the_deadline_is_unknown_not_fail(self):
+        h = Hist()
+        h.pause('blockmaster', bound=20)  # step + H 20 s + slack 2 s >= 20 s
+        h.lost('v001', T0 + 25 * S)
+        j = xj.judge(h.recs, 'pause_master', checks=GREEN_CHECKS)
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('pause shorter than the bound it judges', ' '.join(j['unknown']))
+
+    def test_a_coverage_fail_of_a_gating_checker_is_unknown_not_fail(self):
+        h = Hist()
+        h.pause('blockmaster')
+        h.lost('v001', T0 + 15 * S)
+        cov = {'C0': {'verdict': 'PASS'}, 'DUR': {'verdict': 'FAIL', 'fail_kind': 'coverage'}}
+        j = xj.judge(h.recs, 'pause_master', checks=cov, gating=['C0', 'DUR'])
+        self.assertEqual(j['verdict'], 'UNKNOWN', j)
+        self.assertIn('DUR FAIL (coverage)', ' '.join(j['unknown']))
+
+    def test_no_checks_file_is_unknown_never_pass(self):
+        h = Hist()
+        h.pause('blockmaster')
+        h.lost('v001', T0 + 15 * S)
+        j = xj.judge(h.recs, 'pause_master')
+        self.assertEqual(j['verdict'], 'UNKNOWN')
+        self.assertIn('no readable checkers result', ' '.join(j['unknown']))
+
+    def test_an_unreadable_checks_file_still_writes_an_unknown_verdict(self):
+        h = Hist()
+        h.pause('blockmaster')
+        h.lost('v001', T0 + 15 * S)
+        with tempfile.TemporaryDirectory() as d:
+            hist, bad, out = os.path.join(d, 'h.jsonl'), os.path.join(d, 'checks.json'), os.path.join(d, 'x3.json')
+            with open(hist, 'w', encoding='utf-8') as f:
+                f.write(''.join(json.dumps(r) + chr(10) for r in h.recs))
+            with open(bad, 'w', encoding='utf-8') as f:
+                f.write('{not json')
+            for checks in (bad, os.path.join(d, 'absent.json')):
+                rc = xj.main([hist, '--fault', 'pause_master', '--checks', checks, '--json', out])
+                with open(out, encoding='utf-8') as f:
+                    j = json.load(f)
+                self.assertEqual((rc, j['verdict']), (1, 'UNKNOWN'))
+                self.assertIn('no readable checkers result', ' '.join(j['unknown']))
 
 
 class Twin(unittest.TestCase):
