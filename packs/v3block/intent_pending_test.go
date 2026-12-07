@@ -253,4 +253,23 @@ func TestLastAnswerCodeReadsTheOpsOwnCompletion(t *testing.T) {
 	if got := lastAnswerCode(h, 4, "snapshot_delete", "v1"); got != "" {
 		t.Errorf("op 4, a transport failure: code %q, want none", got)
 	}
+	// A competing invoke of the same verb on the same volume inside the
+	// op's own window, in either order, makes the op's answer ambiguous: no
+	// code (the volume then leaves the run), never the competitor's busy code.
+	step(5)
+	own := invoke("snapshot_delete", "v1")
+	other := invoke("snapshot_delete", "v1")
+	complete(other, map[string]any{"code": "queue_full"})
+	complete(own, map[string]any{"detail": "holder not answering"})
+	if got := lastAnswerCode(h, 5, "snapshot_delete", "v1"); got != "" {
+		t.Errorf("op 5, a competitor after its invoke: code %q, want none", got)
+	}
+	step(6)
+	other = invoke("snapshot_delete", "v1")
+	own = invoke("snapshot_delete", "v1")
+	complete(own, map[string]any{"detail": "holder not answering"})
+	complete(other, map[string]any{"code": "queue_full"})
+	if got := lastAnswerCode(h, 6, "snapshot_delete", "v1"); got != "" {
+		t.Errorf("op 6, a competitor before its invoke: code %q, want none", got)
+	}
 }

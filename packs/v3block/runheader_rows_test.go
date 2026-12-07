@@ -141,26 +141,38 @@ func TestRunHeaderSoakCarriesLeaseAndRetention(t *testing.T) {
 	}
 }
 
-// Retention that follows a keep count: retention_keep_last lists
-// volume=keep_last pairs, each recorded true only when keep_last > 0 (a
-// keep count of 0 prunes nothing by retention).
+// Retention that follows a keep count and the session's checkpoint mode:
+// retention_keep_last lists volume=keep_last pairs and retention_checkpoint
+// the same volumes' checkpoint modes. A volume is recorded true only when
+// keep_last > 0 and its mode installs a policy (not "none": the session
+// installs no retention policy then). The fact is the declared
+// configuration (retention_basis "declared"): the header is written before
+// the session installs any policy, whose completion the history keeps.
 func TestRunHeaderRetentionFollowsKeepLast(t *testing.T) {
 	for _, c := range []struct {
-		keep string
-		want bool
-	}{{"8", true}, {"1", true}, {"0", false}} {
-		recs, err := headerRun(t, map[string]string{"retention_keep_last": "sv=" + c.keep, "retention_off": "v01"})
+		keep, mode string
+		want       bool
+	}{{"8", "every", true}, {"1", "per_step", true}, {"0", "every", false}, {"8", "none", false}} {
+		recs, err := headerRun(t, map[string]string{"retention_keep_last": "sv=" + c.keep, "retention_checkpoint": "sv=" + c.mode, "retention_off": "v01"})
 		if err != nil || len(recs) != 1 {
-			t.Fatalf("keep_last %s: %+v %v", c.keep, recs, err)
+			t.Fatalf("keep_last %s, checkpoint %s: %+v %v", c.keep, c.mode, recs, err)
 		}
 		ret, _ := recs[0].Result["retention"].(map[string]any)
 		if ret["sv"] != c.want || ret["v01"] != false {
-			t.Errorf("keep_last %s: retention %+v, want sv %v", c.keep, ret, c.want)
+			t.Errorf("keep_last %s, checkpoint %s: retention %+v, want sv %v", c.keep, c.mode, ret, c.want)
+		}
+		if b := recs[0].Result["retention_basis"]; b != "declared" {
+			t.Errorf("retention_basis %v, want declared", b)
 		}
 	}
 	for _, bad := range []map[string]string{
-		{"retention_keep_last": "sv"}, {"retention_keep_last": "sv=x"}, {"retention_keep_last": "sv=-1"},
-		{"retention_keep_last": "sv=8", "retention_off": "sv"},
+		{"retention_keep_last": "sv", "retention_checkpoint": "sv=every"}, {"retention_keep_last": "sv=x", "retention_checkpoint": "sv=every"},
+		{"retention_keep_last": "sv=-1", "retention_checkpoint": "sv=every"},
+		{"retention_keep_last": "sv=8", "retention_checkpoint": "sv=every", "retention_off": "sv"},
+		// A keep count without its volume's checkpoint mode, a mode for no
+		// keep count, and a mode that is not a session mode.
+		{"retention_keep_last": "sv=8"}, {"retention_keep_last": "sv=8", "retention_checkpoint": "sv=every v02=none"},
+		{"retention_keep_last": "sv=8", "retention_checkpoint": "sv=sometimes"},
 	} {
 		if recs, err := headerRun(t, bad); err == nil || len(recs) != 0 {
 			t.Errorf("%v accepted: %+v", bad, recs)
@@ -171,12 +183,13 @@ func TestRunHeaderRetentionFollowsKeepLast(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, keep := range []string{"0", s.Env["keep_last"]} {
+	for _, c := range []struct{ keep, mode string }{{"0", s.Env["checkpoint"]}, {s.Env["keep_last"], s.Env["checkpoint"]}, {s.Env["keep_last"], "none"}} {
+		keep := c.keep
 		env := map[string]string{"spare_volumes": "f001"}
 		for k, v := range s.Env {
 			env[k] = v
 		}
-		env["keep_last"] = keep
+		env["keep_last"], env["checkpoint"] = keep, c.mode
 		tmpl := regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
 		params := map[string]string{}
 		for _, ph := range s.Phases {
@@ -193,8 +206,8 @@ func TestRunHeaderRetentionFollowsKeepLast(t *testing.T) {
 			t.Fatalf("soak keep_last %s: %+v %v", keep, recs, err)
 		}
 		ret, _ := recs[0].Result["retention"].(map[string]any)
-		if want := keep != "0"; ret[s.Env["session_volume"]] != want {
-			t.Errorf("soak keep_last %s: retention[%s] = %v, want %v", keep, s.Env["session_volume"], ret[s.Env["session_volume"]], want)
+		if want := keep != "0" && c.mode != "none"; ret[s.Env["session_volume"]] != want {
+			t.Errorf("soak keep_last %s, checkpoint %s: retention[%s] = %v, want %v", keep, c.mode, s.Env["session_volume"], ret[s.Env["session_volume"]], want)
 		}
 	}
 }
