@@ -53,6 +53,8 @@ type sampleNode struct {
 	// The store's capacity reads: the weed master's /dir/status, du -sb of
 	// the store's directory, and its filesystem's free bytes (df -P -B1).
 	storeStatus, storeUsed, storeFree string
+	// meminfo is the host's /proc/meminfo ("": the read fails).
+	meminfo string
 }
 
 func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, error) {
@@ -95,6 +97,11 @@ func (n *sampleNode) Run(ctx context.Context, cmd string) (string, string, int, 
 		return n.storeUsed + "\t/w/weed/v\n", "", 0, nil
 	case strings.HasPrefix(cmd, "df -P -B1 "):
 		return "Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/root 300000000000 1 " + n.storeFree + " 1% /\n", "", 0, nil
+	case cmd == "cat /proc/meminfo":
+		if n.meminfo == "" {
+			return "", "cat: /proc/meminfo: No such file or directory", 1, nil
+		}
+		return n.meminfo, "", 0, nil
 	case strings.HasPrefix(cmd, "cat "):
 		if n.ledgerFail {
 			return "", "cat: /w/owned: Permission denied", 1, nil
@@ -961,5 +968,52 @@ func TestSampleResourcesRecordsTheBlockmaster(t *testing.T) {
 	}
 	if a, _ := m[0]["absent"].(map[string]any); a["rss_bytes"] == nil || a["authority_apparent_bytes"] == nil {
 		t.Fatalf("each null value names why: %v", m[0]["absent"])
+	}
+}
+
+// Each sweep records the host's memory beside the holders (kind host:
+// MemTotal and MemAvailable of /proc/meminfo, in bytes), the overload
+// judge's HOST-MEM line. A failed or unreadable read is state unread with
+// both values null and why, never a zero.
+func TestSampleResourcesRecordsTheHostMemory(t *testing.T) {
+	node := sampleHost()
+	node.meminfo = "MemTotal:       16303372 kB\nMemFree:          912344 kB\nMemAvailable:    9876540 kB\nBuffers:          123456 kB\n"
+	_, recs, err := sampleRun(t, node, map[string]string{"until": "x"}, nil, func(h *tr.History, tick int) {
+		if tick == 2 {
+			_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "c1", Verb: "x"})
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := samples(recs, "host")
+	if len(hs) != 2 {
+		t.Fatalf("host samples %v, want one per sweep (2)", hs)
+	}
+	for i, h := range hs {
+		if h["state"] != "active" || h["mem_total"] != float64(16303372*1024) || h["mem_available"] != float64(9876540*1024) || h["tick"] != float64(i+1) {
+			t.Fatalf("host sample %d: %v", i, h)
+		}
+	}
+	for name, text := range map[string]string{"read fails": "", "no MemAvailable": "MemTotal: 100 kB\n", "not kB": "MemTotal: 100 MB\nMemAvailable: 50 MB\n"} {
+		node := sampleHost()
+		node.meminfo = text
+		_, recs, err := sampleRun(t, node, map[string]string{"until": "x"}, nil, func(h *tr.History, tick int) {
+			_ = h.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "c1", Verb: "x"})
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs := samples(recs, "host")
+		if len(hs) != 1 || hs[0]["state"] != "unread" || hs[0]["mem_available"] != nil {
+			t.Fatalf("%s: %v", name, hs)
+		}
+		absent, _ := hs[0]["absent"].(map[string]any)
+		if absent["mem_available"] == nil || absent["mem_available"] == "" {
+			t.Fatalf("%s: no why for the value not read: %v", name, hs[0])
+		}
+		if name != "no MemAvailable" && hs[0]["mem_total"] != nil {
+			t.Fatalf("%s: %v", name, hs[0])
+		}
 	}
 }

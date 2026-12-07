@@ -86,6 +86,17 @@ func RegisterPack(r *tr.Registry) {
 	r.RegisterFunc("v3_cgroup_end", tr.TierDevOps, v3CgroupEnd)
 	// The soak's capacity preflight (capacity.go): refuses a run whose capacities are below its declared budgets.
 	r.RegisterFunc("v3_capacity_preflight", tr.TierDevOps, v3CapacityPreflight)
+	// The overload judge's producers: the step window (loadstep.go), the probe
+	// series (probeseries.go), and a long observer run beside the phases that
+	// follow, stopped by name (background.go).
+	r.RegisterFunc("v3_load_step", tr.TierBlock, v3LoadStep)
+	r.RegisterFunc("v3_probe_series", tr.TierBlock, v3ProbeSeries)
+	r.RegisterFunc("v3_background", tr.TierBlock, v3Background)
+	// The L-8 load: stepped-rate snapshot create and delete churn through the
+	// typed handlers, one load_summary at its end (churn.go).
+	r.RegisterFunc("v3_snapshot_churn", tr.TierBlock, v3SnapshotChurn)
+	// The L-7 capacity storm's write load (capacity_load.go).
+	r.RegisterFunc("v3_capacity_load", tr.TierBlock, v3CapacityLoad)
 	r.AddScenarioCheck(netCutNeedsCensus)
 	// A v3_op_session step pins its workspace at a full commit id and lists its steps space separated,
 	// refused at load otherwise (session.go).
@@ -106,6 +117,10 @@ func RegisterPack(r *tr.Registry) {
 		"v3_op_cpu_profile": v3OpCpuProfile,
 		// A heap profile of a volume's holder (heapprofile.go): a GET of its lab route on the status listener.
 		"v3_op_heap_profile": v3OpHeapProfile,
+		// A second weed volume server through the run's ledger (weedadd.go): the capacity return of L-7.
+		"v3_op_weed_volume_add": v3OpWeedVolumeAdd,
+		// The store's version as its weed binary reports it (weedversion.go): the capacity cell's VERSION line.
+		"v3_weed_version": v3WeedVersion,
 		// Benchmark 1's scripted guest session with its checkpoint driver (session.go).
 		"v3_op_session": v3OpSession,
 		// Store faults (actions.json): a pause of the store process and its continue.

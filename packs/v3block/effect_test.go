@@ -29,7 +29,7 @@ func TestRefusedEffectRows(t *testing.T) {
 	if out != tr.OutcomeRefusedEffect || eff == nil || eff.Part != "workspace" {
 		t.Fatalf("%s %+v", out, eff)
 	}
-	got, rec := tab.lookupFunc()("delete", "ops chunk volume-delete", "reserved_here", "m")
+	got, rec := tab.lookupFunc()("delete", "ops chunk volume-delete", "reserved_here", "m", 1)
 	want := map[string]any{"part": "workspace", "to": map[string]any{"exit_nonzero": true}, "cite": "docs/operator-guide.md:193-196"}
 	if got != tr.OutcomeRefusedEffect || !reflect.DeepEqual(rec, want) {
 		t.Fatalf("lookup: %s %v", got, rec)

@@ -189,6 +189,24 @@ class Red(unittest.TestCase):
         self.assertTrue(isinstance(rc[0]['seq'], int) and rc[0]['row'], rc)
         self.assertEqual(judge(run_seed())['outcomes_row_contradicted'], [])
 
+    def test_a_cut_refused_cut_busy_in_the_step_is_typed(self):
+        # cut_busy is the cut's admission refusal (a handle limit, a live
+        # detach, the capture lock held): nothing is cut, a typed refusal
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'cut', 'v001', 100 * MS, outcome='refused',
+                 result={'code': 'cut_busy', 'detail': 'storage: cut_busy: handles_full'}, op='HolderInterface.Commit')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+
+    def test_a_snapshot_delete_answering_not_found_in_the_step_is_typed(self):
+        # a name absent at admission is refused not_found and nothing is
+        # changed: a typed refusal, not an untyped answer
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'snapshot_delete', 'v001', 100 * MS, outcome='refused', result={'code': 'not_found'},
+                 args={'name': 'gone'}, op='SnapshotRemoval.DeleteSnap')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+
     def test_snapshot_delete_is_not_bound_by_the_baseline_ratio(self):
         # An ok delete on the operation path can include the holder's own
         # resume of up to 30 s: a 2x step's ok p99 jumps by design.
@@ -738,6 +756,97 @@ class Safety(unittest.TestCase):
                 break
         line = oj.run_safety([json.dumps(r) for r in recs])
         self.assertEqual(line['verdict'], 'FAIL', line)
+
+
+class CrashDeclaration(unittest.TestCase):
+    """A step's load_step start record declares its crash (result.crash:
+    "none", or the declared kill). DUR's "not exercised" coverage answer
+    is N/A, not UNKNOWN, only when the step declares crash none AND no kill
+    is invoked in its window; anything else is L1 as before."""
+
+    NOT_EXERCISED = {'verdict': 'FAIL', 'fail_kind': 'coverage', 'judged': 0, 'kinds': ['coverage'],
+                     'findings': ['no kill of a holder and no unflushed write in the history: DUR not exercised']}
+
+    def canned(self, dur):
+        res = {k: {'verdict': 'PASS', 'findings': [], 'judged': 5} for k in oj.SAFETY_CHECKERS}
+        res['DUR'] = dur
+
+        def safety(lines, na=()):
+            return oj.safety_line(res, na)
+        return safety
+
+    def declared(self, crash, step='baseline', kill=False):
+        def edit(s):
+            if kill:
+                s.op(BASE[0] + 50 * S, 'kill', '', MS, args={'volume': 'v001', 'process': 'blockvolume:0'}, op='Env.Kill')
+        recs = run_seed(edit=edit)
+        if crash is not None:
+            for r in recs:
+                res = r.get('result') or {}
+                if r['kind'] == 'observe' and r.get('verb') == 'load_step' and res.get('step') == step and res.get('edge') == 'start':
+                    res['crash'] = crash
+        return recs
+
+    def l1(self, recs, dur, step='baseline'):
+        return judge(recs, step=step, safety=self.canned(dur))['lines']['L1']
+
+    def test_a_step_declaring_no_crash_reports_dur_not_applicable(self):
+        got = self.l1(self.declared('none'), self.NOT_EXERCISED)
+        self.assertEqual(got['verdict'], 'PASS', got)
+        self.assertEqual(got.get('not_applicable'), ['DUR'], got)
+
+    def test_red_a_step_declaring_no_crash_with_a_kill_in_its_window_keeps_dur(self):
+        got = self.l1(self.declared('none', kill=True), self.NOT_EXERCISED)
+        self.assertEqual(got['verdict'], 'UNKNOWN', got)
+        self.assertNotIn('not_applicable', got)
+
+    def test_red_a_step_declaring_a_crash_keeps_dur_not_exercised_unknown(self):
+        got = self.l1(self.declared('kill blockvolume:0'), self.NOT_EXERCISED)
+        self.assertEqual(got['verdict'], 'UNKNOWN', got)
+        self.assertNotIn('not_applicable', got)
+
+    def test_red_no_declaration_is_as_before(self):
+        got = self.l1(self.declared(None), self.NOT_EXERCISED)
+        self.assertEqual(got['verdict'], 'UNKNOWN', got)
+        self.assertNotIn('not_applicable', got)
+
+    def test_red_a_dur_violation_is_never_masked(self):
+        got = self.l1(self.declared('none'), {'verdict': 'FAIL', 'fail_kind': 'violation', 'judged': 3, 'findings': ['lost']})
+        self.assertEqual(got['verdict'], 'FAIL', got)
+
+    def test_red_only_dur_is_mapped(self):
+        res = {k: {'verdict': 'PASS', 'findings': [], 'judged': 5} for k in oj.SAFETY_CHECKERS}
+        res['VF'] = dict(self.NOT_EXERCISED, findings=['no store verify in the history: VF not exercised'])
+        got = judge(self.declared('none'), step='baseline', safety=lambda lines, na=(): oj.safety_line(res, na))['lines']['L1']
+        self.assertEqual(got['verdict'], 'UNKNOWN', got)
+
+    # Each red control above fails on its own assertion when the part of the
+    # rule it guards is broken: the judge's predicate (crash_na_rule, given
+    # the step's declaration, None when absent, and whether a kill is in the
+    # window) is replaced by a mutant, and the control must raise an
+    # AssertionError, never pass and never fail by another exception.
+    MUTANTS = {
+        'test_red_a_step_declaring_no_crash_with_a_kill_in_its_window_keeps_dur': lambda crash, killed: crash == 'none',
+        'test_red_a_step_declaring_a_crash_keeps_dur_not_exercised_unknown': lambda crash, killed: crash is not None and not killed,
+        'test_red_no_declaration_is_as_before': lambda crash, killed: (crash or 'none') == 'none' and not killed,
+    }
+
+    def test_each_red_control_fails_on_its_assertion_under_its_mutant(self):
+        green = oj.crash_na_rule
+        try:
+            for name, mutant in self.MUTANTS.items():
+                oj.crash_na_rule = mutant
+                with self.subTest(control=name):
+                    with self.assertRaises(AssertionError):
+                        getattr(self, name)()
+                oj.crash_na_rule = green
+                getattr(self, name)()   # and passes against the green rule
+        finally:
+            oj.crash_na_rule = green
+
+    def test_red_a_dur_coverage_answer_that_judged_something_is_not_mapped(self):
+        got = self.l1(self.declared('none'), dict(self.NOT_EXERCISED, judged=2))
+        self.assertEqual(got['verdict'], 'UNKNOWN', got)
 
 
 def rss_recs(span_s, every_s, rise_mib_h, base_mib=40):

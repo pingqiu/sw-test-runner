@@ -634,3 +634,52 @@ func TestQueueFullWithoutAnEmitterIsMarked(t *testing.T) {
 		t.Errorf("green control: %v", err)
 	}
 }
+
+// cut_busy from a cut is the product's admission refusal: the holder
+// answers it before admission (a manual handle limit, a live detach
+// handle, the capture lock held), deletes the handle it reserved, and the
+// CLI exits 4 only while it holds no cut id. Nothing was cut, so it
+// decodes refused, from an explicit row. The same code from a snapshot
+// has no such row and stays unknown (the red control).
+func TestCutBusyIsTheCutsAdmissionRefusal(t *testing.T) {
+	chunkCut := opPath{"cut", "ops chunk cut"}
+	busy := `{"code":"cut_busy","message":"storage: cut_busy: handles_full","retryable":true}`
+	if got, _ := chunkOutcome(chunkCut, busy, 4); got != tr.OutcomeRefused {
+		t.Errorf("cut_busy from a cut: %s, want refused", got)
+	}
+	if !outcomes.hasRow("cut", "ops chunk cut", "cut_busy", "refused") {
+		t.Error("cut_busy from a cut: no explicit refused row")
+	}
+	if got, _ := chunkOutcome(chunkSnapshot, busy, 4); got != tr.OutcomeUnknown {
+		t.Errorf("cut_busy from a snapshot: %s, want unknown", got)
+	}
+	// The row is keyed on the CLI's exit 4 too: a cut_busy the CLI ends
+	// with another exit (after it printed a cut id) never matches it.
+	for _, exit := range []int{1, 3} {
+		if got, _ := chunkOutcome(chunkCut, busy, exit); got != tr.OutcomeUnknown {
+			t.Errorf("cut_busy from a cut with exit %d: %s, want unknown", exit, got)
+		}
+	}
+}
+
+// A row's exit narrows a refusal to the calls that ended with that exit;
+// on an unknown row it is refused at load, as message_contains is.
+func TestOutcomeRowExitNarrowsARefusalOnly(t *testing.T) {
+	const head = `{"product": "block", "read_at": "x", "about": "a", "rows": [`
+	ok := head + `{"action": "cut", "path": "ops chunk cut", "code": "busy", "outcome": "refused", "exit": 4, "cite": "x.go:1", "why": "w"}]}`
+	tab, err := loadOutcomes([]byte(ok))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := opPath{"cut", "ops chunk cut"}
+	if got, _ := tab.decideExit(p, "busy", "m", 4); got != tr.OutcomeRefused {
+		t.Errorf("exit 4: %s, want refused", got)
+	}
+	if got, _ := tab.decideExit(p, "busy", "m", 1); got != tr.OutcomeUnknown {
+		t.Errorf("exit 1: %s, want unknown", got)
+	}
+	bad := head + `{"action": "cut", "path": "ops chunk cut", "code": "busy", "outcome": "unknown", "exit": 4, "cite": "x.go:1", "why": "w"}]}`
+	if _, err := loadOutcomes([]byte(bad)); err == nil || !strings.Contains(err.Error(), "exit narrows a refusal only") {
+		t.Errorf("an exit on an unknown row: err %v, want refused at load", err)
+	}
+}
