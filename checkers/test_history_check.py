@@ -144,6 +144,266 @@ class ExpectNotOK(unittest.TestCase):
         self.assertTrue(any('outcome unknown: read v2' in str(x) for x in v['findings']), v)
 
 
+OLD = '144147f1e1451602c3b3139e5a478e946116fff75c22af76338f1c1c3bffb452'   # v2 lba 4095 in the M0 fixture (the read at seq 73)
+NEW = 'ab' * 32
+THIRD = 'cd' * 32
+
+
+class ExpectRecovering(unittest.TestCase):
+    """C0, C1 and a device step declared recovering (args.expect
+    "recovering": the probe series' probes of a cut volume after the heal):
+    an ok is its first ok; a refusal or an unknown is accepted only inside
+    [the heal proven, + net_cut recovering_seconds] and before the volume's
+    first ok after the heal, both read from the history; anywhere else the
+    declaration is the finding. An unknown write declared so stays C1's: its
+    lba may read the old or the new value, never a third. And the cut
+    window of expect not_ok runs to the heal's ok completion."""
+
+    def history(self, steps):
+        """The M0 fixture with, after seq 73 (v2's read of lba 4095), a
+        proven net_cut of host0 naming v2 and `steps`: (id, op, verb,
+        args, outcome, result, volume, gap_s), each invoke gap_s after the
+        record before it and its completion 1 ms later (outcome None: the
+        invoke only, its completion placed by a ('<id>c', ...) step).
+        Later records shift with them."""
+        recs = load()
+        at = next(i for i, r in enumerate(recs) if r['seq'] == 73)
+        added, t = [], recs[at]['mono_ns']
+        steps = [('cut', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host0', 'cut_set': 'v2'}, 'ok', {'probe': 'timeout'}, '', 0.001)] + steps
+        for n, op, verb, a, out, r, vol, gap in steps:
+            t += int(gap * 1e9)
+            if n.endswith('c') and op is None:
+                added.append({'_id': n, '_of': n[:-1], 'kind': 'complete', 'client': 'c1', 'op': verb[0], 'verb': verb[1], 'volume': vol,
+                              'outcome': out, 'result': r, 'mono_ns': t})
+                continue
+            added.append({'_id': n, 'kind': 'invoke', 'client': 'c1', 'op': op, 'verb': verb, 'volume': vol, 'args': a, 'mono_ns': t})
+            if out is not None:
+                t += 10**6
+                added.append({'_id': n + 'c', '_of': n, 'kind': 'complete', 'client': 'c1', 'op': op, 'verb': verb, 'volume': vol,
+                              'outcome': out, 'result': r, 'mono_ns': t})
+        shift = t - recs[at]['mono_ns']
+        for r in recs[at + 1:]:
+            r['mono_ns'] += shift
+        recs[at + 1:at + 1] = added
+        old = {}
+        for k, r in enumerate(recs, 1):
+            if '_id' not in r:
+                old[r['seq']] = k
+            r['seq'] = k
+        ids = {r['_id']: r['seq'] for r in recs if '_id' in r}
+        for r in recs:
+            if r['kind'] == 'complete':
+                r['of'] = ids[r.pop('_of')] if '_of' in r else old[r['of']]
+            r.pop('_id', None)
+        return recs
+
+    HEAL = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 30)
+
+    MISSING = object()
+
+    def probe(self, n, verb, outcome, gap, expect='recovering', lba=4095, sha=NEW, host='host0'):
+        a = {'lba': lba, 'probe': True}
+        if host is not self.MISSING:
+            a['host'] = host
+        if verb == 'write':
+            a['sha256'] = sha
+        if expect:
+            a['expect'] = expect
+        op = 'HolderInterface.Write' if verb == 'write' else 'Guest.Read'
+        r = {} if outcome == 'ok' else {'detail': 'fenced'}
+        if verb == 'read' and outcome == 'ok':
+            r = {'sha256': sha}
+        return (n, op, verb, a, outcome, r, 'v2', gap)
+
+    def check(self, steps):
+        return hc.check(dump(self.history(steps)))
+
+    def c0(self, steps):
+        return self.check(steps)['C0']
+
+    def assertFinding(self, v, text):
+        self.assertEqual(v['verdict'], 'FAIL', v)
+        self.assertTrue(any(text in str(x) for x in v['findings']), v)
+
+    # a refusal before the first ok, inside the bound: the declared outcome
+    def test_a_refusal_under_recovering_before_the_first_ok_passes(self):
+        v = self.c0([self.HEAL, self.probe('p1', 'read', 'refused', 5), self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertIn('declared recovering: 2', ' '.join(str(x) for x in v['findings']))
+
+    def test_red_a_refusal_after_the_first_ok_fails(self):
+        v = self.c0([self.HEAL, self.probe('p1', 'read', 'ok', 5, sha=OLD), self.probe('p2', 'read', 'refused', 5)])
+        self.assertFinding(v, "recovering declared outside a cut volume's recovery: read v2")
+        self.assertFinding(v, 'an ok answer on v2')
+
+    def test_red_a_refusal_at_the_heal_plus_61_s_fails(self):
+        v = self.c0([self.HEAL, self.probe('p1', 'read', 'refused', 61), self.probe('p2', 'read', 'ok', 1, sha=OLD)])
+        self.assertFinding(v, 'past recovering_seconds 60')
+
+    def test_red_recovering_with_no_heal_fails(self):
+        v = self.c0([self.probe('p1', 'read', 'refused', 5),
+                     ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 30),
+                     self.probe('p2', 'read', 'ok', 1, sha=OLD)])
+        self.assertFinding(v, 'no proven heal of the latest cut naming v2')
+
+    def test_an_ok_under_recovering_is_normal_even_past_the_bound(self):
+        v = self.c0([self.HEAL, self.probe('p1', 'read', 'ok', 90, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_recovering_needs_the_cited_bound(self):
+        with mock.patch.dict(hc.NET_CUT, {'recovering_cite': ''}):
+            v = self.c0([self.HEAL, self.probe('p1', 'read', 'refused', 5), self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, 'no cited recovering_seconds')
+
+    # an unknown recovering write may have been applied: old or new reads
+    # back, a third value never
+    def unknown_write(self, got, expect='recovering', where='after'):
+        w = self.probe('w', 'write', 'unknown', 5, expect=expect)
+        r = self.probe('r', 'read', 'ok', 5, expect=None, sha=got)
+        return self.check([self.HEAL, w, r] if where == 'after' else [w, self.HEAL, r])
+
+    def test_an_unknown_recovering_write_reading_the_new_value_passes_c1(self):
+        v = self.unknown_write(NEW)
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+        self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+
+    def test_an_unknown_recovering_write_reading_the_old_value_passes_c1(self):
+        v = self.unknown_write(OLD)
+        self.assertEqual(v['C1']['verdict'], 'PASS', v['C1'])
+
+    def test_red_an_unknown_recovering_write_reading_a_third_value_fails_c1(self):
+        v = self.unknown_write(THIRD)
+        self.assertEqual(v['C1']['verdict'], 'FAIL', v['C1'])
+
+    # the contrast: a not_ok unknown write during the cut is treated by C1
+    # today exactly as the recovering one (neither reads args.expect): old
+    # or new, never a third
+    def test_c1_treats_a_not_ok_unknown_write_during_the_cut_as_maybe_applied_too(self):
+        for got, want in ((NEW, 'PASS'), (OLD, 'PASS'), (THIRD, 'FAIL')):
+            v = self.unknown_write(got, expect='not_ok', where='cut')
+            self.assertEqual(v['C1']['verdict'], want, (got, v['C1']))
+            self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+
+    # Review: either declaration excuses a device read or write only. An
+    # unknown restart declared recovering (or not_ok) inside its window is
+    # judged as undeclared: the declaration is a finding and the restart
+    # takes the normal unknown path.
+    def restart(self, expect):
+        return ('rs', 'Unit.Restart', 'restart', {'host': 'host0', 'expect': expect}, 'unknown', {'detail': 'timeout'}, 'v2', 5)
+
+    def test_red_an_unknown_restart_declared_recovering_takes_the_unknown_path(self):
+        v = self.c0([self.HEAL, self.restart('recovering'), self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, 'expect recovering declared on a step that is not a device read or write: restart v2')
+        self.assertFinding(v, 'outcome unknown: restart v2')
+
+    def test_red_an_unknown_restart_declared_not_ok_inside_the_cut_takes_the_unknown_path(self):
+        v = self.c0([self.restart('not_ok'), self.HEAL, self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, 'expect not_ok declared on a step that is not a device read or write: restart v2')
+        self.assertFinding(v, 'outcome unknown: restart v2')
+
+    # Review: recovering and not_ok bind to the latest cut naming the
+    # volume invoked before the step; an older cut's heal or window never
+    # counts.
+    CUT_B = ('cutb', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host0', 'cut_set': 'v2'}, 'ok', {'probe': 'timeout'}, '', 5)
+    CUT_B_PENDING = ('cutb', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host0', 'cut_set': 'v2'}, None, None, '', 5)
+    CUT_B_DONE = ('cutbc', None, ('Env.NetCut', 'fault_apply'), None, 'ok', {'probe': 'timeout'}, '', 30)
+    HEAL_B = ('healb', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 20)
+
+    def test_red_1_recovering_after_heal_a_with_cut_b_unhealed_is_a_finding(self):
+        v = self.c0([self.HEAL, self.CUT_B, self.probe('p1', 'read', 'refused', 5),
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, "recovering declared outside a cut volume's recovery: read v2")
+        self.assertFinding(v, 'no proven heal of the latest cut naming v2')
+
+    def test_red_2_recovering_after_heal_a_with_cut_b_unproven_is_a_finding(self):
+        v = self.c0([self.HEAL, self.CUT_B_PENDING, self.probe('p1', 'read', 'refused', 5), self.CUT_B_DONE,
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, 'not proven) before it')
+
+    def test_3_recovering_after_heal_b_proven_passes(self):
+        v = self.c0([self.HEAL, self.CUT_B, self.HEAL_B, self.probe('p1', 'read', 'refused', 5), self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_not_ok_after_heal_a_with_cut_b_unproven_is_a_finding(self):
+        # cut A's window ended at its heal; cut B (pending) has no window yet
+        v = self.c0([self.HEAL, self.CUT_B_PENDING, self.probe('p1', 'read', 'unknown', 5, expect='not_ok'), self.CUT_B_DONE,
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, "not_ok declared outside a cut-off host's fence: read v2")
+
+    def test_red_not_ok_after_cut_a_left_open_with_cut_b_unproven_is_a_finding(self):
+        # cut A's restore did not complete ok (its window never closed): the
+        # step binds to the newer cut B, unproven, so A's window does not
+        # cover it
+        failed = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'unknown', {'detail': 'timeout'}, '', 30)
+        v = self.c0([failed, self.CUT_B_PENDING, self.probe('p1', 'read', 'unknown', 5, expect='not_ok'), self.CUT_B_DONE,
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, "not_ok declared outside a cut-off host's fence: read v2")
+
+    def test_red_not_ok_on_a_volume_the_cut_does_not_name_is_a_finding(self):
+        # the cut names v2 only (one group); a not_ok probe of v1 on the same
+        # host is not inside any cut of v1
+        a = {'lba': 4095, 'probe': True, 'host': 'host0', 'expect': 'not_ok'}
+        v = self.c0([('p1', 'Guest.Read', 'read', a, 'unknown', {'detail': 'x'}, 'v1', 5), self.HEAL])
+        self.assertFinding(v, "not_ok declared outside a cut-off host's fence: read v1")
+
+    def test_not_ok_inside_cut_bs_own_window_passes(self):
+        v = self.c0([self.HEAL, self.CUT_B, self.probe('p1', 'read', 'unknown', 5, expect='not_ok'),
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    # Review (round 4): not_ok needs an explicit host; a whole-host cut
+    # binds recovering only by the step's own host, never by falling back to
+    # an older explicit cut's heal.
+    def not_ok_inside(self, host):
+        return self.c0([self.probe('p1', 'read', 'unknown', 5, expect='not_ok', host=host), self.HEAL,
+                        self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+
+    def test_red_not_ok_with_the_host_missing_is_a_finding(self):
+        self.assertFinding(self.not_ok_inside(self.MISSING), 'expect not_ok declared with no host (args.host None): read v2')
+
+    def test_red_not_ok_with_a_null_host_is_a_finding(self):
+        self.assertFinding(self.not_ok_inside(None), 'expect not_ok declared with no host (args.host None): read v2')
+
+    def test_not_ok_with_its_host_passes(self):
+        v = self.not_ok_inside('host0')
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    CUT_W = ('cutw', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'timeout'}, '', 5)
+    HEAL_W = ('healw', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 20)
+
+    def test_red_recovering_after_an_old_heal_under_a_newer_whole_host_cut_is_a_finding(self):
+        v = self.c0([self.HEAL, self.CUT_W, self.probe('p1', 'read', 'refused', 5), self.HEAL_W,
+                     self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, 'no proven heal of the latest cut naming v2')
+
+    def test_red_recovering_with_no_host_under_a_whole_host_cut_is_ambiguous(self):
+        v = self.c0([self.HEAL, self.CUT_W, self.probe('p1', 'read', 'refused', 5, host=self.MISSING), self.HEAL_W,
+                     self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, 'names no volumes (the whole host host0) and the step names no host: its scope is ambiguous')
+
+    def test_recovering_after_the_whole_host_cuts_own_heal_passes(self):
+        v = self.c0([self.HEAL, self.CUT_W, self.HEAL_W, self.probe('p1', 'read', 'refused', 5),
+                     self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    # the not_ok window runs to the heal's ok completion
+    def heal_split(self, gap_after_completion):
+        heal = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, None, None, '', 30)
+        done = ('healc', None, ('Env.NetUncut', 'fault_restore'), None, 'ok', {'probe': 'open'}, '', 2)
+        p = self.probe('p', 'read', 'unknown', 1, expect='not_ok')
+        tail = [self.probe('r', 'read', 'ok', 5, expect=None, sha=OLD)]
+        return [heal, p, done] + tail if gap_after_completion is None else [heal, done, p] + tail
+
+    def test_not_ok_invoked_after_the_heals_invocation_before_its_completion_passes(self):
+        v = self.c0(self.heal_split(None))
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_not_ok_invoked_after_the_heals_completion_is_a_finding(self):
+        v = self.c0(self.heal_split(1))
+        self.assertFinding(v, "not_ok declared outside a cut-off host's fence: read v2")
+
+
+
 class Reader(unittest.TestCase):
     def assert_unknown_everywhere(self, lines):
         for name, v in hc.check(lines).items():
@@ -455,7 +715,7 @@ class Evidence(unittest.TestCase):
         # C5 too: a run without a refusal did not exercise it. WP and GT are UNKNOWN,
         # never PASS, on a history with no cut (the budget is judged on measured cuts only) and no go_test record;
         # UP is UNKNOWN, never PASS, on a history with no observation of HEAD's version; RG with no resource sample.
-        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'FM': 'FAIL', 'GT': 'UNKNOWN', 'MO': 'FAIL', 'NB': 'FAIL', 'NH': 'FAIL', 'TM': 'FAIL', 'UP': 'UNKNOWN', 'VF': 'FAIL', 'WP': 'UNKNOWN', 'RG': 'UNKNOWN'})
+        self.assertEqual(v, {'AW': 'FAIL', 'BL': 'FAIL', 'C0': 'FAIL', 'C0S': 'FAIL', 'C1': 'FAIL', 'C2': 'FAIL', 'C3': 'FAIL', 'C5': 'FAIL', 'C6': 'FAIL', 'C7': 'FAIL', 'DUR': 'FAIL', 'FM': 'FAIL', 'GT': 'UNKNOWN', 'MO': 'FAIL', 'NB': 'FAIL', 'NH': 'FAIL', 'TM': 'FAIL', 'UP': 'UNKNOWN', 'VF': 'FAIL', 'WP': 'UNKNOWN', 'RG': 'UNKNOWN'})
         # DUR: flushed writes read back, no kill: not exercised.
         flushed_only = synth(('write', 'v1', {'lba': 0, 'sha256': A}, 'ok', {}),
                              ('read', 'v1', {'lba': 0}, 'ok', {'sha256': A}))

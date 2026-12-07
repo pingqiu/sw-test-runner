@@ -252,12 +252,22 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 // ok (an I/O to a holder that has fenced: it hangs to its runner deadline
 // or fails): recorded as args.expect, judged by C0 (an ok answer is the
 // finding; an unknown or a refusal is the expected outcome, not an
-// unresolved one). Its limits: a written scenario step's param only,
-// declared in the plan before the run, never generated (randomrun refuses
-// it at its execution boundary); a device action's only, and only where
+// unresolved one). Its limits: a written scenario step's param, declared
+// in the plan before the run, or the probe series' past a proven cut's
+// serving bound (packs/v3block/probeseries.go), never generated (randomrun
+// refuses it at its execution boundary); a device action's only, and only where
 // the action's not_ok_when holds (the step's host is the cut one); C0
 // accepts it only inside a proven cut of that host.
 const ExpectNotOK = "not_ok"
+
+// ExpectRecovering is the declaration of a device step to a cut volume
+// after the heal, before its first ok answer (its holder may still be
+// relaunching): recorded as args.expect, judged by C0 (an ok is the first
+// ok; a refusal or an unknown is accepted only where the history shows the
+// volume still recovering; an unknown write stays C6's and C1's, as it may
+// have been applied). The probe series' only (packs/v3block/probeseries.go),
+// never generated; a device action's only.
+const ExpectRecovering = "recovering"
 
 // ExpectRowParam names the rule row a generated operation's expected outcome
 // class comes from (the pack's expectation table). It is carried into the

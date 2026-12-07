@@ -25,6 +25,12 @@ type probeFake struct {
 	calls  []tr.Action
 	writes map[string]int // volume -> writes issued
 	fail   string         // an action that answers a runner error
+	// The cut tests': each volume's host label (args.host); the outcome of
+	// one operation (nil: ok); a hook run after each call's records.
+	hosts  map[string]string
+	answer func(vol string) string
+	after  func(actx *tr.ActionContext, name string, params map[string]string)
+	during func(actx *tr.ActionContext, name string, params map[string]string) // after each invoke, before its completion
 }
 
 func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
@@ -35,7 +41,7 @@ func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
 			f.writes = map[string]int{}
 		}
 		if name == "v3_op_write" {
-			f.writes[act.Params["volume"]]++
+			f.writes[act.Params["volume"]] += len(strings.Fields(act.Params["lbas"])) // writes of lbas, however many per call
 		}
 		fail := f.fail == name
 		f.mu.Unlock()
@@ -52,13 +58,35 @@ func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
 			if act.Params["probe"] == "true" {
 				args["probe"] = true
 			}
+			if e := act.Params["expect"]; e != "" {
+				args["expect"] = e
+			}
+			if h := f.hosts[act.Params["volume"]]; h != "" {
+				args["host"] = h
+				if verb == "write" {
+					args["sha256"] = act.Params["round"] + "-" + l // the cut tests' C0 places an unknown write by it
+				}
+			}
 			seq, err := actx.History.Invoke(tr.HistoryRecord{Client: act.Params["client"], Op: op, Verb: verb, Volume: act.Params["volume"], Args: args})
 			if err != nil {
 				return nil, err
 			}
-			if err := actx.History.Complete(seq, tr.OutcomeOK, map[string]any{}); err != nil {
+			if f.during != nil {
+				f.during(actx, name, act.Params)
+			}
+			out, res := tr.OutcomeOK, map[string]any{}
+			if f.answer != nil {
+				out = f.answer(act.Params["volume"])
+			}
+			if out != tr.OutcomeOK {
+				res["detail"] = "fenced"
+			}
+			if err := actx.History.Complete(seq, out, res); err != nil {
 				return nil, err
 			}
+		}
+		if f.after != nil {
+			f.after(actx, name, act.Params)
 		}
 		return map[string]string{"value": tr.OutcomeOK}, nil
 	}
@@ -145,7 +173,8 @@ func TestProbeSeriesDeclaresThenProbesEachVolumeUntilItsVerbs(t *testing.T) {
 		out, err = v3ProbeSeries(context.Background(), actx, tr.Action{Action: "v3_probe_series", Params: probeParams(map[string]string{"until": "load_done"})})
 		done <- err
 	}()
-	waitFor(t, "three probe rounds on each volume", func() bool { return f.minWrites("v1", "tgt") >= 3 })
+	// Three rounds of writes of both lbas (the fake counts each lba written).
+	waitFor(t, "three probe rounds on each volume", func() bool { return f.minWrites("v1", "tgt") >= 3*2 })
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_done"}); err != nil {
 		t.Fatal(err)
 	}
@@ -204,14 +233,18 @@ func TestProbeSeriesDeclaresThenProbesEachVolumeUntilItsVerbs(t *testing.T) {
 			t.Fatalf("%s: the series does not end with a read of every probe lba: %v", v, seq)
 		}
 	}
-	// Every write names a round of its own (its content), and the probe's client.
+	// Every write names a round of its own (its content: one call per lba,
+	// each lba's tag its own), and the probe's client.
 	rounds := map[string]bool{}
 	for _, c := range f.calls {
 		if c.Params["probe"] != "true" || c.Params["client"] != "probe" {
 			t.Fatalf("call %+v: not a probe", c)
 		}
 		if c.Action == "v3_op_write" {
-			k := c.Params["volume"] + "/" + c.Params["round"]
+			k := c.Params["volume"] + "/" + c.Params["round"] + "/" + c.Params["lbas"]
+			if len(strings.Fields(c.Params["lbas"])) != 1 {
+				t.Fatalf("write %+v: one call per probe lba", c.Params)
+			}
 			if rounds[k] || !regexpRound.MatchString(c.Params["round"]) {
 				t.Fatalf("write round %q repeated or malformed", k)
 			}

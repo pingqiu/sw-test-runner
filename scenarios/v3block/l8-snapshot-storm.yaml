@@ -117,8 +117,13 @@ env:
   healthy_wait: "95"
   # Each judge step's bound.
   judge_timeout: "10m"
-  # The history checkers on the whole run.
-  checkers: "C0,C1"
+  # The history checkers on the whole run: C0's structural subset (every
+  # invoke completed, no fault left applied, a fault operation not ok is a
+  # runner failure). The history is concurrent, so C0's refusal rule and C1
+  # are written not applicable (the judge step names the precondition): the
+  # data is the overload judge's L1 on the probe view, the load's answers
+  # its L3 (the outcomes table).
+  checkers: "C0S"
   chunk_path: "/l8"
   # The product's chunk collection and replication (its weed layout), given
   # to the blockmaster and to the store sample: the sample counts only
@@ -402,7 +407,8 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+        env.NA: "concurrent history: one-at-a-time precondition"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"
