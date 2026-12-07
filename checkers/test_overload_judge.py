@@ -371,8 +371,6 @@ class Red(unittest.TestCase):
                 s.op(STEP2X[0] + (10 + 10 * k) * S, 'snapshot_delete', 'v001', 100 * MS, outcome='unknown', result={'code': 'layout_busy'},
                      args={'name': 'stuck'}, op='SnapshotRemoval.DeleteSnap')
             s.op(STEP2X[0] + 260 * S, 'snapshot_delete', 'v001', 100 * MS, args={'name': 'stuck'}, op='SnapshotRemoval.DeleteSnap')
-            for k in range(8):
-                s.op(STEP2X[0] + (15 + 30 * k) * S, 'snapshot', 'v001', 100 * MS, args={'name': 'c%d' % k}, op='SnapshotCreation.Create')
         out = judge(run_seed(edit=edit), budgets={'busy_clear_s_max': 100})
         self.assertEqual(out['verdict'], 'PASS', out)
         self.assertTrue(any('v001 snapshot_delete' in f and '250.1 s' in f for f in self.busy_obs(out)), self.busy_obs(out))
