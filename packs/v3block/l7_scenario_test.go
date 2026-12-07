@@ -3,6 +3,7 @@ package v3block
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -150,7 +151,7 @@ func TestL7ScenarioWiresTheCapacityStorm(t *testing.T) {
 			}
 			lp := mid[0].Params
 			shared(step, lp)
-			if lp["inflight"] != "1" || lp["duration"] != "{{ baseline_duration }}" || lp["until"] != "" || lp["rate"] != "" || mid[0].SaveAs != "measured_rate" {
+			if lp["inflight"] != "1" || lp["duration"] != "{{ baseline_duration }}" || lp["min_ok"] != "{{ baseline_min_ok }}" || lp["until"] != "" || lp["rate"] != "" || mid[0].SaveAs != "measured_rate" {
 				t.Errorf("baseline load: %v save_as %q", lp, mid[0].SaveAs)
 			}
 			continue
@@ -298,5 +299,59 @@ func TestL7WindowFitsU5(t *testing.T) {
 	}
 	if ct, err := strconv.Atoi(s.Env["cut_timeout_seconds"]); err != nil || ct >= 60 {
 		t.Errorf("cut_timeout_seconds %q: a cut must answer inside L4's 60 s", s.Env["cut_timeout_seconds"])
+	}
+}
+
+// The baseline is the 2x latency bound's reference: the judge's L3 needs
+// MIN_BASELINE ok completions of each verb (write, cut) in the baseline
+// step, else UNKNOWN. The baseline runs at inflight 1, volumes in turn,
+// each volume cut_every writes then a cut, so of every cut_every+1
+// operations one is a cut and cut_every are writes; it ends at
+// baseline_min_ok ok completions of each verb, baseline_duration its cap.
+// The arithmetic, with baseline_op_seconds the slowest operation the sizing
+// allows (an assumption until the smoke measures it):
+//   operations  = baseline_duration / baseline_op_seconds
+//   cuts        = operations / (cut_every + 1)       >= MIN_BASELINE
+//   writes      = operations x cut_every / (cut_every + 1) >= MIN_BASELINE
+// i.e. duration x cut rate x N >= MIN_BASELINE, with the cut rate per
+// volume 1 / (N x (cut_every + 1) x op_seconds). And the baseline must not
+// fill the store before 1x: its uploads, at most (baseline_min_ok + N)
+// cuts of cut_every 4 MiB chunks each, stay under half the store.
+func TestL7BaselineSizedForTheLatencyReference(t *testing.T) {
+	s, _ := l7Parse(t)
+	src, err := os.ReadFile("../../checkers/overload_judge.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^MIN_BASELINE = (\d+)`).FindSubmatch(src)
+	if m == nil {
+		t.Fatal("no MIN_BASELINE in the overload judge")
+	}
+	minBase, _ := strconv.Atoi(string(m[1]))
+	num := func(k string) float64 {
+		t.Helper()
+		f, err := strconv.ParseFloat(s.Env[k], 64)
+		if err != nil {
+			t.Fatalf("env %s %q: %v", k, s.Env[k], err)
+		}
+		return f
+	}
+	minOk, every, n := num("baseline_min_ok"), num("cut_every"), num("count")
+	if minOk < float64(minBase) {
+		t.Errorf("baseline_min_ok %v below the judge's MIN_BASELINE %d", minOk, minBase)
+	}
+	opS := l7Seconds(t, s.Env["baseline_op_seconds"])
+	ops := l7Seconds(t, s.Env["baseline_duration"]) / opS
+	cutRate := 1 / (n * (every + 1) * opS) // per volume
+	if cuts := l7Seconds(t, s.Env["baseline_duration"]) * cutRate * n; cuts < float64(minBase) {
+		t.Errorf("baseline cuts: duration %s x cut rate %.4f/s x N %v = %.0f, below %d", s.Env["baseline_duration"], cutRate, n, cuts, minBase)
+	}
+	if writes := ops * every / (every + 1); writes < float64(minBase) {
+		t.Errorf("baseline writes: %.0f, below %d", writes, minBase)
+	}
+	upload := (minOk + n) * every * 4
+	store := num("weed_volume_size_mb") * num("weed_volume_max")
+	if upload > store/2 {
+		t.Errorf("the baseline uploads up to %.0f MiB, more than half the %.0f MiB store: 1x would start full", upload, store)
 	}
 }

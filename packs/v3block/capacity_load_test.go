@@ -299,6 +299,41 @@ func TestCapacityLoadOneCutInFlightPerVolume(t *testing.T) {
 	}
 }
 
+// min_ok N (the baseline): the window ends once every verb of the load
+// (write and cut) has N ok completions, duration its cap: the baseline
+// gives the judge's 2x latency bound its reference (MIN_BASELINE ok
+// completions per verb) and uploads no more than it needs. The summary
+// records min_ok and the achieved rate is over the window actually run.
+func TestCapacityLoadMinOkEndsTheWindow(t *testing.T) {
+	f := &capFake{latency: map[string]time.Duration{"write": time.Millisecond, "cut": 2 * time.Millisecond}}
+	actx, p := capCtx(t, f)
+	t0 := time.Now()
+	if _, err := capRun(t, actx, capParams(map[string]string{"step": "baseline", "duration": "20s", "inflight": "1", "min_ok": "30"})); err != nil {
+		t.Fatal(err)
+	}
+	wall := time.Since(t0)
+	_ = actx.History.Close()
+	ok := map[string]int{}
+	for _, o := range capOps(t, p) {
+		if o.comp != nil && o.comp.Outcome == tr.OutcomeOK {
+			ok[o.inv.Verb]++
+		}
+	}
+	if ok["write"] < 30 || ok["cut"] < 30 {
+		t.Fatalf("ok completions %v, want at least 30 of each verb", ok)
+	}
+	if wall > 5*time.Second {
+		t.Fatalf("ran %v: min_ok reached, the window did not end", wall)
+	}
+	s := capSummaries(t, p)[0]
+	if churnNum(t, s, "min_ok") != 30 {
+		t.Errorf("summary min_ok %v", s["min_ok"])
+	}
+	if d := churnNum(t, s, "duration_seconds"); d > wall.Seconds()+0.1 {
+		t.Errorf("duration_seconds %v, want the window run (%v), not the cap", d, wall)
+	}
+}
+
 // cut_first true (the load after the capacity add): each volume's first
 // operation is a cut, so the judge's L4 sees every volume's next load cut
 // right after the add; then the usual cycle. Without it the first
@@ -495,6 +530,9 @@ func TestCapacityLoadRefusesBadParams(t *testing.T) {
 		"cut timeout not a number": {"cut_timeout_seconds": "soon"},
 		"cut timeout zero":         {"cut_timeout_seconds": "0"},
 		"cut_first not a bool":     {"cut_first": "yes"},
+		"min_ok zero":              {"min_ok": "0"},
+		"min_ok not a number":      {"min_ok": "many"},
+		"min_ok with until":        {"duration": "-", "until": "full", "hold": "1s", "fill_max": "1s", "min_ok": "5"},
 		"no window":                {"duration": "-"},
 		"duration and until":       {"until": "full", "hold": "1s", "fill_max": "1s"},
 		"until other than full":    {"duration": "-", "until": "empty", "hold": "1s", "fill_max": "1s"},
