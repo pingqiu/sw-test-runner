@@ -1526,6 +1526,9 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 	if expect != "" {
 		args["expect"] = expect
 	}
+	if row := s.params[ExpectRowParam]; row != "" {
+		args[ExpectRowParam] = row
+	}
 	if err := Check(s.ctx, node, actx.History, false); err != nil {
 		return nil, err
 	}
