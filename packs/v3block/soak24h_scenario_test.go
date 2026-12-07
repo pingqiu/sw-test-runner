@@ -89,3 +89,56 @@ func TestSoak24hLoadsWithItsThreeActionsInOneParallelPhase(t *testing.T) {
 		t.Error("no judge step passing --checkers from the env")
 	}
 }
+
+// The soak verdict is the judge's last step: it reads the checkers' output
+// the step before writes, the window, gap limit and untyped share from the
+// env (24 h, 5 min), and the exit status file of every owned start and
+// teardown step, each written by that step whatever it answers.
+func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, want := range map[string]string{"soak_window_seconds": "86400", "soak_gap_limit_seconds": "300"} {
+		if s.Env[k] != want {
+			t.Errorf("env %s = %q, want %q", k, s.Env[k], want)
+		}
+	}
+	if s.Env["soak_untyped_share"] == "" {
+		t.Error("env soak_untyped_share is not declared")
+	}
+	last := s.Phases[len(s.Phases)-1]
+	if last.Name != "judge" || !last.Always {
+		t.Fatalf("the last phase is %q (always %v), want judge, always", last.Name, last.Always)
+	}
+	v := last.Actions[len(last.Actions)-1]
+	cmd := v.Params["cmd"]
+	if !strings.HasSuffix(v.Params["env.VERDICT"], "/checkers/soak_verdict.py") || v.Params["env.CHECKS"] != "{{ artifacts_dir }}/checks.json" ||
+		v.Params["env.OUT"] != "{{ artifacts_dir }}/soak-verdict.json" {
+		t.Fatalf("the judge's last step is not the soak verdict on the checks: %v", v.Params)
+	}
+	for _, want := range []string{`--checkers "{{ checkers }}"`, `--window "{{ soak_window_seconds }}"`, `--gap-limit "{{ soak_gap_limit_seconds }}"`,
+		`--untyped-share "{{ soak_untyped_share }}"`} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("the soak verdict's command does not pass %s: %s", want, cmd)
+		}
+	}
+	owned := map[string]string{"start-preflight.rc": "--start-rc", "teardown-umount.rc": "--teardown-rc", "teardown-own.rc": "--teardown-rc"}
+	for file, flag := range owned {
+		if !strings.Contains(cmd, flag+` "$OWNED/`+file+`"`) || v.Params["env.OWNED"] != "{{ artifacts_dir }}/owned" {
+			t.Errorf("the soak verdict does not read %s %s", flag, file)
+		}
+		writers := 0
+		for _, ph := range s.Phases {
+			for _, a := range ph.Actions {
+				if a.Params["env.RC"] == "{{ artifacts_dir }}/owned/"+file && strings.Contains(a.Params["cmd"], `|| rc=$?`) &&
+					strings.Contains(a.Params["cmd"], `echo "$rc" > "$RC"`) && strings.Contains(a.Params["cmd"], "exit $rc") {
+					writers++
+				}
+			}
+		}
+		if writers != 1 {
+			t.Errorf("%s: %d steps write it whatever they answer, want 1", file, writers)
+		}
+	}
+}

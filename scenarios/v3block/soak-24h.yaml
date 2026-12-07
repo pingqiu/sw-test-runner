@@ -52,7 +52,15 @@
 # Judged on the history alone: the deciding checkers of M2 plus RG
 # (resource growth over the samples: a slope above its bound with no
 # plateau, a WAL span that stops draining, a store file allocated beyond its
-# size). No step here decides a result.
+# size). No step here decides a result. The run's class, PASS, FAIL,
+# UNKNOWN or INVALID, is the soak verdict's (checkers/soak_verdict.py, the
+# judge's last step, soak-verdict.json in the artifacts): the checkers'
+# verdicts with the soak's validity conditions, V1 the window and its
+# observation gaps (soak_window_seconds, soak_gap_limit_seconds), V2 the
+# expectation rows, V3 the budgets (the capacity preflight's record and the
+# typed budget stops), V4 the owned start and teardown (the exit status
+# each owned step writes under the artifacts' owned/), V5 the typed
+# terminal states (soak_untyped_share).
 #
 # Inputs staged on the host before the run (never fetched by it): mirror (a
 # bare git mirror of the repository), npm_cache (every package its lockfile
@@ -222,6 +230,15 @@ env:
   # store samples in a row not read stop the generator, "store capacity
   # unknown" (three sweeps: three minutes).
   store_unread_stop: "3"
+  # The soak verdict's declared window (the planned 24 h: gen_seconds and
+  # plan_seconds), its gap limit (no observation gap above 5 min: the
+  # sampler sweeps every minute) and the largest share of untyped terminal
+  # states (holder exits with no last-exit reason, operations completed not
+  # ok with no code). The target share is 0 once the product's last-exit
+  # record lands; until then it is this parameter.
+  soak_window_seconds: "86400"
+  soak_gap_limit_seconds: "300"
+  soak_untyped_share: "0.05"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -341,7 +358,11 @@ phases:
         env.NQN: "{{ nqn_prefix }}"
         env.NETNS: "{{ netns_name }}"
         env.LISTENERS: "{{ listeners }}"
-        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+        env.RC: "{{ artifacts_dir }}/owned/start-preflight.rc"
+        cmd: |
+          rc=0; bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS || rc=$?
+          mkdir -p "$(dirname "$RC")" && echo "$rc" > "$RC"
+          exit $rc
       - action: exec
         node: host
         timeout: 40m
@@ -583,7 +604,11 @@ phases:
         env.TOK: "{{ owner }}"
         env.MNT: "{{ work }}/mnt"
         env.REC: "{{ work }}/session-mount.record"
-        cmd: bash "$UMOUNT" "$WORK" "$TOK" "$MNT" "$REC" 30
+        env.RC: "{{ artifacts_dir }}/owned/teardown-umount.rc"
+        cmd: |
+          rc=0; bash "$UMOUNT" "$WORK" "$TOK" "$MNT" "$REC" 30 || rc=$?
+          mkdir -p "$(dirname "$RC")" && echo "$rc" > "$RC"
+          exit $rc
       - action: exec
         node: host
         timeout: 3m
@@ -591,7 +616,11 @@ phases:
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
         env.NQN: "{{ nqn_prefix }}"
-        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+        env.RC: "{{ artifacts_dir }}/owned/teardown-own.rc"
+        cmd: |
+          rc=0; bash "$OWN" teardown "$WORK" "$TOK" "$NQN" || rc=$?
+          mkdir -p "$(dirname "$RC")" && echo "$rc" > "$RC"
+          exit $rc
 
   - name: judge
     always: true
@@ -617,3 +646,16 @@ phases:
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+      # The soak verdict: the run's class from the history, the checkers'
+      # output above and the owned steps' exit statuses (a status file
+      # missing is V4 not shown: INVALID). It exits 0 only on PASS.
+      - action: exec
+        node: host
+        timeout: 30m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.CHECKS: "{{ artifacts_dir }}/checks.json"
+        env.OUT: "{{ artifacts_dir }}/soak-verdict.json"
+        env.OWNED: "{{ artifacts_dir }}/owned"
+        env.VERDICT: "{{ runner_src }}/checkers/soak_verdict.py"
+        cmd: |
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"
