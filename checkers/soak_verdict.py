@@ -59,8 +59,14 @@ Validity conditions (the soak model's text, then how it is read here):
           FULL_TOLERANCE_S; remote_unavailable while the op overlaps a
           master-fault window (a runner kill or restart of the master,
           MASTER_PROCESS: from the fault's invoke to its restart's
-          completion; open to the history's end with no restart); any
-          other env class unbounded;
+          completion; open to the history's end with no restart);
+          cut_stalled only when settled by its request id (STALL_CODE: a
+          later completion of the same action on the same volume with the
+          same request id, REQUEST_ARGS, answers ok or one of the row's
+          codes; never settled: UNKNOWN, "cut_stalled not settled by its
+          request id"). An env class with no bound here (BOUNDED_ENV) is
+          refused by the table check: V2 not met, "env class X has no
+          bound" (INVALID);
         - an unknown with no code is never inside a row and never a V2
           FAIL: it counts in V5;
         - anything else is outside: a product FAIL (the expectation came
@@ -209,6 +215,9 @@ BUSY_CODES = ('layout_busy', 'queue_full')
 BUSY_MAX_ANSWERS = 3
 BUSY_MAX_S = 600
 UNAVAILABLE_CODE = 'remote_unavailable'
+STALL_CODE = 'cut_stalled'
+REQUEST_ARGS = ('request', 'request_id')
+BOUNDED_ENV = BUSY_CODES + ('remote_full', UNAVAILABLE_CODE, STALL_CODE)
 MASTER_PROCESS = 'blockmaster'
 MASTER_FAULT_VERBS = ('kill', 'restart')
 OUTAGE_ROW = 'fault.outage_write'
@@ -270,6 +279,7 @@ class Reading:
         self.invoke_ns = []           # mono_ns of every product invoke
         self.exclude_after = None     # mono_ns past which a completion not ok is not counted (V5)
         self.v2_invokes = {}          # seq -> (mono_ns, verb, volume, expect_row) of every product invoke
+        self.v2_requests = {}         # seq -> the request id of a product invoke (REQUEST_ARGS)
         self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
         self.master_faults = []       # [start mono_ns, end mono_ns or None] of each master-fault window
         self._master_restarts = set() # seqs of master restart invokes (their completion ends the window)
@@ -351,6 +361,9 @@ class Reading:
             if isinstance(t, int):
                 self.invoke_ns.append(t)
             row = args.get(EXPECT_ROW_FIELD)
+            req = next((args[k] for k in REQUEST_ARGS if isinstance(args.get(k), str) and args.get(k)), None)
+            if req is not None:
+                self.v2_requests[r.get('seq')] = req
             self.v2_invokes[r.get('seq')] = (t if isinstance(t, int) else None, verb, r.get('volume', ''),
                                              row if isinstance(row, str) and row else None)
             if not (isinstance(row, str) and row):
@@ -525,7 +538,19 @@ def overlaps_fault(rd, lo, hi):
     return False
 
 
-def judge_answer(rd, row, outcome, code, t, it, busy_state):
+def settled(rd, settles, row, of, t):
+    """Whether a later completion of the same action on the same volume
+    with the same request id answers ok or one of the row's codes."""
+    req = rd.v2_requests.get(of)
+    if req is None or t is None:
+        return False
+    _, verb, vol, _ = rd.v2_invokes[of]
+    codes = row.get('codes') or []
+    return any(t2 is not None and t2 > t and (o == 'ok' or (o in ('refused', 'refused_effect') and c in codes))
+               for t2, o, c in settles.get((verb, vol, req), ()))
+
+
+def judge_answer(rd, row, outcome, code, t, it, busy_state, of=None, settles=None):
     """('inside' | 'fail' | 'unknown' | 'v5', why) for one completion
     against its row."""
     classes, named = expect_words(row)
@@ -571,7 +596,11 @@ def judge_answer(rd, row, outcome, code, t, it, busy_state):
             if overlaps_fault(rd, it, t):
                 return 'inside', ''
             return 'fail', '%s outside any master-fault window (a runner kill or restart of the master)' % code
-        return 'inside', ''
+        if code == STALL_CODE:
+            if settled(rd, settles or {}, row, of, t):
+                return 'inside', ''
+            return 'unknown', '%s not settled by its request id (request %s)' % (STALL_CODE, rd.v2_requests.get(of))
+        return 'fail', 'env class %s has no bound' % code
     if outcome == 'unknown' and code is None:
         return 'v5', ''
     return 'fail', ''
@@ -605,12 +634,29 @@ def judge_v2(rd, expectations, reasons):
         if got:
             f.append('%d of %d product operations %s (the first: %s): a generator defect'
                      % (len(got), rd.invokes, texts[k], ', '.join(got[:MAX_NAMED])))
-    out['defects'] = {k: len(v) for k, v in defects.items()}
+    unbounded = []
+    for rid in sorted(rows):
+        row = rows[rid]
+        if row.get('proposed', True) is False:
+            continue
+        env = set(c for c in (row.get('env') or []) if isinstance(c, str)) | expect_words(row)[1]
+        for c in sorted(env - set(BOUNDED_ENV)):
+            unbounded.append('row %s: env class %s has no bound' % (rid, c))
+    if unbounded:
+        f.append('the expectation table names %d env class(es) with no bound (%s): an env class is never accepted '
+                 'without a limit' % (len(unbounded), '; '.join(unbounded[:MAX_NAMED])))
+    out['defects'] = dict({k: len(v) for k, v in defects.items()}, unbounded_env=len(unbounded))
     if f:
-        out.update(status='not met', source='generator')
+        out.update(status='not met', source='generator' if not unbounded or len(f) > 1 else 'table')
     counts = {'judged': 0, 'inside': 0, 'fail': 0, 'unknown': 0, 'untyped_unknown': 0}
     fails, stuck, missing = [], [], {}
     busy = {}
+    settles = {}
+    for t, of, cseq, outcome, code in rd.v2_completions:
+        req = rd.v2_requests.get(of)
+        if req is not None and of in rd.v2_invokes:
+            _, verb, vol, _ = rd.v2_invokes[of]
+            settles.setdefault((verb, vol, req), []).append((t, outcome, code))
     done = sorted((x for x in rd.v2_completions if x[1] in rd.v2_invokes),
                   key=lambda x: (x[0] is None, x[0] or 0, x[2] or 0))
     for t, of, cseq, outcome, code in done:
@@ -635,7 +681,7 @@ def judge_v2(rd, expectations, reasons):
                 missing.setdefault(x, {}).setdefault(rid, 0)
                 missing[x][rid] += 1
             continue
-        got, why = judge_answer(rd, row, outcome, code, t, it, state)
+        got, why = judge_answer(rd, row, outcome, code, t, it, state, of, settles)
         if got == 'v5':
             counts['untyped_unknown'] += 1
             continue
@@ -660,7 +706,7 @@ def judge_v2(rd, expectations, reasons):
                                       '' if len(rids) == 1 else ': ' + ', '.join('%s %d' % (k, per[k]) for k in rids),
                                       FACT_RECORD.get(x, 'it')))
     if stuck:
-        out['row_unknowns'].append('%d answer(s) past their env bound, UNKNOWN (the first: %s)'
+        out['row_unknowns'].append('%d answer(s) in an env class but not within its bound (a stuck intent, or a stall not settled), UNKNOWN (the first: %s)'
                                    % (len(stuck), '; '.join(stuck[:MAX_NAMED])))
     out['findings'] = f
     for x in f:
@@ -881,8 +927,9 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         unknowns.append('V2')
     safety = [c for c in fails if c in SAFETY_CHECKERS]
     invalid = ['%s %s' % (c, conds[c]['status']) for c in ('V3', 'V4') if bad(c)]
-    if v2['status'] == 'not met' and v2.get('source') == 'generator':
-        invalid.insert(0, 'V2 not met (a generator defect)')
+    if v2['status'] == 'not met' and v2.get('source') in ('generator', 'table'):
+        invalid.insert(0, 'V2 not met (%s)' % ('a generator defect' if v2['source'] == 'generator'
+                                              else 'an env class in the table with no bound'))
     if safety:
         verdict = 'FAIL'
         if invalid:
