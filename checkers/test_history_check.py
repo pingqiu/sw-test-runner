@@ -386,6 +386,48 @@ class ExpectRecovering(unittest.TestCase):
                      self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
         self.assertEqual(v['verdict'], 'PASS', v)
 
+    # An undeclared probe of the cut volume, judged by its whole interval:
+    # the cut is invoked at 0 and proven 1 ms later, so the band is
+    # [11.3 s, 20.001 s). Each probe's gap counts from the record before it.
+    def undeclared(self, steps):
+        return self.c0(steps + [('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 30)])
+
+    def straddle(self, n, gap_invoke, gap_done, outcome='unknown'):
+        p = self.probe(n, 'read', None, gap_invoke, expect=None)
+        return [p, (n + 'c', None, ('Guest.Read', 'read'), None, outcome, {'detail': 'fenced'}, 'v2', gap_done)]
+
+    def assertInBand(self, v, n):
+        self.assertEqual(v['verdict'], 'PASS', v)
+        self.assertTrue(any('in band, undeclared: %d' % n in str(x) for x in v['findings']), v)
+
+    def test_red_an_undeclared_unknown_probe_completing_before_the_band_is_a_finding(self):
+        v = self.undeclared(self.straddle('p', 5, 6))   # [5, 11] s: before 11.3 s
+        self.assertFinding(v, 'outcome unknown: read v2')
+
+    def test_an_undeclared_unknown_probe_straddling_the_band_start_is_in_band(self):
+        self.assertInBand(self.undeclared(self.straddle('p', 11, 0.5)), 1)   # [11, 11.5] s
+
+    def test_an_undeclared_unknown_probe_invoked_inside_the_band_is_in_band(self):
+        self.assertInBand(self.undeclared(self.straddle('p', 12, 0.5)), 1)   # [12, 12.5] s: a stall after its plan
+
+    def test_an_undeclared_probe_with_no_answer_reaching_the_band_is_in_band(self):
+        v = self.undeclared([self.probe('p', 'read', None, 11, expect=None)])
+        self.assertInBand(v, 1)
+        self.assertFalse(any('no completion' in str(x) for x in v['findings']), v)
+
+    def test_red_an_early_fence_refusal_before_the_band_is_still_a_finding(self):
+        v = self.undeclared(self.straddle('p', 5, 1, outcome='refused'))
+        self.assertFinding(v, 'refusal not expected: read v2')
+
+    def test_red_an_undeclared_unknown_probe_invoked_past_the_band_is_a_finding(self):
+        v = self.undeclared(self.straddle('p', 21, 0.5))   # invoked past proof + 20 s: it should have been declared not_ok
+        self.assertFinding(v, 'outcome unknown: read v2')
+
+    def test_red_an_undeclared_load_read_in_the_band_is_a_finding(self):
+        p = self.straddle('p', 11, 0.5)
+        p[0][3].pop('probe')
+        self.assertFinding(self.undeclared(p), 'outcome unknown: read v2')
+
     # the not_ok window runs to the heal's ok completion
     def heal_split(self, gap_after_completion):
         heal = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, None, None, '', 30)

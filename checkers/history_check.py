@@ -906,6 +906,20 @@ def c0(recs):
     unknown write: neither reads args.expect). Either declaration excuses a
     device read or write only; on any other step it is a finding and the
     step is judged as undeclared.
+    An UNDECLARED probe (args.probe true, no args.expect) of a cut volume is
+    judged by its whole interval, never by when the series planned it: from
+    its invocation to its completion (or the run's end when it has none).
+    Its cut is the latest net cut naming its volume invoked before it (a
+    whole-host cut: of its args.host). The band starts at that cut's
+    fault_apply invocation + net_cut serving_bound_seconds -
+    renewal_interval_seconds (the earliest the holder may fence) and ends at
+    the cut's proof + serving_bound_seconds. A refusal, an unknown or no
+    answer is C0's finding (as below) only when its interval ended before
+    the band start, or it was invoked at or after the band's end; an interval
+    that reaches the band (ends at or after its start, invoked before its
+    end) is "in band, undeclared": no finding, no product evidence either
+    way, its seqs listed under that name. C6's placement of an unknown write
+    and C1's judgment of its data are unchanged (it may have applied).
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
@@ -914,10 +928,12 @@ def c0(recs):
     env = []   # a stalled master restart stopped by something the history does not name: unknown environment
     declared_not_ok = []   # (invoke, complete) of the steps declared expect not_ok
     declared_recovering = []   # (invoke, complete) of the steps declared expect recovering
+    in_band = []   # seqs of the undeclared probes whose interval reaches their cut's band
     ops_ = operations(recs)
     cuts = net_cuts(ops_)
     if not ops_:
         return verdict([Coverage('no operation in the history: nothing was exercised')])
+    run_end = max(r['mono_ns'] for r in recs)
     earlier = superseded(recs)
     points = healthy_points(recs)
     # C6 places nothing where it does not judge (an unknown environment, or
@@ -939,6 +955,9 @@ def c0(recs):
             # attempt itself must still have completed.
             if comp is None:
                 f.append('no completion: ' + name)
+            continue
+        if (inv.get('args') or {}).get('probe') is True and (inv.get('args') or {}).get('expect') in (None, '')                 and (comp is None or comp['outcome'] == 'unknown' or comp['outcome'] in REFUSALS)                 and probe_in_band(inv, comp, cuts, run_end):
+            in_band.append(inv['seq'])
             continue
         if comp is not None and comp['outcome'] != 'unknown':
             judged += 1
@@ -1039,6 +1058,9 @@ def c0(recs):
         excused = sum(1 for i, c in declared_recovering if c is not None and c['outcome'] != 'ok' and not not_recovering(i, ops_, cuts))
         notok_notes.append(Note('declared recovering: %d (%s); answers excused: %d' % (
             len(declared_recovering), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_recovering), excused)))
+    if in_band:
+        notok_notes.append(Note('in band, undeclared: %d (seqs %s): not findings, no product evidence either way'
+                                % (len(in_band), ', '.join(str(x) for x in in_band))))
     if env and not f:
         return {'verdict': 'UNKNOWN', 'findings': env + notok_notes, 'judged': judged}
     # Beside other findings an unknown environment stays what it is: not a
@@ -1100,8 +1122,9 @@ def net_cuts(ops_):
             continue
         if inv['verb'] == 'fault_apply':
             vols = str(args.get('cut_set') or '').split() or str(args.get('volumes') or '').split()
-            latest[key] = {'key': key, 'host': key[len('net_cut:'):], 'volumes': set(vols), 'inv_seq': inv['seq'],
-                           'proof_seq': comp['seq'] if comp is not None and comp['outcome'] == 'ok' else None,
+            proven = comp is not None and comp['outcome'] == 'ok'
+            latest[key] = {'key': key, 'host': key[len('net_cut:'):], 'volumes': set(vols), 'inv_seq': inv['seq'], 'inv_ns': inv['mono_ns'],
+                           'proof_seq': comp['seq'] if proven else None, 'proof_ns': comp['mono_ns'] if proven else None,
                            'heal_seq': None, 'heal_ns': None}
             out.append(latest[key])
         elif inv['verb'] == 'fault_restore' and key in latest and comp is not None and comp['outcome'] == 'ok' \
@@ -1127,6 +1150,28 @@ def latest_cut(inv, cuts, host):
     vol = inv.get('volume')
     mine = [c for c in cuts if c['inv_seq'] < inv['seq'] and c['host'] == host and (not c['volumes'] or vol in c['volumes'])]
     return mine[-1] if mine else None
+
+
+def probe_in_band(inv, comp, cuts, run_end):
+    """Whether an undeclared probe's interval [its invocation, its completion
+    or run_end] reaches its cut's band: it ends at or after the band's start
+    (the cut's fault_apply invocation + net_cut serving_bound_seconds -
+    renewal_interval_seconds) and was invoked before the band's end (the
+    cut's proof + serving_bound_seconds; no end while unproven). Its cut: the
+    latest net cut invoked before it naming its volume, or a whole-host cut
+    of its args.host. False when checks.json states no such bounds."""
+    bound, interval = (NET_CUT or {}).get('serving_bound_seconds'), (NET_CUT or {}).get('renewal_interval_seconds')
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in (bound, interval)):
+        return False
+    vol, host = inv.get('volume'), (inv.get('args') or {}).get('host')
+    mine = [c for c in cuts if c['inv_seq'] < inv['seq'] and (vol in c['volumes'] or (not c['volumes'] and host_name(host) and c['host'] == host))]
+    if not mine:
+        return False
+    c = mine[-1]
+    start = c['inv_ns'] + (bound - interval) * 1e9
+    end = None if c['proof_ns'] is None else c['proof_ns'] + bound * 1e9
+    last = comp['mono_ns'] if comp is not None else run_end
+    return last >= start and (end is None or inv['mono_ns'] < end)
 
 
 def recovering_cut(inv, cuts):
