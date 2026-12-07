@@ -1,0 +1,28 @@
+name: Runner testkit
+
+on:
+  pull_request:
+    branches: [feat/v3block-m2, main]
+
+permissions:
+  contents: read
+
+jobs:
+  runner-testkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+      - name: Check added Go test lines
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: go run ./internal/cmd/testrawwait "$BASE" "$HEAD"
+      - name: Test the helpers and guard
+        run: go test -race -timeout=30s ./internal/testkit ./internal/cmd/testrawwait

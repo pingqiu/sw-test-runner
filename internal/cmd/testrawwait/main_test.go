@@ -1,0 +1,39 @@
+package main
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestNewRawWaitsOnly(t *testing.T) {
+	src := []byte(`package p
+import (
+ c "context"
+ e "os/exec"
+ "time"
+)
+func old() { time.Sleep(0) }
+func newTest() {
+ time.After(0)
+ c.WithTimeout(nil, 0)
+ e.Command(
+   "sh")
+ group.Wait()
+ kit.Poll(nil, 0, nil)
+}
+`)
+	lines, err := violations("x_test.go", src, map[int]bool{9: true, 10: true, 12: true, 13: true, 14: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"x_test.go:9: time.After", "x_test.go:10: context.WithTimeout", "x_test.go:11: os/exec.Command", "x_test.go:13: raw Wait"}; !reflect.DeepEqual(lines, want) {
+		t.Fatalf("got %v, want %v", lines, want)
+	}
+}
+
+func TestHunkTracksNewLinesOnly(t *testing.T) {
+	got := addedLines([]byte("@@ -2,2 +2,3 @@\n-old\n+first\n+second\n unchanged\n@@ -11,1 +12,0 @@\n-removed\n"))
+	if want := map[int]bool{2: true, 3: true}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
