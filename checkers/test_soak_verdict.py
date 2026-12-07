@@ -483,6 +483,26 @@ class V2EnvBounds(unittest.TestCase):
         v = r.judge()
         self.assertEqual(v['verdict'], 'PASS', text(v))
 
+    def test_red_reads_between_busy_answers_do_not_reset_the_count(self):
+        # a stuck intent answers busy to every snapshot delete; the volume's
+        # I/O in between must not restart the bound
+        r = Run()
+        for k in range(5):
+            busy(r, 1, 500 + 150 * k)
+            r.op('write', 'v02', {}, 'ok', {}, 560 + 150 * k)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_red_a_busy_snapshot_does_not_clear_a_busy_snapshot_delete(self):
+        r = Run()
+        for k in range(4):
+            busy(r, 1, 500 + 100 * k)
+            r.op('snapshot', 'v02', {}, 'ok', {}, 540 + 100 * k, opname='SnapshotRemoval.Commit')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
     def test_red_remote_unavailable_outside_a_master_fault_window_is_fail(self):
         r = Run()
         r.master_fault(2000, 2010, 2030)
