@@ -47,6 +47,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -215,43 +216,35 @@ func dial(master, tlsDir string, v synthetic) (*grpc.ClientConn, error) {
 	return link.DialMaster(master, creds)
 }
 
-// startHolder registers one synthetic holder and its heartbeat in wg, then
-// starts them on ctx. A holder that never reaches its guard counts as a setup
-// failure.
-func startHolder(ctx context.Context, wg *sync.WaitGroup, master, tlsDir string, v synthetic, every time.Duration, rec *Recorder, setup *Setup) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		fail := func(what string, err error) {
-			setup.Failed()
-			rec.Put(Record{Op: "setup_error", Volume: v.Volume, Server: v.Server, StartNs: time.Now().UnixNano(), Code: "", Error: what + ": " + errText(err)})
-		}
-		conn, err := dial(master, tlsDir, v)
-		if err != nil {
-			fail("dial", err)
-			return
-		}
-		defer conn.Close()
-		wg.Add(1)
-		go func() { defer wg.Done(); heartbeats(ctx, control.NewObservationServiceClient(conn), v, every, rec) }()
-		epoch, err := firstAssignment(ctx, conn, v)
-		if err != nil {
-			if ctx.Err() == nil {
-				fail("assignment", err)
+// holderSteps are one synthetic holder's product steps for the core's
+// StartHolder (its setup accounting, recording and fence attribution are the
+// core's, tested in the runner): its own connection, its heartbeats, its
+// first assignment, and the product's lease guard, constructed and run until
+// it fences, answering the guard's latched cause.
+func holderSteps(master, tlsDir string, v synthetic, every time.Duration, rec *Recorder) HolderSteps {
+	var conn *grpc.ClientConn
+	return HolderSteps{
+		Volume: v.Volume, Server: v.Server,
+		Dial: func() (io.Closer, error) {
+			c, err := dial(master, tlsDir, v)
+			conn = c
+			return c, err
+		},
+		Heartbeats: func(ctx context.Context) {
+			heartbeats(ctx, control.NewObservationServiceClient(conn), v, every, rec)
+		},
+		Assign: func(ctx context.Context) (uint64, error) { return firstAssignment(ctx, conn, v) },
+		Guard: func(ctx context.Context, epoch uint64) (string, error, error) {
+			id := &control.WorkspaceIdentity{VolumeId: v.Volume, ReplicaId: replica, ServerId: v.Server, Epoch: epoch}
+			g, err := volume.NewWorkspaceLeaseGuard(noProjection{}, &recordingClient{inner: control.NewWorkspaceServiceClient(conn), rec: rec}, id, noStop, nil)
+			if err != nil {
+				return "", nil, err
 			}
-			return
-		}
-		rec.Put(Record{Op: "assigned", Volume: v.Volume, Server: v.Server, Replica: replica, Epoch: epoch, StartNs: time.Now().UnixNano(), Code: "ok"})
-		id := &control.WorkspaceIdentity{VolumeId: v.Volume, ReplicaId: replica, ServerId: v.Server, Epoch: epoch}
-		g, err := volume.NewWorkspaceLeaseGuard(noProjection{}, &recordingClient{inner: control.NewWorkspaceServiceClient(conn), rec: rec}, id, noStop, nil)
-		if err != nil {
-			fail("guard", err)
-			return
-		}
-		runErr := g.Run(ctx)
-		cause := g.FenceCause()
-		rec.Put(Record{Op: "fence", Volume: v.Volume, Server: v.Server, Epoch: epoch, StartNs: time.Now().UnixNano(), Code: "", Cause: cause, Error: errText(runErr), Declared: Declared(cause)})
-	}()
+			runErr := g.Run(ctx)
+			cause := g.FenceCause()
+			return cause, runErr, nil
+		},
+	}
 }
 
 // firstAssignment takes the volume's first line at a nonzero epoch that names
@@ -329,9 +322,10 @@ func main() {
 		close(trigger)
 	}()
 	setup := &Setup{}
-	runErr := Run(trigger, rec, len(vs), func() int64 { return time.Now().UnixNano() }, setup, func(ctx context.Context, wg *sync.WaitGroup) {
+	now := func() int64 { return time.Now().UnixNano() }
+	runErr := Run(trigger, rec, len(vs), now, setup, func(ctx context.Context, wg *sync.WaitGroup) {
 		for _, v := range vs {
-			startHolder(ctx, wg, *master, *tlsDir, v, *every, rec, setup)
+			StartHolder(ctx, wg, holderSteps(*master, *tlsDir, v, *every, rec), rec, setup, now)
 		}
 	})
 	if runErr != nil {

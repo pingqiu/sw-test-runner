@@ -83,16 +83,19 @@ env:
   loader_addr: ""
   loader_runner_src: ""
   loader_product_src: ""
-  loader_work: "/root/l3-load-{{ run_tag }}"
-  # The run's certificates: the host's (tls_dir: the M2 ops and holders read
-  # it) and the loader's (the synthetic holders' keys, generated there).
+  # The loader's run directory is loader_work_prefix + the run tag,
+  # materialized once in the build phase (save_as loader_dir): the engine
+  # substitutes a variable once, so an env value naming another variable
+  # would reach an exec literally.
+  loader_work_prefix: "/root/l3-load-"
+  # The host's certificates (the M2 ops and holders read tls_dir, resolving
+  # it themselves); execs and transfers name {{ work }}/tls and
+  # {{ loader_dir }}/tls directly.
   tls_dir: "{{ work }}/tls"
-  loader_tls_dir: "{{ loader_work }}/tls"
-  # The address the loader dials blockmaster at: the host's address as the
-  # loader reaches it, and the run's master port (v3_run_plan: port_base + 3;
-  # blockmaster listens on every address in this cell).
+  # The host's address as the loader reaches it: the loader dials
+  # {{ host_addr }}:{{ master_port }} (v3_run_plan: port_base + 3;
+  # blockmaster listens on every address in this cell, under mutual TLS).
   host_addr: ""
-  master_addr_for_loader: "{{ host_addr }}:{{ master_port }}"
   # The synthetic holders: N at baseline and 1x, 2N at 2x (the spec declares
   # 2N), their control and data ports on loader_addr from synthetic_base_port
   # (two each, never listened on).
@@ -173,6 +176,18 @@ phases:
         volumes: "{{ pool }}"
         run_tag: "{{ run_tag }}"
         work_prefix: "{{ work_prefix }}"
+      # The loader's run directory, one concrete path for every later action.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: loader_dir
+        env.P: "{{ loader_work_prefix }}"
+        env.T: "{{ run_tag }}"
+        cmd: |
+          set -eu
+          case "$P$T" in /*[!A-Za-z0-9/._-]*|""|*/) echo "loader directory '$P$T' is not an absolute path ending in the run tag" >&2; exit 2 ;; /*) ;; *) echo "loader directory '$P$T' is not absolute" >&2; exit 2 ;; esac
+          [ -n "$T" ] || { echo "run_tag is empty" >&2; exit 2; }
+          echo "$P$T"
       - action: exec
         node: host
         timeout: 30s
@@ -218,7 +233,7 @@ phases:
         timeout: 30s
         save_as: loader_owner
         env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
-        env.WORK: "{{ loader_work }}"
+        env.WORK: "{{ loader_dir }}"
         cmd: bash "$OWN" claim "$WORK"
       # v3renew: its main.go and the runner's v3renewcore (package line
       # rewritten to main), built in the loader's product checkout. The exec
@@ -228,7 +243,7 @@ phases:
         timeout: 20m
         save_as: loader_built_sha
         env.SRC: "{{ loader_product_src }}"
-        env.WORK: "{{ loader_work }}"
+        env.WORK: "{{ loader_dir }}"
         env.V3RENEW: "{{ loader_runner_src }}/packs/v3block/v3renew/main.go"
         env.CORE: "{{ loader_runner_src }}/packs/v3block/v3renewcore/core.go"
         cmd: |
@@ -262,7 +277,7 @@ phases:
       - action: exec
         node: loader
         timeout: 15m
-        env.LTLS: "{{ loader_tls_dir }}"
+        env.LTLS: "{{ loader_dir }}/tls"
         env.TOK: "{{ loader_owner }}"
         env.N: "{{ synthetic_count_2x }}"
         cmd: |
@@ -277,7 +292,7 @@ phases:
           done
           tar czf csr.tgz -C csr .
           echo "$N requests"
-      - {action: collect_path, node: loader, path: "{{ loader_tls_dir }}/csr.tgz", dest: "{{ work }}/tls-in", name: "csr.tgz"}
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/tls/csr.tgz", dest: "{{ work }}/tls-in", name: "csr.tgz"}
       # 2) On the host, in its own new, marked directory: the run's CA, the
       #    master's certificate (host_addr, where the loader dials it, and
       #    127.0.0.1, where the real holders do), the runner's admin
@@ -289,7 +304,7 @@ phases:
         node: host
         timeout: 15m
         save_as: tls_fingerprints
-        env.TLS: "{{ tls_dir }}"
+        env.TLS: "{{ work }}/tls"
         env.IN: "{{ work }}/tls-in"
         env.TOK: "{{ owner }}"
         env.IP: "{{ host_addr }}"
@@ -333,11 +348,11 @@ phases:
           echo $fp synthetic=$got
       # 3) The synthetic certificates and the CA back to the loader; each
       #    synthetic server must have its certificate beside its key.
-      - {action: upload_path, node: loader, path: "{{ work }}/tls-in/syn-certs.tgz", dest: "{{ loader_tls_dir }}/syn-certs.tgz"}
+      - {action: upload_path, node: loader, path: "{{ work }}/tls-in/syn-certs.tgz", dest: "{{ loader_dir }}/tls/syn-certs.tgz"}
       - action: exec
         node: loader
         timeout: 5m
-        env.LTLS: "{{ loader_tls_dir }}"
+        env.LTLS: "{{ loader_dir }}/tls"
         env.N: "{{ synthetic_count_2x }}"
         cmd: |
           set -eu
@@ -394,7 +409,7 @@ phases:
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
-        env.TLS: "{{ tls_dir }}"
+        env.TLS: "{{ work }}/tls"
         env.MP: "{{ master_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
         env.CP: "{{ chunk_path }}"
@@ -471,7 +486,7 @@ phases:
         synthetic_addr: "{{ loader_addr }}"
         synthetic_base_port: "{{ synthetic_base_port }}"
         count: "{{ synthetic_count_1x }}"
-        path: "{{ loader_work }}/volumes-baseline.txt"
+        path: "{{ loader_dir }}/volumes-baseline.txt"
       # The renewer, a ledgered process of the loader's run, for the step's
       # whole length: it stops itself (--duration) and its exit status is the
       # launcher's own record; a step it did not finish fails here.
@@ -480,9 +495,9 @@ phases:
         timeout: "{{ step_timeout }}"
         env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ loader_owner }}"
-        env.WORK: "{{ loader_work }}"
-        env.MASTER: "{{ master_addr_for_loader }}"
-        env.LTLS: "{{ loader_tls_dir }}"
+        env.WORK: "{{ loader_dir }}"
+        env.MASTER: "{{ host_addr }}:{{ master_port }}"
+        env.LTLS: "{{ loader_dir }}/tls"
         env.STEP: "baseline"
         env.SECS: "{{ baseline_seconds }}"
         cmd: |
@@ -495,7 +510,7 @@ phases:
           while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
           read -r st _ < "$f"; [ "$st" = 0 ] || { echo "renewer-$STEP exited $st (see $WORK/log/renewer-$STEP.log)" >&2; exit 1; }
       - {action: v3_load_step, node: host, step: baseline, edge: stop}
-      - {action: collect_path, node: loader, path: "{{ loader_work }}/renewals-baseline.jsonl", name: "renewals-baseline.jsonl"}
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/renewals-baseline.jsonl", name: "renewals-baseline.jsonl"}
   - name: step-baseline-end
     actions: &step_end
       - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
@@ -533,7 +548,7 @@ phases:
         synthetic_addr: "{{ loader_addr }}"
         synthetic_base_port: "{{ synthetic_base_port }}"
         count: "{{ synthetic_count_1x }}"
-        path: "{{ loader_work }}/volumes-1x.txt"
+        path: "{{ loader_dir }}/volumes-1x.txt"
       # The renewer, a ledgered process of the loader's run, for the step's
       # whole length: it stops itself (--duration) and its exit status is the
       # launcher's own record; a step it did not finish fails here.
@@ -542,9 +557,9 @@ phases:
         timeout: "{{ step_timeout }}"
         env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ loader_owner }}"
-        env.WORK: "{{ loader_work }}"
-        env.MASTER: "{{ master_addr_for_loader }}"
-        env.LTLS: "{{ loader_tls_dir }}"
+        env.WORK: "{{ loader_dir }}"
+        env.MASTER: "{{ host_addr }}:{{ master_port }}"
+        env.LTLS: "{{ loader_dir }}/tls"
         env.STEP: "1x"
         env.SECS: "{{ step_seconds }}"
         cmd: |
@@ -557,7 +572,7 @@ phases:
           while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
           read -r st _ < "$f"; [ "$st" = 0 ] || { echo "renewer-$STEP exited $st (see $WORK/log/renewer-$STEP.log)" >&2; exit 1; }
       - {action: v3_load_step, node: host, step: 1x, edge: stop}
-      - {action: collect_path, node: loader, path: "{{ loader_work }}/renewals-1x.jsonl", name: "renewals-1x.jsonl"}
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/renewals-1x.jsonl", name: "renewals-1x.jsonl"}
   - name: step-1x-end
     actions: *step_end
 
@@ -570,7 +585,7 @@ phases:
         synthetic_addr: "{{ loader_addr }}"
         synthetic_base_port: "{{ synthetic_base_port }}"
         count: "{{ synthetic_count_2x }}"
-        path: "{{ loader_work }}/volumes-2x.txt"
+        path: "{{ loader_dir }}/volumes-2x.txt"
       # The renewer, a ledgered process of the loader's run, for the step's
       # whole length: it stops itself (--duration) and its exit status is the
       # launcher's own record; a step it did not finish fails here.
@@ -579,9 +594,9 @@ phases:
         timeout: "{{ step_timeout }}"
         env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ loader_owner }}"
-        env.WORK: "{{ loader_work }}"
-        env.MASTER: "{{ master_addr_for_loader }}"
-        env.LTLS: "{{ loader_tls_dir }}"
+        env.WORK: "{{ loader_dir }}"
+        env.MASTER: "{{ host_addr }}:{{ master_port }}"
+        env.LTLS: "{{ loader_dir }}/tls"
         env.STEP: "2x"
         env.SECS: "{{ step_seconds }}"
         cmd: |
@@ -594,7 +609,7 @@ phases:
           while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
           read -r st _ < "$f"; [ "$st" = 0 ] || { echo "renewer-$STEP exited $st (see $WORK/log/renewer-$STEP.log)" >&2; exit 1; }
       - {action: v3_load_step, node: host, step: 2x, edge: stop}
-      - {action: collect_path, node: loader, path: "{{ loader_work }}/renewals-2x.jsonl", name: "renewals-2x.jsonl"}
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/renewals-2x.jsonl", name: "renewals-2x.jsonl"}
   - name: step-2x-end
     actions: *step_end
 
@@ -623,7 +638,7 @@ phases:
         timeout: 3m
         env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ loader_owner }}"
-        env.WORK: "{{ loader_work }}"
+        env.WORK: "{{ loader_dir }}"
         # The run's NQN prefix: run-scoped, as teardown requires; the loader
         # has no NVMe controllers, so it matches none there.
         env.NQN: "{{ nqn_prefix }}"
@@ -638,7 +653,7 @@ phases:
       - action: exec
         node: host
         timeout: 30s
-        env.TLS: "{{ tls_dir }}"
+        env.TLS: "{{ work }}/tls"
         env.TOK: "{{ owner }}"
         cmd: |
           set -u
@@ -651,7 +666,7 @@ phases:
       - action: exec
         node: loader
         timeout: 2m
-        env.TLS: "{{ loader_tls_dir }}"
+        env.TLS: "{{ loader_dir }}/tls"
         env.TOK: "{{ loader_owner }}"
         cmd: |
           set -u
@@ -673,7 +688,7 @@ phases:
         name: "daemon-logs"
       - action: collect_path
         node: loader
-        path: "{{ loader_work }}/log"
+        path: "{{ loader_dir }}/log"
         name: "loader-logs"
       - action: exec
         node: host

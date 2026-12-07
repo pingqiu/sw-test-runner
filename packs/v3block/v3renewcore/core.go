@@ -38,16 +38,21 @@ type Record struct {
 	Count        int    `json:"count,omitempty"`    // start: the synthetic volumes of this run
 }
 
-// ShutdownCause is the product guard's own fence cause when its Run's context
-// ends (core/host/volume/workspace_lease.go:480 at product e974f966). The
+// The product guard's two own-shutdown fence causes (core/host/volume/
+// workspace_lease.go at product e974f966): its Run's context ending
+// (:480), and a renewal reply arriving after that context ended (:311). The
 // guard keeps the first cause it latched, so a real fence (an expiry, a
-// revocation, a bad reply) that latched before the stop keeps its own cause.
-const ShutdownCause = "shutdown requested (context cancelled)"
+// revocation, an invalid or late reply) that latched before the stop keeps
+// its own cause.
+const (
+	ShutdownCause         = "shutdown requested (context cancelled)"
+	ShutdownInFlightCause = "shutdown while a renewal was in flight"
+)
 
 // Declared attributes a fence from the guard's latched cause alone, never
 // from the context's state when Run returned: only the guard's own shutdown
-// cause is the renewer's stop. Anything else, or no cause, is a real fence.
-func Declared(cause string) bool { return cause == ShutdownCause }
+// causes are the renewer's stop. Anything else, or no cause, is a real fence.
+func Declared(cause string) bool { return cause == ShutdownCause || cause == ShutdownInFlightCause }
 
 // ErrRecordOverload is a full record queue: a record was dropped rather than
 // delay the caller (a guard's renewal path). The measurement is not whole.
@@ -156,7 +161,7 @@ const EndedEarly = "every producer ended before the stop"
 
 // Run is the renewer's lifecycle. The start record; the producers, each
 // registered in wg by spawn before it starts, all on ctx; the stop trigger
-// (or every producer ending first, ErrEndedEarly); the stop record, queued
+// (or every producer ending first, noted EndedEarly); the stop record, queued
 // BEFORE ctx is cancelled, so every fence the stop causes is recorded after
 // it; then the cancel, the join of every producer, and only then the
 // recorder's close. The error is the first of: a setup failure, the
@@ -187,6 +192,68 @@ func Run(trigger <-chan struct{}, rec *Recorder, count int, now func() int64, se
 		first = err
 	}
 	return first
+}
+
+// HolderSteps are one synthetic holder's product steps, given by the
+// renewer (they need product packages): its connection, its heartbeats (run
+// until ctx ends), its first assignment's epoch, and its guard (constructed,
+// run until it fences; answers the guard's latched cause and Run's error, or
+// a construction error).
+type HolderSteps struct {
+	Volume, Server string
+	Dial           func() (io.Closer, error)
+	Heartbeats     func(ctx context.Context)
+	Assign         func(ctx context.Context) (uint64, error)
+	Guard          func(ctx context.Context, epoch uint64) (cause string, runErr, constructErr error)
+}
+
+// StartHolder registers one holder and its heartbeat in wg, then starts them
+// on ctx. A holder that never reaches its guard is a setup failure, whatever
+// stopped it: a dial, an assignment or a guard construction failure, or the
+// stop arriving while it still waited for its first assignment (the
+// requested load never started for it). A guard that ran records its fence,
+// attributed from its latched cause.
+func StartHolder(ctx context.Context, wg *sync.WaitGroup, h HolderSteps, rec *Recorder, setup *Setup, now func() int64) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fail := func(what string, err error) {
+			setup.Failed()
+			text := what
+			if err != nil {
+				text += ": " + err.Error()
+			}
+			rec.Put(Record{Op: "setup_error", Volume: h.Volume, Server: h.Server, StartNs: now(), Code: "", Error: text})
+		}
+		conn, err := h.Dial()
+		if err != nil {
+			fail("dial", err)
+			return
+		}
+		defer conn.Close()
+		wg.Add(1)
+		go func() { defer wg.Done(); h.Heartbeats(ctx) }()
+		epoch, err := h.Assign(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				fail("stopped before its first assignment: no guard ran", nil)
+			} else {
+				fail("assignment", err)
+			}
+			return
+		}
+		rec.Put(Record{Op: "assigned", Volume: h.Volume, Server: h.Server, Replica: "r1", Epoch: epoch, StartNs: now(), Code: "ok"})
+		cause, runErr, cerr := h.Guard(ctx, epoch)
+		if cerr != nil {
+			fail("guard", cerr)
+			return
+		}
+		text := ""
+		if runErr != nil {
+			text = runErr.Error()
+		}
+		rec.Put(Record{Op: "fence", Volume: h.Volume, Server: h.Server, Epoch: epoch, StartNs: now(), Code: "", Cause: cause, Error: text, Declared: Declared(cause)})
+	}()
 }
 
 // ExitCode: 0 for a whole, clean run; 1 otherwise.

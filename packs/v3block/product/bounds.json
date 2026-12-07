@@ -4200,41 +4200,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: build[0] exec timeout",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[2] exec timeout",
-    "value": "30s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[3] exec timeout",
-    "value": "2m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[4] exec timeout",
-    "value": "20m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[5] exec timeout",
-    "value": "30s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[6] exec timeout",
-    "value": "20m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[7] exec timeout",
-    "value": "10s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "l3-renewal-load.yaml: env baseline_seconds",
     "value": "600s",
     "basis": "param: baseline_seconds"
@@ -4370,21 +4335,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: build[8] exec timeout",
-    "value": "15m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[10] exec timeout",
-    "value": "15m",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "l3-renewal-load.yaml: build[12] exec timeout",
-    "value": "5m",
-    "basis": "unmeasured"
-  },
-  {
     "id": "l3-renewal-load.yaml: judge[6] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "param: judge_timeout"
@@ -4407,6 +4357,61 @@
   {
     "id": "v3renew/main.go: heartbeats 5 * time.Second",
     "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[11] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[13] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[5] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[6] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[8] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[9] exec timeout",
+    "value": "15m",
     "basis": "unmeasured"
   }
 ]

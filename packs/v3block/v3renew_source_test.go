@@ -46,8 +46,10 @@ func TestV3renewDrivesTheProductsLeaseGuard(t *testing.T) {
 	// A fence's attribution is the guard's latched cause, never the context's
 	// state after Run returned (a real fence latched first keeps its own
 	// cause when the stop arrives second).
-	if !strings.Contains(src, "cause := g.FenceCause()") || !strings.Contains(src, "Declared: Declared(cause)") {
-		t.Error("the fence record must attribute from the guard's latched cause: cause := g.FenceCause() ... Declared: Declared(cause)")
+	// The core (v3renewcore.StartHolder, tested there) records the fence and
+	// attributes it; the renewer must hand it the guard's latched cause.
+	if !strings.Contains(src, "cause := g.FenceCause()") || !strings.Contains(src, "return cause, runErr, nil") || !strings.Contains(src, "StartHolder(ctx, wg, holderSteps(") {
+		t.Error("the guard step must answer the guard's latched cause (cause := g.FenceCause() ... return cause, runErr, nil) to the core's StartHolder")
 	}
 	if regexp.MustCompile(`Declared:\s*ctx\.Err\(\)`).MatchString(src) {
 		t.Error("the fence record attributes from ctx.Err(): a real fence can be relabelled as the renewer's own stop")
