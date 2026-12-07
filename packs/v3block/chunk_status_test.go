@@ -8,7 +8,7 @@ import (
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-// v3_op_chunk_usage is a declared observation (verb chunk_status) of the
+// v3_op_chunk_usage is a declared observation (verb chunk_usage) of the
 // holder's GET /status/chunk?volume=V alone: one step running
 // holder_chunk_status.py at the volume's status address in its netns, its
 // answer recorded as the typed object chunk (metadata_guard and
@@ -25,7 +25,7 @@ func TestChunkStatusIsADeclaredHolderOnlyObservation(t *testing.T) {
 		if a.Action != "v3_op_chunk_usage" {
 			continue
 		}
-		if a.Verb != "chunk_status" || a.Kind != "observe" || a.RunsOn != "step_node" || len(a.Steps) != 1 {
+		if a.Verb != "chunk_usage" || a.Kind != "observe" || a.RunsOn != "step_node" || len(a.Steps) != 1 {
 			t.Fatalf("v3_op_chunk_usage: verb %q kind %q runs_on %q, %d steps", a.Verb, a.Kind, a.RunsOn, len(a.Steps))
 		}
 		st := a.Steps[0]

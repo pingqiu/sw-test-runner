@@ -1337,6 +1337,31 @@
       "note": "the holder's readiness, observed from the holder alone (the master restart at scale: a fence while the master does not answer): one GET /status?volume=V at its status address, status {answered, ready (FrontendPrimaryReady of an answer naming V), volume_id, not_ready_reason (NotReadyReason: lease_not_held is a primary without a granted lease), master_wait, authority_role, epoch, error, owner_pid, owner_start, owner_look}; answered only for an answer naming V: no answer, or an answer naming another volume (volume_id says which), is answered false and ready false with error, nothing of it taken as V's; owner_pid and owner_start the process on the status port, the same before and after the request (owner_look named), else null (nothing_listening or could_not_look). No master call and no store read, so a try takes one request while the master is down or busy (v3_op_observe's workspace show and HEAD read wait for the master). Read by v3_op_await (observe v3_op_ready, field status.ready). No log read"
     },
     {
+      "action": "v3_op_chunk_usage", "verb": "chunk_usage", "kind": "observe", "runs_on": "step_node",
+      "params": [
+        {"name": "volume", "kind": "subject", "vars": true}
+      ],
+      "record": {"volume": "{{volume.name}}"},
+      "steps": [
+        {
+          "name": "chunk", "netns": "{{volume.netns}}",
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_chunk_status.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
+          "runner_deadline_seconds": 10,
+          "cite": "core/host/volume/status_server.go:418-421 (GET /status/chunk, only with the chunk control endpoint), core/host/volume/chunk_control.go:1231-1250 (handleStatusChunk: the volume's Usage as JSON, 200), :506-518 (chunkAdmit: GET only, loopback unless external access), :521-534 (chunkTarget: 404 volume_not_served for another volume, 409 not_chunk_volume without a chunk layer), :205-212 and :339-358 (the JSON error body: code, message, retryable), core/frontend/chunkstore/catalog_b.go:364-375 (Usage: snapshots, dependents, own_chunks, foreign_chunks, metadata_guard with omitempty: absent when the catalog ran no probe), :59-76 (metadata_guard values filer_chunk_condition and page_reread_only), docs/status-schema.md:461-471, core/host/volume/status_chunk_test.go:18-38 (200 with the usage, 404 for another volume, 405 for POST); the status port's owner read with ss and its start time from /proc before and after the request (as holder_ready.py reads it)",
+          "read": {
+            "kind": "json_object",
+            "schema": {"chunk": "object"},
+            "require": "chunk",
+            "fields": {"chunk": {"value": "chunk"}},
+            "on_unreadable": {"chunk_error": "holder chunk status: unreadable answer"},
+            "on_failure": {"chunk_error": "holder chunk status: exit {{exit}}: {{stderr_first_line}}"},
+            "on_not_run": {"chunk_error": "holder chunk status not run: {{error}}"}
+          }
+        }
+      ],
+      "note": "the holder's chunk store usage, observed from the holder alone: one GET /status/chunk?volume=V at its status address, chunk {answered, http_status, code, metadata_guard, metadata_guard_present, body, error, owner_pid, owner_start, owner_look}; answered only for a 200 whose body is a JSON object (the holder answers 200 only for the volume it serves), body that object (snapshots, dependents, own_chunks, foreign_chunks, metadata_guard); metadata_guard the field as sent (filer_chunk_condition: the startup probe saw the filer enforce the chunk condition; page_reread_only: enforcement was not established) and metadata_guard_present whether it was sent: the holder omits it when its catalog ran no probe, recorded as present false and metadata_guard null, never the empty string, so a judge reads absent as UNKNOWN and apart from an unreadable answer; any other answer (no answer, a 404 for another volume or a holder without the route, a 409 not_chunk_volume, a body that is not a JSON object) is answered false, body null, present false, http_status and the error body's code as they came, error naming why; owner_pid and owner_start the process on the status port, the same before and after the request (owner_look named), else null. No master call, no CLI, no log read"
+    },
+    {
       "action": "v3_op_retain", "verb": "retain", "op": "SnapshotRemoval.DeleteSnap", "runs_on": "step_node",
       "params": [
         {"name": "volume", "kind": "subject", "vars": true},
