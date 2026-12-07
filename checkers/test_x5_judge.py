@@ -1,16 +1,17 @@
 """Controls of the X5 judge (checkers/x5_judge.py): store full.
 
 One seeded run per branch that passes (the store filled and every cut
-after it typed, the start after the kill served or exited 75
-startup_probe_timeout, the twin with every cut ok), then one seeded defect
-per FAIL rule (a cut with no code in the window, an ok cut whose objects
-are not readable, a failed read of an acknowledged block, an exit other
-than 75 startup_probe_timeout, a relaunch loop past the unit's burst, a
-verify with findings), the UNKNOWN cases (the store never filled, a sample
-gap above 2 x every, an exit whose code was not recorded, the cell past 15
-min of the first full answer, ...), and a mutation test: each FAIL rule
-muted in turn, its control must stop failing (the control exercises that
-branch and no other)."""
+after it typed, the start after the kill served or exited 75 whatever its
+reason, the twin with every cut ok), then one seeded defect per FAIL rule
+(a cut with no code in the window, an ok cut whose objects are not
+readable, a failed read of an acknowledged block, an exit code other than
+75, the shipped unit's start limit reached inside its interval, a verify
+with findings), the UNKNOWN cases (the store never filled, a sample gap
+above 2 x every, an exit whose code was not recorded, the cell past 15 min
+of the first full answer, a watch short of the unit's interval, ...), and
+a mutation test: each FAIL rule muted in turn, its control must stop
+failing (the control exercises that branch and no other). The exit reason
+and the build of record are recorded in the output and decide nothing."""
 import hashlib
 import json
 import os
@@ -133,19 +134,24 @@ class Seed:
 
 
 FULL_AT = 20 * S   # the fill cut answers remote_full here
+HEADER = {'product_sha': 'a' * 40, 'runner_sha': 'b' * 40}
 
 
 def fill_run(branch='served', cuts=None, reads=None, verify1=(), next_cut=None, restart=None, exit_rec=None, relaunches=None,
-             writable=None, skip=None, extra=None, end_at=None, kill='ok'):
-    """The fault fill run: one fill round of 64 chunks, its cut answers
-    remote_full at 20 s, four more cuts answer remote_full, reads of chunks
-    0..3's first blocks answer the round's content, a clean verify, the kill,
-    the start after it (served: ok, then its first cut remote_full; exit:
-    unknown with exit 75, the holder's exit record 75 startup_probe_timeout,
-    three unit relaunches each after an exit 75), a last clean verify.
+             writable=None, skip=None, extra=None, end_at=None, kill='ok', header=HEADER, watch=None):
+    """The fault fill run: the run header (the builds of record), one fill
+    round of 64 chunks, its cut answers remote_full at 20 s, four more cuts
+    answer remote_full, reads of chunks 0..3's first blocks answer the
+    round's content, a clean verify, the kill at 130 s, the start after it
+    at 140 s (served: ok, then its first cut remote_full; exit: unknown with
+    exit 75, the holder's exit record 75 assignment_timeout, three unit
+    relaunches each after an exit 75, the watch ending not healthy at 750 s,
+    past the unit's 600 s interval from the start), a last clean verify.
     Samples every 10 s, writable 2 until the full answer, then 0."""
     s = Seed()
-    last = 420 * S
+    last = 770 * S
+    if header is not None:
+        s.observe(S // 4, 'run_header', dict(header))
     s.sampling(0, last, writable=writable or (lambda t: 2 if t < FULL_AT else 0), skip=skip or (lambda t: False))
     s.fill(5 * S, 'r1', 64)
     s.cut(15 * S)                                 # completes at 20 s: remote_full, the window starts
@@ -165,11 +171,12 @@ def fill_run(branch='served', cuts=None, reads=None, verify1=(), next_cut=None, 
         s.restart(140 * S, **(restart or {'outcome': 'unknown', 'result': {'pid': '5001', 'pid_start': '77', 'exit_status': 75,
                                                                               'detail': 'blockvolume exited before it was ready'}}))
         if exit_rec is not False:
-            s.holder_exit(152 * S, **(exit_rec or {'exit_status': 75, 'reason': 'startup_probe_timeout', 'log': '/w/vol/a.1.log'}))
+            s.holder_exit(152 * S, **(exit_rec or {'exit_status': 75, 'reason': 'assignment_timeout', 'log': '/w/vol/a.1.log'}))
         for k, rl in enumerate(relaunches if relaunches is not None else [dict()] * 3):
             s.relaunch((170 + 25 * k) * S, str(5001 + k), **rl)
-        s.observe(400 * S, 'healthy', {'healthy': False, 'holders': [], 'not_serving': [VOL]})
-    s.verify(410 * S)
+        for t, healthy in (watch or [(750, False)]):
+            s.observe(t * S, 'healthy', {'healthy': healthy, 'holders': [], 'not_serving': [] if healthy else [VOL]})
+    s.verify((760 if branch == 'exit' else 410) * S)
     if extra:
         extra(s)
     if end_at is not None:
@@ -229,8 +236,67 @@ class Green(unittest.TestCase):
         out = judge(fill_run())
         self.assertEqual(out['verdict'], 'PASS', out)
 
-    def test_fill_start_exits_75_startup_probe_timeout_passes(self):
+    def test_fill_start_exits_75_assignment_timeout_passes(self):
+        # The exit code decides: 75 is accepted whatever the reason.
         out = judge(fill_run(branch='exit'))
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertEqual(out['start']['exit_status'], 75, out)
+        self.assertEqual(out['start']['reason'], 'assignment_timeout', out)
+
+    def test_exit_75_lease_expired_passes(self):
+        out = judge(fill_run(branch='exit', exit_rec={'exit_status': 75, 'reason': 'lease_expired'}))
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertEqual(out['start']['reason'], 'lease_expired', out)
+
+    def test_exit_75_startup_probe_timeout_passes(self):
+        out = judge(fill_run(branch='exit', exit_rec={'exit_status': 75, 'reason': 'startup_probe_timeout'}))
+        self.assertEqual(out['verdict'], 'PASS', out)
+
+    def test_exit_75_with_no_reason_is_not_unknown(self):
+        # The reason is an observation: none recorded is no UNKNOWN.
+        for rec in ({'exit_status': 75, 'log_detail': 'no log recorded for the launch'}, False):
+            with self.subTest(exit_rec=rec):
+                out = judge(fill_run(branch='exit', exit_rec=rec))
+                self.assertEqual(out['verdict'], 'PASS', out)
+                self.assertIsNone(out['start']['reason'], out)
+
+    def test_the_reason_is_an_observation_in_the_notes(self):
+        out = judge(fill_run(branch='exit', exit_rec={'exit_status': 75, 'reason': 'lease_expired'}))
+        self.assertTrue(any('lease_expired' in n for n in out['notes']), out['notes'])
+        self.assertFalse(any('lease_expired' in x for x in out['fail'] + out['unknown']), out)
+
+    def test_the_build_of_record_is_in_the_output(self):
+        out = judge(fill_run())
+        self.assertEqual(out['build'], {'product_sha': 'a' * 40, 'runner_sha': 'b' * 40}, out)
+        # No header: recorded as none; it decides nothing.
+        out = judge(fill_run(header=None))
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertEqual(out['build'], {'product_sha': None, 'runner_sha': None}, out)
+
+    def test_each_start_and_exit_is_in_the_output(self):
+        # Times in seconds after the kill (130 s): the start at 140 s, its
+        # exit 6 s before the first relaunch's record (170 s); relaunch k
+        # launched at its due time (exit + 5 s), exiting before relaunch k+1.
+        out = judge(fill_run(branch='exit', exit_rec={'exit_status': 75, 'reason': 'lease_expired'}))
+        c = out['cycles']
+        self.assertEqual(len(c), 4, c)
+        self.assertEqual((c[0]['start_s'], c[0]['exit_s'], c[0]['exit_status'], c[0]['reason'], c[0]['by']),
+                         (10.0, 34.0, 75, 'lease_expired', 'restart'), c)
+        for k in range(3):
+            self.assertEqual((c[k + 1]['start_s'], c[k + 1]['by']), (39.0 + 25 * k, 'unit'), c)
+        self.assertEqual((c[1]['exit_s'], c[1]['exit_status']), (59.0, 75), c)
+        self.assertIsNone(c[3]['exit_s'], c)
+        self.assertTrue(all(x['judged'] for x in c), c)
+
+    def test_nine_starts_inside_the_interval_are_not_a_loop(self):
+        # the start and eight unit relaunches inside 600 s
+        out = judge(fill_run(branch='exit', relaunches=[dict()] * 8))
+        self.assertEqual(out['verdict'], 'PASS', out)
+
+    def test_a_relaunch_that_serves_ends_the_watch(self):
+        # A healthy look after the last relaunch: the cycle ended; the
+        # watch need not run the unit's whole interval.
+        out = judge(fill_run(branch='exit', watch=[(300, True)]))
         self.assertEqual(out['verdict'], 'PASS', out)
 
     def test_the_twin_with_every_cut_ok_passes(self):
@@ -312,23 +378,41 @@ class Red(unittest.TestCase):
                         exit_rec={'exit_status': 1, 'reason': 'signal'}, relaunches=[])
         self.assertFails(judge(recs), 'other_exit')
 
-    def test_red_exit_75_with_another_reason_fails(self):
-        recs = fill_run(branch='exit', exit_rec={'exit_status': 75, 'reason': 'assignment_timeout'}, relaunches=[])
+    def test_red_exit_78_fails(self):
+        recs = fill_run(branch='exit', restart={'outcome': 'unknown', 'result': {'pid': '5001', 'exit_status': 78}},
+                        exit_rec={'exit_status': 78, 'reason': 'config_invalid'}, relaunches=[])
         self.assertFails(judge(recs), 'other_exit')
 
     def test_red_a_relaunch_after_an_exit_other_than_75_fails(self):
         recs = fill_run(branch='exit', relaunches=[dict(), dict(exit_status=2)])
         self.assertFails(judge(recs), 'other_exit')
 
+    def test_a_relaunch_reason_is_recorded_not_judged(self):
+        recs = fill_run(branch='exit', extra=lambda s: s.holder_exit(171 * S, pid='5002', exit_status=75, reason='lease_expired'))
+        out = judge(recs)
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertEqual(out['cycles'][1]['reason'], 'lease_expired', out['cycles'])
+
     # FAIL: record 4
-    def test_red_a_relaunch_loop_past_the_burst_fails(self):
-        # eleven relaunches at the RestartSec cadence inside 600 s
-        recs = fill_run(branch='exit', relaunches=[dict()] * 11)
+    def test_red_ten_starts_inside_the_interval_are_a_loop(self):
+        # the start after the kill and nine unit relaunches at the
+        # RestartSec cadence inside 600 s: the unit's start limit reached
+        recs = fill_run(branch='exit', relaunches=[dict()] * 9)
         self.assertFails(judge(recs), 'restart_loop')
 
-    def test_ten_relaunches_inside_the_interval_are_not_a_loop(self):
-        out = judge(fill_run(branch='exit', relaunches=[dict()] * 10))
-        self.assertEqual(out['verdict'], 'PASS', out)
+    def test_relaunches_past_the_start_limit_are_not_judged(self):
+        # the limit reached at the tenth start; the eleventh start's record
+        # (after an exit 2) and the twelfth's (another RestartSec, no timing)
+        # are the runner's emulation past the unit's limit
+        recs = fill_run(branch='exit', relaunches=[dict()] * 9 + [dict(exit_status=2), dict(restart_sec=1, timing=False)])
+        out = judge(recs)
+        self.assertFails(out, 'restart_loop')
+        self.assertEqual(out['unknown'], [], out)
+        self.assertEqual([x['judged'] for x in out['cycles']], [True] * 10 + [False] * 2, out['cycles'])
+
+    def test_a_watch_short_of_the_units_interval_is_unknown(self):
+        # the start exited 75, the watch ended not healthy 260 s after it
+        self.assertUnknown(judge(fill_run(branch='exit', watch=[(400, False)])), 'short of')
 
     # UNKNOWN
     def test_red_the_store_never_filled_is_unknown(self):
@@ -362,10 +446,6 @@ class Red(unittest.TestCase):
         recs = fill_run(branch='exit', restart={'outcome': 'unknown', 'result': {'pid': '5001', 'detail': 'exited before ready'}},
                         exit_rec={'detail': 'no exit status written'}, relaunches=[])
         self.assertUnknown(judge(recs), 'code was not recorded')
-
-    def test_exit_75_with_no_reason_recorded_is_unknown(self):
-        recs = fill_run(branch='exit', exit_rec=False, relaunches=[])
-        self.assertUnknown(judge(recs), 'no reason')
 
     def test_red_the_cell_past_15_min_of_the_first_full_answer_is_unknown(self):
         recs = fill_run(extra=lambda s: s.verify(FULL_AT + 901 * S))
@@ -417,8 +497,9 @@ CONTROLS = {
                                        checks=dict(CHECKS_PASS, DUR={'verdict': 'FAIL', 'findings': ['lost']})),
     'read_failed': lambda: judge(fill_run(reads={1024: {'outcome': 'unknown'}})),
     'verify_findings': lambda: judge(fill_run(verify1=[{'Class': 'hash', 'Path': '/p', 'Detail': 'bad'}])),
-    'other_exit': lambda: judge(fill_run(branch='exit', exit_rec={'exit_status': 75, 'reason': 'assignment_timeout'}, relaunches=[])),
-    'restart_loop': lambda: judge(fill_run(branch='exit', relaunches=[dict()] * 11)),
+    'other_exit': lambda: judge(fill_run(branch='exit', restart={'outcome': 'unknown', 'result': {'pid': '5001', 'exit_status': 78}},
+                                         exit_rec={'exit_status': 78}, relaunches=[])),
+    'restart_loop': lambda: judge(fill_run(branch='exit', relaunches=[dict()] * 9)),
 }
 
 
@@ -463,6 +544,14 @@ class CLI(unittest.TestCase):
         p, out = self.run_tool(fill_run(), 'fill')
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(out['verdict'], 'PASS')
+        self.assertIn('product ' + 'a' * 40, p.stdout)
+        self.assertIn('runner ' + 'b' * 40, p.stdout)
+
+    def test_the_cadence_and_the_reasons_are_printed(self):
+        p, out = self.run_tool(fill_run(branch='exit'), 'fill')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('start +10.0 s exit +34.0 s status 75 reason assignment_timeout', p.stdout)
+        self.assertIn('NOTE:', p.stdout)
 
     def test_a_red_run_exits_1(self):
         p, out = self.run_tool(fill_run(cuts=[dict(), dict(code=None), dict(), dict()]), 'fill')

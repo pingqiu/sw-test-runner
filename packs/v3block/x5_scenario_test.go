@@ -40,6 +40,27 @@ func TestX5StoreFullScenario(t *testing.T) {
 	if s.Env["gen_pool"] != "v001" || s.Env["weed_volume_max"] != "2" || s.Env["sample_interval_seconds"] != "10" {
 		t.Fatalf("pool %q, store slots %q, sample interval %q", s.Env["gen_pool"], s.Env["weed_volume_max"], s.Env["sample_interval_seconds"])
 	}
+	// The relaunches are watched for the shipped unit's whole
+	// StartLimitIntervalSec (600 s), so a start limit reached is seen.
+	if s.Env["supervise_seconds"] != "600" {
+		t.Errorf("supervise_seconds %q: the watch covers the unit's 600 s interval", s.Env["supervise_seconds"])
+	}
+	// The builds of record: the run header carries the product's and the
+	// runner's commits, saved by the provenance phase before the build.
+	header, saved := false, map[string]bool{}
+	for _, p := range s.Phases {
+		for _, a := range p.Actions {
+			if p.Name == "provenance" && a.SaveAs != "" {
+				saved[a.SaveAs] = true
+			}
+			if a.Action == "v3_run_header" && a.Params["product_sha"] == "{{ product_sha }}" && a.Params["runner_sha"] == "{{ runner_sha }}" {
+				header = true
+			}
+		}
+	}
+	if !header || !saved["product_sha"] || !saved["runner_sha"] {
+		t.Errorf("run header with the builds of record: header %v, saved %v", header, saved)
+	}
 	// The verb each step's sampler waits for.
 	verbOf := map[string][2]string{
 		"v3_op_fill": {"until_complete", "fill"}, "v3_op_cut": {"until_complete", "cut"}, "v3_op_read": {"until_complete", "read"},
