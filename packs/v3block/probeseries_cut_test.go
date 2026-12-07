@@ -13,6 +13,7 @@ import (
 	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
+	"github.com/pingqiu/sw-test-runner/internal/testkit"
 )
 
 // judgeC0 is C0 as the checker (checkers/history_check.py) judges a history
@@ -105,9 +106,22 @@ func probeInvokes(recs []tr.HistoryRecord, vol string) []tr.HistoryRecord {
 func TestProbeSeriesAroundTheCutEndToEnd(t *testing.T) {
 	f := &probeFake{hosts: map[string]string{"v1": "host0", "tgt": "host1"}}
 	actx, path := probeCtx(t, f)
-	probeSecond = 40 * time.Millisecond
+	// 100 ms a series second: a scheduler stall of a few hundred ms stays
+	// inside COVERAGE's 2 x every (2 s here); at 40 ms one ~1 s stall broke
+	// every gap.
+	probeSecond = 100 * time.Millisecond
 	h := actx.History
 	sec := func(x float64) int64 { return int64(x * float64(probeSecond)) }
+	// waitSeries bounds a wait in the series' own seconds, so it scales
+	// with probeSecond (the heal comes about 42 of them after the cut).
+	waitSeries := func(what string, seconds float64, cond func() bool) {
+		t.Helper()
+		ctx, cancel := testkit.Deadline(t, context.Background(), time.Duration(seconds*float64(probeSecond)))
+		defer cancel()
+		if err := testkit.Poll(ctx, 5*time.Millisecond, func(context.Context) (bool, error) { return cond(), nil }); err != nil {
+			t.Fatalf("timed out waiting for %s (%g series seconds): %v", what, seconds, err)
+		}
+	}
 	bound, band, recover := sec(probeFence.boundSeconds), sec(probeFence.bandSeconds), sec(probeFence.recoverSeconds)
 	var mu sync.Mutex
 	fencedFrom, healedAt, fencedN, healing, lastRead := int64(-1), int64(-1), 0, false, int64(-1)
@@ -183,9 +197,9 @@ func TestProbeSeriesAroundTheCutEndToEnd(t *testing.T) {
 	if err := h.Complete(cut, tr.OutcomeOK, map[string]any{"probe": "timeout"}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the heal", func() bool { mu.Lock(); defer mu.Unlock(); return healedAt >= 0 })
+	waitSeries("the heal", 120, func() bool { mu.Lock(); defer mu.Unlock(); return healedAt >= 0 })
 	at := f.minWrites("v1")
-	waitFor(t, "v1 serving after the heal", func() bool { return f.minWrites("v1") >= at+4 })
+	waitSeries("v1 serving after the heal", 120, func() bool { return f.minWrites("v1") >= at+4 })
 	cancel()
 	select {
 	case err := <-done:
