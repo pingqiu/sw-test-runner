@@ -31,17 +31,65 @@ import (
 	"testing"
 )
 
-// readPoint is a cite's own read point, at its start.
-var readPoint = regexp.MustCompile(`^read at product commit ([0-9a-f]{7,40}):\s*`)
+// readPoint is a cite's own read point, at its start: the full commit id.
+var readPoint = regexp.MustCompile(`^read at product commit ([0-9a-f]{40}):\s*`)
 
-// citeReadPoint splits a cite into its own read point ("" when it names
-// none) and the rest of the cite.
-func citeReadPoint(s string) (string, string) {
-	m := readPoint.FindStringSubmatch(s)
-	if m == nil {
-		return "", s
+// readPointLead is how a cite begins declaring a read point, in any form.
+var readPointLead = regexp.MustCompile(`(?i)^\s*read at product commit`)
+
+// parseReadPoint splits a cite into its own read point ("" when it names
+// none) and the rest of the cite. A cite that begins declaring one in any
+// other form than "read at product commit <40-hex>:" is refused: read as a
+// cite without one, it would be checked at the description's pin instead.
+func parseReadPoint(s string) (string, string, error) {
+	if m := readPoint.FindStringSubmatch(s); m != nil {
+		return m[1], s[len(m[0]):], nil
 	}
-	return m[1], s[len(m[0]):]
+	if readPointLead.MatchString(s) {
+		return "", s, fmt.Errorf("a read point declared as %q, not \"read at product commit <40-hex commit>:\"", firstWords(s, 8))
+	}
+	return "", s, nil
+}
+
+// firstWords is s's first n words, for a diagnostic.
+func firstWords(s string, n int) string {
+	f := strings.Fields(s)
+	if len(f) > n {
+		f = f[:n]
+	}
+	return strings.Join(f, " ")
+}
+
+// shortPin is a commit id for a diagnostic: its first 12 characters, or all
+// of a shorter one.
+func shortPin(pin string) string {
+	if len(pin) > 12 {
+		return pin[:12]
+	}
+	return pin
+}
+
+// isRunnerPath says a cite path names this repository's own file.
+func isRunnerPath(path string) bool {
+	for _, d := range runnerDirs {
+		if strings.HasPrefix(path, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// readPointCounter is the line counter of read point sha: in PRODUCT_SRC
+// when it has the commit, else in the seaweedfs repository (mono) under
+// seaweed-block/.
+func readPointCounter(src, mono, root, sha string) (*lineCounter, error) {
+	if exec.Command("git", "-C", src, "cat-file", "-e", sha+"^{commit}").Run() == nil {
+		return &lineCounter{src: src, pin: sha, root: root, cache: map[string]int{}}, nil
+	}
+	if mono != "" && exec.Command("git", "-C", mono, "cat-file", "-e", sha+"^{commit}").Run() == nil {
+		return &lineCounter{src: mono, pin: sha, prefix: "seaweed-block/", root: root, cache: map[string]int{}}, nil
+	}
+	return nil, fmt.Errorf("read point %s is in neither PRODUCT_SRC nor PRODUCT_MONO_SRC (%q)", sha, mono)
 }
 
 type citeRef struct {
@@ -51,7 +99,7 @@ type citeRef struct {
 
 // citeFields are the keys whose values are citations.
 var citeFields = map[string]bool{"cite": true, "side_effect_cite": true, "code_cite": true, "page_read": true,
-	"pinned_by": true, "shared_source": true, "source": true, "page_cite": true}
+	"pinned_by": true, "shared_source": true, "source": true, "page_cite": true, "no_emitter": true}
 
 var (
 	citeToken = regexp.MustCompile(`(?P<path>[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]\.(?:go|md|sh|yaml|yml|json|proto))(?::(?P<r1>\d+(?:-\d+)?))?` +
@@ -264,11 +312,7 @@ func (c *lineCounter) lines(path string) int {
 	}
 	var b []byte
 	var err error
-	runner := false
-	for _, d := range runnerDirs {
-		runner = runner || strings.HasPrefix(path, d)
-	}
-	if runner {
+	if isRunnerPath(path) {
 		b, err = os.ReadFile(filepath.Join(c.root, filepath.FromSlash(path)))
 	} else {
 		b, err = exec.Command("git", "-C", c.src, "show", c.pin+":"+c.prefix+path).Output()
@@ -289,9 +333,9 @@ func (c *lineCounter) check(refs []citeRef) error {
 		n := c.lines(r.path)
 		switch {
 		case n < 0:
-			return fmt.Errorf("%s does not exist at %s", r.path, c.pin[:12])
+			return fmt.Errorf("%s does not exist at %s", r.path, shortPin(c.pin))
 		case r.hi > n:
-			return fmt.Errorf("%s:%d-%d is past its end (%d lines at %s)", r.path, r.lo, r.hi, n, c.pin[:12])
+			return fmt.Errorf("%s:%d-%d is past its end (%d lines at %s)", r.path, r.lo, r.hi, n, shortPin(c.pin))
 		}
 	}
 	return nil
@@ -316,13 +360,9 @@ func TestCitationsAtThePin(t *testing.T) {
 		if pc, ok := points[sha]; ok {
 			return pc, nil
 		}
-		var pc *lineCounter
-		if exec.Command("git", "-C", src, "cat-file", "-e", sha+"^{commit}").Run() == nil {
-			pc = &lineCounter{src: src, pin: sha, root: root, cache: map[string]int{}}
-		} else if mono := os.Getenv("PRODUCT_MONO_SRC"); mono != "" && exec.Command("git", "-C", mono, "cat-file", "-e", sha+"^{commit}").Run() == nil {
-			pc = &lineCounter{src: mono, pin: sha, prefix: "seaweed-block/", root: root, cache: map[string]int{}}
-		} else {
-			return nil, fmt.Errorf("read point %s is in neither PRODUCT_SRC nor PRODUCT_MONO_SRC (%q)", sha, os.Getenv("PRODUCT_MONO_SRC"))
+		pc, err := readPointCounter(src, os.Getenv("PRODUCT_MONO_SRC"), root, sha)
+		if err != nil {
+			return nil, err
 		}
 		points[sha] = pc
 		return pc, nil
@@ -335,8 +375,8 @@ func TestCitationsAtThePin(t *testing.T) {
 	checked := 0
 	for _, k := range keys {
 		cc, s := c, cites[k]
-		var err error
-		if sha, rest := citeReadPoint(s); sha != "" {
+		sha, rest, err := parseReadPoint(s)
+		if err == nil && sha != "" {
 			s = rest
 			cc, err = at(sha)
 		}
@@ -384,8 +424,8 @@ func TestCitationsAtThePin(t *testing.T) {
 func TestCitationsReadPointParse(t *testing.T) {
 	full := "4e37567e568026957dba0d4f225ade9245158013"
 	for s, want := range map[string]string{
-		"read at product commit " + full + ": core/a.go:1":        full,
-		"read at product commit " + full + ":core/a.go:1, :3":     full,
+		"read at product commit " + full + ": core/a.go:1":         full,
+		"read at product commit " + full + ":core/a.go:1, :3":      full,
 		"core/a.go:1 (read at product commit " + full + ": later)": "",
 		"core/a.go:1": "",
 	} {
@@ -399,12 +439,12 @@ func TestCitationsReadPointParse(t *testing.T) {
 	}
 	// Red controls: a malformed leading declaration is refused.
 	for _, s := range []string{
-		"read at product commit 4e37567e5: core/a.go:1",                   // short
+		"read at product commit 4e37567e5: core/a.go:1",                                // short
 		"read at product commit 4E37567E568026957DBA0D4F225ADE9245158013: core/a.go:1", // not lower hex
-		"read at product commit " + full + " core/a.go:1",                // no colon
-		"read at product commit: core/a.go:1",                            // no commit
+		"read at product commit " + full + " core/a.go:1",                              // no colon
+		"read at product commit: core/a.go:1",                                          // no commit
 		"read at product commit zz: core/a.go:1",
-		"Read at product commit " + full + ": core/a.go:1",               // another spelling
+		"Read at product commit " + full + ": core/a.go:1", // another spelling
 	} {
 		if sha, _, err := parseReadPoint(s); err == nil {
 			t.Errorf("red control %q: accepted (read point %q)", s, sha)
@@ -514,6 +554,26 @@ func TestCitationsReadPointRouting(t *testing.T) {
 			if pc.check(one) == nil && global.check(one) != nil && bare.check(one) != nil {
 				discriminating++
 			}
+		}
+	}
+	// Red control: a no_emitter value naming a missing file or a line past
+	// the end, at its read point, is caught.
+	for _, bad := range []string{"core/nonexistent.go:999999", "core/frontend/chunkstore/layout/list_chain.go:999999"} {
+		s := "read at product commit 4e37567e568026957dba0d4f225ade9245158013: " + bad
+		sha, rest, err := parseReadPoint(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err := readPointCounter(src, mono, root, sha)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs, err := parseCite(rest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pc.check(refs) == nil {
+			t.Errorf("red control, a no_emitter reference %q: not caught", bad)
 		}
 	}
 	if discriminating == 0 {

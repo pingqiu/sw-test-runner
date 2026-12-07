@@ -40,6 +40,11 @@ jobs:
           path: product-mono
           fetch-depth: 0
           filter: blob:none
+      - name: fetch every read point the description names, by id (a pull request head may be on no branch)
+        run: |
+          for sha in $(grep -rhoE 'read at product commit [0-9a-f]{40}' packs/v3block/product/ | awk '{print $5}' | sort -u); do
+            git -C product-mono fetch --quiet origin "$sha"
+          done
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25'
