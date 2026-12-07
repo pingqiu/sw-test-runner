@@ -198,6 +198,25 @@ class Red(unittest.TestCase):
         out = judge(run_seed(edit=edit))
         self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
 
+    def test_a_cut_answering_outcome_unknown_in_the_step_is_typed(self):
+        # outcome_unknown is the CLI's documented answer when its caller
+        # window expires after the cut was possibly admitted (exit 3,
+        # recover by poll): the outcome is not known, a typed answer
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'cut', 'v001', 55 * S, outcome='unknown',
+                 result={'code': 'outcome_unknown', 'detail': 'outcome_unknown: cut observation window or explicit deadline expired; id X'},
+                 op='HolderInterface.Commit')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+
+    def test_red_a_cut_answering_an_unlisted_code_is_still_untyped(self):
+        # the control: a code the table does not list still fails L3
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'cut', 'v001', 100 * MS, outcome='unknown',
+                 result={'code': 'no_such_code', 'detail': 'x'}, op='HolderInterface.Commit')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['L3']['verdict'], 'FAIL', out['lines']['L3'])
+
     def test_a_snapshot_delete_answering_not_found_in_the_step_is_typed(self):
         # a name absent at admission is refused not_found and nothing is
         # changed: a typed refusal, not an untyped answer
