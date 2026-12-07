@@ -3,7 +3,7 @@ judged from the run's history alone.
 
 python3 -I overload_judge.py HISTORY.jsonl --step 2x --budgets BUDGETS.json
     [--baseline-history H] [--recovery-from VERB] [--product DIR]
-    [--cell snapshot|capacity]
+    [--cell snapshot|capacity|renewal] [--renewals RECORDS.jsonl]
 
 The cell (default snapshot, the L-8 snapshot storm) names what L4's second
 half reads: snapshot, the delete intent (below); capacity (the L-7 capacity
@@ -174,7 +174,19 @@ import sys
 PASS, FAIL, UNKNOWN = 'PASS', 'FAIL', 'UNKNOWN'
 LINES = ('L1', 'L2', 'L3', 'L4', 'COVERAGE')
 STEPS = ('baseline', '1x', '2x')
-CELLS = ('snapshot', 'capacity')
+CELLS = ('snapshot', 'capacity', 'renewal')
+# The renewal cell (L-3): the step's renewer records (v3renew), one file per
+# step, judged beside the history (renewals are never history records: an
+# invocation is recorded before its command, and the renewer runs on another
+# host, so its records are its own, read as they were written).
+RENEW_VERB = 'renew'
+# Typed renewal refusals no synthetic holder should see (nobody moves,
+# deletes or revokes them, and they renew from their registered host): typed,
+# so L3 passes them, but each means the load broke something; printed by
+# kind in the line, beside the R1 lapse that follows it.
+UNEXPECTED_ON_SYNTHETIC = ('lease_moved', 'lease_deleted', 'lease_identity', 'lease_final')
+RECONNECT_S = 2.4   # #13497 para 1: the link reconnects up to about 2.4 s after blockmaster serves again
+X7_FLOOR_S = 4.6    # GATE-PLAN r3 amendment r3.2: the slow-renewal floor (renewals at the 2 s timeout)
 U5_WINDOW_S = 900            # the capacity cell's window after the first full answer
 FULL_CODE = 'remote_full'    # a cut's typed answer when the store has no writable volume
 # The holder start fix P1 (product PR 13542, open): its merge commit, once
@@ -251,6 +263,11 @@ def combine(fails, unknowns, notes=()):
     if unknowns:
         return line(UNKNOWN, list(unknowns) + list(notes))
     return line(PASS, notes)
+
+
+def merge_line(a, fails, notes):
+    """Line a with more FAIL findings and notes (its verdict can only worsen)."""
+    return line(worst([a['verdict'], FAIL if fails else PASS]), list(a['findings']) + list(fails) + list(notes))
 
 
 def worst(verdicts):
@@ -822,6 +839,9 @@ def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
                     fails.append('recovery of %s %s: probes not ok after the first ok, within %d s: seqs %s' % (vol, verb, RECOVERY_S, bad[:5]))
                 else:
                     notes.append('%s %s ok %.1f s after %s' % (vol, verb, (after[first][1]['mono_ns'] - anchor) / 1e9, what))
+    if cell == 'renewal':
+        notes.append('intent not applicable: the renewal cell judges the probe series only')
+        return combine(fails, unknowns, notes), w
     if cell == 'capacity':
         vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'cut'})
         f, u, n = cut_recovery(recs, anchor, w, what, vols)
@@ -889,6 +909,142 @@ def coverage(recs, lo, w, series, interval):
     return combine([], unknowns, notes)
 
 
+# --- the renewal cell (L-3) ---------------------------------------------------
+
+def read_renewals(lines):
+    """The renewer's records, one JSON object per line."""
+    out = []
+    for n, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        try:
+            r = json.loads(raw)
+        except ValueError as e:
+            raise hc.Malformed('renewals line %d: %s' % (n, e))
+        if not isinstance(r, dict) or not isinstance(r.get('op'), str):
+            raise hc.Malformed('renewals line %d: no op' % n)
+        out.append(r)
+    return out
+
+
+def renewal_span(rs):
+    """(start_ns, stop_ns, count) of the renewer's run: its start record and
+    its stop record (the stop it was told: a fence after it is declared)."""
+    st = [r for r in rs if r['op'] == 'start']
+    sp = [r for r in rs if r['op'] == 'stop']
+    if len(st) != 1 or len(sp) != 1 or sp[0]['start_ns'] < st[0]['start_ns']:
+        raise Unjudged('renewals: %d start and %d stop records, one each in order needed' % (len(st), len(sp)))
+    return st[0]['start_ns'], sp[0]['start_ns'], int(st[0].get('count') or 0)
+
+
+def renewals_of(rs):
+    return [r for r in rs if r['op'] == RENEW_VERB]
+
+
+def renewal_answers(rs, rows, stop):
+    """L3's half on the renewals: every renewal answered ok, or a typed
+    refusal the outcomes table holds for verb renew (a WorkspaceLeaseRefusal
+    detail's kind). No code (a DeadlineExceeded at the 2 s renewal timeout, a
+    refusal without the detail, i.e. OTHER, a transport failure) is a FAIL. A
+    renewal in flight at the renewer's stop and cancelled by it is the stop's."""
+    fails, notes, typed = [], [], {}
+    for r in renewals_of(rs):
+        if r['start_ns'] >= stop:
+            continue
+        code = r.get('code') or ''
+        if code == 'ok':
+            continue
+        if not code:
+            if r.get('grpc_code') == 'Canceled' and r['end_ns'] >= stop:
+                continue
+            fails.append('renew %s epoch %s: answered %s after %.0f ms with no typed refusal (%s): %s' % (
+                r.get('volume'), r.get('epoch'), r.get('grpc_code') or 'nothing', (r['end_ns'] - r['start_ns']) / 1e6,
+                r.get('refusal_kind') or 'no refusal detail', (r.get('error') or '')[:100]))
+            continue
+        if not table_row(rows, RENEW_VERB, code):
+            fails.append('renew %s: code %s is not in the outcomes table for renew' % (r.get('volume'), code))
+            continue
+        typed[code] = typed.get(code, 0) + 1
+    if typed:
+        notes.append('typed renewal refusals: %s' % ', '.join('%s %d' % kv for kv in sorted(typed.items())))
+    odd = {k: v for k, v in typed.items() if k in UNEXPECTED_ON_SYNTHETIC}
+    if odd:
+        notes.append('unexpected on synthetic holders (nobody moves, deletes or revokes them; the load broke something): %s' %
+                     ', '.join('%s %d' % kv for kv in sorted(odd.items())))
+    return fails, notes
+
+
+def r1(rs):
+    """R1: no synthetic lease lapses while blockmaster is up (the overload
+    judge's L2 rule, a holder may not lose its lease without a declared kill,
+    for a lease with no process to exit). When a lease lapses is #13497 para 1:
+    a grant is valid until its renewal's start + valid_for, and a renewal keeps
+    the lease only if its round trip ends before then. A lapse: an ok renewal
+    ending at or after the previous grant's end; the product guard's own fence
+    before the stop; a grant ending before the stop with no later ok renewal.
+    A volume that never held a lease in the step is not exercised (UNKNOWN)."""
+    fails, unknowns, notes = [], [], []
+    try:
+        start, stop, count = renewal_span(rs)
+    except Unjudged as e:
+        return line(UNKNOWN, ['not judged: %s' % e])
+    by = {}
+    for r in renewals_of(rs):
+        by.setdefault(r.get('volume'), []).append(r)
+    fences = {}
+    for r in rs:
+        if r['op'] == 'fence' and not r.get('declared') and r['start_ns'] < stop:
+            fences.setdefault(r.get('volume'), []).append(r)
+    assigned = {r.get('volume') for r in rs if r['op'] == 'assigned'}
+    worst_ = None   # (ns past the grant's end, volume)
+    held = 0
+    vols = sorted(set(by) | assigned | set(fences))
+    for v in vols:
+        until = None
+        for r in sorted(by.get(v, []), key=lambda x: x['start_ns']):
+            if r['start_ns'] >= stop or r.get('code') != 'ok':
+                continue
+            if until is not None and r['end_ns'] >= until:
+                late = r['end_ns'] - until
+                fails.append('lease of %s lapsed: an ok renewal ended %.3f s after the previous grant ended (valid_for anchored at its start)' % (v, late / 1e9))
+                if worst_ is None or late > worst_[0]:
+                    worst_ = (late, v)
+            until = r['start_ns'] + int(r.get('valid_for_ns') or 0)
+        for f in fences.get(v, []):
+            fails.append('lease of %s lapsed: the product guard fenced %.3f s into the step: %s' % (v, (f['start_ns'] - start) / 1e9, (f.get('cause') or '')[:120]))
+        if until is None:
+            unknowns.append('%s held no lease in the step (no ok renewal): not exercised' % v)
+            continue
+        held += 1
+        if until < stop and not fences.get(v):
+            fails.append('lease of %s lapsed: its last grant ended %.3f s before the renewer\'s stop with no later ok renewal' % (v, (stop - until) / 1e9))
+    if count and len(vols) < count:
+        unknowns.append('%d synthetic volumes declared, %d seen in the records: the rest not exercised' % (count, len(vols)))
+    notes.append('%d leases held in the step%s' % (held, '' if worst_ is None else '; the worst lapse %s, %.3f s past its grant' % (worst_[1], worst_[0] / 1e9)))
+    return combine(fails, unknowns, notes)
+
+
+def renewal_observation(rs):
+    """Not a line (it moves no verdict): the round trip of the step's ok
+    renewals, and the restart budget it implies (GATE-PLAN r3 section 8): with
+    validity V and round trip R, V_min = (2/3)(V - R), and a not-serving
+    window S keeps every renewing holder when (2/3)(V_min - S - RECONNECT_S)
+    >= R, i.e. S <= V_min - RECONNECT_S - 1.5 R; printed beside the X7 floor."""
+    oks = [r for r in renewals_of(rs) if r.get('code') == 'ok']
+    if not oks:
+        return {'renewals': len(renewals_of(rs)), 'ok': 0}
+    rtt = sorted(r['end_ns'] - r['start_ns'] for r in oks)
+    valid = sorted(int(r.get('valid_for_ns') or 0) for r in oks)
+    p99 = sc.pct(rtt, 0.99) / 1e9
+    v = valid[len(valid) // 2] / 1e9
+    vmin = (2.0 / 3.0) * (v - p99)
+    return {'renewals': len(renewals_of(rs)), 'ok': len(oks),
+            'rtt_ms': {'p50': round(sc.pct(rtt, 0.50) / 1e6, 3), 'p99': round(p99 * 1e3, 3), 'max': round(rtt[-1] / 1e6, 3)},
+            'valid_for_s_median': round(v, 3),
+            'implied_restart_budget_s': round(vmin - RECONNECT_S - 1.5 * p99, 3),
+            'x7_floor_s': X7_FLOOR_S}
+
+
 # --- observations: busy runs --------------------------------------------------
 
 def busy(recs, lo, hi):
@@ -931,20 +1087,23 @@ def busy(recs, lo, hi):
 
 # --- the judge ---------------------------------------------------------------
 
-def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety, cell='snapshot'):
+def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety, cell='snapshot', renewals=None):
     if step not in STEPS:
         raise ValueError('step %r: one of %s' % (step, ', '.join(STEPS)))
     if cell not in CELLS:
         raise ValueError('cell %r: one of %s' % (cell, ', '.join(CELLS)))
-    applies = not (cell == 'capacity' and step == BASELINE_STEP)
-    names = tuple(n for n in LINES[1:] if applies or n != 'L4') + ((('U5',) if applies else ()) + ('START', 'VERSION') if cell == 'capacity' else ())
+    applies = not (cell in ('capacity', 'renewal') and step == BASELINE_STEP)
+    names = tuple(n for n in LINES[1:] if applies or n != 'L4') + ((('U5',) if applies else ()) + ('START', 'VERSION') if cell == 'capacity' else ()) \
+        + (('R1',) if cell == 'renewal' else ())
     missing = [k for k in BUDGET_KEYS if k not in budgets]
     if missing:
         raise ValueError('budgets lack: ' + ', '.join(missing))
     product_dir = product_dir or DEFAULT_PRODUCT
     out = {'step': step, 'cell': cell, 'lines': {}, 'observations': {}, 'outcomes_row_contradicted': []}
-    if not applies:
+    if not applies and cell == 'capacity':
         out['not_applicable'] = {k: 'the capacity cell\'s baseline step: no fill and no store add (L1-L3 judged)' for k in ('L4', 'U5')}
+    elif not applies:
+        out['not_applicable'] = {'L4': 'the renewal cell\'s baseline step: it measures (L1-L3 and R1 judged)'}
     try:
         recs = hc.read_history(lines)
         out['lines']['L1'] = l1(recs, safety, step)
@@ -969,6 +1128,15 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         starts = {}
         out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'])
+        if cell == 'renewal':
+            if renewals is None:
+                raise Unjudged('the renewal cell needs the step\'s renewer records (--renewals)')
+            rs = read_renewals(renewals)
+            _, stop, _ = renewal_span(rs)
+            f, n = renewal_answers(rs, rows, stop)
+            out['lines']['L3'] = merge_line(out['lines']['L3'], f, n)
+            out['lines']['R1'] = r1(rs)
+            out['observations']['renewal'] = renewal_observation(rs)
         w = hi
         if applies:
             out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
@@ -997,7 +1165,8 @@ def main(argv):
     ap.add_argument('--baseline-history', help='the baseline step\'s history, when it is not in HISTORY')
     ap.add_argument('--recovery-from', help='the verb whose first ok completion in the step starts L4\'s clock (default: the stop record)')
     ap.add_argument('--product', default=DEFAULT_PRODUCT, help='the product description directory (checks.json, outcomes.json)')
-    ap.add_argument('--cell', default='snapshot', help='snapshot (L-8, the default) or capacity (L-7: L4 on the next cut, the U5 line)')
+    ap.add_argument('--cell', default='snapshot', help='snapshot (L-8, the default), capacity (L-7: L4 on the next cut, the U5 line) or renewal (L-3: --renewals, the R1 line)')
+    ap.add_argument('--renewals', help='the renewal cell: the step\'s renewer records (v3renew --out)')
     a = ap.parse_args(argv)
     with open(a.budgets, encoding='utf-8') as f:
         budgets = json.load(f)
@@ -1008,8 +1177,12 @@ def main(argv):
     if a.baseline_history:
         with open(a.baseline_history, encoding='utf-8') as f:
             base = f.read().splitlines()
+    ren = None
+    if a.renewals:
+        with open(a.renewals, encoding='utf-8') as f:
+            ren = f.read().splitlines()
     try:
-        out = judge(lines, a.step, budgets, baseline_lines=base, recovery_from=a.recovery_from, product_dir=a.product, cell=a.cell)
+        out = judge(lines, a.step, budgets, baseline_lines=base, recovery_from=a.recovery_from, product_dir=a.product, cell=a.cell, renewals=ren)
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2

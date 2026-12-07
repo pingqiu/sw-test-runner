@@ -59,6 +59,7 @@ func RegisterPack(r *tr.Registry) {
 	// Typed operations (ops.go): one operator operation on one volume, each
 	// recording invoke and complete in the run's history; they decide nothing.
 	r.RegisterFunc("v3_op_spec", tr.TierDevOps, v3OpSpec)
+	r.RegisterFunc("v3_renew_volumes", tr.TierDevOps, v3RenewVolumes)
 	r.RegisterFunc("v3_history_end", tr.TierBlock, v3HistoryEnd)
 	// The M1 random run (gen.go, genrun.go): proposals through the same typed operations.
 	r.RegisterFunc("v3_gen_run", tr.TierBlock, v3GenRun)

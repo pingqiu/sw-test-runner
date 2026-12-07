@@ -1,0 +1,726 @@
+# L-3, renewal load (tier B), judged by the overload judge's renewal cell
+# (checkers/overload_judge.py --cell renewal --renewals), one judgment per
+# step. CELLS-L3 r1 (ruled 2026-12-07). A SKELETON: lab only, never run on a
+# workstation; it wires the judge's producers.
+#
+# Two hosts. The host runs weed, blockmaster and the few real probe holders
+# (count: v001..v00N, one holder each), M2's setup and teardown, the
+# resource sampler and the probe series. The loader (a second host, so its
+# CPU is not part of the master's latency) runs v3renew: synthetic workspace
+# holders, each a volume of the run's cluster spec placed on its own server
+# id and registered with the loader's address (loader_addr: the address its
+# calls reach the master from; the holder host check admits a renewal only
+# from it), each heartbeating and renewing through the product's own lease
+# guard (volume.NewWorkspaceLeaseGuard and its Run: the schedule, the 2 s
+# renewal timeout and the expiry fence are the product's, pinned by
+# packs/v3block/v3renew_source_test.go).
+#
+# Identity: blockmaster listens on the node network, so under mutual TLS
+# (the product refuses a plaintext control listener off loopback,
+# master.ValidateControlListen): a CA per run, the master's certificate for
+# host_addr and 127.0.0.1, one node certificate per server (the real
+# holders' a-/b- hosts and every synthetic syn-sNNNN, CN = its server id;
+# the synthetic keys are generated on the loader and only their requests
+# signed on the host) and the runner's admin certificate, each in the role
+# file by its fingerprint. auth.RequireNode and the holder host check are
+# both exercised for every synthetic holder. No deviation is declared.
+#
+# The steps (N = synthetic_count_1x):
+#   - baseline: N synthetic holders for baseline_seconds; it measures the
+#     renewal round trip (the observation) and judges L1-L3 and R1; L4 is
+#     not applicable (as L-7's baseline).
+#   - 1x: N holders for step_seconds.
+#   - 2x: 2N holders (synthetic_count_2x) for step_seconds. A departure from
+#     the L rows' "N fixed", ruled: real renewal growth is more holders, and
+#     renewing each lease twice a slot would make a lapse harder exactly
+#     where R1 should be stressed.
+# Each step: v3_load_step start; the step's volumes file (v3_renew_volumes:
+# the first N or 2N of the spec's synthetic holders, one generator for
+# both); v3renew for the step's length, a ledgered process of the loader's
+# run that stops itself; v3_load_step stop; its records collected beside the
+# history (renewals-<step>.jsonl: never history records, the renewer is
+# another host's process). Then the step's end as L-7's: every live real
+# volume's probe lbas read, observed and verified, and a recovery hold.
+# The judge: the history checkers on the whole run, and the overload judge's
+# renewal cell per step (L1, L2, L3 with every renewal answer, L4 on the
+# probe series, R1: no synthetic lease lapses while blockmaster is up).
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed-4.56 -env port_base=20000 -env run_tag=l3a \
+#     -env loader_host=L -env loader_key=KEY -env loader_addr=L_IP -env host_addr=HOST_IP \
+#     -env loader_runner_src=... -env loader_product_src=... \
+#     scenarios/v3block/l3-renewal-load.yaml
+
+name: v3block-l3-renewal-load
+timeout: 3h
+always_timeout: 20m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  # The store's declared version: U5 and the put refused just after the
+  # add were measured on 4.52 and 4.56; this cell runs 4.56.
+  weed_version: "4.56"
+  port_base: "20000"
+  run_tag: ""
+  # The overload judge times recovery and latency: the host alone.
+  exclusive: "true"
+  work_prefix: "/root/l3-run-"
+  # N, the smoke's volume count, and its names (v001..v00N, checked below).
+  count: "4"
+  pool: "v001 v002 v003 v004"
+  # The store (M2's setup; the renewal load writes nothing to it).
+  weed_volume_size_mb: "64"
+  weed_volume_max: "32"
+  # The loader host: how the runner reaches it, the address its calls reach
+  # the master from (the synthetic servers' registered host), its checkouts
+  # (the same product build as the host's: the loader's built HEAD is
+  # compared with the host's before any load) and its run directory.
+  loader_host: ""
+  loader_user: "root"
+  loader_key: ""
+  loader_addr: ""
+  loader_runner_src: ""
+  loader_product_src: ""
+  # The loader's run directory is loader_work_prefix + the run tag,
+  # materialized once in the build phase (save_as loader_dir): the engine
+  # substitutes a variable once, so an env value naming another variable
+  # would reach an exec literally.
+  loader_work_prefix: "/root/l3-load-"
+  # The host's certificates (the M2 ops and holders read tls_dir, resolving
+  # it themselves); execs and transfers name {{ work }}/tls and
+  # {{ loader_dir }}/tls directly.
+  tls_dir: "{{ work }}/tls"
+  # The host's address as the loader reaches it: the loader dials
+  # {{ host_addr }}:{{ master_port }} (v3_run_plan: port_base + 3;
+  # blockmaster listens on every address in this cell, under mutual TLS).
+  host_addr: ""
+  # The synthetic holders: N at baseline and 1x, 2N at 2x (the spec declares
+  # 2N), their control and data ports on loader_addr from synthetic_base_port
+  # (two each, never listened on).
+  synthetic_count_1x: "1000"
+  synthetic_count_2x: "2000"
+  synthetic_base_port: "40000"
+  # The steps' lengths, seconds, and each renewer exec's bound (the length +
+  # its exit wait).
+  baseline_seconds: "600"
+  step_seconds: "900"
+  step_timeout: "20m"
+  # The probe series' floor (its lbas lie at or above it); this cell's load
+  # writes nothing, the floor only keeps the probe lbas the series' own.
+  load_blocks: "2048"
+  # The probe series: its lbas (at or above load_blocks), its period (the
+  # spec's 10 s) and its client (never the load's). The sampler's period.
+  # Both run at most series_cap_seconds.
+  probe_lbas: "3000"
+  probe_every_seconds: "10"
+  probe_client: "probe"
+  sample_seconds: "10"
+  series_cap_seconds: "10800"
+  probe_lead: "60s"
+  recovery_hold: "90s"
+  # The overload judge's budget lines (the scenario's, BUDGET_KEYS).
+  min_samples: "30"
+  rss_mib_max: "128"
+  rss_slope_mib_h_max: "2"
+  host_mem_pct_max: "80"
+  fds_max: "1024"
+  # Each judge step's bound.
+  judge_timeout: "10m"
+  # The history checkers on the whole run.
+  checkers: "C0,C1"
+  chunk_path: "/l3"
+  # The product's chunk collection and replication (its weed layout), given
+  # to the blockmaster and to the store sample: the sample counts only
+  # that layout's writable volumes. 000 is the weed master's default here.
+  chunk_collection: ""
+  chunk_replication: "000"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  count: ["1", "2", "3", "4", "5", "6", "7", "8"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+    loader:
+      host: "{{ loader_host }}"
+      user: "{{ loader_user }}"
+      key: "{{ loader_key }}"
+
+phases:
+  - name: build
+    actions:
+      # Refused before anything is acquired: a pool that is not
+      # v001..v<count>.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.COUNT: "{{ count }}"
+        env.POOL: "{{ pool }}"
+        cmd: |
+          set -eu
+          want=""; for i in $(seq 1 "$COUNT"); do want="$want v00$i"; done
+          [ "$(echo $POOL)" = "$(echo $want)" ] || { echo "pool '$POOL' is not v001..v00$COUNT" >&2; exit 2; }
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ pool }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The loader's run directory, one concrete path for every later action.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: loader_dir
+        env.P: "{{ loader_work_prefix }}"
+        env.T: "{{ run_tag }}"
+        cmd: |
+          set -eu
+          case "$P$T" in /*[!A-Za-z0-9/._-]*|""|*/) echo "loader directory '$P$T' is not an absolute path ending in the run tag" >&2; exit 2 ;; /*) ;; *) echo "loader directory '$P$T' is not absolute" >&2; exit 2 ;; esac
+          [ -n "$T" ] || { echo "run_tag is empty" >&2; exit 2; }
+          echo "$P$T"
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        env.BUDGETS: '{"min_samples": {{ min_samples }}, "rss_mib_max": {{ rss_mib_max }}, "rss_slope_mib_h_max": {{ rss_slope_mib_h_max }}, "host_mem_pct_max": {{ host_mem_pct_max }}, "fds_max": {{ fds_max }}}'
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          printf '%s\n' "$BUDGETS" > "$WORK/budgets.json"
+          python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/budgets.json"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+          d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          cat "$WORK/product.sha"
+      # The loader host: its own run directory and claim (its teardown is its
+      # own), and v3renew built in its product checkout (as v3ctl is built).
+      - action: exec
+        node: loader
+        timeout: 30s
+        save_as: loader_owner
+        env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ loader_dir }}"
+        cmd: bash "$OWN" claim "$WORK"
+      # v3renew: its main.go and the runner's v3renewcore (package line
+      # rewritten to main), built in the loader's product checkout. The exec
+      # prints only the checkout's HEAD, saved for the comparison below.
+      - action: exec
+        node: loader
+        timeout: 20m
+        save_as: loader_built_sha
+        env.SRC: "{{ loader_product_src }}"
+        env.WORK: "{{ loader_dir }}"
+        env.V3RENEW: "{{ loader_runner_src }}/packs/v3block/v3renew/main.go"
+        env.CORE: "{{ loader_runner_src }}/packs/v3block/v3renewcore/core.go"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "loader_product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3RENEW" ] && [ -f "$CORE" ] || { echo "loader_runner_src is not this checkout: $V3RENEW" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          d="$SRC/.runner-v3renew-$$"; mkdir "$d"; tail -n +2 "$V3RENEW" > "$d/main.go"
+          sed 's/^package v3renewcore$/package main/' "$CORE" > "$d/core.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3renew" "./$(basename "$d")") >&2; rm -r "$d"
+          cat "$WORK/product.sha"
+      # The two product builds must be the same: the loader's built HEAD (its
+      # own product.sha, carried back) against the host's, always; neither may
+      # be empty or malformed.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.WORK: "{{ work }}"
+        env.LSHA: "{{ loader_built_sha }}"
+        cmd: |
+          set -eu
+          h=$(cat "$WORK/product.sha"); l=$(echo "$LSHA" | tail -n 1 | tr -d '[:space:]')
+          case "$h:$l" in *[!0-9a-f:]*|:*|*:) echo "product pins unreadable: host '$h' loader '$l'" >&2; exit 2 ;; esac
+          [ "$h" = "$l" ] || { echo "the loader's product $l is not the host's $h: refused before any load" >&2; exit 2; }
+          echo "product pins match: $h"
+      # The certificates (the TLS template's commands: t8-netcut-loss-tls).
+      # 1) On the loader, in a directory acquired new and marked this run's:
+      #    one key and request per synthetic server (CN = syn-sNNNN, the
+      #    generator's names); the keys never leave the loader.
+      - action: exec
+        node: loader
+        timeout: 15m
+        env.LTLS: "{{ loader_dir }}/tls"
+        env.TOK: "{{ loader_owner }}"
+        env.N: "{{ synthetic_count_2x }}"
+        cmd: |
+          set -eu
+          umask 077
+          mkdir -m 700 "$LTLS" || { echo "loader tls dir $LTLS could not be created new: refused, nothing touched" >&2; exit 2; }
+          echo "${TOK:?}" > "$LTLS/.owner"
+          cd "$LTLS"; mkdir csr
+          for k in $(seq 1 "$N"); do
+            n=$(printf 'syn-s%04d' "$k")
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$n" -keyout "$n.key" -out "csr/$n.csr" 2>/dev/null
+          done
+          tar czf csr.tgz -C csr .
+          echo "$N requests"
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/tls/csr.tgz", dest: "{{ work }}/tls-in", name: "csr.tgz"}
+      # 2) On the host, in its own new, marked directory: the run's CA, the
+      #    master's certificate (host_addr, where the loader dials it, and
+      #    127.0.0.1, where the real holders do), the runner's admin
+      #    certificate, a node certificate per real host, and the synthetic
+      #    requests signed; every certificate in the role file by its
+      #    fingerprint. It prints the fingerprints (non-synthetic) and the
+      #    synthetic count.
+      - action: exec
+        node: host
+        timeout: 15m
+        save_as: tls_fingerprints
+        env.TLS: "{{ work }}/tls"
+        env.IN: "{{ work }}/tls-in"
+        env.TOK: "{{ owner }}"
+        env.IP: "{{ host_addr }}"
+        env.POOL: "{{ pool }}"
+        env.N: "{{ synthetic_count_2x }}"
+        cmd: |
+          set -eu
+          umask 077
+          mkdir -m 700 "$TLS" || { echo "tls_dir $TLS could not be created new: refused, nothing touched" >&2; exit 2; }
+          echo "${TOK:?}" > "$TLS/.owner"
+          cd "$TLS"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj "/CN=sw-block CA" -keyout ca.key -out ca.crt 2>/dev/null
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=blockmaster" \
+            -keyout master.key -out master.csr 2>/dev/null
+          printf "subjectAltName=IP:%s,IP:127.0.0.1" "$IP" > master.ext
+          openssl x509 -req -in master.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 \
+            -extfile master.ext -out master.crt 2>/dev/null
+          issue() { # name role: key and certificate here
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" \
+              -keyout "$1.key" -out "$1.csr" 2>/dev/null
+            openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out "$1.crt" 2>/dev/null
+            echo "sha256:$(openssl x509 -in "$1.crt" -outform DER | sha256sum | cut -d' ' -f1) $2 $1" >> roles
+          }
+          issue runner admin
+          for v in $POOL; do issue "a-$v" node; issue "b-$v" node; done
+          mkdir syn; tar xzf "$IN/csr.tgz" -C syn
+          got=0
+          for c in syn/*.csr; do
+            n=$(basename "$c" .csr)
+            case "$n" in syn-s[0-9][0-9][0-9][0-9]) ;; *) echo "unexpected request $n" >&2; exit 2 ;; esac
+            openssl x509 -req -in "$c" -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out "syn/$n.crt" 2>/dev/null
+            echo "sha256:$(openssl x509 -in "syn/$n.crt" -outform DER | sha256sum | cut -d' ' -f1) node $n" >> roles
+            got=$((got + 1))
+          done
+          [ "$got" = "$N" ] || { echo "$got synthetic requests, $N expected" >&2; exit 1; }
+          cp ca.crt syn/ && rm -f syn/*.csr && tar czf "$IN/syn-certs.tgz" -C syn .
+          chmod 600 ./*.key
+          for k in ./*.key; do [ "$(stat -c %a "$k")" = 600 ] || { echo "$k is not mode 0600" >&2; exit 1; }; done
+          fp=""; for c in ./*.crt; do n=$(basename "$c" .crt); fp="$fp $n=sha256:$(openssl x509 -in "$c" -outform DER | sha256sum | cut -d' ' -f1)"; done
+          echo $fp synthetic=$got
+      # 3) The synthetic certificates and the CA back to the loader; each
+      #    synthetic server must have its certificate beside its key.
+      - {action: upload_path, node: loader, path: "{{ work }}/tls-in/syn-certs.tgz", dest: "{{ loader_dir }}/tls/syn-certs.tgz"}
+      - action: exec
+        node: loader
+        timeout: 5m
+        env.LTLS: "{{ loader_dir }}/tls"
+        env.N: "{{ synthetic_count_2x }}"
+        cmd: |
+          set -eu
+          cd "$LTLS" && tar xzf syn-certs.tgz && [ -s ca.crt ]
+          for k in $(seq 1 "$N"); do
+            n=$(printf 'syn-s%04d' "$k")
+            [ -s "$n.crt" ] && [ -s "$n.key" ] && [ "$(stat -c %a "$n.key")" = 600 ] || { echo "$n: certificate or key missing, or the key not 0600" >&2; exit 1; }
+          done
+          echo "$N synthetic certificates in place"
+
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        env.VMAX: "{{ weed_volume_max }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$VMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/l3-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+      - {action: v3_weed_version, node: host, weed: "{{ weed }}", declared: "{{ weed_version }}"}
+
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ pool }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+        synthetic_count: "{{ synthetic_count_2x }}"
+        synthetic_addr: "{{ loader_addr }}"
+        synthetic_base_port: "{{ synthetic_base_port }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.TLS: "{{ work }}/tls"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        env.CC: "{{ chunk_collection }}"
+        env.CR: "{{ chunk_replication }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          # On every address, under mutual TLS (docs/operator-guide.md
+          # "Authenticate the control API": the four flags and --audit-log).
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 0.0.0.0:$MP \
+            --tls-cert "$TLS/master.crt" --tls-key "$TLS/master.key" --tls-client-ca "$TLS/ca.crt" \
+            --role-file "$TLS/roles" --audit-log "$WORK/log/audit.jsonl" \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            --chunk-collection "$CC" --chunk-replication "$CR"
+
+  # Every live volume created and attached (v00k when count >= k).
+  - name: volumes
+    actions:
+      - {action: v3_op_create, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_attach, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_create, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: v3_op_attach, node: host, volume: v008, when: {var: count, in: ["8"]}}
+
+  # The sampler and the probe series, beside every step until series-stop.
+  - name: series-start
+    actions:
+      - action: v3_background
+        node: host
+        mode: start
+        name: sampler
+        run: v3_sample_resources
+        volumes: "{{ pool }}"
+        master: "{{ master }}"
+        weed_master: "127.0.0.1:{{ weed_master_port }}"
+        store_dir: "{{ work }}/weed/v"
+        store_collection: "{{ chunk_collection }}"
+        store_replication: "{{ chunk_replication }}"
+        interval_seconds: "{{ sample_seconds }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - action: v3_background
+        node: host
+        mode: start
+        name: probes
+        run: v3_probe_series
+        volumes: "{{ pool }}"
+        lbas: "{{ probe_lbas }}"
+        load_blocks: "{{ load_blocks }}"
+        every_seconds: "{{ probe_every_seconds }}"
+        probe_client: "{{ probe_client }}"
+        duration_seconds: "{{ series_cap_seconds }}"
+      - {action: sleep, node: host, duration: "{{ probe_lead }}"}
+
+  - name: step-baseline
+    actions:
+      - {action: v3_load_step, node: host, step: baseline, edge: start, crash: none}
+      - action: v3_renew_volumes
+        node: loader
+        synthetic_count: "{{ synthetic_count_2x }}"
+        synthetic_addr: "{{ loader_addr }}"
+        synthetic_base_port: "{{ synthetic_base_port }}"
+        count: "{{ synthetic_count_1x }}"
+        path: "{{ loader_dir }}/volumes-baseline.txt"
+      # The renewer, a ledgered process of the loader's run, for the step's
+      # whole length: it stops itself (--duration) and its exit status is the
+      # launcher's own record; a step it did not finish fails here.
+      - action: exec
+        node: loader
+        timeout: "{{ step_timeout }}"
+        env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ loader_owner }}"
+        env.WORK: "{{ loader_dir }}"
+        env.MASTER: "{{ host_addr }}:{{ master_port }}"
+        env.LTLS: "{{ loader_dir }}/tls"
+        env.STEP: "baseline"
+        env.SECS: "{{ baseline_seconds }}"
+        cmd: |
+          set -eu
+          out="$WORK/renewals-$STEP.jsonl"; rm -f "$out"
+          pid=$(bash "$OWN" spawn "$WORK" "$TOK" "renewer-$STEP" -- "$WORK/bin/v3renew" --master "$MASTER" \
+            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --tls-dir "$LTLS" --duration "${SECS}s" | tail -n 1)
+          case "$pid" in *[!0-9]*|"") echo "renewer-$STEP: no pid from the launcher ($pid)" >&2; exit 1 ;; esac
+          f="$WORK/log/renewer-$STEP.$pid.exit"; end=$(( $(date +%s) + SECS + 120 ))
+          while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
+          read -r st _ < "$f"; [ "$st" = 0 ] || { echo "renewer-$STEP exited $st (see $WORK/log/renewer-$STEP.log)" >&2; exit 1; }
+      - {action: v3_load_step, node: host, step: baseline, edge: stop}
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/renewals-baseline.jsonl", name: "renewals-baseline.jsonl"}
+  - name: step-baseline-end
+    actions: &step_end
+      - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v001, when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v002, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v002, when: {var: count, in: ["2", "3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v003, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v003, when: {var: count, in: ["3", "4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v004, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v004, when: {var: count, in: ["4", "5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v005, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v005, when: {var: count, in: ["5", "6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v006, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v006, when: {var: count, in: ["6", "7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v007, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_observe, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_verify, node: host, volume: v007, when: {var: count, in: ["7", "8"]}}
+      - {action: v3_op_read, node: host, volume: v008, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["8"]}}
+      - {action: v3_op_observe, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: v3_op_verify, node: host, volume: v008, when: {var: count, in: ["8"]}}
+      - {action: sleep, node: host, duration: "{{ recovery_hold }}"}
+
+  - name: step-1x
+    actions:
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
+      - action: v3_renew_volumes
+        node: loader
+        synthetic_count: "{{ synthetic_count_2x }}"
+        synthetic_addr: "{{ loader_addr }}"
+        synthetic_base_port: "{{ synthetic_base_port }}"
+        count: "{{ synthetic_count_1x }}"
+        path: "{{ loader_dir }}/volumes-1x.txt"
+      # The renewer, a ledgered process of the loader's run, for the step's
+      # whole length: it stops itself (--duration) and its exit status is the
+      # launcher's own record; a step it did not finish fails here.
+      - action: exec
+        node: loader
+        timeout: "{{ step_timeout }}"
+        env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ loader_owner }}"
+        env.WORK: "{{ loader_dir }}"
+        env.MASTER: "{{ host_addr }}:{{ master_port }}"
+        env.LTLS: "{{ loader_dir }}/tls"
+        env.STEP: "1x"
+        env.SECS: "{{ step_seconds }}"
+        cmd: |
+          set -eu
+          out="$WORK/renewals-$STEP.jsonl"; rm -f "$out"
+          pid=$(bash "$OWN" spawn "$WORK" "$TOK" "renewer-$STEP" -- "$WORK/bin/v3renew" --master "$MASTER" \
+            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --tls-dir "$LTLS" --duration "${SECS}s" | tail -n 1)
+          case "$pid" in *[!0-9]*|"") echo "renewer-$STEP: no pid from the launcher ($pid)" >&2; exit 1 ;; esac
+          f="$WORK/log/renewer-$STEP.$pid.exit"; end=$(( $(date +%s) + SECS + 120 ))
+          while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
+          read -r st _ < "$f"; [ "$st" = 0 ] || { echo "renewer-$STEP exited $st (see $WORK/log/renewer-$STEP.log)" >&2; exit 1; }
+      - {action: v3_load_step, node: host, step: 1x, edge: stop}
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/renewals-1x.jsonl", name: "renewals-1x.jsonl"}
+  - name: step-1x-end
+    actions: *step_end
+
+  - name: step-2x
+    actions:
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
+      - action: v3_renew_volumes
+        node: loader
+        synthetic_count: "{{ synthetic_count_2x }}"
+        synthetic_addr: "{{ loader_addr }}"
+        synthetic_base_port: "{{ synthetic_base_port }}"
+        count: "{{ synthetic_count_2x }}"
+        path: "{{ loader_dir }}/volumes-2x.txt"
+      # The renewer, a ledgered process of the loader's run, for the step's
+      # whole length: it stops itself (--duration) and its exit status is the
+      # launcher's own record; a step it did not finish fails here.
+      - action: exec
+        node: loader
+        timeout: "{{ step_timeout }}"
+        env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ loader_owner }}"
+        env.WORK: "{{ loader_dir }}"
+        env.MASTER: "{{ host_addr }}:{{ master_port }}"
+        env.LTLS: "{{ loader_dir }}/tls"
+        env.STEP: "2x"
+        env.SECS: "{{ step_seconds }}"
+        cmd: |
+          set -eu
+          out="$WORK/renewals-$STEP.jsonl"; rm -f "$out"
+          pid=$(bash "$OWN" spawn "$WORK" "$TOK" "renewer-$STEP" -- "$WORK/bin/v3renew" --master "$MASTER" \
+            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --tls-dir "$LTLS" --duration "${SECS}s" | tail -n 1)
+          case "$pid" in *[!0-9]*|"") echo "renewer-$STEP: no pid from the launcher ($pid)" >&2; exit 1 ;; esac
+          f="$WORK/log/renewer-$STEP.$pid.exit"; end=$(( $(date +%s) + SECS + 120 ))
+          while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
+          read -r st _ < "$f"; [ "$st" = 0 ] || { echo "renewer-$STEP exited $st (see $WORK/log/renewer-$STEP.log)" >&2; exit 1; }
+      - {action: v3_load_step, node: host, step: 2x, edge: stop}
+      - {action: collect_path, node: loader, path: "{{ loader_dir }}/renewals-2x.jsonl", name: "renewals-2x.jsonl"}
+  - name: step-2x-end
+    actions: *step_end
+
+  - name: series-stop
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes}
+      - {action: v3_background, node: host, mode: stop, name: sampler}
+
+  # The series first (a run that failed between their start and stop),
+  # then only what this run acquired.
+  - name: teardown
+    always: true
+    actions:
+      - {action: v3_background, node: host, mode: stop, name: probes, if_started: "true"}
+      - {action: v3_background, node: host, mode: stop, name: sampler, if_started: "true"}
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+      - action: exec
+        node: loader
+        timeout: 3m
+        env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ loader_owner }}"
+        env.WORK: "{{ loader_dir }}"
+        # The run's NQN prefix: run-scoped, as teardown requires; the loader
+        # has no NVMe controllers, so it matches none there.
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  # The history closed, then judged: the history checkers on the whole run,
+  # and the overload judge's renewal cell on baseline, 1x and 2x (each its own
+  # verdict file; exit 0 PASS, 1 FAIL, 3 UNKNOWN).
+      # Every key of the run removed, only from the directories this run
+      # acquired (their .owner mark is this run's token); certificates and
+      # the role file stay. Refused if any key is left.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.TLS: "{{ work }}/tls"
+        env.TOK: "{{ owner }}"
+        cmd: |
+          set -u
+          [ -d "${TLS:?}" ] || exit 0
+          if [ ! -f "$TLS/.owner" ] || [ "$(cat "$TLS/.owner")" != "${TOK:?}" ]; then
+            echo "tls_dir $TLS is not this run's (no .owner with its token): left unchanged" >&2; exit 0
+          fi
+          rm -f -- "${TLS:?}"/*.key
+          ! ls "${TLS:?}"/*.key >/dev/null 2>&1 || { echo "a key is left in $TLS" >&2; exit 1; }
+      - action: exec
+        node: loader
+        timeout: 2m
+        env.TLS: "{{ loader_dir }}/tls"
+        env.TOK: "{{ loader_owner }}"
+        cmd: |
+          set -u
+          [ -d "${TLS:?}" ] || exit 0
+          if [ ! -f "$TLS/.owner" ] || [ "$(cat "$TLS/.owner")" != "${TOK:?}" ]; then
+            echo "loader tls dir $TLS is not this run's (no .owner with its token): left unchanged" >&2; exit 0
+          fi
+          find "${TLS:?}" -maxdepth 1 -name '*.key' -delete
+          [ -z "$(find "${TLS:?}" -maxdepth 1 -name '*.key' -print -quit)" ] || { echo "a key is left in $TLS" >&2; exit 1; }
+
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: collect_path
+        node: loader
+        path: "{{ loader_dir }}/log"
+        name: "loader-logs"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.OUT: "{{ artifacts_dir }}/checks.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step baseline --cell renewal --renewals "$OUT/renewals-baseline.jsonl" --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-baseline.json"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 1x --cell renewal --renewals "$OUT/renewals-1x.jsonl" --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-1x.json"
+      - action: exec
+        node: host
+        timeout: "{{ judge_timeout }}"
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.WORK: "{{ work }}"
+        env.OUT: "{{ artifacts_dir }}"
+        env.JUDGE: "{{ runner_src }}/checkers/overload_judge.py"
+        env.PRODUCT: "{{ runner_src }}/packs/v3block/product"
+        cmd: python3 -I "$JUDGE" "$HIST" --step 2x --cell renewal --renewals "$OUT/renewals-2x.jsonl" --budgets "$WORK/budgets.json" --product "$PRODUCT" > "$OUT/overload-2x.json"
