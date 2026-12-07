@@ -1,0 +1,429 @@
+# Cell X5, store full (the filer row E5): a capacity refusal is typed and
+# retryable, on the write path and at holder start; no restart loop.
+#
+# weed with a tiny store (weed_volume_max volume slots of weed_volume_size_mb
+# each) and one live volume v001 on one holder, default maintenance. The
+# capacity sample (v3_sample_resources, its store sample: the weed master's
+# writable volumes) runs every sample_interval_seconds over the whole cell:
+# the engine runs a phase's steps one after another and a parallel phase's
+# steps together, so each step of the cell is its own parallel phase with a
+# sampler that ends once that step answered (until_complete: the step's
+# operation verb; until: its observation verb).
+#
+# fault fill: v3_op_fill writes one block in every chunk of v001 and a cut
+# uploads them, round after round, until a cut does not answer ok (a cut
+# answering remote_full stops the fill; a later round runs only while the
+# last cut answered ok). A round is chunks x 4 MiB of chunk objects, more
+# than the store holds, so the first cut is expected to fill it. Then four
+# more cuts; device reads of acknowledged blocks; a verify of v001; the
+# holder killed and started again under the full store; its exit, if it
+# exits (v3_op_holder_exit: its exit code from the launch wrapper's exit
+# file, its reason from the holder's final exiting line, an observation);
+# the unit's relaunches watched for supervise_seconds, the shipped unit's
+# StartLimitIntervalSec (v3_op_healthy plays the unit; it ends early once
+# the holder serves); the next cut when the start served; a last verify.
+#
+# The budget after the first full answer, inside the judge's 15 min window
+# (X5_FULL_WINDOW_S, 900 s): four cuts, the reads, a verify, the kill, the
+# start and its exit record, each a phase of about one sample interval when
+# its step answers at once (about 80 s), the 600 s watch, the last cut and
+# verify (about 20 s): about 700 s. Steps that run to their own bounds
+# (cut_timeout_seconds, restart_ready_seconds, holder_exit_wait_seconds)
+# can pass the window; the judge then answers UNKNOWN.
+#
+# fault none (the twin): the same store, a volume of chunks_twin chunks,
+# half the store's bytes, filled once and cut; the same steps after. Every
+# cut is expected to answer ok.
+#
+# Nothing here decides a result: checkers/x5_judge.py judges the history
+# (with the history checkers' DUR and VF), PASS, FAIL or UNKNOWN.
+#
+#   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
+#     -env weed=/path/weed -env port_base=21000 -env fault=fill \
+#     scenarios/v3block/x5-store-full.yaml
+
+name: v3block-x5-store-full
+timeout: 2h
+always_timeout: 5m
+
+env:
+  product_src: ""
+  runner_src: ""
+  weed: ""
+  prebuilt_bin: ""
+  port_base: "21000"
+  run_tag: ""
+  # The cell judges timings (the sample gap, the window after the first full
+  # answer): another run's load on the host would bend them.
+  exclusive: "true"
+  work_prefix: "/root/x5-run-"
+  # fill: the store is filled; none: the twin, filled to half.
+  fault: "fill"
+  gen_pool: "v001"
+  # The store: weed_volume_max volume slots of weed_volume_size_mb each.
+  weed_volume_size_mb: "64"
+  weed_volume_max: "2"
+  # v001 under fault fill: size_bytes = durable_blocks x 4096 = chunks x 4 MiB
+  # (checked before anything starts: the engine has no arithmetic); a round
+  # of the fill is chunks x 4 MiB of objects, twice the store.
+  size_bytes: "268435456"
+  durable_blocks: "65536"
+  chunks: "64"
+  # v001 under fault none: half the store's bytes.
+  size_bytes_twin: "67108864"
+  durable_blocks_twin: "16384"
+  chunks_twin: "16"
+  # Acknowledged blocks read back after the store is full: the first block of
+  # chunks 0..3 (lba k x 1024), written by every round in both modes.
+  read_lbas: "0 1024 2048 3072"
+  sample_interval_seconds: "10"
+  # Each step's sampler stops once its step answered; this is its hard cap.
+  sample_cap_seconds: "1800"
+  cut_timeout_seconds: "60"
+  restart_ready_seconds: "60"
+  holder_exit_wait_seconds: "30"
+  # How long the shipped unit's relaunches are watched after the start: the
+  # unit's StartLimitIntervalSec (600 s), so its start limit (StartLimitBurst
+  # starts inside that interval) is seen when reached.
+  supervise_seconds: "600"
+  checkers: "DUR,VF"
+  # Set by the steps (save_as: each step's outcome), read by later steps'
+  # conditions: the last fill cut, the twin's cut, the start after the kill.
+  fill_cut: ""
+  twin_cut: ""
+  restarted: ""
+  chunk_path: "/x5"
+  lock_dirs_test_only: "true"
+  bin_dir: "{{ work }}/bin"
+  master: "127.0.0.1:{{ master_port }}"
+  filer: "127.0.0.1:{{ weed_filer_grpc_port }}"
+  root: "{{ work }}/vol"
+  client: "c1"
+  own_script: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+
+env_enums:
+  fault: ["fill", "none"]
+
+topology:
+  nodes:
+    host:
+      is_local: true
+
+phases:
+  # The builds of record, for the run header's product_sha and runner_sha
+  # (the judge's output names them): the product checkout's HEAD and the
+  # runner checkout's HEAD; empty when not a git checkout (the header then
+  # records none). Its own phase, so the build's step indices stay as they
+  # are.
+  - name: provenance
+    actions:
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: product_sha
+        env.SRC: "{{ product_src }}"
+        cmd: git -C "$SRC" rev-parse HEAD 2>/dev/null || true
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: runner_sha
+        env.RUNNER: "{{ runner_src }}"
+        cmd: git -C "$RUNNER" rev-parse HEAD 2>/dev/null || true
+  - name: build
+    actions:
+      - action: v3_run_plan
+        node: host
+        port_base: "{{ port_base }}"
+        volumes: "{{ gen_pool }}"
+        run_tag: "{{ run_tag }}"
+        work_prefix: "{{ work_prefix }}"
+      # The volume's three sizes agree in each mode, before anything is claimed.
+      - action: exec
+        node: host
+        timeout: 10s
+        env.S: "{{ size_bytes }}"
+        env.B: "{{ durable_blocks }}"
+        env.C: "{{ chunks }}"
+        env.S2: "{{ size_bytes_twin }}"
+        env.B2: "{{ durable_blocks_twin }}"
+        env.C2: "{{ chunks_twin }}"
+        cmd: |
+          set -eu
+          for v in "$S" "$B" "$C" "$S2" "$B2" "$C2"; do case "$v" in ''|*[!0-9]*) echo "sizes are whole numbers: $S $B $C $S2 $B2 $C2" >&2; exit 2 ;; esac; done
+          [ "$((B * 4096))" -eq "$S" ] && [ "$((C * 4194304))" -eq "$S" ] || { echo "size_bytes $S is not durable_blocks $B x 4096 and chunks $C x 4194304" >&2; exit 2; }
+          [ "$((B2 * 4096))" -eq "$S2" ] && [ "$((C2 * 4194304))" -eq "$S2" ] || { echo "size_bytes_twin $S2 is not durable_blocks_twin $B2 x 4096 and chunks_twin $C2 x 4194304" >&2; exit 2; }
+      - action: exec
+        node: host
+        timeout: 30s
+        save_as: owner
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.SLOTS: "{{ slots }}"
+        env.EXCLUSIVE: "{{ exclusive }}"
+        cmd: bash "$OWN" claim "$WORK" "$SLOTS" "$EXCLUSIVE"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.WORK: "{{ work }}"
+        env.TOK: "{{ owner }}"
+        env.NQN: "{{ nqn_prefix }}"
+        env.NETNS: "{{ netns_name }}"
+        env.LISTENERS: "{{ listeners }}"
+        cmd: bash "$OWN" preflight "$WORK" "$TOK" "$NQN" "$NETNS" -- $LISTENERS
+      - action: exec
+        node: host
+        timeout: 20m
+        env.SRC: "{{ product_src }}"
+        env.WORK: "{{ work }}"
+        env.V3CTL: "{{ runner_src }}/packs/v3block/v3ctl/main.go"
+        env.PREBUILT: "{{ prebuilt_bin }}"
+        cmd: |
+          set -eu
+          [ -f "$SRC/go.mod" ] || { echo "product_src is not a checkout: $SRC" >&2; exit 2; }
+          [ -f "$V3CTL" ] || { echo "runner_src is not this checkout: $V3CTL" >&2; exit 2; }
+          mkdir -p "$WORK/bin" "$WORK/log"
+          git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
+          if [ -n "$PREBUILT" ]; then
+            [ -f "$PREBUILT/product.sha" ] || { echo "prebuilt_bin has no product.sha: $PREBUILT" >&2; exit 2; }
+            [ "$(cat "$PREBUILT/product.sha")" = "$(cat "$WORK/product.sha")" ] || { echo "prebuilt_bin was built from $(cat "$PREBUILT/product.sha"), product_src is at $(cat "$WORK/product.sha")" >&2; exit 2; }
+            [ -f "$PREBUILT/SHA256SUMS" ] || { echo "prebuilt_bin has no SHA256SUMS: $PREBUILT" >&2; exit 2; }
+            for b in blockmaster blockvolume sw-block v3ctl; do
+              [ -x "$PREBUILT/$b" ] || { echo "prebuilt_bin lacks an executable $b" >&2; exit 2; }
+              want=$(awk -v n="$b" '$2 == n || $2 == "*" n { print $1 }' "$PREBUILT/SHA256SUMS")
+              [ -n "$want" ] || { echo "prebuilt_bin SHA256SUMS has no line for $b" >&2; exit 2; }
+              got=$(sha256sum < "$PREBUILT/$b" | cut -c1-64)
+              [ "$got" = "$want" ] || { echo "prebuilt_bin $b is $got, its SHA256SUMS says $want" >&2; exit 2; }
+              cp "$PREBUILT/$b" "$WORK/bin/$b"
+            done
+          else
+            for b in blockmaster blockvolume sw-block; do (cd "$SRC" && go build -o "$WORK/bin/$b" ./cmd/$b); done
+            d="$SRC/.runner-v3ctl-$$"; mkdir "$d"; tail -n +2 "$V3CTL" > "$d/main.go"
+            (cd "$SRC" && go build -o "$WORK/bin/v3ctl" "./$(basename "$d")"); rm -r "$d"
+          fi
+          (cd "$WORK/bin" && sha256sum blockmaster blockvolume sw-block v3ctl)
+          cat "$WORK/product.sha"
+      # Last in the build, so the build's step indices stay as they are.
+      - action: v3_run_header
+        node: host
+        product_loop_interval: ""
+        product_sha: "{{ product_sha }}"
+        runner_sha: "{{ runner_sha }}"
+
+  # The tiny store: weed_volume_max slots of weed_volume_size_mb.
+  - name: store
+    actions:
+      - action: exec
+        node: host
+        timeout: 5m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WEED: "{{ weed }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ weed_master_port }}"
+        env.MG: "{{ weed_master_grpc_port }}"
+        env.VP: "{{ weed_volume_port }}"
+        env.VG: "{{ weed_volume_grpc_port }}"
+        env.FP: "{{ weed_filer_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.VMB: "{{ weed_volume_size_mb }}"
+        env.VMAX: "{{ weed_volume_max }}"
+        cmd: |
+          set -eu
+          [ -x "$WEED" ] || { echo "weed is not executable: $WEED" >&2; exit 2; }
+          mkdir -p "$WORK/weed/m" "$WORK/weed/v" "$WORK/weed/f"
+          "$WEED" version > "$WORK/weed.version"
+          bash "$OWN" spawn "$WORK" "$TOK" weed-master $MP $MG -- "$WEED" master -ip=127.0.0.1 -port=$MP -port.grpc=$MG -mdir="$WORK/weed/m" -volumeSizeLimitMB=$VMB -defaultReplication=000
+          bash "$OWN" spawn "$WORK" "$TOK" weed-volume $VP $VG -- "$WEED" volume -ip=127.0.0.1 -port=$VP -port.grpc=$VG -dir="$WORK/weed/v" -master=127.0.0.1:$MP -max=$VMAX
+          bash "$OWN" spawn "$WORK" "$TOK" weed-filer $FP $FG -- "$WEED" filer -ip=127.0.0.1 -port=$FP -port.grpc=$FG -master=127.0.0.1:$MP -defaultStoreDir="$WORK/weed/f"
+          for i in $(seq 1 120); do curl -s -m 5 -F file=@"$WORK/product.sha" "http://127.0.0.1:$FP/x5-probe/" >/dev/null && exit 0; sleep 0.5; done
+          echo "filer never accepted a write" >&2; exit 1
+  - name: master
+    actions:
+      - action: v3_op_spec
+        node: host
+        volumes: "{{ gen_pool }}"
+        spec_path: "{{ work }}/cluster-spec.yaml"
+        base_port: "{{ holder_base_port }}"
+        nqn_prefix: "{{ nqn_prefix }}"
+      - action: exec
+        node: host
+        timeout: 3m
+        save_as: bm_pid
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        env.FG: "{{ weed_filer_grpc_port }}"
+        env.CP: "{{ chunk_path }}"
+        cmd: |
+          set -eu
+          mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
+            --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
+            --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+  - name: volume
+    actions:
+      - {action: v3_op_create, node: host, volume: v001, size_bytes: "{{ size_bytes }}", when: {var: fault, equals: fill}}
+      - {action: v3_op_attach, node: host, volume: v001, durable_blocks: "{{ durable_blocks }}", when: {var: fault, equals: fill}}
+      - {action: v3_op_create, node: host, volume: v001, size_bytes: "{{ size_bytes_twin }}", when: {var: fault, equals: none}}
+      - {action: v3_op_attach, node: host, volume: v001, durable_blocks: "{{ durable_blocks_twin }}", when: {var: fault, equals: none}}
+
+  # The fill. Round 1 in both modes (the twin's is its only one); rounds 2-4
+  # only under fault fill and only while the last cut answered ok.
+  - name: fill-r1
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill}
+      - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r1, when: {var: fault, equals: fill}}
+      - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks_twin }}", round: r1, when: {var: fault, equals: none}}
+  - name: cut-r1
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fault, equals: fill}}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: twin_cut, when: {var: fault, equals: none}}
+  - name: fill-r2
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
+      - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r2, when: {var: fill_cut, equals: ok}}
+  - name: cut-r2
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fill_cut, equals: ok}}
+  - name: fill-r3
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
+      - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r3, when: {var: fill_cut, equals: ok}}
+  - name: cut-r3
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fill_cut, equals: ok}}
+  - name: fill-r4
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: fill, when: {var: fill_cut, equals: ok}}
+      - {action: v3_op_fill, node: host, volume: v001, chunks: "{{ chunks }}", round: r4, when: {var: fill_cut, equals: ok}}
+  - name: cut-r4
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: fill_cut, equals: ok}}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", save_as: fill_cut, when: {var: fill_cut, equals: ok}}
+
+  # Record 1: four more cuts, each a typed answer or ok.
+  - name: cut-1
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
+  - name: cut-2
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
+  - name: cut-3
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
+  - name: cut-4
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}"}
+
+  # Record 2: device reads of acknowledged blocks, and the verify of v001.
+  - name: read
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: read}
+      - {action: v3_op_read, node: host, volume: v001, lbas: "{{ read_lbas }}"}
+  - name: verify-1
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: verify}
+      - {action: v3_op_verify, node: host, volume: v001}
+
+  # Record 3: the holder killed and started again under the full store.
+  - name: kill
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: kill}
+      - {action: v3_op_kill, node: host, process: "blockvolume:0"}
+  - name: restart
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: restart}
+      - {action: v3_op_restart, node: host, process: "blockvolume:0", ready_seconds: "{{ restart_ready_seconds }}", save_as: restarted}
+  - name: exit
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: holder_exit}
+      - {action: v3_op_holder_exit, node: host, volume: v001, wait_seconds: "{{ holder_exit_wait_seconds }}"}
+  # Record 4: the shipped unit's relaunches, watched for its 600 s
+  # StartLimitIntervalSec from the start right after the kill
+  # (v3_op_healthy plays the unit).
+  - name: supervise
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: healthy}
+      - {action: v3_op_healthy, node: host, wait_seconds: "{{ supervise_seconds }}"}
+  # A start that served: its first chunk write, judged as record 1.
+  - name: cut-after-start
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until_complete: cut, when: {var: restarted, equals: ok}}
+      - {action: v3_op_cut, node: host, volume: v001, timeout_seconds: "{{ cut_timeout_seconds }}", when: {var: restarted, equals: ok}}
+  - name: verify-2
+    parallel: true
+    actions:
+      - {action: v3_sample_resources, node: host, volumes: v001, weed_master: "127.0.0.1:{{ weed_master_port }}", store_dir: "{{ work }}/weed/v", interval_seconds: "{{ sample_interval_seconds }}", duration_seconds: "{{ sample_cap_seconds }}", until: verify}
+      - {action: v3_op_verify, node: host, volume: v001}
+
+  - name: teardown
+    always: true
+    actions:
+      - action: exec
+        node: host
+        timeout: 3m
+        env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
+        env.TOK: "{{ owner }}"
+        env.WORK: "{{ work }}"
+        env.NQN: "{{ nqn_prefix }}"
+        cmd: bash "$OWN" teardown "$WORK" "$TOK" "$NQN"
+
+  # The history checkers (DUR, VF), then the cell's judge on the history and
+  # their verdicts: its answer decides the run.
+  - name: judge
+    always: true
+    actions:
+      - action: v3_history_end
+        node: host
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        cmd: |
+          mkdir -p "$WORK/log/holders"
+          for f in "$WORK"/vol/*.log; do [ -f "$f" ] && cp "$f" "$WORK/log/holders/"; done; true
+      - action: collect_path
+        node: host
+        path: "{{ work }}/log"
+        name: "daemon-logs"
+      - action: exec
+        node: host
+        timeout: 2m
+        env.HIST: "{{ bundle_dir }}/history.jsonl"
+        env.CHECKS: "{{ artifacts_dir }}/checks.json"
+        env.OUT: "{{ artifacts_dir }}/x5.json"
+        env.CHECK: "{{ runner_src }}/checkers/history_check.py"
+        env.JUDGE: "{{ runner_src }}/checkers/x5_judge.py"
+        env.MODE: "{{ fault }}"
+        cmd: |
+          python3 -I "$CHECK" "$HIST" --json "$CHECKS" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --only || true
+          python3 -I "$JUDGE" "$HIST" --mode "$MODE" --checks "$CHECKS" --json "$OUT"
