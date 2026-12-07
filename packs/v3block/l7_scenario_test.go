@@ -392,3 +392,34 @@ func TestL7BaselineSizedForTheLatencyReference(t *testing.T) {
 		t.Errorf("the baseline uploads up to %.0f MiB, more than half the %.0f MiB store: 1x would start full", upload, store)
 	}
 }
+
+// The L scenarios' default port_base keeps the run's whole port plan (the
+// block from port_base, the gRPC ports at port_base+10000..+10002) below
+// 32768, the start of Linux's stock ip_local_port_range: the ownership
+// preflight refuses any listener inside that range, so a default above it
+// refuses the run on a stock host before anything starts (first smoke,
+// port_base 24000: gRPC port 34000 refused).
+func TestLScenariosPortPlanBelowTheStockEphemeralRange(t *testing.T) {
+	for _, path := range []string{l7Scenario, l8Scenario} {
+		s, err := tr.ParseFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb, err := strconv.Atoi(s.Env["port_base"])
+		if err != nil {
+			t.Fatalf("%s: port_base %q", path, s.Env["port_base"])
+		}
+		if pb+10002 >= 32768 {
+			t.Errorf("%s: port_base %d puts the gRPC ports at %d..%d, inside the stock ip_local_port_range 32768-60999", path, pb, pb+10000, pb+10002)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := regexp.MustCompile(`-env port_base=([0-9]+)`).FindSubmatch(raw); m != nil {
+			if n, _ := strconv.Atoi(string(m[1])); n+10002 >= 32768 {
+				t.Errorf("%s: the example command's port_base %d is inside the stock range too", path, n)
+			}
+		}
+	}
+}
