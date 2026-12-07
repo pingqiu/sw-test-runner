@@ -39,8 +39,10 @@ package v3block
 // for, its interval, duration and budget), then ends when every verb of
 // until has been recorded after it started (a cursor into the history: each record decoded once) (the soak's generator and session write gen_coverage and
 // session_end at their normal end: the engine's parallel phase waits for
-// all its actions and never stops one), else at duration_seconds, its hard
-// cap. The duration bounds every read, and each sweep has a work budget
+// all its actions and never stops one), and the completion of an operation
+// of every verb of until_complete (a phase that pairs the sampler with one
+// typed operation: it ends after that operation answered), else at
+// duration_seconds, its hard cap. The duration bounds every read, and each sweep has a work budget
 // (sweep_budget_seconds, at most and by default the interval), checked
 // between sources: a source not reached within it is recorded unread, with
 // why; a read still running at it is cancelled and credits nothing; ticks
@@ -86,6 +88,7 @@ package v3block
 //
 // Params: duration_seconds (required), interval_seconds (60),
 // sweep_budget_seconds (the interval), until (verbs, space separated),
+// until_complete (operation verbs, space separated),
 // volumes (default: the cluster spec's names), master (the master's
 // address; default the master var), master_name (blockmaster),
 // authority_dirs (default WORK/master/authority WORK/master/lifecycle).
@@ -179,6 +182,7 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
 	until := strings.Fields(get("until"))
+	untilComplete := strings.Fields(get("until_complete"))
 	s := &sampler{actx: actx, node: node, ledger: work + "/owned", filer: filer, chunkPath: chunkPath, names: names, byServer: byServer,
 		client: get("client"), slots: newSlotMap(), cur: names, master: get("master"), masterName: get("master_name"), authorityDirs: strings.Fields(get("authority_dirs")),
 		weedMaster: get("weed_master"), storeDir: get("store_dir")}
@@ -205,10 +209,15 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 	// is what the end detection reads, the same boundary as RG's scope.
 	token := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
 	watch := newSampleWatch(sessionHistorySize(actx.History), until)
+	watch.completes(untilComplete)
 	watch.startToken = token
+	startRes := map[string]any{"until": until, "interval_seconds": interval, "duration_seconds": duration, "sweep_budget_seconds": budget,
+		"start_token": token}
+	if len(untilComplete) > 0 {
+		startRes["until_complete"] = untilComplete
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_start",
-		Result: map[string]any{"until": until, "interval_seconds": interval, "duration_seconds": duration, "sweep_budget_seconds": budget,
-			"start_token": token}}); err != nil {
+		Result: startRes}); err != nil {
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
 	if sampleStarted != nil {
@@ -250,7 +259,7 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		if sampleTicked != nil {
 			sampleTicked(n)
 		}
-		if len(until) > 0 && watch.poll(actx.History.Path()) {
+		if (len(until) > 0 || len(untilComplete) > 0) && watch.poll(actx.History.Path()) {
 			stoppedBy = "until"
 			break
 		}
@@ -267,6 +276,9 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 		"sweep_budget_seconds": budget, "sweeps_overran": overran, "skipped_ticks": skipped,
 		"sweep_total_ns": sweepTotal.Nanoseconds(), "sweep_max_ns": sweepMax.Nanoseconds(), "end_detection_records_read": watch.read,
 		"start_token": token}
+	if len(untilComplete) > 0 {
+		res["until_complete"] = untilComplete
+	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: s.client, Verb: "resource_sampling_end", Result: res}); err != nil {
 		return nil, fmt.Errorf("v3_sample_resources: %w", err)
 	}
@@ -281,7 +293,9 @@ func v3SampleResources(ctx context.Context, actx *tr.ActionContext, act tr.Actio
 type sampleWatch struct {
 	offset int64
 	want   map[string]bool
-	read   int // records decoded, in all
+	// wantDone are the operation verbs whose completion is still awaited.
+	wantDone map[string]bool
+	read     int // records decoded, in all
 	// startToken, when set, is the start record's token: records before
 	// that record (from offset on) are read past, not counted. startVerb is
 	// that record's verb ("": resource_sampling_start; the probe series
@@ -299,10 +313,21 @@ func newSampleWatch(from int64, verbs []string) *sampleWatch {
 	return w
 }
 
+// completes adds operation verbs whose completion (a complete record of
+// that verb after the start) the watch also waits for.
+func (w *sampleWatch) completes(verbs []string) {
+	for _, v := range verbs {
+		if w.wantDone == nil {
+			w.wantDone = map[string]bool{}
+		}
+		w.wantDone[v] = true
+	}
+}
+
 // poll reads the complete records written since the last poll and says
 // whether every verb has been seen.
 func (w *sampleWatch) poll(path string) bool {
-	if len(w.want) == 0 {
+	if len(w.want) == 0 && len(w.wantDone) == 0 {
 		return true
 	}
 	f, err := os.Open(path)
@@ -314,7 +339,7 @@ func (w *sampleWatch) poll(path string) bool {
 		return false
 	}
 	r := bufio.NewReaderSize(f, 1<<20)
-	for len(w.want) > 0 {
+	for len(w.want)+len(w.wantDone) > 0 {
 		line, err := r.ReadBytes('\n')
 		if err != nil {
 			break // the end, or a last line not yet complete: left for the next poll
@@ -322,7 +347,7 @@ func (w *sampleWatch) poll(path string) bool {
 		w.offset += int64(len(line))
 		w.read++
 		var rec tr.HistoryRecord
-		if json.Unmarshal(line, &rec) != nil || rec.Kind != tr.HistoryObserve {
+		if json.Unmarshal(line, &rec) != nil || (rec.Kind != tr.HistoryObserve && rec.Kind != tr.HistoryComplete) {
 			continue
 		}
 		if w.startToken != "" && !w.started {
@@ -330,12 +355,16 @@ func (w *sampleWatch) poll(path string) bool {
 			if verb == "" {
 				verb = "resource_sampling_start"
 			}
-			w.started = rec.Verb == verb && rec.Result["start_token"] == w.startToken
+			w.started = rec.Kind == tr.HistoryObserve && rec.Verb == verb && rec.Result["start_token"] == w.startToken
+			continue
+		}
+		if rec.Kind == tr.HistoryComplete {
+			delete(w.wantDone, rec.Verb)
 			continue
 		}
 		delete(w.want, rec.Verb)
 	}
-	return len(w.want) == 0
+	return len(w.want) == 0 && len(w.wantDone) == 0
 }
 
 type sampler struct {
