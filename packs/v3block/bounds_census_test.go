@@ -833,13 +833,41 @@ func scriptBounds(t *testing.T) map[string]string {
 	return out
 }
 
+// checkerConsts are the checkers' named time bounds the census covers: a
+// module constant NAME = <number> in seconds (the checkers' text is not
+// scanned as a whole: its messages and formulas are not bounds).
+var checkerConsts = []struct{ file, name string }{
+	// The runner's unit-emulation launch allowance: a relaunch begun later
+	// than this after it was due is the runner's lateness (C6 coverage).
+	{"history_check.py", "UNIT_LAUNCH_ALLOWANCE_S"},
+}
+
+// checkerBounds lists checkerConsts' values, as "<n>s", by file and name; a
+// constant that is not found fails.
+func checkerBounds(t *testing.T) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, c := range checkerConsts {
+		raw, err := os.ReadFile(filepath.Join("../../checkers", c.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(`(?m)^` + c.name + ` = ([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$`).FindStringSubmatch(string(raw))
+		if m == nil {
+			t.Fatalf("checkers/%s: no constant %s = <seconds>", c.file, c.name)
+		}
+		out[c.file+": "+c.name] = m[1] + "s"
+	}
+	return out
+}
+
 // sourceBounds is every bound the census covers, by id: the product actions,
 // the v3block scenarios, the pack's Go (with subpackages) and the box and
 // driver scripts.
 func sourceBounds(t *testing.T) map[string]string {
 	t.Helper()
 	all := map[string]string{}
-	for _, part := range []map[string]string{actionBounds(t), scenarioBounds(t), goBounds(t), scriptBounds(t)} {
+	for _, part := range []map[string]string{actionBounds(t), scenarioBounds(t), goBounds(t), scriptBounds(t), checkerBounds(t)} {
 		for k, v := range part {
 			if _, dup := all[k]; dup {
 				t.Fatalf("bound id %q found twice", k)

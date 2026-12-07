@@ -805,6 +805,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "expect_rows.go: intentBusyBound const intentBusyBound",
+    "value": "3",
+    "basis": "unmeasured"
+  },
+  {
     "id": "faults.go: (opEnv).healthy 500 * time.Millisecond",
     "value": "500ms",
     "basis": "unmeasured"
@@ -2350,6 +2355,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak-24h.yaml: env workspace_max_clock_skew unclassified 20s",
+    "value": "20",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env workspace_ttl unclassified 30s",
+    "value": "30",
+    "basis": "unmeasured"
+  },
+  {
     "id": "soak-24h.yaml: judge[1] exec timeout",
     "value": "2m",
     "basis": "unmeasured"
@@ -3687,6 +3702,11 @@
   {
     "id": "volset.go: waitServing 250 * time.Millisecond",
     "value": "250ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "history_check.py: UNIT_LAUNCH_ALLOWANCE_S",
+    "value": "2s",
     "basis": "unmeasured"
   }
 ]
