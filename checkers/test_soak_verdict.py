@@ -24,6 +24,8 @@ TABLE = {'rows': [
     {'id': 'test.any', 'action': ['write', 'delete', 'snapshot'], 'expect': 'ok|not_ok', 'codes': [], 'env': [], 'facts': []},
     {'id': 'write.attached', 'action': ['write'], 'expect': 'ok', 'codes': [], 'env': ['remote_full'], 'facts': []},
     {'id': 'snapdel.free', 'action': ['snapshot_delete'], 'expect': 'ok', 'codes': [], 'env': ['layout_busy', 'queue_full'], 'facts': []},
+    {'id': 'snapshot.under_cap', 'action': ['snapshot'], 'expect': 'ok', 'codes': [], 'env': ['layout_busy', 'cut_stalled'],
+     'facts': []},
     {'id': 'create.fresh', 'action': ['create'], 'expect': 'ok', 'codes': [], 'env': ['remote_unavailable'], 'facts': []},
     {'id': 'neg.delete_attached', 'action': ['delete'], 'expect': 'refused', 'codes': ['not_admitted'], 'env': [], 'facts': []},
     {'id': 'neg.eleventh_snapshot', 'action': ['snapshot'], 'expect': 'refused', 'codes': ['snapshot_limit'], 'env': [],
@@ -506,6 +508,49 @@ class V2EnvBounds(unittest.TestCase):
         r.op('write', 'v01', {'lba': 3}, 'refused', {'code': 'remote_full'}, 500 + 700, row='write.attached')
         v = r.judge()
         self.assertEqual(v['conditions']['V2']['rows']['fail'], 1, v['conditions']['V2'])
+
+
+def snap(r, at, outcome, result, request='rq-1', volume='v02'):
+    return r.op('snapshot', volume, {'request': request}, outcome, result, at, opname='SnapshotRemoval.Commit',
+                row='snapshot.under_cap')
+
+
+class V2CutStalled(unittest.TestCase):
+    """cut_stalled is env only when the same request id settles it (R4);
+    an env class with no stated bound is refused by the table check."""
+
+    def test_green_cut_stalled_settled_by_the_same_request_is_inside(self):
+        r = Run()
+        snap(r, 500, 'unknown', {'code': 'cut_stalled'})
+        snap(r, 530, 'ok', {})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_cut_stalled_never_settled_is_unknown_naming_it(self):
+        r = Run()
+        snap(r, 500, 'unknown', {'code': 'cut_stalled'})
+        snap(r, 530, 'ok', {}, request='rq-2')         # another request id does not settle it
+        snap(r, 560, 'ok', {}, volume='v03')           # nor the same id on another volume
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('cut_stalled not settled by its request id', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 0)
+
+    def test_red_an_ok_before_the_stall_does_not_settle_it(self):
+        r = Run()
+        snap(r, 470, 'ok', {})
+        snap(r, 500, 'unknown', {'code': 'cut_stalled'})
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+
+    def test_red_a_row_with_an_unbounded_env_class_is_invalid(self):
+        r = Run()
+        r.table = {'rows': TABLE['rows'] + [{'id': 'odd.env', 'action': ['read'], 'expect': 'ok', 'codes': [],
+                                              'env': ['disk_slow'], 'facts': []}]}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('env class disk_slow has no bound', text(v))
 
 
 class V2Facts(unittest.TestCase):
