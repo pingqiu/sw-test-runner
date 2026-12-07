@@ -145,11 +145,12 @@ def fill_run(branch='served', cuts=None, reads=None, verify1=(), next_cut=None, 
     round's content, a clean verify, the kill at 130 s, the start after it
     at 140 s (served: ok, then its first cut remote_full; exit: unknown with
     exit 75, the holder's exit record 75 assignment_timeout, three unit
-    relaunches each after an exit 75, the watch ending not healthy at 750 s,
-    past the unit's 600 s interval from the start), a last clean verify.
+    relaunches each after an exit 75, the last launched at 219 s, the watch
+    ending not healthy at 830 s, past the unit's 600 s interval from that
+    last start), a last clean verify.
     Samples every 10 s, writable 2 until the full answer, then 0."""
     s = Seed()
-    last = 770 * S
+    last = 850 * S
     if header is not None:
         s.observe(S // 4, 'run_header', dict(header))
     s.sampling(0, last, writable=writable or (lambda t: 2 if t < FULL_AT else 0), skip=skip or (lambda t: False))
@@ -174,9 +175,9 @@ def fill_run(branch='served', cuts=None, reads=None, verify1=(), next_cut=None, 
             s.holder_exit(152 * S, **(exit_rec or {'exit_status': 75, 'reason': 'assignment_timeout', 'log': '/w/vol/a.1.log'}))
         for k, rl in enumerate(relaunches if relaunches is not None else [dict()] * 3):
             s.relaunch((170 + 25 * k) * S, str(5001 + k), **rl)
-        for t, healthy in (watch or [(750, False)]):
+        for t, healthy in (watch or [(830, False)]):
             s.observe(t * S, 'healthy', {'healthy': healthy, 'holders': [], 'not_serving': [] if healthy else [VOL]})
-    s.verify((760 if branch == 'exit' else 410) * S)
+    s.verify((840 if branch == 'exit' else 410) * S)
     if extra:
         extra(s)
     if end_at is not None:
@@ -289,8 +290,8 @@ class Green(unittest.TestCase):
         self.assertTrue(all(x['judged'] for x in c), c)
 
     def test_nine_starts_inside_the_interval_are_not_a_loop(self):
-        # the start and eight unit relaunches inside 600 s
-        out = judge(fill_run(branch='exit', relaunches=[dict()] * 8))
+        # the start and eight unit relaunches inside 600 s, the last serving
+        out = judge(fill_run(branch='exit', relaunches=[dict()] * 8, watch=[(400, True)]))
         self.assertEqual(out['verdict'], 'PASS', out)
 
     def test_a_relaunch_that_serves_ends_the_watch(self):
@@ -409,10 +410,36 @@ class Red(unittest.TestCase):
         self.assertFails(out, 'restart_loop')
         self.assertEqual(out['unknown'], [], out)
         self.assertEqual([x['judged'] for x in out['cycles']], [True] * 10 + [False] * 2, out['cycles'])
+        # the emulated unit kept relaunching where systemd would have stopped
+        dev = [n for n in out['notes'] if 'emulation deviation' in n]
+        self.assertEqual(len(dev), 1, out['notes'])
+        self.assertIn('2 relaunches', dev[0])
+        self.assertIn('+258.0 s', dev[0])    # the tenth start: 170 + 25 * 8 - 1 - 130 (the kill)
+
+    def test_red_the_limit_reached_only_with_late_launches_is_a_runner_defect(self):
+        # nine relaunches, the fifth launched 5 s past its due time (the
+        # allowance is 2 s): ten starts inside 600 s only with it counted
+        rl = [dict()] * 4 + [dict(late_s=5.0)] + [dict()] * 4
+        out = judge(fill_run(branch='exit', relaunches=rl))
+        self.assertNotIn('restart_loop', rules(out), out)
+        self.assertUnknown(out, 'runner defect')
 
     def test_a_watch_short_of_the_units_interval_is_unknown(self):
         # the start exited 75, the watch ended not healthy 260 s after it
         self.assertUnknown(judge(fill_run(branch='exit', watch=[(400, False)])), 'short of')
+
+    def test_red_the_watch_counts_from_the_last_start(self):
+        # The start at +0 (140 s), relaunches launched at +590 s and +610 s
+        # (a burst at a 20 s cadence under way), the watch ending not
+        # healthy at +620 s: 620 s after the first start, 10 s after the
+        # last. The unit's limit counts any 600 s window: not ruled out.
+        def burst(s):
+            s.relaunch(731 * S, '5001')
+            s.relaunch(751 * S, '5002')
+        out = judge(fill_run(branch='exit', relaunches=[], watch=[(760, False)], extra=burst))
+        self.assertNotIn('restart_loop', rules(out), out)
+        self.assertUnknown(out, 'short of')
+        self.assertTrue(any('after the last start' in u for u in out['unknown']), out['unknown'])
 
     # UNKNOWN
     def test_red_the_store_never_filled_is_unknown(self):
