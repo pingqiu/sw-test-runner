@@ -64,9 +64,9 @@
 # namespace's address, and the NVMe and status ports are never in the cut
 # table (only the groups' relay ports and their holders' data and ctrl
 # ports are), so a cut volume's probe write is answered inside the cut
-# until its fence: answers before the fence are judged by C0/C1 (L1),
-# answers past it by the judge's FENCE line (NH's V1 on the step's cut
-# set), never marked not exercised.
+# until its fence: answers before the fence are judged by C0/C1 (the
+# judge's L1, on the probe view), answers past it by the judge's FENCE
+# line (NH's V1 on the step's cut set), never marked not exercised.
 #
 # DEVIATIONS (declared; the run header records the first): the holder-host
 # identity check (INV-AUTH-HOLDER-IDENTITY-001) is not exercised, host 0 is
@@ -162,7 +162,14 @@ env:
   host_mem_pct_max: "80"
   fds_max: "1024"
   judge_timeout: "10m"
-  checkers: "C0,C1"
+  # The history checkers on the whole run: C0's structural subset (every
+  # invoke completed, no fault left applied, a fault operation not ok is a
+  # runner failure). The history is concurrent, so C0's refusal rule and C1
+  # are written not applicable (the judge step names the precondition): the
+  # data, and the fenced probes' not_ok / recovering declarations, are the
+  # overload judge's L1 (C0 and C1 on the probe view), the load's answers
+  # its L3.
+  checkers: "C0S"
   chunk_path: "/l6"
   chunk_collection: ""
   chunk_replication: "000"
@@ -538,7 +545,8 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+        env.NA: "concurrent history: one-at-a-time precondition"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"

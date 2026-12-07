@@ -17,7 +17,7 @@ const lPrecondition = "concurrent history: one-at-a-time precondition"
 // L3. The flags are the ones the Python controls run.
 func TestLScenariosJudgeTheWholeHistoryStructurally(t *testing.T) {
 	want := `--checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"`
-	for _, path := range []string{l7Scenario, l8Scenario} {
+	for _, path := range []string{l6Scenario, l7Scenario, l8Scenario} {
 		s, err := tr.ParseFile(path)
 		if err != nil {
 			t.Fatal(err)
