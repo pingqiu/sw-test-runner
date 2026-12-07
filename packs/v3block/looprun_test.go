@@ -104,7 +104,8 @@ func TestLoopRunSoakOverTheBlockHandlers(t *testing.T) {
 }
 
 // The soak scenario is M2's setup and teardown with phase soak running
-// v3_loop_run, judged by the checkers that need no model.
+// v3_loop_run, judged by the checkers that need no model; its master phase
+// adds the serving wait.
 func TestSoakScenarioIsM2SetupWithTheLoop(t *testing.T) {
 	m2, err := tr.ParseFile(m2Scenario)
 	if err != nil {
@@ -130,6 +131,12 @@ func TestSoakScenarioIsM2SetupWithTheLoop(t *testing.T) {
 				}
 				if strings.HasSuffix(a.Params["env.CHECK"], "/checkers/history_check.py") && sc == s {
 					judge = a.Params["cmd"]
+				}
+				// The soak waits until blockmaster serves (listening is
+				// not serving); M2 does not yet. That one step is the
+				// only difference allowed, and only in its exact form.
+				if sc == s && p.Name == "master" && strings.TrimSpace(a.Params["cmd"]) == servingWaitCmd {
+					continue
 				}
 				if p.Name != skip {
 					out = append(out, p.Name+"/"+a.Action)

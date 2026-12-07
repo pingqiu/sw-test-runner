@@ -373,6 +373,32 @@ phases:
           # Each group's way to it: its own owned relay on the veth's root end (single host only).
           bash "$OWN" spawn "$WORK" "$TOK" relay-master $RPA -- python3 -I "$RELAY" $IP $RPA 127.0.0.1 $MP
           bash "$OWN" spawn "$WORK" "$TOK" relay-master-b $RPB -- python3 -I "$RELAY" $IP $RPB 127.0.0.1 $MP
+      # Listening is not serving: blockmaster accepts connections before it
+      # answers (its startup census, the spec's load). Wait, bounded, until
+      # it answers: v3ctl resolve of a volume not created yet answers refused
+      # (NotFound, exit 1) once it serves; a transport failure is unknown
+      # (exit 3) and is retried.
+      - action: exec
+        node: host
+        timeout: 4m
+        env.WORK: "{{ work }}"
+        env.MP: "{{ master_port }}"
+        # The wait's bound, seconds: checked before each call, each call
+        # clamped to the time left (at most 10 s), an answer after it refused.
+        env.BOUND: "180"
+        cmd: |
+          set -u
+          end=$(( $(date +%s) + BOUND ))
+          while :; do
+            left=$(( end - $(date +%s) ))
+            [ "$left" -gt 0 ] || { echo "blockmaster did not answer within $BOUND s: $(tail -c 300 "$WORK/log/serve-wait.json" 2>/dev/null)" >&2; exit 1; }
+            call=$left; [ "$call" -gt 10 ] && call=10
+            "$WORK/bin/v3ctl" resolve --master 127.0.0.1:$MP --volume v001 --timeout "${call}s" > "$WORK/log/serve-wait.json" 2>&1; rc=$?
+            [ "$(date +%s)" -lt "$end" ] || { echo "blockmaster answered (exit $rc) after the $BOUND s bound: refused" >&2; exit 1; }
+            case $rc in 0|1) echo "blockmaster serves (v3ctl resolve exit $rc)"; exit 0 ;; esac
+            left=$(( end - $(date +%s) )); pause=2; [ "$left" -lt "$pause" ] && pause=$left
+            [ "$pause" -gt 0 ] && sleep "$pause"
+          done
       # The cluster's format level as the master answers it, before any
       # create (recorded), then the refusal unless it is format_level (1).
       - {action: v3_op_format_level, node: host}
