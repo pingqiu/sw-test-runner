@@ -85,6 +85,9 @@ type History struct {
 	// guards are the named flags a driver keeps on this history (Guard):
 	// owned by it, they end with it.
 	guards map[string]*atomic.Int32
+	// tokens are the named one-holder tokens a driver keeps on this
+	// history (Token): owned by it, they end with it.
+	tokens map[string]chan struct{}
 }
 
 // Guard is the history's own flag of that name, created on first use: a
@@ -103,6 +106,25 @@ func (h *History) Guard(name string) *atomic.Int32 {
 		h.guards[name] = g
 	}
 	return g
+}
+
+// Token is the history's own one-holder token of that name, created on
+// first use: a buffered channel of one slot. Sending takes it (a select
+// with ctx.Done() makes the wait cancellable), receiving gives it back.
+// Like Guard it lives in the History, so nothing outside keeps a History
+// alive after it is closed and dropped.
+func (h *History) Token(name string) chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.tokens == nil {
+		h.tokens = map[string]chan struct{}{}
+	}
+	t := h.tokens[name]
+	if t == nil {
+		t = make(chan struct{}, 1)
+		h.tokens[name] = t
+	}
+	return t
 }
 
 // OnInvoke sets f to be called with each invocation the history records,
