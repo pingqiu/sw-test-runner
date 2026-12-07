@@ -39,7 +39,8 @@ func addedLines(diff []byte) map[int]bool {
 func rawAPI(pkg, name string) string {
 	switch pkg {
 	case "time":
-		if name == "Sleep" || name == "After" || name == "AfterFunc" {
+		switch name {
+		case "Sleep", "After", "AfterFunc", "NewTimer", "NewTicker", "Tick":
 			return pkg + "." + name
 		}
 	case "context":
@@ -86,8 +87,32 @@ func violations(path string, src []byte, added map[int]bool) ([]string, error) {
 			}
 		}
 	}
+	// A select bounds only its communication, not receives in its body
+	// or in expressions evaluated before the select picks a case.
+	selectReceives := make(map[*ast.UnaryExpr]bool)
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch v := n.(type) {
+		case *ast.SelectStmt:
+			if len(v.Body.List) == 0 {
+				report(v, "empty select")
+			}
+		case *ast.CommClause:
+			var expr ast.Expr
+			switch comm := v.Comm.(type) {
+			case *ast.ExprStmt:
+				expr = comm.X
+			case *ast.AssignStmt:
+				if len(comm.Rhs) == 1 {
+					expr = comm.Rhs[0]
+				}
+			}
+			if recv, ok := ast.Unparen(expr).(*ast.UnaryExpr); ok && recv.Op == token.ARROW {
+				selectReceives[recv] = true
+			}
+		case *ast.UnaryExpr:
+			if v.Op == token.ARROW && !selectReceives[v] {
+				report(v, "channel receive outside select communication")
+			}
 		case *ast.CallExpr:
 			switch fun := v.Fun.(type) {
 			case *ast.SelectorExpr:
@@ -132,6 +157,23 @@ func git(args ...string) ([]byte, error) {
 	return out, nil
 }
 
+func isTestCode(path string) bool {
+	if strings.HasSuffix(path, "_test.go") {
+		return true
+	}
+	if !strings.HasSuffix(path, ".go") || strings.HasPrefix(path, "internal/testkit/") {
+		return false
+	}
+	parts := strings.Split(path, "/")
+	for _, part := range parts[:len(parts)-1] {
+		switch part {
+		case "fixtures", "testhelpers", "testutil", "testutils", "testkit":
+			return true
+		}
+	}
+	return false
+}
+
 func check(base, head string) error {
 	merge, err := git("merge-base", "--all", base, head)
 	if err != nil {
@@ -142,13 +184,13 @@ func check(base, head string) error {
 		return fmt.Errorf("expected one merge base, found %d", len(bases))
 	}
 	diffArgs := []string{"diff", "--no-renames", "--no-ext-diff", "--no-textconv"}
-	names, err := git(append(diffArgs, "--name-only", "--diff-filter=AMT", "-z", bases[0], head, "--", "*_test.go")...)
+	names, err := git(append(diffArgs, "--name-only", "--diff-filter=AMT", "-z", bases[0], head, "--", "*.go")...)
 	if err != nil {
 		return err
 	}
 	failed := false
 	for _, path := range strings.Split(string(names), "\x00") {
-		if path == "" {
+		if !isTestCode(path) {
 			continue
 		}
 		diff, err := git(append(diffArgs, "--text", "--unified=0", bases[0], head, "--", ":(literal)"+path)...)

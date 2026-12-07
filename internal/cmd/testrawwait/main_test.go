@@ -37,3 +37,73 @@ func TestHunkTracksNewLinesOnly(t *testing.T) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 }
+func TestTimerConstructorsAreRawWaits(t *testing.T) {
+	for _, name := range []string{"NewTimer", "NewTicker", "Tick"} {
+		src := []byte("package p\nimport clock \"time\"\nfunc f() { clock." + name + "(0) }\n")
+		got, err := violations("x_test.go", src, map[int]bool{3: true})
+		if want := []string{"x_test.go:3: time." + name}; err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: got %v, %v, want %v", name, got, err, want)
+		}
+	}
+}
+
+func TestOnlySelectCommunicationMayReceive(t *testing.T) {
+	src := []byte(`package p
+func f(ch chan int, done chan struct{}, other chan chan int) {
+ <-ch
+ select {}
+ select {
+ case value := (<-ch):
+   _ = value
+   <-ch
+ case <-done:
+ }
+ select {
+ case <-<-other:
+ case <-done:
+ }
+}
+`)
+	added := map[int]bool{}
+	for i := 3; i <= 14; i++ {
+		added[i] = true
+	}
+	got, err := violations("x_test.go", src, added)
+	want := []string{"x_test.go:3: channel receive outside select communication", "x_test.go:4: empty select", "x_test.go:8: channel receive outside select communication", "x_test.go:12: channel receive outside select communication"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, %v, want %v", got, err, want)
+	}
+}
+func TestTestCodePaths(t *testing.T) {
+	for path, want := range map[string]bool{
+		"packs/v3block/solver_test.go":            true,
+		"packs/v3block/fixtures/process_linux.go": true,
+		"internal/testhelpers/helper.go":          true,
+		"testutil/poll.go":                        true,
+		"internal/testkit/child_linux.go":         false,
+		"internal/testkit/child_linux_test.go":    true,
+		"packs/v3block/fixture.go":                false,
+	} {
+		if got := isTestCode(path); got != want {
+			t.Errorf("%s: got %v want %v", path, got, want)
+		}
+	}
+}
+func TestSelectWithTestkitDeadlinePasses(t *testing.T) {
+	src := []byte(`package p
+func f(t *testing.T, done chan struct{}) error {
+ ctx, cancel := testkit.Deadline(t, context.Background(), time.Second)
+ defer cancel()
+ select {
+ case <-done:
+  return nil
+ case <-ctx.Done():
+  return ctx.Err()
+ }
+}
+`)
+	got, err := violations("fixtures/wait.go", src, map[int]bool{3: true, 5: true, 6: true, 8: true})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("valid bounded select: %v %v", got, err)
+	}
+}

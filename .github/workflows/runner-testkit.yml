@@ -2,7 +2,6 @@ name: Runner testkit
 
 on:
   pull_request:
-    branches: [feat/v3block-m2, main]
 
 permissions:
   contents: read
@@ -19,7 +18,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25'
-      - name: Check added Go test lines
+      - name: Check added lines in Go test code
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
