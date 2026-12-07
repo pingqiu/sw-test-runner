@@ -82,8 +82,10 @@ import (
 // expect param derived from it. m1-gen/15: the snapshot delete proposed
 // right after an ok snapshot delete on the same volume carries the
 // pending-intent row (snapdel.intent_pending), and its busy answer
-// (unknown) is re-issued forced ("intent-retry") up to the row's bound
-// instead of taking the volume out.
+// (unknown) is re-issued forced ("intent-retry") after one cleaning pass
+// the holder reports (forced "intent-pass" looks, v3_op_maintenance), up
+// to the row's bound (busy after 3 passes, or intent_window_seconds after
+// the first busy answer) instead of taking the volume out.
 const GenVersion = "m1-gen/15"
 
 // GenVersionFaults is the generator version recorded in the header when a
@@ -287,11 +289,26 @@ type genVol struct {
 	// the drawn count when a snapshot delete on it last answered ok (that
 	// delete left a delete intent cleaning settles later, in the volume's
 	// one pending list slot); intentBusy counts the busy answers (unknown)
-	// of the pending-intent delete of snapshot intentName, re-issued forced
-	// ("intent-retry") until it answers ok or reaches intentBusyBound.
-	intentAt   int
-	intentBusy int
-	intentName string
+	// of the pending-intent delete of snapshot intentName, the first at
+	// intentFirst. Each busy answer is re-issued forced ("intent-retry")
+	// only after one cleaning pass the holder reports after it (its
+	// maintenance.passesOk, read by forced "intent-pass" observations no
+	// earlier than intentNext): intentBase is that count at the first
+	// observation after the busy answer (-1 before one), intentPasses the
+	// passes counted since the first busy answer, intentAwait a pass awaited.
+	// A busy answer after intentPassBound passes, or intentWindow after the
+	// first (intentSpan), is a stuck intent (intentBusyAnswer).
+	intentAt     int
+	intentBusy   int
+	intentName   string
+	intentFirst  time.Time
+	intentNext   time.Time
+	intentBase   int64
+	intentPasses int64
+	intentAwait  bool
+	// intentLooked: an intent-pass look answered and its record is not read
+	// yet (Observed clears it; Due takes a look with no record as unread).
+	intentLooked bool
 }
 
 // leaseObserveEvery is how many drawn operations apart a stopped volume
@@ -367,11 +384,18 @@ type blockModel struct {
 	// storeMaster, storeDir: the run's store, which a sample must name.
 	storeMaster, storeDir string
 
-	// answerCode is the typed code (result.code) of the last completion of
-	// verb on volume in the run's history ("" when none, or no history):
-	// set by v3_gen_run (lastAnswerCode). Learn reads it only for a
-	// pending-intent snapshot delete answered unknown.
-	answerCode func(verb, volume string) string
+	// answerCode is the typed code (result.code) of operation opno's own
+	// answer, verb on volume, in the run's history ("" when none, or no
+	// history): set by v3_gen_run (lastAnswerCode). Learn reads it only for
+	// a pending-intent snapshot delete answered unknown.
+	answerCode func(opno int, verb, volume string) string
+	// now is the clock that paces a pending-intent delete's re-issue
+	// (nil: the wall clock; v3_gen_run sets the random run's clock).
+	now func() time.Time
+	// intentSpan: a pending-intent delete still answering busy this long
+	// after its first busy answer is a stuck intent (intent_window_seconds,
+	// default defaultIntentWindow).
+	intentSpan time.Duration
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -515,6 +539,9 @@ func (m *blockModel) Header(h map[string]any) {
 	}
 	if m.storeMaster != "" {
 		h["store"] = map[string]any{"weed_master": m.storeMaster, "store_dir": m.storeDir}
+	}
+	if m.intentSpan > 0 {
+		h["intent_window_seconds"] = int(m.intentSpan / time.Second)
 	}
 	if m.storeUnreadStop > 0 {
 		h["store_unread_stop"] = m.storeUnreadStop
@@ -687,7 +714,12 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			}
 			for _, s := range v.snaps {
 				if m.snapFree(v, s) && !(v.intentBusy > 0 && s == v.intentName) {
-					add(op("v3_op_snapshot_delete", n, "name", s))
+					// While a busy pending-intent delete waits for its
+					// re-issue, no other snapshot delete of the volume: it
+					// would meet the same pending list.
+					if v.intentBusy == 0 {
+						add(op("v3_op_snapshot_delete", n, "name", s))
+					}
 					// A snapshot of a restore target names its source's chunks
 					// and cannot be restored (SD:688, SD:693).
 					// Not from a source set aside for the release probe: its
@@ -704,6 +736,9 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 			}
 			if v.unresolved > 0 {
 				break // stays where its unknown writes left it until they are resolved
+			}
+			if v.intentBusy > 0 {
+				break // its holder serves the owed re-issue of a busy pending-intent delete
 			}
 			add(op("v3_op_stop", n))
 			if v.source == "" && m.free(v) {
@@ -896,6 +931,14 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 	if o.Forced == "lease" && v != nil {
 		v.leaseObsAt = m.drawn
 	}
+	if o.Forced == "intent-pass" {
+		// A look at the holder's cleaning passes changes nothing; its record
+		// (Observed) paces the pending-intent delete's re-issue.
+		if v != nil && v.intentAwait {
+			v.intentLooked = true
+		}
+		return
+	}
 	if o.Action == "v3_op_read" && outcome == "ok" && v != nil {
 		for _, f := range strings.Fields(o.Params["lbas"]) {
 			if b, err := strconv.Atoi(f); err == nil {
@@ -978,18 +1021,15 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		// The second delete while the first one's intent may be pending: a
 		// busy answer (the completion's typed code layout_busy or
 		// queue_full: retryable, nothing dropped) is re-issued forced, the
-		// same delete, until it answers ok; the bound's busy answer is a
-		// stuck intent, and the volume leaves the run as for any unknown.
-		// Any other unknown (a fault hit, a transport failure) may have
+		// same delete, after one cleaning pass, until it answers ok
+		// (intentBusyAnswer); a busy answer past the row's bound is a stuck
+		// intent, and the volume leaves the run as for any unknown. Any
+		// other unknown (a fault hit, a transport failure) may have
 		// interrupted the delete, whose resume is not modelled: the volume
 		// leaves the run.
-		v.intentBusy++
-		v.intentName = o.Params["name"]
-		if v.intentBusy < intentBusyBound {
-			m.due = append(m.due, forced(op("v3_op_snapshot_delete", o.Volume, "name", o.Params["name"]), "intent-retry"))
+		if m.intentBusyAnswer(v, o.Params["name"]) {
 			return
 		}
-		v.intentBusy, v.intentName = 0, ""
 	}
 	if outcome == "unknown" || (outcome == "ok" && o.Negative != "") {
 		v.state = stUnknown
@@ -1039,7 +1079,8 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		v.snaps = slices.DeleteFunc(v.snaps, func(s string) bool { return s == o.Params["name"] })
 		delete(v.snapLBAs, o.Params["name"])
 		delete(v.snapRewrote, o.Params["name"])
-		v.intentAt, v.intentBusy, v.intentName = m.drawn, 0, ""
+		v.intentAt = m.drawn
+		v.intentReset()
 	case "v3_op_restore":
 		// The target's content is the source's at the snapshot.
 		t := m.vols[o.Params["target_volume"]]
@@ -1196,6 +1237,8 @@ func (m *blockModel) dueState(o GenOp) string {
 	switch {
 	case v.state == stUnsettled, v.state == stServing && (v.fenced || v.killed):
 		return "wait"
+	case v.state == stServing && o.Forced == "intent-pass" && m.wallNow().Before(v.intentNext):
+		return "wait" // the next look at the holder's cleaning passes
 	case v.state == stServing:
 		return "go"
 	}
@@ -1210,6 +1253,7 @@ func (m *blockModel) Due() []GenOp {
 	if m.probesOnly() {
 		return nil // owed operations wait for the uncut's heal
 	}
+	m.intentUnread()
 	m.pairCheck()
 	for i := 0; i < len(m.due); i++ {
 		switch m.dueState(m.due[i]) {
@@ -1293,6 +1337,10 @@ func (m *blockModel) Observed(r tr.HistoryRecord) {
 	switch r.Verb {
 	case "resource_sample":
 		m.storeCapacity(r)
+	case "maintenance":
+		if v := m.vols[r.Volume]; v != nil && v.intentAwait {
+			m.intentPass(v, r)
+		}
 	case "observe":
 		// The workspace part of a volume's observation: its lease state.
 		if v := m.vols[r.Volume]; v != nil {
@@ -1727,6 +1775,10 @@ type GenConfig struct {
 	// StoreUnreadStop: that many store samples in a row not read end the
 	// run "store capacity unknown" (0: never).
 	StoreUnreadStop int
+	// IntentWindowSeconds: a pending-intent snapshot delete still answering
+	// busy this many seconds after its first busy answer is a stuck intent
+	// (row snapdel.intent_pending's bound; 0: defaultIntentWindow).
+	IntentWindowSeconds int
 	// StoreMaster and StoreDir: the run's store (its weed master's host:port
 	// and the store's directory), the only one whose samples stop it.
 	StoreMaster, StoreDir string
@@ -1759,7 +1811,10 @@ func NewGenerator(cfg GenConfig) (*Generator, error) {
 		return nil, fmt.Errorf("generator: ops, a name pool and blocks are required")
 	}
 	m := &blockModel{blocks: cfg.Blocks, spares: slices.Clone(cfg.Spares), storeFloor: cfg.StoreFloorDiskGiB, storeUnreadStop: cfg.StoreUnreadStop,
-		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir}
+		storeMaster: cfg.StoreMaster, storeDir: cfg.StoreDir, intentSpan: time.Duration(cfg.IntentWindowSeconds) * time.Second}
+	if cfg.IntentWindowSeconds < 0 {
+		return nil, fmt.Errorf("generator: intent window %d s is negative", cfg.IntentWindowSeconds)
+	}
 	if math.IsNaN(cfg.StoreFloorDiskGiB) || math.IsInf(cfg.StoreFloorDiskGiB, 0) || cfg.StoreFloorDiskGiB < 0 {
 		return nil, fmt.Errorf("generator: store floor %v GiB is not a finite number of 0 or more", cfg.StoreFloorDiskGiB)
 	}

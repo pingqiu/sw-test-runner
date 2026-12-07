@@ -222,6 +222,9 @@ env:
   # store samples in a row not read stop the generator, "store capacity
   # unknown" (three sweeps: three minutes).
   store_unread_stop: "3"
+  # A pending-intent snapshot delete still answering busy this long after
+  # its first busy answer is a stuck intent (row snapdel.intent_pending).
+  intent_window_seconds: "600"
   # The session's volume: its own name, after the pool's in the cluster
   # spec (no fault target names it).
   session_volume: "sv"
@@ -528,6 +531,7 @@ phases:
         weed_master: "127.0.0.1:{{ weed_master_port }}"
         store_dir: "{{ work }}/weed/v"
         store_unread_stop: "{{ store_unread_stop }}"
+        intent_window_seconds: "{{ intent_window_seconds }}"
       - action: v3_op_session
         node: host
         timeout: 27h

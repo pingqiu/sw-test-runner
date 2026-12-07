@@ -21,6 +21,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 	"github.com/pingqiu/sw-test-runner/declared"
@@ -262,6 +263,8 @@ func forcedRow(o GenOp) string {
 		return "observe.lease"
 	case "intent-retry":
 		return "snapdel.intent_pending"
+	case "intent-pass":
+		return "observe.intent_pass"
 	case "tail":
 		if o.Action == "v3_op_observe" {
 			return "observe.tail"
@@ -286,14 +289,110 @@ func (m *blockModel) busyAnswer(o GenOp) bool {
 	if m.answerCode == nil {
 		return false
 	}
-	c := m.answerCode(strings.TrimPrefix(o.Action, "v3_op_"), o.Volume)
+	c := m.answerCode(o.No, strings.TrimPrefix(o.Action, "v3_op_"), o.Volume)
 	return c == "layout_busy" || c == "queue_full"
 }
 
-// intentBusyBound is the most busy answers (layout_busy, queue_full) a
-// pending-intent snapshot delete takes before it is a stuck intent, not
-// the environment (row snapdel.intent_pending's bound).
-const intentBusyBound = 3
+// The bound of row snapdel.intent_pending: a pending-intent snapshot
+// delete still answering busy (layout_busy, queue_full) after
+// intentPassBound cleaning passes, or the run's intent span (intent_window_seconds, default defaultIntentWindow) after its first busy
+// answer, is a stuck intent, not the environment. A pass is the holder's
+// own count of completed maintenance passes (maintenance.passesOk on its
+// /status/durable, v3_op_maintenance), the loop that consumes the delete
+// intent (core/frontend/chunkstore/layout_remote.go Clean resumes it page
+// by page) and that the holder kicks after each snapshot delete
+// (core/host/volume/chunk_control.go DeleteSnapshot, KickMaintenance).
+// The holder is looked at every intentPassLookEvery until a pass newer
+// than the busy answer shows.
+const intentPassBound = 3
+
+const defaultIntentWindow = 600 * time.Second
+
+const intentPassLookEvery = 5 * time.Second
+
+// wallNow is the model's time (now, the wall clock when unset).
+func (m *blockModel) wallNow() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// intentBusyAnswer takes a busy answer of v's pending-intent delete of
+// snapshot name: within the bound it owes one look at the holder's
+// cleaning passes (the re-issue follows a pass, intentPass) and says true;
+// past it, it clears the intent and says false (a stuck intent: the volume
+// leaves the run).
+func (m *blockModel) intentBusyAnswer(v *genVol, name string) bool {
+	now := m.wallNow()
+	if v.intentBusy == 0 {
+		v.intentFirst, v.intentPasses = now, 0
+	}
+	v.intentBusy++
+	v.intentName = name
+	if v.intentPasses >= intentPassBound || now.Sub(v.intentFirst) >= m.intentSpanOr() {
+		v.intentReset()
+		return false
+	}
+	v.intentBase, v.intentAwait, v.intentNext = -1, true, now
+	m.due = append(m.due, forced(op("v3_op_maintenance", v.name), "intent-pass"))
+	return true
+}
+
+// intentPass reads one look at v's holder (a v3_op_maintenance record):
+// its first readable passesOk after the busy answer is the base; a later
+// one above it counts the passes between and owes the re-issue. Until
+// then the look repeats every intentPassLookEvery; with no pass inside
+// the window (none readable either: a holder that reports no maintenance)
+// the intent is stuck and the volume leaves the run.
+func (m *blockModel) intentPass(v *genVol, r tr.HistoryRecord) {
+	v.intentLooked = false
+	now := m.wallNow()
+	mt, _ := r.Result["maintenance"].(map[string]any)
+	f, ok := mt["passesOk"].(float64)
+	n := int64(f)
+	switch {
+	case ok && mt["present"] == true && v.intentBase >= 0 && n > v.intentBase:
+		v.intentPasses += n - v.intentBase
+		v.intentAwait = false
+		m.due = append(m.due, forced(op("v3_op_snapshot_delete", v.name, "name", v.intentName), "intent-retry"))
+		return
+	case ok && mt["present"] == true && v.intentBase < 0:
+		v.intentBase = n
+	}
+	if now.Sub(v.intentFirst) >= m.intentSpanOr() {
+		v.intentReset()
+		v.state = stUnknown
+		return
+	}
+	v.intentNext = now.Add(intentPassLookEvery)
+	m.due = append(m.due, forced(op("v3_op_maintenance", v.name), "intent-pass"))
+}
+
+// intentUnread takes each intent-pass look that answered with no record
+// read after it (the step wrote none) as a look with nothing readable, so
+// the looks go on until a pass or the window, in the volumes' name order.
+func (m *blockModel) intentUnread() {
+	for _, n := range slices.Sorted(maps.Keys(m.vols)) {
+		if v := m.vols[n]; v.intentAwait && v.intentLooked {
+			m.intentPass(v, tr.HistoryRecord{})
+		}
+	}
+}
+
+// intentSpanOr is the run's window, defaultIntentWindow when unset.
+func (m *blockModel) intentSpanOr() time.Duration {
+	if m.intentSpan > 0 {
+		return m.intentSpan
+	}
+	return defaultIntentWindow
+}
+
+// intentReset clears v's pending-intent retry.
+func (v *genVol) intentReset() {
+	v.intentBusy, v.intentName, v.intentPasses, v.intentBase, v.intentAwait = 0, "", 0, -1, false
+	v.intentFirst, v.intentNext = time.Time{}, time.Time{}
+}
 
 // forced sets o's reason and the row it gives.
 func forced(o GenOp, reason string) GenOp {

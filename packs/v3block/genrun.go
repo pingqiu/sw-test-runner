@@ -43,8 +43,11 @@ var genHandlers = map[string]tr.ActionHandlerFunc{
 	"v3_op_fault_apply_store": blockActions.Handler("v3_op_fault_apply_store"), "v3_op_fault_restore_store": blockActions.Handler("v3_op_fault_restore_store"),
 	// T8's network cut and uncut (the net_cut event kind).
 	"v3_op_fault_apply_net": blockActions.Handler("v3_op_fault_apply_net"), "v3_op_fault_restore_net": blockActions.Handler("v3_op_fault_restore_net"),
-	"v3_op_flush":   blockActions.Handler("v3_op_flush"),
-	"v3_op_release": blockActions.Handler("v3_op_release"),
+	"v3_op_flush": blockActions.Handler("v3_op_flush"),
+	// The look at a holder's cleaning passes that paces a pending-intent
+	// snapshot delete's re-issue (intent-pass): an observation only.
+	"v3_op_maintenance": blockActions.Handler("v3_op_maintenance"),
+	"v3_op_release":     blockActions.Handler("v3_op_release"),
 	// The look inside a cut's fence hold (CutLook): an observation only.
 	"v3_op_cut_look": v3OpCutLook,
 }
@@ -146,6 +149,13 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 		}
 		cfg.StoreUnreadStop = k
 	}
+	if v := strings.TrimSpace(opParam(act, actx, "intent_window_seconds")); v != "" {
+		k, perr := strconv.Atoi(v)
+		if perr != nil || k <= 0 {
+			return cfg, fmt.Errorf("v3_gen_run: intent_window_seconds %q", v)
+		}
+		cfg.IntentWindowSeconds = k
+	}
 	return cfg, nil
 }
 
@@ -189,7 +199,8 @@ func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
-	g.m.answerCode = func(verb, volume string) string { return lastAnswerCode(actx.History, verb, volume) }
+	g.m.answerCode = func(opno int, verb, volume string) string { return lastAnswerCode(actx.History, opno, verb, volume) }
+	g.m.now = genNow
 	r := genRunner("v3_gen_run", act.Node, g.m)
 	if g.Faulty() {
 		// A fault run plays the holder's unit (faults.go supervise) with the
@@ -305,9 +316,15 @@ func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 var _ randomrun.Targeter = (*blockModel)(nil)
 
 // lastAnswerCode is the typed code (result.code, the declared decode's
-// error-body code) of the last completion record of verb on volume in h,
-// "" when there is none or it carries no code.
-func lastAnswerCode(h *tr.History, verb, volume string) string {
+// error-body code) of operation opno's own answer in h: the completion
+// (Of) of the last invoke of verb on volume after the run's gen_step record
+// of opno (the latest such record: a later run's numbers start again), so a
+// concurrent operation of the same verb on the same volume is never read
+// for it; "" when there is none or it carries no code. Each call reads the
+// whole history once; the model calls it only for a pending-intent
+// snapshot delete answered unknown (busyAnswer), at most intentPassBound+1
+// times per intent, so the reads stay bounded.
+func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
 	if h == nil {
 		return ""
 	}
@@ -316,15 +333,26 @@ func lastAnswerCode(h *tr.History, verb, volume string) string {
 		return ""
 	}
 	defer f.Close()
-	code := ""
+	code, in, inv := "", false, uint64(0)
 	s := bufio.NewScanner(f)
 	s.Buffer(make([]byte, 1<<20), 64<<20)
 	for s.Scan() {
 		var r tr.HistoryRecord
-		if json.Unmarshal(s.Bytes(), &r) != nil || r.Kind != tr.HistoryComplete || r.Verb != verb || r.Volume != volume {
+		if json.Unmarshal(s.Bytes(), &r) != nil {
 			continue
 		}
-		code, _ = r.Result["code"].(string)
+		switch {
+		case r.Kind == tr.HistoryObserve && r.Client == "gen" && r.Verb == "gen_step":
+			n, ok := r.Result["opno"].(float64)
+			in = ok && int(n) == opno
+			if in {
+				code, inv = "", 0
+			}
+		case r.Kind == tr.HistoryInvoke && in && r.Verb == verb && r.Volume == volume:
+			inv = r.Seq
+		case r.Kind == tr.HistoryComplete && inv != 0 && r.Of == inv:
+			code, _ = r.Result["code"].(string)
+		}
 	}
 	return code
 }
