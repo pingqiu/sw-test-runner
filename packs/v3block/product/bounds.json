@@ -81,7 +81,7 @@
   },
   {
     "id": "actions.json:v3_op_fault_restore_net/variants[0]/runner_deadline_seconds",
-    "value": "20s",
+    "value": "10s",
     "basis": "unmeasured"
   },
   {
@@ -1332,6 +1332,181 @@
   {
     "id": "killstart.go: waitStopped 50 * time.Millisecond",
     "value": "50ms",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: always_timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[0] exec cmd unclassified for n in \"$PRE\" \"$HOLD\" \"$AFTER\" \"$RH\"; do case \"$n\" in ''|*[!0-9]*) echo \"not a number of seconds: $n\" \u003e\u00262; exit 2 ;; esac; done",
+    "value": "0,9,2,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[0] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[2] exec timeout",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[3] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[4] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[5] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[6] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: build[7] exec timeout",
+    "value": "20m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env after_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env baseline_duration unclassified 15m",
+    "value": "15",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env cut_failsafe_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env cut_max_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env cut_timeout_seconds",
+    "value": "50s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env hold_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env judge_timeout",
+    "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env pre_seconds",
+    "value": "240s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env probe_every_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env probe_lead unclassified 60s",
+    "value": "60",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env recovery_hold_seconds",
+    "value": "120s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env regrant_seconds",
+    "value": "65s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env sample_seconds",
+    "value": "10s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: env series_cap_seconds",
+    "value": "10800s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[4] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[5] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[6] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: judge[7] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[1] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[3] exec cmd --timeout got=$(\"$WORK/bin/sw-block\" cluster format-level --master 127.0.0.1:$MP --timeout 20s) || { echo \"the format level could not be read: refused\" \u003e\u00262; exit 2; }",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[3] exec timeout",
+    "value": "1m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: store[0] exec cmd -m for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "5s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: store[0] exec cmd poll for i in $(seq 1 120); do curl -s -m 5 -F file=@\"$WORK/product.sha\" \"http://$IP:$FP/l6-probe/\" \u003e/dev/null \u0026\u0026 exit 0; sleep 0.5; done",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: store[0] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: teardown[2] exec timeout",
+    "value": "3m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: timeout",
+    "value": "3h",
     "basis": "unmeasured"
   },
   {

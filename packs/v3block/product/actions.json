@@ -429,7 +429,7 @@
         "command": ["bash", "{{config.own_script}}", "cut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}",
           "{{failsafe_seconds}}", "{{max_cut_seconds}}", "{{barrier_seconds}}", "{{group_probe_ports}}", "{{group_server_ports}}", "{{group_host_ports}}"],
         "runner_deadline_seconds": 30,
-        "cite": "scenarios/v3block/m0-own.sh:37-59 (cut, as the variant below, given one or two groups' ports: each group's relay port as its only server port, its holders' data and ctrl as the host ports, and the relay ports its probes prove, comma separated, each answering timeout, the probe field PORT:answer for each when more than one); the groups: packs/v3block/runplan.go groupPlan (cut_group_a/_b, cut_server_ports_a/_b, cut_host_ports_a/_b, cut_probe_port_a/_b); what it cuts: the group's holders' link to blockmaster, cmd/blockvolume/main.go:198-210 (--master)",
+        "cite": "scenarios/v3block/m0-own.sh:37-59 (cut, as the variant below, given one or two groups' ports: each group's relay port as its only server port, its holders' data and ctrl as the host ports, and the relay ports its probes prove, comma separated, each answering timeout, the probe field PORT:answer for each when more than one); the groups: packs/v3block/runplan.go:314-362 groupPlan (cut_group_a/_b, cut_server_ports_a/_b, cut_host_ports_a/_b, cut_probe_port_a/_b); what it cuts: the group's holders' link to blockmaster, cmd/blockvolume/main.go:198-210 (--master)",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
           "result": {"at_ns": "at_ns", "failsafe_pid": "failsafe_pid", "failsafe_seconds": "failsafe_seconds", "probe": "probe"}, "detail": "net cut: {{answer.error}}"}
@@ -454,8 +454,8 @@
       "variants": [{
         "when": {"field": "grouped", "equals": "true"},
         "command": ["bash", "{{config.own_script}}", "uncut", "{{config.work}}", "{{config.owner}}", "{{config.netns_name}}", "{{config.nft_table}}", "{{config.cut_root_addr}}", "{{group_probe_ports}}"],
-        "runner_deadline_seconds": 20,
-        "cite": "scenarios/v3block/m0-own.sh:60-68 (uncut, as the variant below, its proof each of the groups' relay ports, comma separated, answering open or refused); the groups: packs/v3block/runplan.go groupPlan",
+        "runner_deadline_seconds": 10,
+        "cite": "scenarios/v3block/m0-own.sh:60-68 (uncut, as the variant below, its proof each of the groups' relay ports, comma separated, answering open or refused); the groups: packs/v3block/runplan.go:314-362 groupPlan",
         "decode": {"kind": "self_reported", "fields": {"outcome": "string", "table": "string", "at_ns": "int", "failsafe_pid": "int", "failsafe_seconds": "int", "probe": "string", "error": "string"},
           "outcome_field": "outcome", "exits": {"ok": 0, "unknown": 1, "refused": 2}, "match": {"table": "{{config.nft_table}}"},
           "result": {"at_ns": "at_ns", "probe": "probe"}, "detail": "net uncut: {{answer.error}}"}
