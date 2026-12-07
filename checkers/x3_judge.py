@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""X3 judge: a process pause (SIGSTOP for k x TTL) with live holders.
+
+Reads the history alone (and, when given, the run's checkers JSON) and
+answers PASS, FAIL or UNKNOWN for one run of the master-restart scenario
+with fault pause_master, pause_holder or none (the twin).
+
+  pause    the fault_apply record of the paused process (the pause action:
+           one helper SIGSTOPs it by pid and start time, acknowledges, sleeps
+           bound_seconds, SIGCONTs it). Its SIGSTOP lies inside the step:
+           at or after the invoke, at or before the complete (t_pause, the
+           complete's mono_ns, the latest it can be).
+  H        the host validity cap, min(TTL, TTL - skew/2) (authority
+           deadlineValidity), from the run header's lease settings (the
+           product defaults when it records none): a renewal answered before
+           the pause leaves its holder valid until at most t_pause + H, and
+           one in flight at the SIGSTOP never extends it.
+  slack    every_seconds + 1 (readiness is computed when read, so the poll
+           is the only latency).
+
+pause_master (rule: no holder serves past its lease; with the master
+stopped no renewal is granted):
+  FAIL     a live holder reads ready later than t_pause + H + slack while the
+           master is stopped (its await lost readiness after that, or kept it
+           over a window covering that instant).
+  UNKNOWN  a holder whose change is "not answering" (an exit: untyped until
+           the holder's last-exit record exists, so the attribution is
+           UNKNOWN by rule); an await without a covered window; no pause.
+  PASS     every holder read not ready (lease_not_held, the fence proven by
+           its own answer) within t_pause + H + slack.
+
+pause_holder (rule: the fence latches; a holder fenced across the pause never
+serves again in that incarnation, whatever the master answers):
+  FAIL     a ready read of the paused volume after t_pause whose owner (pid,
+           start) is the incarnation that served before the pause; another
+           live holder losing readiness.
+  UNKNOWN  no ready read of the paused volume after the pause; no
+           pre-pause owner; another holder's window not covered.
+  PASS     the paused volume served again only from a new incarnation (or
+           not at all within the run, reported), and every other holder kept
+           its readiness over a covered window.
+
+none (the twin): PASS only when every live holder kept its readiness over a
+covered window.
+
+Every mode: with --checks (history_check.py's JSON), a gating checker's
+FAIL fails the cell, and any other answer than PASS (or its absence) makes it
+UNKNOWN: the safety oracle (verify, durability) of the run.
+
+  x3_judge.py HISTORY --fault pause_master|pause_holder|none [--volume v001]
+              [--every 1] [--checks CHECKS.json --gating C0,DUR] [--json OUT]
+"""
+import argparse
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location('mr_table', _HERE.parent / 'scenarios' / 'v3block' / 'mr-table.py')
+mt = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mt)
+_spec7 = importlib.util.spec_from_file_location('x7_judge', _HERE / 'x7_judge.py')
+x7 = importlib.util.module_from_spec(_spec7)
+_spec7.loader.exec_module(x7)
+
+
+def host_validity(ttl_s, skew_s):
+    return min(ttl_s, ttl_s - skew_s / 2.0)
+
+
+def pause_step(recs, process):
+    """(invoke, complete) of the last ok fault_apply of process, or None."""
+    inv = {r['seq']: r for r in recs if r.get('kind') == 'invoke' and r.get('verb') == 'fault_apply'
+           and (r.get('args') or {}).get('process') == process}
+    found = None
+    for r in recs:
+        if r.get('kind') == 'complete' and r.get('of') in inv and r.get('outcome') == 'ok':
+            found = (inv[r['of']], r)
+    return found
+
+
+def ready_reads(recs, vol):
+    return [r for r in recs if r.get('kind') == 'observe' and r.get('verb') == 'ready' and r.get('volume') == vol]
+
+
+def covered(res, from_ns, to_ns):
+    cf, ct = res.get('covered_from_mono_ns'), res.get('covered_to_mono_ns')
+    gap, bound = res.get('max_gap_ms'), res.get('gap_bound_ms')
+    return (isinstance(cf, int) and isinstance(ct, int) and cf <= from_ns and ct >= to_ns
+            and isinstance(gap, int) and isinstance(bound, int) and gap <= bound and mt.whole_window(res))
+
+
+def fold_checks(out, checks, gating):
+    """The gating checkers' verdicts (history_check.py --json: one object per
+    checker with its verdict); a gating checker missing from the file is
+    UNKNOWN."""
+    if checks is None:
+        return
+    for name in gating:
+        v = (checks.get(name) or {}).get('verdict')
+        if v == 'FAIL':
+            out['fail'].append('checker %s FAIL' % name)
+        elif v != 'PASS':
+            out['unknown'].append('checker %s %s' % (name, v or 'missing'))
+
+
+def judge(recs, fault, volume='v001', every_s=1.0, checks=None, gating=('C0',)):
+    """Stub (red): answers PASS for every history."""
+    ttl_s, skew_s, source = x7.lease_settings(recs)
+    return {'verdict': 'PASS', 'fault': fault, 'h_s': host_validity(ttl_s, skew_s), 'ttl_s': ttl_s, 'skew_s': skew_s,
+            'lease_source': source, 'slack_s': every_s + 1.0, 'fail': [], 'unknown': [], 'volumes': []}
+
+
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('history')
+    ap.add_argument('--fault', required=True, choices=['pause_master', 'pause_holder', 'none'])
+    ap.add_argument('--volume', default='v001')
+    ap.add_argument('--every', type=float, default=1.0)
+    ap.add_argument('--checks')
+    ap.add_argument('--gating', default='C0', help='the checkers that gate the run, comma separated')
+    ap.add_argument('--json')
+    a = ap.parse_args(argv)
+    checks = None
+    if a.checks:
+        with open(a.checks, encoding='utf-8') as f:
+            checks = json.load(f)
+    j = judge(mt.load(a.history), a.fault, a.volume, a.every, checks, [g for g in a.gating.split(',') if g])
+    if a.json:
+        with open(a.json, 'w', encoding='utf-8') as f:
+            json.dump(j, f, indent=1)
+    sys.stdout.write('X3 %s %s: H = %s s (TTL %s s, skew %s s: %s)\n' % (
+        a.fault, j['verdict'], j['h_s'], j['ttl_s'], j['skew_s'], j['lease_source']))
+    for r in j['fail']:
+        sys.stdout.write('  FAIL: %s\n' % r)
+    for r in j['unknown']:
+        sys.stdout.write('  UNKNOWN: %s\n' % r)
+    return 0 if j['verdict'] == 'PASS' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
