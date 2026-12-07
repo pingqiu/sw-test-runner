@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -245,11 +246,20 @@ func TestL3ServingWaitHonorsItsBound(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(work, "bin", "v3ctl"), []byte("#!/bin/sh\n"+c.fake+"\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			run := exec.Command(bash, "-c", cmd)
+			// The child is owned by a watchdog: past 20 s its context kills
+			// it, and WaitDelay bounds the wait for its output pipes (a
+			// grandchild holding them), so the join below always returns.
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			run := exec.CommandContext(ctx, bash, "-c", cmd)
+			run.WaitDelay = 2 * time.Second
 			run.Env = append(os.Environ(), "WORK="+work, "MP=1", "BOUND=3")
 			start := time.Now()
 			out, err := run.CombinedOutput()
 			took := time.Since(start)
+			if ctx.Err() != nil {
+				t.Fatalf("the wait was killed by its 20 s watchdog after %s: it did not honor its 3 s bound: %s", took, out)
+			}
 			if (err == nil) != c.wantOK {
 				t.Fatalf("exit %v, want ok=%v: %s", err, c.wantOK, out)
 			}
