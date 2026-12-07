@@ -4233,6 +4233,242 @@ class C6UnitRestartAfterMasterOutage(unittest.TestCase):
         self.assertEqual(with_rule, without)
 
 
+class C6UnitRestartLaunchDelay(unittest.TestCase):
+    """C6 judges a unit restart against the launch delay its record
+    carries (exit_ts, due_ts, launch_ts on the history's clock): a relaunch
+    begun more than UNIT_LAUNCH_ALLOWANCE_S after it was due (its exit +
+    RestartSec) is the runner's lateness, a coverage finding
+    (unit_restart_runner_late), never a product violation; a relaunch on
+    time whose holder serves past the bound stays a violation (the rule is
+    never loosened). The history is C6UnitRestartAfterMasterOutage's: exit
+    20 s, master restart complete 41 s, bound 121 s."""
+
+    S = 10**9
+
+    def recs(self, served_at, launch_at, fields=True, observed_at=None):
+        # The unit_restart record is written once its launch returned, as the
+        # runner writes it: never before launch_ts (at launch + 1 s, or 30 s,
+        # whichever is later), its exited_ms_before the exit's age then, and
+        # the history kept in its clock's order.
+        S = self.S
+        recs = C6UnitRestartAfterMasterOutage().recs(served_at)
+        u = next(r for r in recs if r.get('verb') == 'unit_restart')
+        if fields:
+            at = observed_at if observed_at is not None else max(30 * S, launch_at + S)
+            u['mono_ns'] = at
+            u['result'].update({'exit_ts': 20 * S, 'due_ts': 25 * S, 'launch_ts': launch_at, 'restart_sec': 5,
+                                'exited_ms_before': (at - 20 * S) // 10**6})
+            end = recs.pop()
+            recs.sort(key=lambda r: (r['mono_ns'], r['seq']))
+            recs = renumber(recs + [end])
+        return recs
+
+    def unit(self, recs):
+        recs = hc.read_history(dump(recs))
+        return hc.unit_restart_findings(recs, [x for x in recs if x['kind'] == 'observe' and x.get('verb') == 'healthy'])
+
+    def test_red_a_late_relaunch_is_the_runners_not_the_products(self):
+        # Launched 85 s after due, serving at 122 s (past the 121 s bound):
+        # the runner's lateness, coverage; no product violation.
+        recs = self.recs(122 * self.S, 110 * self.S)
+        f, notes, timed = self.unit(recs)
+        self.assertEqual(len(f), 1, f)
+        self.assertEqual((getattr(f[0], 'case', None), hc.kind_of(f[0])), ('unit_restart_runner_late', 'coverage'), f)
+        self.assertIn('launched 85.000 s after it was due', f[0])
+        self.assertEqual(timed, 0)
+        v = hc.check(dump(recs))['C6']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+
+    def test_red_an_on_time_relaunch_serving_late_is_still_a_violation(self):
+        # Launched 0.5 s after due (inside the allowance), serving at 122 s:
+        # the product's, a violation, as without the fields.
+        recs = self.recs(122 * self.S, 25 * self.S + self.S // 2)
+        f, notes, timed = self.unit(recs)
+        self.assertEqual(timed, 1)
+        self.assertTrue(f and 'serving at 102.000 s after its exit' in f[0] and hc.kind_of(f[0]) == 'violation', f)
+        v = hc.check(dump(recs))['C6']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'violation'), v)
+
+    def test_a_late_relaunch_serving_in_the_bound_is_still_the_runners(self):
+        # Late by the runner, serving before the bound: the record shows the
+        # unit was not emulated; the finding stays (no PASS on it).
+        f, _, timed = self.unit(self.recs(100 * self.S, 60 * self.S))
+        self.assertEqual(([getattr(x, 'case', None) for x in f], timed), (['unit_restart_runner_late'], 0), f)
+
+    def test_on_time_inside_the_bound_passes(self):
+        f, notes, timed = self.unit(self.recs(120 * self.S, 25 * self.S))
+        self.assertEqual((f, timed), ([], 1), notes)
+
+    def test_the_exit_is_exit_ts_when_recorded(self):
+        # exit_ts 20 s; the record's stamp minus exited_ms_before says 30 s:
+        # the bound is from exit_ts (max(85, 91) + 30 = 121 s), so 123 s
+        # FAILS though the old reading (max(95, 91) + 30 = 125 s) passes it.
+        recs = self.recs(123 * self.S, 25 * self.S)
+        next(r for r in recs if r.get('verb') == 'unit_restart')['result']['exited_ms_before'] = 0
+        f, _, timed = self.unit(recs)
+        self.assertTrue(f and 'past the bound 101.000 s' in f[0], f)
+
+    def test_a_history_without_the_fields_is_judged_as_before(self):
+        for at in (120, 122):
+            old = self.unit(self.recs(at * self.S, None, fields=False))
+            ref = C6UnitRestartAfterMasterOutage().unit(at * self.S)
+            self.assertEqual(old, ref)
+
+
+class C6UnitRestartTimingEvidence(unittest.TestCase):
+    """C6 takes a unit restart's timing from its record only when the bundle
+    is whole and consistent: exit_ts, due_ts and launch_ts all integers,
+    restart_sec a number, due_ts = exit_ts + restart_sec, exit_ts no later
+    than the record's stamp minus exited_ms_before, and due_ts <= launch_ts
+    <= the record's stamp. With none of the three keys the record is read
+    as before (legacy). Anything else, a part missing or mistyped or a
+    relation broken, is invalid evidence: a coverage finding
+    (unit_restart_timing_invalid), never timed, never a legacy fallback."""
+
+    S = 10**9
+    twin = C6UnitRestartLaunchDelay
+
+    def unit(self, recs):
+        return self.twin().unit(recs)
+
+    def assert_invalid(self, recs, what):
+        f, notes, timed = self.unit(recs)
+        self.assertEqual(([getattr(x, 'case', None) for x in f], timed), (['unit_restart_timing_invalid'], 0), (what, f, notes))
+        self.assertEqual(hc.kind_of(f[0]), 'coverage', what)
+        v = hc.check(dump(recs))['C6']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), (what, v))
+
+    def test_red_a_partial_bundle_never_falls_back_to_the_legacy_exit(self):
+        # exit_ts 20 s kept, launch_ts omitted; observed at 30 s with
+        # exited_ms_before 0: the legacy exit (30 s) gives the bound 125 s,
+        # the recorded exit 121 s; serving at 123 s must earn no credit.
+        S = self.S
+        for drop in (('launch_ts',), ('due_ts',), ('exit_ts',), ('due_ts', 'launch_ts')):
+            recs = self.twin().recs(123 * S, 25 * S)
+            u = next(r for r in recs if r.get('verb') == 'unit_restart')
+            u['result']['exited_ms_before'] = 0
+            for k in drop:
+                del u['result'][k]
+            self.assert_invalid(recs, drop)
+
+    def test_red_a_mistyped_part_is_invalid(self):
+        S = self.S
+        for k, bad in (('launch_ts', '25000000000'), ('launch_ts', 25.0 * S), ('due_ts', None), ('exit_ts', True),
+                       ('restart_sec', '5'), ('restart_sec', None), ('restart_sec', False), ('restart_sec', -5)):
+            recs = self.twin().recs(120 * S, 25 * S)
+            next(r for r in recs if r.get('verb') == 'unit_restart')['result'][k] = bad
+            self.assert_invalid(recs, (k, bad))
+        recs = self.twin().recs(120 * S, 25 * S)
+        del next(r for r in recs if r.get('verb') == 'unit_restart')['result']['restart_sec']
+        self.assert_invalid(recs, 'restart_sec absent')
+
+    def test_red_a_due_time_not_exit_plus_restart_sec_is_invalid(self):
+        # exit 20 s, RestartSec 5 s, due = launch = 110 s: the 85 s the
+        # runner lost would be hidden, and the product charged with it.
+        S = self.S
+        recs = self.twin().recs(122 * S, 110 * S)
+        next(r for r in recs if r.get('verb') == 'unit_restart')['result']['due_ts'] = 110 * S
+        self.assert_invalid(recs, 'due 110 s')
+
+    def test_red_a_launch_after_its_own_record_is_invalid(self):
+        # The record is written once the launch returned: a launch at 110 s
+        # in a record stamped 30 s is not evidence.
+        S = self.S
+        recs = self.twin().recs(122 * S, 110 * S, observed_at=30 * S)
+        self.assert_invalid(recs, 'launch after the record')
+
+    def test_red_a_launch_before_it_was_due_is_invalid(self):
+        S = self.S
+        self.assert_invalid(self.twin().recs(120 * S, 24 * S), 'launch before due')
+
+    def test_red_an_exit_after_the_records_own_age_is_invalid(self):
+        # exit_ts can be no later than the stamp minus exited_ms_before
+        # (both read the same exit, the stamp later): 35 s against 30 s.
+        S = self.S
+        recs = self.twin().recs(120 * S, 41 * S)
+        u = next(r for r in recs if r.get('verb') == 'unit_restart')
+        u['result'].update({'exit_ts': 35 * S, 'due_ts': 40 * S, 'exited_ms_before': u['mono_ns'] // 10**6 - 30000})
+        self.assert_invalid(recs, 'exit after the age')
+
+    def test_red_a_mixed_history_never_passes_on_invalid_evidence(self):
+        # v1's restart is whole and on time, judged (timed); v2's bundle
+        # is partial: C6 FAILs (coverage), never PASS.
+        S = self.S
+        recs = self.twin().recs(120 * S, 25 * S)
+        u = next(r for r in recs if r.get('verb') == 'unit_restart')
+        u2 = json.loads(json.dumps(u))
+        u2['result'].update({'volume': 'v2', 'new_pid': '9', 'new_start': '3', 'old_pid': '8', 'old_start': '2'})
+        del u2['result']['launch_ts']
+        u2['mono_ns'] = u['mono_ns'] + 1
+        u2['seq'] = u['seq'] + 0.5
+        for h in recs:
+            if h.get('verb') == 'healthy' and h['mono_ns'] > u['mono_ns']:
+                h['result']['holders']['v2'] = {'pid': 9, 'start': '3'}
+        end = recs.pop()
+        recs = renumber(sorted(recs + [u2], key=lambda r: r['seq']) + [end])
+        f, notes, timed = self.unit(recs)
+        self.assertEqual(timed, 1, (f, notes))
+        self.assertEqual([getattr(x, 'case', None) for x in f], ['unit_restart_timing_invalid'], f)
+        v = hc.check(dump(recs))['C6']
+        self.assertEqual((v['verdict'], v.get('fail_kind')), ('FAIL', 'coverage'), v)
+
+    def mixed(self, spoil):
+        # v1's restart whole and on time; v2 a copy spoiled by spoil(result).
+        S = self.S
+        recs = self.twin().recs(120 * S, 25 * S)
+        u = next(r for r in recs if r.get('verb') == 'unit_restart')
+        u2 = json.loads(json.dumps(u))
+        u2['result'].update({'volume': 'v2', 'new_pid': '9', 'new_start': '3', 'old_pid': '8', 'old_start': '2'})
+        spoil(u2['result'])
+        u2['mono_ns'] = u['mono_ns'] + 1
+        u2['seq'] = u['seq'] + 0.5
+        end = recs.pop()
+        return renumber(sorted(recs + [u2], key=lambda r: r['seq']) + [end])
+
+    def test_red_a_timed_record_with_a_bad_exit_age_or_volume_is_never_dropped(self):
+        # A record carrying the timing keys whose supporting fields are bad
+        # (exited_ms_before missing, mistyped or negative; volume missing or
+        # empty) is invalid evidence, reported, not skipped while another
+        # restart earns the credit.
+        def put(k, v):
+            def f(res):
+                if v is KeyError:
+                    del res[k]
+                else:
+                    res[k] = v
+            return f
+        for k, v in (('exited_ms_before', KeyError), ('exited_ms_before', None), ('exited_ms_before', '1000'),
+                     ('exited_ms_before', -1), ('exited_ms_before', True), ('exited_ms_before', 1.5),
+                     ('volume', KeyError), ('volume', ''), ('volume', None)):
+            recs = self.mixed(put(k, v))
+            f, notes, timed = self.unit(recs)
+            self.assertEqual(([getattr(x, 'case', None) for x in f], timed), (['unit_restart_timing_invalid'], 1), (k, v, f, notes))
+            c6 = hc.check(dump(recs))['C6']
+            self.assertEqual((c6['verdict'], c6.get('fail_kind')), ('FAIL', 'coverage'), (k, v, c6))
+
+    def test_a_legacy_record_with_a_bad_exit_age_is_still_skipped(self):
+        # All three timing keys absent: the legacy reading, unchanged.
+        def legacy_bad(res):
+            for k in ('exit_ts', 'due_ts', 'launch_ts'):
+                del res[k]
+            res['exited_ms_before'] = None
+        f, notes, timed = self.unit(self.mixed(legacy_bad))
+        self.assertEqual((f, timed), ([], 1), notes)
+
+    def test_a_whole_bundle_is_judged(self):
+        S = self.S
+        f, notes, timed = self.unit(self.twin().recs(120 * S, 25 * S))
+        self.assertEqual((f, timed), ([], 1), notes)
+        f, notes, timed = self.unit(self.twin().recs(122 * S, 25 * S + S // 2))
+        self.assertTrue(timed == 1 and f and hc.kind_of(f[0]) == 'violation', f)
+
+    def test_with_none_of_the_three_keys_the_record_is_legacy(self):
+        S = self.S
+        recs = self.twin().recs(122 * S, None, fields=False)
+        self.assertNotIn('exit_ts', json.dumps(recs))
+        self.assertEqual(self.unit(recs), C6UnitRestartAfterMasterOutage().unit(122 * S))
+
+
 class ExpiredLeaseObservation(unittest.TestCase):
     """C5's OBSERVATION rule: a lease printed in its expired state has no
     validity left, validity = expiry - skew/2 - now (checks.json
