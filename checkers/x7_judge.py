@@ -11,7 +11,10 @@ remaining validity", with the reasons.
            first answered resolve (a gRPC call, polled every 500 ms; a TCP
            connect is never an answer). The master serves no call before its
            Start, which runs after the cluster-spec import (gRPC Serve is
-           started there), so an answered call is a serving master.
+           started there), so an answered call is a serving master. W
+           measures the first answer; serving is judged by the holders'
+           readiness (after Start a renewal can still take the regrant path,
+           so the first answer is not proof of the first granted renewal).
   V_min    the holders' minimum remaining validity, a model floor derived
            from the run's lease settings (the holder's status shows no lease
            expiry while the lease is held). The host validity a renewal
