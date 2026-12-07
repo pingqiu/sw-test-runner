@@ -168,6 +168,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 
 PASS, FAIL, UNKNOWN = 'PASS', 'FAIL', 'UNKNOWN'
@@ -192,6 +193,7 @@ STUCK_CODES = ('delete_intent_stuck',)   # the product's typed stuck intent, whe
 SNAPSHOT_VERBS = ('snapshot', 'snapshot_delete')   # the operations a volume's pending slot blocks
 GAP_FACTOR = 2               # a gap above GAP_FACTOR x every is UNKNOWN
 PROBE_VERBS = ('write', 'read')
+SEQ_REF = re.compile(r'\bseqs? (\d+)')   # a view seq a safety finding names
 LOAD_VERBS = ('write', 'read', 'cut', 'snapshot', 'snapshot_delete')   # the load producers' operations
 # Verbs whose ok latency is not bound by the baseline ratio, with the reason:
 # an ok answer that includes a designed in-product wait. Snapshot create has
@@ -354,13 +356,14 @@ def probe_history(recs):
     dropped; the volume lifecycle (create, attach, restart, ...), probes,
     observations and the runner's own records stay. The view is renumbered
     from seq 1, each complete's of remapped, as the history checkers read
-    a history only numbered that way."""
+    a history only numbered that way; each record carries its history seq
+    as raw_seq, and L1 prints it beside every view seq a finding names."""
     load = {r['seq'] for r in recs if is_product_invoke(r) and not is_probe(r) and r.get('verb') in LOAD_VERBS}
     kept = [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
     new = {r['seq']: i + 1 for i, r in enumerate(kept)}
     out = []
     for r in kept:
-        r = dict(r, seq=new[r['seq']])
+        r = dict(r, seq=new[r['seq']], raw_seq=r['seq'])
         if 'of' in r and r['of'] in new:
             r['of'] = new[r['of']]
         out.append(r)
@@ -401,9 +404,17 @@ def l1(recs, safety, step=None):
     why = probe_isolation(recs)
     if why:
         return line(UNKNOWN, ['safety not judged: %s' % why])
-    lines = [json.dumps(r) for r in probe_history(recs)]
+    view = probe_history(recs)
+    raw = {r['seq']: r['raw_seq'] for r in view}
+    lines = [json.dumps(r) for r in view]
     na = crash_na(recs, step)
-    return safety(lines, na=na) if na else safety(lines)
+    out = safety(lines, na=na) if na else safety(lines)
+
+    def name(m):
+        n = int(m.group(1))
+        return '%s (history seq %d)' % (m.group(0), raw[n]) if n in raw else m.group(0)
+    out = dict(out, findings=[SEQ_REF.sub(name, f) for f in out.get('findings', [])])
+    return out
 
 
 # --- reading -----------------------------------------------------------------
