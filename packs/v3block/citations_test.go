@@ -321,3 +321,24 @@ func TestCitationsAtThePin(t *testing.T) {
 		}
 	}
 }
+
+// A cite may name its own read point: "read at product commit <sha>: ..."
+// is checked at that commit, not at the description's pin, so a row read
+// at a later product commit (the product moved into the seaweedfs
+// repository, under seaweed-block/) is verified where it was read.
+func TestCitationsReadPointParse(t *testing.T) {
+	for s, want := range map[string]string{
+		"read at product commit 4e37567e5: core/a.go:1":         "4e37567e5",
+		"read at product commit 4e37567e5d1c: core/a.go:1, :3":  "4e37567e5d1c",
+		"core/a.go:1 (read at product commit 4e37567e5: later)": "",
+		"core/a.go:1":                                           "",
+	} {
+		got, rest := citeReadPoint(s)
+		if got != want {
+			t.Errorf("%q: read point %q, want %q", s, got, want)
+		}
+		if want != "" && strings.HasPrefix(rest, "read at") {
+			t.Errorf("%q: the rest %q keeps the prefix", s, rest)
+		}
+	}
+}
