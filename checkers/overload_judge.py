@@ -3,12 +3,14 @@ judged from the run's history alone.
 
 python3 -I overload_judge.py HISTORY.jsonl --step 2x --budgets BUDGETS.json
     [--baseline-history H] [--recovery-from VERB] [--product DIR]
-    [--cell snapshot|capacity]
+    [--cell snapshot|capacity|failover]
 
 The cell (default snapshot, the L-8 snapshot storm) names what L4's second
 half reads: snapshot, the delete intent (below); capacity (the L-7 capacity
 storm, recovery measured from the store add: --recovery-from store_add),
-each volume's next cut, and the U5 line.
+each volume's next cut, and the U5 line; failover (the L-6 failover storm,
+recovery measured from the heal: --recovery-from fault_restore), the cut
+volumes' probes, with the CUT and FENCE lines.
 
 Every line answers PASS, FAIL or UNKNOWN; UNKNOWN is never a PASS. The step
 is FAIL when a line FAILs, else UNKNOWN when a line is UNKNOWN, else PASS.
@@ -131,6 +133,39 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
   COVERAGE  a probe gap (per volume and kind) or a resource sample gap above
       GAP_FACTOR x its every, from the step's start to the end of L4's
       window, is UNKNOWN.
+  The failover cell (L-6): one net cut (fault_key CUT_KEY) per cut step of a
+  group of host 0's holders, healed after the hold. Its record names the
+  cut set (args.cut_set, space separated) and the relay ports the cut's and
+  the heal's probes prove (args.probe_ports, comma separated): one at 1x
+  (group A), two at 2x (groups A and B); the other volumes are bystanders.
+  CUT (failover)  the step's one cut is proven: completed ok and its probe
+      field (m0-own.sh cut: the bare answer for one port, PORT:answer for
+      each of a list) answers timeout for every relay port, CUT_RELAYS[step]
+      of them; then one heal of the same ports, completed ok, each probe
+      open or refused; and the cut held at least HOLD_MIN_S (the lease 30 s
+      plus the skew 20 s: every re-grant barrier has passed at the heal).
+      Anything missing is UNKNOWN. At the baseline: no cut or heal in the
+      step (one there is UNKNOWN: the latencies are no no-cut reference).
+  FENCE (failover)  NH's V1 on the step's cut set (NH itself takes every
+      volume named on host 0 as cut, and at 1x group B is not): a read or
+      write of a cut volume invoked later than the cut proven + net_cut
+      serving_bound_seconds (checks.json) and before the heal is invoked,
+      answered ok, is a FAIL; a cut volume with no probe write invoked past
+      its fence inside the cut is UNKNOWN (the fence not exercised). Answers
+      between the cut and the fence are counted, never judged here (C0/C1
+      judge them in L1).
+  L2 (failover cell)  a cut volume's unit relaunch after the cut, after exit
+      LEASE_EXPIRED_EXIT, is its one declared relaunch; a second one in the
+      step, or another exit status, is a FAIL; any other exit (a bystander's,
+      a cut volume's before the cut, a holder_exit) needs a declared kill.
+  L3 (failover cell)  a cut volume's operations from the cut's invocation
+      until its first ok answer after the heal (at most RECOVERY_S after
+      it) are FENCE's and L4's, not L3's (a fenced or restarting holder's
+      answer carries no code); the rest as above, the latency bound too.
+  L4 (failover cell)  from the heal's ok record, the probes of the cut
+      volumes only; the intent check only with a delete in the step.
+  The failover cell's baseline step gets L1, L2, L3, CUT and COVERAGE; L4
+  and FENCE do not apply (no cut) and are printed under not_applicable.
 
 The judge's numbers are constants of the rule, not parameters: no run can
 loosen them. The budgets (BUDGET_KEYS) are the scenario's.
@@ -161,6 +196,9 @@ Records the judge reads (observe records unless named):
                    field is an EXPECTED SHAPE: no producer writes it yet)
   weed_version     {declared, version, output}: the store's version
                    (capacity VERSION)
+  fault_apply / fault_restore (invoke and complete) of fault_key CUT_KEY:
+                   the cut and the heal (failover CUT, FENCE, L2-L4), args
+                   cut_set and probe_ports, result.probe
 
 Standard library only; run with python3 -I.
 """
@@ -174,7 +212,7 @@ import sys
 PASS, FAIL, UNKNOWN = 'PASS', 'FAIL', 'UNKNOWN'
 LINES = ('L1', 'L2', 'L3', 'L4', 'COVERAGE')
 STEPS = ('baseline', '1x', '2x')
-CELLS = ('snapshot', 'capacity')
+CELLS = ('snapshot', 'capacity', 'failover')
 U5_WINDOW_S = 900            # the capacity cell's window after the first full answer
 FULL_CODE = 'remote_full'    # a cut's typed answer when the store has no writable volume
 # The holder start fix P1 (product PR 13542, open): its merge commit, once
@@ -208,6 +246,17 @@ EXIT_VERBS = ('unit_restart', 'holder_exit')
 RELAUNCH_VERB = 'unit_restart'
 LAUNCH_VERBS = ('attach', 'restart')
 START_PROBE_TIMEOUT_EXIT = 75   # the holder's exit when its start probe times out
+# The failover cell: the cut's fault key; the relays each cut step's cut and
+# heal prove (1x group A, 2x groups A and B); a cut holder's exit when its
+# lease expired (seaweed-block cmd/blockvolume/process_exit.go), restarted
+# 5 s later by its unit (deploy/systemd/sw-blockvolume.service:79); the
+# shortest hold whose heal comes after every re-grant barrier: the lease
+# (core/authority/authority.go:270 workspaceTTL 30 s) plus the skew bound
+# (core/authority/workspace.go:485-489, cmd/blockmaster/main.go:141 20 s).
+CUT_KEY = 'net_cut:host0'
+CUT_RELAYS = {'1x': 1, '2x': 2}
+LEASE_EXPIRED_EXIT = 75
+HOLD_MIN_S = 30 + 20
 NON_PRODUCT_MODULES = ('Env', 'Runner')
 
 BUDGET_KEYS = {
@@ -651,10 +700,15 @@ def ok_latencies(ops_, lo, hi):
     return out
 
 
-def l3(recs, lo, hi, step, rows, baseline, contradicted=None):
+def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None):
     fails, unknowns, notes = [], [], []
     contradicted = [] if contradicted is None else contradicted
     ops_ = product_ops(recs)
+    if skip is not None:
+        left = [(i, c) for i, c in ops_ if not skip(i)]
+        notes.append('%d operations of the cut volumes inside the cut and before their recovery judged by FENCE and L4, not here'
+                     % sum(1 for i, _ in ops_ if in_window(i, lo, hi) and skip(i)))
+        ops_ = left
     typed = {}
     for i, c in ops_:
         if not in_window(i, lo, hi):
@@ -794,7 +848,7 @@ def u5(recs, lo, w):
     return line(PASS, ['L4\'s window ends %.0f s after the first full answer, within %d s' % (span, U5_WINDOW_S)])
 
 
-def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
+def l4(recs, lo, hi, recovery_from, series, cell='snapshot', only=None):
     fails, unknowns, notes = [], [], []
     anchor, what = anchor_of(recs, lo, hi, recovery_from)
     if anchor is None:
@@ -804,6 +858,11 @@ def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
         unknowns.append('recovery: no probe_series declaration (every_seconds, volumes)')
     else:
         every, vols = series
+        if only is not None:
+            missing = [v for v in only if v not in vols]
+            if missing:
+                unknowns.append('recovery: cut volumes %s are not in the probe series' % missing)
+            vols = [v for v in vols if v in only]
         by = probes(recs)
         for vol in vols:
             for verb in PROBE_VERBS:
@@ -826,6 +885,7 @@ def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
         vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'cut'})
         f, u, n = cut_recovery(recs, anchor, w, what, vols)
         fails, unknowns, notes = fails + f, unknowns + u, notes + n
+    if cell in ('capacity', 'failover'):
         if not any(i['verb'] == 'snapshot_delete' and in_window(i, lo, hi) for i, _ in product_ops(recs)):
             notes.append('intent not applicable: no delete in the step')
             return combine(fails, unknowns, notes), w
@@ -929,6 +989,188 @@ def busy(recs, lo, hi):
     return notes
 
 
+# --- the failover cell (L-6) ---------------------------------------------------
+
+def probe_answers(text, ports):
+    """{port: answer} of a cut's or heal's probe field: m0-own.sh writes the
+    bare answer for one probe port and PORT:answer, comma separated, for a
+    list of them (each relay proven by its own probe)."""
+    if not isinstance(text, str) or not ports:
+        return {}
+    if len(ports) == 1 and not text.startswith(ports[0] + ':'):
+        return {ports[0]: text}
+    out = {}
+    for part in text.split(','):
+        p, _, a = part.partition(':')
+        out[p] = a
+    return out
+
+
+def port_list(v):
+    return [p for p in str(v or '').split(',') if p]
+
+
+def cut_of(recs, lo, hi):
+    """The step's cut from its records, whether or not proven: the one
+    fault_apply of CUT_KEY invoked in the step, its completion, the first
+    fault_restore of the key after it, the cut set (args.cut_set) and the
+    relay ports its probes prove (args.probe_ports). None when the step has
+    no cut, or more than one, or its record names no cut set."""
+    ops_ = [(i, c) for i, c in hc.operations(recs) if (i.get('args') or {}).get('fault_key') == CUT_KEY]
+    applies = [(i, c) for i, c in ops_ if i['verb'] == 'fault_apply' and in_window(i, lo, hi)]
+    if len(applies) != 1:
+        return None
+    ci, cc = applies[0]
+    vols = str((ci.get('args') or {}).get('cut_set') or '').split()
+    if not vols:
+        return None
+    heal = next(((i, c) for i, c in ops_ if i['verb'] == 'fault_restore' and i['seq'] > ci['seq']), (None, None))
+    cut_ns = cc['mono_ns'] if cc is not None else ci['mono_ns']
+    return {'inv': ci, 'comp': cc, 'heal_inv': heal[0], 'heal_comp': heal[1], 'volumes': vols,
+            'ports': port_list((ci.get('args') or {}).get('probe_ports')), 'cut_ns': cut_ns}
+
+
+def cut_line(recs, lo, hi, step, cut):
+    """CUT: the step's cut and heal are proven, each relay by its own probe."""
+    ops_ = [(i, c) for i, c in hc.operations(recs) if (i.get('args') or {}).get('fault_key') == CUT_KEY and in_window(i, lo, hi)]
+    if step == BASELINE_STEP:
+        if ops_:
+            return line(UNKNOWN, ['the baseline step holds a cut or heal (seqs %s): its latencies are not a no-cut reference'
+                                  % [i['seq'] for i, _ in ops_]])
+        return line(PASS, ['no cut in the baseline step'])
+    applies = [i['seq'] for i, _ in ops_ if i['verb'] == 'fault_apply']
+    if len(applies) != 1:
+        return line(UNKNOWN, ['%d cuts (%s fault_apply) in the step, seqs %s: one needed' % (len(applies), CUT_KEY, applies)])
+    if cut is None:
+        return line(UNKNOWN, ['the cut seq %d names no cut set (args.cut_set): its volumes are not known' % applies[0]])
+    unknowns, ci, cc = [], cut['inv'], cut['comp']
+    want, ports = CUT_RELAYS[step], cut['ports']
+    if len(ports) != want:
+        unknowns.append('the cut seq %d proves relay ports %s; step %s cuts %d group(s), each relay proven by its own probe'
+                        % (ci['seq'], ports, step, want))
+    if cc is None or cc['outcome'] != 'ok':
+        unknowns.append('the cut seq %d is not proven: %s' % (ci['seq'], 'never completed' if cc is None else 'outcome ' + cc['outcome']))
+    else:
+        got = probe_answers((cc.get('result') or {}).get('probe'), ports)
+        for p in ports:
+            if got.get(p) != 'timeout':
+                unknowns.append('relay port %s: the cut\'s probe answered %r, not timeout: that relay\'s cut is not proven' % (p, got.get(p)))
+    hinv, hcomp = cut['heal_inv'], cut['heal_comp']
+    if hinv is None or not in_window(hinv, lo, hi):
+        unknowns.append('no heal (fault_restore of %s) after the cut seq %d in the step' % (CUT_KEY, ci['seq']))
+    else:
+        hports = port_list((hinv.get('args') or {}).get('probe_ports'))
+        if hports != ports:
+            unknowns.append('the heal seq %d proves relay ports %s, the cut %s' % (hinv['seq'], hports, ports))
+        if hcomp is None or hcomp['outcome'] != 'ok':
+            unknowns.append('the heal seq %d is not proven: %s' % (hinv['seq'], 'never completed' if hcomp is None else 'outcome ' + hcomp['outcome']))
+        else:
+            got = probe_answers((hcomp.get('result') or {}).get('probe'), hports)
+            for p in hports:
+                if got.get(p) not in ('open', 'refused'):
+                    unknowns.append('relay port %s: the heal\'s probe answered %r, not open or refused: that relay\'s heal is not proven' % (p, got.get(p)))
+    if unknowns:
+        return line(UNKNOWN, unknowns)
+    held = (hinv['mono_ns'] - cc['mono_ns']) / 1e9
+    if held < HOLD_MIN_S:
+        return line(UNKNOWN, ['the cut held %.1f s (proven seq %d to the heal seq %d), under %d s (the lease 30 s + the skew 20 s): '
+                              'a re-grant barrier may still run at the heal, so recovery is not timed from it' % (held, cc['seq'], hinv['seq'], HOLD_MIN_S)])
+    return line(PASS, ['cut of %s proven at seq %d (relay ports %s), healed at seq %d, held %.1f s'
+                       % (' '.join(cut['volumes']), cc['seq'], ','.join(ports), hcomp['seq'], held)])
+
+
+def serving_bound(product_dir):
+    """checks.json net_cut serving_bound_seconds: a cut holder serves at most
+    this long after its last renewal, which is at or before the cut."""
+    with open(os.path.join(product_dir, 'checks.json'), encoding='utf-8') as f:
+        return json.load(f)['net_cut']['serving_bound_seconds']
+
+
+def fence_line(recs, cut, bound):
+    """FENCE: NH's V1 on the step's cut set (NH itself takes every volume
+    named on host 0 as cut, and at 1x group B is not)."""
+    if cut is None:
+        return line(UNKNOWN, ['no cut record in the step: the cut volumes are not known'])
+    fails, unknowns, notes = [], [], []
+    fence = cut['cut_ns'] + bound * 1e9
+    end = cut['heal_inv']['mono_ns'] if cut['heal_inv'] is not None else None
+    for vol in cut['volumes']:
+        mine = [(i, c) for i, c in product_ops(recs) if i['volume'] == vol and i['verb'] in PROBE_VERBS and i['mono_ns'] > cut['inv']['mono_ns']
+                and (end is None or i['mono_ns'] < end)]
+        before = [i for i, c in mine if i['mono_ns'] <= fence and c is not None and c['outcome'] == 'ok']
+        past = [(i, c) for i, c in mine if i['mono_ns'] > fence]
+        for i, c in past:
+            if c is not None and c['outcome'] == 'ok':
+                fails.append('%s: %s seq %d invoked %.3f s after the fence (the cut + the serving bound %g s) was answered ok'
+                             % (vol, i['verb'], i['seq'], (i['mono_ns'] - fence) / 1e9, bound))
+        if not any(i['verb'] == 'write' and is_probe(i) for i, _ in past):
+            unknowns.append('%s: no probe write past its fence inside the cut: the fence not exercised (NH)' % vol)
+            continue
+        notes.append('%s: %d answered ok between the cut and the fence, %d past the fence' % (vol, len(before), len(past)))
+    return combine(fails, unknowns, notes)
+
+
+def fence_skip(recs, cut):
+    """Whether an operation is the cut's to judge (FENCE and L4), not L3's: an
+    operation of a cut volume invoked from the cut's invocation until the
+    volume's first ok answer after the heal, at most RECOVERY_S after it (a
+    fenced or restarting holder's answer carries no code)."""
+    if cut is None:
+        return None
+    heal = cut['heal_comp']['mono_ns'] if cut['heal_comp'] is not None else None
+    until = {}
+    for vol in cut['volumes']:
+        if heal is None:
+            until[vol] = None
+            continue
+        w = heal + RECOVERY_S * 1e9
+        oks = [c['mono_ns'] for i, c in product_ops(recs) if i['volume'] == vol and c is not None and c['outcome'] == 'ok'
+               and i['mono_ns'] > heal and c['mono_ns'] <= w]
+        until[vol] = min(oks) if oks else w
+    start = cut['inv']['mono_ns']
+
+    def skip(i):
+        if i['volume'] not in until or i['mono_ns'] < start:
+            return False
+        return until[i['volume']] is None or i['mono_ns'] < until[i['volume']]
+    return skip
+
+
+def l2_failover(recs, lo, hi, budgets, interval, cut):
+    """L2 split: a cut volume's holder exits LEASE_EXPIRED_EXIT and is
+    relaunched by its unit once per cut (the step's cut record lists them);
+    a second relaunch is a FAIL. Any other exit, a bystander's included,
+    needs a declared kill."""
+    fails, unknowns, notes = [], [], []
+    vols = set(cut['volumes']) if cut else set()
+    start = cut['inv']['mono_ns'] if cut else None
+    relaunched = {}
+    for r in [r for r in recs if r['kind'] == 'observe' and r.get('verb') in EXIT_VERBS and lo <= r['mono_ns'] <= hi]:
+        vol = exit_volume(r)
+        status = (r.get('result') or {}).get('exit_status')
+        last = process_events(recs, vol, r['mono_ns'])
+        if last is not None and last[0] == 'kill':
+            notes.append('exit of %s at seq %d after the declared kill seq %d' % (vol or '(no volume)', r['seq'], last[1]['seq']))
+            continue
+        if vol in vols and r['verb'] == RELAUNCH_VERB and r['mono_ns'] > start:
+            if status != LEASE_EXPIRED_EXIT:
+                fails.append('cut volume %s relaunched at seq %d after exit status %r, not the lease-expired exit %d'
+                             % (vol, r['seq'], status, LEASE_EXPIRED_EXIT))
+            elif vol in relaunched:
+                fails.append('second relaunch of cut volume %s during the cut (seqs %d, %d): the restarted holder waits for '
+                             'blockmaster, it does not exit again' % (vol, relaunched[vol], r['seq']))
+            else:
+                relaunched[vol] = r['seq']
+                notes.append('cut volume %s: exit %d and its one declared relaunch at seq %d' % (vol, status, r['seq']))
+            continue
+        who = 'cut volume' if vol in vols else 'bystander'
+        fails.append('process exit without a declared kill: %s %s %s seq %d, exit status %r' % (r['verb'], who, vol or '(no volume)', r['seq'], status))
+    for vol in sorted(vols - set(relaunched)):
+        notes.append('cut volume %s: no relaunch recorded in the step' % vol)
+    f, u, n = resources(recs, lo, hi, budgets, interval)
+    return combine(fails + f, unknowns + u, notes + n)
+
+
 # --- the judge ---------------------------------------------------------------
 
 def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety, cell='snapshot'):
@@ -936,15 +1178,19 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         raise ValueError('step %r: one of %s' % (step, ', '.join(STEPS)))
     if cell not in CELLS:
         raise ValueError('cell %r: one of %s' % (cell, ', '.join(CELLS)))
-    applies = not (cell == 'capacity' and step == BASELINE_STEP)
+    applies = not (cell in ('capacity', 'failover') and step == BASELINE_STEP)
     names = tuple(n for n in LINES[1:] if applies or n != 'L4') + ((('U5',) if applies else ()) + ('START', 'VERSION') if cell == 'capacity' else ())
+    if cell == 'failover':
+        names += (('FENCE',) if applies else ()) + ('CUT',)
     missing = [k for k in BUDGET_KEYS if k not in budgets]
     if missing:
         raise ValueError('budgets lack: ' + ', '.join(missing))
     product_dir = product_dir or DEFAULT_PRODUCT
     out = {'step': step, 'cell': cell, 'lines': {}, 'observations': {}, 'outcomes_row_contradicted': []}
-    if not applies:
+    if not applies and cell == 'capacity':
         out['not_applicable'] = {k: 'the capacity cell\'s baseline step: no fill and no store add (L1-L3 judged)' for k in ('L4', 'U5')}
+    elif not applies:
+        out['not_applicable'] = {k: 'the failover cell\'s baseline step: no cut (L1-L3 and CUT judged)' for k in ('L4', 'FENCE')}
     try:
         recs = hc.read_history(lines)
         out['lines']['L1'] = l1(recs, safety, step)
@@ -967,10 +1213,22 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         interval = sample_interval(recs, hi)
         out['window'] = [lo, hi]
         starts = {}
-        out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
-        out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'])
+        cut = cut_of(recs, lo, hi) if cell == 'failover' else None
+        if cell == 'failover':
+            out['lines']['CUT'] = cut_line(recs, lo, hi, step, cut)
+            out['lines']['L2'] = l2_failover(recs, lo, hi, budgets, interval, cut)
+        else:
+            out['lines']['L2'] = l2(recs, lo, hi, budgets, interval, cell, starts)
+        out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'],
+                                fence_skip(recs, cut) if cell == 'failover' and applies else None)
         w = hi
-        if applies:
+        if applies and cell == 'failover':
+            if cut is None:
+                out['lines']['L4'], w = line(UNKNOWN, ['no cut record in the step: the cut volumes are not known']), None
+            else:
+                out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell, only=cut['volumes'])
+            out['lines']['FENCE'] = fence_line(recs, cut, serving_bound(product_dir))
+        elif applies:
             out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
         if cell == 'capacity':
             if applies:
@@ -997,7 +1255,8 @@ def main(argv):
     ap.add_argument('--baseline-history', help='the baseline step\'s history, when it is not in HISTORY')
     ap.add_argument('--recovery-from', help='the verb whose first ok completion in the step starts L4\'s clock (default: the stop record)')
     ap.add_argument('--product', default=DEFAULT_PRODUCT, help='the product description directory (checks.json, outcomes.json)')
-    ap.add_argument('--cell', default='snapshot', help='snapshot (L-8, the default) or capacity (L-7: L4 on the next cut, the U5 line)')
+    ap.add_argument('--cell', default='snapshot', help='snapshot (L-8, the default), capacity (L-7: L4 on the next cut, the U5 line) '
+                    'or failover (L-6: L2 split into cut volumes and bystanders, L4 on the cut volumes, the CUT and FENCE lines)')
     a = ap.parse_args(argv)
     with open(a.budgets, encoding='utf-8') as f:
         budgets = json.load(f)

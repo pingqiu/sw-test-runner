@@ -971,5 +971,262 @@ class CLI(unittest.TestCase):
         self.assertEqual(code, 2, err)
 
 
+# --- the failover cell (L-6) ---------------------------------------------------
+
+FVOLS = ('v001', 'v002', 'v003', 'v004')   # N 4, K 1: group A v001, group B v002, bystanders v003 v004
+FSTEPS = {'baseline': (10 * S, 310 * S), '1x': (400 * S, 700 * S), '2x': (800 * S, 1100 * S)}
+FEND = 1200 * S
+FCUT = {'1x': (('v001',), '20004'), '2x': (('v001', 'v002'), '20004,20005')}
+CUT_AT = 100 * S      # the cut's invocation after the step's start
+CUT_LAT = 4 * S       # the cut's own time (its probe's 3 s timeout)
+HOLD = 62 * S         # cut proven to the heal's invocation
+FENCE_S = 20          # checks.json net_cut serving_bound_seconds
+
+
+def proof(ports, answer):
+    ps = ports.split(',')
+    return answer if len(ps) == 1 else ','.join('%s:%s' % (p, answer) for p in ps)
+
+
+def run_failover(recover=12 * S, edit=None, probe_skip=None, cut_result=None, heal_result=None, cut_args=None, hold=HOLD):
+    """The green failover run: baseline, 1x (group A cut) and 2x (groups A
+    and B cut), each 300 s, on four volumes. Each cut step's cut is invoked
+    100 s in and proven 4 s later, the heal invoked `hold` after the proof;
+    a cut volume answers ok until its fence (the proof + 20 s), then nothing
+    with a code until `recover` after the heal's completion, ok again from
+    there; its holder exits 75 and is relaunched by its unit once, 26 s
+    after the proof. The bystanders answer ok throughout. The probe series
+    and a load (150 writes and 150 reads per step) at 2 ms; samples every
+    10 s. cut_result / heal_result / cut_args override the 2x records."""
+    s = Seed()
+    s.end = FEND
+    s.observe(0, 'probe_series', {'every_seconds': 10, 'volumes': list(FVOLS)})
+    s.observe(0, 'resource_sampling_start', {'interval_seconds': 10, 'duration_seconds': 1300})
+    windows = []   # (volumes, fence, recovered)
+    for name, (a, b) in FSTEPS.items():
+        s.observe(a, 'load_step', {'step': name, 'edge': 'start', 'crash': 'none'})
+        s.observe(b, 'load_step', {'step': name, 'edge': 'stop'})
+        if name not in FCUT:
+            continue
+        vols, ports = FCUT[name]
+        ci = a + CUT_AT
+        cc = ci + CUT_LAT
+        hinv = cc + hold
+        args = {'fault_key': 'net_cut:host0', 'process': 'cut-x', 'cut_set': ' '.join(vols), 'probe_ports': ports}
+        res = {'probe': proof(ports, 'timeout'), 'at_ns': cc}
+        hres = {'probe': proof(ports, 'open'), 'at_ns': hinv + S}
+        if name == '2x':
+            args = dict(args, **(cut_args or {}))
+            res = dict(res, **(cut_result or {}))
+            hres = dict(hres, **(heal_result or {}))
+        s.op(ci, 'fault_apply', '', CUT_LAT, result=res, args=args, op='Env.NetCut')
+        s.op(hinv, 'fault_restore', '', S, result=hres, args={'fault_key': 'net_cut:host0', 'process': 'cut-x', 'probe_ports': ports},
+             op='Env.NetUncut')
+        for v in vols:
+            s.observe(cc + 26 * S, 'unit_restart', {'volume': v, 'exit_status': 75, 'restart_sec': 5})
+        windows.append((set(vols), cc + FENCE_S * S, hinv + S + recover))
+
+    def answer(v, t):
+        for vols, fence, back in windows:
+            if v in vols and fence < t < back:
+                return 'unknown', {'detail': 'nvme: I/O timeout'}
+        return 'ok', None
+
+    for k in range(118):
+        t = 5 * S + k * 10 * S
+        for i, v in enumerate(FVOLS):
+            if probe_skip and probe_skip(v, t):
+                continue
+            o, r = answer(v, t)
+            s.op(t + i * MS, 'write', v, 2 * MS, outcome=o, result=r, args={'probe': True, 'lba': 7, 'sha256': 'p%d' % k})
+            o, r = answer(v, t + 3 * S)
+            s.op(t + 3 * S + i * MS, 'read', v, 2 * MS, outcome=o, result=r if o != 'ok' else {'sha256': 'p%d' % k},
+                 args={'probe': True, 'lba': 7}, op='Guest.Read')
+    for a, b in FSTEPS.values():
+        for j in range(150):
+            t = a + S + j * 2 * S
+            v = FVOLS[j % 4]
+            o, r = answer(v, t)
+            s.op(t, 'write', v, 2 * MS, outcome=o, result=r, args={'lba': 100 + j, 'sha256': 'w%d' % j})
+            o, r = answer(v, t + S // 2)
+            s.op(t + S // 2, 'read', v, 2 * MS, outcome=o, result=r if o != 'ok' else {'sha256': 'w%d' % j}, args={'lba': 100 + j}, op='Guest.Read')
+    for k in range(120):
+        t = k * 10 * S + 2 * S
+        for i, v in enumerate(FVOLS):
+            s.observe(t, 'resource_sample', {'kind': 'holder', 'tick': k, 'holder': 'blockvolume-h%d' % i, 'volume': v, 'state': 'active',
+                                             'pid': 100 + i, 'start': 5, 'rss_bytes': 60 * MIB, 'fds': 40, 'threads': 12, 'unread': []}, volume=v)
+        s.observe(t, 'resource_sample', {'kind': 'host', 'tick': k, 'state': 'active', 'mem_total': 64 * 2**30, 'mem_available': 40 * 2**30})
+    if edit:
+        edit(s)
+    return s.records()
+
+
+def safety_pass_na(lines, na=()):
+    return {'verdict': 'PASS', 'findings': []}
+
+
+def fjudge(recs, step='2x', **kw):
+    return judge(recs, step=step, cell='failover', recovery_from='fault_restore', safety=safety_pass_na, **kw)
+
+
+def cut_proven(step):
+    a = FSTEPS[step][0]
+    return a + CUT_AT + CUT_LAT
+
+
+class Failover(unittest.TestCase):
+    ALL = {'L1': 'PASS', 'L2': 'PASS', 'L3': 'PASS', 'L4': 'PASS', 'CUT': 'PASS', 'FENCE': 'PASS', 'COVERAGE': 'PASS'}
+
+    def assertOnly(self, out, line, want):
+        got = verdicts(out)
+        self.assertEqual(got[line], want, out['lines'][line])
+        others = {k: v for k, v in got.items() if k != line and v != 'PASS'}
+        self.assertEqual(others, {}, 'other lines moved: %s' % out['lines'])
+        self.assertEqual(out['verdict'], want)
+
+    # control 10, the green: every cut volume fences, exits 75, relaunches
+    # once and serves 12 s after the heal; every bystander answers ok.
+    def test_green_2x_every_cut_volume_fences_relaunches_once_and_serves_after_the_heal(self):
+        out = fjudge(run_failover())
+        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+        self.assertEqual(out['verdict'], 'PASS')
+        self.assertTrue(any('v002' in n and 'one declared relaunch' in n for n in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_green_1x_cuts_group_a_and_proves_one_relay(self):
+        out = fjudge(run_failover(), step='1x')
+        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+        self.assertIn('20004', out['lines']['CUT']['findings'][0])
+
+    def test_the_baseline_gets_cut_pass_and_prints_l4_fence_not_applicable(self):
+        out = fjudge(run_failover(), step='baseline')
+        self.assertEqual(verdicts(out), {'L1': 'PASS', 'L2': 'PASS', 'L3': 'PASS', 'CUT': 'PASS', 'COVERAGE': 'PASS'}, out['lines'])
+        self.assertEqual(sorted(out['not_applicable']), ['FENCE', 'L4'])
+
+    def test_red_a_cut_in_the_baseline_is_unknown(self):
+        def edit(s):
+            s.op(100 * S, 'fault_apply', '', CUT_LAT, result={'probe': 'timeout'},
+                 args={'fault_key': 'net_cut:host0', 'cut_set': 'v001', 'probe_ports': '20004'}, op='Env.NetCut')
+        out = fjudge(run_failover(edit=edit), step='baseline')
+        self.assertEqual(out['lines']['CUT']['verdict'], 'UNKNOWN', out['lines']['CUT'])
+
+    # control 1
+    def test_red_a_bystander_relaunch_in_2x_fails_l2(self):
+        def edit(s):
+            s.observe(FSTEPS['2x'][0] + 200 * S, 'unit_restart', {'volume': 'v003', 'exit_status': 75, 'restart_sec': 5})
+        out = fjudge(run_failover(edit=edit))
+        self.assertOnly(out, 'L2', 'FAIL')
+        self.assertTrue(any('bystander v003' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    # control 2
+    def test_red_a_cut_volume_first_ok_75_s_after_the_heal_fails_l4(self):
+        out = fjudge(run_failover(recover=75 * S))
+        self.assertEqual(out['lines']['L4']['verdict'], 'FAIL', out['lines']['L4'])
+        self.assertTrue(any('v001' in f and 'no ok probe within 60 s' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+        self.assertEqual(out['verdict'], 'FAIL')
+
+    # control 3
+    def test_red_a_write_acknowledged_25_s_after_the_cut_fails_fence(self):
+        def edit(s):
+            s.op(cut_proven('2x') + 25 * S, 'write', 'v001', 2 * MS, args={'lba': 900, 'sha256': 'late'})
+        out = fjudge(run_failover(edit=edit))
+        self.assertOnly(out, 'FENCE', 'FAIL')
+        self.assertTrue(any('v001' in f and 'after the fence' in f for f in out['lines']['FENCE']['findings']), out['lines']['FENCE'])
+
+    # control 4
+    def test_red_an_untyped_timeout_on_a_bystander_write_in_2x_fails_l3(self):
+        def edit(s):
+            s.op(cut_proven('2x') + 30 * S, 'write', 'v004', 30 * S, outcome='unknown', result={'detail': 'runner deadline 30s'},
+                 args={'lba': 901, 'sha256': 'x'})
+        out = fjudge(run_failover(edit=edit))
+        self.assertOnly(out, 'L3', 'FAIL')
+
+    def test_the_cut_volumes_fenced_answers_are_not_l3s(self):
+        out = fjudge(run_failover())
+        self.assertTrue(any('judged by FENCE and L4' in n and not n.startswith('0 ') for n in out['lines']['L3']['findings']), out['lines']['L3'])
+
+    # control 5
+    def test_red_a_probe_gap_of_30_s_is_unknown(self):
+        a = FSTEPS['2x'][0]
+        out = fjudge(run_failover(probe_skip=lambda v, t: v == 'v003' and a + 20 * S < t < a + 40 * S))
+        self.assertOnly(out, 'COVERAGE', 'UNKNOWN')
+
+    def test_red_a_cut_with_no_probe_on_a_cut_volume_is_unknown_nh(self):
+        cp = cut_proven('2x')
+        out = fjudge(run_failover(probe_skip=lambda v, t: v == 'v002' and cp - 4 * S < t < cp + HOLD))
+        self.assertEqual(out['lines']['FENCE']['verdict'], 'UNKNOWN', out['lines']['FENCE'])
+        self.assertTrue(any('v002' in u and 'not exercised' in u for u in out['lines']['FENCE']['findings']), out['lines']['FENCE'])
+        self.assertEqual(out['verdict'], 'UNKNOWN')
+
+    # control 6
+    def test_red_a_second_relaunch_of_a_cut_volume_during_the_cut_fails_l2(self):
+        def edit(s):
+            s.observe(cut_proven('2x') + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5})
+        out = fjudge(run_failover(edit=edit))
+        self.assertOnly(out, 'L2', 'FAIL')
+        self.assertTrue(any('second relaunch of cut volume v001' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_red_a_cut_volume_relaunched_after_another_exit_status_fails_l2(self):
+        def edit(s):
+            for r in s.ev:
+                if r[2].get('verb') == 'unit_restart' and r[2]['result']['volume'] == 'v002' and r[0] > FSTEPS['2x'][0]:
+                    r[2]['result']['exit_status'] = 1
+        out = fjudge(run_failover(edit=edit))
+        self.assertOnly(out, 'L2', 'FAIL')
+
+    def test_a_cut_volume_exit_before_the_cut_is_undeclared(self):
+        def edit(s):
+            s.observe(FSTEPS['2x'][0] + 50 * S, 'unit_restart', {'volume': 'v001', 'exit_status': 75, 'restart_sec': 5})
+        self.assertOnly(fjudge(run_failover(edit=edit)), 'L2', 'FAIL')
+
+    # control 8: both relays proven at 2x
+    def test_red_2x_with_relay_b_proof_missing_from_the_probe_is_unknown(self):
+        out = fjudge(run_failover(cut_result={'probe': '20004:timeout'}))
+        self.assertOnly(out, 'CUT', 'UNKNOWN')
+        self.assertTrue(any('20005' in u for u in out['lines']['CUT']['findings']), out['lines']['CUT'])
+
+    def test_red_2x_proving_only_relay_a_is_unknown(self):
+        out = fjudge(run_failover(cut_args={'probe_ports': '20004'}, cut_result={'probe': 'timeout'}))
+        self.assertOnly(out, 'CUT', 'UNKNOWN')
+
+    def test_red_2x_heal_with_relay_b_not_proven_is_unknown(self):
+        out = fjudge(run_failover(heal_result={'probe': '20004:open,20005:timeout'}))
+        self.assertOnly(out, 'CUT', 'UNKNOWN')
+
+    def test_red_a_cut_held_under_the_barrier_is_unknown(self):
+        out = fjudge(run_failover(hold=40 * S))
+        self.assertEqual(out['lines']['CUT']['verdict'], 'UNKNOWN', out['lines']['CUT'])
+
+    # control 9: a write answered ok after the cut and before the fence is
+    # C0/C1's (L1), counted by FENCE, not NH
+    def test_a_cut_volume_answering_a_write_after_the_cut_before_its_fence_is_judged_not_nh(self):
+        def edit(s):
+            s.op(cut_proven('2x') + 12 * S, 'write', 'v002', 2 * MS, args={'lba': 902, 'sha256': 'early'})
+        out = fjudge(run_failover(edit=edit))
+        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+        note = next(n for n in out['lines']['FENCE']['findings'] if n.startswith('v002'))
+        self.assertRegex(note, r'v002: [1-9][0-9]* answered ok between the cut and the fence')
+
+    def test_red_the_real_l1_judges_a_fenced_probe_write(self):
+        # L1 runs the real C0 on the probe view, cut records included: the
+        # cut volumes' fenced probe writes are judged there, never dropped.
+        recs = run_failover()
+        view = oj.probe_history(recs)
+        fenced = [r for r in view if r['kind'] == 'invoke' and r.get('volume') == 'v001' and r.get('verb') == 'write'
+                  and cut_proven('2x') + FENCE_S * S < r['mono_ns'] < cut_proven('2x') + HOLD]
+        self.assertTrue(fenced)
+        self.assertTrue(any(r.get('verb') == 'fault_apply' for r in view))
+
+    def test_red_no_cut_record_leaves_l4_and_fence_unknown(self):
+        def edit(s):
+            s.ev[:] = [e for e in s.ev if not (e[2].get('op') in ('Env.NetCut', 'Env.NetUncut') and e[0] > FSTEPS['2x'][0])]
+        out = fjudge(run_failover(edit=edit))
+        for k in ('CUT', 'L4', 'FENCE'):
+            self.assertEqual(out['lines'][k]['verdict'], 'UNKNOWN', out['lines'][k])
+
+    def test_the_other_cells_are_unchanged(self):
+        out = judge(run_seed())
+        self.assertEqual(sorted(out['lines']), ['COVERAGE', 'L1', 'L2', 'L3', 'L4'])
+
+
 if __name__ == '__main__':
     unittest.main()
