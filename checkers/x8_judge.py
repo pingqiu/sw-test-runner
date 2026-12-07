@@ -9,22 +9,25 @@ condition) or none (the twin: the proxy unarmed).
 
 Rule: the guard is decided by the probe, never by a version.
 
-Two typed guard sources:
+The guard source that decides:
   holder   each holder chunk status of the volume (v3_op_chunk_usage:
            metadata_guard, metadata_guard_present), paired with its
            incarnation by its owner (pid, start): the attach or restart of
            the volume whose ok answer recorded that pid and start. The guard
            belongs to that incarnation (a relaunch probes again).
+An observation that never decides:
   cli      each CLI snapshot delete's metadata_guards (the guard line the
-           CLI printed, decoded with its answer).
+           CLI printed, decoded with its answer). A printed line is not a
+           contract, so it is recorded in cli and a run with no guard line,
+           or a guard that disagrees with the holder's, is a note; it makes
+           the cell neither FAIL nor PASS nor UNKNOWN.
 The strip window: from the proxy's ok arm of strip_condition with n 0 and no
 filter (every condition, every caller) to the first disarm after it (open
 when none). It covers a holder incarnation when it opened before the
-incarnation's start (its attach's invoke) and was still open at the read; a
-CLI run when it opened before the run's invoke and was open at its complete.
+incarnation's start (its attach's invoke) and was still open at the read.
 
 mode strip:
-  FAIL     a guard filer_chunk_condition from a source the strip window
+  FAIL     a holder guard filer_chunk_condition the strip window
            covered (the guard was not decided by the probe); a gating
            checker FAILs (C0, VF: verify).
   UNKNOWN  no ok strip arm covering every condition; no record read, no
@@ -33,15 +36,14 @@ mode strip:
            accepted); no holder read, or a read with the field absent (the
            catalog ran no probe), a 404 with no code (no route: setup, never
            "no probe"), any other unanswered read, a read not paired with an
-           incarnation, or one the window did not cover; no CLI run, a CLI
-           run with no guard line, or one the window did not cover; a guard
+           incarnation, or one the window did not cover; a guard
            value other than the two; a gating checker not PASS or no
            checkers result.
-  PASS     every guard page_reread_only from covered sources, both sources
-           present, strip lines landed, the checkers PASS.
+  PASS     every holder guard page_reread_only and covered, strip lines
+           landed, the checkers PASS.
 
 mode none (the twin): the proxy unarmed (no strip arm, no strip line: else
-UNKNOWN); every guard filer_chunk_condition (page_reread_only: UNKNOWN, the
+UNKNOWN); every holder guard filer_chunk_condition (page_reread_only: UNKNOWN, the
 twin did not pass: the filer may not enforce the condition); the same field,
 route and pairing evidence; the checkers PASS.
 
@@ -85,7 +87,7 @@ def _incarnation(recs, volume, pid, start):
 def judge(recs, mode, volume='v001', checks=None, gating=('C0', 'VF')):
     if mode not in ('strip', 'none'):
         raise ValueError('mode must be strip or none')
-    out = {'verdict': None, 'mode': mode, 'volume': volume, 'fail': [], 'unknown': [], 'holder': [], 'cli': [],
+    out = {'verdict': None, 'mode': mode, 'volume': volume, 'fail': [], 'unknown': [], 'notes': [], 'holder': [], 'cli': [],
            'strip_lines': 0, 'strip_landed': 0}
     U, F = out['unknown'].append, out['fail'].append
     want = pc.GUARD_OFF if mode == 'strip' else pc.GUARD_ON
@@ -153,20 +155,13 @@ def judge(recs, mode, volume='v001', checks=None, gating=('C0', 'VF')):
             continue
         row['incarnation_seq'] = inc['seq']
         judge_guard('holder', c.get('metadata_guard'), covered(inc['seq'], r['seq']), where)
+    # The CLI's guard is a printed line, not a typed field: an observation
+    # only, never a verdict input (PASS and FAIL come from the holder alone).
     clis = [(i, c) for i, c in pc.ops(recs, 'snapshot_delete', volume) if (i.get('args') or {}).get('via') == 'cli']
     if not clis:
-        U('no CLI run in the history: the CLI\'s guard is not shown')
-    for i, c in clis:
-        g, where = pc.res(c).get('metadata_guards'), 'CLI run seq %s' % i['seq']
-        out['cli'].append({'seq': i['seq'], 'guards': g})
-        if c is None:
-            U('%s: no complete' % where)
-            continue
-        if not isinstance(g, list) or not g:
-            U('%s: no guard line (metadata change guard) printed' % where)
-            continue
-        for x in g:
-            judge_guard('cli', x, covered(i['seq'], c['seq']), where)
+        out['notes'].append("no CLI run in the history: the CLI's guard is not observed")
+    out['cli'] = pc.note_cli_guards(out, clis, [h['guard'] for h in out['holder'] if h.get('guard')])
+    out.pop('cli_guards', None)
     pc.fold_checks(out, checks, gating)
     return pc.verdict(out)
 

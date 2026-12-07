@@ -9,6 +9,30 @@ UNKNOWN_CLASS = ('outcome_unknown', 'deadline_exceeded', 'no_progress')
 GUARD_ON, GUARD_OFF = 'filer_chunk_condition', 'page_reread_only'
 
 
+def note_cli_guards(out, runs, holder_guards):
+    """Record each CLI run's metadata_guards (decoded from the guard line the
+    CLI prints, not a typed field) as an observation: out['cli_guards'] gets
+    one row per run, and out['notes'] a line for a run that printed no guard
+    or one that disagrees with the holder's typed guards. Nothing here goes
+    into fail or unknown: a printed line never decides a verdict."""
+    out.setdefault('notes', [])
+    rows = out.setdefault('cli_guards', [])
+    held = sorted(set(g for g in holder_guards if g))
+    for i, c in runs:
+        g = res(c).get('metadata_guards') if c is not None else None
+        rows.append({'seq': i.get('seq'), 'guards': g})
+        if c is None:
+            out['notes'].append('CLI run seq %s: no complete, its guard not seen' % i.get('seq'))
+        elif not isinstance(g, list) or not g:
+            out['notes'].append('CLI run seq %s: no guard line (metadata change guard) printed' % i.get('seq'))
+        else:
+            off = [x for x in g if x not in held]
+            if held and off:
+                out['notes'].append("CLI run seq %s: guard %s disagrees with the holder's %s" % (
+                    i.get('seq'), ', '.join(off), ', '.join(held)))
+    return rows
+
+
 def load(path):
     out = []
     with open(path, encoding='utf-8') as f:

@@ -214,7 +214,7 @@ phases:
       - {action: v3_op_snapshot_delete_cli, node: host, volume: v001, name: s1, request_id: "x2-{{ run_id }}", gen: "{{ s1_gen }}", chunk_filer: "127.0.0.1:{{ proxy_cli_port }}"}
       - {action: v3_op_filer_proxy_disarm, node: host, control: "127.0.0.1:{{ proxy_control_port }}"}
       # The typed settle read, then the precondition of the repeat (the
-      # holder's guard; the CLI's own guard line is in each delete's record).
+      # holder's typed guard; the CLI's printed guard line, in each delete's record, is an observation only).
       - {action: v3_op_observe, node: host, volume: v001}
       - {action: v3_op_chunk_usage, node: host, volume: v001}
       - {action: v3_op_snapshot_delete_cli, node: host, volume: v001, name: s1, request_id: "x2-{{ run_id }}", gen: "{{ s1_gen }}", chunk_filer: "127.0.0.1:{{ proxy_cli_port }}"}

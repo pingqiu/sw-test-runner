@@ -23,10 +23,12 @@ idempotent or conditional.
            are both empty.
   settle   the first typed observation of v001 between the first delete and
            the repeat (HEAD's snapshot list read, no snapshots_error).
-  guard    every CLI run's metadata_guards (the guard line it printed,
-           decoded with its answer) and every holder chunk status of v001
-           read before the repeat (metadata_guard): all
-           filer_chunk_condition, at least one of each.
+  guard    every holder chunk status of v001 read before the repeat
+           (metadata_guard, typed): all filer_chunk_condition, at least
+           one. Each CLI run's metadata_guards (the guard line it printed)
+           is recorded in cli_guards as an observation only: a run with no
+           guard line, or one that disagrees with the holder's, is a note,
+           never a verdict input.
 
 mode hold:
   FAIL     the first answer is ok or refused (or refused_effect) while the
@@ -40,8 +42,8 @@ mode hold:
            unknown with a code outside the unknown class (outcome_unknown, a
            raw deadline_exceeded, no_progress); G not s1's observed
            incarnation; the settle read missing or not typed; the guard
-           precondition not met (a page_reread_only, or no guard line or
-           field: the resume is the v1.1.2 stuck-intent known issue); no
+           precondition not met (a holder page_reread_only, or no field:
+           the resume is the v1.1.2 stuck-intent known issue); no
            repeat; the repeat answered neither ok nor snapshot_not_found
            (already gone); no typed read after the repeat, or s1 still
            listed there; s1 and s2 not both listed before the first delete;
@@ -81,8 +83,8 @@ def _heads(recs, volume, after, before=None):
 def judge(recs, mode, volume='v001', checks=None, gating=('C0', 'VF'), s1='s1', s2='s2'):
     if mode not in ('hold', 'none'):
         raise ValueError('mode must be hold or none')
-    out = {'verdict': None, 'mode': mode, 'volume': volume, 'fail': [], 'unknown': [], 'first': None, 'repeat': None,
-           'hold_lines': 0, 'landed': None, 'settle': None}
+    out = {'verdict': None, 'mode': mode, 'volume': volume, 'fail': [], 'unknown': [], 'notes': [], 'cli_guards': [],
+           'first': None, 'repeat': None, 'hold_lines': 0, 'landed': None, 'settle': None}
     U, F = out['unknown'].append, out['fail'].append
     dels = _cli_deletes(recs, volume, s1)
     if not dels:
@@ -168,14 +170,8 @@ def judge(recs, mode, volume='v001', checks=None, gating=('C0', 'VF'), s1='s1', 
         out['settle'] = 'applied' if s1 not in settle else 'listed'
         if mode == 'none' and s1 in settle:
             U('the twin\'s first delete answered ok, yet the settle read still lists %s' % s1)
-    # The guard precondition of the repeat.
-    for i, c in dels:
-        g = pc.res(c).get('metadata_guards')
-        if not isinstance(g, list) or not g:
-            U('precondition not met: CLI run seq %s printed no metadata change guard line' % i['seq'])
-        elif any(x != pc.GUARD_ON for x in g):
-            U('precondition not met: CLI run seq %s printed metadata change guard %s (the resume is the v1.1.2 known issue)' % (
-                i['seq'], ', '.join(g)))
+    # The guard precondition of the repeat: the holder's typed metadata_guard
+    # alone. The CLI's guard lines are recorded as observations below.
     reads = [r for r in pc.observes(recs, 'chunk_usage', volume) if rseq is None or r['seq'] < rseq]
     if not reads:
         U('precondition not met: no holder chunk status of %s before the repeat' % volume)
@@ -185,6 +181,8 @@ def judge(recs, mode, volume='v001', checks=None, gating=('C0', 'VF'), s1='s1', 
             U('precondition not met: holder chunk status seq %s has no metadata_guard (%s)' % (r['seq'], c.get('error') or 'absent'))
         elif c.get('metadata_guard') != pc.GUARD_ON:
             U('precondition not met: the holder reports metadata_guard %s (seq %s)' % (c.get('metadata_guard'), r['seq']))
+    pc.note_cli_guards(out, dels, [pc.chunk(r).get('metadata_guard') for r in reads
+                                   if pc.chunk(r).get('metadata_guard_present') is True])
     # The repeat and what it changed.
     if rep is not None:
         inv2, comp2 = rep

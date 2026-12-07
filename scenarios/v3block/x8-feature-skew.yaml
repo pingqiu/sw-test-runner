@@ -14,8 +14,8 @@
 #            control endpoint, so GET /status/chunk answers); its chunk
 #            status read: metadata_guard, decided by its own startup probe
 #   workload snapshots s1, s2 and s3 cut between writes; s1 deleted through
-#            the holder, s2 through the CLI (each CLI run records its own
-#            guard line, typed); no delete is interrupted, so the run does not
+#            the holder, s2 through the CLI (each CLI run records the guard
+#            line it printed: an observation, never a verdict input); no delete is interrupted, so the run does not
 #            walk into the stuck-intent known issue
 #   after    the typed observation of v001, the holder's chunk status again,
 #            a read of every written block and the store verify
