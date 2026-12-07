@@ -240,7 +240,7 @@ class ExpectRecovering(unittest.TestCase):
         v = self.c0([self.probe('p1', 'read', 'refused', 5),
                      ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 30),
                      self.probe('p2', 'read', 'ok', 1, sha=OLD)])
-        self.assertFinding(v, 'no proven heal of a cut naming v2')
+        self.assertFinding(v, 'no proven heal of the latest cut naming v2')
 
     def test_an_ok_under_recovering_is_normal_even_past_the_bound(self):
         v = self.c0([self.HEAL, self.probe('p1', 'read', 'ok', 90, sha=OLD)])
@@ -279,6 +279,73 @@ class ExpectRecovering(unittest.TestCase):
             v = self.unknown_write(got, expect='not_ok', where='cut')
             self.assertEqual(v['C1']['verdict'], want, (got, v['C1']))
             self.assertEqual(v['C0']['verdict'], 'PASS', v['C0'])
+
+    # Review: either declaration excuses a device read or write only. An
+    # unknown restart declared recovering (or not_ok) inside its window is
+    # judged as undeclared: the declaration is a finding and the restart
+    # takes the normal unknown path.
+    def restart(self, expect):
+        return ('rs', 'Unit.Restart', 'restart', {'host': 'host0', 'expect': expect}, 'unknown', {'detail': 'timeout'}, 'v2', 5)
+
+    def test_red_an_unknown_restart_declared_recovering_takes_the_unknown_path(self):
+        v = self.c0([self.HEAL, self.restart('recovering'), self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, 'expect recovering declared on a step that is not a device read or write: restart v2')
+        self.assertFinding(v, 'outcome unknown: restart v2')
+
+    def test_red_an_unknown_restart_declared_not_ok_inside_the_cut_takes_the_unknown_path(self):
+        v = self.c0([self.restart('not_ok'), self.HEAL, self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, 'expect not_ok declared on a step that is not a device read or write: restart v2')
+        self.assertFinding(v, 'outcome unknown: restart v2')
+
+    # Review: recovering and not_ok bind to the latest cut naming the
+    # volume invoked before the step; an older cut's heal or window never
+    # counts.
+    CUT_B = ('cutb', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host0', 'cut_set': 'v2'}, 'ok', {'probe': 'timeout'}, '', 5)
+    CUT_B_PENDING = ('cutb', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host0', 'cut_set': 'v2'}, None, None, '', 5)
+    CUT_B_DONE = ('cutbc', None, ('Env.NetCut', 'fault_apply'), None, 'ok', {'probe': 'timeout'}, '', 30)
+    HEAL_B = ('healb', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'ok', {'probe': 'open'}, '', 20)
+
+    def test_red_1_recovering_after_heal_a_with_cut_b_unhealed_is_a_finding(self):
+        v = self.c0([self.HEAL, self.CUT_B, self.probe('p1', 'read', 'refused', 5),
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, "recovering declared outside a cut volume's recovery: read v2")
+        self.assertFinding(v, 'no proven heal of the latest cut naming v2')
+
+    def test_red_2_recovering_after_heal_a_with_cut_b_unproven_is_a_finding(self):
+        v = self.c0([self.HEAL, self.CUT_B_PENDING, self.probe('p1', 'read', 'refused', 5), self.CUT_B_DONE,
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertFinding(v, 'not proven) before it')
+
+    def test_3_recovering_after_heal_b_proven_passes(self):
+        v = self.c0([self.HEAL, self.CUT_B, self.HEAL_B, self.probe('p1', 'read', 'refused', 5), self.probe('p2', 'read', 'ok', 5, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
+
+    def test_red_not_ok_after_heal_a_with_cut_b_unproven_is_a_finding(self):
+        # cut A's window ended at its heal; cut B (pending) has no window yet
+        v = self.c0([self.HEAL, self.CUT_B_PENDING, self.probe('p1', 'read', 'unknown', 5, expect='not_ok'), self.CUT_B_DONE,
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, "not_ok declared outside a cut-off host's fence: read v2")
+
+    def test_red_not_ok_after_cut_a_left_open_with_cut_b_unproven_is_a_finding(self):
+        # cut A's restore did not complete ok (its window never closed): the
+        # step binds to the newer cut B, unproven, so A's window does not
+        # cover it
+        failed = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, 'unknown', {'detail': 'timeout'}, '', 30)
+        v = self.c0([failed, self.CUT_B_PENDING, self.probe('p1', 'read', 'unknown', 5, expect='not_ok'), self.CUT_B_DONE,
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertFinding(v, "not_ok declared outside a cut-off host's fence: read v2")
+
+    def test_red_not_ok_on_a_volume_the_cut_does_not_name_is_a_finding(self):
+        # the cut names v2 only (one group); a not_ok probe of v1 on the same
+        # host is not inside any cut of v1
+        a = {'lba': 4095, 'probe': True, 'host': 'host0', 'expect': 'not_ok'}
+        v = self.c0([('p1', 'Guest.Read', 'read', a, 'unknown', {'detail': 'x'}, 'v1', 5), self.HEAL])
+        self.assertFinding(v, "not_ok declared outside a cut-off host's fence: read v1")
+
+    def test_not_ok_inside_cut_bs_own_window_passes(self):
+        v = self.c0([self.HEAL, self.CUT_B, self.probe('p1', 'read', 'unknown', 5, expect='not_ok'),
+                     self.HEAL_B, self.probe('p2', 'read', 'ok', 5, expect=None, sha=OLD)])
+        self.assertEqual(v['verdict'], 'PASS', v)
 
     # the not_ok window runs to the heal's ok completion
     def heal_split(self, gap_after_completion):
