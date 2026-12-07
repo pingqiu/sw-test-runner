@@ -601,3 +601,36 @@ func TestChunkStoreFullAndBusyAnswersAreExplicitUnknown(t *testing.T) {
 		}
 	}
 }
+
+// queue_full on a cut or a snapshot has no product emitter at the pin: only
+// the snapshot delete's intent emits it, and the list publication that
+// would is called by no product path. Those two rows say so (no_emitter,
+// with the code lines), so an answer there is a finding to report, never
+// a known environment answer. Exactly those rows carry the mark, and the
+// loader refuses the mark on a row that is not unknown or that cites no code.
+func TestQueueFullWithoutAnEmitterIsMarked(t *testing.T) {
+	var marked []string
+	for _, r := range outcomes.Rows {
+		if r.NoEmitter != "" {
+			marked = append(marked, r.Action+" "+r.Code)
+			if r.Outcome != "unknown" || !strings.Contains(r.NoEmitter, ".go:") {
+				t.Errorf("%s %s: no_emitter %q on a %s row", r.Action, r.Code, r.NoEmitter, r.Outcome)
+			}
+		}
+	}
+	if strings.Join(marked, ", ") != "cut queue_full, snapshot queue_full" {
+		t.Errorf("rows marked no_emitter: %v, want the cut and snapshot queue_full rows", marked)
+	}
+	for name, row := range map[string]string{
+		"a refused row": `{"action": "cut", "path": "ops chunk cut", "code": "x", "outcome": "refused", "cite": "a.go:1", "no_emitter": "b.go:2"}`,
+		"no code line":  `{"action": "cut", "path": "ops chunk cut", "code": "x", "outcome": "unknown", "cite": "a.go:1", "no_emitter": "nothing calls it"}`,
+	} {
+		if _, err := loadOutcomes([]byte(`{"product": "p", "read_at": "r", "rows": [` + row + `]}`)); err == nil {
+			t.Errorf("red control, %s: loaded", name)
+		}
+	}
+	green := `{"action": "cut", "path": "ops chunk cut", "code": "x", "outcome": "unknown", "cite": "a.go:1", "no_emitter": "b.go:2 (no caller)"}`
+	if _, err := loadOutcomes([]byte(`{"product": "p", "read_at": "r", "rows": [` + green + `]}`)); err != nil {
+		t.Errorf("green control: %v", err)
+	}
+}
