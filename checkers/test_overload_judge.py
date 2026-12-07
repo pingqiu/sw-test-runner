@@ -39,6 +39,7 @@ class Seed:
     def __init__(self):
         self.ev = []   # (t, order, record, key, of_key)
         self.n = 0
+        self.end = END
 
     def _add(self, t, rec, key=None, of=None):
         self.n += 1
@@ -63,7 +64,7 @@ class Seed:
             if of is not None:
                 r['of'] = seq_of[of]
             out.append(r)
-        out.append({'seq': len(out) + 1, 'kind': 'end', 'mono_ns': END})
+        out.append({'seq': len(out) + 1, 'kind': 'end', 'mono_ns': self.end})
         return out
 
 
@@ -401,6 +402,90 @@ class Red(unittest.TestCase):
         recs = [r for r in run_seed() if r.get('verb') != 'probe_series']
         out = judge(renumber(None, recs))
         self.assertEqual(out['verdict'], 'UNKNOWN', out)
+
+
+ADD_AT = 650 * S   # the capacity cell's store add, inside the 2x step
+
+
+def capacity_seed(cut_after=None, add_at=ADD_AT, store_full=True, end=None):
+    """The green run as a capacity cell: in the 2x step a store sample
+    shows no writable volume at 405 s, the store add answers ok at add_at
+    + 2 s, and each volume's next cut after it answers ok (cut_after(volume)
+    gives a list of (seconds after the add's answer, outcome, code), empty or
+    None for no cut)."""
+    def edit(s):
+        if end is not None:
+            s.end = end
+        if store_full:
+            s.observe(405 * S, 'resource_sample', {'kind': 'store', 'tick': 1, 'max_volumes': 2, 'free_volumes': 0, 'writable_volumes': 0,
+                                                   'used_bytes': 1, 'disk_free_bytes': 1, 'state': 'active'})
+        s.op(add_at, 'store_add', '', 2 * S, result={'pid': '900', 'start': '7'}, args={'name': 'weed-volume-2'}, op='Env.StoreAdd')
+        for k, v in enumerate(VOLS):
+            got = [(5 + k, 'ok', None)] if cut_after is None else cut_after(v)
+            for t, outcome, code in got or []:
+                s.op(add_at + 2 * S + int(t * S), 'cut', v, 300 * MS, outcome=outcome, result={'code': code} if code else {},
+                     op='HolderInterface.Commit')
+    return run_seed(edit=edit)
+
+
+def capacity(recs, **kw):
+    return judge(recs, cell='capacity', recovery_from='store_add', **kw)
+
+
+class Capacity(unittest.TestCase):
+    def test_the_capacity_cell_passes_on_cuts_ok_after_the_add(self):
+        out = capacity(capacity_seed())
+        self.assertEqual(out['verdict'], 'PASS', out)
+        self.assertEqual(out['cell'], 'capacity')
+        self.assertEqual(set(out['lines']), {'L1', 'L2', 'L3', 'L4', 'U5', 'COVERAGE'})
+        self.assertTrue(any('cut of v002 ok' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_the_capacity_cell_reads_no_snapshot_intent(self):
+        def edit_no_deletes(recs):
+            return renumber(None, [r for r in recs if not (r.get('verb') == 'snapshot_delete' and r['mono_ns'] >= STEP2X[1])])
+        out = capacity(edit_no_deletes(capacity_seed()))
+        self.assertEqual(out['lines']['L4']['verdict'], 'PASS', out['lines']['L4'])
+
+    def test_a_cut_answering_remote_full_soon_after_the_add_then_ok_passes(self):
+        # weed 4.52: a put 1 s after the add still found no writable volume
+        def after(v):
+            return [(1, 'unknown', 'remote_full'), (20, 'ok', None)] if v == 'v001' else [(5, 'ok', None)]
+        out = capacity(capacity_seed(cut_after=after))
+        self.assertEqual(out['lines']['L4']['verdict'], 'PASS', out['lines']['L4'])
+
+    def test_red_a_volume_whose_next_ok_cut_is_past_60_s_fails(self):
+        out = capacity(capacity_seed(cut_after=lambda v: [(75, 'ok', None)] if v == 'v002' else [(5, 'ok', None)]))
+        self.assertEqual(out['lines']['L4']['verdict'], 'FAIL', out['lines']['L4'])
+        self.assertTrue(any('cut of v002' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_a_volume_with_no_cut_after_the_add_is_unknown(self):
+        out = capacity(capacity_seed(cut_after=lambda v: None if v == 'v002' else [(5, 'ok', None)]))
+        self.assertEqual(out['lines']['L4']['verdict'], 'UNKNOWN', out['lines']['L4'])
+        self.assertTrue(any('no cut of v002' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_red_the_store_never_full_in_the_step_is_u5_unknown(self):
+        def drop_full(recs):
+            return renumber(None, [r for r in recs if not (r.get('verb') == 'cut' and r['kind'] == 'complete'
+                                                            and (r.get('result') or {}).get('code') == 'remote_full')])
+        out = capacity(drop_full(capacity_seed(store_full=False)))
+        self.assertEqual(out['lines']['U5']['verdict'], 'UNKNOWN', out['lines']['U5'])
+        self.assertTrue(any('did not fill' in f for f in out['lines']['U5']['findings']), out['lines']['U5'])
+
+    def test_red_recovery_past_15_min_of_the_first_full_answer_is_u5_unknown(self):
+        # the first full answer at 405 s; the add at 1350 s, L4's window
+        # ends at 1352 + 60 = 1412 s: 1007 s after it
+        out = capacity(capacity_seed(add_at=1350 * S, end=1500 * S))
+        self.assertEqual(out['lines']['U5']['verdict'], 'UNKNOWN', out['lines']['U5'])
+        self.assertTrue(any('U5' in f and '900' in f for f in out['lines']['U5']['findings']), out['lines']['U5'])
+
+    def test_the_snapshot_cell_is_the_default_and_unchanged(self):
+        out = judge(run_seed())
+        self.assertEqual(out['cell'], 'snapshot')
+        self.assertNotIn('U5', out['lines'])
+
+    def test_an_unknown_cell_is_a_bad_invocation(self):
+        with self.assertRaises(ValueError):
+            judge(run_seed(), cell='other')
 
 
 def renumber(_, recs):
