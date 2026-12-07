@@ -428,6 +428,18 @@ class ExpectRecovering(unittest.TestCase):
         p[0][3].pop('probe')
         self.assertFinding(self.undeclared(p), 'outcome unknown: read v2')
 
+    # Only a device read or write: a probe-tagged step of another verb keeps
+    # its finding or its runner-failure classification.
+    def test_red_a_probe_tagged_fault_step_in_the_band_stays_a_runner_failure(self):
+        step = ('pf', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host9', 'probe': True}, None, None, 'v2', 11)
+        done = ('pfc', None, ('Env.NetUncut', 'fault_restore'), None, 'unknown', {'detail': 'x'}, 'v2', 0.5)
+        self.assertFinding(self.undeclared([step, done]), 'RUNNER failure, not a product result: fault_restore net_cut:host9')
+
+    def test_red_a_probe_tagged_restart_in_the_band_keeps_its_finding(self):
+        step = ('pr', 'HolderInterface.Restart', 'restart', {'probe': True}, None, None, 'v2', 11)
+        done = ('prc', None, ('HolderInterface.Restart', 'restart'), None, 'refused', {'detail': 'x'}, 'v2', 0.5)
+        self.assertFinding(self.undeclared([step, done]), 'refusal not expected: restart v2')
+
     # the not_ok window runs to the heal's ok completion
     def heal_split(self, gap_after_completion):
         heal = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, None, None, '', 30)

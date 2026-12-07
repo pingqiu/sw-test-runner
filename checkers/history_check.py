@@ -906,7 +906,8 @@ def c0(recs):
     unknown write: neither reads args.expect). Either declaration excuses a
     device read or write only; on any other step it is a finding and the
     step is judged as undeclared.
-    An UNDECLARED probe (args.probe true, no args.expect) of a cut volume is
+    An UNDECLARED probe (a device read or write, args.probe true, no
+    args.expect) of a cut volume is
     judged by its whole interval, never by when the series planned it: from
     its invocation to its completion (or the run's end when it has none).
     Its cut is the latest net cut naming its volume invoked before it (a
@@ -957,7 +958,7 @@ def c0(recs):
                 f.append('no completion: ' + name)
             continue
         args_ = inv.get('args') or {}
-        if (args_.get('probe') is True and args_.get('expect') in (None, '')
+        if (inv['verb'] in DECLARED_IO_VERBS and args_.get('probe') is True and args_.get('expect') in (None, '')
                 and (comp is None or comp['outcome'] == 'unknown' or comp['outcome'] in REFUSALS)
                 and probe_in_band(inv, comp, cuts, run_end)):
             in_band.append(inv['seq'])
