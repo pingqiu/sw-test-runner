@@ -15,7 +15,7 @@ import soak_verdict as sv  # noqa: E402
 
 S = 10 ** 9
 H = 3600
-CHECKERS = 'C0,C1,RG'
+CHECKERS = 'C0,C1,DUR,RG'
 
 
 class Run:
@@ -320,13 +320,13 @@ class V2Rows(unittest.TestCase):
 
 
 class Precedence(unittest.TestCase):
-    def test_invalid_outranks_fail_and_keeps_the_findings(self):
+    def test_invalid_outranks_an_answer_class_fail_and_keeps_the_findings(self):
         r = Run()
         r.rcs['teardown-umount'] = '1'
-        r.checks['C1'] = {'verdict': 'FAIL', 'findings': ['lost write v01 lba 1'], 'judged': 5, 'kinds': ['violation'], 'fail_kind': 'violation'}
+        r.checks['C0'] = dict(C0_FAIL)
         v = r.judge()
         self.assertEqual(v['verdict'], 'INVALID', text(v))
-        self.assertTrue(any('lost write' in f for f in v['product_findings']), v['product_findings'])
+        self.assertTrue(any('outcome unknown' in f for f in v['product_findings']), v['product_findings'])
 
     def test_fail_outranks_unknown(self):
         r = Run()
@@ -335,6 +335,98 @@ class Precedence(unittest.TestCase):
         v = r.judge()
         self.assertEqual(v['verdict'], 'FAIL', text(v))
         self.assertEqual(v['conditions']['V1']['status'], 'not met')
+
+
+def store_stop(r, at):
+    """The generator's store-capacity stop at `at` seconds (gen_stop and its
+    coverage's end)."""
+    r.obs('gen_stop', at, {'after_op': int(at // 60), 'why': 'store capacity'}, client='gen')
+    for x in r.recs:
+        if x.get('verb') == 'gen_coverage':
+            x['result']['ended'] = 'store capacity'
+
+
+def full(r, at):
+    """A product answer remote_full (the chunk store has no space) at `at`."""
+    r.op('snapshot', 'v02', {}, 'refused', {'code': 'remote_full', 'detail': 'remote_full: the chunk store has no space'}, at,
+         opname='SnapshotRemoval.Commit')
+
+
+DUR_FAIL = {'verdict': 'FAIL', 'findings': ['acknowledged write lost: v01 lba 1'], 'judged': 5, 'kinds': ['violation'],
+            'fail_kind': 'violation'}
+C0_FAIL = {'verdict': 'FAIL', 'findings': ['outcome unknown: snapshot v02'], 'judged': 5, 'kinds': ['violation'],
+           'fail_kind': 'violation'}
+
+
+class SafetyOutranksInvalid(unittest.TestCase):
+    def test_the_safety_set_is_named(self):
+        self.assertEqual(set(sv.SAFETY_CHECKERS), {'DUR', 'VF', 'C1'})
+
+    def test_red_a_budget_stop_does_not_excuse_a_lost_acknowledged_write(self):
+        r = Run()
+        store_stop(r, 1800)
+        r.checks['DUR'] = dict(DUR_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertEqual(v['conditions']['V3']['status'], 'not met')
+        self.assertIn('DUR', text(v))
+        self.assertIn('store capacity', text(v))
+        self.assertTrue(any(x.startswith('FAIL') and 'V3' in x for x in v['reasons']), v['reasons'])
+
+    def test_red_a_leftover_does_not_excuse_a_safety_violation(self):
+        r = Run()
+        r.rcs['start-preflight'] = '2'
+        r.checks['C1'] = {'verdict': 'FAIL', 'findings': ['lost write v01 lba 1'], 'judged': 5, 'kinds': ['violation'], 'fail_kind': 'violation'}
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('V4', text(v))
+
+    def test_green_a_budget_stop_still_outranks_an_answer_class_violation(self):
+        r = Run()
+        store_stop(r, 1800)
+        r.checks['C0'] = dict(C0_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertTrue(any('outcome unknown' in f for f in v['product_findings']), v['product_findings'])
+
+
+class FullTolerance(unittest.TestCase):
+    def test_the_tolerance_is_named(self):
+        self.assertEqual(sv.FULL_TOLERANCE_S, 600)
+
+    def test_green_a_store_stop_within_10_min_of_remote_full_meets_the_tolerance(self):
+        r = Run()
+        full(r, 1000)
+        store_stop(r, 1000 + 540)
+        r.drop(1000 + 541, 2 * H, lambda x: x.get('kind') in ('invoke', 'complete'))
+        v = r.judge()
+        ft = v['conditions']['V3']['full_tolerance']
+        self.assertEqual(ft['status'], 'met', ft)
+        self.assertNotIn('longer than the filer can tolerate', text(v))
+        self.assertEqual(v['conditions']['V5']['excluded_after_full'], 0)
+
+    def test_red_remote_full_and_15_min_more_without_a_stop_is_invalid(self):
+        r = Run()
+        full(r, 1000)
+        for k in range(5):  # timeouts 11..15 min after the first remote_full
+            r.op('snapshot', 'v02', {}, 'unknown', {'detail': 'timeout after 90s'}, 1000 + 660 + 60 * k + 5,
+                 opname='SnapshotRemoval.Commit')
+        r.op('snapshot', 'v02', {}, 'unknown', {'detail': 'timeout after 90s'}, 1000 + 300, opname='SnapshotRemoval.Commit')
+        v = r.judge(untyped_share=0.5)
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V3']['status'], 'not met')
+        self.assertIn('store full longer than the filer can tolerate', text(v))
+        v5 = v['conditions']['V5']
+        self.assertEqual(v5['excluded_after_full'], 5, v5)
+        self.assertEqual(v5['terminal'], 2, v5)   # the remote_full answer and the timeout at +5 min
+        self.assertEqual(v5['untyped'], 1, v5)
+        self.assertEqual(v5['status'], 'met', v5)
+
+    def test_green_no_remote_full_is_unchanged(self):
+        v = Run().judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V3']['full_tolerance']['status'], 'not exercised')
+        self.assertEqual(v['conditions']['V5']['excluded_after_full'], 0)
 
 
 class CLI(unittest.TestCase):
