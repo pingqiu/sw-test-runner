@@ -1790,6 +1790,21 @@
     "basis": "unmeasured"
   },
   {
+    "id": "master-restart-scale.yaml: env pause_seconds",
+    "value": "60s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: env restore_delay unclassified 71s",
+    "value": "71",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "master-restart-scale.yaml: judge[6] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
     "id": "nightly-gotest.yaml: always_timeout",
     "value": "10m",
     "basis": "unmeasured"
