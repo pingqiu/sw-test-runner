@@ -8,6 +8,9 @@ OTHER (L3), ok-but-late renewals 21 s apart against a 20 s grant (R1), the
 product guard's own fence (R1), and the ruling's added control: at 2x (2N),
 one volume's renewal times out at 2 s three times in a row and its lease
 lapses (L3 and R1 both FAIL)."""
+import contextlib
+import inspect
+import io
 import json
 import subprocess
 import sys
@@ -208,6 +211,98 @@ class Tool(unittest.TestCase):
             # L1 runs the real history checkers here; L3's untyped renewal is a FAIL whatever L1 answers.
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertEqual(json.loads(p.stdout)['lines']['L3']['verdict'], 'FAIL')
+
+
+
+def busy(v, k, t):
+    """The v1.1.3 known issue as the renewer records it: the re-grant's
+    untyped refusal (FailedPrecondition, no WorkspaceLeaseRefusal kind) with
+    exactly REGRANT_BUSY's text."""
+    return {'code': '', 'grpc_code': 'FailedPrecondition', 'valid_for_ns': 0, 'error': oj.REGRANT_BUSY}
+
+
+class KnownIssue(unittest.TestCase):
+    """OWNER 144: the untyped re-grant busy answer is the v1.1.3 known issue.
+    The renewal cell counts it (the typed record first: FailedPrecondition,
+    no refusal kind; then the exact text), never PASSes L3 on it, and every
+    other untyped answer still FAILs."""
+
+    def run_with(self, answer):
+        return judge(Renewer(4).schedule(answer=answer).stop())
+
+    def test_only_the_known_issue_is_known_issue_never_pass(self):
+        out = self.run_with(lambda v, k, t: busy(v, k, t) if k == 0 else None)
+        self.assertEqual(out['lines']['L3']['verdict'], oj.KNOWN_ISSUE, out['lines']['L3'])
+        self.assertEqual(out['verdict'], oj.KNOWN_ISSUE, out)
+        self.assertEqual(out['summary'], oj.KNOWN_ISSUE_SUMMARY)
+        self.assertEqual(out['known_issues']['regrant_writer_busy']['count'], 4)
+        self.assertTrue(any(oj.REGRANT_BUSY_RULING in f for f in out['lines']['L3']['findings']), out['lines']['L3'])
+
+    def test_another_untyped_answer_beside_it_still_fails(self):
+        def mixed(v, k, t):
+            if k == 0:
+                return busy(v, k, t)
+            if (v, k) == ('s0002', 4):
+                return deadline(v, k, t)
+        out = self.run_with(mixed)
+        self.assertEqual(out['lines']['L3']['verdict'], 'FAIL', out['lines']['L3'])
+        self.assertEqual(out['known_issues']['regrant_writer_busy']['count'], 4)
+
+    def test_near_misses_of_the_record_or_text_fail(self):
+        for name, rec in {
+            'text with a suffix': dict(busy(0, 0, 0), error=oj.REGRANT_BUSY + ' now'),
+            'text as a substring': dict(busy(0, 0, 0), error='x: ' + oj.REGRANT_BUSY),
+            'another status code': dict(busy(0, 0, 0), grpc_code='Unavailable'),
+            'with a refusal kind': dict(busy(0, 0, 0), refusal_kind='OTHER'),
+        }.items():
+            with self.subTest(name):
+                out = self.run_with(lambda v, k, t, rec=rec: rec if (v, k) == ('s0001', 2) else None)
+                self.assertEqual(out['lines']['L3']['verdict'], 'FAIL', out['lines']['L3'])
+                self.assertEqual(out['known_issues']['regrant_writer_busy']['count'], 0)
+
+    def test_a_clean_step_reports_a_zero_count_and_passes(self):
+        out = self.run_with(None)
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+        self.assertEqual(out['known_issues']['regrant_writer_busy']['count'], 0)
+
+    def test_the_command_line_reports_the_renewal_l3_known_issue(self):
+        with tempfile.TemporaryDirectory() as d:
+            h, b, ren = Path(d, 'h.jsonl'), Path(d, 'b.json'), Path(d, 'r.jsonl')
+            h.write_text('\n'.join(base.lines_of(base.run_seed())) + '\n')
+            b.write_text(json.dumps(base.BUDGETS))
+            ren.write_text('\n'.join(Renewer(2).schedule(answer=lambda v, k, t: busy(v, k, t) if k == 0 else None).stop().lines()) + '\n')
+            p = subprocess.run([sys.executable, '-I', str(TOOL), str(h), '--step', '2x', '--budgets', str(b), '--cell', 'renewal', '--renewals', str(ren)],
+                               capture_output=True, text=True)
+            got = json.loads(p.stdout)
+            # L1 runs the real history checkers on the seeded history here;
+            # the renewal L3 is KNOWN_ISSUE whatever L1 answers.
+            self.assertEqual(got['lines']['L3']['verdict'], oj.KNOWN_ISSUE, got['lines']['L3'])
+
+    def test_the_command_lines_main_exits_4_when_the_step_is_known_issue(self):
+        # The command line's own main (argument parsing, the files, the exit
+        # mapping), with the history checkers answering PASS so the only
+        # non-PASS line is the renewal L3: the step is KNOWN_ISSUE and the
+        # exit code is 4, unconditionally.
+        with tempfile.TemporaryDirectory() as d:
+            h, b, ren = Path(d, 'h.jsonl'), Path(d, 'b.json'), Path(d, 'r.jsonl')
+            h.write_text('\n'.join(base.lines_of(base.run_seed())) + '\n')
+            b.write_text(json.dumps(base.BUDGETS))
+            ren.write_text('\n'.join(Renewer(2).schedule(answer=lambda v, k, t: busy(v, k, t) if k == 0 else None).stop().lines()) + '\n')
+            # judge binds safety=run_safety as a default: replace that default.
+            names = list(inspect.signature(oj.judge).parameters)
+            saved = oj.judge.__defaults__
+            k = names.index('safety') - (len(names) - len(saved))
+            oj.judge.__defaults__ = saved[:k] + (base.safety_pass,) + saved[k + 1:]
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = oj.main([str(h), '--step', '2x', '--budgets', str(b), '--cell', 'renewal', '--renewals', str(ren)])
+            finally:
+                oj.judge.__defaults__ = saved
+            got = json.loads(out.getvalue())
+            self.assertEqual(got['verdict'], oj.KNOWN_ISSUE, got)
+            self.assertEqual(got['summary'], oj.KNOWN_ISSUE_SUMMARY)
+            self.assertEqual(code, 4, got)
 
 
 if __name__ == '__main__':

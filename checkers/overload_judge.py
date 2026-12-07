@@ -13,8 +13,10 @@ recovery measured from the heal: --recovery-from fault_restore), the cut
 volumes' probes, with the CUT and FENCE lines.
 
 Every line answers PASS, FAIL or UNKNOWN; UNKNOWN is never a PASS. The
-failover cell's L3 may also answer KNOWN_ISSUE: it failed only on the
-pre-declared known issue (below), never a PASS. The step is FAIL when a line
+failover and renewal cells' L3 may also answer KNOWN_ISSUE: it failed only on
+the pre-declared known issue (below), never a PASS. (The renewal cell counts
+it in the renewer's records: an untyped refusal, gRPC FailedPrecondition with
+no WorkspaceLeaseRefusal kind, whose text is exactly REGRANT_BUSY.) The step is FAIL when a line
 FAILs, else UNKNOWN when a line is UNKNOWN, else KNOWN_ISSUE when a line is
 (with the summary "L3 failed only on the declared known issue"), else PASS.
 The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
@@ -1123,14 +1125,23 @@ def renewals_of(rs):
     return [r for r in rs if r['op'] == RENEW_VERB]
 
 
-def renewal_answers(rs, rows, stop):
+def is_regrant_busy(r):
+    """The v1.1.3 known issue as the renewer records it (OWNER 144): the
+    typed record first (an untyped refusal: gRPC FailedPrecondition with no
+    WorkspaceLeaseRefusal kind), then the exact text REGRANT_BUSY (string
+    equality: no prefix, suffix or substring match)."""
+    return (not r.get('code') and r.get('grpc_code') == 'FailedPrecondition' and not r.get('refusal_kind')
+            and r.get('error') == REGRANT_BUSY)
+
+
+def renewal_answers(rs, rows, stop, known=None):
     """L3's half on the renewals: every renewal answered ok, or a typed
     refusal the outcomes table holds for verb renew (a WorkspaceLeaseRefusal
     detail's kind). No code (a DeadlineExceeded at the 2 s renewal timeout, a
     refusal without the detail, i.e. OTHER, a transport failure) is a FAIL. A
     renewal in flight at the renewer's stop and cancelled by it is the stop's."""
     fails, notes, typed = [], [], {}
-    for r in renewals_of(rs):
+    for i, r in enumerate(renewals_of(rs)):
         if r['start_ns'] >= stop:
             continue
         code = r.get('code') or ''
@@ -1138,6 +1149,9 @@ def renewal_answers(rs, rows, stop):
             continue
         if not code:
             if r.get('grpc_code') == 'Canceled' and r['end_ns'] >= stop:
+                continue
+            if known is not None and is_regrant_busy(r):
+                known.append(i)
                 continue
             fails.append('renew %s epoch %s: answered %s after %.0f ms with no typed refusal (%s): %s' % (
                 r.get('volume'), r.get('epoch'), r.get('grpc_code') or 'nothing', (r['end_ns'] - r['start_ns']) / 1e6,
@@ -1147,6 +1161,9 @@ def renewal_answers(rs, rows, stop):
             fails.append('renew %s: code %s is not in the outcomes table for renew' % (r.get('volume'), code))
             continue
         typed[code] = typed.get(code, 0) + 1
+    if known:
+        notes.append('%d untyped renewal answers %r counted as the v1.1.3 known issue (known_issues.regrant_writer_busy): %s'
+                     % (len(known), REGRANT_BUSY, REGRANT_BUSY_RULING))
     if typed:
         notes.append('typed renewal refusals: %s' % ', '.join('%s %d' % kv for kv in sorted(typed.items())))
     odd = {k: v for k, v in typed.items() if k in UNEXPECTED_ON_SYNTHETIC}
@@ -1623,8 +1640,15 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
                 raise Unjudged('the renewal cell needs the step\'s renewer records (--renewals)')
             rs = read_renewals(renewals)
             _, stop, _ = renewal_span(rs)
-            f, n = renewal_answers(rs, rows, stop)
+            known_r = []
+            f, n = renewal_answers(rs, rows, stop, known_r)
             out['lines']['L3'] = merge_line(out['lines']['L3'], f, n)
+            if known_r and out['lines']['L3']['verdict'] == PASS:
+                # Never PASS with the known issue counted: the line failed on it alone.
+                out['lines']['L3']['verdict'] = KNOWN_ISSUE
+            # The renewer's records carry no history seq: the indices of the
+            # step's renewal records instead.
+            out['known_issues'] = {'regrant_writer_busy': {'count': len(known_r), 'renewal_records': known_r}}
             out['lines']['R1'] = r1(rs)
             out['observations']['renewal'] = renewal_observation(rs)
         w = hi
