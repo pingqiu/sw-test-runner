@@ -1231,21 +1231,60 @@ class Failover(unittest.TestCase):
         out = fjudge(run_failover())
         self.assertTrue(any("the cut's heal (fault_restore of net_cut:host0) ok seq" in n for n in out['lines']['L4']['findings']), out['lines']['L4'])
 
-    # The v1.1.3 known issue (the re-grant's busy-writer refusal): counted
-    # under known_issues, never an L3 FAIL; exact text only.
-    def busy_answer(self, detail):
+    # The v1.1.3 known issue (the re-grant's busy-writer refusal, OWNER 144):
+    # exact text only; L3 is KNOWN_ISSUE when it is counted, never PASS.
+    def busy_answer(self, detail, also=None):
         def edit(s):
             s.op(FSTEPS['2x'][0] + 150 * S, 'write', 'v003', 2 * MS, outcome='unknown', result={'detail': detail},
                  args={'lba': 900, 'sha256': 'busy'})
+            if also is not None:
+                s.op(FSTEPS['2x'][0] + 160 * S, 'write', 'v004', 2 * MS, outcome='unknown', result={'detail': also},
+                     args={'lba': 901, 'sha256': 'other'})
         return fjudge(run_failover(edit=edit))
 
-    def test_the_regrant_busy_text_is_counted_as_the_known_issue_not_an_l3_fail(self):
+    def test_red_the_regrant_busy_text_makes_l3_known_issue_never_pass(self):
         out = self.busy_answer('workspace lease: authority writer busy; retry')
-        self.assertEqual(verdicts(out), self.ALL, out['lines'])
+        self.assertOnly(out, 'L3', 'KNOWN_ISSUE')
+        self.assertEqual(out['verdict'], 'KNOWN_ISSUE', out['lines'])
+        self.assertEqual(out['summary'], 'L3 failed only on the declared known issue', out)
         known = out['known_issues']['regrant_writer_busy']
         self.assertEqual(known['count'], 1, known)
         self.assertEqual(len(known['seqs']), 1, known)
-        self.assertTrue(any('known issue' in n for n in out['lines']['L3']['findings']), out['lines']['L3'])
+        f = ' '.join(out['lines']['L3']['findings'])
+        self.assertIn('OWNER 144', f)
+        self.assertIn('v1.1.4 typed-BUSY', f)
+
+    def test_red_the_busy_text_beside_another_untyped_answer_fails_l3(self):
+        out = self.busy_answer('workspace lease: authority writer busy; retry', also='some other error')
+        self.assertOnly(out, 'L3', 'FAIL')
+        self.assertEqual(out['verdict'], 'FAIL')
+        self.assertNotIn('summary', out)
+        self.assertEqual(out['known_issues']['regrant_writer_busy']['count'], 1)
+
+    def test_no_busy_answer_leaves_l3_pass_and_no_summary(self):
+        out = fjudge(run_failover())
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+        self.assertNotIn('summary', out)
+
+    def test_red_the_cli_exits_4_on_the_known_issue(self):
+        def edit(s):
+            s.op(FSTEPS['2x'][0] + 150 * S, 'write', 'v003', 2 * MS, outcome='unknown',
+                 result={'detail': 'workspace lease: authority writer busy; retry'}, args={'lba': 900, 'sha256': 'busy'})
+        recs = run_failover(edit=edit)
+        with tempfile.TemporaryDirectory() as d:
+            h, b = os.path.join(d, 'history.jsonl'), os.path.join(d, 'budgets.json')
+            with open(h, 'w', encoding='utf-8', newline='') as f:
+                f.write(''.join(json.dumps(r) + '\n' for r in recs))
+            with open(b, 'w', encoding='utf-8', newline='') as f:
+                f.write(json.dumps(BUDGETS))
+            p = subprocess.run([sys.executable, '-I', str(TOOL), h, '--step', '2x', '--budgets', b, '--cell', 'failover',
+                                '--recovery-from', 'fault_restore'], capture_output=True, text=True)
+        out = json.loads(p.stdout)
+        self.assertEqual(out['lines']['L3']['verdict'], 'KNOWN_ISSUE', out['lines']['L3'])
+        # The real safety line judges L1 here; with it PASS the step is
+        # KNOWN_ISSUE and exits 4, otherwise the worse verdict's exit.
+        want = {'PASS': 4, 'UNKNOWN': 3, 'FAIL': 1}[out['lines']['L1']['verdict']]
+        self.assertEqual(p.returncode, want, (out['verdict'], p.stderr))
 
     def test_red_the_regrant_busy_text_with_a_suffix_fails_l3(self):
         out = self.busy_answer('workspace lease: authority writer busy; retry later')

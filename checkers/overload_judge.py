@@ -12,10 +12,14 @@ each volume's next cut, and the U5 line; failover (the L-6 failover storm,
 recovery measured from the heal: --recovery-from fault_restore), the cut
 volumes' probes, with the CUT and FENCE lines.
 
-Every line answers PASS, FAIL or UNKNOWN; UNKNOWN is never a PASS. The step
-is FAIL when a line FAILs, else UNKNOWN when a line is UNKNOWN, else PASS.
+Every line answers PASS, FAIL or UNKNOWN; UNKNOWN is never a PASS. The
+failover cell's L3 may also answer KNOWN_ISSUE: it failed only on the
+pre-declared known issue (below), never a PASS. The step is FAIL when a line
+FAILs, else UNKNOWN when a line is UNKNOWN, else KNOWN_ISSUE when a line is
+(with the summary "L3 failed only on the declared known issue"), else PASS.
 The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
-3 UNKNOWN, 2 a bad invocation (a budget missing, an unknown step).
+3 UNKNOWN, 4 KNOWN_ISSUE, 2 a bad invocation (a budget missing, an unknown
+step).
 
   L1  no unsafe state, judged on the probe series only (the load traffic
       is judged by L2 and L3): the history checkers' own C0, C1, DUR and VF
@@ -164,18 +168,20 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       until its first ok answer after the heal (at most RECOVERY_S after
       it) are FENCE's and L4's, not L3's (a fenced or restarting holder's
       answer carries no code); the rest as above, the latency bound too.
-      One known issue of v1.1.3 is counted, not failed: an untyped answer
+      One known issue of v1.1.3 is counted, not FAILed: an untyped answer
       (no code) whose result.detail is exactly REGRANT_BUSY (string
       equality: no prefix, suffix or substring match; no window), the
       error of the workspace lease re-grant when the authority writer is
       held (seaweed-block core/authority/workspace_lease_view.go:376-382
       at d0504edd4, regrantWorkspaceLease: a TryLock miss;
-      INV-WS-RENEW-NONBLOCKING-001). It is reported under
+      INV-WS-RENEW-NONBLOCKING-001; OWNER 144: the v1.1.3 known issue,
+      answered typed BUSY by the v1.1.4 typed-BUSY item). It is reported under
       known_issues.regrant_writer_busy (count and seqs, every step of the
-      cell, the baseline included) and never moves a verdict; any other
-      untyped answer still FAILs L3. result.detail is the one field of a
-      completion that carries an answer's text (the decoded command's
-      own detail); the re-grant error reaches the holder as its renewal
+      cell, the baseline included). With a count above 0 L3 is never PASS:
+      KNOWN_ISSUE when nothing else fails it; any other untyped answer
+      still FAILs L3, and a FAIL or UNKNOWN wins over KNOWN_ISSUE.
+      result.detail is the one field of a completion that carries an
+      answer's text (the decoded command's own detail); the re-grant error reaches the holder as its renewal
       RPC's status, so the count is 0 unless a product answer relays
       that text verbatim.
   observations.regrant_writer_busy_log (failover cell; an observation, never
@@ -255,6 +261,10 @@ import re
 import sys
 
 PASS, FAIL, UNKNOWN = 'PASS', 'FAIL', 'UNKNOWN'
+# A line that failed only on a pre-declared known issue (the failover cell's
+# L3, OWNER 144): never PASS; below FAIL and UNKNOWN in a step's verdict.
+KNOWN_ISSUE = 'KNOWN_ISSUE'
+KNOWN_ISSUE_SUMMARY = 'L3 failed only on the declared known issue'
 LINES = ('L1', 'L2', 'L3', 'L4', 'COVERAGE')
 STEPS = ('baseline', '1x', '2x')
 CELLS = ('snapshot', 'capacity', 'failover', 'renewal')
@@ -314,8 +324,11 @@ CUT_KEY = 'net_cut:host0'
 CUT_RELAYS = {'1x': 1, '2x': 2}
 LEASE_EXPIRED_EXIT = 75
 HOLD_MIN_S = 30 + 20
-# The v1.1.3 known issue L3 counts in the failover cell (exact text only).
+# The v1.1.3 known issue L3 counts in the failover cell (exact text only):
+# OWNER 144, untyped in v1.1.3 and a typed BUSY answer from v1.1.4.
 REGRANT_BUSY = 'workspace lease: authority writer busy; retry'
+REGRANT_BUSY_RULING = ('OWNER 144: the untyped re-grant busy answer is the v1.1.3 known issue; '
+                       'the v1.1.4 typed-BUSY item answers it typed (BUSY)')
 NON_PRODUCT_MODULES = ('Env', 'Runner')
 
 BUDGET_KEYS = {
@@ -368,7 +381,7 @@ def merge_line(a, fails, notes):
 
 def worst(verdicts):
     vs = list(verdicts)
-    return FAIL if FAIL in vs else UNKNOWN if UNKNOWN in vs else PASS
+    return FAIL if FAIL in vs else UNKNOWN if UNKNOWN in vs else KNOWN_ISSUE if KNOWN_ISSUE in vs else PASS
 
 
 # --- L1 ----------------------------------------------------------------------
@@ -806,8 +819,8 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
                                          'verb': i['verb'], 'code': code, 'seq': c['seq']})
             typed['%s/%s' % (i['verb'], code)] = typed.get('%s/%s' % (i['verb'], code), 0) + 1
     if known:
-        notes.append('%d untyped answers %r counted as the v1.1.3 known issue (known_issues.regrant_writer_busy), not failed'
-                     % (len(known), REGRANT_BUSY))
+        notes.append('%d untyped answers %r counted as the v1.1.3 known issue (known_issues.regrant_writer_busy): %s'
+                     % (len(known), REGRANT_BUSY, REGRANT_BUSY_RULING))
     if typed:
         notes.append('typed answers: %s' % ', '.join('%s %d' % kv for kv in sorted(typed.items())))
     if step == LATENCY_STEP:
@@ -828,7 +841,11 @@ def l3(recs, lo, hi, step, rows, baseline, contradicted=None, skip=None, known=N
                 (fails if s99 > LATENCY_RATIO * b99 else notes).append(text)
     else:
         notes.append('latency not judged at step %s (the bound applies at %s only)' % (step, LATENCY_STEP))
-    return combine(fails, unknowns, notes)
+    out = combine(fails, unknowns, notes)
+    if known and out['verdict'] == PASS:
+        # Never PASS with the known issue counted: the line failed on it alone.
+        out['verdict'] = KNOWN_ISSUE
+    return out
 
 
 # --- L4 and coverage ---------------------------------------------------------
@@ -1588,6 +1605,8 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         for name in names:
             out['lines'][name] = line(UNKNOWN, ['a record without a field the judge needs: %r' % (e,)])
     out['verdict'] = worst(v['verdict'] for v in out['lines'].values())
+    if out['verdict'] == KNOWN_ISSUE:
+        out['summary'] = KNOWN_ISSUE_SUMMARY
     return out
 
 
@@ -1642,7 +1661,7 @@ def main(argv):
         print(str(e), file=sys.stderr)
         return 2
     print(json.dumps(out, sort_keys=True))
-    return {PASS: 0, FAIL: 1, UNKNOWN: 3}[out['verdict']]
+    return {PASS: 0, FAIL: 1, UNKNOWN: 3, KNOWN_ISSUE: 4}[out['verdict']]
 
 
 if __name__ == '__main__':
