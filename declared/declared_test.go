@@ -80,7 +80,7 @@ const desc = head + `
  ],
  "exceptions": [{"action": "p_attach", "why": "a process start", "declarable_with": "a process step", "runner_deadline_seconds": 30}]}`
 
-func lookup(action, path, code, message string) (string, map[string]any) {
+func lookup(action, path, code, message string, _ int) (string, map[string]any) {
 	if code == "nope" || (code == "gone" && strings.Contains(message, "before")) || (code == "busy" && message == "later") ||
 		(code == "1" && path == "finalize" && strings.Contains(message, "refused: hosts too old: ")) {
 		return tr.OutcomeRefused, nil
@@ -158,7 +158,7 @@ func TestRetryWhileCode(t *testing.T) {
 func TestAnUnknownIsNeverReissued(t *testing.T) {
 	n := &node{answers: []answer{{out: `{"code":"busy","message":"later"}`, code: 1}, {code: 0}}}
 	x, actx := setup(t, n, &subject{f: map[string]string{}})
-	x.Lookup = func(string, string, string, string) (string, map[string]any) { return tr.OutcomeUnknown, nil }
+	x.Lookup = func(string, string, string, string, int) (string, map[string]any) { return tr.OutcomeUnknown, nil }
 	out, err := driven(x, "p_put")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "key": "k", "n": "60"}})
 	if err != nil || out["value"] != tr.OutcomeUnknown || out["detail"] != "busy: later" || len(n.calls) != 1 {
 		t.Fatalf("%v %v after %d calls", out, err, len(n.calls))

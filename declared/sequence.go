@@ -624,7 +624,7 @@ func (x *Executor) seqStep(s *scope, ctx context.Context, a *Action, st *SeqStep
 				// The table sees stderr as the answer's message: a row
 				// that refuses this exit only for the product's text
 				// (message_contains) holds for that text alone.
-				outcome, _ = x.Lookup(action, j.Path, strconv.Itoa(code), strings.TrimSpace(stderr))
+				outcome, _ = x.Lookup(action, j.Path, strconv.Itoa(code), strings.TrimSpace(stderr), code)
 				if outcome == tr.OutcomeRefusedEffect {
 					outcome = tr.OutcomeRefused
 				}

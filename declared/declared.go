@@ -57,8 +57,9 @@ type Subject interface {
 
 // LookupFunc decides a failed answer from the product's outcome table:
 // refused, refused_effect (with the documented effect: part, to, cite) or
-// unknown, for (action, path, code, message).
-type LookupFunc func(action, path, code, message string) (string, map[string]any)
+// unknown, for (action, path, code, message) of a call that ended with
+// exit (a row keyed on an exit matches only that exit).
+type LookupFunc func(action, path, code, message string, exit int) (string, map[string]any)
 
 // File is a product's actions description.
 type File struct {
@@ -1934,7 +1935,7 @@ func DecodeErrorBody(lookup LookupFunc, action, path, stdout string, code int) (
 	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &e) != nil || e.Code == "" {
 		return tr.OutcomeUnknown, "", fmt.Sprintf("exit %d without an error body", code), nil
 	}
-	out, effect := lookup(action, path, e.Code, e.Message)
+	out, effect := lookup(action, path, e.Code, e.Message, code)
 	if out != tr.OutcomeRefusedEffect {
 		effect = nil
 	}

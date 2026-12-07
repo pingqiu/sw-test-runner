@@ -58,8 +58,11 @@ type outcomeRow struct {
 	Code            string `json:"code"`    // ops chunk error code, or ops workspace exit
 	Outcome         string `json:"outcome"` // refused | refused_effect | unknown
 	MessageContains string `json:"message_contains,omitempty"`
-	Cite            string `json:"cite"`
-	Why             string `json:"why,omitempty"`
+	// Exit narrows a refusal to the calls that ended with this exit (the
+	// CLI's exit code): a row with it never matches another exit.
+	Exit *int   `json:"exit,omitempty"`
+	Cite string `json:"cite"`
+	Why  string `json:"why,omitempty"`
 	// Effect is what a refused_effect call changed anyway, as a page states
 	// it: the observation part, its value after, and the PAGE line.
 	Effect *rowEffect `json:"effect,omitempty"`
@@ -184,6 +187,8 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 			return t, fmt.Errorf("%s: outcome %q is not refused, refused_effect or unknown", at, r.Outcome)
 		case r.MessageContains != "" && r.Outcome == "unknown":
 			return t, fmt.Errorf("%s: message_contains narrows a refusal only", at)
+		case r.Exit != nil && r.Outcome == "unknown":
+			return t, fmt.Errorf("%s: exit narrows a refusal only", at)
 		case (r.Effect != nil) != (r.Outcome == "refused_effect"):
 			return t, fmt.Errorf("%s: an effect exactly when the outcome is refused_effect", at)
 		case r.Effect != nil && (r.Effect.Part == "" || len(r.Effect.To) == 0):
@@ -314,8 +319,16 @@ func (t outcomeTable) lookup(p opPath, code, message string) string {
 
 // decide decides a failed answer: refused (or refused_effect, with its
 // effect) only when a matching row of that outcome holds for the message
-// and no matching row says unknown.
+// and no matching row says unknown. No exit is known here, so a row keyed
+// on an exit never holds.
 func (t outcomeTable) decide(p opPath, code, message string) (string, *rowEffect) {
+	return t.decideExit(p, code, message, -1)
+}
+
+// decideExit decides a failed answer of a call that ended with exit: a
+// refusing row keyed on an exit holds only for that exit (decide passes
+// -1, no exit, so such a row never holds there).
+func (t outcomeTable) decideExit(p opPath, code, message string, exit int) (string, *rowEffect) {
 	var hit *outcomeRow
 	for i, r := range t.Rows {
 		if !r.matches(p, code) {
@@ -324,7 +337,7 @@ func (t outcomeTable) decide(p opPath, code, message string) (string, *rowEffect
 		if r.decides() == "unknown" {
 			return "unknown", nil
 		}
-		if hit == nil && (r.MessageContains == "" || strings.Contains(message, r.MessageContains)) {
+		if hit == nil && (r.MessageContains == "" || strings.Contains(message, r.MessageContains)) && (r.Exit == nil || *r.Exit == exit) {
 			hit = &t.Rows[i]
 		}
 	}
@@ -335,12 +348,6 @@ func (t outcomeTable) decide(p opPath, code, message string) (string, *rowEffect
 		return hit.decides(), hit.Effect
 	}
 	return "unknown", nil
-}
-
-// decideExit decides a failed answer of a call that ended with exit
-// (stub: the exit is not read yet).
-func (t outcomeTable) decideExit(p opPath, code, message string, exit int) (string, *rowEffect) {
-	return t.decide(p, code, message)
 }
 
 // decides is the outcome the row decides with: its outcome, or unknown
@@ -399,8 +406,8 @@ func chunkOutcomeIn(t outcomeTable, op opPath, stdout string, code int) (string,
 
 // lookupFunc is the table as the executor asks for it.
 func (t outcomeTable) lookupFunc() declared.LookupFunc {
-	return func(action, path, code, message string) (string, map[string]any) {
-		out, effect := t.decide(opPath{action, path}, code, message)
+	return func(action, path, code, message string, exit int) (string, map[string]any) {
+		out, effect := t.decideExit(opPath{action, path}, code, message, exit)
 		if effect == nil {
 			return out, nil
 		}
