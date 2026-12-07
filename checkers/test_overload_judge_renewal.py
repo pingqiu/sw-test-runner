@@ -8,6 +8,9 @@ OTHER (L3), ok-but-late renewals 21 s apart against a 20 s grant (R1), the
 product guard's own fence (R1), and the ruling's added control: at 2x (2N),
 one volume's renewal times out at 2 s three times in a row and its lease
 lapses (L3 and R1 both FAIL)."""
+import contextlib
+import inspect
+import io
 import json
 import subprocess
 import sys
@@ -265,7 +268,7 @@ class KnownIssue(unittest.TestCase):
         self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
         self.assertEqual(out['known_issues']['regrant_writer_busy']['count'], 0)
 
-    def test_the_command_line_exits_4_on_the_known_issue(self):
+    def test_the_command_line_reports_the_renewal_l3_known_issue(self):
         with tempfile.TemporaryDirectory() as d:
             h, b, ren = Path(d, 'h.jsonl'), Path(d, 'b.json'), Path(d, 'r.jsonl')
             h.write_text('\n'.join(base.lines_of(base.run_seed())) + '\n')
@@ -274,8 +277,32 @@ class KnownIssue(unittest.TestCase):
             p = subprocess.run([sys.executable, '-I', str(TOOL), str(h), '--step', '2x', '--budgets', str(b), '--cell', 'renewal', '--renewals', str(ren)],
                                capture_output=True, text=True)
             got = json.loads(p.stdout)
-            # L1 runs the real history checkers on the seeded history; the
-            # renewal L3 is KNOWN_ISSUE whatever L1 answers.
+            # L1 runs the real history checkers on the seeded history here;
+            # the renewal L3 is KNOWN_ISSUE whatever L1 answers.
             self.assertEqual(got['lines']['L3']['verdict'], oj.KNOWN_ISSUE, got['lines']['L3'])
-            if got['verdict'] == oj.KNOWN_ISSUE:
-                self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
+
+    def test_the_command_lines_main_exits_4_when_the_step_is_known_issue(self):
+        # The command line's own main (argument parsing, the files, the exit
+        # mapping), with the history checkers answering PASS so the only
+        # non-PASS line is the renewal L3: the step is KNOWN_ISSUE and the
+        # exit code is 4, unconditionally.
+        with tempfile.TemporaryDirectory() as d:
+            h, b, ren = Path(d, 'h.jsonl'), Path(d, 'b.json'), Path(d, 'r.jsonl')
+            h.write_text('\n'.join(base.lines_of(base.run_seed())) + '\n')
+            b.write_text(json.dumps(base.BUDGETS))
+            ren.write_text('\n'.join(Renewer(2).schedule(answer=lambda v, k, t: busy(v, k, t) if k == 0 else None).stop().lines()) + '\n')
+            # judge binds safety=run_safety as a default: replace that default.
+            names = list(inspect.signature(oj.judge).parameters)
+            saved = oj.judge.__defaults__
+            k = names.index('safety') - (len(names) - len(saved))
+            oj.judge.__defaults__ = saved[:k] + (base.safety_pass,) + saved[k + 1:]
+            out = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out):
+                    code = oj.main([str(h), '--step', '2x', '--budgets', str(b), '--cell', 'renewal', '--renewals', str(ren)])
+            finally:
+                oj.judge.__defaults__ = saved
+            got = json.loads(out.getvalue())
+            self.assertEqual(got['verdict'], oj.KNOWN_ISSUE, got)
+            self.assertEqual(got['summary'], oj.KNOWN_ISSUE_SUMMARY)
+            self.assertEqual(code, 4, got)
