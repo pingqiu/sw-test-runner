@@ -29,13 +29,24 @@ remaining validity", with the reasons.
            workspace_max_clock_skew_ns; a header without them gets the
            product's defaults (TTL 30 s, skew 20 s: V_min 12 s), by the same
            formula, and the verdict says so.
+  B        the restart budget: V_min less the holder link's reconnect
+           back-off (base 1 s, x1.6, cap 2 s, jitter 0.2: up to 2.4 s after
+           the master answers again, core/rpc/link/link.go), assuming a
+           prompt connect. In the cell the master restarts on the same ports
+           and binds its listeners before the import, so a connect completes
+           at once; a stalled connect (the link's 5 s minimum connect
+           timeout) would cut B by 5 s, and the history does not record
+           connect durations, so the verdict states the assumption. B only
+           attributes a fence; it moves no verdict.
   C1       the bound on W (CAP C1: 10 s at 999 declared volumes on an
            isolated filesystem), when the cell declares one.
 
   FAIL     the master did not answer within its restart bound; or W >= V_min
            (the rule is violated); or W > C1; or a live holder lost readiness
-           in [stop, answered + margin] (with W < V_min: fenced inside its
-           validity, a product defect).
+           in [stop, answered + margin] (with W < B: fenced inside the
+           restart budget, a product defect, a prompt connect assumed; with
+           B <= W: fenced past the restart budget, the master too slow for
+           the holder's reconnect).
   UNKNOWN  no stop, no restart or no live holder in the history; or a holder
            whose window is not covered from the stop to answered + margin
            (coverage complete, every try readable, none ambiguous, the largest
@@ -61,6 +72,9 @@ DEFAULT_TTL_S = 30.0     # core/authority/authority.go workspaceTTL
 DEFAULT_SKEW_S = 20.0    # cmd/blockmaster --workspace-max-clock-skew default
 RENEW_RPC_S = 2.0        # core/host/volume/workspace_lease.go renewalRPCTimeout
 MARGIN_S = 5.0
+RECONNECT_S = 2.4        # core/rpc/link/link.go back-off: cap 2 s, jitter 0.2
+CONNECT_ASSUMPTION = ('a prompt connect (the master restarts on the same ports with its listeners bound before the '
+                      "import); a stalled connect, up to the link's 5 s minimum connect timeout, is not recorded")
 
 
 def v_min(ttl_s, skew_s):
@@ -107,7 +121,9 @@ def judge(recs, c1_s=None, margin_s=MARGIN_S):
     t = mt.table(recs)
     ttl_s, skew_s, source = lease_settings(recs)
     v_min_s = v_min(ttl_s, skew_s)
-    out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'ttl_s': ttl_s, 'skew_s': skew_s,
+    budget_s = round(v_min_s - RECONNECT_S, 3)
+    out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'budget_s': budget_s,
+           'connect_assumption': CONNECT_ASSUMPTION, 'ttl_s': ttl_s, 'skew_s': skew_s,
            'lease_source': source, 'c1_s': c1_s, 'margin_s': margin_s, 'fail': [], 'unknown': [], 'volumes': []}
     stops = mt.master_ops(recs, 'kill')
     if not stops:
@@ -141,7 +157,12 @@ def judge(recs, c1_s=None, margin_s=MARGIN_S):
                         row['volume'], lo, row.get('lost_s_hi')))
                 else:
                     v['judged'] = 'fail'
-                    kind = 'fenced inside its validity (a product defect)' if w < v_min_s else 'lost readiness'
+                    if w < budget_s:
+                        kind = 'fenced inside the restart budget (a product defect, a prompt connect assumed)'
+                    elif w < v_min_s:
+                        kind = 'fenced past the restart budget (W >= B = %s s: the master too slow for the reconnect)' % budget_s
+                    else:
+                        kind = 'lost readiness'
                     out['fail'].append('%s %s at (%s, %s] s: %s; fence %s' % (
                         row['volume'], kind, lo, row.get('lost_s_hi'), row.get('at_change', mt.NR), row.get('fence')))
             elif res.get('from') != 'true':
@@ -170,8 +191,9 @@ def main(argv):
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as f:
             json.dump(j, f, indent=1)
-    sys.stdout.write('X7 %s: W = %s s, V_min = %s s (TTL %s s, skew %s s: %s), C1 = %s\n' % (
-        j['verdict'], j['w_s'], j['v_min_s'], j['ttl_s'], j['skew_s'], j['lease_source'], j['c1_s']))
+    sys.stdout.write('X7 %s: W = %s s, V_min = %s s (TTL %s s, skew %s s: %s), B = %s s, C1 = %s\n' % (
+        j['verdict'], j['w_s'], j['v_min_s'], j['ttl_s'], j['skew_s'], j['lease_source'], j['budget_s'], j['c1_s']))
+    sys.stdout.write('  assumes %s\n' % j['connect_assumption'])
     for r in j['fail']:
         sys.stdout.write('  FAIL: %s\n' % r)
     for r in j['unknown']:
