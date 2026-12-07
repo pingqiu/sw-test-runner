@@ -355,16 +355,33 @@ class Red(unittest.TestCase):
 
     # BUSY: the longest busy run of a volume's snapshot operations
     def test_busy_runs_that_clear_inside_the_budget_pass_with_the_longest_noted(self):
-        # v002's ten busy deletes from 408 s to 633.2 s, cleared by the ok
-        # delete after the stop: one run of 225.2 s, under 600 s
+        # v002's ten busy deletes from 408 s, cleared by the ok delete after
+        # the stop (invoked 705 s, answered 705.1 s): one run of 297.1 s,
+        # measured to the answer that ends it, under 600 s
         out = judge(run_seed())
         self.assertEqual(out['lines']['BUSY']['verdict'], 'PASS', out['lines']['BUSY'])
-        self.assertTrue(any('v002' in f and '225.2 s' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+        self.assertTrue(any('v002' in f and '297.1 s' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
 
     def test_red_a_busy_run_longer_than_the_budget_fails(self):
         out = judge(run_seed(), budgets={'busy_clear_s_max': 100})
         self.assertOnly(out, 'BUSY', 'FAIL')
-        self.assertTrue(any('v002' in f and '225.2 s' in f and '100' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+        self.assertTrue(any('v002' in f and '297.1 s' in f and '100' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
+
+    def test_red_an_ok_create_does_not_end_a_busy_delete_run(self):
+        # The pending slot refuses deletes; nothing shows it refuses
+        # creates. v001's delete busy every 10 s from 410 s to 650 s, then
+        # ok at 660 s; a create answering ok every 30 s in between. Keyed by
+        # (volume, verb): one run of 250.1 s, over a 200 s budget.
+        def edit(s):
+            for k in range(25):
+                s.op(STEP2X[0] + (10 + 10 * k) * S, 'snapshot_delete', 'v001', 100 * MS, outcome='unknown', result={'code': 'layout_busy'},
+                     args={'name': 'stuck'}, op='SnapshotRemoval.DeleteSnap')
+            s.op(STEP2X[0] + 260 * S, 'snapshot_delete', 'v001', 100 * MS, args={'name': 'stuck'}, op='SnapshotRemoval.DeleteSnap')
+            for k in range(8):
+                s.op(STEP2X[0] + (15 + 30 * k) * S, 'snapshot', 'v001', 100 * MS, args={'name': 'c%d' % k}, op='SnapshotCreation.Create')
+        out = judge(run_seed(edit=edit), budgets={'busy_clear_s_max': 200})
+        self.assertEqual(out['lines']['BUSY']['verdict'], 'FAIL', out['lines']['BUSY'])
+        self.assertTrue(any('v001 snapshot_delete' in f and '250.1 s' in f for f in out['lines']['BUSY']['findings']), out['lines']['BUSY'])
 
     def test_red_a_busy_run_still_open_past_the_budget_fails(self):
         # v002 busy from 408 s and never answered otherwise; the history
