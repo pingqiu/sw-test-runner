@@ -140,3 +140,61 @@ func TestRunHeaderSoakCarriesLeaseAndRetention(t *testing.T) {
 		t.Errorf("retention names %d volumes, want %d", len(ret), len(names)+1)
 	}
 }
+
+// Retention that follows a keep count: retention_keep_last lists
+// volume=keep_last pairs, each recorded true only when keep_last > 0 (a
+// keep count of 0 prunes nothing by retention).
+func TestRunHeaderRetentionFollowsKeepLast(t *testing.T) {
+	for _, c := range []struct {
+		keep string
+		want bool
+	}{{"8", true}, {"1", true}, {"0", false}} {
+		recs, err := headerRun(t, map[string]string{"retention_keep_last": "sv=" + c.keep, "retention_off": "v01"})
+		if err != nil || len(recs) != 1 {
+			t.Fatalf("keep_last %s: %+v %v", c.keep, recs, err)
+		}
+		ret, _ := recs[0].Result["retention"].(map[string]any)
+		if ret["sv"] != c.want || ret["v01"] != false {
+			t.Errorf("keep_last %s: retention %+v, want sv %v", c.keep, ret, c.want)
+		}
+	}
+	for _, bad := range []map[string]string{
+		{"retention_keep_last": "sv"}, {"retention_keep_last": "sv=x"}, {"retention_keep_last": "sv=-1"},
+		{"retention_keep_last": "sv=8", "retention_off": "sv"},
+	} {
+		if recs, err := headerRun(t, bad); err == nil || len(recs) != 0 {
+			t.Errorf("%v accepted: %+v", bad, recs)
+		}
+	}
+	// The soak with keep_last 0: the session volume without retention.
+	s, err := tr.ParseFile(soak24hScenario)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, keep := range []string{"0", s.Env["keep_last"]} {
+		env := map[string]string{"spare_volumes": "f001"}
+		for k, v := range s.Env {
+			env[k] = v
+		}
+		env["keep_last"] = keep
+		tmpl := regexp.MustCompile(`\{\{\s*([A-Za-z0-9_]+)\s*\}\}`)
+		params := map[string]string{}
+		for _, ph := range s.Phases {
+			for _, a := range ph.Actions {
+				if a.Action == "v3_run_header" {
+					for k, v := range a.Params {
+						params[k] = tmpl.ReplaceAllStringFunc(v, func(m string) string { return env[tmpl.FindStringSubmatch(m)[1]] })
+					}
+				}
+			}
+		}
+		recs, err := headerRun(t, params)
+		if err != nil || len(recs) != 1 {
+			t.Fatalf("soak keep_last %s: %+v %v", keep, recs, err)
+		}
+		ret, _ := recs[0].Result["retention"].(map[string]any)
+		if want := keep != "0"; ret[s.Env["session_volume"]] != want {
+			t.Errorf("soak keep_last %s: retention[%s] = %v, want %v", keep, s.Env["session_volume"], ret[s.Env["session_volume"]], want)
+		}
+	}
+}
