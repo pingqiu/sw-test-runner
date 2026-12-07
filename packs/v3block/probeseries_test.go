@@ -19,7 +19,7 @@ var regexpRound = regexp.MustCompile(`^[A-Za-z0-9_-]{1,16}$`)
 
 // probeFake stands in for the typed write and read: each call records one
 // invoke and complete per lba, as the declared actions do (verb, op,
-// client, args lba and probe), and remembers the params it was given.
+// client, args lba, probe, expect and planned_mono_ns), and remembers the params it was given.
 type probeFake struct {
 	mu     sync.Mutex
 	calls  []tr.Action
@@ -60,6 +60,13 @@ func (f *probeFake) handler(name string) tr.ActionHandlerFunc {
 			}
 			if e := act.Params["expect"]; e != "" {
 				args["expect"] = e
+			}
+			if pl := act.Params["planned_mono_ns"]; pl != "" {
+				v, err := strconv.ParseInt(pl, 10, 64)
+				if err != nil {
+					return nil, err
+				}
+				args["planned_mono_ns"] = v
 			}
 			if h := f.hosts[act.Params["volume"]]; h != "" {
 				args["host"] = h

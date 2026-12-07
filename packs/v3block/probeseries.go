@@ -59,6 +59,11 @@ package v3block
 //     recovering;
 //   - as usual after that.
 //
+// Each probe's invocation records planned_mono_ns: the history clock's value
+// when plan chose to issue it. The judge reads an operation by its own
+// interval (invoke to completion), never by this; it shows where the series
+// decided, apart from a stall between the plan and the invoke.
+//
 // A declared probe's io_seconds is a quarter of the period per probe lba,
 // so a round of reads and writes that get no answer still fits half its
 // tick. COVERAGE's gap bound (2 x every) across the band: the series issues
@@ -626,7 +631,9 @@ func (p *prober) probe(ctx context.Context, actx *tr.ActionContext, action, vol 
 // recovering.
 func (p *prober) probeLBA(ctx context.Context, actx *tr.ActionContext, action, vol, lba string, extra map[string]string) error {
 	for {
-		plan, wait, err := p.cuts.plan(vol, p.actx.History.Now, p.times)
+		var planned int64
+		clock := func() int64 { planned = p.actx.History.Now(); return planned }
+		plan, wait, err := p.cuts.plan(vol, clock, p.times)
 		if err != nil {
 			return fmt.Errorf("%s %s: the cut's records: %w", action, vol, err)
 		}
@@ -656,12 +663,15 @@ func (p *prober) probeLBA(ctx context.Context, actx *tr.ActionContext, action, v
 		case probeRecovering:
 			expect, count = declared.ExpectRecovering, p.recovering
 		}
-		if expect == "" {
-			return p.op(ctx, actx, action, vol, lba, extra)
+		e := map[string]string{"planned_mono_ns": strconv.FormatInt(planned, 10)}
+		if expect != "" {
+			e["expect"], e["io_seconds"] = expect, strconv.Itoa(p.declaredSeconds)
 		}
-		e := map[string]string{"expect": expect, "io_seconds": strconv.Itoa(p.declaredSeconds)}
 		for k, v := range extra {
 			e[k] = v
+		}
+		if expect == "" {
+			return p.op(ctx, actx, action, vol, lba, e)
 		}
 		p.mu.Lock()
 		count[vol]++

@@ -94,8 +94,9 @@ func probeInvokes(recs []tr.HistoryRecord, vol string) []tr.HistoryRecord {
 // volume v1 answers nothing from the cut's invocation + 11.3 s (the
 // earliest fence) until 3 s after the heal proven. The series must:
 //
-//   - issue no probe of v1 in [cut invocation + 11.3 s, cut proven + 20 s)
-//     (control d, the invocation-anchored part included);
+//   - plan no probe of v1 in [cut invocation + 11.3 s, cut proven + 20 s)
+//     (control d, on each probe's planned_mono_ns, the invocation-anchored
+//     part included);
 //   - declare not_ok exactly on v1's probes invoked from the cut proven +
 //     20 s until the heal's completion (a restore in flight still not_ok),
 //     recovering exactly on those after it and before v1's first ok, and
@@ -240,9 +241,17 @@ func TestProbeSeriesAroundTheCutEndToEnd(t *testing.T) {
 	}
 	counts := map[string]int{}
 	for _, r := range probeInvokes(recs, "v1") {
-		if r.MonoNs >= cutInv+bound-band && r.MonoNs < proven+bound {
-			t.Errorf("control d: %s v1 seq %d at the cut's invocation + %v, inside the band [+%v, proof + %v)", r.Verb, r.Seq,
-				time.Duration(r.MonoNs-cutInv), time.Duration(bound-band), time.Duration(bound))
+		// Control d on the plan time: a stall between the plan and the
+		// invoke may record the invoke inside the band (C0 judges that by
+		// the operation's interval); the series must not decide there.
+		planned, ok := r.Args["planned_mono_ns"].(float64)
+		if !ok {
+			t.Errorf("%s v1 seq %d: no planned_mono_ns (args %v)", r.Verb, r.Seq, r.Args)
+			continue
+		}
+		if p := int64(planned); p >= cutInv+bound-band && p < proven+bound {
+			t.Errorf("control d: %s v1 seq %d planned at the cut's invocation + %v, inside the band [+%v, proof + %v)", r.Verb, r.Seq,
+				time.Duration(p-cutInv), time.Duration(bound-band), time.Duration(bound))
 		}
 		want := ""
 		switch {
@@ -501,7 +510,7 @@ func TestDeclaredIOSecondsStaysWithinTheActionsLimit(t *testing.T) {
 // probes waiting (the band from its invocation, its proof never seen). The
 // series' stop still ends it, by cancellation and by its duration, within
 // a bound: the waiting probe is settled unissued, the end record names why,
-// and no probe of v1 is invoked at or after the band's start.
+// and no probe of v1 is planned at or after the band's start.
 func TestProbeSeriesStopsWithACutThatNeverCompletes(t *testing.T) {
 	for _, how := range []string{"cancel", "duration"} {
 		t.Run(how, func(t *testing.T) {
@@ -542,13 +551,16 @@ func TestProbeSeriesStopsWithACutThatNeverCompletes(t *testing.T) {
 			}
 			_ = h.Close()
 			recs := historyRecords(t, path)
-			// A probe planned just before the band's start may be invoked a
-			// moment after it (the plan/invoke race, a stated limitation: here
-			// the history's synced appends of the other volume's records):
-			// slack of a quarter of the test's second.
+			// By the plan time, with no slack: a probe planned just before
+			// the band's start may be invoked a moment after it (the
+			// history's synced appends of the other volume's records); C0
+			// judges that by the operation's interval.
 			for _, r := range probeInvokes(recs, "v1") {
-				if r.MonoNs >= cutAt+bandFrom+int64(probeSecond/4) {
-					t.Errorf("%s v1 seq %d issued %v after the cut's invocation, inside its band", r.Verb, r.Seq, time.Duration(r.MonoNs-cutAt))
+				planned, ok := r.Args["planned_mono_ns"].(float64)
+				if !ok {
+					t.Errorf("%s v1 seq %d: no planned_mono_ns (args %v)", r.Verb, r.Seq, r.Args)
+				} else if int64(planned) >= cutAt+bandFrom {
+					t.Errorf("%s v1 seq %d planned %v after the cut's invocation, inside its band", r.Verb, r.Seq, time.Duration(int64(planned)-cutAt))
 				}
 			}
 			for _, r := range recs {
