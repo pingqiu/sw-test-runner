@@ -4415,13 +4415,13 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: master[2] exec cmd unclassified sleep 2",
-    "value": "2",
+    "id": "l3-renewal-load.yaml: master[2] exec timeout",
+    "value": "4m",
     "basis": "unmeasured"
   },
   {
-    "id": "l3-renewal-load.yaml: master[2] exec timeout",
-    "value": "4m",
+    "id": "l3-renewal-load.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
     "basis": "unmeasured"
   }
 ]

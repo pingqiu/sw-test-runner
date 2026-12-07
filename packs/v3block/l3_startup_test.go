@@ -3,9 +3,12 @@ package v3block
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -198,5 +201,64 @@ func TestL3WaitsForTheMasterToServeBeforeTheFirstCreate(t *testing.T) {
 	}
 	if !(spawn < wait && wait < create) {
 		t.Fatalf("blockmaster spawn at %d, serving wait at %d, first create at %d: the first create must wait until the master answers", spawn, wait, create)
+	}
+}
+
+// serveWaitCmd is the scenario's serving-wait command.
+func serveWaitCmd(t *testing.T) string {
+	t.Helper()
+	for _, a := range l3ActionOrder(t) {
+		if a.action == "exec" && strings.Contains(a.cmd, `/bin/v3ctl" resolve`) {
+			return a.cmd
+		}
+	}
+	t.Fatal("no serving wait in the scenario")
+	return ""
+}
+
+// The serving wait, run as written with a fake v3ctl and a 3 s bound: a
+// prompt answer passes; an answer that arrives after the bound is refused; a
+// master that never answers is refused at the bound, within it plus one
+// clamped call, never at the exec's outer timeout.
+func TestL3ServingWaitHonorsItsBound(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil || runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX bash")
+	}
+	cmd := serveWaitCmd(t)
+	for _, c := range []struct {
+		name, fake string
+		wantOK     bool
+		within     time.Duration
+	}{
+		{"prompt answer", "exit 1", true, 3 * time.Second},
+		{"late answer", "sleep 4; exit 1", false, 6 * time.Second},
+		{"never answers", "exit 3", false, 6 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			work := t.TempDir()
+			for _, d := range []string{"bin", "log", "tls"} {
+				if err := os.MkdirAll(filepath.Join(work, d), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(work, "bin", "v3ctl"), []byte("#!/bin/sh\n"+c.fake+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			run := exec.Command(bash, "-c", cmd)
+			run.Env = append(os.Environ(), "WORK="+work, "MP=1", "BOUND=3")
+			start := time.Now()
+			out, err := run.CombinedOutput()
+			took := time.Since(start)
+			if (err == nil) != c.wantOK {
+				t.Fatalf("exit %v, want ok=%v: %s", err, c.wantOK, out)
+			}
+			if took > c.within {
+				t.Fatalf("took %s, want within %s: %s", took, c.within, out)
+			}
+			if c.name == "late answer" && !strings.Contains(string(out), "after the 3 s bound") {
+				t.Fatalf("a late answer must be refused for arriving after the bound: %s", out)
+			}
+		})
 	}
 }
