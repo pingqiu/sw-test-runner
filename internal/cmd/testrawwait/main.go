@@ -75,16 +75,20 @@ func violations(path string, src []byte, added map[int]bool) ([]string, error) {
 		imports[name] = pkg
 	}
 	var findings []string
-	report := func(n ast.Node, api string) {
-		if api == "" {
-			return
-		}
-		start, end := fset.Position(n.Pos()).Line, fset.Position(n.End()).Line
-		for line := start; line <= end; line++ {
+	touchesAdded := func(start, end token.Pos) bool {
+		for line := fset.Position(start).Line; line <= fset.Position(end).Line; line++ {
 			if added[line] {
-				findings = append(findings, fmt.Sprintf("%s:%d: %s", path, start, api))
-				return
+				return true
 			}
+		}
+		return false
+	}
+	record := func(pos token.Pos, api string) {
+		findings = append(findings, fmt.Sprintf("%s:%d: %s", path, fset.Position(pos).Line, api))
+	}
+	report := func(n ast.Node, api string) {
+		if api != "" && touchesAdded(n.Pos(), n.End()) {
+			record(n.Pos(), api)
 		}
 	}
 	// A select bounds only its communication, not receives in its body
@@ -93,13 +97,17 @@ func violations(path string, src []byte, added map[int]bool) ([]string, error) {
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch v := n.(type) {
 		case *ast.SelectStmt:
+			headerAdded := touchesAdded(v.Select, v.Body.Lbrace)
 			if len(v.Body.List) == 0 {
-				report(v, "empty select")
+				if headerAdded {
+					record(v.Select, "empty select")
+				}
 				break
 			}
 			hasEscape := false
 			for _, stmt := range v.Body.List {
 				clause := stmt.(*ast.CommClause)
+				headerAdded = headerAdded || touchesAdded(clause.Case, clause.Colon)
 				if clause.Comm == nil {
 					hasEscape = true
 				}
@@ -108,8 +116,8 @@ func violations(path string, src []byte, added map[int]bool) ([]string, error) {
 					hasEscape = hasEscape || isDoneCall(recv.X)
 				}
 			}
-			if !hasEscape {
-				report(v, "select without default or Done() receive")
+			if headerAdded && !hasEscape {
+				record(v.Select, "select without default or Done() receive")
 			}
 		case *ast.UnaryExpr:
 			if v.Op == token.ARROW && !selectReceives[v] {

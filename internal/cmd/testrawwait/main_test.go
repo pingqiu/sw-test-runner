@@ -174,3 +174,26 @@ func TestBlockingSelectRequiresDoneCase(t *testing.T) {
 		})
 	}
 }
+func TestLegacySelectIgnoresCaseBodyOnlyEdits(t *testing.T) {
+	src := []byte(`package p
+func f(ch chan int) {
+ select {
+ case value := <-ch:
+  log.Print(value)
+ }
+}
+`)
+	for _, tc := range []struct {
+		line int
+		want []string
+	}{
+		{3, []string{"legacy_test.go:3: select without default or Done() receive"}},
+		{4, []string{"legacy_test.go:3: select without default or Done() receive"}},
+		{5, nil},
+	} {
+		got, err := violations("legacy_test.go", src, map[int]bool{tc.line: true})
+		if err != nil || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("added line %d: got %v, %v, want %v", tc.line, got, err, tc.want)
+		}
+	}
+}
