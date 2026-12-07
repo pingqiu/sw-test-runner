@@ -182,6 +182,7 @@ STUCK_CODES = ('delete_intent_stuck',)   # the product's typed stuck intent, whe
 SNAPSHOT_VERBS = ('snapshot', 'snapshot_delete')   # the operations a volume's pending slot blocks
 GAP_FACTOR = 2               # a gap above GAP_FACTOR x every is UNKNOWN
 PROBE_VERBS = ('write', 'read')
+LOAD_VERBS = ('write', 'read', 'cut', 'snapshot', 'snapshot_delete')   # the load producers' operations
 # Verbs whose ok latency is not bound by the baseline ratio, with the reason:
 # an ok answer that includes a designed in-product wait. Snapshot create has
 # no such loop (one attempt per queued job), so it stays bound.
@@ -320,11 +321,22 @@ def probe_isolation(recs):
 
 
 def probe_history(recs):
-    """recs without the load: every product operation that is not a probe
-    (its invoke and its complete) is dropped; probes, observations and the
-    runner's own records stay."""
-    load = {r['seq'] for r in recs if is_product_invoke(r) and not is_probe(r)}
-    return [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
+    """recs without the load: every load operation (a product operation of a
+    verb in LOAD_VERBS that is not a probe: its invoke and its complete) is
+    dropped; the volume lifecycle (create, attach, restart, ...), probes,
+    observations and the runner's own records stay. The view is renumbered
+    from seq 1, each complete's of remapped, as the history checkers read
+    a history only numbered that way."""
+    load = {r['seq'] for r in recs if is_product_invoke(r) and not is_probe(r) and r.get('verb') in LOAD_VERBS}
+    kept = [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
+    new = {r['seq']: i + 1 for i, r in enumerate(kept)}
+    out = []
+    for r in kept:
+        r = dict(r, seq=new[r['seq']])
+        if 'of' in r and r['of'] in new:
+            r['of'] = new[r['of']]
+        out.append(r)
+    return out
 
 
 def l1(recs, safety):
