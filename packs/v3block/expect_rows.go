@@ -18,6 +18,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -104,8 +105,88 @@ func withRow(o GenOp, id string) GenOp {
 	return o
 }
 
-// row sets o's row, as withRow, for a proposal of Ordinary or Negatives.
-func (m *blockModel) row(o GenOp, id string) GenOp { return withRow(o, id) }
+// row sets o's row, as withRow, for a proposal of Ordinary or Negatives,
+// once the row's situation holds on the model (rowSituation): a proposal
+// outside its row's situation, or a row of these paths without one, is a
+// generator defect and panics, so the seed corpus catches it in tests and
+// the verdict never reads it as a product FAIL.
+func (m *blockModel) row(o GenOp, id string) GenOp {
+	holds, ok := rowSituation[id]
+	if !ok {
+		panic(fmt.Sprintf("v3block: expectation row %q has no situation predicate", id))
+	}
+	if v := m.vols[o.Volume]; v == nil || !holds(m, v, o) {
+		panic(fmt.Sprintf("v3block: %s %v outside the situation of expectation row %s", o.Action, o.Params, id))
+	}
+	return withRow(o, id)
+}
+
+// rowSituation is each Ordinary and Negatives row's situation
+// (product/expectations.json "situation"), over the model: v is the
+// operation's volume.
+var rowSituation = map[string]func(m *blockModel, v *genVol, o GenOp) bool{
+	"create.fresh":   func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stUnborn },
+	"attach.created": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stCreated && !v.held[v.host] },
+	"attach.moved":   func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stMoved && !v.held[v.host] },
+	"delete.free": func(m *blockModel, v *genVol, o GenOp) bool {
+		return m.free(v) && (v.state == stCreated || v.state == stMoved || (v.state == stStopped && v.leaseLapsed))
+	},
+	"delete.rerun": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stReserved && m.free(v) },
+	"write.attached": func(m *blockModel, v *genVol, o GenOp) bool {
+		return v.state == stServing && !v.fenced && o.Params["io_seconds"] == ""
+	},
+	"write.fence_probe": func(m *blockModel, v *genVol, o GenOp) bool {
+		return v.state == stServing && !v.fenced && o.Params["io_seconds"] != "" && m.cutOpen && m.cutVols[v.name]
+	},
+	"read.attached": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stServing && !v.fenced },
+	// Snapshots named in HEAD: the model's acknowledged ones (an unknown
+	// snapshot takes the volume out).
+	"snapshot.under_cap": func(m *blockModel, v *genVol, o GenOp) bool {
+		return v.state == stServing && len(v.snaps) < MaxSnapshots
+	},
+	"snapdel.free": func(m *blockModel, v *genVol, o GenOp) bool {
+		return liveFreeSnap(m, v, o.Params["name"]) && !m.intentWindow(v)
+	},
+	"snapdel.intent_pending": func(m *blockModel, v *genVol, o GenOp) bool {
+		return liveFreeSnap(m, v, o.Params["name"]) && m.intentWindow(v)
+	},
+	"restore.fresh": func(m *blockModel, v *genVol, o GenOp) bool {
+		t := m.vols[o.Params["target_volume"]]
+		return v.source == "" && liveFreeSnap(m, v, o.Params["snapshot"]) && t != nil && t.state == stUnborn
+	},
+	"stop.clean": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stServing && v.unresolved == 0 },
+	"move.free": func(m *blockModel, v *genVol, o GenOp) bool {
+		return v.state == stServing && v.source == "" && m.free(v)
+	},
+	"neg.create_deleted":  func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stDeleted },
+	"neg.delete_attached": func(m *blockModel, v *genVol, o GenOp) bool { return v.state == stServing },
+	"neg.eleventh_snapshot": func(m *blockModel, v *genVol, o GenOp) bool {
+		return v.state == stServing && len(v.snaps) >= MaxSnapshots
+	},
+	"neg.restore_existing": func(m *blockModel, v *genVol, o GenOp) bool {
+		t := m.vols[o.Params["target_volume"]]
+		return v.source == "" && slices.Contains(v.snaps, o.Params["snapshot"]) && t != nil &&
+			slices.Contains([]string{stCreated, stServing, stStopped, stMoved, stBound}, t.state)
+	},
+	"neg.restore_from_target": func(m *blockModel, v *genVol, o GenOp) bool {
+		t := m.vols[o.Params["target_volume"]]
+		return v.source != "" && slices.Contains(v.snaps, o.Params["snapshot"]) && t != nil && t.state == stUnborn
+	},
+	"neg.delete_source": func(m *blockModel, v *genVol, o GenOp) bool {
+		return v.state == stStopped && len(v.targets) > 0 && v.leaseLapsed
+	},
+	"neg.snapdel_dependent": func(m *blockModel, v *genVol, o GenOp) bool { return v.targets[o.Params["name"]] != "" },
+	"neg.release_live": func(m *blockModel, v *genVol, o GenOp) bool {
+		t := m.vols[o.Params["target_volume"]]
+		return t != nil && slices.Contains(slices.Collect(maps.Values(v.targets)), t.name) && t.inherited && !t.rewrote
+	},
+}
+
+// liveFreeSnap: v serves and s is one of its live snapshots with no live
+// or pending dependent.
+func liveFreeSnap(m *blockModel, v *genVol, s string) bool {
+	return v.state == stServing && slices.Contains(v.snaps, s) && m.snapFree(v, s)
+}
 
 // ordinaryRow is the row of an ordinary proposal (Ordinary), by its action
 // and its volume's state.

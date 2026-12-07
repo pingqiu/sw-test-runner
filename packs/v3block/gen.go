@@ -599,7 +599,7 @@ func (m *blockModel) Ordinary(r *rand.Rand, next int) []GenOp {
 	withheld := 0
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp) {
-		o = withRow(o, m.ordinaryRow(o))
+		o = m.row(o, m.ordinaryRow(o))
 		if m.cutBlocks(o) || m.endsLastCutVolume(o) {
 			withheld++
 			return
@@ -755,7 +755,7 @@ func (m *blockModel) Negatives() []GenOp {
 	withheld := 0 // held candidates, counted once per enumeration
 	defer func() { m.hold.withhold(withheld) }()
 	add := func(o GenOp, limit string) {
-		o = withRow(o, negativeRow(limit))
+		o = m.row(o, negativeRow(limit))
 		o.Negative = limit
 		if m.cutBlocks(o) {
 			withheld++
