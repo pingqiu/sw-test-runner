@@ -15,9 +15,15 @@
 # renewal timeout and the expiry fence are the product's, pinned by
 # packs/v3block/v3renew_source_test.go).
 #
-# DEVIATION (as L-6 states its own): blockmaster runs in development mode,
-# where auth.RequireNode admits any caller, so holder identity (the node
-# certificate) is not exercised; the holder host check still is.
+# Identity: blockmaster listens on the node network, so under mutual TLS
+# (the product refuses a plaintext control listener off loopback,
+# master.ValidateControlListen): a CA per run, the master's certificate for
+# host_addr and 127.0.0.1, one node certificate per server (the real
+# holders' a-/b- hosts and every synthetic syn-sNNNN, CN = its server id;
+# the synthetic keys are generated on the loader and only their requests
+# signed on the host) and the runner's admin certificate, each in the role
+# file by its fingerprint. auth.RequireNode and the holder host check are
+# both exercised for every synthetic holder. No deviation is declared.
 #
 # The steps (N = synthetic_count_1x):
 #   - baseline: N synthetic holders for baseline_seconds; it measures the
@@ -41,7 +47,8 @@
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed-4.56 -env port_base=20000 -env run_tag=l3a \
-#     -env loader_host=L -env loader_addr=L_IP -env master_addr_for_loader=HOST_IP:PORT ... \
+#     -env loader_host=L -env loader_key=KEY -env loader_addr=L_IP -env host_addr=HOST_IP \
+#     -env loader_runner_src=... -env loader_product_src=... \
 #     scenarios/v3block/l3-renewal-load.yaml
 
 name: v3block-l3-renewal-load
@@ -68,16 +75,19 @@ env:
   weed_volume_max: "32"
   # The loader host: how the runner reaches it, the address its calls reach
   # the master from (the synthetic servers' registered host), its checkouts
-  # (the same product build as the host's: loader_product_sha, when set, is
-  # checked) and its run directory.
+  # (the same product build as the host's: the loader's built HEAD is
+  # compared with the host's before any load) and its run directory.
   loader_host: ""
   loader_user: "root"
   loader_key: ""
   loader_addr: ""
   loader_runner_src: ""
   loader_product_src: ""
-  loader_product_sha: ""
   loader_work: "/root/l3-load-{{ run_tag }}"
+  # The run's certificates: the host's (tls_dir: the M2 ops and holders read
+  # it) and the loader's (the synthetic holders' keys, generated there).
+  tls_dir: "{{ work }}/tls"
+  loader_tls_dir: "{{ loader_work }}/tls"
   # The address the loader dials blockmaster at: the host's address as the
   # loader reaches it, and the run's master port (v3_run_plan: port_base + 3;
   # blockmaster listens on every address in this cell).
@@ -210,30 +220,133 @@ phases:
         env.OWN: "{{ loader_runner_src }}/scenarios/v3block/m0-own.sh"
         env.WORK: "{{ loader_work }}"
         cmd: bash "$OWN" claim "$WORK"
+      # v3renew: its main.go and the runner's v3renewcore (package line
+      # rewritten to main), built in the loader's product checkout. The exec
+      # prints only the checkout's HEAD, saved for the comparison below.
       - action: exec
         node: loader
         timeout: 20m
+        save_as: loader_built_sha
         env.SRC: "{{ loader_product_src }}"
         env.WORK: "{{ loader_work }}"
         env.V3RENEW: "{{ loader_runner_src }}/packs/v3block/v3renew/main.go"
+        env.CORE: "{{ loader_runner_src }}/packs/v3block/v3renewcore/core.go"
         cmd: |
           set -eu
           [ -f "$SRC/go.mod" ] || { echo "loader_product_src is not a checkout: $SRC" >&2; exit 2; }
-          [ -f "$V3RENEW" ] || { echo "loader_runner_src is not this checkout: $V3RENEW" >&2; exit 2; }
+          [ -f "$V3RENEW" ] && [ -f "$CORE" ] || { echo "loader_runner_src is not this checkout: $V3RENEW" >&2; exit 2; }
           mkdir -p "$WORK/bin" "$WORK/log"
           git -C "$SRC" rev-parse HEAD > "$WORK/product.sha"
           d="$SRC/.runner-v3renew-$$"; mkdir "$d"; tail -n +2 "$V3RENEW" > "$d/main.go"
-          (cd "$SRC" && go build -o "$WORK/bin/v3renew" "./$(basename "$d")"); rm -r "$d"
+          sed 's/^package v3renewcore$/package main/' "$CORE" > "$d/core.go"
+          (cd "$SRC" && go build -o "$WORK/bin/v3renew" "./$(basename "$d")") >&2; rm -r "$d"
           cat "$WORK/product.sha"
-      # The two checkouts must be the same product build.
+      # The two product builds must be the same: the loader's built HEAD (its
+      # own product.sha, carried back) against the host's, always; neither may
+      # be empty or malformed.
       - action: exec
         node: host
         timeout: 10s
         env.WORK: "{{ work }}"
-        env.LSHA: "{{ loader_product_sha }}"
+        env.LSHA: "{{ loader_built_sha }}"
         cmd: |
           set -eu
-          [ -z "$LSHA" ] || [ "$(cat "$WORK/product.sha")" = "$LSHA" ] || { echo "the loader's product is not the host's build" >&2; exit 2; }
+          h=$(cat "$WORK/product.sha"); l=$(echo "$LSHA" | tail -n 1 | tr -d '[:space:]')
+          case "$h:$l" in *[!0-9a-f:]*|:*|*:) echo "product pins unreadable: host '$h' loader '$l'" >&2; exit 2 ;; esac
+          [ "$h" = "$l" ] || { echo "the loader's product $l is not the host's $h: refused before any load" >&2; exit 2; }
+          echo "product pins match: $h"
+      # The certificates (the TLS template's commands: t8-netcut-loss-tls).
+      # 1) On the loader, in a directory acquired new and marked this run's:
+      #    one key and request per synthetic server (CN = syn-sNNNN, the
+      #    generator's names); the keys never leave the loader.
+      - action: exec
+        node: loader
+        timeout: 15m
+        env.LTLS: "{{ loader_tls_dir }}"
+        env.TOK: "{{ loader_owner }}"
+        env.N: "{{ synthetic_count_2x }}"
+        cmd: |
+          set -eu
+          umask 077
+          mkdir -m 700 "$LTLS" || { echo "loader tls dir $LTLS could not be created new: refused, nothing touched" >&2; exit 2; }
+          echo "${TOK:?}" > "$LTLS/.owner"
+          cd "$LTLS"; mkdir csr
+          for k in $(seq 1 "$N"); do
+            n=$(printf 'syn-s%04d' "$k")
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$n" -keyout "$n.key" -out "csr/$n.csr" 2>/dev/null
+          done
+          tar czf csr.tgz -C csr .
+          echo "$N requests"
+      - {action: collect_path, node: loader, path: "{{ loader_tls_dir }}/csr.tgz", dest: "{{ work }}/tls-in", name: "csr.tgz"}
+      # 2) On the host, in its own new, marked directory: the run's CA, the
+      #    master's certificate (host_addr, where the loader dials it, and
+      #    127.0.0.1, where the real holders do), the runner's admin
+      #    certificate, a node certificate per real host, and the synthetic
+      #    requests signed; every certificate in the role file by its
+      #    fingerprint. It prints the fingerprints (non-synthetic) and the
+      #    synthetic count.
+      - action: exec
+        node: host
+        timeout: 15m
+        save_as: tls_fingerprints
+        env.TLS: "{{ tls_dir }}"
+        env.IN: "{{ work }}/tls-in"
+        env.TOK: "{{ owner }}"
+        env.IP: "{{ host_addr }}"
+        env.POOL: "{{ pool }}"
+        env.N: "{{ synthetic_count_2x }}"
+        cmd: |
+          set -eu
+          umask 077
+          mkdir -m 700 "$TLS" || { echo "tls_dir $TLS could not be created new: refused, nothing touched" >&2; exit 2; }
+          echo "${TOK:?}" > "$TLS/.owner"
+          cd "$TLS"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+            -subj "/CN=sw-block CA" -keyout ca.key -out ca.crt 2>/dev/null
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=blockmaster" \
+            -keyout master.key -out master.csr 2>/dev/null
+          printf "subjectAltName=IP:%s,IP:127.0.0.1" "$IP" > master.ext
+          openssl x509 -req -in master.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 \
+            -extfile master.ext -out master.crt 2>/dev/null
+          issue() { # name role: key and certificate here
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" \
+              -keyout "$1.key" -out "$1.csr" 2>/dev/null
+            openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out "$1.crt" 2>/dev/null
+            echo "sha256:$(openssl x509 -in "$1.crt" -outform DER | sha256sum | cut -d' ' -f1) $2 $1" >> roles
+          }
+          issue runner admin
+          for v in $POOL; do issue "a-$v" node; issue "b-$v" node; done
+          mkdir syn; tar xzf "$IN/csr.tgz" -C syn
+          got=0
+          for c in syn/*.csr; do
+            n=$(basename "$c" .csr)
+            case "$n" in syn-s[0-9][0-9][0-9][0-9]) ;; *) echo "unexpected request $n" >&2; exit 2 ;; esac
+            openssl x509 -req -in "$c" -CA ca.crt -CAkey ca.key -CAcreateserial -days 825 -out "syn/$n.crt" 2>/dev/null
+            echo "sha256:$(openssl x509 -in "syn/$n.crt" -outform DER | sha256sum | cut -d' ' -f1) node $n" >> roles
+            got=$((got + 1))
+          done
+          [ "$got" = "$N" ] || { echo "$got synthetic requests, $N expected" >&2; exit 1; }
+          cp ca.crt syn/ && rm -f syn/*.csr && tar czf "$IN/syn-certs.tgz" -C syn .
+          chmod 600 ./*.key
+          for k in ./*.key; do [ "$(stat -c %a "$k")" = 600 ] || { echo "$k is not mode 0600" >&2; exit 1; }; done
+          fp=""; for c in ./*.crt; do n=$(basename "$c" .crt); fp="$fp $n=sha256:$(openssl x509 -in "$c" -outform DER | sha256sum | cut -d' ' -f1)"; done
+          echo $fp synthetic=$got
+      # 3) The synthetic certificates and the CA back to the loader; each
+      #    synthetic server must have its certificate beside its key.
+      - {action: upload_path, node: loader, path: "{{ work }}/tls-in/syn-certs.tgz", dest: "{{ loader_tls_dir }}/syn-certs.tgz"}
+      - action: exec
+        node: loader
+        timeout: 5m
+        env.LTLS: "{{ loader_tls_dir }}"
+        env.N: "{{ synthetic_count_2x }}"
+        cmd: |
+          set -eu
+          cd "$LTLS" && tar xzf syn-certs.tgz && [ -s ca.crt ]
+          for k in $(seq 1 "$N"); do
+            n=$(printf 'syn-s%04d' "$k")
+            [ -s "$n.crt" ] && [ -s "$n.key" ] && [ "$(stat -c %a "$n.key")" = 600 ] || { echo "$n: certificate or key missing, or the key not 0600" >&2; exit 1; }
+          done
+          echo "$N synthetic certificates in place"
 
   - name: store
     actions:
@@ -281,6 +394,7 @@ phases:
         env.OWN: "{{ runner_src }}/scenarios/v3block/m0-own.sh"
         env.TOK: "{{ owner }}"
         env.WORK: "{{ work }}"
+        env.TLS: "{{ tls_dir }}"
         env.MP: "{{ master_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
         env.CP: "{{ chunk_path }}"
@@ -289,10 +403,15 @@ phases:
         cmd: |
           set -eu
           mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
+          # On every address, under mutual TLS (docs/operator-guide.md
+          # "Authenticate the control API": the four flags and --audit-log).
           bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 0.0.0.0:$MP \
+            --tls-cert "$TLS/master.crt" --tls-key "$TLS/master.key" --tls-client-ca "$TLS/ca.crt" \
+            --role-file "$TLS/roles" --audit-log "$WORK/log/audit.jsonl" \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
-            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \n            --chunk-collection "$CC" --chunk-replication "$CR"
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            --chunk-collection "$CC" --chunk-replication "$CR"
 
   # Every live volume created and attached (v00k when count >= k).
   - name: volumes
@@ -363,13 +482,14 @@ phases:
         env.TOK: "{{ loader_owner }}"
         env.WORK: "{{ loader_work }}"
         env.MASTER: "{{ master_addr_for_loader }}"
+        env.LTLS: "{{ loader_tls_dir }}"
         env.STEP: "baseline"
         env.SECS: "{{ baseline_seconds }}"
         cmd: |
           set -eu
           out="$WORK/renewals-$STEP.jsonl"; rm -f "$out"
           pid=$(bash "$OWN" spawn "$WORK" "$TOK" "renewer-$STEP" -- "$WORK/bin/v3renew" --master "$MASTER" \
-            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --duration "${SECS}s" | tail -n 1)
+            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --tls-dir "$LTLS" --duration "${SECS}s" | tail -n 1)
           case "$pid" in *[!0-9]*|"") echo "renewer-$STEP: no pid from the launcher ($pid)" >&2; exit 1 ;; esac
           f="$WORK/log/renewer-$STEP.$pid.exit"; end=$(( $(date +%s) + SECS + 120 ))
           while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
@@ -424,13 +544,14 @@ phases:
         env.TOK: "{{ loader_owner }}"
         env.WORK: "{{ loader_work }}"
         env.MASTER: "{{ master_addr_for_loader }}"
+        env.LTLS: "{{ loader_tls_dir }}"
         env.STEP: "1x"
         env.SECS: "{{ step_seconds }}"
         cmd: |
           set -eu
           out="$WORK/renewals-$STEP.jsonl"; rm -f "$out"
           pid=$(bash "$OWN" spawn "$WORK" "$TOK" "renewer-$STEP" -- "$WORK/bin/v3renew" --master "$MASTER" \
-            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --duration "${SECS}s" | tail -n 1)
+            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --tls-dir "$LTLS" --duration "${SECS}s" | tail -n 1)
           case "$pid" in *[!0-9]*|"") echo "renewer-$STEP: no pid from the launcher ($pid)" >&2; exit 1 ;; esac
           f="$WORK/log/renewer-$STEP.$pid.exit"; end=$(( $(date +%s) + SECS + 120 ))
           while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
@@ -460,13 +581,14 @@ phases:
         env.TOK: "{{ loader_owner }}"
         env.WORK: "{{ loader_work }}"
         env.MASTER: "{{ master_addr_for_loader }}"
+        env.LTLS: "{{ loader_tls_dir }}"
         env.STEP: "2x"
         env.SECS: "{{ step_seconds }}"
         cmd: |
           set -eu
           out="$WORK/renewals-$STEP.jsonl"; rm -f "$out"
           pid=$(bash "$OWN" spawn "$WORK" "$TOK" "renewer-$STEP" -- "$WORK/bin/v3renew" --master "$MASTER" \
-            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --duration "${SECS}s" | tail -n 1)
+            --volumes "$WORK/volumes-$STEP.txt" --out "$out" --tls-dir "$LTLS" --duration "${SECS}s" | tail -n 1)
           case "$pid" in *[!0-9]*|"") echo "renewer-$STEP: no pid from the launcher ($pid)" >&2; exit 1 ;; esac
           f="$WORK/log/renewer-$STEP.$pid.exit"; end=$(( $(date +%s) + SECS + 120 ))
           while [ ! -s "$f" ]; do [ "$(date +%s)" -lt "$end" ] || { echo "renewer-$STEP did not exit within its step + 120 s" >&2; exit 1; }; sleep 2; done
@@ -510,6 +632,36 @@ phases:
   # The history closed, then judged: the history checkers on the whole run,
   # and the overload judge's renewal cell on baseline, 1x and 2x (each its own
   # verdict file; exit 0 PASS, 1 FAIL, 3 UNKNOWN).
+      # Every key of the run removed, only from the directories this run
+      # acquired (their .owner mark is this run's token); certificates and
+      # the role file stay. Refused if any key is left.
+      - action: exec
+        node: host
+        timeout: 30s
+        env.TLS: "{{ tls_dir }}"
+        env.TOK: "{{ owner }}"
+        cmd: |
+          set -u
+          [ -d "${TLS:?}" ] || exit 0
+          if [ ! -f "$TLS/.owner" ] || [ "$(cat "$TLS/.owner")" != "${TOK:?}" ]; then
+            echo "tls_dir $TLS is not this run's (no .owner with its token): left unchanged" >&2; exit 0
+          fi
+          rm -f -- "${TLS:?}"/*.key
+          ! ls "${TLS:?}"/*.key >/dev/null 2>&1 || { echo "a key is left in $TLS" >&2; exit 1; }
+      - action: exec
+        node: loader
+        timeout: 2m
+        env.TLS: "{{ loader_tls_dir }}"
+        env.TOK: "{{ loader_owner }}"
+        cmd: |
+          set -u
+          [ -d "${TLS:?}" ] || exit 0
+          if [ ! -f "$TLS/.owner" ] || [ "$(cat "$TLS/.owner")" != "${TOK:?}" ]; then
+            echo "loader tls dir $TLS is not this run's (no .owner with its token): left unchanged" >&2; exit 0
+          fi
+          find "${TLS:?}" -maxdepth 1 -name '*.key' -delete
+          [ -z "$(find "${TLS:?}" -maxdepth 1 -name '*.key' -print -quit)" ] || { echo "a key is left in $TLS" >&2; exit 1; }
+
   - name: judge
     always: true
     actions:
@@ -519,6 +671,10 @@ phases:
         node: host
         path: "{{ work }}/log"
         name: "daemon-logs"
+      - action: collect_path
+        node: loader
+        path: "{{ loader_work }}/log"
+        name: "loader-logs"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"

@@ -22,10 +22,12 @@ func TestV3renewDrivesTheProductsLeaseGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src := string(raw)
-	if !strings.HasPrefix(src, "//go:build ignore\n") {
+	if !strings.HasPrefix(string(raw), "//go:build ignore\n") {
 		t.Fatal("v3renew/main.go must start with //go:build ignore: it is built in the product checkout, never in the runner module")
 	}
+	// Code only: a comment naming a call must not satisfy the checks below.
+	src := regexp.MustCompile(`(?m)^\s*//.*$`).ReplaceAllString(string(raw), "")
+	src = regexp.MustCompile(`(?m)\s+//[^"\n]*$`).ReplaceAllString(src, "")
 	for _, want := range []string{
 		`"github.com/seaweedfs/seaweed-block/core/host/volume"`,
 		"volume.NewWorkspaceLeaseGuard(",
@@ -41,15 +43,24 @@ func TestV3renewDrivesTheProductsLeaseGuard(t *testing.T) {
 	if !regexp.MustCompile(`c\.inner\.RenewWorkspaceLease\(ctx, id, opts\.\.\.\)`).MatchString(src) {
 		t.Error("the recording wrapper must pass the guard's own context (its 2 s renewal timeout) through unchanged")
 	}
+	// A fence's attribution is the guard's latched cause, never the context's
+	// state after Run returned (a real fence latched first keeps its own
+	// cause when the stop arrives second).
+	if !strings.Contains(src, "cause := g.FenceCause()") || !strings.Contains(src, "Declared: Declared(cause)") {
+		t.Error("the fence record must attribute from the guard's latched cause: cause := g.FenceCause() ... Declared: Declared(cause)")
+	}
+	if regexp.MustCompile(`Declared:\s*ctx\.Err\(\)`).MatchString(src) {
+		t.Error("the fence record attributes from ctx.Err(): a real fence can be relabelled as the renewer's own stop")
+	}
 	for _, forbidden := range []string{"time.Sleep(", "renewDelay", "renewalRPCTimeout", "time.NewTimer(", ".Refresh("} {
 		if strings.Contains(src, forbidden) {
 			t.Errorf("v3renew/main.go contains %q: a renewal schedule of the renewer's own", forbidden)
 		}
 	}
-	// The only timeouts are the heartbeat's (the holder's own heartbeat call,
-	// not a renewal) and the assignment re-subscribe pause.
+	// The only timeout is the heartbeat call's (the holder's own heartbeat,
+	// not a renewal).
 	for _, m := range regexp.MustCompile(`context\.WithTimeout\([^)]*\)`).FindAllString(src, -1) {
-		if m != "context.WithTimeout(ctx, 5*time.Second)" && m != "context.WithTimeout(ctx, *duration)" {
+		if m != "context.WithTimeout(ctx, 5*time.Second)" {
 			t.Errorf("v3renew/main.go sets a timeout of its own: %s", m)
 		}
 	}

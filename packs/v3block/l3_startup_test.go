@@ -1,0 +1,163 @@
+package v3block
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// shellWords splits a shell command the way the scenario's bash reads it for
+// this check: a backslash-newline joins lines, quotes group, whitespace splits.
+// A literal backslash followed by "n" is NOT a continuation: it reaches the
+// program as an argument (the defect this guards against).
+func shellWords(cmd string) []string {
+	cmd = strings.ReplaceAll(cmd, "\\\n", " ")
+	var out []string
+	var cur strings.Builder
+	in, quote := false, byte(0)
+	flush := func() {
+		if in {
+			out = append(out, cur.String())
+			cur.Reset()
+			in = false
+		}
+	}
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '"' || c == '\'':
+			quote, in = c, true
+		case c == '\\' && i+1 < len(cmd):
+			i++
+			cur.WriteByte(cmd[i])
+			in = true
+		case c == ' ' || c == '\t' || c == '\n':
+			flush()
+		default:
+			cur.WriteByte(c)
+			in = true
+		}
+	}
+	flush()
+	return out
+}
+
+// blockmasterArgv is the argv after the blockmaster binary in cmd, or nil.
+func blockmasterArgv(cmd string) []string {
+	w := shellWords(cmd)
+	for i, x := range w {
+		if strings.HasSuffix(x, "/bin/blockmaster") {
+			end := len(w)
+			for j := i + 1; j < len(w); j++ {
+				if w[j] == "&&" || w[j] == ";" || w[j] == "|" {
+					end = j
+					break
+				}
+			}
+			return w[i+1 : end]
+		}
+	}
+	return nil
+}
+
+// checkBlockmasterArgv refuses the shapes the product refuses or silently
+// ignores: a control listener off loopback without the four mutual-TLS flags
+// (cmd/blockmaster/main.go: master.ValidateControlListen), and a stray
+// positional argument (flag parsing stops there, so every flag after it, such
+// as the chunk collection and replication, is never applied).
+func checkBlockmasterArgv(argv []string, want ...string) error {
+	if argv == nil {
+		return fmt.Errorf("no blockmaster command")
+	}
+	val := map[string]string{}
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if !strings.HasPrefix(a, "--") {
+			return fmt.Errorf("argument %q at %d is not a flag: flag parsing stops there, the flags after it are not applied", a, i)
+		}
+		if i+1 < len(argv) && !strings.HasPrefix(argv[i+1], "--") {
+			val[a] = argv[i+1]
+			i++
+		} else {
+			val[a] = "true"
+		}
+	}
+	listen := val["--listen"]
+	host := listen
+	if k := strings.LastIndex(listen, ":"); k >= 0 {
+		host = listen[:k]
+	}
+	if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+		for _, f := range []string{"--tls-cert", "--tls-key", "--tls-client-ca", "--role-file"} {
+			if val[f] == "" || val[f] == "true" {
+				return fmt.Errorf("--listen %s is off loopback without %s: the product refuses a plaintext control listener there", listen, f)
+			}
+		}
+	}
+	for _, f := range want {
+		if _, ok := val[f]; !ok {
+			return fmt.Errorf("%s does not reach blockmaster's argv", f)
+		}
+	}
+	return nil
+}
+
+func l3MasterCommand(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "scenarios", "v3block", "l3-renewal-load.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sc struct {
+		Phases []struct {
+			Name    string           `yaml:"name"`
+			Actions []map[string]any `yaml:"actions"`
+		} `yaml:"phases"`
+	}
+	if err := yaml.Unmarshal(raw, &sc); err != nil {
+		t.Fatal(err)
+	}
+	var cmds []string
+	for _, p := range sc.Phases {
+		for _, a := range p.Actions {
+			if c, ok := a["cmd"].(string); ok && strings.Contains(c, "/bin/blockmaster") {
+				cmds = append(cmds, c)
+			}
+		}
+	}
+	if len(cmds) != 1 {
+		t.Fatalf("%d blockmaster commands in the scenario, one expected", len(cmds))
+	}
+	return cmds[0]
+}
+
+// L-3's blockmaster starts as the product accepts it: on the node network
+// only under mutual TLS, with the chunk collection and replication reaching
+// its argv. The same check refuses the shape the scenario had before (a
+// plaintext listener on every address, and a literal backslash-n that left
+// the collection and replication flags behind a stray argument).
+func TestL3BlockmasterStartsAsTheProductAccepts(t *testing.T) {
+	want := []string{"--chunk-collection", "--chunk-replication", "--chunk-path", "--chunk-filer", "--workspace-rpc", "--audit-log"}
+	if err := checkBlockmasterArgv(blockmasterArgv(l3MasterCommand(t)), want...); err != nil {
+		t.Fatalf("the scenario's blockmaster command: %v", err)
+	}
+	refusedListener := `bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 0.0.0.0:$MP \` + "\n" +
+		`  --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \` + "\n" + `  --chunk-collection "$CC" --chunk-replication "$CR"`
+	if err := checkBlockmasterArgv(blockmasterArgv(refusedListener), want[:2]...); err == nil || !strings.Contains(err.Error(), "off loopback") {
+		t.Fatalf("a plaintext listener on 0.0.0.0: %v; want refused (off loopback without TLS)", err)
+	}
+	strayN := `"$WORK/bin/blockmaster" --listen 127.0.0.1:$MP --chunk-path "$CP" \n            --chunk-collection "$CC" --chunk-replication "$CR"`
+	if err := checkBlockmasterArgv(blockmasterArgv(strayN), want[:2]...); err == nil || !strings.Contains(err.Error(), "not a flag") {
+		t.Fatalf("a literal backslash-n before the collection flags: %v; want refused (a stray argument stops flag parsing)", err)
+	}
+}

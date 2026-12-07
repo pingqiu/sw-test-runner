@@ -3,41 +3,53 @@
 // v3renew is the L-3 renewal load: many synthetic workspace holders renewing
 // their leases against one blockmaster. It is built inside the product
 // checkout under test (its go.mod and module cache), as v3ctl is, so the
-// runner module never imports the product:
+// runner module never imports the product. The build copies this file and
+// packs/v3block/v3renewcore/core.go (its package line rewritten to main):
 //
-//	cp v3renew/main.go <product>/.runner-v3renew/main.go
+//	tail -n +2 v3renew/main.go > <product>/.runner-v3renew/main.go
+//	sed 's/^package v3renewcore$/package main/' v3renewcore/core.go > <product>/.runner-v3renew/core.go
 //	(cd <product> && go build -o <bin>/v3renew ./.runner-v3renew)
 //
-//	v3renew --master ADDR --volumes FILE --out RECORDS.jsonl [--heartbeat 2s]
+//	v3renew --master ADDR --volumes FILE --out RECORDS.jsonl [--tls-dir DIR] [--heartbeat 2s] [--duration D]
+//
+// With --tls-dir each synthetic holder dials blockmaster under mutual TLS
+// with its own node certificate, DIR/<server_id>.crt and .key (CN = its
+// server id, listed in the master's role file as a node), verifying the
+// master against DIR/ca.crt: the master's node identity check
+// (auth.RequireNode) is exercised for every synthetic holder. Without it, a
+// plaintext dial (a loopback master in development mode only).
 //
 // FILE has one synthetic volume per line: "<volume> <server_id> <data_addr>
 // <ctrl_addr>", each placed in the run's cluster spec on its own server id
 // with replica r1, the server registered with this host's address. Per volume,
-// like one holder process: a heartbeat as that server with that one slot
-// every --heartbeat (the holder's default cadence), the assignment stream for
-// the volume, and, from the first assigned epoch, the product's own workspace
-// lease guard (volume.NewWorkspaceLeaseGuard, its Run): its renewal schedule,
-// its 2 s renewal timeout and its expiry fence are the product's, never this
-// file's. The renewer only wraps the gRPC client to record each call.
+// like one holder process: its own connection, a heartbeat as that server with
+// that one slot every --heartbeat (the holder's default cadence), its first
+// assignment (checked to name this volume, replica r1 and this server; the
+// subscription is then closed: this is a first-assignment-only holder, not the
+// holder's whole assignment lifecycle), and from that epoch the product's own
+// workspace lease guard (volume.NewWorkspaceLeaseGuard, its Run): its renewal
+// schedule, its 2 s renewal timeout and its expiry fence are the product's,
+// never this file's. The renewer only wraps the gRPC client to record each
+// call, through the core's recorder, which never blocks the guard (a full
+// queue drops and fails the run instead).
 //
-// Records (one JSON object per line, flushed per line, wall clock of this
-// host): start (the volume count), stop (when it was told to stop: every
-// fence after it is the renewer's own), assigned, renew (each renewal call), ack, fence (the guard fenced:
-// its cause), heartbeat_error (the first and then every 100th per volume),
-// setup_error. It runs until SIGTERM/SIGINT or --duration, then cancels every
-// guard (a cancelled guard fences with "shutdown requested", recorded as
-// declared). Exit 0 after a clean stop; 2 usage; 1 setup failure.
+// Lifecycle (core.Run): the start record; every holder and its heartbeat
+// registered before they start; on SIGTERM/SIGINT or --duration, the stop
+// record first, then the cancel (each guard fences with the product's own
+// shutdown cause, attributed from the guard's latched cause, core.Declared),
+// the join of every producer, and only then the records' close. Exit 0 only
+// for a whole run: no setup failure, no early end, no dropped or unwritten
+// record; 1 otherwise; 2 usage.
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,7 +60,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -58,25 +69,11 @@ type synthetic struct {
 	Volume, Server, Data, Ctrl string
 }
 
-// record is one output line. Times are this host's wall clock in ns.
-type record struct {
-	Op           string `json:"op"`
-	Volume       string `json:"volume"`
-	Server       string `json:"server,omitempty"`
-	Replica      string `json:"replica,omitempty"`
-	Epoch        uint64 `json:"epoch,omitempty"`
-	StartNs      int64  `json:"start_ns,omitempty"`
-	EndNs        int64  `json:"end_ns,omitempty"`
-	Code         string `json:"code"`                   // "ok", a typed refusal code, or "" (untyped)
-	GrpcCode     string `json:"grpc_code,omitempty"`    // the call's status code
-	RefusalKind  string `json:"refusal_kind,omitempty"` // the WorkspaceLeaseRefusal detail's kind, when present
-	RetryAfterNs int64  `json:"retry_after_ns,omitempty"`
-	ValidForNs   int64  `json:"valid_for_ns,omitempty"`
-	Error        string `json:"error,omitempty"`
-	Cause        string `json:"cause,omitempty"`
-	Declared     bool   `json:"declared,omitempty"` // a fence the renewer caused (its own stop)
-	Count        int    `json:"count,omitempty"`    // start: the synthetic volumes of this run
-}
+const replica = "r1"
+
+// recordQueue is the recorder's queue: about 30 s of the gate's 2x
+// renewal rate (2000 holders, one renewal per ~6.7 s) before a drop.
+const recordQueue = 1 << 14
 
 // refusalCodes maps a renewal refusal's typed kind to the code the outcomes
 // table holds for verb renew. OTHER (or no detail at all) is not here: an
@@ -105,29 +102,11 @@ func classify(fact *control.WorkspaceLeaseFact, err error) (code, grpcCode, kind
 	return code, grpcCode, kind, retryAfter, 0, text
 }
 
-type writer struct {
-	mu sync.Mutex
-	w  *bufio.Writer
-	f  *os.File
-}
-
-func (w *writer) put(r record) {
-	b, err := json.Marshal(r)
-	if err != nil {
-		return
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.w.Write(append(b, '\n'))
-	w.w.Flush()
-}
-
 // recordingClient is the guard's lease client: the master's own client, each
-// call recorded. It decides nothing.
+// call queued for recording (never waited on). It decides nothing.
 type recordingClient struct {
 	inner control.WorkspaceServiceClient
-	out   *writer
-	v     synthetic
+	rec   *Recorder
 }
 
 func (c *recordingClient) RenewWorkspaceLease(ctx context.Context, id *control.WorkspaceIdentity, opts ...grpc.CallOption) (*control.WorkspaceLeaseFact, error) {
@@ -135,7 +114,7 @@ func (c *recordingClient) RenewWorkspaceLease(ctx context.Context, id *control.W
 	fact, err := c.inner.RenewWorkspaceLease(ctx, id, opts...)
 	end := time.Now()
 	code, grpcCode, kind, retryAfter, validFor, text := classify(fact, err)
-	c.out.put(record{Op: "renew", Volume: id.GetVolumeId(), Server: id.GetServerId(), Replica: id.GetReplicaId(), Epoch: id.GetEpoch(),
+	c.rec.Put(Record{Op: "renew", Volume: id.GetVolumeId(), Server: id.GetServerId(), Replica: id.GetReplicaId(), Epoch: id.GetEpoch(),
 		StartNs: start.UnixNano(), EndNs: end.UnixNano(), Code: code, GrpcCode: grpcCode, RefusalKind: kind, RetryAfterNs: retryAfter, ValidForNs: validFor, Error: text})
 	return fact, err
 }
@@ -147,7 +126,7 @@ func (c *recordingClient) AckWorkspaceRevoked(ctx context.Context, q *control.Wo
 	if err != nil {
 		code = ""
 	}
-	c.out.put(record{Op: "ack", Volume: q.GetIdentity().GetVolumeId(), Server: q.GetIdentity().GetServerId(), Epoch: q.GetIdentity().GetEpoch(),
+	c.rec.Put(Record{Op: "ack", Volume: q.GetIdentity().GetVolumeId(), Server: q.GetIdentity().GetServerId(), Epoch: q.GetIdentity().GetEpoch(),
 		StartNs: start.UnixNano(), EndNs: time.Now().UnixNano(), Code: code, Error: errText(err)})
 	return r, err
 }
@@ -200,80 +179,106 @@ func heartbeat(v synthetic) *control.HeartbeatReport {
 		Slots: []*control.HeartbeatSlot{{VolumeId: v.Volume, ReplicaId: replica, DataAddr: v.Data, CtrlAddr: v.Ctrl, Reachable: true, Eligible: true}}}
 }
 
-const replica = "r1"
-
-// holder runs one synthetic holder until ctx ends, on its own connection
-// to the master (each holder process dials its own).
-func holder(ctx context.Context, master string, v synthetic, every time.Duration, out *writer, wg *sync.WaitGroup) {
-	defer wg.Done()
-	conn, err := link.DialMasterFromEnv(master)
-	if err != nil {
-		out.put(record{Op: "setup_error", Volume: v.Volume, Server: v.Server, StartNs: time.Now().UnixNano(), Error: "dial: " + err.Error()})
-		return
-	}
-	defer conn.Close()
-	obs := control.NewObservationServiceClient(conn)
-	go func() {
-		failures := 0
-		tick := time.NewTicker(every)
-		defer tick.Stop()
-		for {
-			rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, err := obs.ReportHeartbeat(rpcCtx, heartbeat(v))
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				if failures%100 == 0 {
-					out.put(record{Op: "heartbeat_error", Volume: v.Volume, Server: v.Server, StartNs: time.Now().UnixNano(), Error: err.Error()})
-				}
-				failures++
+// heartbeats reports v every `every` until ctx ends.
+func heartbeats(ctx context.Context, obs control.ObservationServiceClient, v synthetic, every time.Duration, rec *Recorder) {
+	failures := 0
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		rpcCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := obs.ReportHeartbeat(rpcCtx, heartbeat(v))
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			if failures%100 == 0 {
+				rec.Put(Record{Op: "heartbeat_error", Volume: v.Volume, Server: v.Server, StartNs: time.Now().UnixNano(), Code: "", Error: err.Error()})
 			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
+			failures++
 		}
-	}()
-	epoch, err := assigned(ctx, conn, v)
-	if err != nil {
-		if ctx.Err() == nil {
-			out.put(record{Op: "setup_error", Volume: v.Volume, Server: v.Server, StartNs: time.Now().UnixNano(), Error: err.Error()})
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
 		}
-		return
 	}
-	out.put(record{Op: "assigned", Volume: v.Volume, Server: v.Server, Replica: replica, Epoch: epoch, StartNs: time.Now().UnixNano(), Code: "ok"})
-	id := &control.WorkspaceIdentity{VolumeId: v.Volume, ReplicaId: replica, ServerId: v.Server, Epoch: epoch}
-	g, err := volume.NewWorkspaceLeaseGuard(noProjection{}, &recordingClient{inner: control.NewWorkspaceServiceClient(conn), out: out, v: v}, id, noStop, nil)
-	if err != nil {
-		out.put(record{Op: "setup_error", Volume: v.Volume, Server: v.Server, StartNs: time.Now().UnixNano(), Error: err.Error()})
-		return
-	}
-	runErr := g.Run(ctx)
-	out.put(record{Op: "fence", Volume: v.Volume, Server: v.Server, Epoch: epoch, StartNs: time.Now().UnixNano(), Cause: g.FenceCause(), Error: errText(runErr), Declared: ctx.Err() != nil})
 }
 
-// assigned waits on the volume's assignment stream for its first line at a
-// nonzero epoch, re-subscribing after a stream error, until ctx ends.
-func assigned(ctx context.Context, conn *grpc.ClientConn, v synthetic) (uint64, error) {
+// dial opens the holder's own connection: mutual TLS with its own node
+// certificate when tlsDir is set, plaintext otherwise.
+func dial(master, tlsDir string, v synthetic) (*grpc.ClientConn, error) {
+	if tlsDir == "" {
+		return link.DialMasterFromEnv(master)
+	}
+	creds, err := link.ClientCredentials(link.TLSFiles{Cert: filepath.Join(tlsDir, v.Server+".crt"), Key: filepath.Join(tlsDir, v.Server+".key"), CA: filepath.Join(tlsDir, "ca.crt")}, "")
+	if err != nil {
+		return nil, err
+	}
+	return link.DialMaster(master, creds)
+}
+
+// startHolder registers one synthetic holder and its heartbeat in wg, then
+// starts them on ctx. A holder that never reaches its guard counts as a setup
+// failure.
+func startHolder(ctx context.Context, wg *sync.WaitGroup, master, tlsDir string, v synthetic, every time.Duration, rec *Recorder, setup *Setup) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fail := func(what string, err error) {
+			setup.Failed()
+			rec.Put(Record{Op: "setup_error", Volume: v.Volume, Server: v.Server, StartNs: time.Now().UnixNano(), Code: "", Error: what + ": " + errText(err)})
+		}
+		conn, err := dial(master, tlsDir, v)
+		if err != nil {
+			fail("dial", err)
+			return
+		}
+		defer conn.Close()
+		wg.Add(1)
+		go func() { defer wg.Done(); heartbeats(ctx, control.NewObservationServiceClient(conn), v, every, rec) }()
+		epoch, err := firstAssignment(ctx, conn, v)
+		if err != nil {
+			if ctx.Err() == nil {
+				fail("assignment", err)
+			}
+			return
+		}
+		rec.Put(Record{Op: "assigned", Volume: v.Volume, Server: v.Server, Replica: replica, Epoch: epoch, StartNs: time.Now().UnixNano(), Code: "ok"})
+		id := &control.WorkspaceIdentity{VolumeId: v.Volume, ReplicaId: replica, ServerId: v.Server, Epoch: epoch}
+		g, err := volume.NewWorkspaceLeaseGuard(noProjection{}, &recordingClient{inner: control.NewWorkspaceServiceClient(conn), rec: rec}, id, noStop, nil)
+		if err != nil {
+			fail("guard", err)
+			return
+		}
+		runErr := g.Run(ctx)
+		cause := g.FenceCause()
+		rec.Put(Record{Op: "fence", Volume: v.Volume, Server: v.Server, Epoch: epoch, StartNs: time.Now().UnixNano(), Code: "", Cause: cause, Error: errText(runErr), Declared: Declared(cause)})
+	}()
+}
+
+// firstAssignment takes the volume's first line at a nonzero epoch that names
+// this volume, replica r1 and this server, on a subscription of its own that
+// is closed once it answers (or on ctx); a fact naming anything else is
+// skipped. A stream error re-subscribes after a pause.
+func firstAssignment(ctx context.Context, conn *grpc.ClientConn, v synthetic) (uint64, error) {
 	asn := control.NewAssignmentServiceClient(conn)
 	var last error
 	for ctx.Err() == nil {
-		stream, err := asn.SubscribeAssignments(ctx, &control.SubscribeRequest{VolumeId: v.Volume, ReplicaId: replica, ServerId: v.Server})
-		if err == nil {
-			for {
-				fact, rerr := stream.Recv()
-				if rerr != nil {
-					err = rerr
-					break
-				}
-				if fact.GetEpoch() > 0 && fact.GetReplicaId() == replica {
-					return fact.GetEpoch(), nil
-				}
+		sctx, cancel := context.WithCancel(ctx)
+		stream, err := asn.SubscribeAssignments(sctx, &control.SubscribeRequest{VolumeId: v.Volume, ReplicaId: replica, ServerId: v.Server})
+		for err == nil {
+			fact, rerr := stream.Recv()
+			if rerr != nil {
+				err = rerr
+				break
 			}
+			if fact.GetEpoch() > 0 && fact.GetVolumeId() == v.Volume && fact.GetReplicaId() == replica && fact.GetServerId() == v.Server {
+				cancel()
+				return fact.GetEpoch(), nil
+			}
+			last = fmt.Errorf("skipped an assignment naming volume %q replica %q server %q epoch %d", fact.GetVolumeId(), fact.GetReplicaId(), fact.GetServerId(), fact.GetEpoch())
 		}
-		last = err
-		if status.Code(err) == codes.Canceled {
-			break
+		cancel()
+		if err != nil {
+			last = err
 		}
 		select {
 		case <-ctx.Done():
@@ -289,9 +294,10 @@ func assigned(ctx context.Context, conn *grpc.ClientConn, v synthetic) (uint64, 
 func main() {
 	master := flag.String("master", "", "blockmaster address")
 	volumesPath := flag.String("volumes", "", "the synthetic volumes file")
-	outPath := flag.String("out", "", "the records file (JSON lines, appended)")
+	outPath := flag.String("out", "", "the records file (JSON lines, created; must not exist)")
 	every := flag.Duration("heartbeat", 2*time.Second, "each synthetic holder's heartbeat cadence (the holder's default)")
 	duration := flag.Duration("duration", 0, "stop after this long (0: on SIGTERM/SIGINT only)")
+	tlsDir := flag.String("tls-dir", "", "each holder's node certificate DIR/<server_id>.crt/.key and DIR/ca.crt (mutual TLS); empty: plaintext")
 	flag.Parse()
 	if *master == "" || *volumesPath == "" || *outPath == "" || *every <= 0 {
 		fmt.Fprintln(os.Stderr, "usage: v3renew --master ADDR --volumes FILE --out RECORDS.jsonl [--heartbeat 2s] [--duration D]")
@@ -302,32 +308,34 @@ func main() {
 		fmt.Fprintln(os.Stderr, "v3renew:", err)
 		os.Exit(2)
 	}
-	f, err := os.OpenFile(*outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(*outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "v3renew:", err)
 		os.Exit(1)
 	}
-	out := &writer{w: bufio.NewWriter(f), f: f}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
-	if *duration > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, *duration)
-		defer cancel()
-	}
-	out.put(record{Op: "start", StartNs: time.Now().UnixNano(), Code: "ok", Count: len(vs)})
+	rec := NewRecorder(f, recordQueue)
+	sig, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stopSignals()
+	trigger := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		out.put(record{Op: "stop", StartNs: time.Now().UnixNano(), Code: "ok"})
+		var timeout <-chan time.Time
+		if *duration > 0 {
+			timeout = time.After(*duration)
+		}
+		select {
+		case <-sig.Done():
+		case <-timeout:
+		}
+		close(trigger)
 	}()
-	var wg sync.WaitGroup
-	for _, v := range vs {
-		wg.Add(1)
-		go holder(ctx, *master, v, *every, out, &wg)
+	setup := &Setup{}
+	runErr := Run(trigger, rec, len(vs), func() int64 { return time.Now().UnixNano() }, setup, func(ctx context.Context, wg *sync.WaitGroup) {
+		for _, v := range vs {
+			startHolder(ctx, wg, *master, *tlsDir, v, *every, rec, setup)
+		}
+	})
+	if runErr != nil {
+		fmt.Fprintln(os.Stderr, "v3renew:", runErr)
 	}
-	wg.Wait()
-	out.mu.Lock()
-	out.w.Flush()
-	f.Close()
-	out.mu.Unlock()
+	os.Exit(ExitCode(runErr))
 }

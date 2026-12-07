@@ -4280,11 +4280,6 @@
     "basis": "param: step_timeout"
   },
   {
-    "id": "l3-renewal-load.yaml: judge[2] exec timeout",
-    "value": "{{ judge_timeout }}",
-    "basis": "param: judge_timeout"
-  },
-  {
     "id": "l3-renewal-load.yaml: judge[3] exec timeout",
     "value": "{{ judge_timeout }}",
     "basis": "param: judge_timeout"
@@ -4365,16 +4360,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "v3renew/main.go: assigned time.Second",
-    "value": "1s",
-    "basis": "unmeasured"
-  },
-  {
-    "id": "v3renew/main.go: holder 5 * time.Second",
-    "value": "5s",
-    "basis": "unmeasured"
-  },
-  {
     "id": "v3renew/main.go: main 2 * time.Second",
     "value": "2s",
     "basis": "param: heartbeat"
@@ -4382,6 +4367,46 @@
   {
     "id": "v3renew/main.go: main string unclassified usage: v3renew --master ADDR --volumes FILE --out RECORDS.jsonl [--heartbeat 2s] [--duration D]",
     "value": "3,2",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[8] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[10] exec timeout",
+    "value": "15m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: build[12] exec timeout",
+    "value": "5m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: judge[6] exec timeout",
+    "value": "{{ judge_timeout }}",
+    "basis": "param: judge_timeout"
+  },
+  {
+    "id": "l3-renewal-load.yaml: teardown[4] exec timeout",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l3-renewal-load.yaml: teardown[5] exec timeout",
+    "value": "2m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v3renew/main.go: firstAssignment time.Second",
+    "value": "1s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "v3renew/main.go: heartbeats 5 * time.Second",
+    "value": "5s",
     "basis": "unmeasured"
   }
 ]
