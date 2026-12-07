@@ -95,19 +95,21 @@ func violations(path string, src []byte, added map[int]bool) ([]string, error) {
 		case *ast.SelectStmt:
 			if len(v.Body.List) == 0 {
 				report(v, "empty select")
+				break
 			}
-		case *ast.CommClause:
-			var expr ast.Expr
-			switch comm := v.Comm.(type) {
-			case *ast.ExprStmt:
-				expr = comm.X
-			case *ast.AssignStmt:
-				if len(comm.Rhs) == 1 {
-					expr = comm.Rhs[0]
+			hasEscape := false
+			for _, stmt := range v.Body.List {
+				clause := stmt.(*ast.CommClause)
+				if clause.Comm == nil {
+					hasEscape = true
+				}
+				if recv := communicationReceive(clause.Comm); recv != nil {
+					selectReceives[recv] = true
+					hasEscape = hasEscape || isDoneCall(recv.X)
 				}
 			}
-			if recv, ok := ast.Unparen(expr).(*ast.UnaryExpr); ok && recv.Op == token.ARROW {
-				selectReceives[recv] = true
+			if !hasEscape {
+				report(v, "select without default or Done() receive")
 			}
 		case *ast.UnaryExpr:
 			if v.Op == token.ARROW && !selectReceives[v] {
@@ -143,6 +145,31 @@ func violations(path string, src []byte, added map[int]bool) ([]string, error) {
 		return true
 	})
 	return findings, nil
+}
+
+func communicationReceive(stmt ast.Stmt) *ast.UnaryExpr {
+	var expr ast.Expr
+	switch comm := stmt.(type) {
+	case *ast.ExprStmt:
+		expr = comm.X
+	case *ast.AssignStmt:
+		if len(comm.Rhs) == 1 {
+			expr = comm.Rhs[0]
+		}
+	}
+	if recv, ok := ast.Unparen(expr).(*ast.UnaryExpr); ok && recv.Op == token.ARROW {
+		return recv
+	}
+	return nil
+}
+
+func isDoneCall(expr ast.Expr) bool {
+	call, ok := ast.Unparen(expr).(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return false
+	}
+	method, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	return ok && method.Sel.Name == "Done"
 }
 
 func git(args ...string) ([]byte, error) {

@@ -57,11 +57,11 @@ func f(ch chan int, done chan struct{}, other chan chan int) {
  case value := (<-ch):
    _ = value
    <-ch
- case <-done:
+ case <-ctx.Done():
  }
  select {
  case <-<-other:
- case <-done:
+ case <-ctx.Done():
  }
 }
 `)
@@ -145,5 +145,32 @@ func TestRenamePreservesOldWaitButRejectsAddedWait(t *testing.T) {
 	run("commit", "-qm", "add wait")
 	if err := check("baseline", "HEAD"); err == nil {
 		t.Fatal("renamed file hid its added wait")
+	}
+}
+func TestBlockingSelectRequiresDoneCase(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		blocked    bool
+	}{
+		{"no deadline", "case v := <-ch: _ = v", true},
+		{"deadline", "case v := <-ch: _ = v; case <-ctx.Done():", false},
+		{"nonblocking", "case v := <-ch: _ = v; default:", false},
+		{"done in body", "case <-ch: _ = ctx.Done()", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte("package p\nfunc f() { select { " + tc.body + " } }\n")
+			got, err := violations("x_test.go", src, map[int]bool{2: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.blocked {
+				want := []string{"x_test.go:2: select without default or Done() receive"}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("got %v want %v", got, want)
+				}
+			} else if len(got) != 0 {
+				t.Fatalf("unexpected finding: %v", got)
+			}
+		})
 	}
 }
