@@ -67,9 +67,12 @@ var runHeaderLease = []string{"workspace_ttl", "workspace_max_clock_skew"}
 // retention policy prunes a volume's snapshots, so an eleventh can succeed
 // by pruning): retention_on lists the volumes whose snapshots a retention
 // policy prunes, retention_off those it does not, each space separated;
-// recorded as retention, volume -> bool, when either is given. A name that
-// is not a volume name, or in both lists, refuses the step.
-var runHeaderRetention = []string{"retention_on", "retention_off"}
+// retention_keep_last lists volume=keep_last pairs (a retention keeping the
+// last keep_last snapshots), each true only when keep_last > 0. Recorded as
+// retention, volume -> bool, when any is given. A name that is not a
+// volume name, listed twice, or a keep count that is not an integer of 0
+// or more refuses the step.
+var runHeaderRetention = []string{"retention_on", "retention_off", "retention_keep_last"}
 
 // v3RunHeader writes one observe record run_header: the run's settings a
 // checker reads from the history alone. product_loop_interval is the
@@ -136,13 +139,22 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 	retention := map[string]bool{}
 	for _, k := range runHeaderRetention {
 		for _, n := range strings.Fields(act.Params[k]) {
+			on := k == "retention_on"
+			if k == "retention_keep_last" {
+				name, keep, ok := strings.Cut(n, "=")
+				c, err := strconv.Atoi(keep)
+				if !ok || err != nil || c < 0 {
+					return nil, fmt.Errorf("v3_run_header: %s %q is not volume=keep_last (an integer of 0 or more)", k, n)
+				}
+				n, on = name, c > 0
+			}
 			if !spareRe.MatchString(n) {
 				return nil, fmt.Errorf("v3_run_header: %s names %q, not a volume name", k, n)
 			}
 			if _, dup := retention[n]; dup {
 				return nil, fmt.Errorf("v3_run_header: volume %s listed twice in %s", n, strings.Join(runHeaderRetention, " and "))
 			}
-			retention[n] = k == "retention_on"
+			retention[n] = on
 		}
 	}
 	if len(retention) > 0 {

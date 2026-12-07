@@ -244,8 +244,8 @@ env:
   # master's lease settings (--workspace-max-clock-skew; 20s is its
   # default; the TTL is the product's fixed workspace lease TTL, no flag
   # sets it, recorded only), and retention: the session volume's
-  # checkpoints are pruned by its retention (keep_last), the generator's
-  # pool and spare names have no retention policy.
+  # checkpoints are pruned by its retention while keep_last > 0, the
+  # generator's pool and spare names have no retention policy.
   workspace_max_clock_skew: "20s"
   workspace_ttl: "30s"
   tree_exclude: "node_modules/.cache"
@@ -429,7 +429,7 @@ phases:
         product_loop_interval: ""
         workspace_ttl: "{{ workspace_ttl }}"
         workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
-        retention_on: "{{ session_volume }}"
+        retention_keep_last: "{{ session_volume }}={{ keep_last }}"
         retention_off: "{{ gen_pool }} {{ spare_volumes }}"
 
   # The session's volume, its filesystem, and the first cut (what mkfs wrote).
