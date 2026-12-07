@@ -3,6 +3,7 @@ history per class and condition, each judged by the module alone.
 
 python3 -I -m unittest test_soak_verdict   (from checkers/)
 """
+import inspect
 import json
 import os
 import shutil
@@ -16,6 +17,22 @@ import soak_verdict as sv  # noqa: E402
 S = 10 ** 9
 H = 3600
 CHECKERS = 'C0,C1,DUR,RG'
+
+# A small expectation table (the shape of packs/v3block/product/expectations.json):
+# test.any admits every answer, so the controls of the other conditions
+# keep their own subject.
+TABLE = {'rows': [
+    {'id': 'test.any', 'action': ['write', 'delete', 'snapshot'], 'expect': 'ok|not_ok', 'codes': [], 'env': [], 'facts': []},
+    {'id': 'write.attached', 'action': ['write'], 'expect': 'ok', 'codes': [], 'env': ['remote_full'], 'facts': []},
+    {'id': 'snapdel.free', 'action': ['snapshot_delete'], 'expect': 'ok', 'codes': [], 'env': ['layout_busy', 'queue_full'], 'facts': []},
+    {'id': 'create.fresh', 'action': ['create'], 'expect': 'ok', 'codes': [], 'env': ['remote_unavailable'], 'facts': []},
+    {'id': 'neg.delete_attached', 'action': ['delete'], 'expect': 'refused', 'codes': ['not_admitted'], 'env': [], 'facts': []},
+    {'id': 'neg.eleventh_snapshot', 'action': ['snapshot'], 'expect': 'refused', 'codes': ['snapshot_limit'], 'env': [],
+     'facts': ['retention']},
+    {'id': 'fault.outage_write', 'action': ['write'], 'expect': 'ok|unknown', 'codes': [], 'env': [], 'facts': ['lease']},
+    {'id': 'neg.fifth_restore', 'action': ['restore'], 'expect': 'refused', 'codes': [], 'env': [], 'facts': [],
+     'proposed': False, 'why': 'not proposed'},
+]}
 
 
 class Run:
@@ -35,6 +52,7 @@ class Run:
         self.checks = {c: {'verdict': 'PASS', 'findings': [], 'judged': 5, 'kinds': []} for c in CHECKERS.split(',')}
         self.rcs = {'start-preflight': '0', 'teardown-umount': '0', 'teardown-own': '0'}
         self.base = 100 * S
+        self.table = TABLE  # None: no --expectations; a str: the file's raw text
         end_at = window if end_at is None else end_at
         self.obs('capacity_preflight', -50, {'resources': [{'resource': 'names', 'ok': True}], 'refused': False}, client='runner')
         self.obs('resource_sampling_start', 0, {'interval_seconds': interval})
@@ -63,11 +81,25 @@ class Run:
         for k in kinds:
             self.obs('resource_sample', t, {'kind': k, 'state': 'active', 'tick': int(t // 60) + 1}, volume='v01')
 
-    def op(self, verb, volume, args, outcome, result, at, opname='HolderInterface.Write'):
-        args = dict(args, expect_row='rows/write.ok')
+    def op(self, verb, volume, args, outcome, result, at, opname='HolderInterface.Write', row='test.any', dt=0.1):
+        args = dict(args)
+        if row is not None:
+            args['expect_row'] = row
         inv = self.add({'kind': 'invoke', 'client': 'c1', 'op': opname, 'verb': verb, 'volume': volume, 'args': args}, at)
         self.add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': opname, 'verb': verb, 'volume': volume,
-                  'outcome': outcome, 'result': result}, at + 0.1)
+                  'outcome': outcome, 'result': result}, at + dt)
+        return inv['seq']
+
+    def runner_op(self, opname, verb, args, at, done_at):
+        inv = self.add({'kind': 'invoke', 'client': 'c1', 'op': opname, 'verb': verb, 'args': args}, at)
+        self.add({'kind': 'complete', 'of': inv['seq'], 'client': 'c1', 'op': opname, 'verb': verb, 'outcome': 'ok',
+                  'result': {}}, done_at)
+
+    def master_fault(self, kill_at, restart_at, restarted_at):
+        """A runner kill of the master and its restart: the master-fault
+        window runs from the kill's invoke to the restart's completion."""
+        self.runner_op('Env.Kill', 'kill', {'pid': 1, 'process': 'blockmaster', 'signal': 'KILL'}, kill_at, kill_at + 0.01)
+        self.runner_op('Env.Restart', 'restart', {'process': 'blockmaster'}, restart_at, restarted_at)
 
     def drop(self, lo, hi, pred=lambda r: True):
         """Remove the records in [lo, hi) seconds that pred selects."""
@@ -95,6 +127,14 @@ class Run:
                         fh.write(rc + '\n')
             start = [files[n] for n in files if n.startswith('start-')]
             teardown = [files[n] for n in files if n.startswith('teardown-')]
+            if self.table is not None:
+                tp = os.path.join(d, 'expectations.json')
+                with open(tp, 'w', encoding='utf-8') as fh:
+                    fh.write(self.table if isinstance(self.table, str) else json.dumps(self.table))
+            else:
+                tp = None
+            if 'expectations' in inspect.signature(sv.judge).parameters:
+                kw['expectations'] = tp
             return sv.judge(hist, checks, CHECKERS.split(','), window_s=self.window, gap_limit_s=gap,
                             untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, **kw)
         finally:
@@ -303,20 +343,249 @@ class V2Rows(unittest.TestCase):
             if x.get('kind') == 'invoke':
                 x['args'].pop('expect_row', None)
 
-    def test_red_a_fail_without_expectation_rows_is_qualified(self):
+    def test_red_a_fail_without_an_expectation_table_is_qualified(self):
         r = Run()
-        self.strip(r)
+        r.table = None
         r.checks['C0'] = {'verdict': 'FAIL', 'findings': ['refusal not expected: delete v02'], 'judged': 5, 'kinds': ['violation'], 'fail_kind': 'violation'}
         v = r.judge()
         self.assertEqual(v['verdict'], 'FAIL', text(v))
         self.assertIn('expectation source unverified', text(v))
-        self.assertEqual(v['conditions']['V2']['status'], 'unverified')
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
 
     def test_red_no_expectation_rows_is_never_pass(self):
         r = Run()
         self.strip(r)
         v = r.judge()
         self.assertEqual(v['verdict'], 'INVALID', text(v))
+
+    def test_red_rows_missing_with_a_table_outrank_an_answer_class_fail(self):
+        r = Run()
+        self.strip(r)
+        r.checks['C0'] = dict(C0_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('generator', text(v))
+        self.assertTrue(any('outcome unknown' in f for f in v['product_findings']), v['product_findings'])
+
+
+def header(r, at=0.02, **res):
+    r.obs('run_header', at, res, client='runner')
+
+
+class V2Table(unittest.TestCase):
+    """V2 judges the row: the table, the row named, the answer inside it."""
+
+    def test_red_no_expectation_table_is_invalid(self):
+        r = Run()
+        r.table = None
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('no expectation table', text(v))
+
+    def test_red_an_unreadable_expectation_table_is_invalid(self):
+        r = Run()
+        r.table = '{"rows": [broken'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('no expectation table', text(v))
+
+    def test_red_a_row_id_not_in_the_table_is_invalid(self):
+        r = Run()
+        seq = r.op('delete', 'v02', {}, 'ok', {}, 500, opname='MoveAdmission.DelMark', row='delete.nowhere')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertEqual(v['conditions']['V2']['status'], 'not met')
+        self.assertIn('delete.nowhere', text(v))
+        self.assertIn('seq %d' % seq, text(v))
+
+    def test_red_a_not_proposed_row_is_invalid(self):
+        r = Run()
+        r.op('restore', 'v03', {}, 'refused', {'code': 'x'}, 500, opname='RestoreTarget.CreateHead', row='neg.fifth_restore')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertIn('neg.fifth_restore', text(v))
+        self.assertIn('not proposed', text(v))
+
+    def test_green_an_answer_inside_its_row_passes(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'refused', {'code': 'not_admitted', 'detail': 'x'}, 500, opname='MoveAdmission.DelMark',
+             row='neg.delete_attached')
+        r.op('write', 'v01', {'lba': 2}, 'ok', {}, 510, row='write.attached')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        rows = v['conditions']['V2']['rows']
+        self.assertEqual(rows['fail'], 0, rows)
+        self.assertGreaterEqual(rows['inside'], 2, rows)
+
+    def test_red_a_refusal_with_a_code_not_in_its_row_is_fail(self):
+        r = Run()
+        seq = r.op('delete', 'v02', {}, 'refused', {'code': 'target_live', 'detail': 'x'}, 500, opname='MoveAdmission.DelMark',
+                   row='neg.delete_attached')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        t = text(v)
+        for want in ('V2', 'seq %d' % (seq + 1), 'neg.delete_attached', 'not_admitted', 'target_live'):
+            self.assertIn(want, t)
+        self.assertTrue(any('neg.delete_attached' in f for f in v['product_findings']), v['product_findings'])
+
+    def test_red_an_ok_where_its_row_expects_a_refusal_is_fail(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'ok', {}, 500, opname='MoveAdmission.DelMark', row='neg.delete_attached')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+
+    def test_green_an_unknown_with_no_code_stays_in_v5(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'unknown', {'detail': 'timeout'}, 500, opname='MoveAdmission.DelMark', row='neg.delete_attached')
+        v = r.judge(untyped_share=1.0)
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 0)
+        self.assertEqual(v['conditions']['V5']['completions_untyped'], 1)
+
+
+def busy(r, n, at, step=30, volume='v02', code='layout_busy'):
+    for k in range(n):
+        r.op('snapshot_delete', volume, {}, 'refused', {'code': code, 'detail': 'layout: another transaction is open'},
+             at + step * k, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+
+
+class V2EnvBounds(unittest.TestCase):
+    def test_green_layout_busy_within_its_bound_is_inside(self):
+        r = Run()
+        busy(r, 3, 500)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 600, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['inside'] >= 4, True, v['conditions']['V2']['rows'])
+
+    def test_red_layout_busy_past_3_answers_is_a_stuck_intent_unknown(self):
+        r = Run()
+        busy(r, 4, 500)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('L2', text(v))
+        self.assertIn('stuck', text(v))
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 0)
+
+    def test_red_queue_full_past_600_s_is_a_stuck_intent_unknown(self):
+        r = Run()
+        busy(r, 2, 500, step=601, code='queue_full')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('stuck', text(v))
+
+    def test_green_a_clear_between_busy_answers_restarts_the_count(self):
+        r = Run()
+        busy(r, 3, 500)
+        r.op('snapshot_delete', 'v02', {}, 'ok', {}, 600, opname='SnapshotRemoval.DeleteSnap', row='snapdel.free')
+        busy(r, 3, 700)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_remote_unavailable_outside_a_master_fault_window_is_fail(self):
+        r = Run()
+        r.master_fault(2000, 2010, 2030)
+        seq = r.op('create', 'v05', {}, 'unknown', {'code': 'remote_unavailable', 'detail': 'connection refused'}, 500,
+                   opname='VolumeCreate.MarkReady', row='create.fresh')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('create.fresh', text(v))
+        self.assertIn('seq %d' % (seq + 1), text(v))
+        self.assertIn('master-fault window', text(v))
+
+    def test_green_remote_unavailable_inside_a_master_fault_window_is_inside(self):
+        r = Run()
+        r.master_fault(500, 510, 530)
+        r.op('create', 'v05', {}, 'unknown', {'code': 'remote_unavailable', 'detail': 'connection refused'}, 505,
+             opname='VolumeCreate.MarkReady', row='create.fresh')
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_remote_full_past_the_tolerance_is_outside(self):
+        r = Run()
+        r.op('write', 'v01', {'lba': 2}, 'refused', {'code': 'remote_full'}, 500, row='write.attached')
+        r.op('write', 'v01', {'lba': 3}, 'refused', {'code': 'remote_full'}, 500 + 700, row='write.attached')
+        v = r.judge()
+        self.assertEqual(v['conditions']['V2']['rows']['fail'], 1, v['conditions']['V2'])
+
+
+class V2Facts(unittest.TestCase):
+    def snap11(self, r):
+        r.op('snapshot', 'v02', {}, 'refused', {'code': 'snapshot_limit'}, 500, opname='SnapshotRemoval.Commit',
+             row='neg.eleventh_snapshot')
+
+    def test_red_a_row_with_fact_retention_and_none_recorded_is_unknown_naming_the_fact(self):
+        r = Run()
+        self.snap11(r)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('row neg.eleventh_snapshot: fact retention not recorded', text(v))
+        self.assertEqual(v['conditions']['V2']['facts_missing'], {'retention': 1})
+
+    def test_green_a_row_with_fact_retention_recorded_is_judged(self):
+        r = Run()
+        header(r, retention={'v02': 'off'})
+        self.snap11(r)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def outage(self, r, done_after, lease=True):
+        if lease:
+            header(r, workspace_ttl_ns=30 * S, workspace_max_clock_skew_ns=20 * S)
+        r.master_fault(1000, 1060, 1090)
+        return r.op('write', 'v01', {'lba': 7}, 'ok', {}, 1001, row='fault.outage_write', dt=done_after - 1001)
+
+    def test_red_an_outage_write_ok_past_its_lease_is_fail(self):
+        r = Run()
+        seq = self.outage(r, 1000 + 20 + 2 + 1)   # H = min(30, 30 - 20/2) = 20 s, slack 2 s
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('fault.outage_write', text(v))
+        self.assertIn('seq %d' % (seq + 1), text(v))
+        self.assertIn('lease', text(v))
+
+    def test_green_an_outage_write_ok_inside_its_lease_passes(self):
+        r = Run()
+        self.outage(r, 1000 + 20 + 1)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'PASS', text(v))
+
+    def test_red_an_outage_write_with_no_lease_recorded_is_unknown(self):
+        r = Run()
+        self.outage(r, 1000 + 25, lease=False)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'UNKNOWN', text(v))
+        self.assertIn('row fault.outage_write: fact lease not recorded', text(v))
+
+
+class V2Precedence(unittest.TestCase):
+    def bad_answer(self, r):
+        r.op('delete', 'v02', {}, 'refused', {'code': 'target_live'}, 500, opname='MoveAdmission.DelMark', row='neg.delete_attached')
+
+    def test_invalid_outranks_a_v2_row_fail_and_keeps_its_finding(self):
+        r = Run()
+        self.bad_answer(r)
+        r.rcs['teardown-umount'] = '1'
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'INVALID', text(v))
+        self.assertTrue(any(f.startswith('V2') for f in v['product_findings']), v['product_findings'])
+
+    def test_a_safety_fail_outranks_a_rows_defect(self):
+        r = Run()
+        r.op('delete', 'v02', {}, 'ok', {}, 500, opname='MoveAdmission.DelMark', row='delete.nowhere')
+        r.checks['DUR'] = dict(DUR_FAIL)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
+        self.assertIn('V2', text(v))
+
+    def test_a_v2_row_fail_outranks_unknown(self):
+        r = Run()
+        self.bad_answer(r)
+        r.drop(1000, 1360)
+        v = r.judge()
+        self.assertEqual(v['verdict'], 'FAIL', text(v))
 
 
 class Precedence(unittest.TestCase):

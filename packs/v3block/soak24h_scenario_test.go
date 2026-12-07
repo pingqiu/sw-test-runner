@@ -118,10 +118,14 @@ func TestSoak24hEndsWithTheSoakVerdict(t *testing.T) {
 		t.Fatalf("the judge's last step is not the soak verdict on the checks: %v", v.Params)
 	}
 	for _, want := range []string{`--checkers "{{ checkers }}"`, `--window "{{ soak_window_seconds }}"`, `--gap-limit "{{ soak_gap_limit_seconds }}"`,
-		`--untyped-share "{{ soak_untyped_share }}"`} {
+		`--untyped-share "{{ soak_untyped_share }}"`, `--expectations "$EXPECT"`} {
 		if !strings.Contains(cmd, want) {
 			t.Errorf("the soak verdict's command does not pass %s: %s", want, cmd)
 		}
+	}
+	// V2 judges each answer against the rule row its op names: the table is the runner's.
+	if v.Params["env.EXPECT"] != "{{ runner_src }}/packs/v3block/product/expectations.json" {
+		t.Errorf("the soak verdict does not read the expectation table: env.EXPECT = %q", v.Params["env.EXPECT"])
 	}
 	owned := map[string]string{"start-preflight.rc": "--start-rc", "teardown-umount.rc": "--teardown-rc", "teardown-own.rc": "--teardown-rc"}
 	for file, flag := range owned {
