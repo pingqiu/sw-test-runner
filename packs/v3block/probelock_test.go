@@ -53,7 +53,10 @@ func TestProbeOperationsOfAVolumeNeverOverlap(t *testing.T) {
 		{"scripted", scripted, "v3_op_read"},
 		{"scripted", scripted, "v3_op_write"},
 	} {
-		unlock := probeLock(h, "v002")
+		unlock, err := probeLock(context.Background(), h, "v002")
+		if err != nil {
+			t.Fatal(err)
+		}
 		held := run(c.f(c.name), c.name, "v002", "true")
 		select {
 		case <-held:

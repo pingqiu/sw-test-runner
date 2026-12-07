@@ -11,43 +11,45 @@ package v3block
 
 import (
 	"context"
-	"sync"
 
 	tr "github.com/pingqiu/sw-test-runner"
 )
 
-type probeKey struct {
-	h   *tr.History
-	vol string
-}
-
-var (
-	probeLocksMu sync.Mutex
-	probeLocks   = map[probeKey]*sync.Mutex{}
-)
-
-// probeLock holds the probe lock of vol in history h until the returned
-// unlock is called.
-func probeLock(h *tr.History, vol string) (unlock func()) {
-	probeLocksMu.Lock()
-	m, ok := probeLocks[probeKey{h, vol}]
-	if !ok {
-		m = &sync.Mutex{}
-		probeLocks[probeKey{h, vol}] = m
+// probeLock takes the probe token of vol in history h (the history's own:
+// History.Token, so it ends with the history) and returns its release. A
+// wait the context ends returns the context's error and takes nothing.
+func probeLock(ctx context.Context, h *tr.History, vol string) (unlock func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	probeLocksMu.Unlock()
-	m.Lock()
-	return m.Unlock
+	tok := h.Token("v3block probe " + vol)
+	select {
+	case tok <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-tok
+		return nil, err
+	}
+	return func() { <-tok }, nil
 }
 
 // probeSerial runs f under the probe lock of its volume when the step is a
-// probe (probe true); any other step runs f at once.
+// probe (probe true); any other step runs f at once. The volume is the one
+// the handler works: the param, else the run's var (the declared volume
+// param of v3_op_read and v3_op_write reads vars). A wait its context ends
+// returns that error without running f.
 func probeSerial(f tr.ActionHandlerFunc) tr.ActionHandlerFunc {
 	return func(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[string]string, error) {
 		if optionalParam(act, "probe") != "true" || actx == nil || actx.History == nil {
 			return f(ctx, actx, act)
 		}
-		defer probeLock(actx.History, optionalParam(act, "volume"))()
+		unlock, err := probeLock(ctx, actx.History, requireParam(act, actx, "volume"))
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
 		return f(ctx, actx, act)
 	}
 }
