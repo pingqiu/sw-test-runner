@@ -1,0 +1,406 @@
+"""Controls of the overload judge (overload_judge.py): one seeded run of a
+baseline step and a 2x step that passes every line (typed refusals only),
+then one seeded defect per rule, each moving its own line: an untyped
+timeout, a relaunch loop, recovery at 75 s, a 2x p99 at 11x the baseline,
+a probe gap of 30 s, a spent busy budget. The safety line (L1) is the
+history checkers' own; most controls give it a fixed answer so each control
+moves one line, and its own tests run the real checkers."""
+import copy
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import overload_judge as oj
+
+TOOL = Path(__file__).resolve().parent / 'overload_judge.py'
+FIXTURE = Path(__file__).resolve().parent / 'testdata' / 'm0-history.jsonl'
+S = 10**9
+MS = 10**6
+MIB = 2**20
+VOLS = ('v001', 'v002')
+BASE = (10 * S, 310 * S)      # the baseline step
+STEP2X = (400 * S, 700 * S)   # the 2x step
+END = 800 * S                 # the history's end record
+
+BUDGETS = {'min_samples': 10, 'rss_mib_max': 256, 'rss_slope_mib_h_max': 10000, 'host_mem_pct_max': 80, 'fds_max': 1000}
+
+
+def safety_pass(lines):
+    return {'verdict': 'PASS', 'findings': []}
+
+
+class Seed:
+    """A seeded history, built as timed events and then numbered."""
+
+    def __init__(self):
+        self.ev = []   # (t, order, record, key, of_key)
+        self.n = 0
+
+    def _add(self, t, rec, key=None, of=None):
+        self.n += 1
+        self.ev.append((t, self.n, rec, key, of))
+
+    def observe(self, t, verb, result, volume=''):
+        self._add(t, {'kind': 'observe', 'client': 'runner', 'verb': verb, 'volume': volume, 'result': result})
+
+    def op(self, t, verb, volume, lat, outcome='ok', result=None, args=None, op='HolderInterface.Write'):
+        key = ('op', self.n + 1)
+        self._add(t, {'kind': 'invoke', 'client': 'c1', 'op': op, 'verb': verb, 'volume': volume, 'args': dict(args or {})}, key=key)
+        if lat is not None:
+            self._add(t + lat, {'kind': 'complete', 'client': 'c1', 'op': op, 'verb': verb, 'volume': volume,
+                                'outcome': outcome, 'result': dict(result or {})}, of=key)
+
+    def records(self):
+        out, seq_of = [], {}
+        for t, _, rec, key, of in sorted(self.ev, key=lambda e: (e[0], e[1])):
+            r = dict(rec, seq=len(out) + 1, mono_ns=t)
+            if key is not None:
+                seq_of[key] = r['seq']
+            if of is not None:
+                r['of'] = seq_of[of]
+            out.append(r)
+        out.append({'seq': len(out) + 1, 'kind': 'end', 'mono_ns': END})
+        return out
+
+
+def run_seed(lat2x=15 * MS, edit=None, probe_skip=None, after_stop='ok'):
+    """The green run: a baseline step (load at 2 ms) and a 2x step (load at
+    lat2x), each 300 s, on two volumes. A probe series (one read, one write
+    per volume every 10 s) runs from 5 s to 795 s and answers ok; resource
+    samples every 10 s; in the 2x step the cuts answer remote_full and the
+    snapshot deletes layout_busy (typed, from the outcomes table); after the
+    2x step's stop each volume's next snapshot delete answers ok.
+    probe_skip(volume, t) drops a probe; edit(seed) adds records."""
+    s = Seed()
+    s.observe(0, 'probe_series', {'every_seconds': 10, 'volumes': list(VOLS)})
+    s.observe(0, 'resource_sampling_start', {'interval_seconds': 10, 'duration_seconds': 900})
+    for name, (a, b) in (('baseline', BASE), ('2x', STEP2X)):
+        s.observe(a, 'load_step', {'step': name, 'edge': 'start'})
+        s.observe(b, 'load_step', {'step': name, 'edge': 'stop'})
+
+    def lat(t):
+        return lat2x if STEP2X[0] <= t <= STEP2X[1] else 2 * MS
+
+    for k in range(80):
+        t = 5 * S + k * 10 * S
+        for i, v in enumerate(VOLS):
+            if probe_skip and probe_skip(v, t):
+                continue
+            outcome, res = 'ok', {}
+            if after_stop != 'ok' and t > STEP2X[1]:
+                outcome, res = after_stop(v, t)
+            s.op(t + i * MS, 'write', v, lat(t), outcome=outcome, result=res, args={'probe': True, 'lba': 7, 'sha256': 'p%d' % k})
+            s.op(t + 3 * S + i * MS, 'read', v, lat(t), outcome=outcome, result=dict(res) if outcome != 'ok' else {'sha256': 'p%d' % k},
+                 args={'probe': True, 'lba': 7}, op='Guest.Read')
+    # the load: 150 writes and 150 reads in each step
+    for a, b in (BASE, STEP2X):
+        for j in range(150):
+            t = a + S + j * 2 * S
+            v = VOLS[j % 2]
+            s.op(t, 'write', v, lat(t), args={'lba': 100 + j, 'sha256': 'w%d' % j})
+            s.op(t + S // 2, 'read', v, lat(t), result={'sha256': 'w%d' % j}, args={'lba': 100 + j}, op='Guest.Read')
+    # typed refusals in the 2x step
+    for j in range(10):
+        t = STEP2X[0] + 7 * S + j * 25 * S
+        s.op(t, 'cut', 'v001', 300 * MS, outcome='unknown', result={'code': 'remote_full', 'detail': 'store full'}, op='HolderInterface.Commit')
+        s.op(t + S, 'snapshot_delete', 'v002', 200 * MS, outcome='unknown', result={'code': 'layout_busy', 'detail': 'busy'},
+             args={'name': 's%d' % j}, op='SnapshotRemoval.DeleteSnap')
+    # no intent left: each volume's next snapshot delete after the stop
+    for i, v in enumerate(VOLS):
+        s.op(STEP2X[1] + 4 * S + i * S, 'snapshot_delete', v, 100 * MS, args={'name': 'after'}, op='SnapshotRemoval.DeleteSnap')
+    # resource samples: one holder per volume and the host, every 10 s
+    for k in range(80):
+        t = k * 10 * S + 2 * S
+        for i, v in enumerate(VOLS):
+            s.observe(t, 'resource_sample', {'kind': 'holder', 'tick': k, 'holder': 'blockvolume-h%d' % i, 'volume': v, 'state': 'active',
+                                             'pid': 100 + i, 'start': 5, 'rss_bytes': 60 * MIB, 'fds': 40, 'threads': 12, 'unread': []}, volume=v)
+        s.observe(t, 'resource_sample', {'kind': 'host', 'tick': k, 'state': 'active', 'mem_total': 64 * 2**30, 'mem_available': 40 * 2**30})
+    if edit:
+        edit(s)
+    return s.records()
+
+
+def lines_of(recs):
+    return [json.dumps(r) for r in recs]
+
+
+def judge(recs, step='2x', safety=safety_pass, **kw):
+    return oj.judge(lines_of(recs), step, dict(BUDGETS), safety=safety, **kw)
+
+
+def verdicts(out):
+    return {k: v['verdict'] for k, v in out['lines'].items()}
+
+
+class Green(unittest.TestCase):
+    def test_typed_refusals_only_passes_every_line(self):
+        out = judge(run_seed())
+        self.assertEqual(verdicts(out), {'L1': 'PASS', 'L2': 'PASS', 'L3': 'PASS', 'L4': 'PASS', 'COVERAGE': 'PASS'}, out)
+        self.assertEqual(out['verdict'], 'PASS')
+
+    def test_the_baseline_step_passes_without_a_latency_bound(self):
+        out = judge(run_seed(), step='baseline')
+        self.assertEqual(out['verdict'], 'PASS', out)
+
+
+class Red(unittest.TestCase):
+    def assertOnly(self, out, line, want):
+        got = verdicts(out)
+        self.assertEqual(got[line], want, out['lines'][line])
+        others = {k: v for k, v in got.items() if k != line and v != 'PASS'}
+        self.assertEqual(others, {}, 'other lines moved: %s' % out['lines'])
+        self.assertEqual(out['verdict'], want)
+
+    def test_red_an_untyped_timeout_in_the_2x_step_fails(self):
+        def edit(s):
+            s.op(STEP2X[0] + 100 * S, 'cut', 'v002', 30 * S, outcome='unknown', result={'detail': 'runner deadline 30s: abandoned'},
+                 op='HolderInterface.Commit')
+        out = judge(run_seed(edit=edit))
+        self.assertOnly(out, 'L3', 'FAIL')
+        self.assertTrue(any('no code' in f for f in out['lines']['L3']['findings']), out['lines']['L3'])
+
+    def test_red_an_answer_never_completed_fails(self):
+        def edit(s):
+            s.op(STEP2X[0] + 100 * S, 'cut', 'v002', None, op='HolderInterface.Commit')
+        self.assertEqual(judge(run_seed(edit=edit))['lines']['L3']['verdict'], 'FAIL')
+
+    def test_red_a_code_not_in_the_outcomes_table_fails(self):
+        def edit(s):
+            s.op(STEP2X[0] + 100 * S, 'cut', 'v002', S, outcome='unknown', result={'code': 'disk_on_fire'}, op='HolderInterface.Commit')
+        self.assertOnly(judge(run_seed(edit=edit)), 'L3', 'FAIL')
+
+    def test_red_a_code_with_no_product_emitter_fails(self):
+        # the outcomes table marks queue_full on a cut as having no emitter: a finding
+        def edit(s):
+            s.op(STEP2X[0] + 100 * S, 'cut', 'v002', S, outcome='unknown', result={'code': 'queue_full'}, op='HolderInterface.Commit')
+        self.assertOnly(judge(run_seed(edit=edit)), 'L3', 'FAIL')
+
+    def test_red_a_2x_p99_at_11x_the_baseline_fails(self):
+        out = judge(run_seed(lat2x=22 * MS))
+        self.assertOnly(out, 'L3', 'FAIL')
+        self.assertTrue(any('p99' in f for f in out['lines']['L3']['findings']), out['lines']['L3'])
+
+    def test_the_latency_bound_is_only_at_2x(self):
+        # the same slow step judged as 1x: latency is not judged
+        def rename(recs):
+            for r in recs:
+                if r.get('verb') == 'load_step' and r['result']['step'] == '2x':
+                    r['result']['step'] = '1x'
+            return recs
+        out = judge(rename(run_seed(lat2x=50 * MS)), step='1x')
+        self.assertEqual(out['verdict'], 'PASS', out)
+
+    def test_a_kind_with_fewer_than_100_baseline_completions_is_unknown(self):
+        def edit(s):
+            for j in range(5):
+                s.op(BASE[0] + 50 * S + j * S, 'flush', 'v001', MS, op='Guest.Flush')
+                s.op(STEP2X[0] + 50 * S + j * S, 'flush', 'v001', MS, op='Guest.Flush')
+        self.assertOnly(judge(run_seed(edit=edit)), 'L3', 'UNKNOWN')
+
+    def test_red_a_relaunch_loop_fails(self):
+        def edit(s):
+            for j in range(4):
+                s.observe(STEP2X[0] + (20 + 30 * j) * S, 'unit_restart',
+                          {'volume': 'v001', 'exit_status': 1, 'restart_sec': 5, 'old_pid': str(100 + j), 'new_pid': str(101 + j)})
+        out = judge(run_seed(edit=edit))
+        self.assertOnly(out, 'L2', 'FAIL')
+        self.assertTrue(any('relaunch loop' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_three_relaunches_are_not_a_loop_but_each_exit_is_undeclared(self):
+        def edit(s):
+            for j in range(3):
+                s.observe(STEP2X[0] + (20 + 30 * j) * S, 'unit_restart', {'volume': 'v001', 'exit_status': 1, 'old_pid': str(100 + j)})
+        out = judge(run_seed(edit=edit))
+        self.assertOnly(out, 'L2', 'FAIL')
+        self.assertFalse(any('relaunch loop' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+        self.assertTrue(any('without a declared kill' in f for f in out['lines']['L2']['findings']), out['lines']['L2'])
+
+    def test_an_exit_after_a_declared_kill_passes(self):
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'kill', '', MS, args={'volume': 'v001', 'process': 'blockvolume-h0'}, op='Env.Kill')
+            s.observe(STEP2X[0] + 52 * S, 'holder_exit', {'volume': 'v001', 'exit_status': 137})
+        self.assertEqual(judge(run_seed(edit=edit))['lines']['L2']['verdict'], 'PASS')
+
+    def test_red_an_exit_after_a_relaunch_that_followed_a_kill_fails(self):
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'kill', '', MS, args={'volume': 'v001'}, op='Env.Kill')
+            s.op(STEP2X[0] + 60 * S, 'restart', '', S, args={'volume': 'v001'}, op='Env.Restart')
+            s.observe(STEP2X[0] + 90 * S, 'holder_exit', {'volume': 'v001', 'exit_status': 2})
+        self.assertOnly(judge(run_seed(edit=edit)), 'L2', 'FAIL')
+
+    def test_red_rss_over_its_budget_fails(self):
+        def edit(s):
+            s.observe(STEP2X[0] + 102 * S, 'resource_sample', {'kind': 'holder', 'tick': 999, 'holder': 'blockvolume-h0', 'volume': 'v001',
+                                                               'state': 'active', 'pid': 100, 'start': 5, 'rss_bytes': 400 * MIB, 'fds': 40,
+                                                               'unread': []}, volume='v001')
+        self.assertOnly(judge(run_seed(edit=edit)), 'L2', 'FAIL')
+
+    def test_red_descriptors_over_their_budget_fail(self):
+        def edit(s):
+            s.observe(STEP2X[0] + 102 * S, 'resource_sample', {'kind': 'holder', 'tick': 999, 'holder': 'blockvolume-h0', 'volume': 'v001',
+                                                               'state': 'active', 'pid': 100, 'start': 5, 'rss_bytes': 60 * MIB, 'fds': 5000,
+                                                               'unread': []}, volume='v001')
+        self.assertOnly(judge(run_seed(edit=edit)), 'L2', 'FAIL')
+
+    def test_red_recovery_at_75_s_fails(self):
+        def after(v, t):   # every probe answers remote_full until 75 s after the stop
+            return ('unknown', {'code': 'remote_full'}) if t < STEP2X[1] + 75 * S else ('ok', {})
+        out = judge(run_seed(after_stop=after))
+        self.assertOnly(out, 'L4', 'FAIL')
+        self.assertTrue(any('60 s' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_recovery_at_45_s_passes(self):
+        def after(v, t):
+            return ('unknown', {'code': 'remote_full'}) if t < STEP2X[1] + 45 * S else ('ok', {})
+        self.assertEqual(judge(run_seed(after_stop=after))['verdict'], 'PASS')
+
+    def test_recovery_is_measured_from_the_named_ok_record(self):
+        # L-7: from the volume add's ok record; recovered 45 s after the stop
+        # but 55 s after an add at stop - 10 s: passes; an add 20 s before: fails
+        def after(v, t):
+            return ('unknown', {'code': 'remote_full'}) if t < STEP2X[1] + 45 * S else ('ok', {})
+        for before, want in ((10, 'PASS'), (20, 'FAIL')):
+            def edit(s, before=before):
+                s.op(STEP2X[1] - before * S, 'weed_volume_add', '', S // 2, op='Env.WeedVolumeAdd')
+            out = judge(run_seed(after_stop=after, edit=edit), recovery_from='weed_volume_add')
+            self.assertEqual(out['lines']['L4']['verdict'], want, (before, out['lines']['L4']))
+
+    def test_no_named_ok_record_is_unknown(self):
+        self.assertEqual(judge(run_seed(), recovery_from='weed_volume_add')['lines']['L4']['verdict'], 'UNKNOWN')
+
+    def test_red_a_probe_gap_of_30_s_is_unknown(self):
+        def skip(v, t):   # v002's probes at 505 and 515 s dropped: 495 -> 525, a 30 s gap
+            return v == 'v002' and t in (505 * S, 515 * S)
+        out = judge(run_seed(probe_skip=skip))
+        self.assertOnly(out, 'COVERAGE', 'UNKNOWN')
+
+    def test_a_probe_gap_inside_the_recovery_window_leaves_recovery_unknown(self):
+        def after(v, t):
+            return ('unknown', {'code': 'remote_full'}) if t < STEP2X[1] + 75 * S else ('ok', {})
+
+        def skip(v, t):
+            return v == 'v002' and STEP2X[1] + 20 * S < t < STEP2X[1] + 60 * S
+        out = judge(run_seed(after_stop=after, probe_skip=skip))
+        self.assertIn(out['lines']['L4']['verdict'], ('FAIL',))   # v001 still shows the late recovery
+        self.assertTrue(any('v002' in f and 'gap' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_a_sample_gap_is_unknown(self):
+        def drop(recs):
+            return renumber(None, [r for r in recs if not (r.get('verb') == 'resource_sample' and 500 * S < r['mono_ns'] < 530 * S)])
+        out = judge(drop(run_seed()))
+        self.assertOnly(out, 'COVERAGE', 'UNKNOWN')
+
+    def test_red_a_spent_busy_budget_is_unknown(self):
+        def edit(s):
+            s.ev = [e for e in s.ev if not (e[2].get('verb') == 'snapshot_delete' and e[2].get('volume') == 'v001'
+                                            and e[0] >= STEP2X[1])]
+            for j in range(3):
+                s.op(STEP2X[1] + (4 + 2 * j) * S, 'snapshot_delete', 'v001', 100 * MS, outcome='unknown', result={'code': 'layout_busy'},
+                     args={'name': 'after', 'attempt': j + 1}, op='SnapshotRemoval.DeleteSnap')
+        out = judge(run_seed(edit=edit))
+        self.assertOnly(out, 'L4', 'UNKNOWN')
+        self.assertTrue(any('budget' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_busy_answers_that_clear_within_the_budget_pass(self):
+        def edit(s):
+            s.ev = [e for e in s.ev if not (e[2].get('verb') == 'snapshot_delete' and e[2].get('volume') == 'v001'
+                                            and e[0] >= STEP2X[1])]
+            for j in range(2):
+                s.op(STEP2X[1] + (4 + 2 * j) * S, 'snapshot_delete', 'v001', 100 * MS, outcome='unknown', result={'code': 'layout_busy'},
+                     args={'name': 'after', 'attempt': j + 1}, op='SnapshotRemoval.DeleteSnap')
+            s.op(STEP2X[1] + 9 * S, 'snapshot_delete', 'v001', 100 * MS, args={'name': 'after', 'attempt': 3}, op='SnapshotRemoval.DeleteSnap')
+        self.assertEqual(judge(run_seed(edit=edit))['verdict'], 'PASS')
+
+    def test_no_snapshot_delete_after_the_stop_is_unknown(self):
+        def edit(s):
+            s.ev = [e for e in s.ev if not (e[2].get('verb') == 'snapshot_delete' and e[0] >= STEP2X[1])]
+        self.assertOnly(judge(run_seed(edit=edit)), 'L4', 'UNKNOWN')
+
+    def test_a_step_without_its_records_is_unknown(self):
+        recs = [r for r in run_seed() if not (r.get('verb') == 'load_step' and r['result']['step'] == '2x' and r['result']['edge'] == 'stop')]
+        out = judge(renumber(None, recs))
+        self.assertEqual(out['verdict'], 'UNKNOWN', out)
+
+    def test_no_probe_series_record_is_unknown(self):
+        recs = [r for r in run_seed() if r.get('verb') != 'probe_series']
+        out = judge(renumber(None, recs))
+        self.assertEqual(out['verdict'], 'UNKNOWN', out)
+
+
+def renumber(_, recs):
+    """Sequence numbers and completion links after records were removed."""
+    old = {}
+    for i, r in enumerate(recs, 1):
+        old[r['seq']] = i
+    out = []
+    for i, r in enumerate(recs, 1):
+        r = dict(r, seq=i)
+        if r['kind'] == 'complete':
+            r['of'] = old[r['of']]
+        out.append(r)
+    return out
+
+
+class Safety(unittest.TestCase):
+    """L1 is the history checkers' verdicts (C0, C1, DUR, VF), not a copy."""
+
+    def test_mapping(self):
+        def res(**v):
+            out = {k: {'verdict': 'PASS', 'findings': [], 'judged': 1} for k in ('C0', 'C1', 'DUR', 'VF')}
+            out.update(v)
+            return out
+        self.assertEqual(oj.safety_line(res())['verdict'], 'PASS')
+        self.assertEqual(oj.safety_line(res(DUR={'verdict': 'FAIL', 'fail_kind': 'violation', 'findings': ['lost']}))['verdict'], 'FAIL')
+        self.assertEqual(oj.safety_line(res(VF={'verdict': 'FAIL', 'fail_kind': 'coverage', 'findings': ['not exercised']}))['verdict'], 'UNKNOWN')
+        self.assertEqual(oj.safety_line(res(C1={'verdict': 'UNKNOWN', 'findings': ['x']}))['verdict'], 'UNKNOWN')
+        both = res(C0={'verdict': 'FAIL', 'fail_kind': 'violation', 'findings': ['a']}, VF={'verdict': 'FAIL', 'fail_kind': 'coverage', 'findings': ['b']})
+        self.assertEqual(oj.safety_line(both)['verdict'], 'FAIL')
+
+    def test_the_real_checkers_judge_a_real_history(self):
+        lines = FIXTURE.read_text(encoding='utf-8').splitlines()
+        # the M0 run: C0 and C1 pass; DUR and VF are not exercised there
+        line = oj.run_safety(lines)
+        self.assertEqual(line['verdict'], 'UNKNOWN', line)
+        recs = [json.loads(l) for l in lines]
+        for r in recs:   # a refusal no step declared: a C0 violation
+            if r['kind'] == 'complete' and r['verb'] == 'write':
+                r['outcome'] = 'refused'
+                break
+        line = oj.run_safety([json.dumps(r) for r in recs])
+        self.assertEqual(line['verdict'], 'FAIL', line)
+
+
+class CLI(unittest.TestCase):
+    def run_tool(self, recs, step='2x', budgets=BUDGETS, extra=()):
+        with tempfile.TemporaryDirectory() as d:
+            h, b = os.path.join(d, 'history.jsonl'), os.path.join(d, 'budgets.json')
+            with open(h, 'w', encoding='utf-8', newline='') as f:
+                f.write(''.join(json.dumps(r) + '\n' for r in recs))
+            with open(b, 'w', encoding='utf-8', newline='') as f:
+                f.write(json.dumps(budgets))
+            p = subprocess.run([sys.executable, '-I', str(TOOL), h, '--step', step, '--budgets', b] + list(extra), capture_output=True, text=True)
+            return p.returncode, (json.loads(p.stdout) if p.stdout.strip() else None), p.stderr
+
+    def test_the_green_seed_is_unknown_by_its_safety_line_alone(self):
+        # the seed exercises neither DUR nor VF: the real L1 says so
+        code, out, err = self.run_tool(run_seed())
+        self.assertEqual(code, 3, err)
+        self.assertEqual({k: v for k, v in verdicts(out).items() if v != 'PASS'}, {'L1': 'UNKNOWN'}, out)
+
+    def test_a_red_seed_exits_1(self):
+        code, out, err = self.run_tool(run_seed(lat2x=22 * MS))
+        self.assertEqual((code, out['verdict']), (1, 'FAIL'), err)
+
+    def test_a_budget_missing_is_a_bad_invocation(self):
+        b = dict(BUDGETS)
+        del b['fds_max']
+        code, _, err = self.run_tool(run_seed(), budgets=b)
+        self.assertEqual(code, 2, err)
+
+
+if __name__ == '__main__':
+    unittest.main()
