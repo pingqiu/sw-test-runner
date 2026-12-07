@@ -351,3 +351,30 @@ func TestL3ServingWaitWitnessSeesASurvivorOfABashOnlyKill(t *testing.T) {
 		t.Fatalf("after a bash-only kill the fake v3ctl (pid %d) reads as dead: the witness cannot see a survivor", pid)
 	}
 }
+
+// A stalled read's cause must be in the bundle: before the judge phase
+// collects the run's log directory, an exec writes the host's kernel log of
+// the run (journalctl -k since the run's start, saved at build) and copies
+// the holders' logs (written under the volumes' root) into it.
+func TestL3BundleCarriesTheKernelLogAndTheHolderLogs(t *testing.T) {
+	_, acts := l3Scenario(t)
+	saved, gather, collect := -1, -1, -1
+	for i, a := range acts {
+		name, _ := a["action"].(string)
+		cmd, _ := a["cmd"].(string)
+		switch {
+		case name == "exec" && a["save_as"] == "run_start_epoch" && saved < 0:
+			saved = i
+		case name == "exec" && strings.Contains(cmd, `journalctl -k --since "@$SINCE"`) && strings.Contains(cmd, `"$WORK"/vol/*.log`) && gather < 0:
+			if a["env.SINCE"] != "{{ run_start_epoch }}" {
+				t.Fatalf("the kernel log's start is %v, want {{ run_start_epoch }}", a["env.SINCE"])
+			}
+			gather = i
+		case name == "collect_path" && a["path"] == "{{ work }}/log" && collect < 0:
+			collect = i
+		}
+	}
+	if !(saved >= 0 && saved < gather && gather < collect) {
+		t.Fatalf("run start saved at %d, kernel and holder logs gathered at %d, the log directory collected at %d: want saved < gathered < collected", saved, gather, collect)
+	}
+}

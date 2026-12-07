@@ -53,6 +53,9 @@ func (r *ruleNode) Run(ctx context.Context, cmd string) (string, string, int, er
 			a := ru.answers[min(ru.n, len(ru.answers)-1)]
 			ru.n++
 			r.mu.Unlock()
+			if a.delay > 0 {
+				time.Sleep(a.delay)
+			}
 			return a.out, a.errOut, a.code, a.err
 		}
 	}

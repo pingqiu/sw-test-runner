@@ -318,3 +318,30 @@ func TestDeviceIOPartsParseRefusals(t *testing.T) {
 		t.Error("a part named as an io result: accepted")
 	}
 }
+
+// An ok write records why its device lookup waited: the scans' states
+// (run-length) and the slowest scan's time. Here the namespace is absent for
+// two scans (a controller still connecting), then present: "absent*2,one".
+func TestDeviceIOPartsRecordWhyTheLookupWaited(t *testing.T) {
+	parts := `"parts": {"resolve": "resolve_ns", "resolve_scans": "resolve_scans", "resolve_slowest": "resolve_slowest_ns", "before": "status_before_ns", "io": "write_ns", "io_wait": "write_wait_ns", "after": "status_after_ns"}`
+	node := (&ruleNode{}).on("gen 'v1|0|'", answer{out: RepeatSHA("v1|0|", 64) + "\n"}).
+		on("subsysnqn", answer{out: "end\n"}, answer{out: "end\n"}, answer{out: oneNS}).on("dd ", answer{}).on("status/durable", durable(4700), durable(4711))
+	// A lookup window of 5 s (the description's is 0: one scan), so the
+	// absent scans are waited through.
+	desc := strings.ReplaceAll(partsDesc(t, parts), `"within_seconds": 0`, `"within_seconds": 5`)
+	x, actx, p := deviceSetupDesc(t, desc, &SimHost{Inner: node}, &subject{f: map[string]string{"nqn": "nqn.x:v1"}})
+	out, err := x.Handler("p_write")(context.Background(), actx, tr.Action{Params: map[string]string{"volume": "v1", "blocks": "0"}})
+	if err != nil || out["value"] != tr.OutcomeOK {
+		_ = actx.History.Close()
+		t.Fatalf("%v %v: %v", out, err, completeOf(t, readRecords(t, p)).Result)
+	}
+	_ = actx.History.Close()
+	done := completeOf(t, readRecords(t, p))
+	if done.Result["resolve_scans"] != "absent*2,one" {
+		t.Fatalf("resolve_scans %#v; want absent*2,one (%v)", done.Result["resolve_scans"], done.Result)
+	}
+	nsOf(t, done.Result, "resolve_slowest_ns")
+	if nsOf(t, done.Result, "resolve_slowest_ns") > nsOf(t, done.Result, "resolve_ns") {
+		t.Fatal("the slowest scan outlasts the whole lookup")
+	}
+}

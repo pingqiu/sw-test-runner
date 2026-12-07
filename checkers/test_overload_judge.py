@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import re
 import unittest
 from pathlib import Path
 
@@ -232,6 +233,33 @@ class Red(unittest.TestCase):
         out = judge(run_seed(lat2x=22 * MS))
         self.assertOnly(out, 'L3', 'FAIL')
         self.assertTrue(any('p99' in f for f in out['lines']['L3']['findings']), out['lines']['L3'])
+
+    def latency_line(self, out, kind):
+        rx = re.compile(r'^latency of %s: p99 [0-9.]+ ms against the baseline p99 [0-9.]+ ms \(bound 10 x = ([0-9.]+) ms\); '
+                        r'n (\d+) ok completions, (\d+) over the bound$' % kind)
+        line = out['lines']['L3']
+        hits = [m for t in line['findings'] + line.get('notes', []) for m in [rx.match(t)] if m]
+        self.assertEqual(len(hits), 1, line)
+        return float(hits[0].group(1)), int(hits[0].group(2)), int(hits[0].group(3))
+
+    def test_the_latency_line_says_n_and_the_count_over_the_bound(self):
+        # Every 2x read at 22 ms over a 2 ms baseline: all of them over the 20 ms bound.
+        bound, n, over = self.latency_line(judge(run_seed(lat2x=22 * MS)), 'read')
+        self.assertEqual((bound, over), (20.0, n))
+        self.assertGreater(n, 0)
+        # Within the bound: none over, and the passing note says so too.
+        bound, n, over = self.latency_line(judge(run_seed()), 'read')
+        self.assertEqual((bound, over), (20.0, 0))
+
+    def test_a_stall_of_four_reads_is_counted_as_four(self):
+        # Four reads of 5.05 s (a device lookup's 5 s window) among the step's
+        # reads: the line names the four apart from the rest.
+        def edit(s):
+            for j in range(4):
+                s.op(STEP2X[0] + 120 * S + j * 6 * S, 'read', 'v001', 5050 * MS, result={'sha256': 'st%d' % j}, args={'lba': 900 + j}, op='Guest.Read')
+        _, n, over = self.latency_line(judge(run_seed(edit=edit)), 'read')
+        self.assertEqual(over, 4)
+        self.assertGreater(n, 4)
 
     def test_the_latency_bound_is_only_at_2x(self):
         # the same slow step judged as 1x: latency is not judged

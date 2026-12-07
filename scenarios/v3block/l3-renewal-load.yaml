@@ -193,6 +193,13 @@ phases:
           case "$P$T" in /*[!A-Za-z0-9/._-]*|""|*/) echo "loader directory '$P$T' is not an absolute path ending in the run tag" >&2; exit 2 ;; /*) ;; *) echo "loader directory '$P$T' is not absolute" >&2; exit 2 ;; esac
           [ -n "$T" ] || { echo "run_tag is empty" >&2; exit 2; }
           echo "$P$T"
+      # The run's start (epoch seconds): the kernel log the bundle carries
+      # begins here.
+      - action: exec
+        node: host
+        timeout: 10s
+        save_as: run_start_epoch
+        cmd: date +%s
       - action: exec
         node: host
         timeout: 30s
@@ -715,6 +722,27 @@ phases:
     actions:
       - action: v3_history_end
         node: host
+      # The evidence a stalled read needs, beside the daemons' logs: the
+      # host's kernel log of the run (NVMe/TCP controller resets, keep-alive
+      # timeouts) and the holders' own logs (written under the volumes'
+      # root). Never fails the judge phase: what could not be gathered is
+      # said in the exec's output.
+      - action: exec
+        node: host
+        timeout: 2m
+        env.WORK: "{{ work }}"
+        env.SINCE: "{{ run_start_epoch }}"
+        cmd: |
+          set -u
+          # The kernel log and the holders' logs may be root's: read them
+          # with sudo when it needs no password, and hand the copies back.
+          S=""; sudo -n true 2>/dev/null && S="sudo -n"
+          mkdir -p "$WORK/log/holders"
+          $S journalctl -k --since "@$SINCE" -o short-iso-precise --no-pager > "$WORK/log/kernel.log" 2>&1 || { echo "journalctl -k failed; dmesg instead" >> "$WORK/log/kernel.log"; $S dmesg -T >> "$WORK/log/kernel.log" 2>&1; }
+          for f in "$WORK"/vol/*.log; do [ -e "$f" ] && $S cp -p "$f" "$WORK/log/holders/"; done
+          [ -z "$S" ] || $S chown -R "$(id -u):$(id -g)" "$WORK/log/holders"
+          echo "kernel log: $(wc -l < "$WORK/log/kernel.log") lines; holder logs: $(ls "$WORK/log/holders" | wc -l)"
+          exit 0
       - action: collect_path
         node: host
         path: "{{ work }}/log"

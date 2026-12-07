@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -745,6 +746,49 @@ var writeParts = []string{"resolve_ns", "status_before_ns", "write_ns", "write_w
 // from one monotonic clock); this check asserts no ordering between them.
 // They are checked, then dropped: a measured time cannot be predicted. Any
 // other completion holds none of them.
+// readParts are v3_op_read's timed parts (its io.parts): the lookup's time,
+// its slowest scan, the read's run on the node and the runner's wait for it.
+var readParts = []string{"resolve_ns", "resolve_slowest_ns", "read_ns", "read_wait_ns"}
+
+// scanSummaryRe is a lookup's run-length scan states ending in one device.
+var scanSummaryRe = regexp.MustCompile(`^((absent|incomplete)(\*[0-9]+)?,)*one(\*[0-9]+)?$`)
+
+// asReadParts is the deliberate change of v3_op_read since the frozen
+// reference: an ok read records its parts (why its device lookup waited,
+// and its times). They are checked, then dropped; any other completion
+// holds none of them.
+func asReadParts(rep reporter, name string, r *eqRun) {
+	for i := range r.records {
+		rec := &r.records[i]
+		if rec.Kind != tr.HistoryComplete {
+			continue
+		}
+		all := append(append([]string{}, readParts...), "resolve_scans", "read_ns_unread")
+		if rec.Outcome != tr.OutcomeOK {
+			for _, k := range all {
+				if _, has := rec.Result[k]; has {
+					rep.Errorf("v3_op_read %s: a %s completion records %s: %v", name, rec.Outcome, k, rec.Result)
+				}
+			}
+			continue
+		}
+		for _, k := range readParts {
+			v, ok := rec.Result[k].(float64)
+			if !ok || v < 0 || v != float64(int64(v)) {
+				rep.Errorf("v3_op_read %s: %s is not a count of ns: %#v", name, k, rec.Result[k])
+			}
+			delete(rec.Result, k)
+		}
+		if s, _ := rec.Result["resolve_scans"].(string); !scanSummaryRe.MatchString(s) {
+			rep.Errorf("v3_op_read %s: resolve_scans %#v is not a scan summary ending in one device", name, rec.Result["resolve_scans"])
+		}
+		delete(rec.Result, "resolve_scans")
+		if len(rec.Result) == 0 {
+			rec.Result = nil
+		}
+	}
+}
+
 func asWriteParts(rep reporter, name string, r *eqRun) {
 	for i := range r.records {
 		rec := &r.records[i]

@@ -182,3 +182,49 @@ func TestReadbackIsTheResolvers(t *testing.T) {
 		t.Errorf("a read-back through a resolver with none: %v", err)
 	}
 }
+
+// A lookup's trace is every scan's state in order: the evidence of what a
+// read waited for (a namespace absent or incomplete while a controller
+// resets, or one at once), summarized run-length for the record.
+func TestDeviceOfTraceRecordsEveryScanState(t *testing.T) {
+	x := loopExecutor(t)
+	ctx := context.Background()
+	n := (&ruleNode{}).on("looptab", answer{out: "done\n"}, answer{out: "done\n"}, answer{out: "dev loop3\ndev loop4\ndone\n"}, answer{out: "dev loop9\ndone\n"})
+	dev, why, scans := x.DeviceOfTrace(ctx, n, "loop", "s1", time.Second)
+	if dev != "/dev/loop9" || why != "" {
+		t.Fatalf("lookup: %q %q", dev, why)
+	}
+	var states []string
+	for _, sc := range scans {
+		states = append(states, sc.State)
+		if sc.Ns < 0 {
+			t.Fatalf("scan duration %d", sc.Ns)
+		}
+	}
+	if got := strings.Join(states, ","); got != "absent,absent,incomplete,one" {
+		t.Fatalf("scans %q; want absent,absent,incomplete,one", got)
+	}
+	if got := ScanSummary(scans); got != "absent*2,incomplete,one" {
+		t.Fatalf("summary %q; want absent*2,incomplete,one", got)
+	}
+	if SlowestScan(scans) < scans[0].Ns {
+		t.Fatalf("slowest scan %d below a scan of %d", SlowestScan(scans), scans[0].Ns)
+	}
+	// Absent past the bound: the trace still names every scan it made, all
+	// absent (one, or a few within the clock's granularity at a zero bound).
+	_, why, scans = x.DeviceOfTrace(ctx, (&ruleNode{}).on("looptab", answer{out: "done\n"}), "loop", "s1", 0)
+	if sum := ScanSummary(scans); why != "no device of s1" || !(sum == "absent" || strings.HasPrefix(sum, "absent*")) {
+		t.Fatalf("absent: %q %q", why, sum)
+	}
+}
+
+// A present device found by a slow scan is a slow lookup, told apart from an
+// absent one by the scan's own duration.
+func TestDeviceOfTraceTellsASlowScanFromAnAbsentDevice(t *testing.T) {
+	x := loopExecutor(t)
+	n := (&ruleNode{}).on("looptab", answer{out: "dev loop9\ndone\n", delay: 150 * time.Millisecond})
+	dev, _, scans := x.DeviceOfTrace(context.Background(), n, "loop", "s1", time.Second)
+	if dev != "/dev/loop9" || ScanSummary(scans) != "one" || SlowestScan(scans) < int64(100*time.Millisecond) {
+		t.Fatalf("a slow scan of a present device: %q %q slowest %d ns", dev, ScanSummary(scans), SlowestScan(scans))
+	}
+}
