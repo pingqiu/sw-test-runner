@@ -51,4 +51,19 @@ func TestL8BudgetsNameEveryJudgeBudget(t *testing.T) {
 			t.Errorf("the L-8 env does not declare %s", k)
 		}
 	}
+	// And no budget the judge does not read: a bound with no product rule
+	// behind it (busy_clear_s_max: the pending list clears when it drains)
+	// is no budget at all.
+	known := map[string]bool{}
+	for _, k := range keys {
+		known[k] = true
+	}
+	for _, m := range regexp.MustCompile(`"([a-z0-9_]+)":`).FindAllStringSubmatch(budgets, -1) {
+		if !known[m[1]] {
+			t.Errorf("the L-8 budgets carry %s, which the overload judge does not read (not in BUDGET_KEYS)", m[1])
+		}
+	}
+	if _, ok := s.Env["busy_clear_s_max"]; ok {
+		t.Errorf("the L-8 env declares busy_clear_s_max: no product rule bounds a busy run")
+	}
 }
