@@ -10,7 +10,10 @@ package v3block
 // delete again, forced, up to the row's bound of three busy answers.
 
 import (
+	"path/filepath"
 	"testing"
+
+	tr "github.com/pingqiu/sw-test-runner"
 
 	"github.com/pingqiu/sw-test-runner/declared"
 )
@@ -85,13 +88,19 @@ func nextRetry(t *testing.T, g *Generator, o GenOp) (GenOp, bool) {
 	return GenOp{}, false
 }
 
-// A busy answer (unknown) keeps the volume and owes the same delete again,
+// busy makes every completion's code c (the history's result.code).
+func busy(g *Generator, c string) {
+	g.m.answerCode = func(verb, volume string) string { return c }
+}
+
+// A busy answer (unknown, code queue_full or layout_busy) keeps the volume and owes the same delete again,
 // forced, under the same row; the third busy answer is the bound: the
 // volume leaves the run and nothing is re-issued. An ok re-issue deletes
 // the snapshot.
 func TestIntentPendingRetry(t *testing.T) {
 	t.Run("busy then ok", func(t *testing.T) {
 		g, o := intentStart(t)
+		busy(g, "queue_full")
 		g.Learn(o, "unknown")
 		if s := g.m.State(o.Volume); s != stServing {
 			t.Fatalf("after a busy answer %s is %s, want serving", o.Volume, s)
@@ -110,6 +119,7 @@ func TestIntentPendingRetry(t *testing.T) {
 	})
 	t.Run("three busy answers: the bound", func(t *testing.T) {
 		g, o := intentStart(t)
+		busy(g, "layout_busy")
 		g.Learn(o, "unknown")
 		for i := 2; i <= intentBusyBound; i++ {
 			r, ok := nextRetry(t, g, o)
@@ -139,5 +149,47 @@ func TestIntentPendingUnknownWithoutBusyCodeTakesTheVolumeOut(t *testing.T) {
 	}
 	if r, ok := nextRetry(t, g, o); ok && r.Forced == "intent-retry" {
 		t.Fatalf("re-issued after an unknown with no busy code: %+v", r)
+	}
+}
+
+// The same with another typed code: not busy, so not re-issued.
+func TestIntentPendingUnknownWithAnotherCodeTakesTheVolumeOut(t *testing.T) {
+	g, o := intentStart(t)
+	busy(g, "internal")
+	g.Learn(o, "unknown")
+	if s := g.m.State(o.Volume); s != stUnknown {
+		t.Fatalf("after an unknown with code internal %s is %s, want unknown", o.Volume, s)
+	}
+}
+
+// v3_gen_run's code reader: the last completion of the verb on the volume,
+// its result.code, from the history.
+func TestLastAnswerCodeReadsTheCompletion(t *testing.T) {
+	h, err := tr.OpenHistory(filepath.Join(t.TempDir(), "h.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	done := func(verb, vol, outcome string, res map[string]any) {
+		seq, err := h.Invoke(tr.HistoryRecord{Client: "c", Op: "SnapshotRemoval.DeleteSnap", Verb: verb, Volume: vol})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Complete(seq, outcome, res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c := lastAnswerCode(h, "snapshot_delete", "v1"); c != "" {
+		t.Fatalf("no completion: code %q", c)
+	}
+	done("snapshot_delete", "v1", tr.OutcomeUnknown, map[string]any{"code": "queue_full"})
+	done("snapshot_delete", "v2", tr.OutcomeUnknown, map[string]any{"code": "layout_busy"})
+	done("snapshot", "v1", tr.OutcomeUnknown, map[string]any{"code": "internal"})
+	if c := lastAnswerCode(h, "snapshot_delete", "v1"); c != "queue_full" {
+		t.Errorf("v1: code %q, want queue_full", c)
+	}
+	done("snapshot_delete", "v1", tr.OutcomeUnknown, map[string]any{"detail": "holder not answering"})
+	if c := lastAnswerCode(h, "snapshot_delete", "v1"); c != "" {
+		t.Errorf("v1 after a transport failure: code %q, want none", c)
 	}
 }

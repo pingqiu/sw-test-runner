@@ -20,9 +20,12 @@ package v3block
 // taken), else the run is refused before any operation.
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -186,6 +189,7 @@ func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err != nil {
 		return nil, err
 	}
+	g.m.answerCode = func(verb, volume string) string { return lastAnswerCode(actx.History, verb, volume) }
 	r := genRunner("v3_gen_run", act.Node, g.m)
 	if g.Faulty() {
 		// A fault run plays the holder's unit (faults.go supervise) with the
@@ -299,3 +303,28 @@ func (m *blockModel) TargetOp(action string) (GenOp, bool) {
 }
 
 var _ randomrun.Targeter = (*blockModel)(nil)
+
+// lastAnswerCode is the typed code (result.code, the declared decode's
+// error-body code) of the last completion record of verb on volume in h,
+// "" when there is none or it carries no code.
+func lastAnswerCode(h *tr.History, verb, volume string) string {
+	if h == nil {
+		return ""
+	}
+	f, err := os.Open(h.Path())
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	code := ""
+	s := bufio.NewScanner(f)
+	s.Buffer(make([]byte, 1<<20), 64<<20)
+	for s.Scan() {
+		var r tr.HistoryRecord
+		if json.Unmarshal(s.Bytes(), &r) != nil || r.Kind != tr.HistoryComplete || r.Verb != verb || r.Volume != volume {
+			continue
+		}
+		code, _ = r.Result["code"].(string)
+	}
+	return code
+}

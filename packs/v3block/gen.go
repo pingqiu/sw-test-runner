@@ -366,6 +366,12 @@ type blockModel struct {
 	storeUnreadStop int // that many stop the run (0: never)
 	// storeMaster, storeDir: the run's store, which a sample must name.
 	storeMaster, storeDir string
+
+	// answerCode is the typed code (result.code) of the last completion of
+	// verb on volume in the run's history ("" when none, or no history):
+	// set by v3_gen_run (lastAnswerCode). Learn reads it only for a
+	// pending-intent snapshot delete answered unknown.
+	answerCode func(verb, volume string) string
 }
 
 // pairDelay is how many drawn operations the target -> source window waits
@@ -968,12 +974,15 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		v.state = stUnsettled
 		return
 	}
-	if outcome == "unknown" && o.Negative == "" && o.Params[declared.ExpectRowParam] == "snapdel.intent_pending" {
+	if outcome == "unknown" && o.Negative == "" && o.Params[declared.ExpectRowParam] == "snapdel.intent_pending" && m.busyAnswer(o) {
 		// The second delete while the first one's intent may be pending: a
-		// busy answer (layout_busy, queue_full: typed, retryable, nothing
-		// dropped) is re-issued forced, the same delete, until it answers
-		// ok; the bound's busy answer is a stuck intent, and the volume
-		// leaves the run as for any unknown.
+		// busy answer (the completion's typed code layout_busy or
+		// queue_full: retryable, nothing dropped) is re-issued forced, the
+		// same delete, until it answers ok; the bound's busy answer is a
+		// stuck intent, and the volume leaves the run as for any unknown.
+		// Any other unknown (a fault hit, a transport failure) may have
+		// interrupted the delete, whose resume is not modelled: the volume
+		// leaves the run.
 		v.intentBusy++
 		v.intentName = o.Params["name"]
 		if v.intentBusy < intentBusyBound {

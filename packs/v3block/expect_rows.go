@@ -279,6 +279,17 @@ func forcedRow(o GenOp) string {
 	return ""
 }
 
+// busyAnswer says o's completion answered a busy code: layout_busy or
+// queue_full (outcomes.json: typed, retryable), read from the history's
+// completion record (answerCode), never from its text.
+func (m *blockModel) busyAnswer(o GenOp) bool {
+	if m.answerCode == nil {
+		return false
+	}
+	c := m.answerCode(strings.TrimPrefix(o.Action, "v3_op_"), o.Volume)
+	return c == "layout_busy" || c == "queue_full"
+}
+
 // intentBusyBound is the most busy answers (layout_busy, queue_full) a
 // pending-intent snapshot delete takes before it is a stuck intent, not
 // the environment (row snapdel.intent_pending's bound).
