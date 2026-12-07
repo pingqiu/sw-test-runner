@@ -306,13 +306,15 @@ var _ randomrun.Targeter = (*blockModel)(nil)
 
 // lastAnswerCode is the typed code (result.code, the declared decode's
 // error-body code) of operation opno's own answer in h: the completion
-// (Of) of the last invoke of verb on volume after the run's gen_step record
+// (Of) of the one invoke of verb on volume after the run's gen_step record
 // of opno (the latest such record: a later run's numbers start again), so a
 // concurrent operation of the same verb on the same volume is never read
-// for it; "" when there is none or it carries no code. Each call reads the
-// whole history once; the model calls it only for a pending-intent
-// snapshot delete answered unknown (busyAnswer), at most intentBusyBound
-// times per intent, so the reads stay bounded.
+// for it; "" when there is none, when it carries no code, or when the
+// op's window holds more than one such invoke (which one is the op's is
+// not in the record; the snapshot delete declares no rerun, so a correct
+// run has one). Each call reads the whole history once, and the model
+// makes one call per pending-intent snapshot delete answered unknown
+// (busyAnswer).
 func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
 	if h == nil {
 		return ""
@@ -322,7 +324,7 @@ func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
 		return ""
 	}
 	defer f.Close()
-	code, in, inv := "", false, uint64(0)
+	code, in, inv, n := "", false, uint64(0), 0
 	s := bufio.NewScanner(f)
 	s.Buffer(make([]byte, 1<<20), 64<<20)
 	for s.Scan() {
@@ -335,13 +337,19 @@ func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
 			n, ok := r.Result["opno"].(float64)
 			in = ok && int(n) == opno
 			if in {
-				code, inv = "", 0
+				code, inv, n = "", 0, 0
 			}
 		case r.Kind == tr.HistoryInvoke && in && r.Verb == verb && r.Volume == volume:
 			inv = r.Seq
+			n++
 		case r.Kind == tr.HistoryComplete && inv != 0 && r.Of == inv:
 			code, _ = r.Result["code"].(string)
 		}
+	}
+	if n != 1 {
+		// More than one invoke of the verb on the volume in the op's own
+		// window: which one is the op's is not in the record, so no code.
+		return ""
 	}
 	return code
 }

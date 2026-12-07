@@ -430,6 +430,7 @@ phases:
         workspace_ttl: "{{ workspace_ttl }}"
         workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
         retention_keep_last: "{{ session_volume }}={{ keep_last }}"
+        retention_checkpoint: "{{ session_volume }}={{ checkpoint }}"
         retention_off: "{{ gen_pool }} {{ spare_volumes }}"
 
   # The session's volume, its filesystem, and the first cut (what mkfs wrote).

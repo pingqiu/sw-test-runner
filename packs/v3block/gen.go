@@ -983,14 +983,15 @@ func (m *blockModel) Learn(o GenOp, outcome string) {
 		// The second delete while the first one's intent may be pending: a
 		// busy answer (the completion's typed code layout_busy or
 		// queue_full: retryable, nothing dropped) is re-issued forced, the
-		// same delete, at once, until it answers ok; the bound's busy answer
-		// is a stuck intent, and the volume leaves the run as for any
-		// unknown. No wait between: on the operation path (a version-1 HEAD,
+		// same delete, at once, until it answers ok, within the runner's
+		// retry budget (intentBusyBound); the budget's last busy answer
+		// takes the volume out as for any unknown (not judged a stuck
+		// intent: how many cleaning passes completed is not recorded). No
+		// wait between: on the operation path (a version-1 HEAD,
 		// core/host/volume/chunk_control.go:1133-1137) the holder resumes
 		// the same operation for holderDeleteResume, 30 s (:1213), kicking
-		// a maintenance pass every 100 ms (:1150-1185), so each busy answer
-		// already spans 30 s of cleaning that did not clear the intent, and
-		// the re-issue is itself the next kick. On a version-0 HEAD (the
+		// maintenance every 100 ms (:1150-1185), and the re-issue is itself
+		// the next kick. On a version-0 HEAD (the
 		// v10 path: delete by name, no resumed operation) or with no HEAD
 		// version seen, a busy answer spans no such cleaning: the volume
 		// leaves the run. Any other unknown (a fault hit, a transport

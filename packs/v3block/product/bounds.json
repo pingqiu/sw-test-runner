@@ -807,7 +807,7 @@
   {
     "id": "expect_rows.go: intentBusyBound const intentBusyBound",
     "value": "3",
-    "basis": "progress: busy answers, each after the holder's own 30 s resume of the delete with a maintenance pass kicked every 100 ms"
+    "basis": "unmeasured"
   },
   {
     "id": "faults.go: (opEnv).healthy 500 * time.Millisecond",

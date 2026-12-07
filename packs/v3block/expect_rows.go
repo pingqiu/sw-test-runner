@@ -290,13 +290,17 @@ func (m *blockModel) busyAnswer(o GenOp) bool {
 	return c == "layout_busy" || c == "queue_full"
 }
 
-// intentBusyBound is the most busy answers (layout_busy, queue_full) a
-// pending-intent snapshot delete takes before it is a stuck intent, not
-// the environment (row snapdel.intent_pending's bound: 3 cleaning passes
-// or 600 s). Its unit is the row's: each busy answer on the operation path
-// comes after the holder resumed the delete for 30 s with a maintenance
-// pass kicked every 100 ms (core/host/volume/chunk_control.go:1150-1185,
-// :1213), so three answers span at least three passes and 90 s.
+// intentBusyBound is the runner's retry budget for a pending-intent
+// snapshot delete: the most busy answers (layout_busy, queue_full) the
+// generator re-issues before the volume leaves the run as unknown. It is
+// not the row's stuck-intent bound (3 cleaning passes or 600 s) and does
+// not establish it: each busy answer on the operation path comes after the
+// holder resumed the delete for 30 s with maintenance kicked every 100 ms
+// (core/host/volume/chunk_control.go:1150-1185, :1213), but no record says
+// a kick ran a pass to completion, so how many passes three answers span
+// is not known. Spending the budget is therefore unknown (the volume
+// leaves the run), never a stuck intent; the stuck-intent judgment waits
+// for the product's typed answer (P5). Unmeasured.
 const intentBusyBound = 3
 
 // forced sets o's reason and the row it gives.

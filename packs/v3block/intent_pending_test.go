@@ -8,9 +8,10 @@ package v3block
 // snapshot delete on the same volume (no drawn operation between) with
 // that row. On the operation path (a version-1 HEAD) a busy answer
 // (unknown) keeps the volume and owes the same delete again, forced, at
-// once, up to the row's bound of three busy answers: each answer already
-// spans the holder's own resume of the operation with cleaning passes
-// kicked through it. On a version-0 HEAD, or with no HEAD version seen, a
+// once, within the runner's retry budget of three busy answers
+// (intentBusyBound, not the row's stuck-intent bound): each answer comes
+// after the holder's own resume of the operation with maintenance kicked
+// through it, but the passes it completed are not recorded. On a version-0 HEAD, or with no HEAD version seen, a
 // busy answer takes the volume out as any unknown.
 
 import (

@@ -67,11 +67,18 @@ var runHeaderLease = []string{"workspace_ttl", "workspace_max_clock_skew"}
 // retention policy prunes a volume's snapshots, so an eleventh can succeed
 // by pruning): retention_on lists the volumes whose snapshots a retention
 // policy prunes, retention_off those it does not, each space separated;
-// retention_keep_last lists volume=keep_last pairs (a retention keeping the
-// last keep_last snapshots), each true only when keep_last > 0. Recorded as
-// retention, volume -> bool, when any is given. A name that is not a
-// volume name, listed twice, or a keep count that is not an integer of 0
-// or more refuses the step.
+// retention_keep_last lists volume=keep_last pairs (the session's
+// retention keeping the last keep_last snapshots) and retention_checkpoint
+// the same volumes' session checkpoint modes (per_step, every or none);
+// each is true only when keep_last > 0 and the mode is not none (the
+// session installs no retention policy with mode none). Recorded as
+// retention, volume -> bool, when any is given, with retention_basis
+// "declared": the header states the configuration the scenario declares,
+// written before the session installs any policy; the installed state is
+// the session's own retain_policy completion in the history. A name that
+// is not a volume name, listed twice, a keep count that is not an integer
+// of 0 or more, a keep count without its checkpoint mode, a mode for no
+// keep count, or a mode that is not a session mode refuses the step.
 var runHeaderRetention = []string{"retention_on", "retention_off", "retention_keep_last"}
 
 // v3RunHeader writes one observe record run_header: the run's settings a
@@ -136,6 +143,18 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 		}
 		res[k+"_ns"] = int64(d)
 	}
+	modes := map[string]string{}
+	for _, n := range strings.Fields(act.Params["retention_checkpoint"]) {
+		name, mode, ok := strings.Cut(n, "=")
+		if !ok || (mode != sessionPerStep && mode != sessionEvery && mode != sessionNone) {
+			return nil, fmt.Errorf("v3_run_header: retention_checkpoint %q is not volume=mode (%s, %s or %s)", n, sessionPerStep, sessionEvery, sessionNone)
+		}
+		if _, dup := modes[name]; dup {
+			return nil, fmt.Errorf("v3_run_header: volume %s listed twice in retention_checkpoint", name)
+		}
+		modes[name] = mode
+	}
+	keeps := map[string]bool{}
 	retention := map[string]bool{}
 	for _, k := range runHeaderRetention {
 		for _, n := range strings.Fields(act.Params[k]) {
@@ -146,7 +165,12 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 				if !ok || err != nil || c < 0 {
 					return nil, fmt.Errorf("v3_run_header: %s %q is not volume=keep_last (an integer of 0 or more)", k, n)
 				}
-				n, on = name, c > 0
+				mode, ok := modes[name]
+				if !ok {
+					return nil, fmt.Errorf("v3_run_header: retention_keep_last names %s with no retention_checkpoint mode", name)
+				}
+				n, on = name, c > 0 && mode != sessionNone
+				keeps[name] = true
 			}
 			if !spareRe.MatchString(n) {
 				return nil, fmt.Errorf("v3_run_header: %s names %q, not a volume name", k, n)
@@ -157,8 +181,14 @@ func v3RunHeader(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[
 			retention[n] = on
 		}
 	}
+	for name := range modes {
+		if !keeps[name] {
+			return nil, fmt.Errorf("v3_run_header: retention_checkpoint names %s with no retention_keep_last", name)
+		}
+	}
 	if len(retention) > 0 {
 		res["retention"] = retention
+		res["retention_basis"] = "declared"
 	}
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "run_header", Result: res}); err != nil {
 		return nil, err
