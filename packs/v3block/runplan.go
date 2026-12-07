@@ -32,6 +32,7 @@ package v3block
 // Ports, P = port_base, n = len(volumes) + spares:
 //   P+0 weed master    P+1 weed volume    P+2 weed filer    P+3 blockmaster
 //   P+4 (cut_volumes only) the TCP relay to blockmaster on the veth's root end
+//   P+5 (cut_groups 2 only) group B's relay (groupPlan)
 //   P+10 .. P+10n+7    the holders (v3_op_spec with base_port P)
 //   P+10000 .. P+10002 the weed master, volume and filer gRPC ports
 //                      (SeaweedFS's port+10000; the typed ops find the filer's
@@ -161,6 +162,19 @@ func v3RunPlan(_ context.Context, actx *tr.ActionContext, act tr.Action) (map[st
 		if off {
 			noRelayPlan(vars, pb)
 		}
+		switch g := act.Params["cut_groups"]; {
+		case g == "":
+		case g != "2":
+			return nil, fmt.Errorf("v3_run_plan: cut_groups %q: 2 (groups A and B) or empty", g)
+		case off:
+			return nil, fmt.Errorf("v3_run_plan: cut_groups with cut_relay false: each group dials blockmaster through its own relay")
+		default:
+			if err := groupPlan(vars, pb, strings.Fields(act.Params["volumes"]), cut); err != nil {
+				return nil, fmt.Errorf("v3_run_plan: %w", err)
+			}
+		}
+	} else if act.Params["cut_groups"] != "" {
+		return nil, fmt.Errorf("v3_run_plan: cut_groups without cut_volumes: the groups split host 0's volumes")
 	}
 	for k := range vars {
 		if actx.Vars[k] != "" && actx.Vars[k] != vars[k] {
@@ -294,6 +308,56 @@ func cutPlan(vars map[string]string, portBase int, pool, cut []string) error {
 		servers[i] = "a-" + n
 	}
 	vars["cut_servers"] = strings.Join(servers, " ")
+	return nil
+}
+
+// groupPlan splits the T8 topology into two groups for the failover cell
+// (L-6; v3_run_plan cut_groups 2, opt-in: without it the plan is cutPlan's
+// alone). Host 0's holders (cut_volumes, in order) halve into group A (the
+// first K) and group B (the last K), K = N/4 of the N volumes, so the other
+// N/2 are bystanders on the root. Each group dials blockmaster through its
+// own relay on the veth's root end: group A the run's relay (P+4), group B
+// a second one (P+5, a free port of the slot). Per group G (a, b):
+//
+//	cut_group_G         its volumes
+//	cut_master_G        cut_root_addr:its relay port (v3_op_spec)
+//	cut_server_ports_G  its relay port only: the group's cut drops its link
+//	                    to blockmaster and nothing else (weed and the filer
+//	                    stay reachable: the declared DEVIATION)
+//	cut_host_ports_G    its holders' data and ctrl ports
+//	cut_probe_port_G    its relay port (the probe that proves its cut)
+//
+// and cut_relay_port_b, group B's relay port (group A's is cut_relay_port).
+// Relay B's listener joins cut_listeners and its port cut_server_ports (a
+// whole-host cut drops both relays). Refused unless cut_volumes is half of
+// volumes, an even count.
+func groupPlan(vars map[string]string, portBase int, pool, cut []string) error {
+	if len(cut)%2 != 0 || 2*len(cut) != len(pool) {
+		return fmt.Errorf("cut_groups 2 with %d cut volumes of %d: two groups of K = N/4 need cut_volumes to be half of volumes, an even count", len(cut), len(pool))
+	}
+	index := map[string]int{}
+	for i, n := range pool {
+		index[n] = i
+	}
+	root, k := vars["cut_root_addr"], len(cut)/2
+	for _, g := range []struct {
+		name  string
+		vols  []string
+		relay int
+	}{{"a", cut[:k], portBase + 4}, {"b", cut[k:], portBase + 5}} {
+		var host []string
+		for _, n := range g.vols {
+			i := index[n]
+			host = append(host, strconv.Itoa(portBase+(i+1)*10), strconv.Itoa(portBase+(i+1)*10+1))
+		}
+		r := strconv.Itoa(g.relay)
+		vars["cut_group_"+g.name], vars["cut_master_"+g.name] = strings.Join(g.vols, " "), root+":"+r
+		vars["cut_server_ports_"+g.name], vars["cut_host_ports_"+g.name], vars["cut_probe_port_"+g.name] = r, strings.Join(host, ","), r
+	}
+	b := strconv.Itoa(portBase + 5)
+	vars["cut_relay_port_b"] = b
+	vars["cut_listeners"] += " -/" + root + "/" + b
+	vars["cut_server_ports"] += "," + b
 	return nil
 }
 

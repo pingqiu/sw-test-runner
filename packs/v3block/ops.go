@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -449,6 +450,9 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	if err := placeInNetns(vs, strings.Fields(optionalParam(act, "cut_volumes")), optionalParam(act, "cut_netns"), optionalParam(act, "cut_addr"), optionalParam(act, "cut_master")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	}
+	if err := groupMaster(vs, strings.Fields(optionalParam(act, "cut_volumes")), strings.Fields(optionalParam(act, "cut_volumes_b")), optionalParam(act, "cut_master_b")); err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
 	if off, err := cutRelayOff(optionalParam(act, "cut_relay")); err != nil {
 		return nil, fmt.Errorf("v3_op_spec: %w", err)
 	} else if off && optionalParam(act, "cut_volumes") != "" {
@@ -561,6 +565,35 @@ func placeInNetns(vs []*opVolume, cut []string, ns, addr, master string) error {
 		// namespace a connect was made in).
 		h.Data, h.Ctrl, h.NVMe, h.Netns = addr+":"+portOf(h.Data), addr+":"+portOf(h.Ctrl), addr+":"+portOf(h.NVMe), ns
 		h.Master, h.Peer = master, "127.0.0.1:"+portOf(h.Data)
+	}
+	return nil
+}
+
+// groupMaster points group B's holders at their own relay (v3_op_spec
+// cut_volumes_b, cut_master_b: v3_run_plan's cut_group_b and cut_master_b,
+// the failover cell's second group): host 0 of each volume of groupB, every
+// one of them a cut volume already placed in the namespace, dials master in
+// place of cut_master. Neither given: nothing changes; one without the
+// other is refused.
+func groupMaster(vs []*opVolume, cut, groupB []string, master string) error {
+	if len(groupB) == 0 && master == "" {
+		return nil
+	}
+	if len(groupB) == 0 || master == "" {
+		return fmt.Errorf("cut_volumes_b %q and cut_master_b %q: both or neither", strings.Join(groupB, " "), master)
+	}
+	if mh, mp, err := net.SplitHostPort(master); err != nil || mp == "" || net.ParseIP(mh) == nil || net.ParseIP(mh).To4() == nil || net.ParseIP(mh).IsLoopback() {
+		return fmt.Errorf("cut_master_b %q is not an IPv4 host:port outside loopback (group B's relay on the veth's root end)", master)
+	}
+	byName := map[string]*opVolume{}
+	for _, v := range vs {
+		byName[v.Name] = v
+	}
+	for _, n := range groupB {
+		if !slices.Contains(cut, n) || byName[n] == nil {
+			return fmt.Errorf("cut_volumes_b: %q is not one of cut_volumes", n)
+		}
+		byName[n].Hosts[0].Master = master
 	}
 	return nil
 }
