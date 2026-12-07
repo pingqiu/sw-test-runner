@@ -58,12 +58,13 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       no delete after the anchor is UNKNOWN; a typed stuck-intent answer
       (STUCK_CODES) is a FAIL.
   BUSY  the storm's REFUSALS measure, on the history's typed codes: per
-      volume, its snapshot operations (SNAPSHOT_VERBS) in invoke order over
-      the whole history; a busy run starts at the invoke of an answer with
-      a code in BUSY_CODES and lasts to the last busy completion before an
-      answered operation with another outcome ends it. The pending slot is
-      per volume, so any other answer ends the run. Only runs that start in
-      the step count. A run longer than the budget busy_clear_s_max is a
+      volume and verb (SNAPSHOT_VERBS: the pending slot refuses deletes and
+      nothing shows it refuses creates, so an ok create never ends a busy
+      delete run), the operations in invoke order over the whole history; a
+      busy run starts at the invoke of an answer with a code in BUSY_CODES
+      and lasts to the completion of the first later answered operation of
+      that volume and verb with another outcome: the clear is observed at
+      the answer that ends the run. Only runs that start in the step count. A run longer than the budget busy_clear_s_max is a
       FAIL. A run that no later answer ends (busy at the history's end, or
       followed only by operations never answered) is UNKNOWN, a FAIL once
       it already lasts past the budget at the history's end.
@@ -614,11 +615,12 @@ def busy(recs, lo, hi, budgets):
     per = {}
     for i, c in product_ops(recs):
         if i['verb'] in SNAPSHOT_VERBS:
-            per.setdefault(i['volume'], []).append((i, c))
+            per.setdefault((i['volume'], i['verb']), []).append((i, c))
     fails, unknowns, notes = [], [], []
-    for vol in sorted(per):
-        runs, cur = [], None          # cur: [start_ns, last_busy_ns, first_seq, last_seq, closed]
-        for i, c in per[vol]:
+    for key in sorted(per):
+        vol = '%s %s' % key
+        runs, cur = [], None          # cur: [start_ns, end_ns, first_seq, last_seq, closed]
+        for i, c in per[key]:
             code = code_of(c) if c is not None else None
             if c is not None and code in BUSY_CODES:
                 if cur is None:
@@ -626,7 +628,7 @@ def busy(recs, lo, hi, budgets):
                 else:
                     cur[1], cur[3] = max(cur[1], c['mono_ns']), c['seq']
             elif c is not None and cur is not None:
-                cur[4] = True
+                cur[1], cur[3], cur[4] = c['mono_ns'], c['seq'], True
                 runs.append(cur)
                 cur = None
         if cur is not None:
@@ -643,7 +645,7 @@ def busy(recs, lo, hi, budgets):
                                  % (vol, a, open_s, budget))
                 else:
                     unknowns.append('busy %s: a run from seq %d (last busy seq %d, %.1f s) not shown to clear: no later answered '
-                                    'snapshot operation' % (vol, a, b, span))
+                                    'operation of that volume and verb with another outcome' % (vol, a, b, span))
             elif span > budget:
                 fails.append('busy %s: a run of %.1f s (seqs %d..%d), beyond busy_clear_s_max %g s' % (vol, span, a, b, budget))
         longest = max(runs, key=lambda r: r[1] - r[0])
