@@ -6,16 +6,16 @@ package v3block
 // the first is pending is refused queue_full or layout_busy, retryable).
 // The generator labels the snapshot delete proposed right after an ok
 // snapshot delete on the same volume (no drawn operation between) with
-// that row; a busy answer (unknown) keeps the volume and owes the same
-// delete again, forced, after one cleaning pass the holder reports, until
-// the row's bound: busy after three passes, or the window after the first
-// busy answer.
+// that row. On the operation path (a version-1 HEAD) a busy answer
+// (unknown) keeps the volume and owes the same delete again, forced, at
+// once, up to the row's bound of three busy answers: each answer already
+// spans the holder's own resume of the operation with cleaning passes
+// kicked through it. On a version-0 HEAD, or with no HEAD version seen, a
+// busy answer takes the volume out as any unknown.
 
 import (
 	"path/filepath"
-	"slices"
 	"testing"
-	"time"
 
 	tr "github.com/pingqiu/sw-test-runner"
 
@@ -75,20 +75,9 @@ func intentStart(t *testing.T) (*Generator, GenOp) {
 	}
 }
 
-// settled is answer with every negative refused (the table's typed
-// refusals, eleventh snapshot included): no unknown takes a volume out
-// while a test watches its intent retry.
-func settled(o GenOp) string {
-	if o.Negative != "" {
-		return tr.OutcomeRefused
-	}
-	return "ok"
-}
-
-// nextOp answers every other operation (settled) until an
-// operation of o's action on o's volume (and o's name, when it has one)
-// comes, or fails after 50.
-func nextOp(t *testing.T, g *Generator, o GenOp) (GenOp, bool) {
+// nextRetry answers ok every other operation until the forced re-issue of
+// o comes, or fails after 50.
+func nextRetry(t *testing.T, g *Generator, o GenOp) (GenOp, bool) {
 	t.Helper()
 	for i := 0; i < 50; i++ {
 		n, ok := g.Next()
@@ -98,15 +87,9 @@ func nextOp(t *testing.T, g *Generator, o GenOp) (GenOp, bool) {
 		if n.Action == o.Action && n.Volume == o.Volume && n.Params["name"] == o.Params["name"] {
 			return n, true
 		}
-		g.Learn(n, settled(n))
+		g.Learn(n, answer(n))
 	}
 	return GenOp{}, false
-}
-
-// nextRetry is the next re-issue of the delete o.
-func nextRetry(t *testing.T, g *Generator, o GenOp) (GenOp, bool) {
-	t.Helper()
-	return nextOp(t, g, o)
 }
 
 // busy makes every completion's code c (the history's result.code).
@@ -114,76 +97,25 @@ func busy(g *Generator, c string) {
 	g.m.answerCode = func(int, string, string) string { return c }
 }
 
-// fakeClock sets the model's clock to a time the test moves.
-type fakeClock struct{ t time.Time }
-
-func (c *fakeClock) set(g *Generator)        { g.m.now = func() time.Time { return c.t } }
-func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
-
-func newClock(g *Generator) *fakeClock {
-	c := &fakeClock{t: time.Unix(1_800_000_000, 0)}
-	c.set(g)
-	return c
+// headSeen feeds an observation of vol whose HEAD has version ver (the
+// observation the generator takes before a snapshot delete).
+func headSeen(g *Generator, vol string, ver int) {
+	g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Verb: "observe", Volume: vol, Result: map[string]any{"head_version": float64(ver)}})
 }
 
-// look runs the next owed look at vol's holder (intent-pass, row
-// observe.intent_pass) and feeds its record with passesOk n (present
-// false when n < 0); it fails when no look comes.
-func look(t *testing.T, g *Generator, vol string, n int) {
-	t.Helper()
-	l, ok := nextOp(t, g, GenOp{Action: "v3_op_maintenance", Volume: vol})
-	if !ok || l.Forced != "intent-pass" || l.Params[declared.ExpectRowParam] != "observe.intent_pass" {
-		t.Fatalf("no look at %s's cleaning passes: %+v (found %v)", vol, l, ok)
-	}
-	g.Learn(l, "ok")
-	mt := map[string]any{"present": n >= 0}
-	if n >= 0 {
-		mt["passesOk"] = float64(n)
-	}
-	g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Verb: "maintenance", Volume: vol, Result: map[string]any{"maintenance": mt}})
-}
-
-// noRetryYet: up to 20 operations, no re-issue of o comes (the looks are
-// answered with passesOk n, no pass).
-func noRetryYet(t *testing.T, g *Generator, o GenOp, n int) {
-	t.Helper()
-	for i := 0; i < 20; i++ {
-		x, ok := g.Next()
-		if !ok {
-			return
-		}
-		if x.Action == o.Action && x.Volume == o.Volume && x.Params["name"] == o.Params["name"] {
-			t.Fatalf("re-issued before a cleaning pass: %+v", x)
-		}
-		if x.Forced == "intent-pass" && x.Volume == o.Volume {
-			g.Learn(x, "ok")
-			g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Verb: "maintenance", Volume: o.Volume,
-				Result: map[string]any{"maintenance": map[string]any{"present": true, "passesOk": float64(n)}}})
-			continue
-		}
-		g.Learn(x, settled(x))
-	}
-}
-
-// A busy answer (unknown, code queue_full or layout_busy) keeps the volume
-// and owes the same delete again, forced, under the same row, but only
-// after one cleaning pass the holder reports after the answer: first a
-// look at its passes (the base), then looks until the count moves. An ok
-// re-issue deletes the snapshot.
+// A busy answer (unknown, code queue_full or layout_busy) keeps the volume and owes the same delete again,
+// forced, under the same row; the third busy answer is the bound: the
+// volume leaves the run and nothing is re-issued. An ok re-issue deletes
+// the snapshot.
 func TestIntentPendingRetry(t *testing.T) {
-	t.Run("busy, one pass, then ok", func(t *testing.T) {
+	t.Run("busy then ok", func(t *testing.T) {
 		g, o := intentStart(t)
-		clk := newClock(g)
+		headSeen(g, o.Volume, 1)
 		busy(g, "queue_full")
 		g.Learn(o, "unknown")
 		if s := g.m.State(o.Volume); s != stServing {
 			t.Fatalf("after a busy answer %s is %s, want serving", o.Volume, s)
 		}
-		look(t, g, o.Volume, 7)
-		clk.advance(intentPassLookEvery)
-		noRetryYet(t, g, o, 7)
-		clk.advance(intentPassLookEvery)
-		look(t, g, o.Volume, 8)
 		r, ok := nextRetry(t, g, o)
 		if !ok || r.Forced != "intent-retry" || r.Params[declared.ExpectRowParam] != intentRow {
 			t.Fatalf("re-issue %+v (found %v)", r, ok)
@@ -195,141 +127,51 @@ func TestIntentPendingRetry(t *testing.T) {
 				t.Fatalf("snapshot %s still live after the ok re-issue", s)
 			}
 		}
-		if v.intentBusy != 0 || v.intentAwait {
-			t.Fatalf("the intent retry is not cleared after the ok: busy %d await %v", v.intentBusy, v.intentAwait)
-		}
 	})
-	// The architect's control: busy answers that come faster than the
-	// cleaning (the clock moves less than one pass between them) are not a
-	// stuck intent. Three busy answers within 12 s, each re-issue after one
-	// pass (two passes counted), leave the volume in the run: the old
-	// bound of three busy answers took it out here.
-	t.Run("three busy answers inside two passes: not stuck", func(t *testing.T) {
+	t.Run("three busy answers: the bound", func(t *testing.T) {
 		g, o := intentStart(t)
-		clk := newClock(g)
+		headSeen(g, o.Volume, 1)
 		busy(g, "layout_busy")
 		g.Learn(o, "unknown")
-		for i, pass := range []int{0, 1} {
-			look(t, g, o.Volume, pass)
-			clk.advance(intentPassLookEvery)
-			look(t, g, o.Volume, pass+1)
-			clk.advance(time.Second)
-			r, ok := nextRetry(t, g, o)
-			if !ok || r.Forced != "intent-retry" {
-				t.Fatalf("busy answer %d: no re-issue (%+v)", i+1, r)
-			}
-			g.Learn(r, "unknown")
-		}
-		if s := g.m.State(o.Volume); s != stServing {
-			t.Fatalf("three busy answers within 12 s and 2 passes took %s out (%s): ordinary cleaning latency is not a stuck intent", o.Volume, s)
-		}
-		look(t, g, o.Volume, 2)
-	})
-	t.Run("busy after three passes: stuck", func(t *testing.T) {
-		g, o := intentStart(t)
-		clk := newClock(g)
-		busy(g, "layout_busy")
-		g.Learn(o, "unknown")
-		for i := 0; i < intentPassBound; i++ {
-			look(t, g, o.Volume, 10*i)
-			clk.advance(intentPassLookEvery)
-			look(t, g, o.Volume, 10*i+1)
-			clk.advance(time.Second)
-			r, ok := nextRetry(t, g, o)
-			if !ok || r.Forced != "intent-retry" {
-				t.Fatalf("pass %d: no re-issue (%+v)", i+1, r)
+		for i := 2; i <= intentBusyBound; i++ {
+			// At once: the next operation is the re-issue, no look between.
+			r, ok := g.Next()
+			if !ok || r.Forced != "intent-retry" || r.Action != o.Action || r.Params["name"] != o.Params["name"] {
+				t.Fatalf("busy answer %d: the next operation is %+v, want the re-issue at once", i, r)
 			}
 			g.Learn(r, "unknown")
 		}
 		if s := g.m.State(o.Volume); s != stUnknown {
-			t.Fatalf("busy after %d passes: %s is %s, want unknown (a stuck intent)", intentPassBound, o.Volume, s)
+			t.Fatalf("after %d busy answers %s is %s, want unknown", intentBusyBound, o.Volume, s)
 		}
 		if r, ok := nextRetry(t, g, o); ok && r.Forced == "intent-retry" {
 			t.Fatalf("re-issued past the bound: %+v", r)
 		}
 	})
-	t.Run("no pass inside the window: stuck", func(t *testing.T) {
-		g, o := intentStart(t)
-		clk := newClock(g)
-		busy(g, "queue_full")
-		g.Learn(o, "unknown")
-		look(t, g, o.Volume, 4)
-		clk.advance(defaultIntentWindow / 2)
-		look(t, g, o.Volume, 4)
-		if s := g.m.State(o.Volume); s != stServing {
-			t.Fatalf("inside the window %s is %s, want serving", o.Volume, s)
-		}
-		clk.advance(defaultIntentWindow / 2)
-		look(t, g, o.Volume, 4)
-		if s := g.m.State(o.Volume); s != stUnknown {
-			t.Fatalf("no pass in %v: %s is %s, want unknown", defaultIntentWindow, o.Volume, s)
-		}
-	})
-	t.Run("a holder that reports no maintenance: stuck at the window", func(t *testing.T) {
-		g, o := intentStart(t)
-		clk := newClock(g)
-		busy(g, "queue_full")
-		g.Learn(o, "unknown")
-		look(t, g, o.Volume, -1)
-		clk.advance(intentPassLookEvery)
-		look(t, g, o.Volume, -1)
-		if s := g.m.State(o.Volume); s != stServing {
-			t.Fatalf("inside the window %s is %s, want serving", o.Volume, s)
-		}
-		clk.advance(defaultIntentWindow)
-		look(t, g, o.Volume, -1)
-		if s := g.m.State(o.Volume); s != stUnknown {
-			t.Fatalf("past the window %s is %s, want unknown", o.Volume, s)
-		}
-	})
-	t.Run("the looks are paced", func(t *testing.T) {
-		g, o := intentStart(t)
-		clk := newClock(g)
-		busy(g, "queue_full")
-		g.Learn(o, "unknown")
-		look(t, g, o.Volume, 3)
-		for i := 0; i < 20; i++ {
-			x, ok := g.Next()
-			if !ok {
-				break
+}
+
+// The v10 path (a version-0 HEAD: chunkstore.SnapshotDeleteByNameIsV10)
+// deletes by name with no resumed operation, so its busy answer does not
+// span the holder's cleaning; it is not re-issued, and with no HEAD
+// version seen the generator cannot tell the paths apart.
+func TestIntentPendingBusyOffTheOperationPathTakesTheVolumeOut(t *testing.T) {
+	for name, seen := range map[string]func(*Generator, string){
+		"version 0":  func(g *Generator, v string) { headSeen(g, v, 0) },
+		"no version": func(*Generator, string) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, o := intentStart(t)
+			seen(g, o.Volume)
+			busy(g, "queue_full")
+			g.Learn(o, "unknown")
+			if s := g.m.State(o.Volume); s != stUnknown {
+				t.Fatalf("a busy answer off the operation path: %s is %s, want unknown", o.Volume, s)
 			}
-			if x.Forced == "intent-pass" {
-				t.Fatalf("a look with the clock unmoved, want none before %v", intentPassLookEvery)
+			if r, ok := nextRetry(t, g, o); ok && r.Forced == "intent-retry" {
+				t.Fatalf("re-issued off the operation path: %+v", r)
 			}
-			g.Learn(x, settled(x))
-		}
-		clk.advance(intentPassLookEvery)
-		look(t, g, o.Volume, 3)
-	})
-	t.Run("a look with no record: looks go on", func(t *testing.T) {
-		g, o := intentStart(t)
-		newClock(g)
-		busy(g, "queue_full")
-		g.Learn(o, "unknown")
-		l, ok := nextOp(t, g, GenOp{Action: "v3_op_maintenance", Volume: o.Volume})
-		if !ok {
-			t.Fatal("no look")
-		}
-		g.Learn(l, "unknown") // the step wrote no record
-		if !g.m.vols[o.Volume].intentAwait {
-			t.Fatal("the retry was dropped")
-		}
-		g.m.Due()
-		if !slices.ContainsFunc(g.m.due, func(d GenOp) bool { return d.Forced == "intent-pass" && d.Volume == o.Volume }) {
-			t.Fatal("no further look owed after a look with no record")
-		}
-	})
-	t.Run("no stop, move or other snapshot delete of the volume while it waits", func(t *testing.T) {
-		g, o := intentStart(t)
-		newClock(g)
-		busy(g, "queue_full")
-		g.Learn(o, "unknown")
-		for _, c := range g.Candidates(false) {
-			if c.Op.Volume == o.Volume && (c.Op.Action == "v3_op_stop" || c.Op.Action == "v3_op_move" || c.Op.Action == "v3_op_snapshot_delete") {
-				t.Errorf("proposed %s %v while the intent retry waits", c.Op.Action, c.Op.Params)
-			}
-		}
-	})
+		})
+	}
 }
 
 // Only a busy answer is re-issued: an unknown with no busy code (a fault

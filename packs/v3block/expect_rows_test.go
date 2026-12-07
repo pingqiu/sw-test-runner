@@ -237,33 +237,6 @@ func TestExpectRowOnEveryProposal(t *testing.T) {
 			add(xCheckOp(rows, fmt.Sprintf("negatives %d op %d", i, o.No), o.Action, o.Params, o.Negative, seen))
 		}
 	}
-	// A busy pending-intent delete (the history's code queue_full): its
-	// looks at the holder's cleaning passes and its paced re-issue.
-	{
-		g, o := intentStart(t)
-		clk := newClock(g)
-		busy(g, "queue_full")
-		add(xCheckOp(rows, "intent busy", o.Action, o.Params, o.Negative, seen))
-		g.Learn(o, "unknown")
-		passes := 0
-		for i := 0; i < 60; i++ {
-			x, ok := g.Next()
-			if !ok {
-				break
-			}
-			add(xCheckOp(rows, fmt.Sprintf("intent busy op %d", x.No), x.Action, x.Params, x.Negative, seen))
-			g.Learn(x, settled(x))
-			if x.Forced == "intent-pass" {
-				passes++
-				g.m.Observed(tr.HistoryRecord{Kind: tr.HistoryObserve, Verb: "maintenance", Volume: x.Volume,
-					Result: map[string]any{"maintenance": map[string]any{"present": true, "passesOk": float64(passes)}}})
-			}
-			clk.advance(intentPassLookEvery)
-		}
-		if seen["observe.intent_pass"] == 0 {
-			t.Error("the busy drive owed no look at the holder's cleaning passes")
-		}
-	}
 	// Every handler call of a full run, the runner's own observations,
 	// looks, sweeps and fault follow-ups included.
 	calls := func(name string, install func(*testing.T), act tr.Action, vars ...string) {
