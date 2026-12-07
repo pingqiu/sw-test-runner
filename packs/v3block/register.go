@@ -103,7 +103,7 @@ func RegisterPack(r *tr.Registry) {
 	r.AddScenarioCheck(sessionCommitCheck)
 	r.SetRequiredParams("v3_run_header", runHeaderFields)
 	for name, f := range map[string]tr.ActionHandlerFunc{
-		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": driven("v3_op_write"), "v3_op_read": driven("v3_op_read"),
+		"v3_op_create": driven("v3_op_create"), "v3_op_attach": driven("v3_op_attach"), "v3_op_write": probeSerial(driven("v3_op_write")), "v3_op_read": probeSerial(driven("v3_op_read")),
 		"v3_op_snapshot": driven("v3_op_snapshot"), "v3_op_snapshot_delete": driven("v3_op_snapshot_delete"), "v3_op_restore": driven("v3_op_restore"),
 		"v3_op_release": driven("v3_op_release"), "v3_op_retain": driven("v3_op_retain"), "v3_op_retain_policy": driven("v3_op_retain_policy"), "v3_op_stop": driven("v3_op_stop"), "v3_op_move": driven("v3_op_move"), "v3_op_move_same": driven("v3_op_move_same"), "v3_op_delete": driven("v3_op_delete"),
 		"v3_op_observe": driven("v3_op_observe"), "v3_op_cut": driven("v3_op_cut"), "v3_op_verify": driven("v3_op_verify"), "v3_op_verify_orphans": driven("v3_op_verify_orphans"), "v3_op_flush": driven("v3_op_flush"), "v3_op_fill": driven("v3_op_fill"), "v3_op_maintenance": driven("v3_op_maintenance"), "v3_op_ready": driven("v3_op_ready"), "v3_op_format_level": driven("v3_op_format_level"),
