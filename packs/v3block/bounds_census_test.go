@@ -840,6 +840,9 @@ var checkerConsts = []struct{ file, name string }{
 	// The runner's unit-emulation launch allowance: a relaunch begun later
 	// than this after it was due is the runner's lateness (C6 coverage).
 	{"history_check.py", "UNIT_LAUNCH_ALLOWANCE_S"},
+	// The store-full cell's window after the first full answer: a cell not
+	// finished by then is UNKNOWN (the filer's metadata stall on a full store).
+	{"x5_judge.py", "X5_FULL_WINDOW_S"},
 }
 
 // checkerBounds lists checkerConsts' values, as "<n>s", by file and name; a
