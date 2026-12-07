@@ -1048,6 +1048,36 @@ def c0(recs):
     return verdict(f + [Note(x) for x in env] + notok_notes, judged=judged)
 
 
+def c0s(recs):
+    """C0's structural subset, for a history C0's refusal rule does not fit
+    (a concurrent one: an open-loop load beside a probe series, whose
+    answers another judge types). Three of C0's rules, worded as C0 words
+    them: every invocation has its completion (a superseded attempt too);
+    a fault operation that did not answer ok is a RUNNER failure (the
+    environment is not known); every fault applied is proven restored ("fault
+    left applied"). It judges no answer of a non-fault operation: no
+    refusal, no unknown, no declaration."""
+    f, judged = [], 0
+    ops_ = operations(recs)
+    if not ops_:
+        return verdict([Coverage('no operation in the history: nothing was exercised')])
+    for inv, comp in ops_:
+        if comp is not None:
+            judged += 1
+        if inv['verb'] in FAULT_VERBS:
+            if comp is None or comp['outcome'] != 'ok':
+                f.append('RUNNER failure, not a product result: %s %s seq %d %s: the environment is not known: %s' % (
+                    inv['verb'], (inv.get('args') or {}).get('fault_key', ''), inv['seq'],
+                    'never completed' if comp is None else 'outcome ' + comp['outcome'],
+                    '' if comp is None else (comp.get('result') or {}).get('detail', '')))
+        elif comp is None:
+            f.append('no completion: %s %s seq %d' % (inv['verb'], inv.get('volume', ''), inv['seq']))
+    for key, resource, start, end in fault_windows(recs):
+        if end is None:
+            f.append('fault left applied: %s on %s (applied at seq %d, no fault_restore completed ok after it)' % (key, resource, start))
+    return verdict(f, judged=judged)
+
+
 # The verbs an expect not_ok or recovering may excuse: the device I/O
 # (actions.json not_ok_when: v3_op_read and v3_op_write). On any other step
 # the declaration is a finding and the step is judged as undeclared (an
@@ -6576,7 +6606,7 @@ def _rg_obligations(samples, spec, cap_fields, block_field=None):
     return uncovered, tolerated, report
 
 
-CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}
+CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C0S': c0s, 'C1': with_declared_loss('C1', c1), 'C2': c2, 'C3': c3, 'C5': c5, 'C6': c6, 'C7': c7, 'DUR': with_declared_loss('DUR', dur), 'MO': mo, 'TM': tm, 'VF': vf, 'FM': fm, 'NH': nh, 'WP': wp, 'GT': gt, 'UP': up, 'RG': rg}
 # The --only rule keeps every checker run and written. A checker named here gates a
 # run only where a scenario names it in --checkers: never by default, and its
 # violation is not a non-gating one under --only. WP, a budget ruled for a
@@ -6584,8 +6614,9 @@ CHECKERS = {'AW': aw, 'BL': bl, 'NB': nb, 'C0': c0, 'C1': with_declared_loss('C1
 # that does not name it. GT judges a nightly row's named product tests: UP
 # judges the upgrade and the old build put back, which only an upgrade
 # scenario exercises: each selectable, required of no scenario that does not
-# name it.
-NAMED_ONLY = ('GT', 'UP', 'WP', 'RG')
+# name it. C0S, C0's structural subset, is the whole-history check of a
+# concurrent history (the L runs): selectable, required where named.
+NAMED_ONLY = ('GT', 'UP', 'WP', 'RG', 'C0S')
 
 load_product(DEFAULT_PRODUCT)   # the default; main() loads --product over it
 
@@ -6656,6 +6687,11 @@ def main(argv):
                    help='a checker that cannot judge this run (a product defect it would only report again): it '
                         'still runs and is written, marked blocked with WHY, decides nothing, and the summary says '
                         'the run is NOT verified by it (repeatable)')
+    p.add_argument('--not-applicable', action='append', default=[], metavar='NAME=WHY',
+                   help='a checker whose precondition this history does not hold (WHY names it; a concurrent '
+                        'history: one-at-a-time precondition): it still runs, is written with verdict '
+                        'NOT_APPLICABLE and its own verdict beside, decides nothing, is never PASS, and is '
+                        'listed first on stdout and stderr; it cannot gate the run (repeatable)')
     a = p.parse_args(argv)
     load_product(a.product)
     required = sorted(c for c in CHECKERS if c not in NAMED_ONLY)
@@ -6672,6 +6708,15 @@ def main(argv):
         if name not in CHECKERS or not why.strip():
             p.error('--blocked %r: NAME=WHY with a known checker and a reason' % b)
         blocked[name] = why.strip()
+    not_applicable = {}
+    for b in a.not_applicable:
+        name, _, why = b.partition('=')
+        if name not in CHECKERS or not why.strip():
+            p.error('--not-applicable %r: NAME=WHY with a known checker and the precondition it needs' % b)
+        if name in required or name in blocked:
+            p.error('--not-applicable %s: a checker not applicable cannot gate the run or be blocked; '
+                    'name the gating set with --checkers' % name)
+        not_applicable[name] = why.strip()
     with open(a.history, encoding='utf-8') as fh:
         result = check(fh.read().splitlines())
     # r2.527: --only marks which checkers GATE the run; it never drops a
@@ -6681,15 +6726,28 @@ def main(argv):
     unlisted_violations = []
     if a.only:
         unlisted_violations = [name for name, v in sorted(result.items())
-                               if name not in required and name not in blocked and name not in NAMED_ONLY
+                               if name not in required and name not in blocked and name not in not_applicable and name not in NAMED_ONLY
                                and v['verdict'] == 'FAIL' and v.get('fail_kind') != 'coverage']
     for name, why in blocked.items():
         result[name] = dict(result[name], blocked=why)
+    # Never PASS: the verdict written is NOT_APPLICABLE, the checker's own
+    # beside it, so no reader takes a precondition not held for a PASS.
+    for name, why in not_applicable.items():
+        result[name] = dict(result[name], verdict='NOT_APPLICABLE', own_verdict=result[name]['verdict'], not_applicable=why)
     text = json.dumps(result, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
+    if not_applicable:
+        # The run's header: what its verdict does not cover, on stdout and
+        # stderr both.
+        line = 'NOT APPLICABLE on this history: ' + ', '.join('%s (%s)' % (n, not_applicable[n]) for n in sorted(not_applicable))
+        print(line)
+        print(line, file=sys.stderr)
     for name, v in sorted(result.items()):
+        if name in not_applicable:
+            print('%s NOT_APPLICABLE: %s; its own verdict %s' % (name, not_applicable[name], v['own_verdict']))
+            continue
         if name in blocked:
             print('%s BLOCKED: did not judge (%s); its own verdict %s' % (name, blocked[name], v['verdict']))
             continue

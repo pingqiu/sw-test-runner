@@ -1,6 +1,7 @@
 package v3block
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -100,6 +101,85 @@ func TestLScenariosStoreSampleCountsTheProductsLayout(t *testing.T) {
 		}
 		if master != 1 || samplers == 0 {
 			t.Errorf("%s: %d blockmaster launches, %d store samplers", path, master, samplers)
+		}
+	}
+}
+
+// lShellWords splits a shell command line as bash does for unexpanded
+// words: a backslash-newline joins lines, a backslash quotes the next
+// character, double and single quotes group (variables stay unexpanded).
+func lShellWords(cmd string) []string {
+	var words []string
+	var cur strings.Builder
+	in, quote := false, rune(0)
+	rs := []rune(cmd)
+	for i := 0; i < len(rs); i++ {
+		c := rs[i]
+		switch {
+		case quote == '\'' && c != '\'':
+			cur.WriteRune(c)
+		case c == '\\' && quote != '\'' && i+1 < len(rs):
+			i++
+			if rs[i] != '\n' {
+				cur.WriteRune(rs[i])
+				in = true
+			}
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote == 0 && (c == '"' || c == '\''):
+			quote, in = c, true
+		case quote == 0 && (c == ' ' || c == '\t' || c == '\n'):
+			if in {
+				words = append(words, cur.String())
+				cur.Reset()
+				in = false
+			}
+		default:
+			cur.WriteRune(c)
+			in = true
+		}
+	}
+	if in {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+// The blockmaster gets the declared chunk collection and replication as
+// flags it parses: its argv, as bash builds it, holds no positional word
+// before them (Go's flag parsing stops at the first one and leaves the rest
+// unread). Every phase of the L scenarios has actions.
+func TestLScenariosBlockmasterParsesTheChunkFlags(t *testing.T) {
+	for _, path := range []string{l7Scenario, l8Scenario} {
+		s, err := tr.ParseFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ph := range s.Phases {
+			if len(ph.Actions) == 0 && ph.Include == "" {
+				t.Errorf("%s: phase %q has no actions", path, ph.Name)
+			}
+			for _, a := range ph.Actions {
+				cmd := a.Params["cmd"]
+				i := strings.Index(cmd, `"$WORK/bin/blockmaster"`)
+				if i < 0 {
+					continue
+				}
+				words := lShellWords(cmd[i:])
+				for j := 1; j < len(words); j++ {
+					w := words[j]
+					if !strings.HasPrefix(w, "--") {
+						t.Errorf("%s: blockmaster word %d %q is positional (after %q): the flags after it are never parsed", path, j, w, words[j-1])
+						break
+					}
+					if !strings.Contains(w, "=") && w != "--workspace-rpc" {
+						j++ // the flag's value
+					}
+				}
+				if !slices.Contains(words, "--chunk-collection") || !slices.Contains(words, "--chunk-replication") {
+					t.Errorf("%s: blockmaster argv %q lacks the chunk flags", path, words)
+				}
+			}
 		}
 	}
 }

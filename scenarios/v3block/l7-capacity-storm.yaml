@@ -61,6 +61,11 @@
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
 #     -env weed=/path/weed-4.56 -env port_base=20000 -env run_tag=l7a -env recorded_rate=<ops/s> \
 #     scenarios/v3block/l7-capacity-storm.yaml
+#
+# A baseline-only run (a measured rate toward the recorded_rate median,
+# Q3): the same command with -env steps=baseline and without
+# recorded_rate; the rated steps dispatch nothing and the judge reads
+# no 1x or 2x window (UNKNOWN), so the run never PASSes.
 
 name: v3block-l7-capacity-storm
 timeout: 3h
@@ -107,6 +112,10 @@ env:
   # The 1x base rate, operations per second: the recorded baseline (see
   # the header). Empty: this run's measured baseline, rate_source this_run.
   recorded_rate: ""
+  # steps: all runs every step; baseline runs the baseline only (no rated
+  # load, add or crash), a measured rate toward the recorded_rate median
+  # (Q3). The judge then reads no 1x or 2x window (UNKNOWN).
+  steps: "all"
   # Each fill's answer (full or not_full), set by the step.
   full_1x: ""
   full_2x: ""
@@ -128,8 +137,13 @@ env:
   fds_max: "1024"
   # Each judge step's bound.
   judge_timeout: "10m"
-  # The history checkers on the whole run.
-  checkers: "C0,C1"
+  # The history checkers on the whole run: C0's structural subset (every
+  # invoke completed, no fault left applied, a fault operation not ok is a
+  # runner failure). The history is concurrent, so C0's refusal rule and C1
+  # are written not applicable (the judge step names the precondition): the
+  # data is the overload judge's L1 on the probe view, the load's answers
+  # its L3 (the outcomes table).
+  checkers: "C0S"
   chunk_path: "/l7"
   # The product's chunk collection and replication (its weed layout), given
   # to the blockmaster and to the store sample: the sample counts only
@@ -146,6 +160,7 @@ env:
 
 env_enums:
   count: ["1", "2", "3", "4", "5", "6", "7", "8"]
+  steps: ["all", "baseline"]
 
 topology:
   nodes:
@@ -271,7 +286,6 @@ phases:
       - {action: v3_weed_version, node: host, weed: "{{ weed }}", declared: "{{ weed_version }}"}
 
   - name: master
-  - name: master
     actions:
       - action: v3_op_spec
         node: host
@@ -296,7 +310,8 @@ phases:
           bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
-            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \n            --chunk-collection "$CC" --chunk-replication "$CR"
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \
+            --chunk-collection "$CC" --chunk-replication "$CR"
 
   # Every live volume created and attached (v00k when count >= k).
   - name: volumes
@@ -383,8 +398,8 @@ phases:
 
   - name: step-1x
     actions:
-      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
-      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", save_as: full_1x}
+      - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none, when: {var: steps, equals: all}}
+      - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", save_as: full_1x, when: {var: steps, equals: all}}
       # The capacity add, how an operator adds capacity: L4's anchor.
       - action: v3_op_weed_volume_add
         node: host
@@ -397,14 +412,14 @@ phases:
         max: "{{ add_max }}"
         when: {var: full_1x, equals: full}
       - {action: v3_capacity_load, node: host, step: 1x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_duration }}", cut_first: "true", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ load_max_inflight }}", when: {var: full_1x, equals: full}}
-      - {action: v3_load_step, node: host, step: 1x, edge: stop}
+      - {action: v3_load_step, node: host, step: 1x, edge: stop, when: {var: steps, equals: all}}
   - name: step-1x-end
     actions: *step_end
 
   - name: step-2x
     actions:
-      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none}
-      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", save_as: full_2x}
+      - {action: v3_load_step, node: host, step: 2x, edge: start, crash: none, when: {var: steps, equals: all}}
+      - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", until: full, hold: "{{ hold }}", fill_max: "{{ fill_max }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", save_as: full_2x, when: {var: steps, equals: all}}
       # The capacity add, how an operator adds capacity: L4's anchor.
       - action: v3_op_weed_volume_add
         node: host
@@ -417,7 +432,7 @@ phases:
         max: "{{ add_max }}"
         when: {var: full_2x, equals: full}
       - {action: v3_capacity_load, node: host, step: 2x, volumes: "{{ pool }}", lbas: "{{ load_lbas }}", load_blocks: "{{ load_blocks }}", cut_every: "{{ cut_every }}", cut_timeout_seconds: "{{ cut_timeout_seconds }}", duration: "{{ after_duration }}", cut_first: "true", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ load_max_inflight }}", when: {var: full_2x, equals: full}}
-      - {action: v3_load_step, node: host, step: 2x, edge: stop}
+      - {action: v3_load_step, node: host, step: 2x, edge: stop, when: {var: steps, equals: all}}
   - name: step-2x-end
     actions: *step_end
 
@@ -460,7 +475,8 @@ phases:
         env.HIST: "{{ bundle_dir }}/history.jsonl"
         env.OUT: "{{ artifacts_dir }}/checks.json"
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
-        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
+        env.NA: "concurrent history: one-at-a-time precondition"
+        cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}" --not-applicable "C0=$NA" --not-applicable "C1=$NA"
       - action: exec
         node: host
         timeout: "{{ judge_timeout }}"

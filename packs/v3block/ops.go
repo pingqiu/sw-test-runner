@@ -466,7 +466,19 @@ func v3OpSpec(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 	}
 	// The spec's order: blockvolume:<i> of the process faults is volume i here.
 	actx.Vars[specOrderVar] = strings.Join(names, " ")
-	for _, cmd := range specWriteCmds(path, specText(vs)) {
+	text := specText(vs)
+	// L-3's synthetic holders (synthetic_count, synthetic_addr,
+	// synthetic_base_port), after the real volumes: renewal.go.
+	syn, err := syntheticParams(act)
+	if err != nil {
+		return nil, fmt.Errorf("v3_op_spec: %w", err)
+	}
+	if syn != nil {
+		if text, err = withSynthetic(text, syn); err != nil {
+			return nil, fmt.Errorf("v3_op_spec: %w", err)
+		}
+	}
+	for _, cmd := range specWriteCmds(path, text) {
 		if _, stderr, code, err := node.Run(ctx, cmd); err != nil || code != 0 {
 			return nil, fmt.Errorf("v3_op_spec: write %s: %s %v", path, firstLine(stderr), err)
 		}
