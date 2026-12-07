@@ -76,7 +76,8 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       ends the run. Only runs that start in the step count. Each volume and
       verb's longest run is recorded, and a run no later answer ends is
       recorded as not shown to clear.
-  L4 (capacity cell)  in place of the intent: each volume's load cuts (verb
+  L4 (capacity cell)  besides the intent check (run only when the step holds
+      a snapshot delete; else noted not applicable): each volume's load cuts (verb
       cut, not probes) invoked after the anchor: one answers ok within
       RECOVERY_S of the anchor (a cut answering remote_full before it is
       allowed: the capacity can take a moment to show), else FAIL; no cut
@@ -610,7 +611,11 @@ def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
     if cell == 'capacity':
         vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'cut'})
         f, u, n = cut_recovery(recs, anchor, w, what, vols)
-        return combine(fails + f, unknowns + u, notes + n), w
+        fails, unknowns, notes = fails + f, unknowns + u, notes + n
+        if not any(i['verb'] == 'snapshot_delete' and in_window(i, lo, hi) for i, _ in product_ops(recs)):
+            notes.append('intent not applicable: no delete in the step')
+            return combine(fails, unknowns, notes), w
+        # a delete in the step: its intent is judged as in the snapshot cell
     # no intent left
     vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'snapshot_delete'})
     for vol in vols:
