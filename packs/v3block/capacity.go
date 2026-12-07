@@ -95,9 +95,15 @@ type storeStatus struct {
 	Max, Free, Writable int
 }
 
+// storeLayout is the weed layout the product's chunk assign asks for: its
+// collection and replication, as the build-of-record config declares them.
+type storeLayout struct{ Collection, Replication string }
+
 // readStore reads the weed master's /dir/status: its volume slots (Max),
-// the free ones (Free) and the writable volumes of every layout.
-func readStore(ctx context.Context, node runner, master string) (storeStatus, string) {
+// the free ones (Free) and the writable volumes of the one layout lay
+// (Writable): another collection's or replication's writable volumes are
+// not the product's room.
+func readStore(ctx context.Context, node runner, master string, lay storeLayout) (storeStatus, string) {
 	out, stderr, code, err := node.Run(ctx, fmt.Sprintf("curl -s -m %d http://%s/dir/status", capReadSeconds, master))
 	if err != nil || code != 0 {
 		return storeStatus{}, fmt.Sprintf("the weed master's /dir/status at %s: exit %d %v %s", master, code, err, firstLine(stderr))
@@ -106,7 +112,9 @@ func readStore(ctx context.Context, node runner, master string) (storeStatus, st
 		Topology *struct {
 			Max, Free *int
 			Layouts   []struct {
-				Writables []int `json:"writables"`
+				Collection  string `json:"collection"`
+				Replication string `json:"replication"`
+				Writables   []int  `json:"writables"`
 			}
 		}
 	}
@@ -115,7 +123,9 @@ func readStore(ctx context.Context, node runner, master string) (storeStatus, st
 	}
 	st := storeStatus{Max: *doc.Topology.Max, Free: *doc.Topology.Free}
 	for _, l := range doc.Topology.Layouts {
-		st.Writable += len(l.Writables)
+		if l.Collection == lay.Collection && l.Replication == lay.Replication {
+			st.Writable += len(l.Writables)
+		}
 	}
 	return st, ""
 }
@@ -365,7 +375,7 @@ func v3CapacityPreflight(ctx context.Context, actx *tr.ActionContext, act tr.Act
 			b["rate_results_gib_per_hour"]*hours, fmt.Sprintf("%s GiB an hour x %s h", num(b["rate_results_gib_per_hour"]), num(hours))))
 	}
 	// The weed store: its volume slots and their size, and the free ones.
-	st, why := readStore(rctx, node, master)
+	st, why := readStore(rctx, node, master, storeLayout{}) // its slots only: Writable is not read here
 	storeBasis := fmt.Sprintf("gen_ops %s x %s MiB an operation", num(b["gen_ops"]), num(b["store_mib_per_op"]))
 	volsProj := storeProj * 1024 / b["weed_size_limit_mb"]
 	volsBasis := storeBasis + fmt.Sprintf(", in volumes of %s MB", num(b["weed_size_limit_mb"]))

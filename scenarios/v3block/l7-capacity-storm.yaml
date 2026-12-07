@@ -131,6 +131,11 @@ env:
   # The history checkers on the whole run.
   checkers: "C0,C1"
   chunk_path: "/l7"
+  # The product's chunk collection and replication (its weed layout), given
+  # to the blockmaster and to the store sample: the sample counts only
+  # that layout's writable volumes. 000 is the weed master's default here.
+  chunk_collection: ""
+  chunk_replication: "000"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
   master: "127.0.0.1:{{ master_port }}"
@@ -283,13 +288,15 @@ phases:
         env.MP: "{{ master_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
         env.CP: "{{ chunk_path }}"
+        env.CC: "{{ chunk_collection }}"
+        env.CR: "{{ chunk_replication }}"
         cmd: |
           set -eu
           mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
           bash "$OWN" spawn "$WORK" "$TOK" blockmaster $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
-            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP" \n            --chunk-collection "$CC" --chunk-replication "$CR"
 
   # Every live volume created and attached (v00k when count >= k).
   - name: volumes
@@ -323,6 +330,8 @@ phases:
         master: "{{ master }}"
         weed_master: "127.0.0.1:{{ weed_master_port }}"
         store_dir: "{{ work }}/weed/v"
+        store_collection: "{{ chunk_collection }}"
+        store_replication: "{{ chunk_replication }}"
         interval_seconds: "{{ sample_seconds }}"
         duration_seconds: "{{ series_cap_seconds }}"
       - action: v3_background
