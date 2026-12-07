@@ -805,19 +805,9 @@
     "basis": "unmeasured"
   },
   {
-    "id": "expect_rows.go: defaultIntentWindow 600 * time.Second",
-    "value": "10m0s",
-    "basis": "param: intent_window_seconds"
-  },
-  {
-    "id": "expect_rows.go: intentPassBound const intentPassBound",
+    "id": "expect_rows.go: intentBusyBound const intentBusyBound",
     "value": "3",
-    "basis": "progress: maintenance.passesOk, the holder's completed cleaning passes, one counted after each busy answer before its re-issue"
-  },
-  {
-    "id": "expect_rows.go: intentPassLookEvery 5 * time.Second",
-    "value": "5s",
-    "basis": "unmeasured"
+    "basis": "progress: busy answers, each after the holder's own 30 s resume of the delete with a maintenance pass kicked every 100 ms"
   },
   {
     "id": "faults.go: (opEnv).healthy 500 * time.Millisecond",
@@ -1025,11 +1015,6 @@
     "basis": "unmeasured"
   },
   {
-    "id": "gen.go: (*blockModel).Header m.intentSpan / time.Second",
-    "value": "derived",
-    "basis": "param: intent_window_seconds"
-  },
-  {
     "id": "gen.go: (*blockModel).CutLook cutLookSeconds * time.Second",
     "value": "10s",
     "basis": "unmeasured"
@@ -1038,11 +1023,6 @@
     "id": "gen.go: (*blockModel).OpBound d * n + time.Duration(a.Retry.EverySeconds) * time.Second * (n - 1)",
     "value": "derived",
     "basis": "unmeasured"
-  },
-  {
-    "id": "gen.go: NewGenerator time.Duration(cfg.IntentWindowSeconds) * time.Second",
-    "value": "derived",
-    "basis": "param: intent_window_seconds"
   },
   {
     "id": "gen.go: cutLookSeconds const cutLookSeconds",
@@ -2323,11 +2303,6 @@
     "id": "soak-24h.yaml: build[4] exec timeout",
     "value": "40m",
     "basis": "unmeasured"
-  },
-  {
-    "id": "soak-24h.yaml: env intent_window_seconds",
-    "value": "600s",
-    "basis": "param: intent_window_seconds"
   },
   {
     "id": "soak-24h.yaml: env attach_ready_seconds",

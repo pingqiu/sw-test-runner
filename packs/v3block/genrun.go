@@ -43,11 +43,8 @@ var genHandlers = map[string]tr.ActionHandlerFunc{
 	"v3_op_fault_apply_store": blockActions.Handler("v3_op_fault_apply_store"), "v3_op_fault_restore_store": blockActions.Handler("v3_op_fault_restore_store"),
 	// T8's network cut and uncut (the net_cut event kind).
 	"v3_op_fault_apply_net": blockActions.Handler("v3_op_fault_apply_net"), "v3_op_fault_restore_net": blockActions.Handler("v3_op_fault_restore_net"),
-	"v3_op_flush": blockActions.Handler("v3_op_flush"),
-	// The look at a holder's cleaning passes that paces a pending-intent
-	// snapshot delete's re-issue (intent-pass): an observation only.
-	"v3_op_maintenance": blockActions.Handler("v3_op_maintenance"),
-	"v3_op_release":     blockActions.Handler("v3_op_release"),
+	"v3_op_flush":   blockActions.Handler("v3_op_flush"),
+	"v3_op_release": blockActions.Handler("v3_op_release"),
 	// The look inside a cut's fence hold (CutLook): an observation only.
 	"v3_op_cut_look": v3OpCutLook,
 }
@@ -149,13 +146,6 @@ func genConfig(act tr.Action, actx *tr.ActionContext) (GenConfig, error) {
 		}
 		cfg.StoreUnreadStop = k
 	}
-	if v := strings.TrimSpace(opParam(act, actx, "intent_window_seconds")); v != "" {
-		k, perr := strconv.Atoi(v)
-		if perr != nil || k <= 0 {
-			return cfg, fmt.Errorf("v3_gen_run: intent_window_seconds %q", v)
-		}
-		cfg.IntentWindowSeconds = k
-	}
 	return cfg, nil
 }
 
@@ -200,7 +190,6 @@ func v3GenRun(ctx context.Context, actx *tr.ActionContext, act tr.Action) (map[s
 		return nil, err
 	}
 	g.m.answerCode = func(opno int, verb, volume string) string { return lastAnswerCode(actx.History, opno, verb, volume) }
-	g.m.now = genNow
 	r := genRunner("v3_gen_run", act.Node, g.m)
 	if g.Faulty() {
 		// A fault run plays the holder's unit (faults.go supervise) with the
@@ -322,7 +311,7 @@ var _ randomrun.Targeter = (*blockModel)(nil)
 // concurrent operation of the same verb on the same volume is never read
 // for it; "" when there is none or it carries no code. Each call reads the
 // whole history once; the model calls it only for a pending-intent
-// snapshot delete answered unknown (busyAnswer), at most intentPassBound+1
+// snapshot delete answered unknown (busyAnswer), at most intentBusyBound
 // times per intent, so the reads stay bounded.
 func lastAnswerCode(h *tr.History, opno int, verb, volume string) string {
 	if h == nil {
