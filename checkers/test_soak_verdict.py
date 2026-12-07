@@ -3,7 +3,6 @@ history per class and condition, each judged by the module alone.
 
 python3 -I -m unittest test_soak_verdict   (from checkers/)
 """
-import inspect
 import json
 import os
 import shutil
@@ -133,10 +132,8 @@ class Run:
                     fh.write(self.table if isinstance(self.table, str) else json.dumps(self.table))
             else:
                 tp = None
-            if 'expectations' in inspect.signature(sv.judge).parameters:
-                kw['expectations'] = tp
             return sv.judge(hist, checks, CHECKERS.split(','), window_s=self.window, gap_limit_s=gap,
-                            untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, **kw)
+                            untyped_share=untyped_share, start_rcs=start, teardown_rcs=teardown, expectations=tp, **kw)
         finally:
             shutil.rmtree(d)
 

@@ -5,8 +5,8 @@ start and teardown steps.
 
 python3 -I soak_verdict.py HISTORY.jsonl[.gz] --checks CHECKS.json
     --checkers C0,C1,... --window SECONDS --gap-limit SECONDS
-    --untyped-share FRACTION [--start-rc FILE]... [--teardown-rc FILE]...
-    [--json OUT]
+    --untyped-share FRACTION --expectations TABLE.json
+    [--start-rc FILE]... [--teardown-rc FILE]... [--json OUT]
 
 The exit code is 0 only for PASS. Nothing here re-judges a product rule:
 the checkers judge the history; this module judges whether the run is a
@@ -35,10 +35,44 @@ Validity conditions (the soak model's text, then how it is read here):
       from a file that cannot be read whole).
   V2  Expectations derived from model rows. Every generated operation
       carries its expected outcome class from a product rule row. Read
-      here: every product invoke (an op whose module is not the runner's,
-      RUNNER_MODULES) carries args.expect_row (EXPECT_ROW_FIELD). The
-      generator does not record one today, so V2 is "unverified" on every
-      real run: the expectation table is not built.
+      here against the expectation table (--expectations, the runner's
+      packs/v3block/product/expectations.json: rows {id, expect, codes,
+      env, facts, proposed, ...}). The table absent or unreadable: not met
+      ("no expectation table"; the expectation source is unverified). Every
+      product invoke (an op whose module is not the runner's,
+      RUNNER_MODULES) must carry args.expect_row (EXPECT_ROW_FIELD) naming
+      a row of the table that is not marked proposed false: one missing,
+      naming no row or naming a row not proposed is not met (a generator
+      defect), counted and the first few named. Then each such op's
+      completion is judged against its row:
+        - inside when its outcome is one of the row's expect (ok, refused,
+          refused_effect; not_ok admits every answer not ok, unknown an
+          unknown, observe every answer) and, for a refusal, its
+          result.code is one of the row's codes;
+        - or when its code is one of the row's env classes (env, and any
+          code named in expect) within its bound (ENV bounds):
+          layout_busy / queue_full while they clear (BUSY_CODES: the same
+          volume answering busy more than BUSY_MAX_ANSWERS consecutive
+          times, or BUSY_MAX_S after its first busy answer, is not env:
+          an L2 stuck-intent finding, FAIL if the row says so (stuck_fail),
+          else UNKNOWN); remote_full until the first remote_full +
+          FULL_TOLERANCE_S; remote_unavailable while the op overlaps a
+          master-fault window (a runner kill or restart of the master,
+          MASTER_PROCESS: from the fault's invoke to its restart's
+          completion; open to the history's end with no restart); any
+          other env class unbounded;
+        - an unknown with no code is never inside a row and never a V2
+          FAIL: it counts in V5;
+        - anything else is outside: a product FAIL (the expectation came
+          from a rule row), naming the op seq, row, expected and observed.
+      A row whose facts name a run fact the history does not record
+      (lease: run_header workspace_ttl_ns and workspace_max_clock_skew_ns;
+      guard: a chunk usage observation's chunk.metadata_guard; retention:
+      run_header retention, for the run or per volume) is UNKNOWN for that
+      op, and the missing facts are named, per fact with a count. The
+      outage write row (OUTAGE_ROW): an ok completing after its master
+      outage's start (the fault's invoke) + H + OUTAGE_SLACK_S, H =
+      min(TTL, TTL - skew/2), is FAIL (served past its lease).
   V3  The soak's own resources are budgeted; reaching one ends the run as
       INVALID with a typed stop. Read here: the capacity preflight's record
       (capacity_preflight; missing: not shown; refused: not met), and every
@@ -89,16 +123,19 @@ a named checker missing from the file, blocked, or UNKNOWN is UNKNOWN; a
 FAIL whose findings are coverage only (fail_kind "coverage": the history
 lacks what is needed to judge) shows no rule violated, so it is UNKNOWN,
 never FAIL; any other FAIL is a violation shown by a typed record: FAIL.
-While V2 is unverified a violation cannot be told from a generator's
-hand-written expectation, so each is reported "FAIL (expectation source
-unverified)".
+With no expectation table (V2's source unverified) a violation cannot be
+told from a generator's hand-written expectation, so each is reported
+"FAIL (expectation source unverified)".
 
 The class (the soak model: PASS when V1-V5 hold, no rule is violated and
 every CAP trend is inside its budget (RG judges the trends: a checker);
 FAIL when a rule row is violated, shown by a typed record; UNKNOWN when V1
-or V5 is not met; INVALID when V2, V3 or V4 is not met). The spec gives
-each class its own trigger, so more than one can hold; the precedence is
-safety FAIL > INVALID > FAIL > UNKNOWN > PASS, for these reasons:
+or V5 is not met; INVALID when V2, V3 or V4 is not met). A V2 row FAIL (an
+answer outside its row) is an answer-class finding, with the checkers'
+answer-class FAILs; a V2 row UNKNOWN (a fact not recorded, a stuck intent)
+is with the checkers' UNKNOWNs. The spec gives each class its own trigger,
+so more than one can hold; the precedence is safety FAIL > INVALID > FAIL >
+UNKNOWN > PASS, for these reasons:
 
   - A safety FAIL before INVALID. A lost acknowledged write is not excused
     by a store-full stop or a leftover holder: whatever V1-V5 say, a
@@ -118,16 +155,19 @@ safety FAIL > INVALID > FAIL > UNKNOWN > PASS, for these reasons:
     its own; a gap elsewhere (V1) or untyped states (V5) limit what the run
     did not see, not what it saw.
   - UNKNOWN before PASS: a run that fails V1 or V5 is never PASS.
-  - V2 unverified (the expectation table not built) is the one INVALID
-    that does not outrank FAIL: V2's text classifies each outside-class
-    answer (FAIL with a rule row, INVALID without), and with no row
-    recorded neither can be shown, so a violation stays FAIL, qualified.
-    With no violation, V2 unverified is INVALID: a run is never PASS
-    without its expectations from rule rows.
+  - V2 not met for want of a table (the expectation source unverified) is
+    the one INVALID that does not outrank FAIL: V2's text classifies each
+    outside-class answer (FAIL with a rule row, INVALID without), and with
+    no table neither can be shown, so a violation stays FAIL, qualified.
+    With no violation it is INVALID: a run is never PASS without its
+    expectations from rule rows. V2 not met by a generator defect (a row
+    missing, unknown or not proposed) is INVALID like V3 and V4.
 
 Output (--json): verdict, reasons (each prefixed by its condition or
-checker), conditions (V1-V5: status met / not met / not shown / unverified,
-the class a failure gives, and the condition's numbers), checkers (each
+checker), conditions (V1-V5: status met / not met / not shown / not judged,
+the class a failure gives, and the condition's numbers; V2 also its
+source when not met, its rows judged inside / fail / unknown, the facts
+missing with their counts), checkers (each
 named checker's verdict as read and as counted), product_findings, inputs.
 """
 import argparse
@@ -161,6 +201,26 @@ UNIT_RESTART_VERB = 'unit_restart'
 EXIT_REASON_FIELD = 'reason'
 EXPECT_ROW_FIELD = 'expect_row'
 RUNNER_MODULES = ('Env', 'Runner')
+# V2: the answer classes an expect names (the rest of its words are codes,
+# env classes), the env bounds and the run facts a row may depend on.
+OUTCOME_WORDS = ('ok', 'refused', 'refused_effect', 'unknown', 'not_ok', 'observe')
+NOT_OK = ('refused', 'refused_effect', 'unknown')
+BUSY_CODES = ('layout_busy', 'queue_full')
+BUSY_MAX_ANSWERS = 3
+BUSY_MAX_S = 600
+UNAVAILABLE_CODE = 'remote_unavailable'
+MASTER_PROCESS = 'blockmaster'
+MASTER_FAULT_VERBS = ('kill', 'restart')
+OUTAGE_ROW = 'fault.outage_write'
+OUTAGE_SLACK_S = 2
+HEADER_VERB = 'run_header'
+LEASE_FIELDS = ('workspace_ttl_ns', 'workspace_max_clock_skew_ns')
+RETENTION_FIELD = 'retention'
+GUARD_VERBS = ('v3_op_chunk_usage', 'chunk_usage')
+FACT_RECORD = {'lease': 'run_header %s and %s' % LEASE_FIELDS,
+               'guard': 'a chunk usage observation (%s) with chunk.metadata_guard' % GUARD_VERBS[0],
+               'retention': 'run_header %s (for the run or per volume)' % RETENTION_FIELD}
+MAX_NAMED = 5
 CLASS_OF = {'V1': 'UNKNOWN', 'V2': 'INVALID', 'V3': 'INVALID', 'V4': 'INVALID', 'V5': 'UNKNOWN'}
 MAX_LISTED = 20
 # The checkers whose violation is FAIL whatever V1-V5 say: a budget stop or
@@ -209,6 +269,12 @@ class Reading:
         self.store_stop = None        # (mono_ns, seq, verb) of the earliest store-capacity stop
         self.invoke_ns = []           # mono_ns of every product invoke
         self.exclude_after = None     # mono_ns past which a completion not ok is not counted (V5)
+        self.v2_invokes = {}          # seq -> (mono_ns, verb, volume, expect_row) of every product invoke
+        self.v2_completions = []      # (mono_ns, of, seq, outcome, code) of every product completion
+        self.master_faults = []       # [start mono_ns, end mono_ns or None] of each master-fault window
+        self._master_restarts = set() # seqs of master restart invokes (their completion ends the window)
+        self.header = {}              # the run_header fields (the later record wins)
+        self.guard_seen = False       # a chunk usage observation recorded chunk.metadata_guard
 
     def _stop(self, t, r):
         if isinstance(t, int) and (self.store_stop is None or t < self.store_stop[0]):
@@ -256,18 +322,37 @@ class Reading:
                 self._stop(t, r)
             if verb == PREFLIGHT_VERB:
                 self.preflight = r
+            if verb == HEADER_VERB:
+                self.header.update(res)
+            if verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) and res['chunk'].get('metadata_guard'):
+                self.guard_seen = True
             if verb == UNIT_RESTART_VERB:
                 self.restarts += 1
                 why = res.get(EXIT_REASON_FIELD)
                 if not (isinstance(why, str) and why):
                     self.restarts_untyped += 1
+        if kind in ('invoke', 'complete') and verb in GUARD_VERBS and isinstance(res.get('chunk'), dict) \
+                and res['chunk'].get('metadata_guard'):
+            self.guard_seen = True
         module = str(r.get('op') or '').split('.')[0]
+        args = r.get('args') if isinstance(r.get('args'), dict) else {}
+        if kind == 'invoke' and module in RUNNER_MODULES and verb in MASTER_FAULT_VERBS and isinstance(t, int) \
+                and str(args.get('process') or '').split(':')[0] == MASTER_PROCESS:
+            if not self.master_faults or self.master_faults[-1][1] is not None:
+                self.master_faults.append([t, None])
+            if verb == 'restart':
+                self._master_restarts.add(r.get('seq'))
+        if kind == 'complete' and r.get('of') in self._master_restarts and isinstance(t, int):
+            self._master_restarts.discard(r.get('of'))
+            if self.master_faults and self.master_faults[-1][1] is None:
+                self.master_faults[-1][1] = t
         if kind == 'invoke' and r.get('op') and module not in RUNNER_MODULES:
             self.invokes += 1
             if isinstance(t, int):
                 self.invoke_ns.append(t)
-            args = r.get('args') if isinstance(r.get('args'), dict) else {}
             row = args.get(EXPECT_ROW_FIELD)
+            self.v2_invokes[r.get('seq')] = (t if isinstance(t, int) else None, verb, r.get('volume', ''),
+                                             row if isinstance(row, str) and row else None)
             if not (isinstance(row, str) and row):
                 self.invokes_without_row += 1
                 if self.without_row_example is None:
@@ -276,6 +361,8 @@ class Reading:
             code = res.get('code')
             if code == FULL_CODE and isinstance(t, int) and (self.first_full is None or t < self.first_full[0]):
                 self.first_full = (t, r.get('seq'))
+            self.v2_completions.append((t if isinstance(t, int) else None, r.get('of'), r.get('seq'), r.get('outcome'),
+                                        code if isinstance(code, str) and code else None))
             if r.get('outcome') != 'ok':
                 self.not_ok.append((t if isinstance(t, int) else None, isinstance(code, str) and bool(code),
                                     r.get('seq'), verb, r.get('outcome')))
@@ -378,14 +465,211 @@ def judge_v1(rd, window, limit, reasons):
     return out
 
 
-def judge_v2(rd, reasons):
-    out = cond('met', product_invokes=rd.invokes, without_expect_row=rd.invokes_without_row, field=EXPECT_ROW_FIELD)
-    if rd.invokes_without_row:
-        out['status'] = 'unverified'
-        out['findings'] = ['%d of %d product operations carry no expectation row (args.%s; the first: %s): the expectation '
-                           'table is not built, so an outside-class answer cannot be told a product FAIL or an INVALID generator'
-                           % (rd.invokes_without_row, rd.invokes, EXPECT_ROW_FIELD, rd.without_row_example)]
+def load_table(path):
+    """The expectation table's rows by id, or (None, why)."""
+    if not path:
+        return None, 'none given (--expectations)'
+    try:
+        with open(path, encoding='utf-8') as fh:
+            got = json.load(fh)
+    except (OSError, ValueError) as e:
+        return None, '%s: %s' % (path, e)
+    rows = got.get('rows') if isinstance(got, dict) else got
+    if not isinstance(rows, list):
+        return None, '%s: no rows' % path
+    out = {}
+    for x in rows:
+        if isinstance(x, dict) and isinstance(x.get('id'), str):
+            out[x['id']] = x
+    if not out:
+        return None, '%s: no row with an id' % path
+    return out, ''
+
+
+def expect_words(row):
+    """The row's expect split into its answer classes and the codes it
+    names (env classes): "layout_busy|queue_full then ok" -> ({ok},
+    {layout_busy, queue_full})."""
+    words = str(row.get('expect') or '').replace(' then ', '|').replace(',', '|').split('|')
+    words = [w.strip() for w in words if w.strip()]
+    return {w for w in words if w in OUTCOME_WORDS}, {w for w in words if w not in OUTCOME_WORDS}
+
+
+def fact_recorded(rd, fact, volume):
+    if fact == 'lease':
+        return all(isinstance(rd.header.get(k), int) and not isinstance(rd.header.get(k), bool) for k in LEASE_FIELDS)
+    if fact == 'guard':
+        return rd.guard_seen
+    if fact == 'retention':
+        v = rd.header.get(RETENTION_FIELD)
+        if isinstance(v, dict):
+            return volume in v or '*' in v
+        return v is not None and v != ''
+    return False
+
+
+def window_of(rd, t):
+    """The master-fault window holding mono_ns t, or None."""
+    for a, b in rd.master_faults:
+        if t is not None and a <= t and (b is None or t <= b):
+            return a, b
+    return None
+
+
+def overlaps_fault(rd, lo, hi):
+    for a, b in rd.master_faults:
+        if lo is None or hi is None:
+            continue
+        if lo <= (b if b is not None else hi) and a <= hi:
+            return True
+    return False
+
+
+def judge_answer(rd, row, outcome, code, t, it, busy_state):
+    """('inside' | 'fail' | 'unknown' | 'v5', why) for one completion
+    against its row."""
+    classes, named = expect_words(row)
+    codes = [c for c in (row.get('codes') or []) if isinstance(c, str)]
+    if 'observe' in classes:
+        return 'inside', ''
+    if outcome == 'ok':
+        hit = 'ok' in classes
+    elif outcome in ('refused', 'refused_effect'):
+        hit = 'not_ok' in classes or (outcome in classes and code in codes)
+    elif outcome == 'unknown':
+        hit = 'not_ok' in classes or 'unknown' in classes
+    else:
+        hit = False
+    if hit:
+        if row.get('id') == OUTAGE_ROW and outcome == 'ok':
+            w = window_of(rd, it)
+            if w is not None and t is not None:
+                ttl, skew = (rd.header[k] for k in LEASE_FIELDS)
+                h = min(ttl, ttl - skew / 2.0)
+                deadline = w[0] + h + OUTAGE_SLACK_S * S
+                if t > deadline:
+                    return 'fail', ('ok completed %.3f s after the master outage\'s start, past its lease H + slack = '
+                                    '%.3f s + %d s (H = min(TTL, TTL - skew/2), TTL %.3f s, skew %.3f s): served past its lease'
+                                    % ((t - w[0]) / S, h / S, OUTAGE_SLACK_S, ttl / S, skew / S))
+        return 'inside', ''
+    env = set(c for c in (row.get('env') or []) if isinstance(c, str)) | named
+    if code is not None and code in env:
+        if code in BUSY_CODES:
+            n, first = busy_state
+            if n > BUSY_MAX_ANSWERS or (t is not None and t - first > BUSY_MAX_S * S):
+                why = ('L2 stuck intent: %s the %d-th consecutive busy answer on the volume, %.0f s after its first '
+                       '(env only while it clears: at most %d answers or %d s)'
+                       % (code, n, (t - first) / S if t is not None else 0, BUSY_MAX_ANSWERS, BUSY_MAX_S))
+                return ('fail' if row.get('stuck_fail') else 'unknown'), why
+            return 'inside', ''
+        if code == FULL_CODE:
+            if rd.first_full is not None and t is not None and t <= rd.first_full[0] + FULL_TOLERANCE_S * S:
+                return 'inside', ''
+            return 'fail', '%s more than %d s after the first one (seq %s): past the store-full tolerance' % (
+                code, FULL_TOLERANCE_S, rd.first_full[1] if rd.first_full else '?')
+        if code == UNAVAILABLE_CODE:
+            if overlaps_fault(rd, it, t):
+                return 'inside', ''
+            return 'fail', '%s outside any master-fault window (a runner kill or restart of the master)' % code
+        return 'inside', ''
+    if outcome == 'unknown' and code is None:
+        return 'v5', ''
+    return 'fail', ''
+
+
+def judge_v2(rd, expectations, reasons):
+    out = cond('met', product_invokes=rd.invokes, without_expect_row=rd.invokes_without_row, field=EXPECT_ROW_FIELD,
+               table=expectations)
+    rows, err = load_table(expectations)
+    if rows is None:
+        out.update(status='not met', source='no table')
+        out['findings'] = ['no expectation table (%s): the expectation source is unverified, so an outside-class answer '
+                           'cannot be told a product FAIL or an INVALID generator' % err]
         reasons.append('V2: ' + out['findings'][0])
+        return out
+    defects = {'missing': [], 'unknown': [], 'not proposed': []}
+    for seq, (_, verb, vol, rid) in rd.v2_invokes.items():
+        name = '%s %s seq %s' % (verb, vol, seq)
+        if rid is None:
+            defects['missing'].append(name)
+        elif rid not in rows:
+            defects['unknown'].append('%s (row %s)' % (name, rid))
+        elif rows[rid].get('proposed', True) is False:
+            defects['not proposed'].append('%s (row %s)' % (name, rid))
+    f = []
+    texts = {'missing': 'carry no expectation row (args.%s)' % EXPECT_ROW_FIELD,
+             'unknown': 'name a row not in the table',
+             'not proposed': 'name a row marked not proposed'}
+    for k in ('missing', 'unknown', 'not proposed'):
+        got = defects[k]
+        if got:
+            f.append('%d of %d product operations %s (the first: %s): a generator defect'
+                     % (len(got), rd.invokes, texts[k], ', '.join(got[:MAX_NAMED])))
+    out['defects'] = {k: len(v) for k, v in defects.items()}
+    if f:
+        out.update(status='not met', source='generator')
+    counts = {'judged': 0, 'inside': 0, 'fail': 0, 'unknown': 0, 'untyped_unknown': 0}
+    fails, stuck, missing = [], [], {}
+    busy = {}
+    done = sorted((x for x in rd.v2_completions if x[1] in rd.v2_invokes),
+                  key=lambda x: (x[0] is None, x[0] or 0, x[2] or 0))
+    for t, of, cseq, outcome, code in done:
+        it, verb, vol, rid = rd.v2_invokes[of]
+        if code in BUSY_CODES:
+            st = busy.get(vol)
+            if st is None:
+                st = busy[vol] = [0, t if t is not None else 0]
+            st[0] += 1
+            state = tuple(st)
+        else:
+            busy.pop(vol, None)
+            state = (0, 0)
+        row = rows.get(rid) if rid else None
+        if row is None or row.get('proposed', True) is False:
+            continue
+        counts['judged'] += 1
+        lacking = [x for x in (row.get('facts') or []) if not fact_recorded(rd, x, vol)]
+        if lacking:
+            counts['unknown'] += 1
+            for x in lacking:
+                missing.setdefault(x, {}).setdefault(rid, 0)
+                missing[x][rid] += 1
+            continue
+        got, why = judge_answer(rd, row, outcome, code, t, it, state)
+        if got == 'v5':
+            counts['untyped_unknown'] += 1
+            continue
+        counts[got] += 1
+        if got == 'inside':
+            continue
+        codes = row.get('codes') or []
+        line = ('op seq %s (%s %s, invoke seq %s): row %s expects %s%s%s, observed %s%s%s'
+                % (cseq, verb, vol, of, rid, row.get('expect'), (' with code %s' % '|'.join(codes)) if codes else '',
+                   (' (env %s)' % '|'.join(row.get('env') or [])) if row.get('env') else '',
+                   outcome, (' code %s' % code) if code else '', (': ' + why) if why else ''))
+        (fails if got == 'fail' else stuck).append(line)
+    out['rows'] = counts
+    out['facts_missing'] = {x: sum(v.values()) for x, v in missing.items()}
+    out['row_fails'] = fails[:MAX_LISTED]
+    out['row_unknowns'] = []
+    for x in sorted(missing):
+        per = missing[x]
+        rids = sorted(per)
+        out['row_unknowns'].append('%s %s: fact %s not recorded (%d operation(s) judged UNKNOWN%s); record %s next time'
+                                   % ('row' if len(rids) == 1 else 'rows', ', '.join(rids), x, sum(per.values()),
+                                      '' if len(rids) == 1 else ': ' + ', '.join('%s %d' % (k, per[k]) for k in rids),
+                                      FACT_RECORD.get(x, 'it')))
+    if stuck:
+        out['row_unknowns'].append('%d answer(s) past their env bound, UNKNOWN (the first: %s)'
+                                   % (len(stuck), '; '.join(stuck[:MAX_NAMED])))
+    out['findings'] = f
+    for x in f:
+        reasons.append('V2: ' + x)
+    if fails:
+        reasons.append('V2 FAIL: %d answer(s) outside their rule row: %s' % (len(fails), '; '.join(fails[:3])))
+    for x in out['row_unknowns']:
+        reasons.append('V2 UNKNOWN: ' + x)
+    out['row_fail_count'] = len(fails)
     return out
 
 
@@ -569,7 +853,8 @@ def judge_checkers(checks, names, reasons):
     return table, fails, unknowns, findings
 
 
-def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=()):
+def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start_rcs=(), teardown_rcs=(),
+          expectations=None):
     reasons = []
     rd = read(history)
     conds = {'V1': judge_v1(rd, int(window_s), int(gap_limit_s), reasons)}
@@ -577,7 +862,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         for c in ('V2', 'V3', 'V5'):
             conds[c] = cond('not judged', findings=['the history cannot be read whole'])
     else:
-        conds['V2'] = judge_v2(rd, reasons)
+        conds['V2'] = judge_v2(rd, expectations, reasons)
         conds['V3'] = judge_v3(rd, reasons)
         conds['V5'] = judge_v5(rd, float(untyped_share), reasons)
     conds['V4'] = judge_v4(list(start_rcs), list(teardown_rcs), reasons)
@@ -585,9 +870,19 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
         v['class_if_not_met'] = CLASS_OF[c]
     table, fails, unknowns, findings = judge_checkers(checks, [c for c in checkers if c], reasons)
     bad = lambda c: conds[c]['status'] in ('not met', 'not shown')  # noqa: E731
-    v2_unverified = conds['V2']['status'] == 'unverified'
+    v2 = conds['V2']
+    v2_unverified = v2['status'] == 'not met' and v2.get('source') == 'no table'
+    # A V2 row FAIL is an answer-class finding: with the checkers' FAILs
+    # (below INVALID, above UNKNOWN); a V2 row UNKNOWN with their UNKNOWNs.
+    if v2.get('row_fail_count'):
+        fails.append('V2')
+        findings.extend('V2: %s' % x for x in v2['row_fails'])
+    if v2.get('row_unknowns'):
+        unknowns.append('V2')
     safety = [c for c in fails if c in SAFETY_CHECKERS]
     invalid = ['%s %s' % (c, conds[c]['status']) for c in ('V3', 'V4') if bad(c)]
+    if v2['status'] == 'not met' and v2.get('source') == 'generator':
+        invalid.insert(0, 'V2 not met (a generator defect)')
     if safety:
         verdict = 'FAIL'
         if invalid:
@@ -595,16 +890,16 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
                               'below): rerun clean, and triage the violation as a product result'
                               % (', '.join(safety), ', '.join(invalid)))
         if v2_unverified:
-            reasons.insert(0, 'FAIL (expectation source unverified): %s violated, and V2 is unverified: no expectation row is '
-                              'recorded, so a violation that rests on a generated expectation cannot be told a product FAIL from '
+            reasons.insert(0, 'FAIL (expectation source unverified): %s violated, and V2 is unverified: no expectation table is '
+                              'read, so a violation that rests on a generated expectation cannot be told a product FAIL from '
                               'an INVALID generator' % ', '.join(fails))
     elif invalid:
         verdict = 'INVALID'
     elif fails:
         verdict = 'FAIL'
         if v2_unverified:
-            reasons.insert(0, 'FAIL (expectation source unverified): %s violated, and V2 is unverified: no expectation row is '
-                              'recorded, so a violation that rests on a generated expectation cannot be told a product FAIL from '
+            reasons.insert(0, 'FAIL (expectation source unverified): %s violated, and V2 is unverified: no expectation table is '
+                              'read, so a violation that rests on a generated expectation cannot be told a product FAIL from '
                               'an INVALID generator' % ', '.join(fails))
     elif v2_unverified:
         verdict = 'INVALID'
@@ -617,7 +912,7 @@ def judge(history, checks, checkers, window_s, gap_limit_s, untyped_share, start
             'product_findings': findings,
             'inputs': {'history': history, 'checks': checks, 'checkers': list(checkers), 'window_seconds': window_s,
                        'gap_limit_seconds': gap_limit_s, 'untyped_share': untyped_share,
-                       'start_rcs': list(start_rcs), 'teardown_rcs': list(teardown_rcs)}}
+                       'start_rcs': list(start_rcs), 'teardown_rcs': list(teardown_rcs), 'expectations': expectations}}
 
 
 def main(argv):
@@ -630,10 +925,11 @@ def main(argv):
     p.add_argument('--untyped-share', type=float, required=True, help='the largest share of untyped terminal states')
     p.add_argument('--start-rc', action='append', default=[], help='an owned start step\'s exit status file (repeatable)')
     p.add_argument('--teardown-rc', action='append', default=[], help='an owned teardown step\'s exit status file (repeatable)')
+    p.add_argument('--expectations', help='the expectation table (packs/v3block/product/expectations.json); absent: V2 not met')
     p.add_argument('--json')
     a = p.parse_args(argv)
     v = judge(a.history, a.checks, [c.strip() for c in a.checkers.split(',')], a.window, a.gap_limit, a.untyped_share,
-              a.start_rc, a.teardown_rc)
+              a.start_rc, a.teardown_rc, a.expectations)
     text = json.dumps(v, indent=1, sort_keys=True)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as fh:

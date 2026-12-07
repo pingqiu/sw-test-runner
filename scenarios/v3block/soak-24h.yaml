@@ -647,8 +647,9 @@ phases:
         env.CHECK: "{{ runner_src }}/checkers/history_check.py"
         cmd: python3 -I "$CHECK" "$HIST" --json "$OUT" --product "{{ runner_src }}/packs/v3block/product" --checkers "{{ checkers }}"
       # The soak verdict: the run's class from the history, the checkers'
-      # output above and the owned steps' exit statuses (a status file
-      # missing is V4 not shown: INVALID). It exits 0 only on PASS.
+      # output above, the owned steps' exit statuses (a status file
+      # missing is V4 not shown: INVALID) and the expectation table each
+      # product op's expect_row names (V2). It exits 0 only on PASS.
       - action: exec
         node: host
         timeout: 30m
@@ -657,5 +658,6 @@ phases:
         env.OUT: "{{ artifacts_dir }}/soak-verdict.json"
         env.OWNED: "{{ artifacts_dir }}/owned"
         env.VERDICT: "{{ runner_src }}/checkers/soak_verdict.py"
+        env.EXPECT: "{{ runner_src }}/packs/v3block/product/expectations.json"
         cmd: |
-          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"
+          python3 -I "$VERDICT" "$HIST" --checks "$CHECKS" --checkers "{{ checkers }}"             --window "{{ soak_window_seconds }}" --gap-limit "{{ soak_gap_limit_seconds }}" --untyped-share "{{ soak_untyped_share }}"             --expectations "$EXPECT" --start-rc "$OWNED/start-preflight.rc" --teardown-rc "$OWNED/teardown-umount.rc" --teardown-rc "$OWNED/teardown-own.rc"             --json "$OUT"
