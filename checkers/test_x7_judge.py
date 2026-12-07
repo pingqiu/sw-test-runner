@@ -81,8 +81,24 @@ class Judge(unittest.TestCase):
         self.assertIn('did not answer within its restart bound', ' '.join(j['fail']))
 
     def test_red_above_c1_fails_only_when_c1_is_declared(self):
-        self.assertEqual(xj.judge(run(12.0).recs, c1_s=10)['verdict'], 'FAIL')
-        self.assertEqual(xj.judge(run(12.0).recs)['verdict'], 'PASS')
+        self.assertEqual(xj.judge(run(11.0).recs, c1_s=10)['verdict'], 'FAIL')
+        self.assertEqual(xj.judge(run(11.0).recs)['verdict'], 'PASS')
+
+    def test_v_min_at_the_product_defaults_is_12_s(self):
+        j = xj.judge(run(5.9).recs)
+        self.assertEqual((j['v_min_s'], j['ttl_s'], j['skew_s']), (12.0, 30.0, 20.0))
+        self.assertIn('product defaults', j['lease_source'])
+        self.assertEqual(xj.judge(run(12.0).recs)['verdict'], 'FAIL')
+
+    def test_red_a_larger_skew_in_the_header_lowers_the_floor(self):
+        # skew 40 s: (2/3) x (min(30, 10) - 2) = 5.333 s, below a 5.9 s window
+        h = run(5.9)
+        h.add(kind='observe', verb='run_header', mono_ns=0,
+              result={'workspace_ttl_ns': 30_000_000_000, 'workspace_max_clock_skew_ns': 40_000_000_000})
+        j = xj.judge(h.recs, c1_s=10)
+        self.assertEqual((j['v_min_s'], j['lease_source']), (5.333, 'run header'))
+        self.assertEqual(j['verdict'], 'FAIL')
+        self.assertIn('not below V_min', ' '.join(j['fail']))
 
     def test_red_a_gap_above_the_bound_is_unknown(self):
         j = xj.judge(run(5.9, gap=3000).recs)

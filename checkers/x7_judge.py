@@ -6,15 +6,26 @@ Reads the history alone, through the master-restart table
 rule "the master's not-serving window is shorter than the holders' minimum
 remaining validity", with the reasons.
 
-  W        the restart's complete (the runner records it when a master call
-           answers, polled every 500 ms; a TCP connect is never an answer)
-           minus the stop's invoke (the blockmaster's kill record), seconds.
-  V_min    the holders' minimum remaining validity, a model floor, not a
-           reading (the holder's status shows no lease expiry while the lease
-           is held): the 30 s grant, minus the longest renewal sleep (a third
-           of the remaining lease, at most 10 s), minus the 2 s renewal call
-           timeout: 18 s. A different floor is passed in, never derived from
-           the run.
+  W        the restart's complete minus the stop's invoke (the
+           blockmaster's kill record), seconds. The restart completes at the
+           first answered resolve (a gRPC call, polled every 500 ms; a TCP
+           connect is never an answer). The master serves no call before its
+           Start, which runs after the cluster-spec import (gRPC Serve is
+           started there), so an answered call is a serving master.
+  V_min    the holders' minimum remaining validity, a model floor derived
+           from the run's lease settings (the holder's status shows no lease
+           expiry while the lease is held). The host validity a renewal
+           grants is min(TTL, TTL - skew/2) (authority deadlineValidity:
+           the grant minus half the clock-skew bound, capped at the TTL),
+           anchored at the request's start; a reply after the full 2 s
+           renewal call timeout leaves that minus 2 s; the holder then sleeps
+           a third of what remains (renewDelay) before the next attempt, so
+           when it would go out a third has gone:
+             V_min = (2/3) x (min(TTL, TTL - skew/2) - 2 s)
+           TTL and skew are the run header's workspace_ttl_ns and
+           workspace_max_clock_skew_ns; a header without them gets the
+           product's defaults (TTL 30 s, skew 20 s: V_min 12 s), by the same
+           formula, and the verdict says so.
   C1       the bound on W (CAP C1: 10 s at 999 declared volumes on an
            isolated filesystem), when the cell declares one.
 
@@ -30,7 +41,7 @@ remaining validity", with the reasons.
   PASS     otherwise: every live holder kept its readiness over a covered
            window and W is below V_min (and C1).
 
-  x7_judge.py HISTORY [--v-min 18] [--c1 SECONDS] [--margin 5] [--json OUT]
+  x7_judge.py HISTORY [--c1 SECONDS] [--margin 5] [--json OUT]
 """
 import argparse
 import importlib.util
@@ -43,8 +54,27 @@ _spec = importlib.util.spec_from_file_location('mr_table', _TABLE)
 mt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mt)
 
-V_MIN_S = 18.0
+DEFAULT_TTL_S = 30.0     # core/authority/authority.go workspaceTTL
+DEFAULT_SKEW_S = 20.0    # cmd/blockmaster --workspace-max-clock-skew default
+RENEW_RPC_S = 2.0        # core/host/volume/workspace_lease.go renewalRPCTimeout
 MARGIN_S = 5.0
+
+
+def v_min(ttl_s, skew_s):
+    """The holders' minimum remaining validity when the next renewal would go
+    out after a renewal answered at its timeout (see the module doc)."""
+    return round((2.0 / 3.0) * (min(ttl_s, ttl_s - skew_s / 2.0) - RENEW_RPC_S), 3)
+
+
+def lease_settings(recs):
+    """(ttl_s, skew_s, source) from the run header, else the defaults."""
+    for r in recs:
+        if r.get('verb') == 'run_header':
+            res = r.get('result') or {}
+            ttl, skew = res.get('workspace_ttl_ns'), res.get('workspace_max_clock_skew_ns')
+            if isinstance(ttl, (int, float)) and isinstance(skew, (int, float)) and ttl > 0 and skew > 0:
+                return ttl / 1e9, skew / 1e9, 'run header'
+    return DEFAULT_TTL_S, DEFAULT_SKEW_S, 'product defaults (the run header records no lease settings)'
 
 
 def _awaits(recs):
@@ -70,10 +100,12 @@ def _covered(res, from_ns, to_ns):
     return ''
 
 
-def judge(recs, v_min_s=V_MIN_S, c1_s=None, margin_s=MARGIN_S):
+def judge(recs, c1_s=None, margin_s=MARGIN_S):
     t = mt.table(recs)
-    out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'c1_s': c1_s,
-           'margin_s': margin_s, 'fail': [], 'unknown': [], 'volumes': []}
+    ttl_s, skew_s, source = lease_settings(recs)
+    v_min_s = v_min(ttl_s, skew_s)
+    out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'ttl_s': ttl_s, 'skew_s': skew_s,
+           'lease_source': source, 'c1_s': c1_s, 'margin_s': margin_s, 'fail': [], 'unknown': [], 'volumes': []}
     stops = mt.master_ops(recs, 'kill')
     if not stops:
         out['unknown'].append('no stop of the blockmaster in the history')
@@ -127,16 +159,16 @@ def judge(recs, v_min_s=V_MIN_S, c1_s=None, margin_s=MARGIN_S):
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument('history')
-    ap.add_argument('--v-min', type=float, default=V_MIN_S)
     ap.add_argument('--c1', type=float)
     ap.add_argument('--margin', type=float, default=MARGIN_S)
     ap.add_argument('--json')
     a = ap.parse_args(argv)
-    j = judge(mt.load(a.history), a.v_min, a.c1, a.margin)
+    j = judge(mt.load(a.history), a.c1, a.margin)
     if a.json:
         with open(a.json, 'w', encoding='utf-8') as f:
             json.dump(j, f, indent=1)
-    sys.stdout.write('X7 %s: W = %s s, V_min = %s s, C1 = %s\n' % (j['verdict'], j['w_s'], j['v_min_s'], j['c1_s']))
+    sys.stdout.write('X7 %s: W = %s s, V_min = %s s (TTL %s s, skew %s s: %s), C1 = %s\n' % (
+        j['verdict'], j['w_s'], j['v_min_s'], j['ttl_s'], j['skew_s'], j['lease_source'], j['c1_s']))
     for r in j['fail']:
         sys.stdout.write('  FAIL: %s\n' % r)
     for r in j['unknown']:

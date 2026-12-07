@@ -142,6 +142,12 @@ env:
   # The X7 cell's C1 bound on the not-serving window, seconds ("" for none;
   # 10 at declared 999 on an isolated filesystem).
   x7_c1: ""
+  # The master's lease settings, in the run header for the X7 judge's
+  # validity floor: the clock-skew bound is passed to the master
+  # (--workspace-max-clock-skew; 20s is its default); the TTL is the
+  # product's fixed workspace lease TTL (no flag sets it), recorded only.
+  workspace_max_clock_skew: "20s"
+  workspace_ttl: "30s"
   chunk_path: "/mr"
   lock_dirs_test_only: "true"
   bin_dir: "{{ work }}/bin"
@@ -229,6 +235,8 @@ phases:
         product_loop_interval: ""
         product_sha: "{{ product_sha }}"
         runner_sha: "{{ runner_sha }}"
+        workspace_ttl: "{{ workspace_ttl }}"
+        workspace_max_clock_skew: "{{ workspace_max_clock_skew }}"
       - action: exec
         node: host
         timeout: 30s
@@ -308,13 +316,14 @@ phases:
         env.MP: "{{ master_port }}"
         env.FG: "{{ weed_filer_grpc_port }}"
         env.CP: "{{ chunk_path }}"
+        env.SKEW: "{{ workspace_max_clock_skew }}"
         cmd: |
           set -eu
           mkdir -p "$WORK/master/authority" "$WORK/master/lifecycle"
           bash "$OWN" spawn "$WORK" "$TOK" blockmaster --stall 5 $MP -- "$WORK/bin/blockmaster" --listen 127.0.0.1:$MP \
             --authority-store "$WORK/master/authority" --lifecycle-store "$WORK/master/lifecycle" \
             --cluster-spec "$WORK/cluster-spec.yaml" --expected-slots-per-volume 1 \
-            --workspace-rpc --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
+            --workspace-rpc --workspace-max-clock-skew "$SKEW" --chunk-filer 127.0.0.1:$FG --chunk-path "$CP"
           l=$(ls -1A "$WORK/log") || { echo "stall lookup: $WORK/log cannot be listed" >&2; exit 3; }
           if printf '%s\n' "$l" | grep -q '^blockmaster\..*\.stall$'; then echo "stall at the first start:" >&2; cat "$WORK"/log/blockmaster.*.stall >&2; exit 3; fi
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ master_first_wait }}"}
