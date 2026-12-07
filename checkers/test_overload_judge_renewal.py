@@ -89,6 +89,14 @@ class Green(unittest.TestCase):
         # V 20 s, R 5 ms: V_min = (2/3)(19.995) = 13.33 s; S <= 13.33 - 2.4 - 0.0075
         self.assertAlmostEqual(obs['implied_restart_budget_s'], 10.923, places=2)
 
+    def test_a_typed_moved_on_a_synthetic_holder_passes_l3_and_is_named(self):
+        def moved(v, k, t):
+            if (v, k) == ('s0001', 3):
+                return {'code': 'lease_moved', 'grpc_code': 'FailedPrecondition', 'refusal_kind': 'MOVED', 'valid_for_ns': 0}
+        out = judge(Renewer(4).schedule(answer=moved).stop())
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+        self.assertTrue(any(f.startswith('unexpected on synthetic holders') and 'lease_moved 1' in f for f in out['lines']['L3']['findings']), out['lines']['L3'])
+
     def test_the_baseline_step_judges_r1_and_marks_l4_not_applicable(self):
         out = judge(Renewer(4).schedule().stop(), step='baseline')
         self.assertNotIn('L4', out['lines'])

@@ -180,6 +180,11 @@ CELLS = ('snapshot', 'capacity', 'renewal')
 # invocation is recorded before its command, and the renewer runs on another
 # host, so its records are its own, read as they were written).
 RENEW_VERB = 'renew'
+# Typed renewal refusals no synthetic holder should see (nobody moves,
+# deletes or revokes them, and they renew from their registered host): typed,
+# so L3 passes them, but each means the load broke something; printed by
+# kind in the line, beside the R1 lapse that follows it.
+UNEXPECTED_ON_SYNTHETIC = ('lease_moved', 'lease_deleted', 'lease_identity', 'lease_final')
 RECONNECT_S = 2.4   # #13497 para 1: the link reconnects up to about 2.4 s after blockmaster serves again
 X7_FLOOR_S = 4.6    # GATE-PLAN r3 amendment r3.2: the slow-renewal floor (renewals at the 2 s timeout)
 U5_WINDOW_S = 900            # the capacity cell's window after the first full answer
@@ -962,6 +967,10 @@ def renewal_answers(rs, rows, stop):
         typed[code] = typed.get(code, 0) + 1
     if typed:
         notes.append('typed renewal refusals: %s' % ', '.join('%s %d' % kv for kv in sorted(typed.items())))
+    odd = {k: v for k, v in typed.items() if k in UNEXPECTED_ON_SYNTHETIC}
+    if odd:
+        notes.append('unexpected on synthetic holders (nobody moves, deletes or revokes them; the load broke something): %s' %
+                     ', '.join('%s %d' % kv for kv in sorted(odd.items())))
     return fails, notes
 
 
