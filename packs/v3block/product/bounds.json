@@ -1475,12 +1475,12 @@
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: master[3] exec cmd --timeout got=$(\"$WORK/bin/sw-block\" cluster format-level --master 127.0.0.1:$MP --timeout 20s) || { echo \"the format level could not be read: refused\" \u003e\u00262; exit 2; }",
+    "id": "l6-failover-storm.yaml: master[4] exec cmd --timeout got=$(\"$WORK/bin/sw-block\" cluster format-level --master 127.0.0.1:$MP --timeout 20s) || { echo \"the format level could not be read: refused\" \u003e\u00262; exit 2; }",
     "value": "20s",
     "basis": "unmeasured"
   },
   {
-    "id": "l6-failover-storm.yaml: master[3] exec timeout",
+    "id": "l6-failover-storm.yaml: master[4] exec timeout",
     "value": "1m",
     "basis": "unmeasured"
   },
@@ -4616,6 +4616,66 @@
   },
   {
     "id": "l3-renewal-load.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "g5-soak.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l6-failover-storm.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l7-capacity-storm.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "l8-snapshot-storm.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
+    "value": "3,127.0,0.1,001,2,1",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: master[2] exec timeout",
+    "value": "4m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak.yaml: master[2] exec cmd unclassified \"$WORK/bin/v3ctl\" resolve --master 127.0.0.1:$MP --volume v001 --timeout \"${call}s\" > \"$WORK/log/serve-wait.json\" 2>&1; rc=$?",
     "value": "3,127.0,0.1,001,2,1",
     "basis": "unmeasured"
   }
