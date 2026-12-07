@@ -2,6 +2,7 @@ package v3block
 
 import (
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -319,6 +320,216 @@ func TestSnapshotChurnDrainRefusals(t *testing.T) {
 	for _, r := range historyRecords(t, p) {
 		if r.Kind != tr.HistoryEnd {
 			t.Fatalf("a refused drain recorded %+v", r)
+		}
+	}
+}
+
+// A holder that answers a delete busy until its cleaning has run (here:
+// for 500 ms after the first delete of that name), then ok. The drain
+// waits retry_interval (at least 1 s) between re-issues, so the re-issue
+// lands after the clean and answers ok; re-issued back to back, its three
+// busy answers arrive within milliseconds and the budget is spent. The
+// interval is recorded in drain_summary.
+func TestSnapshotChurnDrainWaitsBetweenBusyReissues(t *testing.T) {
+	var draining atomic.Bool
+	var mu sync.Mutex
+	first := map[string]time.Time{}
+	f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+		if verb != "snapshot_delete" {
+			return tr.OutcomeOK, ""
+		}
+		if !draining.Load() {
+			return tr.OutcomeUnknown, "" // the load leaves its snapshots behind
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		t0, ok := first[name]
+		if !ok {
+			t0 = time.Now()
+			first[name] = t0
+		}
+		if time.Since(t0) < 500*time.Millisecond {
+			return tr.OutcomeUnknown, "layout_busy"
+		}
+		return tr.OutcomeOK, ""
+	}}
+	actx, p := churnCtx(t, f)
+	if _, err := churnRun(t, actx, map[string]string{"step": "baseline", "volumes": "v1", "duration": "20ms", "inflight": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	draining.Store(true)
+	anchor := actx.History.NextSeq()
+	if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "baseline", "volumes": "v1"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = actx.History.Close()
+	ops := churnOps(t, p)
+	if got := intentLikeTheJudge(ops, "v1", anchor); got != "ok" {
+		t.Errorf("v1 as the judge reads it: %s (a busy delete re-issued before the holder cleaned)", got)
+	}
+	var prev int64
+	for _, o := range ops {
+		if o.inv.Seq < anchor || o.inv.Verb != "snapshot_delete" {
+			continue
+		}
+		if prev != 0 && codeOfRec(o.comp) != "" && o.inv.MonoNs-prev < int64(time.Second) {
+			t.Errorf("a busy delete re-issued %v after the last answer, under the 1 s interval", time.Duration(o.inv.MonoNs-prev))
+		}
+		prev = o.comp.MonoNs
+		if o.comp.Outcome == tr.OutcomeOK {
+			prev = 0
+		}
+	}
+	s := drainSummaries(t, p)[0]
+	if churnNum(t, s, "retry_interval_seconds") != 1 || churnNum(t, s, "budget_spent") != 0 {
+		t.Errorf("drain_summary %v", s)
+	}
+}
+
+// retry_interval belongs to the drain, at least 1 s, at most the cap:
+// below, malformed, above, or on a load is refused, recording nothing.
+func TestSnapshotChurnDrainRetryIntervalRefusals(t *testing.T) {
+	f := &churnFake{latency: time.Millisecond}
+	actx, p := churnCtx(t, f)
+	if _, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1", "duration": "20ms", "inflight": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	from := actx.History.NextSeq()
+	for name, params := range map[string]map[string]string{
+		"below 1 s":   {"mode": "drain", "step": "1x", "volumes": "v1", "retry_interval": "500ms"},
+		"malformed":   {"mode": "drain", "step": "1x", "volumes": "v1", "retry_interval": "soon"},
+		"above cap":   {"mode": "drain", "step": "1x", "volumes": "v1", "retry_interval": "10m"},
+		"on the load": {"step": "1x", "volumes": "v1", "duration": "20ms", "inflight": "1", "retry_interval": "2s"},
+	} {
+		if _, err := churnRun(t, actx, params); err == nil {
+			t.Errorf("%s: accepted %v", name, params)
+		}
+	}
+	_ = actx.History.Close()
+	for _, r := range historyRecords(t, p) {
+		if r.Seq >= from && r.Kind != tr.HistoryEnd {
+			t.Fatalf("a refused drain recorded %+v", r)
+		}
+	}
+}
+
+// A create that answered unknown may exist on the holder: the drain
+// deletes it by name too. A delete answering not_found settles the name
+// (counted under its code, never re-issued). Each volume's first delete
+// after the anchor is a snapshot known to exist (a leftover whose create
+// answered ok, or the check create when there is none), so a not_found
+// never stands as the judge's L4 evidence ("neither ok nor busy" there is
+// UNKNOWN).
+func TestSnapshotChurnDrainDeletesUnknownCreatesKnownOkFirst(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		okEvery int // a create answers ok when its count is a multiple; 0: never
+	}{{"mixed leftovers", 2}, {"only unknown creates", 0}} {
+		var draining atomic.Bool
+		var mu sync.Mutex
+		createAns := map[string]string{}
+		creates := 0
+		f := &churnFake{latency: time.Millisecond, answer: func(verb, name string, n int) (string, string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if verb == "snapshot" {
+				if draining.Load() {
+					createAns[name] = tr.OutcomeOK
+					return tr.OutcomeOK, ""
+				}
+				creates++
+				if c.okEvery > 0 && creates%c.okEvery == 0 {
+					createAns[name] = tr.OutcomeOK
+					return tr.OutcomeOK, ""
+				}
+				createAns[name] = tr.OutcomeUnknown
+				return tr.OutcomeUnknown, ""
+			}
+			if !draining.Load() {
+				return tr.OutcomeUnknown, ""
+			}
+			// Of the unknown creates, every other one never landed.
+			if createAns[name] == tr.OutcomeUnknown && len(name)%2 == 0 {
+				return tr.OutcomeRefused, "not_found"
+			}
+			return tr.OutcomeOK, ""
+		}}
+		actx, p := churnCtx(t, f)
+		if _, err := churnRun(t, actx, map[string]string{"step": "1x", "volumes": "v1 tgt", "duration": "60ms", "inflight": "1"}); err != nil {
+			t.Fatal(err)
+		}
+		draining.Store(true)
+		anchor := actx.History.NextSeq()
+		if _, err := churnRun(t, actx, map[string]string{"mode": "drain", "step": "1x", "volumes": "v1 tgt"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = actx.History.Close()
+		ops := churnOps(t, p)
+		unknownLeft := map[string]map[string]bool{}
+		for _, o := range ops {
+			if o.inv.Seq < anchor && o.inv.Verb == "snapshot" && o.comp.Outcome == tr.OutcomeUnknown {
+				if unknownLeft[o.inv.Volume] == nil {
+					unknownLeft[o.inv.Volume] = map[string]bool{}
+				}
+				unknownLeft[o.inv.Volume][nameOf(o.inv)] = true
+			}
+		}
+		notFound := 0
+		for _, vol := range []string{"v1", "tgt"} {
+			if len(unknownLeft[vol]) == 0 {
+				t.Fatalf("%s: %s made no unknown create", c.name, vol)
+			}
+			firstDel := ""
+			deleted := map[string]int{}
+			for _, o := range ops {
+				if o.inv.Seq < anchor || o.inv.Volume != vol || o.inv.Verb != "snapshot_delete" {
+					continue
+				}
+				n := nameOf(o.inv)
+				if firstDel == "" {
+					firstDel = n
+				}
+				deleted[n]++
+				if codeOfRec(o.comp) == "not_found" {
+					notFound++
+				}
+			}
+			mu.Lock()
+			firstAns := createAns[firstDel]
+			mu.Unlock()
+			if firstAns != tr.OutcomeOK {
+				t.Errorf("%s, %s: the first delete after the anchor names %q, whose create answered %q", c.name, vol, firstDel, firstAns)
+			}
+			for n := range unknownLeft[vol] {
+				if deleted[n] != 1 {
+					t.Errorf("%s, %s: unknown create %q deleted %d times, want once", c.name, vol, n, deleted[n])
+				}
+			}
+			if got := intentLikeTheJudge(ops, vol, anchor); got != "ok" {
+				t.Errorf("%s, %s as the judge reads it: %s", c.name, vol, got)
+			}
+		}
+		if notFound == 0 {
+			t.Fatalf("%s: no not_found answer seeded", c.name)
+		}
+		s := drainSummaries(t, p)[0]
+		sum := 0.0
+		pv, _ := s["per_volume"].(map[string]any)
+		for _, vol := range []string{"v1", "tgt"} {
+			v, _ := pv[vol].(map[string]any)
+			d, _ := v["deletes"].(map[string]any)
+			n, _ := d["refused/not_found"].(float64)
+			sum += n
+			if churnNum(t, v, "unknown_creates") != float64(len(unknownLeft[vol])) {
+				t.Errorf("%s, %s: unknown_creates %v, want %d", c.name, vol, v["unknown_creates"], len(unknownLeft[vol]))
+			}
+		}
+		if sum != float64(notFound) || churnNum(t, s, "budget_spent") != 0 {
+			t.Errorf("%s: drain_summary not_found %v (history %d), budget_spent %v", c.name, sum, notFound, s["budget_spent"])
+		}
+		cf, _ := s["created_for_check"].([]any)
+		if c.okEvery == 0 && len(cf) != 2 || c.okEvery != 0 && len(cf) != 0 {
+			t.Errorf("%s: created_for_check %v", c.name, cf)
 		}
 	}
 }
