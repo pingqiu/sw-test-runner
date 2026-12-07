@@ -194,7 +194,10 @@ code is 0 only when every checker passes.
       restart's completion + master_barrier) + start wait, or it is a
       violation (unit_restart_findings); master_barrier is the one of the
       cluster's format level at that restart (level 1 50 s, level 0 65 s;
-      with no level shown a verdict both levels give, else UNKNOWN). An
+      with no level shown a verdict both levels give, else UNKNOWN). A
+      unit_restart whose record shows its launch begun more than
+      UNIT_LAUNCH_ALLOWANCE_S after its due time (exit + RestartSec) is the
+      runner's lateness, coverage (unit_restart_runner_late), not timed. An
       UPPER bound only: returning
       earlier is never judged (a lease the master still holds is renewed at
       once). Unknowns: a resolution point is a `healthy`
@@ -816,7 +819,7 @@ KIND_NAMES = ('violation', 'coverage', 'note')
 # The cases this module names; checks.json must give each its kind.
 CASES = ('not_exercised', 'context', 'unread_write', 'deleted_unobserved', 'unknown_unobserved', 'unknown_unplaced',
          'kill_restart_unhealthy', 'kill_restart_failed', 'kill_unrecovered_in_history', 'incomplete_history',
-         'stall_harness', 'stall_product', 'restart_harness_ended')
+         'stall_harness', 'stall_product', 'restart_harness_ended', 'unit_restart_runner_late')
 FINDING_KINDS = {}   # case -> kind (checks.json finding_kinds), set by load_product
 
 
@@ -2606,6 +2609,12 @@ def recovery_findings(recs, ops_, healthy):
     return f, notes, timed
 
 
+# The runner's own allowance between a unit restart's due time (its exit +
+# RestartSec) and the start of its launch (unit_restart launch_ts - due_ts):
+# scheduling slack of the runner's unit emulation, not a product bound.
+UNIT_LAUNCH_ALLOWANCE_S = 2
+
+
 def unit_restart_findings(recs, healthy, undecided=None):
     """A holder the unit started again after a master outage, on the
     history's one clock, in the page's own terms: a re-grant comes at most
@@ -2618,7 +2627,13 @@ def unit_restart_findings(recs, healthy, undecided=None):
     judged, and this rule has no lower-bound check. A unit restart with no
     healthy record showing it serving and none past the bound is a
     coverage finding (kill_unrecovered_in_history): the recovery is not
-    observed, so C6 FAILs (coverage), never PASS. For each unit_restart record
+    observed, so C6 FAILs (coverage), never PASS. A record that carries
+    exit_ts, due_ts and launch_ts (the history's clock, ns) takes its exit
+    from exit_ts, and when its launch began more than
+    UNIT_LAUNCH_ALLOWANCE_S after due_ts (the exit + RestartSec) the
+    lateness is the runner's (its unit emulation), not the product's: a
+    coverage finding (unit_restart_runner_late), and that restart is not
+    timed; so C6 FAILs (coverage), never PASS on it. For each unit_restart record
     after a recorded master outage (an ok kill of the master invoked before
     the record, and its next ok restart completed after the holder's exit),
     the bound is max(the exit + regrant, that restart's completion +
@@ -2649,6 +2664,10 @@ def unit_restart_findings(recs, healthy, undecided=None):
         if not vol or not isinstance(ago, int) or isinstance(ago, bool) or ago < 0:
             continue
         exited = r['mono_ns'] - ago * 10**6
+        times = [res.get(k) for k in ('exit_ts', 'due_ts', 'launch_ts')]
+        stamped = all(isinstance(x, int) and not isinstance(x, bool) for x in times)
+        if stamped:
+            exited = times[0]
         rest = [rc for ki, kc, ri, rc in windows if rc is not None and ki['seq'] < r['seq'] and rc['mono_ns'] > exited]
         if not rest:
             continue
@@ -2657,6 +2676,11 @@ def unit_restart_findings(recs, healthy, undecided=None):
         lv, lwhy = levels(last_rc['seq'])
         terms = level_terms('master_barrier', lv)
         name = 'unit restart seq %d %s' % (r['seq'], vol)
+        if stamped and times[2] - times[1] > UNIT_LAUNCH_ALLOWANCE_S * s:
+            f.append(Finding("%s: launched %.3f s after it was due (exit + RestartSec), past the launch allowance %g s: the runner's unit "
+                             "emulation was late, not judged as the product's" % (name, (times[2] - times[1]) / 1e9, UNIT_LAUNCH_ALLOWANCE_S),
+                             'unit_restart_runner_late'))
+            continue
         served = None
         for h in healthy:
             if h['seq'] <= r['seq']:
