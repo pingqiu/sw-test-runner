@@ -880,12 +880,26 @@ def c0(recs):
     accepted only on a cut-off host: its args.host is the host of a
     net_cut fault (fault_key "net_cut:<host>") and its invocation lies
     inside that fault's proven window (after the ok fault_apply's
-    completion, before the fault_restore's invocation); anywhere else the
-    declaration is the finding ("not_ok declared outside a cut-off host's
-    fence"). Inside, it is judged by that declaration: an ok answer is the
-    finding, an unknown or a refusal is the declared outcome (not an
-    unresolved one; a write's unknown is still placed by C6 and its data
-    judged by C1; NH and FM judge an ok past the fence too).
+    completion, before the ok completion of its fault_restore: the heal
+    proven); anywhere else the declaration is the finding ("not_ok declared
+    outside a cut-off host's fence"). Inside, it is judged by that
+    declaration: an ok answer is the finding, an unknown or a refusal is
+    the declared outcome (not an unresolved one; a write's unknown is still
+    placed by C6 and its data judged by C1; NH and FM judge an ok past the
+    fence too).
+    An I/O to a cut volume declared recovering (args.expect ==
+    "recovering", the probe series' after the heal) may answer anything:
+    an ok is its first ok; a refusal or an unknown is accepted only when the
+    history itself shows the volume still recovering: its invocation lies
+    inside [the heal proven, the heal proven + net_cut recovering_seconds]
+    (the heal: the ok completion of the fault_restore of a net_cut whose
+    volumes name it) and no ok answer on that volume completed between the
+    heal and the invocation; otherwise the declaration is the finding
+    ("recovering declared outside a cut volume's recovery"). Accepting it
+    takes nothing from C1 or C6: an unknown write declared so may have been
+    applied (a new holder applies it and the answer is lost), so it stays in
+    C6's resolution and C1 admits its old and its new value (as for every
+    unknown write: neither reads args.expect).
     No outcome stays UNRESOLVED: an unknown completion that C6's resolution
     resolves (resolve_unknown, the same function: placed took effect or
     did not, or settled) passes; one unresolved, in a third state,
@@ -893,8 +907,10 @@ def c0(recs):
     f, judged = [], 0   # judged: operations (requests, by their last attempt) with a known or resolved outcome checked
     env = []   # a stalled master restart stopped by something the history does not name: unknown environment
     declared_not_ok = []   # (invoke, complete) of the steps declared expect not_ok
+    declared_recovering = []   # (invoke, complete) of the steps declared expect recovering
     ops_ = operations(recs)
     cut_windows = net_cut_windows(ops_)
+    heals = net_cut_heals(ops_)
     if not ops_:
         return verdict([Coverage('no operation in the history: nothing was exercised')])
     earlier = superseded(recs)
@@ -930,8 +946,11 @@ def c0(recs):
             continue
         expected = (inv.get('args') or {}).get('expect') == 'refused'
         not_ok = (inv.get('args') or {}).get('expect') == 'not_ok'
+        recovering = (inv.get('args') or {}).get('expect') == 'recovering'
         if not_ok:
             declared_not_ok.append((inv, comp))
+        if recovering:
+            declared_recovering.append((inv, comp))
         if comp is None:
             f.append('no completion: ' + name)
         elif not_ok and not in_cut_window(inv, cut_windows):
@@ -941,6 +960,12 @@ def c0(recs):
                 f.append('declared not ok (expect not_ok) answered ok: ' + name)
             elif comp['outcome'] == 'unknown':
                 judged += 1   # the declared outcome: no answer, not an unresolved one
+        elif recovering and comp['outcome'] != 'ok':
+            why = not_recovering(inv, ops_, heals)
+            if why:
+                f.append("recovering declared outside a cut volume's recovery: %s: %s" % (name, why))
+            elif comp['outcome'] == 'unknown':
+                judged += 1   # the declared outcome: no answer yet; a write's stays C6's to place and C1's to judge
         elif comp['outcome'] == 'unknown' and inv['verb'] == 'kill' and (inv.get('args') or {}).get('during') in ('start', 'cut') \
                 and (comp.get('result') or {}).get('not_exercised') is True:
             # An upgrade kill whose observation missed (start or cut):
@@ -999,6 +1024,10 @@ def c0(recs):
         excused = sum(1 for _, c in declared_not_ok if c is not None and c['outcome'] != 'ok')
         notok_notes.append(Note('declared not ok: %d (%s); answers excused: %d' % (
             len(declared_not_ok), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_not_ok), excused)))
+    if declared_recovering:
+        excused = sum(1 for i, c in declared_recovering if c is not None and c['outcome'] != 'ok' and not not_recovering(i, ops_, heals))
+        notok_notes.append(Note('declared recovering: %d (%s); answers excused: %d' % (
+            len(declared_recovering), ', '.join('seq %d %s %s' % (i['seq'], i['verb'], i.get('volume', '')) for i, _ in declared_recovering), excused)))
     if env and not f:
         return {'verdict': 'UNKNOWN', 'findings': env + notok_notes, 'judged': judged}
     # Beside other findings an unknown environment stays what it is: not a
@@ -1010,19 +1039,59 @@ def c0(recs):
 
 def net_cut_windows(ops_):
     """The proven cut windows of the history: (host, start, end), start the
-    seq of an ok net_cut fault_apply's completion, end the seq of the
-    fault_restore's invocation of the same key (None while none came)."""
+    seq of an ok net_cut fault_apply's completion, end the seq of the ok
+    completion of the fault_restore of the same key (the heal proven; None
+    while none came: a restore that did not complete ok leaves the cut
+    open)."""
+    return [(w['host'], w['start'], w['heal_seq']) for w in _net_cuts(ops_)]
+
+
+def _net_cuts(ops_):
+    """Each proven net cut: its host, volumes (args.cut_set, else
+    args.volumes), the seq of its proof, and its heal's ok completion (seq
+    and mono_ns; None while none came)."""
     out, open_ = [], {}
     for inv, comp in ops_:
-        key = str((inv.get('args') or {}).get('fault_key') or '')
+        args = inv.get('args') or {}
+        key = str(args.get('fault_key') or '')
         if not key.startswith('net_cut:'):
             continue
         if inv['verb'] == 'fault_apply' and comp is not None and comp['outcome'] == 'ok':
-            open_[key] = len(out)
-            out.append([key[len('net_cut:'):], comp['seq'], None])
-        elif inv['verb'] == 'fault_restore' and key in open_:
-            out[open_.pop(key)][2] = inv['seq']
-    return [tuple(w) for w in out]
+            vols = str(args.get('cut_set') or '').split() or str(args.get('volumes') or '').split()
+            open_[key] = {'host': key[len('net_cut:'):], 'volumes': set(vols), 'start': comp['seq'], 'heal_seq': None, 'heal_ns': None}
+            out.append(open_[key])
+        elif inv['verb'] == 'fault_restore' and key in open_ and comp is not None and comp['outcome'] == 'ok':
+            w = open_.pop(key)
+            w['heal_seq'], w['heal_ns'] = comp['seq'], comp['mono_ns']
+    return out
+
+
+def net_cut_heals(ops_):
+    """The healed cuts of the history (_net_cuts with a heal)."""
+    return [w for w in _net_cuts(ops_) if w['heal_seq'] is not None]
+
+
+def not_recovering(inv, ops_, heals):
+    """Why a step declared recovering is not in its volume's recovery, from
+    the history alone; '' when it is: a heal of a cut naming its volume
+    completed ok before it, it was invoked at most net_cut
+    recovering_seconds after that heal, and no ok answer on the volume
+    completed between them."""
+    bound = (NET_CUT or {}).get('recovering_seconds')
+    if not isinstance(bound, (int, float)) or isinstance(bound, bool) or bound <= 0 or not (NET_CUT or {}).get('recovering_cite'):
+        return 'checks.json net_cut states no cited recovering_seconds'
+    vol = inv.get('volume')
+    mine = [w for w in heals if vol in w['volumes'] and w['heal_seq'] < inv['seq']]
+    if not mine:
+        return 'no proven heal of a cut naming %s before it' % vol
+    w = mine[-1]
+    late = (inv['mono_ns'] - w['heal_ns']) / 1e9
+    if late > bound:
+        return 'invoked %.3f s after the heal seq %d, past recovering_seconds %g' % (late, w['heal_seq'], bound)
+    for i, c in ops_:
+        if i.get('volume') == vol and c is not None and c['outcome'] == 'ok' and w['heal_seq'] < c['seq'] < inv['seq']:
+            return 'an ok answer on %s (seq %d) completed after the heal seq %d and before it' % (vol, c['seq'], w['heal_seq'])
+    return ''
 
 
 def in_cut_window(inv, windows):

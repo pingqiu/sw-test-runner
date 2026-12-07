@@ -1324,6 +1324,10 @@ class FencedProbeDeclaration(unittest.TestCase):
         recs = self.history('unknown')
         self.assertEqual(self.c0(recs)['verdict'], 'PASS', self.c0(recs))
 
+    def test_c0s_recovering_bound_is_the_judges_l4_bound(self):
+        # checks.json net_cut recovering_seconds cites RECOVERY_S; they move together
+        self.assertEqual(oj.hc.NET_CUT['recovering_seconds'], oj.RECOVERY_S)
+
     def test_red_b_the_same_refusal_undeclared_fails_c0(self):
         v = self.c0(self.history('refused', declare=False))
         self.assertEqual(v['verdict'], 'FAIL', v)
