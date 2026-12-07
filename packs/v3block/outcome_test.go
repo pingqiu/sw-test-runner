@@ -634,3 +634,23 @@ func TestQueueFullWithoutAnEmitterIsMarked(t *testing.T) {
 		t.Errorf("green control: %v", err)
 	}
 }
+
+// cut_busy from a cut is the product's admission refusal: the holder
+// answers it before admission (a manual handle limit, a live detach
+// handle, the capture lock held), deletes the handle it reserved, and the
+// CLI exits 4 only while it holds no cut id. Nothing was cut, so it
+// decodes refused, from an explicit row. The same code from a snapshot
+// has no such row and stays unknown (the red control).
+func TestCutBusyIsTheCutsAdmissionRefusal(t *testing.T) {
+	chunkCut := opPath{"cut", "ops chunk cut"}
+	busy := `{"code":"cut_busy","message":"storage: cut_busy: handles_full","retryable":true}`
+	if got, _ := chunkOutcome(chunkCut, busy, 4); got != tr.OutcomeRefused {
+		t.Errorf("cut_busy from a cut: %s, want refused", got)
+	}
+	if !outcomes.hasRow("cut", "ops chunk cut", "cut_busy", "refused") {
+		t.Error("cut_busy from a cut: no explicit refused row")
+	}
+	if got, _ := chunkOutcome(chunkSnapshot, busy, 4); got != tr.OutcomeUnknown {
+		t.Errorf("cut_busy from a snapshot: %s, want unknown", got)
+	}
+}

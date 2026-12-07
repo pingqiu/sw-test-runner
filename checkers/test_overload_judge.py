@@ -189,6 +189,15 @@ class Red(unittest.TestCase):
         self.assertTrue(isinstance(rc[0]['seq'], int) and rc[0]['row'], rc)
         self.assertEqual(judge(run_seed())['outcomes_row_contradicted'], [])
 
+    def test_a_cut_refused_cut_busy_in_the_step_is_typed(self):
+        # cut_busy is the cut's admission refusal (a handle limit, a live
+        # detach, the capture lock held): nothing is cut, a typed refusal
+        def edit(s):
+            s.op(STEP2X[0] + 50 * S, 'cut', 'v001', 100 * MS, outcome='refused',
+                 result={'code': 'cut_busy', 'detail': 'storage: cut_busy: handles_full'}, op='HolderInterface.Commit')
+        out = judge(run_seed(edit=edit))
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+
     def test_a_snapshot_delete_answering_not_found_in_the_step_is_typed(self):
         # a name absent at admission is refused not_found and nothing is
         # changed: a typed refusal, not an untyped answer
