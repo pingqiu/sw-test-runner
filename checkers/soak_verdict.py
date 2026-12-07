@@ -52,7 +52,7 @@ Validity conditions (the soak model's text, then how it is read here):
         - or when its code is one of the row's env classes (env, and any
           code named in expect) within its bound (ENV bounds):
           layout_busy / queue_full while they clear (BUSY_CODES: the same
-          volume answering busy more than BUSY_MAX_ANSWERS consecutive
+          volume and operation kind answering busy more than BUSY_MAX_ANSWERS consecutive
           times, or BUSY_MAX_S after its first busy answer, is not env:
           an L2 stuck-intent finding, FAIL if the row says so (stuck_fail),
           else UNKNOWN); remote_full until the first remote_full +
@@ -661,14 +661,19 @@ def judge_v2(rd, expectations, reasons):
                   key=lambda x: (x[0] is None, x[0] or 0, x[2] or 0))
     for t, of, cseq, outcome, code in done:
         it, verb, vol, rid = rd.v2_invokes[of]
+        # Busy state per (volume, operation kind): only snapshot and
+        # snapshot_delete answers reflect the list slot, and only a non-busy
+        # answer of the same kind clears it (I/O between busy answers on the
+        # same volume does not restart the bound).
+        key = (vol, verb)
         if code in BUSY_CODES:
-            st = busy.get(vol)
+            st = busy.get(key)
             if st is None:
-                st = busy[vol] = [0, t if t is not None else 0]
+                st = busy[key] = [0, t if t is not None else 0]
             st[0] += 1
             state = tuple(st)
         else:
-            busy.pop(vol, None)
+            busy.pop(key, None)
             state = (0, 0)
         row = rows.get(rid) if rid else None
         if row is None or row.get('proposed', True) is False:
