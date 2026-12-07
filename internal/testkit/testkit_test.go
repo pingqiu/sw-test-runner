@@ -100,3 +100,42 @@ func TestEarlyReturnSettlesWorkerBeforeFixtureCleanup(t *testing.T) {
 		t.Fatal("settled fixture was not cleaned")
 	}
 }
+func TestEarlyReturnCancelsAllWorkersBeforeJoining(t *testing.T) {
+	var tornDown bool
+	var dir string
+	t.Run("consumer depends on producer", func(t *testing.T) {
+		f := NewFixture(t)
+		dir = f.Dir()
+		producer, cancelProducer := Deadline(t, context.Background(), 2*time.Second)
+		producerDone := make(chan struct{})
+		consumer, cancelConsumer := Deadline(t, context.Background(), 2*time.Second)
+		consumerDone := make(chan struct{})
+		f.OwnWorker(cancelProducer, producerDone, 200*time.Millisecond)
+		f.OwnWorker(cancelConsumer, consumerDone, 200*time.Millisecond)
+		f.Cleanup(func() { tornDown = true })
+		go func() {
+			defer close(producerDone)
+			select {
+			case <-producer.Done():
+			}
+		}()
+		go func() {
+			defer close(consumerDone)
+			select {
+			case <-consumer.Done():
+			}
+			limit, cancel := Deadline(t, context.Background(), 2*time.Second)
+			defer cancel()
+			select {
+			case <-producerDone:
+			case <-limit.Done():
+				t.Error("producer did not stop after cancellation")
+			}
+		}()
+		// Leave before explicit joins, as an early assertion would.
+	})
+	defer os.RemoveAll(dir)
+	if !tornDown {
+		t.Fatal("dependent workers prevented fixture cleanup")
+	}
+}

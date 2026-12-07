@@ -64,6 +64,13 @@ type Fixture struct {
 	dir     string
 	stuck   atomic.Bool
 	cleanup []func()
+	workers []ownedWorker
+}
+
+type ownedWorker struct {
+	cancel context.CancelFunc
+	done   <-chan struct{}
+	grace  time.Duration
 }
 
 func NewFixture(t *testing.T) *Fixture {
@@ -74,6 +81,7 @@ func NewFixture(t *testing.T) *Fixture {
 	}
 	f := &Fixture{t: t, dir: dir}
 	t.Cleanup(func() {
+		f.settleWorkers()
 		if f.Stuck() {
 			t.Logf("stuck fixture preserved at %s", dir)
 			return
@@ -98,15 +106,23 @@ func (f *Fixture) Cleanup(fn func()) { f.cleanup = append(f.cleanup, fn) }
 // must return promptly, and the worker must close done when it stops using the
 // fixture. Settlement runs even if the test exits before it calls Join.
 func (f *Fixture) OwnWorker(cancel context.CancelFunc, done <-chan struct{}, grace time.Duration) {
-	f.t.Helper()
-	f.t.Cleanup(func() {
-		cancel()
-		ctx, stop := Deadline(f.t, context.Background(), grace)
-		defer stop()
-		if err := f.Join(ctx, done); err != nil {
+	f.workers = append(f.workers, ownedWorker{cancel: cancel, done: done, grace: grace})
+}
+
+func (f *Fixture) settleWorkers() {
+	for _, worker := range f.workers {
+		worker.cancel()
+	}
+	// Start all join budgets together, after all workers have been signaled.
+	start := time.Now()
+	for _, worker := range f.workers {
+		ctx, stop := Deadline(f.t, context.Background(), time.Until(start.Add(worker.grace)))
+		err := f.Join(ctx, worker.done)
+		stop()
+		if err != nil {
 			f.t.Errorf("settle fixture worker: %v", err)
 		}
-	})
+	}
 }
 
 // Join waits for a completion channel. Once a join fails, teardown stays disabled.
