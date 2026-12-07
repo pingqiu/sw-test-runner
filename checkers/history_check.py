@@ -2623,7 +2623,9 @@ def unit_timing(r):
     """A unit_restart record's launch timing: (None, None) with none of
     UNIT_TIMING_KEYS (a legacy record, read from exited_ms_before alone);
     ((exit_ts, due_ts, launch_ts), None) for a whole, consistent bundle;
-    (None, why) for anything else. Whole and consistent: the three keys
+    (None, why) for anything else, the record's volume and
+    exited_ms_before included (a record carrying any of the three is
+    checked whole, never skipped). Whole and consistent: the three keys
     integers (the history's clock, ns), restart_sec a non-negative number,
     due_ts = exit_ts + restart_sec (as the runner computes it), exit_ts no
     later than the record's stamp minus exited_ms_before (both read the
@@ -2635,14 +2637,19 @@ def unit_timing(r):
     present = [k for k in UNIT_TIMING_KEYS if k in res]
     if not present:
         return None, None
+    isint = lambda x: isinstance(x, int) and not isinstance(x, bool)
+    vol, ago = res.get('volume'), res.get('exited_ms_before')
+    if not isinstance(vol, str) or not vol:
+        return None, 'volume %r not a volume name' % (vol,)
+    if not isint(ago) or ago < 0:
+        return None, 'exited_ms_before %r not a non-negative integer' % (ago,)
     if len(present) < len(UNIT_TIMING_KEYS):
         return None, 'the launch timing is partial (%s without %s)' % (
             ', '.join(present), ', '.join(k for k in UNIT_TIMING_KEYS if k not in res))
-    isint = lambda x: isinstance(x, int) and not isinstance(x, bool)
     bad = [k for k in UNIT_TIMING_KEYS if not isint(res[k])]
     if bad:
         return None, '%s not an integer' % ', '.join(bad)
-    rs, ago = res.get('restart_sec'), res.get('exited_ms_before')
+    rs = res.get('restart_sec')
     if not isinstance(rs, (int, float)) or isinstance(rs, bool) or not math.isfinite(rs) or rs < 0:
         return None, 'restart_sec %r not a non-negative number' % (rs,)
     ex, du, la = (res[k] for k in UNIT_TIMING_KEYS)
@@ -2707,14 +2714,16 @@ def unit_restart_findings(recs, healthy, undecided=None):
             continue
         res = r.get('result') or {}
         vol, ago = res.get('volume'), res.get('exited_ms_before')
-        if not vol or not isinstance(ago, int) or isinstance(ago, bool) or ago < 0:
-            continue
-        exited = r['mono_ns'] - ago * 10**6
+        # A record carrying launch timing is validated whole first (its
+        # volume and exit age too): malformed is reported, never skipped.
         times, invalid = unit_timing(r)
         if invalid:
             f.append(Finding('unit restart seq %d %s: %s: the record is not evidence of when the unit relaunched it, not judged'
                              % (r['seq'], vol, invalid), 'unit_restart_timing_invalid'))
             continue
+        if not vol or not isinstance(ago, int) or isinstance(ago, bool) or ago < 0:
+            continue
+        exited = r['mono_ns'] - ago * 10**6
         stamped = times is not None
         if stamped:
             exited = times[0]
