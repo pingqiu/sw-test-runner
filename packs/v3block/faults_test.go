@@ -5,12 +5,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -764,6 +766,263 @@ func TestSuperviseWaitsRestartSecAfterTheExit(t *testing.T) {
 	}
 	if vol1(t, actx).PID != "5555" {
 		t.Error("not relaunched")
+	}
+}
+
+// slowLaunch is a fake node whose holder launch (the setsid line) takes
+// delay, and that notes when each launch was issued.
+type slowLaunch struct {
+	*fakeNode
+	delay time.Duration
+	mu    sync.Mutex
+	at    []time.Time
+}
+
+func (s *slowLaunch) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "setsid") {
+		s.mu.Lock()
+		s.at = append(s.at, time.Now())
+		s.mu.Unlock()
+		time.Sleep(s.delay)
+	}
+	return s.fakeNode.Run(ctx, cmd)
+}
+
+// Red control: N holders that exited at once are each relaunched at their
+// own exit + RestartSec, concurrently, as the unit does, not one after
+// another (a serial relaunch makes the last one late by N launch times).
+// Each unit_restart record carries the exit, due and launch times on the
+// history's clock.
+func TestSuperviseRelaunchesDueHoldersConcurrently(t *testing.T) {
+	const n = 6
+	const launch = 400 * time.Millisecond
+	const allowance = 600 * time.Millisecond
+	actx, p, e := faultSetup(t)
+	exited(t, actx)
+	base := vol1(t, actx)
+	var names []string
+	for i := 1; i <= n; i++ {
+		v := *base
+		v.Name = fmt.Sprintf("v%d", i)
+		v.Extra = maps.Clone(base.Extra)
+		saveVolume(actx, &v)
+		names = append(names, v.Name)
+	}
+	actx.Vars[specOrderVar] = strings.Join(names, " ")
+	// Every exit 4.6 s before the look, RestartSec 5 s: each is due 0.4 s
+	// after the look. Each launch fails after its setsid (no listener ever
+	// shows), so a launch costs about its setsid's delay.
+	f := &slowLaunch{fakeNode: (&fakeNode{}).
+		on("ss -Hltnp", ok("")).
+		on("setsid", ok("5555\n")).
+		on("/proc/4242", ok("absent\n")).
+		on(oldExit, exitAnswer(75, 4600*time.Millisecond)).
+		on("mkdir -p", ok("")).
+		on("/proc/5555", ok("start 200\n")).
+		on("/own.sh record", ok("")).
+		on("/status?volume=", ok(statusAt(3, true))), delay: launch}
+	start := time.Now()
+	if err := e.supervise(context.Background(), actx, f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.at) != n {
+		t.Fatalf("%d launches, want %d", len(f.at), n)
+	}
+	due := start.Add(400 * time.Millisecond)
+	for i, at := range f.at {
+		if late := at.Sub(due); late > allowance {
+			t.Errorf("launch %d issued %s after it was due (allowance %s): relaunched serially", i+1, late, allowance)
+		}
+		if at.Before(due.Add(-50 * time.Millisecond)) {
+			t.Errorf("launch %d issued %s before it was due", i+1, due.Sub(at))
+		}
+	}
+	us := unitRecords(closeRecords(t, actx, p))
+	if len(us) != n {
+		t.Fatalf("unit records %+v", us)
+	}
+	for _, r := range us {
+		ex, ok1 := r.Result["exit_ts"].(float64)
+		du, ok2 := r.Result["due_ts"].(float64)
+		la, ok3 := r.Result["launch_ts"].(float64)
+		if !ok1 || !ok2 || !ok3 {
+			t.Errorf("unit_restart without exit_ts, due_ts, launch_ts: %+v", r.Result)
+			continue
+		}
+		if d := time.Duration(du - ex); d != 5*time.Second {
+			t.Errorf("due %s after the exit, want RestartSec 5 s: %+v", d, r.Result)
+		}
+		if d := time.Duration(la - du); d < -50*time.Millisecond || d > allowance {
+			t.Errorf("launched %s after due: %+v", d, r.Result)
+		}
+		if r.Result["exited_ms_before"] == nil || r.Result["restart_sec"] == nil {
+			t.Errorf("old fields dropped: %+v", r.Result)
+		}
+	}
+}
+
+// dispatchFake is a fake node whose commands holding a slow substring take
+// that long (inside the session permit, as a slow remote command does), and
+// that notes, on the history's clock, when each holder launch (the setsid
+// line) reached it.
+type dispatchFake struct {
+	*fakeNode
+	slow   map[string]time.Duration
+	now    func() int64
+	mu     sync.Mutex
+	issued []int64
+}
+
+func (d *dispatchFake) Run(ctx context.Context, cmd string) (string, string, int, error) {
+	if strings.Contains(cmd, "setsid") {
+		d.mu.Lock()
+		d.issued = append(d.issued, d.now())
+		d.mu.Unlock()
+	}
+	for sub, delay := range d.slow {
+		if strings.Contains(cmd, sub) {
+			time.Sleep(delay)
+		}
+	}
+	return d.fakeNode.Run(ctx, cmd)
+}
+
+func (d *dispatchFake) RunRoot(ctx context.Context, cmd string) (string, string, int, error) {
+	return d.Run(ctx, cmd)
+}
+
+// dueHolders saves n held volumes v1..vn whose holders exited through the
+// wrapper, and returns a fake node on which each is gone, its exit 4.6 s
+// before the look (RestartSec 5 s: due 0.4 s after it), and its relaunch
+// starts 5555, which never shows its listeners (the launch ends unknown).
+func dueHolders(t *testing.T, actx *tr.ActionContext, n int, slow map[string]time.Duration) *dispatchFake {
+	t.Helper()
+	exited(t, actx)
+	base := vol1(t, actx)
+	var names []string
+	for i := 1; i <= n; i++ {
+		v := *base
+		v.Name = fmt.Sprintf("v%d", i)
+		v.Extra = maps.Clone(base.Extra)
+		saveVolume(actx, &v)
+		names = append(names, v.Name)
+	}
+	actx.Vars[specOrderVar] = strings.Join(names, " ")
+	return &dispatchFake{fakeNode: (&fakeNode{}).
+		on("ss -Hltnp", ok("")).
+		on("setsid", ok("5555\n")).
+		on("/proc/4242", ok("absent\n")).
+		on(oldExit, exitAnswer(75, 4600*time.Millisecond)).
+		on("mkdir -p", ok("")).
+		on("/proc/5555", ok("start 200\n")).
+		on("/own.sh record", ok("")).
+		on("/status?volume=", ok(statusAt(3, true))), slow: slow, now: actx.History.Now}
+}
+
+// launchStamps checks that each unit_restart record's launch_ts is the
+// moment its launch command reached the node (within eps), and returns each
+// record's launch_ts - due_ts. Records and launches pair in time order (on
+// one line, the sorted pairing is the closest one).
+func launchStamps(t *testing.T, recs []tr.HistoryRecord, issued []int64) []time.Duration {
+	t.Helper()
+	const eps = int64(60 * time.Millisecond)
+	us := unitRecords(recs)
+	if len(us) != len(issued) {
+		t.Fatalf("%d unit records for %d launches: %+v", len(us), len(issued), us)
+	}
+	var la []int64
+	late := map[int64]time.Duration{}
+	for _, r := range us {
+		l, ok1 := r.Result["launch_ts"].(float64)
+		d, ok2 := r.Result["due_ts"].(float64)
+		if !ok1 || !ok2 {
+			t.Fatalf("unit_restart without due_ts, launch_ts: %+v", r.Result)
+		}
+		la = append(la, int64(l))
+		late[int64(l)] = time.Duration(int64(l) - int64(d))
+	}
+	slices.Sort(la)
+	is := slices.Clone(issued)
+	slices.Sort(is)
+	var out []time.Duration
+	for i := range la {
+		if diff := la[i] - is[i]; diff < -eps || diff > eps {
+			t.Errorf("launch_ts %s, the launch reached the node at %s: the stamp is %s off the dispatch",
+				time.Duration(la[i]), time.Duration(is[i]), time.Duration(diff))
+		}
+		out = append(out, late[la[i]])
+	}
+	return out
+}
+
+// Red control: launch_ts is the launch command's dispatch, after the launch's
+// preparation (the listener check, the mkdir), not the entry into the launch:
+// a slow preparation that delays the real launch past the allowance shows
+// as the runner's lateness (launch_ts - due_ts), never as on time.
+func TestSuperviseStampsTheLaunchAfterASlowPreparation(t *testing.T) {
+	const prep = 2500 * time.Millisecond
+	actx, p, e := faultSetup(t)
+	f := dueHolders(t, actx, 1, map[string]time.Duration{"mkdir -p": prep})
+	if err := e.supervise(context.Background(), actx, f); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range launchStamps(t, closeRecords(t, actx, p), f.issued) {
+		if d < prep-100*time.Millisecond {
+			t.Errorf("launched %s after due by the record, but the preparation alone took %s", d, prep)
+		}
+	}
+}
+
+// Red control: with more due holders than session permits, a launch that
+// waits for a permit is stamped when it is dispatched, after the permit:
+// nine holders on six permits, each preparation 1 s, so at least three
+// launches wait about a second for a permit and show it.
+func TestSuperviseStampsTheLaunchAfterTheSessionPermit(t *testing.T) {
+	const n = 9
+	const prep = time.Second
+	if n <= superviseSessions {
+		t.Fatalf("%d holders do not saturate %d permits", n, superviseSessions)
+	}
+	actx, p, e := faultSetup(t)
+	f := dueHolders(t, actx, n, map[string]time.Duration{"mkdir -p": prep})
+	if err := e.supervise(context.Background(), actx, f); err != nil {
+		t.Fatal(err)
+	}
+	waited := 0
+	for _, d := range launchStamps(t, closeRecords(t, actx, p), f.issued) {
+		if d >= 2*prep-200*time.Millisecond {
+			waited++
+		}
+	}
+	if waited < n-superviseSessions {
+		t.Errorf("%d launches show the permit wait (preparation %s, then a permit), want at least %d", waited, prep, n-superviseSessions)
+	}
+}
+
+// Red control: a malformed or missing volume later in the spec order is
+// found before any holder is relaunched: no launch runs without its
+// unit_restart record (and the replacement identity saved).
+func TestSuperviseLaunchesNothingUnrecordedOnAnEnumerationError(t *testing.T) {
+	for name, bad := range map[string]func(actx *tr.ActionContext){
+		"malformed": func(actx *tr.ActionContext) { actx.Vars[volVar("v2")] = "{" },
+		"missing":   func(actx *tr.ActionContext) { delete(actx.Vars, volVar("v2")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			actx, p, e := faultSetup(t)
+			f := dueHolders(t, actx, 2, nil)
+			f.fakeNode.rules[3] = fakeRule{match: oldExit, answers: []fakeAnswer{exitAnswer(75, 10*time.Second)}}
+			bad(actx)
+			if err := e.supervise(context.Background(), actx, f); err == nil {
+				t.Fatal("no error for the bad volume v2")
+			}
+			us := unitRecords(closeRecords(t, actx, p))
+			if len(f.issued) != len(us) {
+				t.Errorf("%d launches, %d unit_restart records: a launch went unrecorded", len(f.issued), len(us))
+			}
+			if v := vol1(t, actx); len(f.issued) > 0 && v.PID != "5555" {
+				t.Errorf("v1 relaunched but its new identity not saved: %+v", v)
+			}
+		})
 	}
 }
 

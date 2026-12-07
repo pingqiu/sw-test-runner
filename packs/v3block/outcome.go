@@ -69,6 +69,11 @@ type outcomeRow struct {
 	// product_gaps). Once the phrase's pinned_by is set it counts, with no
 	// other edit.
 	PendingPin bool `json:"pending_pin,omitempty"`
+	// NoEmitter, on an unknown row, says the product has no line that emits
+	// this code for this call at the pin, with the code lines that show it:
+	// an answer there is a finding to report, never a known environment
+	// answer. It does not change how the row decides.
+	NoEmitter string `json:"no_emitter,omitempty"`
 	// effective is the outcome the row decides with (set at load).
 	effective string
 }
@@ -234,6 +239,9 @@ func loadOutcomes(b []byte) (outcomeTable, error) {
 		t.Rows[i].effective = r.Outcome
 		if r.PendingPin && r.Outcome != "refused_effect" {
 			return t, fmt.Errorf("%s: pending_pin marks a refused_effect row only", at)
+		}
+		if r.NoEmitter != "" && (r.Outcome != "unknown" || !strings.Contains(r.NoEmitter, ".go:")) {
+			return t, fmt.Errorf("%s: no_emitter marks an unknown row only, with the code lines that show no emitter", at)
 		}
 		if r.Effect == nil {
 			continue

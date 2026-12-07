@@ -259,6 +259,12 @@ func pickDurableHeadLSN(answer, volume string) (uint64, string, string) {
 // accepts it only inside a proven cut of that host.
 const ExpectNotOK = "not_ok"
 
+// ExpectRowParam names the rule row a generated operation's expected outcome
+// class comes from (the pack's expectation table). It is carried into the
+// operation's invoke args as it is, next to expect, so the verdict reads the
+// expectation from the history; the typed action never judges by it.
+const ExpectRowParam = "expect_row"
+
 // Pause waits d, or less when ctx ends; false when ctx has ended.
 func Pause(ctx context.Context, d time.Duration) bool {
 	select {
