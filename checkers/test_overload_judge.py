@@ -419,6 +419,9 @@ def capacity_seed(cut_after=None, add_at=ADD_AT, store_full=True, end=None):
         if store_full:
             s.observe(405 * S, 'resource_sample', {'kind': 'store', 'tick': 1, 'max_volumes': 2, 'free_volumes': 0, 'writable_volumes': 0,
                                                    'used_bytes': 1, 'disk_free_bytes': 1, 'state': 'active'})
+        # the baseline's ok cuts: the 2x cut latency has a p99 to compare to
+        for j in range(100):
+            s.op(BASE[0] + S + j * 2 * S + S // 4, 'cut', VOLS[j % 2], 100 * MS, op='HolderInterface.Commit')
         s.op(add_at, 'store_add', '', 2 * S, result={'pid': '900', 'start': '7'}, args={'name': 'weed-volume-2'}, op='Env.StoreAdd')
         for k, v in enumerate(VOLS):
             got = [(5 + k, 'ok', None)] if cut_after is None else cut_after(v)
@@ -454,9 +457,17 @@ class Capacity(unittest.TestCase):
         self.assertEqual(out['lines']['L4']['verdict'], 'PASS', out['lines']['L4'])
 
     def test_red_a_volume_whose_next_ok_cut_is_past_60_s_fails(self):
-        out = capacity(capacity_seed(cut_after=lambda v: [(75, 'ok', None)] if v == 'v002' else [(5, 'ok', None)]))
+        # v002's cuts inside the window answer remote_full; its first ok at 75 s
+        def after(v):
+            return [(5, 'unknown', 'remote_full'), (30, 'unknown', 'remote_full'), (75, 'ok', None)] if v == 'v002' else [(5, 'ok', None)]
+        out = capacity(capacity_seed(cut_after=after))
         self.assertEqual(out['lines']['L4']['verdict'], 'FAIL', out['lines']['L4'])
         self.assertTrue(any('cut of v002' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
+    def test_a_volume_whose_first_cut_after_the_add_is_past_60_s_is_unknown(self):
+        # no cut tried inside the window: recovery not shown either way
+        out = capacity(capacity_seed(cut_after=lambda v: [(75, 'ok', None)] if v == 'v002' else [(5, 'ok', None)]))
+        self.assertEqual(out['lines']['L4']['verdict'], 'UNKNOWN', out['lines']['L4'])
 
     def test_a_volume_with_no_cut_after_the_add_is_unknown(self):
         out = capacity(capacity_seed(cut_after=lambda v: None if v == 'v002' else [(5, 'ok', None)]))

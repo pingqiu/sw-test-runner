@@ -3,6 +3,12 @@ judged from the run's history alone.
 
 python3 -I overload_judge.py HISTORY.jsonl --step 2x --budgets BUDGETS.json
     [--baseline-history H] [--recovery-from VERB] [--product DIR]
+    [--cell snapshot|capacity]
+
+The cell (default snapshot, the L-8 snapshot storm) names what L4's second
+half reads: snapshot, the delete intent (below); capacity (the L-7 capacity
+storm, recovery measured from the store add: --recovery-from store_add),
+each volume's next cut, and the U5 line.
 
 Every line answers PASS, FAIL or UNKNOWN; UNKNOWN is never a PASS. The step
 is FAIL when a line FAILs, else UNKNOWN when a line is UNKNOWN, else PASS.
@@ -70,6 +76,17 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       ends the run. Only runs that start in the step count. Each volume and
       verb's longest run is recorded, and a run no later answer ends is
       recorded as not shown to clear.
+  L4 (capacity cell)  in place of the intent: each volume's load cuts (verb
+      cut, not probes) invoked after the anchor: one answers ok within
+      RECOVERY_S of the anchor (a cut answering remote_full before it is
+      allowed: the capacity can take a moment to show), else FAIL; no cut
+      of the volume invoked within RECOVERY_S of the anchor is UNKNOWN.
+  U5 (capacity cell)  the fill, the hold and the recovery finish within
+      U5_WINDOW_S of the first full answer (the first cut answering
+      remote_full, or the first store sample with no writable volume, at
+      or after the step's start): L4's window ending later is UNKNOWN
+      (environment: U5), not FAIL; no full answer in the step is UNKNOWN
+      (the store did not fill: the cell did not run).
   COVERAGE  a probe gap (per volume and kind) or a resource sample gap above
       GAP_FACTOR x its every, from the step's start to the end of L4's
       window, is UNKNOWN.
@@ -109,6 +126,9 @@ import sys
 PASS, FAIL, UNKNOWN = 'PASS', 'FAIL', 'UNKNOWN'
 LINES = ('L1', 'L2', 'L3', 'L4', 'COVERAGE')
 STEPS = ('baseline', '1x', '2x')
+CELLS = ('snapshot', 'capacity')
+U5_WINDOW_S = 900            # the capacity cell's window after the first full answer
+FULL_CODE = 'remote_full'    # a cut's typed answer when the store has no writable volume
 BASELINE_STEP = 'baseline'
 LATENCY_STEP = '2x'          # the latency bound applies at 2x only
 LATENCY_RATIO = 10           # 2x p99 at most 10 x the baseline p99, per kind
@@ -520,7 +540,46 @@ def anchor_of(recs, lo, hi, recovery_from):
     return None, 'no ok %s in or after the step' % recovery_from
 
 
-def l4(recs, lo, hi, recovery_from, series):
+def cut_recovery(recs, anchor, w, what, vols):
+    """The capacity cell's L4 second half: each volume's next ok cut."""
+    fails, unknowns, notes = [], [], []
+    for vol in vols:
+        cuts = [(i, c) for i, c in product_ops(recs) if i['verb'] == 'cut' and i['volume'] == vol and not is_probe(i)
+                and i['mono_ns'] > anchor]
+        ok = next(((i, c) for i, c in cuts if c is not None and c['outcome'] == 'ok'), None)
+        if ok is not None and ok[1]['mono_ns'] <= w:
+            notes.append('cut of %s ok %.1f s after %s (seq %d)' % (vol, (ok[1]['mono_ns'] - anchor) / 1e9, what, ok[1]['seq']))
+            continue
+        inside = [(i, c) for i, c in cuts if i['mono_ns'] <= w]
+        if not inside:
+            unknowns.append('recovery: no cut of %s invoked within %d s of %s' % (vol, RECOVERY_S, what))
+            continue
+        answers = ', '.join('%s%s' % (c['outcome'] if c else 'nothing', '/' + code_of(c) if c is not None and code_of(c) else '')
+                            for _, c in inside[:5])
+        fails.append('recovery: no cut of %s answered ok within %d s of %s (answers: %s)' % (vol, RECOVERY_S, what, answers))
+    return fails, unknowns, notes
+
+
+def u5(recs, lo, w):
+    """The capacity cell's window after the first full answer."""
+    full = [c['mono_ns'] for i, c in product_ops(recs)
+            if i['verb'] == 'cut' and c is not None and code_of(c) == FULL_CODE and c['mono_ns'] >= lo]
+    full += [r['mono_ns'] for r in recs if r['kind'] == 'observe' and r.get('verb') == 'resource_sample' and r['mono_ns'] >= lo
+             and (r.get('result') or {}).get('kind') == 'store' and (r.get('result') or {}).get('writable_volumes') == 0]
+    if not full:
+        return line(UNKNOWN, ['the store did not fill in the step (no cut answered %s, no store sample without a writable '
+                              'volume): the capacity cell did not run' % FULL_CODE])
+    first = min(full)
+    if w is None:
+        return line(UNKNOWN, ['no recovery window (L4 has no anchor): the U5 window is not judged'])
+    span = (w - first) / 1e9
+    if span > U5_WINDOW_S:
+        return line(UNKNOWN, ['U5: L4\'s window ends %.0f s after the first full answer, past %d s (environment: U5), not judged'
+                              % (span, U5_WINDOW_S)])
+    return line(PASS, ['L4\'s window ends %.0f s after the first full answer, within %d s' % (span, U5_WINDOW_S)])
+
+
+def l4(recs, lo, hi, recovery_from, series, cell='snapshot'):
     fails, unknowns, notes = [], [], []
     anchor, what = anchor_of(recs, lo, hi, recovery_from)
     if anchor is None:
@@ -548,6 +607,10 @@ def l4(recs, lo, hi, recovery_from, series):
                     fails.append('recovery of %s %s: probes not ok after the first ok, within %d s: seqs %s' % (vol, verb, RECOVERY_S, bad[:5]))
                 else:
                     notes.append('%s %s ok %.1f s after %s' % (vol, verb, (after[first][1]['mono_ns'] - anchor) / 1e9, what))
+    if cell == 'capacity':
+        vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'cut'})
+        f, u, n = cut_recovery(recs, anchor, w, what, vols)
+        return combine(fails + f, unknowns + u, notes + n), w
     # no intent left
     vols = series[1] if series else sorted({i['volume'] for i, _ in product_ops(recs) if i['verb'] == 'snapshot_delete'})
     for vol in vols:
@@ -649,14 +712,17 @@ def busy(recs, lo, hi):
 
 # --- the judge ---------------------------------------------------------------
 
-def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety):
+def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product_dir=None, safety=run_safety, cell='snapshot'):
     if step not in STEPS:
         raise ValueError('step %r: one of %s' % (step, ', '.join(STEPS)))
+    if cell not in CELLS:
+        raise ValueError('cell %r: one of %s' % (cell, ', '.join(CELLS)))
+    names = LINES[1:] + (('U5',) if cell == 'capacity' else ())
     missing = [k for k in BUDGET_KEYS if k not in budgets]
     if missing:
         raise ValueError('budgets lack: ' + ', '.join(missing))
     product_dir = product_dir or DEFAULT_PRODUCT
-    out = {'step': step, 'lines': {}, 'observations': {}, 'outcomes_row_contradicted': []}
+    out = {'step': step, 'cell': cell, 'lines': {}, 'observations': {}, 'outcomes_row_contradicted': []}
     try:
         recs = hc.read_history(lines)
         out['lines']['L1'] = l1(recs, safety)
@@ -680,14 +746,16 @@ def judge(lines, step, budgets, baseline_lines=None, recovery_from=None, product
         out['window'] = [lo, hi]
         out['lines']['L2'] = l2(recs, lo, hi, budgets, interval)
         out['lines']['L3'] = l3(recs, lo, hi, step, rows, baseline, out['outcomes_row_contradicted'])
-        out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series)
+        out['lines']['L4'], w = l4(recs, lo, hi, recovery_from, series, cell)
+        if cell == 'capacity':
+            out['lines']['U5'] = u5(recs, lo, w)
         out['observations']['busy'] = busy(recs, lo, hi)
         out['lines']['COVERAGE'] = coverage(recs, lo, w if w is not None else hi, series, interval)
     except (Unjudged, hc.Malformed) as e:
-        for name in LINES[1:]:
+        for name in names:
             out['lines'][name] = line(UNKNOWN, ['not judged: %s' % e])
     except (KeyError, TypeError) as e:
-        for name in LINES[1:]:
+        for name in names:
             out['lines'][name] = line(UNKNOWN, ['a record without a field the judge needs: %r' % (e,)])
     out['verdict'] = worst(v['verdict'] for v in out['lines'].values())
     return out
@@ -701,6 +769,7 @@ def main(argv):
     ap.add_argument('--baseline-history', help='the baseline step\'s history, when it is not in HISTORY')
     ap.add_argument('--recovery-from', help='the verb whose first ok completion in the step starts L4\'s clock (default: the stop record)')
     ap.add_argument('--product', default=DEFAULT_PRODUCT, help='the product description directory (checks.json, outcomes.json)')
+    ap.add_argument('--cell', default='snapshot', help='snapshot (L-8, the default) or capacity (L-7: L4 on the next cut, the U5 line)')
     a = ap.parse_args(argv)
     with open(a.budgets, encoding='utf-8') as f:
         budgets = json.load(f)
@@ -712,7 +781,7 @@ def main(argv):
         with open(a.baseline_history, encoding='utf-8') as f:
             base = f.read().splitlines()
     try:
-        out = judge(lines, a.step, budgets, baseline_lines=base, recovery_from=a.recovery_from, product_dir=a.product)
+        out = judge(lines, a.step, budgets, baseline_lines=base, recovery_from=a.recovery_from, product_dir=a.product, cell=a.cell)
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 2
