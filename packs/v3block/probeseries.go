@@ -33,21 +33,44 @@ package v3block
 // volume's rounds and the series answers it after the end record.
 //
 // Around host 0's net cut (the failover cell, L-6) the series reads the
-// cut from the history before each probe of a cut volume: the ok
-// fault_apply of net_cut:host0 (its volumes: args.cut_set, else
-// args.volumes) proven at its completion, until the fault_restore of the
-// key is invoked. checks.json net_cut: a cut holder serves at most
+// cut from the history (the whole history, from its first record: a cut
+// before the series started counts too) before each probe of a cut volume: the fault_apply
+// of net_cut:host0 (its volumes: args.cut_set, else args.volumes), its
+// invocation, its ok completion (the cut proven), the ok completion of its
+// fault_restore (the heal proven) and the volume's first ok answer after
+// that. checks.json net_cut: a cut holder serves at most
 // serving_bound_seconds (20 s) after its last renewal, which lies up to one
-// renewal_interval_seconds (8.7 s) before the cut. So a probe of a cut
-// volume is issued as usual before the cut + 20 - 8.7 s; none is issued
-// from there to the cut + 20 s (the probe waits for the bound: the holder
-// may fence at any time in that band, and an undeclared refusal there is
-// C0's finding); from the cut + 20 s until the heal is invoked it declares
-// expect not_ok (on host 0: args.host, the action's not_ok_when), so C0
-// takes a refusal or no answer as the declared outcome and an ok as its
-// finding (and FENCE's), with io_seconds half the period so the round fits
-// its tick. After the heal is invoked the probes run as usual again. The
-// end record counts each volume's band waits and declared probes.
+// renewal_interval_seconds (8.7 s) before the cut, and the cut lies between
+// its invocation and its proof. So a probe of a cut volume is issued:
+//
+//   - as usual before the cut's invocation + 20 - 8.7 s (the band's start);
+//   - not at all from there to the cut proven + 20 s (the band: the holder
+//     may fence at any time in it, and an undeclared refusal there is C0's
+//     finding): the probe waits for the band's end;
+//   - from the cut proven + 20 s until the series sees the heal proven,
+//     declared expect not_ok (on host 0: args.host, the action's
+//     not_ok_when): C0 takes a refusal or no answer as declared, an ok as
+//     its finding (and FENCE's);
+//   - from the heal proven until the series sees the volume's first ok
+//     answer after it, and invoked no later than the heal + net_cut
+//     recovering_seconds (60 s, the judge's L4 bound) less one second (the
+//     probe's own start), declared expect recovering: C0 takes a refusal or
+//     no answer as declared only where the history shows the volume still
+//     recovering;
+//   - as usual after that.
+//
+// A declared probe's io_seconds is a quarter of the period per probe lba,
+// so a round of reads and writes that get no answer still fits half its
+// tick. COVERAGE's gap bound (2 x every) across the band: the series issues
+// one round of a cut volume just before the band starts (one second
+// before, when the regular tick would come later), so the gap there is the
+// band plus that second: (proof - invocation) + 8.7 s + 1 s, within 20 s
+// while the cut's proof takes at most 10.3 s (beyond, COVERAGE reports the
+// gap: the bound is not loosened). The pre-band round is scheduled when a
+// round ends and the cut is already invoked, so it needs a round to end
+// between the invocation and the band (every_seconds below 11.3 s; the
+// spec's 10 s). The end record counts each volume's band waits, pre-band
+// rounds and declared probes.
 
 import (
 	"context"
@@ -81,11 +104,11 @@ var (
 )
 
 // probeFence is how the series plans a cut volume's probes around its
-// fence (checks.json net_cut): the serving bound and the renewal interval
-// before it, in seconds.
+// fence and recovery (checks.json net_cut, each cited): the serving bound,
+// the renewal interval before it, and the recovery bound, in seconds.
 var probeFence, probeFenceOK = readProbeFence(checksJSON)
 
-type probeFenceFacts struct{ boundSeconds, bandSeconds float64 }
+type probeFenceFacts struct{ boundSeconds, bandSeconds, recoverSeconds float64 }
 
 func readProbeFence(checks []byte) (probeFenceFacts, bool) {
 	var c struct {
@@ -94,14 +117,62 @@ func readProbeFence(checks []byte) (probeFenceFacts, bool) {
 			ServingBoundCite       string  `json:"serving_bound_cite"`
 			RenewalIntervalSeconds float64 `json:"renewal_interval_seconds"`
 			RenewalIntervalCite    string  `json:"renewal_interval_cite"`
+			RecoveringSeconds      float64 `json:"recovering_seconds"`
+			RecoveringCite         string  `json:"recovering_cite"`
 		} `json:"net_cut"`
 	}
 	if json.Unmarshal(checks, &c) != nil {
 		return probeFenceFacts{}, false
 	}
 	n := c.NetCut
-	f := probeFenceFacts{boundSeconds: n.ServingBoundSeconds, bandSeconds: n.RenewalIntervalSeconds}
-	return f, n.ServingBoundCite != "" && n.RenewalIntervalCite != "" && f.bandSeconds > 0 && f.bandSeconds < f.boundSeconds
+	f := probeFenceFacts{boundSeconds: n.ServingBoundSeconds, bandSeconds: n.RenewalIntervalSeconds, recoverSeconds: n.RecoveringSeconds}
+	return f, n.ServingBoundCite != "" && n.RenewalIntervalCite != "" && n.RecoveringCite != "" &&
+		f.bandSeconds > 0 && f.bandSeconds < f.boundSeconds && f.recoverSeconds > 1
+}
+
+// probeIOCap is the longest io_seconds the typed read and write take (each
+// action's io.runner_deadline_seconds in actions.json, the within_param's
+// upper limit: declared/device.go refuses more); 0 when unreadable.
+var probeIOCap = readProbeIOCap(actionsJSON)
+
+func readProbeIOCap(desc []byte) int {
+	var a struct {
+		Actions []struct {
+			Action string `json:"action"`
+			IO     *struct {
+				RunnerDeadlineSeconds int    `json:"runner_deadline_seconds"`
+				WithinParam           string `json:"within_param"`
+			} `json:"io"`
+		} `json:"actions"`
+	}
+	if json.Unmarshal(desc, &a) != nil {
+		return 0
+	}
+	limit, seen := 0, 0
+	for _, x := range a.Actions {
+		if x.Action != "v3_op_read" && x.Action != "v3_op_write" {
+			continue
+		}
+		if x.IO == nil || x.IO.WithinParam != "io_seconds" || x.IO.RunnerDeadlineSeconds < 1 {
+			return 0
+		}
+		if seen == 0 || x.IO.RunnerDeadlineSeconds < limit {
+			limit = x.IO.RunnerDeadlineSeconds
+		}
+		seen++
+	}
+	if seen != 2 {
+		return 0
+	}
+	return limit
+}
+
+// declaredIOSeconds is a declared probe's io_seconds: a quarter of the
+// period per probe lba (a round of reads and writes that get no answer then
+// fits half its tick), at least 1 and at most the actions' own limit
+// (capped, the round is shorter still).
+func declaredIOSeconds(every, lbas, limit int) int {
+	return min(limit, max(1, every/(4*lbas)))
 }
 
 // probeCutKey is the cut the series plans around (the failover cell's).
@@ -111,32 +182,42 @@ const probeCutKey = "net_cut:host0"
 type probePlan int
 
 const (
-	probeAsUsual probePlan = iota // no cut of the volume, before the band, or healed
-	probeWait                     // inside the band: none issued until the bound
-	probeNotOK                    // past the bound, before the heal: declared expect not_ok
+	probeAsUsual    probePlan = iota // no cut of the volume, before the band, or recovered
+	probeWait                        // inside the band: none issued until its end
+	probeNotOK                       // past the bound, before the heal proven: declared expect not_ok
+	probeRecovering                  // after the heal proven, before the first ok: declared expect recovering
 )
 
-// probeCut is one proven cut of host 0 as the history shows it.
+// probeCut is one cut of host 0 as the history shows it.
 type probeCut struct {
-	vols   map[string]bool
-	at     int64 // the ok completion's mono_ns: the cut proven
-	healed bool  // its fault_restore was invoked
+	vols     map[string]bool
+	invSeq   uint64
+	inv      int64 // the fault_apply's invocation (mono_ns)
+	at       int64 // its ok completion: the cut proven; -1 while not completed
+	healSeq  uint64
+	healed   int64           // the fault_restore's ok completion: the heal proven; -1 while not
+	firstOK  map[string]bool // volumes with an ok answer completed after the heal
+	preBand  map[string]bool // volumes whose pre-band round ran
+	restores map[uint64]bool // fault_restore invocations of the key not completed yet
 }
 
 // cutView reads host 0's cuts from the history as it grows.
 type cutView struct {
-	mu      sync.Mutex
-	tail    historyTail
-	pending map[uint64]map[string]bool // fault_apply invoked, not completed: its volumes
-	cuts    []*probeCut
+	mu   sync.Mutex
+	tail historyTail
+	cuts []*probeCut
 }
 
+// newCutView reads the history from its FIRST record, not its end (a
+// historyTail from newHistoryTail would start at the end): a cut, heal or
+// first ok recorded before the series started still decides its probes, so
+// the series may start after a cut. The first read takes in the whole file
+// once; later reads take only what was appended.
 func newCutView(path string) (*cutView, error) {
-	t, err := newHistoryTail(path)
-	if err != nil {
+	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	return &cutView{tail: t, pending: map[uint64]map[string]bool{}}, nil
+	return &cutView{tail: historyTail{path: path}}, nil
 }
 
 func cutVolumes(args map[string]any) map[string]bool {
@@ -162,27 +243,48 @@ func (c *cutView) read() error {
 		if json.Unmarshal(l, &r) != nil {
 			continue
 		}
+		var last *probeCut
+		if len(c.cuts) > 0 {
+			last = c.cuts[len(c.cuts)-1]
+		}
 		switch {
 		case r.Kind == tr.HistoryInvoke && r.Verb == "fault_apply" && r.Args["fault_key"] == probeCutKey:
-			c.pending[r.Seq] = cutVolumes(r.Args)
-		case r.Kind == tr.HistoryComplete && c.pending[r.Of] != nil:
+			c.cuts = append(c.cuts, &probeCut{vols: cutVolumes(r.Args), invSeq: r.Seq, inv: r.MonoNs, at: -1, healed: -1,
+				firstOK: map[string]bool{}, preBand: map[string]bool{}, restores: map[uint64]bool{}})
+		case last == nil:
+		case r.Kind == tr.HistoryComplete && r.Of == last.invSeq:
 			if r.Outcome == tr.OutcomeOK {
-				c.cuts = append(c.cuts, &probeCut{vols: c.pending[r.Of], at: r.MonoNs})
+				last.at = r.MonoNs
+			} else {
+				c.cuts = c.cuts[:len(c.cuts)-1] // not proven: no cut to plan around
 			}
-			delete(c.pending, r.Of)
-		case r.Kind == tr.HistoryInvoke && r.Verb == "fault_restore" && r.Args["fault_key"] == probeCutKey:
-			for _, k := range c.cuts {
-				k.healed = true
+		case r.Kind == tr.HistoryInvoke && r.Verb == "fault_restore" && r.Args["fault_key"] == probeCutKey && last.healed < 0:
+			last.restores[r.Seq] = true
+		case r.Kind == tr.HistoryComplete && last.restores[r.Of]:
+			delete(last.restores, r.Of)
+			if r.Outcome == tr.OutcomeOK && last.healed < 0 {
+				last.healSeq, last.healed = r.Seq, r.MonoNs
 			}
+		case r.Kind == tr.HistoryComplete && r.Outcome == tr.OutcomeOK && last.healed >= 0 && last.vols[r.Volume]:
+			last.firstOK[r.Volume] = true
 		}
 	}
 	return nil
 }
 
+// bandStart is when the cut's band starts on the history's clock: its
+// invocation + the serving bound - one renewal interval (the cut lies
+// between its invocation and its proof, the holder's last renewal up to
+// one interval before the cut).
+func (k *probeCut) bandStart(t probeTimes) int64 { return k.inv + int64(t.bound-t.band) }
+
+// probeTimes are the series' times around a cut, on the history's clock.
+type probeTimes struct{ bound, band, recover, lead time.Duration }
+
 // plan is what to do with a probe of vol at now (the history's clock):
-// the latest proven cut of vol decides; for probeWait, how long until its
-// bound.
-func (c *cutView) plan(vol string, now int64, bound, band time.Duration) (probePlan, time.Duration, error) {
+// the latest cut of vol decides; for probeWait, how long to wait before
+// looking again.
+func (c *cutView) plan(vol string, now int64, t probeTimes) (probePlan, time.Duration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.read(); err != nil {
@@ -193,17 +295,59 @@ func (c *cutView) plan(vol string, now int64, bound, band time.Duration) (probeP
 		if !k.vols[vol] {
 			continue
 		}
-		since := time.Duration(now - k.at)
+		start := k.bandStart(t)
 		switch {
-		case k.healed || since < bound-band:
+		case k.healed >= 0:
+			if k.firstOK[vol] || now+int64(t.lead) > k.healed+int64(t.recover) {
+				return probeAsUsual, 0, nil
+			}
+			return probeRecovering, 0, nil
+		case now < start:
 			return probeAsUsual, 0, nil
-		case since < bound:
-			return probeWait, bound - since, nil
+		case k.at < 0:
+			return probeWait, t.lead / 4, nil // in the band, the proof not seen yet: look again soon
+		case now < k.at+int64(t.bound):
+			return probeWait, time.Duration(k.at + int64(t.bound) - now), nil
 		default:
 			return probeNotOK, 0, nil
 		}
 	}
 	return probeAsUsual, 0, nil
+}
+
+// preBand is how long from now until vol's pre-band round is due (the
+// band's start less lead), for the latest cut of vol whose band has not
+// started and whose pre-band round has not run; false when there is none.
+func (c *cutView) preBand(vol string, now int64, t probeTimes) (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.read() != nil {
+		return 0, false
+	}
+	for i := len(c.cuts) - 1; i >= 0; i-- {
+		k := c.cuts[i]
+		if !k.vols[vol] {
+			continue
+		}
+		start := k.bandStart(t)
+		if k.preBand[vol] || k.healed >= 0 || now >= start {
+			return 0, false
+		}
+		return max(0, time.Duration(start-int64(t.lead)-now)), true
+	}
+	return 0, false
+}
+
+// ranPreBand marks vol's pre-band round of its latest cut as run.
+func (c *cutView) ranPreBand(vol string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := len(c.cuts) - 1; i >= 0; i-- {
+		if c.cuts[i].vols[vol] {
+			c.cuts[i].preBand[vol] = true
+			return
+		}
+	}
 }
 
 // probeLBAs reads the probe lbas: integers 0 or more, space or comma
@@ -291,6 +435,9 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	for i, l := range lbas {
 		lbaList[i] = strconv.Itoa(l)
 	}
+	if probeIOCap < 1 {
+		return nil, errors.New("v3_probe_series: actions.json v3_op_read and v3_op_write state no io runner_deadline_seconds for io_seconds")
+	}
 	if !probeFenceOK {
 		return nil, errors.New("v3_probe_series: product/checks.json net_cut states no cited serving_bound_seconds and renewal_interval_seconds (0 < interval < bound)")
 	}
@@ -310,10 +457,11 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	}
 
 	stop := make(chan struct{})
-	p := &prober{actx: actx, node: act.Node, client: client, lbas: strings.Join(lbaList, " "), every: time.Duration(every) * probeSecond, stop: stop,
+	p := &prober{actx: actx, node: act.Node, client: client, lbas: lbaList, every: time.Duration(every) * probeSecond, stop: stop,
 		rounds: map[string]int{}, skipped: map[string]int{}, fail: make(chan struct{}),
-		cuts: cuts, notOKSeconds: max(1, every/2), waits: map[string]int{}, notOK: map[string]int{},
-		bound: time.Duration(probeFence.boundSeconds * float64(probeSecond)), band: time.Duration(probeFence.bandSeconds * float64(probeSecond))}
+		cuts: cuts, declaredSeconds: declaredIOSeconds(every, len(lbas), probeIOCap), waits: map[string]int{}, notOK: map[string]int{}, recovering: map[string]int{}, preRounds: map[string]int{},
+		times: probeTimes{bound: time.Duration(probeFence.boundSeconds * float64(probeSecond)), band: time.Duration(probeFence.bandSeconds * float64(probeSecond)),
+			recover: time.Duration(probeFence.recoverSeconds * float64(probeSecond)), lead: probeSecond}}
 	var wg sync.WaitGroup
 	for _, v := range vols {
 		wg.Add(1)
@@ -354,6 +502,12 @@ func v3ProbeSeries(ctx context.Context, actx *tr.ActionContext, act tr.Action) (
 	if len(p.notOK) > 0 {
 		res["declared_not_ok"] = p.notOK
 	}
+	if len(p.recovering) > 0 {
+		res["declared_recovering"] = p.recovering
+	}
+	if len(p.preRounds) > 0 {
+		res["pre_band_rounds"] = p.preRounds
+	}
 	if len(p.errs) > 0 {
 		sort.Strings(p.errs)
 		res["errors"] = p.errs
@@ -373,7 +527,7 @@ type prober struct {
 	actx   *tr.ActionContext
 	node   string
 	client string
-	lbas   string
+	lbas   []string // the probe lbas: each its own operation, planned on its own
 	every  time.Duration
 	stop   chan struct{}
 
@@ -383,11 +537,13 @@ type prober struct {
 	errs    []string
 	fail    chan struct{} // closed at the first runner error (made with the prober)
 
-	cuts         *cutView
-	bound, band  time.Duration // the serving bound and the renewal interval before it
-	notOKSeconds int           // io_seconds of a declared probe: half the period
-	waits        map[string]int
-	notOK        map[string]int
+	cuts            *cutView
+	times           probeTimes
+	declaredSeconds int // io_seconds of a declared probe: a quarter of the period per probe lba
+	waits           map[string]int
+	notOK           map[string]int
+	recovering      map[string]int
+	preRounds       map[string]int
 }
 
 func (p *prober) failed() <-chan struct{} { return p.fail }
@@ -403,10 +559,11 @@ func (p *prober) failWith(err error) {
 	}
 }
 
-// op runs one typed probe on vol with its own copy of the run's vars (the
-// volume state an operation updates stays the series' own, never published).
-func (p *prober) op(ctx context.Context, actx *tr.ActionContext, action, vol string, extra map[string]string) error {
-	params := map[string]string{"volume": vol, "lbas": p.lbas, "probe": "true", "client": p.client}
+// op runs one typed probe of one lba on vol with its own copy of the run's
+// vars (the volume state an operation updates stays the series' own, never
+// published).
+func (p *prober) op(ctx context.Context, actx *tr.ActionContext, action, vol, lba string, extra map[string]string) error {
+	params := map[string]string{"volume": vol, "lbas": lba, "probe": "true", "client": p.client}
 	for k, v := range extra {
 		params[k] = v
 	}
@@ -416,15 +573,31 @@ func (p *prober) op(ctx context.Context, actx *tr.ActionContext, action, vol str
 	return nil
 }
 
-// probe runs one probe of vol as host 0's cut allows (cutView.plan): as
-// usual; past the band's start and before the bound, after waiting for the
-// bound; past the bound and before the heal, declared expect not_ok.
+// probe runs action on each probe lba of vol, one operation each (the
+// typed action makes one invocation per lba), each planned on its own
+// right before it starts: a heal or a band entry while one lba runs
+// decides the next lba's declaration.
 func (p *prober) probe(ctx context.Context, actx *tr.ActionContext, action, vol string, extra map[string]string) error {
+	for _, lba := range p.lbas {
+		if err := p.probeLBA(ctx, actx, action, vol, lba, extra); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// probeLBA runs one probe of one lba of vol as host 0's cut allows
+// (cutView.plan): as usual; inside the band, after waiting for its end;
+// past the bound and before the heal proven, declared expect not_ok; after
+// the heal proven and before the volume's first ok, declared expect
+// recovering.
+func (p *prober) probeLBA(ctx context.Context, actx *tr.ActionContext, action, vol, lba string, extra map[string]string) error {
 	for {
-		plan, wait, err := p.cuts.plan(vol, p.actx.History.Now(), p.bound, p.band)
+		plan, wait, err := p.cuts.plan(vol, p.actx.History.Now(), p.times)
 		if err != nil {
 			return fmt.Errorf("%s %s: the cut's records: %w", action, vol, err)
 		}
+		expect, count := "", map[string]int(nil)
 		switch plan {
 		case probeWait:
 			p.mu.Lock()
@@ -433,16 +606,21 @@ func (p *prober) probe(ctx context.Context, actx *tr.ActionContext, action, vol 
 			time.Sleep(wait)
 			continue
 		case probeNotOK:
-			e := map[string]string{"expect": declared.ExpectNotOK, "io_seconds": strconv.Itoa(p.notOKSeconds)}
-			for k, v := range extra {
-				e[k] = v
-			}
-			p.mu.Lock()
-			p.notOK[vol]++
-			p.mu.Unlock()
-			return p.op(ctx, actx, action, vol, e)
+			expect, count = declared.ExpectNotOK, p.notOK
+		case probeRecovering:
+			expect, count = declared.ExpectRecovering, p.recovering
 		}
-		return p.op(ctx, actx, action, vol, extra)
+		if expect == "" {
+			return p.op(ctx, actx, action, vol, lba, extra)
+		}
+		e := map[string]string{"expect": expect, "io_seconds": strconv.Itoa(p.declaredSeconds)}
+		for k, v := range extra {
+			e[k] = v
+		}
+		p.mu.Lock()
+		count[vol]++
+		p.mu.Unlock()
+		return p.op(ctx, actx, action, vol, lba, e)
 	}
 }
 
@@ -486,8 +664,22 @@ func (p *prober) run(ctx context.Context, vol string) {
 		select {
 		case <-p.stop:
 		default:
+			// The next round at the tick, or just before a cut's band
+			// when the tick would come later (COVERAGE's gap across it).
+			var pre <-chan time.Time
+			if d, ok := p.cuts.preBand(vol, p.actx.History.Now(), p.times); ok && d < p.every {
+				t := time.NewTimer(d)
+				defer t.Stop()
+				pre = t.C
+			}
 			select {
 			case <-ticks.C:
+				continue
+			case <-pre:
+				p.cuts.ranPreBand(vol)
+				p.mu.Lock()
+				p.preRounds[vol]++
+				p.mu.Unlock()
 				continue
 			case <-p.stop:
 			}
