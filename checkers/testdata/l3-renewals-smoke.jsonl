@@ -1,0 +1,35 @@
+{"op":"start","volume":"","start_ns":1796656410571504620,"code":"ok","count":3}
+{"op":"assigned","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656410962323838,"code":"ok"}
+{"op":"assigned","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656410983288939,"code":"ok"}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656410962353145,"end_ns":1796656411006141852,"code":"ok","grpc_code":"OK","valid_for_ns":19977139582}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656410983319477,"end_ns":1796656411023928457,"code":"ok","grpc_code":"OK","valid_for_ns":19982481614}
+{"op":"assigned","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656411045698513,"code":"ok"}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656411045755314,"end_ns":1796656411068376995,"code":"ok","grpc_code":"OK","valid_for_ns":19977979018}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656417667305954,"end_ns":1796656417668034986,"code":"ok","grpc_code":"OK","valid_for_ns":19999998542}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656417687771914,"end_ns":1796656417688537315,"code":"ok","grpc_code":"OK","valid_for_ns":19999998095}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656417736976829,"end_ns":1796656417737700367,"code":"ok","grpc_code":"OK","valid_for_ns":19999998077}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656424336161196,"end_ns":1796656424336885645,"code":"ok","grpc_code":"OK","valid_for_ns":19999997994}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656424355439069,"end_ns":1796656424356456887,"code":"ok","grpc_code":"OK","valid_for_ns":19999998141}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656424405118642,"end_ns":1796656424405729849,"code":"ok","grpc_code":"OK","valid_for_ns":19999998458}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656431003676782,"end_ns":1796656431004329069,"code":"ok","grpc_code":"OK","valid_for_ns":19999998217}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656431023888227,"end_ns":1796656431024622008,"code":"ok","grpc_code":"OK","valid_for_ns":19999998245}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656431073300455,"end_ns":1796656431073921293,"code":"ok","grpc_code":"OK","valid_for_ns":19999998317}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656437671752149,"end_ns":1796656437672984428,"code":"ok","grpc_code":"OK","valid_for_ns":19999997120}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656437691817815,"end_ns":1796656437692752975,"code":"ok","grpc_code":"OK","valid_for_ns":19999997327}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656437740929826,"end_ns":1796656437741895519,"code":"ok","grpc_code":"OK","valid_for_ns":19999997591}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656444340128576,"end_ns":1796656444340902711,"code":"ok","grpc_code":"OK","valid_for_ns":19999998052}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656444359464306,"end_ns":1796656444360794819,"code":"ok","grpc_code":"OK","valid_for_ns":19999997296}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656444408456412,"end_ns":1796656444409175064,"code":"ok","grpc_code":"OK","valid_for_ns":19999998246}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656451023710531,"end_ns":1796656451025384305,"code":"ok","grpc_code":"OK","valid_for_ns":19999996652}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656451043849151,"end_ns":1796656451045073185,"code":"ok","grpc_code":"OK","valid_for_ns":19999997876}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656451091817360,"end_ns":1796656451093102867,"code":"ok","grpc_code":"OK","valid_for_ns":19999996774}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656457692420842,"end_ns":1796656457693211215,"code":"ok","grpc_code":"OK","valid_for_ns":19999997875}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656457711749787,"end_ns":1796656457713055186,"code":"ok","grpc_code":"OK","valid_for_ns":19999998061}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656457759421103,"end_ns":1796656457760047347,"code":"ok","grpc_code":"OK","valid_for_ns":19999998344}
+{"op":"renew","volume":"s002","server":"syn-002","replica":"r1","epoch":1,"start_ns":1796656464361396385,"end_ns":1796656464362257755,"code":"ok","grpc_code":"OK","valid_for_ns":19999998231}
+{"op":"renew","volume":"s003","server":"syn-003","replica":"r1","epoch":1,"start_ns":1796656464379770039,"end_ns":1796656464380386087,"code":"ok","grpc_code":"OK","valid_for_ns":19999998414}
+{"op":"renew","volume":"s001","server":"syn-001","replica":"r1","epoch":1,"start_ns":1796656464426890819,"end_ns":1796656464427870285,"code":"ok","grpc_code":"OK","valid_for_ns":19999998409}
+{"op":"stop","volume":"","start_ns":1796656470605014922,"code":"ok"}
+{"op":"fence","volume":"s003","server":"syn-003","epoch":1,"start_ns":1796656470605054450,"code":"","error":"workspace lease fenced: shutdown requested (context cancelled)","cause":"shutdown requested (context cancelled)","declared":true}
+{"op":"fence","volume":"s001","server":"syn-001","epoch":1,"start_ns":1796656470605112675,"code":"","error":"workspace lease fenced: shutdown requested (context cancelled)","cause":"shutdown requested (context cancelled)","declared":true}
+{"op":"fence","volume":"s002","server":"syn-002","epoch":1,"start_ns":1796656470605163755,"code":"","error":"workspace lease fenced: shutdown requested (context cancelled)","cause":"shutdown requested (context cancelled)","declared":true}

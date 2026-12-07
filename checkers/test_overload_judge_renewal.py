@@ -172,6 +172,21 @@ class Red(unittest.TestCase):
         self.assertEqual(out['lines']['R1']['verdict'], 'UNKNOWN', out['lines'])
 
 
+class RealRenewer(unittest.TestCase):
+    """testdata/l3-renewals-smoke.jsonl: v3renew's own records from a local
+    smoke (blockmaster at product d0504edd4, weed 4.56, 3 synthetic holders,
+    60 s): every renewal ok on the product's schedule (start to start about
+    6.67 s, a third of the 20 s validity), the fences at the stop declared."""
+
+    def test_the_real_renewers_records_judge_clean(self):
+        lines = (Path(__file__).resolve().parent / 'testdata' / 'l3-renewals-smoke.jsonl').read_text(encoding='utf-8').splitlines()
+        out = base.judge(base.run_seed(), step='2x', cell='renewal', renewals=lines)
+        self.assertEqual(out['lines']['R1']['verdict'], 'PASS', out['lines']['R1'])
+        self.assertEqual(out['lines']['L3']['verdict'], 'PASS', out['lines']['L3'])
+        obs = out['observations']['renewal']
+        self.assertEqual((obs['renewals'], obs['ok'], obs['valid_for_s_median']), (27, 27, 20.0), obs)
+
+
 class Tool(unittest.TestCase):
     def test_the_command_line_reads_the_renewals_and_exits_by_the_verdict(self):
         with tempfile.TemporaryDirectory() as d:
