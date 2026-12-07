@@ -2300,6 +2300,16 @@
     "basis": "unmeasured"
   },
   {
+    "id": "soak-24h.yaml: env soak_gap_limit_seconds",
+    "value": "300s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: env soak_window_seconds",
+    "value": "86400s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "soak-24h.yaml: env attach_ready_seconds",
     "value": "600s",
     "basis": "unmeasured"
@@ -2357,6 +2367,11 @@
   {
     "id": "soak-24h.yaml: judge[3] exec timeout",
     "value": "10m",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "soak-24h.yaml: judge[4] exec timeout",
+    "value": "30m",
     "basis": "unmeasured"
   },
   {
