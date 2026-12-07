@@ -440,6 +440,27 @@ class ExpectRecovering(unittest.TestCase):
         done = ('prc', None, ('HolderInterface.Restart', 'restart'), None, 'refused', {'detail': 'x'}, 'v2', 0.5)
         self.assertFinding(self.undeclared([step, done]), 'refusal not expected: restart v2')
 
+    # The cut binding is recovering_cut's: an explicit-volume cut needs no
+    # host; a newer whole-host cut with no host on the probe binds nothing.
+    def test_an_explicit_volume_cut_binds_a_probe_with_no_host(self):
+        p = self.straddle('p', 11, 0.5)
+        p[0][3].pop('host')
+        self.assertInBand(self.undeclared(p), 1)
+
+    def two_cuts(self, host):
+        cut_w = ('cutw', 'Env.NetCut', 'fault_apply', {'fault_key': 'net_cut:host1'}, 'ok', {'probe': 'timeout'}, '', 5)
+        p = self.straddle('p', 6, 0.5)   # [11, 11.5] s: inside the older cut's band, after the newer whole-host cut
+        if host is self.MISSING:
+            p[0][3].pop('host')
+        heal_w = ('healw', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host1'}, 'ok', {'probe': 'open'}, '', 1)
+        return self.undeclared([cut_w] + p + [heal_w])
+
+    def test_red_a_newer_whole_host_cut_with_no_host_on_the_probe_borrows_no_older_band(self):
+        self.assertFinding(self.two_cuts(self.MISSING), 'outcome unknown: read v2')
+
+    def test_a_newer_whole_host_cut_of_another_host_leaves_the_older_cut_bound(self):
+        self.assertInBand(self.two_cuts('host0'), 1)
+
     # the not_ok window runs to the heal's ok completion
     def heal_split(self, gap_after_completion):
         heal = ('heal', 'Env.NetUncut', 'fault_restore', {'fault_key': 'net_cut:host0'}, None, None, '', 30)

@@ -910,8 +910,10 @@ def c0(recs):
     args.expect) of a cut volume is
     judged by its whole interval, never by when the series planned it: from
     its invocation to its completion (or the run's end when it has none).
-    Its cut is the latest net cut naming its volume invoked before it (a
-    whole-host cut: of its args.host). The band starts at that cut's
+    Its cut is the latest net cut invoked before it naming its volume, or a
+    whole-host cut of its args.host; a newer whole-host cut with no
+    args.host on the probe is ambiguous and excuses nothing (no older cut's
+    band is borrowed). The band starts at that cut's
     fault_apply invocation + net_cut serving_bound_seconds -
     renewal_interval_seconds (the earliest the holder may fence) and ends at
     the cut's proof + serving_bound_seconds. A refusal, an unknown or no
@@ -1161,17 +1163,18 @@ def probe_in_band(inv, comp, cuts, run_end):
     or run_end] reaches its cut's band: it ends at or after the band's start
     (the cut's fault_apply invocation + net_cut serving_bound_seconds -
     renewal_interval_seconds) and was invoked before the band's end (the
-    cut's proof + serving_bound_seconds; no end while unproven). Its cut: the
-    latest net cut invoked before it naming its volume, or a whole-host cut
-    of its args.host. False when checks.json states no such bounds."""
+    cut's proof + serving_bound_seconds; no end while unproven). Its cut is
+    recovering_cut's: the latest net cut invoked before it that names its
+    volume (no host needed), or a whole-host cut of its args.host; a newer
+    whole-host cut with no args.host on the probe is an ambiguous scope and
+    binds nothing (no older cut's band is borrowed). False then, or when
+    checks.json states no such bounds."""
     bound, interval = (NET_CUT or {}).get('serving_bound_seconds'), (NET_CUT or {}).get('renewal_interval_seconds')
     if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 for x in (bound, interval)):
         return False
-    vol, host = inv.get('volume'), (inv.get('args') or {}).get('host')
-    mine = [c for c in cuts if c['inv_seq'] < inv['seq'] and (vol in c['volumes'] or (not c['volumes'] and host_name(host) and c['host'] == host))]
-    if not mine:
+    c, _ = recovering_cut(inv, cuts)
+    if c is None:
         return False
-    c = mine[-1]
     start = c['inv_ns'] + (bound - interval) * 1e9
     end = None if c['proof_ns'] is None else c['proof_ns'] + bound * 1e9
     last = comp['mono_ns'] if comp is not None else run_end
