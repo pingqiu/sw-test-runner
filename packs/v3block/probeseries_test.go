@@ -173,7 +173,8 @@ func TestProbeSeriesDeclaresThenProbesEachVolumeUntilItsVerbs(t *testing.T) {
 		out, err = v3ProbeSeries(context.Background(), actx, tr.Action{Action: "v3_probe_series", Params: probeParams(map[string]string{"until": "load_done"})})
 		done <- err
 	}()
-	waitFor(t, "three probe rounds on each volume", func() bool { return f.minWrites("v1", "tgt") >= 3 })
+	// Three rounds of writes of both lbas (the fake counts each lba written).
+	waitFor(t, "three probe rounds on each volume", func() bool { return f.minWrites("v1", "tgt") >= 3*2 })
 	if err := actx.History.Observe(tr.HistoryObserve, tr.HistoryRecord{Client: "runner", Verb: "load_done"}); err != nil {
 		t.Fatal(err)
 	}
