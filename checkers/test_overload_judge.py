@@ -906,6 +906,24 @@ class SafetyView(unittest.TestCase):
         self.assertTrue({'create', 'attach'} <= kept, kept)
         self.assertFalse(kept & set(oj.LOAD_VERBS), kept)
 
+    def test_red_the_view_carries_each_records_history_seq(self):
+        recs, ph = self.view()
+        by = {r['seq']: r for r in recs}
+        for r in ph:
+            self.assertIn('raw_seq', r, r)
+            self.assertEqual({k: v for k, v in by[r['raw_seq']].items() if k not in ('seq', 'of')},
+                             {k: v for k, v in r.items() if k not in ('seq', 'of', 'raw_seq')})
+
+    def test_red_an_l1_finding_prints_the_history_seq(self):
+        recs = run_seed()   # probes and the load interleaved: view seqs differ from the history's
+        ph = oj.probe_history(recs)
+        third = next(r for r in ph if r['raw_seq'] != r['seq'])
+
+        def safety(lines, *rest):
+            return {'verdict': 'FAIL', 'findings': ['C0 FAIL: a refusal at seq %d no step declared' % third['seq']]}
+        got = oj.l1(recs, safety)
+        self.assertTrue(any('history seq %d' % third['raw_seq'] in f for f in got['findings']), got)
+
     def test_red_the_real_checkers_read_the_view(self):
         _, ph = self.view()
         line = oj.run_safety([json.dumps(r) for r in ph])
