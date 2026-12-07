@@ -35,7 +35,12 @@ The result is one JSON object on stdout. Exit codes: 0 PASS, 1 FAIL,
       relaunch loop (more than RELAUNCH_MAX unit relaunches of one process);
       holder RSS, RSS growth and host memory inside the scenario's budget
       lines (storm_check.py's RSS, RSS-GROWTH and HOST-MEM, called on the
-      step's samples), and holder descriptors at most fds_max. An exit with
+      step's samples), and holder descriptors at most fds_max. RSS-GROWTH
+      applies only to a step spanning at least RSS_SLOPE_MIN_SPAN_H (the
+      soak's warm-up plus its minimum judged span, history_check.py RG):
+      below it the slope is printed as not applicable, never a FAIL or an
+      UNKNOWN (a per-hour trend measured on a short window answers a
+      question the budget does not ask; accumulation is the soak's). An exit with
       the start probe's timeout status after a declared restart is UNKNOWN:
       the store-full cell's start rule judges it, not this line.
   L3  four answers: every completion of a product operation invoked in the
@@ -187,6 +192,7 @@ STUCK_CODES = ('delete_intent_stuck',)   # the product's typed stuck intent, whe
 SNAPSHOT_VERBS = ('snapshot', 'snapshot_delete')   # the operations a volume's pending slot blocks
 GAP_FACTOR = 2               # a gap above GAP_FACTOR x every is UNKNOWN
 PROBE_VERBS = ('write', 'read')
+LOAD_VERBS = ('write', 'read', 'cut', 'snapshot', 'snapshot_delete')   # the load producers' operations
 # Verbs whose ok latency is not bound by the baseline ratio, with the reason:
 # an ok answer that includes a designed in-product wait. Snapshot create has
 # no such loop (one attempt per queued job), so it stays bound.
@@ -226,6 +232,10 @@ def _load(name):
 hc = _load('history_check')
 sc = _load('storm_check')
 x5 = _load('x5_judge')
+# RSS-GROWTH (rss_slope_mib_h_max) is a per-hour trend after warm-up, a soak
+# budget: it applies only to a step at least as long as the soak's own slope
+# check needs (its warm-up plus its minimum judged span).
+RSS_SLOPE_MIN_SPAN_H = hc.RG_WARMUP_H + hc.RG_MIN_SPAN_H
 
 
 def line(verdict_, findings=()):
@@ -339,11 +349,22 @@ def probe_isolation(recs):
 
 
 def probe_history(recs):
-    """recs without the load: every product operation that is not a probe
-    (its invoke and its complete) is dropped; probes, observations and the
-    runner's own records stay."""
-    load = {r['seq'] for r in recs if is_product_invoke(r) and not is_probe(r)}
-    return [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
+    """recs without the load: every load operation (a product operation of a
+    verb in LOAD_VERBS that is not a probe: its invoke and its complete) is
+    dropped; the volume lifecycle (create, attach, restart, ...), probes,
+    observations and the runner's own records stay. The view is renumbered
+    from seq 1, each complete's of remapped, as the history checkers read
+    a history only numbered that way."""
+    load = {r['seq'] for r in recs if is_product_invoke(r) and not is_probe(r) and r.get('verb') in LOAD_VERBS}
+    kept = [r for r in recs if r['seq'] not in load and not (r['kind'] == 'complete' and r.get('of') in load)]
+    new = {r['seq']: i + 1 for i, r in enumerate(kept)}
+    out = []
+    for r in kept:
+        r = dict(r, seq=new[r['seq']])
+        if 'of' in r and r['of'] in new:
+            r['of'] = new[r['of']]
+        out.append(r)
+    return out
 
 
 def crash_na_rule(crash, killed):
@@ -590,8 +611,14 @@ def resources(recs, lo, hi, b, interval):
     series = sorted(ticks.values(), key=lambda t: t['t'])
     bb = dict(b, host_cpu_pct_max=None, host_cpu_minutes=None, filer_p99_ms_max=None)
     out = sc.check_samples(series, (lo, hi), bb)
+    span_h = (hi - lo) / 3.6e12
     for name in ('RSS', 'RSS-GROWTH', 'HOST-MEM'):
         v = out[name]
+        if name == 'RSS-GROWTH' and span_h < RSS_SLOPE_MIN_SPAN_H:
+            notes.append("RSS-GROWTH not applicable: the step spans %.2f h, below the slope's minimum span %g h (the soak's "
+                         "warm-up RG_WARMUP_H plus RG_MIN_SPAN_H, history_check.py); observed value %r (line %r, a soak budget)"
+                         % (span_h, RSS_SLOPE_MIN_SPAN_H, v['value'], v['line']))
+            continue
         text = '%s %s: value %r, line %r %s' % (name, v['verdict'], v['value'], v['line'], v['detail'])
         (fails if v['verdict'] == FAIL else unknowns if v['verdict'] == UNKNOWN else notes).append(text)
     if not fds:

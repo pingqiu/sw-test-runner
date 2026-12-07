@@ -840,6 +840,78 @@ class CrashDeclaration(unittest.TestCase):
         self.assertEqual(got['verdict'], 'UNKNOWN', got)
 
 
+def rss_recs(span_s, every_s, rise_mib_h, base_mib=40):
+    """One holder's samples over a step of span_s, every every_s, RSS rising
+    rise_mib_h MiB/h; host memory and descriptors well inside the lines."""
+    recs, t, k = [], 0, 0
+    while t <= span_s:
+        mib = base_mib + rise_mib_h * t / 3600.0
+        for res in ({'kind': 'holder', 'tick': k, 'holder': 'blockvolume-a-v002', 'volume': 'v002', 'state': 'active', 'pid': 13294,
+                     'start': 5, 'rss_bytes': int(mib * MIB), 'fds': 24, 'threads': 12, 'unread': []},
+                    {'kind': 'host', 'tick': k, 'state': 'active', 'mem_total': 64 * 2**30, 'mem_available': 60 * 2**30}):
+            recs.append({'seq': len(recs) + 1, 'kind': 'observe', 'client': 'runner', 'verb': 'resource_sample', 'volume': '',
+                         'mono_ns': t * S, 'result': res})
+        t += every_s
+        k += 1
+    return recs
+
+
+class RssGrowthSpan(unittest.TestCase):
+    """rss_slope_mib_h_max is a per-hour trend after warm-up, a soak budget:
+    below the soak's own minimum span (history_check's RG warm-up plus its
+    minimum judged span) the slope line does not apply. The slope is printed,
+    L2's memory stays judged by host memory, RSS and descriptors."""
+    B = dict(BUDGETS, rss_slope_mib_h_max=2, rss_mib_max=128, min_samples=10)
+
+    def test_red_a_ten_minute_step_rising_24_mib_h_is_not_applicable(self):
+        recs = rss_recs(600, 10, 24)
+        fails, unknowns, notes = oj.resources(recs, 0, 600 * S, self.B, 10 * S)
+        self.assertEqual(fails, [], fails)
+        self.assertFalse(any('RSS-GROWTH' in u for u in unknowns), unknowns)
+        self.assertTrue(any('RSS-GROWTH not applicable' in n and 'mib_h' in n for n in notes), notes)
+
+    def test_red_a_step_at_the_minimum_span_with_the_same_slope_fails(self):
+        span = int((oj.hc.RG_WARMUP_H + oj.hc.RG_MIN_SPAN_H) * 3600)
+        recs = rss_recs(span, 300, 24)
+        fails, _, _ = oj.resources(recs, 0, span * S, self.B, 300 * S)
+        self.assertTrue(any(f.startswith('RSS-GROWTH FAIL') for f in fails), fails)
+
+    def test_the_minimum_span_is_the_soak_checkers(self):
+        self.assertEqual(oj.RSS_SLOPE_MIN_SPAN_H, oj.hc.RG_WARMUP_H + oj.hc.RG_MIN_SPAN_H)
+
+
+class SafetyView(unittest.TestCase):
+    """L1's view of a real history: the load's operations dropped, the
+    volume lifecycle (create, attach, ...) kept, renumbered from seq 1 with
+    each complete's of remapped, so the history checkers can read it (the
+    first smoke: every step's L1 read 'history unreadable: line 1: seq 4,
+    want 1' because the create and attach were dropped)."""
+
+    def view(self):
+        recs = [json.loads(l) for l in FIXTURE.read_text(encoding='utf-8').splitlines()]
+        return recs, oj.probe_history(recs)
+
+    def test_red_the_view_is_numbered_from_one_with_its_links_remapped(self):
+        _, ph = self.view()
+        self.assertEqual([r['seq'] for r in ph], list(range(1, len(ph) + 1)))
+        inv = {r['seq']: r for r in ph if r['kind'] == 'invoke'}
+        for r in ph:
+            if r['kind'] == 'complete':
+                self.assertIn(r['of'], inv, r)
+                self.assertEqual(inv[r['of']]['verb'], r['verb'], r)
+
+    def test_red_the_view_keeps_the_volume_lifecycle_and_drops_the_load(self):
+        recs, ph = self.view()
+        kept = {r['verb'] for r in ph if r['kind'] == 'invoke'}
+        self.assertTrue({'create', 'attach'} <= kept, kept)
+        self.assertFalse(kept & set(oj.LOAD_VERBS), kept)
+
+    def test_red_the_real_checkers_read_the_view(self):
+        _, ph = self.view()
+        line = oj.run_safety([json.dumps(r) for r in ph])
+        self.assertFalse(any('unreadable' in f for f in line['findings']), line)
+
+
 class CLI(unittest.TestCase):
     def run_tool(self, recs, step='2x', budgets=BUDGETS, extra=()):
         with tempfile.TemporaryDirectory() as d:
