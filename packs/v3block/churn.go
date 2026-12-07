@@ -9,15 +9,21 @@ package v3block
 // is an invoke and complete in the history with the product's typed
 // outcome. Nothing is decided from a log.
 //
-// One of two modes:
+// mode load (the default) runs the load below; mode drain deletes what a
+// step's load left (churn_drain.go). The load is one of two loops:
 //   inflight N   closed loop: N workers, each issuing its next operation as
 //                soon as its last one answered (the baseline: inflight 1).
-//   rate R       open loop: operations started at R x rate_factor (default 1)
-//                per second across all volumes, slot k due at k / target from
-//                the start, paced by the clock. max_inflight (required) caps
-//                the operations in flight: a slot due while the cap is
-//                reached is shed (counted, never started late).
-// rate_factor and max_inflight belong to the open loop only.
+//   open loop    operations started at base x rate_factor (default 1) per
+//                second across all volumes, slot k due at k / target from
+//                the start, paced by the clock. The base rate is rate (the
+//                recorded baseline), rate_source "recorded", when it is
+//                not empty, else measured_rate (this run's baseline),
+//                rate_source "this_run"; both empty, or the one used
+//                malformed, is refused. max_inflight (required) caps the
+//                operations in flight: a slot due while the cap is reached
+//                is shed (counted, never started late).
+// rate, measured_rate, rate_factor and max_inflight belong to the open
+// loop only.
 //
 // Which operation: volumes in turn; on a volume with no delete in flight
 // and a snapshot to delete, the delete of the oldest one; otherwise the
@@ -35,9 +41,10 @@ package v3block
 // At the end (the window over and every operation in flight answered: each
 // runs to its own runner deadline), one observe record load_summary, from
 // the history's records of this churn's operations:
-//   step, mode (inflight | rate), inflight or (rate, rate_factor,
-//   max_inflight), target_rate (rate x rate_factor; null in the closed
-//   loop), duration_seconds, volumes, name_prefix,
+//   step, mode (inflight | rate), inflight or (rate_source, base_rate,
+//   rate (the same base), rate_factor, max_inflight), target_rate (base x
+//   rate_factor; null in the closed loop), duration_seconds, volumes,
+//   name_prefix,
 //   started / completed (operations invoked / completed),
 //   achieved_rate (completed / duration_seconds),
 //   by_outcome {verb: {outcome[/code]: count}}, shed,
@@ -94,20 +101,32 @@ var (
 )
 
 type churnConfig struct {
+	drain       bool
 	step        string
 	vols        []string
 	duration    time.Duration
 	inflight    int     // closed loop; 0 in the open loop
-	rate        float64 // open loop
+	rate        float64 // open loop: the base rate used
+	source      string  // open loop: recorded (rate) or this_run (measured_rate)
 	factor      float64
 	maxInflight int
 }
 
 func (c churnConfig) target() float64 { return c.rate * c.factor }
 
+// churnLoadParams are the load's own params, refused on a drain.
+var churnLoadParams = []string{"duration", "inflight", "rate", "measured_rate", "rate_factor", "max_inflight"}
+
 func churnParse(act tr.Action) (churnConfig, error) {
 	get := func(k string) string { return optionalParam(act, k) }
 	c := churnConfig{step: get("step")}
+	switch m := get("mode"); m {
+	case "", "load":
+	case "drain":
+		c.drain = true
+	default:
+		return c, fmt.Errorf("mode %q: load (the default) or drain", m)
+	}
 	if !slices.Contains(loadStepNames, c.step) {
 		return c, fmt.Errorf("step %q: one of %v", c.step, loadStepNames)
 	}
@@ -119,6 +138,14 @@ func churnParse(act tr.Action) (churnConfig, error) {
 		if slices.Contains(c.vols[:i], v) {
 			return c, fmt.Errorf("volume %s is repeated", v)
 		}
+	}
+	if c.drain {
+		for _, k := range churnLoadParams {
+			if get(k) != "" {
+				return c, fmt.Errorf("%s belongs to the load, not the drain", k)
+			}
+		}
+		return c, nil
 	}
 	d, err := time.ParseDuration(get("duration"))
 	if err != nil || d <= 0 || d > sampleMaxSeconds*time.Second {
@@ -132,38 +159,46 @@ func churnParse(act tr.Action) (churnConfig, error) {
 		}
 		return n, nil
 	}
-	switch in, rate := get("inflight"), get("rate"); {
-	case in != "" && rate != "":
-		return c, errors.New("inflight and rate: one mode, closed loop (inflight) or open loop (rate)")
-	case in != "":
-		if get("rate_factor") != "" || get("max_inflight") != "" {
-			return c, errors.New("rate_factor and max_inflight belong to the open loop (rate)")
+	pos := func(k, raw string) (float64, error) {
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || !(f > 0) || math.IsInf(f, 0) {
+			return 0, fmt.Errorf("%s %q: a number above 0", k, raw)
 		}
-		if c.inflight, err = count("inflight"); err != nil {
-			return c, err
-		}
-	case rate != "":
-		pos := func(k, raw string) (float64, error) {
-			f, err := strconv.ParseFloat(raw, 64)
-			if err != nil || !(f > 0) || math.IsInf(f, 0) {
-				return 0, fmt.Errorf("%s %q: a number above 0", k, raw)
+		return f, nil
+	}
+	if in := get("inflight"); in != "" {
+		for _, k := range []string{"rate", "measured_rate", "rate_factor", "max_inflight"} {
+			if get(k) != "" {
+				return c, fmt.Errorf("inflight and %s: %s belongs to the open loop", k, k)
 			}
-			return f, nil
 		}
+		c.inflight, err = count("inflight")
+		return c, err
+	}
+	// The open loop's base rate: the recorded baseline when given (never a
+	// fall back past a malformed one), else this run's measured baseline.
+	switch rate, measured := get("rate"), get("measured_rate"); {
+	case rate != "":
 		if c.rate, err = pos("rate", rate); err != nil {
 			return c, err
 		}
-		c.factor = 1
-		if raw := get("rate_factor"); raw != "" {
-			if c.factor, err = pos("rate_factor", raw); err != nil {
-				return c, err
-			}
-		}
-		if c.maxInflight, err = count("max_inflight"); err != nil {
+		c.source = "recorded"
+	case measured != "":
+		if c.rate, err = pos("measured_rate", measured); err != nil {
 			return c, err
 		}
+		c.source = "this_run"
 	default:
-		return c, errors.New("no mode: inflight (closed loop) or rate with max_inflight (open loop)")
+		return c, errors.New("no mode: inflight (closed loop), or rate or measured_rate with max_inflight (open loop)")
+	}
+	c.factor = 1
+	if raw := get("rate_factor"); raw != "" {
+		if c.factor, err = pos("rate_factor", raw); err != nil {
+			return c, err
+		}
+	}
+	if c.maxInflight, err = count("max_inflight"); err != nil {
+		return c, err
 	}
 	return c, nil
 }
@@ -184,6 +219,9 @@ func v3SnapshotChurn(ctx context.Context, actx *tr.ActionContext, act tr.Action)
 	create, del := churnHandler("v3_op_snapshot"), churnHandler("v3_op_snapshot_delete")
 	if create == nil || del == nil {
 		return nil, errors.New("v3_snapshot_churn: no handler for v3_op_snapshot or v3_op_snapshot_delete")
+	}
+	if cfg.drain {
+		return churnDrain(ctx, actx, act.Node, cfg, create, del)
 	}
 	tag := actx.Vars["run_tag"]
 	if tag == "" {
@@ -528,6 +566,7 @@ func churnSummary(cfg churnConfig, prefix string, ops []churnOpRec) map[string]a
 		res["mode"], res["inflight"], res["target_rate"] = "inflight", cfg.inflight, nil
 	} else {
 		res["mode"], res["rate"], res["rate_factor"], res["max_inflight"], res["target_rate"] = "rate", cfg.rate, cfg.factor, cfg.maxInflight, cfg.target()
+		res["rate_source"], res["base_rate"] = cfg.source, cfg.rate
 	}
 	by := map[string]map[string]int{}
 	completed := 0

@@ -10,16 +10,29 @@
 #     delete churn on the same N volumes (the pool) at every step, each
 #     create and delete a typed operation in the history; the rate is
 #     stepped, not N: baseline closed loop at inflight 1, its achieved rate
-#     (completions / duration) saved as baseline_rate; 1x open loop at that
-#     rate, 2x at double it (rate_factor 2: the action multiplies), each
-#     under the in-flight cap churn_max_inflight (a slot the cap blocks is
-#     shed and counted); at its end one load_summary record (started,
-#     completed, by_outcome, shed, achieved_rate, busy_clear_s_max: the
-#     storm's REFUSALS measure on the typed busy codes);
+#     (completions / duration) saved as measured_rate; 1x open loop at the
+#     base rate, 2x at double it (rate_factor 2: the action multiplies),
+#     each under the in-flight cap churn_max_inflight (a slot the cap
+#     blocks is shed and counted). The base rate is recorded_rate when set:
+#     the baseline measured in the smoke on the gate's box class and build,
+#     the median of at least 3 runs, recorded before any gate run and never
+#     re-measured inside the gate window. Unset, the base is this run's
+#     measured_rate, and the summary says rate_source this_run (a gate run
+#     on it is not a gate result). At its end one load_summary record
+#     (rate_source, base_rate, started, completed, by_outcome, shed,
+#     achieved_rate, busy_clear_s_max: the storm's REFUSALS measure on the
+#     typed busy codes);
 #   - at 2x only, the declared crash: the crash_process holder SIGKILLed
 #     after the load (its probe writes are flushed: DUR judges them), its
 #     relaunch and a healthy point;
 #   - v3_load_step stop;
+#   - the drain (v3_snapshot_churn mode drain), right after the stop record
+#     and inside L4's window: per volume, every snapshot the step's churn
+#     created ok and did not delete ok is deleted (a busy delete re-issued
+#     under the same name within the judge's busy budget); a volume with
+#     nothing left gets one create and that snapshot's delete. So each
+#     volume's first snapshot delete after the anchor is the drain's (L4's
+#     "no intent left"). One drain_summary record;
 # Each start record declares the step's crash (baseline and 1x: none, so the
 # judge reports DUR as N/A there; 2x: the kill).
 #   then the step's end: every live volume's probe lbas read (the typed read
@@ -35,13 +48,11 @@
 # the overload judge once per step against budgets.json (written below from
 # the env), recovery measured from each step's stop record.
 #
-# The 1x rate here is this run's baseline: a gate run whose 1x is a number
-# measured and recorded beforehand needs that number passed instead (not
-# wired). busy_clear_s_max is recorded in each step's load_summary; no
-# checker compares it with a budget yet.
+# busy_clear_s_max is recorded in each step's load_summary; no checker
+# compares it with a budget yet.
 #
 #   swblock run -env product_src=/path/seaweed-block -env runner_src=$PWD \
-#     -env weed=/path/weed -env port_base=23000 -env run_tag=l8a \
+#     -env weed=/path/weed -env port_base=23000 -env run_tag=l8a -env recorded_rate=<ops/s> \
 #     scenarios/v3block/l8-snapshot-storm.yaml
 
 name: v3block-l8-snapshot-storm
@@ -66,6 +77,9 @@ env:
   load_blocks: "64"
   step_duration: "10m"
   churn_max_inflight: "64"
+  # The 1x base rate, operations per second: the recorded baseline (see
+  # the header). Empty: this run's measured baseline, rate_source this_run.
+  recorded_rate: ""
   # The probe series: its lbas (outside the load's range: refused
   # otherwise), its period (the spec's 10 s) and its client (never the
   # load's). The sampler's period. Both run at most series_cap_seconds.
@@ -271,8 +285,9 @@ phases:
   - name: step-baseline
     actions:
       - {action: v3_load_step, node: host, step: baseline, edge: start, crash: none}
-      - {action: v3_snapshot_churn, node: host, step: baseline, volumes: "{{ pool }}", duration: "{{ step_duration }}", inflight: "1", save_as: baseline_rate}
+      - {action: v3_snapshot_churn, node: host, step: baseline, volumes: "{{ pool }}", duration: "{{ step_duration }}", inflight: "1", save_as: measured_rate}
       - {action: v3_load_step, node: host, step: baseline, edge: stop}
+      - {action: v3_snapshot_churn, node: host, mode: drain, step: baseline, volumes: "{{ pool }}"}
   - name: step-baseline-end
     actions: &step_end
       - {action: v3_op_read, node: host, volume: v001, lbas: "{{ probe_lbas }}", probe: "true", client: "{{ probe_client }}", when: {var: count, in: ["1", "2", "3", "4", "5", "6", "7", "8"]}}
@@ -304,15 +319,16 @@ phases:
   - name: step-1x
     actions:
       - {action: v3_load_step, node: host, step: 1x, edge: start, crash: none}
-      - {action: v3_snapshot_churn, node: host, step: 1x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ baseline_rate }}", rate_factor: "1", max_inflight: "{{ churn_max_inflight }}"}
+      - {action: v3_snapshot_churn, node: host, step: 1x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "1", max_inflight: "{{ churn_max_inflight }}"}
       - {action: v3_load_step, node: host, step: 1x, edge: stop}
+      - {action: v3_snapshot_churn, node: host, mode: drain, step: 1x, volumes: "{{ pool }}"}
   - name: step-1x-end
     actions: *step_end
 
   - name: step-2x
     actions:
       - {action: v3_load_step, node: host, step: 2x, edge: start, crash: "kill {{ crash_process }}"}
-      - {action: v3_snapshot_churn, node: host, step: 2x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ baseline_rate }}", rate_factor: "2", max_inflight: "{{ churn_max_inflight }}"}
+      - {action: v3_snapshot_churn, node: host, step: 2x, volumes: "{{ pool }}", duration: "{{ step_duration }}", rate: "{{ recorded_rate }}", measured_rate: "{{ measured_rate }}", rate_factor: "2", max_inflight: "{{ churn_max_inflight }}"}
       # The declared crash, after the load and inside the window: SIGKILL of
       # the named holder by its recorded identity (a declared kill: L2 does
       # not count its exit), its relaunch with its recorded command line,
@@ -321,6 +337,7 @@ phases:
       - {action: v3_op_restart, node: host, process: "{{ crash_process }}"}
       - {action: v3_op_healthy, node: host, wait_seconds: "{{ healthy_wait }}"}
       - {action: v3_load_step, node: host, step: 2x, edge: stop}
+      - {action: v3_snapshot_churn, node: host, mode: drain, step: 2x, volumes: "{{ pool }}"}
   - name: step-2x-end
     actions: *step_end
 
