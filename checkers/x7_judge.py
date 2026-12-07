@@ -71,10 +71,57 @@ def _covered(res, from_ns, to_ns):
 
 
 def judge(recs, v_min_s=V_MIN_S, c1_s=None, margin_s=MARGIN_S):
-    """Stub (red): answers PASS for every history."""
     t = mt.table(recs)
-    return {'verdict': 'PASS', 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'c1_s': c1_s,
-            'margin_s': margin_s, 'fail': [], 'unknown': [], 'volumes': []}
+    out = {'verdict': None, 'w_s': t['restart']['answered_s'], 'v_min_s': v_min_s, 'c1_s': c1_s,
+           'margin_s': margin_s, 'fail': [], 'unknown': [], 'volumes': []}
+    stops = mt.master_ops(recs, 'kill')
+    if not stops:
+        out['unknown'].append('no stop of the blockmaster in the history')
+    if t['restart']['outcome'] == mt.NR:
+        out['unknown'].append('no restart of the blockmaster after the stop')
+    elif t['restart']['outcome'] != 'ok':
+        out['fail'].append('the master did not answer within its restart bound: %s %s' % (
+            t['restart']['outcome'], t['restart']['detail']))
+    w = t['restart']['answered_s']
+    if isinstance(w, (int, float)):
+        if w >= v_min_s:
+            out['fail'].append('W = %s s is not below V_min = %s s: the rule is violated' % (w, v_min_s))
+        if c1_s is not None and w > c1_s:
+            out['fail'].append('W = %s s is above C1 = %s s' % (w, c1_s))
+    rows = t['volumes']
+    raws = _awaits(recs)
+    if not rows:
+        out['unknown'].append('no live holder await in the history')
+    if stops and isinstance(w, (int, float)):
+        stop_ns = stops[-1][0]['mono_ns']
+        end_ns = stop_ns + int((w + margin_s) * 1e9)
+        for row, raw in zip(rows, raws):
+            res = raw.get('result') or {}
+            v = {'volume': row['volume'], 'readiness': row['readiness']}
+            if row['readiness'] == 'lost':
+                lo = row.get('lost_s_lo')
+                if isinstance(lo, (int, float)) and lo > w + margin_s:
+                    v['judged'] = 'unknown'
+                    out['unknown'].append('%s lost readiness at (%s, %s] s, after answered + margin' % (
+                        row['volume'], lo, row.get('lost_s_hi')))
+                else:
+                    v['judged'] = 'fail'
+                    kind = 'fenced inside its validity (a product defect)' if w < v_min_s else 'lost readiness'
+                    out['fail'].append('%s %s at (%s, %s] s: %s; fence %s' % (
+                        row['volume'], kind, lo, row.get('lost_s_hi'), row.get('at_change', mt.NR), row.get('fence')))
+            elif res.get('from') != 'true':
+                v['judged'] = 'unknown'
+                out['unknown'].append('%s was not ready at its start (from %s)' % (row['volume'], res.get('from')))
+            else:
+                why = _covered(res, stop_ns, end_ns)
+                if why:
+                    v['judged'] = 'unknown'
+                    out['unknown'].append('%s: %s' % (row['volume'], why))
+                else:
+                    v['judged'] = 'pass'
+            out['volumes'].append(v)
+    out['verdict'] = 'FAIL' if out['fail'] else 'UNKNOWN' if out['unknown'] else 'PASS'
+    return out
 
 
 def main(argv):
