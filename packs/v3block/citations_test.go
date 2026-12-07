@@ -11,6 +11,12 @@ package v3block
 //
 // PRODUCT_SRC is a product checkout that has the pinned commit. Without it
 // the check is SKIPPED, loudly; CI sets it.
+//
+// A cite that begins "read at product commit <sha>:" is checked at that
+// commit instead: in PRODUCT_SRC when it has the commit, else in
+// PRODUCT_MONO_SRC, a checkout of the seaweedfs repository, where the
+// product lives under seaweed-block/ (CI sets both). A read point neither
+// has fails the test.
 
 import (
 	"encoding/json"
@@ -24,6 +30,19 @@ import (
 	"strings"
 	"testing"
 )
+
+// readPoint is a cite's own read point, at its start.
+var readPoint = regexp.MustCompile(`^read at product commit ([0-9a-f]{7,40}):\s*`)
+
+// citeReadPoint splits a cite into its own read point ("" when it names
+// none) and the rest of the cite.
+func citeReadPoint(s string) (string, string) {
+	m := readPoint.FindStringSubmatch(s)
+	if m == nil {
+		return "", s
+	}
+	return m[1], s[len(m[0]):]
+}
 
 type citeRef struct {
 	path   string
@@ -233,7 +252,10 @@ func TestCitationsParse(t *testing.T) {
 // repository (runner paths); -1 when the file does not exist.
 type lineCounter struct {
 	src, pin, root string
-	cache          map[string]int
+	// prefix is the product's directory in src ("" in a product checkout,
+	// "seaweed-block/" in the seaweedfs repository).
+	prefix string
+	cache  map[string]int
 }
 
 func (c *lineCounter) lines(path string) int {
@@ -249,7 +271,7 @@ func (c *lineCounter) lines(path string) int {
 	if runner {
 		b, err = os.ReadFile(filepath.Join(c.root, filepath.FromSlash(path)))
 	} else {
-		b, err = exec.Command("git", "-C", c.src, "show", c.pin+":"+path).Output()
+		b, err = exec.Command("git", "-C", c.src, "show", c.pin+":"+c.prefix+path).Output()
 	}
 	n := -1
 	if err == nil {
@@ -288,6 +310,23 @@ func TestCitationsAtThePin(t *testing.T) {
 	}
 	root, _ := filepath.Abs("../..")
 	c := &lineCounter{src: src, pin: pin, root: root, cache: map[string]int{}}
+	// at is the counter for a cite's own read point, made once per commit.
+	points := map[string]*lineCounter{}
+	at := func(sha string) (*lineCounter, error) {
+		if pc, ok := points[sha]; ok {
+			return pc, nil
+		}
+		var pc *lineCounter
+		if exec.Command("git", "-C", src, "cat-file", "-e", sha+"^{commit}").Run() == nil {
+			pc = &lineCounter{src: src, pin: sha, root: root, cache: map[string]int{}}
+		} else if mono := os.Getenv("PRODUCT_MONO_SRC"); mono != "" && exec.Command("git", "-C", mono, "cat-file", "-e", sha+"^{commit}").Run() == nil {
+			pc = &lineCounter{src: mono, pin: sha, prefix: "seaweed-block/", root: root, cache: map[string]int{}}
+		} else {
+			return nil, fmt.Errorf("read point %s is in neither PRODUCT_SRC nor PRODUCT_MONO_SRC (%q)", sha, os.Getenv("PRODUCT_MONO_SRC"))
+		}
+		points[sha] = pc
+		return pc, nil
+	}
 	keys := make([]string, 0, len(cites))
 	for k := range cites {
 		keys = append(keys, k)
@@ -295,9 +334,18 @@ func TestCitationsAtThePin(t *testing.T) {
 	sort.Strings(keys)
 	checked := 0
 	for _, k := range keys {
-		refs, err := parseCite(cites[k])
+		cc, s := c, cites[k]
+		var err error
+		if sha, rest := citeReadPoint(s); sha != "" {
+			s = rest
+			cc, err = at(sha)
+		}
+		var refs []citeRef
 		if err == nil {
-			err = c.check(refs)
+			refs, err = parseCite(s)
+		}
+		if err == nil {
+			err = cc.check(refs)
 		}
 		if err != nil {
 			t.Errorf("%s: %v\n  %s", k, err, cites[k])
@@ -305,6 +353,10 @@ func TestCitationsAtThePin(t *testing.T) {
 		checked += len(refs)
 	}
 	t.Logf("%d references in %d cite fields checked at %s", checked, len(cites), pin)
+	// Red control: a read point no checkout has is caught.
+	if _, err := at("0000000000000000000000000000000000000000"); err == nil {
+		t.Error("red control, an unknown read point: not caught")
+	}
 	// Red controls: a missing file and a line past a file's end are caught.
 	for name, s := range map[string]string{
 		"a missing file":         "core/host/master/no_such_file.go:1",
@@ -331,7 +383,7 @@ func TestCitationsReadPointParse(t *testing.T) {
 		"read at product commit 4e37567e5: core/a.go:1":         "4e37567e5",
 		"read at product commit 4e37567e5d1c: core/a.go:1, :3":  "4e37567e5d1c",
 		"core/a.go:1 (read at product commit 4e37567e5: later)": "",
-		"core/a.go:1":                                           "",
+		"core/a.go:1": "",
 	} {
 		got, rest := citeReadPoint(s)
 		if got != want {
