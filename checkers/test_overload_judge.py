@@ -482,6 +482,16 @@ class Capacity(unittest.TestCase):
         self.assertEqual(out['lines']['L4']['verdict'], 'UNKNOWN', out['lines']['L4'])
         self.assertTrue(any('intent of' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
 
+    def test_a_room_add_before_the_step_start_is_not_the_anchor(self):
+        # L-7's room add answers ok before the 2x start record: L4 measures
+        # from the 2x add, so the cuts 5-6 s after it pass; anchored on the
+        # room add they would be past 60 s
+        def room(s):
+            s.op(STEP2X[0] - 10 * S, 'store_add', '', 2 * S, result={'pid': '800', 'start': '6'}, args={'name': 'weed-volume-room'}, op='Env.StoreAdd')
+        out = capacity(capacity_seed(more=room))
+        self.assertEqual(out['lines']['L4']['verdict'], 'PASS', out['lines']['L4'])
+        self.assertFalse(any('weed-volume-room' in f for f in out['lines']['L4']['findings']), out['lines']['L4'])
+
     def test_a_cut_answering_remote_full_soon_after_the_add_then_ok_passes(self):
         # weed 4.52: a put 1 s after the add still found no writable volume
         def after(v):
