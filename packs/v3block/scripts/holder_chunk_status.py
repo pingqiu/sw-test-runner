@@ -18,8 +18,13 @@ import json,re,subprocess,sys,urllib.error,urllib.request,urllib.parse
 # port, the same pid and start time (field 22 of /proc/PID/stat) read before
 # AND after the request (owner_look named); otherwise both null with
 # owner_look nothing_listening (no process on the port, both reads) or
-# could_not_look. Always exits 0 with one JSON object.
+# could_not_look. TIMEOUT (seconds, at most 300: the holder's own operation
+# deadline is 5 min, and Usage walks the current root's refs through the
+# filer) bounds the request; elapsed_ms is its wall time. Always exits 0 with
+# one JSON object.
+import time
 addr,vol=sys.argv[1],sys.argv[2]
+limit=min(300.0,max(1.0,float(sys.argv[3]) if len(sys.argv)>3 else 300.0))
 port=addr.rsplit(":",1)[1]
 def owner():
     # ("one", (pid, start)) | ("none" | "other", None)
@@ -47,10 +52,11 @@ def owner():
     except (OSError,ValueError,IndexError):
         return "other",None
 out={"answered":False,"http_status":None,"code":None,"metadata_guard":None,"metadata_guard_present":False,"body":None,"error":"",
-     "owner_pid":None,"owner_start":None,"owner_look":"could_not_look"}
+     "owner_pid":None,"owner_start":None,"owner_look":"could_not_look","elapsed_ms":None,"timeout_s":limit}
 before=owner()
+t0=time.monotonic()
 try:
-    r=urllib.request.urlopen("http://"+addr+"/status/chunk?"+urllib.parse.urlencode({"volume":vol}),timeout=2)
+    r=urllib.request.urlopen("http://"+addr+"/status/chunk?"+urllib.parse.urlencode({"volume":vol}),timeout=limit)
     out["http_status"]=r.status
     raw=r.read()
 except urllib.error.HTTPError as e:
@@ -79,6 +85,7 @@ else:
             out["error"]="HTTP %d"%out["http_status"]
         else:
             out.update(answered=True,body=b,metadata_guard=b.get("metadata_guard"),metadata_guard_present="metadata_guard" in b)
+out["elapsed_ms"]=int((time.monotonic()-t0)*1000)
 after=owner()
 if before[0]=="one" and after[0]=="one" and before[1]==after[1]:
     out.update(owner_pid=after[1][0],owner_start=after[1][1],owner_look="named")

@@ -1339,14 +1339,15 @@
     {
       "action": "v3_op_chunk_usage", "verb": "chunk_usage", "kind": "observe", "runs_on": "step_node",
       "params": [
-        {"name": "volume", "kind": "subject", "vars": true}
+        {"name": "volume", "kind": "subject", "vars": true},
+        {"name": "timeout_seconds", "kind": "int", "default": "300"}
       ],
       "record": {"volume": "{{volume.name}}"},
       "steps": [
         {
           "name": "chunk", "netns": "{{volume.netns}}",
-          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_chunk_status.py"}, "{{volume.status_addr}}", "{{volume.name}}"],
-          "runner_deadline_seconds": 10,
+          "command": ["python3", "-I", "-c", {"script": "packs/v3block/scripts/holder_chunk_status.py"}, "{{volume.status_addr}}", "{{volume.name}}", "{{timeout_seconds}}"],
+          "runner_deadline_seconds": 330,
           "cite": "core/host/volume/status_server.go:418-421 (GET /status/chunk, only with the chunk control endpoint), core/host/volume/chunk_control.go:1231-1250 (handleStatusChunk: the volume's Usage as JSON, 200), :506-518 (chunkAdmit: GET only, loopback unless external access), :521-534 (chunkTarget: 404 volume_not_served for another volume, 409 not_chunk_volume without a chunk layer), :205-212 and :339-358 (the JSON error body: code, message, retryable), core/frontend/chunkstore/catalog_b.go:364-375 (Usage: snapshots, dependents, own_chunks, foreign_chunks, metadata_guard with omitempty: absent when the catalog ran no probe), :59-76 (metadata_guard values filer_chunk_condition and page_reread_only), docs/status-schema.md:461-471, core/host/volume/status_chunk_test.go:18-38 (200 with the usage, 404 for another volume, 405 for POST); the status port's owner read with ss and its start time from /proc before and after the request (as holder_ready.py reads it)",
           "read": {
             "kind": "json_object",

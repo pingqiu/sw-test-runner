@@ -21,7 +21,7 @@
   },
   {
     "id": "actions.json:v3_op_chunk_usage/steps[0]/runner_deadline_seconds",
-    "value": "10s",
+    "value": "330s",
     "basis": "unmeasured"
   },
   {
@@ -1130,8 +1130,13 @@
     "basis": "unmeasured"
   },
   {
-    "id": "holder_chunk_status.py: timeout= r=urllib.request.urlopen(\"http://\"+addr+\"/status/chunk?\"+urllib.parse.urlencode({\"volume\":vol}),timeout=2)",
-    "value": "2s",
+    "id": "actions.json:v3_op_chunk_usage param timeout_seconds",
+    "value": "300s",
+    "basis": "param: timeout_seconds"
+  },
+  {
+    "id": "holder_chunk_status.py: unclassified out[\"elapsed_ms\"]=int((time.monotonic()-t0)*1000)",
+    "value": "0,1000",
     "basis": "unmeasured"
   },
   {
