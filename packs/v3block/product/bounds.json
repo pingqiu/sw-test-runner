@@ -65,6 +65,11 @@
     "basis": "unmeasured"
   },
   {
+    "id": "actions.json:v3_op_fault_apply_net/variants[1]/runner_deadline_seconds",
+    "value": "30s",
+    "basis": "unmeasured"
+  },
+  {
     "id": "actions.json:v3_op_fault_apply_store param bound_seconds",
     "value": "75s",
     "basis": "unmeasured"
@@ -76,6 +81,11 @@
   },
   {
     "id": "actions.json:v3_op_fault_restore_net/variants[0]/runner_deadline_seconds",
+    "value": "20s",
+    "basis": "unmeasured"
+  },
+  {
+    "id": "actions.json:v3_op_fault_restore_net/variants[1]/runner_deadline_seconds",
     "value": "10s",
     "basis": "unmeasured"
   },
@@ -1635,7 +1645,7 @@
     "basis": "unmeasured"
   },
   {
-    "id": "m0-own.sh: unclassified if [ \"$listed\" = yes ] \u0026\u0026 [ \"$pstate\" = timeout ]; then cut_json ok \"\"; exit 0; fi",
+    "id": "m0-own.sh: unclassified if [ \"$listed\" = yes ] \u0026\u0026 all_answered \"$pstate\" timeout; then cut_json ok \"\"; exit 0; fi",
     "value": "0",
     "basis": "unmeasured"
   },

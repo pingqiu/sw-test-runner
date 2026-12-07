@@ -1498,6 +1498,9 @@ func (x *Executor) exec(ctx context.Context, actx *tr.ActionContext, act tr.Acti
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
+		if val.Optional && t == "" {
+			continue // left out when it expands to "" (Value), as a process step's record
+		}
 		if val.Type == "int" {
 			n, err := strconv.Atoi(t)
 			if err != nil {
